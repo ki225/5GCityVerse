@@ -1,0 +1,13 @@
+diff --git a/charts/free5gc/charts/free5gc-amf/templates/amf-service.yaml b/charts/free5gc/charts/free5gc-amf/templates/amf-service.yaml
+--- a/charts/free5gc/charts/free5gc-amf/templates/amf-service.yaml
++++ b/charts/free5gc/charts/free5gc-amf/templates/amf-service.yaml
+@@ -43,6 +43,9 @@ metadata:
+     nf: {{ .name }}
+ spec:
+   type: {{ $.Values.global.amf.service.ngap.type }}
++  {{- if $.Values.global.amf.service.ngap.clusterIP }}
++  clusterIP: {{ $.Values.global.amf.service.ngap.clusterIP | quote }}
++  {{- end }}
+   ports:
+     - name: n2
+       port: {{ $.Values.global.amf.service.ngap.port }}

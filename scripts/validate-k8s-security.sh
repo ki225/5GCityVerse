@@ -29,22 +29,24 @@ fi
 # These exact paths are scanned separately below. The ordinary pass retains
 # every default check for every other Kubernetes manifest.
 "$KUBE_LINTER" lint "$K8S_ROOT" \
-  --ignore-paths "${K8S_ROOT}\\multus-daemonset.yaml" \
-  --ignore-paths "${K8S_ROOT}\\gtp5g-installer.yaml" \
-  --ignore-paths "${K8S_ROOT}\\gtp5g-metrics-exporter.yaml" \
-  --ignore-paths "${K8S_ROOT}\\pfcp-evidence-collector.yaml" \
-  --ignore-paths "${K8S_ROOT}\\helm-overlays\\free5gc-nef-internal-nlb.yaml" \
-  --ignore-paths "${K8S_ROOT}\\helm-overlays\\free5gc-webui-internal-nlb.yaml"
+  --ignore-paths "${K8S_ROOT}\\platform\\eks\\multus\\daemonset.yaml" \
+  --ignore-paths "${K8S_ROOT}\\platform\\eks\\gtp5g-installer.yaml" \
+  --ignore-paths "${K8S_ROOT}\\base\\observability\\gtp5g-metrics-exporter.yaml" \
+  --ignore-paths "${K8S_ROOT}\\base\\observability\\pfcp-evidence-collector.yaml" \
+  --ignore-paths "${K8S_ROOT}\\overlays\\eks\\nef-services.yaml" \
+  --ignore-paths "${K8S_ROOT}\\overlays\\eks\\webui-services.yaml" \
+  --ignore-paths "${K8S_ROOT}\\overlays\\onprem\\services.yaml"
 
 # These Services select pods rendered by the pinned external free5GC chart, so
 # a raw-file-only lint cannot see their workloads. Exclude only dangling-service
 # here; selector consistency and rendered schema are checked below.
 "$KUBE_LINTER" lint \
-  "${K8S_ROOT}\\helm-overlays\\free5gc-nef-internal-nlb.yaml" \
-  "${K8S_ROOT}\\helm-overlays\\free5gc-webui-internal-nlb.yaml" \
+  "${K8S_ROOT}\\overlays\\eks\\nef-services.yaml" \
+  "${K8S_ROOT}\\overlays\\eks\\webui-services.yaml" \
+  "${K8S_ROOT}\\overlays\\onprem\\services.yaml" \
   --exclude dangling-service
 
-"$KUBE_LINTER" lint "${K8S_ROOT}\\multus-daemonset.yaml" \
+"$KUBE_LINTER" lint "${K8S_ROOT}\\platform\\eks\\multus\\daemonset.yaml" \
   --exclude host-network \
   --exclude host-pid \
   --exclude no-read-only-root-fs \
@@ -53,7 +55,7 @@ fi
   --exclude run-as-non-root \
   --exclude sensitive-host-mounts
 
-"$KUBE_LINTER" lint "${K8S_ROOT}\\gtp5g-installer.yaml" \
+"$KUBE_LINTER" lint "${K8S_ROOT}\\platform\\eks\\gtp5g-installer.yaml" \
   --exclude host-pid \
   --exclude no-read-only-root-fs \
   --exclude privilege-escalation-container \
@@ -63,11 +65,11 @@ fi
 
 # These two node-observability workloads are scanned separately so only the
 # host permissions documented in k8s/SECURITY-EXCEPTIONS.md are excluded.
-"$KUBE_LINTER" lint "${K8S_ROOT}\\gtp5g-metrics-exporter.yaml" \
+"$KUBE_LINTER" lint "${K8S_ROOT}\\base\\observability\\gtp5g-metrics-exporter.yaml" \
   --exclude host-pid \
   --exclude run-as-non-root
 
-"$KUBE_LINTER" lint "${K8S_ROOT}\\pfcp-evidence-collector.yaml" \
+"$KUBE_LINTER" lint "${K8S_ROOT}\\base\\observability\\pfcp-evidence-collector.yaml" \
   --exclude host-pid \
   --exclude privilege-escalation-container \
   --exclude run-as-non-root
@@ -85,7 +87,7 @@ while IFS= read -r -d '' manifest; do
   fi
   "$KUBECONFORM" -strict -ignore-missing-schemas -kubernetes-version 1.36.0 "$manifest_target"
   manifest_count=$((manifest_count + 1))
-done < <(find "${ROOT_DIR}/k8s" -type f \( -name '*.yaml' -o -name '*.yml' \) -print0)
+done < <(find "${ROOT_DIR}/k8s" -type f ! -path '*/images/*' ! -path '*/chart-patches/*' \( -name '*.yaml' -o -name '*.yml' \) -print0)
 if [[ "$manifest_count" -eq 0 ]]; then
   echo "kubeconform gate found no Kubernetes manifests." >&2
   exit 1
@@ -102,7 +104,8 @@ trap 'rm -rf "$RENDER_DIR"' EXIT
 for slice in embb urllc mmtc v2x; do
   helm template "upf-${slice}" "${FREE5GC_HELM_DIR}/charts/free5gc/charts/free5gc-upf" \
     --namespace free5gc \
-    -f "${ROOT_DIR}/k8s/slice-data-plane/upf-${slice}-values.yaml" \
+    -f "${ROOT_DIR}/k8s/base/free5gc/slices/upf-${slice}-values.yaml" \
+    -f "${ROOT_DIR}/k8s/overlays/eks/upf-values.yaml" \
     >"${RENDER_DIR}/upf-${slice}.yaml"
 done
 

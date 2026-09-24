@@ -1,21 +1,21 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: ueransim-iot
+  name: ueransim-typhoon
   namespace: free5gc
   labels:
-    app: ueransim-iot
+    app: ueransim-typhoon
     app.kubernetes.io/component: ue
     app.kubernetes.io/part-of: 5gcityverse
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: ueransim-iot
+      app: ueransim-typhoon
   template:
     metadata:
       labels:
-        app: ueransim-iot
+        app: ueransim-typhoon
         app.kubernetes.io/component: ue
         app.kubernetes.io/part-of: 5gcityverse
     spec:
@@ -27,17 +27,17 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: ueransim-ue
-          image: 429555954826.dkr.ecr.ap-northeast-1.amazonaws.com/5gcityverse-prod-ueransim@sha256:58909d22fe2b1d24893fe26eb9502dac1056c85e4135fa87902bf3a1d1eb3e0b
+          image: 5gcityverse/ueransim:configure-before-use
           imagePullPolicy: IfNotPresent
           command: ["./nr-ue"]
-          args: ["-c", "/etc/ueransim/ue-config.yaml", "-n", "50"]
+          args: ["-c", "/etc/ueransim/ue-config.yaml", "-n", "3"]
           resources:
             requests:
+              cpu: "100m"
+              memory: "128Mi"
+            limits:
               cpu: "500m"
               memory: "512Mi"
-            limits:
-              cpu: "1"
-              memory: "1Gi"
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -53,7 +53,7 @@ spec:
       volumes:
         - name: ue-config
           configMap:
-            name: ueransim-ue-config-mmtc
+            name: ueransim-ue-config-typhoon
             items:
               - key: ue-config.yaml
                 path: ue-config.yaml

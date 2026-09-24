@@ -17,15 +17,18 @@ HELM_RELEASE="${HELM_RELEASE:-free5gc}"
 FREE5GC_HELM_REPO="${FREE5GC_HELM_REPO:-https://github.com/free5gc/free5gc-helm.git}"
 FREE5GC_HELM_DIR="${FREE5GC_HELM_DIR:-/tmp/free5gc-helm}"
 FREE5GC_HELM_REF="${FREE5GC_HELM_REF:-0d0b4b392bbb1b099acb9a1b37c39e0647ff6d4c}"
-FREE5GC_VALUES="${FREE5GC_VALUES:-${ROOT_DIR}/k8s/free5gc-eks-values.yaml}"
-SLICE_DATA_PLANE_DIR="${SLICE_DATA_PLANE_DIR:-${ROOT_DIR}/k8s/slice-data-plane}"
+FREE5GC_VALUES="${FREE5GC_VALUES:-${ROOT_DIR}/k8s/base/free5gc/values.yaml}"
+FREE5GC_PLATFORM_VALUES="${FREE5GC_PLATFORM_VALUES:-${ROOT_DIR}/k8s/overlays/eks/free5gc-values.yaml}"
+UPF_PLATFORM_VALUES="${UPF_PLATFORM_VALUES:-${ROOT_DIR}/k8s/overlays/eks/upf-values.yaml}"
+SLICE_DATA_PLANE_DIR="${SLICE_DATA_PLANE_DIR:-${ROOT_DIR}/k8s/base/free5gc/slices}"
 FREE5GC_HELM_TIMEOUT="${FREE5GC_HELM_TIMEOUT:-30m}"
-SMF_QER_IMAGE_DIGEST="${SMF_QER_IMAGE_DIGEST:-d47063101e6ae2897ab1dd4455b3ebecd1a467bbbce561acb6a56dff02143057}"
+SMF_QER_IMAGE_DIGEST="${SMF_QER_IMAGE_DIGEST:-fea83e79663dfba290c85d663e0f1905b76723b52a990e5bac8c50cc8bd28db6}"
 SMF_QER_SECRET_NAME="${SMF_QER_SECRET_NAME:-smf-qer-actuator-token}"
 UERANSIM_RELEASE="${UERANSIM_RELEASE:-ueransim-city}"
-UERANSIM_VALUES="${UERANSIM_VALUES:-${ROOT_DIR}/k8s/ueransim-eks-values.yaml}"
+UERANSIM_VALUES="${UERANSIM_VALUES:-${ROOT_DIR}/k8s/base/ueransim/values.yaml}"
+UERANSIM_PLATFORM_VALUES="${UERANSIM_PLATFORM_VALUES:-${ROOT_DIR}/k8s/overlays/eks/ueransim-values.yaml}"
 UERANSIM_HELM_TIMEOUT="${UERANSIM_HELM_TIMEOUT:-10m}"
-UERANSIM_IMAGE_DIGEST="${UERANSIM_IMAGE_DIGEST:-sha256:58909d22fe2b1d24893fe26eb9502dac1056c85e4135fa87902bf3a1d1eb3e0b}"
+UERANSIM_IMAGE_DIGEST="${UERANSIM_IMAGE_DIGEST:-sha256:127270d6b7fe6e0fc7a881cb1f74066e30314ed12eb91aa41cff088d367f169a}"
 METRICS_SERVER_MANIFEST_URL="${METRICS_SERVER_MANIFEST_URL:-https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.7.2/components.yaml}"
 METRICS_SERVER_MANIFEST_SHA256="${METRICS_SERVER_MANIFEST_SHA256:-f103539a54ed72efe66616afc74a8bfaed651703cb3918797599046af5617441}"
 
@@ -112,7 +115,8 @@ frontend_npm_ci() {
   (
     cd "$frontend_dir"
 
-    if is_wsl && [[ -e node_modules/@esbuild/win32-x64/esbuild.exe ]]; then
+    if is_wsl && { [[ -e node_modules/@esbuild/win32-x64/esbuild.exe ]] || \
+      [[ -e node_modules/@rolldown/binding-win32-x64-msvc/rolldown-binding.win32-x64-msvc.node ]]; }; then
       backup_dir="node_modules.windows-$(date +%Y%m%d%H%M%S)"
       log "Detected Windows frontend node_modules under WSL; moving it to ${backup_dir}"
       mv node_modules "$backup_dir" || {
@@ -205,6 +209,23 @@ kubectl_apply() {
     echo "Failed to apply ${manifest}." >&2
     return 1
   }
+}
+
+kubectl_apply_runtime_asset() {
+  local relative="$1" manifest
+  local args=(--platform "${CLUSTER_PLATFORM:-eks}" --asset "$relative")
+  if [[ -n "${UERANSIM_IMAGE_REPOSITORY:-}" ]]; then
+    args+=(--ueransim-image "${UERANSIM_IMAGE_REPOSITORY}@sha256:${UERANSIM_IMAGE_DIGEST#sha256:}")
+  fi
+  manifest="$(mktemp)"
+  if ! python3 "$ROOT_DIR/scripts/render-cluster-config.py" "${args[@]}" >"$manifest"; then
+    rm -f "$manifest"
+    return 1
+  fi
+  local result=0
+  kubectl_apply "$manifest" || result=$?
+  rm -f "$manifest"
+  return "$result"
 }
 
 kubectl_rollout_status() {
@@ -378,7 +399,25 @@ sync_free5gc_chart() {
 }
 
 patch_free5gc_smf_actuator_template() {
-  local patch_file="${ROOT_DIR}/k8s/helm-overlays/free5gc/smf-qer-actuator.patch"
+  local patch_file="${ROOT_DIR}/k8s/chart-patches/free5gc/smf-qer-actuator.patch"
+  if git -C "$FREE5GC_HELM_DIR" apply --reverse --check "$patch_file" >/dev/null 2>&1; then
+    return 0
+  fi
+  git -C "$FREE5GC_HELM_DIR" apply --check "$patch_file"
+  git -C "$FREE5GC_HELM_DIR" apply "$patch_file"
+}
+
+patch_free5gc_amf_headless_template() {
+  local patch_file="${ROOT_DIR}/k8s/chart-patches/free5gc/amf-headless-ngap.patch"
+  if git -C "$FREE5GC_HELM_DIR" apply --reverse --check "$patch_file" >/dev/null 2>&1; then
+    return 0
+  fi
+  git -C "$FREE5GC_HELM_DIR" apply --check "$patch_file"
+  git -C "$FREE5GC_HELM_DIR" apply "$patch_file"
+}
+
+patch_free5gc_smf_multi_upf_template() {
+  local patch_file="${ROOT_DIR}/k8s/chart-patches/free5gc/smf-multi-upf-wrapper.patch"
   if git -C "$FREE5GC_HELM_DIR" apply --reverse --check "$patch_file" >/dev/null 2>&1; then
     return 0
   fi
@@ -407,7 +446,7 @@ install_multus() {
   manifest="$(mktemp)"
   trap 'rm -f "$manifest"; trap - RETURN' RETURN
   sed "s#ghcr.io/k8snetworkplumbingwg/multus-cni@sha256:c8bfe5bad3b5371a5677feb9e8e162da91b61bcac409c244f6f1b18c801ad006#${MULTUS_CNI_IMAGE}#g" \
-    "$ROOT_DIR/k8s/multus-daemonset.yaml" >"$manifest"
+    "$ROOT_DIR/k8s/platform/eks/multus/daemonset.yaml" >"$manifest"
 
   log "Installing Multus CNI with image ${MULTUS_CNI_IMAGE}"
   kubectl_apply "$manifest"
@@ -423,13 +462,13 @@ install_multus() {
 }
 
 install_gtp5g() {
-  kubectl_apply "$ROOT_DIR/k8s/gtp5g-installer.yaml"
+  kubectl_apply "$ROOT_DIR/k8s/platform/eks/gtp5g-installer.yaml"
   kubectl_rollout_status kube-system daemonset/gtp5g-installer 600s
 }
 
 install_gtp5g_metrics_exporter() {
   kubectl_create_namespace_if_missing "$FREE5GC_NAMESPACE"
-  kubectl_apply "$ROOT_DIR/k8s/gtp5g-metrics-exporter.yaml"
+  kubectl_apply_runtime_asset "observability/gtp5g-metrics-exporter.yaml"
   kubectl_rollout_status "$FREE5GC_NAMESPACE" daemonset/gtp5g-metrics-exporter 300s
 }
 
@@ -583,7 +622,7 @@ PY
 # The upstream NSSF configmap template hardcodes an example PLMN (466/92),
 # fake NF UUIDs, and nsiList/amfSetList S-NSSAI combos that don't match this
 # project's PLMN (208/93) or its five configured S-NSSAIs (see the nssf
-# section of k8s/free5gc-eks-values.yaml). Chart values can't override this
+# section of k8s/base/free5gc/values.yaml). Chart values can't override this
 # because nsiList/amfSetList are hardcoded in the template, not sourced from
 # .Values.
 patch_free5gc_nssf_template() {
@@ -818,9 +857,11 @@ install_free5gc() {
 
   cp "$FREE5GC_HELM_DIR/charts/free5gc/charts/free5gc-smf/smf-configmap-single-upf.yaml" \
     "$FREE5GC_HELM_DIR/charts/free5gc/charts/free5gc-smf/templates/smf-configmap.yaml"
+  patch_free5gc_smf_multi_upf_template
   patch_free5gc_upf_wrapper_template
   patch_free5gc_nssf_template
   patch_free5gc_smf_actuator_template
+  patch_free5gc_amf_headless_template
   install_smf_qer_secret
   smf_image_repository="${SMF_QER_IMAGE_REPOSITORY:-$(tf_output smf_qer_actuator_ecr_repository_url)}"
 
@@ -847,6 +888,7 @@ install_free5gc() {
       "$FREE5GC_HELM_DIR/charts/free5gc/charts/free5gc-upf" \
       --namespace "$FREE5GC_NAMESPACE" \
       -f "$values_file" \
+      -f "$UPF_PLATFORM_VALUES" \
       --set-json 'upf.podSecurityContext.sysctls=[]' \
       --timeout "$FREE5GC_HELM_TIMEOUT" \
       --wait || {
@@ -859,6 +901,7 @@ install_free5gc() {
     --namespace "$FREE5GC_NAMESPACE" \
     -f "$FREE5GC_VALUES" \
     -f "${SLICE_DATA_PLANE_DIR}/smf-multi-slice-values.yaml" \
+    -f "$FREE5GC_PLATFORM_VALUES" \
     --set deployUpf=false \
     --set-string "free5gc-smf.smf.image.name=${smf_image_repository}" \
     --set-string 'free5gc-smf.smf.image.tag=' \
@@ -914,7 +957,7 @@ install_nef_internal_nlb() {
   local service_name="free5gc-nef-private"
 
   log "Installing private NEF NLB overlay for VPC-attached Lambda clients"
-  kubectl_apply "$ROOT_DIR/k8s/helm-overlays/free5gc-nef-internal-nlb.yaml"
+  kubectl_apply "$ROOT_DIR/k8s/overlays/eks/nef-services.yaml"
   retry 60 10 internal_nlb_ready "$service_name"
 }
 
@@ -926,7 +969,7 @@ install_webui_internal_nlb() {
   local service_name="free5gc-webui-private"
 
   log "Installing private WebUI NLB overlay for VPC-attached Lambda clients"
-  kubectl_apply "$ROOT_DIR/k8s/helm-overlays/free5gc-webui-internal-nlb.yaml"
+  kubectl_apply "$ROOT_DIR/k8s/overlays/eks/webui-services.yaml"
   retry 60 10 internal_nlb_ready "$service_name"
 }
 
@@ -986,7 +1029,7 @@ internal_nlb_url() {
 
 install_ueransim() {
   recover_ueransim_helm_release
-  local resident_baseline_overlay="$ROOT_DIR/k8s/helm-overlays/ueransim/ue-deployment.yaml"
+  local resident_baseline_overlay="$ROOT_DIR/k8s/chart-patches/ueransim/ue-deployment.yaml"
   local resident_baseline_target="$FREE5GC_HELM_DIR/charts/ueransim/templates/ue/ue-deployment.yaml"
   local ueransim_image_repository
   if [[ ! -f "$resident_baseline_overlay" || ! -f "$resident_baseline_target" ]]; then
@@ -1001,6 +1044,7 @@ install_ueransim() {
   helm upgrade --install "$UERANSIM_RELEASE" "$FREE5GC_HELM_DIR/charts/ueransim" \
     --namespace "$FREE5GC_NAMESPACE" \
     -f "$UERANSIM_VALUES" \
+    -f "$UERANSIM_PLATFORM_VALUES" \
     --set-string "gnb.image.name=${ueransim_image_repository}@sha256" \
     --set-string "gnb.image.tag=${UERANSIM_IMAGE_DIGEST#sha256:}" \
     --set-string "ue.image.name=${ueransim_image_repository}@sha256" \
@@ -1029,15 +1073,15 @@ install_ueransim() {
 
 install_real_simulation_assets() {
   install_metrics_server
-  kubectl_apply "$ROOT_DIR/k8s/ue-config/embb.yaml"
-  kubectl_apply "$ROOT_DIR/k8s/ue-config/urllc.yaml"
-  kubectl_apply "$ROOT_DIR/k8s/ue-config/typhoon.yaml"
-  kubectl_apply "$ROOT_DIR/k8s/ue-config/mmtc.yaml"
-  kubectl_apply "$ROOT_DIR/k8s/ue-config/mmtc-baseline.yaml"
-  kubectl_apply "$ROOT_DIR/k8s/ue-config/v2x.yaml"
-  kubectl_apply "$ROOT_DIR/k8s/iperf3-server.yaml"
-  kubectl_apply "$ROOT_DIR/k8s/upf-hpa.yaml"
-  kubectl_apply "$ROOT_DIR/k8s/pfcp-evidence-collector.yaml"
+  kubectl_apply "$ROOT_DIR/k8s/base/ueransim/ue-config/embb.yaml"
+  kubectl_apply "$ROOT_DIR/k8s/base/ueransim/ue-config/urllc.yaml"
+  kubectl_apply "$ROOT_DIR/k8s/base/ueransim/ue-config/typhoon.yaml"
+  kubectl_apply "$ROOT_DIR/k8s/base/ueransim/ue-config/mmtc.yaml"
+  kubectl_apply "$ROOT_DIR/k8s/base/ueransim/ue-config/mmtc-baseline.yaml"
+  kubectl_apply "$ROOT_DIR/k8s/base/ueransim/ue-config/v2x.yaml"
+  kubectl_apply "$ROOT_DIR/k8s/base/observability/iperf3-server.yaml"
+  kubectl_apply "$ROOT_DIR/k8s/base/observability/upf-hpa.yaml"
+  kubectl_apply_runtime_asset "observability/pfcp-evidence-collector.yaml"
   kubectl_rollout_status "$FREE5GC_NAMESPACE" deployment/iperf3-server 300s
 }
 

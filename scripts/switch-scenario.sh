@@ -4,6 +4,8 @@ set -euo pipefail
 SCENARIO="${1:-}"
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NAMESPACE="${FREE5GC_NAMESPACE:-free5gc}"
+# shellcheck source=lib.sh
+source "$ROOT_DIR/scripts/lib.sh"
 
 if [[ -z "$SCENARIO" ]]; then
   echo "Usage: $0 <concert|medical|er_surge|typhoon|iot_surge|accident>" >&2
@@ -24,14 +26,14 @@ case "$SCENARIO" in
     ;;
   typhoon)
     echo "[1/3] Starting Typhoon UERANSIM deployment (3 UE)"
-    kubectl apply -f "$ROOT_DIR/k8s/ue-config/typhoon.yaml"
-    kubectl apply -f "$ROOT_DIR/k8s/ueransim/deployments/ueransim-typhoon.yaml"
+    kubectl apply -f "$ROOT_DIR/k8s/base/ueransim/ue-config/typhoon.yaml"
+    kubectl_apply_runtime_asset "scenarios/deployments/ueransim-typhoon.yaml"
     kubectl rollout status deployment/ueransim-typhoon -n "$NAMESPACE" --timeout=180s
     ;;
   iot_surge)
     echo "[1/3] Starting IoT UERANSIM deployment (50 UE)"
-    kubectl apply -f "$ROOT_DIR/k8s/ue-config/mmtc.yaml"
-    kubectl apply -f "$ROOT_DIR/k8s/ueransim/deployments/ueransim-iot.yaml"
+    kubectl apply -f "$ROOT_DIR/k8s/base/ueransim/ue-config/mmtc.yaml"
+    kubectl_apply_runtime_asset "scenarios/deployments/ueransim-iot.yaml"
     kubectl rollout status deployment/ueransim-iot -n "$NAMESPACE" --timeout=180s
     ;;
   *)

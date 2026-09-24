@@ -1,0 +1,10 @@
+gnb:
+  image:
+    name: 429555954826.dkr.ecr.ap-northeast-1.amazonaws.com/5gcityverse-prod-ueransim@sha256
+    tag: 127270d6b7fe6e0fc7a881cb1f74066e30314ed12eb91aa41cff088d367f169a
+    pullPolicy: IfNotPresent
+ue:
+  image:
+    name: 429555954826.dkr.ecr.ap-northeast-1.amazonaws.com/5gcityverse-prod-ueransim@sha256
+    tag: 127270d6b7fe6e0fc7a881cb1f74066e30314ed12eb91aa41cff088d367f169a
+    pullPolicy: IfNotPresent

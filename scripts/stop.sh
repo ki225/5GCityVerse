@@ -12,7 +12,7 @@ update_kubeconfig
 helm uninstall "$UERANSIM_RELEASE" --namespace "$FREE5GC_NAMESPACE" --ignore-not-found || true
 helm uninstall "$HELM_RELEASE" --namespace "$FREE5GC_NAMESPACE" --ignore-not-found || true
 kubectl delete namespace "$FREE5GC_NAMESPACE" --ignore-not-found
-kubectl delete -f "$ROOT_DIR/k8s/gtp5g-installer.yaml" --ignore-not-found
+kubectl delete -f "$ROOT_DIR/k8s/platform/eks/gtp5g-installer.yaml" --ignore-not-found
 
 cat <<EOF
 Runtime stopped.

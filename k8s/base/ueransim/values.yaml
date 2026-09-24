@@ -3,17 +3,11 @@ global:
   gnb:
     multus:
       enabled: false
-
 projectName: ueransim
-
 gnb:
   enabled: true
   name: gnb
   replicaCount: 1
-  image:
-    name: 429555954826.dkr.ecr.ap-northeast-1.amazonaws.com/5gcityverse-prod-ueransim@sha256
-    tag: 58909d22fe2b1d24893fe26eb9502dac1056c85e4135fa87902bf3a1d1eb3e0b
-    pullPolicy: IfNotPresent
   amf:
     n2if:
       serviceName: free5gc-amf-amf-n2
@@ -36,16 +30,13 @@ gnb:
       - sst: 0x4
         sd: 0x000005
     ignoreStreamIds: true
-
+  image:
+    pullPolicy: IfNotPresent
 ue:
   enabled: true
   name: ue
   replicaCount: 1
-  image:
-    name: 429555954826.dkr.ecr.ap-northeast-1.amazonaws.com/5gcityverse-prod-ueransim@sha256
-    tag: 58909d22fe2b1d24893fe26eb9502dac1056c85e4135fa87902bf3a1d1eb3e0b
-    pullPolicy: IfNotPresent
-  command: "./nr-ue -c ./config/ue-config.yaml"
+  command: ./nr-ue -c ./config/ue-config.yaml
   podSecurityContext:
     runAsNonRoot: false
     runAsUser: 0
@@ -56,20 +47,17 @@ ue:
     allowPrivilegeEscalation: false
     readOnlyRootFilesystem: true
     capabilities:
-      drop: ["ALL"]
-      add: ["NET_ADMIN", "MKNOD"]
-  # This sidecar shares the resident UE Pod network namespace. It waits for
-  # nr-ue to create uesimtun0, then binds every capped iperf run to that
-  # interface. Unlike the former standalone EKS Job, this traffic can be
-  # attributed to the resident free5GC bearer.
+      drop:
+      - ALL
+      add:
+      - NET_ADMIN
+      - MKNOD
   baselineTraffic:
     enabled: true
     image: networkstatic/iperf3@sha256:c1e4a239a83d1d60975bce1c9b7661af5517e362bf335f66a2c5b6adaeb4f19f
     imagePullPolicy: IfNotPresent
     interface: uesimtun0
     server: iperf3-server.free5gc.svc.cluster.local
-    # Keep the resident bearer observable without saturating the UE-TUN path.
-    # Scenario workloads apply their own population-scaled rates separately.
     rate: 1M
     runSeconds: 180
     retrySeconds: 2
@@ -124,3 +112,5 @@ ue:
     integrityMaxRate:
       uplink: "full"
       downlink: "full"
+  image:
+    pullPolicy: IfNotPresent

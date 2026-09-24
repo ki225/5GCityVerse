@@ -3,6 +3,7 @@
 FROM gcc:14.3.0@sha256:4e2d22617a3b4af1ad0150ba6ca3cb8a975c44c1abac6f9a09870b93cb5c363b AS builder
 
 ARG UERANSIM_COMMIT=ca1a66fffe282767bb08618af9f848e3b68ea47b
+ARG BUILD_JOBS=4
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -15,14 +16,21 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && git clone --filter=blob:none https://github.com/aligungr/UERANSIM.git /src/UERANSIM \
     && git -C /src/UERANSIM checkout --detach "${UERANSIM_COMMIT}" \
-    && test "$(git -C /src/UERANSIM rev-parse HEAD)" = "${UERANSIM_COMMIT}" \
-    && make -C /src/UERANSIM -j"$(nproc)"
+    && test "$(git -C /src/UERANSIM rev-parse HEAD)" = "${UERANSIM_COMMIT}"
+
+COPY patches/rls-monotonic-clock-v1.patch /tmp/rls-monotonic-clock.patch
+
+RUN git -C /src/UERANSIM apply --check /tmp/rls-monotonic-clock.patch \
+    && git -C /src/UERANSIM apply /tmp/rls-monotonic-clock.patch \
+    && ! git -C /src/UERANSIM grep -n CurrentTimeMillis -- \
+        src/ue/rls/udp_task.cpp src/gnb/rls/udp_task.cpp \
+    && make -C /src/UERANSIM -j"${BUILD_JOBS}"
 
 FROM bitnami/minideb:trixie@sha256:602e010b5a71f52ff581de84a772bee7bdedb78a79b2c3a576e40c0fef42e5f2 AS runtime
 
 LABEL org.opencontainers.image.source="https://github.com/aligungr/UERANSIM" \
       org.opencontainers.image.revision="ca1a66fffe282767bb08618af9f848e3b68ea47b" \
-      org.opencontainers.image.version="v3.2.8"
+      org.opencontainers.image.version="v3.2.8-rls-monotonic.1"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \

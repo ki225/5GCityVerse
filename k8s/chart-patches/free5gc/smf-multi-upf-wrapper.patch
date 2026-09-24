@@ -1,0 +1,39 @@
+diff --git a/charts/free5gc/charts/free5gc-smf/templates/smf-configmap.yaml b/charts/free5gc/charts/free5gc-smf/templates/smf-configmap.yaml
+--- a/charts/free5gc/charts/free5gc-smf/templates/smf-configmap.yaml
++++ b/charts/free5gc/charts/free5gc-smf/templates/smf-configmap.yaml
+@@ -150,6 +150,27 @@ data:
+     # Replace POD_IP_ADDR placeholder with actual Pod IP for SMF's own PFCP identity
+     sed -i "s/POD_IP_ADDR/$POD_IP/g" /tmp/smfcfg.yaml
+ 
++{{- if .configuration.upfServiceNames }}
++    # Dedicated multi-UPF mode: resolve every headless Service to the Pod IP
++    # that the corresponding UPF reports in PFCP messages.
++    for UPF_SERVICE in{{ range .configuration.upfServiceNames }} {{ . | quote }}{{ end }}; do
++      UPF_IP=""
++      for i in $(seq 1 30); do
++        UPF_IP=$(getent hosts "$UPF_SERVICE" 2>/dev/null | awk '{print $1}' | head -1)
++        if [ -n "$UPF_IP" ]; then
++          break
++        fi
++        echo "[wrapper] Waiting for UPF DNS resolution... attempt $i (service=$UPF_SERVICE)"
++        sleep 2
++      done
++      if [ -z "$UPF_IP" ]; then
++        echo "[wrapper] UPF DNS resolution failed: $UPF_SERVICE" >&2
++        exit 1
++      fi
++      echo "[wrapper] UPF service $UPF_SERVICE resolved to $UPF_IP"
++      sed -i "s/$UPF_SERVICE/$UPF_IP/g" /tmp/smfcfg.yaml
++    done
++{{- else }}
+     # With Headless Services, DNS names resolve directly to Pod IPs
+     # This ensures SMF's nodeID matches what UPF reports in PFCP responses
+     echo "[wrapper] Resolving UPF Pod IPs from Headless Services..."
+@@ -183,6 +204,7 @@ data:
+ 
+     # Replace UPF Service Name placeholder with resolved Pod IP
+     sed -i "s/UPF_SERVICE_NAME/$UPF_IP/g" /tmp/smfcfg.yaml
++{{- end }}
+ 
+     echo "[wrapper] Configuration files prepared in /tmp"
+     echo "[wrapper] SMF PFCP config:"

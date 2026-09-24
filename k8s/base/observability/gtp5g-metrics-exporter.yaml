@@ -19,7 +19,7 @@ spec:
       automountServiceAccountToken: false
       hostPID: true
       nodeSelector:
-        plane: user-plane
+        5gcityverse.io/gtp5g: "true"
       tolerations:
         - key: plane
           operator: Equal

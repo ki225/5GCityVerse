@@ -6,6 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/lib.sh"
 
 require_cmd aws terraform kubectl helm git python3 node npm
+python3 -c 'import yaml' || { echo "Install PyYAML before startup: python3 -m pip install PyYAML" >&2; exit 1; }
 
 EKS_CLUSTER_NAME="$(tf_output eks_cluster_name)"
 log "Building frontend dist"

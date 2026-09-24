@@ -1,3 +1,5 @@
 **
 !Dockerfile
 !.dockerignore
+!patches/
+!patches/*.patch

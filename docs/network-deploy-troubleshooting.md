@@ -87,7 +87,7 @@ failed to resolve reference ".../eks/multus-cni:v4.1.2-eksbuild.1": not found
 ghcr.io/k8snetworkplumbingwg/multus-cni:v4.1.2-thick
 ```
 
-- `scripts/lib.sh` 使用 `MULTUS_CNI_IMAGE` render `k8s/multus-daemonset.yaml`，需要 private mirror 時可用環境變數覆寫。
+- `scripts/lib.sh` 使用 `MULTUS_CNI_IMAGE` render `k8s/platform/eks/multus/daemonset.yaml`，需要 private mirror 時可用環境變數覆寫。
 
 背後原理：
 
@@ -106,7 +106,7 @@ ghcr.io/k8snetworkplumbingwg/multus-cni:v4.1.2-thick
 
 修正：
 
-- `k8s/multus-daemonset.yaml` 補上 `multus-daemon-config` ConfigMap。
+- `k8s/platform/eks/multus/daemonset.yaml` 補上 `multus-daemon-config` ConfigMap。
 - init container 改用 `install_multus -d /host/opt/cni/bin -t thick`。
 - 補齊 `/host/run`、`/hostroot`、`/var/lib/kubelet`、`/run/netns` 等 mount。
 - RBAC 增加 pod `list/watch`。
@@ -133,7 +133,7 @@ plugin type="ipvlan" failed (add):
 failed to lookup master "eth1": Link not found
 ```
 
-當時 `k8s/free5gc-eks-values.yaml` 啟用了：
+當時 `k8s/base/free5gc/values.yaml` 啟用了：
 
 ```yaml
 global:
@@ -162,7 +162,7 @@ k8s.v1.cni.cncf.io/networks: n3network-free5gc-free5gc-upf, n4network..., n6netw
 
 修正：
 
-- `k8s/free5gc-eks-values.yaml` 將 chart-level Multus 關閉：
+- `k8s/base/free5gc/values.yaml` 將 chart-level Multus 關閉：
 
 ```yaml
 global:

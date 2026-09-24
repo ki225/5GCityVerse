@@ -1,0 +1,92 @@
+diff --git a/src/ue/rls/udp_task.cpp b/src/ue/rls/udp_task.cpp
+--- a/src/ue/rls/udp_task.cpp
++++ b/src/ue/rls/udp_task.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "udp_task.hpp"
+ 
++#include <chrono>
+ #include <cstdint>
+ #include <cstring>
+ #include <set>
+@@ -21,6 +22,12 @@ static constexpr const int RECEIVE_TIMEOUT = 200;
+ static constexpr const int HEARTBEAT_THRESHOLD = 2000; // (LOOP_PERIOD + RECEIVE_TIMEOUT)'dan büyük olmalı
+ 
+ static constexpr const size_t MAX_CELL_COUNT = 256;
++
++static int64_t CurrentSteadyTimeMillis()
++{
++    return std::chrono::duration_cast<std::chrono::milliseconds>(
++               std::chrono::steady_clock::now().time_since_epoch()).count();
++}
+ 
+ namespace nr::ue
+ {
+@@ -46,7 +53,7 @@ void RlsUdpTask::onStart()
+ 
+ void RlsUdpTask::onLoop()
+ {
+-    auto current = utils::CurrentTimeMillis();
++    auto current = CurrentSteadyTimeMillis();
+     if (current - m_lastLoop > LOOP_PERIOD)
+     {
+         m_lastLoop = current;
+@@ -110,7 +117,7 @@ void RlsUdpTask::receiveRlsPdu(const InetAddress &addr, std::unique_ptr<rls::Rls
+             oldDbm = m_cells[msg->sti].dbm;
+ 
+         m_cells[msg->sti].address = addr;
+-        m_cells[msg->sti].lastSeen = utils::CurrentTimeMillis();
++        m_cells[msg->sti].lastSeen = CurrentSteadyTimeMillis();
+ 
+         int newDbm = ((const rls::RlsHeartBeatAck &)*msg).dbm;
+         m_cells[msg->sti].dbm = newDbm;
+diff --git a/src/gnb/rls/udp_task.cpp b/src/gnb/rls/udp_task.cpp
+--- a/src/gnb/rls/udp_task.cpp
++++ b/src/gnb/rls/udp_task.cpp
+@@ -8,6 +8,7 @@
+ 
+ #include "udp_task.hpp"
+ 
++#include <chrono>
+ #include <cmath>
+ #include <cstdint>
+ #include <cstring>
+@@ -28,6 +29,12 @@ static constexpr const int MIN_ALLOWED_DBM = -120;
+ 
+ static constexpr const size_t MAX_UE_COUNT = 1024;
+ 
++static int64_t CurrentSteadyTimeMillis()
++{
++    return std::chrono::duration_cast<std::chrono::milliseconds>(
++               std::chrono::steady_clock::now().time_since_epoch()).count();
++}
++
+ static int EstimateSimulatedDbm(const Vector3 &myPos, const Vector3 &uePos)
+ {
+     double deltaX = static_cast<double>(myPos.x) - static_cast<double>(uePos.x);
+@@ -67,7 +74,7 @@ void RlsUdpTask::onStart()
+ 
+ void RlsUdpTask::onLoop()
+ {
+-    auto current = utils::CurrentTimeMillis();
++    auto current = CurrentSteadyTimeMillis();
+     if (current - m_lastLoop > LOOP_PERIOD)
+     {
+         m_lastLoop = current;
+@@ -108,6 +115,6 @@ void RlsUdpTask::receiveRlsPdu(const InetAddress &addr, std::unique_ptr<rls::Rls
+             int ueId = m_stiToUe[msg->sti];
+             m_ueMap[ueId].address = addr;
+-            m_ueMap[ueId].lastSeen = utils::CurrentTimeMillis();
++            m_ueMap[ueId].lastSeen = CurrentSteadyTimeMillis();
+         }
+         else
+         {
+@@ -123,7 +130,7 @@ void RlsUdpTask::receiveRlsPdu(const InetAddress &addr, std::unique_ptr<rls::Rls
+             m_stiToUe[msg->sti] = ueId;
+             m_ueMap[ueId].sti = msg->sti;
+             m_ueMap[ueId].address = addr;
+-            m_ueMap[ueId].lastSeen = utils::CurrentTimeMillis();
++            m_ueMap[ueId].lastSeen = CurrentSteadyTimeMillis();
+ 
+             auto w = std::make_unique<NmGnbRlsToRls>(NmGnbRlsToRls::SIGNAL_DETECTED);
+             w->ueId = ueId;

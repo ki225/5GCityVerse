@@ -38,7 +38,7 @@ spec:
         - name: iperf3
           image: networkstatic/iperf3@sha256:c1e4a239a83d1d60975bce1c9b7661af5517e362bf335f66a2c5b6adaeb4f19f
           imagePullPolicy: IfNotPresent
-          command: ["iperf3", "-s", "-p", "5201"]
+          command: ["iperf3", "-s", "-p", "5201", "-i", "1", "--forceflush"]
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -54,20 +54,6 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
-          startupProbe:
-            tcpSocket:
-              port: iperf3-tcp
-            failureThreshold: 30
-            periodSeconds: 2
-          readinessProbe:
-            tcpSocket:
-              port: iperf3-tcp
-            periodSeconds: 5
-          livenessProbe:
-            tcpSocket:
-              port: iperf3-tcp
-            periodSeconds: 10
-            failureThreshold: 3
           ports:
             - name: iperf3-tcp
               containerPort: 5201

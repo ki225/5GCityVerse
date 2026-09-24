@@ -2,7 +2,7 @@
 #
 # WARNING: these NADs require every target node to have a stable host interface
 # named eth1. The current EKS managed-node deployment does not provision that
-# interface, so k8s/free5gc-eks-values.yaml keeps chart-level Multus disabled.
+# interface, so k8s/base/free5gc/values.yaml keeps chart-level Multus disabled.
 # Do not apply these NADs for the default destroy/deploy path.
 #
 # NetworkAttachmentDefinitions for free5GC 5G Core reference point interfaces.

@@ -37,7 +37,7 @@ variable "eks_version" {
 variable "ueransim_image_digest" {
   description = "Immutable digest of the reviewed UERANSIM image in the project ECR repository"
   type        = string
-  default     = "sha256:58909d22fe2b1d24893fe26eb9502dac1056c85e4135fa87902bf3a1d1eb3e0b"
+  default     = "sha256:127270d6b7fe6e0fc7a881cb1f74066e30314ed12eb91aa41cff088d367f169a"
 
   validation {
     condition     = can(regex("^sha256:[0-9a-f]{64}$", var.ueransim_image_digest))

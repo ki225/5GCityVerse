@@ -16,7 +16,7 @@ case "$SCENARIO" in
 esac
 
 JOB_SUFFIX="${SCENARIO//_/-}"
-JOB_FILE="$ROOT_DIR/k8s/iperf3-jobs/${JOB_SUFFIX}.yaml"
+JOB_FILE="$ROOT_DIR/k8s/base/scenarios/jobs/${JOB_SUFFIX}.yaml"
 
 if [[ ! -f "$JOB_FILE" ]]; then
   echo "No iperf3 job manifest for scenario: $SCENARIO ($JOB_FILE)" >&2
@@ -24,7 +24,7 @@ if [[ ! -f "$JOB_FILE" ]]; then
 fi
 
 echo "[1/3] Ensuring iperf3 server is running"
-kubectl apply -f "$ROOT_DIR/k8s/iperf3-server.yaml"
+kubectl apply -f "$ROOT_DIR/k8s/base/observability/iperf3-server.yaml"
 kubectl rollout status deployment/iperf3-server -n "$NAMESPACE" --timeout=120s
 
 echo "[2/3] Recreating iperf3 job: iperf3-$JOB_SUFFIX"
