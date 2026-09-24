@@ -11,9 +11,11 @@ import type {
   PacketFlow,
   PodEvent,
   RuntimePrimeStatus,
+  RuntimeStatus,
   SliceStatus,
 } from '../types'
 import { normalizeNetworkSnapshot, snapshotFromMetrics } from '../services/networkSnapshot'
+import { clearSessionState, loadSessionState, saveSessionState } from '../services/sessionState'
 
 export type SliceStrategy = 'none' | 'static' | 'ai'
 
@@ -52,10 +54,12 @@ interface AppState {
 
   // free5GC live status
   free5gcStatus: Free5gcStatus | null
+  runtimeStatus: RuntimeStatus | null
 
   // WebSocket connectivity
   wsConnected: boolean
   runtimeBusy: boolean
+  restoredRoundPending: boolean
 
   // Slicing strategy selected while configuring the scenario. Once the
   // backend accepts a round, submittedSliceStrategy is the immutable source
@@ -86,11 +90,15 @@ interface AppState {
   updateAgentAction: (agentName: string, actionIndex: number, status: AgentDecision['actions'][0]['status'], httpStatus?: number) => void
   appendAgentLog: (msg: string) => void
   setFree5gcStatus: (status: Free5gcStatus) => void
+  setRuntimeStatus: (status: RuntimeStatus | null) => void
   setWsConnected: (v: boolean) => void
   setRuntimeBusy: (v: boolean) => void
+  setRestoredRoundPending: (v: boolean) => void
   setSliceStrategy: (strategy: SliceStrategy) => void
   reset: () => void
 }
+
+const restoredSessionState = loadSessionState()
 
 const DEFAULT_SLICES: SliceStatus[] = [
   { sst: 1, type: 'eMBB',  sd: '000001', load: 0, sessions: 0, trend: 'stable' },
@@ -141,6 +149,26 @@ function normalizeMetrics(metrics: Partial<NetworkMetrics> | undefined): Network
     latencyMs: Number(merged.latencyMs || 0),
     throughputMbps: Number(merged.throughputMbps || 0),
     timestamp: Number(merged.timestamp || Date.now()),
+  }
+}
+
+function withResidentProbe(metrics: NetworkMetrics): NetworkMetrics {
+  if (metrics.ueTunProbe) return metrics
+  const sample = [...(metrics.scenarioTraffic ?? [])].reverse().find((item) =>
+    (item.scenario === 'baseline' || item.scenario === 'residential')
+      && item.bearerReady === true
+      && typeof item.throughputMbps === 'number'
+      && Number.isFinite(item.throughputMbps)
+      && item.throughputMbps > 0)
+  if (!sample) return metrics
+  return {
+    ...metrics,
+    ueTunProbe: {
+      ready: true,
+      interface: 'uesimtun0',
+      throughputMbps: sample.throughputMbps!,
+      measurementSource: 'resident-tun-iperf3',
+    },
   }
 }
 
@@ -214,19 +242,19 @@ function packetFlowsFromSnapshot(snapshot: NetworkSnapshot | null): PacketFlow[]
 }
 
 export const useAppStore = create<AppState>((set) => ({
-  activeEvent: null,
-  activeScenarios: [],
-  isSimulating: false,
+  activeEvent: restoredSessionState?.activeEvent ?? null,
+  activeScenarios: restoredSessionState?.activeScenarios ?? [],
+  isSimulating: restoredSessionState?.isSimulating ?? false,
   slices: DEFAULT_SLICES,
   pods: DEFAULT_PODS,
   metrics: null,
   metricsHistory: [],
-  agentDecision: null,
-  agentDecisionHistory: [],
-  roundReportReady: false,
-  agentLog: [],
-  runtimePrime: null,
-  orchestrationStage: 'idle',
+  agentDecision: restoredSessionState?.agentDecision ?? null,
+  agentDecisionHistory: restoredSessionState?.agentDecisionHistory ?? [],
+  roundReportReady: restoredSessionState?.roundReportReady ?? false,
+  agentLog: restoredSessionState?.agentLog ?? [],
+  runtimePrime: restoredSessionState?.runtimePrime ?? null,
+  orchestrationStage: restoredSessionState?.orchestrationStage ?? 'idle',
   isReportGenerating: false,
   reportRequestId: 0,
   packetFlows: [],
@@ -235,10 +263,12 @@ export const useAppStore = create<AppState>((set) => ({
   snapshotTransitionStartedAt: 0,
   snapshotTransitionDurationMs: 900,
   free5gcStatus: null,
+  runtimeStatus: null,
   wsConnected: false,
   runtimeBusy: false,
-  sliceStrategy: 'none',
-  submittedSliceStrategy: null,
+  restoredRoundPending: Boolean(restoredSessionState?.activeScenarios.length && restoredSessionState?.isSimulating),
+  sliceStrategy: restoredSessionState?.sliceStrategy ?? 'none',
+  submittedSliceStrategy: restoredSessionState?.submittedSliceStrategy ?? null,
 
   setActiveEvent: (event) => set({ activeEvent: event }),
   addActiveScenario: (scenario) =>
@@ -397,14 +427,29 @@ export const useAppStore = create<AppState>((set) => ({
           packetFlows: [],
         }
       }
-      const metrics = normalizeMetrics(status?.metrics)
+      const registeredUeCount = status.registeredUeCount ?? status.registeredUes?.length ?? status.metrics?.registeredUeCount ?? 0
+      const subscriberCount = status.subscriberCount ?? status.subscribers?.length ?? 0
+      const eventSubscriberCount = status.eventSubscriberCount ?? status.eventSubscribers?.length ?? 0
+      const profileCount = status.profileCount ?? status.profiles?.length ?? 0
+      const metrics = withResidentProbe({
+        ...normalizeMetrics(status?.metrics),
+        registeredUeCount,
+      })
       const slices = normalizeSlices(status?.slices)
       const networkSnapshot = status?.networkSnapshot
         ? normalizeNetworkSnapshot(status.networkSnapshot, metrics, slices)
         : snapshotFromMetrics(metrics, slices)
       const podComponents = status?.podComponents || metrics.podComponents
       return {
-        free5gcStatus: { ...status, metrics, slices },
+        free5gcStatus: {
+          ...status,
+          subscriberCount,
+          eventSubscriberCount,
+          registeredUeCount,
+          profileCount,
+          metrics,
+          slices,
+        },
         metrics,
         metricsHistory: [...state.metricsHistory.slice(-59), metrics],
         slices,
@@ -418,8 +463,11 @@ export const useAppStore = create<AppState>((set) => ({
       }
     }),
 
+  setRuntimeStatus: (runtimeStatus) => set({ runtimeStatus }),
+
   setWsConnected: (v) => set({ wsConnected: v }),
   setRuntimeBusy: (v) => set({ runtimeBusy: v }),
+  setRestoredRoundPending: (v) => set({ restoredRoundPending: v }),
   setSliceStrategy: (sliceStrategy) => set((state) => {
     const roundStageActive = !['idle', 'complete', 'blocked'].includes(state.orchestrationStage)
     const roundActive = roundStageActive
@@ -456,8 +504,39 @@ export const useAppStore = create<AppState>((set) => ({
       previousNetworkSnapshot: null,
       snapshotTransitionStartedAt: 0,
       free5gcStatus: null,
+      runtimeStatus: null,
       wsConnected: false,
+      restoredRoundPending: false,
       sliceStrategy: 'none',
       submittedSliceStrategy: null,
     }),
 }))
+
+if (typeof window !== 'undefined') {
+  useAppStore.subscribe((state) => {
+    const hasRoundState = state.activeScenarios.length > 0
+      || state.isSimulating
+      || Boolean(state.submittedSliceStrategy)
+      || Boolean(state.agentDecision)
+      || state.agentDecisionHistory.length > 0
+      || state.roundReportReady
+      || state.orchestrationStage !== 'idle'
+    if (!hasRoundState) {
+      clearSessionState()
+      return
+    }
+    saveSessionState({
+      activeEvent: state.activeEvent,
+      activeScenarios: state.activeScenarios,
+      isSimulating: state.isSimulating,
+      sliceStrategy: state.sliceStrategy,
+      submittedSliceStrategy: state.submittedSliceStrategy,
+      agentDecision: state.agentDecision,
+      agentDecisionHistory: state.agentDecisionHistory,
+      roundReportReady: state.roundReportReady,
+      agentLog: state.agentLog,
+      runtimePrime: state.runtimePrime,
+      orchestrationStage: state.orchestrationStage,
+    })
+  })
+}

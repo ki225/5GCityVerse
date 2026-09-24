@@ -3,7 +3,7 @@ import * as d3 from 'd3'
 import { useAppStore } from '../../store/appStore'
 import { SLICE_COLOR } from '../CityMap/cityData'
 import { EVENT_REQUEST_MBPS } from '../CityMap/CanvasCityMap'
-import type { AgentDecision, CityEventType, NetworkMetrics, PacketFlow, RuntimePrimeStatus, SliceStatus, SliceType } from '../../types'
+import type { ActiveScenario, AgentDecision, AgentDecisionRecord, CityEventType, NetworkMetrics, PacketFlow, RuntimePrimeStatus, SliceStatus, SliceType } from '../../types'
 import { useLocale } from '../../i18n'
 
 const SLICE_LABEL: Record<SliceType, string> = {
@@ -157,9 +157,9 @@ export function SliceDashboard() {
         </div>
         <div className="mt-1 grid grid-cols-2 gap-2 text-[10px] text-slate-500">
           <span>{text('訂閱用戶', 'Subscribers')}</span>
-          <span className="text-right text-slate-700">{free5gcStatus?.subscriberCount ?? 0}</span>
+          <span className="text-right text-slate-700">{formatSubscriberInventoryCount(free5gcStatus, free5gcStatus?.subscriberCount, text)}</span>
           <span>{text('城市情境紀錄', 'City records')}</span>
-          <span className="text-right text-blue-700">{free5gcStatus?.eventSubscriberCount ?? 0}</span>
+          <span className="text-right text-blue-700">{formatSubscriberInventoryCount(free5gcStatus, free5gcStatus?.eventSubscriberCount, text)}</span>
           <span>{text('已註冊 UE', 'Registered UEs')}</span>
           <span className="text-right text-green-700">
             {free5gcStatus?.registeredUeCount ?? 0}
@@ -188,10 +188,10 @@ export function SliceDashboard() {
       {/* Key metrics */}
       {metrics && (
         <div className="grid grid-cols-2 gap-2 shrink-0">
-          <MetricCard label={text('延遲', 'Latency')} value={`${metrics.latencyMs} ms`} color="text-red-600" source={metrics.dataSource} />
+          <MetricCard label={text('延遲', 'Latency')} value={metricUnavailable(metrics, 'latencyMs') ? '—' : `${metrics.latencyMs} ms`} color="text-red-600" source={metrics.dataSource} />
           <MetricCard label={text('吞吐量', 'Throughput')} value={`${metrics.throughputMbps} Mbps`} color="text-blue-700" source={metrics.dataSource} />
           <MetricCard label={text('PDU 工作階段', 'PDU Sessions')} value={String(metrics.pduSessionCount)} color="text-green-700" source={metrics.dataSource} />
-          <MetricCard label="GTP pkt/s" value={formatOptionalGtp(metrics.gtpPacketsPerSec, text)} color="text-orange-600" source={metrics.dataSource} />
+          <MetricCard label="GTP pkt/s" value={formatOptionalGtp(metricUnavailable(metrics, 'gtpPacketsPerSec') ? null : metrics.gtpPacketsPerSec, text)} color="text-orange-600" source={metrics.dataSource} />
         </div>
       )}
 
@@ -242,7 +242,7 @@ export function SliceDashboard() {
       <div className="shrink-0">
         <p className="text-[10px] text-slate-500 uppercase tracking-wider mb-2">{text('Pod 狀態', 'Pod Status')}</p>
         <div className="space-y-1">
-          <PodRow label="UPF" pods={upfComponent?.pods ?? []} color="#0ea5e9" cpu={metrics?.componentCpuPercent?.UPF ?? metrics?.upfCpuPercent} />
+          <PodRow label="UPF" pods={upfComponent?.pods ?? []} color="#0ea5e9" cpu={metricUnavailable(metrics, 'upfCpuPercent') ? undefined : metrics?.componentCpuPercent?.UPF ?? metrics?.upfCpuPercent} />
           <PodRow label="AMF" pods={amfComponent?.pods ?? []} color="#8b5cf6" cpu={metrics?.componentCpuPercent?.AMF ?? metrics?.amfCpuPercent} />
           {pods
             .filter((c) => c.component !== 'UPF' && c.component !== 'AMF')
@@ -340,6 +340,31 @@ export function measureActiveScenarioExperiences(
   ]))
 }
 
+export function outcomeScenarios(
+  activeScenarios: ActiveScenario[],
+  history: AgentDecisionRecord[],
+  flows: PacketFlow[],
+): ActiveScenario[] {
+  if (activeScenarios.length > 0) return activeScenarios
+  const measuredTypes = new Set(flows.filter((flow) => flow.active && flow.plane !== 'control').map((flow) => flow.scenario))
+  const seen = new Set<CityEventType>()
+  return [...history].reverse().flatMap((record) => {
+    if (!measuredTypes.has(record.eventType) || seen.has(record.eventType)) return []
+    seen.add(record.eventType)
+    const startedAt = Date.parse(record.decision.startedAt)
+    const completedAt = record.decision.completedAt ? Date.parse(record.decision.completedAt) : Number.NaN
+    return [{
+      type: record.eventType,
+      label: record.eventType,
+      startedAt: Number.isFinite(startedAt) ? startedAt : record.updatedAt,
+      endsAt: Number.isFinite(completedAt) ? completedAt : record.updatedAt,
+      eventScale: 0,
+      cityResidents: 0,
+      executionId: record.executionId,
+    }]
+  })
+}
+
 export function hasPassedSla(decision: AgentDecision | null | undefined): boolean {
   const validation = decision?.validationReport?.sla_result
   if (validation) {
@@ -384,13 +409,17 @@ function ExperienceOutcomes({
   const [citizenBaseline, setCitizenBaseline] = useState<CitizenUeExperienceMeasurement | null>(null)
   const latestCitizenMeasurement = useRef<CitizenUeExperienceMeasurement | null>(null)
   const previousRoundKey = useRef('')
-  const roundKey = useMemo(() => activeScenarios
+  const displayScenarios = useMemo(
+    () => outcomeScenarios(activeScenarios, agentDecisionHistory, packetFlows),
+    [activeScenarios, agentDecisionHistory, packetFlows],
+  )
+  const roundKey = useMemo(() => displayScenarios
     .map(scenarioExperienceKey)
     .sort()
-    .join('|'), [activeScenarios])
+    .join('|'), [displayScenarios])
   const measurements = useMemo(
-    () => measureActiveScenarioExperiences(activeScenarios, packetFlows),
-    [activeScenarios, packetFlows],
+    () => measureActiveScenarioExperiences(displayScenarios, packetFlows),
+    [displayScenarios, packetFlows],
   )
   const [baselines, setBaselines] = useState<Record<string, ScenarioExperienceMeasurement>>({})
 
@@ -411,7 +440,7 @@ function ExperienceOutcomes({
   useEffect(() => {
     setBaselines((previous) => {
       const next: Record<string, ScenarioExperienceMeasurement> = {}
-      activeScenarios.forEach((scenario) => {
+      displayScenarios.forEach((scenario) => {
         const key = scenarioExperienceKey(scenario)
         const measured = measurements[key]
         if (previous[key]) next[key] = previous[key]
@@ -421,7 +450,7 @@ function ExperienceOutcomes({
         && Object.entries(next).every(([key, value]) => previous[key] === value)
       return unchanged ? previous : next
     })
-  }, [activeScenarios, measurements])
+  }, [displayScenarios, measurements])
 
   const decisions = [agentDecision, ...[...agentDecisionHistory].reverse().map((record) => record.decision)].filter((item): item is AgentDecision => Boolean(item))
   const citizenDecision = decisions.find((decision) => shouldShowCitizenUeComparison(citizenBaseline, citizenCurrent, decision))
@@ -442,7 +471,7 @@ function ExperienceOutcomes({
     <section className="shrink-0 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs">
       <div className="mb-2 flex items-center justify-between gap-2">
         <p className="font-bold text-slate-800">{text('對生活體驗的影響', 'Impact on everyday experience')}</p>
-        <span className="text-[10px] text-slate-500">{text('市民手機', 'Citizen phone')} + {activeScenarios.length} {text('個情境', 'scenarios')}</span>
+        <span className="text-[10px] text-slate-500">{text('市民手機', 'Citizen phone')} + {displayScenarios.length} {text('個情境', 'scenarios')}</span>
       </div>
       <div className="space-y-2">
           <article data-testid="citizen-ue-experience" className="rounded border border-blue-200 bg-blue-50/40 px-2.5 py-2">
@@ -478,7 +507,7 @@ function ExperienceOutcomes({
               </div>
             )}
           </article>
-          {activeScenarios.map((scenario) => {
+          {displayScenarios.map((scenario) => {
             const key = scenarioExperienceKey(scenario)
             const current = measurements[key] ?? EMPTY_EXPERIENCE
             const baseline = baselines[key] ?? current
@@ -504,7 +533,7 @@ function ExperienceOutcomes({
                   {current.observed ? (
                     <div className="shrink-0 text-right">
                       <p className="font-bold text-blue-700">{formatExperienceMetric(current.throughputMbps)} Mbps</p>
-                      <p className="text-[10px] font-bold text-red-600">{formatExperienceMetric(current.latencyMs)} ms</p>
+                      <p className="text-[10px] font-bold text-red-600">{metricUnavailable(metrics, 'latencyMs') ? '—' : `${formatExperienceMetric(current.latencyMs)} ms`}</p>
                     </div>
                   ) : trafficState === 'missing' ? (
                     <span className="shrink-0 rounded border border-red-200 bg-red-50 px-1.5 py-1 text-[10px] font-bold text-red-600">
@@ -659,9 +688,9 @@ function PacketJourney({
 }) {
   const { text } = useLocale()
   const pduSessions = metrics?.pduSessionCount ?? 0
-  const gtpPackets = finiteMetric(metrics?.gtpPacketsPerSec)
+  const gtpPackets = metricUnavailable(metrics, 'gtpPacketsPerSec') ? null : finiteMetric(metrics?.gtpPacketsPerSec)
   const throughput = metrics?.throughputMbps ?? 0
-  const latency = metrics?.latencyMs ?? 0
+  const latency = metricUnavailable(metrics, 'latencyMs') ? null : finiteMetric(metrics?.latencyMs)
   const observed = pduSessions > 0 || (gtpPackets ?? 0) > 0 || throughput > 0 || metrics?.ueTunProbe?.ready === true
   const trafficEvidenceObserved = runtimeObserved === true || observed
   const sliceLabel = targetSlice ? `${targetSlice} SST=${targetSst ?? '?'}` : 'selected slice'
@@ -691,8 +720,8 @@ function PacketJourney({
       title: text('4 下行回程', '4 Downlink Return'),
       path: 'Internet/DN -> UPF -> N3 GTP-U -> gNB -> UE',
       signal: activeEvent ? `${activeEvent} response traffic on live bearer` : 'return traffic on established bearer',
-      metric: `${formatCompact(latency)} ms latency`,
-      status: latency > 0 ? 'observed' : 'waiting',
+      metric: latency === null ? text('延遲無可用資料', 'Latency unavailable') : `${formatCompact(latency)} ms latency`,
+      status: latency !== null && latency > 0 ? 'observed' : 'waiting',
     },
   ] as const
 
@@ -727,12 +756,14 @@ function PacketJourney({
   )
 }
 
-function DataSourceBadge({ source }: { source: NonNullable<NetworkMetrics['dataSource']> }) {
-  const label =
+export function dataSourceBadgeLabel(source: NonNullable<NetworkMetrics['dataSource']>): string {
+  return (
     source === 'prometheus' || source === 'eks+prometheus'
       ? 'LIVE'
       : source === 'free5gc-oam+iperf3'
         ? 'OAM+IPERF'
+      : source === 'kubernetes+iperf3'
+        ? 'K8S+IPERF'
       : source === 'eks+iperf3'
         ? 'IPERF'
       : source === 'eks+ueransim-logs'
@@ -741,15 +772,22 @@ function DataSourceBadge({ source }: { source: NonNullable<NetworkMetrics['dataS
         ? 'UE-PROBE'
       : source === 'free5gc-oam'
         ? 'OAM'
+      : source === 'kubernetes'
+        ? 'K8S'
       : source === 'eks'
         ? 'EKS'
         : source === 'free5gc'
           ? '5GC'
           : 'N/A'
+  )
+}
+
+function DataSourceBadge({ source }: { source: NonNullable<NetworkMetrics['dataSource']> }) {
+  const label = dataSourceBadgeLabel(source)
   const color =
     source === 'prometheus' || source === 'eks+prometheus'
       ? 'text-green-700 bg-green-50 border-green-200'
-      : source === 'free5gc-oam+iperf3' || source === 'eks+iperf3'
+      : source === 'free5gc-oam+iperf3' || source === 'eks+iperf3' || source === 'kubernetes+iperf3'
         ? 'text-blue-700 bg-blue-50 border-blue-200'
       : source === 'eks+ueransim-logs'
         ? 'text-emerald-700 bg-emerald-50 border-emerald-200'
@@ -757,7 +795,7 @@ function DataSourceBadge({ source }: { source: NonNullable<NetworkMetrics['dataS
         ? 'text-emerald-700 bg-emerald-50 border-emerald-200'
       : source === 'free5gc-oam'
         ? 'text-indigo-700 bg-indigo-50 border-indigo-200'
-      : source === 'eks'
+      : source === 'eks' || source === 'kubernetes'
         ? 'text-cyan-700 bg-cyan-50 border-cyan-200'
       : source === 'free5gc'
         ? 'text-blue-700 bg-blue-50 border-blue-200'
@@ -818,6 +856,20 @@ export function finiteMetric(value: unknown): number | null {
   if (value === null || value === undefined || value === '') return null
   const numeric = typeof value === 'number' ? value : Number(value)
   return Number.isFinite(numeric) ? numeric : null
+}
+
+export function metricUnavailable(metrics: NetworkMetrics | null | undefined, key: string): boolean {
+  return metrics?.unavailableMetrics?.includes(key) === true
+}
+
+export function formatSubscriberInventoryCount(
+  status: ReturnType<typeof useAppStore.getState>['free5gcStatus'],
+  count: number | undefined,
+  text: (zh: string, en: string) => string,
+): string {
+  return status?.subscriberInventoryStatus === 'unavailable'
+    ? text('無法取得', 'unavailable')
+    : String(count ?? 0)
 }
 
 export function formatOptionalGtp(value: unknown, text: (zh: string, en: string) => string): string {

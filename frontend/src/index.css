@@ -50,6 +50,35 @@
   to { stroke-dashoffset: -28; }
 }
 
+/* Measured scenario traffic: opposing particles share one UL/DL lane. */
+.topology-flow-particle {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  width: 6px;
+  height: 6px;
+  border: 1px solid white;
+  border-radius: 9999px;
+  box-shadow: 0 0 8px currentColor;
+  will-change: left;
+}
+.topology-flow-forward { animation-name: topology-flow-forward; animation-timing-function: linear; animation-iteration-count: infinite; }
+.topology-flow-reverse { animation-name: topology-flow-reverse; animation-timing-function: linear; animation-iteration-count: infinite; }
+.topology-flow-slow { animation-duration: 2.4s; }
+.topology-flow-normal { animation-duration: 1.7s; }
+.topology-flow-fast { animation-duration: 1.15s; }
+@keyframes topology-flow-forward {
+  from { left: 0; transform: translate(-50%, -50%); }
+  to { left: 100%; transform: translate(-50%, -50%); }
+}
+@keyframes topology-flow-reverse {
+  from { left: 100%; transform: translate(-50%, -50%); }
+  to { left: 0; transform: translate(-50%, -50%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .topology-flow-particle { animation: none; left: 50%; }
+}
+
 /* Node pulse when pod is scaling */
 .node-scaling {
   animation: node-glow 1s ease-in-out infinite alternate;

@@ -3,7 +3,8 @@ import { useAppStore } from '../store/appStore'
 import { normalizeNetworkSnapshot } from './networkSnapshot'
 import { browserSessionId } from './browserSession'
 import { currentLocale } from '../i18n'
-import { notifyAuthorizationRequired, requireAccessToken } from './auth'
+import { accessToken, notifyAuthorizationRequired, requireAccessToken } from './auth'
+import { apiAuthRequired, webSocketUrl } from './runtimeConfig'
 
 let socket: WebSocket | null = null
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null
@@ -79,7 +80,17 @@ export function handleMessage(msg: WsMessage) {
       break
     }
     case 'event_blocked': {
-      const p = msg.payload as { executionId?: string; detail?: string; error?: string }
+      const p = msg.payload as { executionId?: string; eventType?: string; detail?: string; error?: string; runtimePrime?: RuntimePrimeStatus }
+      const current = store.runtimePrime
+      store.setRuntimePrime({
+        ...(current ?? {}),
+        ...(p.runtimePrime ?? {}),
+        executionId: p.runtimePrime?.executionId ?? p.executionId ?? current?.executionId,
+        eventType: p.runtimePrime?.eventType ?? p.eventType ?? current?.eventType,
+        status: 'error',
+        error: p.error ?? p.runtimePrime?.error,
+        detail: p.detail ?? p.runtimePrime?.detail,
+      })
       store.setOrchestrationStage('blocked')
       store.appendAgentLog(`[Event Engine] ${p.error || 'Event blocked'}${p.detail ? `: ${p.detail}` : ''}`)
       store.setActiveEvent(null)
@@ -131,7 +142,8 @@ export function connectWebSocket(): () => void {
 
   const wsUrl = new URL(webSocketUrl())
   wsUrl.searchParams.set('sessionId', browserSessionId())
-  wsUrl.searchParams.set('token', requireAccessToken())
+  const token = apiAuthRequired() ? requireAccessToken() : accessToken()
+  if (token) wsUrl.searchParams.set('token', token)
   const ws = new WebSocket(wsUrl.toString())
   socket = ws
   let opened = false
@@ -182,14 +194,6 @@ export function connectWebSocket(): () => void {
   }
 }
 
-function webSocketUrl(): string {
-  const value = import.meta.env.VITE_WS_URL
-  if (!value && import.meta.env.MODE === 'test') return 'about:blank'
-  if (!value) {
-    throw new Error('VITE_WS_URL is required. Run the Terraform deployment script so the frontend is built with cloud endpoints.')
-  }
-  return String(value)
-}
 
 function isForeignExecutionMessage(msg: WsMessage, executionIds: Array<string | undefined>): boolean {
   const eventTypes = new Set(['event_started', 'runtime_priming', 'runtime_primed', 'event_blocked', 'event_reset', 'agent_decision', 'agent_action'])

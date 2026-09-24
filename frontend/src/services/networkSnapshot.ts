@@ -6,7 +6,9 @@ export function normalizeNetworkSnapshot(
   fallbackSlices: SliceStatus[]
 ): NetworkSnapshot {
   const raw = isRecord(value) ? value : {}
-  const metrics = isRecord(raw.metrics) ? raw.metrics as unknown as NetworkMetrics : fallbackMetrics
+  const metrics = isRecord(raw.metrics)
+    ? { ...fallbackMetrics, ...raw.metrics } as unknown as NetworkMetrics
+    : fallbackMetrics
   const slices = Array.isArray(raw.slices) ? raw.slices as SliceStatus[] : fallbackSlices
   const timestamp = finiteNumber(raw.timestamp, Date.now())
   const edges = Array.isArray(raw.edges)
@@ -101,9 +103,9 @@ function interpolateEdge(id: string, from: FlowEdgeState | undefined, to: FlowEd
     scenario: end.scenario ?? start.scenario,
     throughputMbps: lerp(from ? finiteNumber(from.throughputMbps) : 0, to ? finiteNumber(to.throughputMbps) : 0, t),
     uplinkMbps: lerp(from ? finiteNumber(from.uplinkMbps) : 0, to ? finiteNumber(to.uplinkMbps) : 0, t),
-    downlinkMbps: lerp(from ? finiteNumber(from.downlinkMbps) : 0, to ? finiteNumber(to.downlinkMbps) : 0, t),
-    latencyMs: lerp(from ? finiteNumber(from.latencyMs, 1) : finiteNumber(end.latencyMs, 1), to ? finiteNumber(to.latencyMs, 1) : finiteNumber(start.latencyMs, 1), t),
-    packetLossPercent: lerp(from ? finiteNumber(from.packetLossPercent) : 0, to ? finiteNumber(to.packetLossPercent) : 0, t),
+    downlinkMbps: interpolateOptional(from?.downlinkMbps, to?.downlinkMbps, t),
+    latencyMs: interpolateOptional(from?.latencyMs, to?.latencyMs, t),
+    packetLossPercent: interpolateOptional(from?.packetLossPercent, to?.packetLossPercent, t),
     upfCongestionPercent: lerp(from ? finiteNumber(from.upfCongestionPercent) : 0, to ? finiteNumber(to.upfCongestionPercent) : 0, t),
     evidenceCount: end.evidenceCount ?? start.evidenceCount,
     lastObservedAt: end.lastObservedAt ?? start.lastObservedAt,
@@ -118,7 +120,9 @@ function normalizeEdge(value: unknown, index: number): FlowEdgeState | null {
   if (!sourceNodeId || !targetNodeId) return null
   const throughputMbps = finiteNumber(value.throughputMbps ?? value.bandwidthMbps)
   const uplinkMbps = finiteNumber(value.uplinkMbps, throughputMbps / 2)
-  const downlinkMbps = finiteNumber(value.downlinkMbps, Math.max(throughputMbps - uplinkMbps, 0))
+  const downlinkMbps = value.downlinkMbps === null
+    ? undefined
+    : finiteNumber(value.downlinkMbps, Math.max(throughputMbps - uplinkMbps, 0))
   return {
     id: String(value.id || `${sourceNodeId}-${targetNodeId}-${index}`),
     sourceNodeId,
@@ -131,8 +135,8 @@ function normalizeEdge(value: unknown, index: number): FlowEdgeState | null {
     throughputMbps,
     uplinkMbps,
     downlinkMbps,
-    latencyMs: finiteNumber(value.latencyMs, 1),
-    packetLossPercent: finiteNumber(value.packetLossPercent),
+    latencyMs: optionalFiniteNumber(value.latencyMs),
+    packetLossPercent: optionalFiniteNumber(value.packetLossPercent),
     upfCongestionPercent: finiteNumber(value.upfCongestionPercent),
     fiveQi: finiteNumber(value.fiveQi) || undefined,
     evidenceCount: finiteNumber(value.evidenceCount) || undefined,
@@ -158,6 +162,21 @@ function lerp(a: number, b: number, t: number): number {
 function finiteNumber(value: unknown, fallback = 0): number {
   const numberValue = Number(value)
   return Number.isFinite(numberValue) ? numberValue : fallback
+}
+
+function optionalFiniteNumber(value: unknown): number | undefined {
+  if (value === null || value === undefined || value === '') return undefined
+  const numberValue = Number(value)
+  return Number.isFinite(numberValue) ? numberValue : undefined
+}
+
+function interpolateOptional(from: unknown, to: unknown, t: number): number | undefined {
+  const start = optionalFiniteNumber(from)
+  const end = optionalFiniteNumber(to)
+  if (start === undefined && end === undefined) return undefined
+  if (start === undefined) return end
+  if (end === undefined) return start
+  return lerp(start, end, t)
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

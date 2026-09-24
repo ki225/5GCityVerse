@@ -1,4 +1,5 @@
-import { requireAccessToken } from './auth'
+import { accessToken, requireAccessToken } from './auth'
+import { apiAuthRequired } from './runtimeConfig'
 
 const SESSION_KEY = '5gcityverse.browserSessionId'
 
@@ -12,6 +13,11 @@ export function browserSessionId(): string {
 }
 
 export function sessionHeaders(): Record<string, string> {
-  const token = requireAccessToken()
-  return { 'X-Session-Id': browserSessionId(), Authorization: `Bearer ${token}` }
+  const sessionId = browserSessionId()
+  const token = apiAuthRequired() ? requireAccessToken() : accessToken()
+  return {
+    'X-CityVerse-Session-Id': sessionId,
+    'X-Session-Id': sessionId,
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  }
 }

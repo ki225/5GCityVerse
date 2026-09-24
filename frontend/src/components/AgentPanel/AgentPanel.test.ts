@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { AgentPanel, baselinePreservationText, baselinePreservationTone, buildDecisionReason, buildDecisionTimelineStages, buildPlainSummary, isBaselinePreservationCheck, selectPrimarySlice, skippedReason } from './AgentPanel'
+import { AgentPanel, actionDisposition, baselinePreservationText, baselinePreservationTone, buildDecisionReason, buildDecisionTimelineStages, buildPlainSummary, decisionModelLabel, hasConfigurationOnlyAction, isBaselinePreservationCheck, selectPrimarySlice, shouldShowRoundReport, skippedReason } from './AgentPanel'
 import type { AgentAction, AgentDecision, AgentVerification, SliceStatus } from '../../types'
 
 function baseDecision(overrides: Partial<AgentDecision> = {}): AgentDecision {
@@ -173,6 +173,32 @@ describe('buildDecisionTimelineStages', () => {
     expect(intent.summary).not.toContain('network_round')
     expect(intent.details).toContain('延遲 ≤ 50 ms')
   })
+
+  it('treats terminal local configuration analysis as finished instead of waiting for traffic', () => {
+    const decision = baseDecision({
+      decision: 'Gemini 建議：free5GC 未設定時，先保留現有切片比例並標記 Kubernetes 動作為 skipped，不宣稱已改動網路。',
+      actions: [
+        {
+          type: 'k8s_hpa',
+          description: 'Patch UPF HPA',
+          status: 'skipped',
+          result: { reason: 'Kubernetes is not_configured on local runtime' },
+        },
+      ],
+      verificationSummary: { status: 'degraded', dataSource: 'unavailable' },
+    })
+
+    const stages = buildDecisionTimelineStages({ ...idleInput, decision, orchestrationStage: 'complete' })
+
+    expect(stages[0]).toMatchObject({ key: 'intent', status: 'warning' })
+    expect(stages[0].summary).toContain('設定狀態分析')
+    expect(stages[0].summary).not.toContain('等待真實情境流量')
+    expect(stages[0].details).toContain('Gemini 建議')
+    expect(stages[2]).toMatchObject({ key: 'scope', status: 'warning' })
+    expect(stages[2].summary).toContain('設定分析範圍')
+    expect(stages[3]).toMatchObject({ key: 'execute', status: 'warning' })
+    expect(stages[3].summary).toContain('網路維持原狀')
+  })
 })
 
 describe('AgentPanel beginner-facing render', () => {
@@ -202,6 +228,35 @@ describe('AgentPanel beginner-facing render', () => {
     ]) {
       expect(markup).not.toContain(legacyLabel)
     }
+  })
+
+  it('allows visible reports for terminal on-prem results even without observed traffic', () => {
+    const decision = baseDecision({
+      decision: 'Gemini 建議：急診壅塞時應先保障 URLLC 醫療告警，保留既有 eMBB 基線；由於本機 Kubernetes 與 free5GC runtime 未設定，本輪只輸出設定分析，不宣稱已完成網路變更。',
+      actions: [
+        {
+          type: 'k8s_hpa',
+          description: 'Patch UPF deployment replicas for URLLC priority',
+          api: '/apis/autoscaling/v2/hpa/upf',
+          status: 'skipped',
+          result: { reason: 'Kubernetes unavailable in on-prem local profile' },
+        },
+      ],
+      verificationSummary: { status: 'degraded', dataSource: 'unavailable' },
+    })
+
+    expect(shouldShowRoundReport({
+      roundReportReady: true,
+      trafficObserved: false,
+      decision,
+      orchestrationStage: 'complete',
+    })).toBe(true)
+    expect(shouldShowRoundReport({
+      roundReportReady: true,
+      trafficObserved: false,
+      decision: null,
+      orchestrationStage: 'idle',
+    })).toBe(false)
   })
 })
 
@@ -237,6 +292,20 @@ describe('buildPlainSummary', () => {
       verificationSummary: { status: 'degraded' },
     })
     expect(buildPlainSummary(decision)).toContain('驗證部分未達標')
+  })
+
+  it('counts only successfully executed actions', () => {
+    const decision = baseDecision({
+      intent: { eventType: 'concert' } as AgentDecision['intent'],
+      actions: [
+        { type: 'ueransim', description: 'start measured bearer', status: 'success' },
+        { type: 'free5gc_qer', description: 'propose QER', status: 'skipped' },
+      ],
+      verificationSummary: { status: 'degraded' },
+    })
+
+    expect(buildPlainSummary(decision, 'en')).toContain('executed 1 network orchestration action(s)')
+    expect(buildPlainSummary(decision, 'zh-TW')).toContain('執行1項網路調度')
   })
 
   it('omits clauses for missing fields instead of printing undefined or NaN', () => {
@@ -411,5 +480,32 @@ describe('skippedReason', () => {
 
   it('returns an empty string when result.reason is not a string', () => {
     expect(skippedReason(baseAction({ result: { reason: 42 } }))).toBe('')
+  })
+})
+
+describe('on-prem action and model helpers', () => {
+  it('labels configuration-only skipped actions distinctly', () => {
+    const action: AgentAction = {
+      type: 'k8s_hpa',
+      description: 'patch hpa',
+      status: 'skipped',
+      result: { reason: 'free5GC is not configured' },
+    }
+
+    expect(hasConfigurationOnlyAction([action])).toBe(true)
+    expect(actionDisposition(action).label).toContain('設定狀態分析')
+    expect(actionDisposition(action, 'en').label).toContain('Configuration-only')
+  })
+
+  it('prefers runtime AI provider/model for the visible model label', () => {
+    const decision = baseDecision({ decision: 'recommendation' }) as AgentDecision & { provider: string; model: string }
+    decision.provider = 'fallback-provider'
+    decision.model = 'fallback-model'
+
+    expect(decisionModelLabel(decision, {
+      mode: 'onprem',
+      ai: { provider: 'gemini', model: 'gemini-3.6-flash' },
+    })).toBe('gemini · gemini-3.6-flash')
+    expect(decisionModelLabel(decision, null)).toBe('fallback-provider · fallback-model')
   })
 })

@@ -1,7 +1,7 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { connectWebSocket } from '../websocket'
 import { useAppStore } from '../../store/appStore'
-import { hasAccessToken, setAccessToken } from '../auth'
+import { clearAccessToken, hasAccessToken, setAccessToken } from '../auth'
 
 class FakeWebSocket {
   static OPEN = 1
@@ -49,6 +49,7 @@ describe('wsConnected tracking', () => {
     cleanup?.()
     cleanup = null
     ;(globalThis as any).WebSocket = originalWebSocket
+    vi.unstubAllEnvs()
   })
 
   it('sets wsConnected true when the socket opens', () => {
@@ -88,5 +89,17 @@ describe('wsConnected tracking', () => {
     cleanup = connectWebSocket()
     FakeWebSocket.instances[FakeWebSocket.instances.length - 1].rejectAuthorization()
     expect(hasAccessToken()).toBe(false)
+  })
+
+  it('uses the local on-prem WebSocket without a token query when no token exists', () => {
+    vi.stubEnv('VITE_RUNTIME_PROFILE', 'onprem')
+    clearAccessToken()
+    useAppStore.getState().reset()
+    cleanup = connectWebSocket()
+
+    const connectedUrl = FakeWebSocket.urls[FakeWebSocket.urls.length - 1]
+    expect(connectedUrl).toContain('ws://127.0.0.1:8000/ws')
+    expect(connectedUrl).toContain('sessionId=test-session')
+    expect(connectedUrl).not.toContain('token=')
   })
 })

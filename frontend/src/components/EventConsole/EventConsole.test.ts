@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
-import { EVENT_SCALE_STEP, EVENTS, extendPollingDeadline, isBaselineFlow, scenarioRuntimeLabel, selectSessionBearerFlows, SERVICE_NEEDS, shouldEarlyExitOnWsSignal, STATUS_POLL_GRACE_MS } from './EventConsole'
-import type { AgentDecision, PacketFlow } from '../../types'
+import { canSubmitWithRuntime, EVENT_SCALE_STEP, EVENTS, extendPollingDeadline, formatOptionalMeasurement, isBaselineFlow, resolveSubmitPanelPhase, runtimeCapDescription, scenarioRuntimeLabel, selectSessionBearerFlows, SERVICE_NEEDS, shouldEarlyExitOnWsSignal, shouldShowResetControl, stageDescription, STATUS_POLL_GRACE_MS, strategyLockMessage, submitPanelButtonLabel, submitPanelTitle } from './EventConsole'
+import type { AgentDecision, PacketFlow, RuntimePrimeStatus } from '../../types'
 import { useAppStore } from '../../store/appStore'
 
 describe('novice 5G content', () => {
@@ -37,6 +37,139 @@ describe('novice 5G content', () => {
 describe('event scale controls', () => {
   it('uses one shared integer step so number and range inputs accept identical values', () => {
     expect(EVENT_SCALE_STEP).toBe(1)
+  })
+})
+
+describe('optional bearer measurements', () => {
+  it('renders unavailable latency as a dash rather than zero', () => {
+    expect(formatOptionalMeasurement(undefined, 'ms')).toBe('—')
+    expect(formatOptionalMeasurement(null, 'ms')).toBe('—')
+    expect(formatOptionalMeasurement(12.5, 'ms')).toBe('12.5 ms')
+  })
+})
+
+describe('local runtime traffic cap disclosure', () => {
+  const runtimePrime = {
+    status: 'success',
+    eventType: 'concert',
+    observedBeforePlanning: true,
+    observedScenarios: ['concert'],
+    requestedTrafficProfile: { rateMbps: 80, packetBytes: 1400 },
+    appliedTrafficProfile: { rateMbps: 1, packetBytes: 800 },
+    localTrafficCapMbps: 1,
+  } as RuntimePrimeStatus
+
+  it('states requested and generated traffic without claiming the cap meets the SLA', () => {
+    expect(runtimeCapDescription(runtimePrime, 'en')).toBe(
+      'Local safety cap 1 Mbps: requested aggregate 80 Mbps, generated aggregate 1 Mbps with 800 B packets; SLA is still evaluated against the original request.',
+    )
+    expect(stageDescription('traffic_observed', runtimePrime, 'en')).toContain('requested aggregate 80 Mbps, generated aggregate 1 Mbps')
+  })
+
+  it('uses aggregate rates for a 12-stream IoT profile and shows the optional PPS cap', () => {
+    expect(runtimeCapDescription({
+      ...runtimePrime,
+      eventType: 'iot_surge',
+      requestedTrafficProfile: { rateMbps: 0.417, aggregateRateMbps: 5.004, estimatedAggregatePps: 9773.4375, packetBytes: 64, parallel: 12 },
+      appliedTrafficProfile: { rateMbps: 0.0064, aggregateRateMbps: 0.0768, estimatedAggregatePps: 150, packetBytes: 64, parallel: 12 },
+      localTrafficCapPps: 150,
+    }, 'en')).toBe(
+      'Local safety cap 1 Mbps / 150 PPS: requested aggregate 5.004 Mbps, generated aggregate 0.0768 Mbps with 64 B packets; SLA is still evaluated against the original request.',
+    )
+  })
+
+  it('stays absent when the backend did not report a cap contract', () => {
+    expect(runtimeCapDescription({ status: 'success' }, 'en')).toBe('')
+  })
+
+  it('keeps the concrete runtime failure and cap visible after the scenario is removed', () => {
+    expect(stageDescription('runtime_blocked', {
+      ...runtimePrime,
+      status: 'error',
+      detail: 'concert did not sustain receiver traffic for 35s',
+    }, 'en')).toBe(
+      'Execution blocked: concert did not sustain receiver traffic for 35s. Local safety cap 1 Mbps: requested aggregate 80 Mbps, generated aggregate 1 Mbps with 800 B packets; SLA is still evaluated against the original request.',
+    )
+  })
+})
+
+describe('submit panel state', () => {
+  const text = (zh: string) => zh
+
+  it('stops describing an accepted, running scenario as submitting', () => {
+    const phase = resolveSubmitPanelPhase({
+      loading: false,
+      isSimulating: true,
+      reportPending: false,
+      isReportGenerating: false,
+    })
+
+    expect(phase).toBe('running')
+    expect(submitPanelTitle(phase, text)).toBe('情境執行中')
+    expect(submitPanelButtonLabel(phase, text)).toBe('情境執行中…')
+  })
+
+  it('uses submitting only while the request is waiting for acceptance', () => {
+    const phase = resolveSubmitPanelPhase({
+      loading: true,
+      isSimulating: true,
+      reportPending: false,
+      isReportGenerating: false,
+    })
+
+    expect(phase).toBe('submitting')
+    expect(submitPanelTitle(phase, text)).toBe('正在送出情境')
+  })
+
+  it('gives report generation precedence after orchestration completes', () => {
+    const phase = resolveSubmitPanelPhase({
+      loading: false,
+      isSimulating: true,
+      reportPending: true,
+      isReportGenerating: false,
+    })
+
+    expect(phase).toBe('reporting')
+    expect(submitPanelTitle(phase, text)).toBe('正在產生報告')
+  })
+
+  it('gives a blocked terminal state precedence over stale report generation', () => {
+    const phase = resolveSubmitPanelPhase({
+      loading: false,
+      isSimulating: false,
+      reportPending: true,
+      isReportGenerating: true,
+      blocked: true,
+    })
+
+    expect(phase).toBe('blocked')
+    expect(submitPanelTitle(phase, text)).toBe('執行受阻')
+    expect(submitPanelButtonLabel(phase, text)).toBe('重設')
+  })
+})
+
+describe('strategy-specific lock message', () => {
+  const text = (zh: string) => zh
+
+  it('does not describe no-slice or static slicing as AI orchestration', () => {
+    expect(strategyLockMessage('none', text)).toContain('共用容量')
+    expect(strategyLockMessage('static', text)).toContain('固定切片比例')
+    expect(strategyLockMessage('none', text)).not.toContain('AI')
+    expect(strategyLockMessage('static', text)).not.toContain('AI')
+  })
+
+  it('mentions AI only for the AI dynamic slicing strategy', () => {
+    expect(strategyLockMessage('ai', text)).toContain('AI 動態切片')
+  })
+})
+
+describe('local degraded runtime submission', () => {
+  it('allows on-prem submission when free5GC is offline so degraded AI analysis can run', () => {
+    expect(canSubmitWithRuntime({ selectedCount: 1, onPremProfile: true, free5gcOffline: true })).toBe(true)
+  })
+
+  it('keeps cloud submissions locked when free5GC is offline', () => {
+    expect(canSubmitWithRuntime({ selectedCount: 1, onPremProfile: false, free5gcOffline: true })).toBe(false)
   })
 })
 
@@ -176,6 +309,41 @@ describe('scenario runtime label', () => {
 
   it('shows the remaining seconds while the traffic window still has time', () => {
     expect(scenarioRuntimeLabel({ trafficObserved: true, endsAt: 62_000, now: 1_500, isRunning: true, decisionReady: false }, text)).toBe('61s')
+  })
+})
+
+describe('reset control visibility', () => {
+  it('stays visible after a terminal round so the user can call the backend reset API', () => {
+    expect(shouldShowResetControl({
+      activeCount: 0,
+      isSimulating: false,
+      isResetting: false,
+      hasDecision: true,
+      reportReady: false,
+      orchestrationStage: 'complete',
+    })).toBe(true)
+  })
+
+  it('stays hidden before any round starts', () => {
+    expect(shouldShowResetControl({
+      activeCount: 0,
+      isSimulating: false,
+      isResetting: false,
+      hasDecision: false,
+      reportReady: false,
+      orchestrationStage: 'idle',
+    })).toBe(false)
+  })
+
+  it('is available for a blocked round even when no AI decision or report exists', () => {
+    expect(shouldShowResetControl({
+      activeCount: 0,
+      isSimulating: false,
+      isResetting: false,
+      hasDecision: false,
+      reportReady: false,
+      orchestrationStage: 'runtime_blocked',
+    })).toBe(true)
   })
 })
 

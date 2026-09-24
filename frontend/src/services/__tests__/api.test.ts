@@ -19,6 +19,7 @@ describe('errorMessage shape handling (via getMetrics)', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals()
+    vi.unstubAllEnvs()
   })
 
   it('renders a string detail as "error: detail"', async () => {
@@ -162,6 +163,7 @@ describe('triggerCityEvents contract', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals()
+    vi.unstubAllEnvs()
   })
 
   it('sends the slicing strategy selected in Event Setup', async () => {
@@ -187,5 +189,28 @@ describe('triggerCityEvents contract', () => {
     clearAccessToken()
     await expect(getMetrics()).rejects.toThrow('API access token is required')
     expect(fetch).not.toHaveBeenCalled()
+  })
+
+  it('uses the local on-prem endpoint without a browser token when configured', async () => {
+    clearAccessToken()
+    vi.stubEnv('VITE_RUNTIME_PROFILE', 'onprem')
+    vi.mocked(fetch).mockResolvedValue(jsonResponse(200, {
+      upfCpuPercent: 0,
+      upfPodCount: 0,
+      amfPodCount: 0,
+      gtpPacketsPerSec: 0,
+      pduSessionCount: 0,
+      latencyMs: 0,
+      throughputMbps: 0,
+      timestamp: Date.now(),
+      dataSource: 'unavailable',
+    }))
+
+    await getMetrics()
+
+    expect(vi.mocked(fetch).mock.calls[0]?.[0]).toBe('http://127.0.0.1:8000/metrics/current')
+    const init = vi.mocked(fetch).mock.calls[0]?.[1] as RequestInit
+    expect(init.headers).toMatchObject({ 'X-CityVerse-Session-Id': 'test-session' })
+    expect(init.headers).not.toHaveProperty('Authorization')
   })
 })

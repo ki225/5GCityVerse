@@ -3,6 +3,7 @@ import type { Free5gcStatus } from '../types'
 import { sessionHeaders } from './browserSession'
 import { currentLocale } from '../i18n'
 import { notifyAuthorizationRequired } from './auth'
+import { apiBaseUrl, type RuntimeStatus } from './runtimeConfig'
 
 export async function triggerCityEvent(eventType: CityEventType, options: EventTriggerOptions): Promise<{ executionId: string }> {
   const res = await fetch(`${apiBaseUrl()}/api/scenario/trigger`, {
@@ -68,6 +69,16 @@ export async function getFree5gcStatus(): Promise<Free5gcStatus> {
   const res = await fetch(`${apiBaseUrl()}/free5gc/status`, { headers: sessionHeaders() })
   if (!res.ok) throw new Error(await errorMessage(res))
   return res.json() as Promise<Free5gcStatus>
+}
+
+export async function getRuntimeStatus(): Promise<RuntimeStatus> {
+  const primary = await fetch(`${apiBaseUrl()}/api/runtime/status`)
+  if (primary.ok) return primary.json() as Promise<RuntimeStatus>
+  if (primary.status !== 404) throw new Error(await errorMessage(primary))
+
+  const fallback = await fetch(`${apiBaseUrl()}/health`)
+  if (!fallback.ok) throw new Error(await errorMessage(fallback))
+  return fallback.json() as Promise<RuntimeStatus>
 }
 
 export interface ResetJobStatus {
@@ -147,11 +158,3 @@ function humanDetail(detail: string | Record<string, unknown> | undefined): stri
   return undefined
 }
 
-function apiBaseUrl(): string {
-  const value = import.meta.env.VITE_API_URL
-  if (!value && import.meta.env.MODE === 'test') return ''
-  if (!value) {
-    throw new Error('VITE_API_URL is required. Run the Terraform deployment script so the frontend is built with cloud endpoints.')
-  }
-  return String(value).replace(/\/$/, '')
-}

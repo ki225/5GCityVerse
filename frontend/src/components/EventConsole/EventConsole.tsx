@@ -6,6 +6,8 @@ import { SLICE_COLOR } from '../CityMap/cityData'
 import { useStickToBottom } from '../../hooks/useStickToBottom'
 import type { AgentDecision, CityEventType, Free5gcStatus, PacketFlow, RuntimePrimeStatus, ScenarioTriggerConfig, SliceType } from '../../types'
 import { useLocale } from '../../i18n'
+import { runtimeProfile } from '../../services/runtimeConfig'
+import { uniqueBearerFlows } from '../../services/bearerFlows'
 
 interface EventConfig {
   type: CityEventType
@@ -29,6 +31,88 @@ const FIRST_STATUS_POLL_MS = 500
 const STATUS_POLL_MS = 5_000
 export const STATUS_POLL_GRACE_MS = 120_000
 export const EVENT_SCALE_STEP = 1
+
+export type SubmitPanelPhase = 'idle' | 'submitting' | 'running' | 'reporting' | 'blocked'
+
+export function resolveSubmitPanelPhase({
+  loading,
+  isSimulating,
+  reportPending,
+  isReportGenerating,
+  blocked = false,
+}: {
+  loading: boolean
+  isSimulating: boolean
+  reportPending: boolean
+  isReportGenerating: boolean
+  blocked?: boolean
+}): SubmitPanelPhase {
+  if (blocked) return 'blocked'
+  if (reportPending || isReportGenerating) return 'reporting'
+  if (loading) return 'submitting'
+  if (isSimulating) return 'running'
+  return 'idle'
+}
+
+export function submitPanelTitle(phase: SubmitPanelPhase, text: (zh: string, en: string) => string) {
+  if (phase === 'blocked') return text('執行受阻', 'Execution blocked')
+  if (phase === 'submitting') return text('正在送出情境', 'Submitting scenarios')
+  if (phase === 'running') return text('情境執行中', 'Scenario running')
+  if (phase === 'reporting') return text('正在產生報告', 'Generating report')
+  return text('準備送出', 'Ready to submit')
+}
+
+export function submitPanelButtonLabel(phase: SubmitPanelPhase, text: (zh: string, en: string) => string) {
+  if (phase === 'blocked') return text('重設', 'Reset')
+  if (phase === 'submitting') return text('送出中…', 'Submitting...')
+  if (phase === 'running') return text('情境執行中…', 'Scenario running...')
+  if (phase === 'reporting') return text('產生報告中…', 'Generating report...')
+  return text('送出情境', 'Submit Scenario')
+}
+
+export function canSubmitWithRuntime({
+  selectedCount,
+  runtimeBusy = false,
+  loading = false,
+  reportPending = false,
+  isResetting = false,
+  isSimulating = false,
+  isReportGenerating = false,
+  free5gcOffline = false,
+  onPremProfile = false,
+}: {
+  selectedCount: number
+  runtimeBusy?: boolean
+  loading?: boolean
+  reportPending?: boolean
+  isResetting?: boolean
+  isSimulating?: boolean
+  isReportGenerating?: boolean
+  free5gcOffline?: boolean
+  onPremProfile?: boolean
+}): boolean {
+  const free5gcBlocksSubmit = free5gcOffline && !onPremProfile
+  return selectedCount > 0 && !runtimeBusy && !loading && !reportPending && !isResetting && !isSimulating && !isReportGenerating && !free5gcBlocksSubmit
+}
+
+export function strategyLockMessage(strategy: 'none' | 'static' | 'ai', text: (zh: string, en: string) => string) {
+  if (strategy === 'ai') {
+    return text(
+      '情境流量建立後，系統會進行 AI 動態切片、套用變更並驗證網路。',
+      'After scenario traffic is established, the system runs AI dynamic slicing, applies changes, and verifies the network.',
+    )
+  }
+  if (strategy === 'static') {
+    return text(
+      '情境流量建立後，系統會套用固定切片比例並驗證網路。',
+      'After scenario traffic is established, the system applies the fixed slice allocation and verifies the network.',
+    )
+  }
+  return text(
+    '情境流量建立後，所有服務共用容量，系統會持續量測並驗證網路。',
+    'After scenario traffic is established, all services share capacity while the system measures and verifies the network.',
+  )
+}
 
 // The brighter topology colours are useful as fills but do not meet WCAG
 // contrast when rendered as 10px text on white event cards.
@@ -63,11 +147,14 @@ export function EventConsole() {
     isSimulating,
     isReportGenerating,
     runtimeBusy,
+    restoredRoundPending,
+    runtimeStatus,
     free5gcStatus,
     packetFlows,
     agentDecision,
     runtimePrime,
     orchestrationStage,
+    roundReportReady,
     sliceStrategy,
     setSliceStrategy,
     setSimulating,
@@ -76,6 +163,7 @@ export function EventConsole() {
     setRoundReportReady,
     setRuntimePrime,
     setOrchestrationStage,
+    setRestoredRoundPending,
     setFree5gcStatus,
     addActiveScenario,
     syncActiveScenarioWindow,
@@ -100,6 +188,8 @@ export function EventConsole() {
   const [now, setNow] = useState(Date.now())
 
   const free5gcOffline = free5gcStatus?.connected === false
+  const onPremProfile = (runtimeStatus?.mode || runtimeProfile()) === 'onprem'
+  const free5gcBlocksSubmit = free5gcOffline && !onPremProfile
   const selectedConfigs = useMemo(() => {
     return EVENTS
       .filter((event) => includedByType[event.type])
@@ -108,8 +198,28 @@ export function EventConsole() {
         eventScale: clamp(eventScaleByType[event.type], 1, event.maxScale),
       }))
   }, [eventScaleByType, includedByType])
-  const canSubmit = selectedConfigs.length > 0 && !runtimeBusy && !loading && !reportPending && !isResetting && !isSimulating && !isReportGenerating && !free5gcOffline
+  const canSubmit = canSubmitWithRuntime({
+    selectedCount: selectedConfigs.length,
+    runtimeBusy,
+    loading,
+    reportPending,
+    isResetting,
+    isSimulating,
+    isReportGenerating,
+    free5gcOffline,
+    onPremProfile,
+  })
+  const isBlocked = orchestrationStage === 'blocked' || orchestrationStage === 'runtime_blocked' || runtimePrime?.status === 'error'
   const controlsLocked = reportPending || isReportGenerating || isSimulating || loading || isResetting
+  const submitPanelPhase = resolveSubmitPanelPhase({ loading, isSimulating, reportPending, isReportGenerating, blocked: isBlocked })
+  const showResetControl = shouldShowResetControl({
+    activeCount: activeScenarios.length,
+    isSimulating,
+    isResetting,
+    hasDecision: Boolean(agentDecision),
+    reportReady: roundReportReady,
+    orchestrationStage,
+  })
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -119,6 +229,21 @@ export function EventConsole() {
     }, 1000)
     return () => window.clearInterval(timer)
   }, [pruneActiveScenarios])
+
+  useEffect(() => {
+    if (!restoredRoundPending || !isSimulating) return
+    const restoredItems = activeScenarios.flatMap((scenario) =>
+      scenario.executionId ? [{ executionId: scenario.executionId, eventType: scenario.type }] : []
+    )
+    setRestoredRoundPending(false)
+    if (restoredItems.length === 0) return
+    appendAgentLog(`[UI] Restored submitted round after reload: ${restoredItems.map((item) => `${item.eventType}(${shortExecutionId(item.executionId)})`).join(', ')}`)
+    void (async () => {
+      await pollExecutionBatch(restoredItems)
+      setRoundReportReady(true)
+      requestReport()
+    })()
+  }, [restoredRoundPending, isSimulating, activeScenarios, setRestoredRoundPending, appendAgentLog, setRoundReportReady, requestReport])
 
   async function handleTriggerAll() {
     if (!canSubmit) return
@@ -133,6 +258,10 @@ export function EventConsole() {
         sliceStrategy,
         scenarios: selectedConfigs,
       })
+      // `loading` represents only the submission request. Once the backend
+      // accepts the batch, the UI must switch to the running phase while the
+      // longer polling and report workflow continues.
+      setLoading(false)
       // A new round starts only after the backend accepts the batch. This keeps
       // the previous result available when submission itself fails.
       beginAgentRound()
@@ -158,7 +287,11 @@ export function EventConsole() {
         })
       })
       appendAgentLog(text(`[事件引擎] 已接受：${events.map((item) => `${EVENT_BY_TYPE.get(item.eventType)?.label ?? item.eventType}(${shortExecutionId(item.executionId)})`).join(', ')}`, `[Event Engine] Batch accepted: ${events.map((item) => `${EVENT_BY_TYPE.get(item.eventType)?.label ?? item.eventType}(${shortExecutionId(item.executionId)})`).join(', ')}`))
-      appendAgentLog(text('[AI 觀察器] 已上線並監看流量；在量測到事件流量前不啟動規劃。', '[AI Observer] Online and watching traffic; planning remains locked until event traffic is measured.'))
+      appendAgentLog(
+        onPremProfile && free5gcOffline
+          ? '[AI Observer] Local degraded round accepted; AI analysis may run, while Kubernetes/free5GC actions must report unavailable or skipped.'
+          : text('[AI 觀察器] 已上線並監看流量；在量測到事件流量前不啟動規劃。', '[AI Observer] Online and watching traffic; planning remains locked until event traffic is measured.'),
+      )
       await pollExecutionBatch(events.map((item) => ({ executionId: item.executionId, eventType: item.eventType })))
       setRoundReportReady(true)
       appendAgentLog(text('[報告] 全部情境的調度已進入終態，開始產生本輪最終報告。', '[Report] All scenario orchestrations are terminal; generating the final round report.'))
@@ -230,7 +363,18 @@ export function EventConsole() {
           })
           if (status.status && terminal.has(status.status)) {
             done.add(item.executionId)
-            setOrchestrationStage(['AGENT_COMPLETE', 'AGENT_DEGRADED', 'SIMULATION_COMPLETE', 'SIMULATION_DEGRADED'].includes(status.status) ? 'complete' : 'blocked')
+            const completed = ['AGENT_COMPLETE', 'AGENT_DEGRADED', 'SIMULATION_COMPLETE', 'SIMULATION_DEGRADED'].includes(status.status)
+            if (!completed) {
+              setRuntimePrime({
+                ...(status.runtimePrime ?? {}),
+                executionId: status.runtimePrime?.executionId ?? item.executionId,
+                eventType: status.runtimePrime?.eventType ?? item.eventType,
+                status: 'error',
+                error: status.error ?? status.runtimePrime?.error,
+                detail: status.detail ?? status.runtimePrime?.detail,
+              })
+            }
+            setOrchestrationStage(completed ? 'complete' : 'blocked')
             items
               .filter((scenario) => scenario.executionId === item.executionId)
               .forEach((scenario) => removeActiveScenario(scenario.eventType))
@@ -268,7 +412,7 @@ export function EventConsole() {
     <div className="panel flex min-h-[320px] flex-col overflow-visible">
       <div className="mb-3 flex items-center justify-between">
         <h2 className="text-sm font-bold uppercase tracking-wider text-slate-700">{text('城市事件控制台', 'City Event Console')}</h2>
-        {(activeScenarios.length > 0 || isSimulating || isResetting) && (
+        {showResetControl && (
           <button
             onClick={handleReset}
             disabled={isResetting}
@@ -459,7 +603,7 @@ export function EventConsole() {
           <div className="sticky bottom-2 z-20 mt-4 rounded-xl border border-blue-200 bg-blue-50/95 p-3 shadow-lg backdrop-blur sm:p-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="min-w-0">
-                <p className="text-xs font-bold text-blue-900">{text('準備送出', 'Ready to submit')}</p>
+                <p className="text-xs font-bold text-blue-900">{submitPanelTitle(submitPanelPhase, text)}</p>
                 <div className="mt-1 flex flex-wrap gap-1.5">
                   {selectedConfigs.length === 0 ? (
                     <span className="text-[11px] text-slate-500">{text('請至少選擇一個事件', 'Select at least one event')}</span>
@@ -471,16 +615,16 @@ export function EventConsole() {
               </div>
               <button
                 type="button"
-                onClick={() => void handleTriggerAll()}
-                disabled={!canSubmit}
+                onClick={() => void (isBlocked ? handleReset() : handleTriggerAll())}
+                disabled={isBlocked ? isResetting : !canSubmit}
                 className="min-h-11 w-full rounded-lg border border-blue-600 bg-blue-600 px-6 py-2.5 text-sm font-bold text-white shadow-sm transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-40 sm:w-auto"
               >
-                {reportPending || isReportGenerating ? text('產生報告中…', 'Generating report...') : loading ? text('送出中…', 'Submitting...') : isSimulating ? text('情境執行中…', 'Scenario running...') : text('送出情境', 'Submit Scenario')}
+                {submitPanelButtonLabel(submitPanelPhase, text)}
               </button>
             </div>
-            {(isSimulating || reportPending || isReportGenerating) && (
+            {!isBlocked && (isSimulating || reportPending || isReportGenerating) && (
                 <p className="mt-2 text-[11px] text-blue-700" role="status">
-                  {text('流量生成、AI 調度與驗證完成前暫時鎖定。', 'Locked until traffic generation, AI orchestration, and verification complete.')}
+                  {strategyLockMessage(sliceStrategy, text)}
                 </p>
             )}
           </div>
@@ -491,8 +635,11 @@ export function EventConsole() {
           <ControlSignalingPanel flows={packetFlows} />
         </div>
 
-        {free5gcOffline && activeScenarios.length === 0 && !isResetting && (
+        {free5gcBlocksSubmit && activeScenarios.length === 0 && !isResetting && (
           <div className="text-xs text-red-600">free5GC offline - event controls locked</div>
+        )}
+        {free5gcOffline && onPremProfile && activeScenarios.length === 0 && !isResetting && (
+          <div className="text-xs text-amber-700">Local on-prem degraded mode: AI analysis can run, but Kubernetes/free5GC actions must report unavailable or skipped until the runtime is configured.</div>
         )}
       </div>
     </div>
@@ -555,7 +702,7 @@ export function selectSessionBearerFlows(flows: PacketFlow[], activeScenarioType
 
 function ActiveBearerPanel({ flows, activeScenarioTypes }: { flows: PacketFlow[]; activeScenarioTypes: CityEventType[] }) {
   const { text } = useLocale()
-  const activeFlows = selectSessionBearerFlows(flows, activeScenarioTypes)
+  const activeFlows = uniqueBearerFlows(selectSessionBearerFlows(flows, activeScenarioTypes))
   const activeScenarioCount = activeScenarioTypes.length
   const throughput = activeFlows.reduce((sum, flow) => sum + (flow.bandwidthMbps ?? 0), 0)
   const { containerRef, newCount, scrollToBottom } = useStickToBottom(activeFlows)
@@ -590,7 +737,7 @@ function ActiveBearerPanel({ flows, activeScenarioTypes }: { flows: PacketFlow[]
                         {text('日常流量', 'Baseline')}
                       </span>
                     )}
-                    {!baseline && `${localizedEventLabel(flow.scenario as CityEventType, text)} / `}{flow.sourceNodeId} {'->'} {flow.targetNodeId} / {formatNumber(flow.bandwidthMbps ?? 0)} Mbps / {formatNumber(flow.latencyMs ?? 0)} ms
+                    {!baseline && `${localizedEventLabel(flow.scenario as CityEventType, text)} / `}{flow.sourceNodeId} {'->'} {flow.targetNodeId} / {formatNumber(flow.bandwidthMbps ?? 0)} Mbps / {formatOptionalMeasurement(flow.latencyMs, 'ms')}
                   </span>
                 </div>
               )
@@ -684,11 +831,14 @@ function ScenarioStatus({
 }) {
   const { locale, text } = useLocale()
   const hasActive = activeScenarios.length > 0
+  const isBlocked = orchestrationStage === 'blocked' || orchestrationStage === 'runtime_blocked'
   const stateText = isResetting
     ? text('重設中', 'Resetting')
-    : isReportGenerating
-      ? text('正在產生報告', 'Generating report')
-      : isRunning
+    : isBlocked
+      ? stageLabel('blocked', locale)
+      : isReportGenerating
+        ? text('正在產生報告', 'Generating report')
+        : isRunning
         ? stageLabel(orchestrationStage, locale)
         : offline
           ? text('free5GC 離線', 'free5GC offline')
@@ -704,12 +854,12 @@ function ScenarioStatus({
           </p>
         </div>
         <span className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-600">
-          {(isRunning || hasActive || isReportGenerating) && <span className="h-2 w-2 animate-pulse rounded-full bg-blue-600" />}
+          {!isBlocked && (isRunning || hasActive || isReportGenerating) && <span className="h-2 w-2 animate-pulse rounded-full bg-blue-600" />}
           {stateText}
         </span>
       </div>
       <p className="mt-1 text-xs text-slate-600">
-        {hasActive ? stageDescription(orchestrationStage, runtimePrime, locale) : text('即使沒有突發情境，固定市民的日常流量仍會持續。', 'Baseline traffic can remain active without a burst scenario.')}
+        {hasActive || isBlocked ? stageDescription(orchestrationStage, runtimePrime, locale) : text('即使沒有突發情境，固定市民的日常流量仍會持續。', 'Baseline traffic can remain active without a burst scenario.')}
       </p>
       <ClosedLoopTrace stage={orchestrationStage} runtimePrime={runtimePrime} decision={decision} />
       {activeScenarios.length > 0 && (
@@ -757,6 +907,30 @@ export function scenarioRuntimeLabel(
   if (state.isRunning && !state.decisionReady) return text('AI 推理中 · 流量持續', 'AI reasoning · traffic continues')
   if (state.isRunning) return text('驗證中 · 流量持續', 'validating · traffic continues')
   return text('即將完成', 'finishing')
+}
+
+export function shouldShowResetControl({
+  activeCount,
+  isSimulating,
+  isResetting,
+  hasDecision,
+  reportReady,
+  orchestrationStage,
+}: {
+  activeCount: number
+  isSimulating: boolean
+  isResetting: boolean
+  hasDecision: boolean
+  reportReady: boolean
+  orchestrationStage: string
+}): boolean {
+  const terminalRound = ['complete', 'blocked', 'failed', 'cancelled'].some((stage) =>
+    orchestrationStage.toLowerCase().includes(stage)
+  )
+  const blockedRound = ['blocked', 'failed', 'cancelled'].some((stage) =>
+    orchestrationStage.toLowerCase().includes(stage)
+  )
+  return activeCount > 0 || isSimulating || isResetting || reportReady || blockedRound || (hasDecision && terminalRound)
 }
 
 interface ServiceNeed {
@@ -836,16 +1010,35 @@ function stageLabel(stage: string, locale: 'zh-TW' | 'en'): string {
   return locale === 'zh-TW' ? zh[stage] ?? '調度進行中' : labels[stage] ?? 'Orchestration running'
 }
 
-function stageDescription(stage: string, runtimePrime: RuntimePrimeStatus | null, locale: 'zh-TW' | 'en'): string {
+export function runtimeCapDescription(runtimePrime: RuntimePrimeStatus | null, locale: 'zh-TW' | 'en'): string {
+  const requested = runtimePrime?.requestedTrafficProfile?.aggregateRateMbps ?? runtimePrime?.requestedTrafficProfile?.rateMbps
+  const applied = runtimePrime?.appliedTrafficProfile?.aggregateRateMbps ?? runtimePrime?.appliedTrafficProfile?.rateMbps
+  const packetBytes = runtimePrime?.appliedTrafficProfile?.packetBytes
+  const cap = runtimePrime?.localTrafficCapMbps
+  const capPps = runtimePrime?.localTrafficCapPps
+  if (![requested, applied, packetBytes, cap].every((value) => typeof value === 'number' && Number.isFinite(value))) return ''
+  const ppsCap = typeof capPps === 'number' && Number.isFinite(capPps)
+    ? locale === 'zh-TW' ? ` / ${capPps} PPS` : ` / ${capPps} PPS`
+    : ''
+  if (locale === 'zh-TW') return `本機安全上限 ${cap} Mbps${ppsCap}：原始需求總量 ${requested} Mbps，本次產生總量 ${applied} Mbps／${packetBytes} B 封包；SLA 仍以原始需求判定。`
+  return `Local safety cap ${cap} Mbps${ppsCap}: requested aggregate ${requested} Mbps, generated aggregate ${applied} Mbps with ${packetBytes} B packets; SLA is still evaluated against the original request.`
+}
+
+export function stageDescription(stage: string, runtimePrime: RuntimePrimeStatus | null, locale: 'zh-TW' | 'en'): string {
+  const capDescription = runtimeCapDescription(runtimePrime, locale)
+  const blocked = stage === 'blocked' || stage === 'runtime_blocked' || runtimePrime?.status === 'error'
+  const reason = runtimePrime?.detail || runtimePrime?.reason || runtimePrime?.error
   if (locale === 'zh-TW') {
+    if (blocked) return `執行受阻${reason ? `：${reason}` : ''}。${capDescription ? ` ${capDescription}` : ''}`
     if (stage === 'runtime_priming') return '後端正在啟動 UERANSIM／iperf 流量；實測證據出現前，AI 不得選擇調度動作。'
-    if (runtimePrime?.observedBeforePlanning) return `已量測到 ${(runtimePrime.observedScenarios || []).join('、') || runtimePrime.eventType} 流量，AI 現在才可依即時指標規劃。`
+    if (runtimePrime?.observedBeforePlanning) return `已量測到 ${(runtimePrime.observedScenarios || []).join('、') || runtimePrime.eventType} 流量，AI 現在才可依即時指標規劃。${capDescription ? ` ${capDescription}` : ''}`
     if (stage === 'traffic_not_observed') return `仍缺少 ${(runtimePrime?.missingScenarios || []).join('、') || runtimePrime?.eventType || '該情境'} 的流量證據，因此 AI 規劃維持鎖定。`
     return '已送出的流量設定會持續到各情境時間結束。'
   }
+  if (blocked) return `Execution blocked${reason ? `: ${reason}` : ''}.${capDescription ? ` ${capDescription}` : ''}`
   if (stage === 'runtime_priming') return 'UERANSIM/iperf traffic is being started before the planner is allowed to choose actions.'
   if (runtimePrime?.observedBeforePlanning) {
-    return `Traffic evidence observed for ${(runtimePrime.observedScenarios || []).join(', ') || runtimePrime.eventType}; Agent planning can now use live metrics.`
+    return `Traffic evidence observed for ${(runtimePrime.observedScenarios || []).join(', ') || runtimePrime.eventType}; Agent planning can now use live metrics.${capDescription ? ` ${capDescription}` : ''}`
   }
   if (stage === 'traffic_not_observed') {
     return `Planner is blocked because traffic evidence is missing for ${(runtimePrime?.missingScenarios || []).join(', ') || runtimePrime?.eventType || 'the scenario'}.`
@@ -896,6 +1089,10 @@ function formatNumber(value: number): string {
   if (Math.abs(value) >= 100) return value.toFixed(0)
   if (Math.abs(value) >= 10) return value.toFixed(1)
   return value.toFixed(2).replace(/\.?0+$/, '')
+}
+
+export function formatOptionalMeasurement(value: number | null | undefined, unit: string): string {
+  return Number.isFinite(value) ? `${formatNumber(value as number)} ${unit}` : '—'
 }
 
 function clamp(value: number, min: number, max: number): number {

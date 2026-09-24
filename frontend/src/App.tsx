@@ -1,58 +1,36 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react'
-import { CanvasCityMap } from './components/CityMap/CanvasCityMap'
-import { AgentPanel } from './components/AgentPanel/AgentPanel'
-import { SliceDashboard } from './components/Dashboard/SliceDashboard'
-import { EventConsole } from './components/EventConsole/EventConsole'
-import { getFree5gcStatus, getMetrics } from './services/api'
+import { useEffect, useState, type CSSProperties } from 'react'
+import { getFree5gcStatus, getMetrics, getRuntimeStatus } from './services/api'
 import { connectWebSocket } from './services/websocket'
 import { useAppStore } from './store/appStore'
 import type { SliceStrategy } from './store/appStore'
 import { hasSelectedLocale, useLocale, type Locale } from './i18n'
 import { LearningCenter } from './components/LearningCenter/LearningCenter'
-import { Free5gcWebuiLink } from './components/Free5gcWebuiLink/Free5gcWebuiLink'
+import { LearningLab } from './components/LearningLab/LearningLab'
 import { AUTH_REQUIRED_EVENT, hasAccessToken, setAccessToken } from './services/auth'
+import { apiAuthRequired } from './services/runtimeConfig'
 
 export default function App() {
-  const { locale, setLocale, text } = useLocale()
+  const { locale, setLocale } = useLocale()
   const [languageChosen, setLanguageChosen] = useState(hasSelectedLocale)
-  const [authorized, setAuthorized] = useState(hasAccessToken)
+  const [authorized, setAuthorized] = useState(() => !apiAuthRequired() || hasAccessToken())
   const [learningOpen, setLearningOpen] = useState(false)
-  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('events')
-  const topologyColumnRef = useRef<HTMLElement>(null)
-  const [topologyCardHeight, setTopologyCardHeight] = useState(0)
   const wsConnected = useAppStore((state) => state.wsConnected)
   const runtimeBusy = useAppStore((state) => state.runtimeBusy)
-  const sliceStrategy = useAppStore((state) => state.sliceStrategy)
-  const submittedSliceStrategy = useAppStore((state) => state.submittedSliceStrategy)
-  const aiWorkspaceEnabled = isAiWorkspaceEnabled(sliceStrategy, submittedSliceStrategy)
 
   useEffect(() => {
-    const requireAuthorization = () => setAuthorized(false)
+    const requireAuthorization = () => setAuthorized(!apiAuthRequired())
     window.addEventListener(AUTH_REQUIRED_EVENT, requireAuthorization)
     return () => window.removeEventListener(AUTH_REQUIRED_EVENT, requireAuthorization)
   }, [])
 
   useEffect(() => {
-    if (!aiWorkspaceEnabled && workspaceTab === 'decision') setWorkspaceTab('events')
-  }, [aiWorkspaceEnabled, workspaceTab])
-
-  useEffect(() => {
-    const topologyColumn = topologyColumnRef.current
-    if (!topologyColumn) return
-    const syncHeight = () => setTopologyCardHeight(Math.ceil(topologyColumn.getBoundingClientRect().height))
-    syncHeight()
-    if (typeof ResizeObserver === 'undefined') {
-      window.addEventListener('resize', syncHeight)
-      return () => window.removeEventListener('resize', syncHeight)
-    }
-    const observer = new ResizeObserver(syncHeight)
-    observer.observe(topologyColumn)
-    return () => observer.disconnect()
-  }, [])
-
-  useEffect(() => {
     if (!languageChosen || !authorized) return
-    const cleanup = connectWebSocket()
+    let cleanup: (() => void) | undefined
+    try {
+      cleanup = connectWebSocket()
+    } catch (error) {
+      useAppStore.getState().appendAgentLog(`[WebSocket] connection start failed: ${String(error)}`)
+    }
     return cleanup
   }, [languageChosen, authorized])
 
@@ -63,6 +41,11 @@ export default function App() {
     const store = useAppStore.getState()
 
     async function syncFree5gcStatus() {
+      void getRuntimeStatus()
+        .then((status) => {
+          if (!stopped) store.setRuntimeStatus(status)
+        })
+        .catch(() => undefined)
       try {
         const [status, metrics] = await Promise.all([getFree5gcStatus(), getMetrics()])
         failureCount = 0
@@ -102,122 +85,11 @@ export default function App() {
     }} />
   }
 
-  return (
-    <div className="min-h-screen flex flex-col bg-city-bg text-slate-900">
-      {/* Header */}
-      <header className="border-b border-city-border bg-white/90 px-4 py-2 shadow-sm sm:px-6">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex min-w-0 items-center gap-3">
-            <span className="text-blue-700 font-bold text-lg tracking-tight">5GCityVerse</span>
-            <span className="text-slate-500 text-sm">{text('AI 原生 B5G 智慧城市模擬平台', 'AI-Native B5G Smart City Simulator')}</span>
-          </div>
-          <div className="flex flex-wrap items-center gap-3 text-xs text-slate-500">
-            <span>free5GC v4.x</span>
-            <span className="w-px h-3 bg-slate-300" />
-            <span>{text('AgentxG 規則式決策引擎', 'AgentxG rules-based decision engine')}</span>
-            <span className="w-px h-3 bg-slate-300" />
-            <span>EKS</span>
-            <button type="button" onClick={() => setLearningOpen(true)} className="min-h-11 rounded-full border border-blue-200 bg-blue-50 px-3 py-2 font-bold text-blue-700 transition hover:bg-blue-600 hover:text-white">
-              {text('認識 free5GC / 5GC NF', 'Learn free5GC / 5GC NFs')}
-            </button>
-            <div className="ml-1 flex rounded border border-slate-200 bg-slate-50 p-0.5" aria-label="Language / 語言">
-              <button type="button" onClick={() => setLocale('zh-TW')} className={`min-h-11 min-w-11 rounded px-2 py-2 ${locale === 'zh-TW' ? 'bg-blue-600 text-white' : 'text-slate-600'}`}>中文</button>
-              <button type="button" onClick={() => setLocale('en')} className={`min-h-11 min-w-11 rounded px-2 py-2 ${locale === 'en' ? 'bg-blue-600 text-white' : 'text-slate-600'}`}>EN</button>
-            </div>
-          </div>
-        </div>
-      </header>
-
-      {runtimeBusy && (
-        <div className="mx-3 mt-3 rounded border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900" role="status">
-          {text('另一個瀏覽器分頁正在使用共享 free5GC 核網。本分頁是獨立 session，不會載入對方的事件流量；請等對方完成後再開始。', 'Another browser tab is using the shared free5GC core. This independent session will not load that tab’s event traffic; wait until it finishes before starting.')}
-        </div>
-      )}
-      <main className="grid flex-1 grid-cols-1 items-start gap-3 p-3 xl:grid-cols-[minmax(620px,1.08fr)_minmax(520px,0.92fr)]">
-        <section ref={topologyColumnRef} className="min-w-0" aria-label={text('城市網路地圖', 'City network map')}>
-          <CanvasCityMap />
-        </section>
-
-        <section
-          className="min-w-0 overflow-hidden rounded-lg border border-city-border bg-white shadow-[0_18px_45px_rgba(15,23,42,0.08)] xl:flex xl:min-h-0 xl:flex-col xl:h-[var(--topology-card-height)]"
-          style={workspaceHeightStyle(topologyCardHeight)}
-          aria-label={text('模擬控制與資訊', 'Simulation controls and information')}
-        >
-          <div className="shrink-0 overflow-hidden border-b border-slate-200 bg-slate-50/80" role="tablist" aria-label={text('模擬資訊分頁', 'Simulation information tabs')}>
-            <div className="grid w-full grid-cols-4 px-1 pt-2 sm:px-2">
-              {WORKSPACE_TABS.map((tab) => {
-                const selected = workspaceTab === tab.id
-                const disabled = tab.id === 'decision' && !aiWorkspaceEnabled
-                return (
-                  <button
-                    key={tab.id}
-                    id={`workspace-tab-${tab.id}`}
-                    type="button"
-                    role="tab"
-                    aria-selected={selected}
-                    aria-disabled={disabled}
-                    aria-controls={`workspace-panel-${tab.id}`}
-                    tabIndex={disabled ? -1 : selected ? 0 : -1}
-                    disabled={disabled}
-                    title={disabled ? text('請先在事件設定選擇 AI 動態切片', 'Choose AI dynamic slicing in Event Setup first') : undefined}
-                    onClick={() => setWorkspaceTab(tab.id)}
-                    className={`group relative flex min-w-0 items-center justify-center gap-1.5 rounded-t-lg border border-b-0 px-1.5 py-3 text-xs font-bold transition sm:px-2 xl:text-[13px] ${
-                      selected
-                        ? 'border-blue-200 bg-white text-blue-700 shadow-[0_-4px_14px_rgba(37,99,235,0.08)]'
-                        : disabled
-                          ? 'cursor-not-allowed border-transparent bg-slate-100/70 text-slate-300'
-                          : 'border-transparent text-slate-500 hover:bg-white/70 hover:text-slate-800'
-                    }`}
-                  >
-                    <span className={`grid h-6 w-6 place-items-center rounded-md text-xs ${selected ? 'bg-blue-100 text-blue-700' : 'bg-slate-200 text-slate-600 group-hover:bg-blue-50 group-hover:text-blue-700'}`} aria-hidden="true">
-                      {tab.icon}
-                    </span>
-                    <span className="truncate">{text(tab.zh, tab.en)}</span>
-                    {disabled && <span className="rounded bg-slate-200 px-1 py-0.5 text-[9px] text-slate-500" aria-hidden="true">🔒</span>}
-                    <span className={`absolute inset-x-4 -bottom-px h-0.5 rounded-full bg-blue-600 transition ${selected ? 'opacity-100' : 'opacity-0'}`} />
-                  </button>
-                )
-              })}
-            </div>
-          </div>
-
-          <div className="min-h-[680px] bg-slate-50/35 p-3 sm:p-4 xl:min-h-0 xl:flex-1 xl:overflow-y-auto">
-            <WorkspacePanel id="events" activeTab={workspaceTab}><EventConsole /></WorkspacePanel>
-            <WorkspacePanel id="decision" activeTab={workspaceTab}><AgentPanel /></WorkspacePanel>
-            <WorkspacePanel id="dashboard" activeTab={workspaceTab}><SliceDashboard /></WorkspacePanel>
-            <WorkspacePanel id="engineering" activeTab={workspaceTab}>
-              <div className="space-y-3">
-                <div className="panel">
-                  <p className="text-xs font-bold uppercase tracking-[0.16em] text-blue-600">{text('工程模式', 'Engineering mode')}</p>
-                  <h2 className="mt-1 text-lg font-bold text-slate-900">{text('系統與核心網觀測', 'System and core-network observability')}</h2>
-                  <p className="mt-2 text-sm leading-6 text-slate-600">
-                    {text('集中查看 free5GC、AgentxG 規則式決策引擎與 EKS 的狀態；更細部的事件執行紀錄可在「事件設定」分頁中檢視。', 'Monitor free5GC, the AgentxG rules-based decision engine, and EKS in one place. Detailed execution records remain available in the Event Setup tab.')}
-                  </p>
-                  <Free5gcWebuiLink />
-                  <div className="mt-4 grid gap-3 sm:grid-cols-3">
-                    {[
-                      { name: 'free5GC', status: text('連線中', 'Connected') },
-                      { name: text('AgentxG 規則式決策引擎', 'AgentxG rules-based decision engine'), status: text('已啟用', 'Enabled') },
-                      { name: 'EKS', status: text('連線中', 'Connected') },
-                    ].map((service) => (
-                      <div key={service.name} className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-3">
-                        <div className="flex items-center gap-2 text-xs font-bold text-emerald-700"><span className="h-2 w-2 rounded-full bg-emerald-500" />{service.status}</div>
-                        <div className="mt-1 font-semibold text-slate-800">{service.name}</div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            </WorkspacePanel>
-          </div>
-        </section>
-      </main>
-      {learningOpen && <LearningCenter onClose={() => setLearningOpen(false)} />}
-    </div>
-  )
+  return <>
+    <LearningLab locale={locale} setLocale={setLocale} onOpenLearning={() => setLearningOpen(true)} runtimeBusy={runtimeBusy} />
+    {learningOpen && <LearningCenter onClose={() => setLearningOpen(false)} />}
+  </>
 }
-
-type WorkspaceTab = 'events' | 'decision' | 'dashboard' | 'engineering'
 
 export function isAiWorkspaceEnabled(strategy: SliceStrategy, submittedStrategy: SliceStrategy | null): boolean {
   return (submittedStrategy ?? strategy) === 'ai'
@@ -227,29 +99,6 @@ export function workspaceHeightStyle(topologyCardHeight: number): CSSProperties 
   return {
     '--topology-card-height': topologyCardHeight > 0 ? `${Math.ceil(topologyCardHeight)}px` : 'auto',
   } as CSSProperties
-}
-
-const WORKSPACE_TABS: Array<{ id: WorkspaceTab; zh: string; en: string; icon: string }> = [
-  { id: 'events', zh: '事件設定', en: 'Event Setup', icon: 'EV' },
-  { id: 'decision', zh: 'AI 決策', en: 'AI Decisions', icon: 'AI' },
-  { id: 'dashboard', zh: '5GC 儀表板', en: '5GC Dashboard', icon: '5G' },
-  { id: 'engineering', zh: '系統狀態', en: 'System Status', icon: '⚙' },
-]
-
-function WorkspacePanel({ id, activeTab, children }: { id: WorkspaceTab; activeTab: WorkspaceTab; children: React.ReactNode }) {
-  const active = id === activeTab
-  return (
-    <div
-      id={`workspace-panel-${id}`}
-      role="tabpanel"
-      aria-labelledby={`workspace-tab-${id}`}
-      hidden={!active}
-      tabIndex={0}
-      className="outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2"
-    >
-      {children}
-    </div>
-  )
 }
 
 function LanguageStart({ onChoose }: { onChoose: (locale: Locale) => void }) {

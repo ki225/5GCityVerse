@@ -137,6 +137,52 @@ describe('setFree5gcStatus networkSnapshot without embedded metrics/slices', () 
   })
 })
 
+describe('setFree5gcStatus live evidence normalization', () => {
+  it('derives displayed counts from live arrays and carries them into packet-journey metrics', () => {
+    useAppStore.getState().setFree5gcStatus({
+      connected: true,
+      subscribers: [{ plmnID: '20893', ueId: 'imsi-1' }],
+      eventSubscribers: [],
+      registeredUes: [{ Supi: 'imsi-1' }, { Supi: 'imsi-4' }],
+      profiles: ['AMF', 'SMF', 'UPF'],
+      metrics: { unavailableMetrics: ['latencyMs'] },
+      slices: [],
+    } as any)
+
+    const state = useAppStore.getState()
+    expect(state.free5gcStatus).toMatchObject({
+      subscriberCount: 1,
+      eventSubscriberCount: 0,
+      registeredUeCount: 2,
+      profileCount: 3,
+    })
+    expect(state.metrics?.registeredUeCount).toBe(2)
+    expect(state.metrics?.unavailableMetrics).toEqual(['latencyMs'])
+  })
+
+  it('promotes only a measured resident bearer sample to citizen UE evidence', () => {
+    useAppStore.getState().setFree5gcStatus({
+      connected: true,
+      subscribers: [],
+      eventSubscribers: [],
+      metrics: {
+        scenarioTraffic: [
+          { scenario: 'concert', bearerReady: true, throughputMbps: 80 },
+          { scenario: 'baseline', bearerReady: true, throughputMbps: 1.02 },
+        ],
+      },
+      slices: [],
+    } as any)
+
+    expect(useAppStore.getState().metrics?.ueTunProbe).toEqual({
+      ready: true,
+      interface: 'uesimtun0',
+      throughputMbps: 1.02,
+      measurementSource: 'resident-tun-iperf3',
+    })
+  })
+})
+
 describe('ring buffers', () => {
   it('caps metricsHistory at 60 entries', () => {
     for (let i = 0; i < 65; i++) {

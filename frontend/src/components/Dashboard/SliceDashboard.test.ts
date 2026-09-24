@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import type { AgentDecision, NetworkMetrics, PacketFlow, SliceStatus } from '../../types'
 import {
+  dataSourceBadgeLabel,
   hasPassedSla,
   INITIAL_AI_ALLOCATION,
   isSliceStrategyLocked,
   formatExperienceMetric,
+  formatSubscriberInventoryCount,
   describeCitizenUeExperience,
   finiteMetric,
   formatOptionalGtp,
@@ -12,11 +14,21 @@ import {
   measureCitizenUeExperience,
   measureActiveScenarioExperiences,
   measureScenarioExperience,
+  metricUnavailable,
+  outcomeScenarios,
   resolveAppliedAiAllocation,
   resolveScenarioTrafficState,
   selectionStageBadgeContent,
   shouldShowCitizenUeComparison,
 } from './SliceDashboard'
+
+describe('data source labels', () => {
+  it('distinguishes local Kubernetes telemetry from AWS EKS telemetry', () => {
+    expect(dataSourceBadgeLabel('kubernetes')).toBe('K8S')
+    expect(dataSourceBadgeLabel('kubernetes+iperf3')).toBe('K8S+IPERF')
+    expect(dataSourceBadgeLabel('eks')).toBe('EKS')
+  })
+})
 
 describe('optional network metrics and localization', () => {
   it('does not coerce unavailable GTP telemetry to raw null or zero', () => {
@@ -25,6 +37,22 @@ describe('optional network metrics and localization', () => {
     expect(finiteMetric(undefined)).toBeNull()
     expect(formatOptionalGtp(null, text)).toBe('unavailable')
     expect(formatOptionalGtp(12, text)).toBe('12.0')
+  })
+
+  it('does not present an unqueried subscriber inventory as zero', () => {
+    const text = (_zh: string, en: string) => en
+    expect(formatSubscriberInventoryCount({ subscriberInventoryStatus: 'unavailable' } as any, 0, text)).toBe('unavailable')
+    expect(formatSubscriberInventoryCount({ subscriberInventoryStatus: 'available' } as any, 58, text)).toBe('58')
+  })
+
+  it('uses the backend availability list even when normalization retains numeric placeholders', () => {
+    const metrics = {
+      latencyMs: 0,
+      gtpPacketsPerSec: 0,
+      unavailableMetrics: ['latencyMs', 'gtpPacketsPerSec'],
+    } as NetworkMetrics
+    expect(metricUnavailable(metrics, 'latencyMs')).toBe(true)
+    expect(metricUnavailable(metrics, 'upfCpuPercent')).toBe(false)
   })
 
   it('localizes runtime slice badges', () => {
@@ -200,6 +228,31 @@ describe('measureScenarioExperience', () => {
       'shared-round:typhoon': { throughputMbps: 5, latencyMs: 8, observed: true },
       'shared-round:iot_surge': { throughputMbps: 2.4, latencyMs: 16, observed: true },
     })
+  })
+})
+
+describe('completed outcome scenarios', () => {
+  it('keeps a measured completed scenario visible after it leaves activeScenarios', () => {
+    const scenarios = outcomeScenarios([], [{
+      executionId: 'round-1',
+      eventType: 'concert',
+      status: 'complete',
+      updatedAt: 20,
+      decision: {
+        startedAt: '2026-09-07T07:27:03Z',
+        completedAt: '2026-09-07T07:27:47Z',
+      } as AgentDecision,
+    }], [{ id: 'concert-ran', active: true, plane: 'user', scenario: 'concert' } as PacketFlow])
+
+    expect(scenarios).toHaveLength(1)
+    expect(scenarios[0]).toMatchObject({ type: 'concert', executionId: 'round-1' })
+  })
+
+  it('does not revive history without current bearer evidence', () => {
+    expect(outcomeScenarios([], [{
+      executionId: 'old', eventType: 'medical', status: 'complete', updatedAt: 1,
+      decision: { startedAt: '2026-09-07T00:00:00Z' } as AgentDecision,
+    }], [])).toEqual([])
   })
 })
 

@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { useAppStore } from '../../store/appStore'
-import type { AgentAction, AgentDecision, AgentVerification, NetworkMetrics, RuntimePrimeStatus, SliceStatus } from '../../types'
+import type { AgentAction, AgentDecision, AgentVerification, NetworkMetrics, RuntimePrimeStatus, RuntimeStatus, SliceStatus } from '../../types'
 import { useLocale, type Locale } from '../../i18n'
 
-export function AgentPanel() {
+export function AgentPanel({ onReportGenerated }: { onReportGenerated?: () => void } = {}) {
   const { locale, text } = useLocale()
   const {
     agentDecision,
@@ -16,6 +16,7 @@ export function AgentPanel() {
     slices,
     activeEvent,
     runtimePrime,
+    runtimeStatus,
     orchestrationStage,
     reportRequestId,
     setReportGenerating,
@@ -24,12 +25,18 @@ export function AgentPanel() {
   const [reportSummary, setReportSummary] = useState('')
   const handledReportRequest = useRef(0)
   const trafficObservedForDecision = agentDecision?.intent?.runtimePrime?.observedBeforePlanning === true || runtimePrime?.observedBeforePlanning === true
-  const visibleReportSummary = roundReportReady && trafficObservedForDecision
+  const visibleReportSummary = shouldShowRoundReport({
+    roundReportReady,
+    trafficObserved: trafficObservedForDecision,
+    decision: agentDecision,
+    orchestrationStage,
+  })
     ? reportSummary || (agentDecision ? buildResearchReport(agentDecision, metrics, slices, agentLog, activeEvent, runtimePrime, locale) : '')
     : ''
   const plainSummary = buildPlainSummary(agentDecision, locale)
   const successfulActions = agentDecision?.actions.filter((action) => action.status === 'success').length ?? 0
   const totalActions = agentDecision?.actions.length ?? 0
+  const modelLabel = decisionModelLabel(agentDecision, runtimeStatus)
   const timelineStages = buildDecisionTimelineStages({
     runtimePrime,
     decision: agentDecision,
@@ -81,6 +88,23 @@ export function AgentPanel() {
         )}
       </section>
 
+      {agentDecision?.decision && (
+        <section className="rounded-lg border border-blue-200 bg-blue-50 p-2.5 text-xs" aria-label={text('Gemini 建議全文', 'Full Gemini recommendation')}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="font-bold text-blue-800">{text('Gemini 建議全文', 'Full Gemini recommendation')}</p>
+            {modelLabel && <span className="rounded border border-blue-200 bg-white px-1.5 py-0.5 text-[9px] font-bold text-blue-700">{modelLabel}</span>}
+          </div>
+          <p className="mt-1 whitespace-pre-line break-words rounded border border-blue-100 bg-white/80 px-2 py-1.5 leading-relaxed text-slate-700">
+            {agentDecision.decision}
+          </p>
+          {hasConfigurationOnlyAction(agentDecision.actions) && (
+            <p className="mt-1 rounded border border-amber-200 bg-amber-50 px-2 py-1 text-[10px] font-semibold text-amber-800">
+              {text('地端環境目前是設定狀態分析：AI 已完成建議，但 Kubernetes/free5GC runtime 未設定或不可用，因此相關網路動作會標示為略過，不代表已實際改動網路。', 'Local runtime is in configuration-only analysis: AI completed the recommendation, but Kubernetes/free5GC runtime is not configured or unavailable, so related network actions are marked skipped and do not mean the network was changed.')}
+            </p>
+          )}
+        </section>
+      )}
+
       <section className="rounded-lg border border-slate-200 bg-white p-2.5 text-xs" aria-label={text('本輪調整範圍', 'Change scope for this round')}>
         <div className="flex items-center justify-between gap-2"><p className="font-bold text-slate-800">{text('本輪調整範圍', 'Change scope for this round')}</p><span className="text-[10px] text-slate-500">{successfulActions}/{totalActions} {text('已完成', 'completed')}</span></div>
         <p className="mt-1 text-[10px] leading-relaxed text-slate-500">{text('以下只列出後端實際提供的變更內容；網路總容量固定為 100%，切片只會重新分配既有資源。', 'Only changes reported by the backend are listed below. Total network capacity stays fixed at 100%; slicing only reallocates existing resources.')}</p>
@@ -90,6 +114,7 @@ export function AgentPanel() {
           <DecisionFact label="QoS" value={agentDecision?.intent ? `5QI ${agentDecision.intent.targetSlice.fiveQi}` : text('等待規劃', 'Awaiting plan')} tone="text-green-700" />
           <DecisionFact label={text('資源比例', 'Resource share')} value={text('總量固定 100%，比例依策略重分配', 'Fixed 100% total; shares are reallocated')} tone="text-violet-700" />
         </div>
+        {agentDecision?.actions.length ? <AgentActionSummary actions={agentDecision.actions} locale={locale} /> : null}
       </section>
       {visibleReportSummary && (
         <div className="rounded border border-blue-200 bg-blue-50 p-3 text-xs text-slate-700">
@@ -119,8 +144,9 @@ export function AgentPanel() {
         const heading = locale === 'zh-TW' ? `情境 ${index + 1}（${record.eventType}）` : `Scenario ${index + 1} (${record.eventType})`
         return `${heading}：${buildResearchReport(record.decision, metrics, slices, agentLog, record.eventType, undefined, locale)}`
       })
-      setReportSummary(reports.length > 0 ? reports.join('\n\n') : buildResearchReport(agentDecision, metrics, slices, agentLog, activeEvent, undefined, locale))
+      setReportSummary(reports.length > 0 ? reports.join('\n\n') : buildResearchReport(agentDecision, metrics, slices, agentLog, activeEvent, runtimePrime, locale))
       appendAgentLog('[Report] Summary generated')
+      onReportGenerated?.()
     } finally {
       setReportGenerating(false)
     }
@@ -131,13 +157,13 @@ export function buildPlainSummary(decision: AgentDecision | null | undefined, lo
   if (!decision) return ''
   if (locale === 'en') {
     const event = decision.intent?.eventType ?? 'network'
-    const actions = decision.actions?.length ?? 0
+    const actions = decision.actions?.filter((action) => action.status === 'success').length ?? 0
     const status = decision.verificationSummary?.status ?? 'pending'
     return `AI observed the ${event} traffic event, executed ${actions} network orchestration action(s), and verification is ${status}.`
   }
 
   const eventName = decision.intent?.eventType
-  const actionCount = decision.actions?.length ?? 0
+  const actionCount = decision.actions?.filter((action) => action.status === 'success').length ?? 0
   const status = decision.verificationSummary?.status
   const latencyCheck = decision.verification?.find((check) => check.metric === 'latencyMs')
   const throughputCheck = decision.verification?.find((check) => check.metric === 'throughputMbps')
@@ -184,6 +210,8 @@ function buildResearchReport(
     : undefined
   const successfulActions = decision?.actions?.filter((action) => action.status === 'success').map((action) => action.tool || action.type) ?? []
   const failedActions = decision?.actions?.filter((action) => action.status === 'failed').map((action) => action.tool || action.type) ?? []
+  const skippedActions = decision?.actions?.filter((action) => action.status === 'skipped') ?? []
+  const configurationOnly = hasConfigurationOnlyAction(decision?.actions)
   const observations = decision?.observations?.map((item) => `${item.label}: ${item.value}`).slice(0, 3) ?? []
   const validation = decision?.validationReport
   const runtimeEvidence = runtimePrime?.observedBeforePlanning
@@ -208,9 +236,10 @@ function buildResearchReport(
         : `Pre-plan traffic evidence is not confirmed yet.`,
       `Measured resources: ${resourceLine}. Capacity conclusions use observed NF CPU, PDU sessions, GTP and throughput—not frontend animation.`,
       successfulActions.length ? `Completed control actions: ${unique(successfulActions).join(', ')}.` : `No confirmed control action has completed yet.`,
+      skippedActions.length ? `Skipped actions: ${unique(skippedActions.map((action) => action.api || action.tool || action.type)).join(', ')}. ${configurationOnly ? 'These are configuration-only because the local runtime is unavailable or not configured.' : ''}` : '',
       failedActions.length ? `Failed or degraded actions: ${unique(failedActions).join(', ')}.` : `No blocking action failure was observed.`,
       validation ? `Verification phase ${validation.phase} completed ${validation.steps_completed}; throughput delta ${validation.sla_result.throughput_mbps.delta_from_baseline} Mbps and maximum isolation degradation ${validation.sla_result.isolation_check.max_degradation_percent}%.` : `A complete SLA validation report is not available yet.`,
-    ].join(' ')
+    ].filter(Boolean).join(' ')
   }
 
   return [
@@ -219,6 +248,7 @@ function buildResearchReport(
     runtimeEvidence,
     `資源狀態顯示 ${resourceLine}，因此報告中的容量判斷以實測 NF CPU、PDU session 與 GTP/throughput 指標為準，而非前端情境動畫。`,
     successfulActions.length > 0 ? `控制流程已執行 ${unique(successfulActions).join('、')}，用來串接 subscriber/profile、QoS、traffic influence、UERANSIM 或 SLA 驗證等步驟。` : `目前尚未完成可確認的控制動作，建議先確認 Agent 執行鏈與 free5GC 連線狀態。`,
+    skippedActions.length > 0 ? `略過動作：${unique(skippedActions.map((action) => action.api || action.tool || action.type)).join('、')}；${configurationOnly ? '這些項目屬於地端設定狀態分析，因 runtime 未設定或不可用而未實際套用。' : '請依後端回報原因確認是否需要重試。'}` : '',
     failedActions.length > 0 ? `仍需注意 ${unique(failedActions).join('、')} 出現失敗或降級，這通常代表 WebUI/API profile refresh、NEF tool 或 runtime 驗證有局部不一致。` : `未觀察到阻斷性失敗，後續可著重比較事件前後的 slice isolation 與 SLA 收斂。`,
     validation ? `驗證結果顯示 phase ${validation.phase}、${validation.steps_completed}，throughput delta 為 ${validation.sla_result.throughput_mbps.delta_from_baseline} Mbps，隔離檢查最大退化 ${validation.sla_result.isolation_check.max_degradation_percent}%。` : `目前尚未取得完整 SLA validation report，可先用 console trace 追蹤 planner/executor/verification 三段流程。`,
     recentLogs ? `近期執行脈絡：${recentLogs}` : '',
@@ -243,6 +273,99 @@ function delay(ms: number): Promise<void> {
 export function skippedReason(action: AgentAction): string {
   const result = action.result as { reason?: unknown } | null | undefined
   return typeof result?.reason === 'string' ? result.reason : ''
+}
+
+type DecisionModelFields = AgentDecision & {
+  provider?: unknown
+  model?: unknown
+  aiProvider?: unknown
+  aiModel?: unknown
+}
+
+export function decisionModelLabel(decision: AgentDecision | null | undefined, runtimeStatus?: RuntimeStatus | null): string {
+  const extended = decision as DecisionModelFields | null | undefined
+  const provider = stringValue(runtimeStatus?.ai?.provider)
+    || stringValue(extended?.provider)
+    || stringValue(extended?.aiProvider)
+  const model = stringValue(runtimeStatus?.ai?.model)
+    || stringValue(extended?.model)
+    || stringValue(extended?.aiModel)
+  return [provider, model].filter(Boolean).join(' · ')
+}
+
+export interface ActionDisposition {
+  label: string
+  detail: string
+  tone: string
+}
+
+export function actionDisposition(action: AgentAction, locale: Locale = 'zh-TW'): ActionDisposition {
+  const zh = locale === 'zh-TW'
+  const detail = skippedReason(action) || action.because || action.expectedImpact || ''
+  if (action.status === 'skipped') {
+    const configurationOnly = isConfigurationOnlyReason(detail)
+    return {
+      label: configurationOnly
+        ? (zh ? '設定狀態分析 · 已略過' : 'Configuration-only · skipped')
+        : (zh ? '已略過' : 'Skipped'),
+      detail: detail || (zh ? '後端回報此動作未執行。' : 'The backend reported this action was not executed.'),
+      tone: configurationOnly ? 'border-amber-200 bg-amber-50 text-amber-800' : 'border-slate-200 bg-slate-50 text-slate-600',
+    }
+  }
+  if (action.status === 'success') {
+    return {
+      label: zh ? '已執行' : 'Executed',
+      detail: detail || (zh ? '後端回報此動作已成功。' : 'The backend reported this action succeeded.'),
+      tone: 'border-green-200 bg-green-50 text-green-700',
+    }
+  }
+  if (action.status === 'failed') {
+    return {
+      label: zh ? '失敗' : 'Failed',
+      detail: detail || (zh ? '後端回報此動作失敗。' : 'The backend reported this action failed.'),
+      tone: 'border-red-200 bg-red-50 text-red-700',
+    }
+  }
+  return {
+    label: action.status === 'running' ? (zh ? '執行中' : 'Running') : (zh ? '等待中' : 'Pending'),
+    detail: detail || (zh ? '等待後端回報結果。' : 'Waiting for the backend result.'),
+    tone: 'border-blue-200 bg-blue-50 text-blue-700',
+  }
+}
+
+export function hasConfigurationOnlyAction(actions: AgentAction[] | undefined): boolean {
+  return (actions ?? []).some((action) => action.status === 'skipped' && isConfigurationOnlyReason(skippedReason(action) || action.because || action.expectedImpact || ''))
+}
+
+function isConfigurationOnlyReason(value: string): boolean {
+  return /not[_\s-]?configured|unavailable|offline|missing|no\s+runtime|no\s+kubernetes|no\s+free5gc|無法使用|未設定|離線|不可用/i.test(value)
+}
+
+function stringValue(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+export function isTerminalDecision(decision: AgentDecision | null | undefined, orchestrationStage: string): boolean {
+  if (!decision) return false
+  const stage = orchestrationStage.toLowerCase()
+  const verificationStatus = String(decision.verificationSummary?.status ?? '').toLowerCase()
+  return ['complete', 'degraded', 'failed', 'blocked', 'cancelled'].some((value) => stage.includes(value))
+    || ['passed', 'failed', 'degraded', 'fallback'].includes(verificationStatus)
+    || Boolean(decision.completedAt)
+}
+
+export function shouldShowRoundReport({
+  roundReportReady,
+  trafficObserved,
+  decision,
+  orchestrationStage,
+}: {
+  roundReportReady: boolean
+  trafficObserved: boolean
+  decision: AgentDecision | null | undefined
+  orchestrationStage: string
+}): boolean {
+  return roundReportReady && (trafficObserved || isTerminalDecision(decision, orchestrationStage))
 }
 
 export function isBaselinePreservationCheck(check: { metric: string }): boolean {
@@ -305,6 +428,29 @@ export function buildDecisionReason(
   if (riskLevel === 'critical') reasons.push('critical risk requires priority QoS and capacity protection')
   if (riskLevel === 'high') reasons.push('high risk requires preemptive orchestration')
   return reasons.length > 0 ? reasons.join('; ') : 'no pressure threshold is currently breached'
+}
+
+function AgentActionSummary({ actions, locale }: { actions: AgentAction[]; locale: Locale }) {
+  const { text } = useLocale()
+  return (
+    <div className="mt-2 space-y-1.5" aria-label={text('後端動作結果', 'Backend action results')}>
+      <p className="text-[10px] font-bold uppercase tracking-wide text-slate-600">{text('後端動作結果', 'Backend action results')}</p>
+      {actions.map((action, index) => {
+        const disposition = actionDisposition(action, locale)
+        const name = action.api || action.tool || action.type
+        return (
+          <div key={`${name}-${index}`} className={`rounded border px-2 py-1.5 ${disposition.tone}`}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="break-words text-[10px] font-bold text-slate-800">{name}</p>
+              <span className="rounded border border-current/20 bg-white/70 px-1.5 py-0.5 text-[8px] font-bold">{disposition.label}</span>
+            </div>
+            <p className="mt-1 break-words text-[10px] leading-relaxed">{action.description}</p>
+            {disposition.detail && <p className="mt-1 break-words text-[9px] leading-relaxed opacity-90">{disposition.detail}</p>}
+          </div>
+        )
+      })}
+    </div>
+  )
 }
 
 export type DecisionTimelineStageStatus = 'waiting' | 'active' | 'complete' | 'warning' | 'failed'
@@ -393,6 +539,8 @@ export function buildDecisionTimelineStages({ runtimePrime, decision, orchestrat
   const failedCount = actions.filter((action) => action.status === 'failed').length
   const skippedCount = actions.filter((action) => action.status === 'skipped').length
   const finishedCount = successCount + failedCount + skippedCount
+  const terminalDecision = isTerminalDecision(decision, orchestrationStage)
+  const configurationOnly = hasConfigurationOnlyAction(actions)
   const runningAction = actions.find((action) => action.status === 'running') ?? actions.find((action) => action.status === 'pending')
   const nfApiScope = Array.from(new Set(actions.map((action) => action.api || action.tool || action.type).filter(Boolean))).join(zh ? '、' : ', ')
   const podScope = decision?.validationReport
@@ -419,6 +567,16 @@ export function buildDecisionTimelineStages({ runtimePrime, decision, orchestrat
       status: 'complete',
       summary: zh ? '已確認情境流量真的進入網路，AI 現在才開始判斷，不是預先猜測。' : 'Scenario traffic is now confirmed on the network, so AI can begin analysis from evidence rather than a guess.',
       details: zh ? `bearer／iperf 實測情境：${scenarios}。` : `Measured bearer/iperf scenario: ${scenarios}.`,
+    }
+  } else if (decision && terminalDecision) {
+    intent = {
+      key: 'intent',
+      title: zh ? '理解需求' : 'Understand',
+      status: configurationOnly ? 'warning' : 'complete',
+      summary: configurationOnly
+        ? (zh ? 'AI 已完成本輪設定狀態分析；地端 runtime 沒有可用的真實流量或網路執行證據。' : 'AI completed this configuration-state analysis; the local runtime has no usable live traffic or network-execution evidence.')
+        : (zh ? 'AI 已完成本輪分析；後端已回報終態結果。' : 'AI completed this analysis and the backend reported a terminal result.'),
+      details: compactTimelineText(decision.decision, 280),
     }
   } else if (blocked) {
     const missing = missingScenarios.join(zh ? '、' : ', ') || prime?.eventType || (zh ? '情境' : 'scenario')
@@ -452,6 +610,16 @@ export function buildDecisionTimelineStages({ runtimePrime, decision, orchestrat
     }
   } else if (blocked) {
     plan = { key: 'plan', title: zh ? '規劃切片' : 'Plan slice', status: 'failed', summary: zh ? '因缺少可用流量證據，未產生切片方案。' : 'No slice plan was produced because usable traffic evidence is missing.' }
+  } else if (decision && terminalDecision) {
+    plan = {
+      key: 'plan',
+      title: zh ? '規劃切片' : 'Plan slice',
+      status: configurationOnly ? 'warning' : 'complete',
+      summary: configurationOnly
+        ? (zh ? 'AI 已提供地端設定建議；尚未套用到 Kubernetes 或 free5GC。' : 'AI provided a local configuration recommendation; it has not been applied to Kubernetes or free5GC.')
+        : (zh ? 'AI 已完成本輪建議，等待檢查後端列出的動作結果。' : 'AI completed this recommendation; checking the backend action results next.'),
+      details: compactTimelineText(decision.expectedOutcome || decision.decision, 180),
+    }
   } else if (observed || Boolean(decision?.intent) || stage.includes('plan')) {
     plan = { key: 'plan', title: zh ? '規劃切片' : 'Plan slice', status: 'active', summary: zh ? 'AI 正在比較不同調整方式，找出最能改善體驗、又不傷害其他使用者的方案。' : 'AI is comparing options to improve the affected experience without unnecessarily harming other users.', details: zh ? '比較候選策略、SLA 與固定 100% 容量的重分配方式。' : 'Comparing candidate strategies, SLA targets, and reallocation of fixed 100% capacity.' }
   } else {
@@ -461,16 +629,20 @@ export function buildDecisionTimelineStages({ runtimePrime, decision, orchestrat
   let scope: DecisionTimelineStage
   if (blocked && !decision?.selectedPlan) {
     scope = { key: 'scope', title: zh ? '確認影響範圍' : 'Confirm scope', status: 'warning', summary: zh ? '因為前面的流量證據不足，系統沒有準備任何網路變更。' : 'Because traffic evidence was insufficient, the system did not prepare any network change.', details: zh ? '前置流量證據不足；變更項目 0 項。' : 'Insufficient prerequisite traffic evidence; 0 changes prepared.' }
-  } else if (!decision?.selectedPlan) {
-    scope = { key: 'scope', title: zh ? '確認影響範圍' : 'Confirm scope', status: 'waiting', summary: zh ? '等待方案產生後，確認會動到哪些網路功能與資源。' : 'Waiting for a plan before identifying which network functions and resources would change.' }
-  } else if (actions.length === 0) {
+  } else if (actions.length === 0 && decision?.selectedPlan) {
     scope = { key: 'scope', title: zh ? '確認影響範圍' : 'Confirm scope', status: 'active', summary: zh ? '方案已選好，正在等待後端列出實際會調整的功能與資源。' : 'A plan is selected; waiting for the backend to list the functions and resources that would actually change.', details: zh ? `QoS：${qosScope || '尚未回報'}；資源總量固定 100%。` : `QoS: ${qosScope || 'not reported'}; total capacity stays fixed at 100%.` }
+  } else if (!decision?.selectedPlan && actions.length === 0) {
+    scope = terminalDecision
+      ? { key: 'scope', title: zh ? '確認影響範圍' : 'Confirm scope', status: 'warning', summary: zh ? '後端已回報 AI 結論，但沒有列出可執行的網路變更清單。' : 'The backend returned an AI conclusion but no executable network-change list.', details: zh ? '變更項目 0 項；不宣稱已改動網路。' : '0 changes listed; the UI does not claim the network changed.' }
+      : { key: 'scope', title: zh ? '確認影響範圍' : 'Confirm scope', status: 'waiting', summary: zh ? '等待方案產生後，確認會動到哪些網路功能與資源。' : 'Waiting for a plan before identifying which network functions and resources would change.' }
   } else {
     scope = {
       key: 'scope',
       title: zh ? '確認影響範圍' : 'Confirm scope',
-      status: 'complete',
-      summary: zh ? '已確認這次會調整哪些網路功能與資源，接下來只會執行這份清單中的項目。' : 'The network functions and resources in scope are now identified; only the listed changes proceed to execution.',
+      status: configurationOnly ? 'warning' : 'complete',
+      summary: configurationOnly
+        ? (zh ? '後端列出本輪原本會觸及的項目，但地端 runtime 未就緒，這些項目只作為設定分析範圍。' : 'The backend listed the intended scope, but the local runtime is not ready, so these items are configuration-analysis scope only.')
+        : (zh ? '已確認這次會調整哪些網路功能與資源，接下來只會執行這份清單中的項目。' : 'The network functions and resources in scope are now identified; only the listed changes proceed to execution.'),
       details: zh
         ? `變更 ${actions.length} 項；NF／API：${nfApiScope || '尚未回報'}；Pods：${podScope || '不變或尚未回報'}；QoS：${qosScope || '尚未回報'}；資源總量固定 100%。`
         : `${actions.length} changes; NF/API: ${nfApiScope || 'not reported'}; Pods: ${podScope || 'unchanged or not reported'}; QoS: ${qosScope || 'not reported'}; total capacity stays fixed at 100%.`,
@@ -510,7 +682,9 @@ export function buildDecisionTimelineStages({ runtimePrime, decision, orchestrat
       summary: failedCount > 0
         ? (zh ? '有部分網路調整失敗，這次變更可能不完整，不能直接視為成功。' : 'Some network changes failed, so this round may be incomplete and cannot be treated as successful.')
         : skippedCount === actions.length
-          ? (zh ? '這次沒有任何調整真正執行，網路維持原狀。' : 'No change was actually executed, so the network stayed as it was.')
+          ? configurationOnly
+            ? (zh ? '地端 runtime 未設定或不可用，這次只完成 AI 設定分析，網路維持原狀。' : 'The local runtime is not configured or unavailable, so this round completed AI configuration analysis only and the network stayed unchanged.')
+            : (zh ? '這次沒有任何調整真正執行，網路維持原狀。' : 'No change was actually executed, so the network stayed as it was.')
           : (zh ? '預定的網路調整已完成，接下來要確認使用體驗是否真的改善。' : 'The planned network changes are complete; the next step is confirming whether user experience actually improved.'),
       details: zh
         ? `執行結果：成功 ${successCount}、失敗 ${failedCount}、略過 ${skippedCount}。`

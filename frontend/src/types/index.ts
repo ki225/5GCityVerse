@@ -92,8 +92,19 @@ export interface NetworkMetrics {
   uplinkMbps?: number
   downlinkMbps?: number
   timestamp: number
-  dataSource?: 'prometheus' | 'eks+prometheus' | 'eks' | 'free5gc' | 'free5gc-oam' | 'eks+iperf3' | 'free5gc-oam+iperf3' | 'eks+ueransim-logs' | 'eks+ue-tun-probe' | 'unavailable'
+  dataSource?: 'prometheus' | 'eks+prometheus' | 'eks' | 'kubernetes' | 'free5gc' | 'free5gc-oam' | 'eks+iperf3' | 'kubernetes+iperf3' | 'free5gc-oam+iperf3' | 'eks+ueransim-logs' | 'eks+ue-tun-probe' | 'unavailable'
   evidenceLevel?: string
+  unavailableMetrics?: Array<'upfCpuPercent' | 'gtpPacketsPerSec' | 'latencyMs' | string>
+  scenarioTraffic?: Array<{
+    scenario: string
+    executionId?: string
+    pod?: string
+    bearerReady?: boolean
+    supi?: string | null
+    throughputMbps?: number | null
+    observedAt?: number
+    transport?: string
+  }>
   ueTunProbe?: {
     ready: boolean
     interface?: string
@@ -122,8 +133,8 @@ export interface FlowEdgeState {
   active: boolean
   throughputMbps: number
   uplinkMbps: number
-  downlinkMbps: number
-  latencyMs: number
+  downlinkMbps?: number
+  latencyMs?: number
   packetLossPercent?: number
   upfCongestionPercent?: number
   fiveQi?: number
@@ -149,6 +160,7 @@ export interface NetworkSnapshot {
 export interface Free5gcStatus {
   connected: boolean
   source: string
+  subscriberInventoryStatus?: 'available' | 'unavailable'
   subscriberCount?: number
   eventSubscriberCount?: number
   registeredUeCount?: number
@@ -165,12 +177,30 @@ export interface Free5gcStatus {
   error?: string
 }
 
+export interface RuntimeCapabilityStatus {
+  status?: string
+  configured?: boolean
+  provider?: string
+  model?: string
+  reason?: string
+  detail?: string
+  error?: string
+}
+
+export interface RuntimeStatus {
+  mode?: 'cloud' | 'onprem' | string
+  ai?: RuntimeCapabilityStatus
+  kubernetes?: RuntimeCapabilityStatus
+  free5gc?: RuntimeCapabilityStatus
+  checkedAt?: string
+}
+
 // AI Agent
 export type RiskLevel = 'low' | 'medium' | 'high' | 'critical'
 export type AgentStatus = 'idle' | 'analyzing' | 'executing' | 'done' | 'error'
 
 export interface AgentAction {
-  type: 'nef_pfd' | 'nef_traffic_influence' | 'nef_qos' | 'k8s_hpa' | 'ueransim' | 'iperf3' | 'prometheus' | 'free5gc_subscriber'
+  type: 'nef_pfd' | 'nef_traffic_influence' | 'nef_qos' | 'k8s_hpa' | 'ueransim' | 'iperf3' | 'prometheus' | 'free5gc_subscriber' | 'free5gc_qer'
   tool?: string
   description: string
   api?: string
@@ -270,6 +300,25 @@ export interface RuntimePrimeStatus {
   observedScenarios?: string[]
   missingScenarios?: string[]
   actions?: string[]
+  requestedTrafficProfile?: {
+    rateMbps: number
+    aggregateRateMbps?: number
+    estimatedAggregatePps?: number
+    packetBytes: number
+    parallel?: number
+    durationSeconds?: number
+  }
+  appliedTrafficProfile?: {
+    rateMbps: number
+    aggregateRateMbps?: number
+    estimatedAggregatePps?: number
+    packetBytes: number
+    parallel?: number
+    durationSeconds?: number
+    args?: string[]
+  }
+  localTrafficCapMbps?: number
+  localTrafficCapPps?: number
   reason?: string
   error?: string
   detail?: string

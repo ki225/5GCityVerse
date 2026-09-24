@@ -24,12 +24,28 @@ describe('handleMessage dispatch', () => {
     useAppStore.getState().setSimulating(true)
     handleMessage({
       type: 'event_blocked',
-      payload: { error: 'SLA violation', detail: 'too much load' },
+      payload: {
+        executionId: 'exec-1d',
+        eventType: 'concert',
+        error: 'LOCAL_RUNTIME_FAILED',
+        detail: 'receiver traffic did not remain positive for 35s',
+        runtimePrime: {
+          requestedTrafficProfile: { rateMbps: 80, packetBytes: 1400 },
+          appliedTrafficProfile: { rateMbps: 1, packetBytes: 800 },
+          localTrafficCapMbps: 1,
+        },
+      },
     })
     const state = useAppStore.getState()
     expect(state.orchestrationStage).toBe('blocked')
     expect(state.activeEvent).toBeNull()
     expect(state.isSimulating).toBe(false)
+    expect(state.runtimePrime).toMatchObject({
+      status: 'error',
+      error: 'LOCAL_RUNTIME_FAILED',
+      detail: 'receiver traffic did not remain positive for 35s',
+      localTrafficCapMbps: 1,
+    })
   })
 
   it('free5gc_status updates free5gcStatus and metrics', () => {
