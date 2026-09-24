@@ -63,7 +63,7 @@ def test_expected_profile_unknown_event_raises_key_error() -> None:
 
 
 def test_iot_surge_uses_runtime_executed_value() -> None:
-    """iot_surge's parallel_streams matches config.py's 12 (k8s/iperf3-jobs/iot-surge.yaml
+    """iot_surge's parallel_streams matches config.py's 12 (k8s/base/scenarios/jobs/iot-surge.yaml
     was aligned to this value on 2026-07-05, so no discrepancy remains)."""
     profile = expected_profile("iot_surge")
     assert profile.parallel_streams == 12

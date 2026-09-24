@@ -96,7 +96,7 @@ def test_low_rate_probe_has_proportional_effect_tolerance() -> None:
 def test_evidence_collector_selects_scenario_iperf_deployments() -> None:
     root = Path(__file__).resolve().parents[3]
     scenario_source = (root / "backend/aws-app/scenario_environment.py").read_text(encoding="utf-8")
-    collector_manifest = (root / "k8s/pfcp-evidence-collector.yaml").read_text(encoding="utf-8")
+    collector_manifest = (root / "k8s/base/observability/pfcp-evidence-collector.yaml").read_text(encoding="utf-8")
 
     expected_annotations = '"5gcityverse.io/execution-id": str(execution_id or "")'
     expected_selector = "get deployments -l 5gcityverse.io/execution-id"

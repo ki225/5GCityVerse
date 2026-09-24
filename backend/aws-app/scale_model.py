@@ -13,7 +13,7 @@ Where a source's *text description* disagrees with what actually executes, the
 `discrepancy` field records that in prose and the numeric fields below are set to the
 value that actually executes at runtime.
 
-Note: k8s/iperf3-jobs/iot-surge.yaml previously hardcoded "-P 50", diverging from
+Note: k8s/base/scenarios/jobs/iot-surge.yaml previously hardcoded "-P 50", diverging from
 config.py's "-P 12"; it was aligned to config.py on 2026-07-05 and no discrepancy
 remains.
 """
