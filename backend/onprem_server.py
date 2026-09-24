@@ -1,0 +1,679 @@
+"""Local HTTP/WebSocket adapter for the 5G CityVerse frontend.
+
+This process deliberately does not initialize boto3, EKS, or free5GC clients.
+It reuses the scenario catalog and Gemini adapter while reporting unavailable
+infrastructure as unavailable.  The AWS Lambda entrypoint remains unchanged.
+"""
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from copy import deepcopy
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import sys
+from typing import Any
+from uuid import uuid4
+
+from dotenv import load_dotenv
+from starlette.applications import Starlette
+from starlette.middleware.cors import CORSMiddleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route, WebSocketRoute
+from starlette.websockets import WebSocket, WebSocketDisconnect
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+AWS_APP_DIR = Path(__file__).resolve().parent / "aws-app"
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+if str(AWS_APP_DIR) not in sys.path:
+    sys.path.insert(0, str(AWS_APP_DIR))
+
+# Loading is intentionally confined to this backend process. Values are never
+# returned to clients or logged.
+load_dotenv(PROJECT_ROOT / ".env", override=False)
+
+from backend.adapters.google.gemini import GeminiClient, GeminiError  # noqa: E402
+from backend.local_kubernetes import LocalKubernetesError, LocalKubernetesRuntime, ScenarioRuntimeError  # noqa: E402
+from config import EVENT_CONFIG  # noqa: E402
+
+
+EVENT_DURATION_SECONDS = 180
+TERMINAL_STATUSES = {
+    "AGENT_COMPLETE", "AGENT_DEGRADED", "AGENT_BLOCKED", "AGENT_FAILED",
+    "AGENT_CANCELLED", "SIMULATION_COMPLETE", "SIMULATION_DEGRADED",
+    "SIMULATION_BLOCKED",
+}
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def epoch_millis() -> int:
+    return int(datetime.now(timezone.utc).timestamp() * 1000)
+
+
+def unavailable_metrics() -> dict[str, Any]:
+    return {
+        "upfCpuPercent": 0,
+        "upfPodCount": 0,
+        "amfPodCount": 0,
+        "gtpPacketsPerSec": 0,
+        "pduSessionCount": 0,
+        "latencyMs": 0,
+        "throughputMbps": 0,
+        "timestamp": epoch_millis(),
+        "dataSource": "unavailable",
+        "evidenceLevel": "unavailable",
+        "error": "Local Kubernetes/free5GC runtime is not configured",
+    }
+
+
+def configured_slices() -> list[dict[str, Any]]:
+    return [
+        {"sst": 1, "type": "eMBB", "sd": "000001", "load": 0, "sessions": 0,
+         "trend": "stable", "dataSource": "unavailable", "selectionStage": "configured"},
+        {"sst": 2, "type": "URLLC", "sd": "000002", "load": 0, "sessions": 0,
+         "trend": "stable", "dataSource": "unavailable", "selectionStage": "configured"},
+        {"sst": 3, "type": "mMTC", "sd": "000004", "load": 0, "sessions": 0,
+         "trend": "stable", "dataSource": "unavailable", "selectionStage": "configured"},
+        {"sst": 4, "type": "V2X", "sd": "000005", "load": 0, "sessions": 0,
+         "trend": "stable", "dataSource": "unavailable", "selectionStage": "configured"},
+    ]
+
+
+def unavailable_free5gc_status() -> dict[str, Any]:
+    metrics = unavailable_metrics()
+    slices = configured_slices()
+    return {
+        "connected": False,
+        "status": "not_configured",
+        "source": "on-prem backend",
+        "error": "free5GC/Kubernetes runtime is not configured",
+        "subscribers": [],
+        "eventSubscribers": [],
+        "registeredUes": [],
+        "profiles": [],
+        "metrics": metrics,
+        "slices": slices,
+        "networkSnapshot": {
+            "id": f"unavailable-{epoch_millis()}",
+            "timestamp": metrics["timestamp"],
+            "source": "unavailable",
+            "metrics": metrics,
+            "slices": slices,
+            "edges": [],
+            "evidenceLevel": "unavailable",
+        },
+        "podComponents": [],
+        "checkedAt": utc_now(),
+    }
+
+
+def public_record(record: dict[str, Any]) -> dict[str, Any]:
+    value = deepcopy(record)
+    value.pop("sessionId", None)
+    return value
+
+
+def json_error(status: int, error: str, detail: str) -> JSONResponse:
+    return JSONResponse({"error": error, "detail": detail}, status_code=status)
+
+
+class LocalState:
+    """Small JSON-backed store suitable for one local server process."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.executions: dict[str, dict[str, Any]] = {}
+        self._lock = asyncio.Lock()
+
+    async def load(self) -> None:
+        if not self.path.exists():
+            return
+        try:
+            raw = await asyncio.to_thread(self.path.read_text, encoding="utf-8")
+            body = json.loads(raw)
+            if isinstance(body, dict) and isinstance(body.get("executions"), dict):
+                self.executions = body["executions"]
+                for item in self.executions.values():
+                    if item.get("status") not in TERMINAL_STATUSES:
+                        item.update({
+                            "status": "AGENT_CANCELLED",
+                            "progressStage": "server_restarted",
+                            "detail": "Local server restarted before execution completed",
+                            "completed_at": utc_now(),
+                        })
+        except (OSError, ValueError, TypeError):
+            # A corrupt optional cache must not prevent the local server starting.
+            self.executions = {}
+
+    async def save(self) -> None:
+        async with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            payload = json.dumps({"version": 1, "executions": self.executions}, ensure_ascii=False, indent=2)
+            temporary = self.path.with_suffix(self.path.suffix + ".tmp")
+            await asyncio.to_thread(temporary.write_text, payload, encoding="utf-8")
+            await asyncio.to_thread(os.replace, temporary, self.path)
+
+    async def put(self, execution_id: str, record: dict[str, Any]) -> None:
+        self.executions[execution_id] = record
+        await self.save()
+
+    async def update(self, execution_id: str, patch: dict[str, Any]) -> dict[str, Any] | None:
+        record = self.executions.get(execution_id)
+        if record is None:
+            return None
+        record.update(patch)
+        record["updated_at"] = utc_now()
+        await self.save()
+        return record
+
+    async def clear(self) -> list[dict[str, Any]]:
+        previous = list(self.executions.values())
+        self.executions.clear()
+        await self.save()
+        return previous
+
+    async def clear_session(self, session_id: str) -> list[dict[str, Any]]:
+        previous = [record for record in self.executions.values() if record.get("sessionId") == session_id]
+        self.executions = {
+            execution_id: record for execution_id, record in self.executions.items()
+            if record.get("sessionId") != session_id
+        }
+        await self.save()
+        return previous
+
+
+class OnPremService:
+    def __init__(self, state: LocalState, runtime: Any | None = None) -> None:
+        self.state = state
+        enabled = os.environ.get("CITYVERSE_LOCAL_KUBERNETES_ENABLED", "false").lower() in {"1", "true", "yes"}
+        self.kubernetes = runtime or LocalKubernetesRuntime(PROJECT_ROOT, enabled=enabled)
+        self.websockets: dict[WebSocket, str] = {}
+        self.tasks: set[asyncio.Task[Any]] = set()
+        self.traffic_rendered: dict[str, asyncio.Event] = {}
+        self.resets: dict[str, dict[str, Any]] = {}
+
+    def runtime_status(self) -> dict[str, Any]:
+        api_key = os.environ.get("GOOGLE_AI_STUDIO_API_KEY") or os.environ.get("GEMINI_API_KEY")
+        snapshot = self.kubernetes.snapshot()
+        kubernetes = snapshot["runtime"]
+        free5gc = snapshot["free5gc"]
+        return {
+            "mode": "onprem",
+            "status": "ready" if kubernetes.get("status") == "ready" and free5gc.get("connected") else "degraded",
+            "ai": {
+                "provider": "gemini",
+                "model": os.environ.get("GEMINI_MODEL", "gemini-3.6-flash"),
+                "configured": bool(api_key),
+                "status": "configured" if api_key else "not_configured",
+            },
+            "kubernetes": kubernetes,
+            "free5gc": {
+                "configured": bool(kubernetes.get("configured")),
+                "status": free5gc.get("status"),
+                "detail": free5gc.get("error") or kubernetes.get("detail"),
+            },
+            "persistence": {"type": "json", "path": str(self.state.path)},
+        }
+
+    async def snapshot(self, *, force: bool = False) -> dict[str, Any]:
+        return await asyncio.to_thread(self.kubernetes.snapshot, force=force)
+
+    async def broadcast(self, message: dict[str, Any], session_id: str = "") -> None:
+        stale: list[WebSocket] = []
+        for socket, socket_session in list(self.websockets.items()):
+            if session_id and socket_session and socket_session != session_id:
+                continue
+            try:
+                await socket.send_json(message)
+            except (RuntimeError, WebSocketDisconnect):
+                stale.append(socket)
+        for socket in stale:
+            self.websockets.pop(socket, None)
+
+    async def reset_session(self, reset_id: str, session_id: str) -> None:
+        reset = self.resets[reset_id]
+        reset.update({"status": "running", "progressStage": "cleanup", "progressPercent": 10})
+        records = [record for record in self.state.executions.values() if record.get("sessionId") == session_id]
+        try:
+            for index, record in enumerate(records):
+                execution_id = str(record.get("executionId") or "")
+                if execution_id:
+                    await asyncio.to_thread(self.kubernetes.cleanup_execution, execution_id)
+                reset["progressPercent"] = 10 + int(80 * (index + 1) / max(1, len(records)))
+            previous = await self.state.clear_session(session_id)
+            for record in previous:
+                self.traffic_rendered.pop(str(record.get("executionId") or ""), None)
+                await self.broadcast({
+                    "type": "event_reset",
+                    "payload": {"executionId": record.get("executionId"), "eventType": record.get("eventType"), "status": "AGENT_CANCELLED", "reason": "session reset"},
+                }, session_id)
+            reset.update({"status": "success", "progressStage": "complete", "progressPercent": 100, "message": f"Cleaned {len(previous)} execution(s) owned by this browser session"})
+        except LocalKubernetesError as exc:
+            reset.update({"status": "failed", "progressStage": "failed", "progressPercent": 100, "message": "Local scenario cleanup failed", "error": str(exc)})
+
+    async def create_execution(
+        self, event_type: str, event_scale: int, city_residents: int,
+        locale: str, session_id: str, slice_strategy: str,
+    ) -> dict[str, Any]:
+        execution_id = str(uuid4())
+        now = utc_now()
+        snapshot = await self.snapshot()
+        runtime_ready = bool(snapshot["free5gc"].get("connected"))
+        runtime_prime = {
+            "executionId": execution_id,
+            "eventType": event_type,
+            "status": "queued" if runtime_ready else "blocked",
+            "startedAt": now,
+            "observedBeforePlanning": False,
+            "awaitingTrafficRenderAck": False,
+            "expectedScenarios": [event_type],
+            "observedScenarios": [],
+            "missingScenarios": [event_type],
+            "actions": [],
+            "reason": None if runtime_ready else snapshot["runtime"].get("detail"),
+            "detail": "Queued for live on-prem scenario creation" if runtime_ready else "Local free5GC is unavailable",
+        }
+        record = {
+            "executionId": execution_id,
+            "eventType": event_type,
+            "eventScale": event_scale,
+            "cityResidents": city_residents,
+            "sliceStrategy": slice_strategy,
+            "locale": locale,
+            "sessionId": session_id,
+            "status": "AGENT_QUEUED",
+            "progressStage": "queued",
+            "runtimePrime": runtime_prime,
+            "awaitingTrafficRenderAck": False,
+            "free5gc": snapshot["free5gc"],
+            "runtime": self.runtime_status(),
+            "created_at": now,
+            "updated_at": now,
+        }
+        await self.state.put(execution_id, record)
+        task = asyncio.create_task(self.run_workflow(execution_id))
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        return record
+
+    async def run_workflow(self, execution_id: str) -> None:
+        record = self.state.executions.get(execution_id)
+        if not record:
+            return
+        session_id = str(record.get("sessionId") or "")
+        await self.state.update(execution_id, {"status": "AGENT_RUNNING", "progressStage": "runtime_priming"})
+        await self.broadcast({
+            "type": "event_started",
+            "payload": {"executionId": execution_id, "eventType": record["eventType"], "status": "AGENT_RUNNING"},
+        }, session_id)
+        try:
+            cfg = EVENT_CONFIG[record["eventType"]]
+            live = await asyncio.to_thread(
+                self.kubernetes.start_scenario,
+                record["eventType"], cfg, execution_id,
+            )
+            snapshot = live["snapshot"]
+            started_ms = epoch_millis()
+            runtime_prime = {
+                "executionId": execution_id,
+                "eventType": record["eventType"],
+                "status": "success",
+                "startedAt": record["created_at"],
+                "trafficStartedEpochMillis": started_ms,
+                "trafficEndsEpochMillis": started_ms + EVENT_DURATION_SECONDS * 1000,
+                "observedBeforePlanning": True,
+                "awaitingTrafficRenderAck": True,
+                "expectedScenarios": [record["eventType"]],
+                "observedScenarios": [record["eventType"]],
+                "missingScenarios": [],
+                "actions": live["actions"],
+                "detail": f"Verified bearer traffic at {live['throughputMbps']} Mbps",
+                "requestedTrafficProfile": live["requestedTrafficProfile"],
+                "appliedTrafficProfile": live["appliedTrafficProfile"],
+                "localTrafficCapMbps": live["localTrafficCapMbps"],
+                "localTrafficCapPps": live["localTrafficCapPps"],
+            }
+            await self.state.update(execution_id, {
+                "progressStage": "traffic_observed",
+                "runtimePrime": runtime_prime,
+                "awaitingTrafficRenderAck": True,
+                "free5gc": snapshot["free5gc"],
+            })
+            await self.broadcast({"type": "metrics_update", "payload": snapshot["metrics"]}, session_id)
+            render_event = self.traffic_rendered.setdefault(execution_id, asyncio.Event())
+            try:
+                await asyncio.wait_for(render_event.wait(), timeout=90)
+            except asyncio.TimeoutError as exc:
+                raise LocalKubernetesError("frontend did not acknowledge rendering measured traffic within 90s") from exc
+            await self.state.update(execution_id, {"progressStage": "planning", "awaitingTrafficRenderAck": False})
+            client = GeminiClient.from_env()
+            prompt = self.build_prompt(record)
+            generated = await asyncio.to_thread(client.generate_text, prompt, self.system_instruction(record["locale"]))
+            decision = self.build_decision(record, generated, client.model, live)
+            finished = utc_now()
+            updated = await self.state.update(execution_id, {
+                "status": "AGENT_COMPLETE",
+                "progressStage": "complete",
+                "agentDecision": decision,
+                "ai": {"provider": "gemini", "model": client.model, "status": "success", "generatedAt": finished},
+                "detail": "Live on-prem bearer traffic was created and verified; QER changes remain proposed",
+                "completed_at": finished,
+            })
+            if updated:
+                await self.broadcast({"type": "agent_decision", "payload": decision}, session_id)
+        except (GeminiError, LocalKubernetesError) as exc:
+            finished = utc_now()
+            detail = str(exc)
+            runtime_prime = record.get("runtimePrime") or {}
+            if isinstance(exc, ScenarioRuntimeError):
+                runtime_prime = {
+                    **runtime_prime,
+                    **exc.evidence,
+                    "status": "traffic_not_observed",
+                    "reason": detail,
+                    "detail": detail,
+                    "missingScenarios": [record["eventType"]],
+                }
+            await self.state.update(execution_id, {
+                "status": "AGENT_FAILED" if isinstance(exc, GeminiError) else "AGENT_BLOCKED",
+                "progressStage": "ai_failed" if isinstance(exc, GeminiError) else "runtime_blocked",
+                "error": "AI_GENERATION_FAILED" if isinstance(exc, GeminiError) else "LOCAL_RUNTIME_FAILED",
+                "detail": detail,
+                "runtimePrime": runtime_prime,
+                "ai": {"provider": "gemini", "status": "failed", "error": detail} if isinstance(exc, GeminiError) else {"provider": "gemini", "status": "not_started"},
+                "completed_at": finished,
+            })
+            await self.broadcast({
+                "type": "event_blocked",
+                "payload": {"executionId": execution_id, "error": "AI_GENERATION_FAILED" if isinstance(exc, GeminiError) else "LOCAL_RUNTIME_FAILED", "detail": detail, "runtimePrime": runtime_prime},
+            }, session_id)
+
+    @staticmethod
+    def system_instruction(locale: str) -> str:
+        language = "Traditional Chinese (Taiwan)" if locale == "zh-TW" else "English"
+        return (
+            "You are a careful 5G network slicing planner. Write in " + language + ". "
+            "The supplied runtime facts are authoritative observations from a local Kubernetes/free5GC lab. "
+            "Describe verified bearer traffic as observed, but never claim a QER or policy was applied. "
+            "Label network policy changes as proposed. Keep the answer under 180 words. "
+            "Return plain text, not JSON or Markdown."
+        )
+
+    @staticmethod
+    def build_prompt(record: dict[str, Any]) -> str:
+        cfg = EVENT_CONFIG[record["eventType"]]
+        facts = {
+            "scenario": record["eventType"],
+            "eventScale": record["eventScale"],
+            "cityResidents": record["cityResidents"],
+            "sliceStrategy": record["sliceStrategy"],
+            "configuredSlice": {"type": str(cfg.slice_type), "sst": cfg.slice_sst, "sd": cfg.slice_sd},
+            "configuredPolicy": {"fiveQi": cfg.five_qi, "dnn": cfg.dnn, "trafficProfile": cfg.traffic_profile},
+            "evidence": record.get("runtimePrime") or {},
+        }
+        return "Recommend a safe handling plan for this scenario. Facts:\n" + json.dumps(facts, ensure_ascii=False)
+
+    @staticmethod
+    def build_decision(record: dict[str, Any], generated: str, model: str, live: dict[str, Any]) -> dict[str, Any]:
+        cfg = EVENT_CONFIG[record["eventType"]]
+        now = utc_now()
+        slice_name = str(cfg.slice_type)
+        throughput = float(live.get("throughputMbps") or 0)
+        requested_profile = live.get("requestedTrafficProfile") or {}
+        applied_profile = live.get("appliedTrafficProfile") or {}
+        requested_mbps = float(requested_profile.get("aggregateRateMbps", requested_profile.get("rateMbps")) or 0)
+        applied_mbps = float(applied_profile.get("aggregateRateMbps", applied_profile.get("rateMbps")) or 0)
+        packet_bytes = int(applied_profile.get("packetBytes") or 0)
+        return {
+            "executionId": record["executionId"],
+            "agentName": f"Gemini Planner ({model})",
+            "riskLevel": str(cfg.risk),
+            "decision": generated.strip(),
+            "observations": [
+                {"label": "Scenario intent", "value": f"{record['eventType']} -> {slice_name} SST={cfg.slice_sst} 5QI={cfg.five_qi}", "severity": str(cfg.risk), "source": "event_config"},
+                {"label": "Runtime evidence", "value": f"PDU session and {throughput} Mbps UE-TUN traffic verified", "severity": "low", "source": "local-kubernetes"},
+                {"label": "Local workload cap", "value": f"Requested aggregate {requested_mbps:g} Mbps; generated aggregate {applied_mbps:g} Mbps with {packet_bytes}-byte packets", "severity": "medium", "source": "onprem-safety-cap"},
+            ],
+            "hypotheses": ["A QER adjustment may improve the measured scenario, but remains proposed until an actuator confirms it."],
+            "selectedPlan": {
+                "name": "Gemini configuration recommendation",
+                "rationale": generated.strip(),
+                "expectedImpact": "Preserve the verified bearer while reviewing the proposed policy",
+                "status": "verified",
+            },
+            "rejectedPlans": [],
+            "actions": [
+                {"type": "ueransim", "description": f"Started {record['eventType']} UE with local capped aggregate traffic ({applied_mbps:g} Mbps, {packet_bytes} bytes; requested aggregate {requested_mbps:g} Mbps)", "api": "local kubectl", "status": "success", "httpStatus": 200, "because": "Execution-owned resources passed readback and sustained receiver verification", "expectedImpact": "Bounded local scenario traffic", "verificationMetric": f"{throughput} Mbps at destination receiver"},
+                {"type": "free5gc_qer", "description": f"Proposed {slice_name} policy for {record['eventType']}", "api": "QER actuator", "status": "skipped", "httpStatus": 0, "because": "No actuator confirmation was produced", "expectedImpact": "Not applied", "verificationMetric": "unavailable"},
+            ],
+            "verification": [
+                {"metric": "UE bearer throughput", "before": 0, "target": "> 0 Mbps", "actual": throughput, "status": "passed", "passCondition": "PDU session log and UE-TUN iperf3 sample"},
+                {"metric": "Requested scenario throughput", "before": 0, "target": requested_mbps, "actual": throughput, "status": "passed" if throughput >= requested_mbps else "failed", "passCondition": "Destination receiver throughput meets the original requested profile", "detail": f"Local generator was capped at {applied_mbps:g} Mbps"},
+            ],
+            "verificationSummary": {"status": "degraded", "passed": 1, "failed": 1 if throughput < requested_mbps else 0, "pending": 1, "detail": "Sustained bearer verified under the local workload cap; original requested throughput was not exercised and QER remains unverified"},
+            "expectedOutcome": "Bounded local bearer verified; original requested load and proposed policy remain unverified",
+            "startedAt": record["created_at"],
+            "completedAt": now,
+            "evidenceLevel": "live_bearer",
+            "aiProvider": "gemini",
+            "aiModel": model,
+        }
+
+
+state_path = Path(os.environ.get("CITYVERSE_LOCAL_STATE_FILE", PROJECT_ROOT / ".tmp" / "cityverse-onprem-state.json"))
+state = LocalState(state_path)
+service = OnPremService(state)
+
+
+def request_session_id(request: Request) -> str:
+    return (
+        request.headers.get("x-cityverse-session-id")
+        or request.headers.get("x-session-id")
+        or "local-session"
+    )[:256]
+
+
+async def health(_request: Request) -> JSONResponse:
+    runtime = await asyncio.to_thread(service.runtime_status)
+    return JSONResponse({"ok": runtime.get("status") == "ready", **runtime})
+
+
+async def runtime_status(_request: Request) -> JSONResponse:
+    return JSONResponse(await asyncio.to_thread(service.runtime_status))
+
+
+async def trigger(request: Request) -> JSONResponse:
+    try:
+        body = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return json_error(400, "INVALID_REQUEST", "Request body must be valid JSON")
+    if not isinstance(body, dict):
+        return json_error(400, "INVALID_REQUEST", "Request body must be a JSON object")
+    raw_scenarios = body.get("scenarios")
+    scenarios = raw_scenarios if isinstance(raw_scenarios, list) else [body]
+    if not scenarios:
+        return json_error(400, "INVALID_REQUEST", "At least one scenario is required")
+    if len(scenarios) > len(EVENT_CONFIG):
+        return json_error(400, "INVALID_REQUEST", f"At most {len(EVENT_CONFIG)} scenarios are supported")
+    normalized: list[tuple[str, int]] = []
+    for item in scenarios:
+        if not isinstance(item, dict):
+            return json_error(400, "INVALID_REQUEST", "Each scenario must be an object")
+        event_type = str(item.get("event_type") or "")
+        if event_type not in EVENT_CONFIG:
+            return json_error(400, "INVALID_REQUEST", f"Unknown event_type: {event_type or '(missing)'}")
+        try:
+            event_scale = int(item.get("event_scale", 1))
+        except (TypeError, ValueError):
+            return json_error(400, "INVALID_REQUEST", "event_scale must be an integer")
+        if event_scale < 1:
+            return json_error(400, "INVALID_REQUEST", "event_scale must be at least 1")
+        normalized.append((event_type, event_scale))
+    try:
+        city_residents = int(body.get("city_residents", 1))
+    except (TypeError, ValueError):
+        return json_error(400, "INVALID_REQUEST", "city_residents must be an integer")
+    if city_residents < 1:
+        return json_error(400, "INVALID_REQUEST", "city_residents must be at least 1")
+    session_id = request_session_id(request)
+    locale = str(body.get("locale") or "en")
+    slice_strategy = str(body.get("slice_strategy") or "none")
+    records = [
+        await service.create_execution(event_type, event_scale, city_residents, locale, session_id, slice_strategy)
+        for event_type, event_scale in normalized
+    ]
+    batch_id = records[0]["executionId"] if len(records) == 1 else str(uuid4())
+    payload = {
+        "executionId": batch_id,
+        "executionIds": [record["executionId"] for record in records],
+        "events": [
+            {"executionId": record["executionId"], "eventType": record["eventType"],
+             "eventScale": record["eventScale"], "eventDurationSeconds": EVENT_DURATION_SECONDS}
+            for record in records
+        ],
+        "status": "AGENT_QUEUED",
+        "mode": "onprem",
+    }
+    return JSONResponse(payload, status_code=202)
+
+
+async def execution_status(request: Request) -> JSONResponse:
+    execution_id = request.path_params["execution_id"]
+    record = service.state.executions.get(execution_id)
+    if not record or record.get("sessionId") != request_session_id(request):
+        return json_error(404, "NOT_FOUND", "Execution not found in this browser session")
+    return JSONResponse(public_record(record))
+
+
+async def traffic_rendered(request: Request) -> JSONResponse:
+    execution_id = request.path_params["execution_id"]
+    record = service.state.executions.get(execution_id)
+    if not record or record.get("sessionId") != request_session_id(request):
+        return json_error(404, "NOT_FOUND", "Execution not found in this browser session")
+    if not record.get("runtimePrime", {}).get("observedBeforePlanning"):
+        return json_error(409, "TRAFFIC_NOT_READY", "No measured local bearer traffic is available")
+    edges = (((record.get("free5gc") or {}).get("networkSnapshot") or {}).get("edges") or [])
+    measured = [edge for edge in edges if edge.get("active") and edge.get("plane") != "control" and float(edge.get("throughputMbps") or 0) > 0]
+    if not measured:
+        return json_error(409, "TRAFFIC_NOT_READY", "No measured bearer edge is available")
+    await service.state.update(execution_id, {"awaitingTrafficRenderAck": False, "progressStage": "traffic_rendered"})
+    service.traffic_rendered.setdefault(execution_id, asyncio.Event()).set()
+    return JSONResponse({"executionId": execution_id, "trafficRenderedAt": utc_now(), "measuredEdgeCount": len(measured)})
+
+
+async def reset(request: Request) -> JSONResponse:
+    session_id = request_session_id(request)
+    reset_id = str(uuid4())
+    service.resets[reset_id] = {
+        "resetId": reset_id, "sessionId": session_id, "status": "queued",
+        "progressStage": "queued", "progressPercent": 0, "message": "Local scenario cleanup queued",
+    }
+    task = asyncio.create_task(service.reset_session(reset_id, session_id))
+    service.tasks.add(task)
+    task.add_done_callback(service.tasks.discard)
+    return JSONResponse({
+        "resetId": reset_id, "status": "queued", "progressStage": "queued",
+        "progressPercent": 0, "message": "Local scenario cleanup queued",
+        "statusUrl": f"/events/reset/{reset_id}",
+    }, status_code=202)
+
+
+async def reset_status(request: Request) -> JSONResponse:
+    reset_id = request.path_params["reset_id"]
+    reset_record = service.resets.get(reset_id)
+    if not reset_record or reset_record.get("sessionId") != request_session_id(request):
+        return json_error(404, "NOT_FOUND", "Reset job not found in this browser session")
+    return JSONResponse({key: value for key, value in reset_record.items() if key != "sessionId"})
+
+
+async def slices(_request: Request) -> JSONResponse:
+    return JSONResponse((await service.snapshot())["slices"])
+
+
+async def metrics(_request: Request) -> JSONResponse:
+    return JSONResponse((await service.snapshot())["metrics"])
+
+
+async def free5gc(_request: Request) -> JSONResponse:
+    return JSONResponse((await service.snapshot())["free5gc"])
+
+
+async def websocket_endpoint(websocket: WebSocket) -> None:
+    session_id = websocket.query_params.get("sessionId", "")[:256]
+    await websocket.accept()
+    service.websockets[websocket] = session_id
+    try:
+        await websocket.send_json({"type": "runtime_status", "payload": await asyncio.to_thread(service.runtime_status)})
+        while True:
+            # API Gateway clients can send keepalive messages; accept and ignore them.
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        pass
+    finally:
+        service.websockets.pop(websocket, None)
+
+
+@asynccontextmanager
+async def lifespan(_app: Starlette):
+    await service.state.load()
+    yield
+    for task in list(service.tasks):
+        task.cancel()
+    if service.tasks:
+        await asyncio.gather(*service.tasks, return_exceptions=True)
+
+
+routes = [
+    Route("/health", health, methods=["GET"]),
+    Route("/api/runtime/status", runtime_status, methods=["GET"]),
+    Route("/api/scenario/trigger", trigger, methods=["POST"]),
+    Route("/events/trigger", trigger, methods=["POST"]),
+    Route("/events/status/{execution_id:str}/traffic-rendered", traffic_rendered, methods=["POST"]),
+    Route("/events/status/{execution_id:str}", execution_status, methods=["GET"]),
+    Route("/events/reset", reset, methods=["POST"]),
+    Route("/events/reset/{reset_id:str}", reset_status, methods=["GET"]),
+    Route("/network/slices", slices, methods=["GET"]),
+    Route("/metrics/current", metrics, methods=["GET"]),
+    Route("/free5gc/status", free5gc, methods=["GET"]),
+    WebSocketRoute("/ws", websocket_endpoint),
+]
+
+app = Starlette(debug=False, routes=routes, lifespan=lifespan)
+origins = [item.strip() for item in os.environ.get(
+    "CITYVERSE_CORS_ORIGINS",
+    "http://localhost:5173,http://127.0.0.1:5173",
+).split(",") if item.strip()]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=[
+        "Authorization",
+        "Content-Type",
+        "X-CityVerse-Session-Id",
+        "X-Session-Id",
+    ],
+)
+
+
+def main() -> None:
+    try:
+        import uvicorn
+    except ImportError:
+        raise SystemExit("uvicorn is required; install backend/requirements-onprem.txt") from None
+    host = os.environ.get("CITYVERSE_HOST", "127.0.0.1")
+    port = int(os.environ.get("CITYVERSE_PORT", "8000"))
+    uvicorn.run(app, host=host, port=port, log_level="info")
+
+
+if __name__ == "__main__":
+    main()

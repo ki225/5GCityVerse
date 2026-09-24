@@ -1,0 +1,19 @@
+# On-prem default pinned to the RLS monotonic-clock build.
+# The renderer may override it only with an explicit repository@sha256:<digest>.
+# Build source: k8s/images/ueransim/Dockerfile.
+gnb:
+  image:
+    name: localhost:5002/5gcityverse/ueransim@sha256
+    tag: bc06482c511ea041da1798c52ceba05f3722484cce652f7a2302d9e560dc0556
+  nodeSelector:
+    kubernetes.io/os: linux
+  affinity: null
+  tolerations: []
+ue:
+  image:
+    name: localhost:5002/5gcityverse/ueransim@sha256
+    tag: bc06482c511ea041da1798c52ceba05f3722484cce652f7a2302d9e560dc0556
+  nodeSelector:
+    kubernetes.io/os: linux
+  affinity: null
+  tolerations: []

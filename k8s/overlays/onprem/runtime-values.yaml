@@ -1,0 +1,3 @@
+gtp5gNodeSelector:
+  kubernetes.io/os: linux
+  5gcityverse.io/gtp5g: 'true'
