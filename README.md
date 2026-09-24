@@ -95,6 +95,27 @@ All tools are Lambda functions running inside the VPC, calling **free5GC NEF** d
 
 ---
 
+## EKS / Kubernetes Configuration
+
+Generate 5G runtime configuration with `python3 scripts/render-cluster-config.py --platform eks|onprem --output <new-directory>`.
+The `onprem` profile (`k8s` / `on-prem` aliases) requires `--smf-image` and `--ueransim-image` with custom image digests reachable by your nodes.
+Add `--include-assets` for resolved scenario and observability manifests. See [the Kubernetes layout](k8s/README.md) for shared base and platform overlays.
+See [configuration scope and usage](docs/k8s-eks-configuration.md) for the EKS inventory, Kubernetes prerequisites, and Helm commands.
+The generator writes configuration only. The AWS application backend and the deployment scripts below remain AWS/EKS-specific.
+
+## On-prem Local App
+
+For Windows browser validation against the on-prem backend/frontend, use the PowerShell launcher in `scripts/onprem/`.
+It reads root `.env`, injects `GOOGLE_AI_STUDIO_API_KEY` only into the backend process, and starts the frontend with local Vite endpoint variables:
+
+```powershell
+.\scripts\onprem\Start-OnPrem.ps1 -PreflightOnly
+.\scripts\onprem\Start-OnPrem.ps1
+.\scripts\onprem\Stop-OnPrem.ps1
+```
+
+See [on-prem deployment](docs/deployment-onprem.md) for the Kubernetes runtime steps and local app limitations.
+
 ## Cloud Deployment
 
 All runtime functionality is deployed to AWS through Terraform, EKS, Lambda, API Gateway, S3, and CloudFront. The repository no longer includes a local backend or local frontend proxy path.
