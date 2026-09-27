@@ -1,0 +1,19 @@
+schema: spec-driven
+
+context: |
+  專案為 5GCityVerse，包含 React 前端、Python on-prem backend、Kubernetes 部署資產、
+  free5GC 核心網與 UERANSIM RAN/UE。此專案同時存在 on-prem 與 EKS runtime；任何
+  on-prem change 都必須保持 EKS 與雲端 adapter 的行為不變。
+  On-prem 的目標平台是 kubeadm 多節點 Linux Kubernetes，使用 Multus、SCTP、gtp5g
+  與真實 PDU Session。規格中的成功不得由 backend 合成計數或流量。
+
+rules:
+  proposal:
+    - 明確標示 breaking changes、rollback 與不在範圍內的雲端元件。
+  specs:
+    - 每項 requirement 使用 SHALL 或 MUST，且至少包含一個可驗證 scenario。
+    - 將真實核網證據與 backend 衍生或合成資料明確區分。
+  design:
+    - 跨元件流程必須描述失敗處理、資料來源與遷移順序。
+  tasks:
+    - 每項工作都必須附帶測試、命令或可觀測的驗收結果。
