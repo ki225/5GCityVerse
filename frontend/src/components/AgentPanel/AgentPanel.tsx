@@ -89,9 +89,9 @@ export function AgentPanel({ onReportGenerated }: { onReportGenerated?: () => vo
       </section>
 
       {agentDecision?.decision && (
-        <section className="rounded-lg border border-blue-200 bg-blue-50 p-2.5 text-xs" aria-label={text('Gemini 建議全文', 'Full Gemini recommendation')}>
+        <section className="rounded-lg border border-blue-200 bg-blue-50 p-2.5 text-xs" aria-label={text('OpenAI 建議全文', 'Full OpenAI recommendation')}>
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="font-bold text-blue-800">{text('Gemini 建議全文', 'Full Gemini recommendation')}</p>
+            <p className="font-bold text-blue-800">{text('OpenAI 建議全文', 'Full OpenAI recommendation')}</p>
             {modelLabel && <span className="rounded border border-blue-200 bg-white px-1.5 py-0.5 text-[9px] font-bold text-blue-700">{modelLabel}</span>}
           </div>
           <p className="mt-1 whitespace-pre-line break-words rounded border border-blue-100 bg-white/80 px-2 py-1.5 leading-relaxed text-slate-700">

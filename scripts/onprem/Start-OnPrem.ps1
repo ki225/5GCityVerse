@@ -314,11 +314,11 @@ try {
         }
     }
     $missing = @()
-    if (-not $envValues.Contains("GOOGLE_AI_STUDIO_API_KEY") -or [string]::IsNullOrWhiteSpace([string]$envValues["GOOGLE_AI_STUDIO_API_KEY"])) {
-        $missing += "GOOGLE_AI_STUDIO_API_KEY"
+    if (-not $envValues.Contains("OPENAI_API_KEY") -or [string]::IsNullOrWhiteSpace([string]$envValues["OPENAI_API_KEY"])) {
+        $missing += "OPENAI_API_KEY"
     }
-    if (-not $envValues.Contains("GEMINI_MODEL") -or [string]::IsNullOrWhiteSpace([string]$envValues["GEMINI_MODEL"])) {
-        $envValues["GEMINI_MODEL"] = "gemini-3.6-flash"
+    if (-not $envValues.Contains("OPENAI_MODEL") -or [string]::IsNullOrWhiteSpace([string]$envValues["OPENAI_MODEL"])) {
+        $envValues["OPENAI_MODEL"] = "gpt-6-luna"
     }
     if (-not $BackendCommand) {
         if ($envValues.Contains("ONPREM_BACKEND_COMMAND") -and -not [string]::IsNullOrWhiteSpace([string]$envValues["ONPREM_BACKEND_COMMAND"])) {
@@ -339,7 +339,7 @@ try {
 
     $preflight = [ordered]@{
         envFile = $resolvedEnvFile
-        requiredSecretNames = @("GOOGLE_AI_STUDIO_API_KEY")
+        requiredSecretNames = @("OPENAI_API_KEY")
         missingSecretNames = $missing
         backendUrl = "http://${BackendHost}:${BackendPort}"
         backendHealthUrl = "http://${BackendHost}:${BackendPort}/health"
@@ -358,7 +358,7 @@ try {
         Write-Host ("Missing required secret names: " + ($preflight.missingSecretNames -join ", "))
     }
     else {
-        Write-Host "Required backend secret names present: GOOGLE_AI_STUDIO_API_KEY"
+        Write-Host "Required backend secret names present: OPENAI_API_KEY"
     }
     Write-Host ("Backend:  " + $preflight.backendUrl)
     Write-Host ("Frontend: " + $preflight.frontendUrl)
@@ -409,7 +409,7 @@ try {
     }
 
     $managedNames = @([string[]]$envValues.Keys) + @(
-        "GEMINI_API_KEY",
+        "OPENAI_API_KEY",
         "CITYVERSE_HOST",
         "CITYVERSE_PORT",
         "CITYVERSE_CORS_ORIGINS",
@@ -443,7 +443,6 @@ try {
         foreach ($key in $envValues.Keys) {
             $backendEnv[$key] = $envValues[$key]
         }
-        $backendEnv["GEMINI_API_KEY"] = $envValues["GOOGLE_AI_STUDIO_API_KEY"]
         $backendEnv["CITYVERSE_HOST"] = $BackendHost
         $backendEnv["CITYVERSE_PORT"] = $BackendPort
         $backendEnv["CITYVERSE_CORS_ORIGINS"] = "http://localhost:${FrontendPort},http://${FrontendHost}:${FrontendPort}"

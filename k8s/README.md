@@ -2,9 +2,9 @@
 
 此目錄包含 free5GC、UERANSIM、四個切片 UPF，以及教學情境與觀測資產。
 `eks` / `onprem` 是配置版本；`k8s` 與 `on-prem` 是 `onprem` 的 CLI 相容別名。
-這裡不包含已完成的地端 AWS backend 替代服務，也不建立 Kubernetes 叢集。
-地端 AI 使用 Google AI Studio 的 Gemini API；獨立 adapter 位於 `backend/adapters/google/`，
-環境範例為 `overlays/onprem/ai.env.example`。尚未接入地端 backend / agent loop。
+這裡不建立 Kubernetes 叢集；地端 HTTP/WebSocket backend 位於 `backend/onprem_server.py`。
+地端 AI 使用 OpenAI Responses API；獨立 adapter 位於 `backend/adapters/openai/`，
+環境範例為 `overlays/onprem/ai.env.example`，並已接入地端 backend 的場景工作流程。
 
 ```text
 k8s/
@@ -72,7 +72,7 @@ python3 scripts/render-cluster-config.py --platform onprem \
 
 地端關閉 chart Multus；節點必須先準備 gtp5g / SCTP / TUN。
 MongoDB persistence 維持原設定 `false`，重建可能遺失 subscriber 資料。
-映像、chart、建置套件與原始碼可使用內部鏡像；Gemini 推論仍需連線 Google API，不能完全斷網。
+映像、chart、建置套件與原始碼可使用內部鏡像；OpenAI 推論仍需連線 `api.openai.com`，不能完全斷網。
 
 ## 驗證
 

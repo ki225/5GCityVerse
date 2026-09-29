@@ -106,7 +106,7 @@ The generator writes configuration only. The AWS application backend and the dep
 ## On-prem Local App
 
 For Windows browser validation against the on-prem backend/frontend, use the PowerShell launcher in `scripts/onprem/`.
-It reads root `.env`, injects `GOOGLE_AI_STUDIO_API_KEY` only into the backend process, and starts the frontend with local Vite endpoint variables:
+It reads root `.env`, injects `OPENAI_API_KEY` only into the backend process, and starts the frontend with local Vite endpoint variables:
 
 ```powershell
 .\scripts\onprem\Start-OnPrem.ps1 -PreflightOnly

@@ -1,7 +1,7 @@
 # On-prem 5G runtime
 
-這是既有 Kubernetes 叢集的 5G runtime 配置版本。地端版 AI 使用 Google AI Studio 的
-Gemini Developer API；不部署地端模型。先完成 [節點前提](../k8s/platform/onprem/README.md)。所有 kubectl / Helm 指令明確指定 context，
+這是既有 Kubernetes 叢集的 5G runtime 配置版本。地端版 AI 使用 OpenAI Responses API；
+不部署地端模型。先完成 [節點前提](../k8s/platform/onprem/README.md)。所有 kubectl / Helm 指令明確指定 context，
 不切換使用者的預設 kubeconfig context。
 
 ## 1. 建置映像並產生配置
@@ -134,12 +134,11 @@ Windows / PowerShell 本機驗證使用 `scripts/onprem/`。此流程只啟動�
 先建立 root `.env`，或複製 `.env.onprem.example` 後填入實際值：
 
 ```dotenv
-GOOGLE_AI_STUDIO_API_KEY=<your Google AI Studio key>
-GEMINI_MODEL=gemini-3.6-flash
+OPENAI_API_KEY=<your OpenAI API key>
+OPENAI_MODEL=gpt-6-luna
 ```
 
-`GOOGLE_AI_STUDIO_API_KEY` 只注入 backend process。launcher 會同時在 backend process 內設定
-`GEMINI_API_KEY`，以相容目前的 Google adapter。frontend process 只收到 `VITE_API_URL`、
+`OPENAI_API_KEY` 只注入 backend process。frontend process 只收到 `VITE_API_URL`、
 `VITE_WS_URL`、`VITE_RUNTIME_PROFILE=onprem` 與非敏感的 Vite 變數。
 
 啟動前可做 preflight；輸出只列缺少的 secret 名稱，不印出 `.env` 內容：
@@ -216,19 +215,19 @@ stop script 只讀取 `.tmp/onprem/runtime.json` 內記錄的 backend/frontend P
 停止該 PID 與其 child processes；不掃 port，也不殺未記錄的服務。以 `-UseExistingBackend` 啟動時，
 既有 backend 不會記錄為 launcher-owned process，也不會被 stop script 停止。
 
-## AI：Google AI Studio / Gemini API
+## AI：OpenAI Responses API
 
 環境範例為 `k8s/overlays/onprem/ai.env.example`，程式與使用說明位於
-[Google adapter](../backend/adapters/google/README.md)。本機 app launcher 使用 root `.env` 的
-`GOOGLE_AI_STUDIO_API_KEY`，並只在 backend process 內轉成 adapter 目前讀取的 `GEMINI_API_KEY`。
-設定 `GEMINI_API_KEY`、`GEMINI_MODEL` 後仍可獨立呼叫 adapter CLI：
+[OpenAI adapter](../backend/adapters/openai/README.md)。本機 app launcher 使用 root `.env` 的
+`OPENAI_API_KEY`，並只將它注入 backend process。
+設定 `OPENAI_API_KEY`、`OPENAI_MODEL` 後仍可獨立呼叫 adapter CLI：
 
 ```bash
-python3 backend/adapters/google/gemini.py --prompt "請用一句話說明 5G 網路切片。"
+python3 backend/adapters/openai/openai_client.py --prompt "請用一句話說明 5G 網路切片。"
 ```
 
 API key 僅供 server-side 使用；後續 backend Deployment 以 Secret 注入。
 目前 5G 配置產生器不載入這份環境範例。
-此版本是地端工作負載搭配 Google 雲端 AI，必須能以 HTTPS 連線到 `generativelanguage.googleapis.com`。
-若網路無法連到 Google API，5G Kubernetes runtime 仍可部署與觀測，但 AI 文字生成/規劃功能會失敗，
+此版本是地端工作負載搭配 OpenAI 雲端 AI，必須能以 HTTPS 連線到 `api.openai.com`。
+若網路無法連到 `api.openai.com`，5G Kubernetes runtime 仍可部署與觀測，但 AI 文字生成/規劃功能會失敗，
 不會自動回退成本地模型。

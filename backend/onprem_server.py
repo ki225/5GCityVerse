@@ -1,7 +1,7 @@
 """Local HTTP/WebSocket adapter for the 5G CityVerse frontend.
 
 This process deliberately does not initialize boto3, EKS, or free5GC clients.
-It reuses the scenario catalog and Gemini adapter while reporting unavailable
+It reuses the scenario catalog and OpenAI adapter while reporting unavailable
 infrastructure as unavailable.  The AWS Lambda entrypoint remains unchanged.
 """
 from __future__ import annotations
@@ -37,7 +37,7 @@ if str(AWS_APP_DIR) not in sys.path:
 # returned to clients or logged.
 load_dotenv(PROJECT_ROOT / ".env", override=False)
 
-from backend.adapters.google.gemini import GeminiClient, GeminiError  # noqa: E402
+from backend.adapters.openai.openai_client import OpenAIClient, OpenAIError  # noqa: E402
 from backend.local_kubernetes import LocalKubernetesError, LocalKubernetesRuntime, ScenarioRuntimeError  # noqa: E402
 from config import EVENT_CONFIG  # noqa: E402
 
@@ -201,7 +201,7 @@ class OnPremService:
         self.resets: dict[str, dict[str, Any]] = {}
 
     def runtime_status(self) -> dict[str, Any]:
-        api_key = os.environ.get("GOOGLE_AI_STUDIO_API_KEY") or os.environ.get("GEMINI_API_KEY")
+        api_key = os.environ.get("OPENAI_API_KEY")
         snapshot = self.kubernetes.snapshot()
         kubernetes = snapshot["runtime"]
         free5gc = snapshot["free5gc"]
@@ -209,8 +209,8 @@ class OnPremService:
             "mode": "onprem",
             "status": "ready" if kubernetes.get("status") == "ready" and free5gc.get("connected") else "degraded",
             "ai": {
-                "provider": "gemini",
-                "model": os.environ.get("GEMINI_MODEL", "gemini-3.6-flash"),
+                "provider": "openai",
+                "model": os.environ.get("OPENAI_MODEL", "gpt-6-luna"),
                 "configured": bool(api_key),
                 "status": "configured" if api_key else "not_configured",
             },
@@ -354,7 +354,7 @@ class OnPremService:
             except asyncio.TimeoutError as exc:
                 raise LocalKubernetesError("frontend did not acknowledge rendering measured traffic within 90s") from exc
             await self.state.update(execution_id, {"progressStage": "planning", "awaitingTrafficRenderAck": False})
-            client = GeminiClient.from_env()
+            client = OpenAIClient.from_env()
             prompt = self.build_prompt(record)
             generated = await asyncio.to_thread(client.generate_text, prompt, self.system_instruction(record["locale"]))
             decision = self.build_decision(record, generated, client.model, live)
@@ -363,13 +363,13 @@ class OnPremService:
                 "status": "AGENT_COMPLETE",
                 "progressStage": "complete",
                 "agentDecision": decision,
-                "ai": {"provider": "gemini", "model": client.model, "status": "success", "generatedAt": finished},
+                "ai": {"provider": "openai", "model": client.model, "status": "success", "generatedAt": finished},
                 "detail": "Live on-prem bearer traffic was created and verified; QER changes remain proposed",
                 "completed_at": finished,
             })
             if updated:
                 await self.broadcast({"type": "agent_decision", "payload": decision}, session_id)
-        except (GeminiError, LocalKubernetesError) as exc:
+        except (OpenAIError, LocalKubernetesError) as exc:
             finished = utc_now()
             detail = str(exc)
             runtime_prime = record.get("runtimePrime") or {}
@@ -383,17 +383,17 @@ class OnPremService:
                     "missingScenarios": [record["eventType"]],
                 }
             await self.state.update(execution_id, {
-                "status": "AGENT_FAILED" if isinstance(exc, GeminiError) else "AGENT_BLOCKED",
-                "progressStage": "ai_failed" if isinstance(exc, GeminiError) else "runtime_blocked",
-                "error": "AI_GENERATION_FAILED" if isinstance(exc, GeminiError) else "LOCAL_RUNTIME_FAILED",
+                "status": "AGENT_FAILED" if isinstance(exc, OpenAIError) else "AGENT_BLOCKED",
+                "progressStage": "ai_failed" if isinstance(exc, OpenAIError) else "runtime_blocked",
+                "error": "AI_GENERATION_FAILED" if isinstance(exc, OpenAIError) else "LOCAL_RUNTIME_FAILED",
                 "detail": detail,
                 "runtimePrime": runtime_prime,
-                "ai": {"provider": "gemini", "status": "failed", "error": detail} if isinstance(exc, GeminiError) else {"provider": "gemini", "status": "not_started"},
+                "ai": {"provider": "openai", "status": "failed", "error": detail} if isinstance(exc, OpenAIError) else {"provider": "openai", "status": "not_started"},
                 "completed_at": finished,
             })
             await self.broadcast({
                 "type": "event_blocked",
-                "payload": {"executionId": execution_id, "error": "AI_GENERATION_FAILED" if isinstance(exc, GeminiError) else "LOCAL_RUNTIME_FAILED", "detail": detail, "runtimePrime": runtime_prime},
+                "payload": {"executionId": execution_id, "error": "AI_GENERATION_FAILED" if isinstance(exc, OpenAIError) else "LOCAL_RUNTIME_FAILED", "detail": detail, "runtimePrime": runtime_prime},
             }, session_id)
 
     @staticmethod
@@ -434,7 +434,7 @@ class OnPremService:
         packet_bytes = int(applied_profile.get("packetBytes") or 0)
         return {
             "executionId": record["executionId"],
-            "agentName": f"Gemini Planner ({model})",
+            "agentName": f"OpenAI Planner ({model})",
             "riskLevel": str(cfg.risk),
             "decision": generated.strip(),
             "observations": [
@@ -444,7 +444,7 @@ class OnPremService:
             ],
             "hypotheses": ["A QER adjustment may improve the measured scenario, but remains proposed until an actuator confirms it."],
             "selectedPlan": {
-                "name": "Gemini configuration recommendation",
+                "name": "OpenAI configuration recommendation",
                 "rationale": generated.strip(),
                 "expectedImpact": "Preserve the verified bearer while reviewing the proposed policy",
                 "status": "verified",
@@ -463,7 +463,7 @@ class OnPremService:
             "startedAt": record["created_at"],
             "completedAt": now,
             "evidenceLevel": "live_bearer",
-            "aiProvider": "gemini",
+            "aiProvider": "openai",
             "aiModel": model,
         }
 

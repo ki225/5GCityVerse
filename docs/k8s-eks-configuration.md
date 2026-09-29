@@ -25,13 +25,14 @@ On-prem 使用產生的 values 與 guide 中的 Helm 命令。
 
 `backend/aws-app/` 仍使用 EKS client、Lambda、Bedrock、DynamoDB、API Gateway。
 `infrastructure/terraform/` 仍建立 AWS 網路、EKS、IAM、應用與前端託管資源。
-地端 AI provider 已改為 Google AI Studio 的 Gemini Developer API；
-`backend/adapters/google/gemini.py` 提供獨立文字生成呼叫，環境範例位於 `k8s/overlays/onprem/ai.env.example`。
-目前尚未接入 agent loop，也沒有建立地端 HTTP/WebSocket backend、狀態儲存或 AWS frontend 的替代部署。
-地端模型服務已不在此版本需求內，AI 推論改由 Google 雲端執行。
+地端 AI provider 使用 OpenAI Responses API；
+`backend/adapters/openai/openai_client.py` 提供獨立文字生成呼叫，環境範例位於 `k8s/overlays/onprem/ai.env.example`。
+地端 HTTP/WebSocket backend、狀態儲存與 agent loop 位於 `backend/onprem_server.py`；
+AWS frontend 與 backend 維持原本的獨立部署路徑。
+地端模型服務已不在此版本需求內，AI 推論改由 OpenAI 雲端執行。
 選擇 onprem 配置不會自動使目前 AWS frontend / backend 控制地端叢集。
 
-映像、chart、原始碼與套件可準備內部鏡像；Gemini API 推論仍需對 Google 的 HTTPS 連線，
+映像、chart、原始碼與套件可準備內部鏡像；OpenAI 推論仍需對 `api.openai.com` 的 HTTPS 連線，
 因此目前選定的 AI 模式不支援完全斷網。
 
 ## 驗證界線

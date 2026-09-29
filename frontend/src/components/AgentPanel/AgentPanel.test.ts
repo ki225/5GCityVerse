@@ -176,7 +176,7 @@ describe('buildDecisionTimelineStages', () => {
 
   it('treats terminal local configuration analysis as finished instead of waiting for traffic', () => {
     const decision = baseDecision({
-      decision: 'Gemini 建議：free5GC 未設定時，先保留現有切片比例並標記 Kubernetes 動作為 skipped，不宣稱已改動網路。',
+      decision: 'OpenAI 建議：free5GC 未設定時，先保留現有切片比例並標記 Kubernetes 動作為 skipped，不宣稱已改動網路。',
       actions: [
         {
           type: 'k8s_hpa',
@@ -193,7 +193,7 @@ describe('buildDecisionTimelineStages', () => {
     expect(stages[0]).toMatchObject({ key: 'intent', status: 'warning' })
     expect(stages[0].summary).toContain('設定狀態分析')
     expect(stages[0].summary).not.toContain('等待真實情境流量')
-    expect(stages[0].details).toContain('Gemini 建議')
+    expect(stages[0].details).toContain('OpenAI 建議')
     expect(stages[2]).toMatchObject({ key: 'scope', status: 'warning' })
     expect(stages[2].summary).toContain('設定分析範圍')
     expect(stages[3]).toMatchObject({ key: 'execute', status: 'warning' })
@@ -232,7 +232,7 @@ describe('AgentPanel beginner-facing render', () => {
 
   it('allows visible reports for terminal on-prem results even without observed traffic', () => {
     const decision = baseDecision({
-      decision: 'Gemini 建議：急診壅塞時應先保障 URLLC 醫療告警，保留既有 eMBB 基線；由於本機 Kubernetes 與 free5GC runtime 未設定，本輪只輸出設定分析，不宣稱已完成網路變更。',
+      decision: 'OpenAI 建議：急診壅塞時應先保障 URLLC 醫療告警，保留既有 eMBB 基線；由於本機 Kubernetes 與 free5GC runtime 未設定，本輪只輸出設定分析，不宣稱已完成網路變更。',
       actions: [
         {
           type: 'k8s_hpa',
@@ -504,8 +504,8 @@ describe('on-prem action and model helpers', () => {
 
     expect(decisionModelLabel(decision, {
       mode: 'onprem',
-      ai: { provider: 'gemini', model: 'gemini-3.6-flash' },
-    })).toBe('gemini · gemini-3.6-flash')
+      ai: { provider: 'openai', model: 'gpt-6-luna' },
+    })).toBe('openai · gpt-6-luna')
     expect(decisionModelLabel(decision, null)).toBe('fallback-provider · fallback-model')
   })
 })

@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from backend.adapters.google.gemini import GeminiError
+from backend.adapters.openai.openai_client import OpenAIError
 from backend import onprem_server
 from backend.local_kubernetes import ALLOWED_CONTEXT, LocalKubernetesRuntime, ReceiverEvidenceWindow, ScenarioRuntimeError, iperf_watchdog_seconds, local_traffic_profile, scenario_traffic_command
 from starlette.testclient import TestClient
@@ -45,7 +45,7 @@ class FakeRuntime:
         return {"status": "success", "executionId": execution_id}
 
 
-class FakeGemini:
+class FakeOpenAI:
     model = "test-model"
 
     @classmethod
@@ -68,11 +68,11 @@ async def finish_render_ack(service: onprem_server.OnPremService, execution_id: 
     raise AssertionError("workflow never reached the traffic render gate")
 
 
-def test_workflow_uses_live_runtime_then_gemini(tmp_path, monkeypatch) -> None:
+def test_workflow_uses_live_runtime_then_openai(tmp_path, monkeypatch) -> None:
     async def run() -> dict:
         state = onprem_server.LocalState(tmp_path / "state.json")
         service = onprem_server.OnPremService(state, FakeRuntime())
-        monkeypatch.setattr(onprem_server, "GeminiClient", FakeGemini)
+        monkeypatch.setattr(onprem_server, "OpenAIClient", FakeOpenAI)
         record = await service.create_execution("medical", 25, 1000, "en", "session-a", "ai")
         await finish_render_ack(service, record["executionId"])
         await asyncio.gather(*service.tasks)
@@ -86,16 +86,16 @@ def test_workflow_uses_live_runtime_then_gemini(tmp_path, monkeypatch) -> None:
     assert result["agentDecision"]["verificationSummary"]["status"] == "degraded"
 
 
-def test_workflow_reports_gemini_failure_after_live_runtime(tmp_path, monkeypatch) -> None:
-    class BrokenGemini:
+def test_workflow_reports_openai_failure_after_live_runtime(tmp_path, monkeypatch) -> None:
+    class BrokenOpenAI:
         @classmethod
         def from_env(cls):
-            raise GeminiError("Gemini API returned HTTP 429")
+            raise OpenAIError("OpenAI API returned HTTP 429")
 
     async def run() -> dict:
         state = onprem_server.LocalState(tmp_path / "state.json")
         service = onprem_server.OnPremService(state, FakeRuntime())
-        monkeypatch.setattr(onprem_server, "GeminiClient", BrokenGemini)
+        monkeypatch.setattr(onprem_server, "OpenAIClient", BrokenOpenAI)
         record = await service.create_execution("concert", 1, 1, "en", "session-a", "none")
         await finish_render_ack(service, record["executionId"])
         await asyncio.gather(*service.tasks)
@@ -104,7 +104,7 @@ def test_workflow_reports_gemini_failure_after_live_runtime(tmp_path, monkeypatc
     result = asyncio.run(run())
     assert result["status"] == "AGENT_FAILED"
     assert result["error"] == "AI_GENERATION_FAILED"
-    assert result["detail"] == "Gemini API returned HTTP 429"
+    assert result["detail"] == "OpenAI API returned HTTP 429"
 
 
 def test_workflow_preserves_applied_profile_when_receiver_gate_blocks(tmp_path) -> None:
@@ -217,7 +217,7 @@ def test_reset_is_session_scoped_and_invokes_only_owned_cleanup(tmp_path) -> Non
 
 
 def test_reset_during_generation_does_not_restore_stale_execution(tmp_path, monkeypatch) -> None:
-    class SlowGemini(FakeGemini):
+    class SlowOpenAI(FakeOpenAI):
         def generate_text(self, prompt: str, system_instruction: str = "") -> str:
             time.sleep(0.05)
             return "A late answer that must not recreate cleared state."
@@ -225,7 +225,7 @@ def test_reset_during_generation_does_not_restore_stale_execution(tmp_path, monk
     async def run() -> dict:
         state = onprem_server.LocalState(tmp_path / "state.json")
         service = onprem_server.OnPremService(state, FakeRuntime())
-        monkeypatch.setattr(onprem_server, "GeminiClient", SlowGemini)
+        monkeypatch.setattr(onprem_server, "OpenAIClient", SlowOpenAI)
         record = await service.create_execution("medical", 1, 1, "en", "session-a", "ai")
         await finish_render_ack(service, record["executionId"])
         await state.clear_session("session-a")
@@ -236,7 +236,7 @@ def test_reset_during_generation_does_not_restore_stale_execution(tmp_path, monk
 
 
 def test_runtime_status_does_not_expose_api_key(tmp_path, monkeypatch) -> None:
-    monkeypatch.setenv("GOOGLE_AI_STUDIO_API_KEY", "top-secret-value")
+    monkeypatch.setenv("OPENAI_API_KEY", "top-secret-value")
     service = onprem_server.OnPremService(onprem_server.LocalState(tmp_path / "state.json"), FakeRuntime())
     body = json.dumps(service.runtime_status())
     assert "top-secret-value" not in body
