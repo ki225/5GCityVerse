@@ -1,0 +1,63 @@
+import { apiBaseUrl } from './runtimeConfig'
+import { sessionHeaders } from './browserSession'
+import { notifyAuthorizationRequired } from './auth'
+
+export const UE_SLICES = ['embb', 'urllc', 'mmtc', 'v2x'] as const
+export type UeSlice = typeof UE_SLICES[number]
+export type UeCounts = Record<UeSlice, number>
+export const EMPTY_UE_COUNTS: UeCounts = { embb: 0, urllc: 0, mmtc: 0, v2x: 0 }
+export interface UeCounters {
+  status: string
+  requested: number
+  allocated: number
+  registered: number
+  pduEstablished: number
+  trafficVerified: number
+  failed: number
+}
+export interface OnpremUeStatus extends UeCounters {
+  generation: number
+  slices: Record<UeSlice, UeCounters>
+  observedAt: string | null
+  evidenceSources: string[]
+  errors: string[]
+}
+
+const statusListeners = new Set<(status: OnpremUeStatus) => void>()
+export function publishUeStatus(status: OnpremUeStatus): void {
+  for (const listener of statusListeners) listener(status)
+}
+export function subscribeUeStatus(listener: (status: OnpremUeStatus) => void): () => void {
+  statusListeners.add(listener)
+  return () => { statusListeners.delete(listener) }
+}
+
+export function parseUeCounts(draft: Record<UeSlice, string>): UeCounts | null {
+  const counts = { ...EMPTY_UE_COUNTS }
+  for (const slice of UE_SLICES) {
+    if (!/^\d+$/.test(draft[slice])) return null
+    const count = Number(draft[slice])
+    if (!Number.isSafeInteger(count) || count > 50) return null
+    counts[slice] = count
+  }
+  return Object.values(counts).reduce((sum, count) => sum + count, 0) <= 50 ? counts : null
+}
+
+export function acceptUeStatus(current: OnpremUeStatus | null, incoming: OnpremUeStatus): OnpremUeStatus {
+  if (!current || incoming.generation > current.generation) return incoming
+  if (incoming.generation < current.generation) return current
+  if (current.observedAt && (!incoming.observedAt || Date.parse(incoming.observedAt) < Date.parse(current.observedAt))) return current
+  return incoming
+}
+
+export async function requestUeStatus(counts?: UeCounts, signal?: AbortSignal): Promise<OnpremUeStatus> {
+  const response = await fetch(`${apiBaseUrl()}/api/onprem/ue`, {
+    method: counts ? 'POST' : 'GET',
+    headers: { ...sessionHeaders(), ...(counts ? { 'Content-Type': 'application/json' } : {}) },
+    ...(counts ? { body: JSON.stringify(counts) } : {}),
+    signal,
+  })
+  if (response.status === 401 || response.status === 403) notifyAuthorizationRequired()
+  if (!response.ok) throw new Error(`UE API: HTTP ${response.status}`)
+  return response.json() as Promise<OnpremUeStatus>
+}

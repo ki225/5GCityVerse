@@ -442,6 +442,6 @@ export type WsMessageType =
   | 'network_snapshot'
 
 export interface WsMessage {
-  type: WsMessageType
+  type: WsMessageType | 'ue_status'
   payload: unknown
 }

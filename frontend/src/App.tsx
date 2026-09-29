@@ -7,7 +7,8 @@ import { hasSelectedLocale, useLocale, type Locale } from './i18n'
 import { LearningCenter } from './components/LearningCenter/LearningCenter'
 import { LearningLab } from './components/LearningLab/LearningLab'
 import { AUTH_REQUIRED_EVENT, hasAccessToken, setAccessToken } from './services/auth'
-import { apiAuthRequired } from './services/runtimeConfig'
+import { apiAuthRequired, runtimeProfile } from './services/runtimeConfig'
+import { OnpremScenarioProvider } from './components/OnpremRuntime/ScenarioContext'
 
 export default function App() {
   const { locale, setLocale } = useLocale()
@@ -16,6 +17,7 @@ export default function App() {
   const [learningOpen, setLearningOpen] = useState(false)
   const wsConnected = useAppStore((state) => state.wsConnected)
   const runtimeBusy = useAppStore((state) => state.runtimeBusy)
+  const runtimeMode = useAppStore((state) => state.runtimeStatus?.mode)
 
   useEffect(() => {
     const requireAuthorization = () => setAuthorized(!apiAuthRequired())
@@ -83,6 +85,10 @@ export default function App() {
       if (accepted) setAuthorized(true)
       return accepted
     }} />
+  }
+
+  if (runtimeProfile() === 'onprem' || runtimeMode === 'onprem') {
+    return <><OnpremScenarioProvider><LearningLab locale={locale} setLocale={setLocale} onOpenLearning={() => setLearningOpen(true)} runtimeBusy={runtimeBusy} /></OnpremScenarioProvider>{learningOpen && <LearningCenter onClose={() => setLearningOpen(false)} />}</>
   }
 
   return <>

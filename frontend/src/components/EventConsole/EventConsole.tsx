@@ -8,6 +8,8 @@ import type { AgentDecision, CityEventType, Free5gcStatus, PacketFlow, RuntimePr
 import { useLocale } from '../../i18n'
 import { runtimeProfile } from '../../services/runtimeConfig'
 import { uniqueBearerFlows } from '../../services/bearerFlows'
+import { useOnpremScenario } from '../OnpremRuntime/ScenarioContext'
+import { OnpremScenarioConsole } from '../OnpremRuntime/ScenarioPanels'
 
 interface EventConfig {
   type: CityEventType
@@ -141,6 +143,11 @@ export const EVENTS: EventConfig[] = [
 const EVENT_BY_TYPE = new Map(EVENTS.map((event) => [event.type, event]))
 
 export function EventConsole() {
+  const onprem = useOnpremScenario()
+  return onprem ? <OnpremScenarioConsole events={EVENTS} /> : <CloudEventConsole />
+}
+
+function CloudEventConsole() {
   const { text } = useLocale()
   const {
     activeScenarios,

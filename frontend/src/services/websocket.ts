@@ -5,6 +5,7 @@ import { browserSessionId } from './browserSession'
 import { currentLocale } from '../i18n'
 import { accessToken, notifyAuthorizationRequired, requireAccessToken } from './auth'
 import { apiAuthRequired, webSocketUrl } from './runtimeConfig'
+import { publishUeStatus, type OnpremUeStatus } from './onpremUe'
 
 let socket: WebSocket | null = null
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null
@@ -23,6 +24,9 @@ export function handleMessage(msg: WsMessage) {
   if (typeof window !== 'undefined' && isForeignExecutionMessage(msg, store.activeScenarios.map((item) => item.executionId))) return
 
   switch (msg.type) {
+    case 'ue_status':
+      publishUeStatus(msg.payload as OnpremUeStatus)
+      break
     case 'pod_event':
       store.applyPodEvent(msg.payload as PodEvent)
       break

@@ -8,6 +8,8 @@ import { useAppStore } from '../../store/appStore'
 import { LearningTopology } from './LearningTopology'
 import { capabilityIsAvailable, capabilityLabel, runtimeProfile, runtimeTargetLabel } from '../../services/runtimeConfig'
 import { getRuntimeStatus } from '../../services/api'
+import { useOnpremScenario } from '../OnpremRuntime/ScenarioContext'
+import { onpremJourneyStep, OnpremPolicyPanel, OnpremRoundEvidence, OnpremRoundOutcome } from '../OnpremRuntime/ScenarioPanels'
 
 type LearningLabProps = {
   locale: Locale
@@ -40,6 +42,7 @@ export function shouldAutoAdvanceToOutcomes(blocked: boolean): boolean {
 
 export function LearningLab({ locale, setLocale, onOpenLearning, runtimeBusy }: LearningLabProps) {
   const { text } = useLocale()
+  const onprem = useOnpremScenario()
   const {
     wsConnected, free5gcStatus, metrics, activeScenarios, isSimulating, agentDecision,
     roundReportReady, orchestrationStage, runtimePrime, submittedSliceStrategy, sliceStrategy,
@@ -48,7 +51,8 @@ export function LearningLab({ locale, setLocale, onOpenLearning, runtimeBusy }: 
   const blocked = orchestrationStage === 'blocked' || orchestrationStage === 'runtime_blocked' || runtimePrime?.status === 'error'
   const blockedRef = useRef(blocked)
   blockedRef.current = blocked
-  const derivedStep = deriveJourneyStep({ isSimulating, activeCount: activeScenarios.length, hasDecision: Boolean(agentDecision), reportReady: roundReportReady, blocked })
+  const derivedStep = onprem ? onpremJourneyStep(onprem.snapshot?.stage) : deriveJourneyStep({ isSimulating, activeCount: activeScenarios.length, hasDecision: Boolean(agentDecision), reportReady: roundReportReady, blocked })
+  const onpremAborted = onprem?.snapshot?.executionOutcome === 'failed' || onprem?.snapshot?.executionOutcome === 'cancelled'
   const [activeStep, setActiveStep] = useState<JourneyStep>(derivedStep)
   const [engineeringOpen, setEngineeringOpen] = useState(false)
 
@@ -74,15 +78,15 @@ export function LearningLab({ locale, setLocale, onOpenLearning, runtimeBusy }: 
     ...(derivedStep >= 5 ? [5] as JourneyStep[] : []),
   ]), [derivedStep])
   const strategy = submittedSliceStrategy ?? sliceStrategy
-  const sessionName = activeScenarios.length
+  const sessionName = onprem ? text('真實 UE 情境 · 共用 0–50 額度', 'Actual UE scenarios · shared 0–50 budget') : activeScenarios.length
     ? activeScenarios.map((scenario) => scenario.label).join(' × ')
     : text('一般市民基礎流量', 'City-resident baseline')
-  const latestEnd = activeScenarios.reduce((end, scenario) => Math.max(end, scenario.endsAt), 0)
+  const latestEnd = onprem ? 0 : activeScenarios.reduce((end, scenario) => Math.max(end, scenario.endsAt), 0)
   const remainingSeconds = Math.max(0, Math.ceil((latestEnd - Date.now()) / 1000))
-  const evidence = metrics?.evidenceLevel || metrics?.dataSource || text('等待量測', 'awaiting measurement')
+  const evidence = onprem ? (onprem.fresh ? `snapshot ${onprem.snapshot?.sequence}` : text('等待新鮮量測', 'awaiting fresh observation')) : metrics?.evidenceLevel || metrics?.dataSource || text('等待量測', 'awaiting measurement')
   const runtimeLabel = runtimeTargetLabel(runtimeStatus)
   const onPremProfile = (runtimeStatus?.mode || runtimeProfile()) === 'onprem'
-  const kubernetesLabel = onPremProfile ? 'Kubernetes' : 'AWS EKS'
+  const kubernetesLabel = onprem ? text('UE 控制器（獨立來源）', 'UE controller (separate source)') : onPremProfile ? 'Kubernetes' : 'AWS EKS'
   const kubernetesStatus = capabilityLabel(runtimeStatus?.kubernetes, metrics ? metrics.dataSource || 'unknown' : 'pending')
   const kubernetesAvailable = capabilityIsAvailable(runtimeStatus?.kubernetes) && metrics?.dataSource !== 'unavailable'
   const aiStatus = runtimeStatus?.ai ? `AI ${capabilityLabel(runtimeStatus.ai)}` : 'AI pending'
@@ -97,7 +101,7 @@ export function LearningLab({ locale, setLocale, onOpenLearning, runtimeBusy }: 
             <div><b className="block text-sm text-slate-700">{text('B5G Network Slicing 學習實驗室', 'B5G Network Slicing Learning Lab')}</b><small className="text-[10px] text-slate-500">{runtimeLabel} · {aiStatus}</small></div>
           </div>
           <div className="flex flex-wrap items-center justify-end gap-2 text-[10px] font-bold">
-            <StatusChip label="free5GC" ok={free5gcStatus?.connected === true} />
+            <StatusChip label={onprem ? 'Native snapshot' : 'free5GC'} ok={onprem ? onprem.fresh : free5gcStatus?.connected === true} />
             <StatusChip label="WebSocket" ok={wsConnected} />
             <StatusChip label={`${kubernetesLabel}: ${kubernetesStatus}`} ok={kubernetesAvailable} pending={!runtimeStatus && !metrics} />
             <button type="button" onClick={onOpenLearning} className="min-h-10 rounded-xl border border-blue-200 bg-blue-50 px-3 text-blue-700 hover:bg-blue-100">{text('認識 5GC NF', 'Learn 5GC NFs')}</button>
@@ -114,8 +118,9 @@ export function LearningLab({ locale, setLocale, onOpenLearning, runtimeBusy }: 
           <div className="grid h-10 w-10 place-items-center rounded-xl bg-violet-100 text-lg text-violet-700">⌁</div>
           <div className="min-w-0"><b className="block max-w-[680px] truncate text-sm text-slate-900">{sessionName}</b><small className="text-[10px] text-slate-500">{text('學習任務：讓每個服務守住自己的 SLA', 'Learning task: protect each service SLA')}</small></div>
           <span className="hidden h-7 w-px bg-slate-200 md:block" />
-          <div className="flex items-center gap-2 text-xs"><i className={`h-2.5 w-2.5 rounded-full ${isSimulating ? 'animate-pulse bg-emerald-500' : 'bg-slate-300'}`} /><span className="font-semibold text-slate-600">{stageLabel(orchestrationStage, text)}</span></div>
+          <div className="flex items-center gap-2 text-xs"><i className={`h-2.5 w-2.5 rounded-full ${!onprem && isSimulating ? 'animate-pulse bg-emerald-500' : 'bg-slate-300'}`} /><span className="font-semibold text-slate-600">{onprem ? onprem.snapshot?.stage ?? 'verification_unavailable' : stageLabel(orchestrationStage, text)}</span></div>
           {latestEnd > 0 && <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-[10px] font-bold text-slate-700">{Math.floor(remainingSeconds / 60).toString().padStart(2, '0')}:{(remainingSeconds % 60).toString().padStart(2, '0')}</span>}
+          {onprem && <OnpremRoundOutcome snapshot={onprem.snapshot} />}
           <span className="ml-auto rounded-full border border-blue-200 bg-blue-50 px-2.5 py-1 text-[9px] font-bold text-blue-700">{text('證據：', 'Evidence: ')}{evidence}</span>
         </section>
 
@@ -126,25 +131,26 @@ export function LearningLab({ locale, setLocale, onOpenLearning, runtimeBusy }: 
               {STEPS.map((step) => {
                 const enabled = unlocked.has(step.id)
                 const selected = activeStep === step.id
-                const done = step.id < derivedStep
+                // Navigation advancement is not proof that aborted native stages succeeded.
+                const done = step.id < derivedStep && !onpremAborted
                 return <button key={step.id} type="button" disabled={!enabled} onClick={() => setActiveStep(step.id)} className={`relative min-w-0 px-1 py-3 text-center transition sm:px-2 ${selected ? 'bg-white text-violet-700' : enabled ? 'text-slate-500 hover:bg-white/70' : 'cursor-not-allowed text-slate-300'}`} aria-current={selected ? 'step' : undefined}><span className={`mx-auto grid h-7 w-7 place-items-center rounded-full border text-[10px] font-black ${selected ? 'border-violet-600 bg-violet-600 text-white' : done ? 'border-emerald-300 bg-emerald-100 text-emerald-700' : 'border-slate-300 bg-white'}`}>{done ? '✓' : step.id}</span><span className="mt-1 block truncate text-[9px] font-bold sm:text-[10px]">{text(step.zh, step.en)}</span>{selected && <i className="absolute inset-x-3 bottom-0 h-0.5 rounded-full bg-violet-600" />}</button>
               })}
             </nav>
             <div className="min-h-[650px] flex-1 overflow-y-auto overscroll-contain bg-slate-50/35 p-3 sm:p-4 xl:min-h-0">
-              <StepHeader step={activeStep} strategy={strategy} runtimeObserved={runtimePrime?.observedBeforePlanning === true} />
+              {!onprem && <StepHeader step={activeStep} strategy={strategy} runtimeObserved={runtimePrime?.observedBeforePlanning === true} />}
               <div hidden={activeStep !== 1 && activeStep !== 2}><EventConsole /></div>
-              <div hidden={activeStep !== 3}><BaselinePanel /></div>
-              <div hidden={activeStep !== 4 || strategy !== 'ai'}><AgentPanel onReportGenerated={() => {
+              <div hidden={activeStep !== 3}>{onprem ? <OnpremRoundEvidence adapter={onprem} /> : <BaselinePanel />}</div>
+              <div hidden={activeStep !== 4 || (!onprem && strategy !== 'ai')}>{onprem ? <OnpremPolicyPanel /> : <AgentPanel onReportGenerated={() => {
                 if (shouldAutoAdvanceToOutcomes(blockedRef.current)) setActiveStep(5)
-              }} /></div>
-              <div hidden={activeStep !== 4 || strategy === 'ai'}><NonAiSummary strategy={strategy} /></div>
-              <div hidden={activeStep !== 5} className="space-y-3"><OutcomeReportPanel /><SliceDashboard /></div>
+              }} />}</div>
+              {!onprem && <div hidden={activeStep !== 4 || strategy === 'ai'}><NonAiSummary strategy={strategy} /></div>}
+              <div hidden={activeStep !== 5} className="space-y-3">{onprem ? <OnpremPolicyPanel /> : <><OutcomeReportPanel /><SliceDashboard /></>}</div>
             </div>
           </section>
         </div>
       </main>
 
-      {engineeringOpen && <EngineeringDrawer onClose={() => setEngineeringOpen(false)} agentLog={agentLog} />}
+      {engineeringOpen && (onprem ? <div role="dialog" aria-label="Native runtime evidence" className="fixed inset-0 z-50 overflow-auto bg-slate-950/60 p-6"><div className="mx-auto max-w-2xl rounded-xl bg-white p-5"><button type="button" onClick={() => setEngineeringOpen(false)} className="mb-3 min-h-11 px-4">{text('關閉', 'Close')}</button><OnpremRoundEvidence adapter={onprem} /></div></div> : <EngineeringDrawer onClose={() => setEngineeringOpen(false)} agentLog={agentLog} />)}
     </div>
   )
 }
