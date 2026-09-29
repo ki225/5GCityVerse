@@ -1,0 +1,708 @@
+"""Offline lifecycle/identity tests; not native capability or E2E evidence."""
+import asyncio
+from copy import deepcopy
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from backend.onprem_rounds import EVENT_SLICES, RoundConflict, RoundLedger
+from backend.onprem_round_runtime import NativeRoundCoordinator, NativeRoundResources, RoundRuntimeBlocked, action
+from backend.onprem_ue import SLICES, allocate, timestamp
+from backend.tests.native_round_fixtures import rendered_n6_pods
+from backend.onprem_round_runtime import safe_reason
+from backend.onprem_policy import PolicyBlocked
+
+
+def ran_zero(now=None):
+    at = timestamp(time.time() if now is None else now)
+    return {"source": "native-gnb-nr-cli-ue-count", "scope": "four-kubeadm-gnb-pods",
+            "observedAt": at,
+            "readouts": {name: {"pod": "gnb-" + name + "-replica", "uid": "uid-gnb-" + name,
+                                "container": "gnb-" + name,
+                                "containerID": "containerd://" + str(i + 1) * 64,
+                                "restartCount": 0, "node": "UERANSIM-gnb-" + name,
+                                "ueCount": 0, "observedAt": at}
+                         for i, name in enumerate(SLICES)}}
+
+
+def test_safe_batch_validation_reason_exposes_only_allowlisted_code():
+    assert safe_reason(PolicyBlocked("Invalid batch native UPF epoch")) == "PolicyBlocked [batch.native_upf_epoch_invalid]"
+    assert safe_reason(PolicyBlocked("Receiver worker failed before readiness")) == "PolicyBlocked [batch.receiver_readiness_failed]"
+
+
+@pytest.mark.parametrize('code', [
+    'batch.receiver_socket_identity_mismatch', 'batch.client_socket_identity_mismatch',
+    'batch.iperf_cookie_mismatch', 'batch.worker_failed', 'batch.worker_result_invalid',
+    'batch.worker_timestamp_invalid', 'batch.receiver_timestamp_invalid',
+    'batch.native_binding_changed', 'batch.cleanup_unverified', 'batch.window_unverified',
+    'batch.offered_load_mismatch', 'batch.receiver_readiness_failed', 'batch.failure_persistence_failed',
+])
+def test_only_explicit_source_codes_are_reported_without_exception_text(code):
+    exc = PolicyBlocked('remote stderr or credential must not escape')
+    exc.code = code
+    assert safe_reason(exc) == 'PolicyBlocked [' + code + ']'
+
+
+@pytest.mark.parametrize("message", ["secret-key-value", "https://callback/notifications/token", "stderr: credential=value",
+    "Invalid batch native UPF epoch token=secret", "Invalid batch native UPF epoch\nsecret"])
+def test_safe_batch_reason_never_echoes_remote_or_suffix_data(message):
+    assert safe_reason(PolicyBlocked(message)) == "PolicyBlocked"
+    assert safe_reason(RuntimeError(message)) == "RuntimeError"
+
+
+def request(n=1, key="request-1", strategy="none"):
+    return {"requestId": key, "baselineUes": n, "events": dict.fromkeys(EVENT_SLICES, 0), "strategy": strategy}
+
+
+class Resources:
+    concurrency = 2
+
+    def __init__(self):
+        self.generation = {"generation": 10, "desired": dict.fromkeys(SLICES, 0)}
+        self.requests, self.samples = [], []
+        self.clean, self.release, self.fail_sample = True, True, False
+        self.block_sample = None
+        self.status_override = None
+
+    async def baseline(self):
+        return self.clean
+
+    async def prepare_cleanup(self, snapshot):
+        return True
+
+    async def request(self, counts):
+        self.requests.append(counts)
+        self.generation = {"generation": self.generation["generation"] + 1, "desired": counts}
+        return {"generation": self.generation["generation"]}
+
+    def current_generation(self):
+        return self.generation
+
+    def status(self):
+        if self.status_override:
+            return self.status_override
+        gen = self.generation["generation"]
+        rows = [{**row, "generation": gen, "registered": True, "pduEstablished": True,
+                 "trafficVerified": True, "ip": "10.101.0." + str(i + 1), "sessionId": "1",
+                 "podUid": "ue-uid", "interface": "uesimtun" + str(i), "upf": "upf-" + row["slice"]}
+                for i, row in enumerate(allocate(self.generation["desired"]))]
+        return {"generation": gen, "status": "established", "observedAt": timestamp(),
+                "stableSince": timestamp(time.time() - 61), "perUe": rows,
+                **dict.fromkeys(("allocated", "registered", "pduEstablished", "trafficVerified"), len(rows))}
+
+    async def traffic_jobs(self, snapshot):
+        return [{"binding": {**row, "ip": row["ueIp"], "generation": snapshot["generation"]},
+                 "direction": direction, "receiver_uid": "n6-uid", "endpoint": "10.201.0.1",
+                 "port": 20000 + i * 2 + int(direction == "dl"), "duration": 5, "offered_mbps": 1}
+                for i, row in enumerate(snapshot["perUe"]) for direction in ("ul", "dl")]
+
+    async def sample(self, job):
+        self.samples.append(job)
+        if self.block_sample:
+            await self.block_sample.wait()
+        if self.fail_sample:
+            raise RuntimeError("receiver failed")
+        return window(job)
+
+    async def release_proof(self, snapshot):
+        return {**dict.fromkeys(("trafficStopped", "policiesAbsent", "rulesRestored", "uesReleased", "podsAbsent"), self.release),
+                "observedAt": timestamp(), "globalSmfInventoryComplete": False, "scope": "known-round"}
+
+
+class DeadlineClock:
+    """Advance timeout polls deterministically, independent of SQLite fsync/load."""
+    def __init__(self):
+        self.value = 0.0
+
+    def __call__(self):
+        self.value += 0.01
+        return self.value
+
+
+def coordinator(tmp_path, resources=None, **kwargs):
+    kwargs.setdefault("monotonic", DeadlineClock())
+    return NativeRoundCoordinator(RoundLedger(tmp_path / "rounds.db"), resources or Resources(),
+                                  poll_seconds=0.001, cleanup_timeout=0.3,
+                                  result_seconds=0, **kwargs)
+
+
+@pytest.mark.parametrize("exception_type, expected", [
+    (TimeoutError, "TimeoutError"), (ValueError, "ValueError"),
+    (PolicyBlocked, "PolicyBlocked"), (RoundRuntimeBlocked, "RoundRuntimeBlocked"),
+    (type("credential-in-class-name", (TimeoutError,), {}), "UnknownError"),
+])
+def test_baseline_failure_logs_only_fixed_phase_and_safe_type(tmp_path, caplog, exception_type, expected):
+    async def run():
+        resources = Resources()
+        async def unavailable():
+            raise exception_type("secret-key callback-token remote-body")
+        resources.baseline = unavailable
+        worker = coordinator(tmp_path, resources)
+        before = worker.ledger.current()
+        with caplog.at_level("WARNING", logger="backend.onprem_round_runtime"):
+            with pytest.raises(RoundConflict) as caught:
+                await worker.start(request())
+        assert str(caught.value) == "Fresh known-scope resource baseline is unavailable"
+        assert caught.value.__suppress_context__ is True
+        assert worker.ledger.current() == before
+        assert resources.requests == [] and worker._task is None
+        records = [record for record in caplog.records if record.name == "backend.onprem_round_runtime"]
+        assert len(records) == 1
+        assert records[0].getMessage() == "Native admission blocked phase=resource_baseline errorType=" + expected
+        assert records[0].exc_info is None and records[0].stack_info is None
+        assert "secret" not in caplog.text and "callback-token" not in caplog.text
+        assert "remote-body" not in caplog.text and "credential-in-class-name" not in caplog.text
+    asyncio.run(run())
+
+
+def window(job, finished=None):
+    finished = time.time() if finished is None else finished
+    return {"binding": deepcopy(job["binding"]), "direction": job["direction"],
+            "receiverPodUid": job["receiver_uid"], "endpoint": job["endpoint"], "port": job["port"],
+            "durationSeconds": job["duration"], "offeredTargetMbps": job["offered_mbps"],
+            "source": "native-iperf3-receiver", "receivedMbps": 0.9, "offeredObservedMbps": 1.0,
+            "receivedBytes": 500000, "packets": 400, "lostPackets": 0,
+            "startedAt": finished - job["duration"], "finishedAt": finished}
+
+
+def test_none_actual_resource_interface_and_release(tmp_path):
+    async def run():
+        worker = coordinator(tmp_path)
+        initial = await worker.start(request())
+        assert initial["generation"] is None and initial["stage"] == "preflight"
+        await worker.wait()
+        end = await worker.snapshot()
+        assert (end["stage"], end["executionOutcome"], end["cleanupStatus"]) == ("completed", "passed", "verified")
+        assert end["generation"] == 11 and len(worker.resources.requests) == 2
+        assert len(worker.resources.samples) == 4  # Baseline and result, UL/DL.
+        assert end["perUe"][0]["scenario"] == "baseline"
+        assert end["measurements"][0]["rttMs"] is None
+        assert end["releaseProof"]["globalSmfInventoryComplete"] is False
+        assert end["measurements"][0]["receivedUplinkMbps"] == 0.9
+        connectivity = end["connectivityEvidence"]
+        assert connectivity["generation"] == end["generation"]
+        assert connectivity["identities"] == end["perUe"]
+        assert connectivity["source"] == "native-ue-controller"
+        assert connectivity["stableSince"] and connectivity["observedAt"]
+        assert any(a["kind"] == "no_additional_policy" and not a["requested"] for a in end["actions"])
+        assert end["sequence"] > initial["sequence"]
+    asyncio.run(run())
+
+
+def test_zero_creates_no_ue_traffic_or_model_action(tmp_path):
+    async def run():
+        worker = coordinator(tmp_path)
+        stages = []
+        original_update = worker.ledger.update
+        def record(*args):
+            result = original_update(*args)
+            stages.append(result["stage"])
+            return result
+        worker.ledger.update = record
+        await worker.start(request(0))
+        await worker.wait()
+        end = await worker.snapshot()
+        assert end["stage"] == "completed" and end["generation"] is None
+        assert end["perUe"] == end["measurements"] == []
+        assert worker.resources.samples == worker.resources.requests == []
+        assert all(n is None for n in end["counts"].values())
+        assert "results_ready" not in stages
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("strategy", ["static", "ai"])
+def test_unverified_policy_never_launches(tmp_path, strategy):
+    async def run():
+        worker = coordinator(tmp_path)
+        with pytest.raises(RoundConflict):
+            await worker.start(request(strategy=strategy))
+        assert worker.resources.requests == []
+    asyncio.run(run())
+
+
+def test_concurrency_gate_and_invalid_budget(tmp_path):
+    async def run():
+        worker = coordinator(tmp_path)
+        with pytest.raises(RoundConflict, match="verified native profile"):
+            await worker.start(request(2))
+        for n in [51, -1, 1.5, True, float("nan")]:
+            with pytest.raises(ValueError):
+                await worker.start(request(n))
+        assert worker.resources.requests == []
+    asyncio.run(run())
+
+
+def test_failed_measurement_is_not_erased_by_successful_cleanup(tmp_path):
+    async def run():
+        resources = Resources()
+        resources.fail_sample = True
+        worker = coordinator(tmp_path, resources)
+        await worker.start(request())
+        await worker.wait()
+        end = await worker.snapshot()
+        assert end["stage"] == "completed" and end["executionOutcome"] == "failed"
+        assert end["cleanupStatus"] == "verified" and end["errors"]
+    asyncio.run(run())
+
+
+def test_failure_receipt_is_atomic_precleanup_and_survives_recovery(tmp_path):
+    async def run():
+        resources = Resources()
+        async def blocked(*args, **kwargs):
+            raise PolicyBlocked("Invalid batch native UPF epoch")
+        resources.batch = SimpleNamespace(enabled=True, sample=blocked)
+        resources.release = False
+        worker = coordinator(tmp_path, resources)
+        updates = []
+        original = worker.ledger.update
+        def record(*args):
+            value = original(*args)
+            updates.append(deepcopy(value))
+            return value
+        worker.ledger.update = record
+        await worker.start(request())
+        await worker.wait()
+        failure = next(s for s in updates if any(a['kind'] == 'execution_failure' for a in s['actions']))
+        assert failure['executionOutcome'] == 'failed'
+        assert failure['stage'] == 'measuring_baseline'
+        receipt = next(a for a in failure['actions'] if a['kind'] == 'execution_failure')
+        assert receipt['stage'] == 'measuring_baseline'
+        assert receipt['errorType'] == 'PolicyBlocked'
+        assert receipt['code'] == 'batch.native_upf_epoch_invalid'
+        assert receipt['observedAt'].endswith('+00:00')
+        assert not any(receipt[k] for k in ('requested', 'accepted', 'installed', 'effectVerified'))
+        worker._record_execution_failure(RuntimeError('must-not-replace-original'))
+        resources.release = True
+        await worker.recover()
+        await worker.wait()
+        final = await worker.snapshot()
+        assert final['cleanupStatus'] == 'verified'
+        assert [a for a in final['actions'] if a['kind'] == 'execution_failure'] == [receipt]
+    asyncio.run(run())
+
+
+def test_unknown_failure_receipt_does_not_publish_remote_text_or_code(tmp_path):
+    async def run():
+        resources = Resources()
+        async def blocked(*args, **kwargs):
+            exc = PolicyBlocked('https://callback/private-capability stderr credential=private')
+            exc.code = 'batch.private-capability'
+            raise exc
+        resources.batch = SimpleNamespace(enabled=True, sample=blocked)
+        worker = coordinator(tmp_path, resources)
+        await worker.start(request())
+        await worker.wait()
+        final = await worker.snapshot()
+        receipt = next(a for a in final['actions'] if a['kind'] == 'execution_failure')
+        assert receipt['code'] == 'policy.blocked'
+        assert receipt['errorType'] == 'PolicyBlocked'
+        assert 'private' not in str(final)
+    asyncio.run(run())
+
+
+def test_native_batch_snapshot_diagnostic_is_persisted_on_execution_failure(tmp_path):
+    async def run():
+        resources = Resources()
+        diagnostic = {"failedConjuncts": ["freshness"], "observedAt": "2026-09-29T22:26:49.206985+08:00",
+                      "ageSeconds": 15.060522, "status": "established", "expectedGeneration": 102,
+                      "observedGeneration": 102, "freshnessMaxSeconds": 15}
+        async def blocked(*args, **kwargs):
+            exc = RoundRuntimeBlocked("Fresh native batch snapshot required")
+            exc.code = "batch.native_snapshot_unavailable"
+            exc.nativeSnapshotDiagnostic = diagnostic
+            raise exc
+        resources.batch = SimpleNamespace(enabled=True, sample=blocked)
+        worker = coordinator(tmp_path, resources)
+        await worker.start(request())
+        await worker.wait()
+        final = await worker.snapshot()
+        receipt = next(a for a in final["actions"] if a["kind"] == "execution_failure")
+        assert receipt["errorType"] == "RoundRuntimeBlocked"
+        assert receipt["code"] == "batch.native_snapshot_unavailable"
+        assert receipt["nativeSnapshotDiagnostic"] == diagnostic
+        assert final["errors"][-1] == "Execution blocked: Fresh native batch snapshot required"
+    asyncio.run(run())
+
+
+def test_cleanup_unit_budget_does_not_depend_on_journal_disk_latency(tmp_path):
+    async def run():
+        resources = Resources()
+        resources.fail_sample = True
+        worker = coordinator(tmp_path, resources)
+        original_action = worker._action
+        def delayed_journal(item):
+            if item["kind"] == "ue_stop":
+                time.sleep(0.35)  # Model a FULL SQLite fsync slower than the test budget.
+            return original_action(item)
+        worker._action = delayed_journal
+        await worker.start(request())
+        await worker.wait()
+        end = await worker.snapshot()
+        assert end["stage"] == "completed", end["errors"]
+        assert end["executionOutcome"] == "failed" and end["cleanupStatus"] == "verified"
+    asyncio.run(run())
+
+
+def test_elapsed_cleanup_deadline_still_blocks_release(tmp_path):
+    async def run():
+        clock = DeadlineClock()
+        worker = coordinator(tmp_path, monotonic=clock)
+        original_action = worker._action
+        def exceed_deadline(item):
+            if item["kind"] == "ue_stop":
+                clock.value += worker.cleanup_timeout + 1
+            return original_action(item)
+        worker._action = exceed_deadline
+        await worker.start(request())
+        await worker.wait()
+        end = await worker.snapshot()
+        assert end["stage"] == "cleaning" and end["cleanupStatus"] == "blocked"
+        assert "release deadline exceeded" in end["errors"][-1]
+        assert "releaseProof" not in end
+    asyncio.run(run())
+
+
+def test_release_failure_retains_reservation_and_retry_recovers(tmp_path):
+    async def run():
+        resources = Resources()
+        resources.release = False
+        worker = coordinator(tmp_path, resources)
+        await worker.start(request())
+        await worker.wait()
+        end = await worker.snapshot()
+        assert end["stage"] == "cleaning" and end["cleanupStatus"] == "blocked"
+        probes = [e for e in end['errors'] if e.startswith('Cleanup probe: ')]
+        assert probes == ['Cleanup probe: release.incomplete_proof']
+        with pytest.raises(RoundConflict):
+            await worker.start(request(key="next"))
+        resources.release = True
+        await worker.recover()
+        await worker.wait()
+        assert (await worker.snapshot())["stage"] == "completed"
+        assert len(resources.requests) == 2  # No duplicate stop intent.
+    asyncio.run(run())
+
+
+def test_duplicate_does_not_rerun_and_conflicting_body_rejected(tmp_path):
+    async def run():
+        worker = coordinator(tmp_path)
+        original = await worker.start(request())
+        duplicate = await worker.start(request())
+        assert duplicate["roundId"] == original["roundId"]
+        with pytest.raises(RoundConflict):
+            await worker.start(request(0))
+        await worker.wait()
+        again = await worker.start(request())
+        assert again["roundId"] == original["roundId"]
+        assert len(worker.resources.requests) == 2
+    asyncio.run(run())
+
+
+def test_cancel_drains_bounded_workers_before_cleanup(tmp_path):
+    async def run():
+        resources = Resources()
+        resources.block_sample = asyncio.Event()
+        worker = coordinator(tmp_path, resources)
+        initial = await worker.start(request())
+        while not resources.samples:
+            await asyncio.sleep(0)
+        await worker.cancel(initial["roundId"])
+        assert len(resources.requests) == 1
+        resources.block_sample.set()
+        await worker.wait()
+        end = await worker.snapshot()
+        assert end["executionOutcome"] == "cancelled" and end["stage"] == "completed"
+        assert len(resources.requests) == 2
+    asyncio.run(run())
+
+
+def test_restart_unknown_allocation_does_not_infer_or_release(tmp_path):
+    async def run():
+        worker = coordinator(tmp_path)
+        snapshot = worker.ledger.reserve(request(), baseline_verified=True, capabilities=worker.capabilities)
+        worker.ledger.update(snapshot["roundId"], snapshot["sequence"], {"actions": [action("ue_allocation")]})
+        await worker.recover()
+        await worker.wait()
+        end = await worker.snapshot()
+        assert end["stage"] == "cleaning" and end["cleanupStatus"] == "blocked"
+        assert end["executionOutcome"] == "failed" and worker.resources.requests == []
+    asyncio.run(run())
+
+
+def test_generation_supersession_never_stops_another_owner(tmp_path):
+    async def run():
+        resources = Resources()
+        resources.block_sample = asyncio.Event()
+        worker = coordinator(tmp_path, resources)
+        await worker.start(request())
+        while not resources.samples:
+            await asyncio.sleep(0)
+        resources.generation["generation"] = 999
+        resources.block_sample.set()
+        await worker.wait()
+        end = await worker.snapshot()
+        assert end["cleanupStatus"] == "blocked" and len(resources.requests) == 1
+    asyncio.run(run())
+
+
+def test_native_release_uses_fresh_all_sources_and_no_known_rows(tmp_path):
+    evidence = {"generation": 7, "observedAt": timestamp(), "ues": [],
+                "sources": {k: {"available": True, "observedAt": timestamp(), "inventoryComplete": False}
+                            for k in ("ue", "amf", "smf", "upf")}}
+    pods = rendered_n6_pods()
+    controller = SimpleNamespace(
+        driver=SimpleNamespace(kubectl=lambda *args: {"items": pods}, namespace="free5gc-onprem",
+                               observe_gnb_contexts=ran_zero),
+        store=SimpleNamespace(current=lambda: {"generation": 7, "desired": dict.fromkeys(SLICES, 0)}),
+        adapter=SimpleNamespace(observe_release=lambda generation: deepcopy(evidence)))
+    resources = NativeRoundResources(controller, SimpleNamespace(_run=lambda args: "absent", pod=lambda *args: None), policy_quiet=lambda: True)
+    proof = asyncio.run(resources.release_proof())
+    assert proof["uesReleased"] and proof["podsAbsent"] and not proof["globalSmfInventoryComplete"]
+    evidence["ues"] = [{"supi": "residual-upf-0"}]
+    with pytest.raises(RoundRuntimeBlocked):
+        asyncio.run(resources.release_proof())
+    evidence["ues"] = []
+    evidence["sources"]["smf"]["observedAt"] = timestamp(time.time() - 16)
+    with pytest.raises(RoundRuntimeBlocked):
+        asyncio.run(resources.release_proof())
+
+
+def test_native_release_policy_unknown_is_not_success(tmp_path):
+    evidence = {"generation": 0, "observedAt": timestamp(), "ues": [],
+                "sources": {k: {"available": True, "observedAt": timestamp()}
+                            for k in ("ue", "amf", "smf", "upf")}}
+    controller = SimpleNamespace(driver=SimpleNamespace(kubectl=lambda *a: {"items": rendered_n6_pods()}, namespace="free5gc-onprem",
+                                                        observe_gnb_contexts=ran_zero),
+                                 store=SimpleNamespace(current=lambda: None),
+                                 adapter=SimpleNamespace(observe_release=lambda g: evidence))
+    resources = NativeRoundResources(controller, SimpleNamespace(_run=lambda args: "absent", pod=lambda *args: None), policy_quiet=lambda: False)
+    assert not asyncio.run(resources.baseline())
+
+
+def test_actual_renderer_receivers_all_participate_in_process_absence_proof():
+    pods = rendered_n6_pods()
+    assert all("cityverse.io/component" not in p["metadata"]["labels"] for p in pods)
+    checked, fenced = [], []
+    def scan(args):
+        checked.append(args[1])
+        return "absent"
+    traffic = SimpleNamespace(_run=scan, pod=lambda name, uid: fenced.append((name, uid)))
+    controller = SimpleNamespace(driver=SimpleNamespace(namespace="free5gc-onprem"))
+    resources = NativeRoundResources(controller, traffic, policy_quiet=lambda: True)
+    assert resources._traffic_absent(pods) is True
+    assert set(checked) == {p["metadata"]["name"] for p in pods} and len(checked) == 4
+    assert len(fenced) == 8  # Before and after each exact-UID process scan.
+    traffic._run = lambda args: "iperf3-still-running" if args[1] == pods[-1]["metadata"]["name"] else "absent"
+    assert resources._traffic_absent(pods) is False
+
+
+def test_release_parallel_process_checks_keep_oldest_timestamp_and_both_uid_fences(monkeypatch):
+    from threading import Barrier, Lock
+    import backend.onprem_round_runtime as runtime
+    clock, calls, lock, barrier = [100.0], [], Lock(), Barrier(4)
+    monkeypatch.setattr(runtime.time, 'time', lambda: clock[0])
+    evidence = {'generation': 7, 'observedAt': timestamp(100), 'ues': [],
+        'sources': {k: {'available': True, 'observedAt': timestamp(99)} for k in ('ue', 'amf', 'smf', 'upf')}}
+    pods = rendered_n6_pods()
+    def scan(args):
+        # Four independently slow reads cost 4s in parallel, 16s if serial.
+        # A serial implementation cannot pass this bounded rendezvous.
+        entered = clock[0]
+        barrier.wait(timeout=2)
+        with lock: clock[0] = max(clock[0], entered + 4)
+        return 'absent'
+    def fence(name, uid):
+        with lock: calls.append((name, uid))
+    controller = SimpleNamespace(driver=SimpleNamespace(kubectl=lambda *a: {'items': pods}, namespace='free5gc-onprem',
+        observe_gnb_contexts=lambda: ran_zero(99)),
+        store=SimpleNamespace(current=lambda: {'generation': 7, 'desired': dict.fromkeys(SLICES, 0)}),
+        adapter=SimpleNamespace(observe_release=lambda g: deepcopy(evidence)))
+    resources = NativeRoundResources(controller, SimpleNamespace(_run=scan, pod=fence), policy_quiet=lambda: True)
+    proof = resources._release_proof(None)
+    assert proof['observedAt'] == timestamp(99) and proof['proofAgeSeconds'] == 5
+    assert proof['trafficStopped'] is True and len(calls) == 8
+    assert all(calls.count((p['metadata']['name'], p['metadata']['uid'])) == 2 for p in pods)
+
+
+def test_release_rechecks_freshness_after_process_scan_without_redating(monkeypatch):
+    import backend.onprem_round_runtime as runtime
+    clock = [100.0]
+    monkeypatch.setattr(runtime.time, 'time', lambda: clock[0])
+    evidence = {'generation': 7, 'observedAt': timestamp(100), 'ues': [],
+        'sources': {k: {'available': True, 'observedAt': timestamp(100)} for k in ('ue', 'amf', 'smf', 'upf')}}
+    controller = SimpleNamespace(driver=SimpleNamespace(kubectl=lambda *a: {'items': rendered_n6_pods()}, namespace='free5gc-onprem',
+        observe_gnb_contexts=lambda: ran_zero(100)),
+        store=SimpleNamespace(current=lambda: {'generation': 7, 'desired': dict.fromkeys(SLICES, 0)}),
+        adapter=SimpleNamespace(observe_release=lambda g: deepcopy(evidence)))
+    resources = NativeRoundResources(controller, SimpleNamespace(), policy_quiet=lambda: True)
+    def slow_scan(pods):
+        clock[0] = 116
+        return True
+    resources._traffic_absent = slow_scan
+    with pytest.raises(runtime.ReleaseProofBlocked) as error:
+        resources._release_proof(None)
+    assert error.value.code == 'release.proof_expired' and error.value.proof_age == 16
+
+
+def test_parallel_process_check_never_hides_failed_uid_guard():
+    pods = rendered_n6_pods()
+    def fence(name, uid):
+        if name == pods[0]['metadata']['name']:
+            raise RuntimeError('fixture private remote text')
+    resources = NativeRoundResources(SimpleNamespace(driver=SimpleNamespace(namespace='free5gc-onprem')),
+        SimpleNamespace(_run=lambda args: 'absent', pod=fence), policy_quiet=lambda: True)
+    with pytest.raises(RuntimeError): resources._traffic_absent(pods)
+
+
+@pytest.mark.parametrize("fault", ["missing", "wrong_role", "wrong_runtime", "wrong_namespace",
+                                    "missing_uid", "duplicate", "terminating", "unpinned"])
+def test_unknown_or_missing_receiver_never_proves_traffic_absent(fault):
+    pods = rendered_n6_pods()
+    if fault == "missing": pods.pop()
+    elif fault == "wrong_role": pods[0]["metadata"]["labels"]["cityverse.io/role"] = "other"
+    elif fault == "wrong_runtime": pods[0]["metadata"]["labels"]["cityverse.io/runtime"] = "other"
+    elif fault == "wrong_namespace": pods[0]["metadata"]["namespace"] = "other"
+    elif fault == "missing_uid": pods[0]["metadata"].pop("uid")
+    elif fault == "duplicate": pods.append(deepcopy(pods[0]))
+    elif fault == "terminating": pods[0]["metadata"]["deletionTimestamp"] = timestamp()
+    elif fault == "unpinned": next(c for c in pods[0]["spec"]["containers"] if c["name"] == "traffic")["image"] = "iperf:latest"
+    resources = NativeRoundResources(SimpleNamespace(driver=SimpleNamespace(namespace="free5gc-onprem")),
+        SimpleNamespace(_run=lambda args: pytest.fail("Invalid receiver must fail before exec")), policy_quiet=lambda: True)
+    with pytest.raises(RoundRuntimeBlocked):
+        resources._traffic_absent(pods)
+
+
+def test_native_traffic_jobs_use_actual_renderer_slice_identity():
+    pods = rendered_n6_pods()
+    ue = {"metadata": {"name": "cv-ue-g1-0", "uid": "owned-ue"}}
+    controller = SimpleNamespace(driver=SimpleNamespace(namespace="free5gc-onprem", kubectl=lambda *a: {"items": [*pods, ue]}))
+    resources = NativeRoundResources(controller, object(), policy_quiet=lambda: True)
+    snapshot = {"generation": 1, "perUe": [{"supi": "imsi-1", "slice": "urllc", "scenario": "medical",
+                 "podUid": "owned-ue", "ueIp": "10.102.0.1", "tun": "uesimtun0", "sessionId": "1", "upf": "upf-urllc"}]}
+    jobs = asyncio.run(resources.traffic_jobs(snapshot))
+    assert len(jobs) == 2 and {job["direction"] for job in jobs} == {"ul", "dl"}
+    assert all(job["receiver_pod"] == "n6-urllc-replica" and job["receiver_uid"] == "uid-n6-urllc" for job in jobs)
+
+
+def test_restart_with_owned_generation_cleans_without_reexecution(tmp_path):
+    async def run():
+        resources = Resources()
+        worker = coordinator(tmp_path, resources)
+        snapshot = worker.ledger.reserve(request(), baseline_verified=True, capabilities=worker.capabilities)
+        worker.ledger.update(snapshot["roundId"], snapshot["sequence"], {
+            "stage": "measuring_baseline", "generation": 10,
+            "actions": [{**action("ue_allocation"), "accepted": True, "generation": 10}]})
+        await worker.recover()
+        await worker.wait()
+        end = await worker.snapshot()
+        assert end["stage"] == "completed" and end["executionOutcome"] == "failed"
+        assert resources.samples == [] and resources.requests == [dict.fromkeys(SLICES, 0)]
+    asyncio.run(run())
+
+
+def test_worker_or_policy_uncertainty_blocks_before_deregistration(tmp_path):
+    async def run():
+        resources = Resources()
+        async def unknown(snapshot):
+            return False
+        resources.prepare_cleanup = unknown
+        worker = coordinator(tmp_path, resources)
+        await worker.start(request())
+        await worker.wait()
+        end = await worker.snapshot()
+        assert end["stage"] == "cleaning" and end["cleanupStatus"] == "blocked"
+        assert len(resources.requests) == 1
+        assert "worker or policy" in end["errors"][-1]
+    asyncio.run(run())
+
+
+def test_later_dl_does_not_redate_earlier_ul(tmp_path):
+    async def run():
+        resources = Resources()
+        old = time.time() - 5
+        async def sample(job):
+            return window(job, old if job["direction"] == "ul" else time.time())
+        resources.sample = sample
+        worker = coordinator(tmp_path, resources)
+        await worker.start(request())
+        await worker.wait()
+        row = (await worker.snapshot())["measurements"][0]
+        assert row["observedAt"] == timestamp(old)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("fault", ["stale", "future", "nan", "negative", "missing",
+                                    "binding", "direction", "receiver", "port", "short", "loss"])
+def test_bad_receiver_window_cannot_establish_success(tmp_path, fault):
+    async def run():
+        resources = Resources()
+        async def sample(job):
+            report = window(job)
+            if fault in {"stale", "future"}:
+                report = window(job, time.time() + (-16 if fault == "stale" else 2))
+            elif fault == "nan":
+                report["receivedMbps"] = float("nan")
+            elif fault == "negative":
+                report["offeredObservedMbps"] = -1
+            elif fault == "missing":
+                del report["packets"]
+            elif fault == "binding":
+                report["binding"]["podUid"] = "other-owner"
+            elif fault == "direction":
+                report["direction"] = "other"
+            elif fault == "receiver":
+                report["receiverPodUid"] = "other-receiver"
+            elif fault == "port":
+                report["port"] += 1
+            elif fault == "short":
+                report["startedAt"] = report["finishedAt"]
+            elif fault == "loss":
+                report["lostPackets"] = report["packets"] + 1
+            return report
+        resources.sample = sample
+        worker = coordinator(tmp_path, resources)
+        await worker.start(request())
+        await worker.wait()
+        end = await worker.snapshot()
+        assert end["executionOutcome"] == "failed" and end["cleanupStatus"] == "verified"
+        assert not any(a["effectVerified"] for a in end["actions"] if a["kind"] == "traffic_window")
+    asyncio.run(run())
+
+
+def test_delayed_dl_rechecks_earlier_ul_before_window_success(tmp_path, monkeypatch):
+    async def run():
+        real_time = time.time
+        clock = [real_time()]
+        monkeypatch.setattr("backend.onprem_round_runtime.time.time", lambda: clock[0])
+        resources = Resources()
+        resources.concurrency = 1
+        async def sample(job):
+            if job["direction"] == "dl":
+                clock[0] += 16
+            return window(job)
+        resources.sample = sample
+        worker = coordinator(tmp_path, resources)
+        await worker.start(request())
+        await worker.wait()
+        end = await worker.snapshot()
+        assert end["executionOutcome"] == "failed"
+        assert not any(a["effectVerified"] for a in end["actions"] if a["kind"] == "traffic_window")
+    asyncio.run(run())
+
+
+def test_duplicate_direction_is_rejected_before_workers_start(tmp_path):
+    async def run():
+        resources = Resources()
+        original = resources.traffic_jobs
+        async def jobs(snapshot):
+            result = await original(snapshot)
+            result[1] = deepcopy(result[0])
+            return result
+        resources.traffic_jobs = jobs
+        worker = coordinator(tmp_path, resources)
+        await worker.start(request())
+        await worker.wait()
+        assert (await worker.snapshot())["executionOutcome"] == "failed"
+        assert resources.samples == []
+    asyncio.run(run())
