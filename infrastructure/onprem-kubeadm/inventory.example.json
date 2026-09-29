@@ -1,0 +1,17 @@
+{
+  "context": "REPLACE_WITH_KUBEADM_CONTEXT",
+  "namespace": "free5gc-onprem",
+  "release": "cityverse",
+  "storageClass": "REPLACE_WITH_STORAGE_CLASS",
+  "nodes": [
+    {"name": "control-plane-1", "role": "control-plane", "ssh": "operator@192.0.2.10"},
+    {"name": "core-1", "role": "core", "ssh": "operator@192.0.2.11"},
+    {"name": "upf-1", "role": "upf", "ssh": "operator@192.0.2.12"},
+    {"name": "ran-1", "role": "ran", "ssh": "operator@192.0.2.13"}
+  ],
+  "interfaces": {
+    "n2": "ens192.202", "n4": "ens192.204",
+    "n3-embb": "ens192.231", "n3-urllc": "ens192.232", "n3-mmtc": "ens192.233", "n3-v2x": "ens192.234",
+    "n6-embb": "ens224.261", "n6-urllc": "ens224.262", "n6-mmtc": "ens224.263", "n6-v2x": "ens224.264"
+  }
+}

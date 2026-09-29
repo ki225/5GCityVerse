@@ -1,0 +1,4 @@
+{{- range .Values.runtimeObjects }}
+---
+{{ toYaml . }}
+{{- end }}

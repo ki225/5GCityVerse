@@ -1,0 +1,2 @@
+Rendered resources do not prove Registration or PDU session success.
+Run kubeadm preflight and each acceptance gate before changing the backend selector.

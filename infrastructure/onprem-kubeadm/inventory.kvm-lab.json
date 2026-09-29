@@ -1,0 +1,18 @@
+{
+  "context": "cityverse-kubeadm-lab",
+  "namespace": "free5gc-onprem",
+  "release": "cityverse",
+  "storageClass": "cityverse-local",
+  "enableTrafficWorkers": true,
+  "nodes": [
+    {"name": "cv5g-cp", "role": "control-plane", "ssh": "ubuntu@192.168.240.11"},
+    {"name": "cv5g-core", "role": "core", "ssh": "ubuntu@192.168.240.12"},
+    {"name": "cv5g-upf", "role": "upf", "ssh": "ubuntu@192.168.240.13"},
+    {"name": "cv5g-ran", "role": "ran", "ssh": "ubuntu@192.168.240.14"}
+  ],
+  "interfaces": {
+    "n2": "cvn2", "n4": "cvn4",
+    "n3-embb": "cvn31", "n3-urllc": "cvn32", "n3-mmtc": "cvn33", "n3-v2x": "cvn34",
+    "n6-embb": "cvn61", "n6-urllc": "cvn62", "n6-mmtc": "cvn63", "n6-v2x": "cvn64"
+  }
+}
