@@ -370,6 +370,8 @@ def _readonly_provider_context():
         token=os.environ.get("CITYVERSE_ONPREM_OAM_TOKEN", ""))
     ledger = RoundLedger(Path(os.environ.get(
         "CITYVERSE_ONPREM_ROUND_STATE_FILE", project_root / ".tmp" / "onprem-rounds.sqlite3")))
+    from backend.onprem_pcf_absence import PcfRoundAbsence
+    resources.pcf_absence = PcfRoundAbsence(driver, ledger.current)
     return ledger, store, resources, absence, (lambda: _operator_policy_clear_from_environment(project_root)), StateFileLock(store.path)
 
 

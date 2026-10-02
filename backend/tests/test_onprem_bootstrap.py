@@ -1,0 +1,245 @@
+"""First-run city bootstrap never infers success from a button click."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import time
+from types import SimpleNamespace
+
+import pytest
+from starlette.testclient import TestClient
+
+from backend.onprem_bootstrap import CityBootstrap, CORE_DEPLOYMENTS, GNB_DEPLOYMENTS
+from backend import onprem_server
+
+
+def workload(name, *, ready=True):
+    return {"metadata": {"name": name, "generation": 2}, "spec": {"replicas": 1},
+            "status": {"observedGeneration": 2, "readyReplicas": int(ready)}}
+
+
+class Driver:
+    namespace = "free5gc-onprem"
+    context = "cityverse-kubeadm-lab"
+
+    def __init__(self, state="ready"):
+        self.state = state
+        self.calls = []
+
+    def kubectl(self, *args):
+        self.calls.append(args)
+        if args[0:2] == ("get", "namespace"):
+            return {"metadata": {"labels": {"cityverse.io/platform": "kubeadm"}}}
+        if args[0:2] == ("get", "deployments"):
+            names = (*CORE_DEPLOYMENTS, *GNB_DEPLOYMENTS)
+            if self.state == "absent":
+                names = ()
+            if self.state == "partial":
+                names = names[:1]
+            return {"items": [workload(name, ready=self.state != "degraded") for name in names]}
+        if args[0:2] == ("get", "statefulsets"):
+            return {"items": [] if self.state == "absent" else [workload("mongodb")]}
+        raise AssertionError(args)
+
+
+class Controller:
+    def __init__(self, driver, *, current=None, status=None):
+        self.driver = driver
+        self.adapter = None
+        self.current = current
+        self.observed = status or {"status": "not_configured", "registered": 0, "pduEstablished": 0,
+                                   "trafficVerified": 0, "errors": []}
+        self.store = SimpleNamespace(current=lambda: self.current)
+        self.requests = []
+
+    def status(self):
+        return self.observed
+
+    def mutation_blocker(self, counts):
+        return None
+
+    async def request(self, counts):
+        self.requests.append(counts)
+        self.current = {"desired": counts}
+
+
+ENV = {"CITYVERSE_ONPREM_RUNTIME": "kubeadm"}
+
+
+def bootstrap(driver, **kwargs):
+    controller = Controller(driver, **kwargs)
+    return CityBootstrap(controller, environ=ENV), controller
+
+
+def test_get_absent_is_read_only_and_points_to_core():
+    city, controller = bootstrap(Driver("absent"))
+    result = asyncio.run(city.status())
+    assert result["state"] == "absent" and result["stage"] == "core"
+    assert controller.requests == []
+
+
+def test_previous_stopped_zero_generation_offers_start_button():
+    zero = dict.fromkeys(("embb", "urllc", "mmtc", "v2x"), 0)
+    city, _ = bootstrap(Driver(), current={"desired": zero}, status={
+        "status": "stopped", "registered": 0, "pduEstablished": 0,
+        "trafficVerified": 0, "errors": []})
+    result = asyncio.run(city.status())
+    assert result["state"] == "absent" and result["stage"] == "ue"
+
+
+def test_existing_verified_nonbaseline_city_is_ready_and_not_resized(monkeypatch):
+    counts = {"embb": 2, "urllc": 0, "mmtc": 0, "v2x": 0}
+    city, controller = bootstrap(Driver(), current={"desired": counts}, status={
+        "status": "established", "registered": 2, "pduEstablished": 2,
+        "trafficVerified": 2, "errors": []})
+    monkeypatch.setattr("backend.onprem_bootstrap.ran_connected", lambda status: True)
+    async def run():
+        result, code = await city.start()
+        assert code == 200 and result["state"] == "ready"
+        assert controller.requests == []
+    asyncio.run(run())
+
+
+def test_partial_stack_fails_closed_without_apply():
+    city, _ = bootstrap(Driver("partial"))
+    result = asyncio.run(city.status())
+    assert result["error"]["code"] == "CORE_PARTIAL_OR_DEGRADED"
+    assert result["stage"] == "core"
+
+
+def test_existing_ready_city_skips_mutation(monkeypatch):
+    counts = {"embb": 1, "urllc": 0, "mmtc": 0, "v2x": 0}
+    city, controller = bootstrap(Driver(), current={"desired": counts}, status={
+        "status": "established", "registered": 1, "pduEstablished": 1,
+        "trafficVerified": 1, "errors": []})
+    monkeypatch.setattr("backend.onprem_bootstrap.ran_connected", lambda status: True)
+    async def run():
+        result, code = await city.start()
+        assert code == 200 and result["state"] == "ready"
+        assert controller.requests == []
+    asyncio.run(run())
+
+
+def test_concurrent_start_returns_same_attempt_id(monkeypatch):
+    city, controller = bootstrap(Driver())
+    gate = asyncio.Event()
+    async def parked():
+        await gate.wait()
+    monkeypatch.setattr(city, "_run", parked)
+    async def run():
+        first, second = await asyncio.gather(city.start(), city.start())
+        assert first[1] == second[1] == 202
+        assert first[0]["attemptId"] == second[0]["attemptId"]
+        assert controller.requests == []
+        gate.set()
+        await city.task
+    asyncio.run(run())
+
+
+def test_timed_out_running_attempt_never_claims_retry_started(monkeypatch):
+    city, _ = bootstrap(Driver())
+    gate = asyncio.Event()
+    async def parked():
+        await gate.wait()
+    monkeypatch.setattr(city, "_run", parked)
+    async def run():
+        await city.start()
+        city.started_at = time.monotonic() - 901
+        timed_out, code = await city.start()
+        assert code == 409 and timed_out["state"] == "failed"
+        assert timed_out["error"]["code"] == "BOOTSTRAP_TIMEOUT"
+        assert timed_out["retryable"] is False
+        gate.set()
+        await city.task
+    asyncio.run(run())
+
+
+def test_missing_operator_manifest_has_precise_core_failure():
+    city, controller = bootstrap(Driver("absent"))
+    async def run():
+        result, code = await city.start()
+        assert code == 202 and result["stage"] == "core"
+        await city.task
+        failed = await city.status()
+        assert failed["state"] == "failed"
+        assert failed["error"]["code"] == "CORE_PROVISIONING_NOT_CONFIGURED"
+        assert controller.requests == []
+    asyncio.run(run())
+
+
+def test_healthy_infrastructure_starts_one_real_baseline_generation(monkeypatch):
+    city, controller = bootstrap(Driver())
+    monkeypatch.setattr("backend.onprem_bootstrap.ran_connected", lambda status: True)
+    original_request = controller.request
+    async def request(counts):
+        await original_request(counts)
+        controller.observed.update(status="established", registered=1, pduEstablished=1,
+                                   trafficVerified=1)
+    monkeypatch.setattr(controller, "request", request)
+    city.submit_baseline = request
+    async def run():
+        accepted, code = await city.start()
+        assert code == 202 and accepted["stage"] == "ue"
+        await city.task
+        done = await city.status()
+        assert done["state"] == "ready"
+        assert controller.requests == [{"embb": 1, "urllc": 0, "mmtc": 0, "v2x": 0}]
+    asyncio.run(run())
+
+
+def test_pinned_manifest_rejects_wrong_sha256(tmp_path):
+    target = tmp_path / "runtime.yaml"
+    target.write_text("kind: Deployment\n", encoding="utf-8")
+    kubeconfig = tmp_path / "kubeconfig"
+    kubeconfig.write_text("stub", encoding="utf-8")
+    city, _ = bootstrap(Driver("absent"))
+    city.environ = {**ENV, "CITYVERSE_CITY_BOOTSTRAP_MANIFEST": str(target),
+                    "CITYVERSE_CITY_BOOTSTRAP_SHA256": "0" * 64, "KUBECONFIG": str(kubeconfig)}
+    with pytest.raises(ValueError, match="SHA256"):
+        city._pinned_manifest()
+
+
+def test_operator_pinned_manifest_uses_stdin_only_for_empty_stack(tmp_path, monkeypatch):
+    names = (*CORE_DEPLOYMENTS, *GNB_DEPLOYMENTS)
+    documents = [{"kind": "Deployment", "metadata": {"name": name, "namespace": "free5gc-onprem"}}
+                 for name in names]
+    documents.append({"kind": "StatefulSet", "metadata": {"name": "mongodb", "namespace": "free5gc-onprem"}})
+    raw = "\n---\n".join(json.dumps(item) for item in documents).encode()
+    target = tmp_path / "runtime.yaml"
+    target.write_bytes(raw)
+    kubeconfig = tmp_path / "kubeconfig"
+    kubeconfig.write_text("stub", encoding="utf-8")
+    driver = Driver("absent")
+    city, _ = bootstrap(driver)
+    city.environ = {**ENV, "CITYVERSE_CITY_BOOTSTRAP_MANIFEST": str(target),
+                    "CITYVERSE_CITY_BOOTSTRAP_SHA256": hashlib.sha256(raw).hexdigest(),
+                    "KUBECONFIG": str(kubeconfig)}
+    calls = []
+    def run(command, **kwargs):
+        calls.append((command, kwargs))
+        return SimpleNamespace(returncode=0)
+    monkeypatch.setattr("backend.onprem_bootstrap.subprocess.run", run)
+    city._apply_absent_stack()
+    assert calls[0][0][-3:] == ["apply", "-f", "-"]
+    assert calls[0][1]["input"] == raw
+    driver.state = "partial"
+    with pytest.raises(Exception, match="operator reconciliation"):
+        city._apply_absent_stack()
+    assert len(calls) == 1
+
+
+def test_http_contract_routes_are_json_and_start_only_on_post(monkeypatch):
+    class Stub:
+        async def status(self):
+            return {"state": "absent", "stage": "ue", "message": "No citizens", "retryable": True}
+
+        async def start(self):
+            return {"state": "starting", "stage": "ue", "message": "Registering", "retryable": False,
+                    "attemptId": "one"}, 202
+
+    monkeypatch.setattr(onprem_server, "city_bootstrap", Stub())
+    client = TestClient(onprem_server.app)
+    assert client.get("/api/onprem/bootstrap").json()["state"] == "absent"
+    started = client.post("/api/onprem/bootstrap/start")
+    assert started.status_code == 202 and started.json()["attemptId"] == "one"

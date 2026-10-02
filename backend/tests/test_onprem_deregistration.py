@@ -37,6 +37,9 @@ def test_deregister_ack_does_not_delete_until_native_release():
     assert len([call for call in calls if 'exec' in call and 'deregister disable-5g' in call[-1]]) == 1
     after_ack = timestamp(driver._deregistered_pod_uids['uid1'] + 0.001)
     driver.retire_owned_pod(pod, {'ues': [], 'sources': {name: {'available': True, 'observedAt': after_ack} for name in ('amf', 'smf', 'upf')}})
+    assert not any('delete' in call for call in calls)
+    after_quiescence = timestamp(driver._quiescent_pod_uids['uid1'] + 0.001)
+    driver.retire_owned_pod(pod, {'ues': [], 'sources': {name: {'available': True, 'observedAt': after_quiescence} for name in ('amf', 'smf', 'upf')}})
     assert len([call for call in calls if 'delete' in call]) == 1
 
 

@@ -49,6 +49,7 @@ from backend.onprem_policy_safety import policy_inventory_clear, policy_quaranti
 from backend.onprem_round_runtime import NativeRoundCoordinator, NativeRoundResources, RoundRuntimeBlocked, native_receiver_pods  # noqa: E402
 from backend.onprem_policy_traffic import IperfCapabilityTraffic  # noqa: E402
 from backend.onprem_collector import NativeCollector  # noqa: E402
+from backend.onprem_bootstrap import CityBootstrap  # noqa: E402
 from config import EVENT_CONFIG  # noqa: E402
 
 
@@ -210,11 +211,13 @@ class OnPremService:
         self.traffic_rendered: dict[str, asyncio.Event] = {}
         self.resets: dict[str, dict[str, Any]] = {}
 
-    def runtime_status(self) -> dict[str, Any]:
+    def runtime_status(self, *, observed=None) -> dict[str, Any]:
         api_key = os.environ.get("OPENAI_API_KEY")
         if os.environ.get("CITYVERSE_ONPREM_RUNTIME", "legacy") == "kubeadm":
-            observed = ue_controller.status()
-            ready = observed["status"] in {"established", "stopped"}
+            observed = ue_controller.status() if observed is None else observed
+            from backend.onprem_ue import ran_connected
+            ran_ready = ran_connected(observed)
+            ready = observed["status"] in {"established", "stopped"} and ran_ready
             return {"mode": "onprem", "runtimeSelector": "kubeadm", "status": "ready" if ready else "degraded",
                     "ai": {"provider": "openai", "model": os.environ.get("OPENAI_MODEL", "gpt-6-luna"),
                            "configured": bool(api_key), "status": "configured" if api_key else "not_configured"},
@@ -223,8 +226,9 @@ class OnPremService:
                                    "status": observed["status"], "context": os.environ.get("CITYVERSE_ONPREM_KUBE_CONTEXT"),
                                    "namespace": os.environ.get("CITYVERSE_ONPREM_NAMESPACE", "free5gc-onprem"),
                                    "detail": "; ".join(observed["errors"])},
-                    "free5gc": {"configured": os.environ.get("CITYVERSE_ONPREM_EVIDENCE_MODE") == "native" or bool(os.environ.get("CITYVERSE_ONPREM_EVIDENCE_URL")), "status": observed["status"],
-                                "detail": "; ".join(observed["errors"])},
+                    "free5gc": {"configured": os.environ.get("CITYVERSE_ONPREM_EVIDENCE_MODE") == "native" or bool(os.environ.get("CITYVERSE_ONPREM_EVIDENCE_URL")), "status": "verification_unavailable" if not ready and observed["status"] in {"established", "stopped"} else observed["status"],
+                                "detail": "; ".join(observed["errors"]) or ("" if ran_ready else "Current NGAP/SCTP peer proof unavailable"),
+                                "ranHealth": observed.get('ranHealth')},
                     "ue": observed, "persistence": {"type": "sqlite", "path": str(ue_controller.store.path)}}
         snapshot = self.kubernetes.snapshot()
         kubernetes = snapshot["runtime"]
@@ -250,15 +254,19 @@ class OnPremService:
     async def snapshot(self, *, force: bool = False) -> dict[str, Any]:
         if os.environ.get("CITYVERSE_ONPREM_RUNTIME", "legacy") == "kubeadm":
             status = ue_controller.status()
+            from backend.onprem_ue import ran_connected
+            ran_ready = ran_connected(status)
+            connected = status["status"] in {"established", "stopped"} and ran_ready
             metrics = {"registeredUeCount": status["registered"], "pduSessionCount": status["pduEstablished"],
                        "trafficVerified": status["trafficVerified"], "throughputMbps": None, "latencyMs": None,
                        "timestamp": epoch_millis(), "dataSource": "nf-evidence" if status["observedAt"] else "unavailable"}
             slice_values = [{"type": name, **item} for name, item in status["slices"].items()]
-            free5gc = {"connected": status["status"] in {"established", "stopped"}, "status": status["status"],
+            free5gc = {"connected": connected, "status": "verification_unavailable" if not connected and status["status"] in {"established", "stopped"} else status["status"],
                        "registeredUes": [row for row in status["perUe"] if row["registered"]],
                        "metrics": metrics, "slices": slice_values, "checkedAt": status["observedAt"],
-                       "source": status["evidenceSources"], "error": "; ".join(status["errors"]), "ue": status}
-            return {"runtime": self.runtime_status()["kubernetes"], "free5gc": free5gc, "metrics": metrics, "slices": slice_values}
+                       "source": status["evidenceSources"], "error": "; ".join(status["errors"]) or ("" if ran_ready else "Current NGAP/SCTP peer proof unavailable"),
+                       "ranHealth": status.get('ranHealth'), "ue": status}
+            return {"runtime": self.runtime_status(observed=status)["kubernetes"], "free5gc": free5gc, "metrics": metrics, "slices": slice_values}
         return await asyncio.to_thread(self.kubernetes.snapshot, force=force)
 
     async def broadcast(self, message: dict[str, Any], session_id: str = "") -> None:
@@ -509,6 +517,24 @@ service = OnPremService(state)
 ue_controller = UEController(GenerationStore(Path(os.environ.get(
     "CITYVERSE_ONPREM_UE_STATE_FILE", PROJECT_ROOT / ".tmp" / "onprem-ue.sqlite3",
 ))), driver=configured_driver())
+
+
+async def submit_city_baseline(counts):
+    async with application_admission_lock:
+        if application_shutting_down or maintenance_blocked() or not runtime_policy_clear():
+            raise EvidenceUnavailable("City bootstrap admission is blocked")
+        current_round = round_ledger.current()
+        if current_round.get("roundId") and current_round.get("stage") != "completed":
+            raise EvidenceUnavailable("An active scenario owns UE resources")
+        await ue_controller.request(counts)
+
+
+city_bootstrap = CityBootstrap(ue_controller, submit_baseline=submit_city_baseline, guard=lambda: (
+    "Runtime is draining or maintenance is unresolved" if application_shutting_down or maintenance_blocked()
+    else "An active scenario owns UE resources" if round_ledger.current().get("roundId") and round_ledger.current().get("stage") != "completed"
+    else "Policy ownership is unresolved" if not runtime_policy_clear()
+    else None
+))
 round_ledger = RoundLedger(Path(os.environ.get(
     "CITYVERSE_ONPREM_ROUND_STATE_FILE", PROJECT_ROOT / ".tmp" / "onprem-rounds.sqlite3",
 )))
@@ -599,7 +625,10 @@ async def configured_round_coordinator():
     pods = (await asyncio.to_thread(driver.kubectl, "get", "pods", "-o", "json"))["items"]
     native_receiver_pods(pods, driver.namespace)
     traffic = IperfCapabilityTraffic("kubectl", kubeconfig, driver.context, driver.namespace)
-    resources = NativeRoundResources(ue_controller, traffic, policy_quiet=runtime_policy_clear, duration=5, concurrency=4)
+    from backend.onprem_pcf_absence import PcfRoundAbsence
+    resources = NativeRoundResources(ue_controller, traffic, policy_quiet=runtime_policy_clear,
+        pcf_absence=PcfRoundAbsence(driver, round_ledger.current), duration=5, concurrency=4)
+    resources.subset_leasing_enabled = True
     from backend.onprem_round_batch import NativeRoundBatch
     resources.batch = NativeRoundBatch(resources, round_ledger,
         enabled=os.environ.get("CITYVERSE_ONPREM_BATCH_TRAFFIC_ENABLED", "false").lower() == "true")
@@ -755,6 +784,16 @@ async def ue_status(_request: Request) -> JSONResponse:
     return JSONResponse(ue_controller.status())
 
 
+async def city_bootstrap_status(_request: Request) -> JSONResponse:
+    return JSONResponse(await city_bootstrap.status())
+
+
+async def city_bootstrap_start(_request: Request) -> JSONResponse:
+    async with application_admission_lock:
+        result, status = await city_bootstrap.start()
+    return JSONResponse(result, status_code=status)
+
+
 async def ue_desired(request: Request) -> JSONResponse:
     try:
         counts = validate_counts(await request.json())
@@ -774,6 +813,9 @@ async def ue_desired(request: Request) -> JSONResponse:
         if current_round["roundId"] and current_round["stage"] != "completed":
             return json_error(409, "ROUND_OWNS_UE_RESOURCES",
                               "Use scenario-round cancellation; compatibility UE requests cannot replace active round resources")
+        blocker = ue_controller.mutation_blocker(counts)
+        if blocker:
+            return json_error(409, "UE_GENERATION_RECONCILIATION_REQUIRED", blocker)
         result = await ue_controller.request(counts)
     await service.broadcast({"type": "ue_status", "payload": result})
     return JSONResponse(result, status_code=202)
@@ -994,6 +1036,8 @@ async def drain_native_task(task):
 
 
 routes = [
+    Route("/api/onprem/bootstrap", city_bootstrap_status, methods=["GET"]),
+    Route("/api/onprem/bootstrap/start", city_bootstrap_start, methods=["POST"]),
     Route("/api/onprem/scenario-rounds/current", scenario_round_current, methods=["GET"]),
     Route("/api/onprem/scenario-rounds", scenario_round_start, methods=["POST"]),
     Route("/api/onprem/scenario-rounds/{round_id:str}/cancel", scenario_round_cancel, methods=["POST"]),

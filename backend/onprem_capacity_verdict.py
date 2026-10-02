@@ -3,11 +3,14 @@ from backend.onprem_capacity_performance import CRITERIA_ID, audit_capacity
 
 
 def capacity_verdict(snapshot):
-    """Preserve lifecycle outcome and audit only completed NONE measurements."""
+    """Audit complete historical NONE measurements independently of cleanup.
+
+    This never renews receiver timestamps or changes execution/capability state.
+    """
     result = {
         'status': 'unavailable', 'criteriaId': CRITERIA_ID,
         'scope': 'historical-bounded-offered-load-delivery',
-        'reason': 'round_not_completed', 'flowCount': 0, 'failedFlowCount': 0,
+        'reason': 'measurements_not_ready', 'flowCount': 0, 'failedFlowCount': 0,
         'failedFlows': [], 'promotionEligible': False, 'qosEffectClaimed': False,
         'provenance': {
             key: snapshot.get(key) if type(snapshot.get(key)) is expected else None
@@ -16,7 +19,7 @@ def capacity_verdict(snapshot):
     }
     result['provenance'].update(source='raw-native-iperf3-reports', historical=True,
                                 currentNetworkStateClaimed=False)
-    if snapshot.get('stage') != 'completed':
+    if snapshot.get('stage') not in ('results_ready', 'cleaning', 'completed'):
         return result
     if snapshot.get('strategy') != 'none':
         result['reason'] = 'strategy_not_supported'

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from copy import deepcopy
+from backend import onprem_batch_receipts as batch_receipts
 import hashlib
 import json
 import math
@@ -101,7 +102,7 @@ def idle_snapshot():
             "cleanupStatus": "not_started", "allocation": {"baselineUes": 0,
             "events": dict.fromkeys(EVENT_SLICES, 0), "total": 0},
             "counts": dict.fromkeys(("allocated", "registered", "pduEstablished", "trafficVerified")),
-            "perUe": [], "actions": [], "measurements": [], "errors": [],
+            "perUe": [], "fleetLease": None, "actions": [], "measurements": [], "errors": [],
             "capabilities": {"start": False, "staticPolicy": False, "aiPolicy": False,
                              "reason": "Native scenario capability verification is incomplete"}}
 
@@ -114,6 +115,7 @@ class RoundLedger:
             db.execute("CREATE TABLE IF NOT EXISTS rounds (ordinal INTEGER PRIMARY KEY AUTOINCREMENT, "
                        "round_id TEXT UNIQUE NOT NULL, request_id TEXT UNIQUE NOT NULL, "
                        "fingerprint TEXT NOT NULL, snapshot TEXT NOT NULL, released INTEGER NOT NULL DEFAULT 0)")
+            db.execute(batch_receipts.TABLE)
 
     @contextmanager
     def connection(self):
@@ -132,9 +134,15 @@ class RoundLedger:
     def current(self):
         with self.connection() as db:
             row = db.execute("SELECT snapshot FROM rounds ORDER BY ordinal DESC LIMIT 1").fetchone()
-            return json.loads(row[0]) if row else idle_snapshot()
+            return batch_receipts.hydrate(db, json.loads(row[0])) if row else idle_snapshot()
 
-    def reserve(self, body, *, baseline_verified: bool, capabilities):
+    def batch_control(self):
+        """Fresh compact ownership read, never a measurement/acceptance snapshot."""
+        with self.connection() as db:
+            row = db.execute("SELECT snapshot FROM rounds ORDER BY ordinal DESC LIMIT 1").fetchone()
+            return batch_receipts.control_projection(db, json.loads(row[0]) if row else idle_snapshot())
+
+    def reserve(self, body, *, baseline_verified: bool, capabilities, fleet_lease=None):
         body = validate_round(body)
         fingerprint = hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()
         with self.connection() as db:
@@ -146,7 +154,7 @@ class RoundLedger:
             if duplicate:
                 if duplicate[0] != fingerprint:
                     raise RoundConflict("requestId was already used for different input")
-                return json.loads(duplicate[1])
+                return batch_receipts.hydrate(db, json.loads(duplicate[1]))
             if db.execute("SELECT 1 FROM rounds WHERE released=0").fetchone():
                 raise RoundConflict("Previous round still owns reserved resources")
             if not baseline_verified or capabilities.get("start") is not True:
@@ -158,7 +166,7 @@ class RoundLedger:
             sequence = json.loads(previous[0])["sequence"] + 1 if previous else 1
             snapshot.update({"roundId": str(uuid4()), "stage": "preflight", "sequence": sequence,
                              "strategy": body["strategy"], "capabilities": deepcopy(capabilities),
-                             "requestId": body["requestId"]})
+                             "requestId": body["requestId"], "fleetLease": deepcopy(fleet_lease)})
             snapshot["allocation"] = {"baselineUes": body["baselineUes"], "events": body["events"],
                                       "total": body["baselineUes"] + sum(body["events"].values())}
             db.execute("INSERT INTO rounds(round_id,request_id,fingerprint,snapshot) VALUES(?,?,?,?)",
@@ -196,13 +204,146 @@ class RoundLedger:
             if snapshot["executionOutcome"] is not None and outcome != snapshot["executionOutcome"]:
                 raise ValueError("Cleanup must preserve execution outcome")
             snapshot.update(deepcopy(patch))
+            snapshot = batch_receipts.compact(db, snapshot)
             snapshot["sequence"] += 1
             db.execute("UPDATE rounds SET snapshot=? WHERE round_id=?", (json.dumps(snapshot), round_id))
-            return snapshot
+            return batch_receipts.hydrate(db, snapshot)
+
+    def batch_checkpoint(self, round_id, generation, token, jobs, phase, diagnostics, *, raw=None, raw_sha=None):
+        """Typed diagnostic CAS; raw is inserted once, never loaded for appends.
+
+        BEGIN IMMEDIATE serializes current-sequence read and compact update.
+        No accepted measurement/current-freshness claim is made by this receipt.
+        """
+        phases = {'native_preflight','receiver_prepare','client_measurement','native_postflight',
+                  'evidence_reduce','cleanup','final_freshness'}
+        timing = {'observerNow'} | {name+suffix for name in
+                  ('startedAt','finishedAt','receiverStartedAt','receiverFinishedAt') for suffix in ('Min','Max')}
+        from backend.onprem_batch_traffic import validate_batch_spans
+        if (phase not in phases or set(diagnostics) not in (timing,timing|{'phaseSpans'})
+                or any(v is not None and (type(v) not in (int,float) or not math.isfinite(v))
+                       for k,v in diagnostics.items() if k!='phaseSpans')
+                or ('phaseSpans' in diagnostics and not validate_batch_spans(diagnostics['phaseSpans']))
+                or not isinstance(token,str) or re.fullmatch(r'[a-f0-9]{32}',token) is None):
+            raise ValueError('Invalid batch checkpoint')
+        with self.connection() as db:
+            row = db.execute('SELECT round_id,snapshot,released FROM rounds ORDER BY ordinal DESC LIMIT 1').fetchone()
+            if not row or row[0] != round_id or row[2]:
+                raise RoundConflict('Batch checkpoint owner changed')
+            snapshot = json.loads(row[1])
+            if snapshot['generation'] != generation or maintenance_pending(snapshot) or snapshot['stage']=='completed':
+                raise RoundConflict('Batch checkpoint generation/maintenance changed')
+            matches = [a for a in snapshot['actions'] if a.get('kind')=='traffic_window' and a.get('token')==token]
+            if len(matches)!=1 or batch_receipts.encoded(matches[0].get('jobs')) != batch_receipts.encoded(jobs):
+                raise RoundConflict('Batch checkpoint manifest changed')
+            action = matches[0]
+            bind = batch_receipts.binding(snapshot,action)
+            stored = db.execute('SELECT binding_sha,raw_sha FROM batch_raw_receipts WHERE round_id=? AND action_id=?',
+                                (round_id,action['id'])).fetchone()
+            if stored is None:
+                if not isinstance(raw,dict) or action.get('workerDiagnostics') is not None:
+                    raise ValueError('Missing original immutable raw receipt')
+                text = batch_receipts.encoded(raw)
+                if len(text.encode()) > 8*1024*1024 or set(raw) - {j['key'] for j in jobs}:
+                    raise ValueError('Invalid raw receipt size/identity')
+                raw_sha = batch_receipts.digest(text)
+                db.execute('INSERT INTO batch_raw_receipts VALUES(?,?,?,?,?)',
+                           (round_id,action['id'],bind,raw_sha,text))
+                points=[]
+            else:
+                if raw is not None or stored != (bind,raw_sha):
+                    raise ValueError('Immutable raw receipt binding/hash changed')
+                current=action.get('workerDiagnostics',{})
+                if current.get('rawRecordsRef') != {'schema':'cityverse.batch-raw/v1','sha256':raw_sha}:
+                    raise ValueError('Missing immutable raw receipt reference')
+                points=current['checkpoints']
+            point={'phase':phase,**diagnostics}
+            if not points or points[-1]!=point: points.append(point)
+            if len(points)>8: raise ValueError('Too many batch checkpoints')
+            action['workerDiagnostics']={'schemaVersion':'cityverse.batch-unvalidated/v1',
+                'validated':False,'effectVerified':False,'rawRecordsRef':{'schema':'cityverse.batch-raw/v1','sha256':raw_sha},
+                'checkpoints':points}
+            expected_sequence=snapshot['sequence']
+            snapshot['sequence']+=1
+            changed=db.execute('UPDATE rounds SET snapshot=? WHERE round_id=? AND snapshot=? AND released=0',
+                               (json.dumps(snapshot,allow_nan=False),round_id,row[1])).rowcount
+            if changed!=1: raise RoundConflict('Batch checkpoint sequence superseded')
+            return {'sequence':expected_sequence+1,'rawSha256':raw_sha}
+
+    def _publication_owner(self, db, round_id, generation):
+        """Private transition input, never an API/evidence projection.
+
+        Compact validates the actual immutable raw hashes without parsing or
+        copying raw reports into the action tree. Public hydration is unchanged.
+        """
+        row = db.execute('SELECT round_id,snapshot,released FROM rounds ORDER BY ordinal DESC LIMIT 1').fetchone()
+        if not row or row[0] != round_id or row[2]:
+            raise RoundConflict('Publication owner changed')
+        snapshot = json.loads(row[1])
+        if (type(generation) is not int or snapshot['generation'] != generation
+                or maintenance_pending(snapshot) or snapshot['executionOutcome'] is not None):
+            raise RoundConflict('Publication generation/maintenance/outcome changed')
+        return row[1], batch_receipts.compact(db, snapshot)
+
+    @staticmethod
+    def _publication_commit(db, original, snapshot):
+        snapshot['sequence'] += 1
+        changed = db.execute('UPDATE rounds SET snapshot=? WHERE round_id=? AND snapshot=? AND released=0',
+            (json.dumps(snapshot, allow_nan=False), snapshot['roundId'], original)).rowcount
+        if changed != 1:
+            raise RoundConflict('Publication snapshot superseded')
+        return {'controlOnly': True, **{k:snapshot[k] for k in ('roundId','generation','sequence','stage')}}
+
+    def finish_batch_action(self, round_id, generation, identifier, *, token, jobs,
+                            stage, reports, measurements, observed_at, finished_at):
+        """Persist already-validated batch result; does NOT validate measurements.
+
+        Caller must retain all original reducers/native/cleanup gates. This
+        typed transition cannot replace immutable diagnostic raw or identity.
+        """
+        if stage not in ('measuring_baseline','measuring_result'):
+            raise RoundConflict('Invalid batch publication stage')
+        with self.connection() as db:
+            original, snapshot = self._publication_owner(db, round_id, generation)
+            matches = [a for a in snapshot['actions'] if a.get('id') == identifier]
+            if (snapshot['stage'] != stage or len(matches) != 1
+                    or matches[0].get('kind') != 'traffic_window' or matches[0].get('mode') != 'batch'
+                    or matches[0].get('stage') != stage or matches[0].get('token') != token
+                    or not batch_receipts.same_json(matches[0].get('jobs'), jobs)
+                    or not isinstance(matches[0].get('workerDiagnostics'), dict)
+                    or 'rawRecordsRef' not in matches[0]['workerDiagnostics']
+                    or matches[0].get('accepted') is True):
+                raise RoundConflict('Batch publication identity/stage changed')
+            matches[0].update(accepted=True, installed=True, effectVerified=True,
+                cleanupVerified=True, finishedAt=finished_at, reports=deepcopy(reports))
+            snapshot.update(measurements=deepcopy(measurements), observedAt=observed_at)
+            return self._publication_commit(db, original, snapshot)
+
+    def publish_batch_results(self, cursor):
+        """Exact successor of validated result publication, original clock kept."""
+        if not isinstance(cursor, dict) or cursor.get('controlOnly') is not True:
+            raise RoundConflict('Publication cursor required')
+        with self.connection() as db:
+            original, snapshot = self._publication_owner(db, cursor.get('roundId'), cursor.get('generation'))
+            if (type(cursor.get('sequence')) is not int or snapshot['sequence'] != cursor['sequence']
+                    or snapshot['stage'] != 'measuring_result' or cursor.get('stage') != 'measuring_result'):
+                raise RoundConflict('Result publication sequence/stage changed')
+            windows = [a for a in snapshot['actions'] if a.get('kind') == 'traffic_window'
+                       and a.get('stage') == 'measuring_result']
+            if len(windows) != 1 or any(windows[0].get(k) is not True for k in
+                    ('accepted','installed','effectVerified','cleanupVerified')):
+                raise RoundConflict('Verified batch result required')
+            snapshot.update(stage='results_ready', executionOutcome='passed')
+            return self._publication_commit(db, original, snapshot)
 
     def complete(self, round_id, expected_sequence, release_proof):
-        required = {"trafficStopped", "policiesAbsent", "rulesRestored", "uesReleased", "podsAbsent"}
-        if any(release_proof.get(key) is not True for key in required):
+        common = {"trafficStopped", "policiesAbsent", "rulesRestored"}
+        legacy_release = release_proof.get("uesReleased") is True and release_proof.get("podsAbsent") is True
+        persistent_release = (release_proof.get("ueLeaseReleased") is True
+                              and release_proof.get("fleetPreserved") is True
+                              and release_proof.get("uesReleased") is False
+                              and release_proof.get("podsAbsent") is False)
+        if any(release_proof.get(key) is not True for key in common) or not (legacy_release or persistent_release):
             raise RoundConflict("Incomplete release proof; reservation remains active")
         with self.connection() as db:
             row = db.execute("SELECT snapshot FROM rounds WHERE round_id=?", (round_id,)).fetchone()
@@ -222,7 +363,7 @@ class RoundLedger:
             snapshot.update(stage="completed", cleanupStatus="verified", sequence=expected_sequence + 1,
                             releaseProof=deepcopy(release_proof))
             db.execute("UPDATE rounds SET snapshot=?,released=1 WHERE round_id=?", (json.dumps(snapshot), round_id))
-            return snapshot
+            return batch_receipts.hydrate(db, snapshot)
 
     def operator_reconcile_complete(self, round_id, expected_sequence, release_proof, provenance):
         """Atomically record explicit operator reconciliation and verified release.
@@ -253,7 +394,7 @@ class RoundLedger:
                 proof = snapshot.get("releaseProof", {})
                 if (snapshot.get("stage") == "completed" and
                         proof.get("operatorReconciliation", {}).get("bundleDigest") == provenance["bundleDigest"]):
-                    return snapshot
+                    return batch_receipts.hydrate(db, snapshot)
                 raise RoundConflict("Round was already released by a different proof")
             if maintenance_pending(snapshot):
                 raise RoundConflict("Maintenance reservation is unresolved")
@@ -275,7 +416,7 @@ class RoundLedger:
                             sequence=expected_sequence + 1, releaseProof=proof)
             db.execute("UPDATE rounds SET snapshot=?,released=1 WHERE round_id=?",
                        (json.dumps(snapshot), round_id))
-            return snapshot
+            return batch_receipts.hydrate(db, snapshot)
 
     def reserve_maintenance(self, plan, *, plan_sha256, drain, now):
         """Startup-only admission after OS fencing; neither dispatch nor network proof.
@@ -367,7 +508,7 @@ class RoundLedger:
             if transition(snapshot, matches[0]):
                 snapshot["sequence"] += 1
                 db.execute("UPDATE rounds SET snapshot=? WHERE round_id=?", (json.dumps(snapshot, allow_nan=False), round_id))
-            return snapshot
+            return batch_receipts.hydrate(db, snapshot)
 
     def claim_maintenance(self, approval, *, authorization_sha256, original_receipt, now):
         """One-shot claim only; replay cannot grant dispatch after lost acknowledgement."""

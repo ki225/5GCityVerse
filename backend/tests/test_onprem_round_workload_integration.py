@@ -50,6 +50,14 @@ def test_changed_plan_or_recovery_job_journal_cannot_launch_again(rig,mutation):
     if mutation=='fingerprint':actions[0]['workload']['comparisonFingerprint']='0'*64
     if mutation=='jobs':
         actions[0]['jobs'].reverse();actions[0]['cleanupVerified']=False
+        # Completed measurements bind immutable raw receipts to exact jobs.
+        # The ledger now rejects this mutation before it can reach cleanup.
+        rig.calls.clear()
+        with pytest.raises(ValueError,match='mismatched immutable batch receipt'):
+            rig.ledger.update(current['roundId'],current['sequence'],{'actions':actions,'perUe':owners})
+        assert rig.ledger.current()==current
+        assert not rig.calls
+        return
     rig.ledger.update(current['roundId'],current['sequence'],{'actions':actions,'perUe':owners})
     rig.calls.clear()
     with pytest.raises(Exception):

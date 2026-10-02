@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from backend.onprem_policy import OfficialN5Adapter, PolicyBlocked, PolicyJournal
-from backend.onprem_round_policy import RoundPolicyBridge, owned_policy_join
+from backend.onprem_round_policy import RoundPolicyBridge, owned_policy_join, COMMISSION_SCOPE
 
 
 @pytest.fixture
@@ -43,7 +43,15 @@ def rig(tmp_path):
         transport=transport, capability_enabled=True, clock=lambda: clock[0],
         callback_registrar=lambda action, *_: "/notifications/" + action + "/" + "f" * 64)
     resources = SimpleNamespace(baseline=lambda *_: deepcopy(baseline), native=lambda _: deepcopy(native), owns=lambda _: True)
-    bridge = RoundPolicyBridge(adapter, inventory, resources, lambda: snapshot, enabled=True, clock=lambda: clock[0])
+    # Test-only independent registry stand-in; never a live acceptance claim.
+    commissioned = {"schemaVersion": "cityverse.policy-commissioning/v1", "proofId": "test-only-accepted-1",
+                    "scope": deepcopy(COMMISSION_SCOPE), "status": "independently_accepted",
+                    "acceptedAt": 90, "expiresAt": 1000}
+    def test_only_verifier(scope, source_snapshot):
+        assert scope == COMMISSION_SCOPE and source_snapshot["roundId"] == "round1"
+        return deepcopy(commissioned)
+    bridge = RoundPolicyBridge(adapter, inventory, resources, lambda: snapshot, enabled=True, clock=lambda: clock[0],
+                               commissioning_verifier=test_only_verifier)
     def apply():
         return bridge.apply(snapshot, bridge.static_proposal(snapshot, binding["supi"]), strategy="static")[0]["id"]
     def install(action_id):
@@ -266,3 +274,71 @@ def test_disabled_profile_and_ai_without_real_proposal_block(rig):
     rig.bridge.enabled = False
     assert rig.bridge.candidates(rig.snapshot) == []
     with pytest.raises(PolicyBlocked): rig.bridge.apply(rig.snapshot, proposal, strategy="static")
+
+
+@pytest.mark.parametrize("fault", ["missing", "unknown", "forged_snapshot", "exception", "boolean", "schema",
+                                   "scope", "bool_scope", "profile", "stale", "future", "nan", "bool_time", "unaccepted", "empty_id"])
+def test_commissioning_gate_fails_closed(rig, fault):
+    if fault in {"missing", "forged_snapshot"}:
+        rig.bridge.commissioning_verifier = None
+        rig.snapshot["commissioningProof"] = deepcopy(rig.commissioned)
+        rig.snapshot["capabilities"] = {"aiPolicy": True, "staticPolicy": True}
+    elif fault == "unknown": rig.bridge.commissioning_verifier = lambda *_: None
+    elif fault == "exception": rig.bridge.commissioning_verifier = lambda *_: (_ for _ in ()).throw(OSError())
+    elif fault == "boolean": rig.bridge.commissioning_verifier = lambda *_: True
+    elif fault == "schema": rig.commissioned["schemaVersion"] = "cityverse.policy-commissioning/v2"
+    elif fault == "scope": rig.commissioned["scope"]["totalUes"] = 25
+    elif fault == "bool_scope": rig.commissioned["scope"]["maxPolicies"] = True
+    elif fault == "profile": rig.commissioned["scope"]["profileId"] = "unknown"
+    elif fault == "stale": rig.commissioned["expiresAt"] = 100
+    elif fault == "future": rig.commissioned["acceptedAt"] = 101
+    elif fault == "nan": rig.commissioned["expiresAt"] = float("nan")
+    elif fault == "bool_time": rig.commissioned["acceptedAt"] = True
+    elif fault == "unaccepted": rig.commissioned["status"] = "accepted"
+    elif fault == "empty_id": rig.commissioned["proofId"] = " "
+    assert rig.bridge.candidates(rig.snapshot) == []
+    with pytest.raises(PolicyBlocked): rig.bridge.static_proposal(rig.snapshot, rig.binding["supi"])
+    assert rig.calls == []
+
+
+def test_commissioning_revoked_after_baseline_prevents_post(rig):
+    proposal = rig.bridge.static_proposal(rig.snapshot, rig.binding["supi"])
+    def revoke(*_):
+        rig.bridge.commissioning_verifier = lambda *_: None
+        return deepcopy(rig.baseline)
+    rig.resources.baseline = revoke
+    with pytest.raises(PolicyBlocked): rig.bridge.apply(rig.snapshot, proposal, strategy="static")
+    assert not rig.calls
+
+
+def test_expired_commissioning_does_not_block_owned_cleanup(rig):
+    aid = rig.apply()
+    rig.bridge.commissioning_verifier = None
+    assert rig.bridge.candidates(rig.snapshot) == []
+    rig.bridge.delete_owned("round1")
+    assert rig.calls[-1][0] == "POST" and rig.calls[-1][1].endswith("/delete")
+    assert rig.journal.get(aid)["state"] == "delete_accepted"
+
+
+def test_apply_rejects_swapped_lease_cohort_before_native_or_adapter_calls(rig):
+    def leased(snapshot, digest):
+        identities = []
+        for row in snapshot["perUe"]:
+            identities.append({"supi": row["supi"], "slice": row["slice"], "generation": 1,
+                "podUid": row["podUid"], "ip": row["ueIp"], "sessionId": row["sessionId"],
+                "interface": row["tun"], "upf": row["upf"], "smContextRef": "ctx-" + row["supi"],
+                "pfcpSeid": "1", "dnn": "internet", "sst": 1, "sd": "000001", "upfEpoch": "epoch"})
+        for row, identity in zip(snapshot["perUe"], identities):
+            row.update({"smContextRef": identity["smContextRef"], "pfcpSeid": "1", "dnn": "internet",
+                        "sst": 1, "sd": "000001", "upfEpoch": "epoch"})
+        snapshot["fleetLease"] = {"generation": 1, "fleetDigest": digest,
+            "counts": {"embb": 2, "urllc": 0, "mmtc": 0, "v2x": 0},
+            "supis": sorted(row["supi"] for row in identities),
+            "identities": sorted(identities, key=lambda row: row["supi"])}
+    leased(rig.snapshot, "a" * 64)
+    expected = deepcopy(rig.snapshot)
+    proposal = rig.bridge.static_proposal(expected, rig.binding["supi"])
+    rig.snapshot["fleetLease"]["fleetDigest"] = "b" * 64
+    with pytest.raises(PolicyBlocked, match="cohort"):
+        rig.bridge.apply(expected, proposal, strategy="static")
+    assert rig.calls == []

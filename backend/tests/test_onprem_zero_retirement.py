@@ -70,12 +70,13 @@ def test_zero_all_gone_stops_only_with_verifier_proof(tmp_path):
     controller, pods, calls, _ = rig(tmp_path)
     pods.clear()
     assert asyncio.run(controller.reconcile())['status'] == 'stopped'
+    assert ('ordinary_observer', controller.store.current()['generation']) in calls
     assert not any(c[0] == 'watchdog_cleanup' for c in calls)
     def incomplete(generation):
         result = evidence(controller.store.current(), time.time())
         result['sources']['smf']['inventoryComplete'] = False
         return result
-    controller.adapter.observe_release = incomplete
+    controller.adapter.observe = incomplete
     assert asyncio.run(controller.reconcile())['status'] == 'verification_unavailable'
 
 

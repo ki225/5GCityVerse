@@ -9,6 +9,7 @@ from copy import deepcopy
 from dataclasses import asdict
 import json
 import math
+import re
 import subprocess
 import time
 from uuid import uuid4
@@ -19,11 +20,58 @@ from backend.onprem_policy_traffic import receiver_summary
 from backend.onprem_round_runtime import RoundRuntimeBlocked, action, fresh, native_receiver_pods
 from backend.onprem_rounds import RoundConflict
 from backend.onprem_round_workload import applied_rates, plan_for_stage, validate_record_workload
-from backend.onprem_ue import EvidenceVerifier, SLICES, seconds
+from backend.onprem_ue import EvidenceVerifier, SLICES, blank_status, seconds
 
 
 IDENTITY_FIELDS = ("supi", "generation", "ip", "sessionId", "podUid", "interface", "upf",
                    "smContextRef", "pfcpSeid", "dnn", "sst", "sd", "upfEpoch")
+LEASE_FIELDS = ("supi", "slice", "generation", "podUid", "ip", "sessionId", "interface", "upf",
+                "smContextRef", "pfcpSeid", "dnn", "sst", "sd", "upfEpoch")
+
+
+def status_error_diagnostic(errors):
+    """Persist bounded local reason codes, never arbitrary adapter exception text."""
+    known = {
+        "Last observation expired": "last_observation_expired",
+        "Native bootstrap observation expired": "bootstrap_observation_expired",
+        "Runtime reconciliation pending after backend restart": "reconciliation_pending",
+        "Runtime or identity evidence adapter is unavailable; no completion inferred": "adapter_unavailable",
+        "Evidence belongs to another generation": "foreign_generation",
+        "Evidence is stale or predates the generation": "stale_or_predating_evidence",
+        "Malformed per-UE evidence": "malformed_per_ue_evidence",
+        "Malformed identity evidence": "malformed_identity_evidence",
+        "Native UPF evidence unavailable or incompatible": "upf_evidence_unavailable",
+        "Native UPF dump is stale": "upf_dump_stale",
+        "Native source snapshot exceeded freshness deadline": "source_snapshot_deadline",
+        "Native evidence snapshot exceeded freshness deadline": "evidence_snapshot_deadline",
+        "Generation or Pod UID changed during observation": "generation_or_uid_changed",
+        "Native OAM evidence collection failed or exceeded deadline": "oam_collection_deadline",
+        "Native OAM collection cancelled or timed out": "oam_collection_cancelled_or_timeout",
+        "Native AMF/SMF OAM request failed": "oam_request_failed",
+        "Current RAN identity unavailable": "ran_identity_unavailable",
+        "SMF exposes no complete context inventory; zero-session completion cannot be verified": "smf_global_inventory_unavailable",
+    }
+    for source in ("ue", "amf", "smf", "upf", "probe"):
+        known[f"{source} identity evidence is unavailable or stale"] = source + "_identity_unavailable_or_stale"
+    phases = {"native_sources", "kubernetes_pods", "native_oam", "subscriber_pool", "gnb_ngap",
+              "pod_ownership", "source_join", "ue_tun_probes", "generation_uid_recheck",
+              "native_upf_embb", "native_upf_urllc", "native_upf_mmtc", "native_upf_v2x"}
+    error_types = {"TimeoutExpired", "TimeoutError", "CalledProcessError", "OSError", "ValueError",
+                   "KeyError", "TypeError", "RuntimeError", "JSONDecodeError", "ConnectionError"}
+    if type(errors) is not list:
+        return {"statusErrorCodes": ["malformed_error_list"], "statusErrorCount": None,
+                "statusErrorsTruncated": False}
+    codes = []
+    for error in errors[:8]:
+        code = "unclassified"
+        if type(error) is str and len(error) <= 256:
+            code = known.get(error, code)
+            match = re.fullmatch(r"Native evidence unavailable: phase=([a-z_]+); errorType=([A-Za-z]+)", error)
+            if match and match[1] in phases and match[2] in error_types:
+                code = "native_evidence_unavailable." + match[1] + "." + match[2]
+        codes.append(code)
+    return {"statusErrorCodes": codes, "statusErrorCount": len(errors),
+            "statusErrorsTruncated": len(errors) > 8}
 
 
 class NativeBatchSnapshotBlocked(RoundRuntimeBlocked):
@@ -71,13 +119,62 @@ class NativeRoundBatch:
         return command(approval, receipt), receipt
 
     def _owned(self, snapshot):
-        current = self.ledger.current()
+        current = self.ledger.batch_control()
         generation = self.resources.current_generation()
+        current_fence, expected_fence = self._lease_fence(current), self._lease_fence(snapshot)
         return (current.get("roundId") == snapshot.get("roundId")
                 and current.get("generation") == snapshot.get("generation")
+                and current_fence is not False and expected_fence is not False
+                and current_fence == expected_fence
                 and current.get("stage") != "completed" and generation is not None
                 and generation.get("generation") == snapshot.get("generation")
                 and self.resources.policy_quiet() is True)
+
+    @staticmethod
+    def _lease_fence(snapshot):
+        lease = snapshot.get("fleetLease")
+        if lease is None:
+            return None
+        if (not isinstance(lease, dict) or type(lease.get("generation")) is not int
+                or lease["generation"] != snapshot.get("generation")
+                or not isinstance(lease.get("fleetDigest"), str) or not re.fullmatch(r"[0-9a-f]{64}", lease["fleetDigest"])
+                or not isinstance(lease.get("supis"), list) or lease["supis"] != sorted(lease["supis"])
+                or len(set(lease["supis"])) != len(lease["supis"])
+                or not isinstance(lease.get("counts"), dict) or set(lease["counts"]) != set(SLICES)
+                or any(type(value) is not int or value < 0 for value in lease["counts"].values())
+                or sum(lease["counts"].values()) != len(lease["supis"])
+                or not isinstance(lease.get("identities"), list)
+                or len(lease["identities"]) != len(lease["supis"])
+                or any(not isinstance(row, dict) or set(row) != set(LEASE_FIELDS) for row in lease["identities"])
+                or [row["supi"] for row in lease["identities"]] != lease["supis"]
+                or {name: sum(row["slice"] == name for row in lease["identities"]) for name in SLICES} != lease["counts"]):
+            return False
+        return (snapshot.get("roundId"), lease["generation"], lease["fleetDigest"],
+                tuple(lease["supis"]), tuple(tuple(row[field] for field in LEASE_FIELDS) for row in lease["identities"]))
+
+    def _selected_rows(self, snapshot, rows):
+        fence = self._lease_fence(snapshot)
+        if fence is False:
+            raise RoundRuntimeBlocked("Batch fleet lease identity is invalid")
+        if fence is None:
+            selected = rows
+        else:
+            by_supi = {row.get("supi"): row for row in rows}
+            if len(by_supi) != len(rows) or any(supi not in by_supi for supi in fence[3]):
+                raise RoundRuntimeBlocked("Leased batch SUPI is missing or duplicated")
+            selected = [by_supi[supi] for supi in fence[3]]
+            identities = snapshot["fleetLease"]["identities"]
+            if any(tuple(row.get(field) for field in LEASE_FIELDS) != tuple(identity[field] for field in LEASE_FIELDS)
+                   for row, identity in zip(selected, identities)):
+                raise RoundRuntimeBlocked("Leased batch PDU identity changed")
+        return selected
+
+    def _jobs_owned(self, jobs, snapshot):
+        if not self._owned(snapshot):
+            return False
+        expected = set(snapshot.get("fleetLease", {}).get("supis", [])) if snapshot.get("fleetLease") else {
+            row.get("supi") for row in snapshot.get("perUe", [])}
+        return bool(expected) and {job.supi for job in jobs} == expected
 
     def _pod(self, name, uid, jobs):
         pod = self.resources.traffic.pod(name, uid)
@@ -133,7 +230,7 @@ class NativeRoundBatch:
                 if value <= 0:
                     raise blocked('batch.transport_deadline_expired', "Batch transport deadline expired", substage)
                 return value
-            if not self._owned(snapshot):
+            if not self._jobs_owned(jobs, snapshot):
                 raise RoundRuntimeBlocked("Batch round ownership changed")
             # BatchTraffic is the sole command builder; still reject accidental
             # command substitution or a token different from the durable intent.
@@ -141,11 +238,11 @@ class NativeRoundBatch:
                     or argv[4] not in {"server", "client", "ready", "client_ready", "release", "cancel"}):
                 raise blocked('batch.transport_command_invalid', "Invalid batch worker command", "command_validate")
             token = argv[5]
-            recorded = [a for a in self.ledger.current()["actions"]
+            recorded = [a for a in self.ledger.batch_control()["actions"]
                         if a.get("kind") == "traffic_window" and a.get("mode") == "batch" and a.get("token") == token]
             if len(recorded) != 1 or recorded[0].get("jobs") != [asdict(j) for j in jobs]:
                 raise RoundRuntimeBlocked("Batch execution lacks its exact durable intent")
-            current = self.ledger.current()
+            current = self.ledger.batch_control()
             if argv[4] in {"server", "client", "client_ready", "release"} and (
                     current.get("stage") not in {"measuring_baseline", "measuring_result"}
                     or current.get("stage") != recorded[0].get("stage")
@@ -181,14 +278,18 @@ class NativeRoundBatch:
         return execute
 
     def _native_guard(self, jobs, snapshot):
-        if not self._owned(snapshot):
+        if not self._jobs_owned(jobs, snapshot):
             return False
         generation = self.resources.current_generation()
         evidence = self.resources.controller.adapter.observe(generation["generation"])
         status = EvidenceVerifier(stable_seconds=0).evaluate(generation, evidence)
         if status.get("status") != "established" or not fresh(status.get("observedAt")):
             return False
-        rows = {r["supi"]: r for r in status["perUe"]}
+        try:
+            selected = self._selected_rows(snapshot, status["perUe"])
+        except RoundRuntimeBlocked:
+            return False
+        rows = {r["supi"]: r for r in selected}
         if set(rows) != {j.supi for j in jobs}:
             return False
         for job in jobs:
@@ -198,8 +299,7 @@ class NativeRoundBatch:
                 return False
         return self._owned(snapshot)
 
-    def _bindings(self, snapshot):
-        status = self.resources.status()
+    def _require_snapshot(self, snapshot, status):
         owned = self._owned(snapshot)
         observed = status.get("observedAt")
         now = time.time()
@@ -230,11 +330,37 @@ class NativeRoundBatch:
                 "observerNow": now,
                 "ageSeconds": age,
                 "freshnessMaxSeconds": 15,
+                **status_error_diagnostic(status.get("errors")),
             })
+
+    def _bindings(self, snapshot):
+        # Controller.status() is a polling cache. A valid prior traffic window
+        # can outlive that cache; admission must read current native evidence,
+        # not promote/re-date the cache or retry the failed traffic window.
+        if not self._owned(snapshot):
+            raise RoundRuntimeBlocked("Batch round ownership changed before native observation")
+        generation = self.resources.current_generation()
+        if generation is None or generation.get("generation") != snapshot.get("generation"):
+            raise RoundRuntimeBlocked("Batch generation changed before native observation")
+        try:
+            evidence = deepcopy(self.resources.controller.adapter.observe(generation["generation"]))
+        except Exception as exc:
+            status = blank_status(generation["generation"], generation["desired"])
+            status.update(status="verification_unavailable", errors=[
+                "Native evidence unavailable: phase=native_sources; errorType=" + type(exc).__name__])
+            self._require_snapshot(snapshot, status)
+            raise  # Defensive: unavailable evidence must never be accepted.
+        status = EvidenceVerifier(stable_seconds=0).evaluate(generation, evidence)
+        self._require_snapshot(snapshot, status)
         pods = self.resources._pods()  # Pod GET only; no pre-intent worker exec.
+        # Re-evaluate the same immutable source snapshot after Pod I/O. Its
+        # oldest individual source can expire even when observedAt is fresh.
+        status = EvidenceVerifier(stable_seconds=0).evaluate(generation, evidence)
+        self._require_snapshot(snapshot, status)
         receivers = native_receiver_pods(pods, self.resources.controller.driver.namespace)
-        rows = {r["supi"]: r for r in status.get("perUe", [])}
-        if len(rows) != len(status.get("perUe", [])) or set(rows) != {r["supi"] for r in snapshot["perUe"]}:
+        selected = self._selected_rows(snapshot, status.get("perUe", []))
+        rows = {r["supi"]: r for r in selected}
+        if len(rows) != len(selected) or set(rows) != {r["supi"] for r in snapshot["perUe"]}:
             raise RoundRuntimeBlocked("Batch native population changed")
         bindings = []
         for owner in snapshot["perUe"]:
@@ -252,6 +378,7 @@ class NativeRoundBatch:
             bindings.append({**{k: row.get(k) for k in IDENTITY_FIELDS if k != "interface"},
                              "slice": owner["slice"], "tun": row["interface"], "pod": ue[0]["metadata"]["name"],
                              "receiverPod": receiver["name"], "receiverUid": receiver["uid"]})
+        self._require_snapshot(snapshot, status)
         return bindings
 
     async def sample(self, snapshot, reserve, *, cancelled=lambda: False):
@@ -268,17 +395,25 @@ class NativeRoundBatch:
                   ("startedAt", "finishedAt", "receiverStartedAt", "receiverFinishedAt") for suffix in ("Min", "Max")}
         fields = {"job", "client", "server", "clientExit", "serverExit", "startedAt", "finishedAt",
                   "receiverStartedAt", "receiverFinishedAt"}
+        raw_cache, raw_sha = None, None
+        manifest = [asdict(j) for j in jobs]
         def persist(token, phase, records, diagnostics):
+            nonlocal raw_cache, raw_sha
+            from backend.onprem_batch_traffic import validate_batch_spans
             if (phase not in phases or not isinstance(records, dict) or len(records) > 100
-                    or set(records) - expected.keys() or set(diagnostics) != timing
+                    or set(records) - expected.keys() or set(diagnostics) not in (timing,timing|{'phaseSpans'})
                     or any(v is not None and (type(v) not in (int, float) or not math.isfinite(v))
-                           for v in diagnostics.values())):
+                           for k,v in diagnostics.items() if k!='phaseSpans')
+                    or ('phaseSpans' in diagnostics and not validate_batch_spans(diagnostics['phaseSpans']))):
                 return False
             raw = {}
             for key, row in records.items():
                 if not isinstance(row, dict) or set(row) - fields or row.get("job") != expected[key]:
                     return False
                 item = {k: v for k, v in row.items() if k != "job"}
+                if raw_cache is not None:
+                    raw[key] = item
+                    continue
                 for name, value in item.items():
                     if name in {"client", "server"}:
                         if not isinstance(value, dict) or len(json.dumps(value, allow_nan=False).encode()) > 128 * 1024:
@@ -289,34 +424,19 @@ class NativeRoundBatch:
                     elif value is not None and (type(value) not in (int, float) or not math.isfinite(value)):
                         return False
                 raw[key] = item
-            if len(json.dumps(raw, allow_nan=False).encode()) > 8 * 1024 * 1024:
+            from backend.onprem_batch_receipts import same_json
+            if raw_cache is not None and not same_json(raw_cache, raw):
+                return False  # Even nested bool/int substitutions are changes.
+            if raw_cache is None and len(json.dumps(raw, allow_nan=False).encode()) > 8 * 1024 * 1024:
                 return False
-            for _ in range(3):
-                current = self.ledger.current()
-                if any(current.get(k) != snapshot.get(k) for k in ("roundId", "generation")):
-                    return False
-                actions = deepcopy(current["actions"])
-                matches = [a for a in actions if a.get("kind") == "traffic_window" and a.get("token") == token]
-                if len(matches) != 1 or matches[0].get("jobs") != [asdict(j) for j in jobs]:
-                    return False
-                record = matches[0]
-                existing = record.get("workerDiagnostics")
-                if existing is not None and existing.get("rawRecords") != raw:
-                    return False  # Never replace a previously captured original.
-                checkpoints = deepcopy(existing["checkpoints"]) if existing else []
-                point = {"phase": phase, **diagnostics}
-                if not checkpoints or checkpoints[-1] != point:
-                    checkpoints.append(point)
-                if len(checkpoints) > 8:
-                    return False
-                record["workerDiagnostics"] = {"schemaVersion": "cityverse.batch-unvalidated/v1",
-                    "validated": False, "effectVerified": False, "rawRecords": raw, "checkpoints": checkpoints}
-                try:
-                    self.ledger.update(current["roundId"], current["sequence"], {"actions": actions})
-                    return True
-                except RoundConflict:
-                    continue
-            return False
+            try:
+                receipt = self.ledger.batch_checkpoint(snapshot['roundId'], snapshot['generation'], token,
+                    manifest, phase, diagnostics, raw=raw if raw_cache is None else None, raw_sha=raw_sha)
+            except (RoundConflict, ValueError):
+                return False
+            if raw_cache is None:
+                raw_cache, raw_sha = deepcopy(raw), receipt['rawSha256']
+            return True
         return persist
 
     def _failure_reporter(self, snapshot):
@@ -347,6 +467,24 @@ class NativeRoundBatch:
                                 or any(type(row.get(k)) not in (int, float) or not math.isfinite(row[k]) or row[k] < 0
                                        for k in ("elapsedSeconds", "budgetSeconds"))
                                 or row["budgetSeconds"] > 38):
+                            return False
+                    elif row.get("kind") == "worker_result":
+                        if (set(row) != {"kind", "role", "pod", "podUid", "jobKeys", "substage",
+                                         "errorCategory", "elapsedSeconds", "budgetSeconds"}
+                                or row.get("role") not in {"client", "server"}
+                                or row.get("substage") not in {"wait", "parse"}
+                                or row.get("errorCategory") not in {"timeout", "blocked", "invalid_value", "other"}
+                                or not isinstance(row.get("jobKeys"), list)
+                                or any(not isinstance(k, str) for k in row["jobKeys"])
+                                or any(type(row.get(k)) not in (int, float) or not math.isfinite(row[k]) or row[k] < 0
+                                       for k in ("elapsedSeconds", "budgetSeconds"))
+                                or row["budgetSeconds"] > 38):
+                            return False
+                        prefix = "ue" if row["role"] == "client" else "receiver"
+                        expected = sorted(j["key"] for j in record["jobs"]
+                                          if j.get(prefix + "_pod") == row.get("pod")
+                                          and j.get(prefix + "_uid") == row.get("podUid"))
+                        if not expected or row["jobKeys"] != expected:
                             return False
                     elif (set(row) - {"key", "clientExit", "serverExit"}
                           or row.get("key") not in keys

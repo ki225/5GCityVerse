@@ -82,6 +82,19 @@ def test_stale_evidence_between_pods_blocks_remaining_mutations(driver,monkeypat
     assert len(calls)==1
 
 
+def test_upf_vm_clock_skew_is_bounded_during_retirement(driver):
+    proof = evidence()
+    proof['sources']['upf']['observedAt'] = timestamp(105)
+    calls = []
+    driver.retire_owned_pod = lambda p, e: calls.append(p['metadata']['uid'])
+    driver._retire_cohort([pod(0)], proof, maximum_generation=1)
+    assert calls == ['uid-1-0']
+    proof['sources']['upf']['observedAt'] = timestamp(107)
+    with pytest.raises(EvidenceUnavailable, match='expired'):
+        driver._retire_cohort([pod(1)], proof, maximum_generation=1)
+    assert calls == ['uid-1-0']
+
+
 @pytest.mark.parametrize('pods',[[pod(0),pod(1,2)],[pod(0),pod(1,3)]])
 def test_reconcile_never_retires_current_or_future_generation(driver,pods):
     calls=[]
@@ -132,6 +145,10 @@ def test_real_retirement_guards_allow_independent_postack_deletes_only(driver,mo
     proof['ues']=[{'supi':json.loads(pods[2]['metadata']['annotations']['cityverse.io/supis'])[0],
                    'smf':{'sessionCount':1}}]
     monkeypatch.setattr('backend.onprem_kubeadm.time.time',lambda:103)
+    with pytest.raises(EvidenceUnavailable,match='native AMF/SMF/UPF release'):
+        driver._retire_cohort(pods,proof,maximum_generation=1)
+    for row in proof['sources'].values():row['observedAt']=timestamp(104)
+    monkeypatch.setattr('backend.onprem_kubeadm.time.time',lambda:105)
     with pytest.raises(EvidenceUnavailable,match='native AMF/SMF/UPF release'):
         driver._retire_cohort(pods,proof,maximum_generation=1)
     assert deletes==['uid-1-0','uid-1-1','uid-1-3']

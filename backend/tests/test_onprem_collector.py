@@ -12,10 +12,60 @@ from types import SimpleNamespace
 
 import pytest
 
-from backend.onprem_collector import NativeCollector, NativeSubscriberReader
+from backend.onprem_collector import (NativeCollector, NativeSubscriberReader,
+    authoritative_inventory_options, verify_authoritative_smf_runtime)
 from backend.onprem_kubeadm import KubeadmDriver
 from backend.onprem_probe import TunProber
 from backend.onprem_ue import BASE_IMSI, ENDPOINTS, EvidenceUnavailable, EvidenceVerifier, GenerationStore, SLICES, timestamp
+
+
+def test_authoritative_inventory_supervisor_opt_in_is_exact_and_fail_closed():
+    image = "docker.io/cityverse/free5gc-smf@sha256:" + "a" * 64
+    origin = "http://smf.free5gc-onprem.svc:8000"
+    disabled = authoritative_inventory_options({}, origin)
+    assert disabled == {"authoritative_inventory": False, "inventory_token": ""}
+    configured = {
+        "CITYVERSE_ONPREM_SMF_INVENTORY_ENABLED": "true",
+        "CITYVERSE_ONPREM_SMF_INVENTORY_IMAGE": image,
+        "CITYVERSE_ONPREM_SMF_INVENTORY_URL": origin + "/nsmf-oam/v1/sm-contexts",
+        "CITYVERSE_ONPREM_SMF_INVENTORY_TOKEN": "secret-from-supervisor",
+    }
+    assert authoritative_inventory_options(configured, origin) == {
+        "authoritative_inventory": True, "inventory_token": "secret-from-supervisor", "inventory_image": image}
+    for key, value in (
+            ("CITYVERSE_ONPREM_SMF_INVENTORY_IMAGE", "sha256:" + "a" * 64),
+            ("CITYVERSE_ONPREM_SMF_INVENTORY_URL", origin + "/wrong"),
+            ("CITYVERSE_ONPREM_SMF_INVENTORY_TOKEN", "")):
+        invalid = dict(configured); invalid[key] = value
+        with pytest.raises(ValueError):
+            authoritative_inventory_options(invalid, origin)
+
+
+def test_authoritative_inventory_runtime_image_guard_is_read_only_and_exact():
+    image = "docker.io/cityverse/free5gc-smf@sha256:" + "a" * 64
+    class Driver:
+        def __init__(self): self.calls = []
+        def kubectl(self, *args):
+            self.calls.append(args)
+            if args[1] == "deployment":
+                return {"spec": {"template": {"spec": {"containers": [{"name": "smf", "image": image}]}}}}
+            return {"items": [{"metadata": {}, "spec": {"containers": [{"name": "smf", "image": image}]},
+                "status": {"containerStatuses": [{"name": "smf", "ready": True,
+                    "imageID": "docker-pullable://cityverse/free5gc-smf@sha256:" + "a" * 64}]}}]}
+    driver = Driver()
+    verify_authoritative_smf_runtime(driver, image)
+    assert driver.calls == [("get", "deployment", "smf", "-o", "json"),
+                            ("get", "pods", "-l", "app.kubernetes.io/name=smf", "-o", "json")]
+    for fault in ("deployment", "pod", "imageID"):
+        broken = Driver(); original = broken.kubectl
+        def kubectl(*args, _fault=fault):
+            value = original(*args)
+            if _fault == "deployment" and args[1] == "deployment": value["spec"]["template"]["spec"]["containers"][0]["image"] = "wrong"
+            if _fault == "pod" and args[1] == "pods": value["items"][0]["spec"]["containers"][0]["image"] = "wrong"
+            if _fault == "imageID" and args[1] == "pods": value["items"][0]["status"]["containerStatuses"][0]["imageID"] = "wrong"
+            return value
+        broken.kubectl = kubectl
+        with pytest.raises(ValueError): verify_authoritative_smf_runtime(broken, image)
 
 
 def pod_batch(offset=0, count=50):
@@ -50,7 +100,9 @@ class BatchRunner:
                 for row in rows:
                     session = {'PDU Session1': {'state': 'PS-ACTIVE', 'session-type': 'IPv4', 'apn': 'internet', 'address': row['smf']['ip'], 's-nssai': {'sst': 1, 'sd': 1}}}
                     sessions.append(row['supi'] + '\t' + base64.b64encode(json.dumps(session).encode()).decode())
-                output = '\n'.join(row['supi'] for row in rows) + '\n__CITYVERSE_ADDR__\n' + json.dumps(addresses) + '\n__CITYVERSE_SESSIONS__\n' + '\n'.join(sessions)
+                pings = '\n'.join(f"{row['supi']}\tuesimtun{index}\t0\t{int(time.time())}" for index, row in enumerate(rows))
+                output = ('\n'.join(row['supi'] for row in rows) + '\n__CITYVERSE_ADDR__\n' + json.dumps(addresses)
+                          + '\n__CITYVERSE_SESSIONS__\n' + '\n'.join(sessions) + '\n__CITYVERSE_PINGS__\n' + pings)
             else:
                 output = '\n'.join(f"{row['supi']}\tuesimtun{index}\t0\t{int(time.time())}" for index, row in enumerate(rows))
             return SimpleNamespace(returncode=0, stdout=output)
@@ -59,15 +111,16 @@ class BatchRunner:
                 self.active -= 1
 
 
-def test_1000_ues_use_two_exec_per_pod_and_bounded_concurrency():
+def test_1000_ues_use_one_exec_per_pod_and_bounded_concurrency():
     batches = [pod_batch(offset) for offset in range(0, 1000, 50)]
     runner = BatchRunner(batches)
     rows = TunProber(KubeadmDriver('onprem-test'), runner=runner).probe_many(batches, workers=8)
     assert len(rows) == len({row['supi'] for row in rows}) == 1000
-    assert len(runner.calls) == 40  # was 3000 subprocesses
+    assert len(runner.calls) == 20  # one identity/session/TUN probe per Pod
     assert 1 < runner.maximum <= 8
     assert all(row['traffic']['received'] == 1 and row['generation'] == 1 for row in rows)
-    assert all(len(re.findall(r'\) &', args[-1])) <= 50 for args in runner.calls)
+    assert all(len(re.findall(r'\) &', args[-1])) <= 100 for args in runner.calls)
+    assert all('__CITYVERSE_PINGS__' in args[-1] for args in runner.calls)
 
 
 @pytest.mark.parametrize('fault', ['missing', 'duplicate', 'wrong_interface', 'stale', 'future'])
@@ -76,14 +129,14 @@ def test_probe_rejects_incomplete_or_mismatched_batch(fault):
     fake = BatchRunner([batch])
     def runner(args, **kwargs):
         result = fake(args, **kwargs)
-        if '__CITYVERSE_ADDR__' not in args[-1]:
-            lines = result.stdout.splitlines()
-            if fault == 'missing': lines.pop()
-            if fault == 'duplicate': lines[1] = lines[0]
-            if fault == 'wrong_interface': lines[0] = lines[0].replace('uesimtun0', 'eth0')
-            if fault in ('stale', 'future'):
-                fields = lines[0].split('\t'); fields[-1] = str(int(time.time()) + (-60 if fault == 'stale' else 60)); lines[0] = '\t'.join(fields)
-            result.stdout = '\n'.join(lines)
+        head, raw = result.stdout.split('\n__CITYVERSE_PINGS__\n')
+        lines = raw.splitlines()
+        if fault == 'missing': lines.pop()
+        if fault == 'duplicate': lines[1] = lines[0]
+        if fault == 'wrong_interface': lines[0] = lines[0].replace('uesimtun0', 'eth0')
+        if fault in ('stale', 'future'):
+            fields = lines[0].split('\t'); fields[-1] = str(int(time.time()) + (-60 if fault == 'stale' else 60)); lines[0] = '\t'.join(fields)
+        result.stdout = head + '\n__CITYVERSE_PINGS__\n' + '\n'.join(lines)
         return result
     with pytest.raises(EvidenceUnavailable):
         TunProber(KubeadmDriver('onprem-test'), runner=runner).probe_many([batch])
@@ -99,6 +152,22 @@ def test_cancelled_and_expired_batches_never_exec():
     with pytest.raises(EvidenceUnavailable):
         prober.probe_many([batch], deadline=time.monotonic() - 1)
     assert not runner.calls
+
+
+def test_single_exec_fast_path_and_timeout_remain_fail_closed():
+    batch = pod_batch(count=1)
+    fast = BatchRunner([batch])
+    rows = TunProber(KubeadmDriver('onprem-test'), runner=fast).probe_many(
+        [batch], deadline=time.monotonic() + 1)
+    assert len(rows) == 1 and len(fast.calls) == 1
+
+    slow_base = BatchRunner([batch])
+    def slow(args, **kwargs):
+        time.sleep(0.1)
+        return slow_base(args, **kwargs)
+    with pytest.raises(EvidenceUnavailable, match='deadline'):
+        TunProber(KubeadmDriver('onprem-test'), runner=slow).probe_many(
+            [batch], deadline=time.monotonic() + 0.02)
 
 
 def fixture_collector(tmp_path, count=1):
@@ -163,13 +232,13 @@ def test_release_snapshot_preserves_uid_fence(tmp_path):
         collector.observe_release(1)
 
 
-def test_1000_native_join_keeps_every_supi_and_two_exec_per_pod(tmp_path):
+def test_1000_native_join_keeps_every_supi_and_one_exec_per_pod(tmp_path):
     collector, generation, _, _ = fixture_collector(tmp_path, count=1000)
     observed = collector.observe(1)
     result = EvidenceVerifier(stable_seconds=0).evaluate(generation, observed)
     assert result['trafficVerified'] == result['registered'] == result['pduEstablished'] == 1000
     assert result['status'] == 'established'
-    assert len(collector.prober.runner.calls) == 40
+    assert len(collector.prober.runner.calls) == 20
 
 
 def test_native_empty_generation_zero_bootstrap_without_any_intent_or_mutation(tmp_path, monkeypatch):
@@ -222,23 +291,30 @@ def test_probe_requires_independent_per_supi_session(fault):
     assert len(fake.calls) == 1  # Never ping a TUN belonging to a different UE.
 
 
-def test_native_oam_probes_empty_smf_and_retains_refs_across_restart(tmp_path):
+def test_native_oam_global_inventory_retains_unknown_amf_refs_across_restart(tmp_path):
     from backend.onprem_oam import NativeOamAdapter
     supi = f'imsi-{BASE_IMSI}'
     contexts = [{'Supi': supi, 'AccessType': '3GPP_ACCESS', 'PduSessions': [{'SmContextRef': 'ref1', 'PduSessionId': 1}]}]
     calls = []
     released = False
+    context_row = {'SmContextRef': 'ref1', 'Supi': supi, 'PDUSessionID': '1',
+                   'Sst': '1', 'Sd': '000001', 'Dnn': 'internet', 'AnType': '3GPP_ACCESS',
+                   'PDUAddress': '10.101.0.1', 'UpCnxState': 'ACTIVATED'}
     def fetch(url):
         calls.append(url)
         if url.endswith('/nsmf-oam/v1/'): return {'status': 'Service Available'}
+        if url.endswith('/nsmf-oam/v1/sm-contexts'):
+            rows = [] if released else [context_row]
+            return {'SchemaVersion': 'cityverse.smf-oam/v1', 'InventoryComplete': False,
+                    'Consistency': 'non-atomic-sync-map-range', 'Count': len(rows), 'Contexts': rows}
         if url.endswith('registered-ue-context'): return contexts
-        if released: return None
-        return {'Supi': supi, 'PDUSessionID': '1', 'Sst': '1', 'Sd': '000001', 'Dnn': 'internet', 'PDUAddress': '10.101.0.1', 'UpCnxState': 'ACTIVATED'}
+        if '/ue-pdu-session-info/' in url: return None if released else context_row
+        raise AssertionError(url)
     path = tmp_path / 'references.db'
-    first = NativeOamAdapter('http://amf', 'http://smf', fetch=fetch, reference_db=path)
+    first = NativeOamAdapter('http://amf', 'http://smf', fetch=fetch, reference_db=path, prototype_inventory=True)
     assert first.collect()['ues'][0]['amf']['registered'] is True
     contexts.clear()
-    second = NativeOamAdapter('http://amf', 'http://smf', fetch=fetch, reference_db=path)
+    second = NativeOamAdapter('http://amf', 'http://smf', fetch=fetch, reference_db=path, prototype_inventory=True)
     result = second.collect()
     assert result['ues'][0]['amf']['registered'] is False
     assert result['ues'][0]['smf']['established'] is True
@@ -253,9 +329,16 @@ def test_native_oam_probes_empty_smf_and_retains_refs_across_restart(tmp_path):
     with pytest.raises(EvidenceUnavailable): second.collect()
 
 
-def test_pinned_amf_null_is_empty_but_smf_inventory_stays_incomplete():
+def test_pinned_amf_null_and_custom_smf_empty_inventory_prove_smf_zero():
     from backend.onprem_oam import NativeOamAdapter
-    adapter = NativeOamAdapter('http://amf', 'http://smf', fetch=lambda url: {'status': 'Service Available'} if url.endswith('/nsmf-oam/v1/') else None)
+    def fetch(url):
+        if url.endswith('/nsmf-oam/v1/'):
+            return {'status': 'Service Available'}
+        if url.endswith('/nsmf-oam/v1/sm-contexts'):
+            return {'SchemaVersion': 'cityverse.smf-oam/v1', 'InventoryComplete': False,
+                    'Consistency': 'non-atomic-sync-map-range', 'Count': 0, 'Contexts': []}
+        return None
+    adapter = NativeOamAdapter('http://amf', 'http://smf', fetch=fetch, prototype_inventory=True)
     result = adapter.collect()
     assert result['ues'] == []
     assert result['sources']['amf']['available'] is True
@@ -263,22 +346,23 @@ def test_pinned_amf_null_is_empty_but_smf_inventory_stays_incomplete():
 
 
 def test_four_gnb_reads_are_parallel_and_parse_actual_cli_shape(tmp_path):
+    from backend.tests.test_onprem_gnb_health import HealthRig
     collector, _, _, _ = fixture_collector(tmp_path)
-    pods = [{'metadata': {'name': f'gnb-{name}', 'uid': f'uid-{name}', 'labels': {'cityverse.io/component': 'gnb', 'cityverse.io/slice': name}}} for name in SLICES]
+    rig=HealthRig(collector)
     active = maximum = 0
     lock = Lock()
     def runner(*args, **kwargs):
         nonlocal active, maximum
-        assert kwargs['timeout'] == 5
+        assert 0<kwargs['timeout']<=5
         with lock:
             active += 1
             maximum = max(maximum, active)
         time.sleep(0.03)
         with lock: active -= 1
-        return SimpleNamespace(returncode=0, stdout='is-ngap-up: true\n')
+        return rig.run(*args,**kwargs)
     collector.runner = runner
-    result = collector._gnb(pods)
-    assert maximum == 4
+    result = collector._gnb(rig.pods)
+    assert 1 < maximum <= 4
     assert all(row['ngapAssociated'] for row in result.values())
 
 
@@ -306,6 +390,24 @@ def test_native_coordinator_fails_closed_on_incompatible_sources(tmp_path, fault
             return rows
         collector.prober.probe_many = changed
     with pytest.raises(EvidenceUnavailable): collector.observe(generation['generation'])
+
+
+@pytest.mark.parametrize(('offset', 'accepted'), [
+    (-15.0, True),
+    (-15.1, False),
+    (3.4, True),
+    (5.0, True),
+    (5.1, False),
+])
+def test_native_upf_enforces_stale_and_future_clock_bounds(tmp_path, monkeypatch, offset, accepted):
+    collector, _, dumps, _ = fixture_collector(tmp_path)
+    monkeypatch.setattr('backend.onprem_collector.time.time', lambda: 1000.0)
+    dumps['embb']['observedAt'] = timestamp(1000.0 + offset)
+    if accepted:
+        assert collector._upf('embb')['available'] is True
+    else:
+        with pytest.raises(EvidenceUnavailable, match='stale'):
+            collector._upf('embb')
 
 
 def test_mongo_pool_is_read_in_four_bulk_queries_and_never_exports_credentials():

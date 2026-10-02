@@ -20,6 +20,52 @@ class InvalidPolicyDecision(ValueError):
     pass
 
 
+LEASE_IDENTITY_FIELDS = ("supi", "slice", "generation", "podUid", "ip", "sessionId", "interface", "upf",
+                         "smContextRef", "pfcpSeid", "dnn", "sst", "sd", "upfEpoch")
+
+
+def lease_identity(snapshot):
+    """Return the immutable leased cohort, or None for the legacy exact-fleet path."""
+    lease = snapshot.get("fleetLease")
+    if lease is None:
+        return None
+    if (not isinstance(lease, dict) or type(lease.get("generation")) is not int
+            or lease["generation"] != snapshot.get("generation")
+            or not isinstance(lease.get("fleetDigest"), str)
+            or len(lease["fleetDigest"]) != 64
+            or any(c not in "0123456789abcdef" for c in lease["fleetDigest"])
+            or not isinstance(lease.get("supis"), list)
+            or lease["supis"] != sorted(lease["supis"])
+            or len(set(lease["supis"])) != len(lease["supis"])
+            or not isinstance(lease.get("counts"), dict)
+            or set(lease["counts"]) != {"embb", "urllc", "mmtc", "v2x"}
+            or any(type(value) is not int or value < 0 for value in lease["counts"].values())
+            or sum(lease["counts"].values()) != len(lease["supis"])
+            or not isinstance(lease.get("identities"), list)):
+        raise InvalidPolicyDecision("Invalid fleet lease identity")
+    identities = lease["identities"]
+    if (len(identities) != len(lease["supis"])
+            or any(not isinstance(row, dict) or set(row) != set(LEASE_IDENTITY_FIELDS) for row in identities)
+            or [row["supi"] for row in identities] != lease["supis"]
+            or any(row["generation"] != lease["generation"] for row in identities)
+            or {name: sum(row["slice"] == name for row in identities) for name in lease["counts"]} != lease["counts"]):
+        raise InvalidPolicyDecision("Fleet lease cohort does not match its immutable identities")
+    owned = {row.get("supi"): row for row in snapshot.get("perUe", [])}
+    if set(owned) != set(lease["supis"]) or len(owned) != len(snapshot.get("perUe", [])):
+        raise InvalidPolicyDecision("Round UE cohort differs from the fleet lease")
+    for identity in identities:
+        row = owned[identity["supi"]]
+        if any(row.get(public) != identity[native] for public, native in
+               (("supi", "supi"), ("slice", "slice"), ("podUid", "podUid"), ("ueIp", "ip"),
+                ("sessionId", "sessionId"), ("tun", "interface"), ("upf", "upf"),
+                ("smContextRef", "smContextRef"), ("pfcpSeid", "pfcpSeid"), ("dnn", "dnn"),
+                ("sst", "sst"), ("sd", "sd"), ("upfEpoch", "upfEpoch"))):
+            raise InvalidPolicyDecision("Round UE identity differs from the fleet lease")
+    return {"generation": lease["generation"], "fleetDigest": lease["fleetDigest"],
+            "counts": deepcopy(lease["counts"]), "supis": deepcopy(lease["supis"]),
+            "identities": deepcopy(identities)}
+
+
 def snapshot_identity(snapshot, now):
     if not snapshot.get("roundId") or type(snapshot.get("generation")) is not int:
         raise InvalidPolicyDecision("A real round and UE generation are required")
@@ -37,7 +83,11 @@ def snapshot_identity(snapshot, now):
     total = snapshot.get("allocation", {}).get("total")
     if type(total) is not int or not 1 <= total <= 50:
         raise InvalidPolicyDecision("AI requires a nonzero, valid 50-UE budget")
-    return {field: snapshot[field] for field in ("roundId", "generation", "sequence", "policyRevision")}
+    identity = {field: snapshot[field] for field in ("roundId", "generation", "sequence", "policyRevision")}
+    lease = lease_identity(snapshot)
+    if lease is not None:
+        identity["fleetLease"] = lease
+    return identity
 
 
 def verified_candidates(candidates, snapshot):
@@ -113,7 +163,7 @@ class OpenAIPolicyPlanner:
             raise InvalidPolicyDecision("Each candidate UE requires its own receiver observation")
         schema = {"type": "object", "additionalProperties": False,
                   "properties": {"snapshot": {"type": "object", "additionalProperties": False,
-                      "properties": {key: {"type": "string" if isinstance(value, str) else "integer", "enum": [value]}
+                      "properties": {key: {"enum": [value]}
                                      for key, value in identity.items()}, "required": list(identity)},
                       "candidateIds": {"type": "array", "items": {"type": "string"}},
                       "rationale": {"type": "string"}},
@@ -139,6 +189,9 @@ class OpenAIPolicyPlanner:
             body = json.loads(raw)
             if body.get("status") != "completed":
                 raise ValueError("incomplete")
+            response_id = body.get("id")
+            if not isinstance(response_id, str) or not response_id.strip():
+                raise ValueError("missing response id")
             calls = [item for item in body.get("output", []) if item.get("type") == "function_call"]
             if len(calls) != 1 or calls[0].get("name") != "propose_verified_policy":
                 raise ValueError("unexpected tool")
@@ -150,4 +203,4 @@ class OpenAIPolicyPlanner:
         if any(not -1 <= self.clock() - seconds(row["observedAt"]) <= 15 for row in measurements):
             raise InvalidPolicyDecision("Receiver evidence expired during model generation")
         return {"decision": decision, "provider": "openai", "model": self.client.model,
-                "responseId": body.get("id"), "status": "proposed", "applied": False}
+                "responseId": response_id, "status": "proposed", "applied": False}

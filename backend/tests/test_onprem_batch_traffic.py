@@ -53,6 +53,17 @@ def test_cleanup_speedup_does_not_relax_final_fifteen_second_freshness():
         reduce_evidence(jobs, records, now=oldest_finish + 15)
 
 
+def test_cancel_grace_is_skipped_only_for_proven_absent_groups():
+    cancel = WORKER_SCRIPT.split('if [[ $role == cancel ]]; then', 1)[1].split('for dependency in', 1)[0]
+    assert 'if ! group_absent "$pid"; then needs_grace=1; break; fi' in cancel
+    assert 'if (( needs_grace )); then sleep 2.2; fi' in cancel
+    before, after = cancel.split('if (( needs_grace )); then sleep 2.2; fi')
+    assert 'kill -TERM -- "-$pid"' in before
+    assert '$(start_time "$pid") == "$started"' in after
+    assert 'group_absent "$pid" || exit 4' in after
+    assert after.index('group_absent "$pid" || exit 4') < after.index('mkdir "$directory/closed"')
+
+
 def binding(index=0):
     return dict(slice='embb', ip=f'10.101.0.{index+1}', supi=f'imsi-{208930100000001+index}',
                 generation=18, pod='cv-ue-g18-0', podUid='00000000-0000-0000-0000-000000000001',
@@ -298,7 +309,7 @@ def test_release_transport_budget_uses_child_absolute_deadline_slack():
         if role in ('ready', 'client_ready'): return 'READY\n'
         if role == 'release':
             release_timeouts.append(timeout)
-            assert timeout > 2.5
+            assert timeout > 3.5
             return 'RELEASED\n'
         if role == 'cancel': return ''
         lines = []
@@ -312,7 +323,7 @@ def test_release_transport_budget_uses_child_absolute_deadline_slack():
                           clock=lambda: 106, monotonic=lambda: mono[0])
     result = worker.sample([binding()], token='a'*32, reserve=lambda *_: True)
     assert result['cleanupVerified'] is True
-    assert release_timeouts and 2.5 < max(release_timeouts) < 4.1
+    assert release_timeouts and 3.5 < max(release_timeouts) < 4.1
 
 
 def test_worker_release_requires_epoch_lead_without_extending_child_lifetime():
@@ -370,6 +381,133 @@ def test_fence_rejection_starts_no_worker():
     worker = BatchTraffic(execute=lambda *a:calls.append(a),fence=lambda:False,native_guard=lambda _:True)
     with pytest.raises(PolicyBlocked): worker.sample([binding()],token='a'*32,reserve=lambda *_:True)
     assert not calls
+
+
+@pytest.mark.parametrize('role', ['ready', 'client_ready'])
+def test_four_readiness_probes_share_one_parallel_budget(monkeypatch, role):
+    from concurrent.futures import Future
+    from threading import Barrier, Lock
+    from types import SimpleNamespace
+    import backend.onprem_batch_traffic as module
+    mono, seen = [100.0], []
+    lock = Lock()
+    # Four 2.1s probes would consume 8.4s serially. A synchronized fixture
+    # proves they all enter concurrently, consuming one 2.1s virtual wave.
+    barrier = Barrier(4, action=lambda: mono.__setitem__(0, 102.1), timeout=2)
+    monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic=lambda: mono[0]))
+    groups = {(f'n6-{i}', f'uid-{i}'): [i] for i in range(4)}
+    workers = {identity: Future() for identity in groups}
+    def run(identity, actual_role, group, *, deadline):
+        with lock: seen.append((identity, actual_role, group, deadline))
+        barrier.wait()
+        return 'READY'
+    batch = BatchTraffic(execute=lambda *_: None, fence=lambda: True, native_guard=lambda _: True)
+    batch._wait_ready(groups, workers, run, role, 108)
+    assert len(seen) == 4 and mono[0] == 102.1
+    assert all(row[3] == 108 and row[1] == role for row in seen)
+    assert all(row[2] == (groups[row[0]] if role == 'client_ready' else ()) for row in seen)
+
+
+@pytest.mark.parametrize('role', ['client', 'server'])
+def test_worker_wait_error_keeps_exact_owner_and_original_error_without_secret(monkeypatch, role):
+    from types import SimpleNamespace
+    import backend.onprem_batch_traffic as module
+    mono = [100.0]
+    monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic=lambda: mono[0]))
+    original = TimeoutError('SECRET remote command output')
+    original.transport_diagnostic = {'existing': 'preserved'}
+    class Pending:
+        def result(self, *, timeout):
+            assert timeout == 3.0
+            mono[0] = 103.0
+            raise original
+    with pytest.raises(TimeoutError) as caught:
+        BatchTraffic._worker_output(Pending(), ('pod', 'uid'), role, {'u0-ul', 'u0-dl'}, 103.0)
+    assert caught.value is original
+    assert original.transport_diagnostic == {'existing': 'preserved'}
+    assert original.worker_diagnostic == {
+        'kind': 'worker_result', 'role': role, 'pod': 'pod', 'podUid': 'uid',
+        'jobKeys': ['u0-dl', 'u0-ul'], 'substage': 'wait', 'errorCategory': 'timeout',
+        'elapsedSeconds': 3.0, 'budgetSeconds': 3.0,
+    }
+    assert 'SECRET' not in json.dumps(original.worker_diagnostic)
+
+
+def test_worker_parse_error_is_not_misreported_as_wait_timeout():
+    from concurrent.futures import Future
+    import time
+    future = Future()
+    future.set_result('SECRET malformed worker output')
+    with pytest.raises(PolicyBlocked) as caught:
+        BatchTraffic._worker_output(future, ('pod', 'uid'), 'client', {'u0-ul'}, time.monotonic()+2)
+    diagnostic = caught.value.worker_diagnostic
+    assert diagnostic['substage'] == 'parse'
+    assert diagnostic['errorCategory'] == 'blocked'
+    assert 'SECRET' not in json.dumps(diagnostic)
+
+
+def test_worker_diagnostic_is_reported_before_both_cleanup_sweeps():
+    original = TimeoutError('SECRET')
+    calls, failures = [], []
+    def execute(pod, uid, args, timeout):
+        role = args[4]
+        calls.append(role)
+        if role in ('ready', 'client_ready'): return 'READY'
+        if role == 'release': return 'RELEASED'
+        if role == 'client': raise original
+        return ''
+    def failure(token, phase, code, exits):
+        assert 'cancel' not in calls
+        failures.append((phase, code, exits))
+        return True
+    batch = BatchTraffic(execute=execute, fence=lambda: True, native_guard=lambda _: True,
+                         failure_reporter=failure, clock=lambda: 106)
+    with pytest.raises(TimeoutError):
+        batch.sample([binding()], token='a'*32, reserve=lambda *_: True)
+    assert calls.count('cancel') == 4
+    assert failures[0][:2] == ('client_measurement', 'batch.worker_failed')
+    assert failures[0][2][0]['errorCategory'] == 'timeout'
+
+
+def test_readiness_rejects_late_ready_even_if_transport_ignores_deadline(monkeypatch):
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+    import backend.onprem_batch_traffic as module
+    mono = [100.0]
+    monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic=lambda: mono[0]))
+    def run(*_, **kwargs):
+        assert kwargs['deadline'] == 108
+        mono[0] = 108
+        return 'READY'
+    batch = BatchTraffic(execute=lambda *_: None, fence=lambda: True, native_guard=lambda _: True)
+    with pytest.raises(PolicyBlocked, match='expired|deadline'):
+        batch._wait_ready({('pod', 'uid'): []}, {('pod', 'uid'): Future()}, run, 'ready', 108)
+
+
+def test_cancelled_readiness_does_not_dispatch():
+    from concurrent.futures import Future
+    import time
+    calls = []
+    batch = BatchTraffic(execute=lambda *_: None, fence=lambda: True, native_guard=lambda _: True,
+                         cancelled=lambda: True)
+    with pytest.raises(PolicyBlocked, match='cancelled'):
+        batch._wait_ready({('pod', 'uid'): []}, {('pod', 'uid'): Future()},
+                          lambda *a, **k: calls.append(a), 'ready', time.monotonic()+8)
+    assert calls == []
+
+
+def test_readiness_failure_still_runs_both_exact_cleanup_sweeps():
+    calls = []
+    def execute(pod, uid, args, timeout):
+        calls.append((pod, uid, args[4], args[5]))
+        if args[4] == 'ready': raise PolicyBlocked('readiness identity changed')
+        return ''
+    batch = BatchTraffic(execute=execute, fence=lambda: True, native_guard=lambda _: True)
+    with pytest.raises(PolicyBlocked, match='identity changed'):
+        batch.sample([binding()], token='a'*32, reserve=lambda *_: True)
+    assert len([c for c in calls if c[2] == 'cancel']) == 4
+    assert not any(c[2] in ('client', 'release') for c in calls)
+    assert all(c[3] == 'a'*32 for c in calls)
 
 
 @pytest.mark.parametrize('start,finish', [(None,105),(99,None),(float('nan'),105),(99,float('nan')),(80,85),(106,111)])

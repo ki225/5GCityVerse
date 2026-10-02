@@ -66,7 +66,31 @@ def resources(kube):
         store=SimpleNamespace(current=lambda: {"generation": 7, "desired": dict.fromkeys(SLICES, 0)}),
         adapter=SimpleNamespace(observe_release=lambda generation: deepcopy(evidence())))
     return NativeRoundResources(controller, SimpleNamespace(_run=lambda args: "absent", pod=lambda *args: None),
-                                policy_quiet=lambda: True)
+                                policy_quiet=lambda: True,
+                                pcf_absence=lambda _: {
+                                    # Explicit synthetic upstream proof isolates the RAN gate.
+                                    # This is not a live/global SM policy inventory claim.
+                                    "source": "native-pcf-known-round", "available": True,
+                                    "observedAt": timestamp(), "knownRoundAbsent": True,
+                                    "globalSmInventoryComplete": False})
+
+
+@pytest.mark.parametrize("fault", ["missing", "residual", "stale"])
+def test_pcf_guard_still_blocks_before_zero_ran(fault):
+    value = resources(driver(Runner()))
+    if fault == "missing":
+        value.pcf_absence = None
+    else:
+        proof = value.pcf_absence(None)
+        if fault == "residual":
+            proof["knownRoundAbsent"] = False
+        else:
+            proof["observedAt"] = timestamp(time.time() - 16)
+        value.pcf_absence = lambda _: proof
+    with pytest.raises(ReleaseProofBlocked) as error:
+        value._release_proof(None)
+    assert error.value.code == ("release.pcf_policies_remain" if fault == "residual"
+                                else "release.pcf_observation_unavailable")
 
 
 def test_release_and_baseline_require_four_zero_ran_contexts():

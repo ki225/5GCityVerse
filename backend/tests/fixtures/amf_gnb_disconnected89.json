@@ -1,0 +1,32 @@
+{
+  "amf": {
+    "networks": "[{\n    \"name\": \"cbr0\",\n    \"interface\": \"eth0\",\n    \"ips\": [\n        \"10.244.1.48\"\n    ],\n    \"mac\": \"5e:fc:b4:5f:e1:43\",\n    \"default\": true,\n    \"dns\": {},\n    \"gateway\": [\n        \"10.244.1.1\"\n    ]\n},{\n    \"name\": \"free5gc-onprem/n2\",\n    \"interface\": \"n2\",\n    \"ips\": [\n        \"172.22.2.10\"\n    ],\n    \"mac\": \"52:54:00:5a:02:01\",\n    \"dns\": {}\n}]",
+    "pod": "cityverse-free5gc-amf-amf-84bfdb7d68-8qdgp",
+    "sctp": " ASSOC     SOCK   STY SST ST HBKT ASSOC-ID TX_QUEUE RX_QUEUE UID INODE LPORT RPORT LADDRS <-> RADDRS HBINT INS OUTS MAXRT T1X T2X RTXC wmema wmemq sndbuf rcvbuf\n ENDPT     SOCK   STY SST HBKT LPORT   UID INODE LADDRS\n       0        0 2   10  32   38412  1000 18177150 172.22.2.10 \n",
+    "uid": "d68f58a5-1404-44f7-af99-243255a9a49e"
+  },
+  "gnb-embb": {
+    "networks": "[{\n    \"name\": \"cbr0\",\n    \"interface\": \"eth0\",\n    \"ips\": [\n        \"10.244.3.109\"\n    ],\n    \"mac\": \"02:ac:1a:bf:1e:0d\",\n    \"default\": true,\n    \"dns\": {},\n    \"gateway\": [\n        \"10.244.3.1\"\n    ]\n},{\n    \"name\": \"free5gc-onprem/n2\",\n    \"interface\": \"n2\",\n    \"ips\": [\n        \"172.22.2.21\"\n    ],\n    \"mac\": \"52:54:00:5a:04:01\",\n    \"dns\": {}\n},{\n    \"name\": \"free5gc-onprem/n3-embb\",\n    \"interface\": \"n3\",\n    \"ips\": [\n        \"172.22.31.20\"\n    ],\n    \"mac\": \"52:54:00:5a:04:01\",\n    \"dns\": {}\n}]",
+    "pod": "gnb-embb-5cdf7ff759-rdzjn",
+    "sctp": " ASSOC     SOCK   STY SST ST HBKT ASSOC-ID TX_QUEUE RX_QUEUE UID INODE LPORT RPORT LADDRS <-> RADDRS HBINT INS OUTS MAXRT T1X T2X RTXC wmema wmemq sndbuf rcvbuf\n ENDPT     SOCK   STY SST HBKT LPORT   UID INODE LADDRS\n",
+    "uid": "41581047-8331-464f-b158-550d0bc71913"
+  },
+  "gnb-mmtc": {
+    "networks": "[{\n    \"name\": \"cbr0\",\n    \"interface\": \"eth0\",\n    \"ips\": [\n        \"10.244.3.104\"\n    ],\n    \"mac\": \"66:4f:64:f1:cd:86\",\n    \"default\": true,\n    \"dns\": {},\n    \"gateway\": [\n        \"10.244.3.1\"\n    ]\n},{\n    \"name\": \"free5gc-onprem/n2\",\n    \"interface\": \"n2\",\n    \"ips\": [\n        \"172.22.2.23\"\n    ],\n    \"mac\": \"52:54:00:5a:04:01\",\n    \"dns\": {}\n},{\n    \"name\": \"free5gc-onprem/n3-mmtc\",\n    \"interface\": \"n3\",\n    \"ips\": [\n        \"172.22.33.20\"\n    ],\n    \"mac\": \"52:54:00:5a:04:01\",\n    \"dns\": {}\n}]",
+    "pod": "gnb-mmtc-79c959c6d5-h5rrh",
+    "sctp": " ASSOC     SOCK   STY SST ST HBKT ASSOC-ID TX_QUEUE RX_QUEUE UID INODE LPORT RPORT LADDRS <-> RADDRS HBINT INS OUTS MAXRT T1X T2X RTXC wmema wmemq sndbuf rcvbuf\n ENDPT     SOCK   STY SST HBKT LPORT   UID INODE LADDRS\n",
+    "uid": "5d2e83ab-f620-4615-983f-6b0efa2f79f7"
+  },
+  "gnb-urllc": {
+    "networks": "[{\n    \"name\": \"cbr0\",\n    \"interface\": \"eth0\",\n    \"ips\": [\n        \"10.244.3.103\"\n    ],\n    \"mac\": \"ba:af:60:c1:3b:80\",\n    \"default\": true,\n    \"dns\": {},\n    \"gateway\": [\n        \"10.244.3.1\"\n    ]\n},{\n    \"name\": \"free5gc-onprem/n2\",\n    \"interface\": \"n2\",\n    \"ips\": [\n        \"172.22.2.22\"\n    ],\n    \"mac\": \"52:54:00:5a:04:01\",\n    \"dns\": {}\n},{\n    \"name\": \"free5gc-onprem/n3-urllc\",\n    \"interface\": \"n3\",\n    \"ips\": [\n        \"172.22.32.20\"\n    ],\n    \"mac\": \"52:54:00:5a:04:01\",\n    \"dns\": {}\n}]",
+    "pod": "gnb-urllc-5857f88c7f-74xkg",
+    "sctp": " ASSOC     SOCK   STY SST ST HBKT ASSOC-ID TX_QUEUE RX_QUEUE UID INODE LPORT RPORT LADDRS <-> RADDRS HBINT INS OUTS MAXRT T1X T2X RTXC wmema wmemq sndbuf rcvbuf\n ENDPT     SOCK   STY SST HBKT LPORT   UID INODE LADDRS\n",
+    "uid": "f6d05964-c6b7-49ff-b206-4cb45c0ebe7a"
+  },
+  "gnb-v2x": {
+    "networks": "[{\n    \"name\": \"cbr0\",\n    \"interface\": \"eth0\",\n    \"ips\": [\n        \"10.244.3.102\"\n    ],\n    \"mac\": \"26:6d:ff:04:b4:a0\",\n    \"default\": true,\n    \"dns\": {},\n    \"gateway\": [\n        \"10.244.3.1\"\n    ]\n},{\n    \"name\": \"free5gc-onprem/n2\",\n    \"interface\": \"n2\",\n    \"ips\": [\n        \"172.22.2.24\"\n    ],\n    \"mac\": \"52:54:00:5a:04:01\",\n    \"dns\": {}\n},{\n    \"name\": \"free5gc-onprem/n3-v2x\",\n    \"interface\": \"n3\",\n    \"ips\": [\n        \"172.22.34.20\"\n    ],\n    \"mac\": \"52:54:00:5a:04:01\",\n    \"dns\": {}\n}]",
+    "pod": "gnb-v2x-7978797d4b-qffdv",
+    "sctp": " ASSOC     SOCK   STY SST ST HBKT ASSOC-ID TX_QUEUE RX_QUEUE UID INODE LPORT RPORT LADDRS <-> RADDRS HBINT INS OUTS MAXRT T1X T2X RTXC wmema wmemq sndbuf rcvbuf\n ENDPT     SOCK   STY SST HBKT LPORT   UID INODE LADDRS\n",
+    "uid": "d43af787-4308-4e2a-a817-0410d103480f"
+  }
+}

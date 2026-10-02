@@ -124,6 +124,52 @@ def test_real_provider_journals_before_exec_and_preserves_measurement_age(rig):
     assert len(rig.fences) == len(rig.calls) * 2
 
 
+def _worker_result_fixture(rig, role):
+    bindings = rig.provider._bindings(rig.snapshot)
+    jobs = build_jobs(bindings)
+    token = 'a' * 32
+    rig.reserve(token, bindings, [asdict(j) for j in jobs],
+                {j.supi: j.offered_kbps for j in jobs}, 10000)
+    first = jobs[0]
+    pod, uid = ((first.ue_pod, first.ue_uid) if role == 'client'
+                else (first.receiver_pod, first.receiver_uid))
+    return token, {'kind': 'worker_result', 'role': role, 'pod': pod, 'podUid': uid,
+                   'jobKeys': sorted(j.key for j in jobs), 'substage': 'wait',
+                   'errorCategory': 'timeout', 'elapsedSeconds': 40., 'budgetSeconds': 38.}
+
+
+@pytest.mark.parametrize('role', ['client', 'server'])
+def test_worker_result_failure_diagnostic_binds_exact_native_group(rig, role):
+    token, diagnostic = _worker_result_fixture(rig, role)
+    assert rig.provider._failure_reporter(rig.snapshot)(
+        token, 'client_measurement', 'batch.worker_failed', [diagnostic]) is True
+    receipt = rig.ledger.current()['actions'][-1]
+    assert receipt['kind'] == 'traffic_failure'
+    assert receipt['workerExits'] == [diagnostic]
+    assert receipt.get('effectVerified') is not True
+
+
+@pytest.mark.parametrize('fault', ['pod', 'uid', 'missing_key', 'duplicate_key', 'foreign_key',
+                                  'negative', 'nan', 'infinity', 'bool', 'over_budget', 'raw', 'role'])
+def test_worker_result_failure_diagnostic_rejects_forged_or_invalid_values(rig, fault):
+    token, diagnostic = _worker_result_fixture(rig, 'client')
+    if fault == 'pod': diagnostic['pod'] = 'foreign-pod'
+    elif fault == 'uid': diagnostic['podUid'] = 'foreign-uid'
+    elif fault == 'missing_key': diagnostic['jobKeys'].pop()
+    elif fault == 'duplicate_key': diagnostic['jobKeys'].append(diagnostic['jobKeys'][0])
+    elif fault == 'foreign_key': diagnostic['jobKeys'][0] = 'foreign-key'
+    elif fault == 'negative': diagnostic['elapsedSeconds'] = -1
+    elif fault == 'nan': diagnostic['elapsedSeconds'] = float('nan')
+    elif fault == 'infinity': diagnostic['budgetSeconds'] = float('inf')
+    elif fault == 'bool': diagnostic['budgetSeconds'] = True
+    elif fault == 'over_budget': diagnostic['budgetSeconds'] = 39
+    elif fault == 'raw': diagnostic['raw'] = 'must not persist'
+    elif fault == 'role': diagnostic['role'] = 'cancel'
+    assert rig.provider._failure_reporter(rig.snapshot)(
+        token, 'client_measurement', 'batch.worker_failed', [diagnostic]) is False
+    assert not any(a.get('kind') == 'traffic_failure' for a in rig.ledger.current()['actions'])
+
+
 def test_original_worker_diagnostics_persist_before_first_cleanup_and_never_validate(rig):
     original = rig.traffic._run
     def run(args, timeout):
@@ -200,7 +246,7 @@ def test_stale_native_batch_snapshot_reports_failed_conjunct(rig, monkeypatch):
     rig.controller.status = lambda: deepcopy(status)
     monkeypatch.setattr(module.time, "time", lambda: now)
     with pytest.raises(NativeBatchSnapshotBlocked, match="Fresh native batch snapshot required") as caught:
-        rig.provider._bindings(rig.snapshot)
+        rig.provider._require_snapshot(rig.snapshot, status)
     diagnostic = caught.value.nativeSnapshotDiagnostic
     assert diagnostic["failedConjuncts"] == ["freshness"]
     assert diagnostic["expectedGeneration"] == diagnostic["observedGeneration"] == rig.snapshot["generation"]
@@ -208,6 +254,127 @@ def test_stale_native_batch_snapshot_reports_failed_conjunct(rig, monkeypatch):
     assert diagnostic["observedAt"] == stale
     assert diagnostic["ageSeconds"] == pytest.approx(15.25)
     assert diagnostic["freshnessMaxSeconds"] == 15
+
+
+@pytest.mark.parametrize("error,code", [
+    ("Last observation expired", "last_observation_expired"),
+    ("Runtime or identity evidence adapter is unavailable; no completion inferred", "adapter_unavailable"),
+    ("Native evidence snapshot exceeded freshness deadline", "evidence_snapshot_deadline"),
+    ("Native evidence unavailable: phase=native_oam; errorType=TimeoutExpired",
+     "native_evidence_unavailable.native_oam.TimeoutExpired"),
+    ("Native evidence unavailable: phase=arbitrary; errorType=TimeoutExpired", "unclassified"),
+    ("Native evidence unavailable: phase=native_oam; errorType=SecretException", "unclassified"),
+    ("Native evidence unavailable: phase=native_oam; errorType=TimeoutExpired\nsecret", "unclassified"),
+    ("callback=https://private.invalid/?token=secret", "unclassified"),
+    ({"token": "secret"}, "unclassified"),
+])
+def test_native_snapshot_block_persists_safe_status_reason_without_dispatch(rig, error, code):
+    status = rig.resources.status()
+    status.update(status="verification_unavailable", observedAt=None, errors=[error])
+    rig.controller.status = lambda: deepcopy(status)
+    with pytest.raises(NativeBatchSnapshotBlocked) as caught:
+        rig.provider._require_snapshot(rig.snapshot, status)
+    diagnostic = caught.value.nativeSnapshotDiagnostic
+    assert diagnostic["statusErrorCodes"] == [code]
+    assert diagnostic["statusErrorCount"] == 1
+    assert diagnostic["statusErrorsTruncated"] is False
+    assert diagnostic["failedConjuncts"] == ["freshness", "status"]
+    assert diagnostic["freshnessMaxSeconds"] == 15
+    assert "secret" not in json.dumps(diagnostic)
+    assert not rig.calls
+
+
+def test_status_diagnostic_caps_and_malformed_list():
+    from backend.onprem_round_batch import status_error_diagnostic
+    result = status_error_diagnostic(["Last observation expired"] * 100)
+    assert result == {"statusErrorCodes": ["last_observation_expired"] * 8,
+                      "statusErrorCount": 100, "statusErrorsTruncated": True}
+    assert status_error_diagnostic(["x" * 10000])["statusErrorCodes"] == ["unclassified"]
+    for value in (None, "secret", {"token": "secret"}, True):
+        result = status_error_diagnostic(value)
+        assert result["statusErrorCodes"] == ["malformed_error_list"]
+        assert result["statusErrorCount"] is None and "secret" not in json.dumps(result)
+    assert status_error_diagnostic([])["statusErrorCodes"] == []
+
+
+def test_bindings_reads_native_once_without_reading_or_promoting_controller_cache(rig):
+    stale_cache = {"generation": 1, "status": "verification_unavailable", "observedAt": None,
+                   "errors": ["Last observation expired"]}
+    original = deepcopy(stale_cache)
+    rig.controller.status = lambda: (_ for _ in ()).throw(AssertionError("polling cache must not be read"))
+    source = rig.controller.adapter.observe
+    observed = []
+    def once(generation):
+        value = source(generation)
+        observed.append((generation, deepcopy(value)))
+        return value
+    rig.controller.adapter.observe = once
+    bindings = rig.provider._bindings(rig.snapshot)
+    assert len(observed) == 1 and observed[0][0] == 1
+    assert bindings[0]["supi"] == rig.snapshot["perUe"][0]["supi"]
+    assert stale_cache == original and not rig.calls
+
+
+@pytest.mark.parametrize("fault", ["stale", "future", "foreign_generation", "missing_source", "malformed"])
+def test_bindings_actual_unknown_source_blocks_without_cached_fallback(rig, fault):
+    raw = rig.controller.adapter.observe(1)
+    if fault == "stale": raw["observedAt"] = timestamp(time.time()-16)
+    elif fault == "future": raw["observedAt"] = timestamp(time.time()+2)
+    elif fault == "foreign_generation": raw["generation"] = 2
+    elif fault == "missing_source": raw["sources"]["upf"]["available"] = False
+    else: raw = None
+    calls=[]
+    rig.controller.adapter.observe=lambda generation:(calls.append(generation),deepcopy(raw))[1]
+    with pytest.raises(NativeBatchSnapshotBlocked):rig.provider._bindings(rig.snapshot)
+    assert calls == [1] and not rig.calls
+
+
+def test_bindings_actual_adapter_exception_is_safe_unavailable(rig):
+    def unavailable(generation):raise TimeoutError("secret-url?token=private")
+    rig.controller.adapter.observe=unavailable
+    with pytest.raises(NativeBatchSnapshotBlocked) as caught:rig.provider._bindings(rig.snapshot)
+    diag=caught.value.nativeSnapshotDiagnostic
+    assert diag["statusErrorCodes"]==["native_evidence_unavailable.native_sources.TimeoutError"]
+    assert "secret" not in json.dumps(diag) and not rig.calls
+
+
+@pytest.mark.parametrize("when", ["before", "after_native", "after_pods"])
+def test_bindings_preserves_policy_ownership_fence_around_reads(rig,when):
+    quiet=[when!="before"];observed=[]
+    rig.resources.policy_quiet=lambda:quiet[0]
+    source=rig.controller.adapter.observe;pods=rig.resources._pods
+    def observe(generation):
+        observed.append(generation);raw=source(generation)
+        if when=="after_native":quiet[0]=False
+        return raw
+    def podread():
+        value=pods()
+        if when=="after_pods":quiet[0]=False
+        return value
+    rig.controller.adapter.observe=observe;rig.resources._pods=podread
+    with pytest.raises(RoundRuntimeBlocked):rig.provider._bindings(rig.snapshot)
+    assert len(observed)==(0 if when=="before" else 1) and not rig.calls
+
+
+@pytest.mark.parametrize("fault", ["snapshot_age", "individual_source_age", "generation"])
+def test_bindings_post_pod_fence_uses_original_source_times_and_generation(rig,monkeypatch,fault):
+    import backend.onprem_round_batch as module
+    now=[time.time()];raw=rig.controller.adapter.observe(1)
+    # Test-only generation creation pin allows a legitimately older source.
+    generation=rig.resources.current_generation();generation["created"]=now[0]-100
+    rig.resources.current_generation=lambda:deepcopy(generation)
+    if fault=="individual_source_age":raw["sources"]["upf"]["observedAt"]=timestamp(now[0]-14)
+    original=deepcopy(raw);observed=[]
+    rig.controller.adapter.observe=lambda actual:(observed.append(actual),raw)[1]
+    pods=rig.resources._pods
+    def slowpods():
+        value=pods()
+        if fault=="generation":generation["generation"]=2
+        else:now[0]+=16 if fault=="snapshot_age" else 2
+        return value
+    rig.resources._pods=slowpods;monkeypatch.setattr(module.time,"time",lambda:now[0])
+    with pytest.raises(NativeBatchSnapshotBlocked):rig.provider._bindings(rig.snapshot)
+    assert raw==original and observed==[1] and not rig.calls
 
 
 @pytest.mark.parametrize("fault", ["namespace", "unpinned", "not_ready", "uid", "generation", "supi"])
@@ -469,6 +636,13 @@ def test_coordinator_maps_all_100_windows_without_refreshing_old_evidence(tmp_pa
                 jobs = build_jobs(bindings)
                 serialized = [asdict(j) for j in jobs]
                 reserve("a"*32, bindings, serialized, {b["supi"]: 200 for b in bindings}, 10000)
+                # Contract fixture must retain immutable raw before publishing;
+                # it is not a live receiver/capacity attestation.
+                raw = {job.key:{k:v for k,v in traffic_evidence(job).items() if k != 'job'} for job in jobs}
+                timing = {'observerNow':time.time(), **{name+suffix:None for name in
+                    ('startedAt','finishedAt','receiverStartedAt','receiverFinishedAt') for suffix in ('Min','Max')}}
+                ledger.batch_checkpoint(snapshot['roundId'],snapshot['generation'],'a'*32,serialized,
+                    'native_postflight',timing,raw=raw)
                 reports = []
                 by_supi = {o["supi"]: o for o in owners}
                 for job in jobs:
@@ -493,9 +667,12 @@ def test_coordinator_maps_all_100_windows_without_refreshing_old_evidence(tmp_pa
 
 def test_cancel_during_prelaunch_native_guard_starts_no_new_worker(rig):
     original = rig.controller.adapter.observe
+    reads = []
     def cancel_after_read(generation):
         value = original(generation)
-        rig.worker._cancel.set()
+        reads.append(generation)
+        if len(reads) == 2:  # First read is now the pre-reservation binding snapshot.
+            rig.worker._cancel.set()
         return value
     rig.controller.adapter.observe = cancel_after_read
     with pytest.raises(RoundRuntimeBlocked, match="cancelled"):
@@ -504,7 +681,19 @@ def test_cancel_during_prelaunch_native_guard_starts_no_new_worker(rig):
     assert rig.ledger.current()["actions"][0]["cleanupVerified"] is False
 
 
-def test_reducer_failure_persists_bounded_receipt_before_first_cancel(rig):
+def test_cancel_during_binding_observation_never_reserves_or_dispatches(rig):
+    original = rig.controller.adapter.observe
+    def cancel_after_read(generation):
+        value = original(generation)
+        rig.worker._cancel.set()
+        return value
+    rig.controller.adapter.observe = cancel_after_read
+    with pytest.raises(RoundRuntimeBlocked, match="cancelled"):
+        asyncio.run(rig.worker._measure("measuring_baseline"))
+    assert not rig.calls and rig.ledger.current()["actions"] == []
+
+
+def test_reducer_failure_retains_durable_raw_before_cancel_and_failure_after_join(rig):
     original = rig.traffic._run
     cancelled = []
     def corrupt_server(args, timeout):
@@ -519,18 +708,25 @@ def test_reducer_failure_persists_bounded_receipt_before_first_cancel(rig):
                 lines.append("\t".join(fields))
             return "\n".join(lines)
         if args[9] == "cancel":
-            receipt = next(a for a in rig.ledger.current()["actions"] if a.get("kind") == "traffic_failure")
-            assert receipt["code"] == "batch.receiver_socket_identity_mismatch"
-            assert receipt["phase"] == "evidence_reduce"
-            assert len(receipt["workerExits"]) == 2
-            assert all(r["clientExit"] == r["serverExit"] == 0 for r in receipt["workerExits"])
-            assert "token" not in receipt and "stderr" not in receipt
+            window = next(a for a in rig.ledger.current()["actions"] if a.get("kind") == "traffic_window")
+            diagnostics = window['workerDiagnostics']
+            assert diagnostics['validated'] is False and diagnostics['effectVerified'] is False
+            raw = diagnostics['rawRecords']
+            assert len(raw) == 2
+            assert all(r['clientExit'] == r['serverExit'] == 0 for r in raw.values())
+            assert diagnostics['checkpoints'][0]['phase'] == 'native_postflight'
             cancelled.append(True)
         return output
     rig.traffic._run = corrupt_server
     with pytest.raises(Exception, match="receiver socket"):
         asyncio.run(rig.worker._measure("measuring_baseline"))
     assert len(cancelled) == 4
+    receipt = next(a for a in rig.ledger.current()["actions"] if a.get("kind") == "traffic_failure")
+    assert receipt["code"] == "batch.receiver_socket_identity_mismatch"
+    assert receipt["phase"] == "evidence_reduce"
+    assert len(receipt["workerExits"]) == 2
+    assert all(r["clientExit"] == r["serverExit"] == 0 for r in receipt["workerExits"])
+    assert "token" not in receipt and "stderr" not in receipt
 
 
 def test_failure_receipt_rejects_foreign_token_raw_fields_and_round(rig):
@@ -553,3 +749,23 @@ def test_failure_receipt_persists_transport_elapsed_beyond_exec_budget(rig):
                                                         "batch.transport_deadline_expired", [row]) is True
     receipt = [a for a in rig.ledger.current()["actions"] if a.get("kind") == "traffic_failure"][-1]
     assert receipt["workerExits"] == [row]
+
+
+def test_lease_selects_subset_from_whole_fleet_and_rejects_unleased_jobs(rig):
+    owner = deepcopy(rig.provider._bindings(rig.snapshot)[0])
+    identity = {key: owner[key] for key in ("supi", "slice", "generation", "podUid", "ip", "sessionId",
+                                             "tun", "upf", "smContextRef", "pfcpSeid", "dnn", "sst", "sd", "upfEpoch")}
+    identity["interface"] = identity.pop("tun")
+    lease = {"generation": 1, "fleetDigest": "a" * 64,
+             "counts": {"embb": 1, "urllc": 0, "mmtc": 0, "v2x": 0},
+             "supis": [owner["supi"]], "identities": [identity]}
+    rig.snapshot = {**rig.snapshot, "fleetLease": lease}
+    rig.ledger.batch_control = lambda: deepcopy(rig.snapshot)
+    foreign = {**identity, "supi": "imsi-208930100009999", "podUid": "foreign", "ip": "10.101.0.99"}
+    selected = rig.provider._selected_rows(rig.snapshot, [identity, foreign])
+    assert [row["supi"] for row in selected] == lease["supis"]
+    assert rig.provider._jobs_owned([SimpleNamespace(supi=owner["supi"])], rig.snapshot) is True
+    assert rig.provider._jobs_owned([SimpleNamespace(supi=foreign["supi"])], rig.snapshot) is False
+    stale = deepcopy(rig.snapshot)
+    stale["fleetLease"]["fleetDigest"] = "b" * 64
+    assert rig.provider._jobs_owned([SimpleNamespace(supi=owner["supi"])], stale) is False

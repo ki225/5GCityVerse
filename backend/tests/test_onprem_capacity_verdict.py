@@ -44,6 +44,45 @@ def test_valid_delivery_passes_separately():
     assert verdict['status'] == 'passed' and verdict['failedFlows'] == []
 
 
+@pytest.mark.parametrize('stage,cleanup', [('results_ready','not_started'),('cleaning','pending'),('cleaning','blocked'),('completed','verified')])
+def test_complete_historical_quality_independent_of_cleanup_and_wall_age(stage,cleanup):
+    value=completed();value.update(stage=stage,cleanupStatus=cleanup,observedAt='2000-01-01T00:00:00Z')
+    before=deepcopy(value);verdict=capacity_verdict(value)
+    assert verdict['status']=='passed' and verdict['flowCount']==8
+    assert verdict['provenance']['observedAt']=='2000-01-01T00:00:00Z'
+    assert verdict['provenance']['currentNetworkStateClaimed'] is False
+    assert verdict['promotionEligible'] is verdict['qosEffectClaimed'] is False
+    assert value==before
+
+
+def test_failed_execution_and_blocked_cleanup_not_reclassified_by_quality():
+    value=lossy();value.update(stage='cleaning',executionOutcome='failed',cleanupStatus='blocked',
+                             errors=['original failed probe'])
+    before=deepcopy(value)
+    assert capacity_verdict(value)['status']=='failed'
+    assert value==before
+
+
+def test_pending_is_distinct_from_invalid_missing_result():
+    value=completed();value['stage']='measuring_result'
+    assert capacity_verdict(value)['reason']=='measurements_not_ready'
+    value['stage']='results_ready';value['actions']=value['actions'][:1]
+    verdict=capacity_verdict(value)
+    assert verdict['status']=='unavailable' and verdict['reason']=='evidence_invalid_or_incomplete'
+
+
+@pytest.mark.parametrize('fault',['unaccepted','wrong_binding','wrong_job','missing_raw','forged_verdict'])
+def test_results_ready_uses_existing_raw_audit_not_stage_or_supplied_pass(fault):
+    value=lossy();value.update(stage='results_ready',cleanupStatus='not_started')
+    if fault=='unaccepted':value['actions'][0]['accepted']=False
+    elif fault=='wrong_binding':value['actions'][0]['reports'][0]['binding']['supi']='foreign'
+    elif fault=='wrong_job':value['actions'][0]['jobs'][0]['port']+=10
+    elif fault=='missing_raw':value['actions'][0]['reports'][0].pop('client')
+    else:value['performance']={'status':'passed'}
+    verdict=capacity_verdict(value)
+    assert verdict['status']==('failed' if fault=='forged_verdict' else 'unavailable')
+
+
 @pytest.mark.parametrize('mutation', [
     lambda s: s.update(stage='measuring_result'),
     lambda s: s.update(strategy='static'),

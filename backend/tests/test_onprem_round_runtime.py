@@ -11,6 +11,7 @@ from backend.onprem_round_runtime import NativeRoundCoordinator, NativeRoundReso
 from backend.onprem_ue import SLICES, allocate, timestamp
 from backend.tests.native_round_fixtures import rendered_n6_pods
 from backend.onprem_round_runtime import safe_reason
+from backend.onprem_calibration import CalibrationAdmission
 from backend.onprem_policy import PolicyBlocked
 
 
@@ -110,6 +111,22 @@ class Resources:
                 "observedAt": timestamp(), "globalSmfInventoryComplete": False, "scope": "known-round"}
 
 
+class PersistentFleetResources(Resources):
+    def reusable_generation(self, counts):
+        if not any(self.generation["desired"].values()):
+            return None
+        if self.generation["desired"] != counts:
+            raise RoundRuntimeBlocked("Existing UE fleet allocation is incompatible with the requested slices")
+        return self.generation
+
+    async def round_release_proof(self, snapshot):
+        return {"trafficStopped": True, "policiesAbsent": True, "rulesRestored": True,
+                "ueLeaseReleased": True, "fleetPreserved": True,
+                "uesReleased": False, "podsAbsent": False,
+                "generation": snapshot["generation"], "observedAt": timestamp(),
+                "scope": "round-resources-only"}
+
+
 class DeadlineClock:
     """Advance timeout polls deterministically, independent of SQLite fsync/load."""
     def __init__(self):
@@ -187,6 +204,348 @@ def test_none_actual_resource_interface_and_release(tmp_path):
         assert connectivity["stableSince"] and connectivity["observedAt"]
         assert any(a["kind"] == "no_additional_policy" and not a["requested"] for a in end["actions"])
         assert end["sequence"] > initial["sequence"]
+    asyncio.run(run())
+
+
+def test_two_compatible_rounds_reuse_generation_and_pod_identity(tmp_path):
+    async def run():
+        resources = PersistentFleetResources()
+        worker = coordinator(tmp_path, resources)
+        await worker.start(request(key="persistent-1"))
+        await worker.wait()
+        first = await worker.snapshot()
+        assert first["stage"] == "completed", first["errors"]
+        await worker.start(request(key="persistent-2"))
+        await worker.wait()
+        second = await worker.snapshot()
+        assert first["generation"] == second["generation"] == 11
+        assert first["perUe"] == second["perUe"]
+        assert len(resources.requests) == 1
+        assert all(action["kind"] != "ue_stop" for action in first["actions"] + second["actions"])
+        assert second["releaseProof"]["fleetPreserved"] is True
+        assert next(a for a in second["actions"] if a["kind"] == "ue_allocation")["reused"] is True
+    asyncio.run(run())
+
+
+def test_round_ledger_accepts_persistent_fleet_release_proof(tmp_path):
+    ledger = RoundLedger(tmp_path / "persistent-proof.db")
+    reserved = ledger.reserve(request(), baseline_verified=True,
+                              capabilities={"start": True, "staticPolicy": False, "aiPolicy": False})
+    cleaning = ledger.update(reserved["roundId"], reserved["sequence"],
+                             {"stage": "cleaning", "executionOutcome": "passed"})
+    proof = {"trafficStopped": True, "policiesAbsent": True, "rulesRestored": True,
+             "ueLeaseReleased": True, "fleetPreserved": True,
+             "uesReleased": False, "podsAbsent": False, "observedAt": timestamp()}
+    assert ledger.complete(cleaning["roundId"], cleaning["sequence"], proof)["stage"] == "completed"
+
+
+def _subset_resource(desired):
+    generation = 186
+    allocation = allocate(desired)
+    rows = [{**row, "generation": generation, "registered": True, "pduEstablished": True,
+             "trafficVerified": False, "ip": f"10.101.0.{index + 1}", "sessionId": "1",
+             "podUid": f"pod-{index}", "interface": f"uesimtun{index}", "upf": "upf-" + row["slice"],
+             "pfcpSeid": str(index + 1), "dnn": "internet", "sst": index + 1, "sd": "000001"}
+            for index, row in enumerate(allocation)]
+    current = {"generation": generation, "desired": desired, "allocation": allocation,
+               "created": time.time() - 180,
+               "lastEstablishedAt": time.time() - 120}
+    resource = NativeRoundResources.__new__(NativeRoundResources)
+    resource.subset_leasing_enabled = True
+    resource.controller = SimpleNamespace(store=SimpleNamespace(current=lambda: current))
+    resource.status = lambda: {"generation": generation, "status": "verifying_traffic",
+                               "observedAt": timestamp(), "stableSince": timestamp(time.time() - 120),
+                               "errors": [], "perUe": deepcopy(rows),
+                               "allocated": len(rows), "registered": len(rows), "pduEstablished": len(rows),
+                               "trafficVerified": 0}
+    return resource, rows
+
+
+def test_subset_lease_a25_to_b1_keeps_generation_and_immutable_identity():
+    resource, rows = _subset_resource({"embb": 25, "urllc": 0, "mmtc": 0, "v2x": 0})
+    all_lease = resource.lease_generation({"embb": 25, "urllc": 0, "mmtc": 0, "v2x": 0})
+    one_lease = resource.lease_generation({"embb": 1, "urllc": 0, "mmtc": 0, "v2x": 0})
+    assert all_lease["generation"] == one_lease["generation"] == 186
+    assert one_lease["supis"] == [min(row["supi"] for row in rows)]
+    assert one_lease["identities"] == all_lease["identities"][:1]
+    assert resource.leased_status(one_lease, resource.status())[0]["pfcpSeid"] == "1"
+
+
+def test_subset_lease_b1_to_a25_is_same_generation_without_ue_request():
+    resource, _ = _subset_resource({"embb": 25, "urllc": 0, "mmtc": 0, "v2x": 0})
+    one = resource.lease_generation({"embb": 1, "urllc": 0, "mmtc": 0, "v2x": 0})
+    all_rows = resource.lease_generation({"embb": 25, "urllc": 0, "mmtc": 0, "v2x": 0})
+    assert one["generation"] == all_rows["generation"] and len(all_rows["supis"]) == 25
+
+
+def test_resident_lease_uses_observed_stability_not_renewing_watchdog():
+    resource, _ = _subset_resource({"embb": 1, "urllc": 0, "mmtc": 0, "v2x": 0})
+    current = resource.controller.store.current()
+    current["lastEstablishedAt"] = time.time()  # Updated by every healthy checkpoint.
+    assert resource.lease_generation(current["desired"])["generation"] == current["generation"]
+    assert resource.reusable_generation(current["desired"])["generation"] == current["generation"]
+
+
+def test_resident_lease_rejects_short_observation_despite_old_watchdog():
+    resource, _ = _subset_resource({"embb": 1, "urllc": 0, "mmtc": 0, "v2x": 0})
+    original = resource.status
+    resource.status = lambda: {**original(), "stableSince": timestamp(time.time() - 30)}
+    with pytest.raises(RoundRuntimeBlocked, match="fresh identity"):
+        resource.lease_generation(resource.controller.store.current()["desired"])
+    with pytest.raises(RoundRuntimeBlocked, match="fresh identity"):
+        resource.reusable_generation(resource.controller.store.current()["desired"])
+
+
+def test_subset_lease_insufficient_slice_and_identity_drift_fail_closed():
+    resource, _ = _subset_resource({"embb": 25, "urllc": 0, "mmtc": 0, "v2x": 0})
+    with pytest.raises(RoundRuntimeBlocked, match="insufficient capacity"):
+        resource.lease_generation({"embb": 0, "urllc": 1, "mmtc": 0, "v2x": 0})
+    lease = resource.lease_generation({"embb": 1, "urllc": 0, "mmtc": 0, "v2x": 0})
+    drifted = resource.status()
+    drifted["perUe"][0]["sessionId"] = "2"
+    with pytest.raises(RoundRuntimeBlocked, match="digest changed"):
+        resource.leased_status(lease, drifted)
+
+
+@pytest.mark.parametrize("strategy", ["static", "ai"])
+def test_policy_strategies_cannot_borrow_resident_fleet_subset_before_mutation(tmp_path, strategy):
+    async def run():
+        resources, _ = _subset_resource({"embb": 25, "urllc": 0, "mmtc": 0, "v2x": 0})
+        calls = []
+        original = resources.lease_generation
+        resources.lease_generation = lambda counts: calls.append(counts) or original(counts)
+        worker = NativeRoundCoordinator(
+            RoundLedger(tmp_path / (strategy + "-subset.db")), resources,
+            calibration=CalibrationAdmission(enabled=True, candidate_max_ues=25),
+            policy_bridge=object(), ai_planner=object())
+        worker.capabilities[strategy + "Policy"] = True
+        with pytest.raises(RoundConflict, match="Fresh known-scope resource baseline is unavailable"):
+            await worker.start(request(2, key=strategy + "-subset", strategy=strategy))
+        assert calls == []
+        assert worker.ledger.current()["roundId"] is None
+        assert len(resources.status()["perUe"]) == 25
+    asyncio.run(run())
+
+
+def test_duplicate_reserve_keeps_first_immutable_fleet_lease(tmp_path):
+    ledger = RoundLedger(tmp_path / "lease.db")
+    body = request(key="lease-retry")
+    lease = {"generation": 186, "fleetDigest": "a" * 64,
+             "counts": {"embb": 1, "urllc": 0, "mmtc": 0, "v2x": 0},
+             "supis": ["imsi-208930100000001"], "identities": [{"supi": "imsi-208930100000001"}]}
+    first = ledger.reserve(body, baseline_verified=True,
+                           capabilities={"start": True, "staticPolicy": False, "aiPolicy": False}, fleet_lease=lease)
+    retry = ledger.reserve(body, baseline_verified=False,
+                           capabilities={"start": False, "staticPolicy": False, "aiPolicy": False},
+                           fleet_lease={**lease, "supis": ["imsi-other"]})
+    assert retry["roundId"] == first["roundId"] and retry["fleetLease"] == lease
+
+
+class IntegratedSubsetFleetResources(Resources):
+    """Offline 25-UE resident fleet; controller writes are forbidden."""
+    subset_leasing_enabled = True
+
+    def __init__(self):
+        super().__init__()
+        desired = {"embb": 25, "urllc": 0, "mmtc": 0, "v2x": 0}
+        self.selector, self.resident_rows = _subset_resource(desired)
+        self.generation = self.selector.controller.store.current()
+        self.requests = []
+
+    async def request(self, counts):
+        self.requests.append(counts)
+        raise AssertionError("compatible subset round must not mutate the resident UE fleet")
+
+    def lease_generation(self, counts):
+        assert self.subset_leasing_enabled is True
+        return self.selector.lease_generation(counts)
+
+    def leased_status(self, lease, status):
+        return self.selector.leased_status(lease, status)
+
+    def status(self):
+        return self.selector.status()
+
+    async def round_release_proof(self, snapshot):
+        assert len(self.status()["perUe"]) == 25
+        self.leased_status(snapshot["fleetLease"], self.status())
+        return {"trafficStopped": True, "policiesAbsent": True, "rulesRestored": True,
+                "ueLeaseReleased": True, "fleetPreserved": True, "uesReleased": False,
+                "podsAbsent": False, "generation": snapshot["generation"],
+                "observedAt": timestamp(), "scope": "round-resources-only"}
+
+
+@pytest.mark.parametrize("first_count,second_count", [(1, 25), (25, 1)])
+def test_integrated_subset_rounds_reuse_resident_25_without_ue_write(tmp_path, first_count, second_count):
+    async def run():
+        resources = IntegratedSubsetFleetResources()
+        worker = coordinator(tmp_path, resources,
+                             calibration=CalibrationAdmission(enabled=True, candidate_max_ues=25))
+        await worker.start(request(first_count, key=f"subset-{first_count}-a"))
+        await worker.wait()
+        first = await worker.snapshot()
+        first_samples = list(resources.samples)
+        resources.samples.clear()
+        await worker.start(request(second_count, key=f"subset-{second_count}-b"))
+        await worker.wait()
+        second = await worker.snapshot()
+        assert first["stage"] == second["stage"] == "completed"
+        assert first["executionOutcome"] == second["executionOutcome"] == "passed", (first["errors"], second["errors"])
+        assert first["generation"] == second["generation"] == 186
+        assert len(first["fleetLease"]["supis"]) == first_count
+        assert len(second["fleetLease"]["supis"]) == second_count
+        assert {job["binding"]["supi"] for job in first_samples} == set(first["fleetLease"]["supis"])
+        assert {job["binding"]["supi"] for job in resources.samples} == set(second["fleetLease"]["supis"])
+        assert all(len([job for job in samples if job["binding"]["supi"] == supi]) == 4
+                   for samples, lease in ((first_samples, first["fleetLease"]),
+                                           (resources.samples, second["fleetLease"]))
+                   for supi in lease["supis"])
+        assert resources.requests == []
+        assert len(resources.status()["perUe"]) == 25
+        assert first["releaseProof"]["fleetPreserved"] is second["releaseProof"]["fleetPreserved"] is True
+    asyncio.run(run())
+
+
+def test_production_baseline_accepts_healthy_resident_25_and_real_batch_control(tmp_path):
+    async def run():
+        selector, _ = _subset_resource({"embb": 25, "urllc": 0, "mmtc": 0, "v2x": 0})
+        requests = []
+
+        class Controller:
+            store = selector.controller.store
+            driver = SimpleNamespace(namespace="free5gc-onprem")
+
+            async def request(self, counts):
+                requests.append(counts)
+                raise AssertionError("healthy resident subset must not trigger UE request or recycle")
+
+            def status(self):
+                return selector.status()
+
+        resources = NativeRoundResources(Controller(), object(), policy_quiet=lambda: True)
+        resources.subset_leasing_enabled = True  # Test-only; production remains fenced off.
+        resources._pods = lambda: []
+        resources._traffic_absent = lambda pods: True
+        samples = []
+
+        async def jobs(snapshot):
+            return [{"binding": {**row, "ip": row["ueIp"], "generation": snapshot["generation"]},
+                     "direction": direction, "receiver_uid": "n6", "endpoint": "10.201.0.1",
+                     "port": 20000 + index * 2 + int(direction == "dl"), "duration": 5, "offered_mbps": 1}
+                    for index, row in enumerate(snapshot["perUe"]) for direction in ("ul", "dl")]
+
+        async def sample(job):
+            samples.append(job)
+            return window(job)
+
+        resources.traffic_jobs = jobs
+        resources.sample = sample
+        ledger = RoundLedger(tmp_path / "production-baseline.db")
+        worker = NativeRoundCoordinator(ledger, resources, poll_seconds=0.001, cleanup_timeout=0.3,
+                                        result_seconds=0, monotonic=DeadlineClock(),
+                                        calibration=CalibrationAdmission(enabled=True, candidate_max_ues=25))
+        assert resources.control_reader.__self__ is ledger
+        assert await resources.baseline() is True
+        await worker.start(request(1, key="production-baseline-subset"))
+        await worker.wait()
+        end = await worker.snapshot()
+        control = ledger.batch_control()
+        assert end["stage"] == "completed" and end["executionOutcome"] == "passed"
+        assert end["generation"] == 186 and len(end["fleetLease"]["supis"]) == 1
+        assert {job["binding"]["supi"] for job in samples} == set(end["fleetLease"]["supis"])
+        assert requests == [] and len(resources.status()["perUe"]) == 25
+        assert control["roundId"] == end["roundId"] and control["stage"] == "completed"
+        assert end["releaseProof"]["fleetPreserved"] is True
+    asyncio.run(run())
+
+
+def test_production_baseline_rejects_residual_old_generation(tmp_path):
+    async def run():
+        selector, _ = _subset_resource({"embb": 1, "urllc": 0, "mmtc": 0, "v2x": 0})
+        observed = selector.status()
+        observed["errors"] = ["Residual UE evidence from another generation"]
+        observed["perUe"][0]["generation"] = 185
+        controller = SimpleNamespace(store=selector.controller.store,
+                                     driver=SimpleNamespace(namespace="free5gc-onprem"),
+                                     status=lambda: deepcopy(observed))
+        resources = NativeRoundResources(controller, object(), policy_quiet=lambda: True)
+        resources._pods = lambda: []
+        resources._traffic_absent = lambda pods: True
+        ledger = RoundLedger(tmp_path / "residual-baseline.db")
+        resources.control_reader = ledger.batch_control
+        with pytest.raises(RoundRuntimeBlocked, match="lacks fresh identity"):
+            await resources.baseline()
+    asyncio.run(run())
+
+
+def test_production_cleanup_uses_immutable_lease_before_established_rows_publish(tmp_path):
+    async def run():
+        resources, _ = _subset_resource({"embb": 25, "urllc": 0, "mmtc": 0, "v2x": 0})
+        resources.prepare_cleanup = lambda snapshot: asyncio.sleep(0, result=True)
+        lease = resources.lease_generation({"embb": 1, "urllc": 0, "mmtc": 0, "v2x": 0})
+        snapshot = {"allocation": {"total": 1}, "generation": 186,
+                    "fleetLease": lease, "perUe": []}
+        proof = await resources.round_release_proof(snapshot)
+        assert proof["fleetPreserved"] is True and proof["generation"] == 186
+        assert len(resources.status()["perUe"]) == 25
+        ledger = RoundLedger(tmp_path / "pre-established-cleanup.db")
+        first = ledger.reserve(request(1, key="interrupted"), baseline_verified=True,
+                               capabilities={"start": True, "staticPolicy": False, "aiPolicy": False}, fleet_lease=lease)
+        first = ledger.update(first["roundId"], first["sequence"],
+                              {"stage": "cleaning", "executionOutcome": "cancelled"})
+        ledger.complete(first["roundId"], first["sequence"], proof)
+        admitted = ledger.reserve(request(1, key="after-cleanup"), baseline_verified=True,
+                                  capabilities={"start": True, "staticPolicy": False, "aiPolicy": False}, fleet_lease=lease)
+        assert admitted["roundId"] != first["roundId"]
+    asyncio.run(run())
+
+
+def test_production_zero_workload_cleanup_preserves_resident_fleet_and_allows_next_round(tmp_path):
+    async def run():
+        resources, _ = _subset_resource({"embb": 25, "urllc": 0, "mmtc": 0, "v2x": 0})
+        resources.prepare_cleanup = lambda snapshot: asyncio.sleep(0, result=True)
+        snapshot = {"allocation": {"total": 0}, "generation": None,
+                    "fleetLease": None, "perUe": []}
+        proof = await resources.round_release_proof(snapshot)
+        assert proof["scope"] == "zero-workload-round-resources-only"
+        assert proof["residentFleetSize"] == 25 and proof["fleetPreserved"] is True
+        ledger = RoundLedger(tmp_path / "zero-cleanup.db")
+        first = ledger.reserve(request(0, key="zero"), baseline_verified=True,
+                               capabilities={"start": True, "staticPolicy": False, "aiPolicy": False})
+        first = ledger.update(first["roundId"], first["sequence"],
+                              {"stage": "cleaning", "executionOutcome": "passed"})
+        ledger.complete(first["roundId"], first["sequence"], proof)
+        admitted = ledger.reserve(request(0, key="after-zero"), baseline_verified=True,
+                                  capabilities={"start": True, "staticPolicy": False, "aiPolicy": False})
+        assert admitted["roundId"] != first["roundId"] and len(resources.status()["perUe"]) == 25
+    asyncio.run(run())
+
+
+def test_incompatible_resident_slice_fails_before_round_reservation(tmp_path):
+    async def run():
+        resources = PersistentFleetResources()
+        resources.generation = {"generation": 186, "desired": {"embb": 0, "urllc": 1, "mmtc": 0, "v2x": 0}}
+        worker = coordinator(tmp_path, resources)
+        with pytest.raises(RoundConflict, match="Fresh known-scope resource baseline is unavailable"):
+            await worker.start(request(key="must-not-replace-gen186"))
+        assert worker.ledger.current()["roundId"] is None
+        assert resources.requests == []
+    asyncio.run(run())
+
+
+def test_failed_round_cleans_round_resources_but_preserves_fleet(tmp_path):
+    async def run():
+        resources = PersistentFleetResources()
+        resources.fail_sample = True
+        worker = coordinator(tmp_path, resources)
+        await worker.start(request(key="persistent-failure"))
+        await worker.wait()
+        end = await worker.snapshot()
+        assert end["executionOutcome"] == "failed" and end["cleanupStatus"] == "verified", end["errors"]
+        assert resources.generation["desired"]["embb"] == 1
+        assert len(resources.requests) == 1
+        assert end["releaseProof"]["fleetPreserved"] is True
+        assert all(action["kind"] != "ue_stop" for action in end["actions"])
     asyncio.run(run())
 
 
@@ -384,6 +743,25 @@ def test_release_failure_retains_reservation_and_retry_recovers(tmp_path):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize('code', ['release.pcf_policies_remain','release.pcf_observation_unavailable'])
+def test_pcf_blocker_keeps_round_cleaning_and_reservation(tmp_path, code):
+    from backend.onprem_round_runtime import ReleaseProofBlocked
+    async def run():
+        resources = Resources()
+        async def blocked(snapshot):
+            raise ReleaseProofBlocked(code)
+        resources.release_proof = blocked
+        worker = coordinator(tmp_path, resources)
+        await worker.start(request())
+        await worker.wait()
+        end = await worker.snapshot()
+        assert end['stage']=='cleaning' and end['cleanupStatus']=='blocked'
+        assert 'releaseProof' not in end and 'Cleanup probe: '+code in end['errors']
+        with pytest.raises(RoundConflict):
+            await worker.start(request(key='no-new-round'))
+    asyncio.run(run())
+
+
 def test_duplicate_does_not_rerun_and_conflicting_body_rejected(tmp_path):
     async def run():
         worker = coordinator(tmp_path)
@@ -417,6 +795,25 @@ def test_cancel_drains_bounded_workers_before_cleanup(tmp_path):
     asyncio.run(run())
 
 
+def test_cancel_releases_traffic_but_preserves_persistent_fleet(tmp_path):
+    async def run():
+        resources = PersistentFleetResources()
+        resources.block_sample = asyncio.Event()
+        worker = coordinator(tmp_path, resources)
+        initial = await worker.start(request(key="persistent-cancel"))
+        while not resources.samples:
+            await asyncio.sleep(0)
+        await worker.cancel(initial["roundId"])
+        resources.block_sample.set()
+        await worker.wait()
+        end = await worker.snapshot()
+        assert end["executionOutcome"] == "cancelled" and end["stage"] == "completed"
+        assert len(resources.requests) == 1 and resources.generation["desired"]["embb"] == 1
+        assert end["releaseProof"]["fleetPreserved"] is True
+        assert all(action["kind"] != "ue_stop" for action in end["actions"])
+    asyncio.run(run())
+
+
 def test_restart_unknown_allocation_does_not_infer_or_release(tmp_path):
     async def run():
         worker = coordinator(tmp_path)
@@ -446,6 +843,54 @@ def test_generation_supersession_never_stops_another_owner(tmp_path):
     asyncio.run(run())
 
 
+def pcf_absent_fixture(at=None):
+    return {'source':'native-pcf-known-round', 'available':True, 'knownRoundAbsent':True,
+            'globalSmInventoryComplete':False, 'observedAt':timestamp(time.time() if at is None else at)}
+
+
+@pytest.mark.parametrize('fault', ['missing','unavailable','residual','stale','future','global_claim'])
+def test_native_release_never_substitutes_af_journal_for_pcf(fault):
+    import backend.onprem_round_runtime as runtime
+    evidence = {'generation':7, 'observedAt':timestamp(), 'ues':[],
+                'sources':{k:{'available':True,'observedAt':timestamp()} for k in ('ue','amf','smf','upf')}}
+    controller = SimpleNamespace(driver=SimpleNamespace(namespace='free5gc-onprem',
+                  kubectl=lambda *a:{'items':rendered_n6_pods()}, observe_gnb_contexts=ran_zero),
+                  store=SimpleNamespace(current=lambda:{'generation':7,'desired':dict.fromkeys(SLICES,0)}),
+                  adapter=SimpleNamespace(observe_release=lambda _:evidence))
+    value=pcf_absent_fixture()
+    if fault=='unavailable':value['available']=False
+    elif fault=='residual':value['knownRoundAbsent']=False
+    elif fault=='stale':value['observedAt']=timestamp(time.time()-16)
+    elif fault=='future':value['observedAt']=timestamp(time.time()+2)
+    elif fault=='global_claim':value['globalSmInventoryComplete']=True
+    resources=NativeRoundResources(controller,SimpleNamespace(_run=lambda a:'absent',pod=lambda *a:None),
+                   policy_quiet=lambda:True,pcf_absence=None if fault=='missing' else lambda _:value)
+    with pytest.raises(runtime.ReleaseProofBlocked) as caught:
+        resources._release_proof(None)
+    assert caught.value.code == ('release.pcf_policies_remain' if fault=='residual' else 'release.pcf_observation_unavailable')
+
+
+@pytest.mark.parametrize('fault', ['missing','foreign_round','foreign_generation','bool_generation','missing_generation','wrong_kind'])
+def test_native_release_rejects_foreign_pcf_scope(fault):
+    from backend.onprem_round_runtime import ReleaseProofBlocked
+    evidence={'generation':9,'observedAt':timestamp(),'ues':[]}
+    controller=SimpleNamespace(driver=SimpleNamespace(),
+        store=SimpleNamespace(current=lambda:{'generation':9,'desired':dict.fromkeys(SLICES,0)}),
+        adapter=SimpleNamespace(observe_release=lambda _:evidence))
+    pcf=pcf_absent_fixture()
+    scope={'roundId':'round-a','generation':1,'kind':'known_native_bindings'}
+    if fault=='foreign_round':scope['roundId']='round-b'
+    elif fault=='foreign_generation':scope['generation']=2
+    elif fault=='bool_generation':scope['generation']=True
+    elif fault=='missing_generation':scope.pop('generation')
+    elif fault=='wrong_kind':scope['kind']='not_created'
+    if fault!='missing':pcf['scope']=scope
+    resources=NativeRoundResources(controller,SimpleNamespace(),policy_quiet=lambda:True,pcf_absence=lambda _:pcf)
+    with pytest.raises(ReleaseProofBlocked) as caught:
+        resources._release_proof({'roundId':'round-a','generation':1})
+    assert caught.value.code=='release.pcf_scope_mismatch'
+
+
 def test_native_release_uses_fresh_all_sources_and_no_known_rows(tmp_path):
     evidence = {"generation": 7, "observedAt": timestamp(), "ues": [],
                 "sources": {k: {"available": True, "observedAt": timestamp(), "inventoryComplete": False}
@@ -457,6 +902,7 @@ def test_native_release_uses_fresh_all_sources_and_no_known_rows(tmp_path):
         store=SimpleNamespace(current=lambda: {"generation": 7, "desired": dict.fromkeys(SLICES, 0)}),
         adapter=SimpleNamespace(observe_release=lambda generation: deepcopy(evidence)))
     resources = NativeRoundResources(controller, SimpleNamespace(_run=lambda args: "absent", pod=lambda *args: None), policy_quiet=lambda: True)
+    resources.pcf_absence = lambda _: pcf_absent_fixture()
     proof = asyncio.run(resources.release_proof())
     assert proof["uesReleased"] and proof["podsAbsent"] and not proof["globalSmfInventoryComplete"]
     evidence["ues"] = [{"supi": "residual-upf-0"}]
@@ -477,6 +923,7 @@ def test_native_release_policy_unknown_is_not_success(tmp_path):
                                  store=SimpleNamespace(current=lambda: None),
                                  adapter=SimpleNamespace(observe_release=lambda g: evidence))
     resources = NativeRoundResources(controller, SimpleNamespace(_run=lambda args: "absent", pod=lambda *args: None), policy_quiet=lambda: False)
+    resources.pcf_absence = lambda _: pcf_absent_fixture()
     assert not asyncio.run(resources.baseline())
 
 
@@ -519,6 +966,7 @@ def test_release_parallel_process_checks_keep_oldest_timestamp_and_both_uid_fenc
         store=SimpleNamespace(current=lambda: {'generation': 7, 'desired': dict.fromkeys(SLICES, 0)}),
         adapter=SimpleNamespace(observe_release=lambda g: deepcopy(evidence)))
     resources = NativeRoundResources(controller, SimpleNamespace(_run=scan, pod=fence), policy_quiet=lambda: True)
+    resources.pcf_absence = lambda _: pcf_absent_fixture(99)
     proof = resources._release_proof(None)
     assert proof['observedAt'] == timestamp(99) and proof['proofAgeSeconds'] == 5
     assert proof['trafficStopped'] is True and len(calls) == 8
@@ -536,6 +984,7 @@ def test_release_rechecks_freshness_after_process_scan_without_redating(monkeypa
         store=SimpleNamespace(current=lambda: {'generation': 7, 'desired': dict.fromkeys(SLICES, 0)}),
         adapter=SimpleNamespace(observe_release=lambda g: deepcopy(evidence)))
     resources = NativeRoundResources(controller, SimpleNamespace(), policy_quiet=lambda: True)
+    resources.pcf_absence = lambda _: pcf_absent_fixture(100)
     def slow_scan(pods):
         clock[0] = 116
         return True
@@ -583,6 +1032,45 @@ def test_native_traffic_jobs_use_actual_renderer_slice_identity():
     jobs = asyncio.run(resources.traffic_jobs(snapshot))
     assert len(jobs) == 2 and {job["direction"] for job in jobs} == {"ul", "dl"}
     assert all(job["receiver_pod"] == "n6-urllc-replica" and job["receiver_uid"] == "uid-n6-urllc" for job in jobs)
+
+
+def test_legacy_traffic_job_replay_is_blocked_across_rounds_with_same_pdu():
+    binding = {"supi": "imsi-1", "slice": "urllc", "scenario": "medical", "podUid": "owned-ue",
+               "ueIp": "10.102.0.1", "tun": "uesimtun0", "sessionId": "1", "upf": "upf-urllc"}
+    round_one = {"roundId": "round-1", "generation": 7, "stage": "measuring_baseline",
+                 "fleetLease": {"fleetDigest": "d" * 64}, "perUe": [binding]}
+    round_two = {**deepcopy(round_one), "roundId": "round-2"}
+    calls = []
+    traffic = SimpleNamespace(sample=lambda **kwargs: calls.append(kwargs))
+    controller = SimpleNamespace(driver=SimpleNamespace(namespace="free5gc-onprem"))
+    resources = NativeRoundResources(controller, traffic, policy_quiet=lambda: True)
+    resources.status = lambda: {"generation": 7, "observedAt": timestamp(), "perUe": [{
+        "supi": "imsi-1", "ip": "10.102.0.1", "sessionId": "1", "podUid": "owned-ue",
+        "interface": "uesimtun0", "upf": "upf-urllc", "trafficVerified": True}]}
+    resources.round_reader = lambda: round_two
+    stale = {"binding": {**binding, "ip": binding["ueIp"], "generation": 7},
+             "roundFence": resources._round_fence(round_one)}
+    with pytest.raises(RoundRuntimeBlocked, match="no longer owns"):
+        asyncio.run(resources.sample(stale))
+    assert calls == []
+
+
+def test_legacy_traffic_guard_rechecks_round_lease_during_execution():
+    binding = {"supi": "imsi-1", "slice": "urllc", "scenario": "medical", "podUid": "owned-ue",
+               "ueIp": "10.102.0.1", "tun": "uesimtun0", "sessionId": "1", "upf": "upf-urllc"}
+    current = {"roundId": "round-1", "generation": 7, "stage": "measuring_result",
+               "fleetLease": {"fleetDigest": "d" * 64}, "perUe": [binding]}
+    resources = NativeRoundResources(SimpleNamespace(driver=SimpleNamespace(namespace="free5gc-onprem")),
+                                     object(), policy_quiet=lambda: True)
+    resources.round_reader = lambda: current
+    resources.status = lambda: {"generation": 7, "observedAt": timestamp(), "perUe": [{
+        "supi": "imsi-1", "ip": "10.102.0.1", "sessionId": "1", "podUid": "owned-ue",
+        "interface": "uesimtun0", "upf": "upf-urllc", "trafficVerified": True}]}
+    fence = resources._round_fence(current)
+    native_binding = {**binding, "ip": binding["ueIp"], "generation": 7}
+    assert resources._guard(native_binding, fence) is True
+    current["roundId"] = "round-2"
+    assert resources._guard(native_binding, fence) is False
 
 
 def test_restart_with_owned_generation_cleans_without_reexecution(tmp_path):

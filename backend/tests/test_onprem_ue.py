@@ -15,6 +15,96 @@ from backend.onprem_ue import (GenerationStore, EvidenceVerifier, UEController,
 from backend.onprem_kubeadm import KubeadmDriver
 
 
+class _WatchdogDown:
+    def observe(self, _):
+        from backend.onprem_ue import EvidenceUnavailable
+        raise EvidenceUnavailable('fixture')
+
+
+class _WatchdogDriver:
+    def __init__(self): self.cleaned = []
+    def cleanup(self, generation, _): self.cleaned.append(generation)
+
+
+def _watchdog_fixture(tmp_path, monkeypatch):
+    clock = [1000.]
+    monkeypatch.setattr(time, 'time', lambda: clock[0])
+    store = GenerationStore(tmp_path / 'state.db')
+    generation, _ = store.request(counts())
+    clock[0] = 2001.
+    good = EvidenceVerifier(stable_seconds=0).evaluate(generation, evidence(generation, clock[0]))
+    assert good['status'] == 'established'
+    return clock, store, generation, good
+
+
+@pytest.mark.parametrize('field,value', [
+    ('registered', True), ('pduEstablished', 1.0), ('failed', False),
+    ('trafficVerified', 0), ('status', 'verification_unavailable'),
+    ('observedAt', '1970-01-01T00:33:22+00:00'),
+    ('observedAt', '1970-01-01T00:33:01+00:00'),
+    ('observedAt', '1970-01-01T00:33:21'),
+])
+def test_invalid_observation_does_not_checkpoint(tmp_path, monkeypatch, field, value):
+    _, store, _, good = _watchdog_fixture(tmp_path, monkeypatch)
+    changed = deepcopy(good)
+    changed[field] = value
+    store.save(changed)
+    assert store.current()['lastEstablishedAt'] is None
+
+
+def test_old_generation_cannot_renew_and_zero_has_no_checkpoint(tmp_path, monkeypatch):
+    _, store, _, good = _watchdog_fixture(tmp_path, monkeypatch)
+    zero, _ = store.request(counts(0))
+    store.save(good)
+    assert store.current()['generation'] == zero['generation']
+    assert store.current()['lastEstablishedAt'] is None
+
+
+def test_out_of_order_good_cannot_move_anchor_back_or_save_time_forward(tmp_path, monkeypatch):
+    clock, store, generation, good = _watchdog_fixture(tmp_path, monkeypatch)
+    store.save(good)
+    clock[0] = 2005.
+    earlier = EvidenceVerifier(stable_seconds=0).evaluate(generation, evidence(generation, 2000.))
+    store.save(earlier)
+    assert store.current()['lastEstablishedAt'] == 2001.
+
+
+def test_legacy_established_database_preserves_outage_window_on_upgrade(tmp_path, monkeypatch):
+    _, store, generation, good = _watchdog_fixture(tmp_path, monkeypatch)
+    # Old application schema/status, without a watchdog table or checkpoint.
+    with store.connect() as db:
+        db.execute('UPDATE generations SET status=? WHERE id=?',
+                   (json.dumps(good), generation['generation']))
+        db.execute('DROP TABLE ue_reconciliation_watchdogs')
+    store = GenerationStore(store.path)
+    driver = _WatchdogDriver()
+    controller = UEController(store, adapter=_WatchdogDown(), driver=driver)
+    controller.timeout = 900
+    asyncio.run(controller.reconcile())
+    asyncio.run(controller.reconcile())
+    assert not driver.cleaned
+
+
+@pytest.mark.parametrize('anchor', [float('inf'), 999999.])
+def test_invalid_future_durable_checkpoint_cannot_disable_bounded_outage(tmp_path, monkeypatch, anchor):
+    from backend.onprem_ue import EvidenceUnavailable
+    clock, store, _, good = _watchdog_fixture(tmp_path, monkeypatch)
+    store.save(good)
+    store.save(dict(good, status='verification_unavailable', observedAt=None))
+    with store.connect() as db:
+        db.execute('UPDATE ue_reconciliation_watchdogs SET last_established=?', (anchor,))
+    clock[0] = 5000.
+    driver = _WatchdogDriver()
+    controller = UEController(store, adapter=_WatchdogDown(), driver=driver)
+    controller.timeout = 900
+    # Explicit refusal is safe; silent indefinite deferral is not.
+    try:
+        asyncio.run(controller.reconcile())
+    except (EvidenceUnavailable, ValueError):
+        return
+    assert driver.cleaned
+
+
 def counts(n=1):
     return dict(embb=n, urllc=0, mmtc=0, v2x=0)
 
@@ -51,12 +141,51 @@ def test_zero_release_reports_inventory_limitation_before_unneeded_traffic(tmp_p
     assert 'complete context inventory' in result['errors'][0]
 
 
+def test_zero_release_uses_complete_inventory_without_traffic_probe(tmp_path):
+    generation, _ = GenerationStore(tmp_path / 'state.db').request(counts(0))
+    now = generation['created'] + 1
+    data = evidence(generation, now)
+    data['sources']['smf']['inventoryComplete'] = True
+    data['sources']['traffic']['available'] = False
+    result = EvidenceVerifier(stable_seconds=0).evaluate(generation, data, now)
+    assert result['status'] == 'stopped'
+    assert result['trafficVerified'] == 0
+
+
+def test_cross_vm_skew_is_allowed_only_for_ue_upf_and_traffic_evidence(tmp_path):
+    generation, _ = GenerationStore(tmp_path / 'state.db').request(counts())
+    now = generation['created'] + 1
+    data = evidence(generation, now)
+    data['sources']['upf']['observedAt'] = timestamp(now + 4)
+    data['sources']['ue']['observedAt'] = timestamp(now + 4)
+    data['sources']['traffic']['observedAt'] = timestamp(now + 4)
+    data['ues'][0]['upf']['observedAt'] = timestamp(now + 4)
+    data['ues'][0]['ue']['observedAt'] = timestamp(now + 4)
+    data['ues'][0]['traffic']['observedAt'] = timestamp(now + 4)
+    result = EvidenceVerifier(stable_seconds=0).evaluate(generation, data, now)
+    assert result['pduEstablished'] == 1
+    assert result['trafficVerified'] == 1
+    data['sources']['upf']['observedAt'] = timestamp(now + 8)
+    refused = EvidenceVerifier(stable_seconds=0).evaluate(generation, data, now)
+    assert refused['status'] == 'verification_unavailable'
+
+
 def test_zero_after_pods_release_does_not_require_subscriber_launch_preflight(tmp_path):
     generation,_=GenerationStore(tmp_path/'state.db').request(counts(0))
     data=evidence(generation,time.time());data['subscriberPool']={}
     driver=KubeadmDriver('onprem-test')
     driver.kubectl=lambda *args,**kwargs: {'metadata':{'labels':{'cityverse.io/platform':'kubeadm'}}} if 'namespace' in args else {'items':[]}
     driver.reconcile(generation,data)
+
+
+def test_zero_intent_resumes_ran_observation_after_old_pods_retire():
+    driver = KubeadmDriver('onprem-test')
+    pods = []
+    driver.kubectl = lambda *args, **kwargs: {'items': pods}
+    generation = {'generation': 189, 'desired': counts(0)}
+    assert driver.retirement_required(generation) is False
+    pods.append({'metadata': {'labels': {'cityverse.io/generation': '186'}}})
+    assert driver.retirement_required(generation) is True
 
 
 @pytest.mark.parametrize("n", [0, 1, 249, 250, 251, 999, 1000])
@@ -245,6 +374,31 @@ def test_api_invalid_request_preserves_generation(tmp_path, monkeypatch):
         assert status["registered"] == status["trafficVerified"] == 0
 
 
+def test_generation_mutation_gate_blocks_residual_gen186_even_for_zero(tmp_path, monkeypatch):
+    store = GenerationStore(tmp_path / "state.db")
+    generation, _ = store.request(counts())
+    controller = UEController(store)
+    monkeypatch.setattr(controller, "status", lambda: {
+        "generation": generation["generation"], "status": "verification_unavailable",
+        "errors": ["Residual UE evidence from another generation"],
+        "perUe": [{"supi": generation["allocation"][0]["supi"], "generation": 186}],
+    })
+    assert controller.mutation_blocker(counts(0)) == (
+        "Current UE generation requires operator reconciliation before resize or retirement")
+
+
+def test_generation_mutation_gate_allows_explicit_zero_for_healthy_fleet(tmp_path, monkeypatch):
+    store = GenerationStore(tmp_path / "state.db")
+    generation, _ = store.request(counts())
+    controller = UEController(store)
+    monkeypatch.setattr(controller, "status", lambda: {
+        "generation": generation["generation"], "status": "established", "errors": [],
+        "perUe": [{"supi": generation["allocation"][0]["supi"],
+                   "generation": generation["generation"]}],
+    })
+    assert controller.mutation_blocker(counts(0)) is None
+
+
 def test_process_fence_rejects_second_controller(tmp_path):
     store = GenerationStore(tmp_path / "state.db")
     one, two = UEController(store), UEController(store)
@@ -283,6 +437,12 @@ def test_native_oam_joins_identity_and_never_fabricates_tunnel():
         urls.append(url)
         if url.endswith('/nsmf-oam/v1/'):
             return {"status": "Service Available"}
+        if url.endswith('/nsmf-oam/v1/sm-contexts'):
+            context = {"SmContextRef": "context-123", "Supi": supi, "PDUSessionID": "1",
+                       "Sst": "1", "Sd": "000001", "Dnn": "internet", "AnType": "3GPP_ACCESS",
+                       "PDUAddress": "10.101.0.1", "UpCnxState": "ACTIVATED"}
+            return {"SchemaVersion": "cityverse.smf-oam/v1", "InventoryComplete": False,
+                    "Consistency": "non-atomic-sync-map-range", "Count": 1, "Contexts": [context]}
         if "registered-ue-context" in url:
             return [{"Supi": supi, "AccessType": "3GPP_ACCESS", "PduSessions": [{"PduSessionId": "1", "SmContextRef": "http://untrusted-origin/sm-contexts/context-123"}]}]
         return {"Supi": supi, "PDUSessionID": "1", "Sst": "1", "Sd": "000001", "Dnn": "internet", "PDUAddress": "10.101.0.1", "UpCnxState": "ACTIVATED", "Tunnel": None}
@@ -356,6 +516,29 @@ def test_ngap_gate_prevents_ue_apply(tmp_path):
     assert all("apply" not in command for command in commands)
 
 
+def test_upf_vm_clock_skew_is_bounded_before_ue_apply(tmp_path):
+    from types import SimpleNamespace
+    from backend.onprem_ue import EvidenceUnavailable
+    generation, _ = GenerationStore(tmp_path / "state.db").request(counts())
+    observed = evidence(generation, time.time())
+    observed["ues"] = []
+    observed["gnb"]["embb"]["ngapAssociated"] = False
+    commands = []
+    def runner(args, **kwargs):
+        commands.append(args)
+        payload = {"metadata": {"labels": {"cityverse.io/platform": "kubeadm"}}} if "namespace" in args else {"items": []}
+        return SimpleNamespace(returncode=0, stdout=json.dumps(payload))
+    driver = KubeadmDriver("onprem-test", runner=runner)
+    observed["sources"]["upf"]["observedAt"] = timestamp(time.time() + 4)
+    observed["sources"]["ue"]["observedAt"] = timestamp(time.time() + 4)
+    with pytest.raises(EvidenceUnavailable, match="NGAP"):
+        driver.reconcile(generation, observed)
+    observed["sources"]["upf"]["observedAt"] = timestamp(time.time() + 30)
+    with pytest.raises(EvidenceUnavailable, match="upf source"):
+        driver.reconcile(generation, observed)
+    assert all("apply" not in command for command in commands)
+
+
 def test_timeout_requests_graceful_shutdown_when_collector_is_down(tmp_path):
     from backend.onprem_ue import EvidenceUnavailable
     store = GenerationStore(tmp_path / "state.db")
@@ -376,6 +559,71 @@ def test_timeout_requests_graceful_shutdown_when_collector_is_down(tmp_path):
     assert driver.cleaned == [generation["generation"]]
     assert result["status"] == "degraded"
     assert 'removed' not in ' '.join(result['errors'])
+
+
+@pytest.mark.parametrize('restart', [False, True])
+def test_established_generation_gets_observation_outage_window(tmp_path, monkeypatch, restart):
+    from backend.onprem_ue import EvidenceUnavailable
+    clock = [1000.]
+    monkeypatch.setattr(time, 'time', lambda: clock[0])
+    store = GenerationStore(tmp_path / 'state.db')
+    generation, _ = store.request(counts())
+    clock[0] = 2001.
+    good = EvidenceVerifier(stable_seconds=0).evaluate(generation, evidence(generation, clock[0]))
+    assert good['status'] == 'established'
+    store.save(good)
+
+    class Adapter:
+        def observe(self, _):
+            raise EvidenceUnavailable('fixture observation lost')
+
+    class Driver:
+        def __init__(self): self.cleaned = []
+        def cleanup(self, generation, _): self.cleaned.append(generation)
+
+    driver = Driver()
+    if restart:
+        store = GenerationStore(store.path)
+    controller = UEController(store, adapter=Adapter(), driver=driver)
+    controller.timeout = 900
+    if restart:
+        controller.acquire()
+    try:
+        first = asyncio.run(controller.reconcile())
+        second = asyncio.run(controller.reconcile())
+        assert first['status'] == second['status'] == 'verification_unavailable'
+        assert first['observedAt'] is None and second['observedAt'] is None
+        assert driver.cleaned == []  # Missing evidence is not an immediate UE stop.
+        clock[0] = 2902.
+        third = asyncio.run(controller.reconcile())
+        assert driver.cleaned == [generation['generation']]
+        assert third['status'] == 'degraded'  # Still bounded, never inferred zero.
+    finally:
+        controller.release()
+
+
+def test_watchdog_uses_original_observation_not_save_time(tmp_path, monkeypatch):
+    from backend.onprem_ue import EvidenceUnavailable
+    clock = [1000.]
+    monkeypatch.setattr(time, 'time', lambda: clock[0])
+    store = GenerationStore(tmp_path / 'state.db')
+    generation, _ = store.request(counts())
+    clock[0] = 2005.
+    good = EvidenceVerifier(stable_seconds=0).evaluate(generation, evidence(generation, 2000.))
+    assert good['status'] == 'established'
+    store.save(good)
+    store.save(dict(good, status='verification_unavailable', observedAt=None))
+    class Adapter:
+        def observe(self, _): raise EvidenceUnavailable('fixture')
+    class Driver:
+        def __init__(self): self.cleaned = []
+        def cleanup(self, generation, _): self.cleaned.append(generation)
+    driver = Driver()
+    controller = UEController(store, adapter=Adapter(), driver=driver)
+    controller.timeout = 900
+    clock[0] = 2901.
+    asyncio.run(controller.reconcile())
+    assert driver.cleaned == [generation['generation']]
 
 
 @pytest.mark.parametrize('expired', [False, True])

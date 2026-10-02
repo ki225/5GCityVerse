@@ -44,16 +44,20 @@ age. Missing or incompatible sources fail closed with a fixed source phase and
 exception class, never raw credential-bearing error text.
 
 Without an intent, native mode observes generation 0 read-only; no UE workload
-mutation occurs. Pinned SMF has no full context-inventory endpoint, so an empty
+mutation occurs. Pinned SMF has no upstream full context-inventory endpoint, so an empty
 AMF and empty kernel dump cannot prove absence of unknown SMF orphan contexts.
 The adapter makes a real SMF capability request even with no AMF contexts,
 persists known SMF references beside the UE SQLite store across restarts, and
-queries them until an explicit native 404. It still reports
+queries them until an explicit native 404. The repo includes an opt-in pinned
+`custom-smf/inventory-v1` diagnostic prototype, but its `sync.Map.Range`
+traversal is not an atomic snapshot. It can add newly discovered release
+obligations, never delete old obligations, and still reports
 `inventoryComplete: false`: zero remains `verification_unavailable`, never
 `stopped`. Positive UE intents can be commissioned through the API once source
 capabilities, subscriber pool and NGAP are healthy, but the full zero-baseline
-acceptance runner intentionally cannot pass this upstream inventory limitation.
-No unofficial SMF patch or context reset is performed.
+acceptance runner intentionally cannot pass this inventory-consistency limitation.
+The prototype is not used by default and has not been deployed. No context reset
+is performed.
 
 The source code and fixture tests do not demonstrate that the target deployment
 has kernel modules, compatible images, access to native APIs, or sufficient
@@ -226,8 +230,10 @@ generation passed without per-UE manual repair; see
 `docs/onprem-kubeadm-50ue-e2e.md` for the separate failed and assisted attempts,
 full browser evidence, independent all-50 audits, and known-scope release.
 The 100-UE attempt did not pass; 500 and 1000 have not been run.
-Complete zero-context proof remains unavailable
-because the pinned SMF has no complete inventory endpoint.
+Complete zero-context proof remains unavailable because inventory-v1 is a
+non-atomic diagnostic traversal, not an authoritative snapshot. A future
+version needs a global lock across every SM-context Store/Delete and snapshot,
+plus boot identity/timestamp and verified OAM authentication.
 
 Timeout handling requests normal UE deregistration rather than deleting Pods
 immediately. A command ACK does not prove shutdown: UERANSIM may cancel a

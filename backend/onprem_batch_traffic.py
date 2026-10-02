@@ -4,9 +4,11 @@ This module does not enable the scenario gate or claim a 50-UE capability.
 Each UE needs two real overlapping five-second UDP measurements. Aggregate
 offered load is a calibrated lab workload, not a radio/SLA capacity claim.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event, Lock
+from contextlib import contextmanager
 import ipaddress
 import json
 import math
@@ -26,6 +28,62 @@ _ENDPOINTS = {name: f"172.22.{61+i}.20" for i, name in enumerate(_POOLS)}
 _SNAT_PEERS = {name: f"172.22.{61+i}.10" for i, name in enumerate(_POOLS)}
 _NSSAI = {'embb': (1, '000001'), 'urllc': (2, '000002'), 'mmtc': (3, '000004'), 'v2x': (4, '000005')}
 _UUID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+LEGACY_PROFILE = 'scenario-5s-v1'
+
+SPAN_NAMES = frozenset(('immutable_checkpoint','native_postflight','cancel_sweep1',
+                       'worker_join','cancel_sweep2','cleanup','initial_reduce'))
+
+def validate_batch_spans(value):
+    """Optional unvalidated timing diagnostics, never freshness/closure proof."""
+    def finite_offset(v):
+        try:return type(v) in (int,float) and math.isfinite(v) and v>=0
+        except (OverflowError,ValueError):return False
+    if (not isinstance(value,dict) or set(value)!={'schema','clockAvailable','spans'}
+            or value['schema']!='cityverse.batch-spans/v1' or type(value['clockAvailable']) is not bool
+            or not isinstance(value['spans'],dict) or set(value['spans'])-SPAN_NAMES):
+        return False
+    for row in value['spans'].values():
+        if not isinstance(row,dict) or set(row)!={'start','end'}: return False
+        start,end=row['start'],row['end']
+        if any(v is not None and not finite_offset(v) for v in (start,end)): return False
+        if end is not None and (start is None or end<start): return False
+        if start is None and value['clockAvailable']: return False
+    return len(json.dumps(value,allow_nan=False).encode())<=1024
+
+class _BatchSpans:
+    """One monotonic clock, locked across both threads; absent/end-null is unavailable."""
+    def __init__(self, clock):
+        self.clock=clock;self.lock=Lock();self.origin=None;self.last=None
+        self.available=True;self.spans={}
+    def _now(self):
+        if not self.available: return None
+        try:
+            now=self.clock()
+            if type(now) not in (int,float) or not math.isfinite(now) or (self.last is not None and now<self.last):
+                raise ValueError('Invalid diagnostic clock')
+            if self.origin is None:self.origin=now
+            self.last=now;return now-self.origin
+        except Exception:
+            self.available=False;return None
+    @contextmanager
+    def measure(self,name):
+        with self.lock:
+            if name not in SPAN_NAMES or name in self.spans:raise ValueError('Duplicate/unknown diagnostic span')
+            self.spans[name]={'start':self._now(),'end':None}
+        try:yield
+        finally:
+            with self.lock:self.spans[name]['end']=self._now()
+    def snapshot(self):
+        with self.lock:
+            return {'schema':'cityverse.batch-spans/v1','clockAvailable':self.available,
+                    'spans':{k:dict(v) for k,v in self.spans.items()}}
+COMMISSIONING_PROFILE = 'audio-1mbps-embb-bidir10s-v2'
+
+
+def _profile(profile):
+    if profile not in (LEGACY_PROFILE, COMMISSIONING_PROFILE):
+        raise PolicyBlocked('Unknown batch profile')
+    return profile == COMMISSIONING_PROFILE
 BATCH_ERROR_CODES = frozenset('batch.' + name for name in (
     'receiver_socket_identity_mismatch', 'client_socket_identity_mismatch', 'iperf_cookie_mismatch',
     'worker_failed', 'worker_result_invalid', 'worker_timestamp_invalid', 'receiver_timestamp_invalid',
@@ -40,6 +98,29 @@ class BatchBlocked(PolicyBlocked):
             raise ValueError('Unrecognized local batch failure category')
         self.code = code
         super().__init__(message)
+
+
+def release_schedule(*, wall, mono_before, mono_after, child_deadline, transport_deadline, duration):
+    """One common epoch inside the ORIGINAL child/transport lifetimes.
+
+    Bracket the wall read with monotonic samples. Earliest mapping fences
+    release completion two seconds before epoch; latest mapping admits the
+    actual measurement plus two seconds tail before the same child deadline.
+    No fallback epoch, timeout growth, or replay after partial release.
+    """
+    values=(wall,mono_before,mono_after,child_deadline,transport_deadline)
+    if (any(type(v) not in (int,float) or not math.isfinite(v) for v in values)
+            or not 0<=mono_before<=mono_after or wall<0
+            or type(duration) is not int or duration not in (5,10)):
+        raise BatchBlocked('batch.receiver_readiness_failed','Invalid release scheduling clocks or duration')
+    epoch=math.ceil(wall)+6
+    lead=epoch-wall
+    if mono_after+lead+duration+2>child_deadline:
+        raise BatchBlocked('batch.receiver_readiness_failed','Insufficient original child completion budget')
+    deadline=min(transport_deadline,mono_before+lead-2)
+    if deadline<=mono_after:
+        raise BatchBlocked('batch.receiver_readiness_failed','No original release dispatch budget remains')
+    return epoch,deadline
 
 
 @dataclass(frozen=True)
@@ -75,12 +156,17 @@ def _text(value, pattern, label):
     return value
 
 
-def build_jobs(bindings, *, aggregate_kbps=10_000, offered_by_supi=None):
+def build_jobs(bindings, *, aggregate_kbps=10_000, offered_by_supi=None, profile=LEGACY_PROFILE):
     """Compile immutable, shell-safe jobs; no resource/Pod ownership inference.
 
     Caller must supply exact observed resource identities, then fence them
     before every remote operation. No caller-supplied commands are accepted.
     """
+    v2 = _profile(profile)
+    if v2 and (not isinstance(bindings,(list,tuple)) or len(bindings)!=2
+            or aggregate_kbps!=8000 or offered_by_supi is not None
+            or any(not isinstance(b,dict) or b.get('slice')!='embb' for b in bindings)):
+        raise PolicyBlocked('Commissioning requires ordered target/control eMBB bindings and exact 8000kbps budget')
     if not isinstance(bindings, (list, tuple)) or not 1 <= len(bindings) <= 50:
         raise PolicyBlocked("Batch requires 1 to 50 actual UE bindings")
     if any(not isinstance(b, dict) for b in bindings):
@@ -156,6 +242,9 @@ def build_jobs(bindings, *, aggregate_kbps=10_000, offered_by_supi=None):
             raise PolicyBlocked("Incomplete or malformed batch binding") from exc
     if len(generations) != 1:
         raise PolicyBlocked("Mixed batch generations are forbidden")
+    if v2:
+        ports={'u00-ul':5201,'u00-dl':5203,'u01-ul':5202,'u01-dl':5204}
+        jobs=[replace(j,port=ports[j.key],duration=10) for j in jobs]
     return tuple(jobs)
 
 
@@ -180,13 +269,18 @@ def validate_socket_pair(job, client, server):
         raise BatchBlocked('batch.iperf_cookie_mismatch', 'Client and receiver do not identify the same iperf session')
 
 
-def reduce_evidence(jobs, records, *, now, maximum_age=15):
+def reduce_evidence(jobs, records, *, now, maximum_age=15, profile=LEGACY_PROFILE):
     """Verify every actual client+receiver record, never fill missing samples.
 
     Records contain worker wall-clock start/end timestamps, not host exec
     launch times. Caller additionally needs native and resource ownership
     guards before/after execution; this reducer alone is not a live gate.
     """
+    if _profile(profile):
+        from backend.onprem_commissioning_traffic import reduce_baseline
+        if maximum_age!=15:raise PolicyBlocked('Fixed commissioning freshness required')
+        return reduce_baseline(jobs,records,now=now)
+    if any(j.duration!=5 for j in jobs):raise PolicyBlocked('Legacy batch requires five-second jobs')
     if not jobs or len(jobs) > 100 or len({j.key for j in jobs}) != len(jobs):
         raise PolicyBlocked("Invalid batch job set")
     if set(records) != {j.key for j in jobs}:
@@ -248,7 +342,7 @@ usage() { printf '%s\n' 'Usage: worker server|client|ready|client_ready|release|
 [[ $# == 4 ]] || { usage; exit 2; }
 role=$1 token=$2 epoch=$3 manifest=$4
 [[ $token =~ ^[a-f0-9]{32}$ && $epoch =~ ^[0-9]+$ ]] || exit 2
-[[ $role == server || $role == client || $role == ready || $role == client_ready || $role == release || $role == cancel ]] || exit 2
+[[ $role == server || $role == client || $role == ready || $role == client_ready || $role == release || $role == cancel || $role == status ]] || exit 2
 directory=/tmp/cityverse-batch-$token
 umask 077
 start_time() { awk '{print $22}' "/proc/$1/stat" 2>/dev/null; }
@@ -270,6 +364,162 @@ group_absent() {
     [[ $pgid != "$group" ]] || return 1
   done
 }
+retain_audit() {
+  # New v2 tokens only. Legacy cleanup and old closed tokens are unchanged.
+  [[ -e $directory/audit-v2 ]] || return 0
+  [[ -d $directory && ! -L $directory && ! -L /tmp && ! -L $directory/audit-v2 ]] || return 4
+  for command in stat readlink sha256sum sync; do command -v "$command" >/dev/null || return 4; done
+  [[ $(stat -c '%u:%a' "$directory") == "$EUID:700" ]] || return 4
+  if [[ -e $directory/closure.identity ]]; then
+    [[ -f $directory/closure.identity && ! -L $directory/closure.identity &&
+       $(stat -c '%u:%a:%h' "$directory/closure.identity") == "$EUID:400:1" ]] || return 4
+    return 0
+  fi
+  for name in manifest owner children keys ready; do
+    [[ -f $directory/$name && ! -L $directory/$name ]] || return 4
+  done
+  local owner started extra key pid child_start value tail group link inode boot ns
+  local -a fields
+  local -A groups=() sockets=() seen=()
+  read -r owner started extra < "$directory/owner"
+  [[ $owner =~ ^[1-9][0-9]*$ && $started =~ ^[1-9][0-9]*$ && -z $extra ]] || return 4
+  local body="OWNER $owner $started" count=0
+  while read -r key pid child_start extra; do
+    [[ $key =~ ^u0[01]-(ul|dl)$ && $pid =~ ^[1-9][0-9]*$ && $child_start =~ ^[1-9][0-9]*$ && -z $extra && ! ${seen[$key]+yes} ]] || return 4
+    seen[$key]=1; groups[$pid]=1; ((count+=1))
+    body+=$'\n'"CHILD $key $pid $child_start"
+  done < "$directory/children"
+  (( count>=1 && count<=4 && count==$(wc -l < "$directory/keys") )) || return 4
+  for path in /proc/[0-9]*/stat; do
+    IFS= read -r value < "$path" 2>/dev/null || { [[ ! -e $path ]] && continue; return 4; }
+    tail=${value##*) };read -ra fields <<< "$tail";group=${fields[2]}
+    pid=${path#/proc/};pid=${pid%/stat}
+    [[ $pid == "$owner" || ${groups[$group]+yes} ]] || continue
+    for fd in /proc/"$pid"/fd/*; do
+      [[ -L $fd ]] || continue
+      link=$(readlink "$fd") || { [[ ! -L $fd && ! -e $fd ]] && continue; return 4; }
+      if [[ $link =~ ^socket:\[([0-9]+)\]$ ]]; then sockets[${BASH_REMATCH[1]}]=1; fi
+    done
+  done
+  IFS= read -r boot < /proc/sys/kernel/random/boot_id
+  ns=$(readlink /proc/self/ns/net)
+  [[ $boot =~ ^[a-f0-9-]{36}$ && $ns =~ ^net:\[[0-9]+\]$ ]] || return 4
+  local temporary=$directory/closure.pending
+  [[ ! -e $temporary && ! -L $temporary ]] || return 4
+  ( set -o noclobber
+    { printf 'AUDITv1 %s %s %s\n' "$token" "$boot" "$ns"
+      printf 'MANIFEST %s\n' "$(< "$directory/manifest")"
+      printf '%s\n' "$body"
+      for inode in "${!sockets[@]}"; do printf 'SOCKET %s\n' "$inode"; done
+    } > "$temporary"
+  ) || return 4
+  (( $(wc -c < "$temporary")<=8192 )) || return 4
+  chmod 400 "$temporary" && sync -- "$temporary" || return 4
+  ln -- "$temporary" "$directory/closure.identity" && rm -- "$temporary" && sync -- "$directory" || return 4
+}
+if [[ $role == status ]]; then
+  # Pure read-only path: no mkdir/flock/write/signal/cleanup trap or launch.
+  for command in stat readlink sha256sum awk; do command -v "$command" >/dev/null || exit 5; done
+  [[ ! -L /tmp && -d $directory && ! -L $directory && -d $directory/closed && ! -L $directory/closed &&
+     -f $directory/closure.identity && ! -L $directory/closure.identity &&
+     $(stat -c '%u:%a' "$directory") == "$EUID:700" &&
+     $(stat -c '%u:%a:%h' "$directory/closure.identity") == "$EUID:400:1" ]] || exit 4
+  (( $(wc -c < "$directory/closure.identity")<=8192 )) || exit 4
+  before=$(sha256sum "$directory/closure.identity");before=${before%% *}
+  exec 8< "$directory/closure.identity"
+  read -r schema actual_token boot ns extra <&8
+  [[ $schema == AUDITv1 && $actual_token == "$token" && -z $extra &&
+     $boot == "$(< /proc/sys/kernel/random/boot_id)" && $ns == "$(readlink /proc/self/ns/net)" ]] || exit 4
+  read -r kind original extra <&8
+  [[ $kind == MANIFEST && $original == "$manifest" && -z $extra ]] || exit 4
+  declare -A expected=() found=() groups=() sockets=() flow_ports=()
+  decoded=$(printf '%s' "$manifest" | base64 --decode) || exit 4
+  while IFS=$'\t' read -r key endpoint port ip tun direction rate profile extra; do
+    [[ $key =~ ^u0[01]-(ul|dl)$ && ! ${expected[$key]+yes} ]] || exit 4
+    case $key in u00-ul) fixed=5201;; u00-dl) fixed=5203;; u01-ul) fixed=5202;; u01-dl) fixed=5204;; esac
+    [[ $port == "$fixed" && $direction == "${key##*-}" && $rate == 4000 &&
+       $profile == audio-1mbps-embb-bidir10s-v2 && -z $extra ]] || exit 4
+    printf -v hexport '%04X' "$port"; flow_ports[$hexport]=1
+    expected[$key]=1
+  done <<< "$decoded"
+  (( ${#expected[@]}>=1 && ${#expected[@]}<=4 )) || exit 4
+  owners=0
+  while read -r kind first second third extra <&8; do
+    case $kind in
+      OWNER) [[ $first =~ ^[1-9][0-9]*$ && $second =~ ^[1-9][0-9]*$ && -z $third && -z $extra ]] || exit 4
+        ((owners+=1)); [[ ! -e /proc/$first/stat ]] || exit 4;;
+      CHILD) [[ ${expected[$first]+yes} && ! ${found[$first]+yes} && $second =~ ^[1-9][0-9]*$ &&
+          $third =~ ^[1-9][0-9]*$ && -z $extra && ! ${groups[$second]+yes} ]] || exit 4
+        found[$first]=1;groups[$second]=1; [[ ! -e /proc/$second/stat ]] || exit 4;;
+      SOCKET) [[ $first =~ ^[1-9][0-9]*$ && -z $second && -z $third && -z $extra && ! ${sockets[$first]+yes} ]] || exit 4
+        sockets[$first]=1;;
+      *) exit 4;;
+    esac
+  done
+  (( owners==1 && ${#found[@]}==${#expected[@]} )) || exit 4
+  for path in /proc/[0-9]*/stat; do
+    IFS= read -r value < "$path" 2>/dev/null || { [[ ! -e $path ]] && continue; exit 4; }
+    tail=${value##*) };read -ra fields <<< "$tail"
+    [[ ${fields[2]} =~ ^[0-9]+$ && ! ${groups[${fields[2]}]+yes} ]] || exit 4
+  done
+  for netfile in /proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6; do
+    [[ -r $netfile ]] || exit 4
+    # Full CURRENT tuple space, not a claimed inventory of historical inodes.
+    # Local OR remote fixed port covers listener/control/UDP/reverse flows,
+    # even after descriptor transfer outside the recorded process group.
+    rows=$(cat "$netfile") || exit 4
+    header=1; width=8; [[ $netfile != *6 ]] || width=32
+    while read -ra fields; do
+      if (( header )); then
+        [[ ${fields[0]-} == sl && ${fields[1]-} == local_address &&
+           ( ${fields[2]-} == rem_address || ${fields[2]-} == remote_address ) && ${fields[3]-} == st ]] || exit 4
+        header=0; continue
+      fi
+      (( ${#fields[@]}>=10 )) || exit 4
+      [[ ${fields[0]} =~ ^[0-9]+:$ && ${fields[1]} =~ ^[A-F0-9]+:[A-F0-9]{4}$ &&
+         ${fields[2]} =~ ^[A-F0-9]+:[A-F0-9]{4}$ && ${fields[3]} =~ ^[A-F0-9]{2}$ &&
+         ${fields[4]} =~ ^[A-F0-9]{8}:[A-F0-9]{8}$ && ${fields[5]} =~ ^[A-F0-9]{2}:[A-F0-9]+$ &&
+         ${fields[6]} =~ ^[A-F0-9]{8}$ && ${fields[7]} =~ ^[0-9]+$ &&
+         ${fields[8]} =~ ^[0-9]+$ && ${fields[9]} =~ ^[0-9]+$ ]] || exit 4
+      if [[ $netfile == /proc/net/tcp* ]]; then
+        [[ ${fields[3]} =~ ^0[1-9ABC]$ ]] || exit 4
+      else
+        [[ ${fields[3]} == 01 || ${fields[3]} == 07 ]] || exit 4
+      fi
+      local_ip=${fields[1]%:*};remote_ip=${fields[2]%:*}
+      (( ${#local_ip}==width && ${#remote_ip}==width )) || exit 4
+      inode=${fields[9]}; [[ ! ${sockets[$inode]+yes} ]] || exit 4
+      local_port=${fields[1]##*:};remote_port=${fields[2]##*:}
+      if [[ ${flow_ports[$local_port]+yes} || ${flow_ports[$remote_port]+yes} ]]; then
+        # Kernel TIME_WAIT has no userspace socket inode. Never exempt UDP,
+        # another state, or a TIME_WAIT row with a live inode.
+        [[ $netfile == /proc/net/tcp* && ${fields[3]} == 06 && $inode == 0 ]] || exit 4
+      fi
+    done <<< "$rows"
+    (( header==0 )) || exit 4
+  done
+  # Also reject a retained socket descriptor inherited outside the old group,
+  # including non-IP families. An unreadable surviving fd directory is unknown.
+  if (( ${#sockets[@]} )); then
+    for procdir in /proc/[0-9]*; do
+      [[ -d $procdir ]] || continue
+      [[ -r $procdir/fd && -x $procdir/fd ]] || { [[ ! -e $procdir ]] && continue; exit 4; }
+      for fd in "$procdir"/fd/*; do
+        [[ -L $fd ]] || continue
+        link=$(readlink "$fd") || { [[ ! -L $fd && ! -e $fd ]] && continue; exit 4; }
+        if [[ $link =~ ^socket:\[([0-9]+)\]$ ]]; then
+          [[ ! ${sockets[${BASH_REMATCH[1]}]+yes} ]] || exit 4
+        fi
+      done
+    done
+  fi
+  after=$(sha256sum "$directory/closure.identity");after=${after%% *}
+  [[ $before == "$after" && ! -L $directory/closure.identity &&
+     $boot == "$(< /proc/sys/kernel/random/boot_id)" && $ns == "$(readlink /proc/self/ns/net)" &&
+     $(stat -c '%u:%a:%h' "$directory/closure.identity") == "$EUID:400:1" ]] || exit 4
+  printf 'ABSENTv2 %s %s\n' "$token" "$before"
+  exit 0
+fi
 if [[ $role == ready ]]; then
   if [[ -d $directory && ! -L $directory && -f $directory/ready ]]; then printf 'READY\n'; else printf 'PENDING\n'; fi
   exit 0
@@ -354,7 +604,15 @@ if [[ $role == cancel ]]; then
       kill -TERM -- "-$pid" 2>/dev/null || true
     fi
   done < "$directory/children"
-  sleep 2.2
+  # Completed workers normally have no remaining process groups. A fixed
+  # grace sleep then ages valid measurements without helping cleanup. Keep
+  # the full TERM grace whenever ANY recorded group still exists, including
+  # zombies; the unchanged final PID/start and group checks remain mandatory.
+  needs_grace=0
+  while read -r key pid started; do
+    if ! group_absent "$pid"; then needs_grace=1; break; fi
+  done < "$directory/children"
+  if (( needs_grace )); then sleep 2.2; fi
   while read -r key pid started; do
     if [[ -e /proc/$pid/stat ]]; then
       [[ $(start_time "$pid") == "$started" ]] || exit 4
@@ -364,6 +622,7 @@ if [[ $role == cancel ]]; then
   done < "$directory/children"
   # This atomic marker is written only after every recorded PGID is absent.
   # Keep it permanently for this Pod lifetime; never reopen a used token.
+  retain_audit || exit 4
   mkdir "$directory/closed"
   while read -r key; do
     [[ $key =~ ^u[0-4][0-9]-(ul|dl)$ ]] || exit 4
@@ -408,6 +667,7 @@ cleanup() {
   sleep 0.1
   for pid in "${pids[@]}"; do group_absent "$pid" || unresolved=1; done
   (( unresolved == 0 )) || return 4
+  retain_audit || return 4
   mkdir "$directory/closed"
   for index in "${keys[@]}"; do
     rm -f -- "$directory/$index.json" "$directory/$index.meta" "$directory/$index.err"
@@ -417,15 +677,25 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
-while IFS=$'\t' read -r key endpoint port ip tun direction rate; do
+durations=()
+while IFS=$'\t' read -r key endpoint port ip tun direction rate profile extra; do
   [[ $key =~ ^u[0-4][0-9]-(ul|dl)$ && $endpoint =~ ^172\.22\.6[1-4]\.20$ ]] || exit 7
   [[ $port =~ ^52[0-9][0-9]$ && $ip =~ ^10\.10[1-4]\.[0-7]\.[0-9]{1,3}$ ]] || exit 7
   [[ $tun =~ ^uesimtun[0-9]+$ && $direction =~ ^(ul|dl)$ && $rate =~ ^[0-9]+$ ]] || exit 7
   (( rate >= 1 && rate <= 10000 )) || exit 7
+  duration=5
+  [[ -z $extra ]] || exit 7
+  if [[ -n $profile ]]; then
+    [[ $profile == audio-1mbps-embb-bidir10s-v2 && $rate == 4000 && $endpoint == 172.22.61.20 && $ip == 10.101.* ]] || exit 7
+    case "$key:$direction:$port" in u00-ul:ul:5201|u00-dl:dl:5203|u01-ul:ul:5202|u01-dl:dl:5204) ;; *) exit 7;; esac
+    duration=10
+  fi
   keys+=("$key"); endpoints+=("$endpoint"); ports+=("$port"); ips+=("$ip")
   tuns+=("$tun"); directions+=("$direction"); rates+=("$rate")
+  durations+=("$duration")
 done < <(printf '%s' "$manifest" | base64 --decode)
 (( ${#keys[@]} >= 1 && ${#keys[@]} <= 100 )) || exit 7
+if [[ ${durations[0]} == 10 ]]; then printf 'v2\n' > "$directory/audit-v2"; fi
 printf '%s\n' "${keys[@]}" > "$directory/keys"
 : > "$directory/children"
 [[ $role != client || $epoch == 0 ]] || exit 8
@@ -474,7 +744,7 @@ for index in "${!keys[@]}"; do
     if awk -v p=":$hexport" '$2 ~ p"$" && $4=="0A" {found=1} END {exit !found}' /proc/net/tcp; then exit 9; fi
     command=(iperf3 -s -1 -B "$endpoint" -p "$port" -J)
   else
-    command=(iperf3 -c "$endpoint" -p "$port" -u -b "$((${rates[$index]} * 1000))" -l 1200 -t 5 -B "${ips[$index]}" --bind-dev "${tuns[$index]}" -J --get-server-output)
+    command=(iperf3 -c "$endpoint" -p "$port" -u -b "$((${rates[$index]} * 1000))" -l 1200 -t "${durations[$index]}" -B "${ips[$index]}" --bind-dev "${tuns[$index]}" -J --get-server-output)
     [[ ${directions[$index]} != dl ]] || command+=(-R)
   fi
   setsid timeout --signal=TERM --kill-after=2 30 bash -c "$child" batch-child "$directory" "$key" "$role" "${command[@]}" &
@@ -515,14 +785,22 @@ done
 '''
 
 
-def worker_command(role, token, jobs=(), *, epoch=0):
+def worker_command(role, token, jobs=(), *, epoch=0, profile=LEGACY_PROFILE):
     """Only fixed shell code plus validated argv; never eval/interpolate inputs."""
+    v2=_profile(profile)
+    if v2:
+        from backend.onprem_commissioning_traffic import validate_jobs
+        validate_jobs(jobs,partial=True)
+    elif any(j.duration!=5 for j in jobs):raise PolicyBlocked('Legacy worker cannot execute ten-second jobs')
     _text(token, r'[a-f0-9]{32}', 'worker token')
-    if role not in ('server', 'client', 'ready', 'client_ready', 'release', 'cancel') or type(epoch) is not int or epoch < 0:
+    if role not in ('server', 'client', 'ready', 'client_ready', 'release', 'cancel', 'status') or type(epoch) is not int or epoch < 0:
         raise PolicyBlocked('Invalid worker mode or schedule')
+    if role=='status' and (not v2 or not jobs or epoch!=0):
+        raise PolicyBlocked('Readonly status requires exact v2 manifest')
     if role in ('server', 'client', 'client_ready', 'release') and (not jobs or len(jobs) > 100):
         raise PolicyBlocked('Empty or oversized worker group')
-    manifest = ''.join(f'{j.key}\t{j.endpoint}\t{j.port}\t{j.ue_ip}\t{j.tun}\t{j.direction}\t{j.offered_kbps}\n'
+    suffix='\t'+COMMISSIONING_PROFILE if v2 else ''
+    manifest = ''.join(f'{j.key}\t{j.endpoint}\t{j.port}\t{j.ue_ip}\t{j.tun}\t{j.direction}\t{j.offered_kbps}{suffix}\n'
                        for j in jobs)
     return ['bash', '-c', WORKER_SCRIPT, 'cityverse-batch', role, token, str(epoch),
             base64.b64encode(manifest.encode()).decode()]
@@ -558,7 +836,7 @@ class BatchTraffic:
     reconnects must fail. No default unfenced transport or opt-in exists.
     """
     def __init__(self, *, execute, fence, native_guard, failure_reporter=None, diagnostic_reporter=None, clock=time.time, sleep=time.sleep,
-                 monotonic=time.monotonic, cancelled=lambda: False):
+                 monotonic=time.monotonic, cancelled=lambda: False, cleanup_observer=None, operation_observer=None):
         if not all(callable(v) for v in (execute, fence, native_guard, clock, sleep, monotonic, cancelled)):
             raise PolicyBlocked('Explicit batch ownership guards are mandatory')
         self.execute, self.fence, self.native_guard = execute, fence, native_guard
@@ -566,6 +844,13 @@ class BatchTraffic:
         self.diagnostic_reporter = diagnostic_reporter
         self.clock, self.sleep = clock, sleep
         self.monotonic, self.cancelled = monotonic, cancelled
+        if cleanup_observer is not None and not callable(cleanup_observer):
+            raise PolicyBlocked('Invalid cleanup lifecycle observer')
+        self.cleanup_observer = cleanup_observer
+        if operation_observer is not None and not callable(operation_observer):
+            raise PolicyBlocked('Invalid operation lifecycle observer')
+        self.operation_observer = operation_observer
+        self._operation_used = False
 
     def _cancel_all(self, identities, token):
         """Bounded parallel exact-owner cancellation; drain every submitted call."""
@@ -584,6 +869,30 @@ class BatchTraffic:
                 except Exception:
                     errors.append(identity)
         return errors
+
+    @staticmethod
+    def _worker_output(future, identity, role, keys, deadline):
+        """Preserve bounded wait/parse diagnostics without recording output/secrets."""
+        started = time.monotonic()
+        budget = max(0, deadline - started)
+        substage = 'wait'
+        try:
+            output = future.result(timeout=budget)
+            substage = 'parse'
+            return parse_worker_output(output, keys)
+        except Exception as exc:
+            # Do not replace the original error or its transport diagnostic.
+            category = ('timeout' if isinstance(exc, TimeoutError) else
+                        'blocked' if isinstance(exc, PolicyBlocked) else
+                        'invalid_value' if isinstance(exc, ValueError) else 'other')
+            exc.worker_diagnostic = {
+                'kind': 'worker_result', 'role': role, 'pod': identity[0],
+                'podUid': identity[1], 'jobKeys': sorted(keys),
+                'substage': substage, 'errorCategory': category,
+                'elapsedSeconds': max(0, time.monotonic() - started),
+                'budgetSeconds': budget,
+            }
+            raise
 
     def _catch_up(self, records):
         """Wait at most one monotonic second; never rewrite remote evidence.
@@ -621,8 +930,58 @@ class BatchTraffic:
             raise BatchBlocked('batch.cleanup_unverified', 'Batch cleanup remains unverified')
         return {'token': token, 'cleanupVerified': True}
 
-    def sample(self, bindings, *, token, reserve, aggregate_kbps=10_000, offered_by_supi=None):
-        jobs = build_jobs(bindings, aggregate_kbps=aggregate_kbps, offered_by_supi=offered_by_supi)
+    def _wait_ready(self, groups, workers, run, role, deadline):
+        """Parallel control probes; one unchanged absolute preparation budget.
+
+        A separate fixed-size pool avoids starvation behind long worker futures.
+        Drain in-flight probes before cleanup; a late READY is never accepted.
+        The supplied run/execute retains each Pod's ownership and UID fences.
+        """
+        pending = set(groups)
+        abort = Event()
+        def probe(identity):
+            if abort.is_set() or self.cancelled() or time.monotonic() >= deadline:
+                raise BatchBlocked('batch.receiver_readiness_failed', 'Readiness cancelled or expired')
+            group = groups[identity] if role == 'client_ready' else ()
+            try:
+                return run(identity, role, group, deadline=deadline).strip()
+            except Exception:
+                abort.set()  # Stop queued probes even before the owner drains futures.
+                raise
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            try:
+                while pending and time.monotonic() < deadline:
+                    futures = {identity: pool.submit(probe, identity) for identity in sorted(pending)}
+                    for identity, future in futures.items():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise BatchBlocked('batch.receiver_readiness_failed', 'Readiness deadline exceeded')
+                        try:
+                            state = future.result(timeout=remaining)
+                        except TimeoutError as exc:
+                            raise BatchBlocked('batch.receiver_readiness_failed', 'Readiness deadline exceeded') from exc
+                        if self.cancelled() or time.monotonic() >= deadline:
+                            raise BatchBlocked('batch.receiver_readiness_failed', 'Readiness cancelled or expired')
+                        if state == 'READY':
+                            pending.remove(identity)
+                        elif state != 'PENDING' or workers[identity].done():
+                            raise BatchBlocked('batch.receiver_readiness_failed', 'Worker failed before readiness')
+                    if pending:
+                        self.sleep(min(0.1, max(0, deadline-time.monotonic())))
+                if pending:
+                    raise BatchBlocked('batch.receiver_readiness_failed', 'Readiness deadline exceeded')
+            finally:
+                abort.set()
+
+    def sample(self, bindings, *, token, reserve, aggregate_kbps=10_000, offered_by_supi=None, profile=LEGACY_PROFILE):
+        if self.operation_observer is not None:
+            if self._operation_used:
+                raise PolicyBlocked('Observed batch operation cannot be replayed')
+            self._operation_used = True
+        jobs = build_jobs(bindings, aggregate_kbps=aggregate_kbps, offered_by_supi=offered_by_supi,profile=profile)
+        extra_duration=5 if _profile(profile) else 0
+        if extra_duration and not all(callable(value) for value in (self.diagnostic_reporter,self.failure_reporter)):
+            raise PolicyBlocked('Commissioning requires explicit durable receipt and failure reporters')
         _text(token, r'[a-f0-9]{32}', 'durable worker token')
         if not callable(reserve) or reserve(token, jobs) is not True:
             raise PolicyBlocked('Exact batch token/job intent must be durably reserved before execution')
@@ -631,12 +990,14 @@ class BatchTraffic:
             servers.setdefault((job.receiver_pod, job.receiver_uid), []).append(job)
             clients.setdefault((job.ue_pod, job.ue_uid), []).append(job)
         records, cleanup_errors = {}, []
+        spans = _BatchSpans(self.monotonic)
         phase = 'native_preflight'
         def checkpoint():
             # Unvalidated diagnostics, NOT effect evidence. Original worker
             # times/JSON survive finally even when freshness reduction rejects.
             now = self.clock()
             diagnostics = {'observerNow': now if math.isfinite(now) else None}
+            diagnostics['phaseSpans'] = spans.snapshot()
             for name in ('startedAt', 'finishedAt', 'receiverStartedAt', 'receiverFinishedAt'):
                 values = [r[name] for r in records.values() if type(r.get(name)) in (int, float) and math.isfinite(r[name])]
                 diagnostics[name + 'Min'] = min(values) if values else None
@@ -658,20 +1019,45 @@ class BatchTraffic:
             diagnostic = getattr(exc, 'transport_diagnostic', None)
             if isinstance(diagnostic, dict):
                 exits.append(diagnostic)
+            worker_diagnostic = getattr(exc, 'worker_diagnostic', None)
+            if isinstance(worker_diagnostic, dict):
+                exits.append(worker_diagnostic)
             try:
                 if self.failure_reporter is not None and self.failure_reporter(token, phase, code, exits) is not True:
                     exc.diagnostic_persistence_failed = True
             except Exception:
                 exc.diagnostic_persistence_failed = True
-        if self.fence() is not True or self.native_guard(jobs) is not True:
-            exc = BatchBlocked('batch.native_binding_changed', 'Fresh complete native binding required')
-            report_failure(exc)
-            raise exc
+        def operation(event, code=None):
+            if self.operation_observer is not None and self.operation_observer(
+                    event, token, jobs, self.clock(), self.monotonic(), code) is not True:
+                raise BatchBlocked('batch.failure_persistence_failed', 'Operation lifecycle unavailable')
+
+        # Only this synchronous branch can certify that no executor or execute
+        # call ever existed. A missing/failed start is NOT inferred from empty
+        # raw records. The observer must durably finish before any work path.
+        operation('started')
+        try:
+            if self.fence() is not True or self.native_guard(jobs) is not True:
+                exc = BatchBlocked('batch.native_binding_changed', 'Fresh complete native binding required')
+                if self.operation_observer is None:
+                    report_failure(exc)  # Preserve legacy diagnostics exactly.
+                raise exc
+        except BaseException as exc:
+            if self.operation_observer is not None:
+                code = getattr(exc, 'code', 'batch.worker_failed')
+                if type(code) is not str or code not in BATCH_ERROR_CODES:
+                    code = 'batch.worker_failed'
+                try:
+                    operation('ended_no_dispatch', code)
+                except BaseException:
+                    try: exc.diagnostic_persistence_failed = True
+                    except BaseException: pass
+            raise  # Never substitute a persistence failure for this exception.
 
         transport_deadline = time.monotonic() + 38
         # Earliest server child retains its original 30-second lifetime.
-        # Reserve 2 seconds for release transport + 6-second epoch lead + 5
-        # seconds measurement and 2 seconds result completion.
+        # Admission below derives release slack from a common epoch, actual
+        # 5/10-second duration and two-second tail, without extending this cap.
         child_deadline = time.monotonic() + 30
         def run(identity, role, group=(), epoch=0, deadline=None):
             if self.fence() is not True:
@@ -679,49 +1065,89 @@ class BatchTraffic:
             remaining = min(transport_deadline, deadline if deadline is not None else transport_deadline) - time.monotonic()
             if remaining <= 0:
                 raise BatchBlocked('batch.receiver_readiness_failed', 'Batch stage deadline expired')
-            return self.execute(*identity, worker_command(role, token, group, epoch=epoch), min(38, remaining))
+            return self.execute(*identity, worker_command(role, token, group, epoch=epoch,profile=profile), min(38, remaining))
 
+        operation('dispatch_possible')
         executor = ThreadPoolExecutor(max_workers=len(servers)+len(clients))
+        cleanup_pool = cleanup_future = None
+        cleanup_done = False
+        causal_error = None
+
+        def cleanup():
+            # Exactly this token; both sweeps and the real worker join remain
+            # one indivisible lifecycle, even if an observer fails.
+            def observe_cleanup(event):
+                if self.cleanup_observer is not None:
+                    try:
+                        self.cleanup_observer(event, self.clock())
+                    except Exception:
+                        cleanup_errors.append('cleanup_observer_failed')
+            observe_cleanup('sweep1_begin')
+            try:
+                with spans.measure('cancel_sweep1'):
+                    cleanup_errors.extend(self._cancel_all(set(servers) | set(clients), token))
+            except Exception:
+                cleanup_errors.append('sweep1_failed')
+            observe_cleanup('sweep1_end')
+            try:
+                with spans.measure('worker_join'):
+                    executor.shutdown(wait=True, cancel_futures=True)
+                observe_cleanup('workers_joined')
+            except Exception:
+                cleanup_errors.append('workers_join_failed')
+            observe_cleanup('sweep2_begin')
+            try:
+                with spans.measure('cancel_sweep2'):
+                    cleanup_errors.extend(self._cancel_all(set(servers) | set(clients), token))
+            except Exception:
+                cleanup_errors.append('sweep2_failed')
+            observe_cleanup('sweep2_end')
+
+        def timed_cleanup():
+            with spans.measure('cleanup'):
+                cleanup()
+
+        def finish_cleanup():
+            nonlocal cleanup_done
+            if cleanup_done:
+                return
+            try:
+                if cleanup_future is None:
+                    timed_cleanup()
+                else:
+                    try:
+                        cleanup_future.result()
+                    except Exception:
+                        cleanup_errors.append('cleanup_future_failed')
+            finally:
+                if cleanup_pool is not None:
+                    try:
+                        cleanup_pool.shutdown(wait=True, cancel_futures=True)
+                    except Exception:
+                        cleanup_errors.append('cleanup_pool_join_failed')
+                cleanup_done = True
+
         try:
             phase = 'receiver_prepare'
             server_futures = {identity: executor.submit(run, identity, 'server', group)
                               for identity, group in servers.items()}
             # Poll only owned readiness files, never connect to one-shot listeners.
-            deadline = min(time.monotonic() + 8, child_deadline - 15)
-            pending = set(servers)
-            while pending and time.monotonic() < deadline:
-                for identity in tuple(pending):
-                    state = run(identity, 'ready', deadline=deadline).strip()
-                    if state == 'READY':
-                        pending.remove(identity)
-                    elif state != 'PENDING' or server_futures[identity].done():
-                        raise BatchBlocked('batch.receiver_readiness_failed', 'Receiver worker failed before readiness')
-                if pending:
-                    self.sleep(0.1)
-            if pending:
-                raise BatchBlocked('batch.receiver_readiness_failed', 'Batch receiver readiness deadline exceeded')
+            deadline = min(time.monotonic() + 8, child_deadline - 15-extra_duration)
+            self._wait_ready(servers, server_futures, run, 'ready', deadline)
             phase = 'client_measurement'
             client_futures = {identity: executor.submit(run, identity, 'client', group)
                               for identity, group in clients.items()}
             # Readiness is exact-token + manifest + live PID/start identities;
             # children do not start measurement until the separate release.
-            preparation_deadline = min(time.monotonic() + 8, child_deadline - 15)
-            pending = set(clients)
-            while pending and time.monotonic() < preparation_deadline:
-                for identity in tuple(pending):
-                    state = run(identity, 'client_ready', clients[identity], deadline=preparation_deadline).strip()
-                    if state == 'READY':
-                        pending.remove(identity)
-                    elif state != 'PENDING' or client_futures[identity].done():
-                        raise BatchBlocked('batch.receiver_readiness_failed', 'Client preparation failed before release')
-                if pending:
-                    self.sleep(0.1)
-            if pending or time.monotonic() >= preparation_deadline:
-                raise BatchBlocked('batch.receiver_readiness_failed', 'Client preparation deadline exceeded')
+            preparation_deadline = min(time.monotonic() + 8, child_deadline - 15-extra_duration)
+            self._wait_ready(clients, client_futures, run, 'client_ready', preparation_deadline)
+            mono_before = time.monotonic()
             scheduled_at = self.clock()
-            epoch = math.ceil(scheduled_at) + 5
-            release_deadline = min(child_deadline - 13,
-                                   time.monotonic() + max(0, epoch - scheduled_at - 2))
+            mono_after = time.monotonic()
+            epoch, release_deadline = release_schedule(wall=scheduled_at,
+                mono_before=mono_before, mono_after=mono_after,
+                child_deadline=child_deadline, transport_deadline=transport_deadline,
+                duration=5+extra_duration)
             # Separate control executor: worker futures occupy their slots.
             with ThreadPoolExecutor(max_workers=len(clients)) as release_pool:
                 released = list(release_pool.map(
@@ -730,38 +1156,48 @@ class BatchTraffic:
                 raise BatchBlocked('batch.receiver_readiness_failed', 'Client release was not confirmed')
             for identity, future in client_futures.items():
                 group = clients[identity]
-                actual = parse_worker_output(future.result(timeout=max(0, transport_deadline-time.monotonic())), {j.key for j in group})
+                actual = self._worker_output(future, identity, 'client', {j.key for j in group}, transport_deadline)
                 for job in group:
                     item = actual[job.key]
                     records[job.key] = dict(job=job, client=item['report'], clientExit=item['exit'],
                                             startedAt=item['startedAt'], finishedAt=item['finishedAt'])
             for identity, future in server_futures.items():
-                actual = parse_worker_output(future.result(timeout=max(0, transport_deadline-time.monotonic())), {j.key for j in servers[identity]})
+                actual = self._worker_output(future, identity, 'server', {j.key for j in servers[identity]}, transport_deadline)
                 for key, item in actual.items():
                     records[key].update(server=item['report'], serverExit=item['exit'],
                                         receiverStartedAt=item['startedAt'], receiverFinishedAt=item['finishedAt'])
             phase = 'native_postflight'
-            checkpoint()
+            with spans.measure('immutable_checkpoint'):
+                checkpoint()
             self._catch_up(records)
-            if self.fence() is not True or self.native_guard(jobs) is not True:
-                raise BatchBlocked('batch.native_binding_changed', 'Native binding changed during actual batch traffic')
-            phase = 'evidence_reduce'
-            checkpoint()
-            samples = reduce_evidence(jobs, records, now=self.clock())
+            if profile == LEGACY_PROFILE:
+                # Every paired output is already collected and durably offered
+                # to the diagnostic reporter. Exact traffic-file cancellation
+                # cannot alter the independently observed UE/PDU identity.
+                # V2 stays sequential: its observer changes journal budgets.
+                cleanup_pool = ThreadPoolExecutor(max_workers=1)
+                cleanup_future = cleanup_pool.submit(timed_cleanup)
+            with spans.measure('native_postflight'):
+                if self.fence() is not True or self.native_guard(jobs) is not True:
+                    raise BatchBlocked('batch.native_binding_changed', 'Native binding changed during actual batch traffic')
+            if cleanup_future is not None:
+                finish_cleanup()
+            if not cleanup_errors:
+                phase = 'evidence_reduce'
+                checkpoint()
+                with spans.measure('initial_reduce'):
+                    samples = reduce_evidence(jobs, records, now=self.clock(),profile=profile)
         except Exception as exc:
-            # This receipt precedes local finally/cancel, so failure categories
-            # and actual process exits survive deletion of worker working files.
+            # Paired raw evidence is immutable before parallel cancellation;
+            # earlier failures still record diagnostics before fallback cleanup.
+            causal_error = exc
             report_failure(exc)
             raise
         finally:
-            # Exactly this token's worker identity; no pkill, label-wide delete,
-            # wildcard process kill, or cleanup inside a replacement Pod.
-            cleanup_errors.extend(self._cancel_all(set(servers) | set(clients), token))
-            executor.shutdown(wait=True, cancel_futures=True)
-            # A transport could have been between its preflight and remote
-            # launch during the first cancellation. Join all futures, then
-            # recheck the exact token on every Pod before claiming cleanup.
-            cleanup_errors.extend(self._cancel_all(set(servers) | set(clients), token))
+            finish_cleanup()
+            if causal_error is not None and cleanup_errors:
+                # Preserve the original native/worker error AND closure doubt.
+                causal_error.cleanup_errors = tuple(cleanup_errors)
         if cleanup_errors:
             phase = 'cleanup'
             exc = BatchBlocked('batch.cleanup_unverified', 'Batch cleanup remains unverified')
@@ -770,7 +1206,7 @@ class BatchTraffic:
         try:
             phase = 'final_freshness'
             checkpoint()
-            samples = reduce_evidence(jobs, records, now=self.clock())
+            samples = reduce_evidence(jobs, records, now=self.clock(),profile=profile)
         except Exception as exc:
             report_failure(exc)
             raise

@@ -7,6 +7,8 @@ strategies remain disabled until a separately verified actuator is attached.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import math
@@ -59,6 +61,17 @@ def fresh(value, now=None):
     try:
         return -1 <= (time.time() if now is None else now) - seconds(value) <= 15
     except (TypeError, ValueError):
+        return False
+
+
+def resident_stable_window(status, created):
+    """Use observed network time, not the renewing outage-watchdog checkpoint."""
+    try:
+        observed = seconds(status.get("observedAt"))
+        stable = seconds(status.get("stableSince"))
+        return (type(created) in (int, float) and math.isfinite(created)
+                and created <= stable <= observed and observed - stable >= 60)
+    except (TypeError, ValueError, OverflowError):
         return False
 
 
@@ -151,7 +164,9 @@ class NativeRoundResources:
     It is mandatory even for NONE: an earlier uncertain external policy may not
     be hidden by selecting a strategy that creates no additional AF policy.
     """
-    def __init__(self, controller, traffic, *, policy_quiet, duration=5,
+    subset_leasing_enabled = False
+
+    def __init__(self, controller, traffic, *, policy_quiet, pcf_absence=None, duration=5,
                  offered_mbps=None, concurrency=4):
         if controller.driver is None or not callable(policy_quiet):
             raise ValueError("Native mutation driver and durable policy guard required")
@@ -160,6 +175,9 @@ class NativeRoundResources:
         if type(concurrency) is not int or not 1 <= concurrency <= 8:
             raise ValueError("Traffic concurrency must be 1–8")
         self.controller, self.traffic, self.policy_quiet = controller, traffic, policy_quiet
+        self.round_reader = None
+        self.control_reader = None
+        self.pcf_absence = pcf_absence
         self.batch = None  # Separate opt-in provider; legacy sequential default.
         self.duration, self.concurrency = duration, concurrency
         self.offered = offered_mbps or {"baseline": 1, "concert": 4, "typhoon": 2,
@@ -230,10 +248,32 @@ class NativeRoundResources:
         generation = current["generation"] if current else 0
         if current and any(current["desired"].values()):
             raise RoundRuntimeBlocked("Native generation still requests UEs")
-        evidence = self.controller.adapter.observe_release(generation)
+        if not callable(self.pcf_absence):
+            raise ReleaseProofBlocked("release.pcf_observation_unavailable")
+        # Independent bounded reads share the same freshness budget. Drain both
+        # futures on every exit; neither may refresh the other's source time.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            native_future = pool.submit(self.controller.adapter.observe_release, generation)
+            pcf_future = pool.submit(self.pcf_absence, snapshot)
+            evidence, pcf = native_future.result(), pcf_future.result()
+        if (not isinstance(pcf, dict) or pcf.get('source') != 'native-pcf-known-round'
+                or pcf.get('available') is not True or not fresh(pcf.get('observedAt'))
+                or pcf.get('globalSmInventoryComplete') is not False):
+            raise ReleaseProofBlocked("release.pcf_observation_unavailable")
+        if snapshot is not None:
+            scope = pcf.get('scope')
+            expected_generation = snapshot.get('generation')
+            if (not isinstance(scope, dict) or 'roundId' not in scope or 'generation' not in scope
+                    or scope['roundId'] != snapshot.get('roundId')
+                    or type(scope['generation']) is not type(expected_generation)
+                    or scope['generation'] != expected_generation
+                    or scope.get('kind') != ('not_created' if expected_generation is None else 'known_native_bindings')):
+                raise ReleaseProofBlocked("release.pcf_scope_mismatch")
+        if pcf.get('knownRoundAbsent') is not True:
+            raise ReleaseProofBlocked("release.pcf_policies_remain")
         if evidence.get("generation") != generation or not fresh(evidence.get("observedAt")):
             raise ReleaseProofBlocked("release.snapshot_invalid")
-        observed = [seconds(evidence['observedAt'])]
+        observed = [seconds(evidence['observedAt']), seconds(pcf['observedAt'])]
         for key in ("ue", "amf", "smf", "upf"):
             source = evidence.get("sources", {}).get(key, {})
             if source.get("available") is not True or not fresh(source.get("observedAt")):
@@ -264,9 +304,26 @@ class NativeRoundResources:
                 "proofAgeSeconds": round(proof_age, 3),
                 "scope": "known-round-and-managed-runtime",
                 "ranContextProof": ran["metadata"],
+                "pcfPolicyCoverage": deepcopy(pcf),
                 "globalSmfInventoryComplete": evidence["sources"]["smf"].get("inventoryComplete") is True}
 
     async def baseline(self):
+        control = self.control_reader() if callable(self.control_reader) else None
+        if control and control.get("roundId") and control.get("stage") != "completed":
+            raise RoundRuntimeBlocked("Previous round still owns native resources")
+        current = self.controller.store.current()
+        if current and any(current.get("desired", {}).values()):
+            # A persistent fleet is a valid baseline when all round-scoped
+            # traffic/policy is absent and the complete resident generation has
+            # fresh, internally consistent registration/PDU identity evidence.
+            if not await self.prepare_cleanup({"actions": []}):
+                return False
+            self.lease_generation(current["desired"])
+            latest = self.controller.store.current()
+            if (not latest or latest.get("generation") != current.get("generation")
+                    or latest.get("desired") != current.get("desired")):
+                raise RoundRuntimeBlocked("Resident UE generation changed during baseline verification")
+            return True
         proof = await self.release_proof()
         return all(proof.get(k) is True for k in ("trafficStopped", "policiesAbsent", "rulesRestored", "uesReleased", "podsAbsent"))
 
@@ -285,13 +342,162 @@ class NativeRoundResources:
     async def request(self, counts):
         return await self.controller.request(counts)
 
+    def reusable_generation(self, counts):
+        """Return the current healthy fleet generation, or fail closed.
+
+        Scenario rounds may borrow an already-established fleet but never
+        resize it.  Resizing (including zero) remains an explicit UE API
+        operation so a round cannot accidentally retire resident UEs.
+        """
+        current = self.controller.store.current()
+        if not current or not any(current.get("desired", {}).values()):
+            return None
+        if current.get("desired") != counts:
+            raise RoundRuntimeBlocked("Existing UE fleet allocation is incompatible with the requested slices")
+        status = self.status()
+        expected = {item["supi"]: item["slice"] for item in current.get("allocation", [])}
+        rows = status.get("perUe", [])
+        actual = {row.get("supi"): row.get("slice") for row in rows}
+        counters = ("allocated", "registered", "pduEstablished")
+        established_at = current.get("lastEstablishedAt")
+        if (status.get("generation") != current.get("generation")
+                or not fresh(status.get("observedAt"))
+                or type(established_at) not in (int, float)
+                or not resident_stable_window(status, current.get("created"))
+                or status.get("errors")
+                or len(actual) != len(rows) or actual != expected
+                or any(status.get(key) != len(expected) for key in counters)
+                or any(row.get("generation") != current["generation"]
+                       or row.get("registered") is not True
+                       or row.get("pduEstablished") is not True
+                       or not all(row.get(key) for key in ("podUid", "ip", "sessionId", "interface", "upf"))
+                       for row in rows)):
+            raise RoundRuntimeBlocked("Existing UE fleet lacks fresh identity, registration, PDU or traffic proof")
+        return current
+
+    @staticmethod
+    def _fleet_identity(row):
+        return {key: row.get(key) for key in ("supi", "slice", "generation", "podUid", "ip",
+                                               "sessionId", "interface", "upf", "smContextRef",
+                                               "pfcpSeid", "dnn", "sst", "sd", "upfEpoch")}
+
+    @classmethod
+    def _fleet_digest(cls, generation, rows):
+        payload = {"generation": generation,
+                   "identities": sorted((cls._fleet_identity(row) for row in rows), key=lambda row: row["supi"])}
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    def lease_generation(self, counts):
+        """Select an immutable per-slice subset from a fully healthy fleet."""
+        current = self.controller.store.current()
+        if not current or not any(current.get("desired", {}).values()):
+            return None
+        if counts != current.get("desired") and not self.subset_leasing_enabled:
+            raise RoundRuntimeBlocked("Subset fleet leasing is capability-gated until every traffic and policy guard is lease-aware")
+        if any(current["desired"].get(name, 0) < counts.get(name, 0) for name in SLICES):
+            raise RoundRuntimeBlocked("Existing UE fleet has insufficient capacity in a requested slice")
+        status = self.status()
+        expected = {item["supi"]: item["slice"] for item in current.get("allocation", [])}
+        rows = status.get("perUe", [])
+        actual = {row.get("supi"): row.get("slice") for row in rows}
+        established_at = current.get("lastEstablishedAt")
+        if (status.get("generation") != current.get("generation") or not fresh(status.get("observedAt"))
+                or type(established_at) not in (int, float)
+                or not resident_stable_window(status, current.get("created"))
+                or status.get("errors") or len(actual) != len(rows) or actual != expected
+                or any(status.get(key) != len(expected) for key in ("allocated", "registered", "pduEstablished"))
+                or any(row.get("generation") != current["generation"]
+                       or row.get("registered") is not True or row.get("pduEstablished") is not True
+                       or not all(row.get(key) for key in ("podUid", "ip", "sessionId", "interface", "upf"))
+                       for row in rows)):
+            raise RoundRuntimeBlocked("Existing UE fleet lacks fresh identity, registration or PDU proof")
+        selected = []
+        for name in SLICES:
+            selected.extend(sorted((row for row in rows if row["slice"] == name), key=lambda row: row["supi"])
+                            [:counts.get(name, 0)])
+        return {"generation": current["generation"], "fleetDigest": self._fleet_digest(current["generation"], rows),
+                "counts": deepcopy(counts), "supis": [row["supi"] for row in selected],
+                "identities": [self._fleet_identity(row) for row in selected]}
+
+    def leased_status(self, lease, status):
+        if status.get("generation") != lease.get("generation") or not fresh(status.get("observedAt")):
+            raise RoundRuntimeBlocked("Leased fleet generation is stale or changed")
+        rows = status.get("perUe", [])
+        if self._fleet_digest(status["generation"], rows) != lease.get("fleetDigest"):
+            raise RoundRuntimeBlocked("Leased fleet identity digest changed")
+        by_supi = {row.get("supi"): row for row in rows}
+        if len(by_supi) != len(rows) or set(lease.get("supis", [])) - set(by_supi):
+            raise RoundRuntimeBlocked("Leased SUPI set is incomplete or duplicated")
+        selected = [by_supi[supi] for supi in lease["supis"]]
+        if [self._fleet_identity(row) for row in selected] != lease.get("identities"):
+            raise RoundRuntimeBlocked("Leased SUPI/PDU identity changed")
+        return selected
+
+    async def round_release_proof(self, snapshot):
+        """Prove round resources are gone while the borrowed fleet remains."""
+        if not await self.prepare_cleanup(snapshot):
+            raise ReleaseProofBlocked("release.round_resources_remain")
+        current = self.controller.store.current()
+        status = self.status()
+        lease = snapshot.get("fleetLease")
+        zero_workload = snapshot.get("allocation", {}).get("total") == 0
+        if zero_workload and not lease:
+            if current and sum(current.get("desired", {}).values()):
+                resident = self.lease_generation(current["desired"])
+                self.leased_status(resident, status)
+                return {"trafficStopped": True, "policiesAbsent": True, "rulesRestored": True,
+                        "ueLeaseReleased": True, "fleetPreserved": True,
+                        "uesReleased": False, "podsAbsent": False,
+                        "generation": current["generation"], "observedAt": status["observedAt"],
+                        "scope": "zero-workload-round-resources-only",
+                        "residentFleetSize": len(resident["supis"])}
+            return await self.release_proof(snapshot)
+        effective_generation = snapshot.get("generation") or (lease or {}).get("generation")
+        rows = self.leased_status(lease, status) if lease else status.get("perUe", [])
+        expected_rows = snapshot.get("perUe") or (lease or {}).get("identities", [])
+        expected = {(row["supi"], row["slice"], row["podUid"], row["sessionId"])
+                    for row in expected_rows}
+        actual = {(row.get("supi"), row.get("slice"), row.get("podUid"), row.get("sessionId"))
+                  for row in rows}
+        if (not current or current.get("generation") != effective_generation
+                or status.get("generation") != effective_generation
+                or not fresh(status.get("observedAt"))
+                or status.get("errors") or actual != expected):
+            raise ReleaseProofBlocked("release.fleet_identity_changed")
+        return {"trafficStopped": True, "policiesAbsent": True, "rulesRestored": True,
+                "ueLeaseReleased": True, "fleetPreserved": True,
+                "uesReleased": False, "podsAbsent": False,
+                "generation": effective_generation, "observedAt": status["observedAt"],
+                "scope": "round-resources-only"}
+
     def status(self):
         return self.controller.status()
 
     def current_generation(self):
         return self.controller.store.current()
 
-    def _guard(self, binding):
+    @staticmethod
+    def _round_fence(snapshot):
+        identities = [{key: row.get(key) for key in ("supi", "slice", "podUid", "sessionId", "ueIp", "tun", "upf")}
+                      for row in snapshot.get("perUe", [])]
+        return {"roundId": snapshot.get("roundId"), "generation": snapshot.get("generation"),
+                "fleetDigest": (snapshot.get("fleetLease") or {}).get("fleetDigest"),
+                "supis": sorted(row["supi"] for row in identities), "identities": identities}
+
+    def _owns_round_fence(self, fence):
+        if not callable(self.round_reader) or not isinstance(fence, dict):
+            return False
+        current = self.round_reader()
+        if (current.get("roundId") != fence.get("roundId")
+                or current.get("generation") != fence.get("generation")
+                or current.get("stage") in {"cleaning", "completed"}
+                or (current.get("fleetLease") or {}).get("fleetDigest") != fence.get("fleetDigest")):
+            return False
+        return self._round_fence(current) == fence
+
+    def _guard(self, binding, fence=None):
+        if fence is not None and not self._owns_round_fence(fence):
+            return False
         status = self.status()
         if status.get("generation") != binding["generation"] or not fresh(status.get("observedAt")):
             return False
@@ -304,6 +510,7 @@ class NativeRoundResources:
         pods = await asyncio.to_thread(self._pods)
         receivers = native_receiver_pods(pods, self.controller.driver.namespace)
         result = []
+        fence = self._round_fence(snapshot)
         for index, binding in enumerate(snapshot["perUe"]):
             ue = [p for p in pods if p["metadata"].get("uid") == binding["podUid"]]
             if len(ue) != 1:
@@ -314,11 +521,17 @@ class NativeRoundResources:
                                "ue_pod": ue[0]["metadata"]["name"], "receiver_pod": receiver["metadata"]["name"],
                                "receiver_uid": receiver["metadata"]["uid"], "endpoint": ENDPOINTS[binding["slice"]],
                                "port": 20000 + index * 2 + int(direction == "dl"), "direction": direction,
-                               "offered_mbps": self.offered[binding["scenario"]], "duration": self.duration})
+                               "offered_mbps": self.offered[binding["scenario"]], "duration": self.duration,
+                               "roundFence": deepcopy(fence)})
         return result
 
     async def sample(self, job):
-        return await asyncio.to_thread(self.traffic.sample, **job, guard=self._guard)
+        fence = job.get("roundFence")
+        if not self._owns_round_fence(fence):
+            raise RoundRuntimeBlocked("Traffic job no longer owns the immutable round lease")
+        args = {key: value for key, value in job.items() if key != "roundFence"}
+        return await asyncio.to_thread(self.traffic.sample, **args,
+                                       guard=lambda binding: self._guard(binding, fence))
 
 
 class NativeRoundCoordinator:
@@ -332,10 +545,15 @@ class NativeRoundCoordinator:
 
     def __init__(self, ledger, resources, *, poll_seconds=2, setup_timeout=900,
                  cleanup_timeout=180, result_seconds=2, verified_max_ues=1,
-                 monotonic=time.monotonic, calibration=None):
+                 monotonic=time.monotonic, calibration=None, policy_bridge=None, ai_planner=None):
         if type(verified_max_ues) is not int or verified_max_ues != 1:
             raise ValueError("Verified traffic admission maximum remains 1 until independent acceptance")
         self.ledger, self.resources = ledger, resources
+        if hasattr(self.resources, "round_reader"):
+            self.resources.round_reader = self.ledger.current
+        if hasattr(self.resources, "control_reader"):
+            self.resources.control_reader = self.ledger.batch_control
+        self.policy_bridge, self.ai_planner = policy_bridge, ai_planner
         self.verified_max_ues = verified_max_ues
         self.calibration = calibration if calibration is not None else CalibrationAdmission()
         if not isinstance(self.calibration, CalibrationAdmission):
@@ -388,14 +606,39 @@ class NativeRoundCoordinator:
                 return self.ledger.reserve(body, baseline_verified=False, capabilities=self.capabilities)
             if current["roundId"] and current["stage"] != "completed":
                 raise RoundConflict("Previous round still owns reserved resources")
-            if body["strategy"] != "none":
+            if body["strategy"] != "none" and (
+                    self.policy_bridge is None
+                    or self.capabilities.get(body["strategy"] + "Policy") is not True
+                    or (body["strategy"] == "ai" and self.ai_planner is None)):
                 raise RoundConflict("Official policy strategy capability is not enabled")
+            total_ues = body["baselineUes"] + sum(body["events"].values())
             try:
-                self.calibration.admit(total_ues=body["baselineUes"] + sum(body["events"].values()),
-                                       strategy=body["strategy"], profile_id=PROFILE_ID)
+                if body["strategy"] == "none":
+                    self.calibration.admit(total_ues=total_ues, strategy="none", profile_id=PROFILE_ID)
+                elif total_ues != 2:
+                    raise CalibrationBlocked("Commissioned policy scope requires exactly two UEs")
             except CalibrationBlocked as exc:
                 raise RoundConflict("Requested traffic concurrency exceeds the verified native profile or operator commissioning limit") from exc
             try:
+                lease_generation = getattr(self.resources, "lease_generation", None)
+                fleet_lease = None
+                if total_ues and callable(lease_generation):
+                    requested_counts = slice_counts({"baselineUes": body["baselineUes"],
+                                                     "events": body["events"], "total": total_ues})
+                    resident = self.resources.current_generation()
+                    if (resident and requested_counts != resident.get("desired")
+                            and body["strategy"] != "none"):
+                        raise RoundRuntimeBlocked(
+                            "Resident fleet subset leasing is supported only for the NONE strategy")
+                    # Validate before reserving the round.  An incompatible or
+                    # unhealthy resident fleet must not become an asynchronous
+                    # mutation attempt with ambiguous ownership.
+                    fleet_lease = lease_generation(requested_counts)
+                elif total_ues:
+                    reusable = getattr(self.resources, "reusable_generation", None)
+                    if callable(reusable):
+                        reusable(slice_counts({"baselineUes": body["baselineUes"],
+                                               "events": body["events"], "total": total_ues}))
                 clean = await self.resources.baseline()
             except Exception as exc:
                 # Exact trusted classes only: subclass names/messages may contain
@@ -411,7 +654,8 @@ class NativeRoundCoordinator:
                 logging.getLogger(__name__).warning(
                     "Native admission blocked phase=resource_baseline errorType=%s", error_type)
                 raise RoundConflict("Fresh known-scope resource baseline is unavailable") from None
-            snapshot = self.ledger.reserve(body, baseline_verified=clean, capabilities=self.capabilities)
+            snapshot = self.ledger.reserve(body, baseline_verified=clean, capabilities=self.capabilities,
+                                           fleet_lease=fleet_lease)
             if snapshot["stage"] == "completed" or snapshot["roundId"] != self.ledger.current()["roundId"]:
                 return snapshot
             self._cancel.clear()
@@ -463,20 +707,32 @@ class NativeRoundCoordinator:
                 self._update(stage="allocating")
                 intent = action("ue_allocation", counts=slice_counts(snapshot["allocation"]))
                 self._action(intent)  # Journal precedes the controller write.
-                result = await self.resources.request(intent["counts"])
+                existing = ({"generation": snapshot["fleetLease"]["generation"]}
+                            if snapshot.get("fleetLease") else None)
+                reusable = getattr(self.resources, "reusable_generation", None)
+                if existing is None and callable(reusable):
+                    existing = reusable(intent["counts"])
+                result = existing or await self.resources.request(intent["counts"])
                 self._finish_action(intent["id"], accepted=True, generation=result["generation"],
+                                    reused=existing is not None,
                                     snapshot_patch={"generation": result["generation"], "stage": "registering"})
                 await self._established()
                 await self._measure("measuring_baseline")
-                self._action({**action("no_additional_policy"), "requested": False,
-                              "reason": "Existing four slices and baseline core QoS are unchanged"})
-                await self._measure("measuring_result")
+                if snapshot.get("strategy") == "none":
+                    self._action({**action("no_additional_policy"), "requested": False,
+                                  "reason": "Existing four slices and baseline core QoS are unchanged"})
+                else:
+                    await self._apply_policy()
+                publication = await self._measure("measuring_result")
             else:
                 self._action({**action("zero_workload"), "requested": False,
                               "reason": "No UE, traffic worker or AI action started"})
             self._check_cancel()
             if snapshot["allocation"]["total"]:
-                self._update(stage="results_ready", executionOutcome="passed")
+                if publication is not None:
+                    self.ledger.publish_batch_results(publication)
+                else:
+                    self._update(stage="results_ready", executionOutcome="passed")
                 await asyncio.sleep(self.result_seconds)
             else:
                 # There is no measurement result or UE generation for zero work.
@@ -485,6 +741,50 @@ class NativeRoundCoordinator:
             self._record_execution_failure(exc)
         finally:
             await self._cleanup()
+
+    async def _apply_policy(self):
+        """Plan and execute only through the injected commissioned bridge.
+
+        Every externally meaningful identity is journaled before the next phase;
+        bridge guards retain authority over freshness, ownership and evidence.
+        """
+        snapshot = self.ledger.current()
+        strategy = snapshot["strategy"]
+        candidates = await asyncio.to_thread(self.policy_bridge.candidates, snapshot)
+        if not candidates:
+            raise PolicyBlocked("No independently commissioned policy candidate")
+        if strategy == "static":
+            proposal = await asyncio.to_thread(
+                self.policy_bridge.static_proposal, snapshot, candidates[0]["supi"])
+            model_result = None
+        else:
+            model_result = await asyncio.to_thread(self.ai_planner.plan, snapshot, candidates)
+            proposal = model_result["decision"]
+        planned = action("policy_plan", strategy=strategy, snapshot=deepcopy(proposal["snapshot"]),
+                         candidateIds=deepcopy(proposal["candidateIds"]), applied=False)
+        if model_result is not None:
+            planned.update(provider="openai", model=model_result["model"],
+                           responseId=model_result["responseId"], status=model_result["status"])
+        self._action(planned)
+        views = await asyncio.to_thread(self.policy_bridge.apply, snapshot, proposal,
+                                        strategy=strategy, model_result=model_result)
+        if not views:
+            self._finish_action(planned["id"], accepted=True, applied=False, noOp=True)
+            return
+        if len(views) != 1 or not views[0].get("resourceUri"):
+            raise PolicyBlocked("Policy create outcome is not durably owned")
+        view = views[0]
+        self._finish_action(planned["id"], accepted=view.get("accepted") is True, applied=True,
+                            policyActionId=view["id"], ownedResourceUri=view["resourceUri"],
+                            snapshot_patch={"policyRevision": view["policyRevision"]})
+        installed = await asyncio.to_thread(self.policy_bridge.observe_installation, view["id"])
+        if installed.get("installed") is not True:
+            raise PolicyBlocked("Native policy installation is unverified")
+        effected = await asyncio.to_thread(self.policy_bridge.verify_effect, view["id"])
+        if effected.get("effectVerified") is not True:
+            raise PolicyBlocked("Native policy effect is unverified")
+        self._finish_action(planned["id"], installed=True, effectVerified=True,
+                            policyEvidence=deepcopy(effected))
 
     def _record_execution_failure(self, exc):
         """Persist sanitized causal stage atomically before cleanup changes it."""
@@ -516,7 +816,11 @@ class NativeRoundCoordinator:
             if fresh(status.get("observedAt")):
                 stage = {"registering": "registering", "establishing_pdu": "establishing_pdu"}.get(status.get("status"), "verifying_connectivity")
                 stage = max((snapshot["stage"], stage), key=lambda s: ranks[s])
-                counts = {k: status.get(k) for k in ("allocated", "registered", "pduEstablished", "trafficVerified")}
+                leased = (self.resources.leased_status(snapshot["fleetLease"], status)
+                          if snapshot.get("fleetLease") and hasattr(self.resources, "leased_status") else status.get("perUe", []))
+                counts = ({key: sum(row.get(key) is True for row in leased)
+                           for key in ("registered", "pduEstablished", "trafficVerified")}
+                          | {"allocated": len(leased)})
                 self._update(stage=stage, counts=counts, observedAt=status["observedAt"])
                 rejected = [row for row in status.get('perUe', [])
                             if row.get('failureCode') == 'ue.registration_rejected'
@@ -532,13 +836,17 @@ class NativeRoundCoordinator:
                 if rejected:
                     self._update(perUe=deepcopy(rejected))
                     raise RoundRuntimeBlocked('ue.registration_rejected')
-                if status.get("status") == "established":
-                    if (not fresh(status.get("observedAt")) or not status.get("stableSince")
-                            or seconds(status["observedAt"]) - seconds(status["stableSince"]) < 60
-                            or any(v != snapshot["allocation"]["total"] for v in counts.values())):
+                if status.get("status") == "established" or snapshot.get("fleetLease"):
+                    required_counts = ("allocated", "registered", "pduEstablished") if snapshot.get("fleetLease") else tuple(counts)
+                    if (not fresh(status.get("observedAt"))
+                            or (not snapshot.get("fleetLease") and (not status.get("stableSince")
+                                or seconds(status["observedAt"]) - seconds(status["stableSince"]) < 60))
+                            or any(counts[key] != snapshot["allocation"]["total"] for key in required_counts)):
                         raise RoundRuntimeBlocked("Native 60-second identity gate is incomplete")
-                    bindings = bind_scenarios(snapshot["allocation"], status["perUe"])
-                    if any(row.get("trafficVerified") is not True or not all(row.get(k) for k in ("podUid", "ip", "sessionId", "interface", "upf")) for row in bindings):
+                    bindings = bind_scenarios(snapshot["allocation"], leased)
+                    if any((not snapshot.get("fleetLease") and row.get("trafficVerified") is not True)
+                           or not all(row.get(k) for k in ("podUid", "ip", "sessionId", "interface", "upf"))
+                           for row in bindings):
                         raise RoundRuntimeBlocked("Native UE binding is incomplete")
                     identities = [{k: row[k] for k in ("scenario", "supi", "slice", "podUid", "sessionId", "upf")}
                                   | {"ueIp": row["ip"], "tun": row["interface"]}
@@ -558,8 +866,7 @@ class NativeRoundCoordinator:
         self._check_cancel()
         snapshot = self._update(stage=stage, measurements=[])
         if getattr(self.resources, "batch", None) is not None and self.resources.batch.enabled:
-            await self._measure_batch(stage, snapshot)
-            return
+            return await self._measure_batch(stage, snapshot)
         jobs = await self.resources.traffic_jobs(snapshot)
         if len(jobs) != snapshot["allocation"]["total"] * 2:
             raise RoundRuntimeBlocked("Each UE requires independent UL and DL receiver windows")
@@ -659,10 +966,10 @@ class NativeRoundCoordinator:
             row["receivedUplinkMbps" if job["direction"] == "ul" else "receivedDownlinkMbps"] = report["receivedMbps"]
             row["windows"].append(report)
             row["observedAt"] = timestamp(min(w["finishedAt"] for w in row["windows"]))
-        self._finish_action(journal["id"], accepted=True, installed=True, effectVerified=True,
-                            cleanupVerified=True, finishedAt=timestamp(), reports=reports,
-                            snapshot_patch={"measurements": list(rows.values()),
-                                "observedAt": timestamp(min(r["finishedAt"] for r in reports))})
+        return self.ledger.finish_batch_action(snapshot['roundId'], snapshot['generation'], journal['id'],
+            token=journal['token'], jobs=jobs, stage=stage, reports=reports,
+            finished_at=timestamp(), measurements=list(rows.values()),
+            observed_at=timestamp(min(r['finishedAt'] for r in reports)))
 
     async def _recover(self):
         current = self.ledger.current()
@@ -675,6 +982,20 @@ class NativeRoundCoordinator:
         snapshot = self._update(stage="cleaning", cleanupStatus="pending")
         try:
             deadline = self._monotonic() + self.cleanup_timeout
+            policy_actions = [a for a in snapshot["actions"] if a.get("kind") == "policy_plan" and a.get("applied")]
+            if policy_actions:
+                cleanup = next((a for a in snapshot["actions"] if a.get("kind") == "policy_cleanup"), None)
+                if cleanup is None:
+                    cleanup = action("policy_cleanup", policyActionIds=[a["policyActionId"] for a in policy_actions])
+                    self._action(cleanup)
+                    results = await asyncio.to_thread(self.policy_bridge.delete_owned, snapshot["roundId"])
+                    if any(row.get("cleanupState") != "released" for row in results):
+                        self._finish_action(cleanup["id"], accepted=False, outcomeUnknown=True)
+                        raise RoundRuntimeBlocked("Owned policy deletion requires reconciliation")
+                    self._finish_action(cleanup["id"], accepted=True, cleanupVerified=True,
+                                        policies=deepcopy(results))
+                elif cleanup.get("accepted") is not True:
+                    raise RoundRuntimeBlocked("Policy cleanup outcome unknown; never retry blindly")
             while not await self.resources.prepare_cleanup(snapshot):
                 if self._monotonic() >= deadline:
                     raise RoundRuntimeBlocked("Owned worker or policy release is not yet proven")
@@ -682,9 +1003,10 @@ class NativeRoundCoordinator:
             generation = self.resources.current_generation()
             allocations = [a for a in snapshot["actions"] if a["kind"] == "ue_allocation"]
             stop = next((a for a in snapshot["actions"] if a["kind"] == "ue_stop"), None)
-            if allocations and snapshot["generation"] is None:
+            if allocations and snapshot["generation"] is None and not snapshot.get("fleetLease"):
                 raise RoundRuntimeBlocked("Allocation write outcome unknown; do not infer ownership after restart")
-            if snapshot["generation"] is not None:
+            persistent_release = getattr(self.resources, "round_release_proof", None)
+            if snapshot["generation"] is not None and not callable(persistent_release):
                 expected = stop.get("generation") if stop and stop.get("accepted") else snapshot["generation"]
                 if not generation or generation["generation"] != expected:
                     raise RoundRuntimeBlocked("Native generation changed without a durable round receipt")
@@ -697,7 +1019,8 @@ class NativeRoundCoordinator:
                     raise RoundRuntimeBlocked("Stop request outcome unknown; reconciliation required")
             while self._monotonic() < deadline:
                 try:
-                    proof = await self.resources.release_proof(self.ledger.current())
+                    proof = (await persistent_release(self.ledger.current()) if callable(persistent_release)
+                             else await self.resources.release_proof(self.ledger.current()))
                     if not fresh(proof.get("observedAt")):
                         raise RoundRuntimeBlocked("Release proof expired")
                     current = self.ledger.current()

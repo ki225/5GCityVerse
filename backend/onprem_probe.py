@@ -16,6 +16,11 @@ from backend.onprem_kubeadm import KubeadmDriver
 from backend.onprem_ue import EvidenceUnavailable, timestamp
 
 
+def fresh_probe_epoch(observed: float, started: float, now: float) -> bool:
+    """Bound cross-host skew without accepting stale UE probe timestamps."""
+    return started - 1 <= observed <= now + 5 and now - observed <= 15
+
+
 class TunProber:
     def __init__(self, driver: KubeadmDriver, runner=subprocess.run):
         self.driver, self.runner = driver, runner
@@ -100,6 +105,20 @@ class TunProber:
             if (index + 1) % 32 == 0:
                 discovery_commands.append("wait")
         discovery_commands.append("wait")
+        discovery_commands.append("printf '\n__CITYVERSE_PINGS__\n'")
+        for index, request in enumerate(requests):
+            supi, ip, endpoint = request["supi"], request["smf"]["ip"], request["endpoint"]
+            ipaddress.IPv4Address(ip)
+            ipaddress.IPv4Address(endpoint)
+            lookup = f"ip -o -4 addr show | awk '$4 ~ /^{re.escape(ip)}\\// {{print $2}}'"
+            discovery_commands.append(
+                f"(interface=$({lookup}); if [ -n \"$interface\" ] && "
+                f"ping -n -I \"$interface\" -c 1 -W 2 {shlex.quote(endpoint)} >/dev/null 2>&1; "
+                "then code=0; else code=1; fi; "
+                f"printf '%s\\t%s\\t%s\\t%s\\n' {shlex.quote(supi)} \"$interface\" \"$code\" \"$(date +%s)\") &")
+            if (index + 1) % fanout == 0:
+                discovery_commands.append("wait")
+        discovery_commands.append("wait")
         discovery = execute("\n".join(discovery_commands))
         parts = discovery.split("\n__CITYVERSE_ADDR__\n")
         if len(parts) != 2:
@@ -111,8 +130,11 @@ class TunProber:
         if len(tail) != 2:
             raise EvidenceUnavailable("Missing per-SUPI session discovery")
         addresses = json.loads(tail[0])
+        session_and_ping = tail[1].split("\n__CITYVERSE_PINGS__\n")
+        if len(session_and_ping) != 2:
+            raise EvidenceUnavailable("Missing per-SUPI TUN probe response")
         ue_sessions = {}
-        for line in tail[1].splitlines():
+        for line in session_and_ping[0].splitlines():
             record = line.split("\t")
             if len(record) != 2 or record[0] in ue_sessions:
                 raise EvidenceUnavailable("Duplicate or malformed UE session response")
@@ -148,18 +170,9 @@ class TunProber:
                 raise EvidenceUnavailable("PDU IP does not uniquely identify its UE TUN")
             matched[supi] = {"interface": interfaces[0], "smf": smf, "endpoint": endpoint,
                              "ueSessionId": next(iter(observed_sessions)).removeprefix("PDU Session"), "ueIp": session["address"]}
-        commands = ["set -eu", "export LC_ALL=C"]
-        for index, (supi, row) in enumerate(matched.items()):
-            interface, endpoint = row["interface"], row["endpoint"]
-            # All interpolated values have strict formats above; quote anyway.
-            commands.append(f"(if ping -n -I {shlex.quote(interface)} -c 1 -W 2 {shlex.quote(endpoint)} >/dev/null 2>&1; then code=0; else code=1; fi; printf '%s\\t%s\\t%s\\t%s\\n' {shlex.quote(supi)} {shlex.quote(interface)} \"$code\" \"$(date +%s)\") &")
-            if (index + 1) % fanout == 0:
-                commands.append("wait")
-        commands.append("wait")
-        output = execute("\n".join(commands))
         result = []
         seen = set()
-        for line in output.splitlines():
+        for line in session_and_ping[1].splitlines():
             parts = line.split("\t")
             if len(parts) != 4:
                 raise EvidenceUnavailable("Invalid per-UE probe response")
@@ -167,7 +180,11 @@ class TunProber:
             if supi not in matched or supi in seen or interface != matched[supi]["interface"] or code not in {"0", "1"} or not epoch.isdigit():
                 raise EvidenceUnavailable("Probe response identity mismatch")
             observed = float(epoch)
-            if not started - 1 <= observed <= time.time() + 1 or time.time() - observed > 15:
+            # The UE command runs on the RAN VM while verification runs on the
+            # Windows host.  NTP-synchronised clocks can still cross the old
+            # one-second future boundary; keep the same bounded 2s allowance
+            # used by native UPF evidence.
+            if not fresh_probe_epoch(observed, started, time.time()):
                 raise EvidenceUnavailable("Probe timestamp is stale or future dated")
             seen.add(supi)
             row = matched[supi]

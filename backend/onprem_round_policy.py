@@ -12,7 +12,7 @@ from pathlib import Path
 import sqlite3
 import time
 
-from backend.onprem_ai_policy import validate_decision
+from backend.onprem_ai_policy import InvalidPolicyDecision, lease_identity, snapshot_identity, validate_decision
 from backend.onprem_policy import PolicyBlocked
 from backend.onprem_ue import seconds as iso_seconds
 
@@ -20,6 +20,9 @@ from backend.onprem_ue import seconds as iso_seconds
 PROFILE_ID = "audio-1mbps-embb-v1"
 PROFILE = {"mediaType": "AUDIO", "uplinkMbps": 1, "downlinkMbps": 1,
            "receiverIp": "172.22.61.20", "receiverPort": 5201}
+COMMISSION_SCOPE = {"profileId": PROFILE_ID, "operation": "create_application_policy",
+                    "totalUes": 2, "slice": "embb", "maxPolicies": 1,
+                    "moduleVersion": "0.10.1", "effectAndRollback": True}
 IDENTITY = ("roundId", "generation", "policyRevision", "sequence")
 TERMINAL = {"released", "rejected", "guard_rejected"}
 ACTIVE = {"intent", "create_inflight", "outcome_unknown", "accepted", "installed", "effect_verified",
@@ -191,10 +194,40 @@ class RoundPolicyBridge:
     restoration, callback, and native_release using actual scoped collectors.
     No production provider is supplied here; enabled defaults false.
     """
-    def __init__(self, adapter, inventory, resources, snapshot_reader, *, enabled=False, clock=time.time):
+    def __init__(self, adapter, inventory, resources, snapshot_reader, *, enabled=False, clock=time.time,
+                 commissioning_verifier=None):
         self.adapter, self.resources, self.snapshot_reader = adapter, resources, snapshot_reader
         self.scope = RegisteredPolicyScope(inventory, adapter.journal.path)
         self.enabled, self.clock = enabled, clock
+        # Trusted startup dependency, NOT an HTTP receipt or a self-signed proof.
+        # It must independently resolve an accepted durable commissioning record,
+        # check authenticity/revocation and current runtime identity compatibility.
+        # No production verifier is supplied by this offline bridge.
+        self.commissioning_verifier = commissioning_verifier
+
+    def _commissioned(self, snapshot):
+        if not callable(self.commissioning_verifier):
+            return False
+        try:
+            proof = self.commissioning_verifier(deepcopy(COMMISSION_SCOPE), deepcopy(snapshot))
+            if (not isinstance(proof, dict)
+                    or proof.get("schemaVersion") != "cityverse.policy-commissioning/v1"
+                    or not isinstance(proof.get("scope"), dict)
+                    or proof["scope"] != COMMISSION_SCOPE
+                    or any(type(proof["scope"][key]) is not type(value) for key, value in COMMISSION_SCOPE.items())
+                    or proof.get("status") != "independently_accepted"
+                    or not isinstance(proof.get("proofId"), str) or not proof["proofId"].strip()
+                    or len(proof["proofId"]) > 256):
+                return False
+            now = self.clock()
+            accepted, expires = proof.get("acceptedAt"), proof.get("expiresAt")
+            return (type(accepted) in (int, float) and type(expires) in (int, float)
+                    and math.isfinite(accepted) and math.isfinite(expires)
+                    and accepted <= now < expires)
+        except Exception:
+            # Missing/unknown proof, verifier outage or invalid runtime binding
+            # cannot become a verified candidate. Cleanup remains independent.
+            return False
 
     def records(self, round_id):
         with self.adapter.journal.connect() as db:
@@ -204,7 +237,8 @@ class RoundPolicyBridge:
     def candidates(self, snapshot):
         rows = snapshot.get("perUe", [])
         if (not self.enabled or snapshot.get("allocation", {}).get("total") != 2 or len(rows) != 2
-                or len({row.get("supi") for row in rows}) != 2 or any(row.get("slice") != "embb" for row in rows)):
+                or len({row.get("supi") for row in rows}) != 2 or any(row.get("slice") != "embb" for row in rows)
+                or not self._commissioned(snapshot)):
             return []
         return [{"id": PROFILE_ID + ":" + row["supi"], "operation": "create_application_policy",
                  "profileId": PROFILE_ID, "supi": row["supi"], "verified": True} for row in rows]
@@ -213,13 +247,22 @@ class RoundPolicyBridge:
         candidate = next((c for c in self.candidates(snapshot) if c["supi"] == target_supi), None)
         if candidate is None:
             raise PolicyBlocked("No verified fixed-profile candidate for this allocation")
-        return {"snapshot": {k: snapshot[k] for k in IDENTITY}, "candidateIds": [candidate["id"]],
+        return {"snapshot": snapshot_identity({**snapshot, "capabilities": {**snapshot.get("capabilities", {}),
+                                                                             "aiPolicy": True}}, self.clock()),
+                "candidateIds": [candidate["id"]],
                 "rationale": "Fixed verified AUDIO 1 Mbps profile; one unchanged control UE"}
 
     def _snapshot_guard(self, expected):
         actual = self.snapshot_reader()
         if any(actual.get(k) != expected.get(k) for k in IDENTITY):
             raise PolicyBlocked("Policy decision snapshot was superseded")
+        try:
+            expected_lease = lease_identity(expected)
+            actual_lease = lease_identity(actual)
+        except InvalidPolicyDecision as exc:
+            raise PolicyBlocked("Policy fleet lease identity is invalid") from exc
+        if actual_lease != expected_lease:
+            raise PolicyBlocked("Policy fleet lease cohort was superseded")
         require_fresh(actual.get("observedAt"), self.clock())
         require_fresh(expected.get("observedAt"), self.clock())
 
@@ -279,6 +322,8 @@ class RoundPolicyBridge:
                     "targetPolicyRevision": snapshot["policyRevision"] + 1, "profileId": PROFILE_ID}
         def guard(record):
             self._snapshot_guard(snapshot)
+            if not self._commissioned(snapshot):
+                return False
             if not self.scope.check(snapshot["roundId"], {action_id}):
                 return False
             observed = self.resources.native(binding)

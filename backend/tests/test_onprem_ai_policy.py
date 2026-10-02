@@ -1,4 +1,5 @@
 import json
+from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
@@ -105,7 +106,7 @@ def test_receiver_can_expire_before_the_snapshot_during_generation():
         OpenAIPolicyPlanner(client_for(decision, []), clock=lambda: next(times)).plan(snapshot, candidates)
 
 
-@pytest.mark.parametrize('stage,reason', [('measuring_baseline', 'round_not_completed'),
+@pytest.mark.parametrize('stage,reason', [('measuring_baseline', 'measurements_not_ready'),
                                         ('completed', 'evidence_invalid_or_incomplete')])
 def test_model_performance_is_recomputed_with_historical_provenance(stage, reason):
     snapshot, candidates, decision = facts()
@@ -127,3 +128,23 @@ def test_model_performance_is_recomputed_with_historical_provenance(stage, reaso
     assert result['applied'] is False and result['decision']['candidateIds'] == ['cap1']
     # Input mutation would turn a trusted adapter into an authority escalation.
     assert snapshot['performance']['promotionEligible'] is True
+
+
+def test_decision_binds_immutable_lease_cohort_even_when_revisions_match():
+    snapshot, candidates, _ = facts()
+    row = snapshot["perUe"][0]
+    row.update(slice="embb", generation=1, smContextRef="ctx-1", pfcpSeid="11", dnn="internet",
+               sst=1, sd="000001", upfEpoch="epoch-1")
+    identity = {"supi": row["supi"], "slice": row["slice"], "generation": 1, "podUid": row["podUid"],
+                "ip": row["ueIp"], "sessionId": row["sessionId"], "interface": row["tun"], "upf": row["upf"],
+                **{key: row[key] for key in ("smContextRef", "pfcpSeid", "dnn", "sst", "sd", "upfEpoch")}}
+    snapshot["fleetLease"] = {"generation": 1, "fleetDigest": "a" * 64,
+                              "counts": {"embb": 1, "urllc": 0, "mmtc": 0, "v2x": 0},
+                              "supis": [row["supi"]], "identities": [identity]}
+    from backend.onprem_ai_policy import snapshot_identity
+    decision = {"snapshot": snapshot_identity(snapshot, 101), "candidateIds": ["cap1"], "rationale": "bounded"}
+    validate_decision(decision, snapshot, candidates, now=101)
+    swapped = deepcopy(snapshot)
+    swapped["fleetLease"]["fleetDigest"] = "b" * 64
+    with pytest.raises(InvalidPolicyDecision):
+        validate_decision(decision, swapped, candidates, now=101)

@@ -17,6 +17,13 @@ from backend.local_kubernetes import ALLOWED_CONTEXT, LocalKubernetesRuntime, Re
 from starlette.testclient import TestClient
 
 
+def test_configured_round_coordinator_enables_none_only_subset_wiring():
+    source = Path(onprem_server.__file__).read_text(encoding="utf-8")
+    configured = source[source.index("async def configured_round_coordinator"):
+                        source.index("def load_terminal_recovery_receipt")]
+    assert "resources.subset_leasing_enabled = True" in configured
+
+
 def live_snapshot(event_type: str | None = None, execution_id: str = "") -> dict:
     traffic, edges, throughput = [], [], None
     if event_type:
@@ -244,6 +251,49 @@ def test_runtime_status_does_not_expose_api_key(tmp_path, monkeypatch) -> None:
     assert service.runtime_status()["kubernetes"]["status"] == "ready"
 
 
+def test_kubeadm_detail_does_not_confuse_lifecycle_with_ran_health(tmp_path, monkeypatch) -> None:
+    from datetime import datetime, timezone
+    from backend.onprem_ue import SLICES, blank_status
+    monkeypatch.setenv("CITYVERSE_ONPREM_RUNTIME", "kubeadm")
+    service = onprem_server.OnPremService(onprem_server.LocalState(tmp_path / "state.json"), FakeRuntime())
+    # Test-only projection fixture; it is not native commissioning evidence.
+    def observed(stage, age=0, errors=None):
+        at = datetime.fromtimestamp(time.time() - age, timezone.utc).isoformat()
+        row = {"source": "native-ngap-sctp/v2", "available": True, "ngapAssociated": True,
+               "gnbIncarnation": {"fixture": True}, "amfIncarnation": {"fixture": True},
+               "peer": {"ngSetupState": "CONNECTED"}, "observedAt": at}
+        sample = blank_status()
+        sample.update({"status": stage, "errors": errors or [], "ranHealth": {"source": "native-ngap-sctp/v2",
+                       "connected": True, "slices": {name: dict(row) for name in SLICES}}})
+        return sample
+    def project(sample):
+        monkeypatch.setattr(onprem_server.ue_controller, "status", lambda: sample)
+        direct = service.runtime_status(observed=sample)
+        snapshot = asyncio.run(service.snapshot())
+        assert snapshot["free5gc"]["error"] == direct["free5gc"]["detail"]
+        assert snapshot["free5gc"]["status"] == direct["free5gc"]["status"]
+        assert snapshot["runtime"] == direct["kubernetes"]
+        assert snapshot["free5gc"]["connected"] is (direct["status"] == "ready")
+        return direct
+    for stage in ("verifying_traffic", "verifying_sessions", "verification_unavailable"):
+        result = project(observed(stage))
+        assert result["free5gc"]["detail"] == ""
+        assert result["free5gc"]["status"] == stage
+        assert result["kubernetes"]["status"] == stage
+        assert result["status"] == "degraded"  # No green promotion from positive RAN alone.
+    result = project(observed("verifying_traffic", errors=["Receiver evidence unavailable"]))
+    assert result["free5gc"]["detail"] == "Receiver evidence unavailable"
+    assert result["kubernetes"]["detail"] == "Receiver evidence unavailable"
+    for age in (16, -2):
+        result = project(observed("established", age=age))
+        assert result["free5gc"]["detail"] == "Current NGAP/SCTP peer proof unavailable"
+        assert result["free5gc"]["status"] == "verification_unavailable"
+        assert result["status"] == "degraded"
+    missing = blank_status(); missing["status"] = "verifying_traffic"
+    result = project(missing)
+    assert result["free5gc"]["detail"] == "Current NGAP/SCTP peer proof unavailable"
+
+
 def test_destination_throughput_parser_normalizes_units() -> None:
     parse = LocalKubernetesRuntime._throughput
     assert parse("998 Kbits/sec") == 0.998
@@ -395,3 +445,59 @@ def test_browser_preflight_accepts_actual_frontend_headers() -> None:
             allowed = response.headers["access-control-allow-headers"].lower()
             assert "x-cityverse-session-id" in allowed
             assert "x-session-id" in allowed
+
+
+def test_ue_post_blocks_residual_generation_zero_without_request(monkeypatch) -> None:
+    class ResidualController:
+        def __init__(self):
+            self.requests = []
+
+        def mutation_blocker(self, counts):
+            assert counts == {"embb": 0, "urllc": 0, "mmtc": 0, "v2x": 0}
+            return "Current UE generation requires operator reconciliation before resize or retirement"
+
+        async def request(self, counts):
+            self.requests.append(counts)
+            raise AssertionError("residual generation must not be mutated")
+
+    controller = ResidualController()
+    monkeypatch.setattr(onprem_server, "ue_controller", controller)
+    monkeypatch.setattr(onprem_server, "maintenance_blocked", lambda: False)
+    monkeypatch.setattr(onprem_server, "application_shutting_down", False)
+    monkeypatch.setattr(onprem_server.round_ledger, "current", lambda: {"roundId": None, "stage": "idle"})
+    client = TestClient(onprem_server.app)
+    response = client.post("/api/onprem/ue", json={"embb": 0, "urllc": 0, "mmtc": 0, "v2x": 0})
+    client.close()
+    assert response.status_code == 409
+    assert response.json()["error"] == "UE_GENERATION_RECONCILIATION_REQUIRED"
+    assert controller.requests == []
+
+
+def test_ue_post_allows_healthy_explicit_zero(monkeypatch) -> None:
+    class HealthyController:
+        def __init__(self):
+            self.requests = []
+
+        def mutation_blocker(self, counts):
+            return None
+
+        async def request(self, counts):
+            self.requests.append(counts)
+            return {"generation": 187, "status": "requested", "requested": 0}
+
+    async def broadcast(_message):
+        return None
+
+    controller = HealthyController()
+    monkeypatch.setattr(onprem_server, "ue_controller", controller)
+    monkeypatch.setattr(onprem_server, "maintenance_blocked", lambda: False)
+    monkeypatch.setattr(onprem_server, "application_shutting_down", False)
+    monkeypatch.setattr(onprem_server.round_ledger, "current", lambda: {"roundId": None, "stage": "idle"})
+    monkeypatch.setattr(onprem_server.service, "broadcast", broadcast)
+    zero = {"embb": 0, "urllc": 0, "mmtc": 0, "v2x": 0}
+    client = TestClient(onprem_server.app)
+    response = client.post("/api/onprem/ue", json=zero)
+    client.close()
+    assert response.status_code == 202
+    assert response.json()["generation"] == 187
+    assert controller.requests == [zero]

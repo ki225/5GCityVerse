@@ -10,6 +10,7 @@ from collections import Counter
 from datetime import datetime, timezone
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
 import sqlite3
@@ -93,6 +94,20 @@ def blank_status(generation: int = 0, counts: dict[str, int] | None = None) -> d
             "credentialModel": "shared-per-immutable-250-SUPI-group"}
 
 
+def ran_connected(status, now=None):
+    """RAN connectivity is independent of a clean/stopped zero-UE lifecycle."""
+    now=time.time() if now is None else now
+    health=status.get('ranHealth',{})
+    try:
+        return (health.get('source')=='native-ngap-sctp/v2' and health.get('connected') is True
+                and set(health.get('slices',{}))==set(SLICES)
+                and all(row.get('available') is True and row.get('ngapAssociated') is True
+                        and row.get('source')=='native-ngap-sctp/v2'
+                        and row.get('gnbIncarnation') and row.get('amfIncarnation') and row.get('peer',{}).get('ngSetupState')=='CONNECTED'
+                        and -1<=now-seconds(row.get('observedAt'))<=15 for row in health['slices'].values()))
+    except (ValueError,TypeError,KeyError):return False
+
+
 class GenerationStore:
     """SQLite transactions serialize intent writers across server processes."""
     def __init__(self, path: Path):
@@ -100,6 +115,14 @@ class GenerationStore:
         path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
             db.execute("CREATE TABLE IF NOT EXISTS generations (id INTEGER PRIMARY KEY AUTOINCREMENT, desired TEXT NOT NULL, allocation TEXT NOT NULL, created REAL NOT NULL, status TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS ue_reconciliation_watchdogs (generation_id INTEGER PRIMARY KEY, last_established REAL NOT NULL)")
+            legacy = db.execute("SELECT g.id,g.desired,g.created,g.status FROM generations g LEFT JOIN ue_reconciliation_watchdogs w ON w.generation_id=g.id WHERE w.generation_id IS NULL AND g.id=(SELECT MAX(id) FROM generations)").fetchone()
+            if legacy:
+                result = json.loads(legacy[3])
+                if result.get("generation") == legacy[0]:
+                    # Migration retains an original historical observation, not
+                    # restart time. It does not make public evidence fresh.
+                    self._checkpoint(db, result, legacy[1], legacy[2], historical=True)
 
     def connect(self):
         return sqlite3.connect(self.path, timeout=30)
@@ -109,11 +132,12 @@ class GenerationStore:
         if row is None:
             return None
         return {"generation": row[0], "desired": json.loads(row[1]), "allocation": json.loads(row[2]),
-                "created": row[3], "result": json.loads(row[4])}
+                "created": row[3], "result": json.loads(row[4]),
+                "lastEstablishedAt": row[5] if len(row) > 5 else None}
 
     def current(self):
         with self.connect() as db:
-            return self.decode(db.execute("SELECT * FROM generations ORDER BY id DESC LIMIT 1").fetchone())
+            return self.decode(db.execute("SELECT g.*, w.last_established FROM generations g LEFT JOIN ue_reconciliation_watchdogs w ON w.generation_id=g.id ORDER BY g.id DESC LIMIT 1").fetchone())
 
     def history_allocations(self) -> set[str]:
         with self.connect() as db:
@@ -135,8 +159,29 @@ class GenerationStore:
     def save(self, result):
         with self.connect() as db:
             # An old reconciliation must never overwrite the active generation.
-            db.execute("UPDATE generations SET status=? WHERE id=? AND id=(SELECT MAX(id) FROM generations)",
-                       (json.dumps(result), result["generation"]))
+            updated = db.execute("UPDATE generations SET status=? WHERE id=? AND id=(SELECT MAX(id) FROM generations)",
+                                 (json.dumps(result), result["generation"]))
+            if not updated.rowcount:
+                return
+            desired, created = db.execute("SELECT desired, created FROM generations WHERE id=?", (result["generation"],)).fetchone()
+            self._checkpoint(db, result, desired, created)
+
+    @staticmethod
+    def _checkpoint(db, result, desired, created, *, historical=False):
+        requested = sum(json.loads(desired).values())
+        try:
+            observed = seconds(result.get("observedAt"))
+        except (ValueError, TypeError, OverflowError):
+            return
+        # This is private watchdog state, never fresh public network evidence.
+        age = time.time() - observed
+        if (result.get("status") == "established" and requested > 0
+                and created <= observed and age >= 0 and (historical or age <= 15)
+                and all(type(result.get(key)) is int and result[key] == requested
+                        for key in ("requested", "allocated", "registered", "pduEstablished", "trafficVerified"))
+                and type(result.get("failed")) is int and result["failed"] == 0):
+            db.execute("INSERT INTO ue_reconciliation_watchdogs(generation_id,last_established) VALUES (?,?) ON CONFLICT(generation_id) DO UPDATE SET last_established=MAX(last_established,excluded.last_established)",
+                       (result["generation"], observed))
 
 
 class EvidenceUnavailable(RuntimeError):
@@ -181,14 +226,19 @@ class EvidenceVerifier:
     def reset(self):
         self._since = self._last = None
 
-    def fresh(self, observed: Any, now: float, created: float):
+    def fresh(self, observed: Any, now: float, created: float, *, future_skew: float = 1):
         value = seconds(observed)
-        return created <= value <= now + 1 and now - value <= self.max_age
+        return created <= value <= now + future_skew and now - value <= self.max_age
 
     def evaluate(self, generation: dict, evidence: dict, now: float | None = None):
         now = time.time() if now is None else now
         result = blank_status(generation["generation"], generation["desired"])
+        # Retain original native source times/identities for UI and AI. Zero UE
+        # cleanup can still be verified while transport health is unavailable.
         try:
+            result['ranHealth']={'source':'native-ngap-sctp/v2','connected':True,
+                                 'slices':json.loads(json.dumps(evidence.get('gnb',{})))}
+            result['ranHealth']['connected']=bool(ran_connected(result,now))
             if evidence.get("generation") != generation["generation"]:
                 raise EvidenceUnavailable("Evidence belongs to another generation")
             if not self.fresh(evidence.get("observedAt"), now, generation["created"]):
@@ -196,8 +246,14 @@ class EvidenceVerifier:
             if result["requested"] == 0 and evidence.get("sources", {}).get("smf", {}).get("inventoryComplete") is False:
                 raise EvidenceUnavailable("SMF exposes no complete context inventory; zero-session completion cannot be verified")
             for name in SOURCES:
+                if name == "traffic" and result["requested"] == 0:
+                    # A release-only snapshot deliberately does not run a UE
+                    # traffic probe once no bearer should exist.
+                    continue
                 source = evidence.get("sources", {}).get(name, {})
-                if source.get("available") is not True or not source.get("source") or not self.fresh(source.get("observedAt"), now, generation["created"]):
+                if source.get("available") is not True or not source.get("source") or not self.fresh(
+                        source.get("observedAt"), now, generation["created"],
+                        future_skew=5 if name in {"ue", "upf", "traffic"} else 1):
                     raise EvidenceUnavailable(f"{name} identity evidence is unavailable or stale")
                 result["evidenceSources"].append(source["source"])
             rows = evidence.get("ues")
@@ -259,7 +315,9 @@ class EvidenceVerifier:
                                and type(probe.get("received")) is int and type(probe.get("transmitted")) is int
                                and probe["received"] >= 1
                                and probe.get("transmitted", 0) >= probe.get("received", 0)
-                               and all(self.fresh(item.get("observedAt"), now, generation["created"]) for item in (ue, upf, probe)))
+                               and self.fresh(ue.get("observedAt"), now, generation["created"], future_skew=5)
+                               and self.fresh(upf.get("observedAt"), now, generation["created"], future_skew=5)
+                               and self.fresh(probe.get("observedAt"), now, generation["created"], future_skew=5))
                 counts["trafficVerified"] += int(traffic)
                 nas = row.get('nas', {})
                 nas_valid = (isinstance(nas, dict) and unique
@@ -392,10 +450,31 @@ class UEController:
 
     async def request(self, counts):
         async with self._lock:
+            blocker = self.mutation_blocker(counts)
+            if blocker:
+                # All callers, including internal round/runtime adapters, must
+                # obey the same residual-generation quarantine as the HTTP
+                # route.  Do not let a new durable generation hide the failed
+                # one before a separately authorized operator reconciliation.
+                raise EvidenceUnavailable(blocker)
             current, changed = self.store.request(counts)
             if changed:
                 self.verifier.reset()
             return current["result"]
+
+    def mutation_blocker(self, counts):
+        """Return a fixed fail-closed reason for unsafe generation changes."""
+        current = self.store.current()
+        if current is None or current.get("desired") == counts:
+            return None
+        status = self.status()
+        rows = status.get("perUe", [])
+        if (status.get("generation") != current.get("generation")
+                or status.get("status") not in {"established", "stopped"}
+                or status.get("errors")
+                or any(row.get("generation") != current.get("generation") for row in rows)):
+            return "Current UE generation requires operator reconciliation before resize or retirement"
+        return None
 
     async def reconcile(self):
         async with self._lock:
@@ -415,7 +494,12 @@ class UEController:
                 # Zero is a persistent stop intent, not an expiring launch.
                 # Its old-generation Pods must continue through ordinary guarded
                 # retirement; cleanup(current_generation) cannot find those Pods.
-                if self.driver is not None and sum(current["desired"].values()) > 0 and time.time() - current["created"] > self.timeout and current["result"].get("status") not in {"established", "stopped"}:
+                timeout_anchor = current["created"]
+                last_established = current.get("lastEstablishedAt")
+                if (type(last_established) in (int, float) and math.isfinite(last_established)
+                        and timeout_anchor <= last_established <= time.time()):
+                    timeout_anchor = last_established
+                if self.driver is not None and sum(current["desired"].values()) > 0 and time.time() - timeout_anchor > self.timeout and current["result"].get("status") not in {"established", "stopped"}:
                     try:
                         evidence = await asyncio.to_thread(getattr(self.adapter, 'observe_release', self.adapter.observe), current["generation"])
                     except Exception:

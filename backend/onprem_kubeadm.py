@@ -85,6 +85,7 @@ class KubeadmDriver:
         self.terminal_authorizer = terminal_authorizer
         self.last_launch = 0.0
         self._deregistered_pod_uids = {}
+        self._quiescent_pod_uids = {}
         self._deregister_attempts = {}
         self._retirement_cursor = 0
 
@@ -191,8 +192,12 @@ class KubeadmDriver:
         return manifest
 
     def retirement_required(self, generation):
-        if not sum(generation['desired'].values()): return True
         pods = self.kubectl('get', 'pods', '-l', LABEL, '-o', 'json').get('items', [])
+        if not sum(generation['desired'].values()):
+            # A zero intent needs release-only evidence while old Pods remain.
+            # Once they are gone, resume full RAN observation so first-run
+            # bootstrap can verify gNB association before creating a new UE.
+            return bool(pods)
         return any(pod['metadata']['labels'].get('cityverse.io/generation') != str(generation['generation']) for pod in pods)
 
     def reconcile(self, generation: dict, evidence: dict):
@@ -201,7 +206,11 @@ class KubeadmDriver:
             raise EvidenceUnavailable("Fresh generation evidence is required before Kubernetes mutations")
         for name in ("ue", "amf", "smf", "upf"):
             source = evidence.get("sources", {}).get(name, {})
-            if source.get("available") is not True or not -1 <= now - seconds(source.get("observedAt")) <= 15:
+            # UPF and UE probe evidence is sampled on separate VMs. Match the
+            # collector's bounded five-second cross-host skew allowance;
+            # AMF/SMF receipt timestamps originate on this host.
+            future_skew = 5 if name in {"ue", "upf"} else 1
+            if source.get("available") is not True or not -future_skew <= now - seconds(source.get("observedAt")) <= 15:
                 raise EvidenceUnavailable(f"{name} source is required before Kubernetes mutations")
         # An explicit namespace opt-in prevents a context alias pointing at EKS.
         namespace = self.kubectl("get", "namespace", self.namespace, "-o", "json")
@@ -353,22 +362,37 @@ class KubeadmDriver:
             raise EvidenceUnavailable('Waiting for native post-deregistration source observations')
         now = time.time()
         if any(evidence.get('sources', {}).get(source, {}).get('available') is not True
-               or not -1 <= now - seconds(evidence.get('sources', {}).get(source, {}).get('observedAt')) <= 15
+               or not -(5 if source == 'upf' else 1) <= now - seconds(evidence.get('sources', {}).get(source, {}).get('observedAt')) <= 15
                for source in ('amf', 'smf', 'upf')):
             raise EvidenceUnavailable('Waiting for fresh native AMF/SMF/UPF release evidence')
         # nr-cli ACK only means the command was queued. UERANSIM can cancel
         # deregistration while authenticating and later register again. MM-NULL
         # is the actual disabled NAS state; RM-REGISTERED may remain stale.
         if fresh.get('status', {}).get('phase') == 'Running':
+            quiescent_at = self._quiescent_pod_uids.get(uid)
+            if quiescent_at is None:
+                states = self.ue_states(name, supis)
+                if not all(self.ue_quiescent(state) for state in states.values()):
+                    raise EvidenceUnavailable('Waiting for actual UE MM-NULL quiescence; command ACK is not shutdown proof')
+                # Recollect AMF/SMF/UPF after this observation.  Reusing the
+                # pre-quiescence snapshot can expire during a slow kubectl exec
+                # and cannot prove that release followed MM-NULL.
+                self._quiescent_pod_uids[uid] = time.time()
+                return
+            if any(seconds(evidence['sources'][source]['observedAt']) <= quiescent_at
+                   for source in ('amf', 'smf', 'upf')):
+                raise EvidenceUnavailable('Waiting for post-quiescence native release evidence')
+            # Quiescence is not sticky: UERANSIM may re-register after the
+            # earlier MM-NULL observation.  Never delete from cached proof.
             states = self.ue_states(name, supis)
             if not all(self.ue_quiescent(state) for state in states.values()):
-                raise EvidenceUnavailable('Waiting for actual UE MM-NULL quiescence; command ACK is not shutdown proof')
+                self._quiescent_pod_uids.pop(uid, None)
+                raise EvidenceUnavailable('UE re-registered after quiescence; normal deregistration retry required')
             current = self.kubectl('get', 'pod', name, '-o', 'json').get('metadata', {})
             if current.get('uid') != uid or current.get('annotations', {}).get('cityverse.io/supis') != fresh['metadata'].get('annotations', {}).get('cityverse.io/supis'):
                 raise EvidenceUnavailable('UE Pod changed during quiescence observation')
-            if any(time.time() - seconds(evidence['sources'][source]['observedAt']) > 15 for source in ('amf', 'smf', 'upf')):
-                raise EvidenceUnavailable('Native release evidence expired during UE quiescence observation')
         self.delete_owned_pod(fresh)
+        self._quiescent_pod_uids.pop(uid, None)
 
     def _retire_cohort(self, pods: list, evidence: dict, *, maximum_generation: int, watchdog_ack_only=False):
         """Advance up to four independent Pods, retaining ordinary delete grace.
@@ -414,7 +438,7 @@ class KubeadmDriver:
             try:
                 try:
                     fresh_sources = all(evidence.get('sources', {}).get(source, {}).get('available') is True
-                        and -1 <= now - seconds(evidence['sources'][source].get('observedAt')) <= 15
+                        and -(5 if source in {'ue', 'upf'} else 1) <= now - seconds(evidence['sources'][source].get('observedAt')) <= 15
                         for source in ('ue', 'amf', 'smf', 'upf'))
                 except (TypeError, ValueError):
                     fresh_sources = False
