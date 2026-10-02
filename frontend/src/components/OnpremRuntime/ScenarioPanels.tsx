@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { useLocale } from '../../i18n'
-import { admissionLimit, allocationAdmitted, diagnosticFields, parseScenarioAllocation, roundIsReleased, SCENARIO_EVENTS, strategyAvailable, validWorkload, validCapacityPerformance, type ScenarioEvent, type ScenarioStrategy, type ScenarioSnapshot } from '../../services/onpremScenarios'
+import { admissionLimit, allocationAdmitted, diagnosticFields, parseScenarioAllocation, roundIsReleased, SCENARIO_EVENTS, strategyAvailable, validWorkload, validCapacityPerformance, verifiedReceiverMeasurements, type ScenarioEvent, type ScenarioStrategy, type ScenarioSnapshot } from '../../services/onpremScenarios'
 import { useOnpremScenario, type ScenarioAdapter } from './ScenarioContext'
 
 type EventDefinition = { type: ScenarioEvent; label: string; icon: string; slice: string; whyZh: string; whyEn: string }
@@ -44,13 +44,14 @@ export function OnpremScenarioConsole({ events }: { events: EventDefinition[] })
         <p className="mt-1 text-xs text-blue-900">{text('一般市民與事件 UE 不重複計算。每人對應一個真實軟體 UE；不是人口倍率。', 'Citizens and event UEs are disjoint. One person is one actual software UE, not a population multiplier.')}</p>
         <label className="mt-3 block text-sm font-bold" htmlFor="scenario-baseline-ues">{text('一般市民 UE', 'Baseline citizen UEs')}</label>
         <input id="scenario-baseline-ues" type="number" min="0" max="50" step="1" required value={view.baseline} disabled={locked} onChange={(e) => setBaseline(e.target.value)} className={inputStyle} aria-describedby="scenario-budget" />
-        <p id="scenario-budget" role="status" className={`mt-3 text-sm font-bold ${displayedAllocation ? 'text-blue-900' : 'text-red-700'}`}>{displayedAllocation ? text(`已配置 ${displayedAllocation.total} / 50；剩餘 ${50 - displayedAllocation.total}`, `Allocated ${displayedAllocation.total} / 50; remaining ${50 - displayedAllocation.total}`) : text('請輸入 0–50 的整數，市民與事件總和不得超過 50。', 'Use integers 0–50; citizens plus events must total at most 50.')}</p>
+        <p id="scenario-budget" role="status" className={`mt-3 text-sm font-bold ${displayedAllocation ? 'text-blue-900' : 'text-red-700'}`}>{displayedAllocation ? text(`本輪要求參與者 ${displayedAllocation.total} / 50`, `Requested round participants ${displayedAllocation.total} / 50`) : text('請輸入 0–50 的整數，市民與事件總和不得超過 50。', 'Use integers 0–50; citizens plus events must total at most 50.')}</p>
+        <p className="mt-1 text-xs text-amber-900">{text('「不新增策略」可依切片選取健康常駐 fleet 的子集合。固定／AI 策略仍受能力旗標限制，且要求必須符合已 commissioned 的範圍；停用時不代表可操作。', 'No additional policy may select a per-slice subset of the healthy persistent fleet. Static and AI remain capability-gated and must match the commissioned scope; disabled capabilities are not operational.')}</p>
         <p className="text-xs text-amber-900">{text('本次准入上限', 'Current admission limit')}: {admitted ?? '—'} UE · {text('50 是應用額度，不代表已驗證容量。', '50 is the application budget, not verified capacity.')}</p>
       </section>
       <fieldset disabled={locked} className="space-y-3">
         <legend className="mb-2 text-sm font-bold">{text('選擇模擬事件', 'Choose simulation events')}</legend>
         {events.map((event) => <section key={event.type} className={`rounded-xl border bg-white p-3 ${view.included[event.type] ? 'border-blue-300' : 'border-slate-200'}`}>
-          <label className="flex items-center gap-3 font-bold text-slate-800"><span className="text-2xl" aria-hidden="true">{event.icon}</span><span className="flex-1">{locale === 'zh-TW' ? eventTitles[event.type] : event.label}<small className="block text-xs text-blue-700">{event.slice}</small></span><input type="checkbox" checked={view.included[event.type]} onChange={(e) => setIncluded((current) => ({ ...current, [event.type]: e.target.checked }))} aria-label={`Include ${event.label}`} /></label>
+          <label className="flex items-center gap-3 font-bold text-slate-800"><span className="text-2xl" aria-hidden="true">{event.icon}</span><span className="flex-1">{locale === 'zh-TW' ? eventTitles[event.type] : event.label}<small className="block text-xs text-blue-700">{event.slice}</small></span><input data-testid={`scenario-include-${event.type}`} type="checkbox" checked={view.included[event.type]} onChange={(e) => setIncluded((current) => ({ ...current, [event.type]: e.target.checked }))} aria-label={`Include ${event.label}`} /></label>
           <p className="mt-2 text-xs leading-relaxed text-slate-600">{text(event.whyZh, event.whyEn)}</p>
           <label htmlFor={`scenario-ues-${event.type}`} className="mt-2 block text-xs font-semibold">{text('此事件實際 UE 數', 'Actual UEs for this event')}</label>
           <input id={`scenario-ues-${event.type}`} type="number" min="0" max="50" step="1" required disabled={!view.included[event.type]} value={view.draft[event.type]} onChange={(e) => setDraft((current) => ({ ...current, [event.type]: e.target.value }))} className={inputStyle} />
@@ -63,7 +64,7 @@ export function OnpremScenarioConsole({ events }: { events: EventDefinition[] })
         <p className="mt-2 text-xs text-slate-600">{text('不新增策略仍保留既有四切片與 UPF。固定／AI 策略只允許通過真實驗證的官方 PCF／SMF 操作。', 'No additional policy retains the four deployed slices and UPFs. Static/AI use only verified official PCF/SMF operations.')}</p>
         {!available && <p role="status" className="mt-2 text-xs text-amber-900">{adapter.snapshot?.capabilities.reason || text('等待後端能力驗證；不會降級為模擬 QoS。', 'Awaiting backend capability proof; simulated QoS is not a fallback.')}</p>}
       </fieldset>
-      <button type="submit" disabled={!canSubmit} className="min-h-11 w-full rounded-xl bg-blue-700 px-4 py-3 font-bold text-white enabled:hover:bg-blue-800 disabled:opacity-50">{adapter.pending ? text('提交中…', 'Submitting…') : text('送出真實 UE 情境', 'Submit actual UE scenarios')}</button>
+      <button data-testid="scenario-submit" type="submit" disabled={!canSubmit} className="min-h-11 w-full rounded-xl bg-blue-700 px-4 py-3 font-bold text-white enabled:hover:bg-blue-800 disabled:opacity-50">{adapter.pending ? text('提交中…', 'Submitting…') : text('送出真實 UE 情境', 'Submit actual UE scenarios')}</button>
     </form>
     <OnpremRoundEvidence adapter={adapter} />
   </div>
@@ -92,7 +93,9 @@ export function OnpremRoundOutcome({ snapshot: s }: { snapshot: ScenarioSnapshot
     <p data-testid="onprem-capacity-verdict" data-performance-status={performance?.status ?? 'unavailable'}
       className={`mt-1 text-xs ${performance?.status === 'failed' ? 'text-red-800' : 'text-slate-700'}`}>
       {text('流量品質（本輪歷史量測）', 'Traffic quality (historical round measurements)')}: {performance?.status === 'passed'
-        ? text('達標', 'Criteria met') : performance?.status === 'failed' ? text('未達標', 'Criteria not met') : text('尚未驗證', 'Not verified')}
+        ? text('達標', 'Criteria met') : performance?.status === 'failed' ? text('未達標', 'Criteria not met')
+          : performance?.status === 'unavailable' && ['measurements_not_ready', 'round_not_completed'].includes(performance.reason)
+            ? text('等待完整量測', 'Waiting for complete measurements') : text('量測證據不可用', 'Measurement evidence unavailable')}
       {performance?.status === 'failed' && ` · ${performance.failedFlowCount} / ${performance.flowCount} ${text('資料流未達標', 'flows below criteria')}`}
     </p>
     <p className="mt-1 text-xs">{text('流程通過不代表流量品質達標；此判定不代表目前網路狀態、容量認證或 QoS 政策效果。', 'Execution passing does not imply traffic quality passed; this is not current network state, capacity certification or a QoS policy effect.')}</p>
@@ -105,11 +108,16 @@ export function OnpremRoundEvidence({ adapter }: { adapter: ScenarioAdapter }) {
   const s = adapter.snapshot
   const cap = s?.capabilities
   const limit = admissionLimit(cap)
+  const visibleMeasurements = adapter.fresh ? verifiedReceiverMeasurements(s, adapter.now) : []
+  const trafficVisible = visibleMeasurements.some((row) => (row.receivedUplinkMbps ?? 0) > 0 || (row.receivedDownlinkMbps ?? 0) > 0)
   const running = s && !roundIsReleased(s) && !['failed', 'verification_unavailable', 'blocked', 'results_ready'].includes(s.stage)
   return <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-4" aria-label="Actual on-prem round evidence"
     data-testid="onprem-round-evidence" data-round-id={s?.roundId ?? ''} data-sequence={s?.sequence ?? ''}
     data-generation={s?.generation ?? ''} data-policy-revision={s?.policyRevision ?? ''} data-stage={s?.stage ?? ''}
-    data-fresh={String(adapter.fresh)} data-observed-at={s?.observedAt ?? ''}>
+    data-fresh={String(adapter.fresh)} data-observed-at={s?.observedAt ?? ''}
+    data-allocated={s?.counts.allocated ?? ''} data-registered={s?.counts.registered ?? ''}
+    data-pdu-established={s?.counts.pduEstablished ?? ''} data-traffic-verified={s?.counts.trafficVerified ?? ''}
+    data-visible-measurements={visibleMeasurements.length} data-traffic-visible={String(trafficVisible)}>
     <div role="status" className="flex items-center gap-2"><span aria-hidden="true" className={`h-2.5 w-2.5 rounded-full ${running && adapter.fresh ? 'motion-safe:animate-pulse bg-amber-500' : 'bg-slate-400'}`} /><h3 className="font-bold">{s?.stage ?? 'verification_unavailable'}</h3></div>
     <OnpremRoundOutcome snapshot={s} />
     <p className="break-all text-xs text-slate-600">{s?.roundId ?? '—'} · generation {s?.generation ?? '—'} · policy {s?.policyRevision ?? '—'} · snapshot {s?.sequence ?? '—'}</p>
@@ -123,14 +131,14 @@ export function OnpremRoundEvidence({ adapter }: { adapter: ScenarioAdapter }) {
     {!adapter.fresh && <p className="text-sm text-amber-900">{text('沒有新鮮量測：不顯示流量動畫。', 'No fresh observations: traffic animation is off.')}</p>}
     {adapter.error && <p role="alert" className="break-words text-sm text-red-800">{adapter.error}</p>}
     {adapter.uncertain && <p role="alert" className="text-sm text-amber-900">{text('提交結果未知，禁止重複送出；需後端核對原請求。', 'Submission outcome unknown; do not resubmit. Backend reconciliation is required.')}</p>}
-    <dl className="grid grid-cols-2 gap-2 text-sm">{(['allocated', 'registered', 'pduEstablished', 'trafficVerified'] as const).map((key) => <div key={key} className="rounded-lg bg-slate-50 p-2"><dt className="text-xs text-slate-600">{key}</dt><dd className="font-mono font-bold">{adapter.fresh ? s?.counts[key] ?? '—' : '—'}</dd></div>)}</dl>
+    <dl className="grid grid-cols-2 gap-2 text-sm">{(['allocated', 'registered', 'pduEstablished', 'trafficVerified'] as const).map((key) => <div key={key} className="rounded-lg bg-slate-50 p-2"><dt className="text-xs text-slate-600">{key}</dt><dd data-testid={`onprem-count-${key}`} className="font-mono font-bold">{adapter.fresh ? s?.counts[key] ?? '—' : '—'}</dd></div>)}</dl>
     <p className="text-xs">{text('執行結果', 'Execution outcome')}: {s?.executionOutcome ?? '—'} · {text('清理', 'Cleanup')}: {s?.cleanupStatus ?? 'unknown'}</p>
     <p className="text-xs text-slate-600">{text('結果可用不代表清理完成。此輪已知資源釋放不等於 SMF 全域零 session。', 'Results ready does not mean cleanup complete. Known-round release is not proof of global SMF zero.')}</p>
     {s && s.errors.length > 0 && <section aria-label="Round diagnostic history" className="space-y-1">
       <h4 className="text-xs font-semibold text-slate-600">{text('本輪診斷紀錄（非即時狀態）', 'Round diagnostic history (not live status)')}</h4>
       {s.errors.map((error, index) => <p key={index} className="break-words text-xs text-amber-900">{error}</p>)}
     </section>}
-    {s?.roundId && !roundIsReleased(s) && <button type="button" onClick={() => void adapter.cancel()} disabled={adapter.pending || (adapter.uncertain && !adapter.canCancel) || (s.stage === 'cleaning' && s.cleanupStatus !== 'blocked')} className="min-h-11 rounded-lg border border-amber-400 px-4 text-sm font-bold text-amber-950 disabled:opacity-50">{s.stage === 'cleaning' ? (s.cleanupStatus === 'blocked' ? text('重試此輪清理', 'Retry cleanup') : text('正常清理中…', 'Normal cleanup in progress…')) : text('停止並清理此輪', 'Stop and clean this round')}</button>}
+    {s?.roundId && !roundIsReleased(s) && <button data-testid="scenario-cleanup" type="button" onClick={() => void adapter.cancel()} disabled={adapter.pending || (adapter.uncertain && !adapter.canCancel) || (s.stage === 'cleaning' && s.cleanupStatus !== 'blocked')} className="min-h-11 rounded-lg border border-amber-400 px-4 text-sm font-bold text-amber-950 disabled:opacity-50">{s.stage === 'cleaning' ? (s.cleanupStatus === 'blocked' ? text('重試此輪清理', 'Retry cleanup') : text('正常清理中…', 'Normal cleanup in progress…')) : text('停止並清理此輪', 'Stop and clean this round')}</button>}
   </section>
 }
 

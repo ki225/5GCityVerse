@@ -79,7 +79,12 @@ function OnpremLearningTopology({ adapter }: { adapter: ScenarioAdapter }) {
       latencyMs: null, packetLossPercent: null, evidenceCount: rows.length }]
   })) as Record<ScenarioGroup, CombinedFlow>
   const activeTypes = new Set<CityEventType>(ENDPOINTS.flatMap((endpoint) => endpoint.id !== 'baseline' && (adapter.snapshot?.allocation.events[endpoint.id] ?? 0) > 0 ? [endpoint.id] : []))
-  return <section className="flex min-h-0 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm" aria-labelledby="learning-topology-title">
+  return <section className="flex min-h-0 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm" aria-labelledby="learning-topology-title"
+    data-testid="onprem-native-topology" data-round-id={adapter.snapshot?.roundId ?? ''}
+    data-generation={adapter.snapshot?.generation ?? ''} data-sequence={adapter.snapshot?.sequence ?? ''}
+    data-policy-revision={adapter.snapshot?.policyRevision ?? ''} data-stage={adapter.snapshot?.stage ?? ''}
+    data-observed-at={adapter.snapshot?.observedAt ?? ''} data-fresh={String(adapter.fresh)}
+    data-selected-scenario={selected} data-selected-receiver-rows={endpointFlows[selected].evidenceCount}>
     <header className="border-b border-slate-200 bg-blue-50 px-4 py-4"><p className="text-xs font-bold text-blue-700">City Network Map · On-prem</p><h2 id="learning-topology-title" className="mt-1 text-lg font-black">{text('情境需求 → gNB → 5GC → Data Network', 'Scenario demand → gNB → 5GC → Data Network')}</h2><p className="mt-2 text-xs text-slate-600">{text('四切片／四 UPF。流動僅代表已確認 receiver 流量，不代表每顆封包時間。', 'Four slices / four UPFs. Motion represents verified receiver activity, not individual packet timing.')}</p></header>
     <div className="min-h-0 flex-1 overflow-auto p-3"><div className="min-w-[720px]">
       <NetworkDomainMap activeTypes={activeTypes} endpointFlows={endpointFlows} runningPods={{}} metrics={null} connected={measurements.length > 0} selectedNf={selectedNf} onSelect={setSelectedNf} measured={measurements.length > 0} nativeMode selectedScenario={selected} onSelectScenario={setSelected} />
@@ -237,7 +242,7 @@ export function NetworkDomainMap({ activeTypes, endpointFlows, runningPods, metr
       <div className={`absolute bottom-3 left-[18%] z-20 rounded-lg border bg-white/95 px-3 py-2 shadow-lg backdrop-blur ${trafficVisible ? 'border-emerald-300 ring-2 ring-emerald-100' : 'border-blue-100'}`}>
         <div className="flex items-center gap-3 text-[8px]" data-testid="scenario-traffic-metrics"><b className="text-blue-700">{text(activeEndpoint.zh, activeEndpoint.en)} · {activeEndpoint.slice}</b>{trafficVisible && <span className="flex items-center gap-1 font-black text-emerald-700"><i className="h-1.5 w-1.5 motion-safe:animate-pulse rounded-full bg-emerald-500" />{nativeMode ? text('近期接收端實測', 'recent receiver measurement') : text('流量傳輸中', 'traffic live')}</span>}<span className="text-emerald-700">UL <strong>{measured && activeFlow.uplinkMbps !== null ? compact(activeFlow.uplinkMbps) : '—'}</strong></span><span className="text-blue-700">DL <strong>{measured && activeFlow.downlinkMbps !== null ? compact(activeFlow.downlinkMbps) : '—'}</strong></span><span className="text-slate-500">{activeFlow.latencyMs === null ? '—' : `${activeFlow.latencyMs.toFixed(1)} ms`}</span></div>
       </div>
-      <span className={`absolute right-3 top-3 z-20 rounded-full px-2 py-1 text-[7px] font-black ${connected ? 'bg-emerald-100 text-emerald-700' : nativeMode ? 'bg-slate-100 text-slate-700' : 'bg-red-100 text-red-700'}`}>{nativeMode ? connected ? 'FRESH RECEIVER EVIDENCE' : 'AWAITING RECEIVER EVIDENCE' : connected ? 'CONNECTED' : 'OFFLINE'}</span>
+      <span data-testid={nativeMode ? 'onprem-traffic-receiver-badge' : undefined} className={`absolute right-3 top-3 z-20 rounded-full px-2 py-1 text-[7px] font-black ${(nativeMode ? trafficVisible : connected) ? 'bg-emerald-100 text-emerald-700' : nativeMode ? 'bg-slate-100 text-slate-700' : 'bg-red-100 text-red-700'}`}>{nativeMode ? trafficVisible ? 'FRESH RECEIVER EVIDENCE' : 'AWAITING RECEIVER EVIDENCE' : connected ? 'CONNECTED' : 'OFFLINE'}</span>
     </div>
 
     <div className="border-t border-slate-200 bg-slate-50/60 p-3">

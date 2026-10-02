@@ -10,6 +10,7 @@ import { capabilityIsAvailable, capabilityLabel, runtimeProfile, runtimeTargetLa
 import { getRuntimeStatus } from '../../services/api'
 import { useOnpremScenario } from '../OnpremRuntime/ScenarioContext'
 import { onpremJourneyStep, OnpremPolicyPanel, OnpremRoundEvidence, OnpremRoundOutcome } from '../OnpremRuntime/ScenarioPanels'
+import { PersistentFleetPanel } from '../OnpremRuntime/OnpremRuntime'
 
 type LearningLabProps = {
   locale: Locale
@@ -123,6 +124,8 @@ export function LearningLab({ locale, setLocale, onOpenLearning, runtimeBusy }: 
           {onprem && <OnpremRoundOutcome snapshot={onprem.snapshot} />}
           <span className="ml-auto rounded-full border border-blue-200 bg-blue-50 px-2.5 py-1 text-[9px] font-bold text-blue-700">{text('證據：', 'Evidence: ')}{evidence}</span>
         </section>
+
+        {onprem && <PersistentFleetPanel locale={locale} />}
 
         <div className="grid gap-4 xl:h-[calc(100vh-176px)] xl:min-h-[720px] xl:grid-cols-2 xl:items-stretch">
           <LearningTopology />

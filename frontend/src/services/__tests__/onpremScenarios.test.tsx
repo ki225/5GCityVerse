@@ -57,6 +57,19 @@ function adapter(s: ScenarioSnapshot | null = snapshot()): ScenarioAdapter {
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals() })
 
 describe('historical capacity verdict is separate from execution success', () => {
+  const actual154 = Object.values(import.meta.glob<ScenarioSnapshot>('../../../../.cache/kubeadm-lab/gen154-quality-summary111.json', { eager: true, import: 'default' }))[0]
+  it.skipIf(!actual154)('parses and renders the actual immutable gen154 summary without live flow promotion', () => {
+    vi.stubGlobal('window', { sessionStorage: { getItem: () => 'en' } })
+    const s = parseScenarioSnapshot(JSON.parse(JSON.stringify(actual154)))
+    expect(s.generation).toBe(154)
+    expect(s.performance?.flowCount).toBe(100)
+    expect(s.performance?.status).toBe('passed')
+    expect(s.cleanupStatus).toBe('not_started')
+    const html = renderToStaticMarkup(<OnpremRoundEvidence adapter={adapter(s)} />)
+    expect(html).toContain('Criteria met')
+    expect(s.performance?.promotionEligible).toBe(false)
+    expect(verifiedReceiverMeasurements(s, Date.parse(s.observedAt!) + 60000)).toEqual([])
+  })
   function failedCapacity(): ScenarioSnapshot {
     const s = { ...snapshot(), stage: 'completed', executionOutcome: 'passed' as const, cleanupStatus: 'verified' }
     return { ...s, performance: { status: 'failed', criteriaId: 'capacity-delivery-v1',
@@ -81,6 +94,41 @@ describe('historical capacity verdict is separate from execution success', () =>
   it('does not infer a capacity pass from missing evidence', () => {
     const html = renderToStaticMarkup(<OnpremRoundEvidence adapter={adapter(snapshot())} />)
     expect(html).toContain('data-performance-status="unavailable"')
+  })
+  it.each(['results_ready', 'cleaning', 'completed'])('shows historical quality in %s without admitting stale current traffic', (stage) => {
+    vi.stubGlobal('window', { sessionStorage: { getItem: () => 'en' } })
+    const s = failedCapacity()
+    s.stage = stage
+    s.cleanupStatus = stage === 'completed' ? 'verified' : 'blocked'
+    s.executionOutcome = 'failed'
+    s.observedAt = '2000-01-01T00:00:00Z'
+    s.performance!.provenance.observedAt = s.observedAt
+    const parsed = parseScenarioSnapshot(s)
+    const html = renderToStaticMarkup(<OnpremRoundEvidence adapter={adapter(parsed)} />)
+    expect(html).toContain('data-performance-status="failed"')
+    expect(html).toContain('data-execution-outcome="failed"')
+    expect(html).toContain('Criteria not met')
+    expect(freshTimestamp(s.observedAt, now)).toBe(false)
+    expect(s.capabilities.staticPolicy).toBe(false)
+    expect(s.capabilities.aiPolicy).toBe(false)
+    expect(s.performance!.promotionEligible).toBe(false)
+  })
+  it.each(['results_ready', 'cleaning'])('accepts complete passed historical verdict before release in %s', (stage) => {
+    vi.stubGlobal('window', { sessionStorage: { getItem: () => 'en' } })
+    const s = failedCapacity(); s.stage = stage; s.cleanupStatus = 'not_started'
+    Object.assign(s.performance!, { status: 'passed', reason: 'delivery_criteria_met', failedFlowCount: 0, failedFlows: [] })
+    const html = renderToStaticMarkup(<OnpremRoundEvidence adapter={adapter(parseScenarioSnapshot(s))} />)
+    expect(html).toContain('Criteria met')
+    expect(html).toContain('data-cleanup-status="not_started"')
+    expect(html).toContain('not current network state, capacity certification or a QoS policy effect')
+  })
+  it.each(['measurements_not_ready', 'round_not_completed', 'evidence_invalid_or_incomplete'])('labels pending versus unavailable: %s', (reason) => {
+    vi.stubGlobal('window', { sessionStorage: { getItem: () => 'en' } })
+    const s = failedCapacity()
+    Object.assign(s.performance!, { status: 'unavailable', reason, flowCount: 0, failedFlowCount: 0, failedFlows: [] })
+    const html = renderToStaticMarkup(<OnpremRoundEvidence adapter={adapter(parseScenarioSnapshot(s))} />)
+    expect(html).toContain(reason === 'evidence_invalid_or_incomplete' ? 'Measurement evidence unavailable' : 'Waiting for complete measurements')
+    expect(html).not.toContain('Criteria met')
   })
   it.each(['sequence', 'observedAt', 'failedFlowCount', 'nan', 'inflight', 'promotion', 'foreignUe', 'duplicate'])('rejects invalid verdict: %s', (mutation) => {
     const s = failedCapacity()
@@ -115,7 +163,8 @@ describe('active allocation versus untouched next-round draft', () => {
       const html = renderToStaticMarkup(<ScenarioAdapterProvider value={adapter(s)}><EventConsole /></ScenarioAdapterProvider>)
       expect(html).toContain('data-source="active-round"')
       expect(html).toContain(locale === 'en' ? 'Current round allocation (read-only; not the next draft)' : '目前輪次配置（唯讀；非下一輪草稿）')
-      expect(html).toContain(locale === 'en' ? 'Allocated 25 / 50; remaining 25' : '已配置 25 / 50；剩餘 25')
+      expect(html).toContain(locale === 'en' ? 'Requested round participants 25 / 50' : '本輪要求參與者 25 / 50')
+      expect(html).not.toContain(locale === 'en' ? 'remaining 25' : '剩餘 25')
       expect(html).toMatch(/id="scenario-ues-concert"[^>]*value="25"/)
       expect(html).toMatch(/type="checkbox"[^>]*checked=""/)
       expect(html).toContain('<fieldset disabled=""')
@@ -291,6 +340,16 @@ describe('native lifecycle UI and unchanged cloud path', () => {
   it('actually wires original LearningLab and EventConsole to native form, not legacy scales', () => {
     const html = renderToStaticMarkup(<ScenarioAdapterProvider value={adapter(null)}><LearningLab locale="en" setLocale={() => undefined} onOpenLearning={() => undefined} runtimeBusy={false} /></ScenarioAdapterProvider>)
     expect(html).toContain('onprem-scenario-console')
+    expect(html).toContain('persistent-fleet-panel')
+    expect(html).toContain('This fleet is independent of per-round scenario traffic')
+    expect(html).toContain('Online status (not round participants)')
+    expect(html).toContain('Requested round participants 0 / 50')
+    expect(html).toContain('No additional policy may select a per-slice subset of the healthy persistent fleet')
+    expect(html).toContain('Static and AI remain capability-gated and must match the commissioned scope')
+    expect(html).toContain('disabled capabilities are not operational')
+    expect(html).not.toContain('round request must exactly match')
+    expect(html).not.toContain('remaining 50')
+    expect(html).toMatch(/data-testid="fleet-round-assigned"[^>]*>—</)
     expect(html).toContain('scenario-baseline-ues')
     expect(html).toContain('max="50"')
     expect(html).not.toContain('max="1500000"')

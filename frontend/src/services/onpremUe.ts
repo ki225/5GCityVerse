@@ -18,6 +18,7 @@ export interface UeCounters {
 export interface OnpremUeStatus extends UeCounters {
   generation: number
   slices: Record<UeSlice, UeCounters>
+  perUe?: Array<{ supi: string; podUid: string; sessionId: string }>
   observedAt: string | null
   evidenceSources: string[]
   errors: string[]

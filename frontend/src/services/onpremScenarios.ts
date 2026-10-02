@@ -70,7 +70,7 @@ export function validCapacityPerformance(s: ScenarioSnapshot): boolean {
   const p = s.performance
   if (!p || !['passed', 'failed', 'unavailable'].includes(p.status)
     || p.criteriaId !== 'capacity-delivery-v1' || p.scope !== 'historical-bounded-offered-load-delivery'
-    || !['round_not_completed', 'strategy_not_supported', 'evidence_invalid_or_incomplete', 'delivery_criteria_met', 'delivery_criteria_not_met'].includes(p.reason)
+    || !['round_not_completed', 'measurements_not_ready', 'strategy_not_supported', 'evidence_invalid_or_incomplete', 'delivery_criteria_met', 'delivery_criteria_not_met'].includes(p.reason)
     || p.promotionEligible !== false || p.qosEffectClaimed !== false
     || ![p.flowCount, p.failedFlowCount].every((v) => Number.isSafeInteger(v) && v >= 0 && v <= 200)
     || !Array.isArray(p.failedFlows) || p.failedFlows.length !== p.failedFlowCount || p.failedFlowCount > p.flowCount
@@ -78,11 +78,11 @@ export function validCapacityPerformance(s: ScenarioSnapshot): boolean {
     || p.provenance.currentNetworkStateClaimed !== false
     || p.provenance.roundId !== s.roundId || p.provenance.generation !== s.generation
     || p.provenance.sequence !== s.sequence || p.provenance.observedAt !== s.observedAt) return false
-  if (p.status !== 'unavailable' && (s.stage !== 'completed' || p.flowCount !== s.allocation.total * 4 || !p.flowCount)) return false
+  if (p.status !== 'unavailable' && (!['results_ready', 'cleaning', 'completed'].includes(s.stage) || p.flowCount !== s.allocation.total * 4 || !p.flowCount)) return false
   if (p.status === 'passed' && (p.failedFlowCount !== 0 || p.reason !== 'delivery_criteria_met')) return false
   if (p.status === 'failed' && (!p.failedFlowCount || p.reason !== 'delivery_criteria_not_met')) return false
   if (p.status === 'unavailable' && (p.flowCount !== 0 || p.failedFlowCount !== 0
-    || !['round_not_completed', 'strategy_not_supported', 'evidence_invalid_or_incomplete'].includes(p.reason))) return false
+    || !['round_not_completed', 'measurements_not_ready', 'strategy_not_supported', 'evidence_invalid_or_incomplete'].includes(p.reason))) return false
   const identities = new Set(p.failedFlows.map((r) => `${r?.stage}:${r?.supi}:${r?.direction}`))
   if (identities.size !== p.failedFlows.length) return false
   return p.failedFlows.every((r) => r && ['measuring_baseline', 'measuring_result'].includes(r.stage)

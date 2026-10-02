@@ -9,6 +9,7 @@ import { LearningLab } from './components/LearningLab/LearningLab'
 import { AUTH_REQUIRED_EVENT, hasAccessToken, setAccessToken } from './services/auth'
 import { apiAuthRequired, runtimeProfile } from './services/runtimeConfig'
 import { OnpremScenarioProvider } from './components/OnpremRuntime/ScenarioContext'
+import { CityBootstrapGate } from './components/OnpremRuntime/CityBootstrapGate'
 
 export default function App() {
   const { locale, setLocale } = useLocale()
@@ -88,7 +89,7 @@ export default function App() {
   }
 
   if (runtimeProfile() === 'onprem' || runtimeMode === 'onprem') {
-    return <><OnpremScenarioProvider><LearningLab locale={locale} setLocale={setLocale} onOpenLearning={() => setLearningOpen(true)} runtimeBusy={runtimeBusy} /></OnpremScenarioProvider>{learningOpen && <LearningCenter onClose={() => setLearningOpen(false)} />}</>
+    return <CityBootstrapGate locale={locale}><OnpremScenarioProvider><LearningLab locale={locale} setLocale={setLocale} onOpenLearning={() => setLearningOpen(true)} runtimeBusy={runtimeBusy} /></OnpremScenarioProvider>{learningOpen && <LearningCenter onClose={() => setLearningOpen(false)} />}</CityBootstrapGate>
   }
 
   return <>

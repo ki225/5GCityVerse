@@ -85,4 +85,19 @@ describe('duplex topology aggregation', () => {
     expect(html).toContain('data-testid="scenario-traffic-metrics"')
     expect((html.match(/data-testid="scenario-flow-particle"/g) ?? []).length).toBe(24)
   })
+
+  it('does not claim receiver evidence for selected B when only A has measured traffic', () => {
+    const idle = { uplinkMbps: null, downlinkMbps: null, latencyMs: null, packetLossPercent: null, evidenceCount: 0 }
+    const concert = { ...idle, uplinkMbps: 8, evidenceCount: 1 }
+    const props = { activeTypes: new Set<CityEventType>(['concert']),
+      endpointFlows: { baseline: idle, concert, typhoon: idle, accident: idle, medical: idle, iot_surge: idle },
+      runningPods: {}, metrics: null, connected: true, selectedNf: null, onSelect: () => undefined,
+      measured: true, nativeMode: true }
+    const waiting = renderToStaticMarkup(createElement(NetworkDomainMap, { ...props, selectedScenario: 'baseline' }))
+    expect(waiting).toContain('AWAITING RECEIVER EVIDENCE')
+    expect(waiting).not.toContain('scenario-flow-particle')
+    const flowing = renderToStaticMarkup(createElement(NetworkDomainMap, { ...props, selectedScenario: 'concert' }))
+    expect(flowing).toContain('FRESH RECEIVER EVIDENCE')
+    expect(flowing).toContain('scenario-flow-particle')
+  })
 })
