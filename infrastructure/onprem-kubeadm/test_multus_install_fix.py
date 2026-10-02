@@ -15,7 +15,7 @@ def _manifest(command=None):
             "spec": {
                 "template": {
                     "spec": {
-                        "containers": [{"name": "kube-multus", "image": "snapshot"}],
+                        "containers": [{"name": "kube-multus", "image": "snapshot", "resources": {"limits": {"cpu": "100m", "memory": "50Mi"}, "requests": {"cpu": "100m", "memory": "50Mi"}}}],
                         "initContainers": [
                             {
                                 "name": "install-multus-binary",
@@ -31,6 +31,13 @@ def _manifest(command=None):
 
 
 class MultusInstallFixTests(unittest.TestCase):
+    def test_manifest_raises_multus_memory_limit_without_changing_request(self):
+        docs = _manifest()
+        kvm_lab.pin_multus_manifest(docs)
+        resources = docs[0]["spec"]["template"]["spec"]["containers"][0]["resources"]
+        self.assertEqual(resources["limits"], {"cpu": "100m", "memory": "256Mi"})
+        self.assertEqual(resources["requests"], {"cpu": "100m", "memory": "50Mi"})
+
     def test_manifest_transform_fails_on_unexpected_installer_shape(self):
         docs = _manifest(["sh", "-c", "true"])
         with self.assertRaisesRegex(ValueError, "unexpected Multus installer command shape"):

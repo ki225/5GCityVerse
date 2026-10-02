@@ -34,6 +34,11 @@ an enabled worker without a digest-pinned image. No Secret is generated.
 - Bounded8Mi emptyDir survives **same Pod container restart only**. Pod loss
   destroys local claims; the external durable journal must retain quarantine
   and must NOT automatically re-arm on a replacement Pod or rotated key.
+- The key is commissioned explicitly with `kvm_lab.py capture-key`. That action
+  creates one immutable 32-byte CSPRNG key through stdin, verifies API readback,
+  and reports only UID plus SHA-256. It retains a valid existing Secret and
+  refuses malformed or mutable state; ordinary configure/render never creates,
+  replaces, rotates, logs, or guesses this credential.
 - Fixed idle PID1 handles TERM; a separate authenticated exec launches capture.
   Readiness opens/closes the claim-directory descriptor and validates files;
   current ClaimStore constructor creates no file and takes no flock. This is

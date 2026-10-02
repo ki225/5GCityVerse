@@ -14,10 +14,15 @@ import select
 import base64
 import shlex
 import signal
+import secrets
 import yaml
 
 CACHE = Path('/mnt/d/projects/5GCityVerse/.cache/kubeadm-lab')
-NODES = [('cv5g-cp', 11, 2048, 2), ('cv5g-core', 12, 3072, 3), ('cv5g-upf', 13, 2048, 2), ('cv5g-ran', 14, 4096, 4)]
+PROC_ROOT = Path('/proc')
+MEMINFO = Path('/proc/meminfo')
+NODES = [('cv5g-cp', 11, 3072, 4), ('cv5g-upf', 13, 2048, 2), ('cv5g-ran', 14, 3072, 4)]
+NODE_SLOTS = {'cv5g-cp': 1, 'cv5g-upf': 3, 'cv5g-ran': 4}
+VM_HEADROOM_MIB = 2048
 MULTUS_IMAGE = 'ghcr.io/k8snetworkplumbingwg/multus-cni:v4.2.2-thick@sha256:a60a21ee1d00c9f215b0b2fa03b3d5e384ab7ddb9ea0d231d36aef220e95a69c'
 GTP5G_VERSION = '0.10.1'
 GTP5G_COMMIT = 'f6892995e4be4ecec06362505bb54af5b2525897'
@@ -113,20 +118,101 @@ def network_config(index, ip):
     return {'version': 2, 'ethernets': ethernets, 'vlans': vlans}
 
 
+def owned_pid(pidfile, role, name=None, disk=None):
+    """Reject stale or reused PIDs; a PID alone never proves lab ownership."""
+    if not pidfile.exists() and not pidfile.is_symlink():
+        return None
+    if not pidfile.is_file() or pidfile.is_symlink():
+        raise SystemExit('invalid lab PID file: ' + pidfile.name)
+    raw = pidfile.read_text().strip()
+    if not raw.isdecimal() or int(raw) <= 1:
+        raise SystemExit('invalid lab PID: ' + pidfile.name)
+    proc = PROC_ROOT / raw
+    if not proc.exists():
+        raise SystemExit('stale lab PID file: ' + pidfile.name)
+    try:
+        argv = [part.decode() for part in (proc / 'cmdline').read_bytes().split(b'\x00') if part]
+    except (OSError, UnicodeError):
+        raise SystemExit('unreadable lab PID owner: ' + pidfile.name) from None
+    script = str(Path(__file__).resolve())
+    if role == 'relay':
+        valid = (len(argv) == 3 and Path(argv[0]).resolve() == Path(sys.executable).resolve()
+                 and argv[1:] == [script, 'relay'])
+    elif role == 'vm':
+        valid = (argv and Path(argv[0]).name == 'qemu-system-x86_64'
+                 and any(argv[i:i+2] == ['-name', name] for i in range(len(argv)-1))
+                 and any(argv[i:i+2] == ['-pidfile', str(pidfile)] for i in range(len(argv)-1))
+                 and any(argv[i] == '-drive' and ('file=' + str(disk) + ',') in argv[i+1]
+                         for i in range(len(argv)-1)))
+    else:
+        raise ValueError('unknown lab PID role')
+    if not valid:
+        raise SystemExit('lab PID belongs to another process: ' + pidfile.name)
+    return int(raw)
+
+
+def refuse_unclaimed_vm(disk):
+    """An absent PID file must not authorize a second writer of one qcow2."""
+    for proc in PROC_ROOT.iterdir():
+        if not proc.name.isdecimal():
+            continue
+        try:
+            argv = [part.decode() for part in (proc / 'cmdline').read_bytes().split(b'\x00') if part]
+        except (OSError, UnicodeError):
+            continue
+        if (argv and Path(argv[0]).name == 'qemu-system-x86_64'
+                and any(argv[i] == '-drive' and ('file=' + str(disk) + ',') in argv[i+1]
+                        for i in range(len(argv)-1))):
+            raise SystemExit('unclaimed lab VM disk owner: ' + disk.name)
+
+
+def available_memory_mib():
+    rows = MEMINFO.read_text().splitlines()
+    matches = [row for row in rows if row.startswith('MemAvailable:')]
+    if len(matches) != 1:
+        raise SystemExit('MemAvailable unavailable')
+    parts = matches[0].split()
+    if len(parts) != 3 or parts[2] != 'kB' or not parts[1].isdecimal():
+        raise SystemExit('MemAvailable invalid')
+    return int(parts[1]) // 1024
+
+
+def preflight_create():
+    """Check the full four-VM set before changing host networking or files."""
+    states = {}
+    for name, _, _, _ in NODES:
+        files = [CACHE / (name + suffix) for suffix in
+                 ('.qcow2', '-user.yaml', '-meta.yaml', '-network.yaml', '-seed.img')]
+        present = [path.exists() for path in files]
+        if any(path.is_symlink() for path in files) or (any(present) and not all(present)):
+            raise SystemExit('partial or linked lab guest files: ' + name)
+        states[name] = owned_pid(CACHE / (name + '.pid'), 'vm', name, files[0])
+        if states[name] is None:
+            refuse_unclaimed_vm(files[0])
+    required = sum(memory for name, _, memory, _ in NODES if states[name] is None) + VM_HEADROOM_MIB
+    if any(value is None for value in states.values()) and available_memory_mib() < required:
+        raise SystemExit('insufficient WSL MemAvailable for all pending lab guests plus headroom')
+    return states
+
+
 def create():
     if os.geteuid() != 0:
         raise SystemExit('Run as WSL root')
-    CACHE.mkdir(parents=True, exist_ok=True)
+    states = preflight_create()
     image = CACHE / 'jammy.img'
     expected = next(line.split()[0] for line in (CACHE / 'SHA256SUMS').read_text().splitlines() if line.endswith('jammy-server-cloudimg-amd64.img'))
-    if hashlib.file_digest(image.open('rb'), 'sha256').hexdigest() != expected:
-        raise SystemExit('Ubuntu cloud image checksum mismatch')
+    with image.open('rb') as source:
+        if hashlib.file_digest(source, 'sha256').hexdigest() != expected:
+            raise SystemExit('Ubuntu cloud image checksum mismatch')
+    CACHE.mkdir(parents=True, exist_ok=True)
     key = CACHE / 'id_ed25519'
     if not key.exists():
         run('ssh-keygen', '-t', 'ed25519', '-N', '', '-f', str(key), '-C', 'cityverse-kubeadm-lab')
     public_key = key.with_suffix('.pub').read_text().strip()
     prepare_network()
-    for index, (name, ip, memory, cpus) in enumerate(NODES, 1):
+    for name, ip, memory, cpus in NODES:
+        # Keep the retained guests' original tap names and NIC MAC addresses.
+        index = NODE_SLOTS[name]
         disk = CACHE / (name + '.qcow2')
         if not disk.exists():
             run('qemu-img', 'create', '-f', 'qcow2', '-F', 'qcow2', '-b', str(image), str(disk), '24G')
@@ -134,15 +220,19 @@ def create():
         meta = CACHE / (name + '-meta.yaml')
         network = CACHE / (name + '-network.yaml')
         seed = CACHE / (name + '-seed.img')
-        user.write_text('#cloud-config\n' + yaml.safe_dump(cloud_config(name, ip, public_key)))
-        meta.write_text(yaml.safe_dump({'instance-id': name + '-v1', 'local-hostname': name}))
-        network.write_text(yaml.safe_dump(network_config(index, ip)))
         if not seed.exists():
+            user.write_text('#cloud-config\n' + yaml.safe_dump(cloud_config(name, ip, public_key)))
+            meta.write_text(yaml.safe_dump({'instance-id': name + '-v1', 'local-hostname': name}))
+            network.write_text(yaml.safe_dump(network_config(index, ip)))
             run('cloud-localds', '--network-config=' + str(network), str(seed), str(user), str(meta))
         pid = CACHE / (name + '.pid')
-        if pid.exists() and Path('/proc/' + pid.read_text().strip()).exists():
+        if states[name] is not None:
+            if owned_pid(pid, 'vm', name, disk) != states[name]:
+                raise SystemExit('lab VM owner changed: ' + name)
             print(name + ' already running')
             continue
+        if pid.exists() or pid.is_symlink():
+            raise SystemExit('lab VM PID appeared before launch: ' + name)
         command = ['qemu-system-x86_64', '-name', name, '-enable-kvm', '-cpu', 'host', '-smp', str(cpus), '-m', str(memory),
                    '-drive', f'file={disk},if=virtio,cache=writeback,format=qcow2', '-drive', f'file={seed},if=virtio,format=raw,readonly=on',
                    '-display', 'none', '-serial', 'file:' + str(CACHE / (name + '-serial.log')), '-monitor', 'none', '-daemonize', '-pidfile', str(pid)]
@@ -182,7 +272,8 @@ def init_cluster():
     kubectl = 'sudo kubectl --kubeconfig=/etc/kubernetes/admin.conf '
     ssh_node(11, 'curl -fsSL https://github.com/flannel-io/flannel/releases/download/v0.28.9/kube-flannel.yml -o /tmp/cityverse-flannel.yaml && ' + kubectl + 'apply -f /tmp/cityverse-flannel.yaml')
     install_multus()
-    for name, role in [('cv5g-core', 'core'), ('cv5g-upf', 'upf'), ('cv5g-ran', 'ran')]:
+    ssh_node(11, kubectl + 'taint node cv5g-cp node-role.kubernetes.io/control-plane- || true')
+    for name, role in [('cv5g-cp', 'core'), ('cv5g-upf', 'upf'), ('cv5g-ran', 'ran')]:
         ssh_node(11, kubectl + 'label node ' + name + ' cityverse.io/role=' + role + ' --overwrite')
     if (ssh_node(13, 'modinfo -F version gtp5g 2>/dev/null || true').strip() == GTP5G_VERSION and
             ssh_node(13, 'cat /sys/module/gtp5g/version 2>/dev/null || true').strip() == GTP5G_VERSION):
@@ -231,11 +322,18 @@ def install_multus():
 
 def pin_multus_manifest(docs):
     matched = 0
+    matched_memory = 0
     for doc in docs:
         if doc and doc.get('kind') == 'DaemonSet':
             pod = doc['spec']['template']['spec']
             for container in pod.get('containers', []) + pod.get('initContainers', []):
                 container['image'] = MULTUS_IMAGE
+                if container.get('name') == 'kube-multus':
+                    limits = container.get('resources', {}).get('limits', {})
+                    if limits.get('memory') != '50Mi':
+                        raise ValueError('unexpected Multus memory limit')
+                    limits['memory'] = '256Mi'
+                    matched_memory += 1
             for init in pod.get('initContainers', []):
                 if init.get('name') == 'install-multus-binary':
                     if init.get('command') != OLD_MULTUS_INSTALLER_COMMAND:
@@ -244,6 +342,8 @@ def pin_multus_manifest(docs):
                     matched += 1
     if matched != 1:
         raise ValueError('expected exactly one Multus installer command, found ' + str(matched))
+    if matched_memory != 1:
+        raise ValueError('expected exactly one Multus memory limit, found ' + str(matched_memory))
 
 
 class ApiRelay(socketserver.BaseRequestHandler):
@@ -270,14 +370,48 @@ def api_relay():
 
 def start_relay():
     pidfile = CACHE / 'api-relay.pid'
-    if pidfile.exists() and Path('/proc/' + pidfile.read_text().strip()).exists():
+    if owned_pid(pidfile, 'relay') is not None:
         print('API relay already running')
         return
+    try:
+        with socket.socket() as probe:
+            probe.bind(('127.0.0.1', 16443))
+    except OSError:
+        raise SystemExit('loopback API relay port already owned') from None
+    try:
+        with socket.create_connection(('192.168.240.11', 6443), timeout=2):
+            pass
+    except OSError:
+        raise SystemExit('control-plane API target unavailable; relay not started') from None
     with (CACHE / 'api-relay.log').open('a') as log:
         proc = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'relay'],
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
     pidfile.write_text(str(proc.pid))
     print('Started loopback API relay on 127.0.0.1:16443')
+
+
+def configure_qos_persistence():
+    """Install the boot gate only; live QoS changes require separate maintenance."""
+    loaded = ssh_node(13, 'cat /sys/module/gtp5g/version 2>/dev/null || true').strip()
+    if not loaded:
+        # configure may precede gtp5g on a fresh node: do not block kubeadm
+        # startup with a required service whose module has not been installed.
+        print('QoS boot gate deferred until verified gtp5g installation', flush=True)
+        return False
+    if loaded != GTP5G_VERSION:
+        raise SystemExit('QoS boot gate requires loaded pinned gtp5g module')
+    files = [('gtp5g_qos.py', '/usr/local/libexec/cityverse-gtp5g-qos.py'),
+             ('cityverse-gtp5g-qos.service', '/etc/systemd/system/cityverse-gtp5g-qos.service')]
+    for local, remote in files:
+        encoded = base64.b64encode(Path(__file__).with_name(local).read_bytes()).decode()
+        code = ('import base64; from pathlib import Path; p=Path(' + repr(remote) + '); '
+                'p.parent.mkdir(parents=True, exist_ok=True); '
+                'p.with_suffix(p.suffix+".before-cityverse-qos").write_bytes(p.read_bytes()) if p.exists() else None; '
+                'p.write_bytes(base64.b64decode(' + repr(encoded) + ')); p.chmod(0o644)')
+        ssh_node(13, 'sudo python3 -c ' + shlex.quote(code))
+    ssh_node(13, 'sudo systemctl daemon-reload')
+    ssh_node(13, 'sudo systemctl enable cityverse-gtp5g-qos.service')
+    return True
 
 
 def configure_lab():
@@ -288,31 +422,77 @@ def configure_lab():
         ssh_node(ip, 'sudo python3 -c ' + shlex.quote(code))
     code = 'from pathlib import Path; Path("/etc/modules-load.d/cityverse-gtp5g.conf").write_text("gtp5g\\n")'
     ssh_node(13, 'sudo python3 -c ' + shlex.quote(code))
-    ssh_node(12, 'sudo install -d -m 0770 -o 999 -g 999 /var/lib/cityverse-mongodb')
+    configure_qos_persistence()
+    ssh_node(11, 'sudo install -d -m 0770 -o 999 -g 999 /var/lib/cityverse-mongodb /var/lib/cityverse-af-callback')
     encoded = base64.b64encode(Path(__file__).with_name('lab-storage.yaml').read_bytes()).decode()
     code = 'import base64; from pathlib import Path; Path("/tmp/cityverse-storage.yaml").write_bytes(base64.b64decode(' + repr(encoded) + '))'
     ssh_node(11, 'python3 -c ' + shlex.quote(code))
     kubectl = 'sudo kubectl --kubeconfig=/etc/kubernetes/admin.conf '
+    ssh_node(11, kubectl + 'taint node cv5g-cp node-role.kubernetes.io/control-plane- || true')
+    for name, role in [('cv5g-cp', 'core'), ('cv5g-upf', 'upf'), ('cv5g-ran', 'ran')]:
+        ssh_node(11, kubectl + 'label node ' + name + ' cityverse.io/role=' + role + ' --overwrite')
     print(ssh_node(11, kubectl + 'apply --dry-run=server -f /tmp/cityverse-storage.yaml'))
     print(ssh_node(11, kubectl + 'apply -f /tmp/cityverse-storage.yaml'))
     ssh_node(11, kubectl + 'create namespace free5gc-onprem --dry-run=client -o yaml | ' + kubectl + 'apply -f -')
     ssh_node(11, kubectl + 'label namespace free5gc-onprem cityverse.io/platform=kubeadm --overwrite')
 
 
+def capture_key_document(key):
+    """Build the one-time capture authentication Secret without exposing bytes."""
+    if not isinstance(key, bytes) or len(key) != 32:
+        raise ValueError('capture key must be exactly 32 random bytes')
+    return {'apiVersion': 'v1', 'kind': 'Secret',
+            'metadata': {'name': 'cityverse-policy-capture-key', 'namespace': 'free5gc-onprem',
+                         'labels': {'app.kubernetes.io/part-of': 'cityverse',
+                                    'cityverse.io/lifecycle': 'explicit-commissioning'}},
+            'type': 'Opaque', 'immutable': True,
+            'data': {'key': base64.b64encode(key).decode()}}
+
+
+def provision_capture_key():
+    """Explicitly commission, validate, and never rotate the capture key."""
+    kubectl = 'sudo kubectl --kubeconfig=/etc/kubernetes/admin.conf '
+    existing = ssh_node(11, kubectl + '-n free5gc-onprem get secret cityverse-policy-capture-key -o json --ignore-not-found')
+    if existing.strip():
+        document = json.loads(existing)
+        encoded = document.get('data', {}).get('key')
+        try:
+            decoded = base64.b64decode(encoded, validate=True)
+        except (TypeError, ValueError):
+            raise SystemExit('existing capture key Secret is malformed; refusing replacement') from None
+        if document.get('immutable') is not True or len(decoded) != 32:
+            raise SystemExit('existing capture key Secret violates immutable 32-byte contract; refusing replacement')
+        print(json.dumps({'secret': 'cityverse-policy-capture-key', 'status': 'retained',
+                          'uid': document['metadata']['uid'], 'sha256': hashlib.sha256(decoded).hexdigest()}))
+        return
+    key = secrets.token_bytes(32)
+    manifest = json.dumps(capture_key_document(key))
+    ssh_node(11, kubectl + 'create -f -', input=manifest)
+    observed = json.loads(ssh_node(11, kubectl + '-n free5gc-onprem get secret cityverse-policy-capture-key -o json'))
+    decoded = base64.b64decode(observed.get('data', {}).get('key'), validate=True)
+    if observed.get('immutable') is not True or decoded != key:
+        raise SystemExit('capture key Secret readback mismatch')
+    print(json.dumps({'secret': 'cityverse-policy-capture-key', 'status': 'created',
+                      'uid': observed['metadata']['uid'], 'sha256': hashlib.sha256(decoded).hexdigest()}))
+
+
 def stop_lab():
-    """Gracefully power off only the four named guests; retain every disk/key."""
+    """Gracefully power off only the named guests; retain every disk/key."""
+    owners = {name: owned_pid(CACHE / (name + '.pid'), 'vm', name,
+                              CACHE / (name + '.qcow2')) for name, _, _, _ in NODES}
+    relay = owned_pid(CACHE / 'api-relay.pid', 'relay')
     for name, ip, _, _ in reversed(NODES):
-        pidfile = CACHE / (name + '.pid')
-        if pidfile.exists() and Path('/proc/' + pidfile.read_text().strip()).exists():
+        if owners[name] is not None:
+            if owned_pid(CACHE / (name + '.pid'), 'vm', name,
+                         CACHE / (name + '.qcow2')) != owners[name]:
+                raise SystemExit('lab VM owner changed before stop: ' + name)
             ssh_node(ip, 'sudo shutdown -h +1')
             print(name + ': guest shutdown scheduled in one minute; disk retained')
-    pidfile = CACHE / 'api-relay.pid'
-    if pidfile.exists():
-        pid = int(pidfile.read_text().strip())
-        command = Path('/proc/' + str(pid) + '/cmdline')
-        if command.exists() and str(Path(__file__).resolve()).encode() in command.read_bytes() and b'\x00relay\x00' in command.read_bytes():
-            os.kill(pid, signal.SIGTERM)
-            print('Stopped task-owned loopback API relay')
+    if relay is not None:
+        if owned_pid(CACHE / 'api-relay.pid', 'relay') != relay:
+            raise SystemExit('lab relay owner changed before stop')
+        os.kill(relay, signal.SIGTERM)
+        print('Stopped task-owned loopback API relay')
 
 
 def check_ran_networks():
@@ -333,14 +513,16 @@ for line in tasks:
 print(json.dumps({'check':'host-admin network namespace ICMP; not UE traffic','results':results},indent=2))
 if len(results)!=8 or any(item['exit'] for item in results): raise SystemExit(1)
 '''
-    print(ssh_node(14, 'sudo python3 -c ' + shlex.quote(code)))
+    report = json.loads(ssh_node(14, 'sudo python3 -c ' + shlex.quote(code)))
+    print(json.dumps(report, indent=2))
+    return report
 
 
 def check_core_networks():
     """Read-only N4/N6 and representative cross-slice connectivity observations."""
     names = ['embb', 'urllc', 'mmtc', 'v2x']
     checks = {
-        12: [{'container': 'smf', 'interface': 'n4', 'destination': '172.22.4.' + str(21+i), 'expected': 'reachable'} for i in range(4)],
+        11: [{'container': 'smf', 'interface': 'n4', 'destination': '172.22.4.' + str(21+i), 'expected': 'reachable'} for i in range(4)],
         13: [{'container': 'upf-' + name, 'interface': 'n6', 'destination': '172.22.' + str(61+i) + '.20', 'expected': 'reachable'} for i, name in enumerate(names)] +
             [{'container': 'upf-embb', 'interface': 'n6', 'destination': '172.22.62.20', 'expected': 'unreachable', 'crossSlice': True}],
         14: [{'container': 'gnb-embb', 'interface': 'n3', 'destination': '172.22.32.10', 'expected': 'unreachable', 'crossSlice': True}],
@@ -375,9 +557,28 @@ print(json.dumps(results))
     print(json.dumps(report, indent=2))
     if len(combined) != 10 or any('error' in item for item in combined):
         raise SystemExit('network observation incomplete')
+    for item in combined:
+        expected_exit = 0 if item['expected'] == 'reachable' else 1
+        if item['ping']['exit'] != expected_exit:
+            raise SystemExit('network observation result mismatch')
+    return report
+
+
+def full_preflight():
+    """Combine bounded namespace checks; this is still not UE traffic evidence."""
+    ran = check_ran_networks()
+    core = check_core_networks()
+    print(json.dumps({'preflight': 'passed', 'hostPrerequisites': 'passed',
+                      'routeVerification': 'passed', 'crossPodConnectivity': 'passed',
+                      'ranChecks': len(ran['results']), 'coreChecks': len(core['results']),
+                      'trafficAcceptance': 'not_run'}, indent=2))
 
 
 def build_gtp5g():
+    # Never use this installer to reset an enabled live policy kernel. Disabling
+    # QoS/module maintenance requires independently verified zero UE resources.
+    # The QoS=0 check below is NOT proof of zero UEs: callers still need the
+    # separate cold-node/maintenance procedure before invoking any rebuild.
     loaded = ssh_node(13, 'cat /sys/module/gtp5g/version 2>/dev/null || true').strip()
     if loaded and loaded != GTP5G_VERSION:
         raise SystemExit('Different gtp5g module loaded; explicit clean-workload maintenance required, never hot-unload here')
@@ -401,13 +602,14 @@ def build_gtp5g():
             ssh_node(13, 'cat /sys/module/gtp5g/version').strip() != GTP5G_VERSION or
             ssh_node(13, 'cat /proc/gtp5g/qos').strip() != 'QoS Enable: 0'):
         raise SystemExit('Installed/loaded module or default QoS readback mismatch')
+    configure_qos_persistence()
     ssh_node(11, 'sudo kubectl --kubeconfig=/etc/kubernetes/admin.conf label node cv5g-upf cityverse.io/gtp5g-ready=true --overwrite')
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['create', 'ssh', 'init', 'gtp5g', 'repair-packages', 'relay', 'start-relay', 'configure', 'multus', 'stop', 'check-ran-networks', 'check-core-networks'])
-    parser.add_argument('--node', type=int, choices=[11, 12, 13, 14])
+    parser.add_argument('action', choices=['create', 'ssh', 'init', 'gtp5g', 'repair-packages', 'relay', 'start-relay', 'configure', 'capture-key', 'multus', 'stop', 'check-ran-networks', 'check-core-networks', 'full-preflight'])
+    parser.add_argument('--node', type=int, choices=[11, 13, 14])
     parser.add_argument('--command')
     args = parser.parse_args()
     if args.action == 'create':
@@ -424,6 +626,8 @@ if __name__ == '__main__':
         start_relay()
     elif args.action == 'configure':
         configure_lab()
+    elif args.action == 'capture-key':
+        provision_capture_key()
     elif args.action == 'multus':
         install_multus()
     elif args.action == 'stop':
@@ -432,5 +636,7 @@ if __name__ == '__main__':
         check_ran_networks()
     elif args.action == 'check-core-networks':
         check_core_networks()
+    elif args.action == 'full-preflight':
+        full_preflight()
     else:
         print(ssh_node(args.node, args.command))

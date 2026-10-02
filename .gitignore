@@ -23,6 +23,8 @@ infrastructure/terraform/build/
 .vscode/
 DESIGN.md
 docs/*
+!docs/onprem-kubeadm-implementation-validation.md
+!docs/onprem-kubeadm-test-matrix.md
 !docs/
 !docs/network-deploy-troubleshooting.md
 !docs/k8s-eks-configuration.md

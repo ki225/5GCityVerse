@@ -1,7 +1,12 @@
 # Dedicated local kubeadm lab
 
-Actual lab created on 2026-09-28 (Asia/Taipei), not kind or Docker Desktop.
-All four Ubuntu 22.04 guests joined Kubernetes v1.34.12 and reached Ready;
+The retained lab was originally created on 2026-09-28 (Asia/Taipei) as four
+Ubuntu guests. Its current definition is three VMs: `cv5g-cp` combines the
+kubeadm control-plane and 5GC control workloads, `cv5g-upf` carries all four
+slice UPFs, and `cv5g-ran` carries gNB/UE workloads. This definition has not yet
+passed live three-VM acceptance; historical results below belong to the earlier
+four-VM incarnation.
+All four original Ubuntu 22.04 guests joined Kubernetes v1.34.12 and reached Ready;
 kernel 5.15.0-191-generic, containerd 2.2.1. UPF guest has loaded and installed
 official gtp5g v0.10.1 (commit `f6892995e4be4ecec06362505bb54af5b2525897`),
 with QoS default 0. Original 0.9.14 rollback binary remains at
@@ -144,8 +149,7 @@ These admin-originated packets do not traverse a UE TUN or establish a PDU sessi
 
 | Guest | Management IP | RAM | vCPU |
 |---|---|---:|---:|
-| cv5g-cp | 192.168.240.11 | 2 GiB | 2 |
-| cv5g-core | 192.168.240.12 | 3 GiB | 3 |
+| cv5g-cp (control-plane + core target) | 192.168.240.11 | 3 GiB | 4 |
 | cv5g-upf | 192.168.240.13 | 2 GiB | 2 |
 | cv5g-ran | 192.168.240.14 | 4 GiB | 4 |
 
@@ -161,7 +165,7 @@ No default kubecontext was changed.
 wsl -d Ubuntu -u root -- python3 /mnt/d/projects/5GCityVerse/infrastructure/onprem-kubeadm/kvm_lab.py ssh --node 13 --command "modinfo -F version gtp5g"
 ```
 
-Resume stopped guests with `kvm_lab.py create`, then `kvm_lab.py start-relay`
+Resume the three retained target guests with `kvm_lab.py create`, then `kvm_lab.py start-relay`
 (both through the WSL invocation above). Existing disks and cluster state are reused.
 `kvm_lab.py stop` schedules shutdown only in the four named guests and stops only
 the verified task-owned API relay; it retains disks, keys, bridges and scoped NAT rules.

@@ -26,6 +26,19 @@ IMAGES = json.loads((ROOT / "images.lock.json").read_text())
 SLICES = [("embb", 1, "000001"), ("urllc", 2, "000002"), ("mmtc", 3, "000004"), ("v2x", 4, "000005")]
 TRAFFIC_IMAGE = "networkstatic/iperf3@sha256:c1e4a239a83d1d60975bce1c9b7661af5517e362bf335f66a2c5b6adaeb4f19f"
 
+# Stable UUIDv4 identities make NRF registration an idempotent PUT across Pod
+# recreation.  Changing one is an explicit identity migration that must first
+# be reconciled with the old NRF profile.
+NF_INSTANCE_IDS = {
+    "amf": "23e12894-5c6a-4fb4-8bd0-010000000001",
+    "ausf": "23e12894-5c6a-4fb4-8bd0-010000000002",
+    "udm": "23e12894-5c6a-4fb4-8bd0-010000000003",
+    "udr": "23e12894-5c6a-4fb4-8bd0-010000000004",
+    "smf": "23e12894-5c6a-4fb4-8bd0-010000000005",
+    "nssf": "23e12894-5c6a-4fb4-8bd0-010000000006",
+    "pcf": "23e12894-5c6a-4fb4-8bd0-010000000007",
+}
+
 
 def add_n6_traffic_worker(deployment):
     """Idle tooling only: a round must explicitly own/start every server process."""
@@ -114,9 +127,12 @@ def deployment(name, role, image, command, config, networks=(), privileged=False
     security = {"capabilities": {"drop": ["ALL"]}, "allowPrivilegeEscalation": False}
     if privileged:
         security = {"privileged": True}
-    container = {"name": name, "image": image + "@" + IMAGES[image], "imagePullPolicy": "IfNotPresent", "command": command,
+    immutable_image = image if "@sha256:" in image else image + "@" + IMAGES[image]
+    container = {"name": name, "image": immutable_image, "imagePullPolicy": "IfNotPresent", "command": command,
                  "securityContext": security, "resources": {"requests": {"cpu": "250m", "memory": "256Mi"}, "limits": {"cpu": "2", "memory": "2Gi"}},
                  "volumeMounts": [{"name": "config", "mountPath": "/etc/cityverse", "readOnly": True}]}
+    if name in NF_INSTANCE_IDS:
+        container["env"] = [{"name": name.upper() + "_NF_INSTANCE_ID", "value": NF_INSTANCE_IDS[name]}]
     if ports:
         container["ports"] = list(ports)
     pod = {"automountServiceAccountToken": False, "nodeSelector": {"cityverse.io/role": role}, "containers": [container],
@@ -188,6 +204,20 @@ def burst_resources(cpu_request, memory_request, memory_limit):
     # The dedicated lab retains scheduling requests and hard memory bounds.
     return {"requests": {"cpu": cpu_request, "memory": memory_request},
             "limits": {"cpu": None, "memory": memory_limit}}
+
+
+def upf_bootstrap_command(pool, n6):
+    """Keep UPF networking safe to replay after a container-only restart."""
+    return ["/bin/sh", "-ec", (
+        "echo 1 > /proc/sys/net/ipv4/ip_forward; "
+        "iptables -C FORWARD -j ACCEPT 2>/dev/null || iptables -A FORWARD -j ACCEPT; "
+        f"iptables -t nat -C POSTROUTING -s {pool} -o n6 -j MASQUERADE 2>/dev/null || "
+        f"iptables -t nat -A POSTROUTING -s {pool} -o n6 -j MASQUERADE; "
+        f"ip rule show | grep -Fq 'from {pool} lookup 1200' || ip rule add from {pool} table 1200; "
+        f"ip route replace {n6}.0/24 dev n6 table 1200; "
+        f"ip route replace default via {n6}.1 dev n6 table 1200; "
+        "exec /free5gc/upf -c /etc/cityverse/upfcfg.yaml"
+    )]
 
 
 def build_values(source, inventory):
@@ -272,7 +302,7 @@ def build_values(source, inventory):
                   "gtpu": {"forwarder": "gtp5g", "ifList": [{"addr": n3 + ".10", "type": "N3"}]},
                   "dnnList": [{"dnn": "internet", "cidr": pool, "natifname": "n6"}], "logger": {"enable": True, "level": "info", "reportCaller": False}}
         objects.append(configmap(upf, {"upfcfg.yaml": config}))
-        command = ["/bin/sh", "-ec", f"echo 1 > /proc/sys/net/ipv4/ip_forward; iptables -A FORWARD -j ACCEPT; iptables -t nat -A POSTROUTING -s {pool} -o n6 -j MASQUERADE; ip rule add from {pool} table 1200; ip route add {n6}.0/24 dev n6 table 1200; ip route add default via {n6}.1 dev n6 table 1200; exec /free5gc/upf -c /etc/cityverse/upfcfg.yaml"]
+        command = upf_bootstrap_command(pool, n6)
         dep = deployment(upf, "upf", LOCK["images"]["upf"], command, config,
                          [attachment("n3-" + name, n3 + ".10", "n3"), attachment("n4", n4, "n4"), attachment("n6-" + name, n6 + ".10", "n6")], True)
         dep["spec"]["template"]["spec"]["containers"][0]["readinessProbe"] = {"exec": {"command": ["/bin/sh", "-ec", "ip link show upfgtp; grep -qi ':2265 ' /proc/net/udp"]}, "initialDelaySeconds": 5, "periodSeconds": 5}
@@ -311,13 +341,21 @@ def build_values(source, inventory):
     smf_config = {"info": {"version": "1.0.7", "description": "CityVerse four dedicated slice UPFs"}, "configuration": {
         "smfName": "SMF", "sbi": {"scheme": "http", "registerIPv4": "smf", "bindingIPv4": "0.0.0.0", "port": 8000},
         "serviceNameList": ["nsmf-pdusession", "nsmf-event-exposure", "nsmf-oam"], "nrfUri": "http://nrf-nnrf:8000",
-        "pfcp": {"nodeID": "172.22.4.10", "listenAddr": "172.22.4.10", "externalAddr": "172.22.4.10"},
+        # SMF 2232d299 exits its recovery loop when heartbeatInterval is zero.
+        "pfcp": {"nodeID": "172.22.4.10", "listenAddr": "172.22.4.10", "externalAddr": "172.22.4.10",
+                 "heartbeatInterval": "5s", "assocFailRetryInterval": "5s", "assocFailAlertInterval": "5m"},
         "snssaiInfos": infos, "plmnList": [plmn], "userplaneInformation": {"upNodes": upnodes, "links": links},
         "locality": "area1", "urrPeriod": 10, "urrThreshold": 1_000_000, "requestedUnit": 1000,
         "t3591": {"enable": True, "expireTime": "16s", "maxRetryTimes": 3}, "t3592": {"enable": True, "expireTime": "16s", "maxRetryTimes": 3}},
         "logger": {"enable": True, "level": "info", "reportCaller": False}}
     objects.append(configmap("smf", {"smfcfg.yaml": smf_config, "uerouting.yaml": {"info": {"version": "1.0.7", "description": "Per slice SMF selection"}, "ueRoutingInfo": {}}}))
-    smf_dep = deployment("smf", "core", LOCK["images"]["smf"], ["/free5gc/smf", "-c", "/etc/cityverse/smfcfg.yaml", "-u", "/etc/cityverse/uerouting.yaml"], smf_config, [attachment("n4", "172.22.4.10", "n4")])
+    smf_inventory_image = selected_smf_inventory_image(inventory)
+    smf_dep = deployment("smf", "core", smf_inventory_image or LOCK["images"]["smf"], ["/free5gc/smf", "-c", "/etc/cityverse/smfcfg.yaml", "-u", "/etc/cityverse/uerouting.yaml"], smf_config, [attachment("n4", "172.22.4.10", "n4")])
+    if smf_inventory_image:
+        smf_dep["spec"]["template"]["spec"]["containers"][0].setdefault("env", []).append({
+            "name": "CITYVERSE_SMF_INVENTORY_TOKEN",
+            "valueFrom": {"secretKeyRef": {"name": "cityverse-smf-inventory", "key": "token"}},
+        })
     smf_dep["spec"]["template"]["spec"]["containers"][0]["readinessProbe"] = {"tcpSocket": {"port": 8000}, "periodSeconds": 5}
     objects.append(smf_dep)
     objects.append(obj("Service", "smf", {"selector": {"app.kubernetes.io/name": "smf"}, "ports": [{"name": "sbi", "port": 8000, "targetPort": 8000}]}))
@@ -339,11 +377,59 @@ NAMESPACED_KINDS = {"ConfigMap", "Secret", "Service", "ServiceAccount", "Pod", "
 CLUSTER_KINDS = {"Namespace", "ClusterRole", "ClusterRoleBinding", "PersistentVolume", "StorageClass", "CustomResourceDefinition"}
 
 
-def compose_namespace(text, namespace):
-    """Only fill resource namespace; never alter an upstream template or NF config."""
+def selected_amf_image(inventory):
+    """Optional lab-only custom binary; never infer an unpinned image/tag."""
+    if "amfImage" not in inventory:
+        return None
+    image = inventory["amfImage"]
+    if not isinstance(image, str) or not re.fullmatch(r"docker\.io/cityverse/amf@sha256:[0-9a-f]{64}", image):
+        raise ValueError("amfImage must be an immutable cityverse AMF distribution digest")
+    return image
+
+
+def selected_ausf_image(inventory):
+    """Optional immutable AUSF binary overlay for persistent NRF profiles."""
+    if "ausfImage" not in inventory:
+        return None
+    image = inventory["ausfImage"]
+    if not isinstance(image, str) or not re.fullmatch(r"docker\.io/cityverse/ausf@sha256:[0-9a-f]{64}", image):
+        raise ValueError("ausfImage must be an immutable cityverse AUSF distribution digest")
+    return image
+
+
+def selected_udm_image(inventory):
+    """Optional immutable UDM binary overlay for transient NRF discovery retries."""
+    if "udmImage" not in inventory:
+        return None
+    image = inventory["udmImage"]
+    if not isinstance(image, str) or not re.fullmatch(r"docker\.io/cityverse/udm@sha256:[0-9a-f]{64}", image):
+        raise ValueError("udmImage must be an immutable cityverse UDM distribution digest")
+    return image
+
+
+def selected_smf_inventory_image(inventory):
+    """Opt-in authoritative inventory image; reject tags and local image IDs."""
+    if "smfInventoryImage" not in inventory:
+        return None
+    image = inventory["smfInventoryImage"]
+    if not isinstance(image, str) or not re.fullmatch(
+            r"docker\.io/cityverse/free5gc-smf@sha256:[0-9a-f]{64}", image):
+        raise ValueError("smfInventoryImage must be an immutable cityverse/free5gc-smf distribution digest")
+    return image
+
+
+def compose_namespace(text, namespace, amf_image=None, ausf_image=None, udm_image=None):
+    """Fill namespace and enforce singleton AMF Recreate; preserve NF config."""
     if not re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", namespace) or len(namespace) > 63:
         raise ValueError("invalid namespace")
+    if amf_image is not None:
+        selected_amf_image({"amfImage": amf_image})
+    if ausf_image is not None:
+        selected_ausf_image({"ausfImage": ausf_image})
+    if udm_image is not None:
+        selected_udm_image({"udmImage": udm_image})
     docs = [d for d in yaml.load_all(text, Loader=UniqueLoader) if d]
+    selected_amf = selected_ausf = selected_udm = 0
     for document in docs:
         if document["kind"] == "PersistentVolume":
             raise ValueError("runtime must not provision upstream demo PersistentVolume")
@@ -355,8 +441,56 @@ def compose_namespace(text, namespace):
             if metadata.get("namespace", namespace) != namespace:
                 raise ValueError("resource targets unexpected namespace: " + metadata["name"])
             metadata["namespace"] = namespace
+            if kind == "Deployment":
+                nf = metadata.get("labels", {}).get("nf")
+                if (nf in NF_INSTANCE_IDS
+                        and metadata.get("labels", {}).get("app.kubernetes.io/name") == "free5gc-" + nf):
+                    containers = [c for c in document["spec"]["template"]["spec"]["containers"]
+                                  if c.get("name") == nf]
+                    if len(containers) != 1:
+                        raise ValueError("stable NF identity requires exact named container: " + nf)
+                    env = containers[0].setdefault("env", [])
+                    key = nf.upper() + "_NF_INSTANCE_ID"
+                    existing = [item for item in env if item.get("name") == key]
+                    if existing and existing != [{"name": key, "value": NF_INSTANCE_IDS[nf]}]:
+                        raise ValueError("upstream defines conflicting NF identity: " + nf)
+                    if not existing:
+                        env.append({"name": key, "value": NF_INSTANCE_IDS[nf]})
+            # Pinned upstream AMF chart exposes no Deployment strategy value.
+            # Its fixed N2 address must never overlap between two AMF Pods.
+            if (kind == "Deployment" and metadata.get("labels", {}).get("app.kubernetes.io/name") == "free5gc-amf"
+                    and metadata.get("labels", {}).get("nf") == "amf"):
+                if type(document["spec"].get("replicas")) is not int or document["spec"]["replicas"] != 1:
+                    raise ValueError("fixed-address AMF requires one replica")
+                document["spec"]["strategy"] = {"type": "Recreate"}
+                if amf_image is not None:
+                    containers = [c for c in document["spec"]["template"]["spec"]["containers"] if c.get("name") == "amf"]
+                    if len(containers) != 1:
+                        raise ValueError("AMF image selection requires exact named container")
+                    containers[0]["image"] = amf_image
+                    selected_amf += 1
+            if (kind == "Deployment" and metadata.get("labels", {}).get("app.kubernetes.io/name") == "free5gc-ausf"
+                    and metadata.get("labels", {}).get("nf") == "ausf" and ausf_image is not None):
+                containers = [c for c in document["spec"]["template"]["spec"]["containers"] if c.get("name") == "ausf"]
+                if len(containers) != 1:
+                    raise ValueError("AUSF image selection requires exact named container")
+                containers[0]["image"] = ausf_image
+                selected_ausf += 1
+            if (kind == "Deployment" and metadata.get("labels", {}).get("app.kubernetes.io/name") == "free5gc-udm"
+                    and metadata.get("labels", {}).get("nf") == "udm" and udm_image is not None):
+                containers = [c for c in document["spec"]["template"]["spec"]["containers"] if c.get("name") == "udm"]
+                if len(containers) != 1:
+                    raise ValueError("UDM image selection requires exact named container")
+                containers[0]["image"] = udm_image
+                selected_udm += 1
         elif kind not in CLUSTER_KINDS:
             raise ValueError("unknown resource scope: " + kind)
+    if amf_image is not None and selected_amf != 1:
+        raise ValueError("AMF image selection requires exact singleton Deployment")
+    if ausf_image is not None and selected_ausf != 1:
+        raise ValueError("AUSF image selection requires exact singleton Deployment")
+    if udm_image is not None and selected_udm != 1:
+        raise ValueError("UDM image selection requires exact singleton Deployment")
     return yaml.safe_dump_all(docs, sort_keys=False, explicit_start=True)
 
 
@@ -420,6 +554,9 @@ def validate_render(text, namespace=None):
 
 
 def render(inventory, output, source_override=None):
+    amf_image = selected_amf_image(inventory)
+    ausf_image = selected_ausf_image(inventory)
+    udm_image = selected_udm_image(inventory)
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="cityverse-helm-") as tmp:
         stage = Path(tmp)
@@ -438,12 +575,13 @@ def render(inventory, output, source_override=None):
         run("helm", "lint", str(chart), "--strict", "-f", str(values))
         args = ("helm", "template", inventory["release"], str(chart), "--skip-tests", "-n", inventory["namespace"], "-f", str(values))
         raw_first, raw_second = run(*args), run(*args)
-        first, second = compose_namespace(raw_first, inventory["namespace"]), compose_namespace(raw_second, inventory["namespace"])
+        first = compose_namespace(raw_first, inventory["namespace"], amf_image, ausf_image, udm_image)
+        second = compose_namespace(raw_second, inventory["namespace"], amf_image, ausf_image, udm_image)
         if first != second:
             raise ValueError("non-deterministic Helm output")
         verify_upstream(source)
         report = validate_render(first, inventory["namespace"])
-        report.update(upstreamRevision=LOCK["revision"], upstreamTree=tree, rawHelmSha256=digest(raw_first), composition="explicit-namespace-only", liveValidation="not_configured")
+        report.update(upstreamRevision=LOCK["revision"], upstreamTree=tree, rawHelmSha256=digest(raw_first), composition="explicit-namespace-and-singleton-amf-recreate", liveValidation="not_configured")
         (output / "runtime.yaml").write_text(first, encoding="utf-8")
         (output / "render-report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         shutil.copy2(chart / "Chart.lock", output / "Chart.lock")
@@ -465,6 +603,51 @@ def validate_route_lookup(routes, expected):
 
 
 REQUIRED_NF_TYPES = ("AMF", "AUSF", "UDM", "UDR", "SMF", "NSSF", "PCF")
+
+
+def expected_nf_instance_ids():
+    return {nf.upper(): instance_id for nf, instance_id in NF_INSTANCE_IDS.items()}
+
+
+def nf_endpoint_identity(instance):
+    """Return only advertised service identity; never infer liveness from it."""
+    endpoints = []
+    for service in instance.get("nfServices") or []:
+        for endpoint in service.get("ipEndPoints") or []:
+            endpoints.append((service.get("serviceName"), service.get("scheme"),
+                              endpoint.get("ipv4Address"), endpoint.get("ipv6Address"),
+                              endpoint.get("port"), endpoint.get("transport")))
+    identity = (tuple(sorted(instance.get("ipv4Addresses") or [])),
+                tuple(sorted(instance.get("ipv6Addresses") or [])),
+                tuple(sorted(endpoints)))
+    if not any(identity):
+        raise ValueError("NF profile has no advertised endpoint identity: " + str(instance.get("nfInstanceId")))
+    return identity
+
+
+def plan_nf_reconciliation(profiles):
+    """Classify duplicates without mutation; ambiguity is a hard failure."""
+    current, stale = {}, {}
+    for nf, expected_id in expected_nf_instance_ids().items():
+        instances = profiles.get(nf, {}).get("nfInstances")
+        if not isinstance(instances, list) or not instances:
+            raise ValueError("no discoverable NF instance: " + nf)
+        matches = [item for item in instances if item.get("nfInstanceId") == expected_id]
+        if len(matches) != 1 or matches[0].get("nfType") != nf or matches[0].get("nfStatus") != "REGISTERED":
+            raise ValueError("stable current NF identity is not uniquely REGISTERED: " + nf)
+        fingerprint = nf_endpoint_identity(matches[0])
+        candidates = []
+        for item in instances:
+            candidate_id = item.get("nfInstanceId")
+            if candidate_id == expected_id:
+                continue
+            if (not candidate_id or item.get("nfType") != nf or item.get("nfStatus") != "REGISTERED"
+                    or nf_endpoint_identity(item) != fingerprint):
+                raise ValueError("ambiguous stale NF profile; refusing reconciliation: " + nf)
+            candidates.append(candidate_id)
+        current[nf], stale[nf] = expected_id, sorted(candidates)
+    return {"mode": "dry-run", "current": current, "staleCandidates": stale,
+            "deletionAllowed": False, "activeSessionSafety": "not_proven"}
 
 
 def validate_nf_registration(profiles):
@@ -493,6 +676,19 @@ def check_nf_registration(inventory, kubeconfig, kubectl_binary):
                       "trafficAcceptance": "not_tested"}, indent=2))
 
 
+def plan_live_nf_reconciliation(inventory, kubeconfig, kubectl_binary):
+    context = inventory["context"]
+    if not kubeconfig or re.search(r"kind|docker-desktop|minikube|arn:aws|eks|REPLACE", context, re.I):
+        raise ValueError("explicit kubeconfig and kubeadm context required")
+    command = [kubectl_binary, "--kubeconfig", str(kubeconfig), "--context", context,
+               "--request-timeout=15s", "-n", inventory["namespace"]]
+    profiles = {nf: json.loads(run(*command, "exec", "deployment/" + inventory["release"] + "-free5gc-nrf-nrf",
+                                    "-c", "nrf", "--", "wget", "-T", "10", "-qO-",
+                                    "http://127.0.0.1:8000/nnrf-disc/v1/nf-instances?requester-nf-type=AMF&target-nf-type=" + nf))
+                for nf in REQUIRED_NF_TYPES}
+    print(json.dumps({"context": context, **plan_nf_reconciliation(profiles)}, indent=2))
+
+
 def preflight(inventory):
     context = inventory["context"]
     if re.search(r"kind|docker-desktop|minikube|arn:aws|eks|REPLACE", context, re.I):
@@ -503,8 +699,11 @@ def preflight(inventory):
     nodes = kubectl("get", "nodes")["items"]
     by_name = {n["metadata"]["name"]: n for n in nodes}
     expected = inventory["nodes"]
-    if len({n["name"] for n in expected}) < 4 or {n["role"] for n in expected} != {"control-plane", "core", "upf", "ran"}:
-        raise ValueError("inventory requires four distinct role nodes")
+    if (len({n["name"] for n in expected}) != 3
+            or {n["role"] for n in expected} != {"core", "upf", "ran"}
+            or sum(n.get("controlPlane") is True for n in expected) != 1
+            or next(n for n in expected if n.get("controlPlane") is True)["role"] != "core"):
+        raise ValueError("inventory requires exactly three distinct role nodes: core, upf and ran")
     kubectl("get", "crd", "network-attachment-definitions.k8s.cni.cncf.io")
     kubectl("get", "storageclass", inventory["storageClass"])
     daemonsets = kubectl("-n", "kube-system", "get", "daemonsets")["items"]
@@ -520,12 +719,21 @@ def preflight(inventory):
         if not any(c["type"] == "Ready" and c["status"] == "True" for c in actual["status"]["conditions"]):
             raise ValueError("node not Ready: " + node["name"])
         role = node["role"]
-        if role != "control-plane" and actual["metadata"]["labels"].get("cityverse.io/role") != role:
+        if actual["metadata"]["labels"].get("cityverse.io/role") != role:
             raise ValueError("missing role label: " + node["name"])
+        if node.get("controlPlane") is True:
+            if "node-role.kubernetes.io/control-plane" not in actual["metadata"]["labels"]:
+                raise ValueError("combined core node is not the kubeadm control-plane: " + node["name"])
+            blocking = [taint for taint in actual["spec"].get("taints", [])
+                        if taint.get("key") == "node-role.kubernetes.io/control-plane"
+                        and taint.get("effect") == "NoSchedule"]
+            if blocking:
+                raise ValueError("combined core node retains control-plane NoSchedule taint: " + node["name"])
         if role == "upf" and actual["metadata"]["labels"].get("cityverse.io/gtp5g-ready") != "true":
             raise ValueError("missing gtp5g-ready label: " + node["name"])
         needed = [key for key in inventory["interfaces"] if (role == "core" and key in ("n2", "n4")) or (role == "upf" and key != "n2") or (role == "ran" and (key == "n2" or key.startswith("n3-")))]
-        commands = ["test $(sysctl -n net.ipv4.ip_forward) = 1", "test -d /sys/module/sctp", "test -S /run/containerd/containerd.sock", "test -n \"$(ls /etc/cni/net.d/* 2>/dev/null)\""]
+        commands = ["test $(sysctl -n net.ipv4.ip_forward) = 1", "test -d /sys/module/sctp", "test -S /run/containerd/containerd.sock",
+                    "sudo find /etc/cni/net.d -maxdepth 1 -type f -print -quit | grep -q ."]
         if role == "upf":
             commands.append("test -d /sys/module/gtp5g")
         for key in needed:
@@ -549,7 +757,7 @@ def preflight(inventory):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["render", "preflight", "resolve-images", "check-nf-registration"])
+    parser.add_argument("action", choices=["render", "preflight", "resolve-images", "check-nf-registration", "plan-nf-reconciliation"])
     parser.add_argument("--inventory", type=Path, required=True)
     parser.add_argument("--output", type=Path, default=Path("artifacts/onprem-kubeadm"))
     parser.add_argument("--upstream", type=Path)
@@ -563,6 +771,8 @@ if __name__ == "__main__":
         preflight(inventory)
     elif args.action == "check-nf-registration":
         check_nf_registration(inventory, args.kubeconfig, args.kubectl)
+    elif args.action == "plan-nf-reconciliation":
+        plan_live_nf_reconciliation(inventory, args.kubeconfig, args.kubectl)
     else:
         docs = yaml.safe_load_all((args.output / "runtime.yaml").read_text(encoding="utf-8"))
         images = sorted({c["image"] for d in docs if d and d["kind"] in ("Deployment", "StatefulSet")

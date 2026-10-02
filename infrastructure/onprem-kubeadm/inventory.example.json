@@ -4,8 +4,7 @@
   "release": "cityverse",
   "storageClass": "REPLACE_WITH_STORAGE_CLASS",
   "nodes": [
-    {"name": "control-plane-1", "role": "control-plane", "ssh": "operator@192.0.2.10"},
-    {"name": "core-1", "role": "core", "ssh": "operator@192.0.2.11"},
+    {"name": "control-plane-core-1", "role": "core", "controlPlane": true, "ssh": "operator@192.0.2.10"},
     {"name": "upf-1", "role": "upf", "ssh": "operator@192.0.2.12"},
     {"name": "ran-1", "role": "ran", "ssh": "operator@192.0.2.13"}
   ],

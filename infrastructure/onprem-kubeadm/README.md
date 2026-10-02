@@ -3,7 +3,9 @@
 Implemented: a deterministic renderer using the unchanged official Helm source at
 `v4.2.2`, revision `0d0b4b392bbb1b099acb9a1b37c39e0647ff6d4c` (chart version `1.1.7`),
 four dedicated UPFs, four UERANSIM gNBs, isolated N3/N6 attachments and persistent
-MongoDB. A dedicated four-node KVM kubeadm lab has now been created and the runtime
+MongoDB. The dedicated KVM lab definition now uses three nodes: the kubeadm
+control-plane also carries the core role, while UPF and RAN remain isolated.
+Live three-node acceptance remains pending; earlier four-node evidence is historical. The runtime
 deployed there; see [KVM-LAB.md](KVM-LAB.md) for actual connection details and limitations.
 Real 1,000-UE/PDU acceptance is not implied by deployment readiness.
 One real eMBB UE has independently passed PDU establishment and TUN-bound N6
@@ -12,7 +14,8 @@ ICMP (3/3 replies); this is only the 1-UE smoke gate, not 1,000-UE capacity.
 ## Render and inspect
 
 Install Python 3.10+, PyYAML, Git and Helm 3. Copy `inventory.example.json` to a
-site inventory and set the kubeadm context, four distinct node roles, SSH targets,
+site inventory and set the kubeadm context, three distinct nodes, the combined
+control-plane/core marker, SSH targets,
 StorageClass and actual VLAN parent interface names. All example addresses are
 planning values; provision those networks or change the generator before install.
 

@@ -1,0 +1,14 @@
+[Unit]
+Description=CityVerse official gtp5g QoS boot gate
+Requires=systemd-modules-load.service
+After=systemd-modules-load.service
+Before=kubelet.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/libexec/cityverse-gtp5g-qos.py set --value 1 --expected 0 --boot
+RemainAfterExit=yes
+TimeoutStartSec=15
+
+[Install]
+RequiredBy=kubelet.service

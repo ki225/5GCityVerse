@@ -28,4 +28,4 @@ spec:
         - matchExpressions:
             - key: kubernetes.io/hostname
               operator: In
-              values: [cv5g-core]
+              values: [cv5g-cp]

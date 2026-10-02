@@ -7,6 +7,163 @@ import policy_callback
 
 
 class PlatformTests(unittest.TestCase):
+    def test_lab_inventory_is_three_nodes_with_combined_control_plane_core(self):
+        import json
+        inventory = json.loads(Path(__file__).with_name("inventory.kvm-lab.json").read_text())
+        self.assertEqual([(n["name"], n["role"]) for n in inventory["nodes"]],
+                         [("cv5g-cp", "core"), ("cv5g-upf", "upf"), ("cv5g-ran", "ran")])
+        self.assertEqual([n["name"] for n in inventory["nodes"] if n.get("controlPlane") is True],
+                         ["cv5g-cp"])
+        storage = runtime.yaml.safe_load_all(Path(__file__).with_name("lab-storage.yaml").read_text())
+        pv = next(item for item in storage if item["kind"] == "PersistentVolume")
+        terms = pv["spec"]["nodeAffinity"]["required"]["nodeSelectorTerms"]
+        self.assertEqual(terms[0]["matchExpressions"][0]["values"], ["cv5g-cp"])
+
+    def test_optional_amf_image_is_immutable_and_lab_inventory_selects_candidate(self):
+        import json
+        expected = 'docker.io/cityverse/amf@sha256:2cbb81d389c899b24690ba3f8de175a7a5f4e7160a163c6b109dfcbf1efaefd6'
+        self.assertIsNone(runtime.selected_amf_image({}))
+        self.assertEqual(runtime.selected_amf_image({'amfImage': expected}), expected)
+        inventory = json.loads(Path(__file__).with_name('inventory.kvm-lab.json').read_text())
+        self.assertEqual(runtime.selected_amf_image(inventory), expected)
+        for image in (None, True, '', 'docker.io/cityverse/amf:latest', expected.upper(),
+                      expected + '?tag=latest', expected.replace('cityverse', 'other')):
+            with self.subTest(image=image), self.assertRaises(ValueError):
+                runtime.selected_amf_image({'amfImage': image})
+
+    def test_optional_ausf_image_is_immutable_and_selects_lab_candidate(self):
+        import json
+        expected = 'docker.io/cityverse/ausf@sha256:91e0a48f7ed5f8764533b892b552d372e7e7b987fc9d7c52749c64d1e5252777'
+        self.assertIsNone(runtime.selected_ausf_image({}))
+        inventory = json.loads(Path(__file__).with_name('inventory.kvm-lab.json').read_text())
+        self.assertEqual(runtime.selected_ausf_image(inventory), expected)
+        for image in (None, True, '', 'docker.io/cityverse/ausf:latest', expected.upper(),
+                      expected + '?tag=latest', expected.replace('cityverse', 'other')):
+            with self.subTest(image=image), self.assertRaises(ValueError):
+                runtime.selected_ausf_image({'ausfImage': image})
+
+    def test_ausf_composition_changes_only_exact_ausf_deployment(self):
+        import copy
+        image = 'docker.io/cityverse/ausf@sha256:' + 'a' * 64
+        ausf = {'apiVersion': 'apps/v1', 'kind': 'Deployment',
+                'metadata': {'name': 'ausf', 'labels': {'app.kubernetes.io/name': 'free5gc-ausf', 'nf': 'ausf'}},
+                'spec': {'template': {'spec': {'containers': [{'name': 'ausf', 'image': 'old'}]}}}}
+        other = copy.deepcopy(ausf)
+        other['metadata'] = {'name': 'other', 'labels': {'app.kubernetes.io/name': 'other', 'nf': 'ausf'}}
+        serialized = runtime.yaml.safe_dump_all([ausf, other])
+        selected = list(runtime.yaml.safe_load_all(runtime.compose_namespace(serialized, 'test', ausf_image=image)))
+        self.assertEqual(selected[0]['spec']['template']['spec']['containers'][0]['image'], image)
+        self.assertEqual(selected[1]['spec']['template']['spec']['containers'][0]['image'], 'old')
+        with self.assertRaisesRegex(ValueError, 'singleton Deployment'):
+            runtime.compose_namespace(runtime.yaml.safe_dump_all([other]), 'test', ausf_image=image)
+
+    def test_optional_udm_image_is_immutable_and_selects_exact_deployment(self):
+        import copy
+        import json
+        expected = 'docker.io/cityverse/udm@sha256:08e37bd4f030e91d88a54aaba66f97cb5cf88ca87a39af6ce6778aba15bf5397'
+        self.assertIsNone(runtime.selected_udm_image({}))
+        inventory = json.loads(Path(__file__).with_name('inventory.kvm-lab.json').read_text())
+        self.assertEqual(runtime.selected_udm_image(inventory), expected)
+        for image in (None, True, '', 'docker.io/cityverse/udm:latest', expected.upper(),
+                      expected.replace('cityverse', 'other')):
+            with self.subTest(image=image), self.assertRaises(ValueError):
+                runtime.selected_udm_image({'udmImage': image})
+        udm = {'apiVersion': 'apps/v1', 'kind': 'Deployment',
+               'metadata': {'name': 'udm', 'labels': {'app.kubernetes.io/name': 'free5gc-udm', 'nf': 'udm'}},
+               'spec': {'template': {'spec': {'containers': [{'name': 'udm', 'image': 'old'}]}}}}
+        other = copy.deepcopy(udm)
+        other['metadata'] = {'name': 'other', 'labels': {'app.kubernetes.io/name': 'other', 'nf': 'udm'}}
+        serialized = runtime.yaml.safe_dump_all([udm, other])
+        selected = list(runtime.yaml.safe_load_all(runtime.compose_namespace(serialized, 'test', udm_image=expected)))
+        self.assertEqual(selected[0]['spec']['template']['spec']['containers'][0]['image'], expected)
+        self.assertEqual(selected[1]['spec']['template']['spec']['containers'][0]['image'], 'old')
+        with self.assertRaisesRegex(ValueError, 'singleton Deployment'):
+            runtime.compose_namespace(runtime.yaml.safe_dump_all([other]), 'test', udm_image=expected)
+
+    def test_persistent_amf_selection_changes_only_exact_amf_image_and_strategy(self):
+        import copy
+        image = 'docker.io/cityverse/amf@sha256:' + 'a' * 64
+        amf = {'apiVersion': 'apps/v1', 'kind': 'Deployment',
+               'metadata': {'name': 'amf', 'labels': {'app.kubernetes.io/name': 'free5gc-amf', 'nf': 'amf'}},
+               'spec': {'replicas': 1, 'strategy': {'type': 'RollingUpdate'},
+                        'template': {'spec': {'containers': [{'name': 'amf', 'image': 'old'},
+                                                             {'name': 'sidecar', 'image': 'unchanged'}]}}}}
+        other = copy.deepcopy(amf)
+        other['metadata'] = {'name': 'other', 'labels': {'app.kubernetes.io/name': 'other', 'nf': 'smf'}}
+        serialized = runtime.yaml.safe_dump_all([amf, other])
+        baseline = list(runtime.yaml.safe_load_all(runtime.compose_namespace(serialized, 'test')))
+        selected = list(runtime.yaml.safe_load_all(runtime.compose_namespace(serialized, 'test', image)))
+        baseline[0]['spec']['template']['spec']['containers'][0]['image'] = image
+        self.assertEqual(selected, baseline)
+        self.assertEqual(selected[0]['spec']['strategy'], {'type': 'Recreate'})
+        for documents in ([other], [amf, copy.deepcopy(amf)]):
+            with self.subTest(documents=len(documents)), self.assertRaises(ValueError):
+                runtime.compose_namespace(runtime.yaml.safe_dump_all(documents), 'test', image)
+        for replicas in (True, 1.0, 0, 2):
+            invalid = copy.deepcopy(amf); invalid['spec']['replicas'] = replicas
+            with self.subTest(replicas=replicas), self.assertRaises(ValueError):
+                runtime.compose_namespace(runtime.yaml.safe_dump(invalid), 'test', image)
+        for containers in ([{'name': 'other', 'image': 'old'}],
+                           [{'name': 'amf', 'image': 'old'}, {'name': 'amf', 'image': 'old'}]):
+            invalid = copy.deepcopy(amf); invalid['spec']['template']['spec']['containers'] = containers
+            with self.subTest(containers=containers), self.assertRaises(ValueError):
+                runtime.compose_namespace(runtime.yaml.safe_dump(invalid), 'test', image)
+
+    def test_amf_composition_recreates_only_fixed_address_singleton(self):
+        import copy
+        amf = {"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "cityverse-free5gc-amf-amf",
+               "labels": {"app.kubernetes.io/name": "free5gc-amf", "nf": "amf"}},
+               "spec": {"replicas": 1, "strategy": {"type": "RollingUpdate", "rollingUpdate": {"maxSurge": "25%"}},
+                        "template": {"spec": {"containers": [{"name": "amf", "image": "unchanged"}]}}}}
+        other = copy.deepcopy(amf)
+        other["metadata"] = {"name": "other", "labels": {"app.kubernetes.io/name": "other", "nf": "smf"}}
+        actual = list(runtime.yaml.safe_load_all(runtime.compose_namespace(runtime.yaml.safe_dump_all([amf, other]), "test")))
+        expected = copy.deepcopy(amf); expected["metadata"]["namespace"] = "test"; expected["spec"]["strategy"] = {"type": "Recreate"}
+        expected["spec"]["template"]["spec"]["containers"][0]["env"] = [{"name": "AMF_NF_INSTANCE_ID", "value": runtime.NF_INSTANCE_IDS["amf"]}]
+        other["metadata"]["namespace"] = "test"
+        self.assertEqual(actual, [expected, other])
+        amf["spec"]["replicas"] = 2
+        with self.assertRaisesRegex(ValueError, "one replica"):
+            runtime.compose_namespace(runtime.yaml.safe_dump(amf), "test")
+
+    def test_smf_pfcp_recovery_intervals_are_explicit_positive_durations(self):
+        inventory = {"storageClass": "local", "release": "cityverse", "namespace": "free5gc-onprem",
+                     "smfInventoryImage": "docker.io/cityverse/free5gc-smf@sha256:" + "a" * 64,
+                     "interfaces": {name: "eth1" for name in
+                                    ("n2", "n4", *[prefix + name for name, _, _ in runtime.SLICES
+                                                   for prefix in ("n3-", "n6-")])}}
+        def upstream(path, *args, **kwargs):
+            if "mongodb-15.6.0" in str(path):
+                return "initContainers: []"
+            if "free5gc-amf/values.yaml" in path.as_posix():
+                return "amf:\n  configuration:\n    configuration: '{}'"
+            return original(path, *args, **kwargs)
+        original = Path.read_text
+        with patch.object(Path, "read_text", upstream):
+            objects = runtime.build_values(Path("unused-upstream"), inventory)["runtimeObjects"]
+        cm = next(d for d in objects if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "smf-config")
+        config = runtime.yaml.load(cm["data"]["smfcfg.yaml"], Loader=runtime.UniqueLoader)
+        self.assertEqual(config["configuration"]["pfcp"], {
+            "nodeID": "172.22.4.10", "listenAddr": "172.22.4.10", "externalAddr": "172.22.4.10",
+            "heartbeatInterval": "5s", "assocFailRetryInterval": "5s", "assocFailAlertInterval": "5m"})
+        runtime.validate_smf_topology(config)
+        dep = next(d for d in objects if d["kind"] == "Deployment" and d["metadata"]["name"] == "smf")
+        self.assertEqual(dep["spec"]["template"]["metadata"]["annotations"]["checksum/config"], runtime.digest(runtime.yaml.safe_dump(config)))
+        container = dep["spec"]["template"]["spec"]["containers"][0]
+        self.assertEqual(container["image"], inventory["smfInventoryImage"])
+        token = next(item for item in container["env"] if item["name"] == "CITYVERSE_SMF_INVENTORY_TOKEN")
+        self.assertEqual(token, {"name": "CITYVERSE_SMF_INVENTORY_TOKEN", "valueFrom": {
+            "secretKeyRef": {"name": "cityverse-smf-inventory", "key": "token"}}})
+
+    def test_authoritative_smf_image_is_digest_pinned_and_secret_referenced(self):
+        image = "docker.io/cityverse/free5gc-smf@sha256:" + "a" * 64
+        self.assertIsNone(runtime.selected_smf_inventory_image({}))
+        self.assertEqual(runtime.selected_smf_inventory_image({"smfInventoryImage": image}), image)
+        for invalid in ("cityverse/free5gc-smf:latest", "sha256:" + "a" * 64,
+                        image.upper(), image.replace("cityverse", "other")):
+            with self.subTest(image=invalid), self.assertRaises(ValueError):
+                runtime.selected_smf_inventory_image({"smfInventoryImage": invalid})
+
     def test_callback_renderer_is_internal_durable_and_secret_referenced(self):
         docs = {d["kind"]: d for d in policy_callback.objects("10.244.1.22")}
         self.assertEqual(docs["Service"]["spec"]["type"], "ClusterIP")
@@ -21,6 +178,9 @@ class PlatformTests(unittest.TestCase):
         self.assertIn("backend.onprem_policy_callback_asgi", pod["containers"][0]["command"])
         self.assertEqual(set(docs["ConfigMap"]["data"]), {"onprem_policy_callback.py", "onprem_policy_callback_asgi.py"})
         self.assertEqual(len(docs["Deployment"]["spec"]["template"]["metadata"]["annotations"]["checksum/callback-source"]), 64)
+        self.assertEqual(pod["nodeSelector"], {"kubernetes.io/hostname": "cv5g-cp"})
+        terms = docs["PersistentVolume"]["spec"]["nodeAffinity"]["required"]["nodeSelectorTerms"]
+        self.assertEqual(terms[0]["matchExpressions"][0]["values"], ["cv5g-cp"])
 
     def test_callback_renderer_rejects_cidr_or_wildcard_peer(self):
         for value in ("10.244.0.0/16", "*", "pcf"):
@@ -64,6 +224,50 @@ class PlatformTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SMF"):
             runtime.validate_nf_registration(profiles)
 
+    def test_nf_identity_is_stable_uuid4_and_injected_once(self):
+        import uuid
+        for nf, value in runtime.NF_INSTANCE_IDS.items():
+            self.assertEqual(uuid.UUID(value).version, 4, nf)
+        deployment = {'apiVersion': 'apps/v1', 'kind': 'Deployment',
+                      'metadata': {'name': 'ausf', 'labels': {'nf': 'ausf', 'app.kubernetes.io/name': 'free5gc-ausf'}},
+                      'spec': {'replicas': 1, 'template': {'spec': {'containers': [{'name': 'ausf'}]}}}}
+        result = next(runtime.yaml.safe_load_all(runtime.compose_namespace(
+            runtime.yaml.safe_dump(deployment), 'free5gc-onprem')))
+        self.assertEqual(result['spec']['template']['spec']['containers'][0]['env'], [{
+            'name': 'AUSF_NF_INSTANCE_ID', 'value': runtime.NF_INSTANCE_IDS['ausf']}])
+        self.assertEqual(runtime.compose_namespace(runtime.yaml.safe_dump(result), 'free5gc-onprem'),
+                         runtime.compose_namespace(runtime.compose_namespace(runtime.yaml.safe_dump(result), 'free5gc-onprem'), 'free5gc-onprem'))
+        result['spec']['template']['spec']['containers'][0]['env'][0]['value'] = 'aaaaaaaa-aaaa-4aaa-8aaa-000000000001'
+        with self.assertRaisesRegex(ValueError, 'conflicting'):
+            runtime.compose_namespace(runtime.yaml.safe_dump(result), 'free5gc-onprem')
+
+    def test_reconciliation_dry_run_separates_stale_from_current(self):
+        profiles = {}
+        for nf, current_id in runtime.expected_nf_instance_ids().items():
+            base = {'nfInstanceId': current_id, 'nfType': nf, 'nfStatus': 'REGISTERED',
+                    'ipv4Addresses': ['10.0.0.' + str(len(profiles) + 1)]}
+            stale = {**base, 'nfInstanceId': 'aaaaaaaa-aaaa-4aaa-8aaa-' + str(len(profiles) + 1).zfill(12)}
+            profiles[nf] = {'nfInstances': [stale, base]}
+        plan = runtime.plan_nf_reconciliation(profiles)
+        self.assertEqual(plan['mode'], 'dry-run')
+        self.assertFalse(plan['deletionAllowed'])
+        self.assertEqual(plan['activeSessionSafety'], 'not_proven')
+        self.assertNotEqual(plan['staleCandidates']['AMF'][0], plan['current']['AMF'])
+
+    def test_reconciliation_fails_closed_on_missing_current_or_endpoint_drift(self):
+        profiles = {nf: {'nfInstances': [{
+            'nfInstanceId': current_id, 'nfType': nf, 'nfStatus': 'REGISTERED',
+            'ipv4Addresses': ['10.0.0.1']}]} for nf, current_id in runtime.expected_nf_instance_ids().items()}
+        profiles['PCF']['nfInstances'][0]['nfInstanceId'] = 'aaaaaaaa-aaaa-4aaa-8aaa-000000000001'
+        with self.assertRaisesRegex(ValueError, 'stable current'):
+            runtime.plan_nf_reconciliation(profiles)
+        profiles['PCF']['nfInstances'][0]['nfInstanceId'] = runtime.expected_nf_instance_ids()['PCF']
+        profiles['PCF']['nfInstances'].append({'nfInstanceId': 'aaaaaaaa-aaaa-4aaa-8aaa-000000000002',
+                                               'nfType': 'PCF', 'nfStatus': 'REGISTERED',
+                                               'ipv4Addresses': ['10.0.0.2']})
+        with self.assertRaisesRegex(ValueError, 'ambiguous stale'):
+            runtime.plan_nf_reconciliation(profiles)
+
     def test_latency_sensitive_resources_keep_requests_and_memory_without_cpu_ceiling(self):
         resources = runtime.burst_resources("100m", "128Mi", "256Mi")
         self.assertEqual(resources["requests"], {"cpu": "100m", "memory": "128Mi"})
@@ -101,6 +305,18 @@ class PlatformTests(unittest.TestCase):
         topology['links'].pop()
         with self.assertRaisesRegex(ValueError, 'reach all four'):
             runtime.validate_smf_topology(config)
+
+    def test_upf_bootstrap_replays_without_duplicate_network_rules(self):
+        command = runtime.upf_bootstrap_command('10.103.0.0/21', '172.22.63')
+        self.assertEqual(command[:2], ['/bin/sh', '-ec'])
+        script = command[2]
+        self.assertIn('iptables -C FORWARD -j ACCEPT', script)
+        self.assertIn('iptables -t nat -C POSTROUTING -s 10.103.0.0/21 -o n6', script)
+        self.assertIn("grep -Fq 'from 10.103.0.0/21 lookup 1200'", script)
+        self.assertIn('ip route replace 172.22.63.0/24 dev n6 table 1200', script)
+        self.assertIn('ip route replace default via 172.22.63.1 dev n6 table 1200', script)
+        self.assertNotIn('ip route add', script)
+        self.assertNotIn('|| true', script)
 
     def test_namespace_composition_covers_upstream_and_rejects_drift(self):
         source = "kind: Service\napiVersion: v1\nmetadata: {name: upstream}\nspec: {}\n"
