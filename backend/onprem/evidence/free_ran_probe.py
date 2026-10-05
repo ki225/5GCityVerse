@@ -1,0 +1,149 @@
+"""Independent free-ran-ue Pod TUN and N6 evidence, bound to owned SUPIs."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from threading import Event
+import ipaddress
+import json
+import re
+import shlex
+import subprocess
+import time
+
+from backend.onprem.runtime.ue import EvidenceUnavailable, timestamp
+
+PDU_COMPLETE = re.compile(r"\bUE ([0-9]{15}) PDU session establishment complete\b")
+
+
+class FreeRanTunProber:
+    def __init__(self, driver, runner=subprocess.run):
+        self.driver, self.runner = driver, runner
+
+    def _run(self, *args, timeout=12):
+        result = self.runner(["kubectl", "--context", self.driver.context,
+                              "--namespace", self.driver.namespace, *args],
+                             text=True, capture_output=True, timeout=timeout, check=False)
+        if result.returncode or len(result.stdout.encode()) > 4 * 1024 * 1024:
+            raise EvidenceUnavailable("Free-RAN UE probe command failed or exceeded output bound")
+        return result.stdout
+
+    def probe_pod(self, pod: dict, requests: list[dict], *, cancel: Event,
+                  deadline: float, fanout: int = 64):
+        if not 1 <= fanout <= 64 or not 1 <= len(requests) <= 250:
+            raise EvidenceUnavailable("Invalid UE probe batch")
+        meta = pod.get("metadata", {})
+        name, uid = meta.get("name"), meta.get("uid")
+        labels = meta.get("labels", {})
+        if (not isinstance(name, str) or not isinstance(uid, str) or not uid
+                or labels.get("cityverse.io/managed-by") != "onprem-ue-controller"
+                or not re.fullmatch(r"[1-9][0-9]*", labels.get("cityverse.io/generation", ""))
+                or meta.get("deletionTimestamp") or pod.get("status", {}).get("phase") != "Running"):
+            raise EvidenceUnavailable("Free-RAN UE Pod ownership unavailable")
+        try:
+            owned = json.loads(meta.get("annotations", {}).get("cityverse.io/supis", "[]"))
+        except (TypeError, ValueError):
+            raise EvidenceUnavailable("Owned SUPI annotation malformed") from None
+        if (not isinstance(owned, list) or not 1 <= len(owned) <= 250
+                or len(set(owned)) != len(owned)
+                or any(not isinstance(s, str) or not re.fullmatch(r"imsi-[0-9]{15}", s)
+                       for s in owned)):
+            raise EvidenceUnavailable("Owned SUPI list malformed")
+        if any(not isinstance(row, dict) for row in requests):
+            raise EvidenceUnavailable("Probe request malformed")
+        requested = {row.get("supi") for row in requests}
+        if len(requested) != len(requests) or not requested.issubset(owned):
+            raise EvidenceUnavailable("Probe request does not match owned SUPIs")
+        if cancel.is_set() or time.monotonic() >= deadline:
+            raise EvidenceUnavailable("Free-RAN UE probe cancelled")
+        started = time.time()
+        logs = self._run("logs", name, "-c", "ue", timeout=min(30, max(1, deadline - time.monotonic())))
+        completed = ["imsi-" + value for value in PDU_COMPLETE.findall(logs)]
+        if any(completed.count(supi) != 1 for supi in requested):
+            raise EvidenceUnavailable("Per-SUPI UE PDU completion log missing or duplicated")
+        raw = self._run("exec", name, "-c", "ue", "--", "ip", "-j", "addr", "show",
+                        timeout=min(12, max(1, deadline - time.monotonic())))
+        try:
+            addresses = json.loads(raw)
+        except (TypeError, ValueError):
+            raise EvidenceUnavailable("UE interface readback malformed") from None
+        if not isinstance(addresses, list):
+            raise EvidenceUnavailable("UE interface readback malformed")
+        bindings = {}
+        for row in requests:
+            try:
+                supi, smf, endpoint = row["supi"], row["smf"], row["endpoint"]
+            except KeyError:
+                raise EvidenceUnavailable("Probe request malformed") from None
+            if not isinstance(smf, dict):
+                raise EvidenceUnavailable("Native SMF session malformed")
+            if smf.get("established") is not True or not isinstance(smf.get("sessionId"), str) or not smf["sessionId"].isdigit():
+                raise EvidenceUnavailable("Native SMF session not established")
+            try:
+                ipaddress.IPv4Address(smf["ip"])
+                ipaddress.IPv4Address(endpoint)
+            except (KeyError, TypeError, ValueError):
+                raise EvidenceUnavailable("Native SMF or N6 IPv4 address malformed") from None
+            interface = "ueTun" + str(owned.index(supi))
+            matches = [item for item in addresses if item.get("ifname") == interface
+                       and any(addr.get("local") == smf["ip"] for addr in item.get("addr_info", []))]
+            if len(matches) != 1:
+                raise EvidenceUnavailable("Free-RAN UE TUN/IP does not match owned SUPI and native SMF")
+            bindings[supi] = (interface, smf, endpoint)
+        script = ["set -eu"]
+        for index, (supi, (interface, _smf, endpoint)) in enumerate(bindings.items()):
+            script.append(f"(if ping -n -I {shlex.quote(interface)} -c 1 -W 2 {shlex.quote(endpoint)} >/dev/null 2>&1; "
+                          f"then code=0; else code=1; fi; printf '%s\\t%s\\t%s\\n' "
+                          f"{shlex.quote(supi)} {shlex.quote(interface)} \"$code\") &")
+            if (index + 1) % fanout == 0:
+                script.append("wait")
+        script.append("wait")
+        output = self._run("exec", name, "-c", "ue", "--", "sh", "-c", "\n".join(script),
+                           timeout=min(12, max(1, deadline - time.monotonic())))
+        outcomes = {}
+        for line in output.splitlines():
+            fields = line.split("\t")
+            if (len(fields) != 3 or fields[0] in outcomes or fields[0] not in bindings
+                    or fields[1] != bindings[fields[0]][0] or fields[2] not in {"0", "1"}):
+                raise EvidenceUnavailable("Free-RAN UE ping readback malformed")
+            outcomes[fields[0]] = fields[2] == "0"
+        if set(outcomes) != requested or cancel.is_set() or time.monotonic() >= deadline:
+            raise EvidenceUnavailable("Free-RAN UE ping readback incomplete or expired")
+        after = self.driver.kubectl("get", "pod", name, "-o", "json")
+        if (after.get("metadata", {}).get("uid") != uid
+                or after.get("metadata", {}).get("annotations", {}).get("cityverse.io/supis")
+                   != meta.get("annotations", {}).get("cityverse.io/supis")
+                or after.get("metadata", {}).get("deletionTimestamp")):
+            raise EvidenceUnavailable("Free-RAN UE Pod changed during probe")
+        # Preserve the earliest capture time; never make a slow probe appear
+        # fresher by stamping it only after all subprocesses return.
+        observed = timestamp(started)
+        result = []
+        for supi, (interface, smf, endpoint) in bindings.items():
+            common = {"podUid": uid, "sessionId": smf["sessionId"], "observedAt": observed}
+            success = outcomes[supi]
+            result.append({"supi": supi, "generation": int(labels["cityverse.io/generation"]),
+                           "ue": {**common, "running": True, "tun": interface, "ip": smf["ip"]},
+                           "traffic": {**common, "success": success, "interface": interface,
+                                       "sourceIp": smf["ip"], "endpoint": endpoint,
+                                       "transmitted": 1, "received": int(success)}})
+        return result
+
+    def probe_many(self, batches, *, cancel: Event | None = None,
+                   deadline: float | None = None, workers: int = 8):
+        if not 1 <= workers <= 16:
+            raise ValueError("Probe worker limit must be between 1 and 16")
+        cancel = cancel or Event()
+        deadline = deadline or time.monotonic() + 12
+        result = []
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = [executor.submit(self.probe_pod, pod, rows, cancel=cancel, deadline=deadline)
+                       for pod, rows in batches if rows]
+            try:
+                for future in as_completed(futures, timeout=max(0.01, deadline - time.monotonic())):
+                    result.extend(future.result())
+            except Exception:
+                cancel.set()
+                for future in futures:
+                    future.cancel()
+                raise EvidenceUnavailable("Free-RAN UE batched probe failed") from None
+        return result

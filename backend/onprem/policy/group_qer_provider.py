@@ -1,0 +1,371 @@
+"""On-prem SMF QER transport and independent UPF readback providers.
+
+Construction performs no live mutation. Capability remains unavailable without
+an independent commissioning verifier for the exact deployed image and scope.
+"""
+from __future__ import annotations
+
+import base64
+import binascii
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import json
+import math
+import re
+import secrets
+import sqlite3
+import time
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+from backend.onprem.policy.group_qer import GroupQerAdapter, GroupQerBlocked
+from backend.onprem.scenarios.rounds import EVENT_SLICES
+from backend.onprem.runtime.ue import SLICES, seconds
+
+
+TOKEN_PATH = "/var/run/secrets/5gcityverse/qer-actuator/token"
+QER_PATH = "/nsmf-oam/v1/qer-actuation"
+DEFAULT_UPF_SERVICES = {name: f"upf-{name}-evidence" for name in SLICES}
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        return None
+
+
+class OnpremGroupQerProvider:
+    """Use only fixed, operator configured SMF/UPF endpoints and a K8s Secret.
+
+    `commissioning_verifier(scope, snapshot)` is a trusted startup dependency,
+    not a request field. It authenticates a separately accepted artifact and
+    its revocation/expiry against the current runtime before returning proof.
+    """
+
+    def __init__(self, driver, *, smf_url, patched_image, smf_service,
+                 commissioning_verifier=None, secret_name="smf-qer-actuator-token",
+                 upf_services=None, clock=time.time, timeout=5, opener=None):
+        parsed = urlsplit(smf_url)
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username
+                or parsed.password or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
+            raise ValueError("Fixed SMF OAM origin required")
+        if not isinstance(patched_image, str) or not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", patched_image):
+            raise ValueError("An immutable patched SMF image is required")
+        if not all(isinstance(name, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]*", name)
+                   for name in (secret_name, smf_service)):
+            raise ValueError("Invalid fixed Kubernetes resource name")
+        if type(timeout) not in (int, float) or not 0 < timeout <= 10:
+            raise ValueError("Bounded SMF HTTP timeout required")
+        services = DEFAULT_UPF_SERVICES if upf_services is None else upf_services
+        if (not isinstance(services, dict) or set(services) != set(SLICES)
+                or any(not isinstance(value, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", value)
+                       for value in services.values())):
+            raise ValueError("Four fixed UPF evidence services required")
+        self.driver = driver
+        self.smf_url = smf_url.rstrip("/")
+        self.patched_image = patched_image
+        self.secret_name, self.smf_service = secret_name, smf_service
+        self.upf_services = dict(services)
+        self.commissioning_verifier = commissioning_verifier
+        self.clock, self.timeout = clock, timeout
+        self.opener = opener or build_opener(ProxyHandler({}), _NoRedirect())
+        self._journal_path = None
+        self._profiles = None
+        self._grants = {}
+        self._round_reader = None
+
+    def _service(self):
+        service = self.driver.kubectl("get", "service", self.smf_service, "-o", "json")
+        return (service.get("metadata", {}).get("namespace") == self.driver.namespace
+                and any(p.get("port") == 8000 and p.get("protocol", "TCP") == "TCP"
+                        for p in service.get("spec", {}).get("ports", [])))
+
+    @staticmethod
+    def _fence(snapshot):
+        return {key: snapshot.get(key) for key in
+                ("roundId", "generation", "sequence", "policyRevision", "fleetLease", "perUe")}
+
+    @staticmethod
+    def _owner_fence(value):
+        return {key: value.get(key) for key in
+                ("roundId", "generation", "fleetLease", "perUe")}
+
+    def _bound_record(self, record, round_reader, *, mode):
+        if (self._journal_path is None or not isinstance(record, dict)
+                or not isinstance(record.get("id"), str)
+                or not callable(round_reader)):
+            raise GroupQerBlocked("Durable group action authority is unavailable")
+        with sqlite3.connect(self._journal_path) as db:
+            row = db.execute("SELECT record FROM group_qer_actions WHERE id=?", (record["id"],)).fetchone()
+        if row is None or json.loads(row[0]) != record:
+            raise GroupQerBlocked("Group action differs from durable intent")
+        snapshot = record.get("snapshot")
+        current = self._fence(round_reader())
+        bound = (self._owner_fence(current) == self._owner_fence(record["fence"])
+                 if mode == "restore" else current == record["fence"])
+        if (not isinstance(snapshot, dict) or self._fence(snapshot) != record.get("fence")
+                or not bound):
+            raise GroupQerBlocked("Group action round or lease was superseded")
+        event = record.get("eventId")
+        rows = snapshot.get("perUe")
+        treatment, holdout = record.get("treatmentSupis"), record.get("holdoutSupis")
+        if (event not in EVENT_SLICES or not isinstance(rows, list)
+                or any(not isinstance(r, dict) for r in rows)
+                or not isinstance(treatment, list) or not isinstance(holdout, list)
+                or not treatment or not holdout
+                or any(not isinstance(s, str) for s in treatment + holdout)
+                or len(set(treatment + holdout)) != len(treatment + holdout)):
+            raise GroupQerBlocked("Group action exact cohort is invalid")
+        actual = {r.get("supi"): r for r in rows if r.get("scenario") == event}
+        if (len(actual) != len(treatment + holdout) or set(actual) != set(treatment + holdout)
+                or any(r.get("slice") != EVENT_SLICES[event] for r in actual.values())):
+            raise GroupQerBlocked("Group action treatment or holdout was changed")
+        return snapshot
+
+    def _grant(self, record, round_reader, *, mode):
+        self._bound_record(record, round_reader, mode=mode)
+        baseline = record.get("baseline")
+        if not isinstance(baseline, dict) or set(record["treatmentSupis"]) - set(baseline):
+            raise GroupQerBlocked("Group action baseline unavailable")
+        restore = {}
+        for supi in record["treatmentSupis"]:
+            qers = baseline[supi].get("qers") if isinstance(baseline[supi], dict) else None
+            if (not isinstance(qers, list) or not qers
+                    or any(not isinstance(q, dict) or not isinstance(q.get("mbrKbps"), dict)
+                           for q in qers)):
+                raise GroupQerBlocked("Group action baseline QER unavailable")
+            rates = qers[0]["mbrKbps"]
+            if any(q["mbrKbps"] != rates for q in qers):
+                raise GroupQerBlocked("Group action has ambiguous rollback rates")
+            restore[supi] = rates
+        authority = secrets.token_urlsafe(32)
+        self._grants[authority] = {"roundReader": round_reader, "fence": record["fence"],
+            "mode": mode,
+            "treatment": set(record["treatmentSupis"]), "restore": restore,
+            "snapshot": record["snapshot"], "profileIds": tuple(self._profiles),
+            "apply": self._profiles[record["profileId"]] if mode == "apply" else None}
+        return authority
+
+    def begin(self, record, round_reader, profiles):
+        """Authorize only a durable exact-cohort action with live commissioning."""
+        if (self._profiles is None or round_reader is not self._round_reader or profiles != self._profiles
+                or record.get("state") != "intent"
+                or record.get("profileId") not in self._profiles
+                or self.capability(record["snapshot"], tuple(self._profiles)) is None):
+            raise GroupQerBlocked("Commissioned QER action unavailable")
+        return self._grant(record, round_reader, mode="apply")
+
+    def begin_restore(self, record, round_reader):
+        """Revoked commissioning cannot prevent restoration of a durable owner."""
+        if (round_reader is not self._round_reader or record.get("state") != "rollback"
+                or record.get("profileId") not in (self._profiles or {})):
+            raise GroupQerBlocked("No durable QER restoration authority")
+        return self._grant(record, round_reader, mode="restore")
+
+    def end(self, authority):
+        self._grants.pop(authority, None)
+
+    def _token(self):
+        secret = self.driver.kubectl("get", "secret", self.secret_name, "-o", "json")
+        if secret.get("metadata", {}).get("namespace") != self.driver.namespace:
+            raise GroupQerBlocked("Actuator Secret belongs to another namespace")
+        encoded = secret.get("data", {}).get("token")
+        if not isinstance(encoded, str) or not encoded:
+            raise GroupQerBlocked("Actuator Secret token unavailable")
+        try:
+            token = base64.b64decode(encoded, validate=True).decode("utf-8").strip()
+        except (ValueError, UnicodeDecodeError, binascii.Error):
+            raise GroupQerBlocked("Actuator Secret token invalid") from None
+        if not token or any(ord(c) < 32 or ord(c) == 127 for c in token):
+            raise GroupQerBlocked("Actuator Secret token invalid")
+        return token
+
+    def _image_and_mount(self):
+        deployment = self.driver.kubectl("get", "deployment", "smf", "-o", "json")
+        template = deployment.get("spec", {}).get("template", {}).get("spec", {})
+        pods = self.driver.kubectl("get", "pods", "-l", "app.kubernetes.io/name=smf", "-o", "json").get("items", [])
+        if not isinstance(pods, list) or len(pods) != 1:
+            return False
+        pod = pods[0]
+        if (pod.get("metadata", {}).get("namespace") != self.driver.namespace
+                or pod.get("metadata", {}).get("deletionTimestamp")
+                or pod.get("status", {}).get("phase") != "Running"):
+            return False
+        spec = pod.get("spec", {})
+        selected = [c for c in spec.get("containers", []) if c.get("name") == "smf"]
+        status = [c for c in pod.get("status", {}).get("containerStatuses", []) if c.get("name") == "smf"]
+        deployed = [c for c in template.get("containers", []) if c.get("name") == "smf"]
+        digest = self.patched_image.rsplit("@", 1)[1]
+        if (len(selected) != 1 or selected[0].get("image") != self.patched_image
+                or deployed[0].get("image") != self.patched_image
+                or status[0].get("ready") is not True
+                or not str(status[0].get("imageID", "")).endswith("@" + digest)):
+            return False
+        def mounted(pod_spec, container):
+            env = [e for e in container.get("env", []) if e.get("name") == "SMF_QER_ACTUATOR_TOKEN_FILE"]
+            supi_only = [e for e in container.get("env", []) if e.get("name") == "SMF_QER_ACTUATOR_SUPI_ONLY"]
+            mount = [m for m in container.get("volumeMounts", [])
+                     if m.get("name") == "qer-actuator-token" and m.get("mountPath") == TOKEN_PATH.rsplit("/", 1)[0]
+                     and m.get("readOnly") is True]
+            volume = [v for v in pod_spec.get("volumes", []) if v.get("name") == "qer-actuator-token"]
+            secret = volume[0].get("secret", {}) if volume else {}
+            return (len(env) == len(mount) == len(volume) == 1
+                    and env[0].get("value") == TOKEN_PATH
+                    and len(supi_only) == 1 and supi_only[0].get("value") == "true"
+                    and secret.get("secretName") == self.secret_name
+                    and {item.get("key"): item.get("path") for item in secret.get("items", [])} == {"token": "token"})
+        return mounted(template, deployed[0]) and mounted(spec, selected[0])
+
+    def _health(self):
+        req = Request(self.smf_url + "/nsmf-oam/v1/", method="GET")
+        with self.opener.open(req, timeout=self.timeout) as response:
+            if response.status != 200:
+                return False
+            raw = response.read(4097)
+        return len(raw) <= 4096 and json.loads(raw) == {"status": "Service Available"}
+
+    def capability(self, snapshot, profile_ids):
+        """Return proof only after deployed identity and independent acceptance agree."""
+        try:
+            if (not callable(self.commissioning_verifier) or not self._service() or not self._image_and_mount()
+                    or not self._token() or not self._health()):
+                return None
+            scope = {"roundId": snapshot["roundId"], "generation": snapshot["generation"],
+                     "smfImage": self.patched_image, "smfService": self.smf_service,
+                     "smfEndpoint": self.smf_url + QER_PATH,
+                     "profileIds": sorted(profile_ids), "secretName": self.secret_name}
+            proof = self.commissioning_verifier(scope, snapshot)
+            now = self.clock()
+            if (not isinstance(proof, dict) or proof.get("schemaVersion") != "cityverse.group-qer-commissioning/v1"
+                    or proof.get("status") != "independently_accepted" or proof.get("scope") != scope
+                    or not isinstance(proof.get("proofId"), str) or not proof["proofId"].strip()
+                    or type(proof.get("acceptedAt")) not in (int, float)
+                    or type(proof.get("expiresAt")) not in (int, float)
+                    or not all(math.isfinite(proof[k]) for k in ("acceptedAt", "expiresAt"))
+                    or not proof["acceptedAt"] <= now < proof["expiresAt"]):
+                return None
+            return {"verified": True, "source": "onprem-smf-group-qer-commissioning",
+                    "scope": "supi-only", "imageDigest": self.patched_image,
+                    "observedAt": datetime.fromtimestamp(now, timezone.utc).isoformat(),
+                    "profileIds": sorted(profile_ids), "proofId": proof["proofId"]}
+        except Exception:
+            return None
+
+    def request(self, supi, uplink_kbps, downlink_kbps, *, authority=None, phase=None):
+        """Single SUPI selector. Response body is sanitized at the adapter boundary."""
+        grant = self._grants.get(authority)
+        current = self._fence(grant["roundReader"]()) if isinstance(grant, dict) else None
+        owned = (self._owner_fence(current) == self._owner_fence(grant["fence"])
+                 if isinstance(grant, dict) and grant.get("mode") == "restore"
+                 else current == grant["fence"] if isinstance(grant, dict) else False)
+        if (not isinstance(grant, dict) or supi not in grant["treatment"]
+                or not owned or grant.get("mode") != phase
+                or phase not in {"apply", "restore"}):
+            raise GroupQerBlocked("QER request has no current commissioned action authority")
+        expected = grant["apply"] if phase == "apply" else grant["restore"].get(supi)
+        if (expected is None or expected != {"ul": uplink_kbps, "dl": downlink_kbps}):
+            raise GroupQerBlocked("QER request exceeds its action profile or pinned baseline")
+        if phase == "apply" and self.capability(grant["snapshot"], grant["profileIds"]) is None:
+            raise GroupQerBlocked("Commissioned QER capability expired before write")
+        if (not isinstance(supi, str) or not re.fullmatch(r"imsi-[0-9]{15}", supi)
+                or any(type(v) is not int or not 1 <= v <= 500_000
+                       for v in (uplink_kbps, downlink_kbps))):
+            raise GroupQerBlocked("Invalid commissioned SUPI QER write")
+        token = self._token()
+        body = {"supi": supi, "uplinkMbrKbps": uplink_kbps, "downlinkMbrKbps": downlink_kbps}
+        req = Request(self.smf_url + QER_PATH, data=json.dumps(body).encode(), method="POST",
+                      headers={"Content-Type": "application/json", "X-SMF-QER-Actuator-Token": token})
+        try:
+            with self.opener.open(req, timeout=self.timeout) as response:
+                status, raw = response.status, response.read(65537)
+        except HTTPError as error:
+            status, raw = error.code, error.read(65537)
+        except Exception:
+            raise GroupQerBlocked("SMF QER transport outcome unknown") from None
+        if len(raw) > 65536:
+            raise GroupQerBlocked("SMF QER response exceeded bounded size")
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            parsed = {}
+        return status, parsed if isinstance(parsed, dict) else {}
+
+    def native(self, snapshot):
+        """Join current round identities to independent UPF kernel QER/PDR state."""
+        rows = snapshot.get("perUe")
+        if not isinstance(rows, list) or not rows or any(not isinstance(r, dict) for r in rows):
+            raise GroupQerBlocked("Round UE identities unavailable")
+        names = sorted({row.get("slice") for row in rows})
+        if any(name not in SLICES for name in names):
+            raise GroupQerBlocked("Unknown round slice")
+        def read(name):
+            path = (f"/api/v1/namespaces/{self.driver.namespace}/services/"
+                    f"http:{self.upf_services[name]}:9081/proxy/v1/upf-state")
+            return name, self.driver.kubectl("get", "--raw", path)
+        with ThreadPoolExecutor(max_workers=min(2, len(names))) as pool:
+            dumps = dict(pool.map(read, names))
+        joined, stamps = [], []
+        for name in names:
+            dump = dumps[name]
+            if (not isinstance(dump, dict) or dump.get("schemaVersion") != "cityverse.upf/v1"
+                    or dump.get("source") != "gtp5g-netlink" or dump.get("available") is not True
+                    or dump.get("upf") != "upf-" + name or dump.get("errors") != []
+                    or dump.get("residuals") != [] or not isinstance(dump.get("epoch"), str)
+                    or not dump["epoch"] or not isinstance(dump.get("sessions"), list)
+                    or not isinstance(dump.get("qers"), list) or not isinstance(dump.get("pdrs"), list)):
+                raise GroupQerBlocked("Independent UPF inventory is unavailable")
+            try:
+                stamp = seconds(dump["observedAt"])
+            except (KeyError, ValueError, TypeError):
+                raise GroupQerBlocked("UPF observation time invalid") from None
+            if not -1 <= self.clock() - stamp <= 15:
+                raise GroupQerBlocked("UPF observation stale")
+            stamps.append(stamp)
+            for row in (r for r in rows if r["slice"] == name):
+                session = [s for s in dump["sessions"] if isinstance(s, dict)
+                           and s.get("ip") == row.get("ueIp") and str(s.get("pfcpSeid")) == row.get("pfcpSeid")]
+                if (len(session) != 1 or session[0].get("evidence") != "kernel-installed-pdr-far"
+                        or session[0].get("upf") != row.get("upf")
+                        or row.get("upfEpoch") != dump["epoch"]):
+                    raise GroupQerBlocked("UPF session/SEID/epoch does not match round")
+                seid = row["pfcpSeid"]
+                qers = [q for q in dump["qers"] if isinstance(q, dict) and str(q.get("pfcpSeid")) == seid]
+                pdrs = [p for p in dump["pdrs"] if isinstance(p, dict) and str(p.get("seid")) == seid]
+                if not qers or not pdrs:
+                    raise GroupQerBlocked("UPF QER/PDR session is incomplete")
+                if (any(type(q.get("id")) is not int or not isinstance(q.get("mbrKbps"), dict)
+                        or any(type(q["mbrKbps"].get(d)) is not int
+                               or not 1 <= q["mbrKbps"][d] <= 500_000 for d in ("ul", "dl"))
+                        or not isinstance(q.get("pdrIds"), list)
+                        or any(type(i) is not int for i in q["pdrIds"]) for q in qers)
+                        or any(type(p.get("id")) is not int or not isinstance(p.get("qerIds"), list)
+                               or any(type(i) is not int for i in p["qerIds"]) for p in pdrs)):
+                    raise GroupQerBlocked("UPF QER/PDR fields are malformed")
+                qer_ids = {q.get("id") for q in qers}
+                pdr_ids = {p.get("id") for p in pdrs}
+                if (len(qer_ids) != len(qers) or len(pdr_ids) != len(pdrs)
+                        or any(not isinstance(q.get("pdrIds"), list) or not q["pdrIds"]
+                               or not set(q["pdrIds"]) <= pdr_ids for q in qers)
+                        or any(not isinstance(p.get("qerIds"), list) or not set(p["qerIds"]) <= qer_ids
+                               for p in pdrs)
+                        or any(set(q["pdrIds"]) != {p["id"] for p in pdrs if q["id"] in p["qerIds"]}
+                               for q in qers)):
+                    raise GroupQerBlocked("UPF QER/PDR references are inconsistent")
+                joined.append({**{key: row[key] for key in
+                           ("supi", "sessionId", "smContextRef", "pfcpSeid", "upfEpoch", "slice", "upf", "sst", "sd")},
+                    "qers": [{"id": q["id"], "pdrIds": q["pdrIds"], "mbrKbps": q["mbrKbps"]} for q in qers]})
+        observed = datetime.fromtimestamp(min(stamps), timezone.utc).isoformat()
+        return {"source": "native-upf-qer", "observedAt": observed, "sessions": joined}
+
+    def adapter(self, journal_path, round_reader, profiles):
+        if self._journal_path is not None:
+            raise GroupQerBlocked("Provider is already bound to one durable group journal")
+        self._journal_path = Path(journal_path)
+        self._round_reader = round_reader
+        self._profiles = dict(profiles)
+        ids = tuple(profiles)
+        return GroupQerAdapter(journal_path, round_reader=round_reader,
+            native_reader=self.native, transport=self,
+            capability_reader=lambda snapshot: self.capability(snapshot, ids),
+            profiles=profiles, clock=self.clock)
