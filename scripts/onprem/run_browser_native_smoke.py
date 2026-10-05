@@ -11,7 +11,39 @@ import time
 from datetime import datetime
 from urllib.parse import urlsplit
 
-from run_browser_scenario_matrix import EVENTS, LABELS, read_snapshot, released, result_errors, write_json
+from run_browser_scenario_matrix import EVENTS, LABELS, read_snapshot, released as legacy_released, result_errors, write_json
+
+
+def native_round_released(snapshot):
+    """Accept verified round cleanup that deliberately preserves the resident UE fleet."""
+    if legacy_released(snapshot):
+        return True
+    proof = snapshot.get('releaseProof')
+    if (snapshot.get('stage') != 'completed' or snapshot.get('cleanupStatus') != 'verified'
+            or not isinstance(proof, dict)
+            or proof.get('scope') not in {'round-resources-only', 'zero-workload-round-resources-only'}
+            or any(proof.get(key) is not True for key in
+                   ('trafficStopped', 'policiesAbsent', 'rulesRestored', 'ueLeaseReleased', 'fleetPreserved'))
+            or proof.get('uesReleased') is not False or proof.get('podsAbsent') is not False):
+        return False
+    generation = snapshot.get('generation')
+    return (generation is None and proof['scope'] == 'zero-workload-round-resources-only'
+            or type(generation) is int and proof.get('generation') == generation)
+
+
+class BrowserErrorJournal:
+    """Keep browser errors attributable to exactly one navigation/case phase."""
+    def __init__(self):
+        self.current = []
+        self.history = {}
+
+    def begin(self, phase):
+        self.current = []
+        self.history[phase] = self.current
+        return self.current
+
+    def capture(self, kind, message):
+        self.current.append(f'{kind}: {message}')
 
 
 def cases():
@@ -58,6 +90,15 @@ def rendered_result_errors(rendered, snapshot, now):
         errors.append('Rendered native observation is missing')
     if row.get('fresh') != 'true' or row.get('stage') != 'results_ready':
         errors.append('Rendered result does not have fresh native evidence')
+    expected_counts = snapshot.get('counts') or {}
+    for key in ('allocated', 'registered', 'pduEstablished', 'trafficVerified'):
+        if row.get(key) != str(expected_counts.get(key)):
+            errors.append(f'Rendered {key} count differs from API')
+    total = snapshot.get('allocation', {}).get('total')
+    if row.get('visibleMeasurements') != str(total):
+        errors.append('Rendered receiver measurement count differs from allocation')
+    if row.get('trafficVisible') != str(bool(total)).lower():
+        errors.append('Rendered traffic visibility does not match verified receiver evidence')
     return errors
 
 
@@ -67,8 +108,39 @@ def read_rendered_result(page):
             'evidence': evidence.evaluate_all('''els => els.map(el => ({
               roundId: el.dataset.roundId, generation: el.dataset.generation,
               policyRevision: el.dataset.policyRevision, sequence: el.dataset.sequence,
-              observedAt: el.dataset.observedAt, stage: el.dataset.stage, fresh: el.dataset.fresh
+              observedAt: el.dataset.observedAt, stage: el.dataset.stage, fresh: el.dataset.fresh,
+              allocated: el.dataset.allocated, registered: el.dataset.registered,
+              pduEstablished: el.dataset.pduEstablished, trafficVerified: el.dataset.trafficVerified,
+              visibleMeasurements: el.dataset.visibleMeasurements, trafficVisible: el.dataset.trafficVisible
             }))''')}
+
+
+def rendered_progress_errors(rendered, snapshot):
+    """Correlate an in-progress/cleanup DOM with the same API revision."""
+    rows = rendered.get('evidence', [])
+    if len(rows) != 1:
+        return ['No unique visible native evidence panel']
+    row, errors = rows[0], []
+    generation = '' if snapshot.get('generation') is None else str(snapshot.get('generation'))
+    same_lifecycle = (row.get('roundId') == snapshot.get('roundId')
+                      and row.get('stage') == snapshot.get('stage')
+                      and row.get('generation') == generation)
+    if not same_lifecycle:
+        errors.append('Rendered lifecycle identity/stage differs from API')
+    current_sequence = False
+    try:
+        current_sequence = int(row.get('sequence', '-1')) >= snapshot.get('sequence', -1)
+        if not current_sequence:
+            errors.append('Rendered lifecycle snapshot is behind API')
+    except (TypeError, ValueError):
+        errors.append('Rendered lifecycle sequence is missing')
+    # A previous results_ready frame can remain visible for one UI poll after
+    # the API enters cleaning. Judge traffic motion only for the same, current
+    # lifecycle; cleanup is checked again once the completed frame renders.
+    if (same_lifecycle and current_sequence and row.get('trafficVisible') == 'true'
+            and snapshot.get('stage') not in ('measuring_baseline', 'measuring_result', 'results_ready')):
+        errors.append('UI shows traffic motion before/after a verified measurement stage')
+    return errors
 
 
 def open_scenario_console(page, expect):
@@ -98,11 +170,11 @@ def clean_owned(page, api, round_id, timeout):
         current = read_snapshot(api)
         if current.get('roundId') != round_id:
             raise RuntimeError('Cleanup refused: current round is not owned')
-        if released(current):
+        if native_round_released(current):
             return current
         retry = current.get('stage') == 'cleaning' and current.get('cleanupStatus') == 'blocked'
         if (current.get('stage') != 'cleaning' or retry) and not requested:
-            stop = page.get_by_role('button', name='Retry cleanup' if retry else 'Stop and clean this round', exact=True).filter(visible=True)
+            stop = page.get_by_test_id('scenario-cleanup').filter(visible=True)
             if stop.count() != 1:
                 raise RuntimeError('No unique visible owned cleanup control')
             stop.click()
@@ -137,7 +209,9 @@ def main(argv=None):
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
         page = browser.new_page(viewport={'width': 1560, 'height': 1200})
-        errors = []
+        journal = BrowserErrorJournal()
+        preflight_errors = journal.begin('preflight')
+        case_errors = preflight_errors
         owned_round = None
         pending_request = None
         previous_round = None
@@ -147,8 +221,8 @@ def main(argv=None):
             if request.method == 'POST' and urlsplit(request.url).path == '/api/onprem/scenario-rounds':
                 pending_request = request.post_data_json
         page.on('request', track_intent)
-        page.on('pageerror', lambda error: errors.append(str(error)))
-        page.on('console', lambda entry: errors.append(entry.text) if entry.type == 'error' else None)
+        page.on('pageerror', lambda error: journal.capture('pageerror', str(error)))
+        page.on('console', lambda entry: journal.capture('console', entry.text) if entry.type == 'error' else None)
         summary['status'] = 'running'
         write_json(args.output / 'summary.json', summary)
         try:
@@ -158,12 +232,15 @@ def main(argv=None):
             if language.count():
                 language.click()
             open_scenario_console(page, expect)
+            if preflight_errors:
+                raise RuntimeError('; '.join(preflight_errors))
             for case in selected:
+                case_errors = journal.begin(case['id'])
                 phase = 'case_preflight'
                 before = read_snapshot(args.api_url)
                 if before.get('capabilities', {}).get('start') is not True:
                     raise RuntimeError('Native commissioning capability unavailable')
-                if before.get('stage') != 'idle' and not released(before):
+                if before.get('stage') != 'idle' and not native_round_released(before):
                     raise RuntimeError('Previous owned resources have not been released')
                 destination = args.output / case['id']
                 destination.mkdir()
@@ -171,14 +248,14 @@ def main(argv=None):
                 open_scenario_console(page, expect)
                 page.locator('#scenario-baseline-ues').fill(str(case['baselineUes']))
                 for event, label in zip(EVENTS, LABELS):
-                    page.get_by_label('Include ' + label, exact=True).set_checked(bool(case['events'][event]))
+                    page.get_by_test_id('scenario-include-' + event).set_checked(bool(case['events'][event]))
                     if case['events'][event]:
                         page.locator('#scenario-ues-' + event).fill('1')
                 page.locator('input[name="onprem-strategy"][value="none"]').check()
                 page.screenshot(path=str(destination / 'configured.png'), full_page=True)
                 phase = 'intent_submission'
-                with page.expect_response(lambda r: r.request.method == 'POST' and urlsplit(r.url).path == '/api/onprem/scenario-rounds') as response:
-                    page.get_by_role('button', name='Submit actual UE scenarios', exact=True).click()
+                with page.expect_response(lambda r: r.request.method == 'POST' and urlsplit(r.url).path == '/api/onprem/scenario-rounds', timeout=90000) as response:
+                    page.get_by_test_id('scenario-submit').click()
                 response = response.value
                 posted, accepted = response.request.post_data_json, response.json()
                 owned_round = confirmed_owner(accepted, posted.get('requestId'), previous_round)
@@ -189,8 +266,8 @@ def main(argv=None):
                 if not round_id:
                     raise RuntimeError('Round identity missing')
                 phase = 'native_execution'
-                result_seen, failure, final = case['total'] == 0, None, None
-                last_rendered_errors = []
+                result_seen, loading_seen, cleanup_seen, failure, final = case['total'] == 0, case['total'] == 0, False, None, None
+                last_rendered_errors, last_progress_errors = [], []
                 deadline, sequence, index = time.monotonic() + args.timeout, -1, 0
                 while time.monotonic() < deadline:
                     current = read_snapshot(args.api_url)
@@ -199,6 +276,15 @@ def main(argv=None):
                     if current.get('roundId') != round_id or current.get('sequence', -1) < sequence:
                         raise RuntimeError('Round identity or sequence changed unexpectedly')
                     sequence = current['sequence']
+                    rendered_progress = read_rendered_result(page)
+                    progress_errors = rendered_progress_errors(rendered_progress, current)
+                    last_progress_errors = progress_errors
+                    if any('traffic motion' in error for error in progress_errors):
+                        failure = '; '.join(progress_errors)
+                    if not progress_errors and current.get('stage') not in ('idle', 'results_ready', 'cleaning', 'completed'):
+                        loading_seen = True
+                    if not progress_errors and current.get('stage') == 'cleaning':
+                        cleanup_seen = True
                     if current.get('executionOutcome') == 'failed':
                         failure = 'Backend execution failed'
                     if current.get('stage') == 'results_ready':
@@ -218,19 +304,28 @@ def main(argv=None):
                                 write_json(destination / 'result.json', current)
                                 write_json(destination / 'rendered-result.json', rendered)
                                 page.screenshot(path=str(destination / 'result.png'), full_page=True)
-                    if released(current):
+                    if native_round_released(current):
                         final = current
                         break
                     page.wait_for_timeout(1000)
                 if final is None:
                     raise RuntimeError('Commissioning deadline expired; cleanup must be reconciled before another case')
                 write_json(destination / 'cleanup.json', final)
+                page.wait_for_timeout(3000)
+                cleanup_rendered = read_rendered_result(page)
+                cleanup_errors = rendered_progress_errors(cleanup_rendered, final)
+                write_json(destination / 'rendered-cleanup.json', {**cleanup_rendered, 'errors': cleanup_errors})
+                if cleanup_errors or cleanup_rendered['evidence'][0].get('trafficVisible') == 'true':
+                    failure = '; '.join(cleanup_errors or ['Traffic remains visible after verified cleanup'])
+                cleanup_seen = cleanup_seen or (final.get('stage') == 'completed' and final.get('cleanupStatus') == 'verified' and not cleanup_errors)
                 owned_round = None
                 if case['total'] == 0 and not zero_result_valid(final):
                     failure = 'Zero workload created unexpected allocation, UE or traffic state'
-                if failure or not result_seen or final.get('executionOutcome') != 'passed' or errors:
-                    raise RuntimeError(failure or missing_result_reason(last_rendered_errors if not result_seen else []))
-                summary['executed'].append({'case': case['id'], 'roundId': round_id, 'status': 'passed'})
+                if failure or not loading_seen or not result_seen or not cleanup_seen or final.get('executionOutcome') != 'passed' or case_errors:
+                    detail = failure or ('Missing visible loading/cleanup lifecycle state: ' + '; '.join(last_progress_errors)
+                                         if not loading_seen or not cleanup_seen else None)
+                    raise RuntimeError(detail or '; '.join(case_errors) or missing_result_reason(last_rendered_errors if not result_seen else []))
+                summary['executed'].append({'case': case['id'], 'roundId': round_id, 'status': 'passed', 'browserErrors': []})
                 pending_request = None
                 write_json(args.output / 'summary.json', summary)
             summary['status'] = 'passed'
@@ -254,7 +349,9 @@ def main(argv=None):
                     summary['cleanupError'] = str(cleanup_error)
             raise
         finally:
-            summary['browserErrors'] = errors
+            summary['preflightBrowserErrors'] = preflight_errors
+            summary['activeCaseBrowserErrors'] = case_errors if 'case_errors' in locals() else []
+            summary['browserErrorsByPhase'] = journal.history
             write_json(args.output / 'summary.json', summary)
             browser.close()
 

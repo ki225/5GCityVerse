@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+echo "Legacy AWS/EKS UERANSIM startup has been retired; use the free-ran-ue on-prem runtime." >&2
+exit 1
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib.sh
 source "$SCRIPT_DIR/lib.sh"
@@ -22,9 +25,9 @@ install_gtp5g
 install_free5gc
 install_ueransim
 install_real_simulation_assets
-FREE5GC_WEBUI_URL="$(free5gc_webui_url)" python3 "$ROOT_DIR/scripts/seed-subscribers.py"
+FREE5GC_WEBUI_URL="$(free5gc_webui_url)" python3 "$ROOT_DIR/scripts/cloud/seed-subscribers.py"
 API_URL="$(tf_output api_gateway_url)"
-API_URL="${API_URL%/}" python3 "$ROOT_DIR/scripts/verify-baseline-mmtc.py"
+API_URL="${API_URL%/}" python3 "$ROOT_DIR/scripts/cloud/verify-baseline-mmtc.py"
 
 cat <<EOF
 System started.

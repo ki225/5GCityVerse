@@ -42,6 +42,59 @@ def validate(status, total=4):
     return gate.evidence_errors(status, gate.distribution(total), 7, now=NOW)
 
 
+def test_fresh_repeated_observation_keeps_continuity_but_regression_breaks_it():
+    status = complete_status(1)
+    assert gate.evidence_errors(status, gate.distribution(1), 7, now=NOW + 5) == []
+    assert gate.observation_sequence_errors(NOW, NOW) == []
+    assert gate.observation_sequence_errors(NOW - 1, NOW)
+    assert gate.observation_sequence_errors(NOW + 16, NOW)
+
+
+def test_transient_unavailable_resets_gate_without_aborting_generation():
+    transient = complete_status(1)
+    transient.update(status="verification_unavailable", errors=["UPF evidence stale"])
+    assert gate.evidence_errors(transient, gate.distribution(1), 7, now=NOW)
+    assert not gate.terminal_gate_failure(transient)
+    assert gate.terminal_gate_failure({"status": "failed"})
+    assert validate(complete_status(1), 1) == []
+
+
+def test_live_runner_waits_through_one_unavailable_poll_and_requires_stable_window(monkeypatch, tmp_path):
+    clock = [0.0]
+    baseline = complete_status(0)
+    baseline.update(status="stopped", evidenceSources=["ue", "amf", "smf", "upf"])
+    polls = ["requested", "verification_unavailable"]
+    initial = [True]
+
+    def request(_url, body=None):
+        if body is not None:
+            assert body == gate.distribution(1)
+            return {"generation": 8}
+        if initial[0]:
+            initial[0] = False
+            return baseline
+        if not polls:
+            status = complete_status(1)
+            status["generation"] = 8
+            status["observedAt"] = stamp(clock[0])
+            for row in status["perUe"]:
+                row["generation"] = 8
+                row["observedAt"] = stamp(clock[0])
+            return status
+        status = complete_status(1)
+        status.update(generation=8, status=polls.pop(0), errors=["UPF evidence stale"])
+        return status
+
+    monkeypatch.setattr(gate, "request", request)
+    monkeypatch.setattr(gate.time, "time", lambda: NOW + clock[0])
+    monkeypatch.setattr(gate.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(gate.time, "sleep", lambda amount: clock.__setitem__(0, clock[0] + amount))
+    monkeypatch.setattr(sys, "argv", ["gate", "--base-url", "http://test", "--output", str(tmp_path),
+                                      "--execute", "--gates", "1", "--timeout", "120", "--poll", "5"])
+    assert gate.main() == 0
+    assert clock[0] >= 60
+
+
 @pytest.mark.parametrize("total", [1, 10, 50, 100, 500, 1000])
 def test_exact_gate_contract(total):
     assert validate(complete_status(total), total) == []
@@ -60,9 +113,7 @@ def test_invalid_gate_selection_rejected(value):
 
 
 def test_accepts_actual_backend_verifier_public_contract():
-    backend_spec = importlib.util.spec_from_file_location("acceptance_backend_contract", Path(__file__).parents[3] / "backend" / "onprem_ue.py")
-    backend = importlib.util.module_from_spec(backend_spec)
-    backend_spec.loader.exec_module(backend)
+    from backend.onprem.runtime import ue as backend
     desired = gate.distribution(1)
     allocation = backend.allocate(desired)
     generation = {"generation": 7, "desired": desired, "allocation": allocation, "created": NOW - 70}
@@ -162,3 +213,17 @@ def test_ready_requires_current_evidence_and_read_only_never_mutates(monkeypatch
     monkeypatch.setattr(sys, "argv", ["gate", "--base-url", "http://test", "--output", str(tmp_path)])
     assert gate.main() == 0
     assert calls == [None]
+
+
+def test_stopped_zero_release_baseline_requires_four_sources_and_exact_zero():
+    status = complete_status(0)
+    status.update(status="stopped", evidenceSources=["ue", "amf", "smf", "upf"])
+    assert gate.ready_to_execute(status, NOW)
+    status["requested"] = 1
+    assert not gate.ready_to_execute(status, NOW)
+    status["requested"] = 0
+    status["evidenceSources"].pop()
+    assert not gate.ready_to_execute(status, NOW)
+    status["evidenceSources"].append("upf")
+    status["perUe"] = [{"supi": "residual"}]
+    assert not gate.ready_to_execute(status, NOW)

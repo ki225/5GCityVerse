@@ -6,7 +6,7 @@ import runpy
 import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
-MODULE = runpy.run_path(str(ROOT / 'infrastructure/onprem-kubeadm/capture_sidecar.py'))
+MODULE = runpy.run_path(str(ROOT / 'infrastructure/onprem/kubeadm/capture_sidecar.py'))
 add = MODULE['add_capture_sidecar']
 # Explicit synthetic test digest, never a deployable image pin.
 IMAGE = 'fixture.invalid/capture@sha256:' + 'a' * 64
@@ -65,7 +65,7 @@ def test_fixed_bootstrap_refuses_reinitialization_and_contains_no_shell():
 
 def test_default_render_objects_and_bytes_unchanged_and_init_security(tmp_path):
     import yaml
-    runtime = runpy.run_path(str(ROOT / 'infrastructure/onprem-kubeadm/runtime.py'))
+    runtime = runpy.run_path(str(ROOT / 'infrastructure/onprem/kubeadm/runtime.py'))
     source = tmp_path / 'source'
     mongo = source / 'charts/free5gc/charts/mongodb-15.6.0/values.yaml'
     amf = source / 'charts/free5gc/charts/free5gc-amf/values.yaml'

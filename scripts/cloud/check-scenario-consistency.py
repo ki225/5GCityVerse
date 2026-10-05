@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Scan the repo for scenario/event definitions scattered across backend, k8s,
-and frontend sources, and report fields that disagree with backend/aws-app/config.py.
+and frontend sources, and report fields that disagree with backend/cloud/app/config.py.
 
 Usage:
-    python scripts/check-scenario-consistency.py [--include-legacy]
+    python scripts/cloud/check-scenario-consistency.py [--include-legacy]
 
 Exit code is non-zero if any INCONSISTENCY is found (MISSING fields do not
 affect the exit code).
@@ -23,14 +23,14 @@ from pathlib import Path
 from typing import Any
 
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
-CONFIG_PY = REPO_ROOT / "backend" / "aws-app" / "config.py"
-SCALE_MODEL_PY = REPO_ROOT / "backend" / "aws-app" / "scale_model.py"
-SCENARIO_VALIDATION_PY = REPO_ROOT / "backend" / "aws-app" / "agent_runtime" / "scenario_validation.py"
+CONFIG_PY = REPO_ROOT / "backend" / "cloud" / "app" / "config.py"
+SCALE_MODEL_PY = REPO_ROOT / "backend" / "cloud" / "app" / "scale_model.py"
+SCENARIO_VALIDATION_PY = REPO_ROOT / "backend" / "cloud" / "app" / "agent_runtime" / "scenario_validation.py"
 EVENT_ENGINE_PY = REPO_ROOT / "backend" / "event-engine" / "index.py"
-IPERF3_JOBS_DIR = REPO_ROOT / "k8s" / "base/scenarios/jobs"
-UE_CONFIG_DIR = REPO_ROOT / "k8s" / "base/ueransim/ue-config"
+IPERF3_JOBS_DIR = REPO_ROOT / "infrastructure" / "cloud" / "k8s" / "base/scenarios/jobs"
+UE_CONFIG_DIR = REPO_ROOT / "infrastructure" / "cloud" / "k8s" / "base/ueransim/ue-config"
 FRONTEND_TYPES_TS = REPO_ROOT / "frontend" / "src" / "types" / "index.ts"
 
 # Fields compared across sources, keyed on the EventConfig field name used in config.py.
@@ -68,7 +68,7 @@ def rel(path: Path) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Source 1: backend/aws-app/config.py -- EVENT_CONFIG (the reference/primary source)
+# Source 1: backend/cloud/app/config.py -- EVENT_CONFIG (the reference/primary source)
 # ---------------------------------------------------------------------------
 
 def parse_config_py(path: Path) -> dict[str, dict[str, Value]]:
@@ -141,7 +141,7 @@ def _literal(node: ast.AST) -> Any:
         return None
 
 
-# SliceType enum member name -> string value, taken from backend/aws-app/constants.py.
+# SliceType enum member name -> string value, taken from backend/cloud/app/constants.py.
 SLICE_TYPE_ENUM = {"EMBB": "eMBB", "URLLC": "URLLC", "MMTC": "mMTC", "V2X": "V2X"}
 
 
@@ -152,7 +152,7 @@ def resolve_slice_type(raw: Any) -> Any:
 
 
 # ---------------------------------------------------------------------------
-# Source 2: backend/aws-app/agent_runtime/scenario_validation.py -- SCENARIO_SPECS
+# Source 2: backend/cloud/app/agent_runtime/scenario_validation.py -- SCENARIO_SPECS
 # ---------------------------------------------------------------------------
 
 def parse_scenario_validation(path: Path) -> dict[str, dict[str, Value]]:
@@ -205,7 +205,7 @@ def parse_scenario_validation(path: Path) -> dict[str, dict[str, Value]]:
 
 
 # ---------------------------------------------------------------------------
-# Source 3a: k8s/base/scenarios/jobs/*.yaml -- bandwidth / parallel streams from the iperf3 command
+# Source 3a: infrastructure/cloud/k8s/base/scenarios/jobs/*.yaml -- bandwidth / parallel streams from the iperf3 command
 # ---------------------------------------------------------------------------
 
 IPERF3_FILE_TO_EVENT = {
@@ -245,10 +245,10 @@ def parse_iperf3_jobs(directory: Path) -> dict[str, dict[str, Value]]:
 
 
 # ---------------------------------------------------------------------------
-# Source: backend/aws-app/scale_model.py -- the E13/R2-3 scale-model table
+# Source: backend/cloud/app/scale_model.py -- the E13/R2-3 scale-model table
 # (event_scale -> ue_count -> iperf3 bandwidth/parallel streams -> expected slice load).
 # Compared directly against config.py's EVENT_CONFIG/IPERF3_ARGS and against the raw
-# bandwidth/-P values in k8s/base/scenarios/jobs/*.yaml.
+# bandwidth/-P values in infrastructure/cloud/k8s/base/scenarios/jobs/*.yaml.
 # ---------------------------------------------------------------------------
 
 SCALE_MODEL_FIELDS = ["ue_count", "bandwidth", "parallel_streams", "packet_length"]
@@ -288,7 +288,7 @@ def parse_scale_model_py(path: Path) -> dict[str, dict[str, Value]]:
 
 def parse_iperf3_jobs_raw(directory: Path) -> dict[str, dict[str, Value]]:
     """Extract raw -b (bandwidth) and -P (parallel_streams, default 1) values from each
-    k8s/base/scenarios/jobs/*.yaml Job's iperf3 command -- kept separate from parse_iperf3_jobs()
+    infrastructure/cloud/k8s/base/scenarios/jobs/*.yaml Job's iperf3 command -- kept separate from parse_iperf3_jobs()
     (which builds a composed traffic_profile string) so scale_model's numeric fields can
     be compared field-by-field instead of via the loose free-text comparison used for
     traffic_profile."""
@@ -357,7 +357,7 @@ def compare_scale_model(
     config_scale_data: dict[str, dict[str, Value]],
     iperf3_raw_data: dict[str, dict[str, Value]],
 ) -> list[Finding]:
-    """scale_model.py vs config.py (derived) vs k8s/base/scenarios/jobs/*.yaml (raw), field by
+    """scale_model.py vs config.py (derived) vs infrastructure/cloud/k8s/base/scenarios/jobs/*.yaml (raw), field by
     field, for ue_count/bandwidth/parallel_streams. Unlike compare()'s traffic_profile
     handling, this does exact comparison since all three sources express these fields as
     plain numbers/short tokens (no free-text phrasing differences to tolerate)."""
@@ -375,11 +375,11 @@ def compare_scale_model(
 
             for source_name, source_data in (
                 ("config.py (derived)", config_scale_data),
-                ("k8s/base/scenarios/jobs/*.yaml", iperf3_raw_data),
+                ("infrastructure/cloud/k8s/base/scenarios/jobs/*.yaml", iperf3_raw_data),
             ):
                 # A Job manifest describes one aggregate generator and has no
                 # UE population field; absence there is not schema drift.
-                if field == "ue_count" and source_name == "k8s/base/scenarios/jobs/*.yaml":
+                if field == "ue_count" and source_name == "infrastructure/cloud/k8s/base/scenarios/jobs/*.yaml":
                     continue
                 source_fields = source_data.get(event_name)
                 if source_fields is None:
@@ -406,11 +406,11 @@ def compare_scale_model(
 
 
 # ---------------------------------------------------------------------------
-# Source 3b: k8s/base/ueransim/ue-config/*.yaml -- SST/SD/DNN from default-nssai + apn
+# Source 3b: infrastructure/cloud/k8s/base/ueransim/ue-config/*.yaml -- SST/SD/DNN from default-nssai + apn
 # ---------------------------------------------------------------------------
 
 # Maps the ConfigMap name (as referenced by config.py's UE_CONFIG_MAPS) to the
-# k8s/base/ueransim/ue-config/*.yaml filename that defines it.
+# infrastructure/cloud/k8s/base/ueransim/ue-config/*.yaml filename that defines it.
 UE_CONFIG_MAP_NAME_TO_FILE = {
     "ueransim-ue-config-embb": "embb.yaml",
     "ueransim-ue-config-urllc": "urllc.yaml",
@@ -713,7 +713,7 @@ def compare_frontend(
                     "event_declared",
                     "INCONSISTENCY",
                     {
-                        "config.py": Value(event_name, "backend/aws-app/config.py"),
+                        "config.py": Value(event_name, "backend/cloud/app/config.py"),
                         "frontend/src/types/index.ts": Value(None, frontend_event_loc),
                     },
                 )
@@ -766,7 +766,7 @@ def main() -> int:
     frontend_events, frontend_slices, event_line, slice_line = parse_frontend_types(FRONTEND_TYPES_TS)
 
     other_sources: list[tuple[str, dict[str, dict[str, Value]]]] = [
-        ("k8s/*.yaml", k8s_data),
+        ("infrastructure/cloud/k8s/*.yaml", k8s_data),
     ]
 
     if args.include_legacy:
@@ -791,8 +791,8 @@ def main() -> int:
             duration = fields.get("duration_seconds")
             if duration is not None and duration.value != RUNTIME_DURATION_SECONDS:
                 findings.append(Finding(event_name, "duration_seconds", "INCONSISTENCY", {
-                    "scenario_environment.py": Value(RUNTIME_DURATION_SECONDS, "backend/aws-app/scenario_environment.py"),
-                    "k8s/base/scenarios/jobs/*.yaml": duration,
+                    "scenario_environment.py": Value(RUNTIME_DURATION_SECONDS, "backend/cloud/app/scenario_environment.py"),
+                    "infrastructure/cloud/k8s/base/scenarios/jobs/*.yaml": duration,
                 }))
 
     inconsistencies = [f for f in findings if f.kind == "INCONSISTENCY"]

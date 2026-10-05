@@ -6,6 +6,7 @@ DOM, intent, workload and cleanup receipts are preserved, including failures.
 """
 import argparse
 import json
+import math
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -19,10 +20,10 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from backend.onprem_calibration_manifest import _native_and_windows
-from backend.onprem_capacity_performance import audit_capacity, criteria_metadata
-from backend.onprem_round_workload import plan_for_stage, validate_record_workload, workload_metadata
-from backend.onprem_workload_plan import PROFILE_ID
+from backend.onprem.scenarios.calibration_manifest import _native_and_windows
+from backend.onprem.policy.capacity_performance import audit_capacity, criteria_metadata
+from backend.onprem.scenarios.round_workload import plan_for_stage, validate_record_workload, workload_metadata
+from backend.onprem.scenarios.workload_plan import PROFILE_ID
 from run_browser_scenario_matrix import EVENTS, LABELS, read_snapshot, released, result_errors, write_json
 from run_browser_native_smoke import (clean_owned, confirmed_owner, open_scenario_console,
     read_rendered_result, record_failure, rendered_result_errors, zero_result_valid)
@@ -41,6 +42,27 @@ def capture_result_dom(page):
     """Timestamp actual DOM completion independently of the raw GET receipt."""
     rendered, dom = read_rendered_result(page), read_calibration_dom(page)
     return {'rendered': rendered, 'calibration': dom, 'uiReceivedAt': time.time()}
+
+
+def preserve_failure_evidence(page, destination, *, case, round_id, phase, reason, snapshot=None, label='failure'):
+    """Best-effort read-only browser evidence; never replace the causal error.
+
+    The first failed result is captured while visible, independently from a
+    later cleanup/exception DOM. Capture failure is evidence of unavailability.
+    """
+    receipt={'case':case,'roundId':round_id,'phase':phase,'reason':str(reason),
+        'stage':snapshot.get('stage') if isinstance(snapshot,dict) else None,
+        'sequence':snapshot.get('sequence') if isinstance(snapshot,dict) else None,
+        'capturedAt':time.time(),'snapshot':snapshot,'captureErrors':{}}
+    def attempt(name,callback):
+        try:callback()
+        except Exception as error:receipt['captureErrors'][name]=type(error).__name__
+    attempt('directory',lambda:destination.mkdir(parents=True,exist_ok=True))
+    attempt('screenshot',lambda:page.screenshot(path=str(destination/(label+'.png')),full_page=True,timeout=5000))
+    attempt('html',lambda:(destination/(label+'.html')).write_text(page.content(),encoding='utf-8'))
+    attempt('dom',lambda:receipt.update(dom=capture_result_dom(page)))
+    attempt('receipt',lambda:write_json(destination/(label+'.json'),receipt))
+    return receipt
 
 
 def capture_full_boundary(api, summary, boundary, destination, *, page=None):
@@ -127,6 +149,97 @@ def read_calibration_dom(page):
     return {"admission": rows("onprem-calibration-admission"), "workload": rows("onprem-round-workload")}
 
 
+def read_traffic_dom(page):
+    """Read the map and its visible evidence from one rendered document."""
+    maps = page.get_by_test_id('onprem-native-topology').filter(visible=True)
+    return maps.evaluate_all("els => els.map(el => ({...el.dataset, particles: el.querySelectorAll('[data-testid=\"scenario-flow-particle\"]').length, badge: el.querySelector('[data-testid=\"onprem-traffic-receiver-badge\"]')?.innerText ?? null}))")
+
+
+def _fresh(value, now):
+    try:
+        observed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        if observed.tzinfo is None:
+            return False
+        age = now - observed.timestamp()
+        return -1 <= age <= 15
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+def _receiver_rows(snapshot, now):
+    """Mirror the UI's conservative receiver join; never infer from allocations."""
+    if not snapshot.get('roundId') or not _fresh(snapshot.get('observedAt'), now) or snapshot.get('stage') not in (
+            'measuring_baseline', 'applying_policy', 'verifying_policy', 'measuring_result', 'results_ready'):
+        return []
+    keys = ('scenario', 'supi', 'sessionId', 'podUid', 'ueIp', 'tun', 'upf')
+    owners = {}
+    for binding in snapshot.get('perUe', []):
+        supi = binding.get('supi')
+        if supi in owners or any(type(binding.get(key)) is not str or not binding[key] for key in keys):
+            return []
+        owners[supi] = binding
+    seen, rows = set(), []
+    for row in snapshot.get('measurements', []):
+        supi = row.get('supi')
+        owner = owners.get(supi)
+        if owner is None or supi in seen or any(row.get(key) != owner.get(key) for key in keys):
+            return []
+        seen.add(supi)
+        if (row.get('roundId') != snapshot['roundId'] or row.get('generation') != snapshot.get('generation')
+                or row.get('policyRevision') != snapshot.get('policyRevision') or row.get('source') != 'receiver'
+                or not _fresh(row.get('observedAt'), now)):
+            continue
+        rates = (row.get('receivedUplinkMbps'), row.get('receivedDownlinkMbps'))
+        if any(type(rate) not in (int, float) or not math.isfinite(rate) or rate < 0 for rate in rates if rate is not None):
+            continue
+        if any(rate is not None and rate > 0 for rate in rates):
+            rows.append(row)
+    return rows
+
+
+def traffic_dom_errors(dom, snapshot, now):
+    """Require a single map at the exact backend sequence before judging motion."""
+    if not isinstance(dom, list) or len(dom) != 1:
+        return ['Missing unique visible native traffic map']
+    row = dom[0]
+    def shown(value):
+        return '' if value is None else str(value)
+    expected = {'roundId': snapshot.get('roundId') or '', 'generation': shown(snapshot.get('generation')),
+        'sequence': shown(snapshot.get('sequence')), 'policyRevision': shown(snapshot.get('policyRevision')),
+        'stage': snapshot.get('stage') or '', 'observedAt': snapshot.get('observedAt') or ''}
+    if any(row.get(key) != value for key, value in expected.items()):
+        return ['Native traffic map is not the sampled backend snapshot']
+    scenario = row.get('selectedScenario')
+    if scenario not in ('baseline', *EVENTS):
+        return ['Native traffic map selection is unknown']
+    fresh = _fresh(snapshot.get('observedAt'), now)
+    if row.get('fresh') != str(fresh).lower():
+        return ['Native traffic map freshness differs from backend snapshot']
+    matching = [r for r in _receiver_rows(snapshot, now) if r.get('scenario') == scenario]
+    if row.get('selectedReceiverRows') != str(len(matching)):
+        return ['Native traffic map receiver count differs from backend join']
+    flow = bool(matching)
+    if type(row.get('particles')) is not int or (row['particles'] > 0) != flow:
+        return ['Native traffic motion differs from fresh selected receiver evidence']
+    if not flow and row.get('badge') != 'AWAITING RECEIVER EVIDENCE':
+        return ['Native traffic loading badge claims receiver evidence without selected flow']
+    if flow and row.get('badge') != 'FRESH RECEIVER EVIDENCE':
+        return ['Native traffic badge omits fresh selected receiver evidence']
+    return []
+
+
+def capture_traffic_observation(api, page, destination):
+    snapshot = read_snapshot(api)
+    full_received = time.time()
+    dom = read_traffic_dom(page)
+    ui_received = time.time()
+    errors = traffic_dom_errors(dom, snapshot, ui_received)
+    receipt = {'snapshot': snapshot, 'dom': dom, 'fullReceivedAt': full_received,
+        'uiReceivedAt': ui_received, 'errors': errors}
+    write_json(destination, receipt)
+    return receipt
+
+
 def calibration_dom_errors(dom, snapshot, candidate, *, result=False):
     errors = []
     rows = dom.get("admission")
@@ -197,6 +310,7 @@ def execute(args, selected, summary):
         page = browser.new_page(viewport={"width": 1560, "height": 1200})
         browser_errors, owned_round, pending_request, previous_round = [], None, None, None
         phase = "preflight_navigation"
+        active_case, destination, round_id, latest_snapshot, first_failure = None, args.output, None, None, None
         def track(request):
             nonlocal pending_request
             if request.method == "POST" and urlsplit(request.url).path == "/api/onprem/scenario-rounds":
@@ -212,6 +326,8 @@ def execute(args, selected, summary):
             if language.count():
                 language.click()
             for case in selected:
+                active_case,round_id,latest_snapshot,first_failure=case['id'],None,None,None
+                destination=args.output/case['id']
                 phase = "case_preflight"
                 before = read_snapshot(args.api_url)
                 invalid = capability_errors(before, args.candidate)
@@ -247,6 +363,7 @@ def execute(args, selected, summary):
                 phase = "native_execution"
                 deadline, sequence, index = time.monotonic() + args.timeout, -1, 0
                 result_seen, failure, final, last_ui = False, None, None, []
+                traffic_states = set()
                 polling, result_capture = SummaryPollTracker(round_id), None
                 while time.monotonic() < deadline:
                     summary_snapshot = read_summary(args.api_url)
@@ -258,10 +375,24 @@ def execute(args, selected, summary):
                     if summary_snapshot.get("roundId") != round_id or summary_snapshot.get("sequence", -1) < sequence:
                         raise RuntimeError("Round identity or sequence changed")
                     sequence = summary_snapshot['sequence']
+                    latest_snapshot=summary_snapshot
                     if capability_errors(summary_snapshot, args.candidate):
                         raise RuntimeError("Commissioning capability changed during owned round")
                     if summary_snapshot.get('executionOutcome') == 'failed':
                         failure = "Backend execution failed"
+                    if decision.persist_summary or decision.full_boundary or (result_capture and summary_snapshot['stage'] == 'results_ready'):
+                        traffic = capture_traffic_observation(args.api_url, page,
+                            destination / f'traffic-observation-{index:05d}.json')
+                        if traffic['errors'] and traffic['errors'] != ['Native traffic map is not the sampled backend snapshot']:
+                            raise RuntimeError('; '.join(traffic['errors']))
+                        if not traffic['errors']:
+                            visible = traffic['dom'][0]
+                            if visible['particles']:
+                                traffic_states.add('flow')
+                            elif traffic['snapshot']['stage'] not in ('cleaning', 'completed'):
+                                traffic_states.add('loading')
+                            if traffic['snapshot']['stage'] in ('cleaning', 'completed') and not visible['particles']:
+                                traffic_states.add('cleaned')
                     capture = None
                     if decision.full_boundary:
                         capture = capture_full_boundary(args.api_url, summary_snapshot, decision.full_boundary,
@@ -277,6 +408,7 @@ def execute(args, selected, summary):
                         page.wait_for_timeout(250)
                         continue
                     current, captured = capture['snapshot'], capture['fullReceivedAt']
+                    latest_snapshot=current
                     if capability_errors(current, args.candidate):
                         raise RuntimeError('Full commissioning capability changed')
                     if current.get("stage") == "results_ready":
@@ -300,6 +432,9 @@ def execute(args, selected, summary):
                                     "resultCapturedAt": datetime.fromtimestamp(captured, timezone.utc).isoformat(),
                                     "uiCapturedAt": datetime.fromtimestamp(ui_now, timezone.utc).isoformat()})
                                 page.screenshot(path=str(destination / "result.png"), full_page=True)
+                    if failure and first_failure is None:
+                        first_failure=preserve_failure_evidence(page,destination,case=active_case,round_id=round_id,
+                            phase=phase,reason=failure,snapshot=current,label='failed-result')
                     if decision.full_boundary == 'cleanup' and released(current):
                         final = current
                         break
@@ -312,6 +447,9 @@ def execute(args, selected, summary):
                 owned_round = None
                 if case["total"] == 0:
                     result_seen = zero_result_valid(final)
+                required_traffic = {'loading', 'cleaned'} | ({'flow'} if case['total'] else set())
+                if not required_traffic <= traffic_states:
+                    failure = failure or 'Native UI receiver/loading/cleanup gate not observed at matching backend sequence'
                 if failure or not result_seen or final.get("executionOutcome") != "passed" or browser_errors or cleanup_errors(final, cleanup_now):
                     raise RuntimeError(failure or "; ".join(last_ui) or "Missing verified calibration result")
                 summary["executed"].append({"case": case["id"], "roundId": round_id, "status": "passed"})
@@ -321,6 +459,15 @@ def execute(args, selected, summary):
             summary["coverageComplete"] = {c["id"] for c in cases(args.candidate)} <= {c["case"] for c in summary["executed"]}
         except BaseException as error:
             record_failure(summary, error, phase, pending_request, owned_round)
+            evidence=preserve_failure_evidence(page,destination,case=active_case,round_id=round_id or owned_round,
+                phase=phase,reason=error,snapshot=latest_snapshot,label='failure')
+            summary['failureEvidence']=evidence
+            if active_case is not None:
+                failed={'case':active_case,'roundId':round_id or owned_round,'status':'failed',
+                    'stage':(first_failure or evidence).get('stage'),'phase':phase,'reason':str(error),
+                    'evidenceDirectory':str(destination),'cleanupObserved':released(latest_snapshot) if isinstance(latest_snapshot,dict) else False}
+                summary['executed'].append(failed)
+            summary['coverageComplete']=False
             try:
                 page.screenshot(path=str(args.output / "failure.png"), full_page=True)
             except Exception as capture_error:

@@ -34,3 +34,15 @@ def test_optional_policy_forwards_keep_actual_pcf_port_and_no_collision():
     assert helper.POLICY_FORWARDS['pcf'] == ('cityverse-free5gc-pcf-service', 8080, 18082)
     ports = [row[2] for row in {**helper.FORWARDS, **helper.POLICY_FORWARDS}.values()]
     assert len(ports) == len(set(ports)) == 10
+
+
+def test_smf_inventory_image_override_requires_exact_immutable_cityverse_digest():
+    original = helper.SMF_INVENTORY_IMAGE
+    candidate = 'docker.io/cityverse/free5gc-smf@sha256:' + 'a' * 64
+    assert helper.validate_smf_inventory_image(original) == original
+    assert helper.validate_smf_inventory_image(candidate) == candidate
+    for invalid in ('cityverse/free5gc-smf:latest', 'docker.io/cityverse/free5gc-smf:latest',
+                    'docker.io/other/free5gc-smf@sha256:' + 'a' * 64,
+                    candidate.upper(), candidate + '/suffix'):
+        with pytest.raises(SystemExit, match='immutable'):
+            helper.validate_smf_inventory_image(invalid)

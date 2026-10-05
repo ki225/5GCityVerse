@@ -266,7 +266,7 @@ def create_subscriber(token, imsi, profile):
 
 def main():
     if not FREE5GC_WEBUI_URL:
-        raise RuntimeError("FREE5GC_WEBUI_URL is required. Run scripts/deploy.sh so Terraform/EKS resolves the cloud WebUI endpoint.")
+        raise RuntimeError("FREE5GC_WEBUI_URL is required. Run scripts/cloud/deploy.sh so Terraform/EKS resolves the cloud WebUI endpoint.")
     print(f"Logging in to free5GC WebUI: {FREE5GC_WEBUI_URL}")
     token = login()
     created = 0

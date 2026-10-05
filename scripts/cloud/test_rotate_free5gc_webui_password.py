@@ -119,10 +119,10 @@ def test_failed_main_never_emits_password_or_token(monkeypatch, mock_server, cap
 
 def test_deploy_writes_webui_secret_only_after_verified_rotation():
     deploy = Path(__file__).with_name("deploy.sh").read_text(encoding="utf-8")
-    rotation_call = deploy.index('python3 "$ROOT_DIR/scripts/rotate-free5gc-webui-password.py"')
+    rotation_call = deploy.index('python3 "$ROOT_DIR/scripts/cloud/rotate-free5gc-webui-password.py"')
     webui_secret_write = deploy.index('put-secret-value --secret-id "$WEBUI_SECRET_ARN"')
     service_url_sync = deploy.index('log "Updating Lambda service URLs')
-    subscriber_seed = deploy.index('python3 "$ROOT_DIR/scripts/seed-subscribers.py"')
+    subscriber_seed = deploy.index('python3 "$ROOT_DIR/scripts/cloud/seed-subscribers.py"')
     assert rotation_call < webui_secret_write < service_url_sync < subscriber_seed
 
 
@@ -130,7 +130,7 @@ def test_deploy_retries_bootstrap_password_before_persisting_secret():
     deploy = Path(__file__).with_name("deploy.sh").read_text(encoding="utf-8")
     fallback = deploy.index('FREE5GC_WEBUI_CURRENT_PASSWORD="free5gc"')
     verified_rotation = deploy.index(
-        'python3 "$ROOT_DIR/scripts/rotate-free5gc-webui-password.py"', fallback
+        'python3 "$ROOT_DIR/scripts/cloud/rotate-free5gc-webui-password.py"', fallback
     )
     secret_write = deploy.index('put-secret-value --secret-id "$WEBUI_SECRET_ARN"')
     assert fallback < verified_rotation < secret_write

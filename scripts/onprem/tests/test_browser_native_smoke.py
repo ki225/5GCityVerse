@@ -49,6 +49,22 @@ def test_cleanup_released_owned_round_needs_no_ui_mutation(smoke, monkeypatch):
     assert smoke.clean_owned(object(), 'unused', 'owned', 120) == current
 
 
+def test_native_round_release_accepts_verified_resident_fleet(smoke):
+    current = {'roundId': 'owned', 'stage': 'completed', 'cleanupStatus': 'verified', 'generation': 197,
+               'releaseProof': {'trafficStopped': True, 'policiesAbsent': True, 'rulesRestored': True,
+                                'ueLeaseReleased': True, 'fleetPreserved': True, 'uesReleased': False,
+                                'podsAbsent': False, 'generation': 197, 'scope': 'round-resources-only'}}
+    assert smoke.native_round_released(current)
+    for field, value in [('trafficStopped', False), ('ueLeaseReleased', False), ('fleetPreserved', False),
+                         ('scope', 'global'), ('generation', 186), ('podsAbsent', True)]:
+        changed = deepcopy(current)
+        changed['releaseProof'][field] = value
+        assert not smoke.native_round_released(changed)
+    changed = deepcopy(current)
+    changed['cleanupStatus'] = 'blocked'
+    assert not smoke.native_round_released(changed)
+
+
 def test_blocked_owned_cleanup_retries_visible_control_only_once(smoke, monkeypatch):
     from types import SimpleNamespace
     clock, clicks, names = [0], [], []
@@ -56,12 +72,12 @@ def test_blocked_owned_cleanup_retries_visible_control_only_once(smoke, monkeypa
     monkeypatch.setattr(smoke, 'read_snapshot', lambda *_: {'roundId': 'owned', 'stage': 'cleaning', 'cleanupStatus': 'blocked'})
     button = SimpleNamespace(count=lambda: 1, click=lambda: clicks.append(True))
     button.filter = lambda **kwargs: button
-    def locate(role, **kwargs):
-        names.append(kwargs['name']); return button
-    page = SimpleNamespace(get_by_role=locate, wait_for_timeout=lambda ms: clock.__setitem__(0, clock[0]+1))
+    def locate(value):
+        names.append(value); return button
+    page = SimpleNamespace(get_by_test_id=locate, wait_for_timeout=lambda ms: clock.__setitem__(0, clock[0]+1))
     with pytest.raises(RuntimeError, match='deadline exceeded'):
         smoke.clean_owned(page, 'unused', 'owned', 3)
-    assert names == ['Retry cleanup'] and clicks == [True]
+    assert names == ['scenario-cleanup'] and clicks == [True]
 
 
 def test_pending_cleanup_does_not_send_repeated_cancel(smoke, monkeypatch):
@@ -69,7 +85,7 @@ def test_pending_cleanup_does_not_send_repeated_cancel(smoke, monkeypatch):
     clock = [0]
     monkeypatch.setattr(smoke.time, 'monotonic', lambda: clock[0])
     monkeypatch.setattr(smoke, 'read_snapshot', lambda *_: {'roundId': 'owned', 'stage': 'cleaning', 'cleanupStatus': 'pending'})
-    page = SimpleNamespace(get_by_role=lambda *a, **kw: pytest.fail('Pending cleanup must not be retried'),
+    page = SimpleNamespace(get_by_test_id=lambda *a, **kw: pytest.fail('Pending cleanup must not be retried'),
         wait_for_timeout=lambda ms: clock.__setitem__(0, clock[0]+1))
     with pytest.raises(RuntimeError, match='deadline exceeded'):
         smoke.clean_owned(page, 'unused', 'owned', 3)
@@ -105,9 +121,12 @@ def test_zero_result_requires_no_actual_ue_or_traffic_state(smoke):
 
 
 def rendered_fixture():
-    snapshot = {'roundId': 'r1', 'generation': 1, 'policyRevision': 0, 'sequence': 5}
+    snapshot = {'roundId': 'r1', 'generation': 1, 'policyRevision': 0, 'sequence': 5,
+                'allocation': {'total': 1}, 'counts': {'allocated': 1, 'registered': 1, 'pduEstablished': 1, 'trafficVerified': 1}}
     panel = {key: str(value) for key, value in snapshot.items()}
-    panel.update(observedAt='1970-01-01T00:01:40+00:00', fresh='true', stage='results_ready')
+    panel.update(observedAt='1970-01-01T00:01:40+00:00', fresh='true', stage='results_ready',
+                 allocated='1', registered='1', pduEstablished='1', trafficVerified='1',
+                 visibleMeasurements='1', trafficVisible='true')
     return snapshot, {'alerts': [], 'evidence': [panel]}
 
 
@@ -131,6 +150,49 @@ def test_missing_or_duplicate_visible_evidence_panels_fail(smoke):
     snapshot, rendered = rendered_fixture()
     for rows in ([], rendered['evidence'] * 2):
         assert smoke.rendered_result_errors({'alerts': [], 'evidence': rows}, snapshot, 100)
+
+
+@pytest.mark.parametrize('field,value', [('allocated', '0'), ('registered', '0'), ('pduEstablished', '0'),
+    ('trafficVerified', '0'), ('visibleMeasurements', '0'), ('trafficVisible', 'false')])
+def test_visible_counts_and_flow_gate_must_match_api(smoke, field, value):
+    snapshot, rendered = rendered_fixture()
+    rendered['evidence'][0][field] = value
+    assert smoke.rendered_result_errors(rendered, snapshot, 100)
+
+
+def test_progress_rejects_false_motion_and_wrong_lifecycle(smoke):
+    snapshot, rendered = rendered_fixture()
+    snapshot.update(stage='registering', sequence=6)
+    rendered['evidence'][0].update(stage='registering', sequence='6', trafficVisible='false')
+    assert smoke.rendered_progress_errors(rendered, snapshot) == []
+    rendered['evidence'][0]['trafficVisible'] = 'true'
+    assert 'before/after' in smoke.rendered_progress_errors(rendered, snapshot)[0]
+    rendered['evidence'][0].update(trafficVisible='false', roundId='other')
+    assert 'identity/stage' in smoke.rendered_progress_errors(rendered, snapshot)[0]
+
+
+def test_progress_does_not_treat_previous_result_frame_as_cleanup_motion(smoke):
+    snapshot, rendered = rendered_fixture()
+    snapshot.update(stage='cleaning', sequence=7)
+    # The API is ahead of the next UI poll; the visible, verified result frame
+    # still belongs to the same round and must not permanently fail the run.
+    errors = smoke.rendered_progress_errors(rendered, snapshot)
+    assert 'Rendered lifecycle identity/stage differs from API' in errors
+    assert 'Rendered lifecycle snapshot is behind API' in errors
+    assert not any('traffic motion' in error for error in errors)
+    rendered['evidence'][0].update(stage='cleaning', sequence='7')
+    assert 'before/after' in smoke.rendered_progress_errors(rendered, snapshot)[0]
+
+
+def test_browser_errors_are_isolated_per_case(smoke):
+    journal = smoke.BrowserErrorJournal()
+    first = journal.begin('concert')
+    journal.capture('console', 'first failed')
+    second = journal.begin('typhoon')
+    journal.capture('pageerror', 'second failed')
+    assert first == ['console: first failed']
+    assert second == ['pageerror: second failed']
+    assert journal.history == {'concert': first, 'typhoon': second}
 
 
 def test_hydrated_results_navigates_scenario_before_asserting_console(smoke):

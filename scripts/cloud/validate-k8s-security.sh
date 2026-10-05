@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TRIVY="${TRIVY:-${ROOT_DIR}/.tools/trivy-0.72.0/trivy.exe}"
 KUBE_LINTER="${KUBE_LINTER:-${ROOT_DIR}/.tools/kube-linter-0.8.3/kube-linter.exe}"
 KUBECONFORM="${KUBECONFORM:-${ROOT_DIR}/.tools/kubeconform-0.8.0/kubeconform.exe}"
 FREE5GC_HELM_DIR="${FREE5GC_HELM_DIR:-/tmp/free5gc-helm}"
 
-K8S_ROOT="${ROOT_DIR}/k8s"
+K8S_ROOT="${ROOT_DIR}/infrastructure/cloud/k8s"
 INFRA_ROOT="${ROOT_DIR}/infrastructure"
 IGNORE_FILE="${ROOT_DIR}/.trivyignore.yaml"
 if [[ "$TRIVY" == *.exe ]] && command -v wslpath >/dev/null 2>&1; then
-  K8S_ROOT="$(wslpath -w "${ROOT_DIR}/k8s")"
+  K8S_ROOT="$(wslpath -w "${ROOT_DIR}/infrastructure/cloud/k8s")"
   INFRA_ROOT="$(wslpath -w "${ROOT_DIR}/infrastructure")"
   IGNORE_FILE="$(wslpath -w "${ROOT_DIR}/.trivyignore.yaml")"
 fi
@@ -34,8 +34,7 @@ fi
   --ignore-paths "${K8S_ROOT}\\base\\observability\\gtp5g-metrics-exporter.yaml" \
   --ignore-paths "${K8S_ROOT}\\base\\observability\\pfcp-evidence-collector.yaml" \
   --ignore-paths "${K8S_ROOT}\\overlays\\eks\\nef-services.yaml" \
-  --ignore-paths "${K8S_ROOT}\\overlays\\eks\\webui-services.yaml" \
-  --ignore-paths "${K8S_ROOT}\\overlays\\onprem\\services.yaml"
+  --ignore-paths "${K8S_ROOT}\\overlays\\eks\\webui-services.yaml"
 
 # These Services select pods rendered by the pinned external free5GC chart, so
 # a raw-file-only lint cannot see their workloads. Exclude only dangling-service
@@ -43,7 +42,6 @@ fi
 "$KUBE_LINTER" lint \
   "${K8S_ROOT}\\overlays\\eks\\nef-services.yaml" \
   "${K8S_ROOT}\\overlays\\eks\\webui-services.yaml" \
-  "${K8S_ROOT}\\overlays\\onprem\\services.yaml" \
   --exclude dangling-service
 
 "$KUBE_LINTER" lint "${K8S_ROOT}\\platform\\eks\\multus\\daemonset.yaml" \
@@ -64,7 +62,7 @@ fi
   --exclude sensitive-host-mounts
 
 # These two node-observability workloads are scanned separately so only the
-# host permissions documented in k8s/SECURITY-EXCEPTIONS.md are excluded.
+# host permissions documented in infrastructure/cloud/k8s/SECURITY-EXCEPTIONS.md are excluded.
 "$KUBE_LINTER" lint "${K8S_ROOT}\\base\\observability\\gtp5g-metrics-exporter.yaml" \
   --exclude host-pid \
   --exclude run-as-non-root
@@ -87,7 +85,7 @@ while IFS= read -r -d '' manifest; do
   fi
   "$KUBECONFORM" -strict -ignore-missing-schemas -kubernetes-version 1.36.0 "$manifest_target"
   manifest_count=$((manifest_count + 1))
-done < <(find "${ROOT_DIR}/k8s" -type f ! -path '*/images/*' ! -path '*/chart-patches/*' \( -name '*.yaml' -o -name '*.yml' \) -print0)
+done < <(find "$K8S_ROOT" -type f ! -path '*/images/*' ! -path '*/chart-patches/*' \( -name '*.yaml' -o -name '*.yml' \) -print0)
 if [[ "$manifest_count" -eq 0 ]]; then
   echo "kubeconform gate found no Kubernetes manifests." >&2
   exit 1
@@ -104,8 +102,8 @@ trap 'rm -rf "$RENDER_DIR"' EXIT
 for slice in embb urllc mmtc v2x; do
   helm template "upf-${slice}" "${FREE5GC_HELM_DIR}/charts/free5gc/charts/free5gc-upf" \
     --namespace free5gc \
-    -f "${ROOT_DIR}/k8s/base/free5gc/slices/upf-${slice}-values.yaml" \
-    -f "${ROOT_DIR}/k8s/overlays/eks/upf-values.yaml" \
+    -f "${ROOT_DIR}/infrastructure/cloud/k8s/base/free5gc/slices/upf-${slice}-values.yaml" \
+    -f "${ROOT_DIR}/infrastructure/cloud/k8s/overlays/eks/upf-values.yaml" \
     >"${RENDER_DIR}/upf-${slice}.yaml"
 done
 

@@ -19,6 +19,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.onprem.run_ue_acceptance import evidence_errors
 
 
+APPLY_SETTINGS_LABEL = re.compile(r'^(Apply persistent UE settings|套用常駐 UE 設定)$')
+
+
+def exact_ue_payload(payload, desired):
+    return isinstance(payload, dict) and payload == desired and all(type(value) is int for value in payload.values())
+
+
 def validate_submission(http_status, submitted, desired, intent, previous_generation):
     if http_status != 202 or submitted != desired:
         raise RuntimeError('UI intent failed or did not match50 UE distribution')
@@ -26,6 +33,19 @@ def validate_submission(http_status, submitted, desired, intent, previous_genera
     if type(generation) is not int or generation <= previous_generation:
         raise RuntimeError('A new commissioning generation is required')
     return generation
+
+
+def wait_for_initial_ue_draft(page, before, expect, ui_status_responses):
+    """Wait for the first UI status poll to initialize its editable draft."""
+    deadline = time.monotonic() + 20
+    while not ui_status_responses:
+        if time.monotonic() >= deadline:
+            raise RuntimeError('UI initial UE status GET did not complete')
+        page.wait_for_timeout(100)
+    generation = before['generation']
+    expect(page.locator('[role="status"]').filter(has_text=f'Generation {generation} ·')).to_be_visible(timeout=20000)
+    for name in ('embb', 'urllc', 'mmtc', 'v2x'):
+        expect(page.locator('#ue-'+name)).to_have_value(str(before['slices'][name]['requested']), timeout=20000)
 
 
 def main(argv=None):
@@ -43,16 +63,22 @@ def main(argv=None):
         if urlsplit(value).scheme!='http' or urlsplit(value).hostname not in {'127.0.0.1','localhost'}:
             parser.error('This local commissioning helper only permits loopback HTTP URLs')
     if not 120<=args.timeout<=1800: parser.error('timeout must be120..1800 seconds')
-    from playwright.sync_api import sync_playwright, expect
+    from playwright.sync_api import sync_playwright, expect, TimeoutError as PlaywrightTimeoutError
     args.output.mkdir(parents=True,exist_ok=False)
     events=[]
+    ui_status_responses=[]
     desired=dict(embb=0,urllc=0,mmtc=0,v2x=0) if args.set_zero else dict(embb=13,urllc=13,mmtc=12,v2x=12)
     with sync_playwright() as playwright:
         browser=playwright.chromium.launch(headless=True)
         page=browser.new_page(viewport={'width':1440,'height':1100})
         page.on('console',lambda item:events.append({'kind':'console','type':item.type,'text':item.text}))
         page.on('pageerror',lambda item:events.append({'kind':'pageerror','text':str(item)}))
-        page.on('response',lambda item:events.append({'kind':'response','url':item.url,'status':item.status}) if '/api/' in item.url else None)
+        def record_response(item):
+            if '/api/' in item.url:
+                events.append({'kind':'response','url':item.url,'status':item.status})
+            if item.url == args.api_url+'/api/onprem/ue' and item.request.method == 'GET' and item.status == 200:
+                ui_status_responses.append(item)
+        page.on('response',record_response)
         try:
             page.goto(args.ui_url)
             page.wait_for_load_state('networkidle')
@@ -68,9 +94,24 @@ def main(argv=None):
             if health.get('runtimeSelector')!='kubeadm' or (not args.set_zero and health.get('kubernetes',{}).get('mutationsEnabled') is not True):
                 raise RuntimeError('Explicit kubeadm mutation-enabled runtime is required')
             if args.execute or args.set_zero:
+                wait_for_initial_ue_draft(page, before, expect, ui_status_responses)
                 for name,value in desired.items(): page.locator('#ue-'+name).fill(str(value))
-                with page.expect_response(lambda item:item.url==args.api_url+'/api/onprem/ue' and item.request.method=='POST') as pending:
-                    page.get_by_role('button',name='Apply UE counts',exact=True).click()
+                for name,value in desired.items(): expect(page.locator('#ue-'+name)).to_have_value(str(value))
+                expect(page.locator('#ue-total')).to_contain_text(re.compile(rf'(Desired total|期望總數): {sum(desired.values())} /'))
+                blocked=[]
+                def guard_ue_post(route):
+                    if route.request.method=='POST' and not exact_ue_payload(route.request.post_data_json,desired):
+                        blocked.append(route.request.post_data_json)
+                        (args.output/'blocked-ui-intent.json').write_text(json.dumps({'desired':desired,'blocked':blocked},indent=2),encoding='utf-8')
+                        route.abort()
+                    else: route.continue_()
+                page.route(re.compile(r'/api/onprem/ue$'),guard_ue_post)
+                try:
+                    with page.expect_response(lambda item:item.url==args.api_url+'/api/onprem/ue' and item.request.method=='POST') as pending:
+                        page.get_by_role('button',name=APPLY_SETTINGS_LABEL).click()
+                except PlaywrightTimeoutError:
+                    if blocked: raise RuntimeError('UI attempted a mismatched UE payload; request blocked before backend') from None
+                    raise
                 response=pending.value
                 intent=response.json();generation=intent.get('generation')
                 (args.output/'intent.json').write_text(json.dumps({'before':before,'desired':desired,'intent':intent,'httpStatus':response.status,'request':response.request.post_data_json},indent=2),encoding='utf-8')

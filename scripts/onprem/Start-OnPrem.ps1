@@ -4,11 +4,6 @@ param(
     [int]$BackendPort = 8000,
     [string]$FrontendHost = "127.0.0.1",
     [int]$FrontendPort = 5173,
-    [switch]$UseLocalKubernetes,
-    [string]$Kubeconfig = ".cache\onprem\kubeconfig",
-    [string]$KubeContext = "kind-5gcityverse-onprem",
-    [string]$KubectlPath = ".tools\kubectl-1.34.0\kubectl.exe",
-    [string]$KubeNamespace = "free5gc",
     [string]$BackendCommand,
     [string]$FrontendCommand,
     [string]$StateFile = ".tmp\onprem\runtime.json",
@@ -119,31 +114,6 @@ function Clear-ProcessEnv {
     foreach ($name in $Names) {
         [Environment]::SetEnvironmentVariable($name, $null, "Process")
     }
-}
-
-function Resolve-RepoPathString {
-    param([string]$Path)
-    if ([System.IO.Path]::IsPathRooted($Path)) {
-        return $Path
-    }
-    return [string](Join-Path $RepoRoot $Path)
-}
-
-function Resolve-RequiredPath {
-    param(
-        [string]$Name,
-        [string]$Path
-    )
-    $candidate = Resolve-RepoPathString -Path $Path
-    if (-not (Test-Path -LiteralPath $candidate)) {
-        throw "$Name not found at $candidate. Local Kubernetes launch is fail-closed; create the local runtime artifact or omit -UseLocalKubernetes."
-    }
-    return [string](Resolve-Path -LiteralPath $candidate)
-}
-
-function Test-AllowedLocalKubeContext {
-    param([string]$Context)
-    return $Context -eq "kind-5gcityverse-onprem"
 }
 
 function Restore-ProcessEnv {
@@ -279,53 +249,19 @@ try {
         $resolvedEnvFile = $EnvFile
     }
     $envValues = Read-Dotenv -Path $resolvedEnvFile
-    if ($UseLocalKubernetes -and $UseExistingBackend) {
-        throw "-UseLocalKubernetes requires launcher-managed backend startup so CITYVERSE_KUBECONFIG/CITYVERSE_KUBE_CONTEXT can be injected. Stop the existing backend first, then restart without -UseExistingBackend."
-    }
-    $resolvedKubeconfig = $null
-    $resolvedKubectl = $null
-    $localKubernetesCheck = [ordered]@{
-        enabled = [bool]$UseLocalKubernetes
-        kubeconfig = $null
-        kubectl = $null
-        context = $KubeContext
-        namespace = $KubeNamespace
-        contextAllowed = $null
-        reachable = $null
-        message = "disabled"
-    }
-    if ($UseLocalKubernetes) {
-        $localKubernetesCheck.contextAllowed = Test-AllowedLocalKubeContext -Context $KubeContext
-        if (-not $localKubernetesCheck.contextAllowed) {
-            throw "Refusing Kubernetes context '$KubeContext'. On-prem local runtime requires kind-5gcityverse-onprem."
-        }
-        $resolvedKubeconfig = Resolve-RequiredPath -Name "Kubeconfig" -Path $Kubeconfig
-        $resolvedKubectl = Resolve-RequiredPath -Name "kubectl" -Path $KubectlPath
-        $localKubernetesCheck.kubeconfig = $resolvedKubeconfig
-        $localKubernetesCheck.kubectl = $resolvedKubectl
-        $kubectlOutput = & $resolvedKubectl --kubeconfig $resolvedKubeconfig --context $KubeContext --request-timeout=5s get namespace $KubeNamespace -o name 2>&1
-        if ($LASTEXITCODE -eq 0) {
-            $localKubernetesCheck.reachable = $true
-            $localKubernetesCheck.message = "namespace available"
-        }
-        else {
-            $localKubernetesCheck.reachable = $false
-            $localKubernetesCheck.message = ([string]($kubectlOutput -join " "))
-        }
-    }
     $missing = @()
     if (-not $envValues.Contains("OPENAI_API_KEY") -or [string]::IsNullOrWhiteSpace([string]$envValues["OPENAI_API_KEY"])) {
         $missing += "OPENAI_API_KEY"
     }
     if (-not $envValues.Contains("OPENAI_MODEL") -or [string]::IsNullOrWhiteSpace([string]$envValues["OPENAI_MODEL"])) {
-        $envValues["OPENAI_MODEL"] = "gpt-6-luna"
+        $envValues["OPENAI_MODEL"] = "gpt-5.5"
     }
     if (-not $BackendCommand) {
         if ($envValues.Contains("ONPREM_BACKEND_COMMAND") -and -not [string]::IsNullOrWhiteSpace([string]$envValues["ONPREM_BACKEND_COMMAND"])) {
             $BackendCommand = [string]$envValues["ONPREM_BACKEND_COMMAND"]
         }
         else {
-            $BackendCommand = "python backend/onprem_server.py"
+            $BackendCommand = "python -m backend.onprem.api.server"
         }
     }
     if (-not $FrontendCommand) {
@@ -351,7 +287,6 @@ try {
         frontendPortFree = Test-PortFree -HostName $FrontendHost -Port $FrontendPort
         npmAvailable = [bool](Get-Command npm -ErrorAction SilentlyContinue)
         pythonAvailable = [bool](Get-Command python -ErrorAction SilentlyContinue)
-        localKubernetes = $localKubernetesCheck
     }
 
     if ($preflight.missingSecretNames.Count -gt 0) {
@@ -367,15 +302,9 @@ try {
     Write-Host ("Frontend port free: " + $preflight.frontendPortFree)
     Write-Host ("npm available:    " + $preflight.npmAvailable)
     Write-Host ("python available: " + $preflight.pythonAvailable)
-    Write-Host ("Local Kubernetes: " + $preflight.localKubernetes.enabled)
-    if ($preflight.localKubernetes.enabled) {
-        Write-Host ("Kubernetes context: " + $preflight.localKubernetes.context)
-        Write-Host ("Kubernetes namespace: " + $preflight.localKubernetes.namespace)
-        Write-Host ("Kubernetes reachable: " + $preflight.localKubernetes.reachable)
-    }
 
     if ($PreflightOnly) {
-        if ($preflight.missingSecretNames.Count -gt 0 -or ((-not $UseExistingBackend) -and (-not $preflight.backendPortFree)) -or -not $preflight.frontendPortFree -or -not $preflight.npmAvailable -or ((-not $UseExistingBackend) -and (-not $preflight.pythonAvailable)) -or ($UseLocalKubernetes -and (-not $preflight.localKubernetes.reachable))) {
+        if ($preflight.missingSecretNames.Count -gt 0 -or ((-not $UseExistingBackend) -and (-not $preflight.backendPortFree)) -or -not $preflight.frontendPortFree -or -not $preflight.npmAvailable -or ((-not $UseExistingBackend) -and (-not $preflight.pythonAvailable))) {
             exit 1
         }
         exit 0
@@ -395,9 +324,6 @@ try {
     }
     if ((-not $UseExistingBackend) -and (-not $preflight.pythonAvailable)) {
         throw "python is required for the backend launcher."
-    }
-    if ($UseLocalKubernetes -and (-not $preflight.localKubernetes.reachable)) {
-        throw ("Local Kubernetes preflight failed for context " + $KubeContext + " namespace " + $KubeNamespace + ": " + $preflight.localKubernetes.message)
     }
 
     New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
@@ -451,13 +377,6 @@ try {
         $backendEnv["ONPREM_BACKEND_URL"] = "http://${BackendHost}:${BackendPort}"
         $backendEnv["ONPREM_FRONTEND_URL"] = "http://${FrontendHost}:${FrontendPort}"
         $backendEnv["CITYVERSE_LOCAL_KUBERNETES_ENABLED"] = "false"
-        if ($UseLocalKubernetes) {
-            $backendEnv["CITYVERSE_LOCAL_KUBERNETES_ENABLED"] = "true"
-            $backendEnv["CITYVERSE_KUBECONFIG"] = $resolvedKubeconfig
-            $backendEnv["CITYVERSE_KUBE_CONTEXT"] = $KubeContext
-            $backendEnv["CITYVERSE_KUBECTL"] = $resolvedKubectl
-            $backendEnv["CITYVERSE_KUBE_NAMESPACE"] = $KubeNamespace
-        }
         $backend = $null
         if (-not $UseExistingBackend) {
             Clear-ProcessEnv -Names $managedNames

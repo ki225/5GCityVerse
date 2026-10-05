@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+echo "Legacy UERANSIM simulation validation has been retired; use the free-ran-ue on-prem tests." >&2
+exit 1
+
 NAMESPACE="${FREE5GC_NAMESPACE:-free5gc}"
 SCENARIO="${1:-concert}"
 

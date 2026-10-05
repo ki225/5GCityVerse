@@ -1,4 +1,4 @@
-from scripts.cloud_e2e_validator import SCENARIOS, build_cases, redact, reset
+from scripts.cloud.cloud_e2e_validator import SCENARIOS, build_cases, redact, reset
 
 
 class FakeResponse:
@@ -40,11 +40,11 @@ def test_reset_waits_for_async_success(monkeypatch) -> None:
         FakeResponse({"resetId": "reset-1", "status": "running", "progressPercent": 50}),
         FakeResponse({"resetId": "reset-1", "status": "success", "progressPercent": 100}),
     ])
-    monkeypatch.setattr("scripts.cloud_e2e_validator.requests.post", lambda *args, **kwargs: FakeResponse(
+    monkeypatch.setattr("scripts.cloud.cloud_e2e_validator.requests.post", lambda *args, **kwargs: FakeResponse(
         {"resetId": "reset-1", "status": "queued", "progressPercent": 0}
     ))
-    monkeypatch.setattr("scripts.cloud_e2e_validator.requests.get", lambda *args, **kwargs: next(statuses))
-    monkeypatch.setattr("scripts.cloud_e2e_validator.time.sleep", lambda *_: None)
+    monkeypatch.setattr("scripts.cloud.cloud_e2e_validator.requests.get", lambda *args, **kwargs: next(statuses))
+    monkeypatch.setattr("scripts.cloud.cloud_e2e_validator.time.sleep", lambda *_: None)
 
     result = reset("https://api.example", {"X-Session-Id": "session"}, timeout_seconds=1, poll_seconds=0)
 

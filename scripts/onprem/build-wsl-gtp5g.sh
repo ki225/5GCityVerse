@@ -7,7 +7,7 @@ readonly DEFAULT_BUILD_ROOT="/opt/5gcityverse"
 readonly WSL_KERNEL_TAG="linux-msft-wsl-5.15.153.1"
 readonly GTP5G_TAG="v0.10.2"
 readonly REPO_ROOT="/mnt/d/projects/5GCityVerse"
-readonly PATCH_FILE="${REPO_ROOT}/k8s/node-patches/gtp5g-zero-rate-qer.patch"
+readonly PATCH_FILE="${REPO_ROOT}/infrastructure/shared/node-patches/gtp5g-zero-rate-qer.patch"
 
 build_root="${BUILD_ROOT:-${DEFAULT_BUILD_ROOT}}"
 jobs="${JOBS:-8}"

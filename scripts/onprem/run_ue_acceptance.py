@@ -49,17 +49,35 @@ def fresh_timestamp(value: object, now: float) -> bool:
     return observed is not None and now - MAX_EVIDENCE_AGE <= observed <= now + 1
 
 
+def observation_sequence_errors(observed: float | None, previous: float | None) -> list[str]:
+    """A fresh repeated observation is valid; only regression or a gap breaks continuity."""
+    if observed is None or previous is not None and observed < previous:
+        return ["Evidence timestamp regressed or is absent"]
+    if previous is not None and observed - previous > MAX_EVIDENCE_AGE:
+        return ["Evidence gap exceeds the freshness window"]
+    return []
+
+
+def terminal_gate_failure(status: dict) -> bool:
+    """Transient unavailable evidence resets stability; a failed generation cannot recover."""
+    return status.get("status") == "failed"
+
+
 def ready_to_execute(status: dict, now: float | None = None) -> bool:
     """Require a verified baseline before authorizing the first mutating request."""
     now = time.time() if now is None else now
+    zero = (status.get("status") == "stopped" and status.get("perUe") == []
+            and type(status.get("failed")) is int and status["failed"] == 0
+            and all(type(status.get(key)) is int and status[key] == 0 for key in COUNTERS))
+    sources = status.get("evidenceSources")
     return (status.get("runtime") == "kubeadm"
-            and status.get("status") in {"established", "stopped"}
+            and (zero or status.get("status") == "established")
             and type(status.get("generation")) is int and status["generation"] >= 0
             and (status["generation"] > 0 or status["status"] == "stopped")
             and fresh_timestamp(status.get("observedAt"), now)
-            and isinstance(status.get("evidenceSources"), list)
-            and len(status["evidenceSources"]) == 5
-            and all(isinstance(source, str) and source.strip() for source in status["evidenceSources"])
+            and isinstance(sources, list)
+            and len(sources) == (4 if zero else 5)
+            and all(isinstance(source, str) and source.strip() for source in sources)
             and status.get("errors") == [])
 
 
@@ -203,17 +221,14 @@ def main() -> int:
             sequence += 1
             errors = evidence_errors(status, desired, generation)
             observed = timestamp_seconds(status.get("observedAt"))
-            if observed is None or last_observed is not None and observed <= last_observed:
-                errors.append("Evidence timestamp did not advance monotonically")
-            if observed is not None and last_observed is not None and observed - last_observed > MAX_EVIDENCE_AGE:
-                errors.append("Evidence gap exceeds the freshness window")
+            errors.extend(observation_sequence_errors(observed, last_observed))
             last_observed = observed
             artifact = {"desired": desired, "status": status, "validationErrors": errors}
             (run_dir / f"gate-{total:04d}-{sequence:05d}.json").write_text(
                 json.dumps(artifact, indent=2), encoding="utf-8")
             if status.get("generation") != generation:
                 raise RuntimeError("Another request superseded this gate; no further mutations")
-            if status.get("status") in {"failed", "verification_unavailable"}:
+            if terminal_gate_failure(status):
                 raise RuntimeError(f"Gate {total} cannot be verified: {status.get('status')}")
             if errors:
                 stable_since = None

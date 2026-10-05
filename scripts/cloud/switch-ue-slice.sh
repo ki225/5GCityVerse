@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+echo "Legacy UERANSIM UE switching has been retired; use the free-ran-ue city scenario API." >&2
+exit 1
+
 SCENARIO="${1:-}"
-ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 NAMESPACE="${FREE5GC_NAMESPACE:-free5gc}"
 UE_DEPLOYMENT="${UERANSIM_UE_DEPLOYMENT:-ueransim-city-ue}"
 
@@ -13,27 +16,27 @@ fi
 
 case "$SCENARIO" in
   concert)
-    CONFIG_FILE="$ROOT_DIR/k8s/base/ueransim/ue-config/embb.yaml"
+    CONFIG_FILE="$ROOT_DIR/infrastructure/cloud/k8s/base/ueransim/ue-config/embb.yaml"
     CONFIG_MAP="ueransim-ue-config-embb"
     SLICE_LABEL="eMBB SST=1 SD=000001"
     ;;
   medical|er_surge)
-    CONFIG_FILE="$ROOT_DIR/k8s/base/ueransim/ue-config/urllc.yaml"
+    CONFIG_FILE="$ROOT_DIR/infrastructure/cloud/k8s/base/ueransim/ue-config/urllc.yaml"
     CONFIG_MAP="ueransim-ue-config-urllc"
     SLICE_LABEL="URLLC SST=2 SD=000002"
     ;;
   typhoon)
-    CONFIG_FILE="$ROOT_DIR/k8s/base/ueransim/ue-config/typhoon.yaml"
+    CONFIG_FILE="$ROOT_DIR/infrastructure/cloud/k8s/base/ueransim/ue-config/typhoon.yaml"
     CONFIG_MAP="ueransim-ue-config-typhoon"
     SLICE_LABEL="URLLC SST=2 SD=000003"
     ;;
   iot_surge|iot)
-    CONFIG_FILE="$ROOT_DIR/k8s/base/ueransim/ue-config/mmtc.yaml"
+    CONFIG_FILE="$ROOT_DIR/infrastructure/cloud/k8s/base/ueransim/ue-config/mmtc.yaml"
     CONFIG_MAP="ueransim-ue-config-mmtc"
     SLICE_LABEL="mMTC SST=3 SD=000004"
     ;;
   accident)
-    CONFIG_FILE="$ROOT_DIR/k8s/base/ueransim/ue-config/v2x.yaml"
+    CONFIG_FILE="$ROOT_DIR/infrastructure/cloud/k8s/base/ueransim/ue-config/v2x.yaml"
     CONFIG_MAP="ueransim-ue-config-v2x"
     SLICE_LABEL="V2X SST=4 SD=000005"
     ;;
