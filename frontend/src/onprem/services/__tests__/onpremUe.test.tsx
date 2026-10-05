@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { acceptUeStatus, parseUeCounts, requestUeStatus, subscribeUeStatus, type OnpremUeStatus } from '../onpremUe'
-import { handleMessage } from '../websocket'
+import { handleMessage } from '../../../services/websocket'
 import { fleetStatusFresh, OnpremRuntime, roundAssignmentEvidence, UeEvidence } from '../../components/OnpremRuntime/OnpremRuntime'
 
 function observation(generation = 1): OnpremUeStatus {
@@ -12,11 +12,12 @@ function observation(generation = 1): OnpremUeStatus {
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs() })
 
 describe('on-prem UE controls', () => {
-  it('retains the aggregate 0–50 input contract', () => {
+  it('retains the aggregate 0–500 input contract', () => {
     expect(parseUeCounts({ embb: '0', urllc: '0', mmtc: '0', v2x: '0' })).toEqual({ embb: 0, urllc: 0, mmtc: 0, v2x: 0 })
     expect(parseUeCounts({ embb: '50', urllc: '0', mmtc: '0', v2x: '0' })?.embb).toBe(50)
     expect(parseUeCounts({ embb: '13', urllc: '13', mmtc: '12', v2x: '12' })?.mmtc).toBe(12)
-    expect(parseUeCounts({ embb: '50', urllc: '1', mmtc: '0', v2x: '0' })).toBeNull()
+    expect(parseUeCounts({ embb: '125', urllc: '125', mmtc: '125', v2x: '125' })).toEqual({ embb: 125, urllc: 125, mmtc: 125, v2x: 125 })
+    expect(parseUeCounts({ embb: '500', urllc: '1', mmtc: '0', v2x: '0' })).toBeNull()
   })
   it.each(['', '-1', '1.5', '1001', 'NaN', '1e3'])('rejects invalid slice input %s', (embb) => {
     expect(parseUeCounts({ embb, urllc: '0', mmtc: '0', v2x: '0' })).toBeNull()

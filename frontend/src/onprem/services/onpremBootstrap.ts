@@ -1,6 +1,6 @@
-import { notifyAuthorizationRequired } from './auth'
-import { sessionHeaders } from './browserSession'
-import { apiBaseUrl } from './runtimeConfig'
+import { notifyAuthorizationRequired } from '../../services/auth'
+import { sessionHeaders } from '../../services/browserSession'
+import { apiBaseUrl } from '../../services/runtimeConfig'
 
 export type BootstrapStage = 'core' | 'gnb' | 'ue' | 'pdu'
 export type BootstrapState = 'absent' | 'starting' | 'ready' | 'failed'

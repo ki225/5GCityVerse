@@ -8,8 +8,8 @@ import type { AgentDecision, CityEventType, Free5gcStatus, PacketFlow, RuntimePr
 import { useLocale } from '../../i18n'
 import { runtimeProfile } from '../../services/runtimeConfig'
 import { uniqueBearerFlows } from '../../services/bearerFlows'
-import { useOnpremScenario } from '../OnpremRuntime/ScenarioContext'
-import { OnpremScenarioConsole } from '../OnpremRuntime/ScenarioPanels'
+import { useOnpremScenario } from '../../onprem/components/OnpremRuntime/ScenarioContext'
+import { OnpremScenarioConsole } from '../../onprem/components/OnpremRuntime/ScenarioPanels'
 
 interface EventConfig {
   type: CityEventType

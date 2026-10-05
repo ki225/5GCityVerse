@@ -20,6 +20,9 @@ function workload(): RoundWorkload { return { schemaVersion: 'cityverse.round-wo
 
 it('keeps verified1 separate from explicit candidate and rejects missing/malformed capability', () => {
   expect(admissionLimit(caps)).toBe(5)
+  expect(admissionLimit({ ...caps, candidateMaxUes: 500, admissionMaxUes: 500 })).toBe(500)
+  expect(admissionLimit({ ...caps, applicationMaxUes: 500, candidateMaxUes: 500, admissionMaxUes: 500 })).toBe(500)
+  expect(admissionLimit({ ...caps, applicationMaxUes: 501 })).toBeNull()
   expect(admissionLimit({ start: true })).toBeNull()
   expect(admissionLimit({ ...caps, commissioningEnabled: false, candidateMaxUes: null, admissionMaxUes: 1, commissioningProfile: null })).toBe(1)
   expect(caps.verifiedMaxUes).toBe(1)
@@ -30,7 +33,7 @@ it('accepts explicit summary schema without inventing observation freshness', ()
   expect(s.observedAt).toBeNull()
   expect(() => parseScenarioSnapshot({ ...s, viewSchema: 'untrusted-view' })).toThrow()
 })
-it.each([0, 1, 5, 6, 50, 51])('submission uses the candidate admission limit for total %i', (total) => {
+it.each([0, 1, 5, 6, 50, 500, 501])('submission uses the candidate admission limit for total %i', (total) => {
   expect(allocationAdmitted(caps, { ...allocation, total })).toBe(total <= 5)
   expect(allocationAdmitted(undefined, { ...allocation, total })).toBe(false)
 })
@@ -72,6 +75,15 @@ it('rejects wrong fixed scenario slice/rate and noncanonical applied shares', ()
     const w = workload(); Object.assign(w.perUe[0], change)
     expect(validWorkload(w)).toBe(false)
   }
+})
+it('accepts a bounded 500-UE workload projection without claiming QoS effect', () => {
+  const w: RoundWorkload = { ...workload(), perUe: Array.from({ length: 500 }, (_, i) => ({
+    supi: `imsi-${String(208930100000001 + i)}`, scenario: 'baseline', slice: 'embb',
+    requestedKbps: 1000, appliedKbps: 20,
+  })), requestedUplinkKbps: 500000, requestedDownlinkKbps: 500000, requestedCombinedKbps: 1000000,
+  appliedUplinkKbps: 10000, appliedDownlinkKbps: 10000, appliedCombinedKbps: 20000 }
+  expect(validWorkload(w)).toBe(true)
+  expect(validWorkload({ ...w, perUe: [...w.perUe, w.perUe[0]] })).toBe(false)
 })
 it('joins workload to exact native owners and requires identical baseline/result plans', () => {
   const s = snapshot(); const w = workload()

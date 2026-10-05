@@ -2,9 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { acceptScenarioSnapshot, canCancelScenario, cancelScenarioRound, freshTimestamp, getScenarioRound, parseScenarioAllocation, parseScenarioSnapshot, pendingScenarioResolved, readPendingScenario, roundIsReleased, SCENARIO_EVENTS, ScenarioHttpError, startScenarioRound, strategyAvailable, verifiedReceiverMeasurements, type ScenarioSnapshot } from '../onpremScenarios'
 import { ScenarioAdapterProvider, type ScenarioAdapter } from '../../components/OnpremRuntime/ScenarioContext'
-import { EventConsole } from '../../components/EventConsole/EventConsole'
-import { LearningLab } from '../../components/LearningLab/LearningLab'
-import { LearningTopology } from '../../components/LearningLab/LearningTopology'
+import { EventConsole } from '../../../components/EventConsole/EventConsole'
+import { LearningLab } from '../../../components/LearningLab/LearningLab'
+import { LearningTopology } from '../../../components/LearningLab/LearningTopology'
 import { onpremJourneyStep, OnpremPolicyPanel, OnpremRoundEvidence, scenarioConsoleView } from '../../components/OnpremRuntime/ScenarioPanels'
 
   it.each(['en', 'zh-TW'] as const)('keeps aborted outcome and verified cleanup prominent in %s without successful step markers', (locale) => {
@@ -163,7 +163,7 @@ describe('active allocation versus untouched next-round draft', () => {
       const html = renderToStaticMarkup(<ScenarioAdapterProvider value={adapter(s)}><EventConsole /></ScenarioAdapterProvider>)
       expect(html).toContain('data-source="active-round"')
       expect(html).toContain(locale === 'en' ? 'Current round allocation (read-only; not the next draft)' : '目前輪次配置（唯讀；非下一輪草稿）')
-      expect(html).toContain(locale === 'en' ? 'Requested round participants 25 / 50' : '本輪要求參與者 25 / 50')
+      expect(html).toContain(locale === 'en' ? 'Requested round participants 25 / 500' : '本輪要求參與者 25 / 500')
       expect(html).not.toContain(locale === 'en' ? 'remaining 25' : '剩餘 25')
       expect(html).toMatch(/id="scenario-ues-concert"[^>]*value="25"/)
       expect(html).toMatch(/type="checkbox"[^>]*checked=""/)
@@ -201,12 +201,12 @@ describe('active allocation versus untouched next-round draft', () => {
 })
 
 describe('actual shared UE budget', () => {
-  it.each([0, 1, 50])('accepts baseline-only %i without phantom event allocation', (n) => expect(parseScenarioAllocation(String(n), draft)?.total).toBe(n))
+  it.each([0, 1, 50, 500])('accepts baseline-only %i without phantom event allocation', (n) => expect(parseScenarioAllocation(String(n), draft)?.total).toBe(n))
   it('includes all five event groups in the same total', () => {
-    expect(parseScenarioAllocation('10', { concert: '8', typhoon: '8', accident: '8', medical: '8', iot_surge: '8' })?.total).toBe(50)
-    expect(parseScenarioAllocation('11', { concert: '8', typhoon: '8', accident: '8', medical: '8', iot_surge: '8' })).toBeNull()
+    expect(parseScenarioAllocation('100', { concert: '80', typhoon: '80', accident: '80', medical: '80', iot_surge: '80' })?.total).toBe(500)
+    expect(parseScenarioAllocation('101', { concert: '80', typhoon: '80', accident: '80', medical: '80', iot_surge: '80' })).toBeNull()
   })
-  it.each(['51', '-1', '1.5', 'NaN', 'Infinity', '', '1e1'])('rejects invalid counts %s', (value) => expect(parseScenarioAllocation(value, draft)).toBeNull())
+  it.each(['501', '-1', '1.5', 'NaN', 'Infinity', '', '1e1'])('rejects invalid counts %s', (value) => expect(parseScenarioAllocation(value, draft)).toBeNull())
   it('supports all32 event combinations within the budget', () => {
     for (let mask = 0; mask < 32; mask++) {
       const events = Object.fromEntries(SCENARIO_EVENTS.map((key, i) => [key, mask & (1 << i) ? '5' : '0'])) as typeof draft
@@ -343,7 +343,7 @@ describe('native lifecycle UI and unchanged cloud path', () => {
     expect(html).toContain('persistent-fleet-panel')
     expect(html).toContain('This fleet is independent of per-round scenario traffic')
     expect(html).toContain('Online status (not round participants)')
-    expect(html).toContain('Requested round participants 0 / 50')
+    expect(html).toContain('Requested round participants 0 / 500')
     expect(html).toContain('No additional policy may select a per-slice subset of the healthy persistent fleet')
     expect(html).toContain('Static and AI remain capability-gated and must match the commissioned scope')
     expect(html).toContain('disabled capabilities are not operational')
@@ -351,7 +351,7 @@ describe('native lifecycle UI and unchanged cloud path', () => {
     expect(html).not.toContain('remaining 50')
     expect(html).toMatch(/data-testid="fleet-round-assigned"[^>]*>—</)
     expect(html).toContain('scenario-baseline-ues')
-    expect(html).toContain('max="50"')
+    expect(html).toContain('max="500"')
     expect(html).not.toContain('max="1500000"')
     expect(html).not.toContain('scenario-flow-particle')
     expect(html).toContain('verification_unavailable')
@@ -457,10 +457,10 @@ describe('on-prem route contract', () => {
     expect(fetch.mock.calls[1][1].body).toBe(JSON.stringify(request))
     expect(fetch.mock.calls[2][0]).toBe('http://localhost:8000/api/onprem/scenario-rounds/round1/cancel')
   })
-  it('rejects 51 locally and missing API cannot silently fall back', async () => {
+  it('rejects 501 locally and missing API cannot silently fall back', async () => {
     vi.stubEnv('VITE_RUNTIME_PROFILE', 'onprem')
     const fetch = vi.fn().mockResolvedValue({ ok: false, status: 404 }); vi.stubGlobal('fetch', fetch)
-    expect(() => startScenarioRound({ requestId: 'r', baselineUes: 51, events: empty, strategy: 'none' })).toThrow()
+    expect(() => startScenarioRound({ requestId: 'r', baselineUes: 501, events: empty, strategy: 'none' })).toThrow()
     expect(fetch).not.toHaveBeenCalled()
     await expect(getScenarioRound()).rejects.toThrow('HTTP 404')
     expect(fetch).toHaveBeenCalledTimes(1)

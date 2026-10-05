@@ -30,7 +30,7 @@ const SLICE_QI: Record<SliceType, number> = {
   V2X: 79,
 }
 
-// Mirrors backend scenario_flow_metadata() source_node mapping (backend/aws-app/app.py)
+// Mirrors backend scenario_flow_metadata() source_node mapping (backend/cloud/app/app.py)
 // so the map can highlight the node the active event is actually driving traffic to/from.
 // Exported for a test that locks every value here to an id present in TOPOLOGY_NODES.
 export const EVENT_TARGET_NODE: Record<CityEventType, string> = {

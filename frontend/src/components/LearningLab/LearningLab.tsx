@@ -8,9 +8,9 @@ import { useAppStore } from '../../store/appStore'
 import { LearningTopology } from './LearningTopology'
 import { capabilityIsAvailable, capabilityLabel, runtimeProfile, runtimeTargetLabel } from '../../services/runtimeConfig'
 import { getRuntimeStatus } from '../../services/api'
-import { useOnpremScenario } from '../OnpremRuntime/ScenarioContext'
-import { onpremJourneyStep, OnpremPolicyPanel, OnpremRoundEvidence, OnpremRoundOutcome } from '../OnpremRuntime/ScenarioPanels'
-import { PersistentFleetPanel } from '../OnpremRuntime/OnpremRuntime'
+import { useOnpremScenario } from '../../onprem/components/OnpremRuntime/ScenarioContext'
+import { onpremJourneyStep, OnpremPolicyPanel, OnpremRoundEvidence, OnpremRoundOutcome } from '../../onprem/components/OnpremRuntime/ScenarioPanels'
+import { PersistentFleetPanel } from '../../onprem/components/OnpremRuntime/OnpremRuntime'
 
 type LearningLabProps = {
   locale: Locale
@@ -79,7 +79,7 @@ export function LearningLab({ locale, setLocale, onOpenLearning, runtimeBusy }: 
     ...(derivedStep >= 5 ? [5] as JourneyStep[] : []),
   ]), [derivedStep])
   const strategy = submittedSliceStrategy ?? sliceStrategy
-  const sessionName = onprem ? text('真實 UE 情境 · 共用 0–50 額度', 'Actual UE scenarios · shared 0–50 budget') : activeScenarios.length
+  const sessionName = onprem ? text('真實 UE 情境 · 共用 0–500 額度', 'Actual UE scenarios · shared 0–500 budget') : activeScenarios.length
     ? activeScenarios.map((scenario) => scenario.label).join(' × ')
     : text('一般市民基礎流量', 'City-resident baseline')
   const latestEnd = onprem ? 0 : activeScenarios.reduce((end, scenario) => Math.max(end, scenario.endsAt), 0)

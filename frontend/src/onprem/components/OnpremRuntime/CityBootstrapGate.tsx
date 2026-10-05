@@ -1,11 +1,17 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
-import type { Locale } from '../../i18n'
+import type { Locale } from '../../../i18n'
 import { BootstrapRequestError, requestBootstrapStatus, type BootstrapStage, type BootstrapStatus } from '../../services/onpremBootstrap'
 
 const STAGES: BootstrapStage[] = ['core', 'gnb', 'ue', 'pdu']
 const POLL_INTERVAL_MS = 2000
 const REQUEST_TIMEOUT_MS = 10000
 const STALLED_STAGE_MS = 180000
+
+export function retryableFailureStartedAt(status: BootstrapStatus, firstSeenAt: number | null, now: number): number | null {
+  if (status.state !== 'failed' || !status.retryable) return null
+  const startedAt = firstSeenAt ?? now
+  return now - startedAt < STALLED_STAGE_MS ? startedAt : null
+}
 
 function stageLabel(stage: BootstrapStage, zh: boolean): string {
   const labels = {
@@ -39,6 +45,14 @@ export function CityBootstrapGate({ locale, children }: { locale: Locale; childr
     let stopped = false
     let pollTimer: ReturnType<typeof setTimeout> | undefined
     let active: AbortController | undefined
+    let retryableFailureAt: number | null = null
+
+    function pollRetryableFailure(next: BootstrapStatus) {
+      const startedAt = retryableFailureStartedAt(next, retryableFailureAt, Date.now())
+      if (startedAt === null) return
+      retryableFailureAt = startedAt
+      pollTimer = setTimeout(poll, POLL_INTERVAL_MS)
+    }
 
     async function poll() {
       const controller = new AbortController()
@@ -50,7 +64,9 @@ export function CityBootstrapGate({ locale, children }: { locale: Locale; childr
         setStatus(next)
         setUnreachable(false)
         setChecking(false)
+        setProblem('')
         if (next.state === 'starting') {
+          retryableFailureAt = null
           const key = `${next.state}:${next.stage}`
           if (key !== lastProgress.current.key) lastProgress.current = { key, at: Date.now() }
           if (Date.now() - lastProgress.current.at >= STALLED_STAGE_MS) {
@@ -58,6 +74,8 @@ export function CityBootstrapGate({ locale, children }: { locale: Locale; childr
             return
           }
           pollTimer = setTimeout(poll, POLL_INTERVAL_MS)
+        } else if (next.state === 'failed') {
+          pollRetryableFailure(next)
         }
       } catch (error) {
         if (!stopped) {
@@ -66,7 +84,10 @@ export function CityBootstrapGate({ locale, children }: { locale: Locale; childr
             ? error.message
             : zh ? '無法連線至後端，或狀態查詢逾時。請確認後端運行，再重新查詢。' : 'The backend is unreachable or the status check timed out. Check the backend, then retry.')
           setUnreachable(!(error instanceof BootstrapRequestError && error.status))
-          if (error instanceof BootstrapRequestError && error.status) setStatus(error.status)
+          if (error instanceof BootstrapRequestError && error.status) {
+            setStatus(error.status)
+            pollRetryableFailure(error.status)
+          }
         }
       } finally {
         clearTimeout(requestTimer)

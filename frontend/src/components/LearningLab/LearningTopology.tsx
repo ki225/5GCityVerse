@@ -3,8 +3,8 @@ import { useLocale } from '../../i18n'
 import { useAppStore } from '../../store/appStore'
 import { uniqueBearerFlows } from '../../services/bearerFlows'
 import type { CityEventType, PacketFlow, SliceType } from '../../types'
-import { useOnpremScenario, type ScenarioAdapter } from '../OnpremRuntime/ScenarioContext'
-import { selectedActiveScenario, verifiedReceiverMeasurements, type ScenarioGroup } from '../../services/onpremScenarios'
+import { useOnpremScenario, type ScenarioAdapter } from '../../onprem/components/OnpremRuntime/ScenarioContext'
+import { selectedActiveScenario, verifiedReceiverMeasurements, type ScenarioGroup } from '../../onprem/services/onpremScenarios'
 
 const SLICE_COLOR: Record<SliceType, string> = {
   eMBB: '#2874ef',

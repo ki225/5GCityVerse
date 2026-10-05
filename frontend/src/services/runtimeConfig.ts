@@ -3,6 +3,7 @@ export type RuntimeProfile = 'cloud' | 'onprem'
 export interface RuntimeCapabilityStatus {
   status?: string
   configured?: boolean
+  verified?: boolean
   provider?: string
   model?: string
   reason?: string
@@ -59,7 +60,7 @@ export function runtimeTargetLabel(status?: RuntimeStatus | null): string {
 
 export function capabilityIsAvailable(capability: RuntimeCapabilityStatus | undefined): boolean {
   const status = capability?.status?.toLowerCase()
-  return status === 'available' || status === 'connected' || status === 'ok' || capability?.configured === true
+  return status === 'available' || status === 'connected' || status === 'ok' || capability?.verified === true
 }
 
 export function capabilityLabel(capability: RuntimeCapabilityStatus | undefined, fallback = 'unknown'): string {

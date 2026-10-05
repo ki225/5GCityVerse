@@ -36,4 +36,10 @@ describe('runtime capability labels', () => {
     expect(capabilityLabel({ configured: false })).toBe('not_configured')
     expect(capabilityLabel({ status: 'unavailable', configured: true })).toBe('unavailable')
   })
+
+  it('does not treat a merely configured credential as verified availability', () => {
+    expect(capabilityIsAvailable({ status: 'unverified', configured: true, verified: false })).toBe(false)
+    expect(capabilityLabel({ status: 'unverified', configured: true })).toBe('unverified')
+    expect(capabilityIsAvailable({ status: 'available', configured: true, verified: true })).toBe(true)
+  })
 })

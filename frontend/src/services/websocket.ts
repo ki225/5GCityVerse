@@ -5,7 +5,7 @@ import { browserSessionId } from './browserSession'
 import { currentLocale } from '../i18n'
 import { accessToken, notifyAuthorizationRequired, requireAccessToken } from './auth'
 import { apiAuthRequired, webSocketUrl } from './runtimeConfig'
-import { publishUeStatus, type OnpremUeStatus } from './onpremUe'
+import { publishUeStatus, type OnpremUeStatus } from '../onprem/services/onpremUe'
 
 let socket: WebSocket | null = null
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null

@@ -1,8 +1,9 @@
-import { apiBaseUrl } from './runtimeConfig'
-import { sessionHeaders } from './browserSession'
-import { notifyAuthorizationRequired } from './auth'
+import { apiBaseUrl } from '../../services/runtimeConfig'
+import { sessionHeaders } from '../../services/browserSession'
+import { notifyAuthorizationRequired } from '../../services/auth'
 
 export const UE_SLICES = ['embb', 'urllc', 'mmtc', 'v2x'] as const
+export const MAX_ONPREM_UES = 500
 export type UeSlice = typeof UE_SLICES[number]
 export type UeCounts = Record<UeSlice, number>
 export const EMPTY_UE_COUNTS: UeCounts = { embb: 0, urllc: 0, mmtc: 0, v2x: 0 }
@@ -38,10 +39,10 @@ export function parseUeCounts(draft: Record<UeSlice, string>): UeCounts | null {
   for (const slice of UE_SLICES) {
     if (!/^\d+$/.test(draft[slice])) return null
     const count = Number(draft[slice])
-    if (!Number.isSafeInteger(count) || count > 50) return null
+    if (!Number.isSafeInteger(count) || count > MAX_ONPREM_UES) return null
     counts[slice] = count
   }
-  return Object.values(counts).reduce((sum, count) => sum + count, 0) <= 50 ? counts : null
+  return Object.values(counts).reduce((sum, count) => sum + count, 0) <= MAX_ONPREM_UES ? counts : null
 }
 
 export function acceptUeStatus(current: OnpremUeStatus | null, incoming: OnpremUeStatus): OnpremUeStatus {

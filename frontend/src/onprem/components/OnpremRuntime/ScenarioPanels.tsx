@@ -1,6 +1,6 @@
 import { useState } from 'react'
-import { useLocale } from '../../i18n'
-import { admissionLimit, allocationAdmitted, diagnosticFields, parseScenarioAllocation, roundIsReleased, SCENARIO_EVENTS, strategyAvailable, validWorkload, validCapacityPerformance, verifiedReceiverMeasurements, type ScenarioEvent, type ScenarioStrategy, type ScenarioSnapshot } from '../../services/onpremScenarios'
+import { useLocale } from '../../../i18n'
+import { admissionLimit, allocationAdmitted, diagnosticFields, MAX_SCENARIO_UES, parseScenarioAllocation, roundIsReleased, SCENARIO_EVENTS, strategyAvailable, validWorkload, validCapacityPerformance, verifiedReceiverMeasurements, type ScenarioEvent, type ScenarioStrategy, type ScenarioSnapshot } from '../../services/onpremScenarios'
 import { useOnpremScenario, type ScenarioAdapter } from './ScenarioContext'
 
 type EventDefinition = { type: ScenarioEvent; label: string; icon: string; slice: string; whyZh: string; whyEn: string }
@@ -40,13 +40,13 @@ export function OnpremScenarioConsole({ events }: { events: EventDefinition[] })
     <form onSubmit={(event) => { event.preventDefault(); if (!view.active && canSubmit && allocation) void adapter.submit({ baselineUes: allocation.baselineUes, events: allocation.events, strategy }) }} className="space-y-4">
       <section className="rounded-xl border border-blue-200 bg-blue-50 p-4">
         <p data-testid="onprem-allocation-source" data-source={view.active ? 'active-round' : 'next-draft'} className="mb-2 text-sm font-bold text-blue-950">{view.active ? text('目前輪次配置（唯讀；非下一輪草稿）', 'Current round allocation (read-only; not the next draft)') : text('下一輪草稿（非目前／上一輪配置）', 'Next-round draft (not the current/previous round allocation)')}{adapter.uncertain ? text(' · 提交結果待確認', ' · Submission outcome uncertain') : adapter.pending ? text(' · 提交處理中', ' · Submission pending') : ''}</p>
-        <h3 className="font-bold text-blue-950">{text('同一城市，共享 50 UE 額度', 'One city, a shared 50-UE budget')}</h3>
+        <h3 className="font-bold text-blue-950">{text('同一城市，共享 500 UE 額度', 'One city, a shared 500-UE budget')}</h3>
         <p className="mt-1 text-xs text-blue-900">{text('一般市民與事件 UE 不重複計算。每人對應一個真實軟體 UE；不是人口倍率。', 'Citizens and event UEs are disjoint. One person is one actual software UE, not a population multiplier.')}</p>
         <label className="mt-3 block text-sm font-bold" htmlFor="scenario-baseline-ues">{text('一般市民 UE', 'Baseline citizen UEs')}</label>
-        <input id="scenario-baseline-ues" type="number" min="0" max="50" step="1" required value={view.baseline} disabled={locked} onChange={(e) => setBaseline(e.target.value)} className={inputStyle} aria-describedby="scenario-budget" />
-        <p id="scenario-budget" role="status" className={`mt-3 text-sm font-bold ${displayedAllocation ? 'text-blue-900' : 'text-red-700'}`}>{displayedAllocation ? text(`本輪要求參與者 ${displayedAllocation.total} / 50`, `Requested round participants ${displayedAllocation.total} / 50`) : text('請輸入 0–50 的整數，市民與事件總和不得超過 50。', 'Use integers 0–50; citizens plus events must total at most 50.')}</p>
+        <input id="scenario-baseline-ues" type="number" min="0" max={MAX_SCENARIO_UES} step="1" required value={view.baseline} disabled={locked} onChange={(e) => setBaseline(e.target.value)} className={inputStyle} aria-describedby="scenario-budget" />
+        <p id="scenario-budget" role="status" className={`mt-3 text-sm font-bold ${displayedAllocation ? 'text-blue-900' : 'text-red-700'}`}>{displayedAllocation ? text(`本輪要求參與者 ${displayedAllocation.total} / ${MAX_SCENARIO_UES}`, `Requested round participants ${displayedAllocation.total} / ${MAX_SCENARIO_UES}`) : text('請輸入 0–500 的整數，市民與事件總和不得超過 500。', 'Use integers 0–500; citizens plus events must total at most 500.')}</p>
         <p className="mt-1 text-xs text-amber-900">{text('「不新增策略」可依切片選取健康常駐 fleet 的子集合。固定／AI 策略仍受能力旗標限制，且要求必須符合已 commissioned 的範圍；停用時不代表可操作。', 'No additional policy may select a per-slice subset of the healthy persistent fleet. Static and AI remain capability-gated and must match the commissioned scope; disabled capabilities are not operational.')}</p>
-        <p className="text-xs text-amber-900">{text('本次准入上限', 'Current admission limit')}: {admitted ?? '—'} UE · {text('50 是應用額度，不代表已驗證容量。', '50 is the application budget, not verified capacity.')}</p>
+        <p className="text-xs text-amber-900">{text('本次准入上限', 'Current admission limit')}: {admitted ?? '—'} UE · {text('500 是應用額度，不代表已驗證容量；超過准入上限不能送出。', '500 is the application budget, not verified capacity; requests above the admission limit cannot be submitted.')}</p>
       </section>
       <fieldset disabled={locked} className="space-y-3">
         <legend className="mb-2 text-sm font-bold">{text('選擇模擬事件', 'Choose simulation events')}</legend>
@@ -54,7 +54,7 @@ export function OnpremScenarioConsole({ events }: { events: EventDefinition[] })
           <label className="flex items-center gap-3 font-bold text-slate-800"><span className="text-2xl" aria-hidden="true">{event.icon}</span><span className="flex-1">{locale === 'zh-TW' ? eventTitles[event.type] : event.label}<small className="block text-xs text-blue-700">{event.slice}</small></span><input data-testid={`scenario-include-${event.type}`} type="checkbox" checked={view.included[event.type]} onChange={(e) => setIncluded((current) => ({ ...current, [event.type]: e.target.checked }))} aria-label={`Include ${event.label}`} /></label>
           <p className="mt-2 text-xs leading-relaxed text-slate-600">{text(event.whyZh, event.whyEn)}</p>
           <label htmlFor={`scenario-ues-${event.type}`} className="mt-2 block text-xs font-semibold">{text('此事件實際 UE 數', 'Actual UEs for this event')}</label>
-          <input id={`scenario-ues-${event.type}`} type="number" min="0" max="50" step="1" required disabled={!view.included[event.type]} value={view.draft[event.type]} onChange={(e) => setDraft((current) => ({ ...current, [event.type]: e.target.value }))} className={inputStyle} />
+          <input id={`scenario-ues-${event.type}`} type="number" min="0" max={MAX_SCENARIO_UES} step="1" required disabled={!view.included[event.type]} value={view.draft[event.type]} onChange={(e) => setDraft((current) => ({ ...current, [event.type]: e.target.value }))} className={inputStyle} />
         </section>)}
       </fieldset>
       <fieldset disabled={locked} className="rounded-xl border border-slate-200 bg-white p-3">

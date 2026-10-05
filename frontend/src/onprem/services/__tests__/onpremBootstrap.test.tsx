@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { CityBootstrapGate } from '../../components/OnpremRuntime/CityBootstrapGate'
+import { CityBootstrapGate, retryableFailureStartedAt } from '../../components/OnpremRuntime/CityBootstrapGate'
 import { BootstrapRequestError, requestBootstrapStatus } from '../onpremBootstrap'
 
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs() })
@@ -37,5 +37,15 @@ describe('on-prem city bootstrap', () => {
     const zhHtml = renderToStaticMarkup(<CityBootstrapGate locale="zh-TW"><p>City dashboard</p></CityBootstrapGate>)
     expect(zhHtml).toContain('啟動你的 5G 城市')
     expect(zhHtml).toContain('市民 UE 註冊')
+  })
+
+  it('continues polling a temporary failed bootstrap for a bounded window', () => {
+    const transient = { state: 'failed', stage: 'ue', message: 'UE verification unavailable', retryable: true } as const
+    const startedAt = retryableFailureStartedAt(transient, null, 1_000)
+    expect(startedAt).toBe(1_000)
+    expect(retryableFailureStartedAt(transient, startedAt, 180_999)).toBe(1_000)
+    expect(retryableFailureStartedAt(transient, startedAt, 181_000)).toBeNull()
+    expect(retryableFailureStartedAt({ ...transient, retryable: false }, null, 1_000)).toBeNull()
+    expect(retryableFailureStartedAt({ ...transient, state: 'ready' }, null, 1_000)).toBeNull()
   })
 })

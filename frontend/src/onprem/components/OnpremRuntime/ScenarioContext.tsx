@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useReducer, useRef, useState, type ReactNode } from 'react'
-import { useLocale } from '../../i18n'
+import { useLocale } from '../../../i18n'
 import { scenarioErrorText } from '../../services/onpremScenarios'
 import { scenarioPollInterval, startScenarioPolling } from '../../services/scenarioPolling'
 import { acceptScenarioSnapshot, canCancelScenario, cancelScenarioRound, freshTimestamp, getScenarioRound, PENDING_SCENARIO_KEY, pendingScenarioResolved, readPendingScenario, ScenarioHttpError, startScenarioRound, type PendingScenarioRequest, type ScenarioRequest, type ScenarioSnapshot } from '../../services/onpremScenarios'
