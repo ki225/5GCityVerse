@@ -27,7 +27,7 @@ class ValidatedMemory:
                response_id: str,
                *, now: float) -> None:
         if (type(iteration) is not int or iteration < 0
-                or outcome not in {"no_op", "effect_verified", "no_effect", "regressed", "action_failed"}
+                or outcome not in {"no_op", "no_holdout", "effect_verified", "no_effect", "regressed", "action_failed"}
                 or not isinstance(response_id, str) or not response_id
                 or (improvement is not None and (type(improvement) not in (int, float)
                     or not math.isfinite(improvement)))):

@@ -89,7 +89,8 @@ class Adapter:
     def __init__(self):
         self.calls = []
 
-    def execute(self, _snapshot, *, event_id, treatment_supis, holdout_supis, profile_id):
+    def execute(self, _snapshot, *, event_id, treatment_supis, holdout_supis, profile_id,
+                model_response_id=None, candidate_id=None):
         self.calls.append("apply")
         return {"state": "installed", "installed": True, "eventId": event_id,
                 "profileId": profile_id, "treatmentSupis": sorted(treatment_supis),

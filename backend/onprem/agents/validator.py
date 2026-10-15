@@ -6,7 +6,7 @@ import time
 from typing import Callable
 
 from backend.onprem.agents.contracts import AgentLoopBlocked, ScenarioContract, _seconds
-from backend.onprem.scenarios.rounds import EVENT_SLICES
+from backend.onprem.scenarios.rounds import SCENARIO_SLICES as EVENT_SLICES
 
 
 class ValidatorAgent:
@@ -48,7 +48,7 @@ class ValidatorAgent:
                 raise AgentLoopBlocked("Native UE binding or receiver metric is invalid")
             by_supi[supi] = row
             counts[event] += 1
-        if counts != self.contract.event_counts:
+        if counts != self.contract.group_counts:
             raise AgentLoopBlocked("Native event membership differs from the contract")
         return by_supi
 
@@ -63,7 +63,8 @@ class ValidatorAgent:
         cohort = {supi for supi, row in rows.items() if row["eventId"] == event}
         if (event not in EVENT_SLICES or selected["profileId"] not in self.contract.profiles
                 or not isinstance(treatment, list)
-                or not isinstance(holdout, list) or not treatment or not holdout
+                or not isinstance(holdout, list) or not treatment
+                or (not holdout and len(cohort) != 1)
                 or len(treatment + holdout) != len(set(treatment + holdout))
                 or set(treatment + holdout) != cohort):
             raise AgentLoopBlocked("Candidate cohort or profile differs from native identity")
@@ -96,9 +97,13 @@ class ValidatorAgent:
                            or any(type(pdr) is not int for pdr in q["pdrIds"])
                            or not isinstance(q.get("mbrKbps"), dict)
                            or set(q["mbrKbps"]) != {"ul", "dl"}
-                           or any(type(rate) is not int or rate <= 0 for rate in q["mbrKbps"].values())
+                           or any(type(rate) is not int or not 0 <= rate <= 500_000
+                                  for rate in q["mbrKbps"].values())
                            for q in qers)):
                 raise AgentLoopBlocked("Native QER identity or fields are invalid")
+            bounded = [q for q in qers if any(q["mbrKbps"].values())]
+            if len(bounded) != 1 or any(rate <= 0 for rate in bounded[0]["mbrKbps"].values()):
+                raise AgentLoopBlocked("Native AMBR QER target is ambiguous")
             actual[supi] = session
         if set(actual) != set(expected):
             raise AgentLoopBlocked("Native QER cohort differs from the round")
@@ -124,13 +129,17 @@ class ValidatorAgent:
                 raise AgentLoopBlocked("Native QER session identity changed")
             original = sorted(old["qers"], key=lambda q: q["id"])
             installed = sorted(new["qers"], key=lambda q: q["id"])
+            targets = [q["id"] for q in original if any(q["mbrKbps"].values())]
+            if len(targets) != 1:
+                raise AgentLoopBlocked("Native AMBR QER target is ambiguous")
             if ([(q["id"], q["pdrIds"]) for q in original]
                     != [(q["id"], q["pdrIds"]) for q in installed]
-                    or any(q["mbrKbps"] != (expected_rates if supi in treatment else prior["mbrKbps"])
+                    or any(q["mbrKbps"] != (expected_rates if supi in treatment and q["id"] == targets[0]
+                                            else prior["mbrKbps"])
                            for prior, q in zip(original, installed))):
                 raise AgentLoopBlocked("Independent native QER readback differs from the action")
 
-    def effect(self, before: dict, after: dict, selected: dict) -> tuple[str, float]:
+    def effect(self, before: dict, after: dict, selected: dict) -> tuple[str, float | None]:
         baseline, result = self.observe(before), self.observe(after)
         if ((before["roundId"], before["generation"]) != (after["roundId"], after["generation"])
                 or after["sequence"] <= before["sequence"]
@@ -150,6 +159,8 @@ class ValidatorAgent:
                 raise AgentLoopBlocked("Relative effect requires a positive baseline")
             sign = 1 if self.contract.direction == "increase" else -1
             return sign * (second - first) / first * 100
+        if not selected["holdoutSupis"]:
+            return "no_holdout", None
         target = improvement(selected["treatmentSupis"])
         control = improvement(selected["holdoutSupis"])
         if control < -self.contract.holdout_tolerance_percent:

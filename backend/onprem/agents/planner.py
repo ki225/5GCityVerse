@@ -17,7 +17,7 @@ class PlannerAgent:
         if getattr(self.client, "model", None) != "gpt-5.5":
             raise AgentLoopBlocked("Commissioned planner model is unavailable")
         choices = [row["id"] for row in view["candidates"]]
-        if not 1 <= len(choices) <= 16 or len(set(choices)) != len(choices):
+        if not 1 <= len(choices) <= 18 or len(set(choices)) != len(choices):
             raise AgentLoopBlocked("Planner candidate set is unavailable or unbounded")
         schema = {"type": "object", "additionalProperties": False,
                   "properties": {"candidateId": {"anyOf": [{"type": "string", "enum": choices},

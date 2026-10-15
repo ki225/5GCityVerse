@@ -59,12 +59,12 @@ class AdaptiveAgentLoop:
                                             for name in EVENT_SLICES.values()},
                         "baseline": {event: sum(r[self.contract.metric] for r in rows.values()
                                                 if r["eventId"] == event) / count
-                                     for event, count in self.contract.event_counts.items()},
+                                     for event, count in self.contract.group_counts.items() if count},
                         "offeredByEvent": {event: {
                             direction: sum(r[direction] for r in rows.values()
                                            if r["eventId"] == event) / count
                             for direction in ("offeredUplinkMbps", "offeredDownlinkMbps")}
-                            for event, count in self.contract.event_counts.items()},
+                            for event, count in self.contract.group_counts.items() if count},
                         "metric": self.contract.metric, "direction": self.contract.direction,
                         "candidates": [{"id": c.get("id"), "eventId": c.get("eventId"),
                                         "profileId": c.get("profileId"),
@@ -87,7 +87,8 @@ class AdaptiveAgentLoop:
                         active_selected = active_receipt = active_qer_before = None
                     qer_before = self.validator.qer_inventory(before)
                     active_round = before["roundId"]  # Cleanup also covers an uncertain external write.
-                    receipt = self.executor.apply(before, selected)
+                    receipt = self.executor.apply(before, selected,
+                                                  model_response_id=decision["responseId"])
                     after = self.observer.read()
                     if after.get("scenarioActive") is not True:
                         raise AgentLoopBlocked("Scenario ended before effect observation")

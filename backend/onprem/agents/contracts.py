@@ -48,11 +48,13 @@ class ScenarioContract:
     maximum_evidence_age_seconds: int = 120
     maximum_policy_changes: int = 3
     minimum_cycles_between_changes: int = 1
+    baseline_ues: int = 0
 
     def __post_init__(self) -> None:
         if (not self.scenario_id or set(self.event_counts) != set(EVENT_SLICES)
-                or any(type(n) is not int or n < 2 for n in self.event_counts.values())
-                or not 1 <= self.total_ues <= 500
+                or any(type(n) is not int or n < 0 for n in self.event_counts.values())
+                or type(self.baseline_ues) is not int or self.baseline_ues < 0
+                or not 1 <= self.total_ues <= 100
                 or self.metric not in {"receivedUplinkMbps", "receivedDownlinkMbps", "rttMs", "lossPercent"}
                 or self.direction not in {"increase", "decrease"}
                 or type(self.minimum_improvement_percent) not in (int, float)
@@ -78,11 +80,16 @@ class ScenarioContract:
 
     @property
     def total_ues(self) -> int:
-        return sum(self.event_counts.values())
+        return self.baseline_ues + sum(self.event_counts.values())
+
+    @property
+    def group_counts(self) -> dict[str, int]:
+        return {"baseline": self.baseline_ues, **self.event_counts}
 
     @property
     def digest(self) -> str:
         return _digest({"scenarioId": self.scenario_id, "eventCounts": dict(self.event_counts),
+                        "baselineUes": self.baseline_ues,
                         "metric": self.metric, "direction": self.direction,
                         "minimumImprovementPercent": self.minimum_improvement_percent,
                         "holdoutTolerancePercent": self.holdout_tolerance_percent,
