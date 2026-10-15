@@ -7,8 +7,8 @@ The system SHALL reuse the original scenario, strategy, topology, and AI interfa
 - **WHEN** a user selects multiple events and a strategy in on-prem mode
 - **THEN** the shared interface SHALL submit an on-prem round contract and SHALL NOT reuse cloud population multipliers, custom QoS endpoints, or representative-UE metrics as native evidence
 
-### Requirement: One disjoint actual-UE budget
-Baseline citizens and all selected events SHALL share one non-negative integer budget totaling at most 50 actual UEs. Each UE SHALL have one scenario owner, unique SUPI, and independently observed PDU/IP/TUN binding. The interface SHALL show the remaining budget. All on-prem mutation routes, compatibility routes, backend allocators, and AI actions SHALL enforce this ceiling; capacity SHALL remain reserved until verified release, including during replacement.
+### Requirement: One persistent actual-UE fleet budget
+The on-prem runtime SHALL own one persistent fleet of 0–50 online actual UEs independently from scenario rounds. Each online UE SHALL have a unique SUPI and fresh, identity-correlated AMF registration, SMF PDU session, S-NSSAI/DNN, PDU IP, and TUN evidence. A round SHALL assign a disjoint subset of that fleet to baseline citizens and selected events; it SHALL own those scenario bindings, traffic workers, and policy actions, but SHALL NOT own or normally tear down the UE registration or PDU session. The interface SHALL show online, assigned, and remaining fleet capacity separately. All on-prem mutation routes, compatibility routes, backend allocators, and AI actions SHALL enforce the 50-UE ceiling; capacity SHALL remain reserved until a guarded fleet retirement is verified, including during replacement.
 
 #### Scenario: Two events share a slice
 - **WHEN** typhoon and medical are selected together
@@ -20,14 +20,30 @@ Baseline citizens and all selected events SHALL share one non-negative integer b
 
 #### Scenario: Zero workload
 - **WHEN** all requested counts are zero
-- **THEN** no new traffic workers or AI network actions SHALL start, and existing owned workload SHALL enter verified cleanup
+- **THEN** no new traffic workers, policies, or AI network actions SHALL start, and any prior round-owned bindings/resources SHALL enter verified round cleanup without implicitly resizing or tearing down the fleet
+
+#### Scenario: Resize fleet to zero
+- **WHEN** an explicit fleet intent requests zero online UEs
+- **THEN** the controller SHALL stop admitting rounds, clean all round-owned traffic and policy resources, normally retire each exact fleet-owned UE/PDU/Pod identity with fresh release proof, and report zero only after the guarded retirement completes
+
+#### Scenario: Reuse a fleet UE from scenario A in scenario B
+- **WHEN** serial round A has completed round-resource cleanup and round B assigns the same online UE on the same S-NSSAI/DNN
+- **THEN** round B SHALL record a new immutable scenario binding and SHALL require fresh correlated registration/PDU/IP/TUN evidence while retaining the UE generation and PDU identity; it SHALL NOT issue a scale request or represent old round evidence as current
+
+#### Scenario: Reassign a fleet UE across slices
+- **WHEN** a later round requests a different S-NSSAI or DNN for an online UE
+- **THEN** the system SHALL perform and prove a real controlled PDU re-establishment before traffic or policy starts, or fail closed without relabelling the existing session
 
 ### Requirement: Durable serial round lifecycle
-The system SHALL persist round ownership, UE allocations, policy actions, and resource identities. Lifecycle SHALL distinguish preflight, allocating, registering, establishing_pdu, verifying_connectivity, measuring_baseline, applying_policy, verifying_policy, measuring_result, results_ready, cleaning, and completed; explicit no-policy skips SHALL be recorded. Execution outcome SHALL be independent from cleanup status. Completed SHALL require verified cleanup; results_ready SHALL NOT imply release. Duplicate submissions SHALL be idempotent and conflicting starts SHALL be rejected rather than overlap rounds.
+The system SHALL persist fleet identity references, round scenario assignments, policy actions, and round-owned resource identities. Lifecycle SHALL distinguish preflight, assigning_fleet, verifying_connectivity, measuring_baseline, applying_policy, verifying_policy, measuring_result, results_ready, cleaning, and completed; fleet resize has a separate provisioning/registering/establishing_pdu/retiring lifecycle and explicit no-policy skips SHALL be recorded. Execution outcome SHALL be independent from cleanup status. Completed SHALL require verified cleanup of round-owned traffic, policy, and bindings; results_ready SHALL NOT imply that cleanup, and neither state SHALL imply fleet UE/PDU release. Duplicate submissions SHALL be idempotent and conflicting starts SHALL be rejected rather than overlap rounds.
 
 #### Scenario: Failed execution is successfully cleaned
-- **WHEN** a failed or cancelled round releases its owned resources
-- **THEN** cleanup SHALL be recorded as successful without changing the execution outcome to passed, and the original failure evidence SHALL remain
+- **WHEN** a failed or cancelled round releases its owned traffic, policy, and scenario-binding resources
+- **THEN** cleanup SHALL be recorded as successful without changing the execution outcome to passed, the original failure evidence SHALL remain, and healthy fleet-owned UE/PDU sessions SHALL remain available for a later serial round
+
+#### Scenario: Old or quarantined generation is discovered
+- **WHEN** Gen186 or any stale, foreign, residual, or identity-mismatched UE/PDU/RAN evidence is observed during fleet verification or round admission
+- **THEN** it SHALL NOT be adopted, auto-retired, counted online, or used as current evidence; fleet mutation and round start SHALL fail closed until the exact residual is cleared by the separately authorized, digest-pinned operator reconciliation while preserving its failed outcome and `normalGracefulTeardown=false`
 
 ### Requirement: One fresh identified observation contract
 Backend, UI, and AI SHALL consume the same snapshot contract containing round ID, UE generation, policy revision, monotonic sequence, source timestamps, desired/observed counts, per-UE/session identities, measurements, action state, errors, and completeness. Missing values SHALL remain unknown rather than zero or fabricated current timestamps. Existing native freshness and 60-second connectivity stability requirements SHALL remain enforced; scenario measurements SHALL have complete identified windows.
@@ -79,19 +95,24 @@ Static and AI strategies SHALL use the same individually verified operation allo
 - **WHEN** AI proposes an unverified operation or violates a bound
 - **THEN** execution SHALL be blocked without silent TC, reconnect, database, or deterministic-success fallback
 
-### Requirement: Verified owned-scope release
-Cleanup SHALL stop owned workers, revoke owned policies through official deletion, verify rule removal and baseline restoration, normally deregister UEs, and delete exact owned Pod UIDs only after fresh release proof. Ownership identities SHALL be retained before mutation and newly returned identifiers recorded durably. Residual or uncertain owned resources SHALL block the next round and completed state. Known-scope cleanup SHALL remain distinct from unsupported complete global SMF inventory.
+### Requirement: Verified ownership-scoped cleanup and retirement
+Round cleanup SHALL stop round-owned workers, revoke round-owned policies through official deletion, verify rule removal and baseline restoration, and release scenario bindings without normally deregistering fleet UEs or deleting fleet Pods. Explicit fleet resize, replacement, or shutdown SHALL use guarded retirement: ownership identities SHALL be retained before mutation, exact fleet-owned UEs SHALL be normally deregistered, and exact Pod UIDs SHALL be deleted only after fresh release proof. Residual or uncertain round resources SHALL block round completion; residual or uncertain fleet, old-generation, or retirement resources SHALL additionally block fleet mutation and the next round. Known-scope cleanup and retirement SHALL remain distinct from unsupported complete global SMF inventory.
 
 #### Scenario: All round resources released but global inventory unavailable
-- **WHEN** all persisted round identities are proven released while complete SMF inventory remains unavailable
-- **THEN** round cleanup MAY be reported successful but global zero SHALL NOT be claimed
+- **WHEN** all persisted round-owned traffic, policy, and binding identities are proven released while the persistent fleet remains healthy and complete SMF inventory remains unavailable
+- **THEN** round cleanup MAY be reported successful, but fleet release and global zero SHALL NOT be claimed
+
+#### Scenario: Core is empty but dedicated RAN contexts remain
+- **WHEN** UE Pods and known AMF/SMF/UPF resources are absent but a dedicated on-prem gNB still reports UE contexts, or its context observation is unavailable, stale, partial, or from a changed Pod/container epoch
+- **THEN** native baseline and release verification SHALL remain blocked; all four dedicated slice gNBs SHALL have bounded, identity-fenced, fresh zero-context observations before another round or verified completion
+- **AND** a Pod Ready condition or NGAP connection alone SHALL NOT establish empty RAN state; exceptional operator recovery SHALL retain the original failed/cancelled outcome and SHALL NOT count as a normal-cleanup E2E pass
 
 ### Requirement: Serial native end-to-end acceptance
-Acceptance SHALL cover all 32 selections of the five events, including baseline-only, under three strategies for 96 serial real-network runs. Each run SHALL use documented valid allocations with positive representation for selected groups and total at most 50, real browser/API input, identified native UE and traffic evidence, consistent UI/AI/backend snapshots, proven policy actions/effects where required, and normal cleanup. AI acceptance SHALL include actual model execution; offline tests SHALL NOT replace live native capability results.
+Acceptance SHALL cover all 32 selections of the five events, including baseline-only, under three strategies for 96 serial real-network runs. Each run SHALL use documented valid allocations with positive representation for selected groups and total at most 50, real browser/API input, identified native fleet UE and traffic evidence, consistent UI/AI/backend snapshots, proven policy actions/effects where required, and normal round-resource cleanup while eligible healthy fleet UEs persist across runs. AI acceptance SHALL include actual model execution; offline tests SHALL NOT replace live native capability results.
 
 #### Scenario: Boundary and fault validation
 - **WHEN** validating acceptance
-- **THEN** tests SHALL include 0/1/50, rejection of 51 and malformed/sum-overflow counts, duplicates, cancellation, restart, missing/stale/mismatched evidence, policy rejection/timeout, invalid AI actions, and cleanup failures, preserving raw evidence and failed attempts
+- **THEN** this user-authorized live campaign SHALL use at most 25 online UEs, including 0/1/25 boundaries; the application contract SHALL retain a 0–50 fleet budget, with 50 and rejection of 51 validated offline rather than by creating 50 live UEs. Tests SHALL also cover A-to-B same-slice reuse without UE/PDU recreation, cancellation with round-only cleanup, explicit resize-to-zero guarded retirement, cross-slice PDU re-establishment failure, Gen186/old-generation quarantine, malformed/sum-overflow counts, duplicates, restart, missing/stale/mismatched evidence, policy rejection/timeout, invalid AI actions, and cleanup failures, preserving raw evidence and failed attempts. Passing this campaign SHALL NOT promote untested 50-UE capacity.
 
 #### Scenario: Required native capability is unavailable
 - **WHEN** a strategy lacks a required verified operation or safe uncertainty recovery

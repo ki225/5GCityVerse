@@ -25,7 +25,7 @@ export function OnpremScenarioConsole({ events }: { events: EventDefinition[] })
   const [baseline, setBaseline] = useState('0')
   const [draft, setDraft] = useState(() => Object.fromEntries(SCENARIO_EVENTS.map((key) => [key, '0'])) as Record<ScenarioEvent, string>)
   const [included, setIncluded] = useState(() => Object.fromEntries(SCENARIO_EVENTS.map((key) => [key, false])) as Record<ScenarioEvent, boolean>)
-  const [strategy, setStrategy] = useState<ScenarioStrategy>('none')
+  const [strategy, setStrategy] = useState<ScenarioStrategy>('ai')
   const allocation = parseScenarioAllocation(baseline, Object.fromEntries(SCENARIO_EVENTS.map((key) => [key, included[key] ? draft[key] : '0'])) as Record<ScenarioEvent, string>)
   const view = scenarioConsoleView(adapter.snapshot, { baseline, draft, included, strategy })
   const displayedAllocation = view.active ? adapter.snapshot!.allocation : allocation
@@ -40,13 +40,13 @@ export function OnpremScenarioConsole({ events }: { events: EventDefinition[] })
     <form onSubmit={(event) => { event.preventDefault(); if (!view.active && canSubmit && allocation) void adapter.submit({ baselineUes: allocation.baselineUes, events: allocation.events, strategy }) }} className="space-y-4">
       <section className="rounded-xl border border-blue-200 bg-blue-50 p-4">
         <p data-testid="onprem-allocation-source" data-source={view.active ? 'active-round' : 'next-draft'} className="mb-2 text-sm font-bold text-blue-950">{view.active ? text('目前輪次配置（唯讀；非下一輪草稿）', 'Current round allocation (read-only; not the next draft)') : text('下一輪草稿（非目前／上一輪配置）', 'Next-round draft (not the current/previous round allocation)')}{adapter.uncertain ? text(' · 提交結果待確認', ' · Submission outcome uncertain') : adapter.pending ? text(' · 提交處理中', ' · Submission pending') : ''}</p>
-        <h3 className="font-bold text-blue-950">{text('同一城市，共享 500 UE 額度', 'One city, a shared 500-UE budget')}</h3>
+        <h3 className="font-bold text-blue-950">{text('本次流量模擬：最多 100 UE', 'Traffic simulation: up to 100 UEs')}</h3>
         <p className="mt-1 text-xs text-blue-900">{text('一般市民與事件 UE 不重複計算。每人對應一個真實軟體 UE；不是人口倍率。', 'Citizens and event UEs are disjoint. One person is one actual software UE, not a population multiplier.')}</p>
-        <label className="mt-3 block text-sm font-bold" htmlFor="scenario-baseline-ues">{text('一般市民 UE', 'Baseline citizen UEs')}</label>
+        <label className="mt-3 block text-sm font-bold" htmlFor="scenario-baseline-ues">{text('一般市民流量 UE', 'Baseline traffic UEs')}</label>
         <input id="scenario-baseline-ues" type="number" min="0" max={MAX_SCENARIO_UES} step="1" required value={view.baseline} disabled={locked} onChange={(e) => setBaseline(e.target.value)} className={inputStyle} aria-describedby="scenario-budget" />
-        <p id="scenario-budget" role="status" className={`mt-3 text-sm font-bold ${displayedAllocation ? 'text-blue-900' : 'text-red-700'}`}>{displayedAllocation ? text(`本輪要求參與者 ${displayedAllocation.total} / ${MAX_SCENARIO_UES}`, `Requested round participants ${displayedAllocation.total} / ${MAX_SCENARIO_UES}`) : text('請輸入 0–500 的整數，市民與事件總和不得超過 500。', 'Use integers 0–500; citizens plus events must total at most 500.')}</p>
-        <p className="mt-1 text-xs text-amber-900">{text('「不新增策略」可依切片選取健康常駐 fleet 的子集合。固定／AI 策略仍受能力旗標限制，且要求必須符合已 commissioned 的範圍；停用時不代表可操作。', 'No additional policy may select a per-slice subset of the healthy persistent fleet. Static and AI remain capability-gated and must match the commissioned scope; disabled capabilities are not operational.')}</p>
-        <p className="text-xs text-amber-900">{text('本次准入上限', 'Current admission limit')}: {admitted ?? '—'} UE · {text('500 是應用額度，不代表已驗證容量；超過准入上限不能送出。', '500 is the application budget, not verified capacity; requests above the admission limit cannot be submitted.')}</p>
+        <p id="scenario-budget" role="status" className={`mt-3 text-sm font-bold ${displayedAllocation ? 'text-blue-900' : 'text-red-700'}`}>{displayedAllocation ? text(`本輪要求參與者 ${displayedAllocation.total} / ${MAX_SCENARIO_UES}`, `Requested round participants ${displayedAllocation.total} / ${MAX_SCENARIO_UES}`) : text('請輸入 0–100 的整數，市民與事件總和不得超過 100。', 'Use integers 0–100; citizens plus events must total at most 100.')}</p>
+        <p className="mt-1 text-xs text-amber-900">{text('目前僅開放 AI 策略選擇；執行仍受後端能力與驗證範圍限制。', 'Only AI strategy selection is open for now; execution still depends on backend capability and verified scope.')}</p>
+        <p className="text-xs text-amber-900">{text('本次准入上限', 'Current admission limit')}: {admitted ?? '—'} UE · {text('流量合計須為 1–100 UE，不必補滿；已註冊但未選用的 UE 保持閒置。', 'Request 1–100 traffic UEs; no filling to 100. Unselected registered UEs remain idle.')}</p>
       </section>
       <fieldset disabled={locked} className="space-y-3">
         <legend className="mb-2 text-sm font-bold">{text('選擇模擬事件', 'Choose simulation events')}</legend>
@@ -59,9 +59,9 @@ export function OnpremScenarioConsole({ events }: { events: EventDefinition[] })
       </fieldset>
       <fieldset disabled={locked} className="rounded-xl border border-slate-200 bg-white p-3">
         <legend className="px-1 text-sm font-bold">{text('選擇切片策略', 'Choose slicing strategy')}</legend>
-        <div className="grid gap-2 sm:grid-cols-3">{(['none', 'static', 'ai'] as const).map((key) => <label key={key} className={`rounded-lg border p-3 text-xs ${view.strategy === key ? 'border-violet-500 bg-violet-50' : 'border-slate-200'}`}><input type="radio" name="onprem-strategy" value={key} checked={view.strategy === key} onChange={() => setStrategy(key)} /> <b>{labels[key]}</b>{!strategyAvailable(adapter.snapshot, key) && <span className="mt-1 block text-amber-800">{text('目前不可執行', 'Currently unavailable')}</span>}</label>)}</div>
+        <div className="grid gap-2 sm:grid-cols-3">{(['none', 'static', 'ai'] as const).map((key) => <label key={key} className={`rounded-lg border p-3 text-xs ${key !== 'ai' ? 'bg-slate-100 text-slate-500' : view.strategy === key ? 'border-violet-500 bg-violet-50' : 'border-slate-200'}`}><input type="radio" name="onprem-strategy" value={key} checked={view.strategy === key} disabled={key !== 'ai'} onChange={() => setStrategy(key)} /> <b>{labels[key]}</b>{key !== 'ai' ? <span className="mt-1 block">{text('暫時關閉', 'Temporarily disabled')}</span> : !strategyAvailable(adapter.snapshot, key) && <span className="mt-1 block text-amber-800">{text('目前不可執行', 'Currently unavailable')}</span>}</label>)}</div>
         {view.active && view.strategy === null && <p className="text-xs text-amber-900">{text('目前輪次策略未提供；不推定為不新增策略。', 'Current round strategy unavailable; no policy choice inferred.')}</p>}
-        <p className="mt-2 text-xs text-slate-600">{text('不新增策略仍保留既有四切片與 UPF。固定／AI 策略只允許通過真實驗證的官方 PCF／SMF 操作。', 'No additional policy retains the four deployed slices and UPFs. Static/AI use only verified official PCF/SMF operations.')}</p>
+        <p className="mt-2 text-xs text-slate-600">{text('AI 策略只允許通過真實驗證的 PCF／SMF 操作。', 'AI strategy uses only verified PCF/SMF operations.')}</p>
         {!available && <p role="status" className="mt-2 text-xs text-amber-900">{adapter.snapshot?.capabilities.reason || text('等待後端能力驗證；不會降級為模擬 QoS。', 'Awaiting backend capability proof; simulated QoS is not a fallback.')}</p>}
       </fieldset>
       <button data-testid="scenario-submit" type="submit" disabled={!canSubmit} className="min-h-11 w-full rounded-xl bg-blue-700 px-4 py-3 font-bold text-white enabled:hover:bg-blue-800 disabled:opacity-50">{adapter.pending ? text('提交中…', 'Submitting…') : text('送出真實 UE 情境', 'Submit actual UE scenarios')}</button>
@@ -125,13 +125,17 @@ export function OnpremRoundEvidence({ adapter }: { adapter: ScenarioAdapter }) {
       data-candidate-max-ues={cap?.candidateMaxUes ?? ''} data-admission-max-ues={limit ?? ''}
       data-commissioning-enabled={String(cap?.commissioningEnabled === true)} data-profile-id={cap?.commissioningProfile ?? ''}
       className="rounded bg-amber-50 p-2 text-xs">
-      <b>{cap?.commissioningEnabled === true ? text('未驗證校準', 'Unverified commissioning') : text('校準未啟用', 'Commissioning disabled')}</b>
-      <p>{text('已驗證上限', 'Verified maximum')}: {cap?.verifiedMaxUes ?? '—'} · {text('候選上限', 'Candidate maximum')}: {cap?.candidateMaxUes ?? '—'} · {text('准入上限', 'Admission maximum')}: {limit ?? '—'}</p>
+      <b>{cap?.capacityStatus === 'unverified_ai_trial' ? text('100 UE AI 實驗：容量未驗證', '100 UE AI trial: capacity unverified') : cap?.commissioningEnabled === true ? text('未驗證校準', 'Unverified commissioning') : text('校準未啟用', 'Commissioning disabled')}</b>
+      <p>{text('已驗證情境流量上限', 'Verified scenario traffic maximum')}: {cap?.verifiedMaxUes ?? '—'} · {text('候選上限', 'Candidate maximum')}: {cap?.candidateMaxUes ?? '—'} · {text('准入上限', 'Admission maximum')}: {limit ?? '—'}</p>
     </div>
     {!adapter.fresh && <p className="text-sm text-amber-900">{text('沒有新鮮量測：不顯示流量動畫。', 'No fresh observations: traffic animation is off.')}</p>}
     {adapter.error && <p role="alert" className="break-words text-sm text-red-800">{adapter.error}</p>}
     {adapter.uncertain && <p role="alert" className="text-sm text-amber-900">{text('提交結果未知，禁止重複送出；需後端核對原請求。', 'Submission outcome unknown; do not resubmit. Backend reconciliation is required.')}</p>}
-    <dl className="grid grid-cols-2 gap-2 text-sm">{(['allocated', 'registered', 'pduEstablished', 'trafficVerified'] as const).map((key) => <div key={key} className="rounded-lg bg-slate-50 p-2"><dt className="text-xs text-slate-600">{key}</dt><dd data-testid={`onprem-count-${key}`} className="font-mono font-bold">{adapter.fresh ? s?.counts[key] ?? '—' : '—'}</dd></div>)}</dl>
+    <dl className="grid grid-cols-2 gap-2 text-sm">{(['allocated', 'registered', 'pduEstablished', 'trafficVerified'] as const).map((key) => <div key={key} className="rounded-lg bg-slate-50 p-2"><dt className="text-xs text-slate-600">{key === 'trafficVerified' ? text('連線探測成功（非流量人數）', 'Connectivity probes passed (not traffic UEs)') : key}</dt><dd data-testid={`onprem-count-${key}`} className="font-mono font-bold">{adapter.fresh ? s?.counts[key] ?? '—' : '—'}</dd></div>)}</dl>
+    {s?.trafficCounts && <p data-testid="onprem-traffic-participation" className="text-xs">
+      {text('本輪要求／選定／最近接收端量測有流量 UE', 'Round requested / selected / transmitting UEs in the last receiver window')}: {s.trafficCounts.requested} / {s.trafficCounts.selected} / {s.trafficCounts.observedTransmitting ?? '—'}
+      {s.trafficCounts.observedAt ? ` · ${s.trafficCounts.observedAt}` : text('（尚無接收端量測）', ' (receiver measurements unavailable)')}
+    </p>}
     <p className="text-xs">{text('執行結果', 'Execution outcome')}: {s?.executionOutcome ?? '—'} · {text('清理', 'Cleanup')}: {s?.cleanupStatus ?? 'unknown'}</p>
     <p className="text-xs text-slate-600">{text('結果可用不代表清理完成。此輪已知資源釋放不等於 SMF 全域零 session。', 'Results ready does not mean cleanup complete. Known-round release is not proof of global SMF zero.')}</p>
     {s && s.errors.length > 0 && <section aria-label="Round diagnostic history" className="space-y-1">

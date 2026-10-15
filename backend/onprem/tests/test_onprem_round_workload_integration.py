@@ -98,7 +98,7 @@ def test_mixed_provider_compiles_explicit_frozen_rates_at_every_size(tmp_path,co
     provider._bindings=lambda _:list(reversed(bindings))
     provider._owned=lambda _:True
     provider._native_guard=lambda jobs,snapshot:True
-    calls=[];finished=time.time()-.1
+    calls=[];finished=float(int(time.time())-1)
     client_started=Event()
     def transport(jobs,snapshot,cancelled):
         def execute(pod,uid,argv,timeout):
@@ -116,6 +116,9 @@ def test_mixed_provider_compiles_explicit_frozen_rates_at_every_size(tmp_path,co
                 expected=job.receiver_pod if argv[4]=='server' else job.ue_pod
                 if expected!=pod:continue
                 report=evidence(job)['server' if argv[4]=='server' else 'client']
+                if argv[4]=='client':
+                    report['start']['timestamp'] = {
+                        'timesecs': int(finished-5), 'timemillisecs': int((finished-5)*1000)}
                 result.append(f'BATCHv1\t{job.key}\t{finished-5}\t{finished}\t0\t'+base64.b64encode(json.dumps(report).encode()).decode())
             return '\n'.join(result)
         return execute

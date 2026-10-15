@@ -8,16 +8,23 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import asdict
+import hashlib
 import json
 import math
 import re
 import subprocess
+from threading import Event, Lock
 import time
 from uuid import uuid4
 
-from backend.onprem.scenarios.batch_traffic import (BATCH_ERROR_CODES, BatchTraffic, LEGACY_PROFILE, SHARD_PROFILE,
-    aggregate_shards, build_jobs, build_shards, reduce_evidence, worker_command)
-from backend.onprem.runtime.kubeadm import TRAFFIC_IMAGE
+from backend.onprem.scenarios.batch_traffic import (BATCH_ERROR_CODES, DETACHED_SCHEMA,
+    SHARD_DURATION_SECONDS, SHARD_EVIDENCE_MAX_AGE_SECONDS, SHARD_POST_CLEANUP_MAX_AGE_SECONDS, BatchReleaseBarrier,
+    BatchTraffic, LEGACY_PROFILE, SHARD_PROFILE, aggregate_shards, build_jobs, build_shards,
+    detached_worker_command, parse_worker_output, reduce_evidence, worker_command, worker_manifest)
+from backend.onprem.runtime.kubeadm import (TRAFFIC_CLIENT_MEMORY_LIMIT, TRAFFIC_IMAGE,
+                                            TRAFFIC_RECEIVER_MEMORY_LIMIT)
+from backend.onprem.runtime.local_kubernetes import LocalKubernetesError
+from backend.onprem.policy.policy import PolicyBlocked
 from backend.onprem.policy.policy_traffic import receiver_summary
 from backend.onprem.scenarios.round_runtime import RoundRuntimeBlocked, action, fresh, native_receiver_pods
 from backend.onprem.scenarios.rounds import RoundConflict
@@ -29,6 +36,145 @@ IDENTITY_FIELDS = ("supi", "generation", "ip", "sessionId", "podUid", "interface
                    "smContextRef", "pfcpSeid", "dnn", "sst", "sd", "upfEpoch")
 LEASE_FIELDS = ("supi", "slice", "generation", "podUid", "ip", "sessionId", "interface", "upf",
                 "smContextRef", "pfcpSeid", "dnn", "sst", "sd", "upfEpoch")
+DETACHED_RESERVATION_SCHEMA = DETACHED_SCHEMA
+DETACHED_STATES = frozenset(("ARMED", "LISTENING", "RUNNING", "SEALED", "CANCELLED", "FAILED"))
+DETACHED_RECORD_WIRE_MAX = 66 * 1024
+DETACHED_COLLECT_WIRE_MAX = 7 * 1024 * 1024 + 512
+DETACHED_ADMISSION_SECONDS = 52
+DETACHED_CLIENT_CHILD_SECONDS = 64
+DETACHED_SERVER_CHILD_SECONDS = 68
+DETACHED_TRANSPORT_SECONDS = 73
+DETACHED_LEGACY_DEADLINE_SECONDS = frozenset(((47, 40, 48, 52), (52, 58, 63, 68)))
+
+
+def detached_boottime():
+    """Return Linux CLOCK_BOOTTIME or fail closed before detached dispatch."""
+    clock = getattr(time, "CLOCK_BOOTTIME", None)
+    getter = getattr(time, "clock_gettime", None)
+    if clock is None or getter is None:
+        raise RoundRuntimeBlocked("CLOCK_BOOTTIME is unavailable for detached deadlines")
+    value = getter(clock)
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        raise RoundRuntimeBlocked("CLOCK_BOOTTIME observation is invalid")
+    return value
+
+
+def parse_detached_response(action_name, raw, *, token, epoch=0):
+    """Parse the closed detached-control wire protocol; reject free-form output."""
+    if (re.fullmatch(r"[a-f0-9]{32}", str(token)) is None or not isinstance(raw, str)
+            or not re.fullmatch(r"[\x09\x0a\x20-\x7e]*", raw)):
+        raise RoundRuntimeBlocked("Detached control response is invalid")
+    token = re.escape(token)
+    digest = r"[a-f0-9]{64}"
+    pid = r"[1-9][0-9]*"
+    boot = r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}"
+    netns = r"net:\[[1-9][0-9]*\]"
+    if action_name == "start":
+        pattern = rf"STARTEDv1 ({token}) ({digest}) ({pid}) ({pid}) ({pid}) ({boot}) ({netns})\n?"
+        match = re.fullmatch(pattern, raw)
+        if match:
+            return {"token": match[1], "stateDigest": match[2], "supervisorPid": int(match[3]),
+                    "supervisorStarttime": int(match[4]), "supervisorPgid": int(match[5]),
+                    "bootId": match[6], "netns": match[7]}
+    elif action_name == "status":
+        pattern = rf"STATUSv1 ({token}) ({'|'.join(sorted(DETACHED_STATES))}) ({digest}) ({pid}) ({pid}) ({pid}) ({boot}) ({netns}) (-|[1-9][0-9]*)\n?"
+        match = re.fullmatch(pattern, raw)
+        if match:
+            return {"token": match[1], "state": match[2], "stateDigest": match[3],
+                    "supervisorPid": int(match[4]), "supervisorStarttime": int(match[5]),
+                    "supervisorPgid": int(match[6]), "bootId": match[7], "netns": match[8],
+                    "releaseEpoch": None if match[9] == "-" else int(match[9])}
+    elif action_name == "release" and type(epoch) is int and epoch > 0:
+        match = re.fullmatch(rf"RELEASEDv1 ({token}) ({digest}) ({epoch})\n?", raw)
+        if match:
+            return {"token": match[1], "stateDigest": match[2], "releaseEpoch": int(match[3])}
+    elif action_name == "cancel":
+        match = re.fullmatch(rf"ABSENTv2 ({token}) ({digest}) ({digest})\n?", raw)
+        if match:
+            return {"token": match[1], "stateDigest": match[2], "closureDigest": match[3]}
+    elif action_name == "collect":
+        lines = raw.splitlines()
+        match = re.fullmatch(rf"SEALEDv1 ({token}) ({digest}) ({digest}) ([1-9][0-9]*)", lines[0] if lines else "")
+        batch_output = "\n".join(lines[1:]) + "\n"
+        if (match and len(lines) == int(match[4]) + 1
+                and all(line.startswith("BATCHv1\t") for line in lines[1:])
+                and hashlib.sha256(batch_output.encode()).hexdigest() == match[3]):
+            return {"token": match[1], "stateDigest": match[2], "sealDigest": match[3],
+                    "count": int(match[4]), "batchOutput": batch_output}
+    raise RoundRuntimeBlocked("Detached control response is invalid")
+
+
+def detached_manifest_sha256(jobs):
+    """Digest the exact fixed-profile worker manifest, including row order."""
+    return hashlib.sha256(worker_manifest(jobs, profile=SHARD_PROFILE).encode()).hexdigest()
+
+
+def detached_job_rows(jobs):
+    """Canonical executable data; the worker derives fixed iperf argv from it."""
+    return [{"key": job.key, "endpoint": job.endpoint, "port": job.port,
+             "ueIp": job.ue_ip, "tun": job.tun, "direction": job.direction,
+             "offeredKbps": job.offered_kbps, "duration": job.duration,
+             "uePod": job.ue_pod, "ueUid": job.ue_uid,
+             "receiverPod": job.receiver_pod, "receiverUid": job.receiver_uid}
+            for job in jobs]
+
+
+def validate_detached_reservation(value, *, round_id, generation, shard_index, shard_count, token, jobs):
+    """Validate the complete durable identity needed before a detached start.
+
+    Monotonic deadlines are meaningful only inside the recorded Linux boot.
+    Recovery must reject the record if any role reports another boot/container
+    epoch; it must never recreate these deadlines from current time.
+    """
+    if not isinstance(value, dict) or set(value) != {
+            "schemaVersion", "profile", "roundId", "generation", "shardIndex", "shardCount", "token",
+            "manifestSha256", "jobs", "createdMonotonic", "admissionDeadline", "clientChildDeadline",
+            "serverChildDeadline", "transportDeadline", "clockSource", "clockBootId", "roles"}:
+        return False
+    if (value.get("schemaVersion") != DETACHED_RESERVATION_SCHEMA
+            or value.get("profile") != SHARD_PROFILE or value.get("roundId") != round_id
+            or value.get("generation") != generation or value.get("shardIndex") != shard_index
+            or value.get("shardCount") != shard_count or type(shard_count) is not int
+            or not 2 <= shard_count <= 10 or not 0 <= shard_index < shard_count
+            or value.get("token") != token or value.get("manifestSha256") != detached_manifest_sha256(jobs)
+            or value.get("jobs") != detached_job_rows(jobs) or value.get("clockSource") != "CLOCK_BOOTTIME"):
+        return False
+    times = [value.get(k) for k in ("createdMonotonic", "admissionDeadline", "clientChildDeadline",
+                                    "serverChildDeadline", "transportDeadline")]
+    if any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in times):
+        return False
+    origin, admission, client_child, server_child, transport = times
+    offsets = (admission - origin, client_child - origin,
+               server_child - origin, transport - origin)
+    if offsets not in DETACHED_LEGACY_DEADLINE_SECONDS | {
+            (DETACHED_ADMISSION_SECONDS, DETACHED_CLIENT_CHILD_SECONDS,
+             DETACHED_SERVER_CHILD_SECONDS, DETACHED_TRANSPORT_SECONDS)}:
+        return False
+    roles = value.get("roles")
+    expected = {("server", j.receiver_pod, j.receiver_uid) for j in jobs} | {
+        ("client", j.ue_pod, j.ue_uid) for j in jobs}
+    if not isinstance(roles, list) or len(roles) != len(expected):
+        return False
+    seen = set()
+    for row in roles:
+        if not isinstance(row, dict) or set(row) != {"role", "namespace", "pod", "podUid",
+                                                    "containerID", "restartCount", "bootId", "netns"}:
+            return False
+        identity = (row.get("role"), row.get("pod"), row.get("podUid"))
+        if (identity not in expected or identity in seen
+                or not isinstance(row.get("namespace"), str) or not row["namespace"]
+                or not isinstance(row.get("containerID"), str)
+                or not re.fullmatch(r"(?:containerd|docker|cri-o)://[A-Za-z0-9_.:-]{8,256}", row["containerID"])
+                or type(row.get("restartCount")) is not int or row["restartCount"] < 0
+                or not isinstance(row.get("bootId"), str)
+                or not re.fullmatch(r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}", row["bootId"])
+                or not isinstance(row.get("netns"), str)
+                or not re.fullmatch(r"net:\[[1-9][0-9]*\]", row["netns"])):
+            return False
+        seen.add(identity)
+    boot_ids = {row["bootId"] for row in roles}
+    return (seen == expected and len(boot_ids) == 1
+            and value.get("clockBootId") == next(iter(boot_ids)))
 
 
 def status_error_diagnostic(errors):
@@ -84,8 +230,14 @@ class NativeBatchSnapshotBlocked(RoundRuntimeBlocked):
 
 
 class NativeRoundBatch:
-    def __init__(self, resources, ledger, *, enabled=False):
+    _NATIVE_GUARD_TTL_SECONDS = .75
+
+    def __init__(self, resources, ledger, *, enabled=False, detached=False):
         self.resources, self.ledger, self.enabled = resources, ledger, enabled
+        self.detached = detached is True
+        self._native_guard_lock = Lock()
+        self._native_guard_cache = None
+        self._native_guard_inflight = {}
 
     def retired_epoch_command(self, raw, pinned_digest, physical, *, enabled=False, now=None, artifacts=None):
         """Unwired preparation only: never exec, claim, acknowledge or clean here.
@@ -131,6 +283,23 @@ class NativeRoundBatch:
                 and current.get("stage") != "completed" and generation is not None
                 and generation.get("generation") == snapshot.get("generation")
                 and self.resources.policy_quiet() is True)
+
+    def _detached_recovery_owned(self, record, snapshot):
+        """Fence cleanup to the exact durable detached action, not live policy state."""
+        current = self.ledger.batch_control()
+        current_fence, expected_fence = self._lease_fence(current), self._lease_fence(snapshot)
+        if (current.get("roundId") != snapshot.get("roundId")
+                or current.get("generation") != snapshot.get("generation")
+                or current.get("stage") == "completed"
+                or current_fence is False or expected_fence is False
+                or current_fence != expected_fence):
+            return False
+        matches = [row for row in current.get("actions", [])
+                   if row.get("id") == record.get("id")]
+        return (len(matches) == 1
+                and matches[0].get("token") == record.get("token")
+                and matches[0].get("executionMode") == record.get("executionMode")
+                and matches[0].get("detachedReservation") == record.get("detachedReservation"))
 
     @staticmethod
     def _lease_fence(snapshot):
@@ -196,21 +365,262 @@ class NativeRoundBatch:
         receiver_jobs = [j for j in jobs if (j.receiver_pod, j.receiver_uid) == (name, uid)]
         if bool(ue_jobs) == bool(receiver_jobs):
             raise RoundRuntimeBlocked("Batch Pod has no unique recorded role")
+        traffic = next(c for c in pod["spec"]["containers"] if c.get("name") == "traffic")
+        limit = traffic.get("resources", {}).get("limits", {}).get("memory")
         if ue_jobs:
+            if limit != TRAFFIC_CLIENT_MEMORY_LIMIT:
+                raise RoundRuntimeBlocked("Batch UE traffic memory capacity changed")
             supis = json.loads(metadata.get("annotations", {}).get("cityverse.io/supis", "[]"))
             if (labels.get("cityverse.io/managed-by") != "onprem-ue-controller"
                     or any(labels.get("cityverse.io/generation") != str(j.generation) or j.supi not in supis for j in ue_jobs)
                     or not any(c.get("name") == "ue" and c.get("image") == self.resources.controller.driver.image
                                for c in pod.get("spec", {}).get("containers", []))):
                 raise RoundRuntimeBlocked("Batch UE ownership or pinned image changed")
-        elif (labels.get("cityverse.io/runtime") != "kubeadm" or labels.get("cityverse.io/role") != "upf"
+        elif (limit != TRAFFIC_RECEIVER_MEMORY_LIMIT
+              or labels.get("cityverse.io/runtime") != "kubeadm" or labels.get("cityverse.io/role") != "upf"
               or any(labels.get("app.kubernetes.io/name") != "n6-" + j.upf_name.removeprefix("upf-") for j in receiver_jobs)):
-            raise RoundRuntimeBlocked("Batch N6 receiver ownership changed")
+            raise RoundRuntimeBlocked("Batch N6 receiver ownership or memory capacity changed")
         return pod
 
+    @staticmethod
+    def _traffic_epoch(pod):
+        statuses = [row for row in pod.get("status", {}).get("containerStatuses", [])
+                    if row.get("name") == "traffic"]
+        if len(statuses) != 1:
+            raise RoundRuntimeBlocked("Unique traffic container epoch required")
+        row = statuses[0]
+        if (row.get("ready") is not True or not isinstance(row.get("containerID"), str)
+                or not re.fullmatch(r"(?:containerd|docker|cri-o)://[A-Za-z0-9_.:-]{8,256}", row["containerID"])
+                or type(row.get("restartCount")) is not int or row["restartCount"] < 0):
+            raise RoundRuntimeBlocked("Running ready traffic container epoch required")
+        return row["containerID"], row["restartCount"]
+
+    def _evicted_client_terminal_closure(self, record, jobs, snapshot, *, role, name, uid):
+        """Prove an exact evicted UE role has no surviving Pod sandbox.
+
+        This is cleanup-only evidence.  It cannot execute, collect, or turn the
+        failed round into accepted measurement evidence.
+        """
+        if role != "client" or not self._detached_recovery_owned(record, snapshot):
+            raise RoundRuntimeBlocked("Detached terminal absence lacks cleanup ownership")
+        pod = self.resources.traffic.pod(name, uid)
+        metadata, spec, status = pod.get("metadata", {}), pod.get("spec", {}), pod.get("status", {})
+        expected_jobs = [job for job in jobs if (job.ue_pod, job.ue_uid) == (name, uid)]
+        if (not expected_jobs or any((job.receiver_pod, job.receiver_uid) == (name, uid) for job in jobs)
+                or metadata.get("namespace") != self.resources.controller.driver.namespace
+                or metadata.get("name") != name or metadata.get("uid") != uid
+                or metadata.get("deletionTimestamp")
+                or metadata.get("labels", {}).get("cityverse.io/managed-by") != "onprem-ue-controller"
+                or any(metadata.get("labels", {}).get("cityverse.io/generation") != str(job.generation)
+                       for job in expected_jobs)):
+            raise RoundRuntimeBlocked("Detached evicted Pod ownership changed")
+        try:
+            supis = json.loads(metadata.get("annotations", {}).get("cityverse.io/supis", "[]"))
+        except (TypeError, ValueError):
+            raise RoundRuntimeBlocked("Detached evicted Pod ownership changed") from None
+        containers = spec.get("containers", [])
+        if (any(job.supi not in supis for job in expected_jobs)
+                or not any(row.get("name") == "traffic" and row.get("image") == TRAFFIC_IMAGE
+                           for row in containers)
+                or not any(row.get("name") == "ue" and row.get("image") == self.resources.controller.driver.image
+                           for row in containers)):
+            raise RoundRuntimeBlocked("Detached evicted Pod pinned identity changed")
+        message = status.get("message")
+        if (status.get("phase") != "Failed" or status.get("reason") != "Evicted"
+                or not isinstance(message, str)
+                or re.fullmatch(r'Usage of EmptyDir volume "traffic-tmp" exceeds the limit "16Mi"\.\s*', message) is None):
+            raise RoundRuntimeBlocked("Detached Pod is not an exact traffic-tmp eviction")
+        conditions = {row.get("type"): row for row in status.get("conditions", [])}
+        if (conditions.get("PodReadyToStartContainers", {}).get("status") != "False"
+                or conditions.get("Ready", {}).get("status") != "False"
+                or conditions.get("ContainersReady", {}).get("status") != "False"):
+            raise RoundRuntimeBlocked("Detached evicted Pod sandbox is not terminal")
+        app_names = {row.get("name") for row in containers}
+        app_statuses = status.get("containerStatuses", [])
+        if ({row.get("name") for row in app_statuses} != app_names
+                or any(row.get("ready") is not False or row.get("started") not in (False, None)
+                       or row.get("containerID") not in (None, "")
+                       or not isinstance(row.get("state", {}).get("terminated"), dict)
+                       for row in app_statuses)):
+            raise RoundRuntimeBlocked("Detached evicted Pod containers are not terminal")
+        traffic = next(row for row in app_statuses if row.get("name") == "traffic")
+        selected = next(row for row in record["detachedReservation"]["roles"]
+                        if row.get("role") == role and row.get("podUid") == uid)
+        if type(traffic.get("restartCount")) is not int or traffic["restartCount"] < selected["restartCount"]:
+            raise RoundRuntimeBlocked("Detached evicted traffic epoch is inconsistent")
+        evidence = {
+            "kind": "kubernetes-terminal-pod-absence-v1", "pod": name, "podUid": uid,
+            "phase": "Failed", "reason": "Evicted", "volume": "traffic-tmp", "limit": "16Mi",
+            "podSandboxReady": False, "appContainersTerminal": sorted(app_names),
+            "recordedContainerID": selected["containerID"],
+            "recordedRestartCount": selected["restartCount"],
+            "observedRestartCount": traffic["restartCount"],
+        }
+        digest = hashlib.sha256(json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        return {"closureDigest": digest, "terminalAbsence": evidence}
+
+    def _detached_identity(self, name, uid, jobs, snapshot):
+        """Pure-read short exec fenced by one unchanged Pod/container epoch."""
+        if not self._owned(snapshot):
+            raise RoundRuntimeBlocked("Detached identity ownership changed")
+        before = self._pod(name, uid, jobs)
+        before_epoch = self._traffic_epoch(before)
+        command = detached_worker_command("identity")
+        started = time.monotonic()
+        try:
+            raw = self.resources.traffic._run(
+                ["exec", name, "-c", "traffic", "--", *command], timeout=2)
+        except (LocalKubernetesError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            raise RoundRuntimeBlocked("Detached identity probe failed") from exc
+        if time.monotonic() - started > 2 or len(raw.encode()) > 128:
+            raise RoundRuntimeBlocked("Detached identity probe exceeded its fixed bound")
+        match = re.fullmatch(r"IDENTITYv1 ([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}) (net:\[[1-9][0-9]*\])\n?", raw)
+        if match is None:
+            raise RoundRuntimeBlocked("Detached identity response is invalid")
+        after = self._pod(name, uid, jobs)
+        if self._traffic_epoch(after) != before_epoch or not self._owned(snapshot):
+            raise RoundRuntimeBlocked("Detached identity container epoch changed")
+        return {"containerID": before_epoch[0], "restartCount": before_epoch[1],
+                "bootId": match[1], "netns": match[2]}
+
+    def _build_detached_reservation(self, jobs, snapshot, *, token, shard_index, shard_count):
+        """Observe every role epoch, then create one immutable pre-start intent."""
+        identities = ({("server", job.receiver_pod, job.receiver_uid) for job in jobs} |
+                      {("client", job.ue_pod, job.ue_uid) for job in jobs})
+        if not 1 <= len(identities) <= 11:
+            raise RoundRuntimeBlocked("Detached role population is out of bounds")
+        observed = {}
+        with ThreadPoolExecutor(max_workers=min(4, len(identities))) as pool:
+            futures = {identity: pool.submit(
+                self._detached_identity, identity[1], identity[2], jobs, snapshot)
+                       for identity in sorted(identities)}
+            for identity, future in futures.items():
+                observed[identity] = future.result()
+        namespace = self.resources.controller.driver.namespace
+        roles = [{"role": role, "namespace": namespace, "pod": pod, "podUid": uid,
+                  **observed[(role, pod, uid)]} for role, pod, uid in sorted(identities)]
+        origin = detached_boottime()
+        reservation = {
+            "schemaVersion": DETACHED_RESERVATION_SCHEMA, "profile": SHARD_PROFILE,
+            "roundId": snapshot.get("roundId"), "generation": snapshot.get("generation"),
+            "shardIndex": shard_index, "shardCount": shard_count, "token": token,
+            "manifestSha256": detached_manifest_sha256(jobs), "jobs": detached_job_rows(jobs),
+            "createdMonotonic": origin,
+            "admissionDeadline": origin + DETACHED_ADMISSION_SECONDS,
+            "clientChildDeadline": origin + DETACHED_CLIENT_CHILD_SECONDS,
+            "serverChildDeadline": origin + DETACHED_SERVER_CHILD_SECONDS,
+            "transportDeadline": origin + DETACHED_TRANSPORT_SECONDS,
+            "clockSource": "CLOCK_BOOTTIME",
+            "clockBootId": roles[0]["bootId"], "roles": roles,
+        }
+        if not validate_detached_reservation(
+                reservation, round_id=snapshot.get("roundId"), generation=snapshot.get("generation"),
+                shard_index=shard_index, shard_count=shard_count, token=token, jobs=jobs):
+            raise RoundRuntimeBlocked("Detached reservation construction failed")
+        return reservation
+
+    @staticmethod
+    def _selected_detached_reservation(base, *, role, pod_uid):
+        matches = [row for row in base.get("roles", [])
+                   if row.get("role") == role and row.get("podUid") == pod_uid]
+        if len(matches) != 1:
+            raise RoundRuntimeBlocked("Detached command role identity is ambiguous")
+        selected = matches[0]
+        return {**deepcopy(base), "selectedRole": role, "selectedPodUid": pod_uid,
+                "selectedBootId": selected["bootId"], "selectedNetns": selected["netns"]}
+
+    def _detached_control(self, action_name, record, jobs, snapshot, *, role, name, uid,
+                          epoch=0, recovery=False):
+        """Execute one short detached control command with exact durable identity.
+
+        Recovery never replays a start or release, even when a previous receipt
+        is absent. Every response is parsed before it can affect coordination.
+        """
+        if recovery and action_name in {"start", "release"}:
+            raise RoundRuntimeBlocked("Detached start or release cannot be replayed during recovery")
+        if action_name not in {"start", "status", "release", "collect", "cancel"}:
+            raise RoundRuntimeBlocked("Invalid detached control action")
+        if (action_name == "release") != (type(epoch) is int and epoch > 0):
+            raise RoundRuntimeBlocked("Detached control epoch is invalid")
+        base = record.get("detachedReservation")
+        if (record.get("executionMode") != "detached-shard-v1"
+                or not validate_detached_reservation(
+                    base, round_id=snapshot.get("roundId"), generation=snapshot.get("generation"),
+                    shard_index=record.get("shardIndex"), shard_count=record.get("shardCount"),
+                    token=record.get("token"), jobs=jobs)):
+            raise RoundRuntimeBlocked("Detached control lacks exact durable reservation")
+        if recovery and not self._detached_recovery_owned(record, snapshot):
+            raise RoundRuntimeBlocked("Detached recovery durable ownership changed")
+        reservation = self._selected_detached_reservation(base, role=role, pod_uid=uid)
+        selected = next(row for row in base["roles"]
+                        if row["role"] == role and row["podUid"] == uid)
+        if selected["pod"] != name:
+            raise RoundRuntimeBlocked("Detached command Pod name changed")
+        command = detached_worker_command(action_name, reservation, epoch=epoch)
+        def blocked(substage, exc):
+            failure = RoundRuntimeBlocked("Detached control command failed")
+            failure.code = "batch.detached_control_failed"
+            failure.detached_diagnostic = {
+                "kind": "detached_control", "role": role, "action": action_name,
+                "substage": substage,
+                "errorCategory": ("timeout" if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired))
+                                  else "nonzero" if substage == "exec" else "blocked"),
+            }
+            return failure
+        try:
+            before = self._pod(name, uid, jobs)
+        except (RoundRuntimeBlocked, PolicyBlocked, LocalKubernetesError,
+                subprocess.TimeoutExpired) as exc:
+            if recovery and action_name == "cancel":
+                try:
+                    return self._evicted_client_terminal_closure(
+                        record, jobs, snapshot, role=role, name=name, uid=uid)
+                except (RoundRuntimeBlocked, PolicyBlocked, LocalKubernetesError,
+                        subprocess.TimeoutExpired):
+                    pass
+            raise blocked("preflight_pod", exc) from exc
+        if self._traffic_epoch(before) != (selected["containerID"], selected["restartCount"]):
+            raise RoundRuntimeBlocked("Detached command container epoch changed")
+        selected_count = sum(
+            (job.receiver_uid if role == "server" else job.ue_uid) == uid for job in jobs)
+        if action_name == "start":
+            child_deadline = base["serverChildDeadline" if role == "server" else "clientChildDeadline"]
+            remaining = min(base["admissionDeadline"], child_deadline) - detached_boottime()
+            timeout = min(10 if role == "server" else 8, remaining)
+            if timeout <= 0:
+                raise RoundRuntimeBlocked("Detached start admission deadline expired")
+        elif action_name == "collect":
+            timeout = 10
+        elif action_name in {"release", "status", "cancel"}:
+            timeout = 5
+        else:
+            timeout = 2
+        try:
+            raw = self.resources.traffic._run(
+                ["exec", name, "-c", "traffic", "--", *command], timeout=timeout)
+        except (PolicyBlocked, LocalKubernetesError, subprocess.CalledProcessError,
+                subprocess.TimeoutExpired) as exc:
+            raise blocked("exec", exc) from exc
+        maximum = (min(DETACHED_COLLECT_WIRE_MAX,
+                       selected_count * DETACHED_RECORD_WIRE_MAX + 512)
+                   if action_name == "collect" else 1024)
+        if len(raw.encode()) > maximum:
+            raise RoundRuntimeBlocked("Detached control response is oversized")
+        try:
+            after = self._pod(name, uid, jobs)
+        except (PolicyBlocked, LocalKubernetesError, subprocess.TimeoutExpired) as exc:
+            raise blocked("postflight_pod", exc) from exc
+        owned = (self._detached_recovery_owned(record, snapshot) if recovery
+                 else self._owned(snapshot))
+        if (self._traffic_epoch(after) != (selected["containerID"], selected["restartCount"])
+                or not owned):
+            raise RoundRuntimeBlocked("Detached command postflight identity changed")
+        return parse_detached_response(action_name, raw, token=record["token"], epoch=epoch)
+
     def _transport(self, jobs, snapshot, cancelled=lambda: False, *, shard=False):
+        max_timeout = 52 if shard else 38
         def execute(name, uid, argv, timeout):
-            if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 38:
+            if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= max_timeout:
                 raise RoundRuntimeBlocked("Batch command differs from validated job manifest")
             role = argv[4] if len(argv) > 4 and isinstance(argv[4], str) else "unknown"
             started = time.monotonic()
@@ -258,13 +668,17 @@ class NativeRoundBatch:
                 group = []
             if (argv != worker_command(argv[4], token, group, epoch=int(argv[6]),
                                        profile=SHARD_PROFILE if shard else LEGACY_PROFILE)
-                    or type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 38):
+                    or type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= max_timeout):
                 raise RoundRuntimeBlocked("Batch command differs from validated job manifest")
             remaining("before_preflight_read")
             # Existing Pod/native read APIs are not interruptible by this budget.
             # Recheck after every such read: never dispatch late or claim a hard
             # wall-time bound on the read itself. Post-dispatch expiry is unknown.
-            self._pod(name, uid, jobs)
+            try:
+                self._pod(name, uid, jobs)
+            except RoundRuntimeBlocked as exc:
+                raise blocked('batch.worker_failed',
+                              "Batch preflight Pod identity changed", "preflight_fence") from exc
             remaining("after_preflight_read")
             if argv[4] in {"server", "client", "client_ready", "release"} and cancelled():
                 raise RoundRuntimeBlocked("Batch launch was cancelled during Pod fencing")
@@ -272,8 +686,16 @@ class NativeRoundBatch:
                 raw = self.resources.traffic._run(["exec", name, "-c", "traffic", "--", *argv], timeout=remaining("dispatch"))
             except subprocess.TimeoutExpired as exc:
                 raise blocked('batch.transport_deadline_expired', "Batch transport deadline expired", "dispatch") from exc
+            except (LocalKubernetesError, subprocess.CalledProcessError) as exc:
+                # Preserve a bounded typed category without persisting kubectl
+                # stderr/stdout, command text, token, or adapter exception.
+                raise blocked('batch.worker_failed', "Batch transport command failed", "dispatch_nonzero") from exc
             remaining("after_dispatch")
-            self._pod(name, uid, jobs)
+            try:
+                self._pod(name, uid, jobs)
+            except RoundRuntimeBlocked as exc:
+                raise blocked('batch.worker_failed',
+                              "Batch postflight Pod identity changed", "postflight_fence") from exc
             remaining("after_postflight_read")
             if not self._owned(snapshot):
                 raise RoundRuntimeBlocked("Batch ownership changed during execution")
@@ -281,12 +703,70 @@ class NativeRoundBatch:
             return raw
         return execute
 
+    def _native_guard_scope(self, snapshot):
+        """Return the exact live round/generation/stage scope, or fail closed."""
+        current = self.ledger.batch_control()
+        generation = self.resources.current_generation()
+        stage = snapshot.get("stage")
+        if (not self._owned(snapshot) or not isinstance(stage, str)
+                or current.get("roundId") != snapshot.get("roundId")
+                or current.get("generation") != snapshot.get("generation")
+                or current.get("stage") != stage or generation is None
+                or generation.get("generation") != snapshot.get("generation")):
+            return None
+        return (snapshot.get("roundId"), snapshot.get("generation"), stage)
+
+    def _native_guard_observation(self, key, generation, snapshot):
+        """Singleflight one immutable native observation for a very short scope."""
+        with self._native_guard_lock:
+            now = time.monotonic()
+            cached = self._native_guard_cache
+            if (cached is not None and cached[0] == key
+                    and 0 <= now - cached[1] <= self._NATIVE_GUARD_TTL_SECONDS):
+                return deepcopy(cached[2])
+            event = self._native_guard_inflight.get(key)
+            leader = event is None
+            if leader:
+                event = Event()
+                self._native_guard_inflight[key] = event
+                # An expired success must never survive a newer failed read.
+                self._native_guard_cache = None
+        if not leader:
+            event.wait()
+            with self._native_guard_lock:
+                cached = self._native_guard_cache
+                if cached is None or cached[0] != key:
+                    return None
+                return deepcopy(cached[2])
+
+        status = None
+        try:
+            evidence = deepcopy(self.resources.controller.adapter.observe(generation["generation"]))
+            candidate = EvidenceVerifier(stable_seconds=0).evaluate(generation, evidence)
+            if self._native_guard_scope(snapshot) == key:
+                status = deepcopy(candidate)
+        except Exception:
+            # Unavailable or malformed native evidence remains a closed guard.
+            status = None
+        finally:
+            with self._native_guard_lock:
+                self._native_guard_cache = (key, time.monotonic(), deepcopy(status))
+                self._native_guard_inflight.pop(key, None)
+                event.set()
+        return deepcopy(status)
+
     def _native_guard(self, jobs, snapshot, *, shard=False):
         if not self._jobs_owned(jobs, snapshot, shard=shard):
             return False
+        key = self._native_guard_scope(snapshot)
+        if key is None:
+            return False
         generation = self.resources.current_generation()
-        evidence = self.resources.controller.adapter.observe(generation["generation"])
-        status = EvidenceVerifier(stable_seconds=0).evaluate(generation, evidence)
+        if generation is None or generation.get("generation") != key[1]:
+            return False
+        status = self._native_guard_observation(key, generation, snapshot)
+        if status is None or self._native_guard_scope(snapshot) != key:
+            return False
         if status.get("status") != "established" or not fresh(status.get("observedAt")):
             return False
         try:
@@ -301,7 +781,7 @@ class NativeRoundBatch:
                         job.upf_name, job.sm_context_ref, job.pfcp_seid, job.dnn, job.sst, job.sd, job.upf_epoch)
             if tuple(rows[job.supi].get(k) for k in IDENTITY_FIELDS) != expected:
                 return False
-        return self._owned(snapshot)
+        return self._native_guard_scope(snapshot) == key and self._jobs_owned(jobs, snapshot, shard=shard)
 
     def _require_snapshot(self, snapshot, status):
         owned = self._owned(snapshot)
@@ -398,8 +878,8 @@ class NativeRoundBatch:
 
     def _sample_shards(self, snapshot, reserve_shard, cancelled):
         bindings = sorted(self._bindings(snapshot), key=lambda row: row['supi'])
-        if len(bindings) <= 50:
-            raise RoundRuntimeBlocked('Sharded path requires more than 50 UEs')
+        if len(bindings) < 50:
+            raise RoundRuntimeBlocked('Sharded path requires at least 50 UEs')
         workload = plan_for_stage(snapshot)
         rates = applied_rates(workload)
         budget = workload['appliedUplinkKbps']
@@ -407,33 +887,55 @@ class NativeRoundBatch:
                               aggregate_kbps=budget, offered_by_supi=rates)
         intents = []
         for index, jobs in enumerate(shards):
-            rows = bindings[index*50:(index+1)*50]
+            # Shards are deliberately striped across immutable UE Pod owners;
+            # reconstruct the reserved rows from their exact compiled SUPIs.
+            shard_supis = {job.supi for job in jobs}
+            rows = [row for row in bindings if row['supi'] in shard_supis]
+            if {row['supi'] for row in rows} != shard_supis:
+                raise RoundRuntimeBlocked('Shard binding partition changed')
             shard_rates = {row['supi']: rates[row['supi']] for row in rows}
             token = uuid4().hex
+            detached_reservation = (self._build_detached_reservation(
+                jobs, snapshot, token=token, shard_index=index, shard_count=len(shards))
+                if self.detached else None)
+            reserve_kwargs = dict(workload=deepcopy(workload), shard_index=index,
+                                  shard_count=len(shards))
+            if detached_reservation is not None:
+                reserve_kwargs["detached_reservation"] = detached_reservation
             if cancelled() or reserve_shard(token, deepcopy(rows), [asdict(j) for j in jobs],
                                             shard_rates, sum(shard_rates.values()),
-                                            workload=deepcopy(workload), shard_index=index,
-                                            shard_count=len(shards)) is not True:
+                                            **reserve_kwargs) is not True:
                 raise RoundRuntimeBlocked('Shard intent reservation failed')
             action_rows = [a for a in self.ledger.current()['actions']
                            if a.get('kind') == 'traffic_window' and a.get('token') == token]
             if len(action_rows) != 1 or action_rows[0].get('jobs') != [asdict(j) for j in jobs]:
                 raise RoundRuntimeBlocked('Shard intent was not durably recorded')
-            intents.append((token, action_rows[0]['id'], rows, shard_rates))
+            intents.append((token, action_rows[0]['id'], rows, shard_rates, action_rows[0]))
+        release_barrier = BatchReleaseBarrier(
+            len(shards), cancelled=cancelled,
+            monotonic=detached_boottime if self.detached else time.monotonic)
         def run(index):
             jobs = shards[index]
-            token, _, rows, shard_rates = intents[index]
-            batch = BatchTraffic(
-                execute=self._transport(jobs, snapshot, cancelled, shard=True),
-                fence=lambda: self._owned(snapshot),
-                native_guard=lambda observed: not cancelled() and observed == jobs
-                    and self._native_guard(jobs, snapshot, shard=True),
-                diagnostic_reporter=self._diagnostic_reporter(snapshot, jobs),
-                failure_reporter=self._failure_reporter(snapshot), cancelled=cancelled)
-            return batch.sample(rows, token=token,
-                                reserve=lambda actual, observed: actual == token and observed == jobs,
-                                aggregate_kbps=sum(shard_rates.values()), offered_by_supi=shard_rates,
-                                profile=SHARD_PROFILE, shard_index=index)
+            token, _, rows, shard_rates, record = intents[index]
+            try:
+                if self.detached:
+                    return self._run_detached_shard(
+                        record, jobs, snapshot, cancelled, release_barrier.schedule)
+                batch = BatchTraffic(
+                    execute=self._transport(jobs, snapshot, cancelled, shard=True),
+                    fence=lambda: self._owned(snapshot),
+                    native_guard=lambda observed: not cancelled() and observed == jobs
+                        and self._native_guard(jobs, snapshot, shard=True),
+                    diagnostic_reporter=self._diagnostic_reporter(snapshot, jobs),
+                    failure_reporter=self._failure_reporter(snapshot), cancelled=cancelled,
+                    release_barrier=release_barrier.schedule)
+                return batch.sample(rows, token=token,
+                                    reserve=lambda actual, observed: actual == token and observed == jobs,
+                                    aggregate_kbps=sum(shard_rates.values()), offered_by_supi=shard_rates,
+                                    profile=SHARD_PROFILE, shard_index=index)
+            except BaseException:
+                release_barrier.abort()
+                raise
         with ThreadPoolExecutor(max_workers=len(shards)) as pool:
             futures = [pool.submit(run, index) for index in range(len(shards))]
             results, errors = [], []
@@ -469,6 +971,162 @@ class NativeRoundBatch:
                               ('effectiveStartedAt', 'effectiveFinishedAt', 'flowCount', 'source')},
                 'reports': reports, 'jobs': [asdict(job) for shard in shards for job in shard],
                 'workload': workload, 'cleanupVerified': True}
+
+    def _run_detached_shard(self, record, jobs, snapshot, cancelled, release_schedule=None):
+        """Run one opt-in shard through bounded, short detached control execs."""
+        roles = [(row["role"], row["pod"], row["podUid"])
+                 for row in record["detachedReservation"]["roles"]]
+        if len(set(roles)) != len(roles) or not roles:
+            raise RoundRuntimeBlocked("Detached shard role set is invalid")
+        def control(action_name, identity, *, epoch=0):
+            role, name, uid = identity
+            return self._detached_control(action_name, record, jobs, snapshot,
+                                          role=role, name=name, uid=uid, epoch=epoch)
+        def all_controls(action_name, *, epoch=0, identities=None):
+            selected_roles = roles if identities is None else identities
+            with ThreadPoolExecutor(max_workers=min(4, len(selected_roles))) as pool:
+                futures = [pool.submit(control, action_name, identity, epoch=epoch) for identity in selected_roles]
+                return [future.result() for future in futures]
+        diagnostic = self._diagnostic_reporter(snapshot, jobs)
+        failure = self._failure_reporter(snapshot)
+        records = {}
+        phase = "native_preflight"
+        def checkpoint(checkpoint_phase):
+            values = lambda name: [row[name] for row in records.values()
+                                   if type(row.get(name)) in (int, float) and math.isfinite(row[name])]
+            timing = {"observerNow": time.time()}
+            for name in ("startedAt", "finishedAt", "receiverStartedAt", "receiverFinishedAt"):
+                observed = values(name)
+                timing[name + "Min"] = min(observed) if observed else None
+                timing[name + "Max"] = max(observed) if observed else None
+            if diagnostic(record["token"], checkpoint_phase, records, timing) is not True:
+                raise RoundRuntimeBlocked("Detached diagnostic checkpoint failed")
+        start_attempted = False
+        primary_exc = None
+        try:
+            if (not self._owned(snapshot) or cancelled()
+                    or self._native_guard(jobs, snapshot, shard=True) is not True):
+                raise RoundRuntimeBlocked("Detached native preflight changed")
+            phase = "receiver_prepare"
+            start_attempted = True
+            started = all_controls("start")
+            if any(row["bootId"] != selected["bootId"] or row["netns"] != selected["netns"]
+                   for row, selected in zip(started, record["detachedReservation"]["roles"])):
+                raise RoundRuntimeBlocked("Detached start acknowledgement identity changed")
+            statuses = all_controls("status")
+            if any(row["state"] != ("LISTENING" if identity[0] == "server" else "ARMED")
+                   or row["releaseEpoch"] is not None for identity, row in zip(roles, statuses)):
+                raise RoundRuntimeBlocked("Detached shard did not arm exactly once")
+            phase = "client_measurement"
+            if release_schedule is None:
+                raise RoundRuntimeBlocked("Detached common release barrier is unavailable")
+            mono_before = detached_boottime()
+            wall = time.time()
+            mono_after = detached_boottime()
+            release_epoch, release_deadline = release_schedule(
+                wall=wall, mono_before=mono_before, mono_after=mono_after,
+                child_deadline=record["detachedReservation"]["clientChildDeadline"],
+                transport_deadline=record["detachedReservation"]["transportDeadline"],
+                duration=SHARD_DURATION_SECONDS)
+            if cancelled():
+                raise RoundRuntimeBlocked("Detached shard cancelled before release")
+            if detached_boottime() >= release_deadline:
+                raise RoundRuntimeBlocked("Detached common release dispatch deadline expired")
+            client_roles = [identity for identity in roles if identity[0] == "client"]
+            released = all_controls("release", epoch=release_epoch, identities=client_roles)
+            if any(row["releaseEpoch"] != release_epoch for row in released):
+                raise RoundRuntimeBlocked("Detached shard release epoch changed")
+            deadline = record["detachedReservation"]["transportDeadline"]
+            while True:
+                if cancelled() or detached_boottime() >= deadline:
+                    raise RoundRuntimeBlocked("Detached shard completion deadline expired")
+                statuses = all_controls("status")
+                states = {row["state"] for row in statuses}
+                if "FAILED" in states or "CANCELLED" in states:
+                    raise RoundRuntimeBlocked("Detached shard supervisor failed")
+                if states == {"SEALED"}:
+                    break
+                time.sleep(.1)
+            collected = all_controls("collect")
+            by_key = {}
+            for identity, receipt in zip(roles, collected):
+                role, _, uid = identity
+                expected = {job.key for job in jobs
+                            if (job.receiver_uid if role == "server" else job.ue_uid) == uid}
+                if receipt["count"] != len(expected):
+                    raise RoundRuntimeBlocked("Detached sealed record count changed")
+                parsed = parse_worker_output(receipt["batchOutput"], expected)
+                for key, row in parsed.items():
+                    item = by_key.setdefault(key, {"job": next(job for job in jobs if job.key == key)})
+                    if role in item:
+                        raise RoundRuntimeBlocked("Detached duplicate role result")
+                    item[role] = row
+            if set(by_key) != {job.key for job in jobs} or any(set(row) != {"job", "client", "server"}
+                                                               for row in by_key.values()):
+                raise RoundRuntimeBlocked("Detached shard result set is incomplete")
+            records = {key: {"job": row["job"], "client": row["client"]["report"],
+                             "server": row["server"]["report"],
+                             "clientExit": row["client"]["exit"], "serverExit": row["server"]["exit"],
+                             "startedAt": row["client"]["startedAt"],
+                             "finishedAt": row["client"]["finishedAt"],
+                             "receiverStartedAt": row["server"]["startedAt"],
+                             "receiverFinishedAt": row["server"]["finishedAt"]}
+                       for key, row in by_key.items()}
+            # Validate the acquired records before native postflight/diagnostic
+            # I/O consumes their acquisition-age budget. This is not publication:
+            # ownership, native identity, durable raw receipts, closure, and the
+            # existing final freshness check must still all succeed below.
+            phase = "evidence_reduce"
+            reduce_evidence(jobs, records, now=time.time(), profile=SHARD_PROFILE,
+                            maximum_age=SHARD_EVIDENCE_MAX_AGE_SECONDS)
+            phase = "native_postflight"
+            checkpoint(phase)
+            if (not self._owned(snapshot)
+                    or self._native_guard(jobs, snapshot, shard=True) is not True):
+                raise RoundRuntimeBlocked("Detached native postflight changed")
+            phase = "evidence_reduce"
+            checkpoint(phase)
+            closures = all_controls("cancel")
+            if len(closures) != len(roles) or any("closureDigest" not in row for row in closures):
+                raise RoundRuntimeBlocked("Detached shard closure is incomplete")
+            start_attempted = False
+            phase = "final_freshness"
+            checkpoint(phase)
+            reduce_evidence(jobs, records, now=time.time(), profile=SHARD_PROFILE,
+                            maximum_age=SHARD_POST_CLEANUP_MAX_AGE_SECONDS)
+            return {"rawRecords": records, "cleanupVerified": True}
+        except Exception as exc:
+            primary_exc = exc
+            code = getattr(exc, "code", "batch.worker_failed")
+            if code not in BATCH_ERROR_CODES:
+                code = "batch.worker_failed"
+            exits = [{"key": key, **{name: row[name] for name in ("clientExit", "serverExit")
+                                      if type(row.get(name)) is int}}
+                     for key, row in records.items()]
+            detached = getattr(exc, "detached_diagnostic", None)
+            if isinstance(detached, dict):
+                exits.append(deepcopy(detached))
+            try:
+                checkpoint(phase)
+                failure(record["token"], phase, code, exits)
+            except Exception:
+                exc.diagnostic_persistence_failed = True
+            raise
+        finally:
+            if start_attempted:
+                try:
+                    closures = all_controls("cancel")
+                    if len(closures) != len(roles):
+                        raise RoundRuntimeBlocked("Detached shard closure is incomplete")
+                except Exception as cleanup_exc:
+                    if primary_exc is None:
+                        raise
+                    diagnostic = getattr(cleanup_exc, "detached_diagnostic", None)
+                    secondary = [deepcopy(diagnostic)] if isinstance(diagnostic, dict) else []
+                    try:
+                        failure(record["token"], "cleanup", "batch.cleanup_unverified", secondary)
+                    except Exception:
+                        primary_exc.diagnostic_persistence_failed = True
 
     def _diagnostic_reporter(self, snapshot, jobs):
         """Persist bounded unvalidated worker receipts, never promote evidence."""
@@ -537,6 +1195,7 @@ class NativeRoundBatch:
                 if len(records) != 1:
                     return False
                 record = records[0]
+                maximum_budget = 52 if record.get('shardIndex') is not None else 38
                 keys = {j["key"] for j in record["jobs"]}
                 for row in exits:
                     if not isinstance(row, dict):
@@ -546,11 +1205,19 @@ class NativeRoundBatch:
                                 or row.get("role") not in {"server", "client", "ready", "client_ready", "release", "cancel", "unknown"}
                                 or not isinstance(row.get("pod"), str) or len(row["pod"]) > 253
                                 or row.get("transportSubstage") not in {"command_validate", "before_preflight_read",
+                                                                        "preflight_fence", "dispatch_nonzero",
                                                                         "after_preflight_read", "dispatch", "after_dispatch",
-                                                                        "after_postflight_read", "complete"}
+                                                                        "postflight_fence", "after_postflight_read", "complete"}
                                 or any(type(row.get(k)) not in (int, float) or not math.isfinite(row[k]) or row[k] < 0
                                        for k in ("elapsedSeconds", "budgetSeconds"))
-                                or row["budgetSeconds"] > 38):
+                                or row["budgetSeconds"] > maximum_budget):
+                            return False
+                    elif row.get("kind") == "detached_control":
+                        if (set(row) != {"kind", "role", "action", "substage", "errorCategory"}
+                                or row.get("role") not in {"client", "server"}
+                                or row.get("action") not in {"start", "status", "release", "collect", "cancel"}
+                                or row.get("substage") not in {"preflight_pod", "exec", "postflight_pod"}
+                                or row.get("errorCategory") not in {"blocked", "timeout", "nonzero"}):
                             return False
                     elif row.get("kind") == "worker_result":
                         if (set(row) != {"kind", "role", "pod", "podUid", "jobKeys", "substage",
@@ -562,7 +1229,7 @@ class NativeRoundBatch:
                                 or any(not isinstance(k, str) for k in row["jobKeys"])
                                 or any(type(row.get(k)) not in (int, float) or not math.isfinite(row[k]) or row[k] < 0
                                        for k in ("elapsedSeconds", "budgetSeconds"))
-                                or row["budgetSeconds"] > 38):
+                                or row["budgetSeconds"] > maximum_budget):
                             return False
                         prefix = "ue" if row["role"] == "client" else "receiver"
                         expected = sorted(j["key"] for j in record["jobs"]
@@ -636,10 +1303,41 @@ class NativeRoundBatch:
                               shard_index=record['shardIndex'] if shard else 0)
             if [asdict(j) for j in jobs] != record.get("jobs"):
                 raise RoundRuntimeBlocked("Durable batch job identities are inconsistent")
-            batch = BatchTraffic(execute=self._transport(jobs, snapshot, shard=shard),
-                                 fence=lambda: self._owned(snapshot), native_guard=lambda _: False)
-            batch.recover(record["bindings"], token=record["token"],
-                          profile=SHARD_PROFILE if shard else LEGACY_PROFILE)
+            if record.get("executionMode") == "detached-shard-v1":
+                if not shard or not validate_detached_reservation(
+                        record.get("detachedReservation"), round_id=snapshot.get("roundId"),
+                        generation=snapshot.get("generation"), shard_index=record.get("shardIndex"),
+                        shard_count=record.get("shardCount"),
+                        token=record.get("token"), jobs=jobs):
+                    raise RoundRuntimeBlocked("Detached batch reservation identity changed")
+                roles = [(row["role"], row["pod"], row["podUid"])
+                         for row in record["detachedReservation"]["roles"]]
+                # Recovery is observational plus exact closure. It never
+                # recreates a supervisor or publishes a release epoch.
+                for role, name, uid in roles:
+                    try:
+                        status = self._detached_control("status", record, jobs, snapshot, role=role,
+                                                        name=name, uid=uid, recovery=True)
+                        if status["state"] == "SEALED":
+                            self._detached_control("collect", record, jobs, snapshot, role=role,
+                                                   name=name, uid=uid, recovery=True)
+                    except (RoundRuntimeBlocked, PolicyBlocked):
+                        # A crash may leave only the durable outer reservation.
+                        # Exact cancel creates/verifies its closed tombstone.
+                        pass
+                closures = [self._detached_control("cancel", record, jobs, snapshot, role=role,
+                                                   name=name, uid=uid, recovery=True)
+                            for role, name, uid in roles]
+                if len(closures) != len(roles) or any("closureDigest" not in row for row in closures):
+                    raise RoundRuntimeBlocked("Detached recovery closure is incomplete")
+            elif "detachedReservation" in record or record.get("executionMode") is not None:
+                raise RoundRuntimeBlocked("Unknown batch execution reservation")
+            else:
+                batch = BatchTraffic(execute=self._transport(jobs, snapshot, shard=shard),
+                                     fence=lambda: self._owned(snapshot), native_guard=lambda _: False)
+                batch.recover(record["bindings"], token=record["token"],
+                              profile=SHARD_PROFILE if shard else LEGACY_PROFILE,
+                              jobs=record["jobs"] if shard else None)
             # Persist recovery before a normal UE stop removes these exact Pods.
             current = self.ledger.current()
             actions = deepcopy(current["actions"])

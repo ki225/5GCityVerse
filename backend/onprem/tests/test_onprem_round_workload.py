@@ -11,6 +11,9 @@ from backend.onprem.tests.test_onprem_workload_plan import binding, SCENARIOS
 
 def snapshot(count=5):
     rows=[binding(i,list(SCENARIOS)[i%len(SCENARIOS)]) for i in range(count)]
+    if count == 100:
+        for index, row in enumerate(rows):
+            row['podUid'] = f'00000000-0000-0000-0000-{index // 50:012d}'
     return {"stage":"measuring_baseline", "perUe":rows, "actions":[], "strategy":"none"}
 
 
@@ -102,20 +105,27 @@ def test_result_requires_one_completed_frozen_baseline(mutation):
     with pytest.raises(WorkloadContractError):plan_for_stage(state)
 
 
-@pytest.mark.parametrize('count', [100, 500])
+@pytest.mark.parametrize('count', [50, 100, 500])
 def test_result_requires_exact_completed_shard_union(count):
     state = snapshot(count)
     plan = plan_for_stage(state)
     rates = applied_rates(plan)
     windows = []
-    for index, start in enumerate(range(0, count, 50)):
-        rows = state['perUe'][start:start+50]
+    if count == 100:
+        uids = sorted({row['podUid'] for row in state['perUe']})
+        pod_rows = [[row for row in state['perUe'] if row['podUid'] == uid] for uid in uids]
+        shard_rows = [[*pod_rows[0][index::5], *pod_rows[1][index::5]] for index in range(5)]
+    else:
+        shard_size = 10 if count == 50 else 50
+        shard_rows = [state['perUe'][start:start+shard_size]
+                      for start in range(0, count, shard_size)]
+    for index, rows in enumerate(shard_rows):
         selected = {row['supi']: rates[row['supi']] for row in rows}
         windows.append({'id': f'shard-{index}', 'kind': 'traffic_window', 'mode': 'batch',
                         'stage': 'measuring_baseline', 'workload': deepcopy(plan),
                         'bindings': [{'supi': row['supi'], 'slice': row['slice']} for row in rows],
                         'offeredBySupi': selected, 'aggregateKbps': sum(selected.values()),
-                        'shardIndex': index, 'shardCount': count // 50,
+                         'shardIndex': index, 'shardCount': len(shard_rows),
                         'accepted': True, 'installed': True, 'cleanupVerified': True,
                         'effectVerified': True})
     aggregate = {'kind': 'traffic_aggregate', 'stage': 'measuring_baseline',
@@ -132,3 +142,50 @@ def test_result_requires_exact_completed_shard_union(count):
         elif fault == 'wrong_index': broken['actions'][1]['shardIndex'] = 0
         else: broken['actions'][1]['accepted'] = False
         with pytest.raises(WorkloadContractError): plan_for_stage(broken)
+
+
+def test_100_ue_partition_preserves_pairing_and_accepts_other_pod_layouts():
+    state = snapshot(100)
+    plan = plan_for_stage(state)
+    rates = applied_rates(plan)
+    uids = sorted({row['podUid'] for row in state['perUe']})
+    pods = [[row for row in state['perUe'] if row['podUid'] == uid] for uid in uids]
+    windows = []
+    for index in range(5):
+        rows = [*pods[0][index::5], *pods[1][index::5]]
+        selected = {row['supi']: rates[row['supi']] for row in rows}
+        item = {'kind': 'traffic_window', 'mode': 'batch', 'workload': deepcopy(plan),
+                'bindings': [{'supi': row['supi'], 'slice': row['slice']} for row in rows],
+                'offeredBySupi': selected, 'aggregateKbps': sum(selected.values()),
+                'shardIndex': index, 'shardCount': 5}
+        assert validate_record_workload(item, state, allow_legacy=False) == plan
+        # batch_control() retains exactly this owner shape. Recovery uses the
+        # same present workload with allow_legacy=True and must validate it.
+        assert validate_record_workload(item, state, allow_legacy=True) == plan
+        assert len(rows) == 20
+        assert {uid: sum(row['podUid'] == uid for row in rows) for uid in uids} == {
+            uids[0]: 10, uids[1]: 10}
+        windows.append(item)
+
+    crossed = deepcopy(windows[0])
+    crossed['bindings'][0], windows[1]['bindings'][0] = windows[1]['bindings'][0], crossed['bindings'][0]
+    crossed['offeredBySupi'] = {row['supi']: rates[row['supi']] for row in crossed['bindings']}
+    crossed['aggregateKbps'] = sum(crossed['offeredBySupi'].values())
+    with pytest.raises(WorkloadContractError, match='pairing'):
+        validate_record_workload(crossed, state, allow_legacy=False)
+
+    for mutation in ('missing_uid', 'one_pod', 'uneven', 'new_uid'):
+        broken = snapshot(100)
+        if mutation == 'missing_uid':
+            del broken['perUe'][0]['podUid']
+        elif mutation == 'one_pod':
+            for row in broken['perUe'][50:]: row['podUid'] = broken['perUe'][0]['podUid']
+        elif mutation == 'uneven':
+            broken['perUe'][50]['podUid'] = broken['perUe'][0]['podUid']
+        else:
+            broken['perUe'][50]['podUid'] = 'different-epoch'
+        if mutation == 'missing_uid':
+            with pytest.raises(WorkloadContractError, match='exact Pod ownership'):
+                plan_for_stage(broken)
+        else:
+            assert len(plan_for_stage(broken)['perUe']) == 100

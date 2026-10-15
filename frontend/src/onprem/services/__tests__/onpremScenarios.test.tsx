@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { acceptScenarioSnapshot, canCancelScenario, cancelScenarioRound, freshTimestamp, getScenarioRound, parseScenarioAllocation, parseScenarioSnapshot, pendingScenarioResolved, readPendingScenario, roundIsReleased, SCENARIO_EVENTS, ScenarioHttpError, startScenarioRound, strategyAvailable, verifiedReceiverMeasurements, type ScenarioSnapshot } from '../onpremScenarios'
+import { acceptScenarioSnapshot, admissionLimit, allocationAdmitted, canCancelScenario, cancelScenarioRound, freshTimestamp, getScenarioRound, parseScenarioAllocation, parseScenarioSnapshot, pendingScenarioResolved, readPendingScenario, roundIsReleased, SCENARIO_EVENTS, ScenarioHttpError, startScenarioRound, strategyAvailable, verifiedReceiverMeasurements, type ScenarioSnapshot } from '../onpremScenarios'
 import { ScenarioAdapterProvider, type ScenarioAdapter } from '../../components/OnpremRuntime/ScenarioContext'
 import { EventConsole } from '../../../components/EventConsole/EventConsole'
 import { LearningLab } from '../../../components/LearningLab/LearningLab'
@@ -55,6 +55,48 @@ function adapter(s: ScenarioSnapshot | null = snapshot()): ScenarioAdapter {
   return { snapshot: s, error: '', pending: false, uncertain: false, now, fresh: true, submit: vi.fn(), cancel: vi.fn() }
 }
 afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals() })
+
+describe('historical derived traffic aggregates', () => {
+  it('reads old aggregate classification without mutating the historical input', () => {
+    const old = { id: 'aggregate', kind: 'traffic_aggregate', accepted: true, effectVerified: true }
+    const result = parseScenarioSnapshot({ ...snapshot(), actions: [old] })
+    expect(result.actions[0]).toEqual({ ...old, requested: false, installed: false })
+    expect(old).not.toHaveProperty('requested')
+    expect(old).not.toHaveProperty('installed')
+  })
+  it.each([
+    { id: 'a', kind: 'policy_apply', accepted: true, effectVerified: true },
+    { id: 'a', kind: 'traffic_aggregate', accepted: true },
+    { id: 'a', kind: 'traffic_aggregate', accepted: true, effectVerified: true, requested: null },
+  ])('still rejects missing observations or malformed classifications: %j', (action) => {
+    expect(() => parseScenarioSnapshot({ ...snapshot(), actions: [action] })).toThrow('Invalid scenario snapshot')
+  })
+})
+
+describe('commissioning and verified AI admission', () => {
+  const commissioning = { applicationMaxUes: 100, verifiedMaxUes: 0,
+    verifiedMaxUesScope: 'scenario-offered-load-v1' as const,
+    commissioningEnabled: true, candidateMaxUes: 100, admissionMaxUes: 100,
+    commissioningProfile: 'scenario-offered-load-v1', staticPolicy: false, aiPolicy: false }
+  const allocation = { baselineUes: 100, events: empty, total: 100 }
+
+  it('admits the explicit unverified candidate while rejecting a verified-one claim', () => {
+    expect(admissionLimit(commissioning)).toBe(100)
+    expect(allocationAdmitted(commissioning, allocation)).toBe(true)
+    expect(admissionLimit({ ...commissioning, verifiedMaxUes: 1 })).toBeNull()
+    expect(allocationAdmitted({ ...commissioning, verifiedMaxUes: 1 }, allocation)).toBe(false)
+  })
+
+  it('requires verified 100 UE and AI policy for formal admission', () => {
+    const formal = { ...commissioning, commissioningEnabled: false,
+      candidateMaxUes: null, commissioningProfile: null,
+      verifiedMaxUes: 100, aiPolicy: true }
+    expect(admissionLimit(formal)).toBe(100)
+    expect(admissionLimit({ ...formal, verifiedMaxUes: 1 })).toBeNull()
+    expect(admissionLimit({ ...formal, aiPolicy: false })).toBeNull()
+    expect(admissionLimit({ ...formal, commissioningEnabled: true })).toBeNull()
+  })
+})
 
 describe('historical capacity verdict is separate from execution success', () => {
   const actual154 = Object.values(import.meta.glob<ScenarioSnapshot>('../../../../.cache/kubeadm-lab/gen154-quality-summary111.json', { eager: true, import: 'default' }))[0]
@@ -146,13 +188,13 @@ describe('historical capacity verdict is separate from execution success', () =>
 })
 
 describe('active allocation versus untouched next-round draft', () => {
-  it.each([403, 409])('allows retry after definitive HTTP%s but still blocks polling failures', (status) => {
+  it.each([403, 409])('keeps an empty draft disabled after definitive HTTP%s', (status) => {
     vi.stubGlobal('window', { sessionStorage: { getItem: () => 'en' } })
     const completed = { ...snapshot(), stage: 'completed', cleanupStatus: 'verified', capabilities: { ...snapshot().capabilities,
-      verifiedMaxUes: 1, commissioningEnabled: false, candidateMaxUes: null, commissioningProfile: null, admissionMaxUes: 1 } }
+      verifiedMaxUes: 100, commissioningEnabled: false, candidateMaxUes: null, commissioningProfile: null, admissionMaxUes: 100, aiPolicy: true } }
     const value = { ...adapter(completed), error: `Scenario API unavailable: HTTP ${status}`, blockingError: false }
     const render = (a: ScenarioAdapter) => renderToStaticMarkup(<ScenarioAdapterProvider value={a}><EventConsole /></ScenarioAdapterProvider>)
-    expect(render(value)).not.toMatch(/type="submit" disabled=""/)
+    expect(render(value)).toMatch(/type="submit" disabled=""/)
     expect(render({ ...value, blockingError: true })).toMatch(/type="submit" disabled=""/)
     expect(render({ ...value, uncertain: true })).toMatch(/type="submit" disabled=""/)
   })
@@ -163,7 +205,7 @@ describe('active allocation versus untouched next-round draft', () => {
       const html = renderToStaticMarkup(<ScenarioAdapterProvider value={adapter(s)}><EventConsole /></ScenarioAdapterProvider>)
       expect(html).toContain('data-source="active-round"')
       expect(html).toContain(locale === 'en' ? 'Current round allocation (read-only; not the next draft)' : '目前輪次配置（唯讀；非下一輪草稿）')
-      expect(html).toContain(locale === 'en' ? 'Requested round participants 25 / 500' : '本輪要求參與者 25 / 500')
+      expect(html).toContain(locale === 'en' ? 'Requested round participants 25 / 100' : '本輪要求參與者 25 / 100')
       expect(html).not.toContain(locale === 'en' ? 'remaining 25' : '剩餘 25')
       expect(html).toMatch(/id="scenario-ues-concert"[^>]*value="25"/)
       expect(html).toMatch(/type="checkbox"[^>]*checked=""/)
@@ -201,12 +243,12 @@ describe('active allocation versus untouched next-round draft', () => {
 })
 
 describe('actual shared UE budget', () => {
-  it.each([0, 1, 50, 500])('accepts baseline-only %i without phantom event allocation', (n) => expect(parseScenarioAllocation(String(n), draft)?.total).toBe(n))
+  it.each([0, 1, 50, 99, 100])('accepts baseline-only draft %i without phantom event allocation', (n) => expect(parseScenarioAllocation(String(n), draft)?.total).toBe(n))
   it('includes all five event groups in the same total', () => {
-    expect(parseScenarioAllocation('100', { concert: '80', typhoon: '80', accident: '80', medical: '80', iot_surge: '80' })?.total).toBe(500)
+    expect(parseScenarioAllocation('20', { concert: '10', typhoon: '15', accident: '20', medical: '5', iot_surge: '30' })?.total).toBe(100)
     expect(parseScenarioAllocation('101', { concert: '80', typhoon: '80', accident: '80', medical: '80', iot_surge: '80' })).toBeNull()
   })
-  it.each(['501', '-1', '1.5', 'NaN', 'Infinity', '', '1e1'])('rejects invalid counts %s', (value) => expect(parseScenarioAllocation(value, draft)).toBeNull())
+  it.each(['101', '501', '-1', '1.5', 'NaN', 'Infinity', '', '1e1'])('rejects invalid counts %s', (value) => expect(parseScenarioAllocation(value, draft)).toBeNull())
   it('supports all32 event combinations within the budget', () => {
     for (let mask = 0; mask < 32; mask++) {
       const events = Object.fromEntries(SCENARIO_EVENTS.map((key, i) => [key, mask & (1 << i) ? '5' : '0'])) as typeof draft
@@ -333,7 +375,7 @@ describe('native lifecycle UI and unchanged cloud path', () => {
   })
   it('missing capabilities are unavailable, never advisory success', () => {
     expect(strategyAvailable(null, 'none')).toBe(false)
-    expect(strategyAvailable(snapshot(), 'none')).toBe(true)
+    expect(strategyAvailable(snapshot(), 'none')).toBe(false)
     expect(strategyAvailable(snapshot(), 'ai')).toBe(false)
     expect(strategyAvailable(snapshot(), 'static')).toBe(false)
   })
@@ -343,15 +385,17 @@ describe('native lifecycle UI and unchanged cloud path', () => {
     expect(html).toContain('persistent-fleet-panel')
     expect(html).toContain('This fleet is independent of per-round scenario traffic')
     expect(html).toContain('Online status (not round participants)')
-    expect(html).toContain('Requested round participants 0 / 500')
-    expect(html).toContain('No additional policy may select a per-slice subset of the healthy persistent fleet')
-    expect(html).toContain('Static and AI remain capability-gated and must match the commissioned scope')
-    expect(html).toContain('disabled capabilities are not operational')
+    expect(html).toContain('Requested round participants 0 / 100')
+    expect(html).toContain('Only AI strategy selection is open for now')
+    expect(html).toMatch(/<input(?=[^>]*name="onprem-strategy")(?=[^>]*value="none")(?=[^>]*disabled="")[^>]*>/)
+    expect(html).toMatch(/<input(?=[^>]*name="onprem-strategy")(?=[^>]*value="static")(?=[^>]*disabled="")[^>]*>/)
+    expect(html).toMatch(/<input(?=[^>]*name="onprem-strategy")(?=[^>]*value="ai")(?=[^>]*checked="")[^>]*>/)
+    expect(html).toMatch(/type="submit" disabled=""/)
     expect(html).not.toContain('round request must exactly match')
     expect(html).not.toContain('remaining 50')
     expect(html).toMatch(/data-testid="fleet-round-assigned"[^>]*>—</)
     expect(html).toContain('scenario-baseline-ues')
-    expect(html).toContain('max="500"')
+    expect(html).toContain('max="100"')
     expect(html).not.toContain('max="1500000"')
     expect(html).not.toContain('scenario-flow-particle')
     expect(html).toContain('verification_unavailable')
@@ -361,6 +405,9 @@ describe('native lifecycle UI and unchanged cloud path', () => {
     const html = renderToStaticMarkup(<EventConsole />)
     expect(html).toContain('max="1500000"')
     expect(html).not.toContain('onprem-scenario-console')
+    expect(html).toMatch(/<input(?=[^>]*name="slice-strategy")(?=[^>]*value="none")(?=[^>]*disabled="")[^>]*>/)
+    expect(html).toMatch(/<input(?=[^>]*name="slice-strategy")(?=[^>]*value="static")(?=[^>]*disabled="")[^>]*>/)
+    expect(html).toMatch(/<input(?=[^>]*name="slice-strategy")(?=[^>]*value="ai")(?=[^>]*checked="")[^>]*>/)
   })
   it('shows native flow only for fresh receiver evidence, not stale cloud data', () => {
     const html = renderToStaticMarkup(<ScenarioAdapterProvider value={adapter()}><LearningTopology /></ScenarioAdapterProvider>)
@@ -451,7 +498,7 @@ describe('on-prem route contract', () => {
     vi.stubEnv('VITE_API_URL', 'http://localhost:8000'); vi.stubEnv('VITE_RUNTIME_PROFILE', 'onprem')
     const fetch = vi.fn().mockResolvedValue({ ok: true, json: async () => snapshot() }); vi.stubGlobal('fetch', fetch)
     await getScenarioRound()
-    const request = { requestId: 'r1', baselineUes: 0, events: empty, strategy: 'none' as const }
+    const request = { requestId: 'r1', baselineUes: 0, events: { ...empty, concert: 10, typhoon: 5 }, strategy: 'ai' as const }
     await startScenarioRound(request); await cancelScenarioRound('round1', 'r2')
     expect(fetch.mock.calls[0][0]).toBe('http://localhost:8000/api/onprem/scenario-rounds/current?view=summary')
     expect(fetch.mock.calls[1][1].body).toBe(JSON.stringify(request))

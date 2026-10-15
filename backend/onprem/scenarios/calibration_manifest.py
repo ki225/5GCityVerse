@@ -21,11 +21,12 @@ from backend.onprem.scenarios.batch_traffic import build_jobs, validate_socket_p
 from backend.onprem.policy.policy_traffic import receiver_summary, sender_summary
 from backend.onprem.scenarios.round_runtime import validate_window
 from backend.onprem.scenarios.workload_plan import PROFILE_ID, plan_workload
-from backend.onprem.policy.capacity_performance import audit_capacity, criteria_metadata
+from backend.onprem.policy.capacity_performance import (audit_capacity, criteria_metadata,
+    sharded_capacity_windows)
 from scripts.onprem.run_browser_scenario_matrix import result_errors, released
 
 
-_STAGES = (0, 1, 5, 10, 25, 50)
+_STAGES = (0, 1, 5, 10, 25, 50, 100, 250, 500)
 _RELEASE = ("trafficStopped", "policiesAbsent", "rulesRestored", "uesReleased", "podsAbsent")
 
 
@@ -38,7 +39,7 @@ class CalibrationInspection:
     declared_prior_ceiling: int
     covered: tuple[str, ...]
     errors: tuple[str, ...]
-    authenticity: str = "external-review-required"
+    authenticity: str = "not-established-by-file-inspection"
     promotion_eligible: bool = False
     capacity_criteria_checked: bool = False
     protocol_predeclaration_verified: bool = False
@@ -94,6 +95,35 @@ def _native_and_windows(result, entry, candidate):
     plan = plan_workload(result["perUe"])
     if entry.get("workloadFingerprint") != plan.comparison_fingerprint:
         raise ValueError("Workload comparison profile differs")
+    if candidate == 100:
+        stages = sharded_capacity_windows(result)
+        expected_rates = {row.supi: row.applied_kbps for row in plan.per_ue}
+        for windows, _, _ in stages.values():
+            observed_rates = {supi: rate for window in windows
+                              for supi, rate in window["offeredBySupi"].items()}
+            if observed_rates != expected_rates:
+                raise ValueError("Sharded workload differs from frozen planner")
+        _, aggregate, reports = stages["measuring_result"]
+        if (not 0 <= captured - aggregate["effectiveFinishedAt"] < 35
+                or not 0 <= captured - aggregate["finishedAt"] < 15):
+            raise ValueError("Result shard aggregate is stale or future-dated")
+        public = {row["supi"]: row for row in result["measurements"]}
+        if len(public) != 100:
+            raise ValueError("Incomplete public result measurements")
+        for (supi, direction), (_, report) in reports.items():
+            metric = "receivedUplinkMbps" if direction == "ul" else "receivedDownlinkMbps"
+            if (public[supi][metric] != report["receivedMbps"]
+                    or not aggregate["effectiveStartedAt"] <= _stamp(public[supi]["observedAt"]) <= captured + 1):
+                raise ValueError("Public result differs from native shard receiver")
+        if not aggregate["effectiveStartedAt"] <= _stamp(result["observedAt"]) <= captured + 1:
+            raise ValueError("Snapshot timestamp differs from result shard interval")
+        slices = {row["slice"] for row in result["perUe"]}
+        if len(slices) == 1:
+            return "concentrated:" + next(iter(slices))
+        required_groups = {"baseline", "concert", "typhoon", "accident", "medical", "iot_surge"}
+        if slices == {"embb", "urllc", "mmtc", "v2x"} and {row["scenario"] for row in result["perUe"]} == required_groups:
+            return "mixed"
+        raise ValueError("Trial does not cover a declared calibration distribution")
     windows = [a for a in result["actions"] if a.get("kind") == "traffic_window"
                and a.get("stage") == "measuring_result"]
     if len(windows) != 1:

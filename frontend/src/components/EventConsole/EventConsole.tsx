@@ -256,13 +256,14 @@ function CloudEventConsole() {
     if (!canSubmit) return
     const startedAt = Date.now()
     const cityResidentsValue = clamp(cityResidents, 1, CITY_RESIDENT_MAX)
+    setSliceStrategy('ai')
     setLoading(true)
     setSimulating(true)
 
     try {
       const response = await triggerCityEvents({
         cityResidents: cityResidentsValue,
-        sliceStrategy,
+        sliceStrategy: 'ai',
         scenarios: selectedConfigs,
       })
       // `loading` represents only the submission request. Once the backend
@@ -271,7 +272,7 @@ function CloudEventConsole() {
       setLoading(false)
       // A new round starts only after the backend accepts the batch. This keeps
       // the previous result available when submission itself fails.
-      beginAgentRound()
+      beginAgentRound('ai')
       appendAgentLog(text(`[介面] 已送出情境：${selectedConfigs.map((item) => localizedEventLabel(item.eventType, text)).join(' + ')}；市民=${cityResidentsValue.toLocaleString()}`, `[UI] Trigger requested: ${selectedConfigs.map((item) => localizedEventLabel(item.eventType, text)).join(' + ')}; residents=${cityResidentsValue.toLocaleString()}`))
       const events = response.events.length > 0
         ? response.events
@@ -487,9 +488,10 @@ function CloudEventConsole() {
                 ['static', text('靜態切片', 'Static slicing'), text('使用固定的服務容量比例', 'Use fixed service capacity shares')],
                 ['ai', text('AI 動態切片', 'AI dynamic slicing'), text('開放 AI 決策並依量測調整', 'Enable AI decisions based on measurements')],
               ] as const).map(([value, label, description]) => {
-                const selected = sliceStrategy === value
+                const selected = (controlsLocked ? sliceStrategy : 'ai') === value
+                const temporarilyDisabled = value !== 'ai'
                 return (
-                  <label key={value} className={`relative flex min-h-[92px] cursor-pointer flex-col rounded-lg border p-3 transition ${selected ? 'border-violet-500 bg-violet-50 ring-2 ring-violet-100' : 'border-slate-200 bg-white hover:border-violet-300'} ${controlsLocked ? 'cursor-not-allowed opacity-65' : ''}`}>
+                  <label key={value} className={`relative flex min-h-[92px] flex-col rounded-lg border p-3 transition ${selected ? 'border-violet-500 bg-violet-50 ring-2 ring-violet-100' : 'border-slate-200 bg-white'} ${controlsLocked || temporarilyDisabled ? 'cursor-not-allowed opacity-65' : 'cursor-pointer hover:border-violet-300'}`}>
                     <span className="flex items-center justify-between gap-2">
                       <span className={`font-bold ${selected ? 'text-violet-800' : 'text-slate-700'}`}>{label}</span>
                       <input
@@ -497,18 +499,20 @@ function CloudEventConsole() {
                         name="slice-strategy"
                         value={value}
                         checked={selected}
+                        disabled={temporarilyDisabled}
                         onChange={() => setSliceStrategy(value)}
                         className="h-4 w-4 accent-violet-600"
                       />
                     </span>
                     <span className="mt-2 text-[10px] leading-4 text-slate-600">{description}</span>
+                    {temporarilyDisabled && <span className="mt-auto pt-2 text-[10px] font-bold text-slate-500">{text('暫時關閉', 'Temporarily disabled')}</span>}
                     {value === 'ai' && <span className="mt-auto pt-2 text-[10px] font-bold text-violet-700">{text('啟用 AI 決策分頁', 'Enables AI Decisions tab')}</span>}
                   </label>
                 )
               })}
             </div>
-            <p className={`mt-3 rounded-lg px-3 py-2 text-[11px] font-semibold ${sliceStrategy === 'ai' ? 'bg-violet-100 text-violet-800' : 'bg-slate-100 text-slate-600'}`} role="status">
-              {sliceStrategy === 'ai'
+            <p className={`mt-3 rounded-lg px-3 py-2 text-[11px] font-semibold ${(controlsLocked ? sliceStrategy : 'ai') === 'ai' ? 'bg-violet-100 text-violet-800' : 'bg-slate-100 text-slate-600'}`} role="status">
+              {(controlsLocked ? sliceStrategy : 'ai') === 'ai'
                 ? text('AI 決策分頁已開放；送出後可觀看推理與驗證過程。', 'AI Decisions is enabled; after submission you can inspect reasoning and verification.')
                 : text('AI 決策分頁目前鎖定；此策略仍可執行情境並查看 5GC 儀表板。', 'AI Decisions is locked; this strategy can still run scenarios and use the 5GC Dashboard.')}
             </p>

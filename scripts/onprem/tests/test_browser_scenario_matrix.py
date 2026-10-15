@@ -187,12 +187,33 @@ def test_stability_proof_requires_exact_identity_and_fresh_native_capture(mutati
 def test_none_allows_only_known_orchestration_audit_kinds():
     case,value=observation()
     value['actions']=[dict(id=kind,kind=kind,requested=True,accepted=False,installed=False,effectVerified=False)
-                      for kind in matrix.NONPOLICY_ACTIONS - matrix.DIAGNOSTIC_ACTIONS]
+                      for kind in matrix.NONPOLICY_ACTIONS - matrix.DIAGNOSTIC_ACTIONS - {'traffic_aggregate'}]
     assert matrix.result_errors(value,case,NOW)==[]
-    for kind in ('arbitrary_policy',None,'application_policy'):
+    for kind in ('arbitrary_policy',None,'application_policy','traffic_aggregate'):
         changed=deepcopy(value)
         changed['actions'].append(dict(id='unexpected',kind=kind))
         assert matrix.result_errors(changed,case,NOW)
+
+
+def test_100_ue_shard_aggregates_fail_closed_on_missing_duplicate_or_wrong_stage():
+    actions = []
+    for stage in ('measuring_baseline', 'measuring_result'):
+        ids = [f'{stage}-{index}' for index in range(5)]
+        actions.extend({'kind': 'traffic_window', 'id': identifier, 'stage': stage,
+            'shardIndex': index, 'shardCount': 5, 'mode': 'batch',
+            'accepted': True, 'installed': True, 'effectVerified': True, 'cleanupVerified': True}
+            for index, identifier in enumerate(ids))
+        actions.append({'kind': 'traffic_aggregate', 'stage': stage, 'shardActionIds': ids,
+            'flowCount': 200, 'accepted': True, 'effectVerified': True, 'cleanupVerified': True})
+    assert matrix.shard_aggregate_errors(actions, 100) == []
+    for mutation in ('missing-aggregate', 'missing-shard', 'duplicate-id', 'wrong-stage', 'unfinished-shard'):
+        changed = deepcopy(actions)
+        if mutation == 'missing-aggregate': changed.pop()
+        elif mutation == 'missing-shard': changed.pop(0)
+        elif mutation == 'duplicate-id': changed[-1]['shardActionIds'][1] = changed[-1]['shardActionIds'][0]
+        elif mutation == 'wrong-stage': changed[0]['stage'] = 'foreign'
+        else: changed[0]['cleanupVerified'] = False
+        assert matrix.shard_aggregate_errors(changed, 100), mutation
 
 
 @pytest.mark.parametrize('kind', ['execution_failure', 'traffic_failure'])
@@ -229,3 +250,14 @@ def test_network_preflight_failure_saved_as_blocked_not_pass(monkeypatch,tmp_pat
     with pytest.raises(TimeoutError): matrix.main(['--execute','--output',str(tmp_path/'offline')])
     summary=json.loads((tmp_path/'offline/summary.json').read_text())
     assert summary['status']=='blocked' and summary['passed']==0
+def test_pre_established_cleanup_is_round_release_not_fleet_release():
+    from scripts.onprem.run_browser_scenario_matrix import round_resources_released, released
+    snapshot = {"stage": "completed", "cleanupStatus": "verified", "releaseProof": {
+        "scope": "pre-established-round-resources-only", "trafficStopped": True,
+        "policiesAbsent": True, "rulesRestored": True, "ueLeaseReleased": True,
+        "fleetPreserved": True, "uesReleased": False, "podsAbsent": False}}
+    assert round_resources_released(snapshot) is True
+    assert released(snapshot) is False
+    snapshot["releaseProof"]["policiesAbsent"] = False
+    assert round_resources_released(snapshot) is False
+

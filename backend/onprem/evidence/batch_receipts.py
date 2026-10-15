@@ -7,6 +7,7 @@ import re
 TABLE = '''CREATE TABLE IF NOT EXISTS batch_raw_receipts (
 round_id TEXT NOT NULL, action_id TEXT NOT NULL, binding_sha TEXT NOT NULL,
 raw_sha TEXT NOT NULL, raw_json TEXT NOT NULL, PRIMARY KEY(round_id,action_id))'''
+DETACHED_RESERVATION_JSON_MAX = 49152  # Encodes within the worker's 64 KiB base64 argv cap.
 
 def encoded(value):
     return json.dumps(value,sort_keys=True,separators=(',',':'),allow_nan=False)
@@ -67,12 +68,18 @@ def control_projection(db, snapshot):
                 or row[0] != binding(snapshot, action)
                 or reference != {'schema': 'cityverse.batch-raw/v1', 'sha256': row[1]}):
             raise ValueError('Invalid immutable batch control reference/binding')
+        mode, reservation = action.get('executionMode'), action.get('detachedReservation')
+        if mode is not None or reservation is not None:
+            if (mode != 'detached-shard-v1' or not isinstance(reservation, dict)
+                    or len(encoded(reservation).encode()) > DETACHED_RESERVATION_JSON_MAX):
+                raise ValueError('Invalid detached batch control reservation')
     fields = ('roundId', 'generation', 'stage', 'executionOutcome', 'fleetLease')
     action_fields = ('id', 'kind', 'mode', 'token', 'jobs', 'stage', 'cleanupVerified',
                      'shardIndex', 'shardCount',
-                     'workload', 'offeredBySupi', 'aggregateKbps', 'bindings')
+                     'workload', 'offeredBySupi', 'aggregateKbps', 'bindings',
+                     'executionMode', 'detachedReservation')
     return {'controlOnly': True, **{k: snapshot[k] for k in fields if k in snapshot},
-            'perUe': [{k: r[k] for k in ('supi', 'scenario', 'slice') if k in r}
+            'perUe': [{k: r[k] for k in ('supi', 'scenario', 'slice', 'podUid') if k in r}
                       for r in snapshot.get('perUe', [])],
             'actions': [{k: a[k] for k in action_fields if k in a}
                         for a in snapshot.get('actions', [])]}

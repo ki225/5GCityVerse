@@ -54,6 +54,48 @@ def test_control_projection_four_transport_reads_never_load_raw(rig,monkeypatch)
     assert control['controlOnly'] is True
     assert set(control)<= {'controlOnly','roundId','generation','stage','executionOutcome','fleetLease','perUe','actions'}
     assert not any(k in str(control) for k in ('rawRecords','workerDiagnostics','measurements','effectVerified'))
+    assert control['perUe'] == [{key: rig.snapshot['perUe'][0][key]
+                                 for key in ('supi', 'scenario', 'slice', 'podUid')}]
+    assert all('pod' not in row for row in control['perUe'])
+
+
+def test_control_projection_retains_exact_detached_recovery_identity(rig):
+    token, jobs, raw, timing = seed(rig)
+    append(rig, token, jobs, timing, raw=raw)
+    reservation = {'schemaVersion': 'cityverse.detached-batch/v1', 'token': token,
+                   'roles': [{'role': 'server', 'podUid': 'uid'}], 'jobs': deepcopy(jobs)}
+    with rig.ledger.connection() as db:
+        value = json.loads(db.execute('SELECT snapshot FROM rounds').fetchone()[0])
+        value['actions'][0].update(executionMode='detached-shard-v1',
+                                   detachedReservation=deepcopy(reservation))
+        db.execute('UPDATE rounds SET snapshot=?', (json.dumps(value),))
+    control = rig.ledger.batch_control()
+    projected = control['actions'][0]
+    assert projected['executionMode'] == 'detached-shard-v1'
+    assert projected['detachedReservation'] == reservation
+    assert rig.provider._detached_recovery_owned(value['actions'][0], value) is True
+    changed = deepcopy(value['actions'][0])
+    changed['detachedReservation']['token'] = 'b' * 32
+    assert rig.provider._detached_recovery_owned(changed, value) is False
+
+
+@pytest.mark.parametrize('mode,reservation', [
+    ('detached-shard-v1', None),
+    (None, {'schemaVersion': 'cityverse.detached-batch/v1'}),
+    ('unknown', {}),
+    ('detached-shard-v1', {'padding': 'x' * 49153}),
+])
+def test_control_projection_rejects_unpaired_unknown_or_oversized_detached_identity(
+        rig, mode, reservation):
+    token, jobs, raw, timing = seed(rig)
+    append(rig, token, jobs, timing, raw=raw)
+    with rig.ledger.connection() as db:
+        value = json.loads(db.execute('SELECT snapshot FROM rounds').fetchone()[0])
+        value['actions'][0]['executionMode'] = mode
+        value['actions'][0]['detachedReservation'] = reservation
+        db.execute('UPDATE rounds SET snapshot=?', (json.dumps(value),))
+    with pytest.raises(ValueError, match='detached batch control reservation'):
+        rig.ledger.batch_control()
 
 
 @pytest.mark.parametrize('fault',['deleted','binding','hash','reference','null_reference','missing_diagnostics','missing_action','token','jobs'])

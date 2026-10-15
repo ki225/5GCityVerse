@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from backend.onprem.scenarios.rounds import EVENT_SLICES, RoundConflict, RoundLedger
-from backend.onprem.scenarios.round_runtime import NativeRoundCoordinator, NativeRoundResources, RoundRuntimeBlocked, action, native_window_reason
+from backend.onprem.scenarios.round_runtime import NativeRoundCoordinator, NativeRoundResources, RoundRuntimeBlocked, action, native_window_reason, validate_window
 from backend.onprem.runtime.ue import SLICES, allocate, timestamp
 from backend.onprem.tests.native_round_fixtures import rendered_n6_pods
 from backend.onprem.scenarios.round_runtime import safe_reason
@@ -32,6 +32,22 @@ def ran_zero(now=None):
 def test_safe_batch_validation_reason_exposes_only_allowlisted_code():
     assert safe_reason(PolicyBlocked("Invalid batch native UPF epoch")) == "PolicyBlocked [batch.native_upf_epoch_invalid]"
     assert safe_reason(PolicyBlocked("Receiver worker failed before readiness")) == "PolicyBlocked [batch.receiver_readiness_failed]"
+
+
+def test_shard_receipt_uses_35_second_post_cleanup_freshness_budget_only():
+    job = {"binding": {"supi": "imsi-001"}, "direction": "ul", "receiver_uid": "uid-1",
+           "endpoint": "10.0.0.1", "port": 5201, "duration": 17, "offered_mbps": 0.1}
+    report = {"source": "native-iperf3-receiver", "binding": job["binding"],
+              "direction": "ul", "receiverPodUid": "uid-1", "endpoint": "10.0.0.1",
+              "port": 5201, "durationSeconds": 17, "offeredTargetMbps": 0.1,
+              "startedAt": 100.0, "finishedAt": 117.0, "receivedMbps": 0.09,
+              "offeredObservedMbps": 0.1, "receivedBytes": 1000,
+              "packets": 10, "lostPackets": 0}
+    with pytest.raises(RoundRuntimeBlocked, match="Receiver window is stale"):
+        validate_window(job, report, now=148.0)
+    validate_window(job, report, now=148.0, maximum_age=35)
+    with pytest.raises(RoundRuntimeBlocked, match="Receiver window is stale"):
+        validate_window(job, report, now=152.1, maximum_age=35)
 
 
 @pytest.mark.parametrize('code', [
@@ -567,7 +583,7 @@ def test_subset_lease_insufficient_slice_and_identity_drift_fail_closed():
 
 
 @pytest.mark.parametrize("strategy", ["static", "ai"])
-def test_policy_strategies_cannot_borrow_resident_fleet_subset_before_mutation(tmp_path, strategy):
+def test_legacy_policy_dependencies_cannot_borrow_resident_subset(tmp_path, strategy):
     async def run():
         resources, _ = _subset_resource({"embb": 25, "urllc": 0, "mmtc": 0, "v2x": 0})
         calls = []
@@ -578,7 +594,9 @@ def test_policy_strategies_cannot_borrow_resident_fleet_subset_before_mutation(t
             calibration=CalibrationAdmission(enabled=True, candidate_max_ues=25),
             policy_bridge=object(), ai_planner=object())
         worker.capabilities[strategy + "Policy"] = True
-        with pytest.raises(RoundConflict, match="Fresh known-scope resource baseline is unavailable"):
+        reason = ("Official policy strategy capability is not enabled" if strategy == "ai"
+                  else "Fresh known-scope resource baseline is unavailable")
+        with pytest.raises(RoundConflict, match=reason):
             await worker.start(request(2, key=strategy + "-subset", strategy=strategy))
         assert calls == []
         assert worker.ledger.current()["roundId"] is None
@@ -756,6 +774,42 @@ def test_production_cleanup_uses_immutable_lease_before_established_rows_publish
         admitted = ledger.reserve(request(1, key="after-cleanup"), baseline_verified=True,
                                   capabilities={"start": True, "staticPolicy": False, "aiPolicy": False}, fleet_lease=lease)
         assert admitted["roundId"] != first["roundId"]
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("drift", [None, "generation", "allocation", "missing", "duplicate", "reused", "traffic", "stale", "errors"])
+def test_registration_failure_releases_only_round_resources(drift):
+    async def run():
+        counts = {"embb": 25, "urllc": 0, "mmtc": 0, "v2x": 0}
+        resources, _ = _subset_resource(counts)
+        resources.prepare_cleanup = lambda snapshot: asyncio.sleep(0, result=True)
+        observed = resources.status()
+        # One failed authentication has no established Pod/PDU identity.
+        observed["perUe"][-1].update(registered=False, pduEstablished=False,
+                                     podUid=None, sessionId=None)
+        resources.status = lambda: observed
+        snapshot = {"allocation": {"total": 25, "baselineUes": 0, "events": {"concert": 25}},
+                    "generation": 186, "fleetLease": None, "perUe": [], "actions": [
+                        {"kind": "ue_allocation", "accepted": True, "generation": 186,
+                         "reused": False, "counts": counts},
+                        {"kind": "execution_failure"}, {"kind": "adaptive_qer_cleanup"}]}
+        if drift == "generation": observed["generation"] += 1
+        if drift == "allocation": observed["perUe"][0]["slice"] = "urllc"
+        if drift == "missing": observed["perUe"].pop()
+        if drift == "duplicate": observed["perUe"].append(deepcopy(observed["perUe"][0]))
+        if drift == "reused": snapshot["actions"][0]["reused"] = True
+        if drift == "traffic": snapshot["actions"].append({"kind": "traffic_window"})
+        if drift == "stale": observed["observedAt"] = timestamp(time.time() - 120)
+        if drift == "errors": observed["errors"] = ["Native evidence unavailable"]
+        if drift:
+            with pytest.raises(RoundRuntimeBlocked, match="release.fleet_identity_changed"):
+                await resources.round_release_proof(snapshot)
+        else:
+            proof = await resources.round_release_proof(snapshot)
+            assert proof["scope"] == "pre-established-round-resources-only"
+            assert proof["fleetPreserved"] is True
+            assert proof["uesReleased"] is proof["podsAbsent"] is False
+            assert len(resources.status()["perUe"]) == 25
     asyncio.run(run())
 
 
@@ -1083,6 +1137,105 @@ def test_restart_unknown_allocation_does_not_infer_or_release(tmp_path):
         end = await worker.snapshot()
         assert end["stage"] == "cleaning" and end["cleanupStatus"] == "blocked"
         assert end["executionOutcome"] == "failed" and worker.resources.requests == []
+    asyncio.run(run())
+
+
+def test_restart_recovers_allocation_proven_unwritten_after_older_zero_generation(tmp_path):
+    async def run():
+        resources = Resources()
+        resources.generation["created"] = time.time() - 120
+        proof_calls = []
+        async def release_proof(snapshot):
+            from backend.onprem.policy.pcf_absence import scope_for_round
+            assert scope_for_round(snapshot)["kind"] == "not_created"
+            proof_calls.append(snapshot)
+            return {**dict.fromkeys(("trafficStopped", "policiesAbsent", "rulesRestored",
+                                     "uesReleased", "podsAbsent"), True),
+                    "observedAt": timestamp(), "scope": "known-round"}
+        resources.release_proof = release_proof
+        worker = coordinator(tmp_path, resources)
+        snapshot = worker.ledger.reserve(request(), baseline_verified=True, capabilities=worker.capabilities)
+        intent = action("ue_allocation", counts={"embb": 1, "urllc": 0, "mmtc": 0, "v2x": 0})
+        worker.ledger.update(snapshot["roundId"], snapshot["sequence"], {"actions": [intent]})
+        await worker.recover()
+        await worker.wait()
+        end = await worker.snapshot()
+        allocation = next(item for item in end["actions"] if item["kind"] == "ue_allocation")
+        assert end["stage"] == "completed" and end["executionOutcome"] == "failed"
+        assert end["cleanupStatus"] == "verified" and len(proof_calls) == 1
+        assert allocation["accepted"] is False
+        assert allocation["reconciliation"] == "native_write_not_observed"
+        assert resources.requests == []
+    asyncio.run(run())
+
+
+def test_restart_does_not_recover_unknown_allocation_when_latest_generation_is_newer(tmp_path):
+    async def run():
+        resources = Resources()
+        resources.generation["created"] = time.time() + 120
+        async def release_proof(snapshot):
+            pytest.fail("newer generation must block before absence proof")
+        resources.release_proof = release_proof
+        worker = coordinator(tmp_path, resources)
+        snapshot = worker.ledger.reserve(request(), baseline_verified=True, capabilities=worker.capabilities)
+        worker.ledger.update(snapshot["roundId"], snapshot["sequence"], {
+            "actions": [action("ue_allocation", counts={"embb": 1, "urllc": 0, "mmtc": 0, "v2x": 0})]})
+        await worker.recover()
+        await worker.wait()
+        end = await worker.snapshot()
+        assert end["stage"] == "cleaning" and end["cleanupStatus"] == "blocked"
+        assert "Allocation write outcome unknown" in end["errors"][-1]
+        assert resources.requests == []
+    asyncio.run(run())
+
+
+def test_restart_does_not_recover_unknown_allocation_when_generation_changes_during_proof(tmp_path):
+    async def run():
+        resources = Resources()
+        resources.generation["created"] = time.time() - 120
+        async def release_proof(snapshot):
+            resources.generation = {"generation": 11, "desired": dict.fromkeys(SLICES, 0),
+                                    "created": time.time()}
+            return {**dict.fromkeys(("trafficStopped", "policiesAbsent", "rulesRestored",
+                                     "uesReleased", "podsAbsent"), True), "observedAt": timestamp()}
+        resources.release_proof = release_proof
+        worker = coordinator(tmp_path, resources)
+        snapshot = worker.ledger.reserve(request(), baseline_verified=True, capabilities=worker.capabilities)
+        worker.ledger.update(snapshot["roundId"], snapshot["sequence"], {
+            "actions": [action("ue_allocation", counts={"embb": 1, "urllc": 0, "mmtc": 0, "v2x": 0})]})
+        await worker.recover()
+        await worker.wait()
+        end = await worker.snapshot()
+        assert end["stage"] == "cleaning" and end["cleanupStatus"] == "blocked"
+        assert "fresh full release proof" in end["errors"][-1]
+        assert resources.requests == []
+    asyncio.run(run())
+
+
+def test_zero_generation_baseline_requires_fresh_stable_stopped_status():
+    async def run():
+        now = time.time()
+        current = {"generation": 4, "desired": dict.fromkeys(SLICES, 0), "created": now - 180}
+        status = {"generation": 4, "status": "verifying_traffic", "observedAt": timestamp(now),
+                  "stableSince": timestamp(now - 120), "errors": [], "perUe": [],
+                  **dict.fromkeys(("allocated", "registered", "pduEstablished", "trafficVerified"), 0)}
+        controller = SimpleNamespace(store=SimpleNamespace(current=lambda: deepcopy(current)),
+                                     status=lambda: deepcopy(status))
+        resources = NativeRoundResources.__new__(NativeRoundResources)
+        resources.controller = controller
+        resources.control_reader = None
+        release_calls = []
+        async def release_proof(snapshot=None):
+            release_calls.append(snapshot)
+            return {**dict.fromkeys(("trafficStopped", "policiesAbsent", "rulesRestored",
+                                     "uesReleased", "podsAbsent"), True), "observedAt": timestamp()}
+        resources.release_proof = release_proof
+        with pytest.raises(RoundRuntimeBlocked, match="stable stopped"):
+            await resources.baseline()
+        assert release_calls == []
+        status["status"] = "stopped"
+        assert await resources.baseline() is True
+        assert release_calls == [None]
     asyncio.run(run())
 
 

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { Locale } from '../../../i18n'
-import { BootstrapRequestError, requestBootstrapStatus, type BootstrapStage, type BootstrapStatus } from '../../services/onpremBootstrap'
+import { BootstrapRequestError, operatorZeroResidentViewAllowed, requestBootstrapStatus, type BootstrapStage, type BootstrapStatus } from '../../services/onpremBootstrap'
 
 const STAGES: BootstrapStage[] = ['core', 'gnb', 'ue', 'pdu']
 const POLL_INTERVAL_MS = 2000
@@ -30,6 +30,7 @@ export function CityBootstrapGate({ locale, children }: { locale: Locale; childr
   const [unreachable, setUnreachable] = useState(false)
   const [checking, setChecking] = useState(true)
   const [submitting, setSubmitting] = useState(false)
+  const [operatorCalibrationView, setOperatorCalibrationView] = useState(false)
   const [attempt, setAttempt] = useState(0)
   const lastProgress = useRef({ key: '', at: Date.now() })
 
@@ -62,6 +63,15 @@ export function CityBootstrapGate({ locale, children }: { locale: Locale; childr
         const next = await requestBootstrapStatus('GET', controller.signal)
         if (stopped) return
         setStatus(next)
+        setOperatorCalibrationView(false)
+        const mode = typeof window === 'undefined' ? null
+          : window.location.search === '?operator-calibration=1' ? 'calibration'
+          : window.location.search === '?operator-ai100=1' ? 'ai100' : null
+        if (mode) {
+          const allowed = await operatorZeroResidentViewAllowed(next, mode, controller.signal)
+          if (stopped) return
+          setOperatorCalibrationView(allowed)
+        }
         setUnreachable(false)
         setChecking(false)
         setProblem('')
@@ -117,7 +127,7 @@ export function CityBootstrapGate({ locale, children }: { locale: Locale; childr
     } finally { clearTimeout(timer); setSubmitting(false) }
   }
 
-  if (status?.state === 'ready' && !problem) return <>{children}</>
+  if ((status?.state === 'ready' || operatorCalibrationView) && !problem) return <>{children}</>
 
   const currentIndex = status?.stage ? STAGES.indexOf(status.stage) : -1
   const failed = status?.state === 'failed'

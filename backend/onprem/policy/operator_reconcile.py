@@ -143,6 +143,11 @@ def _validate_round_lineage(current, archived, *, expected_round_id, expected_ge
         raise OperatorReconcileBlocked("Archived round lineage is not failed cleaning state")
     if maintenance_pending(current):
         raise OperatorReconcileBlocked("Maintenance or epoch reservation is unresolved")
+    detached = [row for row in current.get("actions", [])
+                if row.get("kind") == "traffic_window"
+                and row.get("executionMode") == "detached-shard-v1"]
+    if detached and any(row.get("cleanupVerified") is not True for row in detached):
+        raise OperatorReconcileBlocked("Detached traffic cleanup is not durably verified")
     if _identity_rows(current) != _identity_rows(archived):
         raise OperatorReconcileBlocked("Archived original UE lineage does not match current round")
     return _identity_rows(current)
@@ -194,7 +199,10 @@ def _validate_external_release(release_bundle, nf_bundle, pcf_bundle, identities
         policy_id = receipt.get("policyAssociationId") or receipt.get("policyId")
         if isinstance(policy_id, str):
             policy_ids.append(policy_id)
-    if not policy_ids:
+    applied_policy = [row for row in archived.get("actions", [])
+                      if row.get("kind") == "policy_plan"
+                      and row.get("applied") is True]
+    if not policy_ids and (applied_policy or pcf != []):
         raise OperatorReconcileBlocked("External PCF release receipts are missing")
     closed = {item.get("policyAssociationId") for item in pcf if item.get("http") == 404}
     if set(policy_ids) - closed:
@@ -376,7 +384,8 @@ def _readonly_provider_context():
     ledger = RoundLedger(Path(os.environ.get(
         "CITYVERSE_ONPREM_ROUND_STATE_FILE", project_root / ".tmp" / "onprem-rounds.sqlite3")))
     from backend.onprem.policy.pcf_absence import PcfRoundAbsence
-    resources.pcf_absence = PcfRoundAbsence(driver, ledger.current)
+    resources.pcf_absence = PcfRoundAbsence(
+        driver, ledger.current, release_reader=ledger.released_snapshot_matches)
     return ledger, store, resources, absence, (lambda: _operator_policy_clear_from_environment(project_root)), StateFileLock(store.path)
 
 

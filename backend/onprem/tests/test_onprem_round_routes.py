@@ -18,7 +18,7 @@ def test_unverified_round_routes_are_explicitly_unavailable(tmp_path, monkeypatc
     assert response.json()["capabilities"]["start"] is False
     assert response.json()["counts"]["registered"] is None
     body = {"requestId": "test", "baselineUes": 1, "events": {
-        "concert": 0, "typhoon": 0, "accident": 0, "medical": 0, "iot_surge": 0}, "strategy": "none"}
+        "concert": 0, "typhoon": 0, "accident": 0, "medical": 0, "iot_surge": 0}, "strategy": "ai"}
     assert client.post("/api/onprem/scenario-rounds", json=body).status_code == 503
     body["baselineUes"] = 501
     assert client.post("/api/onprem/scenario-rounds", json=body).status_code == 400
@@ -39,7 +39,7 @@ def test_round_admission_waits_for_compatibility_controller_lock(tmp_path, monke
 
         async def start(body):
             round_entered.set()
-            return {"stage": "preflight"}
+            return {"stage": "preflight", "allocation": {"total": 1}, "perUe": [], "counts": {}}
 
         async def broadcast(*args):
             pass
@@ -56,7 +56,7 @@ def test_round_admission_waits_for_compatibility_controller_lock(tmp_path, monke
         await controller_entered.wait()
         round_task = asyncio.create_task(onprem_server.scenario_round_start(request({
             "requestId": "round", "baselineUes": 1, "events": {"concert": 0, "typhoon": 0,
-                "accident": 0, "medical": 0, "iot_surge": 0}, "strategy": "none"})))
+                "accident": 0, "medical": 0, "iot_surge": 0}, "strategy": "ai"})))
         await asyncio.sleep(0)
         assert not round_entered.is_set()
         release_controller.set()

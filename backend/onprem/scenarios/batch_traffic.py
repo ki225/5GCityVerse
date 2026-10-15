@@ -6,17 +6,23 @@ offered load is a calibrated lab workload, not a radio/SLA capacity claim.
 """
 from dataclasses import dataclass, replace
 import base64
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
-from threading import Event, Lock
+from threading import Condition, Event, Lock
 from contextlib import contextmanager
 import ipaddress
 import json
+import logging
 import math
 import re
 import time
 
 from backend.onprem.policy.policy import PolicyBlocked
 from backend.onprem.policy.policy_traffic import receiver_summary, sender_summary
+from backend.onprem.scenarios.detached_batch_worker import (
+    SCHEMA as DETACHED_SCHEMA, SCRIPT as DETACHED_WORKER_SCRIPT,
+    command as detached_worker_command,
+)
 
 
 _POOLS = {name: ipaddress.ip_network(f"10.{101+i}.0.0/21")
@@ -30,8 +36,9 @@ _NSSAI = {'embb': (1, '000001'), 'urllc': (2, '000002'), 'mmtc': (3, '000004'), 
 _UUID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 LEGACY_PROFILE = 'scenario-5s-v1'
 
-SPAN_NAMES = frozenset(('immutable_checkpoint','native_postflight','cancel_sweep1',
-                       'worker_join','cancel_sweep2','cleanup','initial_reduce'))
+SPAN_NAMES = frozenset(('receiver_readiness','client_readiness','immutable_checkpoint',
+                        'native_postflight','cancel_sweep1','worker_join','cancel_sweep2',
+                        'cleanup','initial_reduce'))
 
 def validate_batch_spans(value):
     """Optional unvalidated timing diagnostics, never freshness/closure proof."""
@@ -78,7 +85,15 @@ class _BatchSpans:
             return {'schema':'cityverse.batch-spans/v1','clockAvailable':self.available,
                     'spans':{k:dict(v) for k,v in self.spans.items()}}
 COMMISSIONING_PROFILE = 'audio-1mbps-embb-bidir10s-v2'
-SHARD_PROFILE = 'round-500-bidir10s-v1'
+SHARD_PROFILE = 'round-500-bidir18s-v4'
+SHARD_DURATION_SECONDS = 18
+SHARD_EVIDENCE_MAX_AGE_SECONDS = 25
+SHARD_POST_CLEANUP_MAX_AGE_SECONDS = 35
+SHARD_LAUNCH_INTERVAL_MS = 35
+SHARD_LAUNCH_SLOTS = 20
+SHARD_SERVER_READINESS_ATTEMPTS = 100
+SHARD_RELEASE_LEAD_SECONDS = 7
+SHARD_ADMISSION_TIMEOUT_SECONDS = 47
 
 
 def _profile(profile):
@@ -90,7 +105,7 @@ BATCH_ERROR_CODES = frozenset('batch.' + name for name in (
     'worker_failed', 'worker_result_invalid', 'worker_timestamp_invalid', 'receiver_timestamp_invalid',
     'native_binding_changed', 'cleanup_unverified', 'window_unverified', 'offered_load_mismatch',
     'receiver_readiness_failed', 'failure_persistence_failed', 'transport_deadline_expired',
-    'transport_command_invalid'))
+    'transport_command_invalid', 'detached_control_failed'))
 
 
 class BatchBlocked(PolicyBlocked):
@@ -112,9 +127,9 @@ def release_schedule(*, wall, mono_before, mono_after, child_deadline, transport
     values=(wall,mono_before,mono_after,child_deadline,transport_deadline)
     if (any(type(v) not in (int,float) or not math.isfinite(v) for v in values)
             or not 0<=mono_before<=mono_after or wall<0
-            or type(duration) is not int or duration not in (5,10)):
+            or type(duration) is not int or duration not in (5, 10, SHARD_DURATION_SECONDS)):
         raise BatchBlocked('batch.receiver_readiness_failed','Invalid release scheduling clocks or duration')
-    epoch=math.ceil(wall)+6
+    epoch=math.ceil(wall)+(SHARD_RELEASE_LEAD_SECONDS if duration == SHARD_DURATION_SECONDS else 6)
     lead=epoch-wall
     if mono_after+lead+duration+2>child_deadline:
         raise BatchBlocked('batch.receiver_readiness_failed','Insufficient original child completion budget')
@@ -122,6 +137,83 @@ def release_schedule(*, wall, mono_before, mono_after, child_deadline, transport
     if deadline<=mono_after:
         raise BatchBlocked('batch.receiver_readiness_failed','No original release dispatch budget remains')
     return epoch,deadline
+
+
+class BatchReleaseBarrier:
+    """Give every shard one release epoch after all shard clients are ready."""
+    def __init__(self, participants, *, clock=time.time, monotonic=time.monotonic,
+                 cancelled=lambda: False):
+        if (type(participants) is not int or not 2 <= participants <= 10
+                or not all(callable(value) for value in (clock, monotonic, cancelled))):
+            raise PolicyBlocked('Invalid batch release barrier')
+        self.participants = participants
+        self.clock, self.monotonic, self.cancelled = clock, monotonic, cancelled
+        self.condition = Condition()
+        self.arrivals = []
+        self.result = None
+        self.error = None
+
+    def abort(self):
+        with self.condition:
+            if self.result is None and self.error is None:
+                self.error = BatchBlocked('batch.receiver_readiness_failed',
+                                          'Shard readiness failed before common release')
+            self.condition.notify_all()
+
+    def schedule(self, *, wall, mono_before, mono_after, child_deadline,
+                 transport_deadline, duration):
+        # Validate each clock mapping before it can influence the shared epoch.
+        release_schedule(wall=wall, mono_before=mono_before, mono_after=mono_after,
+                         child_deadline=child_deadline, transport_deadline=transport_deadline,
+                         duration=duration)
+        with self.condition:
+            if self.result is not None or self.error is not None or len(self.arrivals) >= self.participants:
+                raise BatchBlocked('batch.receiver_readiness_failed', 'Invalid shard release barrier state')
+            self.arrivals.append((wall, mono_before, mono_after, child_deadline, transport_deadline, duration))
+            if len(self.arrivals) == self.participants:
+                try:
+                    if len({row[5] for row in self.arrivals}) != 1:
+                        raise BatchBlocked('batch.receiver_readiness_failed', 'Shard durations differ at release')
+                    before = self.monotonic()
+                    shared_wall = self.clock()
+                    after = self.monotonic()
+                    self.result = release_schedule(
+                        wall=shared_wall, mono_before=before, mono_after=after,
+                        child_deadline=min(row[3] for row in self.arrivals),
+                        transport_deadline=min(row[4] for row in self.arrivals), duration=duration)
+                except BaseException as exc:
+                    self.error = exc
+                self.condition.notify_all()
+            while self.result is None and self.error is None:
+                if self.cancelled():
+                    self.error = BatchBlocked('batch.receiver_readiness_failed',
+                                              'Common shard release was cancelled')
+                    self.condition.notify_all()
+                    break
+                remaining = min(row[3] for row in self.arrivals) - duration - 2 - self.monotonic()
+                if remaining <= 0:
+                    self.error = BatchBlocked('batch.receiver_readiness_failed',
+                                              'Common shard release deadline expired')
+                    self.condition.notify_all()
+                    break
+                self.condition.wait(timeout=min(.05, remaining))
+            if self.error is not None:
+                raise self.error
+            return self.result
+
+
+def readiness_seconds(groups):
+    """Bound 50+ flow startup allowance without renewing any child lifetime."""
+    largest = max((len(group) for group in groups.values()), default=0)
+    if not 1 <= largest <= 100:
+        raise BatchBlocked('batch.receiver_readiness_failed', 'Invalid readiness group size')
+    return min(10.0, 8.0 + max(0, largest - 50) * 0.04)
+
+
+def receiver_readiness_seconds(groups, profile):
+    """Allocate shared-N6 shard startup slack inside the fixed prep envelope."""
+    base = readiness_seconds(groups)
+    return min(10.0, base + 2.0) if profile == SHARD_PROFILE else base
 
 
 @dataclass(frozen=True)
@@ -250,7 +342,7 @@ def build_jobs(bindings, *, aggregate_kbps=10_000, offered_by_supi=None, profile
         ports={'u00-ul':5201,'u00-dl':5203,'u01-ul':5202,'u01-dl':5204}
         jobs=[replace(j,port=ports[j.key],duration=10) for j in jobs]
     elif profile == SHARD_PROFILE:
-        jobs=[replace(j,duration=10) for j in jobs]
+        jobs=[replace(j,duration=SHARD_DURATION_SECONDS) for j in jobs]
     return tuple(jobs)
 
 
@@ -267,9 +359,21 @@ def build_shards(bindings, *, round_id, generation, aggregate_kbps, offered_by_s
             or any(type(v) is not int or v < 1 for v in offered_by_supi.values())
             or sum(offered_by_supi.values()) > aggregate_kbps):
         raise PolicyBlocked('Invalid exact round batch population or budget')
+    # Use every available shard once the population exceeds ten, and stripe
+    # each immutable UE-Pod population across those shards.  Common release
+    # synchronizes permission to start, but cannot bound scheduler/handshake
+    # delay inside one 100-process client worker.  With the platform's fixed
+    # 50-UE Pod capacity this keeps each 500-UE client worker at five UEs / ten
+    # flows while retaining the ten-shard global barrier and port partition.
+    from backend.onprem.scenarios.shard_plan import shard_supis
+    try:
+        partition = shard_supis(bindings)
+    except ValueError as exc:
+        raise PolicyBlocked(str(exc)) from None
+    by_supi = {row['supi']: row for row in bindings}
+    buckets = [[by_supi[supi] for supi in sorted(group)] for group in partition]
     shards = []
-    for index, start in enumerate(range(0, len(bindings), 50)):
-        rows = bindings[start:start+50]
+    for index, rows in enumerate(buckets):
         rates = {b['supi']: offered_by_supi[b['supi']] for b in rows}
         shards.append(build_jobs(rows, aggregate_kbps=sum(rates.values()), offered_by_supi=rates,
                                  profile=SHARD_PROFILE, shard_index=index))
@@ -321,7 +425,16 @@ def reduce_evidence(jobs, records, *, now, maximum_age=15, profile=LEGACY_PROFIL
         if maximum_age!=15:raise PolicyBlocked('Fixed commissioning freshness required')
         return reduce_baseline(jobs,records,now=now)
     sharded = profile == SHARD_PROFILE
-    duration = 10 if sharded else 5
+    duration = SHARD_DURATION_SECONDS if sharded else 5
+    # The fixed shard host lifetime leaves a bounded wrapper tail for
+    # collecting the actual iperf JSON.  This bound
+    # never extends the measured traffic interval or the 25-second age gate.
+    worker_window_max = 46 if sharded else 32
+    # A receiver is armed before both readiness phases and the common release.
+    # Its successful wrapper lifetime is independently capped by the generated
+    # server child timeout; do not reject that admitted tail using the shorter
+    # client collection bound.
+    receiver_window_max = SHARD_SERVER_CHILD_TIMEOUT_SECONDS if sharded else 32
     if any(j.duration != duration for j in jobs):
         raise PolicyBlocked('Batch job duration does not match its profile')
     if not jobs or len(jobs) > 100 or len({j.key for j in jobs}) != len(jobs):
@@ -340,12 +453,17 @@ def reduce_evidence(jobs, records, *, now, maximum_age=15, profile=LEGACY_PROFIL
         start, finish = record.get('startedAt'), record.get('finishedAt')
         if any(type(t) not in (int, float) or not math.isfinite(t) for t in (start, finish)):
             raise BatchBlocked('batch.worker_timestamp_invalid', "Missing actual worker timestamps")
-        if not duration-1 <= finish-start <= duration+3 or not 0 <= now-finish < maximum_age or start > now:
+        # The wrapper may remain runnable after iperf has completed while a
+        # CPU-throttled Pod serializes JSON collection and process reaping.
+        # Bound that lifecycle by the worker timeout, but never count it as
+        # traffic.  The common window below is derived from iperf's own start
+        # timestamp and measured sender/receiver durations.
+        if not duration-1 <= finish-start <= worker_window_max or not 0 <= now-finish < maximum_age or start > now:
             raise BatchBlocked('batch.window_unverified', "Incomplete, future or stale batch window")
         receiver_start, receiver_finish = record.get('receiverStartedAt'), record.get('receiverFinishedAt')
         if any(type(t) not in (int, float) or not math.isfinite(t) for t in (receiver_start, receiver_finish)):
             raise BatchBlocked('batch.receiver_timestamp_invalid', 'Missing actual receiver worker timestamps')
-        if (not duration-1 <= receiver_finish-receiver_start <= 32
+        if (not duration-1 <= receiver_finish-receiver_start <= receiver_window_max
                 or not 0 <= now-receiver_finish < maximum_age
                 or receiver_start > start + 1 or receiver_finish < finish - 1
                 or receiver_finish > finish + 3):
@@ -356,17 +474,39 @@ def reduce_evidence(jobs, records, *, now, maximum_age=15, profile=LEGACY_PROFIL
         if client.get('error') or server.get('error'):
             raise PolicyBlocked("Actual iperf process reported failure")
         validate_socket_pair(job, client, server)
+        timestamp = client.get('start', {}).get('timestamp')
+        if not isinstance(timestamp, dict):
+            raise BatchBlocked('batch.worker_timestamp_invalid', 'Missing actual iperf start timestamp')
+        seconds, milliseconds = timestamp.get('timesecs'), timestamp.get('timemillisecs')
+        if (type(seconds) is not int or type(milliseconds) is not int or milliseconds < 0
+                or milliseconds // 1000 != seconds):
+            raise BatchBlocked('batch.worker_timestamp_invalid', 'Invalid actual iperf start timestamp')
+        iperf_start = milliseconds / 1000
+        # The wrapper records immediately before exec.  iperf's timestamp must
+        # therefore be inside that exact process lifetime.  This rejects mixed
+        # clocks and prevents an unrelated report from supplying the window.
+        if not start <= iperf_start <= finish:
+            raise BatchBlocked('batch.worker_timestamp_invalid', 'Actual iperf start is outside its worker lifetime')
         received = receiver_summary(server if job.direction == 'ul' else client)
         sent = sender_summary(client if job.direction == 'ul' else server)
         if not duration-1 <= received['seconds'] <= duration+2 or not duration-1 <= sent['seconds'] <= duration+2:
             raise BatchBlocked('batch.window_unverified', "Truncated actual measurement duration")
         if not 0.8 * job.offered_kbps * 1000 <= sent['bits_per_second'] <= 1.2 * job.offered_kbps * 1000:
             raise BatchBlocked('batch.offered_load_mismatch', "Actual offered workload differs from calibration")
-        starts.append(max(start, receiver_start))
-        finishes.append(min(finish, receiver_finish))
+        effective_start = max(iperf_start, receiver_start)
+        # Both summaries describe the same actual UDP interval.  Taking the
+        # shorter duration is conservative for asymmetric report tails and
+        # prevents wrapper wall time from manufacturing overlap.
+        effective_finish = min(finish, receiver_finish,
+                               iperf_start + sent['seconds'], iperf_start + received['seconds'])
+        if effective_finish <= effective_start:
+            raise BatchBlocked('batch.window_unverified', 'Actual iperf interval is empty')
+        starts.append(effective_start)
+        finishes.append(effective_finish)
         samples.append({'job': job, 'startedAt': start, 'finishedAt': min(finish, receiver_finish),
-                        'effectiveStartedAt': max(start, receiver_start),
-                        'effectiveFinishedAt': min(finish, receiver_finish),
+                        'effectiveStartedAt': effective_start,
+                        'effectiveFinishedAt': effective_finish,
+                        'iperfStartedAt': iperf_start,
                         'receiverStartedAt': receiver_start, 'receiverFinishedAt': receiver_finish,
                         'receivedMbps': received['bits_per_second'] / 1_000_000,
                         'offeredObservedMbps': sent['bits_per_second'] / 1_000_000,
@@ -377,7 +517,8 @@ def reduce_evidence(jobs, records, *, now, maximum_age=15, profile=LEGACY_PROFIL
     return tuple(samples)
 
 
-def aggregate_shards(shards, evidence, *, round_id, generation, now, maximum_age=15):
+def aggregate_shards(shards, evidence, *, round_id, generation, now,
+                     maximum_age=SHARD_POST_CLEANUP_MAX_AGE_SECONDS):
     """Accept only a complete, fresh, simultaneous union of actual flow receipts.
 
     A receipt is {roundId, generation, shardIndex, token, jobs, records}.
@@ -448,6 +589,84 @@ group_absent() {
     [[ $pgid != "$group" ]] || return 1
   done
 }
+validate_audit_manifest() {
+  local encoded=$1 decoded key endpoint port ip tun direction rate profile extra index
+  decoded=$(printf '%s' "$encoded" | base64 --decode) || return 4
+  audit_schema=; declare -gA audit_expected=() audit_flow_ports=() audit_ue_directions=()
+  while IFS=$'\t' read -r key endpoint port ip tun direction rate profile extra; do
+    [[ -n $key && -z $extra && ! ${audit_expected[$key]+yes} ]] || return 4
+    if [[ $profile == audio-1mbps-embb-bidir10s-v2 ]]; then
+      [[ -z $audit_schema || $audit_schema == AUDITv1 ]] || return 4
+      audit_schema=AUDITv1
+      [[ $rate == 4000 && $endpoint == 172.22.61.20 && $ip == 10.101.* ]] || return 4
+      case "$key:$direction:$port" in u00-ul:ul:5201|u00-dl:dl:5203|u01-ul:ul:5202|u01-dl:dl:5204) ;; *) return 4;; esac
+    elif [[ $profile == round-500-bidir17s-v3 ]]; then
+      [[ -z $audit_schema || $audit_schema == AUDITSHARDv1 ]] || return 4
+      audit_schema=AUDITSHARDv1
+      [[ $key =~ ^u([0-4][0-9])-(ul|dl)$ && $direction == "${key##*-}" &&
+         $endpoint =~ ^172\.22\.6[1-4]\.20$ && $port =~ ^[0-9]+$ && $port -ge 5200 && $port -le 6199 &&
+         $ip =~ ^10\.10[1-4]\.[0-7]\.[0-9]{1,3}$ && $tun =~ ^(uesimtun|ueTun)[0-9]+$ &&
+         $rate =~ ^[1-9][0-9]*$ && ! ${audit_flow_ports[$port]+yes} ]] || return 4
+      index=${key:1:2}; audit_ue_directions[$index]+=$direction
+    else
+      return 4
+    fi
+    audit_expected[$key]=1; audit_flow_ports[$port]=1
+  done <<< "$decoded"
+  if [[ $audit_schema == AUDITv1 ]]; then
+    (( ${#audit_expected[@]}>=1 && ${#audit_expected[@]}<=4 )) || return 4
+  elif [[ $audit_schema == AUDITSHARDv1 ]]; then
+    (( ${#audit_expected[@]}>=2 && ${#audit_expected[@]}<=100 && ${#audit_expected[@]}%2==0 )) || return 4
+    for index in "${!audit_ue_directions[@]}"; do
+      [[ ${audit_ue_directions[$index]} == uldl || ${audit_ue_directions[$index]} == dlul ]] || return 4
+    done
+    (( ${#audit_ue_directions[@]}*2==${#audit_expected[@]} )) || return 4
+  else
+    return 4
+  fi
+}
+audit_size_limit() {
+  [[ $1 == AUDITSHARDv1 ]] && printf '32768\n' || printf '8192\n'
+}
+resume_pending_audit() {
+  local temporary=$directory/closure.pending mode schema actual_token boot ns extra kind original
+  local owner_count=0 child_count=0 first second third limit before after value tail
+  local -A found=() groups=() sockets=()
+  [[ -f $temporary && ! -L $temporary ]] || return 4
+  mode=$(stat -c '%u:%a:%h' "$temporary") || return 4
+  [[ $mode == "$EUID:600:1" || $mode == "$EUID:400:1" ]] || return 4
+  before=$(sha256sum "$temporary"); before=${before%% *}
+  exec 6< "$temporary"
+  read -r schema actual_token boot ns extra <&6 || return 4
+  read -r kind original extra <&6 || return 4
+  [[ ( $schema == AUDITv1 || $schema == AUDITSHARDv1 ) && $actual_token == "$token" && -z $extra &&
+     $boot == "$(< /proc/sys/kernel/random/boot_id)" && $ns == "$(readlink /proc/self/ns/net)" &&
+     $kind == MANIFEST && $original == "$(< "$directory/manifest")" ]] || return 4
+  validate_audit_manifest "$original" || return 4
+  [[ $schema == "$audit_schema" ]] || return 4
+  limit=$(audit_size_limit "$schema") || return 4
+  (( $(wc -c < "$temporary")<=limit )) || return 4
+  while read -r kind first second third extra <&6; do
+    case $kind in
+      OWNER) [[ $first =~ ^[1-9][0-9]*$ && $second =~ ^[1-9][0-9]*$ && -z $third && -z $extra ]] || return 4
+        ((owner_count+=1)); [[ $owner_count == 1 && ! -e /proc/$first/stat ]] || return 4;;
+      CHILD) [[ ${audit_expected[$first]+yes} && ! ${found[$first]+yes} &&
+          $second =~ ^[1-9][0-9]*$ && $third =~ ^[1-9][0-9]*$ && -z $extra &&
+          ! ${groups[$second]+yes} ]] || return 4
+        found[$first]=1; groups[$second]=1; ((child_count+=1))
+        [[ ! -e /proc/$second/stat ]] && group_absent "$second" || return 4;;
+      SOCKET) [[ $first =~ ^[1-9][0-9]*$ && -z $second && -z $third && -z $extra &&
+          ! ${sockets[$first]+yes} ]] || return 4; sockets[$first]=1;;
+      *) return 4;;
+    esac
+  done
+  (( owner_count==1 && child_count==${#audit_expected[@]} )) || return 4
+  after=$(sha256sum "$temporary"); after=${after%% *}
+  [[ $before == "$after" && ! -L $temporary &&
+     $(stat -c '%u:%a:%h' "$temporary") == "$mode" ]] || return 4
+  chmod 400 "$temporary" && sync -- "$temporary" || return 4
+  ln -- "$temporary" "$directory/closure.identity" && rm -- "$temporary" && sync -- "$directory" || return 4
+}
 retain_audit() {
   # New v2 tokens only. Legacy cleanup and old closed tokens are unchanged.
   [[ -e $directory/audit-v2 ]] || return 0
@@ -457,11 +676,26 @@ retain_audit() {
   if [[ -e $directory/closure.identity ]]; then
     [[ -f $directory/closure.identity && ! -L $directory/closure.identity &&
        $(stat -c '%u:%a:%h' "$directory/closure.identity") == "$EUID:400:1" ]] || return 4
+    exec 7< "$directory/closure.identity"
+    read -r schema actual_token boot ns extra <&7 || return 4
+    read -r kind original extra <&7 || return 4
+    [[ ( $schema == AUDITv1 || $schema == AUDITSHARDv1 ) && $actual_token == "$token" && -z $extra &&
+       $boot == "$(< /proc/sys/kernel/random/boot_id)" && $ns == "$(readlink /proc/self/ns/net)" &&
+       $kind == MANIFEST && $original == "$(< "$directory/manifest")" ]] || return 4
+    validate_audit_manifest "$original" || return 4
+    [[ $schema == "$audit_schema" ]] || return 4
     return 0
   fi
   for name in manifest owner children keys ready; do
     [[ -f $directory/$name && ! -L $directory/$name ]] || return 4
   done
+  validate_audit_manifest "$(< "$directory/manifest")" || return 4
+  if [[ -e $directory/closure.pending || -L $directory/closure.pending ]]; then
+    resume_pending_audit
+    return $?
+  fi
+  expected_keys=$(printf '%s' "$(< "$directory/manifest")" | base64 --decode | awk -F '\t' '{print $1}') || return 4
+  [[ "$(< "$directory/keys")" == "$expected_keys" ]] || return 4
   local owner started extra key pid child_start value tail group link inode boot ns
   local -a fields
   local -A groups=() sockets=() seen=()
@@ -469,11 +703,11 @@ retain_audit() {
   [[ $owner =~ ^[1-9][0-9]*$ && $started =~ ^[1-9][0-9]*$ && -z $extra ]] || return 4
   local body="OWNER $owner $started" count=0
   while read -r key pid child_start extra; do
-    [[ $key =~ ^u0[01]-(ul|dl)$ && $pid =~ ^[1-9][0-9]*$ && $child_start =~ ^[1-9][0-9]*$ && -z $extra && ! ${seen[$key]+yes} ]] || return 4
+    [[ ${audit_expected[$key]+yes} && $pid =~ ^[1-9][0-9]*$ && $child_start =~ ^[1-9][0-9]*$ && -z $extra && ! ${seen[$key]+yes} ]] || return 4
     seen[$key]=1; groups[$pid]=1; ((count+=1))
     body+=$'\n'"CHILD $key $pid $child_start"
   done < "$directory/children"
-  (( count>=1 && count<=4 && count==$(wc -l < "$directory/keys") )) || return 4
+  (( count==${#audit_expected[@]} && count==$(wc -l < "$directory/keys") )) || return 4
   for path in /proc/[0-9]*/stat; do
     IFS= read -r value < "$path" 2>/dev/null || { [[ ! -e $path ]] && continue; return 4; }
     tail=${value##*) };read -ra fields <<< "$tail";group=${fields[2]}
@@ -491,13 +725,14 @@ retain_audit() {
   local temporary=$directory/closure.pending
   [[ ! -e $temporary && ! -L $temporary ]] || return 4
   ( set -o noclobber
-    { printf 'AUDITv1 %s %s %s\n' "$token" "$boot" "$ns"
+    { printf '%s %s %s %s\n' "$audit_schema" "$token" "$boot" "$ns"
       printf 'MANIFEST %s\n' "$(< "$directory/manifest")"
       printf '%s\n' "$body"
       for inode in "${!sockets[@]}"; do printf 'SOCKET %s\n' "$inode"; done
     } > "$temporary"
   ) || return 4
-  (( $(wc -c < "$temporary")<=8192 )) || return 4
+  limit=$(audit_size_limit "$audit_schema") || return 4
+  (( $(wc -c < "$temporary")<=limit )) || return 4
   chmod 400 "$temporary" && sync -- "$temporary" || return 4
   ln -- "$temporary" "$directory/closure.identity" && rm -- "$temporary" && sync -- "$directory" || return 4
 }
@@ -508,31 +743,25 @@ if [[ $role == status ]]; then
      -f $directory/closure.identity && ! -L $directory/closure.identity &&
      $(stat -c '%u:%a' "$directory") == "$EUID:700" &&
      $(stat -c '%u:%a:%h' "$directory/closure.identity") == "$EUID:400:1" ]] || exit 4
-  (( $(wc -c < "$directory/closure.identity")<=8192 )) || exit 4
   before=$(sha256sum "$directory/closure.identity");before=${before%% *}
   exec 8< "$directory/closure.identity"
   read -r schema actual_token boot ns extra <&8
-  [[ $schema == AUDITv1 && $actual_token == "$token" && -z $extra &&
+  [[ ( $schema == AUDITv1 || $schema == AUDITSHARDv1 ) && $actual_token == "$token" && -z $extra &&
      $boot == "$(< /proc/sys/kernel/random/boot_id)" && $ns == "$(readlink /proc/self/ns/net)" ]] || exit 4
+  limit=$(audit_size_limit "$schema") || exit 4
+  (( $(wc -c < "$directory/closure.identity")<=limit )) || exit 4
   read -r kind original extra <&8
   [[ $kind == MANIFEST && $original == "$manifest" && -z $extra ]] || exit 4
-  declare -A expected=() found=() groups=() sockets=() flow_ports=()
-  decoded=$(printf '%s' "$manifest" | base64 --decode) || exit 4
-  while IFS=$'\t' read -r key endpoint port ip tun direction rate profile extra; do
-    [[ $key =~ ^u0[01]-(ul|dl)$ && ! ${expected[$key]+yes} ]] || exit 4
-    case $key in u00-ul) fixed=5201;; u00-dl) fixed=5203;; u01-ul) fixed=5202;; u01-dl) fixed=5204;; esac
-    [[ $port == "$fixed" && $direction == "${key##*-}" && $rate == 4000 &&
-       $profile == audio-1mbps-embb-bidir10s-v2 && -z $extra ]] || exit 4
-    printf -v hexport '%04X' "$port"; flow_ports[$hexport]=1
-    expected[$key]=1
-  done <<< "$decoded"
-  (( ${#expected[@]}>=1 && ${#expected[@]}<=4 )) || exit 4
+  validate_audit_manifest "$manifest" || exit 4
+  [[ $schema == "$audit_schema" ]] || exit 4
+  declare -A found=() groups=() sockets=() flow_ports=()
+  for port in "${!audit_flow_ports[@]}"; do printf -v hexport '%04X' "$port"; flow_ports[$hexport]=1; done
   owners=0
   while read -r kind first second third extra <&8; do
     case $kind in
       OWNER) [[ $first =~ ^[1-9][0-9]*$ && $second =~ ^[1-9][0-9]*$ && -z $third && -z $extra ]] || exit 4
         ((owners+=1)); [[ ! -e /proc/$first/stat ]] || exit 4;;
-      CHILD) [[ ${expected[$first]+yes} && ! ${found[$first]+yes} && $second =~ ^[1-9][0-9]*$ &&
+      CHILD) [[ ${audit_expected[$first]+yes} && ! ${found[$first]+yes} && $second =~ ^[1-9][0-9]*$ &&
           $third =~ ^[1-9][0-9]*$ && -z $extra && ! ${groups[$second]+yes} ]] || exit 4
         found[$first]=1;groups[$second]=1; [[ ! -e /proc/$second/stat ]] || exit 4;;
       SOCKET) [[ $first =~ ^[1-9][0-9]*$ && -z $second && -z $third && -z $extra && ! ${sockets[$first]+yes} ]] || exit 4
@@ -540,7 +769,7 @@ if [[ $role == status ]]; then
       *) exit 4;;
     esac
   done
-  (( owners==1 && ${#found[@]}==${#expected[@]} )) || exit 4
+  (( owners==1 && ${#found[@]}==${#audit_expected[@]} )) || exit 4
   for path in /proc/[0-9]*/stat; do
     IFS= read -r value < "$path" 2>/dev/null || { [[ ! -e $path ]] && continue; exit 4; }
     tail=${value##*) };read -ra fields <<< "$tail"
@@ -731,6 +960,7 @@ mkdir "$directory" || exit 6
 printf '%s\n' "$manifest" > "$directory/manifest"
 [[ $role != client ]] || mkdir "$directory/client"
 declare -a keys=() pids=() starts=() endpoints=() ports=() ips=() tuns=() directions=() rates=()
+listener_ports=
 printf '%s %s\n' "$$" "$(start_time "$$")" > "$directory/owner"
 cleanup() {
   trap - EXIT TERM INT
@@ -777,9 +1007,13 @@ while IFS=$'\t' read -r key endpoint port ip tun direction rate profile extra; d
   keys+=("$key"); endpoints+=("$endpoint"); ports+=("$port"); ips+=("$ip")
   tuns+=("$tun"); directions+=("$direction"); rates+=("$rate")
   durations+=("$duration")
+  printf -v hexport '%04X' "$port"
+  listener_ports+="${listener_ports:+,}$hexport"
 done < <(printf '%s' "$manifest" | base64 --decode)
 (( ${#keys[@]} >= 1 && ${#keys[@]} <= 100 )) || exit 7
-if [[ ${durations[0]} == 10 ]]; then printf 'v2\n' > "$directory/audit-v2"; fi
+ if [[ ${durations[0]} == 10 || ${durations[0]} == 17 ]]; then
+  printf 'v2\n' > "$directory/audit-v2"
+fi
 printf '%s\n' "${keys[@]}" > "$directory/keys"
 : > "$directory/children"
 [[ $role != client || $epoch == 0 ]] || exit 8
@@ -821,11 +1055,32 @@ started=$(date +%s.%N)
 # Read/check and command execution are not atomic with supervisor death.
 if [[ $role == client ]]; then owner_live || exit 4; fi
 "$@" > "$directory/$key.json" 2> "$directory/$key.err"; status=$?; finished=$(date +%s.%N); printf "%s %s %s\n" "$started" "$finished" "$status" > "$directory/$key.meta"'
+listener_snapshot() {
+  local require_all=$1
+  awk -v ports="$listener_ports" -v require_all="$require_all" '
+    BEGIN {
+      count=split(ports, values, ",")
+      for (i=1; i<=count; i++) wanted[values[i]]=1
+    }
+    $4 == "0A" {
+      split($2, address, ":")
+      port=address[length(address)]
+      if (port in wanted) seen[port]=1
+    }
+    END {
+      if (require_all) {
+        for (port in wanted) if (!(port in seen)) exit 1
+        exit 0
+      }
+      for (port in seen) exit 0
+      exit 1
+    }
+  ' /proc/net/tcp
+}
+if [[ $role == server ]] && listener_snapshot 0; then exit 9; fi
 for index in "${!keys[@]}"; do
   key=${keys[$index]}; port=${ports[$index]}; endpoint=${endpoints[$index]}
   if [[ $role == server ]]; then
-    hexport=$(printf '%04X' "$port")
-    if awk -v p=":$hexport" '$2 ~ p"$" && $4=="0A" {found=1} END {exit !found}' /proc/net/tcp; then exit 9; fi
     command=(iperf3 -s -1 -B "$endpoint" -p "$port" -J)
   else
     command=(iperf3 -c "$endpoint" -p "$port" -u -b "$((${rates[$index]} * 1000))" -l 1200 -t "${durations[$index]}" -B "${ips[$index]}" --bind-dev "${tuns[$index]}" -J --get-server-output)
@@ -837,12 +1092,8 @@ for index in "${!keys[@]}"; do
 done
 if [[ $role == server ]]; then
   for ((attempt=0;attempt<50;attempt++)); do
-    ready=1
-    for port in "${ports[@]}"; do
-      hexport=$(printf '%04X' "$port")
-      awk -v p=":$hexport" '$2 ~ p"$" && $4=="0A" {found=1} END {exit !found}' /proc/net/tcp || ready=0
-    done
-    (( ready == 0 )) || break
+    listener_snapshot 1 && { ready=1; break; }
+    ready=0
     sleep 0.1
   done
   (( ready == 1 )) || exit 10
@@ -879,8 +1130,40 @@ _PINNED_PROFILE_GUARD = '''  duration=5
     case "$key:$direction:$port" in u00-ul:ul:5201|u00-dl:dl:5203|u01-ul:ul:5202|u01-dl:dl:5204) ;; *) exit 7;; esac
     duration=10
   fi'''
-_SHARD_PROFILE_GUARD = '''  [[ $profile == round-500-bidir10s-v1 && -z $extra ]] || exit 7
-  duration=10'''
+_PINNED_SHARD_AUDIT_PROFILE = 'elif [[ $profile == round-500-bidir17s-v3 ]]; then'
+_SHARD_AUDIT_PROFILE = 'elif [[ $profile == round-500-bidir18s-v4 ]]; then'
+_PINNED_AUDIT_MARKER = 'if [[ ${durations[0]} == 10 || ${durations[0]} == 17 ]]; then'
+_SHARD_AUDIT_MARKER = 'if [[ ${durations[0]} == 10 || ${durations[0]} == 18 ]]; then'
+_PINNED_SERVER_READINESS = 'for ((attempt=0;attempt<50;attempt++)); do\n    listener_snapshot 1'
+_SHARD_SERVER_READINESS = f'for ((attempt=0;attempt<{SHARD_SERVER_READINESS_ATTEMPTS};attempt++)); do\n    listener_snapshot 1'
+_PINNED_CANCEL_READY_GATE = '[[ -f $directory/ready && -f $directory/children && -f $directory/keys ]] || exit 4'
+_SHARD_CANCEL_COMPLETE_GATE = '[[ -f $directory/children && -f $directory/keys ]] || exit 4'
+_PINNED_AUDIT_FILES = 'for name in manifest owner children keys ready; do'
+_SHARD_AUDIT_FILES = 'for name in manifest owner children keys; do'
+_SHARD_PROFILE_GUARD = '''  [[ $profile == round-500-bidir18s-v4 && -z $extra ]] || exit 7
+  duration=18'''
+_CLIENT_LAUNCH_POINT = '''  owner_live || exit 4
+fi
+started=$(date +%s.%N)'''
+_CHILD_TIMEOUT = 'setsid timeout --signal=TERM --kill-after=2 30 bash -c'
+SHARD_CLIENT_CHILD_TIMEOUT_SECONDS = 40
+SHARD_SERVER_CHILD_TIMEOUT_SECONDS = 48
+_SHARD_CHILD_TIMEOUT = f'''child_timeout={SHARD_CLIENT_CHILD_TIMEOUT_SECONDS}
+  [[ $role != server ]] || child_timeout={SHARD_SERVER_CHILD_TIMEOUT_SECONDS}
+  setsid timeout --signal=TERM --kill-after=2 "$child_timeout" bash -c'''
+_SHARD_CLIENT_LAUNCH = '''  owner_live || exit 4
+  # Fixed code derives a bounded slot from the already validated flow key.
+  # Ten UE pairs occupy slots 0..19; larger shards reuse those slots rather
+  # than accepting a caller-controlled delay or extending the launch window.
+  ue_index=${key:2:1}
+  direction_slot=0; [[ ${key##*-} != dl ]] || direction_slot=1
+  launch_slot=$((ue_index * 2 + direction_slot))
+  printf -v launch_delay '0.%03d' "$((launch_slot * __INTERVAL_MS__))"
+  sleep "$launch_delay"
+  [[ ! -e $directory/cancelling && ! -e $directory/closed && $SECONDS -lt 25 ]] || exit 4
+  owner_live || exit 4
+fi
+started=$(date +%s.%N)'''.replace('__INTERVAL_MS__', str(SHARD_LAUNCH_INTERVAL_MS))
 
 
 def _fixed_worker_variant(*replacements):
@@ -895,9 +1178,23 @@ def _fixed_worker_variant(*replacements):
 
 FREE_RAN_WORKER_SCRIPT = _fixed_worker_variant((_LEGACY_TUN_CHECK, '^ueTun[0-9]+$'))
 SHARD_WORKER_SCRIPT = _fixed_worker_variant((_PINNED_PORT_GUARD, _SHARD_PORT_GUARD),
-                                            (_PINNED_PROFILE_GUARD, _SHARD_PROFILE_GUARD))
+    (_PINNED_PROFILE_GUARD, _SHARD_PROFILE_GUARD),
+    (_PINNED_SHARD_AUDIT_PROFILE, _SHARD_AUDIT_PROFILE),
+    (_PINNED_AUDIT_MARKER, _SHARD_AUDIT_MARKER),
+    (_PINNED_SERVER_READINESS, _SHARD_SERVER_READINESS),
+    (_PINNED_CANCEL_READY_GATE, _SHARD_CANCEL_COMPLETE_GATE),
+    (_PINNED_AUDIT_FILES, _SHARD_AUDIT_FILES),
+    (_CLIENT_LAUNCH_POINT, _SHARD_CLIENT_LAUNCH),
+    (_CHILD_TIMEOUT, _SHARD_CHILD_TIMEOUT))
 FREE_RAN_SHARD_WORKER_SCRIPT = _fixed_worker_variant((_PINNED_PORT_GUARD, _SHARD_PORT_GUARD),
-    (_PINNED_PROFILE_GUARD, _SHARD_PROFILE_GUARD), (_LEGACY_TUN_CHECK, '^ueTun[0-9]+$'))
+    (_PINNED_PROFILE_GUARD, _SHARD_PROFILE_GUARD), (_LEGACY_TUN_CHECK, '^ueTun[0-9]+$'),
+    (_PINNED_SHARD_AUDIT_PROFILE, _SHARD_AUDIT_PROFILE),
+    (_PINNED_AUDIT_MARKER, _SHARD_AUDIT_MARKER),
+    (_PINNED_SERVER_READINESS, _SHARD_SERVER_READINESS),
+    (_PINNED_CANCEL_READY_GATE, _SHARD_CANCEL_COMPLETE_GATE),
+    (_PINNED_AUDIT_FILES, _SHARD_AUDIT_FILES),
+    (_CLIENT_LAUNCH_POINT, _SHARD_CLIENT_LAUNCH),
+    (_CHILD_TIMEOUT, _SHARD_CHILD_TIMEOUT))
 
 
 def worker_command(role, token, jobs=(), *, epoch=0, profile=LEGACY_PROFILE):
@@ -906,13 +1203,13 @@ def worker_command(role, token, jobs=(), *, epoch=0, profile=LEGACY_PROFILE):
     if v2:
         from backend.onprem.scenarios.commissioning_traffic import validate_jobs
         validate_jobs(jobs,partial=True)
-    elif any(j.duration != (10 if profile == SHARD_PROFILE else 5) for j in jobs):
+    elif any(j.duration != (SHARD_DURATION_SECONDS if profile == SHARD_PROFILE else 5) for j in jobs):
         raise PolicyBlocked('Worker duration does not match profile')
     _text(token, r'[a-f0-9]{32}', 'worker token')
     if role not in ('server', 'client', 'ready', 'client_ready', 'release', 'cancel', 'status') or type(epoch) is not int or epoch < 0:
         raise PolicyBlocked('Invalid worker mode or schedule')
-    if role=='status' and (not v2 or not jobs or epoch!=0):
-        raise PolicyBlocked('Readonly status requires exact v2 manifest')
+    if role=='status' and (profile not in (COMMISSIONING_PROFILE, SHARD_PROFILE) or not jobs or epoch!=0):
+        raise PolicyBlocked('Readonly status requires an exact retained-audit manifest')
     if role in ('server', 'client', 'client_ready', 'release') and (not jobs or len(jobs) > 100):
         raise PolicyBlocked('Empty or oversized worker group')
     families = {('free-ran-ue' if re.fullmatch(r'ueTun[0-9]+', j.tun) else 'ueransim') for j in jobs}
@@ -921,11 +1218,16 @@ def worker_command(role, token, jobs=(), *, epoch=0, profile=LEGACY_PROFILE):
     script = ((FREE_RAN_SHARD_WORKER_SCRIPT if families == {'free-ran-ue'} else SHARD_WORKER_SCRIPT)
               if profile == SHARD_PROFILE else
               (FREE_RAN_WORKER_SCRIPT if families == {'free-ran-ue'} else WORKER_SCRIPT))
-    suffix='\t'+profile if profile != LEGACY_PROFILE else ''
-    manifest = ''.join(f'{j.key}\t{j.endpoint}\t{j.port}\t{j.ue_ip}\t{j.tun}\t{j.direction}\t{j.offered_kbps}{suffix}\n'
-                       for j in jobs)
+    manifest = worker_manifest(jobs, profile=profile)
     return ['bash', '-c', script, 'cityverse-batch', role, token, str(epoch),
             base64.b64encode(manifest.encode()).decode()]
+
+
+def worker_manifest(jobs, *, profile=LEGACY_PROFILE):
+    """Return the exact immutable TSV bytes supplied to a worker."""
+    suffix = '\t' + profile if profile != LEGACY_PROFILE else ''
+    return ''.join(f'{j.key}\t{j.endpoint}\t{j.port}\t{j.ue_ip}\t{j.tun}\t{j.direction}\t{j.offered_kbps}{suffix}\n'
+                   for j in jobs)
 
 
 def parse_worker_output(output, expected_keys):
@@ -958,7 +1260,8 @@ class BatchTraffic:
     reconnects must fail. No default unfenced transport or opt-in exists.
     """
     def __init__(self, *, execute, fence, native_guard, failure_reporter=None, diagnostic_reporter=None, clock=time.time, sleep=time.sleep,
-                 monotonic=time.monotonic, cancelled=lambda: False, cleanup_observer=None, operation_observer=None):
+                 monotonic=time.monotonic, cancelled=lambda: False, cleanup_observer=None, operation_observer=None,
+                 release_barrier=None):
         if not all(callable(v) for v in (execute, fence, native_guard, clock, sleep, monotonic, cancelled)):
             raise PolicyBlocked('Explicit batch ownership guards are mandatory')
         self.execute, self.fence, self.native_guard = execute, fence, native_guard
@@ -966,6 +1269,9 @@ class BatchTraffic:
         self.diagnostic_reporter = diagnostic_reporter
         self.clock, self.sleep = clock, sleep
         self.monotonic, self.cancelled = monotonic, cancelled
+        if release_barrier is not None and not callable(release_barrier):
+            raise PolicyBlocked('Invalid common release barrier')
+        self.release_barrier = release_barrier
         if cleanup_observer is not None and not callable(cleanup_observer):
             raise PolicyBlocked('Invalid cleanup lifecycle observer')
         self.cleanup_observer = cleanup_observer
@@ -988,7 +1294,17 @@ class BatchTraffic:
             for identity, future in futures:
                 try:
                     future.result()
-                except Exception:
+                except Exception as exc:
+                    # Recovery failures need a bounded reason for operators;
+                    # never log a subprocess command, response body or token.
+                    reason = str(exc)
+                    if (type(exc).__name__ not in {"RoundRuntimeBlocked", "BatchBlocked", "PolicyBlocked"}
+                            or re.fullmatch(r"[A-Za-z0-9 ._:-]{1,120}", reason) is None):
+                        reason = "redacted"
+                    logging.getLogger(__name__).warning(
+                        "Batch exact-owner cancel failed pod=%s type=%s reason=%s reasonSha256=%s",
+                        identity[0], type(exc).__name__, reason,
+                        hashlib.sha256(str(exc).encode()).hexdigest())
                     errors.append(identity)
         return errors
 
@@ -1039,13 +1355,41 @@ class BatchTraffic:
             if not math.isfinite(now) or now < 0 or self.monotonic() > deadline:
                 raise BatchBlocked('batch.window_unverified','Clock catch-up clock or deadline invalid')
 
-    def recover(self, bindings, *, token, profile=LEGACY_PROFILE):
+    def recover(self, bindings, *, token, profile=LEGACY_PROFILE, jobs=None):
         """Cancel a caller-journaled token after restart; never create workers.
 
         Requires the same external ownership and Pod-UID fenced transport.
         A pre-ready orphan without complete child identities fails closed.
+        Shard recovery requires the exact durable job manifest: rebuilding it
+        with legacy defaults changes ports and can target the wrong identities.
         """
-        jobs = build_jobs(bindings)
+        if jobs is None:
+            if profile == SHARD_PROFILE:
+                raise PolicyBlocked('Shard recovery requires exact durable job manifest')
+            jobs = build_jobs(bindings, profile=profile)
+        else:
+            try:
+                jobs = tuple(job if isinstance(job, BatchJob) else BatchJob(**job) for job in jobs)
+            except (TypeError, ValueError, KeyError) as exc:
+                raise PolicyBlocked('Invalid durable batch job manifest') from exc
+            if not jobs:
+                raise PolicyBlocked('Invalid durable batch job manifest')
+            rates = {}
+            for job in jobs:
+                previous = rates.setdefault(job.supi, job.offered_kbps)
+                if previous != job.offered_kbps:
+                    raise PolicyBlocked('Durable batch job rates changed')
+            if set(rates) != {row.get('supi') for row in bindings}:
+                raise PolicyBlocked('Durable batch job population changed')
+            shard_index = 0
+            if profile == SHARD_PROFILE:
+                minimum_port = min(job.port for job in jobs)
+                shard_index = (minimum_port - 5200) // 100
+            expected = build_jobs(
+                bindings, aggregate_kbps=sum(rates.values()), offered_by_supi=rates,
+                profile=profile, shard_index=shard_index)
+            if jobs != expected:
+                raise PolicyBlocked('Durable batch job manifest changed')
         _text(token, r'[a-f0-9]{32}', 'durable recovery token')
         identities = {(j.ue_pod, j.ue_uid) for j in jobs} | {(j.receiver_pod, j.receiver_uid) for j in jobs}
         if self._cancel_all(identities, token, profile=profile):
@@ -1086,7 +1430,30 @@ class BatchTraffic:
                             raise BatchBlocked('batch.receiver_readiness_failed', 'Readiness cancelled or expired')
                         if state == 'READY':
                             pending.remove(identity)
-                        elif state != 'PENDING' or workers[identity].done():
+                        elif workers[identity].done():
+                            # A worker that finishes before publishing readiness
+                            # cannot succeed. Harvest its already-complete result
+                            # only to retain a bounded local error category; never
+                            # persist remote output or exception text.
+                            try:
+                                self._worker_output(
+                                    workers[identity], identity,
+                                    'client' if role == 'client_ready' else 'server',
+                                    {j.key for j in groups[identity]}, deadline)
+                            except Exception as worker_exc:
+                                exc = BatchBlocked(
+                                    'batch.receiver_readiness_failed',
+                                    'Worker failed before readiness')
+                                diagnostic = getattr(worker_exc, 'worker_diagnostic', None)
+                                if isinstance(diagnostic, dict):
+                                    exc.worker_diagnostic = diagnostic
+                                transport = getattr(worker_exc, 'transport_diagnostic', None)
+                                if isinstance(transport, dict):
+                                    exc.transport_diagnostic = transport
+                                raise exc from worker_exc
+                            raise BatchBlocked('batch.receiver_readiness_failed',
+                                               'Worker exited before readiness')
+                        elif state != 'PENDING':
                             raise BatchBlocked('batch.receiver_readiness_failed', 'Worker failed before readiness')
                     if pending:
                         self.sleep(min(0.1, max(0, deadline-time.monotonic())))
@@ -1103,7 +1470,9 @@ class BatchTraffic:
             self._operation_used = True
         jobs = build_jobs(bindings, aggregate_kbps=aggregate_kbps, offered_by_supi=offered_by_supi,
                           profile=profile, shard_index=shard_index)
-        extra_duration=5 if profile in (COMMISSIONING_PROFILE, SHARD_PROFILE) else 0
+        measurement_duration = (SHARD_DURATION_SECONDS if profile == SHARD_PROFILE
+                                else 10 if profile == COMMISSIONING_PROFILE else 5)
+        extra_duration = measurement_duration - 5
         if extra_duration and not all(callable(value) for value in (self.diagnostic_reporter,self.failure_reporter)):
             raise PolicyBlocked('Commissioning requires explicit durable receipt and failure reporters')
         _text(token, r'[a-f0-9]{32}', 'durable worker token')
@@ -1178,18 +1547,28 @@ class BatchTraffic:
                     except BaseException: pass
             raise  # Never substitute a persistence failure for this exception.
 
-        transport_deadline = time.monotonic() + 38
-        # Earliest server child retains its original 30-second lifetime.
+        # A recorded 10-second 50-UE run kept the oldest receiver wrapper alive
+        # for 31.04 seconds. The 15-second profile therefore gets a fixed
+        # 44-second host admission bound and 52-second transport bound. These
+        # deadlines are created once and cannot be renewed by later evidence.
+        sharded = profile == SHARD_PROFILE
+        transport_timeout = 52 if sharded else 38
+        transport_deadline = time.monotonic() + transport_timeout
+        # The 18-second shard profile reserves 18 seconds for the bounded
+        # 10-second receiver and 8-second client readiness phases. It then
+        # retains enough of this fixed admission for common release, traffic,
+        # and child collection. No observation renews the cap.
         # Admission below derives release slack from a common epoch, actual
-        # 5/10-second duration and two-second tail, without extending this cap.
-        child_deadline = time.monotonic() + 30
+        # Profile duration and two-second tail, without extending this cap.
+        child_deadline = time.monotonic() + (SHARD_ADMISSION_TIMEOUT_SECONDS if sharded else 30)
         def run(identity, role, group=(), epoch=0, deadline=None):
             if self.fence() is not True:
                 raise PolicyBlocked('Batch ownership fence rejected operation')
             remaining = min(transport_deadline, deadline if deadline is not None else transport_deadline) - time.monotonic()
             if remaining <= 0:
                 raise BatchBlocked('batch.receiver_readiness_failed', 'Batch stage deadline expired')
-            return self.execute(*identity, worker_command(role, token, group, epoch=epoch,profile=profile), min(38, remaining))
+            return self.execute(*identity, worker_command(role, token, group, epoch=epoch,profile=profile),
+                                min(transport_timeout, remaining))
 
         operation('dispatch_possible')
         executor = ThreadPoolExecutor(max_workers=len(servers)+len(clients))
@@ -1256,22 +1635,32 @@ class BatchTraffic:
             server_futures = {identity: executor.submit(run, identity, 'server', group)
                               for identity, group in servers.items()}
             # Poll only owned readiness files, never connect to one-shot listeners.
-            deadline = min(time.monotonic() + 8, child_deadline - 15-extra_duration)
-            self._wait_ready(servers, server_futures, run, 'ready', deadline)
+            # Balanced shards reduce client workers to ten flows, but all shard
+            # receivers still share one N6 container. Give concurrent server
+            # listener startup its bounded ten seconds while preserving the
+            # client's separate bounded eight-second readiness phase.
+            server_readiness = receiver_readiness_seconds(servers, profile)
+            deadline = min(time.monotonic() + server_readiness,
+                           child_deadline - 15-extra_duration)
+            with spans.measure('receiver_readiness'):
+                self._wait_ready(servers, server_futures, run, 'ready', deadline)
             phase = 'client_measurement'
             client_futures = {identity: executor.submit(run, identity, 'client', group)
                               for identity, group in clients.items()}
             # Readiness is exact-token + manifest + live PID/start identities;
             # children do not start measurement until the separate release.
-            preparation_deadline = min(time.monotonic() + 8, child_deadline - 15-extra_duration)
-            self._wait_ready(clients, client_futures, run, 'client_ready', preparation_deadline)
+            preparation_deadline = min(time.monotonic() + readiness_seconds(clients),
+                                       child_deadline - 15-extra_duration)
+            with spans.measure('client_readiness'):
+                self._wait_ready(clients, client_futures, run, 'client_ready', preparation_deadline)
             mono_before = time.monotonic()
             scheduled_at = self.clock()
             mono_after = time.monotonic()
-            epoch, release_deadline = release_schedule(wall=scheduled_at,
+            schedule = self.release_barrier or release_schedule
+            epoch, release_deadline = schedule(wall=scheduled_at,
                 mono_before=mono_before, mono_after=mono_after,
                 child_deadline=child_deadline, transport_deadline=transport_deadline,
-                duration=5+extra_duration)
+                duration=measurement_duration)
             # Separate control executor: worker futures occupy their slots.
             with ThreadPoolExecutor(max_workers=len(clients)) as release_pool:
                 released = list(release_pool.map(
@@ -1310,7 +1699,10 @@ class BatchTraffic:
                 phase = 'evidence_reduce'
                 checkpoint()
                 with spans.measure('initial_reduce'):
-                    samples = reduce_evidence(jobs, records, now=self.clock(),profile=profile)
+                    samples = reduce_evidence(
+                        jobs, records, now=self.clock(), profile=profile,
+                        maximum_age=(SHARD_EVIDENCE_MAX_AGE_SECONDS
+                                     if profile == SHARD_PROFILE else 15))
         except Exception as exc:
             # Paired raw evidence is immutable before parallel cancellation;
             # earlier failures still record diagnostics before fallback cleanup.
@@ -1330,7 +1722,10 @@ class BatchTraffic:
         try:
             phase = 'final_freshness'
             checkpoint()
-            samples = reduce_evidence(jobs, records, now=self.clock(),profile=profile)
+            samples = reduce_evidence(
+                jobs, records, now=self.clock(), profile=profile,
+                maximum_age=(SHARD_POST_CLEANUP_MAX_AGE_SECONDS
+                             if profile == SHARD_PROFILE else 15))
         except Exception as exc:
             report_failure(exc)
             raise

@@ -479,6 +479,151 @@ class GenerationStore:
         with self.connect() as db:
             return self.decode(db.execute("SELECT g.*, w.last_established FROM generations g LEFT JOIN ue_reconciliation_watchdogs w ON w.generation_id=g.id ORDER BY g.id DESC LIMIT 1").fetchone())
 
+    def read_generation(self, generation):
+        """Read immutable allocation ownership for a historical generation."""
+        if type(generation) is not int or generation <= 0:
+            raise ValueError("A positive generation identity is required")
+        with self.connect() as db:
+            return self.decode(db.execute("SELECT * FROM generations WHERE id=?", (generation,)).fetchone())
+
+    def complete_gen11_terminal_zero_release(self, audit_envelope, *, now):
+        """Atomically preserve failed gen11 and append its exact zero successor."""
+        canonical = lambda value: json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                             allow_nan=False).encode()
+        digest = lambda value: hashlib.sha256(canonical(value)).hexdigest()
+        def recent(value):
+            try:
+                return -1 <= now - seconds(value) <= 15
+            except (TypeError, ValueError, OverflowError):
+                return False
+        expected_top = {"schema", "roundId", "roundSequence", "roundReleaseSha256",
+                        "generation", "historicalStatusSha256", "historicalRequested",
+                        "historicalExecutionOutcome", "coreZeroEnvelope", "nativeZeroEnvelope",
+                        "physicalPostEnvelope", "writerFence", "observedAt", "mutationAuthorized"}
+        if (not isinstance(audit_envelope, dict) or set(audit_envelope) != {"evidence", "sha256"}
+                or digest(audit_envelope.get("evidence")) != audit_envelope.get("sha256")):
+            raise EvidenceUnavailable("Gen11 terminal zero audit envelope is invalid")
+        audit = audit_envelope["evidence"]
+        if (not isinstance(audit, dict) or set(audit) != expected_top
+                or audit.get("schema") != "cityverse.gen11-zero-terminal-release/v1"
+                or audit.get("roundId") != "0f572103-06eb-4617-8ba4-ebf18e629d08"
+                or audit.get("roundSequence") != 304
+                or audit.get("roundReleaseSha256") != "1e39ece4870b2ba7aba168f21319dd68b9820f59268bfe687d889b75b173a9ab"
+                or audit.get("generation") != 11 or audit.get("historicalRequested") != 50
+                or audit.get("historicalExecutionOutcome") != "failed"
+                or audit.get("mutationAuthorized") is not False
+                or type(now) not in (int, float) or type(audit.get("observedAt")) not in (int, float)
+                or not math.isfinite(now) or not math.isfinite(audit["observedAt"])
+                or not 0 <= now - audit["observedAt"] <= 15):
+            raise EvidenceUnavailable("Gen11 terminal zero audit identity is invalid or stale")
+        def envelope(name, schema):
+            value = audit.get(name)
+            if (not isinstance(value, dict) or set(value) != {"evidence", "sha256"}
+                    or digest(value.get("evidence")) != value.get("sha256")
+                    or value["evidence"].get("schema") != schema
+                    or value["evidence"].get("roundId") != audit["roundId"]
+                    or value["evidence"].get("generation") != 11
+                    or value["evidence"].get("mutationAuthorized") is not False):
+                raise EvidenceUnavailable("Gen11 terminal zero source envelope is invalid")
+            return value["evidence"]
+        core = envelope("coreZeroEnvelope", "cityverse.zero-resident-native-readback/v1")
+        native = envelope("nativeZeroEnvelope", "cityverse.zero-resident-ran-upf-readback/v1")
+        physical = envelope("physicalPostEnvelope", "cityverse.wsl-zero-resident-post-retirement/v1")
+        core_sources = {"native": "direct-amf-oam-registered-ue-context",
+                        "smf": "direct-smf-oam-pinned-context-scope",
+                        "pcf": "direct-pcf-oam-pinned-am-sm-scope",
+                        "uePods": "pinned-kubernetes-namespace-pod-inventory"}
+        if set(core) != {"schema", "roundId", "generation", *core_sources, "mutationAuthorized"}:
+            raise EvidenceUnavailable("Gen11 terminal core zero proof is incomplete")
+        for source, expected_source in core_sources.items():
+            row = core.get(source, {})
+            if (set(row) != {"count", "complete", "source", "observedAt"}
+                    or row.get("count") != 0 or row.get("complete") is not True
+                    or row.get("source") != expected_source or not recent(row.get("observedAt"))):
+                raise EvidenceUnavailable("Gen11 terminal core zero proof is incomplete")
+        if (set(native) != {"schema", "roundId", "generation", "actionId", "token",
+                           "oldPodUid", "newPodUid", "gnb", "upf", "startedAt", "finishedAt",
+                           "observedAt", "mutationAuthorized"}
+                or native.get("actionId") != "0b7dd79f-d9a8-40e5-810a-29dc56f24ec2"
+                or not isinstance(native.get("token"), str) or not native["token"]):
+            raise EvidenceUnavailable("Gen11 terminal native zero ownership changed")
+        for kind in ("gnb", "upf"):
+            rows = native.get(kind)
+            if not isinstance(rows, dict) or set(rows) != set(SLICES):
+                raise EvidenceUnavailable("Gen11 terminal native zero proof is incomplete")
+            if any(set(row) != {"count", "complete", "source", "observedAt"}
+                   or row.get("count") != 0 or row.get("complete") is not True
+                   or row.get("source") != f"direct-{kind}-{'ue-context' if kind == 'gnb' else 'pfcp-session'}-{name}"
+                   or not recent(row.get("observedAt")) for name, row in rows.items()):
+                raise EvidenceUnavailable("Gen11 terminal native zero proof is incomplete")
+        required_absence = ("oldPodAbsent", "oldSandboxAbsent", "oldContainerAbsent",
+                            "oldPidNamespaceAbsent", "oldNetNamespaceAbsent", "oldCgroupAbsent",
+                            "oldSocketInodesAbsent", "namespaceScanComplete", "cgroupScanComplete",
+                            "socketScanComplete", "newReady", "newTokenAbsent")
+        physical_fields = {"schema", "beforeSha256", "roundId", "generation", "actionId",
+                           "token", "oldPodUid", "oldSandboxId", "oldContainerId",
+                           "oldPidNamespace", "oldNetNamespace", "oldPodAbsent",
+                           "oldSandboxAbsent", "oldContainerAbsent", "oldPidNamespaceAbsent",
+                           "oldNetNamespaceAbsent", "oldCgroupAbsent", "oldSocketInodesAbsent",
+                           "namespaceScanComplete", "cgroupScanComplete", "socketScanComplete",
+                           "newPodUid", "newOwnerUid", "newNode", "newImage", "newReady",
+                           "newRestartCount", "newTokenAbsent", "newWorkers", "newFlowSockets",
+                           "observedAt", "mutationAuthorized"}
+        if (set(physical) != physical_fields
+                or physical.get("actionId") != native.get("actionId")
+                or physical.get("token") != native.get("token")
+                or physical.get("oldPodUid") != "f3059c21-004d-4240-af0b-51e69a2396fc"
+                or physical.get("newPodUid") != "06020838-ca6f-46ef-885c-b77524279e19"
+                or any(physical.get(key) is not True for key in required_absence)
+                or any(type(stamp) not in (int, float) or not -1 <= now - stamp <= 15
+                       for stamp in physical.get("observedAt", {}).values())):
+            raise EvidenceUnavailable("Gen11 terminal physical absence proof is incomplete")
+        fence = audit.get("writerFence")
+        fence_fields = {"backendLifetimeLockHeld", "sqliteExclusiveLockHeld", "launcherAbsent",
+                        "uvicornAbsent", "portForwardsAbsent", "dbWritersAbsent",
+                        "checkedDatabasePaths", "nodeBootId", "startedAt", "finishedAt", "observedAt"}
+        if (not isinstance(fence, dict) or set(fence) != fence_fields
+                or any(fence.get(key) is not True for key in ("backendLifetimeLockHeld",
+                    "sqliteExclusiveLockHeld", "launcherAbsent", "uvicornAbsent",
+                    "portForwardsAbsent", "dbWritersAbsent"))
+                or not ({str(self.path.resolve()),
+                         "/home/kiki/.local/state/5gcityverse/onprem/ue-state.sqlite3"}
+                        & set(fence.get("checkedDatabasePaths", [])))
+                or any(type(fence.get(key)) not in (int, float) or not -1 <= now - fence[key] <= 15
+                       for key in ("startedAt", "finishedAt", "observedAt"))):
+            raise EvidenceUnavailable("Gen11 terminal writer fence is incomplete")
+        with self.connect() as db:
+            db.execute("BEGIN EXCLUSIVE")
+            db.execute("CREATE TABLE IF NOT EXISTS ue_terminal_zero_releases (generation_id INTEGER PRIMARY KEY, audit_sha TEXT NOT NULL, next_generation_id INTEGER NOT NULL UNIQUE, record TEXT NOT NULL)")
+            latest = db.execute("SELECT id,desired,allocation,created,status FROM generations ORDER BY id DESC LIMIT 1").fetchone()
+            if latest is None or latest[0] != 11:
+                raise EvidenceUnavailable("Gen11 is not the current generation")
+            status_sha = hashlib.sha256(latest[4].encode()).hexdigest()
+            status = json.loads(latest[4])
+            if (status_sha != audit.get("historicalStatusSha256")
+                    or json.loads(latest[1]) != {"embb": 50, "urllc": 0, "mmtc": 0, "v2x": 0}
+                    or status.get("generation") != 11 or status.get("status") != "failed"
+                    or status.get("requested") != 50
+                    or db.execute("SELECT 1 FROM ue_terminal_zero_releases WHERE generation_id=11").fetchone()):
+                raise EvidenceUnavailable("Historical gen11 failure changed or was already released")
+            zero = dict.fromkeys(SLICES, 0)
+            cursor = db.execute("INSERT INTO generations(desired,allocation,created,status) VALUES (?,?,?,?)",
+                                (json.dumps(zero), "[]", now, "{}"))
+            result = blank_status(cursor.lastrowid, zero)
+            db.execute("UPDATE generations SET status=? WHERE id=?",
+                       (json.dumps(result), cursor.lastrowid))
+            record = {"schema": "cityverse.gen11-terminal-zero-ledger/v1",
+                      "generation": 11, "historicalStatusSha256": status_sha,
+                      "auditSha256": audit_envelope["sha256"],
+                      "nextGeneration": cursor.lastrowid, "releasedAt": now}
+            db.execute("INSERT INTO ue_terminal_zero_releases VALUES (?,?,?,?)",
+                       (11, audit_envelope["sha256"], cursor.lastrowid,
+                        json.dumps(record, sort_keys=True, allow_nan=False)))
+            return {"released": True, "historicalGeneration": 11,
+                    "historicalStatusSha256": status_sha,
+                    "nextGeneration": cursor.lastrowid, "desired": zero,
+                    "auditSha256": audit_envelope["sha256"]}
+
     def exceptional_revision(self):
         """Read the exact latest durable status bytes for an operator CAS fence."""
         with self.connect() as db:
@@ -648,6 +793,398 @@ class GenerationStore:
             result = blank_status(cursor.lastrowid, counts)
             db.execute("UPDATE generations SET status=? WHERE id=?", (json.dumps(result), cursor.lastrowid))
             return self.decode(db.execute("SELECT * FROM generations WHERE id=?", (cursor.lastrowid,)).fetchone()), True
+
+    def request_round_owned_zero(self, *, expected_generation: int,
+                                 expected_status_sha256: str,
+                                 reservation_sha256: str):
+        """Atomically append one zero generation for an exact round reservation."""
+        valid_sha = lambda value: (type(value) is str and len(value) == 64
+                                   and all(char in "0123456789abcdef" for char in value))
+        if (expected_generation != 17
+                or not valid_sha(expected_status_sha256)
+                or not valid_sha(reservation_sha256)):
+            raise EvidenceUnavailable("Invalid round-owned zero CAS authority")
+        zero = dict.fromkeys(SLICES, 0)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS ue_round_owned_zero_releases "
+                       "(source_generation INTEGER PRIMARY KEY, status_sha TEXT NOT NULL, "
+                       "reservation_sha TEXT NOT NULL UNIQUE, next_generation INTEGER NOT NULL UNIQUE, "
+                       "record TEXT NOT NULL)")
+            receipt = db.execute(
+                "SELECT status_sha,reservation_sha,next_generation,record "
+                "FROM ue_round_owned_zero_releases WHERE source_generation=?",
+                (expected_generation,)).fetchone()
+            if receipt:
+                expected_record = {"schema": "cityverse.round-owned-zero-release/v1",
+                                   "sourceGeneration": expected_generation,
+                                   "sourceStatusSha256": expected_status_sha256,
+                                   "reservationSha256": reservation_sha256,
+                                   "nextGeneration": receipt[2]}
+                if (receipt[0] != expected_status_sha256 or receipt[1] != reservation_sha256):
+                    raise EvidenceUnavailable("Round-owned zero receipt authority changed")
+                try:
+                    recorded = json.loads(receipt[3])
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    recorded = None
+                latest_id = db.execute(
+                    "SELECT id FROM generations ORDER BY id DESC LIMIT 1").fetchone()
+                if recorded != expected_record or latest_id != (receipt[2],):
+                    raise EvidenceUnavailable("Round-owned zero receipt or successor changed")
+                current = self.decode(db.execute(
+                    "SELECT * FROM generations WHERE id=?", (receipt[2],)).fetchone())
+                if current is None or current["desired"] != zero:
+                    raise EvidenceUnavailable("Round-owned zero successor changed")
+                return current, False
+            self._assert_gen263_migration(db)
+            self._assert_host_release(db, require_fresh=False)
+            latest = db.execute(
+                "SELECT id,status FROM generations ORDER BY id DESC LIMIT 1").fetchone()
+            if (latest is None or latest[0] != expected_generation
+                    or hashlib.sha256(latest[1].encode()).hexdigest() != expected_status_sha256):
+                raise EvidenceUnavailable("Round-owned zero generation or status changed")
+            cursor = db.execute(
+                "INSERT INTO generations(desired,allocation,created,status) VALUES (?,?,?,?)",
+                (json.dumps(zero), "[]", time.time(), "{}"))
+            result = blank_status(cursor.lastrowid, zero)
+            db.execute("UPDATE generations SET status=? WHERE id=?",
+                       (json.dumps(result), cursor.lastrowid))
+            record = {"schema": "cityverse.round-owned-zero-release/v1",
+                      "sourceGeneration": expected_generation,
+                      "sourceStatusSha256": expected_status_sha256,
+                      "reservationSha256": reservation_sha256,
+                      "nextGeneration": cursor.lastrowid}
+            db.execute("INSERT INTO ue_round_owned_zero_releases VALUES (?,?,?,?,?)",
+                       (expected_generation, expected_status_sha256, reservation_sha256,
+                        cursor.lastrowid, json.dumps(record, sort_keys=True)))
+            return self.decode(db.execute(
+                "SELECT * FROM generations WHERE id=?", (cursor.lastrowid,)).fetchone()), True
+
+    def request_gen27_post_timeout_zero(self, *, expected_status_sha256: str,
+                                        recovery_sha256: str, zero_proof: dict[str, Any],
+                                        now: float | None = None):
+        """Append one zero generation after exact gen27 timeout-release proof.
+
+        This is a ledger-only CAS.  The caller must collect the proof after the
+        ordinary generation cleanup has completed; this method never performs
+        Kubernetes or core-network mutation.
+        """
+        valid_sha = lambda value: (type(value) is str and len(value) == 64
+                                   and all(char in "0123456789abcdef" for char in value))
+        if not valid_sha(expected_status_sha256) or not valid_sha(recovery_sha256):
+            raise EvidenceUnavailable("Invalid gen27 recovery CAS authority")
+        now = time.time() if now is None else now
+        if type(now) not in (int, float) or not math.isfinite(now):
+            raise EvidenceUnavailable("Invalid gen27 recovery clock")
+        if not isinstance(zero_proof, dict) or set(zero_proof) != {
+                "schema", "sourceGeneration", "sourceStatusSha256", "observedAt",
+                "cleanup", "ownership", "nativeZero", "trafficAbsence"}:
+            raise EvidenceUnavailable("Gen27 native-zero proof schema changed")
+        if (zero_proof.get("schema") != "cityverse.gen27-post-timeout-zero/v1"
+                or zero_proof.get("sourceGeneration") != 27
+                or zero_proof.get("sourceStatusSha256") != expected_status_sha256):
+            raise EvidenceUnavailable("Gen27 native-zero proof authority changed")
+        try:
+            observed = seconds(zero_proof["observedAt"])
+        except (TypeError, ValueError, OverflowError):
+            raise EvidenceUnavailable("Gen27 native-zero proof time is invalid") from None
+        if observed > now + 1 or now - observed > 15:
+            raise EvidenceUnavailable("Gen27 native-zero proof is stale")
+        cleanup = zero_proof.get("cleanup")
+        if (not isinstance(cleanup, dict) or set(cleanup) != {
+                "generation", "observedAbsentAfterTimeout", "source"}
+                or cleanup.get("generation") != 27
+                or cleanup.get("observedAbsentAfterTimeout") is not True
+                or cleanup.get("source") != "durable-timeout-status-plus-kubernetes-absence"):
+            raise EvidenceUnavailable("Gen27 owned cleanup proof is incomplete")
+        ownership = zero_proof.get("ownership")
+        if (not isinstance(ownership, dict) or set(ownership) != {
+                "namespace", "namespaceUid", "selector", "inventoryComplete",
+                "ownedPods", "foreignPodsTouched"}
+                or not isinstance(ownership.get("namespace"), str) or not ownership["namespace"]
+                or not isinstance(ownership.get("namespaceUid"), str) or not ownership["namespaceUid"]
+                or ownership.get("selector") != "cityverse.io/generation=27"
+                or ownership.get("inventoryComplete") is not True
+                or ownership.get("ownedPods") != []
+                or ownership.get("foreignPodsTouched") is not False):
+            raise EvidenceUnavailable("Gen27 ownership absence proof is incomplete")
+        native = zero_proof.get("nativeZero")
+        native_sources = {"ue", "amf", "smf", "upf"}
+        if not isinstance(native, dict) or set(native) != native_sources:
+            raise EvidenceUnavailable("Gen27 native-zero source set is incomplete")
+        for name in native_sources:
+            source = native.get(name)
+            required = {"source", "observedAt", "complete", "count"}
+            if name == "smf":
+                required.add("inventoryComplete")
+            if name == "upf":
+                required.add("epochIdentities")
+            try:
+                source_time = seconds(source.get("observedAt")) if isinstance(source, dict) else 0
+            except (TypeError, ValueError, OverflowError):
+                source_time = 0
+            if (not isinstance(source, dict) or set(source) != required
+                    or not isinstance(source.get("source"), str) or not source["source"]
+                    or source.get("complete") is not True or source.get("count") != 0
+                    or source_time > now + 1 or now - source_time > 15):
+                raise EvidenceUnavailable("Gen27 native-zero source proof is incomplete")
+            if name == "smf" and source.get("inventoryComplete") is not True:
+                raise EvidenceUnavailable("Gen27 SMF zero inventory is incomplete")
+            if (name == "upf" and (not isinstance(source.get("epochIdentities"), dict)
+                    or set(source["epochIdentities"]) != set(SLICES)
+                    or any(value in (None, "", {}) for value in source["epochIdentities"].values()))):
+                raise EvidenceUnavailable("Gen27 UPF epoch proof is incomplete")
+        traffic = zero_proof.get("trafficAbsence")
+        if (not isinstance(traffic, dict) or set(traffic) != {
+                "source", "observedAt", "inventoryComplete", "generation",
+                "ownedPods", "ownedWorkers"}
+                or traffic.get("source") != "kubernetes-owned-generation-inventory/v1"
+                or traffic.get("inventoryComplete") is not True
+                or traffic.get("generation") != 27
+                or traffic.get("ownedPods") != [] or traffic.get("ownedWorkers") != []):
+            raise EvidenceUnavailable("Gen27 traffic absence proof is incomplete")
+        try:
+            traffic_time = seconds(traffic.get("observedAt"))
+        except (TypeError, ValueError, OverflowError):
+            traffic_time = 0
+        if traffic_time > now + 1 or now - traffic_time > 15:
+            raise EvidenceUnavailable("Gen27 traffic absence proof is stale")
+        proof_sha256 = hashlib.sha256(json.dumps(
+            zero_proof, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+        zero = dict.fromkeys(SLICES, 0)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS ue_gen27_post_timeout_zero "
+                       "(source_generation INTEGER PRIMARY KEY, status_sha TEXT NOT NULL, "
+                       "recovery_sha TEXT NOT NULL UNIQUE, proof_sha TEXT NOT NULL, "
+                       "next_generation INTEGER NOT NULL UNIQUE, record TEXT NOT NULL)")
+            receipt = db.execute(
+                "SELECT status_sha,recovery_sha,proof_sha,next_generation,record "
+                "FROM ue_gen27_post_timeout_zero WHERE source_generation=27").fetchone()
+            if receipt:
+                expected_record = {"schema": "cityverse.gen27-post-timeout-zero-receipt/v1",
+                                   "sourceGeneration": 27,
+                                   "sourceStatusSha256": expected_status_sha256,
+                                   "recoverySha256": recovery_sha256,
+                                   "zeroProofSha256": proof_sha256,
+                                   "nextGeneration": receipt[3]}
+                try:
+                    recorded = json.loads(receipt[4])
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    recorded = None
+                latest = db.execute("SELECT id FROM generations ORDER BY id DESC LIMIT 1").fetchone()
+                if (receipt[:3] != (expected_status_sha256, recovery_sha256, proof_sha256)
+                        or recorded != expected_record or latest != (receipt[3],)):
+                    raise EvidenceUnavailable("Gen27 recovery receipt or successor changed")
+                current = self.decode(db.execute(
+                    "SELECT * FROM generations WHERE id=?", (receipt[3],)).fetchone())
+                if current is None or current["desired"] != zero:
+                    raise EvidenceUnavailable("Gen27 zero successor changed")
+                return current, False
+            self._assert_gen263_migration(db)
+            self._assert_host_release(db, require_fresh=False)
+            latest = db.execute(
+                "SELECT id,desired,created,status FROM generations ORDER BY id DESC LIMIT 1").fetchone()
+            if (latest is None or latest[0] != 27
+                    or hashlib.sha256(latest[3].encode()).hexdigest() != expected_status_sha256):
+                raise EvidenceUnavailable("Gen27 generation or status changed")
+            try:
+                desired, status = json.loads(latest[1]), json.loads(latest[3])
+            except (TypeError, ValueError, json.JSONDecodeError):
+                raise EvidenceUnavailable("Gen27 durable state is malformed") from None
+            timeout_error = "Reconciliation timed out; graceful UE shutdown requested; release remains independently verified"
+            if (set(desired) != set(SLICES) or sum(desired.values()) != 50
+                    or any(type(value) is not int or value < 0 for value in desired.values())
+                    or status.get("generation") != 27 or status.get("status") not in {"failed", "degraded"}
+                    or status.get("requested") != 50 or status.get("pduEstablished") != 0
+                    or status.get("trafficVerified") != 0
+                    or timeout_error not in status.get("errors", [])
+                    or observed < latest[2]):
+                raise EvidenceUnavailable("Gen27 is not the exact post-timeout failed fleet")
+            cursor = db.execute(
+                "INSERT INTO generations(desired,allocation,created,status) VALUES (?,?,?,?)",
+                (json.dumps(zero), "[]", now, "{}"))
+            result = blank_status(cursor.lastrowid, zero)
+            db.execute("UPDATE generations SET status=? WHERE id=?",
+                       (json.dumps(result), cursor.lastrowid))
+            record = {"schema": "cityverse.gen27-post-timeout-zero-receipt/v1",
+                      "sourceGeneration": 27,
+                      "sourceStatusSha256": expected_status_sha256,
+                      "recoverySha256": recovery_sha256,
+                      "zeroProofSha256": proof_sha256,
+                      "nextGeneration": cursor.lastrowid}
+            db.execute("INSERT INTO ue_gen27_post_timeout_zero VALUES (?,?,?,?,?,?)",
+                       (27, expected_status_sha256, recovery_sha256, proof_sha256,
+                        cursor.lastrowid, json.dumps(record, sort_keys=True)))
+            return self.decode(db.execute(
+                "SELECT * FROM generations WHERE id=?", (cursor.lastrowid,)).fetchone()), True
+
+    def request_gen30_post_timeout_zero(self, *, expected_status_sha256: str,
+                                        recovery_sha256: str, zero_proof: dict[str, Any],
+                                        now: float | None = None):
+        """Append one zero generation after exact gen30 timeout-release proof.
+
+        This is a ledger-only CAS.  The caller must collect the proof after the
+        ordinary generation cleanup has completed; this method never performs
+        Kubernetes or core-network mutation.
+        """
+        valid_sha = lambda value: (type(value) is str and len(value) == 64
+                                   and all(char in "0123456789abcdef" for char in value))
+        if not valid_sha(expected_status_sha256) or not valid_sha(recovery_sha256):
+            raise EvidenceUnavailable("Invalid gen30 recovery CAS authority")
+        now = time.time() if now is None else now
+        if type(now) not in (int, float) or not math.isfinite(now):
+            raise EvidenceUnavailable("Invalid gen30 recovery clock")
+        if not isinstance(zero_proof, dict) or set(zero_proof) != {
+                "schema", "sourceGeneration", "sourceStatusSha256", "observedAt",
+                "cleanup", "ownership", "nativeZero", "trafficAbsence"}:
+            raise EvidenceUnavailable("Gen30 native-zero proof schema changed")
+        if (zero_proof.get("schema") != "cityverse.gen30-post-timeout-zero/v1"
+                or zero_proof.get("sourceGeneration") != 30
+                or zero_proof.get("sourceStatusSha256") != expected_status_sha256):
+            raise EvidenceUnavailable("Gen30 native-zero proof authority changed")
+        try:
+            observed = seconds(zero_proof["observedAt"])
+        except (TypeError, ValueError, OverflowError):
+            raise EvidenceUnavailable("Gen30 native-zero proof time is invalid") from None
+        if observed > now + 1 or now - observed > 15:
+            raise EvidenceUnavailable("Gen30 native-zero proof is stale")
+        cleanup = zero_proof.get("cleanup")
+        if (not isinstance(cleanup, dict) or set(cleanup) != {
+                "generation", "observedAbsentAfterTimeout", "source"}
+                or cleanup.get("generation") != 30
+                or cleanup.get("observedAbsentAfterTimeout") is not True
+                or cleanup.get("source") != "durable-timeout-status-plus-kubernetes-absence"):
+            raise EvidenceUnavailable("Gen30 owned cleanup proof is incomplete")
+        ownership = zero_proof.get("ownership")
+        if (not isinstance(ownership, dict) or set(ownership) != {
+                "namespace", "namespaceUid", "selector", "inventoryComplete",
+                "ownedPods", "foreignPodsTouched"}
+                or not isinstance(ownership.get("namespace"), str) or not ownership["namespace"]
+                or not isinstance(ownership.get("namespaceUid"), str) or not ownership["namespaceUid"]
+                or ownership.get("selector") != "cityverse.io/generation=30"
+                or ownership.get("inventoryComplete") is not True
+                or ownership.get("ownedPods") != []
+                or ownership.get("foreignPodsTouched") is not False):
+            raise EvidenceUnavailable("Gen30 ownership absence proof is incomplete")
+        native = zero_proof.get("nativeZero")
+        native_sources = {"ue", "amf", "smf", "upf"}
+        if not isinstance(native, dict) or set(native) != native_sources:
+            raise EvidenceUnavailable("Gen30 native-zero source set is incomplete")
+        for name in native_sources:
+            source = native.get(name)
+            required = {"source", "observedAt", "complete", "count"}
+            if name == "smf":
+                required.add("inventoryComplete")
+            if name == "upf":
+                required.add("epochIdentities")
+            try:
+                source_time = seconds(source.get("observedAt")) if isinstance(source, dict) else 0
+            except (TypeError, ValueError, OverflowError):
+                source_time = 0
+            if (not isinstance(source, dict) or set(source) != required
+                    or not isinstance(source.get("source"), str) or not source["source"]
+                    or source.get("complete") is not True or source.get("count") != 0
+                    or source_time > now + 1 or now - source_time > 15):
+                raise EvidenceUnavailable("Gen30 native-zero source proof is incomplete")
+            if name == "smf" and source.get("inventoryComplete") is not True:
+                raise EvidenceUnavailable("Gen30 SMF zero inventory is incomplete")
+            if (name == "upf" and (not isinstance(source.get("epochIdentities"), dict)
+                    or set(source["epochIdentities"]) != set(SLICES)
+                    or any(value in (None, "", {}) for value in source["epochIdentities"].values()))):
+                raise EvidenceUnavailable("Gen30 UPF epoch proof is incomplete")
+        traffic = zero_proof.get("trafficAbsence")
+        if (not isinstance(traffic, dict) or set(traffic) != {
+                "source", "observedAt", "inventoryComplete", "generation",
+                "ownedPods", "ownedWorkers", "roundId", "sequence",
+                "snapshotSha256", "tokens"}
+                or traffic.get("source") != "authoritative-round-cleanup-ledger/v1"
+                or traffic.get("inventoryComplete") is not True
+                or traffic.get("generation") != 30
+                or traffic.get("ownedPods") != [] or traffic.get("ownedWorkers") != []
+                or not isinstance(traffic.get("roundId"), str) or not traffic["roundId"]
+                or type(traffic.get("sequence")) is not int or traffic["sequence"] <= 0
+                or not valid_sha(traffic.get("snapshotSha256"))
+                or not isinstance(traffic.get("tokens"), list) or not traffic["tokens"]
+                or any(not isinstance(token, str) or not token for token in traffic["tokens"])
+                or traffic["tokens"] != sorted(set(traffic["tokens"]))):
+            raise EvidenceUnavailable("Gen30 traffic absence proof is incomplete")
+        try:
+            traffic_time = seconds(traffic.get("observedAt"))
+        except (TypeError, ValueError, OverflowError):
+            traffic_time = 0
+        if traffic_time > now + 1 or now - traffic_time > 15:
+            raise EvidenceUnavailable("Gen30 traffic absence proof is stale")
+        proof_sha256 = hashlib.sha256(json.dumps(
+            zero_proof, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+        zero = dict.fromkeys(SLICES, 0)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE IF NOT EXISTS ue_gen30_post_timeout_zero "
+                       "(source_generation INTEGER PRIMARY KEY, status_sha TEXT NOT NULL, "
+                       "recovery_sha TEXT NOT NULL UNIQUE, proof_sha TEXT NOT NULL, "
+                       "next_generation INTEGER NOT NULL UNIQUE, record TEXT NOT NULL)")
+            receipt = db.execute(
+                "SELECT status_sha,recovery_sha,proof_sha,next_generation,record "
+                "FROM ue_gen30_post_timeout_zero WHERE source_generation=30").fetchone()
+            if receipt:
+                expected_record = {"schema": "cityverse.gen30-post-timeout-zero-receipt/v1",
+                                   "sourceGeneration": 30,
+                                   "sourceStatusSha256": expected_status_sha256,
+                                   "recoverySha256": recovery_sha256,
+                                   "zeroProofSha256": proof_sha256,
+                                   "nextGeneration": receipt[3]}
+                try:
+                    recorded = json.loads(receipt[4])
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    recorded = None
+                latest = db.execute("SELECT id FROM generations ORDER BY id DESC LIMIT 1").fetchone()
+                if (receipt[:3] != (expected_status_sha256, recovery_sha256, proof_sha256)
+                        or recorded != expected_record or latest != (receipt[3],)):
+                    raise EvidenceUnavailable("Gen30 recovery receipt or successor changed")
+                current = self.decode(db.execute(
+                    "SELECT * FROM generations WHERE id=?", (receipt[3],)).fetchone())
+                if current is None or current["desired"] != zero:
+                    raise EvidenceUnavailable("Gen30 zero successor changed")
+                return current, False
+            self._assert_gen263_migration(db)
+            self._assert_host_release(db, require_fresh=False)
+            latest = db.execute(
+                "SELECT id,desired,created,status FROM generations ORDER BY id DESC LIMIT 1").fetchone()
+            if (latest is None or latest[0] != 30
+                    or hashlib.sha256(latest[3].encode()).hexdigest() != expected_status_sha256):
+                raise EvidenceUnavailable("Gen30 generation or status changed")
+            try:
+                desired, status = json.loads(latest[1]), json.loads(latest[3])
+            except (TypeError, ValueError, json.JSONDecodeError):
+                raise EvidenceUnavailable("Gen30 durable state is malformed") from None
+            timeout_error = "Reconciliation timed out; graceful UE shutdown requested; release remains independently verified"
+            if (set(desired) != set(SLICES) or sum(desired.values()) != 100
+                    or any(type(value) is not int or value < 0 for value in desired.values())
+                    or status.get("generation") != 30 or status.get("status") not in {"failed", "degraded"}
+                    or status.get("requested") != 100 or status.get("registered") != 0
+                    or status.get("pduEstablished") != 0 or status.get("trafficVerified") != 0
+                    or status.get("perUe") != []
+                    or timeout_error not in status.get("errors", [])
+                    or observed < latest[2]):
+                raise EvidenceUnavailable("Gen30 is not the exact post-timeout failed fleet")
+            cursor = db.execute(
+                "INSERT INTO generations(desired,allocation,created,status) VALUES (?,?,?,?)",
+                (json.dumps(zero), "[]", now, "{}"))
+            result = blank_status(cursor.lastrowid, zero)
+            db.execute("UPDATE generations SET status=? WHERE id=?",
+                       (json.dumps(result), cursor.lastrowid))
+            record = {"schema": "cityverse.gen30-post-timeout-zero-receipt/v1",
+                      "sourceGeneration": 30,
+                      "sourceStatusSha256": expected_status_sha256,
+                      "recoverySha256": recovery_sha256,
+                      "zeroProofSha256": proof_sha256,
+                      "nextGeneration": cursor.lastrowid}
+            db.execute("INSERT INTO ue_gen30_post_timeout_zero VALUES (?,?,?,?,?,?)",
+                       (30, expected_status_sha256, recovery_sha256, proof_sha256,
+                        cursor.lastrowid, json.dumps(record, sort_keys=True)))
+            return self.decode(db.execute(
+                "SELECT * FROM generations WHERE id=?", (cursor.lastrowid,)).fetchone()), True
 
     def save(self, result):
         with self.connect() as db:
@@ -945,10 +1482,17 @@ class UEController:
         self._process_lock = handle
         try:
             self.store.assert_no_active_exceptional()
-            current = self.store.current()
-            if current:
-                self.store.save(self.status())
-            self._needs_recovery = False
+            # A durable offline retirement intent must prevent even the
+            # acquire-time status rewrite. The controller's OS lock is already
+            # held, but reconciliation and save remain quarantined until a
+            # trusted startup gate decides whether this process may run.
+            guard = getattr(self, "startup_quarantine_check", None)
+            self._startup_quarantined = bool(guard()) if guard is not None else False
+            if not self._startup_quarantined:
+                current = self.store.current()
+                if current:
+                    self.store.save(self.status())
+                self._needs_recovery = False
         except Exception:
             self.release()
             raise
@@ -958,8 +1502,14 @@ class UEController:
             self._process_lock.close()
             self._process_lock = None
 
+    def _assert_startup_not_quarantined(self):
+        guard = getattr(self, "startup_quarantine_check", None)
+        if getattr(self, "_startup_quarantined", False) or (guard is not None and guard()):
+            raise EvidenceUnavailable("Durable UE retirement quarantine blocks controller mutation")
+
     async def request(self, counts):
         async with self._lock:
+            self._assert_startup_not_quarantined()
             blocker = self.mutation_blocker(counts)
             if blocker:
                 # All callers, including internal round/runtime adapters, must
@@ -997,6 +1547,22 @@ class UEController:
                 self.store._assert_host_release(db, require_fresh=True)
             return None
         rows = status.get("perUe", [])
+        if not any(counts.values()) and status.get("status") == "registering" and not recovery:
+            # Stopping a partially registered fleet is an explicit stop intent,
+            # not proof that its Pods or native sessions have disappeared.
+            # The ordinary retirement driver still verifies their release.
+            try:
+                observed = datetime.fromisoformat(status["observedAt"].replace("Z", "+00:00")).timestamp()
+            except (KeyError, TypeError, ValueError, AttributeError):
+                observed = float("-inf")
+            expected = {(row["supi"], row["slice"]) for row in current.get("allocation", [])}
+            actual = {(row.get("supi"), row.get("slice")) for row in rows}
+            if (status.get("generation") == current.get("generation") and not status.get("errors")
+                    and 0 <= time.time() - observed < 5
+                    and len(rows) == len(actual) == len(expected) == sum(current["desired"].values())
+                    and actual == expected
+                    and all(row.get("generation") == current["generation"] for row in rows)):
+                return None
         if (status.get("generation") != current.get("generation")
                 or status.get("status") not in {"established", "stopped"}
                 or status.get("errors")
@@ -1006,6 +1572,7 @@ class UEController:
 
     async def reconcile(self):
         async with self._lock:
+            self._assert_startup_not_quarantined()
             self.store.assert_no_active_exceptional()
             self._needs_recovery = False
             current = self.store.current()

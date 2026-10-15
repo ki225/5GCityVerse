@@ -34,7 +34,7 @@ def test_startup_defaults_and_explicit_operator_configuration():
     gate = calibration_from_environment({'CITYVERSE_ONPREM_COMMISSIONING_ENABLED': 'true',
                                          'CITYVERSE_ONPREM_CANDIDATE_MAX_UES': '5'})
     assert gate == CalibrationAdmission(True, 5)
-    assert gate.capabilities()['verifiedMaxUes'] == 1
+    assert gate.capabilities()['verifiedMaxUes'] == 0
 
 
 def test_coordinator_admits_only_explicit_candidate_without_promoting_verification(tmp_path):
@@ -53,7 +53,7 @@ def test_coordinator_admits_only_explicit_candidate_without_promoting_verificati
         accepted = await worker.start(request(5))
         await worker.wait()
         assert accepted['allocation']['total'] == 5
-        assert accepted['capabilities']['verifiedMaxUes'] == 1
+        assert accepted['capabilities']['verifiedMaxUes'] == 0
         assert accepted['capabilities']['candidateMaxUes'] == 5
         assert worker.resources.requests == []
     asyncio.run(run())
@@ -75,7 +75,7 @@ def test_coordinator_accepts_500_only_in_explicit_none_strategy_commissioning(tm
         await worker.wait()
         assert accepted['allocation']['total'] == 500
         assert accepted['capabilities']['admissionMaxUes'] == 500
-        assert accepted['capabilities']['verifiedMaxUes'] == 1
+        assert accepted['capabilities']['verifiedMaxUes'] == 0
         assert worker.resources.requests == []
 
     asyncio.run(run())
@@ -97,7 +97,8 @@ def test_default_does_not_raise_verified_or_admission_capacity():
     gate = CalibrationAdmission()
     assert gate.capabilities() == {
         "applicationMaxUes": 500,
-        "verifiedMaxUes": 1, "commissioningEnabled": False, "candidateMaxUes": None,
+        "verifiedMaxUes": 1, "verifiedMaxUesScope": "scenario-offered-load-v1",
+        "commissioningEnabled": False, "candidateMaxUes": None,
         "admissionMaxUes": 1, "commissioningProfile": None, "commissioningLabel": None,
         "staticPolicy": False, "aiPolicy": False,
     }
@@ -113,7 +114,7 @@ def test_explicit_operator_candidates_never_promote_verified_capacity(candidate)
     receipt = admit(gate, candidate)
     assert receipt["capacityStatus"] == "unverified_commissioning"
     assert receipt["nativeEvidenceRequired"] is True
-    assert receipt["verifiedMaxUes"] == gate.capabilities()["verifiedMaxUes"] == 1
+    assert receipt["verifiedMaxUes"] == gate.capabilities()["verifiedMaxUes"] == 0
     assert receipt["admissionMaxUes"] == candidate
     assert gate.capabilities()["commissioningLabel"] == "Unverified commissioning"
     with pytest.raises(CalibrationBlocked):
@@ -121,7 +122,7 @@ def test_explicit_operator_candidates_never_promote_verified_capacity(candidate)
     # Mutating the serialized receipt is not operator configuration.
     receipt["verifiedMaxUes"] = 50
     receipt["admissionMaxUes"] = 1000
-    assert gate.capabilities()["verifiedMaxUes"] == 1
+    assert gate.capabilities()["verifiedMaxUes"] == 0
     assert gate.capabilities()["admissionMaxUes"] == candidate
 
 

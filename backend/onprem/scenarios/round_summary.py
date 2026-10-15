@@ -98,9 +98,12 @@ def project_round_summary(snapshot):
         "stage", "executionOutcome", "cleanupStatus", "strategy"), {
         "allocation": lambda value: _object(value, ("baselineUes", "total"), {
             "events": lambda events: _object(events, ("concert", "typhoon", "accident", "medical", "iot_surge"))}),
+        "requestedSliceUes": lambda value: _object(value, ("embb", "urllc", "v2x", "mmtc")),
+        "trafficCounts": lambda value: _object(value, ("scope", "requested", "selected", "registered",
+            "pduEstablished", "connectivityVerified", "observedTransmitting", "measurementScope", "observedAt")),
         "counts": _counts,
-        "capabilities": lambda value: _object(value, ("start", "staticPolicy", "aiPolicy", "reason", "applicationMaxUes", "verifiedMaxUes",
-            "candidateMaxUes", "admissionMaxUes", "commissioningEnabled", "commissioningProfile", "commissioningLabel")),
+        "capabilities": lambda value: _object(value, ("start", "staticPolicy", "aiPolicy", "reason", "applicationMaxUes", "verifiedMaxUes", "verifiedMaxUesScope",
+            "candidateMaxUes", "admissionMaxUes", "commissioningEnabled", "commissioningProfile", "commissioningLabel", "capacityStatus")),
         "perUe": lambda rows: _list(rows, _identity),
         "measurements": lambda rows: _list(rows, _measurement),
         "actions": lambda rows: _list(rows, _action),

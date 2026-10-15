@@ -24,7 +24,7 @@ STRATEGIES = ('none', 'static', 'ai')
 BINDING = ('scenario', 'supi', 'sessionId', 'podUid', 'ueIp', 'tun', 'upf')
 RELEASE = ('trafficStopped', 'policiesAbsent', 'rulesRestored', 'uesReleased', 'podsAbsent')
 DIAGNOSTIC_ACTIONS = {'execution_failure', 'traffic_failure'}
-NONPOLICY_ACTIONS = {'ue_allocation', 'ue_stop', 'traffic_window', 'no_additional_policy', 'zero_workload'} | DIAGNOSTIC_ACTIONS
+NONPOLICY_ACTIONS = {'ue_allocation', 'ue_stop', 'traffic_window', 'traffic_aggregate', 'no_additional_policy', 'zero_workload'} | DIAGNOSTIC_ACTIONS
 POLICY_ACTION = 'application_policy'
 
 
@@ -58,6 +58,16 @@ def released(snapshot):
     return (snapshot.get('stage') == 'completed' and snapshot.get('cleanupStatus') == 'verified'
             and isinstance(snapshot.get('releaseProof'), dict)
             and all(snapshot['releaseProof'].get(key) is True for key in RELEASE))
+
+
+def round_resources_released(snapshot):
+    """The coordinator can release round policies while retaining its UE fleet."""
+    proof = snapshot.get('releaseProof') or {}
+    return released(snapshot) or (snapshot.get('stage') == 'completed'
+        and snapshot.get('cleanupStatus') == 'verified'
+        and proof.get('scope') in {'round-resources-only', 'pre-established-round-resources-only'}
+        and all(proof.get(key) is True for key in (
+            'trafficStopped', 'policiesAbsent', 'rulesRestored', 'ueLeaseReleased', 'fleetPreserved')))
 
 
 def preflight_errors(snapshot, now, *, initial=True):
@@ -107,6 +117,40 @@ def native_errors(snapshot, case, now):
     return errors
 
 
+def shard_aggregate_errors(actions, total):
+    """Check publication shape before the calibration-specific native audit."""
+    aggregates = [a for a in actions if isinstance(a, dict) and a.get('kind') == 'traffic_aggregate']
+    if total != 100 and not aggregates:
+        return []
+    if (total != 100 or len(aggregates) != 2
+            or any(not isinstance(a.get('stage'), str) for a in aggregates)
+            or {a['stage'] for a in aggregates} != {'measuring_baseline', 'measuring_result'}):
+        return ['Missing or unexpected baseline/result shard aggregates']
+    windows = [a for a in actions if isinstance(a, dict) and a.get('kind') == 'traffic_window']
+    errors, used_ids = [], []
+    for aggregate in aggregates:
+        ids = aggregate.get('shardActionIds')
+        stage = aggregate['stage']
+        stage_windows = [w for w in windows if w.get('stage') == stage]
+        if (not isinstance(ids, list) or not 2 <= len(ids) <= 10
+                or any(not isinstance(identifier, str) or not identifier for identifier in ids)
+                or len(stage_windows) != len(ids) or [w.get('id') for w in stage_windows] != ids
+                or [w.get('shardIndex') for w in stage_windows] != list(range(len(ids)))
+                or any(w.get('shardCount') != len(ids) or w.get('mode') != 'batch'
+                       or w.get('accepted') is not True or w.get('installed') is not True
+                       or w.get('effectVerified') is not True or w.get('cleanupVerified') is not True
+                       for w in stage_windows)
+                or aggregate.get('accepted') is not True or aggregate.get('effectVerified') is not True
+                or aggregate.get('cleanupVerified') is not True
+                or type(aggregate.get('flowCount')) is not int or aggregate['flowCount'] != 2 * total):
+            errors.append('Incomplete or altered ' + stage + ' shard aggregate')
+        else:
+            used_ids.extend(ids)
+    if len(used_ids) != len(set(used_ids)) or len(used_ids) != len(windows):
+        errors.append('Duplicate or unaggregated shard action')
+    return errors
+
+
 def result_errors(snapshot, case, now):
     errors = native_errors(snapshot, case, now)
     if errors: return errors
@@ -133,6 +177,7 @@ def result_errors(snapshot, case, now):
         errors.append('Unknown audit action kind; policy absence cannot be established')
     if any(isinstance(action, dict) and action.get('kind') in DIAGNOSTIC_ACTIONS for action in actions):
         errors.append('Execution failure diagnostic recorded; not a passed result')
+    errors.extend(shard_aggregate_errors(actions, case['total']))
     policies = [action for action in actions if isinstance(action, dict) and action.get('kind') == POLICY_ACTION]
     if case['strategy'] == 'none':
         if policies: errors.append('No-additional-policy trial executed a policy')

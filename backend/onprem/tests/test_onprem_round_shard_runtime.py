@@ -1,4 +1,4 @@
-"""Coordinator-to-ledger tests for the >50 UE shard publication path."""
+"""Coordinator-to-ledger tests for the 50+ UE shard publication path."""
 import asyncio
 from copy import deepcopy
 import math
@@ -59,16 +59,17 @@ class ShardProvider:
         self.calls = 0
 
     async def sample_shards(self, snapshot, reserve_shard, **_kwargs):
-        shard_count = math.ceil(len(self.rows) / 50)
+        shard_size = 10 if len(self.rows) == 50 else 50
+        shard_count = math.ceil(len(self.rows) / shard_size)
         workload = {"profileId": "commissioning-500-v1", "durationSeconds": 10}
         all_jobs, all_reports, receipts = [], [], []
         finished, started = time.time() - .25, time.time() - 9.25
         for shard_index in range(shard_count):
-            chunk = self.rows[shard_index * 50:(shard_index + 1) * 50]
+            chunk = self.rows[shard_index * shard_size:(shard_index + 1) * shard_size]
             pairs = [(row, direction) for row in chunk for direction in ("ul", "dl")]
             jobs = [job(row, direction, len(all_jobs) + offset)
                     for offset, (row, direction) in enumerate(pairs)]
-            token = f"{shard_index + 1:032x}"
+            token = f"{self.calls + 1:032x}"
             reserve_shard(token, chunk, jobs, {row["supi"]: 400 for row in chunk},
                           len(chunk) * 400, workload=workload,
                           shard_index=shard_index, shard_count=shard_count)
@@ -87,7 +88,8 @@ class ShardProvider:
             all_reports.extend(report(owner, item, started, finished)
                                for owner, item in zip((row for row, _ in pairs), jobs))
             all_jobs.extend(jobs)
-        actions = [row for row in self.ledger.current()["actions"] if row.get("kind") == "traffic_window"]
+        actions = [row for row in self.ledger.current()["actions"]
+                   if row.get("kind") == "traffic_window"][-shard_count:]
         return {"shardActionIds": [row["id"] for row in actions], "shardReceipts": receipts,
                 "aggregate": {"effectiveStartedAt": started, "effectiveFinishedAt": finished,
                               "flowCount": len(all_jobs), "source": "native-iperf3-receiver"},
@@ -119,19 +121,35 @@ def worker(tmp_path, count, *, fail=False):
     return coordinator, provider
 
 
-@pytest.mark.parametrize("count", [100, 500])
-def test_runtime_shards_publish_complete_atomic_measurement(count, tmp_path):
+@pytest.mark.parametrize("count,expected_shards", [(50, 5), (100, 2), (500, 10)])
+def test_runtime_shards_publish_complete_atomic_measurement(count, expected_shards, tmp_path):
     coordinator, provider = worker(tmp_path, count)
     cursor = asyncio.run(coordinator._measure("measuring_baseline"))
     snapshot = coordinator.ledger.current()
     windows = [row for row in snapshot["actions"] if row.get("kind") == "traffic_window"]
     aggregate = [row for row in snapshot["actions"] if row.get("kind") == "traffic_aggregate"]
-    assert provider.calls == count // 50
-    assert len(windows) == count // 50 and len(aggregate) == 1
+    assert provider.calls == expected_shards
+    assert len(windows) == expected_shards and len(aggregate) == 1
     assert all(row["accepted"] is row["cleanupVerified"] is True for row in windows)
     assert aggregate[0]["flowCount"] == count * 2
     assert len(snapshot["measurements"]) == count
     assert cursor["controlOnly"] is True
+
+
+def test_repeated_result_windows_publish_only_latest_complete_shards(tmp_path):
+    coordinator, provider = worker(tmp_path, 100)
+    asyncio.run(coordinator._measure("measuring_baseline"))
+    asyncio.run(coordinator._measure("measuring_result"))
+    cursor = asyncio.run(coordinator._measure("measuring_result"))
+    snapshot = coordinator.ledger.current()
+    result_aggregates = [a for a in snapshot["actions"]
+                         if a.get("kind") == "traffic_aggregate"
+                         and a.get("stage") == "measuring_result"]
+    assert len(result_aggregates) == 2
+    assert result_aggregates[0]["shardActionIds"] != result_aggregates[1]["shardActionIds"]
+    published = coordinator.ledger.publish_batch_results(cursor)
+    assert published["stage"] == "results_ready"
+    assert coordinator.ledger.current()["executionOutcome"] == "passed"
 
 
 def test_partial_shard_failure_never_publishes_and_cleanup_is_quarantined(tmp_path):

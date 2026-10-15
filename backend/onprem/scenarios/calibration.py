@@ -5,7 +5,6 @@ An admitted candidate is an experiment, not evidence of verified capacity. This
 module performs no automatic promotion and starts no workers or UE workloads.
 """
 from dataclasses import dataclass
-from typing import ClassVar
 
 from backend.onprem.scenarios.workload_plan import PROFILE_ID
 from backend.onprem.scenarios.rounds import MAX_ROUND_UES
@@ -38,7 +37,11 @@ class CalibrationAdmission:
 
     enabled: bool = False
     candidate_max_ues: int | None = None
-    verified_max_ues: ClassVar[int] = 1
+
+    @property
+    def verified_max_ues(self):
+        # A commissioning candidate is unverified until its live receipts pass.
+        return 0 if self.enabled else 1
 
     def __post_init__(self):
         if type(self.enabled) is not bool:
@@ -53,6 +56,7 @@ class CalibrationAdmission:
         return {
             "applicationMaxUes": MAX_ROUND_UES,
             "verifiedMaxUes": self.verified_max_ues,
+            "verifiedMaxUesScope": "scenario-offered-load-v1",
             "commissioningEnabled": self.enabled,
             "candidateMaxUes": self.candidate_max_ues,
             "admissionMaxUes": self.candidate_max_ues if self.enabled else self.verified_max_ues,

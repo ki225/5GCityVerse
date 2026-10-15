@@ -12,14 +12,14 @@ function observation(generation = 1): OnpremUeStatus {
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs() })
 
 describe('on-prem UE controls', () => {
-  it('retains the aggregate 0–500 input contract', () => {
+  it('enforces the aggregate 0–100 input contract and preserves zero as stop', () => {
     expect(parseUeCounts({ embb: '0', urllc: '0', mmtc: '0', v2x: '0' })).toEqual({ embb: 0, urllc: 0, mmtc: 0, v2x: 0 })
     expect(parseUeCounts({ embb: '50', urllc: '0', mmtc: '0', v2x: '0' })?.embb).toBe(50)
     expect(parseUeCounts({ embb: '13', urllc: '13', mmtc: '12', v2x: '12' })?.mmtc).toBe(12)
-    expect(parseUeCounts({ embb: '125', urllc: '125', mmtc: '125', v2x: '125' })).toEqual({ embb: 125, urllc: 125, mmtc: 125, v2x: 125 })
-    expect(parseUeCounts({ embb: '500', urllc: '1', mmtc: '0', v2x: '0' })).toBeNull()
+    expect(parseUeCounts({ embb: '25', urllc: '25', mmtc: '25', v2x: '25' })).toEqual({ embb: 25, urllc: 25, mmtc: 25, v2x: 25 })
+    expect(parseUeCounts({ embb: '100', urllc: '1', mmtc: '0', v2x: '0' })).toBeNull()
   })
-  it.each(['', '-1', '1.5', '1001', 'NaN', '1e3'])('rejects invalid slice input %s', (embb) => {
+  it.each(['', '-1', '1.5', '101', '1001', 'NaN', '1e3'])('rejects invalid slice input %s', (embb) => {
     expect(parseUeCounts({ embb, urllc: '0', mmtc: '0', v2x: '0' })).toBeNull()
   })
   it('ignores superseded generations and older evidence within a generation', () => {

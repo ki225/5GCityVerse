@@ -56,12 +56,32 @@ def _windows(snapshot):
             if a.get("kind") == "traffic_window" and a.get("mode") == "batch"]
 
 
+def _candidate_100_shards(snapshot):
+    """Return the exact partition for any 100-UE Pod topology."""
+    rows = snapshot.get("perUe", [])
+    if len(rows) != 100:
+        return None
+    from backend.onprem.scenarios.shard_plan import shard_supis
+    try:
+        return shard_supis(rows)
+    except (ValueError, AttributeError) as exc:
+        raise WorkloadContractError(str(exc)) from None
+
+
+def _expected_shard_count(snapshot, population):
+    if population == 100:
+        return len(_candidate_100_shards(snapshot))
+    return min(10, (population + 9) // 10)
+
+
 def plan_for_stage(snapshot):
     """Freeze at baseline and demand exactly that plan at result measurement."""
     stage = snapshot.get("stage")
     if stage not in {"measuring_baseline", "measuring_result"}:
         raise WorkloadContractError("Workload planning requires a measurement stage")
     metadata = workload_metadata(snapshot["perUe"])
+    if len(metadata["perUe"]) == 100:
+        _candidate_100_shards(snapshot)
     windows = _windows(snapshot)
     if stage == "measuring_baseline":
         if windows:
@@ -82,7 +102,7 @@ def plan_for_stage(snapshot):
                            or not math.isfinite(aggregate[0][k]) for k in
                            ('effectiveStartedAt', 'effectiveFinishedAt'))
                     or aggregate[0]['effectiveFinishedAt'] - aggregate[0]['effectiveStartedAt'] < 8
-                    or len(windows) != (len(metadata['perUe']) + 49) // 50):
+                    or len(windows) != _expected_shard_count(snapshot, len(metadata['perUe']))):
                 raise WorkloadContractError('Incomplete baseline shard aggregation')
             ids = [row.get('supi') for window in windows for row in window.get('bindings', [])]
             if (len(ids) != len(set(ids)) or set(ids) != {row['supi'] for row in metadata['perUe']}
@@ -128,6 +148,10 @@ def validate_record_workload(record, snapshot, *, allow_legacy):
                 or type(record.get('aggregateKbps')) is not int
                 or record['aggregateKbps'] != sum(expected[supi] for supi in selected)):
             raise WorkloadContractError('Durable shard workload differs from round plan')
+        candidate = _candidate_100_shards(snapshot)
+        if candidate is not None and (count != len(candidate)
+                                      or frozenset(selected) != candidate[index]):
+            raise WorkloadContractError('Durable 100-UE shard pairing differs from candidate plan')
         for prior in _windows(snapshot):
             if 'workload' in prior and not _equal(prior['workload'], metadata):
                 raise WorkloadContractError('Round contains conflicting workload plans')

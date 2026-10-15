@@ -44,7 +44,8 @@ from backend.onprem.integrations.openai.openai_client import ALLOWED_MODEL, Open
 from backend.onprem.runtime.local_kubernetes import LocalKubernetesError, LocalKubernetesRuntime, ScenarioRuntimeError  # noqa: E402
 from backend.onprem.runtime.ue import GenerationStore, UEController, validate_counts, shards, EvidenceUnavailable  # noqa: E402
 from backend.onprem.runtime.kubeadm import configured_driver, TRAFFIC_IMAGE, validate_terminal_recovery_receipt  # noqa: E402
-from backend.onprem.scenarios.rounds import MAX_ROUND_UES, RoundConflict, RoundLedger, validate_round, maintenance_pending, maintenance_digest  # noqa: E402
+from backend.onprem.scenarios.rounds import MAX_ROUND_UES, RoundConflict, RoundUnavailable, RoundLedger, validate_scenario_request, ScenarioRequestError, RequestIdConflict, maintenance_pending, maintenance_digest  # noqa: E402
+from backend.onprem.scenarios.traffic_counts import with_traffic_counts  # noqa: E402
 from backend.onprem.policy.policy_safety import policy_inventory_clear, policy_quarantine_clear  # noqa: E402
 from backend.onprem.scenarios.round_runtime import NativeRoundCoordinator, NativeRoundResources, RoundRuntimeBlocked, native_receiver_pods  # noqa: E402
 from backend.onprem.policy.policy_traffic import IperfCapabilityTraffic  # noqa: E402
@@ -809,7 +810,25 @@ round_ledger = RoundLedger(Path(os.environ.get(
 # package is verified. Absence is explicit, never a simulated success path.
 round_coordinator = None
 application_admission_lock = asyncio.Lock()
-policy_quarantine_registry = PROJECT_ROOT / ".tmp" / "onprem-policy-quarantine.json"
+
+
+def policy_quarantine_registry_from_environment(environment):
+    """Resolve the trusted startup-only quarantine registry location."""
+    configured = environment.get("CITYVERSE_ONPREM_POLICY_QUARANTINE_REGISTRY")
+    if configured is None:
+        return PROJECT_ROOT / ".tmp" / "onprem-policy-quarantine.json"
+    registry = Path(configured)
+    parent = registry.parent
+    invalid_parent = (parent.is_symlink() or not parent.is_dir()
+                      or (os.name != "nt" and parent.stat().st_mode & 0o077 != 0))
+    if (not registry.is_absolute() or registry.is_symlink() or invalid_parent
+            or (registry.exists() and not registry.is_file())):
+        raise RoundRuntimeBlocked(
+            "Configured policy quarantine registry requires an absolute path in a private directory")
+    return registry
+
+
+policy_quarantine_registry = policy_quarantine_registry_from_environment(os.environ)
 application_shutting_down = False
 application_maintenance = False
 
@@ -869,8 +888,12 @@ def runtime_policy_clear():
     return inventory.is_absolute() and policy_inventory_clear(inventory)
 
 
+class CapacityStartupBlocked(RoundRuntimeBlocked):
+    """Stop backend startup when neither allowed capacity mode is configured."""
+
+
 async def configured_round_coordinator():
-    """Verified one-UE NONE or explicit unverified operator commissioning."""
+    """Start only receipt-verified AI100 or explicit unverified commissioning."""
     if not scenario_runtime_enabled():
         return None
     from backend.onprem.scenarios.calibration import calibration_from_environment
@@ -894,17 +917,41 @@ async def configured_round_coordinator():
     traffic = IperfCapabilityTraffic("kubectl", kubeconfig, driver.context, driver.namespace)
     from backend.onprem.policy.pcf_absence import PcfRoundAbsence
     resources = NativeRoundResources(ue_controller, traffic, policy_quiet=runtime_policy_clear,
-        pcf_absence=PcfRoundAbsence(driver, round_ledger.current), duration=5, concurrency=4)
+        pcf_absence=PcfRoundAbsence(driver, round_ledger.current,
+                                    release_reader=round_ledger.released_snapshot_matches,
+                                    generation_reader=ue_controller.store.read_generation),
+        duration=5, concurrency=4)
     resources.subset_leasing_enabled = True
     from backend.onprem.scenarios.round_batch import NativeRoundBatch
+    batch_enabled = os.environ.get("CITYVERSE_ONPREM_BATCH_TRAFFIC_ENABLED", "false").lower() == "true"
+    detached_enabled = os.environ.get("CITYVERSE_ONPREM_DETACHED_BATCH_ENABLED", "false").lower() == "true"
+    if detached_enabled and (os.environ.get("CITYVERSE_ONPREM_PROFILE") != "wsl-kubeadm"
+                             or not batch_enabled or not scenario_runtime_enabled()):
+        raise RoundRuntimeBlocked("Detached batch requires WSL scenario and batch modes")
     resources.batch = NativeRoundBatch(resources, round_ledger,
-        enabled=os.environ.get("CITYVERSE_ONPREM_BATCH_TRAFFIC_ENABLED", "false").lower() == "true")
+        enabled=batch_enabled, detached=detached_enabled)
     if calibration.enabled and not resources.batch.enabled:
         raise RoundRuntimeBlocked("Commissioning requires the fixed-profile native batch provider")
+    from backend.onprem.agents.startup import UnverifiedAiTrial, load_adaptive_startup
+    capacity_grant, capacity_grant_reader, adaptive_runtime = await asyncio.to_thread(
+        load_adaptive_startup, os.environ, driver, TRAFFIC_IMAGE, round_ledger)
+    ai_trial = type(capacity_grant) is UnverifiedAiTrial
+    if capacity_grant is None and not calibration.enabled:
+        raise CapacityStartupBlocked(
+            "Scenario backend requires a verified capacity grant, explicit AI trial, or unverified commissioning")
+    if capacity_grant is not None and calibration.enabled:
+        raise CapacityStartupBlocked("Verified AI startup and unverified commissioning cannot be combined")
+    if capacity_grant is not None and (not callable(capacity_grant_reader) or adaptive_runtime is None):
+        raise CapacityStartupBlocked("100-UE AI startup requires a complete adaptive runtime")
+    if adaptive_runtime is not None and not resources.batch.enabled:
+        raise RoundRuntimeBlocked("100-UE AI requires the fixed-profile native batch provider")
     coordinator = NativeRoundCoordinator(
-        round_ledger, resources, verified_max_ues=1, calibration=calibration,
-        group_ai_reason=("500-UE group AI unavailable: frozen oracle, gpt-5.5 planner, "
-                         "SMF SUPI actuator, native QER observer and commissioning proof "
+        round_ledger, resources,
+        verified_max_ues=0 if ai_trial or capacity_grant is None else capacity_grant.verified_max_ues,
+        capacity_grant=capacity_grant, capacity_grant_reader=capacity_grant_reader,
+        adaptive_runtime=adaptive_runtime, calibration=calibration,
+        group_ai_reason=("100-UE adaptive AI unavailable: complete capacity receipts, "
+                         "patched SMF QER actuator and native UPF readback "
                          "are not configured"))
     driver.terminal_authorizer = terminal_cleanup_authorizer(ue_controller, round_ledger,
         recovery_receipt=load_terminal_recovery_receipt(os.environ))
@@ -993,6 +1040,7 @@ async def scenario_round_current(_request: Request) -> JSONResponse:
     if view not in {"full", "summary"}:
         return json_error(400, "INVALID_SCENARIO_VIEW", "View must be full or summary")
     def response(snapshot):
+        snapshot = with_traffic_counts(snapshot)
         if view == "summary":
             from backend.onprem.scenarios.round_summary import project_round_summary
             snapshot = project_round_summary(snapshot)
@@ -1015,13 +1063,21 @@ async def scenario_round_current(_request: Request) -> JSONResponse:
 
 async def scenario_round_start(request: Request) -> JSONResponse:
     try:
-        body = validate_round(await request.json())
+        body = validate_scenario_request(await request.json())
+    except ScenarioRequestError as exc:
+        return json_error(400, exc.code, str(exc))
     except (ValueError, TypeError, UnicodeDecodeError) as exc:
         return json_error(400, "INVALID_SCENARIO_ALLOCATION", str(exc))
+    try:
+        replay = await asyncio.to_thread(round_ledger.replay_request, body)
+    except RequestIdConflict as exc:
+        return json_error(409, "REQUEST_ID_CONFLICT", str(exc))
+    if replay is not None:
+        return JSONResponse(with_traffic_counts(replay), status_code=202)
     if not await asyncio.to_thread(runtime_policy_clear):
         return json_error(409, "POLICY_OUTCOME_UNKNOWN", "Native policy ownership is unresolved; new rounds are blocked")
     if round_coordinator is None:
-        return json_error(503, "SCENARIO_CAPABILITY_UNAVAILABLE",
+        return json_error(503, "RUNTIME_UNAVAILABLE",
                           "Native scenario traffic/policy capability verification is incomplete")
     try:
         async with application_admission_lock:
@@ -1032,9 +1088,13 @@ async def scenario_round_start(request: Request) -> JSONResponse:
             if not await asyncio.to_thread(runtime_policy_clear):
                 return json_error(409, "POLICY_OUTCOME_UNKNOWN", "Native policy ownership is unresolved")
             snapshot = await round_coordinator.start(body)
+    except RequestIdConflict as exc:
+        return json_error(409, "REQUEST_ID_CONFLICT", str(exc))
+    except (RoundRuntimeBlocked, RoundUnavailable) as exc:
+        return json_error(503, "RUNTIME_UNAVAILABLE", str(exc))
     except RoundConflict as exc:
         return json_error(409, "ROUND_CONFLICT", str(exc))
-    return JSONResponse(snapshot, status_code=202)
+    return JSONResponse(with_traffic_counts(snapshot), status_code=202)
 
 
 async def scenario_round_cancel(request: Request) -> JSONResponse:
@@ -1263,6 +1323,9 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 async def lifespan(_app: Starlette):
     global round_coordinator, round_unavailable_reason, application_shutting_down, application_admission_lock, application_maintenance
     await service.state.load()
+    # Read the durable retirement marker only after acquire obtains the UE
+    # process lock, before acquire can rewrite its raw status bytes.
+    ue_controller.startup_quarantine_check = lambda: maintenance_pending(round_ledger.current())
     ue_controller.acquire()
     try:
         service.daily_observer = await asyncio.to_thread(configured_daily_native_observer)
@@ -1281,16 +1344,31 @@ async def lifespan(_app: Starlette):
     try:
         # No autonomous controller, transport, or round recovery may start until
         # the startup reservation gate has run under the exclusive OS fence.
-        application_maintenance = load_maintenance_startup()
+        startup_maintenance = load_maintenance_startup()
+        application_maintenance = bool(getattr(ue_controller, "_startup_quarantined", False)) or startup_maintenance
         if application_maintenance:
             round_unavailable_reason = "Startup maintenance quarantine; physical recovery is not wired"
         else:
             ue_task = asyncio.create_task(ue_controller.run(service.broadcast, stop=stop))
             try:
                 round_coordinator = await configured_round_coordinator()
+            except CapacityStartupBlocked:
+                raise
             except RoundRuntimeBlocked as exc:
                 round_unavailable_reason = str(exc)
+            from backend.onprem.policy.gen13_round_owned_ue_stop import (
+                load_startup_intent, run_startup_intent,
+            )
+            gen13_stop = load_startup_intent(os.environ)
+            if gen13_stop is not None and round_coordinator is None:
+                raise RoundRuntimeBlocked("Gen13 UE-stop startup requires the native round coordinator")
             if round_coordinator is not None:
+                if gen13_stop is not None:
+                    await run_startup_intent(
+                        intent=gen13_stop, ledger=round_ledger,
+                        resources=round_coordinator.resources,
+                        application_lock=application_admission_lock,
+                        coordinator_lock=round_coordinator._lock, now=time.time)
                 await round_coordinator.recover()
         yield
     finally:

@@ -3,7 +3,9 @@ import { sessionHeaders } from '../../services/browserSession'
 import { notifyAuthorizationRequired } from '../../services/auth'
 
 export const SCENARIO_EVENTS = ['concert', 'typhoon', 'accident', 'medical', 'iot_surge'] as const
-export const MAX_SCENARIO_UES = 500
+export const MAX_SCENARIO_UES = 100
+// Historical journals remain displayable; this is never an admission limit.
+const MAX_HISTORICAL_UES = 500
 export type ScenarioEvent = typeof SCENARIO_EVENTS[number]
 export type ScenarioGroup = 'baseline' | ScenarioEvent
 export type ScenarioStrategy = 'none' | 'static' | 'ai'
@@ -39,7 +41,7 @@ export type ReceiverMeasurement = UeBinding & {
   roundId: string; generation: number; policyRevision: number; source: string; observedAt: string | null
   receivedUplinkMbps: number | null; receivedDownlinkMbps: number | null; rttMs: number | null
 }
-export type CommissioningCapabilities = { applicationMaxUes?: number; verifiedMaxUes?: number; candidateMaxUes?: number | null; admissionMaxUes?: number; commissioningEnabled?: boolean; commissioningProfile?: string | null }
+export type CommissioningCapabilities = { applicationMaxUes?: number; verifiedMaxUes?: number; verifiedMaxUesScope?: 'scenario-offered-load-v1'; candidateMaxUes?: number | null; admissionMaxUes?: number; commissioningEnabled?: boolean; commissioningProfile?: string | null; capacityStatus?: string }
 export type CapacityPerformance = {
   status: 'passed' | 'failed' | 'unavailable'; criteriaId: 'capacity-delivery-v1'
   scope: 'historical-bounded-offered-load-delivery'; reason: string
@@ -60,6 +62,10 @@ export type ScenarioSnapshot = {
   roundId: string | null; requestId?: string | null; generation: number | null; policyRevision: number; sequence: number; observedAt: string | null
   stage: string; executionOutcome: 'passed' | 'failed' | 'cancelled' | null; cleanupStatus: string
   allocation: ScenarioAllocation
+  requestedSliceUes?: Record<'embb' | 'urllc' | 'v2x' | 'mmtc', number>
+  trafficCounts?: { scope: 'selected-round-ues'; requested: number; selected: number;
+    registered: number | null; pduEstablished: number | null; connectivityVerified: number | null;
+    observedTransmitting: number | null; measurementScope: 'last-receiver-window' | 'unavailable'; observedAt: string | null }
   counts: { allocated: number | null; registered: number | null; pduEstablished: number | null; trafficVerified: number | null }
   capabilities: CommissioningCapabilities & { start?: boolean; staticPolicy?: boolean; aiPolicy?: boolean; reason?: string }
   actions: ScenarioAction[]
@@ -73,7 +79,7 @@ export function validCapacityPerformance(s: ScenarioSnapshot): boolean {
     || p.criteriaId !== 'capacity-delivery-v1' || p.scope !== 'historical-bounded-offered-load-delivery'
     || !['round_not_completed', 'measurements_not_ready', 'strategy_not_supported', 'evidence_invalid_or_incomplete', 'delivery_criteria_met', 'delivery_criteria_not_met'].includes(p.reason)
     || p.promotionEligible !== false || p.qosEffectClaimed !== false
-    || ![p.flowCount, p.failedFlowCount].every((v) => Number.isSafeInteger(v) && v >= 0 && v <= 200)
+    || ![p.flowCount, p.failedFlowCount].every((v) => Number.isSafeInteger(v) && v >= 0 && v <= 400)
     || !Array.isArray(p.failedFlows) || p.failedFlows.length !== p.failedFlowCount || p.failedFlowCount > p.flowCount
     || !p.provenance || p.provenance.source !== 'raw-native-iperf3-reports' || p.provenance.historical !== true
     || p.provenance.currentNetworkStateClaimed !== false
@@ -97,16 +103,25 @@ export function validCapacityPerformance(s: ScenarioSnapshot): boolean {
 
 export function admissionLimit(c: ScenarioSnapshot['capabilities'] | undefined): number | null {
   if (!c || (c.applicationMaxUes !== undefined && c.applicationMaxUes !== MAX_SCENARIO_UES)
-    || c.verifiedMaxUes !== 1 || typeof c.commissioningEnabled !== 'boolean') return null
-  if (!c.commissioningEnabled) return c.candidateMaxUes === null && c.commissioningProfile === null && c.admissionMaxUes === 1 ? 1 : null
-  return typeof c.candidateMaxUes === 'number' && [5, 10, 25, 50, 100, 250, 500].includes(c.candidateMaxUes)
+    || (c.verifiedMaxUesScope !== undefined && c.verifiedMaxUesScope !== 'scenario-offered-load-v1')
+    || typeof c.commissioningEnabled !== 'boolean') return null
+  if (!c.commissioningEnabled) return c.commissioningProfile === null
+    && c.admissionMaxUes === 100 && c.staticPolicy === false && c.aiPolicy === true
+    && ((c.verifiedMaxUes === 100 && c.candidateMaxUes === null
+         && (c.capacityStatus == null || c.capacityStatus === 'receipt_verified'))
+      || (c.verifiedMaxUes === 0 && c.candidateMaxUes === 100 && c.capacityStatus === 'unverified_ai_trial')) ? 100 : null
+  return c.verifiedMaxUes === 0
+    && typeof c.candidateMaxUes === 'number' && [5, 10, 25, 50, 100, 250, 500].includes(c.candidateMaxUes)
     && c.admissionMaxUes === c.candidateMaxUes && c.commissioningProfile === 'scenario-offered-load-v1'
     && c.staticPolicy === false && c.aiPolicy === false ? c.candidateMaxUes : null
 }
 
 export function allocationAdmitted(c: ScenarioSnapshot['capabilities'] | undefined, allocation: ScenarioAllocation | null): boolean {
   const limit = admissionLimit(c)
-  return Boolean(allocation && limit !== null && Number.isSafeInteger(allocation.total) && allocation.total >= 0 && allocation.total <= limit)
+  if (!allocation || limit === null) return false
+  const parsed = parseScenarioAllocation(String(allocation.baselineUes),
+    Object.fromEntries(SCENARIO_EVENTS.map((key) => [key, String(allocation.events[key])])) as Record<ScenarioEvent, string>)
+  return Boolean(parsed && parsed.total === allocation.total && parsed.total >= 1 && parsed.total <= Math.min(limit, MAX_SCENARIO_UES))
 }
 
 export function selectedActiveScenario(current: ScenarioGroup, allocation?: ScenarioAllocation): ScenarioGroup {
@@ -123,7 +138,7 @@ export function validWorkload(value: unknown): value is RoundWorkload {
   if (!w || w.schemaVersion !== 'cityverse.round-workload/v1' || w.profileId !== 'scenario-offered-load-v1'
     || w.budgetKbpsPerDirection !== 10000 || w.qosEffectClaimed !== false
     || !/^[a-f0-9]{64}$/.test(w.comparisonFingerprint) || !(w.capReason === null || typeof w.capReason === 'string')
-    || !Array.isArray(w.perUe) || w.perUe.length > MAX_SCENARIO_UES || new Set(w.perUe.map((r) => r?.supi)).size !== w.perUe.length
+    || !Array.isArray(w.perUe) || w.perUe.length > MAX_HISTORICAL_UES || new Set(w.perUe.map((r) => r?.supi)).size !== w.perUe.length
     || w.perUe.some((r) => !r || typeof r.supi !== 'string' || !/^imsi-[0-9]{15}$/.test(r.supi) || !['baseline', ...SCENARIO_EVENTS].includes(r.scenario)
       || r.slice !== profiles[r.scenario][0] || r.requestedKbps !== profiles[r.scenario][1] || !integer(r.requestedKbps) || !integer(r.appliedKbps)
       || r.appliedKbps > r.requestedKbps || r.appliedKbps < 1)) return false
@@ -180,7 +195,7 @@ export function roundIsReleased(snapshot: ScenarioSnapshot | null): boolean {
 
 export function strategyAvailable(snapshot: ScenarioSnapshot | null, strategy: ScenarioStrategy): boolean {
   if (snapshot?.capabilities.start !== true) return false
-  return strategy === 'none' || (strategy === 'static' ? snapshot.capabilities.staticPolicy === true : snapshot.capabilities.aiPolicy === true)
+  return strategy === 'ai' && snapshot.capabilities.aiPolicy === true
 }
 
 const BINDING_KEYS = ['scenario', 'supi', 'sessionId', 'podUid', 'ueIp', 'tun', 'upf'] as const
@@ -215,7 +230,15 @@ export function verifiedReceiverMeasurements(snapshot: ScenarioSnapshot | null, 
 }
 
 export function parseScenarioSnapshot(value: unknown): ScenarioSnapshot {
-  const s = value as ScenarioSnapshot
+  let s = value as ScenarioSnapshot
+  if (s && typeof s === 'object' && Array.isArray(s.actions)) {
+    // Older derived traffic aggregates omitted non-actuator classification
+    // flags. Keep historical evidence immutable and never infer an ACK/effect.
+    s = { ...s, actions: s.actions.map((action) => action?.kind === 'traffic_aggregate'
+      ? { ...action, ...(action.requested === undefined ? { requested: false } : {}),
+          ...(action.installed === undefined ? { installed: false } : {}) }
+      : action) }
+  }
   if (!s || typeof s !== 'object' || !(s.roundId === null || typeof s.roundId === 'string')
     || (s.viewSchema !== undefined && s.viewSchema !== 'cityverse.round-summary/v1')
     || ![s.sequence, s.policyRevision].every((n) => Number.isSafeInteger(n) && n >= 0)
@@ -228,15 +251,29 @@ export function parseScenarioSnapshot(value: unknown): ScenarioSnapshot {
     || s.actions.some((action) => !action || typeof action.id !== 'string' || (action.kind !== undefined && typeof action.kind !== 'string') || ['requested', 'accepted', 'installed', 'effectVerified'].some((key) => typeof action[key as keyof typeof action] !== 'boolean'))
     || !Array.isArray(s.errors) || s.errors.some((error) => typeof error !== 'string')) throw new Error('Invalid scenario snapshot')
   const rawCounts = [s.allocation.baselineUes, ...SCENARIO_EVENTS.map((key) => s.allocation.events[key])]
-  if (!rawCounts.every((n) => Number.isSafeInteger(n) && n >= 0 && n <= MAX_SCENARIO_UES)
-    || rawCounts.reduce((sum, n) => sum + n, 0) !== s.allocation.total || s.allocation.total > MAX_SCENARIO_UES
+  if (!rawCounts.every((n) => Number.isSafeInteger(n) && n >= 0 && n <= MAX_HISTORICAL_UES)
+    || rawCounts.reduce((sum, n) => sum + n, 0) !== s.allocation.total || s.allocation.total > MAX_HISTORICAL_UES
     || ['allocated', 'registered', 'pduEstablished', 'trafficVerified'].some((key) => {
       const n = s.counts[key as keyof typeof s.counts]
-      return n !== null && (!Number.isSafeInteger(n) || n < 0 || n > MAX_SCENARIO_UES)
+      return n !== null && (!Number.isSafeInteger(n) || n < 0 || n > MAX_HISTORICAL_UES)
     }) || (s.generation === null && (s.perUe.length > 0 || s.measurements.length > 0))
     || s.perUe.some((row) => !row || !bindingKey(row)) || s.measurements.some((row) => !row || !bindingKey(row))) throw new Error('Invalid scenario identities or counts')
-  if (Object.keys(s.capabilities).some((k) => ['applicationMaxUes', 'verifiedMaxUes', 'candidateMaxUes', 'admissionMaxUes', 'commissioningEnabled', 'commissioningProfile'].includes(k))
+  if (Object.keys(s.capabilities).some((k) => ['applicationMaxUes', 'verifiedMaxUes', 'verifiedMaxUesScope', 'candidateMaxUes', 'admissionMaxUes', 'commissioningEnabled', 'commissioningProfile'].includes(k))
     && admissionLimit(s.capabilities) === null) throw new Error('Invalid commissioning admission capability')
+  if (s.requestedSliceUes !== undefined) {
+    const expected = { embb: s.allocation.baselineUes + s.allocation.events.concert,
+      urllc: s.allocation.events.typhoon + s.allocation.events.medical, v2x: s.allocation.events.accident, mmtc: s.allocation.events.iot_surge }
+    if (Object.keys(s.requestedSliceUes).sort().join(',') !== Object.keys(expected).sort().join(',')
+      || Object.entries(expected).some(([key, n]) => s.requestedSliceUes![key as keyof typeof expected] !== n)) throw new Error('Invalid requested slice counts')
+  }
+  if (s.trafficCounts !== undefined) {
+    const t = s.trafficCounts
+    if (!t || t.scope !== 'selected-round-ues' || t.requested !== s.allocation.total || t.selected !== s.perUe.length
+      || !['last-receiver-window', 'unavailable'].includes(t.measurementScope)
+      || [t.registered, t.pduEstablished, t.connectivityVerified, t.observedTransmitting].some((n) => n !== null && (!Number.isSafeInteger(n) || n < 0 || n > t.requested))
+      || (t.measurementScope === 'unavailable' && (t.observedTransmitting !== null || t.observedAt !== null))
+      || (t.measurementScope === 'last-receiver-window' && (t.observedTransmitting === null || !t.observedAt || !Number.isFinite(Date.parse(t.observedAt))))) throw new Error('Invalid traffic participation counts')
+  }
   if (s.actions.some((a) => a.workload !== undefined && (a.kind !== 'traffic_window' || !validWorkload(a.workload)))) throw new Error('Invalid fixed workload metadata')
   if (s.performance !== undefined && !validCapacityPerformance(s)) throw new Error('Invalid capacity performance verdict')
   const plans = s.actions.flatMap((a) => a.workload ? [a.workload] : [])
@@ -305,7 +342,13 @@ async function scenarioFetch(path: string, body?: unknown, signal?: AbortSignal)
 }
 export const getScenarioRound = (signal?: AbortSignal) => scenarioFetch('/current?view=summary', undefined, signal)
 export function startScenarioRound(request: ScenarioRequest): Promise<ScenarioSnapshot> {
-  if (!parseScenarioAllocation(String(request.baselineUes), Object.fromEntries(SCENARIO_EVENTS.map((key) => [key, String(request.events[key])])) as Record<ScenarioEvent, string>)) throw new Error('Actual UE total must be 0–500')
+  if (!request || Object.keys(request).sort().join(',') !== 'baselineUes,events,requestId,strategy'
+    || typeof request.requestId !== 'string' || !request.requestId.trim() || request.requestId.length > 128
+    || request.strategy !== 'ai' || !request.events
+    || Object.keys(request.events).sort().join(',') !== [...SCENARIO_EVENTS].sort().join(',')) throw new Error('Invalid scenario request; only AI is enabled')
+  const counts = [request.baselineUes, ...SCENARIO_EVENTS.map((key) => request.events[key])]
+  if (counts.some((n) => typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0 || n > MAX_SCENARIO_UES)
+    || counts.reduce((sum, n) => sum + n, 0) < 1 || counts.reduce((sum, n) => sum + n, 0) > MAX_SCENARIO_UES) throw new Error('Traffic UE total must be 1–100')
   return scenarioFetch('', request)
 }
 export const cancelScenarioRound = (roundId: string, requestId: string) => scenarioFetch(`/${encodeURIComponent(roundId)}/cancel`, { requestId })

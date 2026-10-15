@@ -4,7 +4,8 @@ import hashlib,json,os,re,subprocess,time
 from pathlib import Path
 from types import SimpleNamespace
 import pytest
-from backend.onprem.scenarios.batch_traffic import WORKER_SCRIPT,worker_command,COMMISSIONING_PROFILE
+from backend.onprem.scenarios.batch_traffic import (WORKER_SCRIPT, SHARD_WORKER_SCRIPT,
+    worker_command, COMMISSIONING_PROFILE, SHARD_PROFILE)
 from backend.onprem.policy.policy import PolicyBlocked,canonical
 from backend.onprem.tests.test_onprem_commissioning_traffic_adapter import adapter,rig
 from backend.onprem.tests.test_onprem_batch_commissioning import fixture
@@ -116,6 +117,89 @@ def test_actual_retained_manifest_is_atomic_bounded_and_status_readable(shell_st
     assert p.stat().st_mode & 0o777==0o400 and p.stat().st_nlink==1 and p.stat().st_size<=8192
     assert not (d/'closure.pending').exists()
     assert run().returncode==0
+
+
+@pytest.fixture
+def shard_shell_status(tmp_path):
+    if os.name!='posix':pytest.skip('actual Linux Bash/proc mode fixture')
+    from backend.onprem.tests.test_onprem_batch_traffic import round_shard_fixture
+    jobs=round_shard_fixture(50)[0][0];token='c'*32
+    command=worker_command('status',token,jobs,profile=SHARD_PROFILE)
+    directory=tmp_path/'shard-token';directory.mkdir(mode=0o700)
+    absent=max(int(p.name) for p in Path('/proc').iterdir() if p.name.isdigit())+1000000
+    (directory/'manifest').write_text(command[-1]+'\n')
+    (directory/'owner').write_text(f'{absent} 1\n')
+    (directory/'children').write_text(''.join(
+        f'{job.key} {absent+i+1} 1\n' for i,job in enumerate(jobs)))
+    (directory/'keys').write_text(''.join(f'{job.key}\n' for job in jobs))
+    (directory/'ready').touch();(directory/'audit-v2').write_text('v2\n')
+    script=SHARD_WORKER_SCRIPT.replace('directory=/tmp/cityverse-batch-$token','directory='+str(directory))
+    prefix=script.split('if [[ $role == status ]]; then',1)[0]
+    def retain():
+        return subprocess.run(['bash','-c',prefix+'\nretain_audit\n',*command[3:]],
+                              text=True,capture_output=True,timeout=5)
+    def status():
+        return subprocess.run(['bash','-c',script,*command[3:]],
+                              text=True,capture_output=True,timeout=5)
+    return directory,jobs,command,retain,status
+
+
+def test_shard_twenty_key_retention_and_readonly_absence(shard_shell_status):
+    directory,jobs,command,retain,status=shard_shell_status
+    result=retain();assert result.returncode==0,result.stderr
+    closure=(directory/'closure.identity').read_text()
+    assert closure.startswith('AUDITSHARDv1 '+command[5]+' ')
+    assert sum(line.startswith('CHILD ') for line in closure.splitlines())==20
+    (directory/'closed').mkdir()
+    result=status();assert result.returncode==0,result.stderr
+    assert result.stdout.startswith('ABSENTv2 '+command[5]+' ')
+
+
+def test_shard_cancel_recovers_existing_twenty_key_token(shard_shell_status):
+    directory,jobs,command,retain,status=shard_shell_status
+    cancel=worker_command('cancel',command[5],profile=SHARD_PROFILE)
+    script=SHARD_WORKER_SCRIPT.replace('directory=/tmp/cityverse-batch-$token','directory='+str(directory))
+    result=subprocess.run(['bash','-c',script,*cancel[3:]],text=True,capture_output=True,timeout=5)
+    assert result.returncode==0,result.stderr
+    assert (directory/'closed').is_dir()
+    assert (directory/'closure.identity').read_text().startswith('AUDITSHARDv1 '+command[5]+' ')
+    assert not list(directory.glob('*.meta')) and not list(directory.glob('*.json'))
+
+
+@pytest.mark.parametrize('fault',['forged_manifest','mixed_profile','missing_child'])
+def test_shard_retention_rejects_incomplete_or_forged_manifest(shard_shell_status,fault):
+    directory,jobs,command,retain,status=shard_shell_status
+    if fault=='missing_child':
+        lines=(directory/'children').read_text().splitlines();(directory/'children').write_text('\n'.join(lines[:-1])+'\n')
+    else:
+        import base64
+        raw=base64.b64decode((directory/'manifest').read_text()).decode()
+        if fault=='mixed_profile':raw=raw.replace(SHARD_PROFILE,COMMISSIONING_PROFILE,1)
+        else:raw=raw.replace('\t5200\t','\t5201\t',1)
+        (directory/'manifest').write_text(base64.b64encode(raw.encode()).decode()+'\n')
+    assert retain().returncode!=0
+    assert not (directory/'closure.identity').exists()
+
+
+def test_shard_status_rejects_cross_token_and_live_recorded_group(shard_shell_status):
+    directory,jobs,command,retain,status=shard_shell_status
+    assert retain().returncode==0;(directory/'closed').mkdir()
+    closure=directory/'closure.identity';text=closure.read_text()
+    closure.chmod(0o600);closure.write_text(text.replace(command[5],'d'*32,1));closure.chmod(0o400)
+    assert status().returncode!=0
+    closure.chmod(0o600);closure.write_text(text.replace(
+        next(line for line in text.splitlines() if line.startswith('CHILD ')).split()[2],str(os.getpgrp()),1));closure.chmod(0o400)
+    assert status().returncode!=0
+
+
+def test_shard_status_rejects_current_flow_socket(shard_shell_status):
+    import socket
+    directory,jobs,command,retain,status=shard_shell_status
+    assert retain().returncode==0;(directory/'closed').mkdir()
+    with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as sock:
+        sock.bind(('127.0.0.1',jobs[0].port))
+        assert status().returncode!=0
+    assert status().returncode==0
 
 
 def test_actual_status_refuses_retained_live_socket_inode(shell_status):

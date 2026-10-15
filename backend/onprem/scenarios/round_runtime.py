@@ -17,7 +17,7 @@ import subprocess
 import time
 from uuid import uuid4
 
-from backend.onprem.scenarios.rounds import RoundConflict, bind_scenarios, slice_counts, validate_round
+from backend.onprem.scenarios.rounds import RoundConflict, RoundUnavailable, bind_scenarios, slice_counts, validate_round
 from backend.onprem.runtime.ue import ENDPOINTS, SLICES, EvidenceUnavailable, seconds, timestamp
 from backend.onprem.runtime.kubeadm import TRAFFIC_IMAGE
 from backend.onprem.policy.policy import PolicyBlocked
@@ -187,7 +187,7 @@ def safe_reason(exc):
     return str(exc) if isinstance(exc, RoundRuntimeBlocked) else type(exc).__name__
 
 
-def validate_window(job, report, *, now=None):
+def validate_window(job, report, *, now=None, maximum_age=15):
     """Validate the production traffic receipt, including its exact owner/window."""
     now = time.time() if now is None else now
     if (not isinstance(report, dict) or report.get("source") != "native-iperf3-receiver"
@@ -203,7 +203,8 @@ def validate_window(job, report, *, now=None):
            or report[k] < 0 for k in fields):
         raise RoundRuntimeBlocked("Receiver window requires finite nonnegative measurements")
     elapsed = report["finishedAt"] - report["startedAt"]
-    if (not -1 <= now - report["finishedAt"] <= 15
+    if (maximum_age not in (15, 35)
+            or not -1 <= now - report["finishedAt"] <= maximum_age
             or not job["duration"] - 2 <= elapsed <= job["duration"] + 30
             or report["packets"] <= report["lostPackets"]
             or report["receivedBytes"] <= 0 or report["receivedMbps"] <= 0
@@ -270,7 +271,10 @@ class NativeRoundResources:
         if not callable(observe):
             raise ReleaseProofBlocked("release.ran_context_unavailable")
         try:
-            proof = observe()
+            # Free-RAN provides independently UID-fenced reads for all four
+            # gNBs. Run them concurrently so the oldest observation remains
+            # within the 15-second release-proof freshness budget on WSL.
+            proof = observe(parallel=True) if getattr(self.controller.driver, "backend", None) == "free-ran-ue" else observe()
         except EvidenceUnavailable:
             raise ReleaseProofBlocked("release.ran_context_unavailable") from None
         expected_source = ("free-ran-ue-gnb-api-ue-count"
@@ -320,11 +324,18 @@ class NativeRoundResources:
         if snapshot is not None:
             scope = pcf.get('scope')
             expected_generation = snapshot.get('generation')
+            terminal_proof = snapshot.get('releaseProof')
+            exceptional = (isinstance(terminal_proof, dict) and
+                (terminal_proof.get('schema') == 'cityverse.gen17-partial-failed-round-release/v1'
+                 or terminal_proof.get('operatorAbandon', {}).get('schema')
+                    in ('cityverse.gen34-cancelled-operator-release/v1',
+                        'cityverse.gen36-cancelled-ai-operator-release/v1')))
             if (not isinstance(scope, dict) or 'roundId' not in scope or 'generation' not in scope
                     or scope['roundId'] != snapshot.get('roundId')
                     or type(scope['generation']) is not type(expected_generation)
                     or scope['generation'] != expected_generation
-                    or scope.get('kind') != ('not_created' if expected_generation is None else 'known_native_bindings')):
+                    or scope.get('kind') != ('not_created' if expected_generation is None else
+                        'verified_exceptional_release' if exceptional else 'known_native_bindings')):
                 raise ReleaseProofBlocked("release.pcf_scope_mismatch")
         if pcf.get('knownRoundAbsent') is not True:
             raise ReleaseProofBlocked("release.pcf_policies_remain")
@@ -381,6 +392,19 @@ class NativeRoundResources:
                     or latest.get("desired") != current.get("desired")):
                 raise RoundRuntimeBlocked("Resident UE generation changed during baseline verification")
             return True
+        if current:
+            status = self.status()
+            zero = dict.fromkeys(SLICES, 0)
+            if (current.get("desired") != zero
+                    or status.get("generation") != current.get("generation")
+                    or status.get("status") != "stopped"
+                    or not fresh(status.get("observedAt"))
+                    or not resident_stable_window(status, current.get("created"))
+                    or status.get("errors")
+                    or status.get("perUe") != []
+                    or any(status.get(key) != 0 for key in
+                           ("allocated", "registered", "pduEstablished", "trafficVerified"))):
+                raise RoundRuntimeBlocked("Zero-UE generation lacks fresh stable stopped status")
         proof = await self.release_proof()
         return all(proof.get(k) is True for k in ("trafficStopped", "policiesAbsent", "rulesRestored", "uesReleased", "podsAbsent"))
 
@@ -512,6 +536,33 @@ class NativeRoundResources:
         effective_generation = snapshot.get("generation") or (lease or {}).get("generation")
         rows = self.leased_status(lease, status) if lease else status.get("perUe", [])
         expected_rows = snapshot.get("perUe") or (lease or {}).get("identities", [])
+        if not expected_rows and not lease:
+            # A failed registration never publishes established PDU identities.
+            # Release only this round's resources, retaining its newly allocated
+            # fleet for a separate, natively verified zero-UE request.
+            allocations = [a for a in snapshot.get("actions", []) if a.get("kind") == "ue_allocation"]
+            expected_allocation = {(row["supi"], row["slice"])
+                                   for row in (current or {}).get("allocation", [])}
+            actual_allocation = {(row.get("supi"), row.get("slice")) for row in rows}
+            if (not current or current.get("generation") != effective_generation
+                    or status.get("generation") != effective_generation
+                    or not fresh(status.get("observedAt")) or status.get("errors")
+                    or len(allocations) != 1 or allocations[0].get("accepted") is not True
+                    or allocations[0].get("reused") is not False
+                    or allocations[0].get("generation") != effective_generation
+                    or allocations[0].get("counts") != slice_counts(snapshot["allocation"])
+                    or current.get("desired") != allocations[0].get("counts")
+                    or len(expected_allocation) != snapshot["allocation"]["total"]
+                    or len(rows) != len(actual_allocation) or actual_allocation != expected_allocation
+                    or any(row.get("generation") != effective_generation for row in rows)
+                    or any(a.get("kind") not in {"ue_allocation", "execution_failure", "adaptive_qer_cleanup"}
+                           for a in snapshot.get("actions", []))):
+                raise ReleaseProofBlocked("release.fleet_identity_changed")
+            return {"trafficStopped": True, "policiesAbsent": True, "rulesRestored": True,
+                    "ueLeaseReleased": True, "fleetPreserved": True,
+                    "uesReleased": False, "podsAbsent": False,
+                    "generation": effective_generation, "observedAt": status["observedAt"],
+                    "scope": "pre-established-round-resources-only"}
         expected = {(row["supi"], row["slice"], row["podUid"], row["sessionId"])
                     for row in expected_rows}
         actual = {(row.get("supi"), row.get("slice"), row.get("podUid"), row.get("sessionId"))
@@ -603,9 +654,34 @@ class NativeRoundCoordinator:
     def __init__(self, ledger, resources, *, poll_seconds=2, setup_timeout=900,
                  cleanup_timeout=180, result_seconds=2, verified_max_ues=1,
                  monotonic=time.monotonic, calibration=None, policy_bridge=None, ai_planner=None,
-                 group_adapter=None, group_oracle=None, group_ai_planner=None, group_ai_reason=None):
-        if type(verified_max_ues) is not int or verified_max_ues != 1:
-            raise ValueError("Verified traffic admission maximum remains 1 until independent acceptance")
+                 group_adapter=None, group_oracle=None, group_ai_planner=None, group_ai_reason=None,
+                 capacity_grant=None, capacity_grant_reader=None, adaptive_runtime=None):
+        from backend.onprem.scenarios.capacity_promotion import PROMOTION_SCOPE, VerifiedCapacityGrant
+        from backend.onprem.agents.startup import UnverifiedAiTrial
+        ai_trial = type(capacity_grant) is UnverifiedAiTrial
+        promoted = (type(capacity_grant) is VerifiedCapacityGrant
+                    and capacity_grant.verified_max_ues == 100
+                    and capacity_grant.profile_id == PROFILE_ID
+                    and capacity_grant.scope == PROMOTION_SCOPE
+                    and all(isinstance(getattr(capacity_grant, key), str)
+                            and getattr(capacity_grant, key)
+                            for key in ("manifest_sha256", "runtime_fingerprint", "evidence_id")))
+        if (type(verified_max_ues) is not int
+                or verified_max_ues not in (0, 1, 100)
+                or (verified_max_ues == 0 and not (
+                    (calibration is not None and isinstance(calibration, CalibrationAdmission)
+                     and calibration.enabled and capacity_grant is None
+                     and capacity_grant_reader is None and adaptive_runtime is None)
+                    or (ai_trial and callable(capacity_grant_reader)
+                        and adaptive_runtime is not None
+                        and isinstance(calibration, CalibrationAdmission)
+                        and not calibration.enabled)))
+                or (verified_max_ues == 100 and not promoted)
+                or (verified_max_ues == 100 and not callable(capacity_grant_reader))
+                or (verified_max_ues == 1 and capacity_grant is not None)):
+            raise ValueError("Verified traffic admission requires an exact receipt-backed capacity grant")
+        self.capacity_grant = capacity_grant
+        self.capacity_grant_reader = capacity_grant_reader
         self.ledger, self.resources = ledger, resources
         if hasattr(self.resources, "round_reader"):
             self.resources.round_reader = self.ledger.current
@@ -614,6 +690,11 @@ class NativeRoundCoordinator:
         self.policy_bridge, self.ai_planner = policy_bridge, ai_planner
         self.group_adapter, self.group_oracle = group_adapter, group_oracle
         self.group_ai_planner = group_ai_planner
+        if adaptive_runtime is not None and (verified_max_ues == 100 or ai_trial):
+            adaptive_runtime.bind(self.ledger.current)
+        self.adaptive_runtime = adaptive_runtime
+        self.adaptive_ai_ready = ((verified_max_ues == 100 or ai_trial) and adaptive_runtime is not None
+                                  and getattr(adaptive_runtime, "adapter", None) is not None)
         # Dependencies alone do not authorize 500-UE traffic. Keep the public
         # capability closed until admission has an independently verified limit.
         self.group_ai_ready = (verified_max_ues == 500 and all(value is not None for value in
@@ -623,14 +704,21 @@ class NativeRoundCoordinator:
         if not isinstance(self.calibration, CalibrationAdmission):
             raise ValueError("Trusted operator calibration configuration required")
         self.capabilities = {**type(self).capabilities, **self.calibration.capabilities(),
-                             "reason": ("Unverified commissioning: candidate load is not verified capacity; policies remain gated"
-                                        if self.calibration.enabled else "NONE verified native profile remains at most 1 UE; policy strategies remain gated")}
+                              "reason": ("Unverified commissioning: candidate load is not verified capacity; policies remain gated"
+                                         if self.calibration.enabled else "NONE verified native profile remains at most 1 UE; policy strategies remain gated")}
         if self.group_ai_ready:
             self.capabilities.update(aiPolicy=True, groupAiPolicy=True,
                                      reason="Frozen-oracle 500-UE group AI providers are commissioned")
         else:
             self.capabilities.update(groupAiPolicy=False,
                                      reason=group_ai_reason or self.capabilities["reason"])
+        if self.adaptive_ai_ready:
+            self.capabilities.update(aiPolicy=True, verifiedMaxUes=0 if ai_trial else 100,
+                                     admissionMaxUes=100,
+                                     candidateMaxUes=100 if ai_trial else None,
+                                     capacityStatus="unverified_ai_trial" if ai_trial else "receipt_verified",
+                                     reason=("Unverified 100-UE AI trial with native QER providers"
+                                             if ai_trial else "100-UE adaptive AI and native QER providers commissioned"))
         self.poll_seconds, self.setup_timeout = poll_seconds, setup_timeout
         self.cleanup_timeout, self.result_seconds = cleanup_timeout, result_seconds
         self._monotonic = monotonic
@@ -688,10 +776,11 @@ class NativeRoundCoordinator:
                 if total_ues and callable(lease_generation):
                     self._baseline_phase = "resident_lease"
                     resident = self.resources.current_generation()
-                    if (resident and requested_counts != resident.get("desired")
-                            and body["strategy"] != "none"):
-                        raise RoundRuntimeBlocked(
-                            "Resident fleet subset leasing is supported only for the NONE strategy")
+                    if (resident and any(resident.get("desired", {}).values())
+                            and requested_counts != resident.get("desired")
+                            and body["strategy"] != "none"
+                            and not (body["strategy"] == "ai" and self.adaptive_ai_ready)):
+                        raise RoundRuntimeBlocked("Resident subset policy requires the adaptive runtime")
                     fleet_lease = lease_generation(requested_counts)
                 elif total_ues:
                     self._baseline_phase = "resident_reuse"
@@ -720,6 +809,9 @@ class NativeRoundCoordinator:
         body = validate_round(body)
         async with self._lock:
             self._maintenance_guard()
+            replay = self.ledger.replay_request(body)
+            if replay is not None:
+                return replay
             current = self.ledger.current()
             # The ledger checks duplicate fingerprints before baseline gating.
             if current.get("requestId") == body["requestId"]:
@@ -728,15 +820,24 @@ class NativeRoundCoordinator:
                 raise RoundConflict("Previous round still owns reserved resources")
             total_ues = body["baselineUes"] + sum(body["events"].values())
             group_ai = body["strategy"] == "ai" and total_ues == 500
+            adaptive_ai = body["strategy"] == "ai" and 1 <= total_ues <= 100
+            if adaptive_ai and self.adaptive_ai_ready:
+                try:
+                    current_grant = await asyncio.to_thread(self.capacity_grant_reader)
+                except Exception:
+                    raise RoundUnavailable("AI startup evidence is unavailable") from None
+                if current_grant != self.capacity_grant:
+                    raise RoundUnavailable("AI startup evidence changed")
             if body["strategy"] != "none" and ((group_ai and not self.group_ai_ready)
-                    or (not group_ai and (self.policy_bridge is None
+                    or (adaptive_ai and not self.adaptive_ai_ready)
+                    or (not group_ai and not adaptive_ai and (self.policy_bridge is None
                         or self.capabilities.get(body["strategy"] + "Policy") is not True
                         or (body["strategy"] == "ai" and self.ai_planner is None)))):
-                raise RoundConflict("Official policy strategy capability is not enabled")
+                raise RoundUnavailable("Official policy strategy capability is not enabled")
             try:
                 if body["strategy"] == "none":
                     self.calibration.admit(total_ues=total_ues, strategy="none", profile_id=PROFILE_ID)
-                elif not group_ai and total_ues != 2:
+                elif not group_ai and not adaptive_ai and total_ues != 2:
                     raise CalibrationBlocked("Commissioned policy scope requires exactly two UEs")
                 elif group_ai and (self.verified_max_ues != 500 or body["baselineUes"] != 0):
                     raise CalibrationBlocked("Commissioned group AI requires the exact 500-UE event profile")
@@ -763,12 +864,14 @@ class NativeRoundCoordinator:
                 logging.getLogger(__name__).warning(
                     "Native admission blocked phase=resource_baseline subphase=%s reasonCode=%s errorType=%s",
                     self._baseline_phase,
-                    ("resident_freshness_timeout" if type(exc) is RoundRuntimeBlocked and
+                    (exc.code if type(exc) is ReleaseProofBlocked and
+                     isinstance(exc.code, str) and exc.code.startswith("release.") else
+                     "resident_freshness_timeout" if type(exc) is RoundRuntimeBlocked and
                      str(exc) == "Resident evidence freshness retry exhausted" else
                      "resident_fence_changed" if type(exc) is RoundRuntimeBlocked and
                      str(exc) == "Resident admission fence changed during freshness retry" else "blocked"),
                     error_type)
-                raise RoundConflict("Fresh known-scope resource baseline is unavailable") from None
+                raise RoundUnavailable("Fresh known-scope resource baseline is unavailable") from None
             snapshot = self.ledger.reserve(body, baseline_verified=clean, capabilities=self.capabilities,
                                            fleet_lease=fleet_lease)
             if snapshot["stage"] == "completed" or snapshot["roundId"] != self.ledger.current()["roundId"]:
@@ -839,12 +942,15 @@ class NativeRoundCoordinator:
                                     snapshot_patch={"generation": result["generation"], "stage": "registering"})
                 await self._established()
                 await self._measure("measuring_baseline")
-                if snapshot.get("strategy") == "none":
+                if (snapshot.get("strategy") == "ai" and 1 <= snapshot["allocation"]["total"] <= 100):
+                    outcomes, publication = await self.adaptive_runtime.run(self)
+                elif snapshot.get("strategy") == "none":
                     self._action({**action("no_additional_policy"), "requested": False,
                                   "reason": "Existing four slices and baseline core QoS are unchanged"})
                 else:
                     await self._apply_policy()
-                publication = await self._measure("measuring_result")
+                if not (snapshot.get("strategy") == "ai" and 1 <= snapshot["allocation"]["total"] <= 100):
+                    publication = await self._measure("measuring_result")
                 if snapshot.get("strategy") == "ai" and snapshot["allocation"]["total"] == 500:
                     self._verify_group_effect()
             else:
@@ -856,6 +962,9 @@ class NativeRoundCoordinator:
                     self.ledger.publish_batch_results(publication)
                 else:
                     self._update(stage="results_ready", executionOutcome="passed")
+                if (snapshot.get("strategy") == "ai" and 1 <= snapshot["allocation"]["total"] <= 100):
+                    self._action(action("adaptive_ai_outcomes", outcomes=outcomes,
+                                        accepted=True, cleanupVerified=True))
                 await asyncio.sleep(self.result_seconds)
             else:
                 # There is no measurement result or UE generation for zero work.
@@ -1204,7 +1313,7 @@ class NativeRoundCoordinator:
                             finishedAt=timestamp(), reports=results)
 
     async def _measure_batch(self, stage, snapshot):
-        if snapshot["allocation"]["total"] > 50:
+        if snapshot["allocation"]["total"] >= 50:
             return await self._measure_batch_shards(stage, snapshot)
         journal = None
         def reserve(token, bindings, jobs, rates, budget, *, workload=None):
@@ -1265,7 +1374,8 @@ class NativeRoundCoordinator:
 
     async def _measure_batch_shards(self, stage, snapshot):
         journals = []
-        def reserve(token, bindings, jobs, rates, budget, *, workload, shard_index, shard_count):
+        def reserve(token, bindings, jobs, rates, budget, *, workload, shard_index, shard_count,
+                    detached_reservation=None):
             self._check_cancel()
             if (shard_index != len(journals) or not 2 <= shard_count <= 10
                     or any(item.get("shardCount") != shard_count for item in journals)):
@@ -1274,6 +1384,12 @@ class NativeRoundCoordinator:
                              bindings=bindings, jobs=jobs, offeredBySupi=rates,
                              aggregateKbps=budget, workload=deepcopy(workload),
                              cleanupVerified=False, shardIndex=shard_index, shardCount=shard_count)
+            if detached_reservation is not None:
+                # The provider validates the complete schema against its typed
+                # jobs before this callback. Preserve it byte-for-byte in the
+                # same atomic action reservation; never add it after dispatch.
+                journal["executionMode"] = "detached-shard-v1"
+                journal["detachedReservation"] = deepcopy(detached_reservation)
             self._action(journal)
             journals.append(journal)
             return True
@@ -1322,7 +1438,8 @@ class NativeRoundCoordinator:
             validate_window({"binding": binding, "direction": job["direction"],
                              "receiver_uid": job["receiver_uid"], "endpoint": job["endpoint"],
                              "port": job["port"], "duration": job["duration"],
-                             "offered_mbps": job["offered_kbps"] / 1000}, report, now=now)
+                             "offered_mbps": job["offered_kbps"] / 1000}, report,
+                            now=now, maximum_age=35)
             row = rows.setdefault(job["supi"], {k: owner[k] for k in
                                   ("supi", "scenario", "sessionId", "podUid", "ueIp", "tun", "upf")}
                                   | {"roundId": snapshot["roundId"], "generation": snapshot["generation"],
@@ -1347,6 +1464,33 @@ class NativeRoundCoordinator:
         await self._cleanup()
 
     async def _cleanup_group_policy(self, snapshot):
+        if (snapshot.get("strategy") == "ai"
+                and 1 <= snapshot.get("allocation", {}).get("total", 0) <= 100):
+            cleanup = next((a for a in snapshot["actions"]
+                            if a.get("kind") == "adaptive_qer_cleanup"), None)
+            if cleanup is None:
+                cleanup = action("adaptive_qer_cleanup", cleanupVerified=False,
+                                 reconciliationRequired=True)
+                self._action(cleanup)
+            adapter = getattr(self.adaptive_runtime, "adapter", None)
+            if adapter is None:
+                raise RoundRuntimeBlocked("Adaptive QER journal is unavailable")
+            try:
+                result = await asyncio.to_thread(adapter.cleanup, snapshot["roundId"])
+                records = result.get("actions") if isinstance(result, dict) else None
+                if (result.get("roundId") != snapshot["roundId"]
+                        or result.get("cleanupVerified") is not True
+                        or not isinstance(records, list)
+                        or any(r.get("state") != "restored" for r in records)):
+                    raise RoundRuntimeBlocked("Adaptive QER restoration is unverified")
+            except Exception:
+                self._finish_action(cleanup["id"], cleanupVerified=False,
+                                    reconciliationRequired=True)
+                raise RoundRuntimeBlocked("Adaptive QER restoration requires reconciliation") from None
+            self._finish_action(cleanup["id"], cleanupVerified=True,
+                                reconciliationRequired=False,
+                                policyActionIds=sorted(r["id"] for r in records))
+            return
         planned = [a for a in snapshot["actions"] if a.get("kind") == "group_policy_plan"
                    and a.get("candidateId") is not None]
         if not planned and (self.group_adapter is None or snapshot.get("strategy") != "ai"):
@@ -1409,7 +1553,46 @@ class NativeRoundCoordinator:
             allocations = [a for a in snapshot["actions"] if a["kind"] == "ue_allocation"]
             stop = next((a for a in snapshot["actions"] if a["kind"] == "ue_stop"), None)
             if allocations and snapshot["generation"] is None and not snapshot.get("fleetLease"):
-                raise RoundRuntimeBlocked("Allocation write outcome unknown; do not infer ownership after restart")
+                zero = dict.fromkeys(SLICES, 0)
+                allocation = allocations[0] if len(allocations) == 1 else None
+                try:
+                    generation_created = generation.get("created") if isinstance(generation, dict) else None
+                    requested_at = seconds(allocation.get("requestedAt")) if allocation else None
+                except (TypeError, ValueError, OverflowError):
+                    generation_created = requested_at = None
+                unwritten = (allocation is not None
+                    and allocation.get("requested") is True
+                    and allocation.get("accepted") is False
+                    and allocation.get("installed") is False
+                    and allocation.get("effectVerified") is False
+                    and allocation.get("generation") is None
+                    and allocation.get("reconciliation") in (None, "native_write_not_observed")
+                    and isinstance(generation, dict)
+                    and type(generation.get("generation")) is int
+                    and generation["generation"] > 0
+                    and generation.get("desired") == zero
+                    and type(generation_created) in (int, float)
+                    and math.isfinite(generation_created)
+                    and type(requested_at) in (int, float)
+                    and math.isfinite(requested_at)
+                    and generation_created < requested_at)
+                if not unwritten:
+                    raise RoundRuntimeBlocked("Allocation write outcome unknown; do not infer ownership after restart")
+                if allocation.get("reconciliation") is None:
+                    self._finish_action(allocation["id"], reconciliation="native_write_not_observed",
+                                        reconciledAt=timestamp())
+                proof = await self.resources.release_proof(self.ledger.current())
+                required = ("trafficStopped", "policiesAbsent", "rulesRestored", "uesReleased", "podsAbsent")
+                latest = self.resources.current_generation()
+                if (not isinstance(latest, dict)
+                        or any(latest.get(key) != generation.get(key)
+                               for key in ("generation", "desired", "created"))
+                        or any(proof.get(key) is not True for key in required)
+                        or not fresh(proof.get("observedAt"))):
+                    raise RoundRuntimeBlocked("Unwritten allocation requires fresh full release proof")
+                current = self.ledger.current()
+                self.ledger.complete(current["roundId"], current["sequence"], proof)
+                return
             persistent_release = getattr(self.resources, "round_release_proof", None)
             if snapshot["generation"] is not None and not callable(persistent_release):
                 expected = stop.get("generation") if stop and stop.get("accepted") else snapshot["generation"]

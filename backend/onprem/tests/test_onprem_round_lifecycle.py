@@ -20,6 +20,8 @@ from backend.onprem.tests.native_round_fixtures import rendered_n6_pods
 
 def native_configuration(tmp_path, monkeypatch):
     monkeypatch.setenv("CITYVERSE_ONPREM_SCENARIO_ROUNDS_ENABLED", "true")
+    monkeypatch.setenv("CITYVERSE_ONPREM_COMMISSIONING_ENABLED", "true")
+    monkeypatch.setenv("CITYVERSE_ONPREM_CANDIDATE_MAX_UES", "100")
     monkeypatch.setenv("CITYVERSE_ONPREM_RUNTIME", "kubeadm")
     monkeypatch.setenv("CITYVERSE_ONPREM_EVIDENCE_MODE", "native")
     kubeconfig = tmp_path / "kubeconfig"
@@ -39,7 +41,9 @@ def native_configuration(tmp_path, monkeypatch):
     adapter = object.__new__(NativeCollector)
     adapter.driver = driver
     adapter.native = SimpleNamespace(reference_db=tmp_path / "oam.db")
-    controller = SimpleNamespace(driver=driver, adapter=adapter)
+    from backend.onprem.runtime.ue import GenerationStore
+    controller = SimpleNamespace(driver=driver, adapter=adapter,
+                                 store=GenerationStore(tmp_path / "ue-state.db"))
     monkeypatch.setattr(server, "ue_controller", controller)
     monkeypatch.setattr(server, "round_ledger", RoundLedger(tmp_path / "rounds.db"))
     return controller, pods, journal, inventory
@@ -51,15 +55,94 @@ def test_default_feature_off_does_not_probe_native_resources(monkeypatch):
     assert asyncio.run(server.configured_round_coordinator()) is None
 
 
-def test_explicit_native_configuration_is_none_only_max_one(tmp_path, monkeypatch):
-    monkeypatch.delenv("CITYVERSE_ONPREM_BATCH_TRAFFIC_ENABLED", raising=False)
+def test_quarantine_registry_startup_path_preserves_legacy_default():
+    assert server.policy_quarantine_registry_from_environment({}) == (
+        server.PROJECT_ROOT / ".tmp" / "onprem-policy-quarantine.json")
+
+
+@pytest.mark.parametrize("configured", ["relative/quarantine.json", ""])
+def test_quarantine_registry_startup_path_rejects_nonabsolute(configured):
+    with pytest.raises(RoundRuntimeBlocked, match="absolute path in a private directory"):
+        server.policy_quarantine_registry_from_environment({
+            "CITYVERSE_ONPREM_POLICY_QUARANTINE_REGISTRY": configured})
+
+
+def test_quarantine_registry_startup_path_rejects_missing_parent_typo(tmp_path):
+    with pytest.raises(RoundRuntimeBlocked, match="absolute path in a private directory"):
+        server.policy_quarantine_registry_from_environment({
+            "CITYVERSE_ONPREM_POLICY_QUARANTINE_REGISTRY": str(
+                tmp_path / "misspelled-runtime-dir" / "quarantine.json")})
+
+
+def test_fresh_runtime_accepts_absent_registry_in_existing_private_directory(tmp_path, monkeypatch):
+    private = tmp_path / "runtime"
+    private.mkdir(mode=0o700)
+    registry = private / "policy-quarantine.json"
+    resolved = server.policy_quarantine_registry_from_environment({
+        "CITYVERSE_ONPREM_POLICY_QUARANTINE_REGISTRY": str(registry)})
+    monkeypatch.setattr(server, "policy_quarantine_registry", resolved)
+    monkeypatch.delenv("CITYVERSE_ONPREM_SCENARIO_ROUNDS_ENABLED", raising=False)
+    assert resolved == registry and not registry.exists()
+    assert server.runtime_policy_clear() is True
+
+
+def test_existing_invalid_registry_content_fails_closed(tmp_path, monkeypatch):
+    registry = tmp_path / "policy-quarantine.json"
+    registry.write_text("not-json")
+    resolved = server.policy_quarantine_registry_from_environment({
+        "CITYVERSE_ONPREM_POLICY_QUARANTINE_REGISTRY": str(registry)})
+    monkeypatch.setattr(server, "policy_quarantine_registry", resolved)
+    assert server.runtime_policy_clear() is False
+
+
+def test_quarantine_registry_symlink_is_rejected(tmp_path, monkeypatch):
+    target = tmp_path / "actual.json"
+    target.write_text(json.dumps({"version": 1, "actions": []}))
+    link = tmp_path / "linked.json"
+    try:
+        link.symlink_to(target)
+    except OSError:
+        link.write_text("test-host-symlink-placeholder")
+        original = Path.is_symlink
+        monkeypatch.setattr(Path, "is_symlink", lambda path: path == link or original(path))
+    with pytest.raises(RoundRuntimeBlocked, match="absolute path in a private directory"):
+        server.policy_quarantine_registry_from_environment({
+            "CITYVERSE_ONPREM_POLICY_QUARANTINE_REGISTRY": str(link)})
+
+
+def test_explicit_readable_quarantine_and_inventory_are_checked(tmp_path, monkeypatch):
+    _, _, journal, _ = native_configuration(tmp_path, monkeypatch)
+    with sqlite3.connect(journal) as db:
+        db.execute("INSERT INTO policy_actions VALUES (?,?)",
+                   ("released-action", json.dumps({"state": "released"})))
+    registry = tmp_path / "wsl-policy-quarantine.json"
+    registry.write_text(json.dumps({"version": 1, "actions": [
+        {"actionId": "released-action", "journal": str(journal)}]}))
+    resolved = server.policy_quarantine_registry_from_environment({
+        "CITYVERSE_ONPREM_POLICY_QUARANTINE_REGISTRY": str(registry)})
+    monkeypatch.setattr(server, "policy_quarantine_registry", resolved)
+    assert resolved == registry
+    assert server.runtime_policy_clear() is True
+
+
+def test_explicit_native_commissioning_starts_with_zero_verified(tmp_path, monkeypatch):
     native_configuration(tmp_path, monkeypatch)
+    monkeypatch.setenv("CITYVERSE_ONPREM_BATCH_TRAFFIC_ENABLED", "true")
     worker = asyncio.run(server.configured_round_coordinator())
-    assert worker.verified_max_ues == 1
+    assert worker.verified_max_ues == 0
+    assert worker.capabilities["verifiedMaxUes"] == 0
+    assert worker.capabilities["candidateMaxUes"] == 100
     assert worker.capabilities["start"] is True
     assert worker.capabilities["staticPolicy"] is worker.capabilities["aiPolicy"] is False
     assert worker.resources.traffic.prefix[2] == str(tmp_path / "kubeconfig")
-    assert worker.resources.batch.enabled is False
+    assert worker.resources.batch.enabled is True
+
+
+def test_commissioning_without_fixed_batch_provider_fails_before_worker(tmp_path, monkeypatch):
+    native_configuration(tmp_path, monkeypatch)
+    monkeypatch.delenv("CITYVERSE_ONPREM_BATCH_TRAFFIC_ENABLED", raising=False)
+    with pytest.raises(RoundRuntimeBlocked, match="fixed-profile native batch provider"):
+        asyncio.run(server.configured_round_coordinator())
 
 
 def test_batch_optin_does_not_raise_verified_admission(tmp_path, monkeypatch):
@@ -67,8 +150,84 @@ def test_batch_optin_does_not_raise_verified_admission(tmp_path, monkeypatch):
     monkeypatch.setenv("CITYVERSE_ONPREM_BATCH_TRAFFIC_ENABLED", "true")
     worker = asyncio.run(server.configured_round_coordinator())
     assert worker.resources.batch.enabled is True
-    assert worker.verified_max_ues == 1
+    assert worker.resources.batch.detached is False
+    assert worker.verified_max_ues == 0
     assert worker.capabilities["staticPolicy"] is worker.capabilities["aiPolicy"] is False
+
+
+def test_native_startup_without_grant_or_commissioning_fails_before_worker(tmp_path,
+                                                                            monkeypatch):
+    native_configuration(tmp_path, monkeypatch)
+    monkeypatch.delenv("CITYVERSE_ONPREM_COMMISSIONING_ENABLED")
+    monkeypatch.delenv("CITYVERSE_ONPREM_CANDIDATE_MAX_UES")
+    with pytest.raises(RoundRuntimeBlocked, match="verified capacity grant, explicit AI trial, or unverified commissioning"):
+        asyncio.run(server.configured_round_coordinator())
+
+
+def lifespan_native_configuration(tmp_path, monkeypatch):
+    controller, _, _, _ = native_configuration(tmp_path, monkeypatch)
+    events = []
+
+    async def load():
+        events.append("load")
+
+    async def run(_broadcast, stop):
+        events.append("controller_started")
+        await stop.wait()
+        events.append("controller_stopped")
+
+    controller.acquire = lambda: events.append("acquire")
+    controller.release = lambda: events.append("release")
+    controller.run = run
+    monkeypatch.setattr(server.service.state, "load", load)
+    monkeypatch.setattr(server.service, "tasks", set())
+    monkeypatch.setattr(server, "configured_daily_native_observer", lambda: None)
+    monkeypatch.setattr(server, "load_maintenance_startup", lambda: False)
+    return events
+
+
+def test_lifespan_rejects_missing_capacity_before_serving(tmp_path, monkeypatch):
+    events = lifespan_native_configuration(tmp_path, monkeypatch)
+    monkeypatch.delenv("CITYVERSE_ONPREM_COMMISSIONING_ENABLED")
+    monkeypatch.delenv("CITYVERSE_ONPREM_CANDIDATE_MAX_UES")
+
+    async def run():
+        with pytest.raises(server.CapacityStartupBlocked, match="verified capacity grant, explicit AI trial, or unverified commissioning"):
+            async with server.lifespan(server.app):
+                pytest.fail("Backend must not serve without a capacity grant or commissioning")
+        assert server.round_coordinator is None
+        assert events[-1] == "release"
+
+    asyncio.run(run())
+
+
+def test_lifespan_commissioning_serves_with_zero_verified(tmp_path, monkeypatch):
+    events = lifespan_native_configuration(tmp_path, monkeypatch)
+    monkeypatch.setenv("CITYVERSE_ONPREM_BATCH_TRAFFIC_ENABLED", "true")
+
+    async def run():
+        async with server.lifespan(server.app):
+            assert server.round_coordinator is not None
+            assert server.round_coordinator.verified_max_ues == 0
+            assert server.round_coordinator.capabilities["verifiedMaxUes"] == 0
+            assert server.round_coordinator.capabilities["candidateMaxUes"] == 100
+            events.append("serving")
+        assert events.index("acquire") < events.index("serving") < events.index("release")
+
+    asyncio.run(run())
+
+
+def test_detached_batch_requires_explicit_wsl_batch_scenario_optin(tmp_path, monkeypatch):
+    native_configuration(tmp_path, monkeypatch)
+    monkeypatch.setenv("CITYVERSE_ONPREM_BATCH_TRAFFIC_ENABLED", "true")
+    monkeypatch.setenv("CITYVERSE_ONPREM_DETACHED_BATCH_ENABLED", "true")
+    monkeypatch.setenv("CITYVERSE_ONPREM_PROFILE", "wsl-kubeadm")
+    worker = asyncio.run(server.configured_round_coordinator())
+    assert worker.resources.batch.enabled is worker.resources.batch.detached is True
+
+    monkeypatch.setenv("CITYVERSE_ONPREM_PROFILE", "legacy-windows")
+    with pytest.raises(RoundRuntimeBlocked, match="requires WSL"):
+        asyncio.run(server.configured_round_coordinator())
 
 
 @pytest.mark.parametrize("fault", ["inventory_missing", "unknown_action", "traffic_off", "native_off",
@@ -104,6 +263,7 @@ def test_incomplete_configuration_never_enables_rounds(tmp_path, monkeypatch, fa
 @pytest.mark.parametrize("query", [b"", b"view=summary"])
 def test_inventory_is_rechecked_after_startup_for_capability_and_compatibility(tmp_path, monkeypatch, query):
     _, _, journal, _ = native_configuration(tmp_path, monkeypatch)
+    monkeypatch.setenv("CITYVERSE_ONPREM_BATCH_TRAFFIC_ENABLED", "true")
     worker = asyncio.run(server.configured_round_coordinator())
     monkeypatch.setattr(server, "round_coordinator", worker)
     with sqlite3.connect(journal) as db:

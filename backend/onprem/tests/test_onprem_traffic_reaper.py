@@ -20,12 +20,12 @@ def test_ue_traffic_reaper_preserves_main_and_network(slice_name):
     traffic = enabled['spec']['containers'][-1]
     assert traffic['name'] == 'traffic' and traffic['image'] == TRAFFIC_IMAGE
     assert traffic['command'] == COMMAND
-    assert traffic['resources'] == {'requests': {'cpu': '50m', 'memory': '32Mi'}, 'limits': {'memory': '128Mi'}}
+    assert traffic['resources'] == {'requests': {'cpu': '50m', 'memory': '64Mi'}, 'limits': {'memory': '256Mi'}}
     assert traffic['securityContext'] == {'allowPrivilegeEscalation': False, 'readOnlyRootFilesystem': True,
                                          'capabilities': {'drop': ['ALL'], 'add': ['NET_RAW']}}
     restored = deepcopy(enabled)
     restored['spec']['containers'].pop()
-    assert restored['spec']['volumes'].pop() == {'name': 'traffic-tmp', 'emptyDir': {'sizeLimit': '16Mi'}}
+    assert restored['spec']['volumes'].pop() == {'name': 'traffic-tmp', 'emptyDir': {'sizeLimit': '64Mi'}}
     assert restored == disabled
 
 
@@ -39,10 +39,10 @@ def test_n6_traffic_reaper_preserves_main_and_network(slice_name):
     traffic = spec['containers'][-1]
     assert traffic['name'] == 'traffic' and traffic['image'] == TRAFFIC_IMAGE
     assert traffic['command'] == COMMAND
-    assert traffic['resources'] == {'requests': {'cpu': '25m', 'memory': '32Mi'}, 'limits': {'cpu': '1000m', 'memory': '128Mi'}}
+    assert traffic['resources'] == {'requests': {'cpu': '25m', 'memory': '256Mi'}, 'limits': {'cpu': '4', 'memory': '2Gi'}}
     assert traffic['securityContext'] == {'runAsNonRoot': True, 'runAsUser': 1337, 'allowPrivilegeEscalation': False,
                                          'readOnlyRootFilesystem': True, 'capabilities': {'drop': ['ALL']}}
     assert traffic['readinessProbe'] == {'exec': {'command': ['iperf3', '--version']}, 'periodSeconds': 10}
     spec['containers'].pop()
-    assert spec['volumes'].pop() == {'name': 'traffic-tmp', 'emptyDir': {'sizeLimit': '32Mi'}}
+    assert spec['volumes'].pop() == {'name': 'traffic-tmp', 'emptyDir': {'sizeLimit': '64Mi'}}
     assert enabled == original

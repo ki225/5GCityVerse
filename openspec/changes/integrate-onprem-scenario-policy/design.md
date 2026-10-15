@@ -1,7 +1,8 @@
 # Design: Truthful On-Prem Scenario and Official Policy Orchestration
 
-Status: proposed design for review; implementation and live QoS tests have not
-started. Date: 2026-09-28. User decisions: reuse the original cloud simulator UI,
+Status: user-approved; implementation and native capability validation in progress.
+Live policy effects and the full scenario matrix remain unverified.
+Date: 2026-09-28. User decisions: reuse the original cloud simulator UI,
 actual total UE count adjustable from 0 to 50, and official PCF/SMF policy control.
 
 ## 1. Confirmed context and limits
@@ -42,7 +43,9 @@ Official gtp5g v0.10.1 includes the lock-release fix in upstream PR #167. This
 addresses the identified kernel defect, not the separate SMF policy-update
 limitations. The proposed implementation must first validate its Linux-kernel,
 go-upf/netlink ABI, observation, and rollback compatibility. No module upgrade
-has been performed or approved for live execution yet.
+was performed at design time. The user subsequently approved implementation and
+autonomous testing; compatibility/rollback evidence remains a prerequisite to
+policy execution, not an assumption of policy correctness.
 
 ## 2. Architecture and ownership
 
@@ -90,21 +93,28 @@ infrastructure; ordinary rounds must not reset them to erase failures.
 - Every on-prem application mutation route, including compatibility UE routes
   and AI-triggered operations, enforces the same 50-UE ceiling. The existing
   subscriber pool remains provisioned; unused subscribers are not active UEs.
-- The allocator reserves capacity until release is verified; old and replacement
-  workloads cannot temporarily exceed the ceiling. Round transitions are serial.
+- The fleet controller reserves capacity until guarded fleet retirement is
+  verified; old and replacement UEs cannot temporarily exceed the ceiling.
+  Scenario rounds allocate disjoint subsets of the online fleet and own only
+  their scenario bindings, traffic workers, and policy actions. Round
+  transitions are serial and do not normally recreate registrations or PDUs.
 - Duplicate submissions are idempotent. A conflicting start during preparation
-  or cleanup is rejected with a clear current-round response, not silently queued
-  as overlapping work. Cancellation transitions through verified cleanup.
+or cleanup is rejected with a clear current-round response, not silently queued
+as overlapping work. Cancellation transitions through verified cleanup of
+round-owned traffic, policy, and bindings while healthy fleet UEs remain online.
 
 ## 4. Round lifecycle and shared observations
 
-Lifecycle: idle -> preflight -> allocating -> registering -> establishing_pdu ->
-verifying_connectivity -> measuring_baseline -> applying_policy ->
-verifying_policy -> measuring_result -> results_ready -> cleaning -> completed.
+Round lifecycle: idle -> preflight -> assigning_fleet -> verifying_connectivity ->
+measuring_baseline -> applying_policy -> verifying_policy -> measuring_result ->
+results_ready -> cleaning -> completed. Fleet resize separately uses provisioning
+-> registering -> establishing_pdu -> online -> retiring.
 
-`results_ready` means measurement results are available, not that resources are
-released. `completed` is emitted only after verified cleanup. Cancellation also
-passes through cleanup before a terminal cancelled result can be declared.
+`results_ready` means measurement results are available, not that round-owned
+resources are released. `completed` is emitted only after verified cleanup of
+round-owned traffic, policy, and scenario bindings. Neither state implies UE or
+PDU release. Cancellation also passes through round cleanup before a terminal
+cancelled result can be declared.
 Execution outcome (passed/failed/cancelled) and cleanup status are persisted
 separately: successful cleanup cannot change a failed execution into a pass.
 
@@ -244,29 +254,67 @@ created resource identifiers are durably recorded as soon as returned, with the
 uncertain-create handling above. Cleanup cannot depend only on whatever happens
 to remain visible afterward.
 
-A completed round means all of that round's resources are verified released.
+A completed round means all of that round's traffic, policy, and scenario-binding
+resources are verified released. Fleet-owned UE registrations, PDU sessions,
+TUNs, and Pods persist for reuse and are released only by explicit guarded fleet
+resize, replacement, or shutdown.
 The official SMF still lacks a complete global inventory; expose this separately
 and never relabel known-scope cleanup as global zero. Residuals block the next
 round. Failures remain in the audit record after recovery or retest.
 
+### Operator release reconciliation for approved failed rounds
+
+If normal cleanup is unsafe because the UE intent generation has changed without
+a durable `ue_stop` receipt, the backend SHALL NOT retry normal teardown,
+delete history, reset the ledger, or convert the failed execution into a pass.
+An explicit offline operator reconciliation MAY complete the failed round only
+when invoked with the exact expected round ID, failed generation, current
+zero-intent generation, and digest-pinned operator release bundle identifiers.
+
+The reconciliation is not a public API and does not broaden runtime authority.
+It must run under the exclusive UE state lock, prove that the current zero intent
+is unchanged before and after native collection, verify the archived original
+SUPI/Pod UID/session lineage against the current failed round, require the
+policy journal/quarantine to be quiet, and collect fresh native release evidence
+through the configured native runtime release-proof path. Multiple SUPIs may
+share one archived UERANSIM Pod UID; uniqueness is SUPI plus per-SUPI
+session/TUN/PDU ownership, not one Pod per SUPI. Archived operator receipts may
+corroborate official SMF/PCF/NF release actions, but they are not accepted as a
+standalone proof boolean. Fresh original SMF context and PCF SM-policy absence
+must be re-read by a strict read-only verifier before the ledger transition.
+
+The recorded provenance SHALL be `operator_reconciliation`, with
+`normalGracefulTeardown=false` and `globalInventoryClaim=false`. It SHALL NOT
+fabricate a `ue_stop` or traffic cleanup receipt, claim normal shutdown, enable
+policy/capacity gates, delete state, or alter the original execution error. The
+final ledger transition is atomic and idempotent for the same pinned bundle
+digest; incomplete, stale, changed, tampered, foreign-round, reused-identity,
+active-UE, unresolved-policy, or maintenance/epoch-reservation evidence leaves
+the failed cleaning round unchanged.
+
 Acceptance includes 32 event selections (including baseline-only) x three
 strategies = 96 serial real-network runs. Use documented valid allocations with
-positive representation for selected groups and total at most 50. Additionally
-exercise 0, 1, and 50 UEs; reject 51, fractional/negative/non-finite values and
-sum-overflow; test duplicate/cancel/restart, unavailable/stale/mismatched evidence,
-policy rejection/timeout, AI invalid actions, and cleanup failure.
+positive representation for selected groups and total at most 50. The current
+live campaign is capped at 25 online UEs; 50 and rejection of 51 are contract-
+tested offline. Exercise live 0, 1, and 25 boundaries; test duplicate/cancel/
+restart, A-to-B same-slice reuse, explicit resize-to-zero retirement, cross-slice
+PDU re-establishment failure, Gen186/old-generation quarantine, unavailable/
+stale/mismatched evidence, policy rejection/timeout, AI invalid actions, and
+round/fleet cleanup failure.
 
 Every run checks resource baseline, actual form/API input, UE identities and
 traffic, UI/AI/backend snapshot consistency, allowed policy execution and measured
-effects, and normal end-of-round release. Offline mock tests cover faults; they
+effects, and normal end-of-round traffic/policy/binding cleanup without fleet UE/
+PDU teardown. Offline mock tests cover faults; they
 do not replace live native-policy or real-model E2E results. No strategy may be
 reported passed if its required native capability is unsupported.
 
-## 9. Delivery sequence (not yet implemented)
+## 9. Delivery sequence (in progress; unchecked work is not acceptance)
 
 1. Validate official policy capability on one UE and its cleanup; stop on gaps.
-2. Implement round/identity ledger, 0–50 admission, real traffic measurements,
-   and shared observation contract.
+2. Implement the persistent 0–50 fleet and guarded retirement, round/identity
+   ledger, fresh same-slice reuse checks, real traffic measurements, and shared
+   observation contract.
 3. Connect the existing interface with honest lifecycle animations.
 4. Integrate verified official actions and bounded real-model AI execution.
 5. Run the serial matrix, fix defects within the approved scope, rerun failures,

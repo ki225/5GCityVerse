@@ -40,3 +40,59 @@ export async function requestBootstrapStatus(method: 'GET' | 'POST' = 'GET', sig
   if (!response.ok) throw new BootstrapRequestError(payload.error?.detail || payload.message || `HTTP ${response.status}`, payload)
   return payload
 }
+
+// The operator's zero-resident calibration has no citizen UE baseline by design.
+// This only grants access to the existing scenario view; round admission stays server-side.
+export async function operatorCalibrationViewAllowed(bootstrap: BootstrapStatus, signal?: AbortSignal): Promise<boolean> {
+  return operatorZeroResidentViewAllowed(bootstrap, 'calibration', signal)
+}
+
+export async function operatorZeroResidentViewAllowed(bootstrap: BootstrapStatus, mode: 'calibration' | 'ai100', signal?: AbortSignal): Promise<boolean> {
+  if (bootstrap.state !== 'absent' || bootstrap.stage !== 'ue') return false
+  try {
+    const roundPath = mode === 'ai100'
+      ? '/api/onprem/scenario-rounds/current'
+      : '/api/onprem/scenario-rounds/current?view=summary'
+    const paths = [roundPath, '/api/onprem/ue']
+    const responses = await Promise.all(paths.map(path => fetch(`${apiBaseUrl()}${path}`, {
+      method: 'GET', headers: sessionHeaders(), signal,
+    })))
+    if (responses.some(response => !response.ok)) return false
+    const [round, ue] = await Promise.all(responses.map(response => response.json()))
+    const caps = round?.capabilities
+    const proof = round?.releaseProof
+    const ran = ue?.ranHealth
+    const slices = ran?.slices
+    const scope = mode === 'calibration'
+      ? caps?.commissioningEnabled === true && caps?.candidateMaxUes === 100
+        && caps?.verifiedMaxUes === 0 && caps?.aiPolicy === false
+      : caps?.commissioningEnabled === false && caps?.aiPolicy === true
+        && ((caps?.candidateMaxUes == null && caps?.verifiedMaxUes === 100
+             && caps?.capacityStatus === 'receipt_verified')
+          || (caps?.candidateMaxUes === 100 && caps?.verifiedMaxUes === 0
+              && caps?.capacityStatus === 'unverified_ai_trial'))
+    const fullRelease = proof?.uesReleased === true && proof?.podsAbsent === true
+      && proof?.globalSmfInventoryComplete === true
+      && ['operator-known-round-and-managed-runtime', 'known-round-and-managed-runtime'].includes(proof?.scope)
+    const observedAge = Date.now() - Date.parse(ue?.observedAt ?? '')
+    const stoppedSuccessor = mode === 'ai100'
+      && ['round-resources-only', 'pre-established-round-resources-only'].includes(proof?.scope)
+      && proof?.ueLeaseReleased === true && proof?.fleetPreserved === true
+      && Number.isSafeInteger(round?.generation) && Number.isSafeInteger(ue?.generation)
+      && ue.generation > round.generation && ue?.allocated === 0 && ue?.failed === 0
+      && Array.isArray(ue?.perUe) && ue.perUe.length === 0
+      && Number.isFinite(observedAge) && observedAge >= -1000 && observedAge <= 15000
+    return caps?.start === true && scope && caps?.admissionMaxUes === 100
+      && caps?.staticPolicy === false
+      && round?.stage === 'completed' && round?.cleanupStatus === 'verified'
+      && proof?.trafficStopped === true && proof?.policiesAbsent === true
+      && proof?.rulesRestored === true && (fullRelease || stoppedSuccessor)
+      && ue?.status === 'stopped' && ue?.requested === 0 && ue?.registered === 0
+      && ue?.pduEstablished === 0 && ue?.trafficVerified === 0
+      && Array.isArray(ue?.errors) && ue.errors.length === 0
+      && ran?.connected === true && ['embb', 'urllc', 'mmtc', 'v2x'].every(name =>
+        slices?.[name]?.available === true && slices[name].ngapAssociated === true && slices[name].ueCount === 0)
+  } catch {
+    return false
+  }
+}

@@ -3,7 +3,7 @@ import { sessionHeaders } from '../../services/browserSession'
 import { notifyAuthorizationRequired } from '../../services/auth'
 
 export const UE_SLICES = ['embb', 'urllc', 'mmtc', 'v2x'] as const
-export const MAX_ONPREM_UES = 500
+export const MAX_ONPREM_UES = 100
 export type UeSlice = typeof UE_SLICES[number]
 export type UeCounts = Record<UeSlice, number>
 export const EMPTY_UE_COUNTS: UeCounts = { embb: 0, urllc: 0, mmtc: 0, v2x: 0 }
@@ -53,6 +53,9 @@ export function acceptUeStatus(current: OnpremUeStatus | null, incoming: OnpremU
 }
 
 export async function requestUeStatus(counts?: UeCounts, signal?: AbortSignal): Promise<OnpremUeStatus> {
+  if (counts && (Object.keys(counts).sort().join(',') !== [...UE_SLICES].sort().join(',')
+    || Object.values(counts).some((n) => typeof n !== 'number' || !Number.isSafeInteger(n) || n < 0)
+    || Object.values(counts).reduce((sum, n) => sum + n, 0) > MAX_ONPREM_UES)) throw new Error('UE total must be 0–100')
   const response = await fetch(`${apiBaseUrl()}/api/onprem/ue`, {
     method: counts ? 'POST' : 'GET',
     headers: { ...sessionHeaders(), ...(counts ? { 'Content-Type': 'application/json' } : {}) },

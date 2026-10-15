@@ -79,7 +79,7 @@ interface AppState {
   updateMetrics: (m: NetworkMetrics) => void
   setNetworkSnapshot: (snapshot: NetworkSnapshot) => void
   setAgentDecision: (d: AgentDecision | null) => void
-  beginAgentRound: () => void
+  beginAgentRound: (strategy?: SliceStrategy) => void
   recordAgentDecision: (record: AgentDecisionRecord) => void
   clearAgentDecisionHistory: () => void
   setRoundReportReady: (ready: boolean) => void
@@ -267,7 +267,8 @@ export const useAppStore = create<AppState>((set) => ({
   wsConnected: false,
   runtimeBusy: false,
   restoredRoundPending: Boolean(restoredSessionState?.activeScenarios.length && restoredSessionState?.isSimulating),
-  sliceStrategy: restoredSessionState?.sliceStrategy ?? 'none',
+  sliceStrategy: restoredSessionState?.activeScenarios.length || restoredSessionState?.isSimulating
+    ? restoredSessionState.sliceStrategy : 'ai',
   submittedSliceStrategy: restoredSessionState?.submittedSliceStrategy ?? null,
 
   setActiveEvent: (event) => set({ activeEvent: event }),
@@ -368,7 +369,7 @@ export const useAppStore = create<AppState>((set) => ({
     })),
 
   setAgentDecision: (d) => set({ agentDecision: d, orchestrationStage: d ? 'planning' : 'idle' }),
-  beginAgentRound: () => set((state) => ({
+  beginAgentRound: (strategy) => set((state) => ({
     agentDecision: null,
     agentDecisionHistory: [],
     roundReportReady: false,
@@ -376,7 +377,8 @@ export const useAppStore = create<AppState>((set) => ({
     runtimePrime: null,
     orchestrationStage: 'queued',
     isReportGenerating: false,
-    submittedSliceStrategy: state.sliceStrategy,
+    sliceStrategy: strategy ?? state.sliceStrategy,
+    submittedSliceStrategy: strategy ?? state.sliceStrategy,
   })),
   recordAgentDecision: (record) => set((state) => ({
     agentDecision: record.decision,
@@ -507,7 +509,7 @@ export const useAppStore = create<AppState>((set) => ({
       runtimeStatus: null,
       wsConnected: false,
       restoredRoundPending: false,
-      sliceStrategy: 'none',
+      sliceStrategy: 'ai',
       submittedSliceStrategy: null,
     }),
 }))

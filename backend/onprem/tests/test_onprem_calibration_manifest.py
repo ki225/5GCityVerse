@@ -113,7 +113,7 @@ def test_complete_synthetic_coverage_never_authenticates_or_promotes(candidate):
     manifest, artifacts = bundle(candidate)
     inspected = inspect_manifest(encode(manifest), artifacts.__getitem__)
     assert inspected.integrity_verified and inspected.coverage_complete, inspected.errors
-    assert not inspected.promotion_eligible and inspected.authenticity == "external-review-required"
+    assert not inspected.promotion_eligible and inspected.authenticity == "not-established-by-file-inspection"
     assert inspected.declared_prior_ceiling == manifest["priorCeiling"]
 
 
@@ -167,7 +167,7 @@ def test_self_declared_approval_boolean_never_promotes():
     manifest.update(approved=True, verifiedMaxUes=50, promotionEligible=True)
     inspected = inspect_manifest(encode(manifest), artifacts.__getitem__)
     assert inspected.coverage_complete and not inspected.promotion_eligible
-    assert inspected.authenticity == "external-review-required"
+    assert inspected.authenticity == "not-established-by-file-inspection"
 
 
 @pytest.mark.parametrize("name,mutate", [

@@ -230,7 +230,7 @@ describe('beginAgentRound', () => {
     expect(useAppStore.getState().sliceStrategy).toBe('ai')
 
     useAppStore.getState().reset()
-    expect(useAppStore.getState().sliceStrategy).toBe('none')
+    expect(useAppStore.getState().sliceStrategy).toBe('ai')
     expect(useAppStore.getState().submittedSliceStrategy).toBeNull()
   })
 

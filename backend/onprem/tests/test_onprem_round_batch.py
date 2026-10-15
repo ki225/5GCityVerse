@@ -1,26 +1,632 @@
 """Offline production-provider contracts; no cluster or capability claims."""
 import asyncio
 import base64
+import hashlib
+import base64
 from copy import deepcopy
 from dataclasses import asdict
 import json
+import math
 import subprocess
-from threading import Event
+from threading import Barrier, Event, Lock
 import time
 from types import SimpleNamespace
 
 import pytest
 
-from backend.onprem.scenarios.batch_traffic import build_jobs, worker_command
-from backend.onprem.runtime.kubeadm import TRAFFIC_IMAGE
-from backend.onprem.scenarios.round_batch import NativeBatchSnapshotBlocked, NativeRoundBatch
+from backend.onprem.policy.policy import PolicyBlocked
+
+from backend.onprem.scenarios.batch_traffic import (SHARD_DURATION_SECONDS, SHARD_PROFILE, build_jobs,
+                                                    detached_worker_command, release_schedule, worker_command)
+from backend.onprem.runtime.kubeadm import (TRAFFIC_CLIENT_MEMORY_LIMIT, TRAFFIC_IMAGE,
+                                            TRAFFIC_RECEIVER_MEMORY_LIMIT)
+from backend.onprem.scenarios.round_batch import (DETACHED_RESERVATION_SCHEMA, NativeBatchSnapshotBlocked,
+    DETACHED_ADMISSION_SECONDS, DETACHED_CLIENT_CHILD_SECONDS, DETACHED_SERVER_CHILD_SECONDS,
+    DETACHED_TRANSPORT_SECONDS, NativeRoundBatch, detached_job_rows, detached_manifest_sha256, parse_detached_response,
+    validate_detached_reservation)
 from backend.onprem.scenarios.round_runtime import NativeRoundCoordinator, NativeRoundResources, RoundRuntimeBlocked, action
 from backend.onprem.scenarios.rounds import RoundLedger, RoundConflict
 from backend.onprem.runtime.ue import EvidenceVerifier, GenerationStore, timestamp, seconds
 from backend.onprem.tests.native_round_fixtures import rendered_n6_pods
 from backend.onprem.tests.test_onprem_ue import counts, evidence
-from backend.onprem.tests.test_onprem_batch_traffic import evidence as traffic_evidence
+from backend.onprem.tests.test_onprem_batch_traffic import binding as traffic_binding, evidence as traffic_evidence
 from backend.onprem.tests.test_onprem_round_runtime import request, DeadlineClock
+
+
+def set_iperf_start(report, started):
+    """Align synthetic iperf JSON with its enclosing synthetic worker clock."""
+    milliseconds = math.ceil(started * 1000)
+    report["start"]["timestamp"].update(
+        timesecs=milliseconds // 1000, timemillisecs=milliseconds)
+
+
+def detached_reservation_fixture():
+    jobs = build_jobs([traffic_binding(0), traffic_binding(1)], aggregate_kbps=200,
+                      offered_by_supi={traffic_binding(0)['supi']: 100, traffic_binding(1)['supi']: 100},
+                      profile=SHARD_PROFILE, shard_index=2)
+    origin = 1234.5
+    roles = []
+    identities = sorted({('server', j.receiver_pod, j.receiver_uid) for j in jobs} |
+                        {('client', j.ue_pod, j.ue_uid) for j in jobs})
+    for index, (role, pod, uid) in enumerate(identities):
+        roles.append({'role': role, 'namespace': 'free5gc-onprem', 'pod': pod, 'podUid': uid,
+                      'containerID': 'containerd://' + f'{index + 1:064x}', 'restartCount': 0,
+                      'bootId': '01234567-89ab-cdef-0123-456789abcdef',
+                      'netns': f'net:[4026532{index + 100:03d}]'})
+    value = {'schemaVersion': DETACHED_RESERVATION_SCHEMA, 'profile': SHARD_PROFILE,
+             'roundId': '00000000-0000-0000-0000-000000000099', 'generation': 32,
+             'shardIndex': 2, 'shardCount': 5, 'token': 'a' * 32,
+             'manifestSha256': detached_manifest_sha256(jobs),
+             'jobs': detached_job_rows(jobs),
+             'createdMonotonic': origin, 'admissionDeadline': origin + DETACHED_ADMISSION_SECONDS,
+             'clientChildDeadline': origin + DETACHED_CLIENT_CHILD_SECONDS,
+             'serverChildDeadline': origin + DETACHED_SERVER_CHILD_SECONDS,
+             'transportDeadline': origin + DETACHED_TRANSPORT_SECONDS, 'clockSource': 'CLOCK_BOOTTIME',
+             'clockBootId': '01234567-89ab-cdef-0123-456789abcdef', 'roles': roles}
+    return jobs, value
+
+
+def test_detached_wire_parser_accepts_only_exact_bounded_control_receipts():
+    token, digest, boot, netns = 'a' * 32, 'b' * 64, '01234567-89ab-cdef-0123-456789abcdef', 'net:[4026532999]'
+    started = parse_detached_response(
+        'start', f'STARTEDv1 {token} {digest} 101 202 101 {boot} {netns}\n', token=token)
+    assert started['supervisorPid'] == 101 and started['supervisorStarttime'] == 202
+    status = parse_detached_response(
+        'status', f'STATUSv1 {token} ARMED {digest} 101 202 101 {boot} {netns} -\n', token=token)
+    assert status['state'] == 'ARMED' and status['releaseEpoch'] is None
+    released = parse_detached_response(
+        'release', f'RELEASEDv1 {token} {digest} 7\n', token=token, epoch=7)
+    assert released['releaseEpoch'] == 7
+    absent = parse_detached_response(
+        'cancel', f'ABSENTv2 {token} {digest} {"c" * 64}\n', token=token)
+    assert absent['closureDigest'] == 'c' * 64
+    batch_output = 'BATCHv1\tu00-ul\t1\t2\tok\t{}\n'
+    seal_digest = hashlib.sha256(batch_output.encode()).hexdigest()
+    sealed = parse_detached_response(
+        'collect', f'SEALEDv1 {token} {digest} {seal_digest} 1\n{batch_output}', token=token)
+    assert sealed['count'] == 1 and sealed['batchOutput'].startswith('BATCHv1\t')
+
+    invalid = (
+        ('status', f'STATUSv1 {token} READY {digest} 101 202 101 {boot} {netns} -\n', 0),
+        ('release', f'RELEASEDv1 {token} {digest} 8\n', 7),
+        ('collect', f'SEALEDv1 {token} {digest} {"d" * 64} 2\nBATCHv1\tone\n', 0),
+        ('cancel', f'ABSENTv2 {"f" * 32} {digest} {"c" * 64}\n', 0),
+    )
+    for action_name, raw, epoch in invalid:
+        with pytest.raises(RoundRuntimeBlocked, match='response is invalid'):
+            parse_detached_response(action_name, raw, token=token, epoch=epoch)
+
+
+def test_detached_reservation_binds_exact_manifest_roles_container_epochs_and_deadlines():
+    jobs, value = detached_reservation_fixture()
+    assert validate_detached_reservation(value, round_id=value['roundId'], generation=32,
+                                         shard_index=2, shard_count=5, token='a' * 32, jobs=jobs)
+    for path, replacement in (
+            (('manifestSha256',), '0' * 64), (('admissionDeadline',), value['admissionDeadline'] + .001),
+            (('clientChildDeadline',), value['clientChildDeadline'] + .001),
+            (('serverChildDeadline',), value['serverChildDeadline'] + .001),
+            (('transportDeadline',), value['transportDeadline'] + .001),
+            (('jobs', 0, 'port'), value['jobs'][0]['port'] + 1),
+            (('roles', 0, 'podUid'), 'foreign'), (('roles', 0, 'containerID'), 'containerd://short'),
+            (('roles', 0, 'restartCount'), True), (('roles', 0, 'bootId'), 'foreign'),
+            (('roles', 0, 'netns'), 'net:[0]')):
+        changed = deepcopy(value)
+        if len(path) == 1:
+            changed[path[0]] = replacement
+        else:
+            changed[path[0]][path[1]][path[2]] = replacement
+        assert not validate_detached_reservation(changed, round_id=value['roundId'], generation=32,
+                                                 shard_index=2, shard_count=5, token='a' * 32, jobs=jobs)
+
+
+def test_detached_deadlines_admit_measured_five_shard_readiness_with_fixed_margin():
+    origin, wall = 1000.0, 2000.1
+    epoch, dispatch_deadline = release_schedule(
+        wall=wall, mono_before=origin + 23, mono_after=origin + 23,
+        child_deadline=origin + DETACHED_CLIENT_CHILD_SECONDS,
+        transport_deadline=origin + DETACHED_TRANSPORT_SECONDS,
+        duration=SHARD_DURATION_SECONDS)
+    lead = epoch - wall
+    assert 7 <= lead < 8
+    assert origin + 23 + lead + SHARD_DURATION_SECONDS + 2 <= origin + 51
+    assert origin + DETACHED_CLIENT_CHILD_SECONDS - (
+        origin + 23 + lead + SHARD_DURATION_SECONDS + 2) >= 7
+    assert dispatch_deadline > origin + 23
+
+
+def test_detached_deadlines_still_reject_late_readiness_before_release():
+    origin, wall = 1000.0, 2000.1
+    with pytest.raises(PolicyBlocked, match='Insufficient original child completion budget'):
+        release_schedule(
+            wall=wall, mono_before=origin + 37, mono_after=origin + 37,
+            child_deadline=origin + DETACHED_CLIENT_CHILD_SECONDS,
+            transport_deadline=origin + DETACHED_TRANSPORT_SECONDS,
+            duration=SHARD_DURATION_SECONDS)
+
+
+def test_detached_reservation_rejects_missing_duplicate_and_foreign_role_identity():
+    jobs, value = detached_reservation_fixture()
+    for roles in (value['roles'][:-1], [value['roles'][0], value['roles'][0]],
+                  [{**value['roles'][0], 'role': 'server'}, *value['roles'][1:]]):
+        changed = {**value, 'roles': deepcopy(roles)}
+        assert not validate_detached_reservation(changed, round_id=value['roundId'], generation=32,
+                                                 shard_index=2, shard_count=5, token='a' * 32, jobs=jobs)
+
+
+def test_detached_reservation_rejects_clock_source_or_cross_boot_deadlines():
+    jobs, value = detached_reservation_fixture()
+    wrong_clock = {**deepcopy(value), 'clockSource': 'CLOCK_MONOTONIC'}
+    assert not validate_detached_reservation(wrong_clock, round_id=value['roundId'], generation=32,
+                                             shard_index=2, shard_count=5, token='a' * 32, jobs=jobs)
+
+
+@pytest.mark.parametrize('legacy', ((47, 40, 48, 52), (52, 58, 63, 68)))
+def test_detached_legacy_fixed_deadlines_remain_valid_for_exact_recovery(legacy):
+    jobs, value = detached_reservation_fixture()
+    origin = value['createdMonotonic']
+    admission, client, server, transport = legacy
+    value.update(admissionDeadline=origin + admission, clientChildDeadline=origin + client,
+                 serverChildDeadline=origin + server, transportDeadline=origin + transport)
+    assert validate_detached_reservation(
+        value, round_id=value['roundId'], generation=32, shard_index=2,
+        shard_count=5, token='a' * 32, jobs=jobs)
+    changed = deepcopy(value); changed['clientChildDeadline'] += .001
+    assert not validate_detached_reservation(
+        changed, round_id=value['roundId'], generation=32, shard_index=2,
+        shard_count=5, token='a' * 32, jobs=jobs)
+    wrong_provenance = {**deepcopy(value), 'clockBootId': 'ffffffff-ffff-ffff-ffff-ffffffffffff'}
+    assert not validate_detached_reservation(wrong_provenance, round_id=value['roundId'], generation=32,
+                                             shard_index=2, shard_count=5, token='a' * 32, jobs=jobs)
+    cross_boot = deepcopy(value)
+    cross_boot['roles'][-1]['bootId'] = 'ffffffff-ffff-ffff-ffff-ffffffffffff'
+    assert not validate_detached_reservation(cross_boot, round_id=value['roundId'], generation=32,
+                                             shard_index=2, shard_count=5, token='a' * 32, jobs=jobs)
+
+
+def test_detached_boottime_fails_closed_when_platform_clock_is_unavailable(monkeypatch):
+    import backend.onprem.scenarios.round_batch as module
+    monkeypatch.delattr(module.time, 'CLOCK_BOOTTIME', raising=False)
+    with pytest.raises(RoundRuntimeBlocked, match='CLOCK_BOOTTIME is unavailable'):
+        module.detached_boottime()
+
+
+def test_detached_identity_is_short_pure_read_and_container_epoch_fenced(rig):
+    rig.ue['status']['containerStatuses'][0].update(
+        containerID='containerd://' + '1' * 64, restartCount=0)
+    jobs = build_jobs(rig.provider._bindings(rig.snapshot))
+    job = jobs[0]
+    calls = []
+    def identity(args, timeout):
+        calls.append((args, timeout))
+        return 'IDENTITYv1 01234567-89ab-cdef-0123-456789abcdef net:[4026532999]\n'
+    rig.traffic._run = identity
+    result = rig.provider._detached_identity(job.ue_pod, job.ue_uid, jobs, rig.snapshot)
+    assert result['bootId'] == '01234567-89ab-cdef-0123-456789abcdef'
+    assert result['netns'] == 'net:[4026532999]'
+    assert result['containerID'].startswith('containerd://') and result['restartCount'] == 0
+    assert calls[0][1] == 2 and calls[0][0][-7:-5] == ['bash', '-c']
+    assert calls[0][0][-4] == 'cityverse-detached'
+    assert calls[0][0][-3:] == ['identity', '-', '0']
+
+
+def test_detached_identity_rejects_container_restart_between_fences(rig):
+    rig.ue['status']['containerStatuses'][0].update(
+        containerID='containerd://' + '1' * 64, restartCount=0)
+    jobs = build_jobs(rig.provider._bindings(rig.snapshot)); job = jobs[0]
+    original = rig.provider._pod; calls = [0]
+    def changed(*args):
+        pod = deepcopy(original(*args)); calls[0] += 1
+        if calls[0] == 2:
+            next(row for row in pod['status']['containerStatuses'] if row['name'] == 'traffic')['restartCount'] += 1
+        return pod
+    rig.provider._pod = changed
+    rig.traffic._run = lambda *_args, **_kwargs: (
+        'IDENTITYv1 01234567-89ab-cdef-0123-456789abcdef net:[4026532999]\n')
+    with pytest.raises(RoundRuntimeBlocked, match='container epoch changed'):
+        rig.provider._detached_identity(job.ue_pod, job.ue_uid, jobs, rig.snapshot)
+
+
+def test_detached_command_selects_one_of_multiple_client_pod_epochs():
+    _, base = detached_reservation_fixture()
+    second = {**base['roles'][0], 'pod': 'cv-ue-g32-9',
+              'podUid': '00000000-0000-0000-0000-000000000199',
+              'containerID': 'containerd://' + '9' * 64}
+    second['role'] = 'client'
+    # Ensure the fixture also contains a client row independent of sort order.
+    first_client = next(row for row in base['roles'] if row['role'] == 'client')
+    base['roles'].append(second)
+    base['jobs'][0].update(uePod=second['pod'], ueUid=second['podUid'])
+    selected = NativeRoundBatch._selected_detached_reservation(
+        base, role='client', pod_uid=second['podUid'])
+    command = detached_worker_command('status', selected)
+    assert command[-3] == 'status' and command[-1] == '0'
+    assert selected['selectedPodUid'] == second['podUid']
+    assert selected['selectedBootId'] == second['bootId']
+    with pytest.raises(RoundRuntimeBlocked, match='ambiguous'):
+        NativeRoundBatch._selected_detached_reservation(
+            base, role='client', pod_uid='00000000-0000-0000-0000-000000000299')
+    assert first_client['podUid'] != second['podUid']
+
+
+def test_detached_recovery_never_replays_start_or_release(rig):
+    with pytest.raises(RoundRuntimeBlocked, match='cannot be replayed'):
+        rig.provider._detached_control('start', {}, (), rig.snapshot,
+                                       role='client', name='pod', uid='uid', recovery=True)
+    with pytest.raises(RoundRuntimeBlocked, match='cannot be replayed'):
+        rig.provider._detached_control('release', {}, (), rig.snapshot,
+                                       role='client', name='pod', uid='uid', recovery=True)
+
+
+def _detached_recovery_control_fixture(rig, monkeypatch):
+    jobs, reservation = detached_reservation_fixture()
+    record = {'id': 'detached-action-2', 'kind': 'traffic_window', 'mode': 'batch',
+              'executionMode': 'detached-shard-v1', 'detachedReservation': reservation,
+              'shardIndex': 2, 'shardCount': 5, 'token': reservation['token']}
+    snapshot = {'roundId': reservation['roundId'], 'generation': reservation['generation'],
+                'stage': 'cleaning', 'actions': [deepcopy(record)]}
+    current = deepcopy(snapshot)
+    monkeypatch.setattr(rig.ledger, 'batch_control', lambda: deepcopy(current))
+    # Recovery is deliberately independent of active-generation and policy admission.
+    monkeypatch.setattr(rig.resources, 'current_generation', lambda: {'generation': 999})
+    rig.resources.policy_quiet = lambda: False
+    selected = next(row for row in reservation['roles'] if row['role'] == 'server')
+    epoch = [selected['containerID'], selected['restartCount']]
+    monkeypatch.setattr(rig.provider, '_pod', lambda *_: {
+        'status': {'containerStatuses': [{'name': 'traffic', 'ready': True,
+                                         'containerID': epoch[0], 'restartCount': epoch[1]}]}})
+    calls = []
+    def run(_args, timeout):
+        calls.append(timeout)
+        return f'ABSENTv2 {record["token"]} {"d" * 64} {"c" * 64}\n'
+    rig.resources.traffic._run = run
+    return jobs, reservation, record, snapshot, current, selected, epoch, calls
+
+
+def _evicted_terminal_pod(rig, selected, jobs):
+    owned = [job for job in jobs if job.ue_uid == selected['podUid']]
+    return {
+        'metadata': {'name': selected['pod'], 'uid': selected['podUid'],
+                     'namespace': 'free5gc-onprem',
+                     'labels': {'cityverse.io/managed-by': 'onprem-ue-controller',
+                                'cityverse.io/generation': str(owned[0].generation)},
+                     'annotations': {'cityverse.io/supis': json.dumps([job.supi for job in owned])}},
+        'spec': {'containers': [
+            {'name': 'ue', 'image': rig.resources.controller.driver.image},
+            {'name': 'traffic', 'image': TRAFFIC_IMAGE}]},
+        'status': {'phase': 'Failed', 'reason': 'Evicted',
+                   'message': 'Usage of EmptyDir volume "traffic-tmp" exceeds the limit "16Mi". ',
+                   'conditions': [
+                       {'type': 'PodReadyToStartContainers', 'status': 'False'},
+                       {'type': 'Ready', 'status': 'False'},
+                       {'type': 'ContainersReady', 'status': 'False'}],
+                   'containerStatuses': [
+                       {'name': 'ue', 'ready': False, 'started': False, 'containerID': None,
+                        'restartCount': 1, 'state': {'terminated': {'reason': 'ContainerStatusUnknown'}}},
+                       {'name': 'traffic', 'ready': False, 'started': False, 'containerID': None,
+                        'restartCount': selected['restartCount'] + 1,
+                        'state': {'terminated': {'reason': 'ContainerStatusUnknown'}}}]}}
+
+
+def test_detached_recovery_cancel_accepts_only_exact_evicted_client_terminal_absence(rig, monkeypatch):
+    jobs, _reservation, record, snapshot, _current, _selected, _epoch, calls = (
+        _detached_recovery_control_fixture(rig, monkeypatch))
+    selected = next(row for row in record['detachedReservation']['roles'] if row['role'] == 'client')
+    pod = _evicted_terminal_pod(rig, selected, jobs)
+    monkeypatch.setattr(rig.resources.traffic, 'pod', lambda *_: deepcopy(pod))
+    def failed_pod(*_args):
+        raise RoundRuntimeBlocked('Batch Pod UID, readiness, namespace or pinned image changed')
+    monkeypatch.setattr(rig.provider, '_pod', failed_pod)
+    result = rig.provider._detached_control(
+        'cancel', record, jobs, snapshot, role='client', name=selected['pod'],
+        uid=selected['podUid'], recovery=True)
+    assert result['terminalAbsence']['kind'] == 'kubernetes-terminal-pod-absence-v1'
+    assert result['terminalAbsence']['podSandboxReady'] is False
+    assert len(result['closureDigest']) == 64 and calls == []
+
+
+@pytest.mark.parametrize('fault', ['uid', 'running_unready', 'reason', 'nonterminated', 'active_role'])
+def test_detached_evicted_terminal_absence_rejects_nonexact_or_active_roles(rig, monkeypatch, fault):
+    jobs, _reservation, record, snapshot, _current, _selected, _epoch, _calls = (
+        _detached_recovery_control_fixture(rig, monkeypatch))
+    selected = next(row for row in record['detachedReservation']['roles'] if row['role'] == 'client')
+    pod = _evicted_terminal_pod(rig, selected, jobs)
+    role = 'client'
+    if fault == 'uid':
+        pod['metadata']['uid'] = 'ffffffff-ffff-ffff-ffff-ffffffffffff'
+    elif fault == 'running_unready':
+        pod['status']['phase'] = 'Running'
+    elif fault == 'reason':
+        pod['status']['reason'] = 'NodeLost'
+    elif fault == 'nonterminated':
+        pod['status']['containerStatuses'][1]['state'] = {'running': {}}
+    else:
+        role = 'server'
+    monkeypatch.setattr(rig.resources.traffic, 'pod', lambda *_: deepcopy(pod))
+    with pytest.raises(RoundRuntimeBlocked):
+        rig.provider._evicted_client_terminal_closure(
+            record, jobs, snapshot, role=role, name=selected['pod'], uid=selected['podUid'])
+
+
+def test_detached_recovery_cancel_uses_exact_durable_fence_when_active_owner_is_gone(rig, monkeypatch):
+    jobs, _reservation, record, snapshot, _current, selected, _epoch, calls = (
+        _detached_recovery_control_fixture(rig, monkeypatch))
+    assert rig.provider._owned(snapshot) is False
+    result = rig.provider._detached_control(
+        'cancel', record, jobs, snapshot, role='server', name=selected['pod'],
+        uid=selected['podUid'], recovery=True)
+    assert result['closureDigest'] == 'c' * 64 and calls == [5]
+
+
+@pytest.mark.parametrize('legacy', ((47, 40, 48, 52), (52, 58, 63, 68)))
+def test_detached_recovery_cancel_accepts_exact_legacy_deadline_reservation(rig, monkeypatch, legacy):
+    jobs, _reservation, record, snapshot, current, selected, _epoch, calls = (
+        _detached_recovery_control_fixture(rig, monkeypatch))
+    for target in (record['detachedReservation'],
+                   snapshot['actions'][0]['detachedReservation'],
+                   current['actions'][0]['detachedReservation']):
+        origin = target['createdMonotonic']
+        admission, client, server, transport = legacy
+        target.update(admissionDeadline=origin + admission, clientChildDeadline=origin + client,
+                      serverChildDeadline=origin + server, transportDeadline=origin + transport)
+    result = rig.provider._detached_control(
+        'cancel', record, jobs, snapshot, role='server', name=selected['pod'],
+        uid=selected['podUid'], recovery=True)
+    assert result['closureDigest'] == 'c' * 64 and calls == [5]
+
+
+@pytest.mark.parametrize('fault', ['token', 'reservation', 'pod_epoch', 'round', 'generation'])
+def test_detached_recovery_cancel_rejects_changed_durable_or_container_identity(
+        rig, monkeypatch, fault):
+    jobs, _reservation, record, snapshot, current, selected, epoch, calls = (
+        _detached_recovery_control_fixture(rig, monkeypatch))
+    if fault == 'token':
+        current['actions'][0]['token'] = 'b' * 32
+    elif fault == 'reservation':
+        current['actions'][0]['detachedReservation']['manifestSha256'] = '0' * 64
+    elif fault == 'pod_epoch':
+        epoch[1] += 1
+    elif fault == 'round':
+        current['roundId'] = 'ffffffff-ffff-ffff-ffff-ffffffffffff'
+    else:
+        current['generation'] += 1
+    with pytest.raises(RoundRuntimeBlocked, match='ownership changed|container epoch changed'):
+        rig.provider._detached_control(
+            'cancel', record, jobs, snapshot, role='server', name=selected['pod'],
+            uid=selected['podUid'], recovery=True)
+    assert not calls
+
+
+def test_detached_shard_uses_common_future_epoch_collects_exact_roles_and_closes(rig, monkeypatch):
+    jobs, reservation = detached_reservation_fixture()
+    record = {'executionMode': 'detached-shard-v1', 'detachedReservation': reservation,
+              'roundId': reservation['roundId'], 'generation': 32, 'shardIndex': 2,
+              'shardCount': 5, 'token': reservation['token']}
+    released, cancelled = [], []
+    monkeypatch.setattr('backend.onprem.scenarios.round_batch.time.time', lambda: 2000.1)
+    monkeypatch.setattr('backend.onprem.scenarios.round_batch.time.monotonic', lambda: 1200.0)
+    monkeypatch.setattr('backend.onprem.scenarios.round_batch.time.sleep', lambda _: None)
+    def control(action_name, _record, selected_jobs, _snapshot, *, role, name, uid, epoch=0, recovery=False):
+        digest = 'd' * 64
+        if action_name == 'start':
+            selected = next(row for row in reservation['roles'] if row['role'] == role and row['podUid'] == uid)
+            return {'bootId': selected['bootId'], 'netns': selected['netns']}
+        if action_name == 'status':
+            return {'state': 'SEALED' if released else ('LISTENING' if role == 'server' else 'ARMED'),
+                    'releaseEpoch': released[0] if released else None}
+        if action_name == 'release':
+            released.append(epoch)
+            return {'releaseEpoch': epoch}
+        if action_name == 'collect':
+            owned = [job for job in selected_jobs
+                     if (job.receiver_uid if role == 'server' else job.ue_uid) == uid]
+            lines = []
+            for job in owned:
+                payload = base64.b64encode(b'{}').decode()
+                lines.append(f'BATCHv1\t{job.key}\t2007.0\t2025.0\t0\t{payload}')
+            return {'count': len(owned), 'batchOutput': '\n'.join(lines) + '\n',
+                    'stateDigest': digest, 'sealDigest': 'e' * 64}
+        if action_name == 'cancel':
+            cancelled.append((role, uid)); return {'closureDigest': 'f' * 64}
+        raise AssertionError(action_name)
+    rig.provider._detached_control = control
+    rig.provider._owned = lambda _: True
+    rig.provider._native_guard = lambda *_args, **_kwargs: True
+    rig.provider._diagnostic_reporter = lambda *_: (lambda *_args: True)
+    rig.provider._failure_reporter = lambda *_: (lambda *_args: True)
+    monkeypatch.setattr('backend.onprem.scenarios.round_batch.reduce_evidence', lambda *_args, **_kwargs: [])
+    monkeypatch.setattr('backend.onprem.scenarios.round_batch.detached_boottime', lambda: 1200.0)
+    result = rig.provider._run_detached_shard(
+        record, jobs, rig.snapshot, lambda: False, lambda **_: (2008, 1300))
+    assert len(set(released)) == 1 and released[0] == 2008
+    assert len(released) == sum(row['role'] == 'client' for row in reservation['roles'])
+    assert set(result['rawRecords']) == {job.key for job in jobs}
+    assert all(row['clientExit'] == row['serverExit'] == 0 for row in result['rawRecords'].values())
+    assert len(cancelled) == len(reservation['roles']) and result['cleanupVerified'] is True
+
+
+def test_detached_shard_failure_still_cancels_every_started_role(rig):
+    jobs, reservation = detached_reservation_fixture()
+    record = {'executionMode': 'detached-shard-v1', 'detachedReservation': reservation,
+              'roundId': reservation['roundId'], 'generation': 32, 'shardIndex': 2,
+              'shardCount': 5, 'token': reservation['token']}
+    cancelled = []
+    def control(action_name, *_args, role, uid, **_kwargs):
+        if action_name == 'start':
+            selected = next(row for row in reservation['roles'] if row['role'] == role and row['podUid'] == uid)
+            return {'bootId': selected['bootId'], 'netns': selected['netns']}
+        if action_name == 'status': return {'state': 'FAILED', 'releaseEpoch': None}
+        if action_name == 'cancel': cancelled.append((role, uid)); return {'closureDigest': 'f' * 64}
+        raise AssertionError(action_name)
+    rig.provider._detached_control = control
+    rig.provider._owned = lambda _: True
+    rig.provider._native_guard = lambda *_args, **_kwargs: True
+    rig.provider._diagnostic_reporter = lambda *_: (lambda *_args: True)
+    rig.provider._failure_reporter = lambda *_: (lambda *_args: True)
+    with pytest.raises(RoundRuntimeBlocked, match='did not arm'):
+        rig.provider._run_detached_shard(
+            record, jobs, rig.snapshot, lambda: False, lambda **_: (2008, 1300))
+    assert len(cancelled) == len(reservation['roles'])
+
+
+def test_detached_partial_start_creates_closure_for_every_reserved_role(rig):
+    jobs, reservation = detached_reservation_fixture()
+    record = {'executionMode': 'detached-shard-v1', 'detachedReservation': reservation,
+              'roundId': reservation['roundId'], 'generation': 32, 'shardIndex': 2,
+              'shardCount': 5, 'token': reservation['token']}
+    cancelled, starts = [], []
+    def control(action_name, *_args, role, uid, **_kwargs):
+        if action_name == 'start':
+            starts.append((role, uid))
+            if len(starts) == 2:
+                raise RoundRuntimeBlocked('simulated start crash')
+            selected = next(row for row in reservation['roles'] if row['role'] == role and row['podUid'] == uid)
+            return {'bootId': selected['bootId'], 'netns': selected['netns']}
+        if action_name == 'cancel':
+            cancelled.append((role, uid)); return {'closureDigest': 'f' * 64}
+        raise AssertionError(action_name)
+    rig.provider._detached_control = control
+    rig.provider._owned = lambda _: True
+    rig.provider._native_guard = lambda *_args, **_kwargs: True
+    rig.provider._diagnostic_reporter = lambda *_: (lambda *_args: True)
+    rig.provider._failure_reporter = lambda *_: (lambda *_args: True)
+    with pytest.raises(RoundRuntimeBlocked, match='simulated start crash'):
+        rig.provider._run_detached_shard(
+            record, jobs, rig.snapshot, lambda: False, lambda **_: (2008, 1300))
+    assert set(cancelled) == {(row['role'], row['podUid']) for row in reservation['roles']}
+
+
+def test_detached_reservation_builder_observes_every_role_before_fixed_deadlines(rig, monkeypatch):
+    jobs = build_jobs(rig.provider._bindings(rig.snapshot), profile=SHARD_PROFILE, shard_index=0)
+    observed = []
+    def identity(name, uid, _jobs, snapshot):
+        assert snapshot is rig.snapshot
+        observed.append((name, uid))
+        suffix = len(observed)
+        return {'containerID': 'containerd://' + f'{suffix:064x}', 'restartCount': 0,
+                'bootId': '00000000-0000-0000-0000-000000000001',
+                'netns': f'net:[{4026532000 + suffix}]'}
+    rig.provider._detached_identity = identity
+    import backend.onprem.scenarios.round_batch as module
+    monkeypatch.setattr(module, 'detached_boottime', lambda: 500.0)
+    value = rig.provider._build_detached_reservation(
+        jobs, rig.snapshot, token='b' * 32, shard_index=0, shard_count=5)
+    expected = {(j.receiver_pod, j.receiver_uid) for j in jobs} | {(j.ue_pod, j.ue_uid) for j in jobs}
+    assert set(observed) == expected
+    assert value['createdMonotonic'] == 500 and value['admissionDeadline'] == 552
+    assert value['clientChildDeadline'] == 564 and value['serverChildDeadline'] == 568
+    assert value['transportDeadline'] == 573 and value['jobs'] == detached_job_rows(jobs)
+
+
+@pytest.mark.parametrize(('role', 'expected_timeout'), [('server', 10), ('client', 8)])
+def test_detached_start_transport_uses_role_bound_without_extending_deadline(
+        rig, monkeypatch, role, expected_timeout):
+    jobs, reservation = detached_reservation_fixture()
+    selected = next(row for row in reservation['roles'] if row['role'] == role)
+    snapshot = {'roundId': reservation['roundId'], 'generation': reservation['generation']}
+    record = {'executionMode': 'detached-shard-v1', 'detachedReservation': reservation,
+              'roundId': reservation['roundId'], 'generation': reservation['generation'],
+              'shardIndex': reservation['shardIndex'], 'shardCount': reservation['shardCount'],
+              'token': reservation['token']}
+    traffic_epoch = (selected['containerID'], selected['restartCount'])
+    monkeypatch.setattr(rig.provider, '_owned', lambda _: True)
+    monkeypatch.setattr(rig.provider, '_pod', lambda *_: {
+        'status': {'containerStatuses': [{'name': 'traffic', 'ready': True,
+                                         'containerID': traffic_epoch[0],
+                                         'restartCount': traffic_epoch[1]}]}})
+    monkeypatch.setattr('backend.onprem.scenarios.round_batch.detached_boottime',
+                        lambda: reservation['createdMonotonic'] + 1)
+    calls = []
+    def run(_args, timeout):
+        calls.append(timeout)
+        return (f'STARTEDv1 {reservation["token"]} {"d" * 64} 101 202 101 '
+                f'{selected["bootId"]} {selected["netns"]}\n')
+    rig.resources.traffic._run = run
+    result = rig.provider._detached_control(
+        'start', record, jobs, snapshot, role=role, name=selected['pod'], uid=selected['podUid'])
+    assert calls == [expected_timeout] and result['supervisorPid'] == 101
+
+
+@pytest.mark.parametrize('substage', ['preflight_pod', 'exec', 'postflight_pod'])
+def test_detached_control_policy_blocked_is_typed_without_remote_details(
+        rig, monkeypatch, substage):
+    jobs, reservation = detached_reservation_fixture()
+    selected = next(row for row in reservation['roles'] if row['role'] == 'server')
+    snapshot = {'roundId': reservation['roundId'], 'generation': reservation['generation']}
+    record = {'executionMode': 'detached-shard-v1', 'detachedReservation': reservation,
+              'shardIndex': 2, 'shardCount': 5, 'token': reservation['token']}
+    epoch = (selected['containerID'], selected['restartCount'])
+    monkeypatch.setattr(rig.provider, '_owned', lambda _: True)
+    calls = [0]
+    def pod(*_args):
+        calls[0] += 1
+        if ((substage == 'preflight_pod' and calls[0] == 1)
+                or (substage == 'postflight_pod' and calls[0] == 2)):
+            raise PolicyBlocked('SECRET remote pod detail token=' + reservation['token'])
+        return {'status': {'containerStatuses': [{'name': 'traffic', 'ready': True,
+                                                  'containerID': epoch[0], 'restartCount': epoch[1]}]}}
+    monkeypatch.setattr(rig.provider, '_pod', pod)
+    def run(*_args, **_kwargs):
+        if substage == 'exec':
+            raise PolicyBlocked('SECRET kubectl stderr token=' + reservation['token'])
+        return (f'STATUSv1 {reservation["token"]} LISTENING {"d" * 64} 101 202 101 '
+                f'{selected["bootId"]} {selected["netns"]} -\n')
+    rig.resources.traffic._run = run
+    with pytest.raises(RoundRuntimeBlocked, match='Detached control command failed') as caught:
+        rig.provider._detached_control(
+            'status', record, jobs, snapshot, role='server', name=selected['pod'],
+            uid=selected['podUid'])
+    assert caught.value.code == 'batch.detached_control_failed'
+    assert caught.value.detached_diagnostic == {
+        'kind': 'detached_control', 'role': 'server', 'action': 'status',
+        'substage': substage, 'errorCategory': 'nonzero' if substage == 'exec' else 'blocked'}
+    assert 'SECRET' not in json.dumps(caught.value.detached_diagnostic)
+    assert reservation['token'] not in json.dumps(caught.value.detached_diagnostic)
+
+
+def test_detached_typed_control_diagnostic_is_durable(rig):
+    bindings = rig.provider._bindings(rig.snapshot)
+    jobs = build_jobs(bindings)
+    token = 'a' * 32
+    rig.reserve(token, bindings, [asdict(job) for job in jobs],
+                {job.supi: job.offered_kbps for job in jobs}, 10000)
+    diagnostic = {'kind': 'detached_control', 'role': 'client', 'action': 'release',
+                  'substage': 'exec', 'errorCategory': 'nonzero'}
+    assert rig.provider._failure_reporter(rig.snapshot)(
+        token, 'client_measurement', 'batch.detached_control_failed', [diagnostic]) is True
+    receipt = next(row for row in rig.ledger.current()['actions']
+                   if row.get('kind') == 'traffic_failure')
+    assert receipt['code'] == 'batch.detached_control_failed'
+    assert receipt['phase'] == 'client_measurement' and receipt['workerExits'] == [diagnostic]
+
+
+def test_detached_cancel_failure_preserves_primary_and_records_secondary_cleanup(rig):
+    jobs, reservation = detached_reservation_fixture()
+    record = {'executionMode': 'detached-shard-v1', 'detachedReservation': reservation,
+              'shardIndex': 2, 'shardCount': 5, 'token': reservation['token']}
+    failures = []
+    def control(action_name, *_args, role, **_kwargs):
+        if action_name == 'start':
+            selected = next(row for row in reservation['roles'] if row['role'] == role)
+            return {'bootId': selected['bootId'], 'netns': selected['netns']}
+        failure = RoundRuntimeBlocked('typed primary' if action_name == 'status' else 'typed cancel')
+        failure.code = 'batch.detached_control_failed'
+        failure.detached_diagnostic = {'kind': 'detached_control', 'role': role,
+            'action': action_name, 'substage': 'exec', 'errorCategory': 'nonzero'}
+        raise failure
+    rig.provider._detached_control = control
+    rig.provider._owned = lambda _: True
+    rig.provider._native_guard = lambda *_args, **_kwargs: True
+    rig.provider._diagnostic_reporter = lambda *_: (lambda *_args: True)
+    rig.provider._failure_reporter = lambda *_: (
+        lambda _token, phase, code, rows: failures.append((phase, code, rows)) or True)
+    with pytest.raises(RoundRuntimeBlocked, match='typed primary') as caught:
+        rig.provider._run_detached_shard(record, jobs, rig.snapshot, lambda: False,
+                                         lambda **_: (2008, 1300))
+    assert caught.value.detached_diagnostic['action'] == 'status'
+    assert [(phase, code) for phase, code, _ in failures] == [
+        ('receiver_prepare', 'batch.detached_control_failed'),
+        ('cleanup', 'batch.cleanup_unverified')]
+    assert failures[1][2][0]['action'] == 'cancel'
 
 
 @pytest.fixture
@@ -33,10 +639,14 @@ def rig(tmp_path):
     for index, pod in enumerate(pods):
         pod["metadata"]["uid"] = f"00000000-0000-0000-0000-{index+10:012d}"
         pod["metadata"]["name"] = "n6-" + list(counts())[index] + "-abcde-abcde"
+        traffic = next(c for c in pod["spec"]["containers"] if c["name"] == "traffic")
+        traffic["resources"] = {"limits": {"memory": TRAFFIC_RECEIVER_MEMORY_LIMIT}}
     ue = {"metadata": {"name": "cv-ue-g1-0", "uid": uid, "namespace": "free5gc-onprem",
                        "labels": {"cityverse.io/managed-by": "onprem-ue-controller", "cityverse.io/generation": "1"},
                        "annotations": {"cityverse.io/supis": json.dumps([generation["allocation"][0]["supi"]])}},
-          "spec": {"containers": [{"name": "ue", "image": "ue@sha256:" + "a"*64}, {"name": "traffic", "image": TRAFFIC_IMAGE}]}}
+          "spec": {"containers": [{"name": "ue", "image": "ue@sha256:" + "a"*64},
+                                  {"name": "traffic", "image": TRAFFIC_IMAGE,
+                                   "resources": {"limits": {"memory": TRAFFIC_CLIENT_MEMORY_LIMIT}}}]}}
     pods.append(ue)
     for pod in pods:
         pod["status"] = {"phase": "Running", "containerStatuses": [{"name": "traffic", "ready": True, "state": {"running": {}}}]}
@@ -94,6 +704,8 @@ def rig(tmp_path):
             if expected_pod != args[1]:
                 continue
             report = traffic_evidence(job)["server" if role == "server" else "client"]
+            if role == "client":
+                set_iperf_start(report, measured_at - 5)
             encoded = base64.b64encode(json.dumps(report).encode()).decode()
             lines.append(f"BATCHv1\t{job.key}\t{measured_at-5}\t{measured_at}\t0\t{encoded}")
         return "\n".join(lines)
@@ -124,6 +736,19 @@ def test_real_provider_journals_before_exec_and_preserves_measurement_age(rig):
     assert len(rig.fences) == len(rig.calls) * 2
 
 
+@pytest.mark.parametrize("role", ["client", "receiver"])
+def test_batch_preflight_rejects_undersized_traffic_container(rig, role):
+    jobs = build_jobs(rig.provider._bindings(rig.ledger.current()))
+    job = jobs[0]
+    name, uid = ((job.ue_pod, job.ue_uid) if role == "client"
+                 else (job.receiver_pod, job.receiver_uid))
+    pod = next(item for item in rig.pods if item["metadata"]["name"] == name)
+    traffic = next(c for c in pod["spec"]["containers"] if c["name"] == "traffic")
+    traffic["resources"]["limits"]["memory"] = "128Mi"
+    with pytest.raises(RoundRuntimeBlocked, match="memory capacity"):
+        rig.provider._pod(name, uid, jobs)
+
+
 @pytest.mark.parametrize('count', [100, 500])
 @pytest.mark.parametrize('fail_shard', [False, True])
 def test_sharded_provider_drains_every_reserved_worker_and_aggregates_only_complete_round(
@@ -136,14 +761,29 @@ def test_sharded_provider_drains_every_reserved_worker_and_aggregates_only_compl
     for index in range(count):
         row = batch_binding(index)
         row['ip'] = f'10.101.{index // 254}.{index % 254 + 1}'
+        if count == 100:
+            pod_index = index // 50
+            row.update(pod=f'cv-ue-g18-{pod_index}',
+                       podUid=f'00000000-0000-0000-0000-{pod_index + 1:012d}',
+                       tun=f'uesimtun{index % 50}')
         bindings.append(row)
-    owners = [{'supi': row['supi'], 'slice': 'embb', 'scenario': 'baseline'} for row in bindings]
+    owners = [{'supi': row['supi'], 'slice': 'embb', 'scenario': 'baseline',
+               **({'podUid': row['podUid']} if count == 100 else {})}
+              for row in bindings]
     snapshot = {'roundId': 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'generation': 18,
                 'stage': 'measuring_baseline', 'perUe': owners, 'actions': [], 'strategy': 'none'}
     workload = workload_metadata(owners)
     rates = {row['supi']: row['appliedKbps'] for row in workload['perUe']}
     shards = build_shards(bindings, round_id=snapshot['roundId'], generation=18,
                           aggregate_kbps=workload['appliedUplinkKbps'], offered_by_supi=rates)
+    if count == 100:
+        assert len(shards) == 5
+        for shard in shards:
+            assert len(shard) == 40
+            clients = {}
+            for job in shard:
+                clients.setdefault((job.ue_pod, job.ue_uid), set()).add(job.supi)
+            assert sorted(map(len, clients.values())) == [10, 10]
     recorded, calls, diagnostics, failures = [], [], [], []
     lock = Lock()
     ledger = SimpleNamespace(current=lambda: {'actions': recorded})
@@ -173,11 +813,13 @@ def test_sharded_provider_drains_every_reserved_worker_and_aggregates_only_compl
                 report = traffic_evidence(job)['client' if role == 'client' else 'server']
                 sender = report.get('end', {}).get('sum_sent')
                 received = report.get('end', {}).get('sum_received')
-                if sender: sender['seconds'] = 10
-                if received: received['seconds'] = 10
+                if sender: sender['seconds'] = SHARD_DURATION_SECONDS
+                if received: received['seconds'] = SHARD_DURATION_SECONDS
                 now = base_time
-                start = now - (11 if role == 'client' else 12)
+                start = now - (SHARD_DURATION_SECONDS + (1 if role == 'client' else 2))
                 finish = now - (1 if role == 'client' else .9)
+                if role == 'client':
+                    set_iperf_start(report, start)
                 lines.append(f'BATCHv1\t{job.key}\t{start}\t{finish}\t0\t'
                              + base64.b64encode(json.dumps(report).encode()).decode())
             return '\n'.join(lines)
@@ -200,11 +842,156 @@ def test_sharded_provider_drains_every_reserved_worker_and_aggregates_only_compl
         assert len(result['jobs']) == len(result['reports']) == 2 * count
         assert result['aggregate']['flowCount'] == 2 * count
         assert result['aggregate']['effectiveFinishedAt'] - result['aggregate']['effectiveStartedAt'] >= 8
-        assert len(result['shardActionIds']) == count // 50
+        assert len(result['shardActionIds']) == len(shards)
         assert all(row['cleanupVerified'] is True for row in result['shardReceipts'])
-    assert len(recorded) == count // 50
-    assert {index for index, role, _ in calls if role == 'cancel'} == set(range(count // 50))
-    assert len({token for _, role, token in calls if role == 'cancel'}) == count // 50
+    assert len(recorded) == len(shards)
+    assert {index for index, role, _ in calls if role == 'cancel'} == set(range(len(shards)))
+    assert len({token for _, role, token in calls if role == 'cancel'}) == len(shards)
+
+
+@pytest.mark.parametrize('failure', [None, 'partial_start', 'collect',
+                                     'collect_policy_cleanup', 'cancel_policy_cleanup',
+                                     'slow_postflight', 'expired_postflight'])
+def test_detached_five_shard_real_ledger_publication_and_recovery(monkeypatch, tmp_path, failure):
+    from backend.onprem.tests.test_onprem_batch_traffic import binding as batch_binding
+    from backend.onprem.scenarios.round_workload import workload_metadata
+    bindings = []
+    for index in range(100):
+        row = batch_binding(index)
+        row.update(generation=32, ip=f'10.101.{index // 254}.{index % 254 + 1}', pod=f'cv-ue-g32-{index // 50}',
+                   podUid=f'00000000-0000-0000-0000-{index // 50 + 1:012d}', tun=f'uesimtun{index % 50}')
+        bindings.append(row)
+    owners = [{key: row[key] for key in ('supi', 'slice', 'podUid', 'tun', 'sessionId', 'pfcpSeid',
+                                         'smContextRef', 'dnn', 'sst', 'sd', 'upf', 'upfEpoch')}
+              | {'scenario': 'baseline', 'ueIp': row['ip']} for row in bindings]
+    ledger = RoundLedger(tmp_path / 'detached-rounds.db')
+    current = ledger.reserve(request(), baseline_verified=True, capabilities={'start': True})
+    snapshot = ledger.update(current['roundId'], current['sequence'], {
+        'generation': 32, 'stage': 'measuring_baseline', 'perUe': owners})
+    resources = SimpleNamespace(batch=None)
+    provider = NativeRoundBatch(resources, ledger, enabled=True, detached=True)
+    resources.batch = provider
+    coordinator = NativeRoundCoordinator(ledger, resources, poll_seconds=.001,
+                                         monotonic=DeadlineClock(), cleanup_timeout=.3)
+    monkeypatch.setattr(provider, '_bindings', lambda _: bindings)
+    monkeypatch.setattr(provider, '_owned', lambda _: True)
+    guards = []
+    clock = time.time()
+    observer_clock = [clock]
+    postflight_barrier = Barrier(5)
+    def native_guard(jobs, *_args, **_kwargs):
+        guards.append(len(jobs))
+        if failure in {'slow_postflight', 'expired_postflight'} and len(guards) > 5:
+            # Every shard must finish acquisition before the shared clock
+            # advances for postflight I/O; avoid scheduler-dependent tests.
+            postflight_barrier.wait(timeout=5)
+            observer_clock[0] = clock + (24 if failure == 'slow_postflight' else 40)
+        return True
+    monkeypatch.setattr(provider, '_native_guard', native_guard)
+    if failure in {'slow_postflight', 'expired_postflight'}:
+        monkeypatch.setattr('backend.onprem.scenarios.round_batch.time.time', lambda: observer_clock[0])
+    monkeypatch.setattr('backend.onprem.scenarios.round_batch.detached_boottime', lambda: 1000.0)
+    def reservation(jobs, snap, *, token, shard_index, shard_count):
+        identities = sorted({('server', j.receiver_pod, j.receiver_uid) for j in jobs} |
+                            {('client', j.ue_pod, j.ue_uid) for j in jobs})
+        roles = [{'role': role, 'namespace': 'free5gc-onprem', 'pod': pod, 'podUid': uid,
+                  'containerID': 'containerd://' + f'{i + 1:064x}', 'restartCount': 0,
+                  'bootId': '01234567-89ab-cdef-0123-456789abcdef',
+                  'netns': f'net:[{4026532000 + i}]'} for i, (role, pod, uid) in enumerate(identities)]
+        return {'schemaVersion': DETACHED_RESERVATION_SCHEMA, 'profile': SHARD_PROFILE,
+                'roundId': snap['roundId'], 'generation': 32, 'shardIndex': shard_index,
+                'shardCount': shard_count, 'token': token, 'manifestSha256': detached_manifest_sha256(jobs),
+                'jobs': detached_job_rows(jobs), 'createdMonotonic': 1000.0,
+                'admissionDeadline': 1052.0, 'clientChildDeadline': 1058.0,
+                'serverChildDeadline': 1063.0, 'transportDeadline': 1068.0,
+                'clockSource': 'CLOCK_BOOTTIME', 'clockBootId': roles[0]['bootId'], 'roles': roles}
+    monkeypatch.setattr(provider, '_build_detached_reservation', reservation)
+    released, closed, failed_once = {}, set(), [False]
+    def control(action_name, record, jobs, _snapshot, *, role, name, uid, epoch=0, recovery=False):
+        identity = (record['token'], role, uid)
+        selected = next(row for row in record['detachedReservation']['roles']
+                        if row['role'] == role and row['podUid'] == uid)
+        if action_name == 'start':
+            if failure in {'partial_start', 'collect_policy_cleanup', 'cancel_policy_cleanup'} and not failed_once[0]:
+                failed_once[0] = True; raise RoundRuntimeBlocked('injected detached start crash')
+            time.sleep(record['shardIndex'] * .01)
+            return {'bootId': selected['bootId'], 'netns': selected['netns']}
+        if action_name == 'status':
+            if recovery and failure == 'collect_policy_cleanup':
+                return {'state': 'SEALED', 'releaseEpoch': None}
+            if recovery and record['token'] not in released:
+                raise RoundRuntimeBlocked('absent before tombstone')
+            return {'state': 'SEALED' if record['token'] in released else
+                    ('LISTENING' if role == 'server' else 'ARMED'),
+                    'releaseEpoch': epoch if record['token'] in released and role == 'client' else None}
+        if action_name == 'release':
+            released.setdefault(record['token'], epoch)
+            assert released[record['token']] == epoch
+            return {'releaseEpoch': epoch}
+        if action_name == 'collect':
+            if recovery and failure == 'collect_policy_cleanup':
+                raise PolicyBlocked('Scoped traffic command failed; no retry')
+            if failure == 'collect' and not failed_once[0]:
+                failed_once[0] = True; raise RoundRuntimeBlocked('injected detached collect failure')
+            owned = [job for job in jobs if (job.receiver_uid if role == 'server' else job.ue_uid) == uid]
+            lines = []
+            for job in owned:
+                report = traffic_evidence(job)['server' if role == 'server' else 'client']
+                sender, received = report.get('end', {}).get('sum_sent'), report.get('end', {}).get('sum_received')
+                if sender: sender['seconds'] = SHARD_DURATION_SECONDS
+                if received: received['seconds'] = SHARD_DURATION_SECONDS
+                if role == 'client': set_iperf_start(report, clock - 20)
+                payload = base64.b64encode(json.dumps(report).encode()).decode()
+                lines.append(f'BATCHv1\t{job.key}\t{clock-20}\t{clock-2}\t0\t{payload}')
+            return {'count': len(owned), 'batchOutput': '\n'.join(lines) + '\n'}
+        if action_name == 'cancel':
+            if recovery and failure == 'cancel_policy_cleanup':
+                raise PolicyBlocked('Scoped traffic command failed; no retry')
+            closed.add(identity); return {'closureDigest': 'f' * 64}
+        raise AssertionError(action_name)
+    monkeypatch.setattr(provider, '_detached_control', control)
+    if failure in {None, 'slow_postflight'}:
+        asyncio.run(coordinator._measure_batch_shards('measuring_baseline', snapshot))
+        final = ledger.current()
+        assert len(final['measurements']) == 100
+        windows = [row for row in final['actions'] if row.get('kind') == 'traffic_window']
+        assert all(row['cleanupVerified'] is True and row.get('accepted') is True
+                   and row.get('effectVerified') is True for row in windows)
+        assert all([point['phase'] for point in row['workerDiagnostics']['checkpoints']]
+                   == ['native_postflight', 'evidence_reduce', 'final_freshness'] for row in windows)
+        aggregate = next(row for row in final['actions'] if row.get('kind') == 'traffic_aggregate')
+        assert aggregate['effectVerified'] is True
+        assert aggregate['requested'] is False and aggregate['installed'] is False
+        assert aggregate['effectiveFinishedAt'] - aggregate['effectiveStartedAt'] >= 8
+        assert len(released) == 5 and len(set(released.values())) == 1
+        assert len(guards) == 10 and len(closed) == 15
+    elif failure == 'expired_postflight':
+        with pytest.raises(PolicyBlocked, match='stale batch window|jointly fresh'):
+            asyncio.run(coordinator._measure_batch_shards('measuring_baseline', snapshot))
+        assert not ledger.current().get('measurements')
+        provider._cleanup(ledger.current())
+        assert all(row['cleanupVerified'] is True for row in ledger.current()['actions']
+                   if row.get('kind') == 'traffic_window')
+    else:
+        with pytest.raises((RoundRuntimeBlocked, PolicyBlocked),
+                           match='injected detached|Shard readiness failed before common release'):
+            asyncio.run(coordinator._measure_batch_shards('measuring_baseline', snapshot))
+        failed = ledger.current()
+        assert not failed.get('measurements')
+        if failure == 'cancel_policy_cleanup':
+            with pytest.raises(PolicyBlocked, match='Scoped traffic command failed'):
+                provider._cleanup(failed)
+            assert any(row.get('cleanupVerified') is not True for row in ledger.current()['actions']
+                       if row.get('kind') == 'traffic_window')
+            return
+        provider._cleanup(failed)
+        final = ledger.current()
+        windows = [row for row in final['actions'] if row.get('kind') == 'traffic_window']
+        assert all(row['cleanupVerified'] is True and row.get('accepted') is not True
+                   and row.get('effectVerified') is not True for row in windows)
+        if failure == 'collect_policy_cleanup':
+            assert len(closed) == 15
+        assert any(row.get('workerDiagnostics', {}).get('checkpoints') for row in windows)
 
 
 def _worker_result_fixture(rig, role):
@@ -318,6 +1105,86 @@ def test_same_ip_reconnect_fails_native_guard(rig, section, field, value):
     assert rig.provider._native_guard(jobs, rig.snapshot) is False
     with pytest.raises(RoundRuntimeBlocked, match="immutable PDU"):
         rig.provider._bindings(rig.snapshot)
+
+
+def test_native_guard_singleflights_simultaneous_shards(rig):
+    from concurrent.futures import ThreadPoolExecutor
+    jobs = build_jobs(rig.provider._bindings(rig.snapshot))
+    original = rig.controller.adapter.observe
+    entered, release = Event(), Event()
+    calls = []
+    lock = Lock()
+    def observe(generation):
+        with lock:
+            calls.append(generation)
+        entered.set()
+        assert release.wait(2)
+        return original(generation)
+    rig.controller.adapter.observe = observe
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        futures = [pool.submit(rig.provider._native_guard, jobs, rig.snapshot) for _ in range(5)]
+        assert entered.wait(1)
+        time.sleep(.05)
+        assert calls == [rig.snapshot["generation"]]
+        release.set()
+        assert [future.result(timeout=2) for future in futures] == [True] * 5
+    assert calls == [rig.snapshot["generation"]]
+
+
+def test_native_guard_cache_is_invalidated_by_stage_and_short_ttl(rig, monkeypatch):
+    import backend.onprem.scenarios.round_batch as module
+    jobs = build_jobs(rig.provider._bindings(rig.snapshot))
+    original = rig.controller.adapter.observe
+    calls = []
+    now = [100.0]
+    monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
+    rig.controller.adapter.observe = lambda generation: calls.append(generation) or original(generation)
+
+    assert rig.provider._native_guard(jobs, rig.snapshot) is True
+    now[0] += .5
+    assert rig.provider._native_guard(jobs, rig.snapshot) is True
+    assert len(calls) == 1
+
+    current = rig.ledger.batch_control()
+    staged = deepcopy(rig.snapshot)
+    staged["stage"] = "measuring_result"
+    live = deepcopy(current)
+    live["stage"] = staged["stage"]
+    monkeypatch.setattr(rig.ledger, "batch_control", lambda: deepcopy(live))
+    assert rig.provider._native_guard(jobs, staged) is True
+    assert len(calls) == 2
+
+    now[0] += rig.provider._NATIVE_GUARD_TTL_SECONDS + .01
+    assert rig.provider._native_guard(jobs, staged) is True
+    assert len(calls) == 3
+
+
+def test_native_guard_failed_refresh_never_reuses_stale_success(rig, monkeypatch):
+    import backend.onprem.scenarios.round_batch as module
+    jobs = build_jobs(rig.provider._bindings(rig.snapshot))
+    original = rig.controller.adapter.observe
+    now = [200.0]
+    calls = []
+    fail = [False]
+    monkeypatch.setattr(module.time, "monotonic", lambda: now[0])
+    def observe(generation):
+        calls.append(generation)
+        if fail[0]:
+            raise TimeoutError("injected native observation failure")
+        return original(generation)
+    rig.controller.adapter.observe = observe
+
+    assert rig.provider._native_guard(jobs, rig.snapshot) is True
+    now[0] += rig.provider._NATIVE_GUARD_TTL_SECONDS + .01
+    fail[0] = True
+    assert rig.provider._native_guard(jobs, rig.snapshot) is False
+    assert rig.provider._native_guard(jobs, rig.snapshot) is False
+    assert len(calls) == 2
+
+    now[0] += rig.provider._NATIVE_GUARD_TTL_SECONDS + .01
+    fail[0] = False
+    assert rig.provider._native_guard(jobs, rig.snapshot) is True
+    assert len(calls) == 3
 
 
 def test_stale_native_batch_snapshot_reports_failed_conjunct(rig, monkeypatch):
@@ -593,6 +1460,27 @@ def test_transport_deadline_failure_persists_typed_diagnostic(rig,monkeypatch):
     assert row['elapsedSeconds'] > row['budgetSeconds'] and 'a'*32 not in json.dumps(row)
 
 
+def test_transport_nonzero_is_typed_without_persisting_adapter_output(rig):
+    from backend.onprem.runtime.local_kubernetes import LocalKubernetesError
+    from backend.onprem.scenarios.round_workload import applied_rates, workload_metadata
+    bindings = rig.provider._bindings(rig.snapshot)
+    workload = workload_metadata(rig.snapshot['perUe'])
+    rates = applied_rates(workload); budget = workload['appliedUplinkKbps']
+    jobs = build_jobs(bindings, aggregate_kbps=budget, offered_by_supi=rates)
+    rig.reserve('a' * 32, bindings, [asdict(j) for j in jobs], rates, budget, workload=workload)
+    current = rig.ledger.current(); actions = deepcopy(current['actions']); actions[0]['stage'] = 'measuring_baseline'
+    rig.ledger.update(current['roundId'], current['sequence'],
+                      {'actions': actions, 'stage': 'measuring_baseline'})
+    rig.traffic._run = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        LocalKubernetesError('SECRET kubectl stderr token=' + 'a' * 32))
+    with pytest.raises(RoundRuntimeBlocked, match='transport command failed') as caught:
+        rig.provider._transport(jobs, rig.snapshot)(
+            jobs[0].receiver_pod, jobs[0].receiver_uid, worker_command('server', 'a' * 32, jobs), 8)
+    row = caught.value.transport_diagnostic
+    assert row['transportSubstage'] == 'dispatch_nonzero' and row['role'] == 'server'
+    assert 'SECRET' not in json.dumps(row) and 'a' * 32 not in json.dumps(row)
+
+
 def test_transport_timeout_failure_persists_ledger_receipt(rig):
     original = rig.traffic._run
     def timeout_release(args, timeout):
@@ -625,6 +1513,20 @@ def test_transport_invalid_command_is_not_labeled_as_dispatch(rig):
     assert caught.value.code == 'batch.transport_command_invalid'
     assert caught.value.transport_diagnostic['role']=='unknown'
     assert caught.value.transport_diagnostic['transportSubstage']=='command_validate'
+    assert not rig.calls
+
+
+def test_shard_transport_accepts_its_fixed_52_second_budget_only(rig):
+    # The 18-second shard worker owns a 52-second transport lifetime.  This
+    # checks the transport guard before any Pod or command is dispatched.
+    shard = rig.provider._transport((), rig.snapshot, shard=True)
+    with pytest.raises(RoundRuntimeBlocked, match='Batch round ownership changed'):
+        shard('n6-embb', 'unused', [], 52)
+    with pytest.raises(RoundRuntimeBlocked, match='validated job manifest'):
+        shard('n6-embb', 'unused', [], 52.001)
+    legacy = rig.provider._transport((), rig.snapshot)
+    with pytest.raises(RoundRuntimeBlocked, match='validated job manifest'):
+        legacy('n6-embb', 'unused', [], 52)
     assert not rig.calls
 
 
@@ -700,13 +1602,13 @@ def test_coordinator_startup_recovery_drains_batch_before_zero_with_flag_off(rig
 
 
 @pytest.mark.parametrize("stale", [False, True])
-def test_coordinator_maps_all_100_windows_without_refreshing_old_evidence(tmp_path, stale):
+def test_legacy_49_coordinator_maps_all_98_windows_without_refreshing_old_evidence(tmp_path, stale):
     from backend.onprem.tests.test_onprem_batch_traffic import binding
     from backend.onprem.tests.test_onprem_round_runtime import Resources, window
     async def run():
         ledger = RoundLedger(tmp_path / "rounds.db")
-        initial = ledger.reserve(request(50), baseline_verified=True, capabilities={"start": True})
-        bindings = [binding(i) for i in range(50)]
+        initial = ledger.reserve(request(49), baseline_verified=True, capabilities={"start": True})
+        bindings = [binding(i) for i in range(49)]
         owners = [{"supi": b["supi"], "scenario": "baseline", "slice": "embb", "sessionId": b["sessionId"],
                    "podUid": b["podUid"], "ueIp": b["ip"], "tun": b["tun"], "upf": b["upf"]} |
                    {k: b[k] for k in ("smContextRef", "pfcpSeid", "dnn", "sst", "sd", "upfEpoch")} for b in bindings]
@@ -718,7 +1620,8 @@ def test_coordinator_maps_all_100_windows_without_refreshing_old_evidence(tmp_pa
             async def sample(self, snapshot, reserve, **_kwargs):
                 jobs = build_jobs(bindings)
                 serialized = [asdict(j) for j in jobs]
-                reserve("a"*32, bindings, serialized, {b["supi"]: 200 for b in bindings}, 10000)
+                rates = {job.supi: job.offered_kbps for job in jobs[::2]}
+                reserve("a"*32, bindings, serialized, rates, 10000)
                 # Contract fixture must retain immutable raw before publishing;
                 # it is not a live receiver/capacity attestation.
                 raw = {job.key:{k:v for k,v in traffic_evidence(job).items() if k != 'job'} for job in jobs}
@@ -731,7 +1634,8 @@ def test_coordinator_maps_all_100_windows_without_refreshing_old_evidence(tmp_pa
                 for job in jobs:
                     reports.append(window({"binding": {**by_supi[job.supi], "ip": job.ue_ip, "generation": job.generation},
                         "direction": job.direction, "receiver_uid": job.receiver_uid, "endpoint": job.endpoint,
-                        "port": job.port, "duration": 5, "offered_mbps": .2}, finished=finished))
+                        "port": job.port, "duration": 5,
+                        "offered_mbps": job.offered_kbps / 1000}, finished=finished))
                 return {"token": "a"*32, "jobs": serialized, "reports": reports, "cleanupVerified": True}
         resources.batch = Provider()
         worker = NativeRoundCoordinator(ledger, resources)  # Public admission remains one UE.
@@ -742,8 +1646,8 @@ def test_coordinator_maps_all_100_windows_without_refreshing_old_evidence(tmp_pa
         else:
             await worker._measure("measuring_baseline")
             result = ledger.current()
-            assert len(result["measurements"]) == 50
-            assert sum(len(r["windows"]) for r in result["measurements"]) == 100
+            assert len(result["measurements"]) == 49
+            assert sum(len(r["windows"]) for r in result["measurements"]) == 98
             assert abs(seconds(result["observedAt"]) - finished) < .00001
     asyncio.run(run())
 
@@ -832,6 +1736,24 @@ def test_failure_receipt_persists_transport_elapsed_beyond_exec_budget(rig):
                                                         "batch.transport_deadline_expired", [row]) is True
     receipt = [a for a in rig.ledger.current()["actions"] if a.get("kind") == "traffic_failure"][-1]
     assert receipt["workerExits"] == [row]
+
+
+def test_shard_failure_receipt_accepts_profile_transport_budget_but_not_more(rig):
+    bindings = rig.provider._bindings(rig.snapshot)
+    jobs = build_jobs(bindings)
+    token = 'a' * 32
+    rig.worker._action(action("traffic_window", mode="batch", token=token,
+                              bindings=bindings, jobs=[asdict(job) for job in jobs],
+                              offeredBySupi={job.supi: job.offered_kbps for job in jobs},
+                              aggregateKbps=10000, cleanupVerified=False,
+                              shardIndex=0, shardCount=1))
+    row = {"kind": "transport", "role": "client", "pod": "cv-ue-g1-0",
+           "transportSubstage": "dispatch", "elapsedSeconds": 52.1,
+           "budgetSeconds": 52}
+    persist = rig.provider._failure_reporter(rig.snapshot)
+    assert persist(token, "client_measurement", "batch.transport_deadline_expired", [row]) is True
+    assert persist(token, "client_measurement", "batch.worker_failed",
+                   [{**row, "budgetSeconds": 53}]) is False
 
 
 def test_lease_selects_subset_from_whole_fleet_and_rejects_unleased_jobs(rig):

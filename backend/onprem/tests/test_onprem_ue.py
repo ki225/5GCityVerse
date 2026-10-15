@@ -2,6 +2,7 @@
 import asyncio
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -19,6 +20,123 @@ class _WatchdogDown:
     def observe(self, _):
         from backend.onprem.runtime.ue import EvidenceUnavailable
         raise EvidenceUnavailable('fixture')
+
+
+def _gen11_failed_store(tmp_path):
+    store = GenerationStore(tmp_path / "state.db")
+    for index in range(1, 12):
+        desired = {"embb": 50 if index == 11 else index % 2,
+                   "urllc": 0, "mmtc": 0, "v2x": 0}
+        store.request(desired)
+    current = store.current()
+    failed = current["result"]
+    failed.update(status="failed", requested=50, allocated=50, registered=0,
+                  pduEstablished=0, trafficVerified=0)
+    store.save(failed)
+    return store
+
+
+def _gen11_audit(store, now):
+    canonical = lambda value: json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                         allow_nan=False).encode()
+    envelope = lambda evidence: {"evidence": evidence,
+        "sha256": hashlib.sha256(canonical(evidence)).hexdigest()}
+    stamp = timestamp(now)
+    core = {"schema": "cityverse.zero-resident-native-readback/v1",
+            "roundId": "0f572103-06eb-4617-8ba4-ebf18e629d08", "generation": 11,
+            **{name: {"count": 0, "complete": True, "source": source, "observedAt": stamp}
+               for name, source in {"native": "direct-amf-oam-registered-ue-context",
+                   "smf": "direct-smf-oam-pinned-context-scope",
+                   "pcf": "direct-pcf-oam-pinned-am-sm-scope",
+                   "uePods": "pinned-kubernetes-namespace-pod-inventory"}.items()},
+            "mutationAuthorized": False}
+    native = {"schema": "cityverse.zero-resident-ran-upf-readback/v1",
+              "roundId": core["roundId"], "generation": 11,
+              "actionId": "0b7dd79f-d9a8-40e5-810a-29dc56f24ec2",
+              "token": "fixture-token",
+              "oldPodUid": "f3059c21-004d-4240-af0b-51e69a2396fc",
+              "newPodUid": "06020838-ca6f-46ef-885c-b77524279e19",
+              **{kind: {name: {"count": 0, "complete": True,
+                                "source": f"direct-{kind}-{'ue-context' if kind == 'gnb' else 'pfcp-session'}-{name}",
+                                "observedAt": stamp} for name in ("embb", "urllc", "mmtc", "v2x")}
+                 for kind in ("gnb", "upf")},
+              "startedAt": now, "finishedAt": now, "observedAt": now,
+              "mutationAuthorized": False}
+    physical = {"schema": "cityverse.wsl-zero-resident-post-retirement/v1",
+                "roundId": core["roundId"], "generation": 11,
+                "beforeSha256": "b" * 64, "actionId": native["actionId"], "token": native["token"],
+                "oldPodUid": native["oldPodUid"], "newPodUid": native["newPodUid"],
+                "oldSandboxId": "sandbox", "oldContainerId": "container",
+                "oldPidNamespace": "pid", "oldNetNamespace": "net",
+                "newOwnerUid": "owner", "newNode": "node", "newImage": "image",
+                "newRestartCount": 0, "newWorkers": [], "newFlowSockets": [],
+                **{key: True for key in ("oldPodAbsent", "oldSandboxAbsent", "oldContainerAbsent",
+                    "oldPidNamespaceAbsent", "oldNetNamespaceAbsent", "oldCgroupAbsent",
+                    "oldSocketInodesAbsent", "namespaceScanComplete", "cgroupScanComplete",
+                    "socketScanComplete", "newReady", "newTokenAbsent")},
+                "observedAt": {key: now for key in ("pod", "runtime", "pidNamespace",
+                    "netNamespace", "cgroup", "sockets", "replacement")},
+                "mutationAuthorized": False}
+    fence = {**{key: True for key in ("backendLifetimeLockHeld", "sqliteExclusiveLockHeld",
+                "launcherAbsent", "uvicornAbsent", "portForwardsAbsent", "dbWritersAbsent")},
+             "checkedDatabasePaths": [str(store.path.resolve())], "nodeBootId": "boot",
+             "startedAt": now, "finishedAt": now, "observedAt": now}
+    current = store.current()
+    with store.connect() as db:
+        raw = db.execute("SELECT status FROM generations WHERE id=11").fetchone()[0]
+    audit = {"schema": "cityverse.gen11-zero-terminal-release/v1", "roundId": core["roundId"],
+             "roundSequence": 304,
+             "roundReleaseSha256": "1e39ece4870b2ba7aba168f21319dd68b9820f59268bfe687d889b75b173a9ab",
+             "generation": 11, "historicalStatusSha256": hashlib.sha256(raw.encode()).hexdigest(),
+             "historicalRequested": 50, "historicalExecutionOutcome": "failed",
+             "coreZeroEnvelope": envelope(core), "nativeZeroEnvelope": envelope(native),
+             "physicalPostEnvelope": envelope(physical), "writerFence": fence,
+             "observedAt": now, "mutationAuthorized": False}
+    return envelope(audit), raw
+
+
+def test_gen11_terminal_zero_release_preserves_failure_and_appends_zero(tmp_path):
+    now = time.time(); store = _gen11_failed_store(tmp_path); audit, original = _gen11_audit(store, now)
+    result = store.complete_gen11_terminal_zero_release(audit, now=now)
+    assert result["historicalGeneration"] == 11 and result["nextGeneration"] == 12
+    assert store.current()["desired"] == dict.fromkeys(("embb", "urllc", "mmtc", "v2x"), 0)
+    with store.connect() as db:
+        assert db.execute("SELECT status FROM generations WHERE id=11").fetchone()[0] == original
+        assert db.execute("SELECT generation_id,next_generation_id FROM ue_terminal_zero_releases").fetchone() == (11, 12)
+
+
+@pytest.mark.parametrize("change", ["generation", "round", "stale", "status"])
+def test_gen11_terminal_zero_release_fails_closed(tmp_path, change):
+    now = time.time(); store = _gen11_failed_store(tmp_path); audit, _ = _gen11_audit(store, now)
+    evidence = audit["evidence"]
+    if change == "generation": evidence["generation"] = 12
+    elif change == "round": evidence["roundSequence"] = 303
+    elif change == "stale": evidence["observedAt"] = now - 16
+    else: evidence["historicalStatusSha256"] = "0" * 64
+    audit["sha256"] = hashlib.sha256(json.dumps(evidence, sort_keys=True,
+        separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+    with pytest.raises(Exception):
+        store.complete_gen11_terminal_zero_release(audit, now=now)
+    assert store.current()["generation"] == 11
+
+
+def test_other_failed_generation_remains_blocked(tmp_path):
+    store = GenerationStore(tmp_path / "state.db")
+    current, _ = store.request({"embb": 1, "urllc": 0, "mmtc": 0, "v2x": 0})
+    failed = current["result"]; failed["status"] = "failed"; store.save(failed)
+    controller = UEController(store)
+    assert controller.mutation_blocker(dict.fromkeys(("embb", "urllc", "mmtc", "v2x"), 0))
+
+
+def test_gen11_terminal_successor_survives_restart_and_accepts_idempotent_zero(tmp_path):
+    now = time.time(); store = _gen11_failed_store(tmp_path); audit, _ = _gen11_audit(store, now)
+    store.complete_gen11_terminal_zero_release(audit, now=now)
+    restarted = UEController(GenerationStore(store.path))
+    zero = dict.fromkeys(("embb", "urllc", "mmtc", "v2x"), 0)
+    assert restarted.mutation_blocker(zero) is None
+    result = asyncio.run(restarted.request(zero))
+    assert result["generation"] == 12 and result["requested"] == 0
+    assert GenerationStore(store.path).current()["generation"] == 12
 
 
 class _WatchdogDriver:
@@ -397,6 +515,34 @@ def test_generation_mutation_gate_allows_explicit_zero_for_healthy_fleet(tmp_pat
                    "generation": generation["generation"]}],
     })
     assert controller.mutation_blocker(counts(0)) is None
+
+
+@pytest.mark.parametrize("drift", [None, "resize", "generation", "allocation", "missing", "duplicate", "stale", "errors"])
+def test_partial_registration_accepts_only_fresh_owned_zero_intent(tmp_path, monkeypatch, drift):
+    store = GenerationStore(tmp_path / "partial.db")
+    generation, _ = store.request(counts(2))
+    controller = UEController(store)
+    observed = {"generation": generation["generation"], "status": "registering", "errors": [],
+                "observedAt": timestamp(), "perUe": [
+                    {**row, "generation": generation["generation"], "registered": index == 0,
+                     "sessionId": "1" if index == 0 else None}
+                    for index, row in enumerate(generation["allocation"])]}
+    monkeypatch.setattr(controller, "status", lambda: observed)
+    target = counts(0)
+    if drift == "resize": target = counts(3)
+    if drift == "generation": observed["perUe"][0]["generation"] += 1
+    if drift == "allocation": observed["perUe"][0]["slice"] = "urllc"
+    if drift == "missing": observed["perUe"].pop()
+    if drift == "duplicate": observed["perUe"].append(deepcopy(observed["perUe"][0]))
+    if drift == "stale": observed["observedAt"] = timestamp(time.time() - 10)
+    if drift == "errors": observed["errors"] = ["Native evidence unavailable"]
+    if drift:
+        assert controller.mutation_blocker(target)
+    else:
+        result = asyncio.run(controller.request(target))
+        assert result["generation"] == generation["generation"] + 1
+        assert result["requested"] == 0
+        assert result["status"] != "stopped"  # Retirement still needs native proof.
 
 
 def test_process_fence_rejects_second_controller(tmp_path):

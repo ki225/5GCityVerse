@@ -4,7 +4,7 @@ import { admissionLimit, allocationAdmitted, parseScenarioSnapshot, selectedActi
 import { OnpremRoundEvidence, OnpremPolicyPanel } from '../../components/OnpremRuntime/ScenarioPanels'
 import { ScenarioAdapterProvider, type ScenarioAdapter } from '../../components/OnpremRuntime/ScenarioContext'
 
-const caps = { start: true, staticPolicy: false, aiPolicy: false, verifiedMaxUes: 1,
+const caps = { start: true, staticPolicy: false, aiPolicy: false, verifiedMaxUes: 0,
   commissioningEnabled: true, candidateMaxUes: 5, admissionMaxUes: 5, commissioningProfile: 'scenario-offered-load-v1' }
 const allocation = { baselineUes: 0, events: { concert: 0, typhoon: 0, accident: 0, medical: 0, iot_surge: 1 }, total: 1 }
 function snapshot(): ScenarioSnapshot { return { roundId: null, generation: null, sequence: 0, policyRevision: 0,
@@ -18,14 +18,17 @@ function workload(): RoundWorkload { return { schemaVersion: 'cityverse.round-wo
   appliedUplinkKbps: 10000, appliedDownlinkKbps: 10000, appliedCombinedKbps: 20000,
   capReason: 'requested_per_direction_load_exceeds_budget', comparisonFingerprint: 'a'.repeat(64), qosEffectClaimed: false } }
 
-it('keeps verified1 separate from explicit candidate and rejects missing/malformed capability', () => {
+it('keeps verified0 separate from explicit candidate and rejects missing/malformed capability', () => {
   expect(admissionLimit(caps)).toBe(5)
   expect(admissionLimit({ ...caps, candidateMaxUes: 500, admissionMaxUes: 500 })).toBe(500)
   expect(admissionLimit({ ...caps, applicationMaxUes: 500, candidateMaxUes: 500, admissionMaxUes: 500 })).toBe(500)
   expect(admissionLimit({ ...caps, applicationMaxUes: 501 })).toBeNull()
   expect(admissionLimit({ start: true })).toBeNull()
-  expect(admissionLimit({ ...caps, commissioningEnabled: false, candidateMaxUes: null, admissionMaxUes: 1, commissioningProfile: null })).toBe(1)
-  expect(caps.verifiedMaxUes).toBe(1)
+  expect(admissionLimit({ ...caps, commissioningEnabled: false, aiPolicy: true, verifiedMaxUes: 100, candidateMaxUes: null, admissionMaxUes: 100, commissioningProfile: null })).toBe(100)
+  expect(caps.verifiedMaxUes).toBe(0)
+  expect(admissionLimit({ ...caps, verifiedMaxUes: 1 })).toBeNull()
+  expect(admissionLimit({ ...caps, verifiedMaxUesScope: 'scenario-offered-load-v1' })).toBe(5)
+  expect(admissionLimit({ ...caps, verifiedMaxUesScope: 'native-connectivity' as 'scenario-offered-load-v1' })).toBeNull()
 })
 it('accepts explicit summary schema without inventing observation freshness', () => {
   const s = { ...snapshot(), viewSchema: 'cityverse.round-summary/v1' as const }
@@ -37,7 +40,7 @@ it.each([0, 1, 5, 6, 50, 500, 501])('submission uses the candidate admission lim
   expect(allocationAdmitted(caps, { ...allocation, total })).toBe(total <= 5)
   expect(allocationAdmitted(undefined, { ...allocation, total })).toBe(false)
 })
-it.each([{ verifiedMaxUes: 5 }, { admissionMaxUes: 50 }, { candidateMaxUes: 6 },
+it.each([{ verifiedMaxUes: 1 }, { verifiedMaxUes: 5 }, { admissionMaxUes: 50 }, { candidateMaxUes: 6 },
   { commissioningEnabled: 'true' }, { commissioningProfile: 'custom' }, { staticPolicy: true }, { aiPolicy: true }])('fails closed mutated capability %j', (change) => {
   const s = snapshot(); Object.assign(s.capabilities, change)
   expect(admissionLimit(s.capabilities)).toBeNull()
@@ -60,7 +63,7 @@ it('renders candidate and requested/applied workloads without claiming QoS effec
   const s = snapshot(); s.actions = [{ id: 'traffic', kind: 'traffic_window', requested: true, accepted: false, installed: false, effectVerified: false, workload: workload() }]
   const adapter: ScenarioAdapter = { snapshot: s, error: '', pending: false, uncertain: false, now: Date.now(), fresh: false, submit: async () => {}, cancel: async () => {} }
   const admission = renderToStaticMarkup(<OnpremRoundEvidence adapter={adapter} />)
-  expect(admission).toContain('data-verified-max-ues="1"')
+  expect(admission).toContain('data-verified-max-ues="0"')
   expect(admission).toContain('data-candidate-max-ues="5"')
   expect(admission).toContain('data-commissioning-enabled="true"')
   const html = renderToStaticMarkup(<ScenarioAdapterProvider value={adapter}><OnpremPolicyPanel /></ScenarioAdapterProvider>)

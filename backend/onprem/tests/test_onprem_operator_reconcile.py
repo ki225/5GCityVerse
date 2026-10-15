@@ -291,6 +291,68 @@ def test_operator_reconcile_rejects_changed_zero_intent_and_policy_or_epoch_rese
         run_reconcile(tmp_path / "maintenance", ledger=ledger)
 
 
+def test_operator_reconcile_requires_exact_detached_token_cleanup_before_failed_fleet_release(tmp_path):
+    ledger = make_round(tmp_path)
+    with ledger.connection() as db:
+        current = json.loads(db.execute(
+            "SELECT snapshot FROM rounds WHERE round_id=?", (ROUND_ID,)).fetchone()[0])
+        current["actions"].append({
+            "id": "detached-shard", "kind": "traffic_window", "mode": "batch",
+            "executionMode": "detached-shard-v1", "token": "a" * 32,
+            "cleanupVerified": False,
+        })
+        db.execute("UPDATE rounds SET snapshot=? WHERE round_id=?",
+                   (json.dumps(current), ROUND_ID))
+    before = ledger.current()
+    with pytest.raises(OperatorReconcileBlocked, match="Detached traffic cleanup"):
+        run_reconcile(tmp_path, ledger=ledger)
+    assert ledger.current() == before
+
+
+def test_operator_reconcile_accepts_verified_detached_cleanup_but_preserves_failed_outcome(tmp_path):
+    ledger = make_round(tmp_path)
+    with ledger.connection() as db:
+        current = json.loads(db.execute(
+            "SELECT snapshot FROM rounds WHERE round_id=?", (ROUND_ID,)).fetchone()[0])
+        current["actions"].append({
+            "id": "detached-shard", "kind": "traffic_window", "mode": "batch",
+            "executionMode": "detached-shard-v1", "token": "a" * 32,
+            "cleanupVerified": True,
+        })
+        db.execute("UPDATE rounds SET snapshot=? WHERE round_id=?",
+                   (json.dumps(current), ROUND_ID))
+    result = run_reconcile(tmp_path, ledger=ledger)
+    assert result["stage"] == "completed"
+    assert result["executionOutcome"] == "failed"
+    assert result["releaseProof"]["normalGracefulTeardown"] is False
+
+
+def test_operator_reconcile_accepts_no_policy_round_only_with_explicit_empty_policy_bundle(tmp_path):
+    def no_policy(values):
+        for path in [path for path in values if path.name.startswith('pcf-release-')]:
+            del values[path]
+        values[next(path for path in values if path.name == 'final-known10.json')] = []
+    result = run_reconcile(tmp_path, mutate_bundles=no_policy)
+    assert result['stage'] == 'completed' and result['executionOutcome'] == 'failed'
+
+
+def test_operator_reconcile_rejects_missing_policy_receipts_for_applied_policy_round(tmp_path):
+    ledger = make_round(tmp_path)
+    with ledger.connection() as db:
+        current = json.loads(db.execute(
+            "SELECT snapshot FROM rounds WHERE round_id=?", (ROUND_ID,)).fetchone()[0])
+        current['actions'].append({'id': 'policy', 'kind': 'policy_plan', 'applied': True})
+        db.execute("UPDATE rounds SET snapshot=? WHERE round_id=?", (json.dumps(current), ROUND_ID))
+    def missing_policy(values):
+        archived = values[next(path for path in values if path.name == 'round-before.json')]
+        archived['actions'].append({'id': 'policy', 'kind': 'policy_plan', 'applied': True})
+        for path in [path for path in values if path.name.startswith('pcf-release-')]:
+            del values[path]
+        values[next(path for path in values if path.name == 'final-known10.json')] = []
+    with pytest.raises(OperatorReconcileBlocked, match='PCF release receipts'):
+        run_reconcile(tmp_path, ledger=ledger, mutate_bundles=missing_policy)
+
+
 def test_operator_reconcile_requires_native_collector_context(tmp_path):
     ledger = make_round(tmp_path)
     with pytest.raises(OperatorReconcileBlocked, match="resources are not wired"):
