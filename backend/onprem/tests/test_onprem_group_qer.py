@@ -109,6 +109,17 @@ def test_exact_supi_installation_and_same_slice_isolation_with_cleanup(tmp_path)
     assert all(s["qers"][0]["mbrKbps"] == {"ul": 1000, "dl": 1000} for s in sessions.values())
 
 
+def test_new_cycle_can_act_after_verified_restore(tmp_path):
+    adapter, snapshot, sessions, transport, _, _ = fixture(tmp_path)
+    assert call(adapter, snapshot)["state"] == "installed"
+    assert adapter.cleanup("round-1")["cleanupVerified"] is True
+    snapshot["sequence"] += 1
+    assert call(adapter, snapshot, event="medical", treatment=["imsi-3"],
+                holdout=["imsi-4"])["state"] == "installed"
+    assert adapter.cleanup("round-1")["cleanupVerified"] is True
+    assert all(s["qers"][0]["mbrKbps"] == {"ul": 1000, "dl": 1000} for s in sessions.values())
+
+
 def test_cleanup_after_result_sequence_advance_and_restart_reads_native_again(tmp_path):
     adapter, snapshot, sessions, transport, proof, observed = fixture(tmp_path)
     assert call(adapter, snapshot)["state"] == "installed"

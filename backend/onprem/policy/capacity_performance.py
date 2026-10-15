@@ -34,7 +34,8 @@ from ipaddress import ip_address
 import math
 from types import SimpleNamespace
 
-from backend.onprem.scenarios.batch_traffic import build_jobs, validate_socket_pair
+from backend.onprem.scenarios.batch_traffic import (build_jobs, build_shards, validate_socket_pair,
+    SHARD_DURATION_SECONDS)
 from backend.onprem.policy.policy_traffic import receiver_summary, sender_summary
 from backend.onprem.scenarios.round_workload import validate_record_workload
 
@@ -102,14 +103,16 @@ def _equal_number(actual, expected):
 
 def _flow(job, report, stage):
     if (report.get("source") != "native-iperf3-receiver"
-            or type(report.get("durationSeconds")) is not int or report["durationSeconds"] != 5):
+            or type(report.get("durationSeconds")) is not int
+            or report["durationSeconds"] != job.duration
+            or job.duration not in (5, SHARD_DURATION_SECONDS)):
         raise ValueError("Exact native measurement profile required")
     client, server = report["client"], report["server"]
     validate_socket_pair(job, client, server)
     for raw in (client, server):
         test = raw["start"]["test_start"]
         expected = {"protocol": "UDP", "num_streams": 1, "blksize": PAYLOAD_BYTES, "omit": 0,
-                    "duration": 5, "reverse": int(job.direction == "dl"), "bidir": 0, "gso": 0, "gro": 0}
+                    "duration": job.duration, "reverse": int(job.direction == "dl"), "bidir": 0, "gso": 0, "gro": 0}
         if raw["start"].get("version") != "iperf 3.21" or any(type(test.get(k)) is not type(v) or test[k] != v for k, v in expected.items()):
             raise ValueError("Unsupported pinned UDP profile")
     receiver_raw = server if job.direction == "ul" else client
@@ -121,7 +124,7 @@ def _flow(job, report, stage):
     for summary in (received, sent):
         _integer(summary["bytes"], positive=True)
         _integer(summary["packets"], positive=True)
-        if not 4 <= _number(summary["seconds"]) <= 7:
+        if not job.duration - 1 <= _number(summary["seconds"]) <= job.duration + 2:
             raise ValueError("Incomplete measurement duration")
         if not _equal_number(summary["bits_per_second"], summary["bytes"] * 8 / summary["seconds"]):
             raise ValueError("Rate and actual bytes/duration disagree")
@@ -212,9 +215,130 @@ def _individual_flows(window, snapshot, owners):
         ip_address(peer)  # The N6/NAT peer is observed, not an immutable job field.
         normalized = SimpleNamespace(supi=key[0], direction=key[1],
                                      offered_kbps=int(rate * 1000), ue_ip=owner["ueIp"],
-                                     endpoint=job["endpoint"], port=job["port"], receiver_peer=peer)
+                                     endpoint=job["endpoint"], port=job["port"], receiver_peer=peer,
+                                     duration=5)
         flows.append(_flow(normalized, report, window["stage"]))
     return flows
+
+
+def sharded_capacity_windows(snapshot):
+    """Return exact 100-UE stage windows and aggregates, or reject the receipt.
+
+    The compiler is the source of truth for five disjoint 20-UE shards, ports,
+    and immutable native jobs. The durable aggregate must account for every
+    shard and equal the common effective iperf interval, not a reported average.
+    """
+    owners = {row["supi"]: row for row in snapshot["perUe"]}
+    if len(owners) != 100 or len(snapshot["perUe"]) != 100:
+        raise ValueError("Exact 100-UE population required")
+    windows = [a for a in snapshot["actions"] if a.get("kind") == "traffic_window"]
+    aggregates = [a for a in snapshot["actions"] if a.get("kind") == "traffic_aggregate"]
+    stages = ("measuring_baseline", "measuring_result")
+    if len(windows) != 10 or len(aggregates) != 2:
+        raise ValueError("Both complete five-shard stages required")
+    result = {}
+    used_ids, used_tokens = set(), set()
+    for stage in stages:
+        selected = [a for a in windows if a.get("stage") == stage]
+        merged = [a for a in aggregates if a.get("stage") == stage]
+        if len(selected) != 5 or len(merged) != 1:
+            raise ValueError("One exact five-shard aggregate per stage required")
+        aggregate = merged[0]
+        if ([a.get("shardIndex") for a in selected] != list(range(5))
+                or any(a.get("shardCount") != 5 or a.get("mode") != "batch" for a in selected)
+                or aggregate.get("shardActionIds") != [a.get("id") for a in selected]
+                or aggregate.get("flowCount") != 200
+                or aggregate.get("source") != "native-iperf3-receiver"
+                or any(aggregate.get(k) is not True for k in
+                       ("accepted", "cleanupVerified", "effectVerified"))):
+            raise ValueError("Incomplete or altered shard aggregation")
+        bindings = [row for window in selected for row in window["bindings"]]
+        rates = {row["supi"]: window["offeredBySupi"][row["supi"]]
+                 for window in selected for row in window["bindings"]}
+        if len(bindings) != 100 or len(rates) != 100:
+            raise ValueError("Missing or duplicated shard owner")
+        expected = build_shards(bindings, round_id=snapshot["roundId"],
+                                generation=snapshot["generation"],
+                                aggregate_kbps=sum(rates.values()), offered_by_supi=rates)
+        if len(expected) != 5:
+            raise ValueError("Unexpected shard plan")
+        reports_by_flow = {}
+        for index, (window, jobs) in enumerate(zip(selected, expected)):
+            identifier, token = window.get("id"), window.get("token")
+            if (not isinstance(identifier, str) or not identifier or identifier in used_ids
+                    or not isinstance(token, str) or len(token) != 32 or token in used_tokens
+                    or any(ch not in "0123456789abcdef" for ch in token)):
+                raise ValueError("Duplicate or malformed shard identity")
+            used_ids.add(identifier)
+            used_tokens.add(token)
+            validate_record_workload(window, snapshot, allow_legacy=False)
+            if (any(window.get(k) is not True for k in
+                    ("accepted", "installed", "effectVerified", "cleanupVerified"))
+                    or window.get("jobs") != [asdict(job) for job in jobs]
+                    or len(window.get("reports", [])) != len(jobs)):
+                raise ValueError("Shard jobs or lifecycle incomplete")
+            for job, report in zip(jobs, window["reports"]):
+                key = (job.supi, job.direction)
+                if key in reports_by_flow or report.get("direction") != job.direction:
+                    raise ValueError("Duplicate or reordered shard flow")
+                owner = owners[job.supi]
+                if (job.generation != snapshot["generation"] or job.ue_ip != owner["ueIp"]
+                        or job.ue_uid != owner["podUid"] or job.tun != owner["tun"]
+                        or any(getattr(job, key) != owner[field] for key, field in
+                               (("session_id", "sessionId"), ("pfcp_seid", "pfcpSeid"),
+                                ("sm_context_ref", "smContextRef"), ("upf_epoch", "upfEpoch"),
+                                ("upf_name", "upf"), ("dnn", "dnn"), ("sst", "sst"), ("sd", "sd")))
+                        or report.get("binding") != {**owner, "ip": owner["ueIp"],
+                                              "generation": snapshot["generation"]}
+                        or report.get("receiverPodUid") != job.receiver_uid
+                        or report.get("endpoint") != job.endpoint
+                        or report.get("port") != job.port):
+                    raise ValueError("Shard receiver native identity differs")
+                clocks = tuple(report.get(k) for k in ("startedAt", "finishedAt",
+                    "receiverStartedAt", "receiverFinishedAt", "effectiveStartedAt",
+                    "effectiveFinishedAt"))
+                if any(type(value) not in (int, float) or not math.isfinite(value) for value in clocks):
+                    raise ValueError("Missing finite actual shard clocks")
+                started, finished, receiver_started, receiver_finished, effective_started, effective_finished = clocks
+                if (not 17 <= finished - started <= 52
+                        or not 17 <= receiver_finished - receiver_started <= 52
+                        or receiver_started > started + 1
+                        or not finished - 1 <= receiver_finished <= finished + 3):
+                    raise ValueError("Shard worker and receiver clocks disagree")
+                timestamp = report["client"]["start"]["timestamp"]
+                seconds, millis = timestamp.get("timesecs"), timestamp.get("timemillisecs")
+                if (type(seconds) is not int or type(millis) is not int
+                        or millis // 1000 != seconds or not started <= millis / 1000 <= finished):
+                    raise ValueError("Shard iperf start is outside worker")
+                sent = sender_summary(report["client"] if job.direction == "ul" else report["server"])
+                received = receiver_summary(report["server"] if job.direction == "ul" else report["client"])
+                if (not 17 <= sent["seconds"] <= 20 or not 17 <= received["seconds"] <= 20
+                        or effective_started != max(millis / 1000, receiver_started)
+                        or effective_finished != min(finished, receiver_finished,
+                                                   millis / 1000 + sent["seconds"],
+                                                   millis / 1000 + received["seconds"])):
+                    raise ValueError("Shard effective iperf interval differs from raw receiver")
+                reports_by_flow[key] = (job, report)
+        if set(reports_by_flow) != {(supi, direction) for supi in owners for direction in ("ul", "dl")}:
+            raise ValueError("Missing shard flow")
+        starts = [report["effectiveStartedAt"] for _, report in reports_by_flow.values()]
+        finishes = [report["effectiveFinishedAt"] for _, report in reports_by_flow.values()]
+        if (any(type(value) not in (int, float) or not math.isfinite(value)
+                for value in starts + finishes)
+                or aggregate.get("effectiveStartedAt") != max(starts)
+                or aggregate.get("effectiveFinishedAt") != min(finishes)
+                or min(finishes) - max(starts) < 8):
+            raise ValueError("Shard effective windows do not overlap")
+        published = aggregate.get("finishedAt")
+        if (type(published) not in (int, float) or not math.isfinite(published)
+                or published < aggregate["effectiveFinishedAt"]
+                or published - aggregate["effectiveFinishedAt"] >= 35
+                or any(not 0 <= published - report["finishedAt"] < 35
+                       or not 0 <= published - report["receiverFinishedAt"] < 35
+                       for _, report in reports_by_flow.values())):
+            raise ValueError("Shard receipts were stale at publication")
+        result[stage] = (selected, aggregate, reports_by_flow)
+    return result
 
 
 def audit_capacity(snapshot):
@@ -226,11 +350,20 @@ def audit_capacity(snapshot):
     """
     flows, errors = [], []
     try:
-        if snapshot.get("strategy") != "none" or not 1 <= len(snapshot["perUe"]) <= 50:
+        if snapshot.get("strategy") != "none" or not (1 <= len(snapshot["perUe"]) <= 50
+                                                      or len(snapshot["perUe"]) == 100):
             raise ValueError("Only nonzero NONE calibration is supported")
         owners = {r["supi"]: r for r in snapshot["perUe"]}
         if len(owners) != len(snapshot["perUe"]) or _integer(snapshot["allocation"]["total"], positive=True) != len(owners):
             raise ValueError("Population mismatch")
+        if len(owners) == 100:
+            for stage, (selected, aggregate, reports) in sharded_capacity_windows(snapshot).items():
+                for job, report in reports.values():
+                    sample = _flow(job, report, stage)
+                    flows.append(sample)
+                    if not sample.passed:
+                        errors.append(f"{stage}:{job.supi}:{job.direction}:capacity_threshold_failed")
+            return CapacityAudit(not errors, tuple(flows), tuple(errors))
         windows = [a for a in snapshot["actions"] if a.get("kind") == "traffic_window"]
         if len(windows) != 2 or {w.get("stage") for w in windows} != {"measuring_baseline", "measuring_result"}:
             raise ValueError("Both exact measurement stages required")

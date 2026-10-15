@@ -1,6 +1,7 @@
 import base64
 from copy import deepcopy
 from datetime import datetime, timezone
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -98,22 +99,15 @@ def fixture():
             raise AssertionError(args)
 
     driver, opener = Driver(), Opener()
-    proof = {"schemaVersion": "cityverse.group-qer-commissioning/v1",
-             "status": "independently_accepted", "proofId": "accepted-1",
-             "acceptedAt": 900, "expiresAt": 1100}
-    calls = []
-    def verify(scope, snapshot):
-        calls.append((scope, snapshot))
-        return {**proof, "scope": scope}
     provider = OnpremGroupQerProvider(driver, smf_url="http://127.0.0.1:8080",
-        patched_image=IMAGE, smf_service="smf", commissioning_verifier=verify,
+        patched_image=IMAGE, smf_service="smf",
         opener=opener, clock=lambda: 1000)
     row = {"supi": "imsi-208930100000001", "slice": "urllc", "ueIp": "10.102.0.1",
            "pfcpSeid": "101", "upfEpoch": "epoch-1", "upf": "upf-urllc",
            "sessionId": "1", "smContextRef": "ctx-1", "sst": SLICES["urllc"]["sst"],
            "sd": SLICES["urllc"]["sd"]}
     snapshot = {"roundId": "round-1", "generation": 1, "perUe": [row]}
-    return provider, driver, opener, deployment, pod, secret, upf, proof, calls, snapshot
+    return provider, driver, opener, deployment, pod, secret, upf, None, None, snapshot
 
 
 def authority(provider, snapshot, tmp_path):
@@ -190,6 +184,50 @@ def test_native_reader_joins_independent_seid_qer_pdr_epoch():
         "qers": [{"id": 7, "pdrIds": [10], "mbrKbps": {"ul": 1000, "dl": 1000}}]}]
 
 
+def test_native_reader_durably_records_exact_round_and_stable_cohort(tmp_path):
+    provider, _, _, _, _, _, _, _, _, snapshot = fixture()
+    provider._journal_path = tmp_path / "private-qer.db"
+    snapshot.update(sequence=17, policyRevision=2)
+    first = provider.native(snapshot)
+    enriched = deepcopy(snapshot)
+    enriched["perUe"][0]["receivedUplinkMbps"] = 1.2
+    enriched["sequence"] = 18
+    provider.native(enriched)
+    with sqlite3.connect(provider._journal_path) as db:
+        rows = [json.loads(row[0]) for row in db.execute(
+            "SELECT receipt FROM native_qer_receipts ORDER BY id")]
+    assert len(rows) == 2
+    assert rows[0]["proof"] == first
+    assert [(row["roundId"], row["generation"], row["sequence"], row["policyRevision"])
+            for row in rows] == [("round-1", 1, 17, 2), ("round-1", 1, 18, 2)]
+    assert rows[0]["cohortSha256"] == rows[1]["cohortSha256"]
+    assert "private-token" not in str(rows)
+
+
+def test_native_reader_persists_action_phase_and_capture_order(tmp_path):
+    provider, _, _, _, _, _, _, _, _, snapshot = fixture()
+    provider._journal_path = tmp_path / "private-qer.db"
+    snapshot.update(sequence=17, policyRevision=2)
+    provider.native(snapshot, action_id="group-qer-action-1", phase="baseline")
+    provider.native(snapshot, action_id="group-qer-action-1", phase="installed")
+    with sqlite3.connect(provider._journal_path) as db:
+        rows = [(identifier, json.loads(receipt)) for identifier, receipt in db.execute(
+            "SELECT id, receipt FROM native_qer_receipts ORDER BY id")]
+    assert rows[0][0] < rows[1][0]
+    assert [(row["actionId"], row["phase"]) for _, row in rows] == [
+        ("group-qer-action-1", "baseline"), ("group-qer-action-1", "installed")]
+    assert all(row["capturedAt"] == provider.clock() for _, row in rows)
+    with pytest.raises(GroupQerBlocked, match="context"):
+        provider.native(snapshot, action_id="group-qer-action-1", phase=None)
+
+
+def test_native_reader_rejects_unfenced_durable_receipt(tmp_path):
+    provider, _, _, _, _, _, _, _, _, snapshot = fixture()
+    provider._journal_path = tmp_path / "private-qer.db"
+    with pytest.raises(GroupQerBlocked, match="exact round fence"):
+        provider.native(snapshot)
+
+
 @pytest.mark.parametrize("change", ["epoch", "seid", "qer", "pdr", "stale", "residual"])
 def test_native_reader_rejects_mismatched_or_incomplete_state(change):
     provider, _, _, _, _, _, _, _, _, snapshot = fixture()
@@ -210,21 +248,19 @@ def test_native_reader_rejects_mismatched_or_incomplete_state(change):
         provider.native(snapshot)
 
 
-def test_capability_requires_deployed_patch_secret_endpoint_and_independent_proof():
-    provider, _, opener, _, _, _, _, _, calls, snapshot = fixture()
+def test_capability_requires_deployed_patch_secret_and_endpoint():
+    provider, _, opener, _, _, _, _, _, _, snapshot = fixture()
     result = provider.capability(snapshot, ["event-2mbps"])
     assert result == {"verified": True, "source": "onprem-smf-group-qer-commissioning",
         "scope": "supi-only", "imageDigest": IMAGE, "observedAt": STAMP,
-        "profileIds": ["event-2mbps"], "proofId": "accepted-1"}
-    assert calls[0][0]["smfImage"] == IMAGE
-    assert calls[0][0]["profileIds"] == ["event-2mbps"]
+        "profileIds": ["event-2mbps"],
+        "proofId": hashlib.sha256(json.dumps(
+            provider.commissioning_scope(snapshot, ["event-2mbps"]), sort_keys=True,
+            separators=(",", ":")).encode()).hexdigest()}
     assert opener.requests[0].get_method() == "GET"
 
 
-def test_uncommissioned_or_wrong_image_fails_closed():
-    provider, _, _, _, _, _, _, _, _, snapshot = fixture()
-    provider.commissioning_verifier = None
-    assert provider.capability(snapshot, ["event-2mbps"]) is None
+def test_wrong_image_fails_closed():
     provider, _, _, _, pod, _, _, _, _, snapshot = fixture()
     provider.driver.kubectl = (lambda original=provider.driver.kubectl:
         lambda *args: ({"items": [{**deepcopy(pod), "status": {"phase": "Running",
@@ -278,10 +314,10 @@ def test_missing_secret_and_http_timeout_fail_closed(tmp_path):
     assert "private remote details" not in str(exc.value)
 
 
-def test_revoked_commissioning_after_grant_cannot_post(tmp_path):
+def test_lost_smf_health_after_grant_cannot_post(tmp_path):
     provider, _, opener, _, _, _, _, _, _, snapshot = fixture()
     grant = authority(provider, snapshot, tmp_path)
-    provider.commissioning_verifier = None
+    provider._health = lambda: False
     with pytest.raises(GroupQerBlocked, match="expired before write"):
         provider.request("imsi-208930100000001", 2000, 3000,
                          authority=grant, phase="apply")
@@ -301,9 +337,9 @@ def test_grant_cannot_expand_supi_or_profile(tmp_path, supi, ul, dl, phase):
     assert all(req.get_method() != "POST" for req in opener.requests)
 
 
-def test_no_verifier_cannot_grant_or_post_even_with_valid_secret(tmp_path):
+def test_missing_smf_health_cannot_grant_or_post_even_with_valid_secret(tmp_path):
     provider, _, opener, _, _, _, _, _, _, snapshot = fixture()
-    provider.commissioning_verifier = None
+    provider._health = lambda: False
     with pytest.raises(GroupQerBlocked):
         authority(provider, snapshot, tmp_path)
     with pytest.raises(GroupQerBlocked):

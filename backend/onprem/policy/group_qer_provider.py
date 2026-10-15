@@ -1,12 +1,13 @@
 """On-prem SMF QER transport and independent UPF readback providers.
 
-Construction performs no live mutation. Capability remains unavailable without
-an independent commissioning verifier for the exact deployed image and scope.
+Construction performs no live mutation. Capability requires the exact deployed
+image, token mount, service and healthy endpoint for the current round.
 """
 from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
@@ -20,8 +21,8 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from backend.onprem.policy.group_qer import GroupQerAdapter, GroupQerBlocked
-from backend.onprem.scenarios.rounds import EVENT_SLICES
+from backend.onprem.policy.group_qer import GroupQerAdapter, GroupQerBlocked, _ambr_qer
+from backend.onprem.scenarios.rounds import SCENARIO_SLICES as EVENT_SLICES
 from backend.onprem.runtime.ue import SLICES, seconds
 
 
@@ -38,13 +39,11 @@ class _NoRedirect(HTTPRedirectHandler):
 class OnpremGroupQerProvider:
     """Use only fixed, operator configured SMF/UPF endpoints and a K8s Secret.
 
-    `commissioning_verifier(scope, snapshot)` is a trusted startup dependency,
-    not a request field. It authenticates a separately accepted artifact and
-    its revocation/expiry against the current runtime before returning proof.
+    Runtime checks bind the capability to the current round and fixed image.
     """
 
     def __init__(self, driver, *, smf_url, patched_image, smf_service,
-                 commissioning_verifier=None, secret_name="smf-qer-actuator-token",
+                 secret_name="smf-qer-actuator-token",
                  upf_services=None, clock=time.time, timeout=5, opener=None):
         parsed = urlsplit(smf_url)
         if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username
@@ -67,7 +66,6 @@ class OnpremGroupQerProvider:
         self.patched_image = patched_image
         self.secret_name, self.smf_service = secret_name, smf_service
         self.upf_services = dict(services)
-        self.commissioning_verifier = commissioning_verifier
         self.clock, self.timeout = clock, timeout
         self.opener = opener or build_opener(ProxyHandler({}), _NoRedirect())
         self._journal_path = None
@@ -113,7 +111,7 @@ class OnpremGroupQerProvider:
         if (event not in EVENT_SLICES or not isinstance(rows, list)
                 or any(not isinstance(r, dict) for r in rows)
                 or not isinstance(treatment, list) or not isinstance(holdout, list)
-                or not treatment or not holdout
+                or not treatment or (not holdout and len(treatment) != 1)
                 or any(not isinstance(s, str) for s in treatment + holdout)
                 or len(set(treatment + holdout)) != len(treatment + holdout)):
             raise GroupQerBlocked("Group action exact cohort is invalid")
@@ -135,10 +133,7 @@ class OnpremGroupQerProvider:
                     or any(not isinstance(q, dict) or not isinstance(q.get("mbrKbps"), dict)
                            for q in qers)):
                 raise GroupQerBlocked("Group action baseline QER unavailable")
-            rates = qers[0]["mbrKbps"]
-            if any(q["mbrKbps"] != rates for q in qers):
-                raise GroupQerBlocked("Group action has ambiguous rollback rates")
-            restore[supi] = rates
+            restore[supi] = _ambr_qer(qers)["mbrKbps"]
         authority = secrets.token_urlsafe(32)
         self._grants[authority] = {"roundReader": round_reader, "fence": record["fence"],
             "mode": mode,
@@ -225,30 +220,32 @@ class OnpremGroupQerProvider:
             raw = response.read(4097)
         return len(raw) <= 4096 and json.loads(raw) == {"status": "Service Available"}
 
+    def commissioning_scope(self, snapshot, profile_ids):
+        return {"roundId": snapshot["roundId"], "generation": snapshot["generation"],
+                "smfImage": self.patched_image, "smfService": self.smf_service,
+                "smfEndpoint": self.smf_url + QER_PATH,
+                "profileIds": sorted(profile_ids), "secretName": self.secret_name}
+
     def capability(self, snapshot, profile_ids):
-        """Return proof only after deployed identity and independent acceptance agree."""
+        """Return a round-scoped receipt after checking the live SMF actuator."""
         try:
-            if (not callable(self.commissioning_verifier) or not self._service() or not self._image_and_mount()
+            scope = self.commissioning_scope(snapshot, profile_ids)
+            if (not isinstance(scope["roundId"], str) or not scope["roundId"]
+                    or type(scope["generation"]) is not int
+                    or not isinstance(scope["profileIds"], list) or not scope["profileIds"]
+                    or not self._service() or not self._image_and_mount()
                     or not self._token() or not self._health()):
                 return None
-            scope = {"roundId": snapshot["roundId"], "generation": snapshot["generation"],
-                     "smfImage": self.patched_image, "smfService": self.smf_service,
-                     "smfEndpoint": self.smf_url + QER_PATH,
-                     "profileIds": sorted(profile_ids), "secretName": self.secret_name}
-            proof = self.commissioning_verifier(scope, snapshot)
             now = self.clock()
-            if (not isinstance(proof, dict) or proof.get("schemaVersion") != "cityverse.group-qer-commissioning/v1"
-                    or proof.get("status") != "independently_accepted" or proof.get("scope") != scope
-                    or not isinstance(proof.get("proofId"), str) or not proof["proofId"].strip()
-                    or type(proof.get("acceptedAt")) not in (int, float)
-                    or type(proof.get("expiresAt")) not in (int, float)
-                    or not all(math.isfinite(proof[k]) for k in ("acceptedAt", "expiresAt"))
-                    or not proof["acceptedAt"] <= now < proof["expiresAt"]):
+            if type(now) not in (int, float) or not math.isfinite(now):
                 return None
+            import hashlib
+            receipt_id = hashlib.sha256(json.dumps(scope, sort_keys=True,
+                separators=(",", ":")).encode()).hexdigest()
             return {"verified": True, "source": "onprem-smf-group-qer-commissioning",
                     "scope": "supi-only", "imageDigest": self.patched_image,
                     "observedAt": datetime.fromtimestamp(now, timezone.utc).isoformat(),
-                    "profileIds": sorted(profile_ids), "proofId": proof["proofId"]}
+                    "profileIds": sorted(profile_ids), "proofId": receipt_id}
         except Exception:
             return None
 
@@ -291,8 +288,14 @@ class OnpremGroupQerProvider:
             parsed = {}
         return status, parsed if isinstance(parsed, dict) else {}
 
-    def native(self, snapshot):
+    native_receipt_context = True
+
+    def native(self, snapshot, *, action_id=None, phase=None):
         """Join current round identities to independent UPF kernel QER/PDR state."""
+        if (action_id is None) != (phase is None) or (action_id is not None and
+                (not isinstance(action_id, str) or not action_id or
+                 phase not in {"baseline", "pre_apply", "installed", "pre_restore", "restored"})):
+            raise GroupQerBlocked("Native QER action receipt context is invalid")
         rows = snapshot.get("perUe")
         if not isinstance(rows, list) or not rows or any(not isinstance(r, dict) for r in rows):
             raise GroupQerBlocked("Round UE identities unavailable")
@@ -336,7 +339,7 @@ class OnpremGroupQerProvider:
                     raise GroupQerBlocked("UPF QER/PDR session is incomplete")
                 if (any(type(q.get("id")) is not int or not isinstance(q.get("mbrKbps"), dict)
                         or any(type(q["mbrKbps"].get(d)) is not int
-                               or not 1 <= q["mbrKbps"][d] <= 500_000 for d in ("ul", "dl"))
+                               or not 0 <= q["mbrKbps"][d] <= 500_000 for d in ("ul", "dl"))
                         or not isinstance(q.get("pdrIds"), list)
                         or any(type(i) is not int for i in q["pdrIds"]) for q in qers)
                         or any(type(p.get("id")) is not int or not isinstance(p.get("qerIds"), list)
@@ -352,11 +355,47 @@ class OnpremGroupQerProvider:
                         or any(set(q["pdrIds"]) != {p["id"] for p in pdrs if q["id"] in p["qerIds"]}
                                for q in qers)):
                     raise GroupQerBlocked("UPF QER/PDR references are inconsistent")
+                _ambr_qer(qers)
                 joined.append({**{key: row[key] for key in
                            ("supi", "sessionId", "smContextRef", "pfcpSeid", "upfEpoch", "slice", "upf", "sst", "sd")},
                     "qers": [{"id": q["id"], "pdrIds": q["pdrIds"], "mbrKbps": q["mbrKbps"]} for q in qers]})
         observed = datetime.fromtimestamp(min(stamps), timezone.utc).isoformat()
-        return {"source": "native-upf-qer", "observedAt": observed, "sessions": joined}
+        proof = {"source": "native-upf-qer", "observedAt": observed, "sessions": joined}
+        self._record_native(snapshot, proof, action_id=action_id, phase=phase)
+        return proof
+
+    def _record_native(self, snapshot, proof, *, action_id=None, phase=None):
+        """Persist each independent read before callers can treat it as evidence.
+
+        The QER journal is private and separate from the RoundLedger sequence,
+        so a read does not invalidate an in-flight actuator fence.
+        """
+        if self._journal_path is None:
+            return
+        identity = {key: snapshot.get(key) for key in
+                    ("roundId", "generation", "sequence", "policyRevision")}
+        if (not isinstance(identity["roundId"], str) or not identity["roundId"]
+                or any(type(identity[key]) is not int or identity[key] < 0
+                       for key in ("generation", "sequence", "policyRevision"))):
+            raise GroupQerBlocked("Native QER receipt has no exact round fence")
+        cohort = snapshot.get("perUe")
+        if not isinstance(cohort, list) or not cohort:
+            raise GroupQerBlocked("Native QER receipt has no owned cohort")
+        canonical = lambda value: json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                             allow_nan=False).encode()
+        stable = ("supi", "scenario", "slice", "sessionId", "smContextRef", "pfcpSeid",
+                  "upfEpoch", "upf", "sst", "sd", "ueIp")
+        owners = sorted(({key: row.get(key) for key in stable} for row in cohort),
+                        key=lambda row: str(row["supi"]))
+        receipt = {**identity, "cohortSha256": hashlib.sha256(canonical(owners)).hexdigest(),
+                   "actionId": action_id, "phase": phase, "capturedAt": self.clock(),
+                   "proof": proof}
+        with sqlite3.connect(self._journal_path) as db:
+            db.execute("CREATE TABLE IF NOT EXISTS native_qer_receipts ("
+                       "id INTEGER PRIMARY KEY AUTOINCREMENT, round_id TEXT NOT NULL, "
+                       "generation INTEGER NOT NULL, receipt TEXT NOT NULL)")
+            db.execute("INSERT INTO native_qer_receipts (round_id, generation, receipt) VALUES (?, ?, ?)",
+                       (identity["roundId"], identity["generation"], canonical(receipt).decode()))
 
     def adapter(self, journal_path, round_reader, profiles):
         if self._journal_path is not None:

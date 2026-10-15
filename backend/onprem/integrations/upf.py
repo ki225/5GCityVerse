@@ -1,7 +1,7 @@
 """Read-only gtp5g kernel state exporter for one UPF network namespace.
 
 Wire ABI: free5gc/go-gtp5gnl v1.6.1 attr_pdr.go/attr_far.go and
-gtp5g v0.9.14/v0.10.1 src/genl/genl_{pdr,far}.c. No PFCP log inference or replay.
+gtp5g v0.9.14/v0.10.1/v0.10.2 src/genl/genl_{pdr,far}.c. No PFCP log inference or replay.
 FAR emission: https://github.com/free5gc/gtp5g/blob/v0.10.1/src/genl/genl_far.c
 This file intentionally uses only stdlib so it can be mounted as a sidecar.
 """
@@ -108,7 +108,7 @@ def decode_far(payload):
 
 
 def decode_qer(payload):
-    """Official gtp5g 0.9.14/0.10.1 QER ABI; bit rates are kilobits/sec.
+    """Official gtp5g 0.9.14/0.10.1/0.10.2 QER ABI; bit rates are kilobits/sec.
 
     Readback is installation evidence, never a claim of packet enforcement.
     """
@@ -218,8 +218,10 @@ class KernelReader:
             version = Path("/sys/module/gtp5g/version").read_text().strip().removeprefix("v")
         except OSError:
             raise ObservationError("gtp5g kernel module version is unavailable") from None
-        if version not in {"0.9.14", "0.10.1"}:
-            raise ObservationError("Unsupported gtp5g module version; expected 0.9.14 or 0.10.1")
+        # v0.10.2 changes the add-rule error/lock paths; the generic-netlink
+        # PDR/FAR/QER dump emitters and attribute IDs are unchanged from v0.10.1.
+        if version not in {"0.9.14", "0.10.1", "0.10.2"}:
+            raise ObservationError("Unsupported gtp5g module version; expected 0.9.14, 0.10.1 or 0.10.2")
         route = Netlink(0)  # NETLINK_ROUTE
         try:
             rows = route.request(18, struct.pack("=BBHiII", 0, 0, 0, 0, 0, 0), response_kind=16)

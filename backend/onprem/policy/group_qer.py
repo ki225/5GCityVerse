@@ -8,13 +8,15 @@ from __future__ import annotations
 from copy import deepcopy
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
 import threading
 import time
+import uuid
 
-from backend.onprem.scenarios.rounds import EVENT_SLICES
+from backend.onprem.scenarios.rounds import SCENARIO_SLICES as EVENT_SLICES
 from backend.onprem.policy.ai_policy import InvalidPolicyDecision, lease_identity
 from backend.onprem.runtime.ue import SLICES, seconds
 
@@ -32,6 +34,20 @@ def _fresh(stamp, now):
 
 def _rate(value):
     return type(value) is int and 1 <= value <= 500_000
+
+
+def _ambr_qer(qers):
+    """Pin the sole rate-bearing QER in the deployed AMBR/default-QER topology.
+
+    The commissioned SMF writes AMBRQerMap only. Its separate non-GBR
+    default-flow QER has zero MBR and must remain unchanged. Ambiguous
+    positive-rate QoS topologies require a different actuator capability.
+    """
+    bounded = [q for q in qers if q["mbrKbps"] != {"ul": 0, "dl": 0}]
+    if (len(bounded) != 1 or set(bounded[0]["mbrKbps"]) != {"ul", "dl"}
+            or not all(_rate(bounded[0]["mbrKbps"].get(d)) for d in ("ul", "dl"))):
+        raise GroupQerBlocked("Native session has no unambiguous rate-bearing AMBR QER")
+    return bounded[0]
 
 
 class GroupQerAdapter:
@@ -65,6 +81,8 @@ class GroupQerAdapter:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._db() as db:
             db.execute("CREATE TABLE IF NOT EXISTS group_qer_actions (id TEXT PRIMARY KEY, round_id TEXT NOT NULL, record TEXT NOT NULL)")
+        if os.name == "posix":
+            os.chmod(self.path, 0o600)
 
     def _db(self):
         db = sqlite3.connect(self.path, timeout=10)
@@ -118,12 +136,15 @@ class GroupQerAdapter:
             r["state"] in {"intent", "applying", "rollback", "quarantined"}
             for r in self._records(snapshot.get("roundId", "")))
 
-    def _inventory(self, snapshot):
+    def _inventory(self, snapshot, *, action_id=None, phase=None):
         try:
             lease_identity(snapshot)
         except InvalidPolicyDecision as exc:
             raise GroupQerBlocked("Immutable UE lease is invalid") from exc
-        value = self.native_reader(deepcopy(snapshot))
+        if action_id is not None and getattr(self.transport, "native_receipt_context", False):
+            value = self.native_reader(deepcopy(snapshot), action_id=action_id, phase=phase)
+        else:
+            value = self.native_reader(deepcopy(snapshot))
         if (not isinstance(value, dict) or value.get("source") != "native-upf-qer"
                 or not _fresh(value.get("observedAt"), self.clock())
                 or not isinstance(value.get("sessions"), list)):
@@ -152,8 +173,12 @@ class GroupQerAdapter:
                            or not isinstance(q.get("pdrIds"), list) or not q["pdrIds"]
                            or any(type(i) is not int for i in q["pdrIds"])
                            or not isinstance(q.get("mbrKbps"), dict)
-                           or not all(_rate(q["mbrKbps"].get(d)) for d in ("ul", "dl")) for q in qers)):
+                           or set(q["mbrKbps"]) != {"ul", "dl"}
+                           or any(type(q["mbrKbps"].get(d)) is not int
+                                  or not 0 <= q["mbrKbps"][d] <= 500_000
+                                  for d in ("ul", "dl")) for q in qers)):
                 raise GroupQerBlocked("Native QER/PDR baseline is incomplete")
+            _ambr_qer(qers)
         return actual
 
     @staticmethod
@@ -164,7 +189,8 @@ class GroupQerAdapter:
 
     def _guard_inventory(self, record, expected_rates=None, *, restore=False):
         self._current(record["fence"], restore=restore)
-        actual = self._inventory(record["snapshot"])
+        actual = self._inventory(record["snapshot"], action_id=record["id"],
+                                 phase="restored" if restore else "installed")
         for supi, pinned in record["baseline"].items():
             current = self._shape(actual[supi])
             if current["identity"] != pinned["identity"]:
@@ -174,8 +200,10 @@ class GroupQerAdapter:
             if [(q["id"], q["pdrIds"]) for q in now_qers] != [(q["id"], q["pdrIds"]) for q in original]:
                 raise GroupQerBlocked("Native QER/PDR identity changed")
             wanted = (expected_rates if supi in record["treatmentSupis"] and expected_rates else None)
+            target_id = _ambr_qer(original)["id"]
             for q, old in zip(now_qers, original):
-                if q["mbrKbps"] != (wanted or old["mbrKbps"]):
+                expected = wanted if wanted and q["id"] == target_id else old["mbrKbps"]
+                if q["mbrKbps"] != expected:
                     raise GroupQerBlocked("Native QER readback differs")
         return True
 
@@ -217,14 +245,12 @@ class GroupQerAdapter:
             if record["id"] not in self._authorities:
                 self._authorities[record["id"]] = self.transport.begin_restore(record, self.round_reader)
             self._current(record["fence"], restore=True)
-            actual = self._inventory(record["snapshot"])
+            actual = self._inventory(record["snapshot"], action_id=record["id"], phase="pre_restore")
             for supi in record["attemptedSupis"]:
                 if self._shape(actual[supi])["identity"] != record["baseline"][supi]["identity"]:
                     raise GroupQerBlocked("Rollback owner changed")
             for supi in reversed(record["attemptedSupis"]):
-                rates = record["baseline"][supi]["qers"][0]["mbrKbps"]
-                if any(q["mbrKbps"] != rates for q in record["baseline"][supi]["qers"]):
-                    raise GroupQerBlocked("Session baseline has multiple QER rates")
+                rates = _ambr_qer(record["baseline"][supi]["qers"])["mbrKbps"]
                 self._request(record, supi, rates, "restore")
             self._guard_inventory(record, restore=True)
         except Exception:
@@ -245,12 +271,19 @@ class GroupQerAdapter:
                 "installed": record["state"] == "installed", "effectVerified": False,
                 "attempts": deepcopy(record["attempts"])}
 
-    def execute(self, snapshot, *, event_id, treatment_supis, holdout_supis, profile_id):
+    def execute(self, snapshot, *, event_id, treatment_supis, holdout_supis, profile_id,
+                model_response_id=None, candidate_id=None):
         with self._lock:
+            if ((model_response_id is None) != (candidate_id is None)
+                    or (model_response_id is not None and
+                        (not isinstance(model_response_id, str) or not model_response_id
+                         or not isinstance(candidate_id, str) or not candidate_id))):
+                raise GroupQerBlocked("Model decision link is incomplete")
             if not self.available(snapshot) or profile_id not in self.profiles:
                 raise GroupQerBlocked("Group QER capability or candidate is unavailable")
             if (event_id not in EVENT_SLICES or not isinstance(treatment_supis, list)
-                    or not isinstance(holdout_supis, list) or not treatment_supis or not holdout_supis
+                    or not isinstance(holdout_supis, list) or not treatment_supis
+                    or (not holdout_supis and len(treatment_supis) != 1)
                     or any(not isinstance(s, str) or not s for s in treatment_supis + holdout_supis)
                     or len(set(treatment_supis + holdout_supis)) != len(treatment_supis + holdout_supis)):
                 raise GroupQerBlocked("Invalid exact treatment/holdout partition")
@@ -264,21 +297,29 @@ class GroupQerAdapter:
                 raise GroupQerBlocked("Treatment and holdout do not equal the event cohort")
             fence = self._fence(snapshot)
             self._current(fence)
-            native = self._inventory(snapshot)
-            baseline = {s: self._shape(row) for s, row in native.items()}
             digest = hashlib.sha256(json.dumps([fence, event_id, sorted(treatment_supis),
-                sorted(holdout_supis), profile_id], sort_keys=True).encode()).hexdigest()
-            record = {"id": "group-qer-" + digest[:32], "roundId": snapshot["roundId"],
+                sorted(holdout_supis), profile_id, uuid.uuid4().hex], sort_keys=True).encode()).hexdigest()
+            action_id = "group-qer-" + digest[:32]
+            native = self._inventory(snapshot, action_id=action_id, phase="baseline")
+            baseline = {s: self._shape(row) for s, row in native.items()}
+            record = {"id": action_id, "roundId": snapshot["roundId"],
                       "eventId": event_id, "profileId": profile_id,
+                      "modelResponseId": model_response_id, "candidateId": candidate_id,
                       "treatmentSupis": sorted(treatment_supis), "holdoutSupis": sorted(holdout_supis),
+                      "profileRates": deepcopy(self.profiles[profile_id]),
                       "fence": fence, "snapshot": deepcopy(snapshot), "baseline": baseline,
                       "attemptedSupis": [], "attempts": [], "uncertain": False,
                       "state": "intent", "createdAt": self.clock()}
             previous = self._records(snapshot["roundId"])
-            if (any(r["state"] != "installed" or r["eventId"] == event_id for r in previous)
-                    or any(set(r["treatmentSupis"]) & set(treatment_supis + holdout_supis)
+            if (any(r["state"] not in {"installed", "restored"} for r in previous)
+                    or any(r["state"] == "installed" and
+                           (r["eventId"] == event_id
+                            or set(r["treatmentSupis"]) & set(treatment_supis + holdout_supis))
                            for r in previous)):
                 raise GroupQerBlocked("Existing round QER action is unresolved or overlaps this event")
+            for prior in previous:
+                if prior["state"] == "restored":
+                    self._guard_inventory(prior, restore=True)
             self._put(record)  # Durable intent precedes the first external write.
             try:
                 self._authorities[record["id"]] = self.transport.begin(record, self.round_reader, self.profiles)
@@ -290,7 +331,7 @@ class GroupQerAdapter:
             for supi in record["treatmentSupis"]:
                 try:
                     self._current(fence)
-                    self._inventory(snapshot)
+                    self._inventory(snapshot, action_id=record["id"], phase="pre_apply")
                 except Exception:
                     return self._restore(record)
                 record["state"] = "applying"
@@ -300,13 +341,15 @@ class GroupQerAdapter:
                     return self._restore(record)
                 try:
                     # A 200 alone is not installation; independent UPF readback is required.
-                    actual = self._inventory(snapshot)
+                    actual = self._inventory(snapshot, action_id=record["id"], phase="installed")
                     current = self._shape(actual[supi])
                     pinned = baseline[supi]
+                    target_id = _ambr_qer(pinned["qers"])["id"]
                     if (current["identity"] != pinned["identity"]
                             or [(q["id"], q["pdrIds"]) for q in current["qers"]]
                             != [(q["id"], q["pdrIds"]) for q in pinned["qers"]]
-                            or any(q["mbrKbps"] != rates for q in current["qers"])):
+                            or any(q["mbrKbps"] != (rates if q["id"] == target_id else old["mbrKbps"])
+                                   for q, old in zip(current["qers"], pinned["qers"]))):
                         raise GroupQerBlocked("Native QER installation mismatch")
                 except Exception:
                     return self._restore(record)
