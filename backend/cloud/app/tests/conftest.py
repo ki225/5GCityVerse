@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import pytest
 
@@ -12,7 +12,6 @@ if str(APP_ROOT) not in sys.path:
 
 from constants import RiskLevel, SliceType  # noqa: E402
 from models import Bandwidth, EventConfig  # noqa: E402
-from agent_runtime.loop import AgentxGCoreLoop  # noqa: E402
 
 
 @pytest.fixture
@@ -90,54 +89,3 @@ class StubEnvironment:
 
     def trigger(self, event_type: str, cfg: EventConfig, execution_id: str | None = None) -> dict[str, Any]:
         return self._trigger_result
-
-
-def _metrics_callable(metrics: dict[str, Any]) -> Callable[..., dict[str, Any]]:
-    def _current_metrics(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
-        return dict(metrics)
-
-    return _current_metrics
-
-
-def _slices_callable(slices: list[dict[str, Any]]) -> Callable[..., list[dict[str, Any]]]:
-    def _current_slices(*_args: Any, **_kwargs: Any) -> list[dict[str, Any]]:
-        return list(slices)
-
-    return _current_slices
-
-
-@pytest.fixture
-def make_loop(healthy_metrics, baseline_slices) -> Callable[..., AgentxGCoreLoop]:
-    """Factory fixture that builds an AgentxGCoreLoop with overridable stub dependencies.
-
-    Any of the keyword arguments below can be overridden by the caller to inject
-    specific failure/behavior stubs for a given test.
-    """
-
-    def _build(
-        *,
-        current_metrics: Callable[..., dict[str, Any]] | None = None,
-        current_slices: Callable[..., list[dict[str, Any]]] | None = None,
-        free5gc: Any = None,
-        environment: Any = None,
-        metrics: Any = None,
-        runtime_subscriber_upsert_limit: int = 10,
-        lambda_function_names: dict[str, str] | None = None,
-        invalidate_metrics: Callable[[], None] | None = None,
-    ) -> AgentxGCoreLoop:
-        resolved_current_metrics = current_metrics or _metrics_callable(healthy_metrics)
-        resolved_current_slices = current_slices or _slices_callable(baseline_slices)
-        resolved_free5gc = free5gc if free5gc is not None else StubFree5gc()
-        resolved_environment = environment if environment is not None else StubEnvironment()
-        return AgentxGCoreLoop(
-            metrics=metrics,
-            free5gc=resolved_free5gc,
-            environment=resolved_environment,
-            current_metrics=resolved_current_metrics,
-            current_slices=resolved_current_slices,
-            runtime_subscriber_upsert_limit=runtime_subscriber_upsert_limit,
-            lambda_function_names=lambda_function_names or {},
-            invalidate_metrics=invalidate_metrics,
-        )
-
-    return _build

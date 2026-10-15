@@ -11,10 +11,8 @@ from typing import Any
 
 import boto3
 
-from agent_runtime.loop import AgentxGCoreLoop
 from config import EVENT_CONFIG, AppSettings
 from constants import ApiErrorCode, ApiRoute, DEFAULT_CORS_HEADERS, DynamoKeys, EvidenceLevel, SliceStrategy, WsMessageType
-from decision_service import AgentDecisionService
 from dynamodb_codec import DynamoDbCodec
 from event_repository import EventRepository
 from eks_kubernetes_client import EksKubernetesClient, get_eks_client
@@ -71,23 +69,6 @@ class CityVerseBackendApp:
             self.settings.ueransim_ue_deployment,
             self.settings.ueransim_image,
             self.settings.iperf3_image,
-        )
-        self.decisions = AgentDecisionService()
-        self.agentxg = AgentxGCoreLoop(
-            self.metrics,
-            self.free5gc,
-            self.environment,
-            self.current_metrics,
-            self.current_slices,
-            self.settings.runtime_subscriber_upsert_limit,
-            {
-                "activate_qos_policy": self.settings.nef_qos_lambda_name,
-                "request_traffic_influence": self.settings.nef_traffic_influence_lambda_name,
-                "create_pfd_rule": self.settings.nef_pfd_lambda_name,
-                "patch_hpa": self.settings.hpa_update_lambda_name,
-            },
-            invalidate_metrics=self.invalidate_metrics_cache,
-            record_nef_hit=self.events.record_nef_tool_hit if self.events else None,
         )
 
     def handle(self, event: dict[str, Any], _context: Any) -> dict[str, Any]:
@@ -181,41 +162,10 @@ class CityVerseBackendApp:
         return self.websocket.handle_default(connection_id, event)
 
     def handle_agent_tool(self, event: dict[str, Any]) -> dict[str, Any]:
-        api_path = str(event.get("apiPath") or "/").strip("/")
-        operation = api_path.replace("-", "_")
-        if operation == "start_ueransim_profile":
-            return self.bedrock_tool_response(
-                event,
-                403,
-                {
-                    "status": "failed",
-                    "error": "start_ueransim_profile is event-runtime only; AI agents may orchestrate free5GC resources but must not generate real UE/session traffic.",
-                },
-            )
-        params = self.bedrock_parameters(event)
-        event_type = params.get("event_type") or params.get("eventType") or next(iter(EVENT_CONFIG))
-        if event_type not in EVENT_CONFIG:
-            return self.bedrock_tool_response(event, 400, {"status": "failed", "error": f"Unknown event_type: {event_type}"})
-        execution_id = params.get("execution_id") or params.get("executionId") or f"tool-{uuid.uuid4()}"
-        cfg, scenario_context = self.tool_config_for_execution(event_type, execution_id)
-        intent = self.agentxg.intent_manager.build_intent(execution_id, event_type, cfg, scenario_context)
-        result = self.agentxg.gateway.call(operation, params, cfg, intent)
-        status_code = 200 if result.get("status") in {"success", "preseeded"} else 500
-        return self.bedrock_tool_response(event, status_code, result)
-
-    @staticmethod
-    def bedrock_parameters(event: dict[str, Any]) -> dict[str, Any]:
-        params: dict[str, Any] = {}
-        for item in event.get("parameters") or []:
-            name = item.get("name")
-            if name:
-                params[name] = item.get("value")
-        content = ((event.get("requestBody") or {}).get("content") or {}).get("application/json") or {}
-        for item in content.get("properties") or []:
-            name = item.get("name")
-            if name:
-                params[name] = item.get("value")
-        return params
+        return self.bedrock_tool_response(event, 410, {
+            "status": "retired",
+            "error": "The cloud AI action group has been retired.",
+        })
 
     @staticmethod
     def bedrock_tool_response(event: dict[str, Any], status_code: int, body: dict[str, Any]) -> dict[str, Any]:
@@ -233,6 +183,23 @@ class CityVerseBackendApp:
                 },
             },
         }
+
+    def retired_cloud_ai_response(self, execution_id: str, session_id: str, *, queued: bool) -> dict[str, Any]:
+        blocked = {
+            "status": "SIMULATION_BLOCKED",
+            "sliceStrategy": SliceStrategy.AI.value,
+            "error": "The legacy cloud AI policy flow has been retired.",
+            "completed_at": TimeUtils.now(),
+        }
+        if queued and self.events:
+            self.events.update_status(execution_id, blocked)
+            self.events.release_session_lease(session_id)
+            self.broadcast({"type": WsMessageType.EVENT_BLOCKED.value,
+                            "payload": {"executionId": execution_id, **blocked}})
+        return self.response(503, {
+            "error": ApiErrorCode.EVENT_BLOCKED.value,
+            "detail": {"executionId": execution_id, **blocked},
+        })
 
     def handle_trigger(self, event: dict[str, Any], context: Any = None) -> dict[str, Any]:
         try:
@@ -275,6 +242,8 @@ class CityVerseBackendApp:
             execution_id = str(body.pop("execution_id", "") or uuid.uuid4())
             inline_batch_scenarios = [str(item) for item in body.pop("batch_scenarios", []) if str(item) in EVENT_CONFIG]
             request = TriggerRequest(**body)
+            if self.slice_strategy_value(request.slice_strategy) == SliceStrategy.AI.value:
+                return self.retired_cloud_ai_response(execution_id, session_id, queued=run_inline)
             if not run_inline and request.scenarios:
                 return self.handle_batch_trigger(event, context, execution_id, request)
             if run_inline and request.scenarios:
@@ -434,104 +403,13 @@ class CityVerseBackendApp:
                 self.events.release_session_lease(session_id)
             return self.response(200, {"executionId": execution_id, "eventType": event_type, **completed})
 
-        agentxg_result = self.run_agentxg_loop(execution_id, event_type, cfg, observed_metrics, observed_slices, scenario_context)
-        if self.event_cancelled_by_reset(execution_id):
-            if self.settings.eks_cluster_name:
-                try:
-                    self.environment.cleanup_event_runtime(get_eks_client(self.settings.eks_cluster_name), event_type)
-                except Exception as exc:
-                    print(f"cancelled event runtime cleanup skipped for {event_type}: {exc}")
-            cancelled = {
-                "status": "SIMULATION_CANCELLED",
-                "reason": "Scenario was reset during execution.",
-                "completed_at": TimeUtils.now(),
-            }
-            if self.events:
-                self.events.update_status(execution_id, cancelled)
-                self.events.release_session_lease(session_id)
-            self.broadcast({"type": WsMessageType.EVENT_RESET.value, "payload": {"executionId": execution_id, "eventType": event_type, **cancelled}})
-            return self.response(409, {"error": ApiErrorCode.EVENT_CANCELLED.value, "detail": {"executionId": execution_id, "eventType": event_type, **cancelled}})
-        decision = agentxg_result["agentDecision"]
-        if self.events:
-            self.events.update_status(
-                execution_id,
-                {
-                    "status": "SIMULATION_RUNNING",
-                    "progressStage": "decision_ready",
-                    "scenarioContext": scenario_context,
-                    "intent": agentxg_result.get("intent", {}),
-                    "baseline": agentxg_result.get("baseline", {}),
-                    "planner": agentxg_result.get("planner", {}),
-                    "executor": agentxg_result.get("executor", {}),
-                    "verification": agentxg_result.get("verification", {}),
-                    "adaptation": agentxg_result.get("adaptation", {}),
-                    "validationReport": agentxg_result.get("validationReport", {}),
-                    "agentDecision": decision,
-                    "free5gc": agentxg_result.get("free5gc", {}),
-                    "updated_at": TimeUtils.now(),
-                },
-            )
-        self.broadcast({"type": WsMessageType.AGENT_DECISION.value, "payload": {"executionId": execution_id, **decision}})
-        self.monitor_event_window(execution_id, event_type, cfg, scenario_context, context)
-        if self.settings.eks_cluster_name:
-            try:
-                self.environment.cleanup_event_runtime(get_eks_client(self.settings.eks_cluster_name), event_type)
-            except Exception as exc:
-                print(f"event runtime cleanup skipped for {event_type}: {exc}")
-        if self.event_cancelled_by_reset(execution_id):
-            cancelled = {
-                "status": "SIMULATION_CANCELLED",
-                "reason": "Scenario was reset during execution.",
-                "completed_at": TimeUtils.now(),
-            }
-            if self.events:
-                self.events.update_status(execution_id, cancelled)
-                self.events.release_session_lease(session_id)
-            self.broadcast({"type": WsMessageType.EVENT_RESET.value, "payload": {"executionId": execution_id, "eventType": event_type, **cancelled}})
-            return self.response(409, {"error": ApiErrorCode.EVENT_CANCELLED.value, "detail": {"executionId": execution_id, "eventType": event_type, **cancelled}})
-        free5gc_result = agentxg_result.get("free5gc", {})
-        environment_result = agentxg_result.get("environment", {})
-        verification_status = (agentxg_result.get("verification") or {}).get("status")
-        execution_status = "SIMULATION_COMPLETE" if agentxg_result.get("status") == "success" else "SIMULATION_DEGRADED"
-        if verification_status in {"failed", "degraded"}:
-            execution_status = "SIMULATION_DEGRADED"
-        item = {
-            "pk": f"EVENT#{execution_id}",
-            "sk": DynamoKeys.STATUS.value,
-            "executionId": execution_id,
-            "eventType": event_type,
-            "status": execution_status,
-            "sliceStrategy": slice_strategy,
-            "config": cfg.to_dict(),
-            "scenarioContext": scenario_context,
-            "intent": agentxg_result.get("intent", {}),
-            "baseline": agentxg_result.get("baseline", {}),
-            "planner": agentxg_result.get("planner", {}),
-            "executor": agentxg_result.get("executor", {}),
-            "verification": agentxg_result.get("verification", {}),
-            "adaptation": agentxg_result.get("adaptation", {}),
-            "validationReport": agentxg_result.get("validationReport", {}),
-            "agentDecision": decision,
-            "started_at": TimeUtils.now(),
-            "startedEpochMillis": scenario_context.get("startedEpochMillis") or TimeUtils.epoch_millis(),
-            "mcp": {"terraform_mcp_used_for_iac": True, "free5gc_runtime_mode": "agentxg-tool-gateway"},
-            "free5gc": free5gc_result,
-            "environment": environment_result,
-        }
-        if self.events:
-            self.events.put_status(item)
-            session_id = str(scenario_context.get("sessionId") or "legacy-session")
-            if not self.events.has_active_events(session_id):
-                self.events.release_session_lease(session_id)
-
-        post_action_free5gc_status = self.free5gc_status()
-        self.broadcast({"type": WsMessageType.EVENT_STARTED.value, "payload": {"executionId": execution_id, "eventType": event_type}})
-        self.broadcast({"type": WsMessageType.FREE5GC_STATUS.value, "payload": post_action_free5gc_status})
-        return self.response(200, {"executionId": execution_id, "eventType": event_type, "environment": environment_result})
+        return self.retired_cloud_ai_response(execution_id, session_id, queued=True)
 
     def handle_batch_trigger(self, event: dict[str, Any], context: Any, batch_execution_id: str, request: TriggerRequest) -> dict[str, Any]:
         if not request.scenarios:
             return self.response(400, {"error": ApiErrorCode.INVALID_REQUEST.value, "detail": "scenarios must contain at least one event"})
+        if self.slice_strategy_value(request.slice_strategy) == SliceStrategy.AI.value:
+            return self.retired_cloud_ai_response(batch_execution_id, self.request_session_id(event), queued=False)
         if not self.events:
             return self.response(503, {"error": ApiErrorCode.SERVICE_UNAVAILABLE.value, "detail": "DYNAMODB_TABLE is not configured; async event queue is unavailable"})
         session_id = self.request_session_id(event)
@@ -620,6 +498,8 @@ class CityVerseBackendApp:
     def handle_batch_execution(self, event: dict[str, Any], context: Any, execution_id: str, request: TriggerRequest, locale: str) -> dict[str, Any]:
         session_id = self.request_session_id(event)
         slice_strategy = self.slice_strategy_value(request.slice_strategy)
+        if slice_strategy == SliceStrategy.AI.value:
+            return self.retired_cloud_ai_response(execution_id, session_id, queued=True)
         try:
             return self._handle_batch_execution(event, context, execution_id, request, locale)
         except Exception as exc:
@@ -641,6 +521,8 @@ class CityVerseBackendApp:
 
     def _handle_batch_execution(self, event: dict[str, Any], context: Any, execution_id: str, request: TriggerRequest, locale: str) -> dict[str, Any]:
         slice_strategy = self.slice_strategy_value(request.slice_strategy)
+        if slice_strategy == SliceStrategy.AI.value:
+            return self.retired_cloud_ai_response(execution_id, self.request_session_id(event), queued=True)
         cancelled = self.cancel_batch_execution_if_reset(execution_id, request, event, "before runtime priming")
         if cancelled:
             return cancelled
@@ -881,56 +763,7 @@ class CityVerseBackendApp:
             self.broadcast({"type": WsMessageType.FREE5GC_STATUS.value, "payload": self.free5gc_status()})
             return self.response(200, {"executionId": execution_id, **completed})
 
-        self.events.update_status(execution_id, {"progressStage": "planning", "sliceStrategy": slice_strategy, "updated_at": TimeUtils.now()})
-        result = self.run_agentxg_loop(execution_id, "network_round", dominant_cfg, metrics, slices, round_context)
-        cancelled = self.cancel_batch_execution_if_reset(execution_id, request, event, "during AI planning")
-        if cancelled:
-            return cancelled
-        decision = result["agentDecision"]
-        decision["networkRound"] = {"scenarios": expected, "dominantPressureScenario": dominant_type, "sliceLoads": slice_load}
-        verification_status = (result.get("verification") or {}).get("status")
-        final_status = "SIMULATION_COMPLETE" if verification_status not in {"failed", "degraded"} else "SIMULATION_DEGRADED"
-        # Make the decision observable as soon as planning finishes. The event
-        # traffic window remains active until trafficEndsEpochMillis; previously
-        # the decision was withheld until after monitoring and cleanup, which
-        # made the UI show an expired event with no AI result.
-        decision_update = {
-            "status": "SIMULATION_RUNNING", "eventType": "network_round", "sliceStrategy": slice_strategy, "scenarioContext": round_context,
-            "progressStage": "decision_ready",
-            "intent": result.get("intent", {}), "baseline": result.get("baseline", {}),
-            "planner": result.get("planner", {}), "executor": result.get("executor", {}),
-            "verification": result.get("verification", {}), "adaptation": result.get("adaptation", {}),
-            "validationReport": result.get("validationReport", {}), "agentDecision": decision,
-            "free5gc": result.get("free5gc", {}), "environment": runtime_prime, "updated_at": TimeUtils.now(),
-        }
-        self.events.update_status(execution_id, decision_update)
-        self.broadcast({"type": WsMessageType.AGENT_DECISION.value, "payload": {"executionId": execution_id, **decision}})
-        self.monitor_event_window(execution_id, "network_round", dominant_cfg, round_context, context)
-        cancelled = self.cancel_batch_execution_if_reset(execution_id, request, event, "during the traffic observation window")
-        if cancelled:
-            return cancelled
-        self.events.update_status(execution_id, {
-            "status": final_status, "eventType": "network_round", "sliceStrategy": slice_strategy, "scenarioContext": round_context,
-            "intent": result.get("intent", {}), "baseline": result.get("baseline", {}),
-            "planner": result.get("planner", {}), "executor": result.get("executor", {}),
-            "verification": result.get("verification", {}), "adaptation": result.get("adaptation", {}),
-            "validationReport": result.get("validationReport", {}), "agentDecision": decision,
-            "free5gc": result.get("free5gc", {}), "environment": runtime_prime, "completed_at": TimeUtils.now(),
-        })
-        k8s = get_eks_client(self.settings.eks_cluster_name)
-        for event_type, _, _ in scenario_runs:
-            try:
-                self.environment.cleanup_event_runtime(k8s, event_type)
-            except Exception as exc:
-                print(f"batch cleanup skipped for {event_type}: {exc}")
-        try:
-            self.environment.recycle_session_state(k8s)
-        except Exception as exc:
-            print(f"batch session recycle skipped: {exc}")
-        self.invalidate_metrics_cache()
-        self.events.release_session_lease(round_context["sessionId"])
-        self.broadcast({"type": WsMessageType.FREE5GC_STATUS.value, "payload": self.free5gc_status()})
-        return self.response(200, {"executionId": execution_id, "status": final_status})
+        return self.retired_cloud_ai_response(execution_id, round_context["sessionId"], queued=True)
 
     def prime_runtime_before_planning(
         self,
@@ -1147,31 +980,6 @@ class CityVerseBackendApp:
                 return 300_000
         return 300_000
 
-    def tool_config_for_execution(self, event_type: str, execution_id: str) -> tuple[Any, dict[str, Any]]:
-        """Resolve the (cfg, scenario_context) a Bedrock agent tool call must operate on.
-
-        Agent tools operate against the same scaled event configuration that the
-        trigger persisted. Real UE/session traffic is created only by the event
-        runtime priming path, but NEF/free5GC tools still need the scaled cfg and
-        execution_id so policy orchestration targets the active scenario.
-        """
-        base = EVENT_CONFIG[event_type]
-        if self.events:
-            try:
-                item = self.events.get_status(execution_id)
-            except Exception as exc:
-                print(f"tool_config_for_execution status lookup skipped for {execution_id}: {exc}")
-                item = None
-            stored_config = (item or {}).get("config") if isinstance(item, dict) else None
-            if isinstance(stored_config, dict):
-                try:
-                    cfg = type(base)(**stored_config)
-                    scenario_context = item.get("scenarioContext") if isinstance(item.get("scenarioContext"), dict) else {}
-                    return cfg, dict(scenario_context)
-                except (ValidationError, TypeError, ValueError) as exc:
-                    print(f"tool_config_for_execution could not rebuild scaled cfg for {execution_id}: {exc}")
-        return base, {}
-
     def event_config_for_request(self, event_type: str, event_scale: int = 0, city_residents: int = 0) -> tuple[Any, dict[str, Any]]:
         base = EVENT_CONFIG[event_type]
         default_scale = {
@@ -1341,96 +1149,6 @@ class CityVerseBackendApp:
             Payload=json.dumps(payload).encode("utf-8"),
         )
 
-    def run_agentxg_loop(
-        self,
-        execution_id: str,
-        event_type: str,
-        cfg: Any,
-        observed_metrics: dict[str, Any],
-        observed_slices: list[dict[str, Any]],
-        scenario_context: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        def publish_progress(progress: dict[str, Any]) -> None:
-            decision = progress.get("agentDecision")
-            updates = {
-                "status": "SIMULATION_RUNNING",
-                "eventType": event_type,
-                "config": cfg.to_dict(),
-                "intent": progress.get("intent", {}),
-                "baseline": progress.get("baseline", {}),
-                "planner": progress.get("planner", {}),
-                "executor": progress.get("executor", {}),
-                "agentDecision": decision,
-                "progressStage": progress.get("stage", "running"),
-                "updated_at": TimeUtils.now(),
-            }
-            if self.events:
-                self.events.update_status(execution_id, updates)
-            if decision and not self.event_cancelled_by_reset(execution_id):
-                self.broadcast({"type": WsMessageType.AGENT_DECISION.value, "payload": {"executionId": execution_id, **decision}})
-
-        try:
-            result = self.agentxg.run(
-                execution_id,
-                event_type,
-                cfg,
-                observed_metrics,
-                observed_slices,
-                scenario_context or {},
-                on_progress=publish_progress,
-            )
-            actions = result.get("executor", {}).get("actions", [])
-            result["status"] = result.get("executor", {}).get("status", "success")
-            result["free5gc"] = self.find_action_result(actions, "upsert_subscriber_profile") or {
-                "status": "skipped",
-                "reason": "upsert_subscriber_profile was not executed",
-            }
-            runtime_prime = scenario_context.get("runtimePrime") if isinstance(scenario_context, dict) else None
-            result["environment"] = runtime_prime if isinstance(runtime_prime, dict) else {
-                "status": "skipped",
-                "reason": "Scenario runtime is managed by the event trigger before agent planning.",
-            }
-            return result
-        except Exception as exc:
-            print(f"AgentxG loop failed, falling back to rule-based decision: {exc}")
-            free5gc_result = self.free5gc.upsert_subscribers(
-                event_type,
-                cfg,
-                execution_id,
-                self.settings.runtime_subscriber_upsert_limit,
-            )
-            runtime_prime = scenario_context.get("runtimePrime") if isinstance(scenario_context, dict) else None
-            environment_result = runtime_prime if isinstance(runtime_prime, dict) else {
-                "status": "skipped",
-                "reason": "Fallback does not generate UE/session traffic; event runtime priming owns traffic generation.",
-            }
-            decision = self.decisions.build_decision(
-                event_type,
-                cfg,
-                free5gc_result,
-                environment_result,
-                observed_metrics,
-                observed_metrics,
-                observed_slices,
-            )
-            decision["agentName"] = "Fallback Decision Service"
-            return {
-                "status": "fallback",
-                "agentDecision": decision,
-                "free5gc": free5gc_result,
-                "environment": environment_result,
-                "finalMetrics": self.current_metrics(),
-                "finalSlices": self.current_slices(),
-                "verification": {"status": "fallback", "error": str(exc)},
-            }
-
-    @staticmethod
-    def find_action_result(actions: list[dict[str, Any]], tool: str) -> dict[str, Any] | None:
-        for action in actions:
-            if action.get("tool") == tool:
-                result = action.get("result")
-                return result if isinstance(result, dict) else action
-        return None
 
     def handle_reset(self, event: dict[str, Any] | None = None, context: Any = None) -> dict[str, Any]:
         session_id = self.request_session_id(event or {})

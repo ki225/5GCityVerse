@@ -74,7 +74,6 @@ class WsMessageType(str, Enum):
     FREE5GC_STATUS = "free5gc_status"
     RUNTIME_PRIMING = "runtime_priming"
     RUNTIME_PRIMED = "runtime_primed"
-    AGENT_DECISION = "agent_decision"
     METRICS_UPDATE = "metrics_update"
     SLICE_UPDATE = "slice_update"
     NETWORK_SNAPSHOT = "network_snapshot"

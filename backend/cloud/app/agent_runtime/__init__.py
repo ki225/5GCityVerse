@@ -1,1 +1,1 @@
-"""AgentxG-style runtime helpers for the deployable aws-app Lambda."""
+"""Legacy cloud policy helpers retained for isolated tests; no active AI route."""

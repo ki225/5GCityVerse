@@ -119,7 +119,6 @@ def test_non_ai_batch_never_invokes_agent_or_emits_decision(monkeypatch, strateg
     backend.wait_for_traffic_render_ack = lambda *_args, **_kwargs: True  # type: ignore[method-assign]
     backend.monitor_event_window = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
     backend.cleanup_batch_runtime = lambda _request: None  # type: ignore[method-assign]
-    backend.run_agentxg_loop = lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("non-AI strategy invoked the agent"))  # type: ignore[method-assign]
 
     response = backend.handle_batch_execution(
         {"headers": {"x-session-id": "session-1"}}, None, "exec-1", request, "zh"
@@ -135,61 +134,31 @@ def test_non_ai_batch_never_invokes_agent_or_emits_decision(monkeypatch, strateg
     assert backend.events.released == ["session-1"]
 
 
-def test_ai_batch_keeps_agent_decision_flow(monkeypatch) -> None:
+def test_retired_cloud_ai_batch_is_blocked_before_runtime(monkeypatch) -> None:
     backend = build_app(monkeypatch)
     request = TriggerRequest(
         scenarios=[{"event_type": "concert", "event_scale": 6000}],
         city_residents=180000,
         slice_strategy="ai",
     )
-    backend.environment.trigger = lambda *_args, **_kwargs: {"status": "success", "actions": []}  # type: ignore[method-assign]
-    backend.wait_for_runtime_scenarios = lambda expected, *_args, **_kwargs: list(expected)  # type: ignore[method-assign]
-    status = {
-        "connected": True,
-        "metrics": {"scenarioTraffic": [{"scenario": "concert", "throughputMbps": 6.0, "transport": "free5gc-tun"}]},
-        "slices": [{"sst": 1, "load": 100}],
-        "networkSnapshot": {"edges": [{"active": True, "throughputMbps": 6.0}]},
-    }
-    backend.free5gc_status = lambda: status  # type: ignore[method-assign]
-    backend.wait_for_traffic_render_ack = lambda *_args, **_kwargs: True  # type: ignore[method-assign]
-    backend.monitor_event_window = lambda *_args, **_kwargs: None  # type: ignore[method-assign]
-    backend.environment.cleanup_event_runtime = lambda *_args, **_kwargs: {}  # type: ignore[method-assign]
-    backend.environment.recycle_session_state = lambda *_args, **_kwargs: {}  # type: ignore[method-assign]
-    monkeypatch.setattr(app_module, "get_eks_client", lambda _name: object())
-    calls = {"agent": 0}
-
-    def run_agent(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
-        calls["agent"] += 1
-        return {
-            "agentDecision": {"decision": "measured plan"},
-            "verification": {"status": "passed"},
-            "free5gc": {},
-            "intent": {},
-            "baseline": {},
-            "planner": {},
-            "executor": {},
-            "adaptation": {},
-            "validationReport": {},
-        }
-
-    backend.run_agentxg_loop = run_agent  # type: ignore[method-assign]
+    backend.environment.trigger = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        AssertionError("retired cloud AI must not start traffic")
+    )  # type: ignore[method-assign]
 
     response = backend.handle_batch_execution(
         {"headers": {"x-session-id": "session-1"}}, None, "exec-1", request, "zh"
     )
 
-    assert response["statusCode"] == 200
-    assert calls["agent"] == 1
-    assert backend.events.updates[-1]["status"] == "SIMULATION_COMPLETE"
-    assert backend.events.updates[-1]["sliceStrategy"] == "ai"
-    assert backend.events.updates[-1]["agentDecision"]["decision"] == "measured plan"
+    assert response["statusCode"] == 503
+    assert backend.events.updates[-1]["status"] == "SIMULATION_BLOCKED"
+    assert backend.events.released == ["session-1"]
 
 
 def test_batch_enqueue_failure_persists_terminal_and_releases_lease(monkeypatch) -> None:
     backend = build_app(monkeypatch)
     request = TriggerRequest(
         scenarios=[{"event_type": "concert", "event_scale": 6000}],
-        slice_strategy="ai",
+        slice_strategy="none",
     )
     backend.invoke_batch_async = lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("enqueue failed"))  # type: ignore[method-assign]
 
@@ -207,7 +176,7 @@ def test_unhandled_async_batch_failure_persists_terminal_and_releases_lease(monk
     backend = build_app(monkeypatch)
     request = TriggerRequest(
         scenarios=[{"event_type": "concert", "event_scale": 6000}],
-        slice_strategy="ai",
+        slice_strategy="none",
     )
     backend._handle_batch_execution = lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("runtime failed"))  # type: ignore[method-assign]
     backend.cleanup_batch_runtime = lambda _request: None  # type: ignore[method-assign]
