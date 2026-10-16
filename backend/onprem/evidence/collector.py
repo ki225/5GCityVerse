@@ -470,7 +470,6 @@ cat /proc/net/sctp/assocs | enc; printf '\n'
                 pod_future = executor.submit(self.driver.kubectl, "get", "pods", "-o", "json")
                 phase = "kubernetes_pods"
                 pods = pod_future.result()["items"]
-                gnb_future = None if release_only else executor.submit(self._gnb, pods)
                 phase = "native_oam"
                 native = native_future.result()
                 phase = "subscriber_pool"
@@ -479,10 +478,6 @@ cat /proc/net/sctp/assocs | enc; printf '\n'
                 for name, future in upf_futures.items():
                     phase = f"native_upf_{name}"
                     dumps[name] = future.result()
-                phase = "gnb_ngap"
-                gnb = gnb_future.result() if gnb_future else {}
-            if not release_only and generation == 0 and not all(item.get("ngapAssociated") is True for item in gnb.values()):
-                raise EvidenceUnavailable("Native bootstrap awaits all four gNB NGAP associations")
             if time.monotonic() >= deadline:
                 raise EvidenceUnavailable("Native source snapshot exceeded freshness deadline")
             owned = {}
@@ -544,9 +539,17 @@ cat /proc/net/sctp/assocs | enc; printf '\n'
             pod_by_name = {pod["metadata"]["name"]: pod for pod in owned.values()}
             phase = "ue_tun_probes"
             with ThreadPoolExecutor(max_workers=2) as executor:
+                # RAN peer readback is independent of the joined UE probe
+                # requests. Share the unchanged capture deadline instead of
+                # consuming it serially before the TUN probes can start.
+                gnb_future = None if release_only else executor.submit(self._gnb, pods)
                 nas_future = None if release_only else executor.submit(self._nas_states, list(pod_by_name.values()), generation, cancel, deadline)
                 probed = [] if release_only else self.prober.probe_many([(pod_by_name[name], group) for name, group in batches.items()], cancel=cancel, deadline=deadline)
                 nas_states = nas_future.result() if nas_future else {}
+                phase = "gnb_ngap"
+                gnb = gnb_future.result() if gnb_future else {}
+            if not release_only and generation == 0 and not all(item.get("ngapAssociated") is True for item in gnb.values()):
+                raise EvidenceUnavailable("Native bootstrap awaits all four gNB NGAP associations")
             for probe in probed:
                 rows[probe["supi"]].update(probe)
             for supi, state in nas_states.items():

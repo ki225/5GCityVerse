@@ -1547,8 +1547,8 @@ class UEController:
                 self.store._assert_host_release(db, require_fresh=True)
             return None
         rows = status.get("perUe", [])
-        if not any(counts.values()) and status.get("status") == "registering" and not recovery:
-            # Stopping a partially registered fleet is an explicit stop intent,
+        if not any(counts.values()) and status.get("status") in {"registering", "establishing_pdu", "verifying_traffic"} and not recovery:
+            # Stopping a registering or not-yet-stable fleet is an explicit stop intent,
             # not proof that its Pods or native sessions have disappeared.
             # The ordinary retirement driver still verifies their release.
             try:

@@ -1286,7 +1286,8 @@ def test_native_release_never_substitutes_af_journal_for_pcf(fault):
 def test_native_release_rejects_foreign_pcf_scope(fault):
     from backend.onprem.scenarios.round_runtime import ReleaseProofBlocked
     evidence={'generation':9,'observedAt':timestamp(),'ues':[]}
-    controller=SimpleNamespace(driver=SimpleNamespace(),
+    controller=SimpleNamespace(driver=SimpleNamespace(namespace='free5gc-onprem',
+        kubectl=lambda *a:{'items':rendered_n6_pods()}, observe_gnb_contexts=ran_zero),
         store=SimpleNamespace(current=lambda:{'generation':9,'desired':dict.fromkeys(SLICES,0)}),
         adapter=SimpleNamespace(observe_release=lambda _:evidence))
     pcf=pcf_absent_fixture()
@@ -1297,7 +1298,8 @@ def test_native_release_rejects_foreign_pcf_scope(fault):
     elif fault=='missing_generation':scope.pop('generation')
     elif fault=='wrong_kind':scope['kind']='not_created'
     if fault!='missing':pcf['scope']=scope
-    resources=NativeRoundResources(controller,SimpleNamespace(),policy_quiet=lambda:True,pcf_absence=lambda _:pcf)
+    resources=NativeRoundResources(controller,SimpleNamespace(_run=lambda a:'absent',pod=lambda *a:None),
+        policy_quiet=lambda:True,pcf_absence=lambda _:pcf)
     with pytest.raises(ReleaseProofBlocked) as caught:
         resources._release_proof({'roundId':'round-a','generation':1})
     assert caught.value.code=='release.pcf_scope_mismatch'
@@ -1403,7 +1405,12 @@ def test_release_rechecks_freshness_after_process_scan_without_redating(monkeypa
     resources._traffic_absent = slow_scan
     with pytest.raises(runtime.ReleaseProofBlocked) as error:
         resources._release_proof(None)
-    assert error.value.code == 'release.proof_expired' and error.value.proof_age == 16
+    # Parallel readers can encounter the expired clock at source validation or
+    # at the final aggregate check. Neither path may redate old evidence.
+    assert error.value.code in {'release.proof_expired', 'release.pcf_observation_unavailable',
+                                'release.snapshot_invalid'}
+    if error.value.code == 'release.proof_expired':
+        assert error.value.proof_age == 16
 
 
 def test_parallel_process_check_never_hides_failed_uid_guard():

@@ -599,8 +599,31 @@ def test_timeout_transport_and_deadline_unavailable():
     def fail(*a,**k):raise TimeoutError('private remote text')
     r.driver.runner=fail
     assert r()['available'] is False
-    t=Transport();r=t.reader();ticks=iter([100.,111.]);r.monotonic=lambda:next(ticks)
+    t=Transport();r=t.reader();ticks=iter([100.,100.,111.]);r.monotonic=lambda:next(ticks,111.)
     assert r()['available'] is False and t.calls==[]
+
+
+@pytest.mark.parametrize('fault', ['timeout', 'nonzero', 'decode'])
+def test_pcf_failure_diagnostics_keep_phase_type_and_no_private_text(caplog, fault):
+    import subprocess
+    transport = Transport()
+    reader = transport.reader()
+    original = reader.driver.runner
+    def run(args, **kwargs):
+        if 'exec' not in args:
+            return original(args, **kwargs)
+        if fault == 'timeout':
+            raise subprocess.TimeoutExpired(['private-command'], kwargs['timeout'],
+                                            output='private-output', stderr='private-stderr')
+        return SimpleNamespace(returncode=7 if fault == 'nonzero' else 0,
+                               stdout='private-output', stderr='private-stderr')
+    reader.driver.runner = run
+    result = reader()
+    assert result['available'] is False and result['reason'] == 'pcf_scope_or_observation_unavailable'
+    assert 'phase=remote_query' in caplog.text and 'elapsedSeconds=' in caplog.text
+    assert ('errorType=TimeoutExpired' if fault == 'timeout' else
+            'reasonCode=command_nonzero' if fault == 'nonzero' else 'reasonCode=decode_json') in caplog.text
+    assert 'private-' not in caplog.text
 
 
 @pytest.mark.parametrize('fault',['generation_missing','nonzero_count','bool_count','proof_present','intent','requested_zero'])

@@ -311,15 +311,33 @@ class NativeRoundResources:
             raise RoundRuntimeBlocked("Native generation still requests UEs")
         if not callable(self.pcf_absence):
             raise ReleaseProofBlocked("release.pcf_observation_unavailable")
-        # Independent bounded reads share the same freshness budget. Drain both
-        # futures on every exit; neither may refresh the other's source time.
-        with ThreadPoolExecutor(max_workers=2) as pool:
+        # These independent bounded readers share one freshness budget. Preserve
+        # their source clocks and drain every future, including failure exits.
+        # A serial RAN/process scan after native reads can expire valid evidence.
+        pods_observed = time.time()
+        pods = self._pods()
+        def timed(read):
+            started = time.time()
+            return read(), started
+        with ThreadPoolExecutor(max_workers=5) as pool:
             native_future = pool.submit(self.controller.adapter.observe_release, generation)
             pcf_future = pool.submit(self.pcf_absence, snapshot)
+            ran_future = pool.submit(self._ran_context_proof)
+            quiet_future = pool.submit(timed, self.policy_quiet)
+            traffic_future = pool.submit(timed, lambda: self._traffic_absent(pods))
             evidence, pcf = native_future.result(), pcf_future.result()
+            ran = ran_future.result()
+            (quiet, quiet_observed), (traffic_absent, traffic_observed) = quiet_future.result(), traffic_future.result()
         if (not isinstance(pcf, dict) or pcf.get('source') != 'native-pcf-known-round'
                 or pcf.get('available') is not True or not fresh(pcf.get('observedAt'))
                 or pcf.get('globalSmInventoryComplete') is not False):
+            logging.getLogger(__name__).warning(
+                'PCF baseline evidence rejected shapeValid=%s sourceValid=%s available=%s '
+                'fresh=%s knownScopeValid=%s', isinstance(pcf, dict),
+                isinstance(pcf, dict) and pcf.get('source') == 'native-pcf-known-round',
+                isinstance(pcf, dict) and pcf.get('available') is True,
+                isinstance(pcf, dict) and fresh(pcf.get('observedAt')),
+                isinstance(pcf, dict) and pcf.get('globalSmInventoryComplete') is False)
             raise ReleaseProofBlocked("release.pcf_observation_unavailable")
         if snapshot is not None:
             scope = pcf.get('scope')
@@ -351,14 +369,10 @@ class NativeRoundResources:
         # kernel sessions as rows; even an unregistered row blocks admission.
         if evidence.get("ues") != []:
             raise ReleaseProofBlocked("release.known_resources_remain")
-        ran = self._ran_context_proof()
         observed.extend(ran["observed"])
-        observed.append(time.time())
-        pods = self._pods()
+        observed.extend([pods_observed, quiet_observed, traffic_observed])
         owned = [p for p in pods if p["metadata"].get("labels", {}).get("cityverse.io/managed-by") == "onprem-ue-controller"]
-        quiet = self.policy_quiet() is True
-        observed.append(time.time())
-        traffic_absent = self._traffic_absent(pods)
+        quiet = quiet is True
         latest = self.controller.store.current()
         if (latest['generation'] if latest else 0) != generation or (latest and any(latest['desired'].values())):
             raise ReleaseProofBlocked("release.generation_changed")
@@ -743,6 +757,14 @@ class NativeRoundCoordinator:
     async def snapshot(self):
         snapshot = self.ledger.current()
         snapshot["capabilities"] = deepcopy(self.capabilities)
+        runtime = getattr(self, "adaptive_runtime", None)
+        status = getattr(runtime, "status", None)
+        if callable(status):
+            progress = status()
+            if (isinstance(progress, dict) and snapshot.get("roundId") is not None
+                    and (progress.get("roundId"), progress.get("generation"))
+                    == (snapshot.get("roundId"), snapshot.get("generation"))):
+                snapshot["agentRuntime"] = progress
         from backend.onprem.scenarios.rounds import maintenance_pending
         if maintenance_pending(snapshot):
             snapshot["capabilities"].update(start=False, staticPolicy=False, aiPolicy=False,

@@ -71,6 +71,20 @@ compact_sealed() {
   while read -r key port; do rm -f -- "$target/$key.raw"; done < "$target/keys"
   sync -- "$target"
 }
+assert_sockets_absent() {
+  local table
+  for table in "$directory/sockets" /proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6; do
+    [[ -r $table ]] || return 2
+  done
+  # Read each socket table once. An unreadable/malformed table is unknown,
+  # never an absence receipt; a surviving exact inode still blocks closure.
+  awk '
+    FILENAME==ARGV[1] {if($1 !~ /^[1-9][0-9]*$/) bad=1; wanted[$1]=1; next}
+    FNR==1 {if($1!="sl" || $2!="local_address") bad=1; headers++; next}
+    $10 in wanted {found=1}
+    END {if(bad || headers!=4) exit 2; exit found?5:0}
+  ' "$directory/sockets" /proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6
+}
 if [[ $action == start ]]; then
   [[ $epoch == 0 ]] || exit 2
   before_deadline "$(json_number admissionDeadline)" || exit 5
@@ -163,16 +177,39 @@ while IFS=$'\t' read -r key endpoint port ue_ip tun rate duration direction; do
   printf '%s %s %s %s\n' "$key" "$child" "$child_start" "$child_pgid" >> "$directory/children.tmp"
 done < "$directory/plan"
 chmod 400 "$directory/children.tmp"; mv "$directory/children.tmp" "$directory/children"
+listener_snapshot() {
+  local table
+  for table in "$directory/keys" /proc/net/tcp /proc/net/tcp6; do
+    [[ -r $table ]] || return 2
+  done
+  # All expected ports must have exactly one TCP listener in this namespace.
+  # Capture their inodes from the same scan used to decide readiness.
+  awk '
+    FILENAME==ARGV[1] {
+      if($2 !~ /^[0-9]+$/ || $2<1 || $2>65535) bad=1
+      p=sprintf("%04X",$2); if(p in expected) bad=1
+      expected[p]=1; size++; next
+    }
+    FNR==1 {if($1!="sl" || $2!="local_address") bad=1; headers++; next}
+    $4=="0A" {
+      p=$2; sub(/^.*:/,"",p)
+      if(p in expected) {count[p]++; inode[p]=$10}
+    }
+    END {
+      if(bad || !size || headers!=2) exit 2
+      for(p in expected) if(count[p]!=1 || inode[p] !~ /^[1-9][0-9]*$/) exit 1
+      for(p in expected) print inode[p]
+    }
+  ' "$directory/keys" /proc/net/tcp /proc/net/tcp6
+}
 if [[ $role == server ]]; then
   ready=0
   while awk -v n="$(cut -d' ' -f1 /proc/uptime)" -v d="$child_deadline" 'BEGIN{exit !(n<=d)}'; do
-    ready=1
-    while read -r key port; do hex=$(printf '%04X' "$port"); awk -v p=":$hex" '$2 ~ p"$" && $4=="0A" {found=1} END{exit found?0:1}' /proc/net/tcp /proc/net/tcp6 || ready=0; done < "$directory/keys"
+    ready=0
+    if listener_snapshot > "$directory/sockets.tmp"; then ready=1; fi
     (( ready == 0 )) || break; sleep .01
   done
   (( ready == 1 )) || exit 75
-  : > "$directory/sockets.tmp"
-  while read -r key port; do hex=$(printf '%04X' "$port"); awk -v p=":$hex" '$2 ~ p"$" && $4=="0A" {print $10}' /proc/net/tcp /proc/net/tcp6; done < "$directory/keys" >> "$directory/sockets.tmp"
   [[ $(wc -l < "$directory/sockets.tmp") == $(wc -l < "$directory/keys") ]] || exit 75
   chmod 400 "$directory/sockets.tmp"; mv "$directory/sockets.tmp" "$directory/sockets"
   printf listening > "$directory/listening.tmp"; chmod 400 "$directory/listening.tmp"; mv "$directory/listening.tmp" "$directory/listening"
@@ -267,7 +304,7 @@ if [[ $action == cancel ]]; then
     done < "$directory/children"
   fi
   if [[ -f $directory/sockets ]]; then
-    while read -r inode; do awk -v i="$inode" '$10==i {found=1} END{exit found?0:1}' /proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6 && exit 5 || true; done < "$directory/sockets"
+    assert_sockets_absent
   fi
   [[ -f $directory/cancelled ]] || { printf cancelled > "$directory/cancelled.tmp"; chmod 400 "$directory/cancelled.tmp"; mv "$directory/cancelled.tmp" "$directory/cancelled"; }
   closure=$(printf '%s\n' "$digest cancelled" | sha256sum); closure=${closure%% *}; printf '%s\n' "$closure" > "$directory/closure.tmp"; chmod 400 "$directory/closure.tmp"; mv "$directory/closure.tmp" "$directory/closure"

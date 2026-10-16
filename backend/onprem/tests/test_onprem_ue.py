@@ -518,13 +518,15 @@ def test_generation_mutation_gate_allows_explicit_zero_for_healthy_fleet(tmp_pat
 
 
 @pytest.mark.parametrize("drift", [None, "resize", "generation", "allocation", "missing", "duplicate", "stale", "errors"])
-def test_partial_registration_accepts_only_fresh_owned_zero_intent(tmp_path, monkeypatch, drift):
+@pytest.mark.parametrize("phase", ["registering", "establishing_pdu", "verifying_traffic"])
+def test_partial_registration_accepts_only_fresh_owned_zero_intent(tmp_path, monkeypatch, drift, phase):
     store = GenerationStore(tmp_path / "partial.db")
     generation, _ = store.request(counts(2))
     controller = UEController(store)
-    observed = {"generation": generation["generation"], "status": "registering", "errors": [],
+    observed = {"generation": generation["generation"], "status": phase, "errors": [],
                 "observedAt": timestamp(), "perUe": [
-                    {**row, "generation": generation["generation"], "registered": index == 0,
+                    {**row, "generation": generation["generation"], "registered": phase == "establishing_pdu" or index == 0,
+                     "pduEstablished": index == 0,
                      "sessionId": "1" if index == 0 else None}
                     for index, row in enumerate(generation["allocation"])]}
     monkeypatch.setattr(controller, "status", lambda: observed)

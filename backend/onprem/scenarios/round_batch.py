@@ -10,6 +10,7 @@ from copy import deepcopy
 from dataclasses import asdict
 import hashlib
 import json
+import logging
 import math
 import re
 import subprocess
@@ -45,6 +46,40 @@ DETACHED_CLIENT_CHILD_SECONDS = 64
 DETACHED_SERVER_CHILD_SECONDS = 68
 DETACHED_TRANSPORT_SECONDS = 73
 DETACHED_LEGACY_DEADLINE_SECONDS = frozenset(((47, 40, 48, 52), (52, 58, 63, 68)))
+logger = logging.getLogger(__name__)
+
+
+class _ReceiverStartupSlots:
+    """One bounded server preparation per exact receiver UID in this window."""
+
+    def __init__(self, uids):
+        self._slots = {uid: Lock() for uid in uids}
+
+    def run(self, uid, reservation, *, cancelled, owned, dispatch):
+        slot = self._slots.get(uid)
+        if slot is None:
+            raise RoundRuntimeBlocked("Detached receiver startup identity is unknown")
+        deadlines = [reservation.get(key) for key in
+                     ("admissionDeadline", "serverChildDeadline", "transportDeadline")]
+        if any(type(value) not in (int, float) or not math.isfinite(value) for value in deadlines):
+            raise RoundRuntimeBlocked("Detached receiver startup deadlines are invalid")
+        deadline = min(deadlines)
+
+        def remaining():
+            if cancelled() or not owned():
+                raise RoundRuntimeBlocked("Detached receiver startup cancelled or ownership changed")
+            value = deadline - detached_boottime()
+            if value <= 0:
+                raise RoundRuntimeBlocked("Detached receiver startup admission deadline expired")
+            return value
+
+        while not slot.acquire(timeout=min(.05, remaining())):
+            pass
+        try:
+            remaining()  # Cancellation/deadlines can change while acquire waits.
+            return dispatch()  # Exactly once; actual exec retains its own <=10s bound.
+        finally:
+            slot.release()
 
 
 def detached_boottime():
@@ -471,8 +506,18 @@ class NativeRoundBatch:
             raw = self.resources.traffic._run(
                 ["exec", name, "-c", "traffic", "--", *command], timeout=2)
         except (LocalKubernetesError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            # Do not log the exception string, command, stdout or stderr: an
+            # exec exception can contain the whole worker program/manifest.
+            logger.warning('Detached identity read failed phase=exec errorType=%s '
+                           'elapsedSeconds=%.3f timeoutSeconds=2 returnCode=%s',
+                           type(exc).__name__, time.monotonic() - started,
+                           exc.returncode if isinstance(exc, subprocess.CalledProcessError) else None)
             raise RoundRuntimeBlocked("Detached identity probe failed") from exc
         if time.monotonic() - started > 2 or len(raw.encode()) > 128:
+            logger.warning('Detached identity read rejected phase=readback reasonCode=%s '
+                           'elapsedSeconds=%.3f timeoutSeconds=2',
+                           'output_bound' if len(raw.encode()) > 128 else 'deadline',
+                           time.monotonic() - started)
             raise RoundRuntimeBlocked("Detached identity probe exceeded its fixed bound")
         match = re.fullmatch(r"IDENTITYv1 ([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}) (net:\[[1-9][0-9]*\])\n?", raw)
         if match is None:
@@ -595,11 +640,16 @@ class NativeRoundBatch:
             timeout = 5
         else:
             timeout = 2
+        exec_started = time.monotonic()
         try:
             raw = self.resources.traffic._run(
                 ["exec", name, "-c", "traffic", "--", *command], timeout=timeout)
         except (PolicyBlocked, LocalKubernetesError, subprocess.CalledProcessError,
                 subprocess.TimeoutExpired) as exc:
+            logger.warning('Detached control failed action=%s role=%s errorType=%s '
+                           'elapsedSeconds=%.3f timeoutSeconds=%.3f',
+                           action_name, role, type(exc).__name__,
+                           time.monotonic()-exec_started, timeout)
             raise blocked("exec", exc) from exc
         maximum = (min(DETACHED_COLLECT_WIRE_MAX,
                        selected_count * DETACHED_RECORD_WIRE_MAX + 512)
@@ -914,13 +964,18 @@ class NativeRoundBatch:
         release_barrier = BatchReleaseBarrier(
             len(shards), cancelled=cancelled,
             monotonic=detached_boottime if self.detached else time.monotonic)
+        startup_slots = _ReceiverStartupSlots(
+            job.receiver_uid for jobs in shards for job in jobs) if self.detached else None
+        startup_aborted = Event()
         def run(index):
             jobs = shards[index]
             token, _, rows, shard_rates, record = intents[index]
             try:
                 if self.detached:
                     return self._run_detached_shard(
-                        record, jobs, snapshot, cancelled, release_barrier.schedule)
+                        record, jobs, snapshot, cancelled, release_barrier.schedule,
+                        startup_slots=startup_slots,
+                        startup_cancelled=lambda: cancelled() or startup_aborted.is_set())
                 batch = BatchTraffic(
                     execute=self._transport(jobs, snapshot, cancelled, shard=True),
                     fence=lambda: self._owned(snapshot),
@@ -934,6 +989,7 @@ class NativeRoundBatch:
                                     aggregate_kbps=sum(shard_rates.values()), offered_by_supi=shard_rates,
                                     profile=SHARD_PROFILE, shard_index=index)
             except BaseException:
+                startup_aborted.set()
                 release_barrier.abort()
                 raise
         with ThreadPoolExecutor(max_workers=len(shards)) as pool:
@@ -972,16 +1028,25 @@ class NativeRoundBatch:
                 'reports': reports, 'jobs': [asdict(job) for shard in shards for job in shard],
                 'workload': workload, 'cleanupVerified': True}
 
-    def _run_detached_shard(self, record, jobs, snapshot, cancelled, release_schedule=None):
+    def _run_detached_shard(self, record, jobs, snapshot, cancelled, release_schedule=None,
+                            *, startup_slots=None, startup_cancelled=None):
         """Run one opt-in shard through bounded, short detached control execs."""
         roles = [(row["role"], row["pod"], row["podUid"])
                  for row in record["detachedReservation"]["roles"]]
         if len(set(roles)) != len(roles) or not roles:
             raise RoundRuntimeBlocked("Detached shard role set is invalid")
+        if startup_slots is None:
+            startup_slots = _ReceiverStartupSlots(uid for role, _, uid in roles if role == "server")
         def control(action_name, identity, *, epoch=0):
             role, name, uid = identity
-            return self._detached_control(action_name, record, jobs, snapshot,
-                                          role=role, name=name, uid=uid, epoch=epoch)
+            def dispatch():
+                return self._detached_control(action_name, record, jobs, snapshot,
+                                              role=role, name=name, uid=uid, epoch=epoch)
+            if action_name == "start" and role == "server":
+                return startup_slots.run(
+                    uid, record["detachedReservation"], cancelled=startup_cancelled or cancelled,
+                    owned=lambda: self._owned(snapshot), dispatch=dispatch)
+            return dispatch()
         def all_controls(action_name, *, epoch=0, identities=None):
             selected_roles = roles if identities is None else identities
             with ThreadPoolExecutor(max_workers=min(4, len(selected_roles))) as pool:

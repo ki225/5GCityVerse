@@ -23,7 +23,7 @@ from backend.onprem.runtime.kubeadm import (TRAFFIC_CLIENT_MEMORY_LIMIT, TRAFFIC
 from backend.onprem.scenarios.round_batch import (DETACHED_RESERVATION_SCHEMA, NativeBatchSnapshotBlocked,
     DETACHED_ADMISSION_SECONDS, DETACHED_CLIENT_CHILD_SECONDS, DETACHED_SERVER_CHILD_SECONDS,
     DETACHED_TRANSPORT_SECONDS, NativeRoundBatch, detached_job_rows, detached_manifest_sha256, parse_detached_response,
-    validate_detached_reservation)
+    validate_detached_reservation, _ReceiverStartupSlots)
 from backend.onprem.scenarios.round_runtime import NativeRoundCoordinator, NativeRoundResources, RoundRuntimeBlocked, action
 from backend.onprem.scenarios.rounds import RoundLedger, RoundConflict
 from backend.onprem.runtime.ue import EvidenceVerifier, GenerationStore, timestamp, seconds
@@ -224,6 +224,30 @@ def test_detached_identity_rejects_container_restart_between_fences(rig):
         'IDENTITYv1 01234567-89ab-cdef-0123-456789abcdef net:[4026532999]\n')
     with pytest.raises(RoundRuntimeBlocked, match='container epoch changed'):
         rig.provider._detached_identity(job.ue_pod, job.ue_uid, jobs, rig.snapshot)
+
+
+@pytest.mark.parametrize('kind', ['timeout', 'nonzero', 'transport'])
+def test_detached_identity_failure_logs_only_safe_type_and_timing(rig, caplog, kind):
+    rig.ue['status']['containerStatuses'][0].update(
+        containerID='containerd://' + '1' * 64, restartCount=0)
+    jobs = build_jobs(rig.provider._bindings(rig.snapshot))
+    job = jobs[0]
+    from backend.onprem.runtime.local_kubernetes import LocalKubernetesError
+    errors = {
+        'timeout': subprocess.TimeoutExpired(['private-worker-command'], 2,
+                    output='private-output', stderr='private-stderr'),
+        'nonzero': subprocess.CalledProcessError(7, ['private-worker-command'],
+                    output='private-output', stderr='private-stderr'),
+        'transport': LocalKubernetesError('private-transport-detail')}
+    def fail(*args, **kwargs):
+        assert kwargs['timeout'] == 2
+        raise errors[kind]
+    rig.traffic._run = fail
+    with pytest.raises(RoundRuntimeBlocked, match='Detached identity probe failed'):
+        rig.provider._detached_identity(job.ue_pod, job.ue_uid, jobs, rig.snapshot)
+    assert 'phase=exec' in caplog.text and 'elapsedSeconds=' in caplog.text
+    assert 'errorType=' + type(errors[kind]).__name__ in caplog.text
+    assert 'private-' not in caplog.text
 
 
 def test_detached_command_selects_one_of_multiple_client_pod_epochs():
@@ -444,7 +468,8 @@ def test_detached_shard_uses_common_future_epoch_collects_exact_roles_and_closes
     assert len(cancelled) == len(reservation['roles']) and result['cleanupVerified'] is True
 
 
-def test_detached_shard_failure_still_cancels_every_started_role(rig):
+def test_detached_shard_failure_still_cancels_every_started_role(rig, monkeypatch):
+    monkeypatch.setattr('backend.onprem.scenarios.round_batch.detached_boottime', lambda: 1200.0)
     jobs, reservation = detached_reservation_fixture()
     record = {'executionMode': 'detached-shard-v1', 'detachedReservation': reservation,
               'roundId': reservation['roundId'], 'generation': 32, 'shardIndex': 2,
@@ -468,7 +493,8 @@ def test_detached_shard_failure_still_cancels_every_started_role(rig):
     assert len(cancelled) == len(reservation['roles'])
 
 
-def test_detached_partial_start_creates_closure_for_every_reserved_role(rig):
+def test_detached_partial_start_creates_closure_for_every_reserved_role(rig, monkeypatch):
+    monkeypatch.setattr('backend.onprem.scenarios.round_batch.detached_boottime', lambda: 1200.0)
     jobs, reservation = detached_reservation_fixture()
     record = {'executionMode': 'detached-shard-v1', 'detachedReservation': reservation,
               'roundId': reservation['roundId'], 'generation': 32, 'shardIndex': 2,
@@ -599,7 +625,8 @@ def test_detached_typed_control_diagnostic_is_durable(rig):
     assert receipt['phase'] == 'client_measurement' and receipt['workerExits'] == [diagnostic]
 
 
-def test_detached_cancel_failure_preserves_primary_and_records_secondary_cleanup(rig):
+def test_detached_cancel_failure_preserves_primary_and_records_secondary_cleanup(rig, monkeypatch):
+    monkeypatch.setattr('backend.onprem.scenarios.round_batch.detached_boottime', lambda: 1200.0)
     jobs, reservation = detached_reservation_fixture()
     record = {'executionMode': 'detached-shard-v1', 'detachedReservation': reservation,
               'shardIndex': 2, 'shardCount': 5, 'token': reservation['token']}
@@ -627,6 +654,150 @@ def test_detached_cancel_failure_preserves_primary_and_records_secondary_cleanup
         ('receiver_prepare', 'batch.detached_control_failed'),
         ('cleanup', 'batch.cleanup_unverified')]
     assert failures[1][2][0]['action'] == 'cancel'
+
+
+def test_receiver_startup_serializes_same_uid_without_replaying_dispatch(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    monkeypatch.setattr('backend.onprem.scenarios.round_batch.detached_boottime', lambda: 100.0)
+    slots = _ReceiverStartupSlots(['receiver'])
+    held, waiting, release = Event(), Event(), Event()
+    dispatched, active, maximum = [], [0], [0]
+    lock = Lock()
+    reservation = dict(admissionDeadline=152., serverChildDeadline=168., transportDeadline=173.)
+    def dispatch(index):
+        with lock:
+            dispatched.append(index)
+            active[0] += 1
+            maximum[0] = max(maximum[0], active[0])
+        if index == 0:
+            held.set()
+            assert release.wait(3)
+        with lock:
+            active[0] -= 1
+        return index
+    def run(index):
+        return slots.run('receiver', reservation, cancelled=lambda: False,
+                         owned=lambda: waiting.set() or True if index else True,
+                         dispatch=lambda: dispatch(index))
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        first = pool.submit(run, 0)
+        try:
+            assert held.wait(3)
+            rest = [pool.submit(run, i) for i in range(1, 5)]
+            assert waiting.wait(3)
+            assert dispatched == [0]
+        finally:
+            release.set()
+        assert first.result(timeout=3) == 0
+        assert [f.result(timeout=3) for f in rest] == [1, 2, 3, 4]
+    assert maximum == [1] and sorted(dispatched) == list(range(5))
+
+
+def test_receiver_startup_different_uids_prepare_in_parallel(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    monkeypatch.setattr('backend.onprem.scenarios.round_batch.detached_boottime', lambda: 100.0)
+    slots = _ReceiverStartupSlots(['a', 'b'])
+    overlap = Barrier(2)
+    reservation = dict(admissionDeadline=152., serverChildDeadline=168., transportDeadline=173.)
+    def run(uid):
+        def dispatch():
+            overlap.wait(timeout=3)
+            return uid
+        return slots.run(uid, reservation, cancelled=lambda: False, owned=lambda: True, dispatch=dispatch)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(run, uid) for uid in ('a', 'b')]
+        assert [f.result(timeout=4) for f in futures] == ['a', 'b']
+
+
+@pytest.mark.parametrize('change', ['cancel', 'ownership', 'admissionDeadline',
+                                     'serverChildDeadline', 'transportDeadline'])
+def test_receiver_startup_wait_rejects_cancellation_ownership_and_each_deadline(monkeypatch, change):
+    from concurrent.futures import ThreadPoolExecutor
+    clock, cancelled, owned = [100.0], [False], [True]
+    monkeypatch.setattr('backend.onprem.scenarios.round_batch.detached_boottime', lambda: clock[0])
+    slots = _ReceiverStartupSlots(['receiver'])
+    held, release, waiting = Event(), Event(), Event()
+    dispatched = []
+    reservation = dict(admissionDeadline=152., serverChildDeadline=168., transportDeadline=173.)
+    # Independently exercise each bound, including malformed ordering: no limit is ignored.
+    if change.endswith('Deadline'):
+        reservation[change] = 101.
+    frozen = deepcopy(reservation)
+    def first_dispatch():
+        held.set()
+        assert release.wait(3)
+    def wait_owned():
+        waiting.set()
+        return owned[0]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(slots.run, 'receiver', frozen, cancelled=lambda: False,
+                            owned=lambda: True, dispatch=first_dispatch)
+        try:
+            assert held.wait(3)
+            second = pool.submit(slots.run, 'receiver', reservation,
+                                 cancelled=lambda: cancelled[0], owned=wait_owned,
+                                 dispatch=lambda: dispatched.append(True))
+            assert waiting.wait(3)
+            if change == 'cancel': cancelled[0] = True
+            elif change == 'ownership': owned[0] = False
+            else: clock[0] = 101.
+            with pytest.raises(RoundRuntimeBlocked, match='cancelled|deadline expired'):
+                second.result(timeout=3)
+            assert not dispatched
+        finally:
+            release.set()
+        first.result(timeout=3)
+    assert reservation == frozen  # Waiting never renews an immutable deadline.
+
+
+@pytest.mark.parametrize('fault', ['dispatch', 'after_acquire'])
+def test_receiver_startup_releases_slot_after_dispatch_or_guard_exception(monkeypatch, fault):
+    monkeypatch.setattr('backend.onprem.scenarios.round_batch.detached_boottime', lambda: 100.0)
+    slots = _ReceiverStartupSlots(['receiver'])
+    reservation = dict(admissionDeadline=152., serverChildDeadline=168., transportDeadline=173.)
+    guards = [0]
+    def owned():
+        guards[0] += 1
+        if fault == 'after_acquire' and guards[0] == 2:
+            raise RuntimeError('guard failed')
+        return True
+    def fail():
+        raise RuntimeError('dispatch failed')
+    with pytest.raises(RuntimeError, match='failed'):
+        slots.run('receiver', reservation, cancelled=lambda: False, owned=owned, dispatch=fail)
+    assert slots.run('receiver', reservation, cancelled=lambda: False,
+                     owned=lambda: True, dispatch=lambda: 'next') == 'next'
+
+
+def test_receiver_startup_rechecks_container_epoch_after_queue_wait(rig, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    jobs, reservation, record, snapshot, _, selected, epoch, calls = (
+        _detached_recovery_control_fixture(rig, monkeypatch))
+    monkeypatch.setattr(rig.provider, '_owned', lambda _: True)
+    monkeypatch.setattr('backend.onprem.scenarios.round_batch.detached_boottime', lambda: 1200.)
+    slots = _ReceiverStartupSlots([selected['podUid']])
+    held, release, waiting = Event(), Event(), Event()
+    def holder():
+        held.set()
+        assert release.wait(3)
+    def dispatch():
+        return rig.provider._detached_control('start', record, jobs, snapshot, role='server',
+                                              name=selected['pod'], uid=selected['podUid'])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(slots.run, selected['podUid'], reservation, cancelled=lambda: False,
+                            owned=lambda: True, dispatch=holder)
+        try:
+            assert held.wait(3)
+            second = pool.submit(slots.run, selected['podUid'], reservation, cancelled=lambda: False,
+                                 owned=lambda: waiting.set() or True, dispatch=dispatch)
+            assert waiting.wait(3)
+            epoch[1] += 1
+        finally:
+            release.set()
+        first.result(timeout=3)
+        with pytest.raises(RoundRuntimeBlocked, match='container epoch changed'):
+            second.result(timeout=3)
+    assert calls == []  # Changed receiver is fenced before any remote start.
 
 
 @pytest.fixture
@@ -907,6 +1078,8 @@ def test_detached_five_shard_real_ledger_publication_and_recovery(monkeypatch, t
                 'clockSource': 'CLOCK_BOOTTIME', 'clockBootId': roles[0]['bootId'], 'roles': roles}
     monkeypatch.setattr(provider, '_build_detached_reservation', reservation)
     released, closed, failed_once = {}, set(), [False]
+    startup_lock = Lock()
+    active_servers, maximum_servers, started_roles = {}, {}, set()
     def control(action_name, record, jobs, _snapshot, *, role, name, uid, epoch=0, recovery=False):
         identity = (record['token'], role, uid)
         selected = next(row for row in record['detachedReservation']['roles']
@@ -914,7 +1087,19 @@ def test_detached_five_shard_real_ledger_publication_and_recovery(monkeypatch, t
         if action_name == 'start':
             if failure in {'partial_start', 'collect_policy_cleanup', 'cancel_policy_cleanup'} and not failed_once[0]:
                 failed_once[0] = True; raise RoundRuntimeBlocked('injected detached start crash')
-            time.sleep(record['shardIndex'] * .01)
+            if role == 'server':
+                with startup_lock:
+                    active_servers[uid] = active_servers.get(uid, 0) + 1
+                    maximum_servers[uid] = max(maximum_servers.get(uid, 0), active_servers[uid])
+            try:
+                time.sleep(record['shardIndex'] * .01)
+                with startup_lock:
+                    assert identity not in started_roles
+                    started_roles.add(identity)
+            finally:
+                if role == 'server':
+                    with startup_lock:
+                        active_servers[uid] -= 1
             return {'bootId': selected['bootId'], 'netns': selected['netns']}
         if action_name == 'status':
             if recovery and failure == 'collect_policy_cleanup':
@@ -925,6 +1110,7 @@ def test_detached_five_shard_real_ledger_publication_and_recovery(monkeypatch, t
                     ('LISTENING' if role == 'server' else 'ARMED'),
                     'releaseEpoch': epoch if record['token'] in released and role == 'client' else None}
         if action_name == 'release':
+            assert len(started_roles) == 15  # Five shards x two clients + one server.
             released.setdefault(record['token'], epoch)
             assert released[record['token']] == epoch
             return {'releaseEpoch': epoch}
@@ -965,6 +1151,8 @@ def test_detached_five_shard_real_ledger_publication_and_recovery(monkeypatch, t
         assert aggregate['effectiveFinishedAt'] - aggregate['effectiveStartedAt'] >= 8
         assert len(released) == 5 and len(set(released.values())) == 1
         assert len(guards) == 10 and len(closed) == 15
+        assert len(started_roles) == 15 and set(maximum_servers.values()) == {1}
+        assert len(windows) == 5
     elif failure == 'expired_postflight':
         with pytest.raises(PolicyBlocked, match='stale batch window|jointly fresh'):
             asyncio.run(coordinator._measure_batch_shards('measuring_baseline', snapshot))
@@ -974,7 +1162,7 @@ def test_detached_five_shard_real_ledger_publication_and_recovery(monkeypatch, t
                    if row.get('kind') == 'traffic_window')
     else:
         with pytest.raises((RoundRuntimeBlocked, PolicyBlocked),
-                           match='injected detached|Shard readiness failed before common release'):
+                           match='injected detached|Shard readiness failed before common release|startup cancelled'):
             asyncio.run(coordinator._measure_batch_shards('measuring_baseline', snapshot))
         failed = ledger.current()
         assert not failed.get('measurements')

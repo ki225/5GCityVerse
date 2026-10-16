@@ -1,6 +1,7 @@
 import base64
 import hashlib
 import json
+import shlex
 import subprocess
 import time
 
@@ -8,6 +9,57 @@ import pytest
 
 from backend.onprem.policy.policy import PolicyBlocked
 from backend.onprem.scenarios.detached_batch_worker import SCRIPT, command
+
+
+SOCKET_HEADER = 'sl local_address rem_address st tx_queue rx_queue tr tm_when retrnsmt uid timeout inode\n'
+
+
+def socket_row(port=5200, inode=123, state='0A', ipv6=False):
+    address = '0' * (32 if ipv6 else 8)
+    return f'0: {address}:{port:04X} {address}:0000 {state} 0:0 00:0 0 0 0 {inode}\n'
+
+
+def run_socket_helper(tmp_path, helper, *, missing=None):
+    # Exercise the actual Bash/awk reader against controlled procfs tables.
+    body = helper + '() {\n' + SCRIPT.split(helper + '() {\n', 1)[1].split('\n}\n', 1)[0] + '\n}\n'
+    for name in ('tcp6', 'tcp', 'udp6', 'udp'):
+        path = tmp_path / name
+        if name != missing and not path.exists():
+            path.write_text(SOCKET_HEADER, encoding='utf-8')
+        body = body.replace('/proc/net/' + name, shlex.quote(linux_path(path)))
+    return subprocess.run(['bash', '-c',
+        'directory=' + shlex.quote(linux_path(tmp_path)) + '\n' + body + helper],
+        capture_output=True, text=True, timeout=3)
+
+
+@pytest.mark.parametrize('fault', [None, 'missing_port', 'duplicate', 'wrong_state', 'zero_inode', 'bad_header'])
+def test_listener_snapshot_requires_every_exact_port_once(tmp_path, fault):
+    (tmp_path / 'keys').write_text('u00-ul 5200\nu00-dl 5201\n', encoding='utf-8')
+    v4 = socket_row()
+    v6 = socket_row(port=5201, inode=124, ipv6=True)
+    if fault == 'missing_port': v6 = ''
+    elif fault == 'duplicate': v4 += socket_row(inode=125)
+    elif fault == 'wrong_state': v6 = socket_row(port=5201, inode=124, state='01', ipv6=True)
+    elif fault == 'zero_inode': v6 = socket_row(port=5201, inode=0, ipv6=True)
+    (tmp_path / 'tcp').write_text(SOCKET_HEADER + v4 + socket_row(port=9999, inode=999), encoding='utf-8')
+    (tmp_path / 'tcp6').write_text(('malformed\n' if fault == 'bad_header' else SOCKET_HEADER) + v6, encoding='utf-8')
+    result = run_socket_helper(tmp_path, 'listener_snapshot')
+    if fault is None:
+        assert result.returncode == 0 and set(result.stdout.split()) == {'123', '124'}
+    else:
+        assert result.returncode != 0 and result.stdout == ''
+
+
+@pytest.mark.parametrize('fault', [None, 'tcp', 'tcp6', 'udp', 'udp6', 'bad_header', 'missing_table'])
+def test_socket_absence_never_closes_over_live_or_unknown_tables(tmp_path, fault):
+    (tmp_path / 'sockets').write_text('123\n124\n', encoding='utf-8')
+    for name in ('tcp', 'tcp6', 'udp', 'udp6'):
+        if fault == 'missing_table' and name == 'udp6': continue
+        data = socket_row(inode=123 if fault == name else 999, state='07')
+        (tmp_path / name).write_text(('bad header\n' if fault == 'bad_header' and name == 'udp' else SOCKET_HEADER) + data,
+                                    encoding='utf-8')
+    result = run_socket_helper(tmp_path, 'assert_sockets_absent', missing='udp6' if fault == 'missing_table' else None)
+    assert result.returncode == (0 if fault is None else 2 if fault in {'bad_header', 'missing_table'} else 5)
 
 
 def linux_path(path):
@@ -154,9 +206,17 @@ def test_detached_lifecycle_seals_and_collect_is_read_only(tmp_path):
             time.sleep(.05)
         assert collected.returncode==0
         assert collected.stdout.startswith('SEALEDv1 ') and '\nBATCHv1\t' in collected.stdout
-        duplicate_probe=subprocess.run(
-            ['bash','-lc',f"find {directory} -maxdepth 1 -name '*.raw' -print -quit"],
-            capture_output=True,text=True,check=True)
+        # Sealing makes collection readable before the supervisor's final
+        # duplicate compaction finishes. Observe that independent completion;
+        # collect itself must remain a read-only operation.
+        compact_deadline = time.monotonic() + 2
+        while True:
+            duplicate_probe=subprocess.run(
+                ['bash','-lc',f"find {directory} -maxdepth 1 -name '*.raw' -print -quit"],
+                capture_output=True,text=True,check=True)
+            if not duplicate_probe.stdout or time.monotonic() >= compact_deadline:
+                break
+            time.sleep(.02)
         assert duplicate_probe.stdout == ''
         assert subprocess.run(['bash','-lc',f'test -f {directory}/raw']).returncode == 0
         again=run_script(tmp_path,command('collect',value))

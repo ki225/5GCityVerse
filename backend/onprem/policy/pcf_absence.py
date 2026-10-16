@@ -7,11 +7,14 @@ HTTP input. Unknown allocation outcomes deliberately remain unavailable.
 from copy import deepcopy
 import ipaddress
 import json
+import logging
 import math
 import re
 import time
 
 from backend.onprem.runtime.ue import seconds, timestamp
+
+logger = logging.getLogger(__name__)
 
 GEN17_ROUND_ID = '42022d4e-6fc3-454e-b0b8-b739e46f1768'
 GEN25_ROUND_ID = '1c39a5c6-81e4-42f7-8a02-1801004d3ea0'
@@ -441,6 +444,8 @@ class PcfRoundAbsence:
         unavailable = {'source':'native-pcf-known-round', 'available':False,
                        'knownRoundAbsent':False, 'globalSmInventoryComplete':False,
                        'reason':'pcf_scope_or_observation_unavailable'}
+        phase, code, return_code = 'scope', 'validation', None
+        began = self.monotonic()
         try:
             durable = self.ledger_reader() if snapshot is None else snapshot
             released = (callable(self.release_reader)
@@ -460,17 +465,25 @@ class PcfRoundAbsence:
                         'terminalEvidenceAccepted':True}
             deadline = self.monotonic()+10
             def run(args):
+                nonlocal code, return_code
                 remaining = deadline-self.monotonic()
                 if remaining <= 0:
+                    code = 'deadline'
                     raise ValueError('Deadline expired')
                 command = ['kubectl', '--context', self.driver.context, '--namespace', self.driver.namespace, *args]
                 result = self.driver.runner(command, text=True, capture_output=True,
                                             timeout=remaining, check=False)
+                return_code = result.returncode
                 if (result.returncode != 0 or self.monotonic() >= deadline
                         or len(result.stdout.encode()) > 8*1024*1024):
+                    code = ('command_nonzero' if result.returncode else
+                            'output_bound' if len(result.stdout.encode()) > 8*1024*1024 else 'deadline')
                     raise ValueError('Read unavailable')
+                code = 'decode_json'
                 return json.loads(result.stdout)
+            phase = 'list_pods'
             pods = run(['get','pods','-o','json'])['items']
+            phase, code = 'owner_identity', 'validation'
             owners = {}
             for container, app in (('pcf','free5gc-pcf'), ('callback','cityverse-af-callback')):
                 matches = [p for p in pods if p.get('metadata',{}).get('labels',{}).get('app.kubernetes.io/name') == app]
@@ -484,17 +497,22 @@ class PcfRoundAbsence:
                     am_supis.add(row['supi'])
                 paths.append('/npcf-smpolicycontrol/v1/sm-policies/'+row['supi']+'-'+row['sessionId'])
             started = self.clock()
-            code = 'BASE='+repr('http://'+owners['pcf']['ip']+':8080')+'\nPATHS='+repr(paths)+'\n'+READ_SCRIPT
-            rows = run(['exec',owners['callback']['pod'],'-c','callback','--','python','-c',code])
+            script = 'BASE='+repr('http://'+owners['pcf']['ip']+':8080')+'\nPATHS='+repr(paths)+'\n'+READ_SCRIPT
+            phase, code = 'remote_query', 'transport'
+            rows = run(['exec',owners['callback']['pod'],'-c','callback','--','python','-c',script])
+            phase, code = 'recheck_pods', 'transport'
             after_pods = run(['get','pods','-o','json'])['items']
+            phase, code = 'recheck_owner_identity', 'validation'
             for container, app in (('pcf','free5gc-pcf'), ('callback','cityverse-af-callback')):
                 matches = [p for p in after_pods if p.get('metadata',{}).get('labels',{}).get('app.kubernetes.io/name') == app]
                 if len(matches) != 1 or self._identity(matches[0], owners[container]['pod'],container,app) != owners[container]:
                     raise ValueError('Owner changed')
+            phase = 'coverage'
             if not isinstance(rows,list) or len(rows) != len(paths) or [r.get('path') for r in rows] != paths:
                 raise ValueError('Incomplete response coverage')
             observed = [started]
             absent = True
+            phase = 'endpoint_evidence'
             for row in rows:
                 stamp = row.get('observedAt')
                 if (type(stamp) not in (int,float) or not math.isfinite(stamp)
@@ -517,5 +535,11 @@ class PcfRoundAbsence:
                     'amQueries':len(am_supis), 'knownSmQueries':len(scope['bindings']),
                     'pcfIncarnation':owners['pcf'], 'callbackIncarnation':owners['callback'],
                     'observations':deepcopy(rows)}
-        except Exception:
+        except Exception as exc:
+            # Never emit exception text, HTTP bodies, SUPIs, scripts or tokens.
+            logger.warning('PCF absence read failed phase=%s reasonCode=%s errorType=%s '
+                           'elapsedSeconds=%.3f returnCode=%s',
+                           phase, code if code in {'validation','deadline','command_nonzero',
+                           'output_bound','decode_json','transport'} else 'validation',
+                           type(exc).__name__, self.monotonic()-began, return_code)
             return unavailable
