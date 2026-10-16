@@ -58,6 +58,8 @@ export type RoundWorkload = { schemaVersion: string; profileId: string; budgetKb
   appliedUplinkKbps: number; appliedDownlinkKbps: number; appliedCombinedKbps: number;
   capReason: string | null; comparisonFingerprint: string; qosEffectClaimed: false }
 export type ScenarioSnapshot = {
+  agentRuntime?: { roundId: string; generation: number; phase: string; status: string; updatedAt: number;
+    role?: string; tool?: string; model?: string; response_id?: string; cycle?: number; code?: string }
   viewSchema?: 'cityverse.round-summary/v1'
   roundId: string | null; requestId?: string | null; generation: number | null; policyRevision: number; sequence: number; observedAt: string | null
   stage: string; executionOutcome: 'passed' | 'failed' | 'cancelled' | null; cleanupStatus: string
@@ -183,6 +185,12 @@ export function freshTimestamp(value: string | null | undefined, now = Date.now(
 
 export function acceptScenarioSnapshot(current: ScenarioSnapshot | null, incoming: ScenarioSnapshot): ScenarioSnapshot {
   // Sequence is monotonic across rounds; an older poll cannot replace a POST result.
+  if (current && incoming.sequence === current.sequence && current.roundId === incoming.roundId
+    && current.generation === incoming.generation && current.policyRevision === incoming.policyRevision
+    && incoming.agentRuntime && incoming.agentRuntime.updatedAt > (current.agentRuntime?.updatedAt ?? 0)) {
+    // Agent progress has its own clock; it cannot renew native evidence or its sequence.
+    return { ...current, agentRuntime: incoming.agentRuntime }
+  }
   if (current && incoming.sequence <= current.sequence) return current
   if (current?.roundId === incoming.roundId && current.generation !== null && (incoming.generation === null || incoming.generation < current.generation)) return current
   if (current?.roundId === incoming.roundId && incoming.policyRevision < current.policyRevision) return current
@@ -275,6 +283,17 @@ export function parseScenarioSnapshot(value: unknown): ScenarioSnapshot {
       || (t.measurementScope === 'last-receiver-window' && (t.observedTransmitting === null || !t.observedAt || !Number.isFinite(Date.parse(t.observedAt))))) throw new Error('Invalid traffic participation counts')
   }
   if (s.actions.some((a) => a.workload !== undefined && (a.kind !== 'traffic_window' || !validWorkload(a.workload)))) throw new Error('Invalid fixed workload metadata')
+  if (s.agentRuntime !== undefined) {
+    const p = s.agentRuntime
+    if (!p || p.roundId !== s.roundId || p.generation !== s.generation
+      || !['plan', 'precheck', 'apply', 'postcheck', 'restore', 'restoration', 'observe', 'learn', 'cleanup', 'completed', 'failed'].includes(p.phase)
+      || !['started', 'completed', 'failed'].includes(p.status)
+      || !Number.isFinite(p.updatedAt) || p.updatedAt <= 0
+      || (p.role !== undefined && !['planner', 'executor', 'validator'].includes(p.role))
+      || (p.cycle !== undefined && (!Number.isSafeInteger(p.cycle) || p.cycle < 0 || p.cycle > 10000))
+      || [p.tool, p.model, p.response_id, p.code].some((v) => v !== undefined && (typeof v !== 'string' || !/^[A-Za-z0-9_.:-]{1,160}$/.test(v)))
+      || Object.keys(p).some((k) => !['roundId', 'generation', 'phase', 'status', 'updatedAt', 'role', 'tool', 'model', 'response_id', 'cycle', 'code'].includes(k))) throw new Error('Invalid AI progress')
+  }
   if (s.performance !== undefined && !validCapacityPerformance(s)) throw new Error('Invalid capacity performance verdict')
   const plans = s.actions.flatMap((a) => a.workload ? [a.workload] : [])
   if (plans.some((plan) => plan.perUe.length !== s.perUe.length || plan.perUe.some((row) =>

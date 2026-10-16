@@ -102,6 +102,8 @@ def project_round_summary(snapshot):
         "trafficCounts": lambda value: _object(value, ("scope", "requested", "selected", "registered",
             "pduEstablished", "connectivityVerified", "observedTransmitting", "measurementScope", "observedAt")),
         "counts": _counts,
+        "agentRuntime": lambda value: _object(value, ("roundId", "generation", "role", "phase", "tool",
+            "response_id", "model", "status", "cycle", "code", "updatedAt")),
         "capabilities": lambda value: _object(value, ("start", "staticPolicy", "aiPolicy", "reason", "applicationMaxUes", "verifiedMaxUes", "verifiedMaxUesScope",
             "candidateMaxUes", "admissionMaxUes", "commissioningEnabled", "commissioningProfile", "commissioningLabel", "capacityStatus")),
         "perUe": lambda rows: _list(rows, _identity),

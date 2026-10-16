@@ -4,3 +4,5 @@ websockets>=13,<17
 python-dotenv>=1,<2
 pymongo>=4.10,<5
 PyYAML>=6,<7
+langgraph==1.2.15
+langgraph-checkpoint-sqlite==3.1.2

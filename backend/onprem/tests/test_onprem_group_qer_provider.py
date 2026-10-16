@@ -110,6 +110,36 @@ def fixture():
     return provider, driver, opener, deployment, pod, secret, upf, None, None, snapshot
 
 
+def test_configured_native_relays_bypass_unavailable_service_proxy_without_credentials():
+    from types import SimpleNamespace
+    original, driver, _, _, _, _, upf, _, _, snapshot = fixture()
+    requests = []
+    def open_native(request, timeout):
+        requests.append(request)
+        return Response(json.dumps(upf).encode())
+    origins = {name: 'http://127.0.0.1:' + str(19081 + i) for i, name in enumerate(SLICES)}
+    provider = OnpremGroupQerProvider(driver, smf_url=original.smf_url, patched_image=IMAGE,
+        smf_service='smf', upf_urls=origins, opener=SimpleNamespace(open=open_native), clock=lambda: 1000)
+    driver.fail = True  # Kubernetes Service proxy is unavailable, as observed live.
+    proof = provider.native(snapshot)
+    assert len(proof['sessions']) == 1 and proof['source'] == 'native-upf-qer'
+    assert len(requests) == 1 and requests[0].full_url == origins['urllc'] + '/v1/upf-state'
+    assert requests[0].get_header('Authorization') is None and driver.calls == []
+    upf['epoch'] = 'another-epoch'
+    with pytest.raises(GroupQerBlocked, match='epoch'):
+        provider.native(snapshot)
+
+
+@pytest.mark.parametrize('bad', ['https://example.com', 'http://127.0.0.1:19081/path',
+    'http://user:password@127.0.0.1:19081', 'http://127.0.0.1:19081?target=other', 'http://127.0.0.1'])
+def test_native_relay_configuration_rejects_unscoped_origins(bad):
+    origins = {name: 'http://127.0.0.1:' + str(19081 + i) for i, name in enumerate(SLICES)}
+    origins['embb'] = bad
+    with pytest.raises(ValueError):
+        OnpremGroupQerProvider(None, smf_url='http://127.0.0.1:18081', patched_image=IMAGE,
+                              smf_service='smf', upf_urls=origins)
+
+
 def authority(provider, snapshot, tmp_path):
     snapshot["perUe"][0]["scenario"] = "typhoon"
     other = deepcopy(snapshot["perUe"][0])

@@ -9,6 +9,7 @@ import re
 
 from backend.onprem.agents.native_runtime import NativeAdaptiveRuntime
 from backend.onprem.agents.planner import PlannerAgent
+from backend.onprem.agents.roles import ResponsesToolModel
 from backend.onprem.integrations.openai.openai_client import ALLOWED_MODEL, OpenAIClient
 from backend.onprem.policy.group_qer_provider import OnpremGroupQerProvider
 from backend.onprem.runtime.ue import SLICES
@@ -224,12 +225,30 @@ def load_adaptive_startup(environ, driver, traffic_image, round_ledger=None):
         raise AdaptiveStartupBlocked("Commissioned QER profiles are invalid")
     client = OpenAIClient(environ.get("OPENAI_API_KEY", ""),
                           environ.get("OPENAI_MODEL", ALLOWED_MODEL))
+    try:
+        upf_urls = json.loads(environ["CITYVERSE_ONPREM_UPF_EVIDENCE_URLS"]) if environ.get("CITYVERSE_ONPREM_UPF_EVIDENCE_URLS") else None
+    except (TypeError, ValueError):
+        raise AdaptiveStartupBlocked("Invalid fixed UPF evidence origins") from None
     provider = OnpremGroupQerProvider(driver, smf_url=qer["smfUrl"],
                                      patched_image=qer["patchedImage"],
                                      smf_service=qer["smfService"],
-                                     secret_name=qer["secretName"])
+                                     secret_name=qer["secretName"], upf_urls=upf_urls)
+    def budget(name, default, low, high):
+        value = environ.get(name, str(default))
+        if not isinstance(value, str) or not value.isascii() or not value.isdecimal() or not low <= int(value) <= high:
+            raise AdaptiveStartupBlocked("Invalid LangGraph runtime budget: " + name)
+        return int(value)
     runtime = NativeAdaptiveRuntime(
         planner=PlannerAgent(client), qer_provider=provider, profiles=profiles,
         journal_path=_journal_path(config["journalPath"]),
-        memory_path=_journal_path(config["memoryPath"]))
+        memory_path=_journal_path(config["memoryPath"]),
+        duration_seconds=budget("CITYVERSE_AI_SCENARIO_SECONDS", 180, 30, 86400),
+        maximum_cycles=budget("CITYVERSE_AI_MAX_CYCLES", 1000, 1, 10000),
+        maximum_turns=budget("CITYVERSE_AI_MAX_TURNS", 8, 1, 30),
+        maximum_tool_calls=budget("CITYVERSE_AI_MAX_TOOL_CALLS", 24, 1, 100),
+        interval_seconds=budget("CITYVERSE_AI_INTERVAL_SECONDS", 1, 0, 60),
+        maximum_policy_changes=budget("CITYVERSE_AI_MAX_POLICY_CHANGES", 3, 0, 1000),
+        minimum_cycles_between_changes=budget("CITYVERSE_AI_CHANGE_COOLDOWN_CYCLES", 1, 1, 1000),
+        role_models={role: ResponsesToolModel(client, model=environ.get("CITYVERSE_" + role.upper() + "_MODEL"))
+                     for role in ("planner", "executor", "validator")})
     return grant, verify_capacity, runtime

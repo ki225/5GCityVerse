@@ -111,6 +111,10 @@ export function OnpremRoundEvidence({ adapter }: { adapter: ScenarioAdapter }) {
   const visibleMeasurements = adapter.fresh ? verifiedReceiverMeasurements(s, adapter.now) : []
   const trafficVisible = visibleMeasurements.some((row) => (row.receivedUplinkMbps ?? 0) > 0 || (row.receivedDownlinkMbps ?? 0) > 0)
   const running = s && !roundIsReleased(s) && !['failed', 'verification_unavailable', 'blocked', 'results_ready'].includes(s.stage)
+  const progressLabels: Record<string, string> = { plan: text('規劃調整', 'Planning'), precheck: text('檢查方案', 'Checking plan'),
+    apply: text('套用政策', 'Applying policy'), postcheck: text('驗證網路效果', 'Verifying effect'),
+    restore: text('還原政策', 'Restoring policy'), restoration: text('確認還原', 'Checking restoration'),
+    completed: text('迴圈已結束', 'Loop finished'), failed: text('執行失敗', 'Execution failed') }
   return <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-4" aria-label="Actual on-prem round evidence"
     data-testid="onprem-round-evidence" data-round-id={s?.roundId ?? ''} data-sequence={s?.sequence ?? ''}
     data-generation={s?.generation ?? ''} data-policy-revision={s?.policyRevision ?? ''} data-stage={s?.stage ?? ''}
@@ -120,6 +124,10 @@ export function OnpremRoundEvidence({ adapter }: { adapter: ScenarioAdapter }) {
     data-visible-measurements={visibleMeasurements.length} data-traffic-visible={String(trafficVisible)}>
     <div role="status" className="flex items-center gap-2"><span aria-hidden="true" className={`h-2.5 w-2.5 rounded-full ${running && adapter.fresh ? 'motion-safe:animate-pulse bg-amber-500' : 'bg-slate-400'}`} /><h3 className="font-bold">{s?.stage ?? 'verification_unavailable'}</h3></div>
     <OnpremRoundOutcome snapshot={s} />
+    {s?.agentRuntime && <p data-testid="onprem-agent-progress" className="text-sm text-violet-900">
+      {text('AI 進度', 'AI progress')}: {progressLabels[s.agentRuntime.phase] ?? text('觀測網路', 'Observing network')}
+      {s.agentRuntime.cycle !== undefined && ` · ${text('第', 'Cycle')} ${s.agentRuntime.cycle + 1} ${text('輪', '')}`}
+    </p>}
     <p className="break-all text-xs text-slate-600">{s?.roundId ?? '—'} · generation {s?.generation ?? '—'} · policy {s?.policyRevision ?? '—'} · snapshot {s?.sequence ?? '—'}</p>
     <div data-testid="onprem-calibration-admission" data-verified-max-ues={cap?.verifiedMaxUes ?? ''}
       data-candidate-max-ues={cap?.candidateMaxUes ?? ''} data-admission-max-ues={limit ?? ''}

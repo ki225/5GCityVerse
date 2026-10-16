@@ -44,7 +44,7 @@ class OnpremGroupQerProvider:
 
     def __init__(self, driver, *, smf_url, patched_image, smf_service,
                  secret_name="smf-qer-actuator-token",
-                 upf_services=None, clock=time.time, timeout=5, opener=None):
+                 upf_services=None, upf_urls=None, clock=time.time, timeout=5, opener=None):
         parsed = urlsplit(smf_url)
         if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username
                 or parsed.password or parsed.path not in ("", "/") or parsed.query or parsed.fragment):
@@ -66,6 +66,23 @@ class OnpremGroupQerProvider:
         self.patched_image = patched_image
         self.secret_name, self.smf_service = secret_name, smf_service
         self.upf_services = dict(services)
+        self.upf_urls = None
+        if upf_urls is not None:
+            if not isinstance(upf_urls, dict) or set(upf_urls) != set(SLICES):
+                raise ValueError("Four fixed loopback UPF origins required")
+            origins = {}
+            for name, url in upf_urls.items():
+                if not isinstance(url, str):
+                    raise ValueError("Invalid fixed UPF origin")
+                endpoint = urlsplit(url)
+                if (endpoint.scheme not in {"http", "https"} or endpoint.hostname not in {"127.0.0.1", "localhost", "::1"}
+                        or endpoint.username or endpoint.password or endpoint.path not in {"", "/"}
+                        or endpoint.query or endpoint.fragment or endpoint.port is None):
+                    raise ValueError("Fixed loopback UPF origin required")
+                origins[name] = url.rstrip("/")
+            if len(set(origins.values())) != len(SLICES):
+                raise ValueError("UPF origins must identify four distinct relays")
+            self.upf_urls = origins
         self.clock, self.timeout = clock, timeout
         self.opener = opener or build_opener(ProxyHandler({}), _NoRedirect())
         self._journal_path = None
@@ -303,6 +320,17 @@ class OnpremGroupQerProvider:
         if any(name not in SLICES for name in names):
             raise GroupQerBlocked("Unknown round slice")
         def read(name):
+            if self.upf_urls is not None:
+                try:
+                    # Fixed startup origins only; never send the SMF actuator token.
+                    req = Request(self.upf_urls[name] + "/v1/upf-state", method="GET")
+                    with self.opener.open(req, timeout=self.timeout) as response:
+                        raw = response.read(8 * 1024 * 1024 + 1)
+                        if response.status != 200 or len(raw) > 8 * 1024 * 1024:
+                            raise ValueError
+                    return name, json.loads(raw)
+                except Exception:
+                    raise GroupQerBlocked("Independent UPF loopback read unavailable") from None
             path = (f"/api/v1/namespaces/{self.driver.namespace}/services/"
                     f"http:{self.upf_services[name]}:9081/proxy/v1/upf-state")
             return name, self.driver.kubectl("get", "--raw", path)
