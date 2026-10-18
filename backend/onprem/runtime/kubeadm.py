@@ -12,10 +12,13 @@ import hashlib
 import math
 
 from backend.onprem.runtime.ue import EvidenceUnavailable, SLICES, shards, seconds, timestamp
+from backend.onprem.runtime.traffic_manager import traffic_image, manager_container
 
 LABEL = "cityverse.io/managed-by=onprem-ue-controller"
 INIT_IMAGE = "python:3.11-slim@sha256:e41613d42d4891e4930f79523f93f81bbc7632584ec65e36ab055f41a800b41e"
-TRAFFIC_IMAGE = "networkstatic/iperf3@sha256:c1e4a239a83d1d60975bce1c9b7661af5517e362bf335f66a2c5b6adaeb4f19f"
+TRAFFIC_IMAGE = traffic_image()
+TRAFFIC_CLIENT_MEMORY_LIMIT = "256Mi"
+TRAFFIC_RECEIVER_MEMORY_LIMIT = "2Gi"
 TERMINAL_SHUTDOWN = 'cityverse.io/terminal-shutdown'
 PROCESS_READ = "readlink /proc/1/exe; awk '{print $22}' /proc/1/stat; cat /proc/sys/kernel/random/boot_id; awk '/^SigCgt:/ {print $2}' /proc/1/status"
 
@@ -88,6 +91,14 @@ class KubeadmDriver:
         self._quiescent_pod_uids = {}
         self._deregister_attempts = {}
         self._retirement_cursor = 0
+        metadata_transport = os.environ.get('CITYVERSE_ONPREM_K8S_POD_READ_TRANSPORT', 'kubectl')
+        if metadata_transport not in {'kubectl', 'api-https'}:
+            raise ValueError('Unsupported trusted Kubernetes Pod read transport')
+        self._metadata_pod_reader = None
+        if metadata_transport == 'api-https':
+            # Local import avoids a cycle: the fixed reader shares LABEL.
+            from backend.onprem.evidence.kubernetes_pod_read import KubernetesPodRead
+            self._metadata_pod_reader = KubernetesPodRead(context, namespace)
 
     def kubectl(self, *args: str, body=None):
         command = ["kubectl", "--context", self.context, "--namespace", self.namespace, *args]
@@ -97,6 +108,30 @@ class KubeadmDriver:
             # Do not leak command output (which can include Secret/config data).
             raise EvidenceUnavailable("Explicit-target Kubernetes operation failed")
         return json.loads(result.stdout) if result.stdout.strip() else {}
+
+    def _reconcile_metadata(self, *, namespace=False):
+        reader = getattr(self, '_metadata_pod_reader', None)
+        if reader is None:
+            return (self.kubectl('get', 'namespace', self.namespace, '-o', 'json') if namespace
+                    else self.kubectl('get', 'pods', '-l', LABEL, '-o', 'json'))
+        deadline = time.monotonic() + 5
+        try:
+            return (reader.namespace_record(deadline=deadline) if namespace
+                    else reader.pods(deadline=deadline, managed=True))
+        except EvidenceUnavailable:
+            raise EvidenceUnavailable('Explicit-target Kubernetes operation failed') from None
+
+    def read_pods(self):
+        reader = getattr(self, '_metadata_pod_reader', None)
+        if reader is None:
+            return self.kubectl('get', 'pods', '-o', 'json')
+        return reader.pods(deadline=time.monotonic() + 5)
+
+    def read_pod(self, name):
+        reader = getattr(self, '_metadata_pod_reader', None)
+        if reader is None:
+            return self.kubectl('get', 'pod', name, '-o', 'json')
+        return reader.pod(name, deadline=time.monotonic() + 5)
 
     def _gnb_identity(self, pod: dict, name: str):
         meta = pod.get('metadata', {})
@@ -117,7 +152,7 @@ class KubeadmDriver:
                 'restartCount': statuses[0]['restartCount']}
 
     def _check_gnb_identity(self, name: str, expected: dict):
-        fresh = self.kubectl('get', 'pod', expected['pod'], '-o', 'json')
+        fresh = self.read_pod(expected['pod'])
         current = self._gnb_identity(fresh, name)
         if current != expected:
             raise EvidenceUnavailable('gNB context observation unavailable')
@@ -186,13 +221,20 @@ class KubeadmDriver:
                 "command": ["bash", "-c", "trap 'exit 0' TERM INT; while :; do sleep 1 & wait $!; done"],
                 "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
                                     "capabilities": {"drop": ["ALL"], "add": ["NET_RAW"]}},
-                "resources": {"requests": {"cpu": "50m", "memory": "32Mi"}, "limits": {"memory": "128Mi"}},
+                # A 50 UE bidirectional batch starts 100 bounded client
+                # process trees in this sidecar, matching receiver capacity.
+                "resources": {"requests": {"cpu": "50m", "memory": "64Mi"},
+                              "limits": {"memory": TRAFFIC_CLIENT_MEMORY_LIMIT}},
                 "volumeMounts": [{"name": "traffic-tmp", "mountPath": "/tmp"}]})
-            manifest["spec"]["volumes"].append({"name": "traffic-tmp", "emptyDir": {"sizeLimit": "16Mi"}})
+            manager_container(manifest["spec"]["containers"][-1], image=TRAFFIC_IMAGE)
+            # Detached batches retain one sealed aggregate per token.  64 MiB
+            # covers several measured five-shard rounds plus the bounded
+            # in-flight duplicate set; it is a limit, not a reservation.
+            manifest["spec"]["volumes"].append({"name": "traffic-tmp", "emptyDir": {"sizeLimit": "64Mi"}})
         return manifest
 
     def retirement_required(self, generation):
-        pods = self.kubectl('get', 'pods', '-l', LABEL, '-o', 'json').get('items', [])
+        pods = self._reconcile_metadata().get('items', [])
         if not sum(generation['desired'].values()):
             # A zero intent needs release-only evidence while old Pods remain.
             # Once they are gone, resume full RAN observation so first-run
@@ -213,10 +255,10 @@ class KubeadmDriver:
             if source.get("available") is not True or not -future_skew <= now - seconds(source.get("observedAt")) <= 15:
                 raise EvidenceUnavailable(f"{name} source is required before Kubernetes mutations")
         # An explicit namespace opt-in prevents a context alias pointing at EKS.
-        namespace = self.kubectl("get", "namespace", self.namespace, "-o", "json")
+        namespace = self._reconcile_metadata(namespace=True)
         if namespace.get("metadata", {}).get("labels", {}).get("cityverse.io/platform") != "kubeadm":
             raise EvidenceUnavailable("Namespace has not passed kubeadm platform preflight")
-        pods = self.kubectl("get", "pods", "-l", LABEL, "-o", "json").get("items", [])
+        pods = self._reconcile_metadata().get("items", [])
         for pod in pods:
             label = pod.get('metadata', {}).get('labels', {}).get('cityverse.io/generation', '')
             if not isinstance(label, str) or not label.isdigit() or int(label) > generation['generation']:
