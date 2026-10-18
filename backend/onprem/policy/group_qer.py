@@ -16,8 +16,9 @@ import threading
 import time
 import uuid
 
-from backend.onprem.scenarios.rounds import SCENARIO_SLICES as EVENT_SLICES
-from backend.onprem.policy.ai_policy import InvalidPolicyDecision, lease_identity
+from backend.onprem.scenarios.contracts import SCENARIO_SLICES as EVENT_SLICES
+from backend.onprem.policy.errors import InvalidPolicyDecision
+from backend.onprem.policy.identity import lease_identity
 from backend.onprem.runtime.ue import SLICES, seconds
 
 

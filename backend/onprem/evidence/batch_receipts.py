@@ -2,12 +2,42 @@
 from copy import deepcopy
 import hashlib
 import json
+import math
 import re
 
 TABLE = '''CREATE TABLE IF NOT EXISTS batch_raw_receipts (
 round_id TEXT NOT NULL, action_id TEXT NOT NULL, binding_sha TEXT NOT NULL,
 raw_sha TEXT NOT NULL, raw_json TEXT NOT NULL, PRIMARY KEY(round_id,action_id))'''
 DETACHED_RESERVATION_JSON_MAX = 49152  # Encodes within the worker's 64 KiB base64 argv cap.
+
+
+class BatchCheckpoint:
+    """One diagnostic schema shared by the producer and durable ledger."""
+
+    PHASES = frozenset(('native_preflight', 'receiver_prepare', 'client_measurement',
+                       'native_postflight', 'evidence_reduce', 'cleanup', 'final_freshness'))
+    REQUIRED = frozenset({'observerNow'} | {name + suffix for name in
+        ('startedAt', 'finishedAt', 'receiverStartedAt', 'receiverFinishedAt') for suffix in ('Min', 'Max')})
+    OPTIONAL = frozenset(('observerBoottime', 'phaseSpans'))
+
+    @classmethod
+    def valid(cls, phase, diagnostics):
+        if (phase not in cls.PHASES or not isinstance(diagnostics, dict)
+                or not cls.REQUIRED <= diagnostics.keys()
+                or diagnostics.keys() - cls.REQUIRED - cls.OPTIONAL):
+            return False
+        if any(value is not None and (type(value) not in (int, float) or not math.isfinite(value))
+               for key, value in diagnostics.items() if key != 'phaseSpans'):
+            return False
+        if 'observerBoottime' in diagnostics:
+            value = diagnostics['observerBoottime']
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                return False
+        if 'phaseSpans' in diagnostics:
+            from backend.onprem.traffic.protocol import validate_batch_spans
+            if not validate_batch_spans(diagnostics['phaseSpans']):
+                return False
+        return True
 
 def encoded(value):
     return json.dumps(value,sort_keys=True,separators=(',',':'),allow_nan=False)

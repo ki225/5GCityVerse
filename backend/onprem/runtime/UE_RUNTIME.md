@@ -1,13 +1,17 @@
 # On-prem UE runtime implementation status
 
-This implementation is not a completed live 1000-UE acceptance. Unit tests use
+The public API admits at most 100 UEs; this document also describes the internal
+1000-identity pool and historical subsystem fixtures. Those do not increase the
+public admission limit or establish completed live acceptance. Subsystem tests use
 explicit fixtures and subprocess doubles. No kubeadm cluster, subscriber DB,
 PDU session, PFCP tunnel, or user-plane packet has been verified by those tests.
 
 ## Implemented
 
 - `GET /api/onprem/ue` (alias `/api/onprem/ue/status`), `POST /api/onprem/ue`
-  with exactly `embb`, `urllc`, `mmtc`, `v2x` integer counts, sum 0–1000.
+  with exactly `embb`, `urllc`, `mmtc`, `v2x` integer counts, public sum 0–100.
+  The internal controller retains its 1000-identity envelope for stored-state
+  compatibility; the application service enforces the public limit.
 - Durable SQLite generations, idempotent equal targets, unique allocation,
   process fencing, restart observation invalidation, websocket `ue_status`.
 - Explicit-context Kubernetes launch driver with NGAP/subscriber gates, fixed
@@ -48,15 +52,15 @@ mutation occurs. Pinned SMF has no upstream full context-inventory endpoint, so 
 AMF and empty kernel dump cannot prove absence of unknown SMF orphan contexts.
 The adapter makes a real SMF capability request even with no AMF contexts,
 persists known SMF references beside the UE SQLite store across restarts, and
-queries them until an explicit native 404. The repo includes an opt-in pinned
-`custom-smf/inventory-v1` diagnostic prototype, but its `sync.Map.Range`
-traversal is not an atomic snapshot. It can add newly discovered release
+queries them until an explicit native 404. An earlier opt-in pinned inventory-v1
+diagnostic prototype used `sync.Map.Range`, but its traversal
+is not an atomic snapshot. It can add newly discovered release
 obligations, never delete old obligations, and still reports
 `inventoryComplete: false`: zero remains `verification_unavailable`, never
 `stopped`. Positive UE intents can be commissioned through the API once source
 capabilities, subscriber pool and NGAP are healthy, but the full zero-baseline
 acceptance runner intentionally cannot pass this inventory-consistency limitation.
-The prototype is not used by default and has not been deployed. No context reset
+That prototype is not used by default and has not been deployed. No context reset
 is performed.
 
 The source code and fixture tests do not demonstrate that the target deployment
@@ -174,7 +178,7 @@ privileged access to create TUN devices and run only on RAN-labeled nodes.
 Provision explicitly from the project root after mounting the credentials:
 
 ```text
-python -m backend.onprem.api.subscribers --credentials-file /credentials/groups.json --apply
+python -m backend.onprem.operations.provisioning.subscribers --credentials-file /credentials/groups.json --apply
 ```
 
 ## Collector contract: cityverse.evidence/v1
@@ -216,24 +220,22 @@ Public `perUe` includes only whitelisted identity/probe fields, never raw secret
 
 ## Verification
 
-`python -m pytest backend/onprem/tests -q` covers boundaries, allocation fragmentation,
+Routine regression is `python test/api_regression.py --output .tmp/api-regression-new`.
+Optional subsystem cases now live in `test/subsystems/onprem/`; historical cases
+live in `archive/legacy/tests/`. Their prior coverage includes allocation fragmentation,
 concurrent intent requests, restart/fencing, partial 997/1000 results, wrong
 identity/tunnel/interface/endpoint/generation, bool rejection, stale evidence,
 native OAM joins, subscriber drift/SQN preservation and namespace-bound probes.
-`backend/onprem/tests/test_onprem_collector.py` additionally verifies 1000 fixture UE
+`test/subsystems/onprem/test_onprem_collector.py` additionally verifies 1000 fixture UE
 joins, bounded batching, source failures, cancellation, stale/future timestamps,
 generation/Pod UID replacement, residual kernel sessions, and empty bootstrap.
-These are local contract tests, not live capacity proof. The dedicated lab has
-also completed positive 1-UE, four-slice 10-UE, and four-slice 50-UE checks,
-including real TUN/N6 traffic and the 60-second stable window. The final 50-UE
-generation passed without per-UE manual repair; see
-`docs/onprem-kubeadm-50ue-e2e.md` for the separate failed and assisted attempts,
-full browser evidence, independent all-50 audits, and known-scope release.
-The 100-UE attempt did not pass; 500 and 1000 have not been run.
-Complete zero-context proof remains unavailable because inventory-v1 is a
-non-atomic diagnostic traversal, not an authoritative snapshot. A future
-version needs a global lock across every SM-context Store/Delete and snapshot,
-plus boot identity/timestamp and verified OAM authentication.
+These are local contract tests, not live capacity proof. Historical UE-only
+1/10/50-UE results are recorded in `docs/onprem-kubeadm-50ue-e2e.md`, including
+failed and assisted attempts. They are not current 50/100-UE AI/QER acceptance.
+The old inventory-v1 traversal was non-atomic and could not establish global
+zero-context absence. Current collection has a separately configured authoritative
+SMF inventory path and runtime identity checks; its live availability must be
+verified on the target runtime, not inferred from historical reports.
 
 Timeout handling requests normal UE deregistration rather than deleting Pods
 immediately. A command ACK does not prove shutdown: UERANSIM may cancel a

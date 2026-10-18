@@ -28,6 +28,24 @@ CORE_DEPLOYMENTS = (
 GNB_DEPLOYMENTS = tuple(f"gnb-{name}" for name in ("embb", "urllc", "mmtc", "v2x"))
 OWNED_DEPLOYMENTS = frozenset((*CORE_DEPLOYMENTS, *GNB_DEPLOYMENTS))
 BASELINE = {"embb": 1, "urllc": 0, "mmtc": 0, "v2x": 0}
+_RECONCILIATION_BLOCKER = "Current UE generation requires operator reconciliation before resize or retirement"
+
+
+def _zero_verification_pending(current: dict, status: dict) -> bool:
+    """Classify waiting only; a zero counter snapshot never proves release."""
+    desired = current.get("desired")
+    phase = status.get("status")
+    return (type(current.get("generation")) is int and current["generation"] > 0
+            and type(desired) is dict and set(desired) == set(BASELINE)
+            and all(type(n) is int and n == 0 for n in desired.values())
+            and current.get("allocation") == []
+            and type(status.get("generation")) is int
+            and status["generation"] == current["generation"]
+            and phase in {"verification_unavailable", "stopped", "requested", "verifying_traffic"}
+            and (phase == "verification_unavailable" or status.get("errors") == [])
+            and all(type(status.get(key)) is int and status[key] == 0
+                    for key in ("requested", "allocated", "registered", "pduEstablished", "trafficVerified"))
+            and status.get("perUe") == [])
 
 
 def _error(stage: str, code: str, detail: str, *, retryable: bool = False) -> dict:
@@ -64,11 +82,15 @@ class CityBootstrap:
     def infrastructure(self) -> dict:
         if self.driver is None:
             raise EvidenceUnavailable("Native kubeadm evidence/mutation driver is not configured")
-        namespace = self.driver.kubectl("get", "namespace", self.driver.namespace, "-o", "json")
+        reader = getattr(self.driver, '_metadata_pod_reader', None)
+        namespace = (self.driver.kubectl("get", "namespace", self.driver.namespace, "-o", "json")
+                     if reader is None else reader.namespace_record(deadline=time.monotonic() + 5))
         if namespace.get("metadata", {}).get("labels", {}).get("cityverse.io/platform") != "kubeadm":
             raise EvidenceUnavailable("Target namespace is not approved for kubeadm")
-        deployments = self.driver.kubectl("get", "deployments", "-o", "json").get("items", [])
-        statefulsets = self.driver.kubectl("get", "statefulsets", "-o", "json").get("items", [])
+        deployments = (self.driver.kubectl("get", "deployments", "-o", "json") if reader is None
+                       else reader.workloads('deployments', deadline=time.monotonic() + 5)).get("items", [])
+        statefulsets = (self.driver.kubectl("get", "statefulsets", "-o", "json") if reader is None
+                        else reader.workloads('statefulsets', deadline=time.monotonic() + 5)).get("items", [])
         found = {item.get("metadata", {}).get("name"): item for item in deployments}
         owned = OWNED_DEPLOYMENTS.intersection(found)
         mongo = next((item for item in statefulsets if item.get("metadata", {}).get("name") == "mongodb"), None)
@@ -103,9 +125,24 @@ class CityBootstrap:
                     and status.get("trafficVerified", 0) >= existing_count
                     and ran_connected(status)):
                 return _phase("ready", None, "Existing citizen UE fleet is verified")
-            if (existing_count == 0 and status.get("status") == "stopped"
-                    and self.controller.mutation_blocker(desired) is None):
-                return _phase("absent", "ue", "Citizen UE baseline is not active")
+            if existing_count == 0 and status.get("status") in {"stopped", "verification_unavailable"}:
+                blocker = self.controller.mutation_blocker(desired)
+                if status.get("status") == "stopped" and blocker is None:
+                    return _phase("absent", "ue", "Citizen UE baseline is not active")
+                if blocker in (None, _RECONCILIATION_BLOCKER):
+                    # mutation_blocker reads status independently. Observation
+                    # expiry/reconciliation can change it between these reads.
+                    # Even a recovered third stopped sample is waiting here,
+                    # never a substitute for the successful original gate.
+                    latest = self.controller.status()
+                    owner = self.controller.store.current()
+                    if (isinstance(owner, dict) and owner.get("generation") == current.get("generation")
+                            and owner.get("desired") == current.get("desired")
+                            and _zero_verification_pending(owner, latest)):
+                        return _error("ue", "UE_ZERO_SETTLING",
+                                      "Zero-UE native verification is incomplete or changed between reads; "
+                                      "wait for a fresh stopped observation; release is not yet confirmed",
+                                      retryable=True)
             if (existing_count == 0 and status.get("generation") == current.get("generation")
                     and status.get("status") in {"requested", "verifying_traffic"}
                     and not status.get("errors")

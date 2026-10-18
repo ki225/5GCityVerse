@@ -7,30 +7,61 @@ no fabricated registration/tunnel/session counters.
 from __future__ import annotations
 
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from copy import deepcopy
 import base64
 import json
 import ipaddress
+import logging
 import os
 from pathlib import Path
 import re
 import subprocess
-from threading import BoundedSemaphore, Event
+from threading import BoundedSemaphore, Event, Lock
 import time
+import uuid
 import yaml
 from urllib.request import urlopen
 
 from backend.onprem.runtime.kubeadm import KubeadmDriver, LABEL
 from backend.onprem.integrations.oam import NativeOamAdapter
 from backend.onprem.evidence.probe import TunProber
+from backend.onprem.evidence.kubernetes_pod_read import KubernetesPodRead
+from backend.onprem.evidence.ran_http import RanEvidenceClient
 
 # The four gNBs share one single-node kubelet streaming endpoint. This process
 # also serves daily observations, so per-reader worker limits are insufficient:
 # both readers must share the same verified two-stream ceiling.
 RAN_EXEC_SLOTS = BoundedSemaphore(2)
 from backend.onprem.evidence.free_ran_probe import FreeRanTunProber
-from backend.onprem.api.subscribers import credentials
+from backend.onprem.evidence.free_ran_read_transport import configured_ue_read_transport
+from backend.onprem.operations.provisioning.subscribers import credentials
 from backend.onprem.runtime.ue import BASE_IMSI, ENDPOINTS, EvidenceUnavailable, SLICES, seconds, timestamp
+
+logger = logging.getLogger(__name__)
+_TIMING_ERROR_TYPES = frozenset({
+    "EvidenceUnavailable", "TimeoutError", "OSError", "HTTPError", "URLError",
+    "RemoteDisconnected", "ValueError", "TypeError", "KeyError", "AttributeError",
+})
+
+
+def _timing_error_type(error):
+    name = type(error).__name__
+    if name in _TIMING_ERROR_TYPES:
+        return name
+    if isinstance(error, TimeoutError):
+        return "TimeoutError"
+    if isinstance(error, OSError):
+        return "OSError"
+    return "UnexpectedError"
+
+
+def _ran_pod_ip(pod):
+    return RanEvidenceClient.address(pod)
+
+
+def _ran_http_evidence(pod, deadline):
+    return RanEvidenceClient().read(pod, deadline)
 
 
 def canonical_fru_imsi(value):
@@ -148,12 +179,31 @@ class NativeSubscriberReader:
 
 class NativeCollector:
     def __init__(self, store, driver, native, subscribers, upf_urls, *, prober=None, fetch=None, runner=subprocess.run):
+        self.ran_evidence_transport = os.environ.get('CITYVERSE_ONPREM_RAN_EVIDENCE_TRANSPORT', 'kubectl')
+        if self.ran_evidence_transport not in {'kubectl', 'pod-http'}:
+            raise ValueError('Unsupported trusted RAN evidence transport')
+        pod_transport = os.environ.get('CITYVERSE_ONPREM_K8S_POD_READ_TRANSPORT', 'kubectl')
+        if pod_transport not in {'kubectl', 'api-https'}:
+            raise ValueError('Unsupported trusted Kubernetes Pod read transport')
+        self.pod_reader = (KubernetesPodRead(driver.context, driver.namespace)
+                           if pod_transport == 'api-https' else None)
         if set(upf_urls) != set(SLICES):
             raise ValueError("Exactly four native UPF evidence URLs are required")
         self.store, self.driver, self.native, self.subscribers = store, driver, native, subscribers
-        default_prober = FreeRanTunProber(driver) if getattr(driver, 'backend', None) == 'free-ran-ue' else TunProber(driver)
+        ue_reads = configured_ue_read_transport(os.environ, driver)
+        default_prober = (FreeRanTunProber(driver, read_transport=ue_reads)
+                          if getattr(driver, 'backend', None) == 'free-ran-ue' else TunProber(driver))
         self.upf_urls, self.prober = upf_urls, prober or default_prober
         self.fetch, self.runner = fetch or self._fetch, runner
+        self._observation_lock = Lock()
+        self._observation_flights = {}
+
+    def _pod_list(self, *, deadline, managed=False):
+        reader = getattr(self, 'pod_reader', None)
+        if reader is not None:
+            return reader.pods(deadline=deadline, managed=managed)
+        args = ['get', 'pods', *(['-l', LABEL] if managed else []), '-o', 'json']
+        return self.driver.kubectl(*args)
 
     @staticmethod
     def _fetch(url):
@@ -301,11 +351,16 @@ cat /proc/net/sctp/assocs | enc; printf '\n'
                 raise EvidenceUnavailable('Current RAN/AMF incarnation unavailable')
             return {'podUid': meta['uid'], 'containerId': matches[0]['containerID'],
                     'imageId': matches[0]['imageID'], 'restartCount': matches[0]['restartCount']}
+        direct = getattr(self, 'ran_evidence_transport', 'kubectl') == 'pod-http'
+        def read_evidence(pod):
+            if direct:
+                return _ran_http_evidence(pod, deadline)
+            return run(['get', '--raw',
+                f"/api/v1/namespaces/{self.driver.namespace}/pods/{pod['metadata']['name']}:9083/proxy/v1/evidence"])
         try:
             amf = one_pod('free5gc-amf')
             amf_id = identity(amf, 'amf')
-            amf_snapshot = json.loads(run(['get', '--raw',
-                f"/api/v1/namespaces/{self.driver.namespace}/pods/{amf['metadata']['name']}:9083/proxy/v1/evidence"]))
+            amf_snapshot = json.loads(read_evidence(amf))
             if (amf_snapshot.get('schemaVersion') != 'cityverse.ran-evidence/v1'
                     or amf_snapshot.get('role') != 'amf'
                     or not -15 <= seconds(started) - seconds(amf_snapshot.get('observedAt')) <= 15):
@@ -315,9 +370,7 @@ cat /proc/net/sctp/assocs | enc; printf '\n'
                 try:
                     pod = one_pod('gnb-' + name)
                     ident = identity(pod, 'gnb-' + name)
-                    pod_name = pod['metadata']['name']
-                    observed = json.loads(run(['get', '--raw',
-                        f'/api/v1/namespaces/{self.driver.namespace}/pods/{pod_name}:9083/proxy/v1/evidence']))
+                    observed = json.loads(read_evidence(pod))
                     if (observed.get('schemaVersion') != 'cityverse.ran-evidence/v1'
                             or observed.get('role') != 'gnb'
                             or not -15 <= seconds(started) - seconds(observed.get('observedAt')) <= 15):
@@ -368,14 +421,19 @@ cat /proc/net/sctp/assocs | enc; printf '\n'
             # bursts can execute in-container yet lose stdout at the client.
             with ThreadPoolExecutor(max_workers=2) as executor:
                 result = dict(executor.map(read_one, SLICES))
-            fresh = json.loads(run(['get', 'pods', '-o', 'json']))['items']
-            if identity([p for p in fresh if p.get('metadata', {}).get('uid') == amf['metadata']['uid']][0], 'amf') != amf_id:
+            reader = getattr(self, 'pod_reader', None)
+            fresh = (reader.pods(deadline=deadline)['items'] if reader is not None
+                     else json.loads(run(['get', 'pods', '-o', 'json']))['items'])
+            current_amf = [p for p in fresh if p.get('metadata', {}).get('uid') == amf['metadata']['uid']][0]
+            if (identity(current_amf, 'amf') != amf_id
+                    or direct and _ran_pod_ip(current_amf) != _ran_pod_ip(amf)):
                 raise EvidenceUnavailable('AMF incarnation changed during RAN read')
             for name, item in result.items():
                 if item['available']:
                     old = one_pod('gnb-' + name)
                     current = [p for p in fresh if p.get('metadata', {}).get('uid') == old['metadata']['uid']]
-                    if len(current) != 1 or identity(current[0], 'gnb-' + name) != item['gnbIncarnation']:
+                    if (len(current) != 1 or identity(current[0], 'gnb-' + name) != item['gnbIncarnation']
+                            or direct and _ran_pod_ip(current[0]) != _ran_pod_ip(old)):
                         result[name] = unavailable()
             # Successful rows describe the completed coherent proof, not the
             # beginning of its bounded multi-endpoint collection.  Failure
@@ -389,7 +447,38 @@ cat /proc/net/sctp/assocs | enc; printf '\n'
             return {name: unavailable() for name in SLICES}
 
     def observe(self, generation):
-        return self._observe(generation, release_only=False)
+        return self._shared_observation(generation, release_only=False)
+
+    def _shared_observation(self, generation, *, release_only):
+        """Share only a concurrent identical capture; preserve every source clock."""
+        if type(generation) is not int or generation < 0:
+            raise EvidenceUnavailable('No matching durable generation')
+        deadline = time.monotonic() + 12
+        key = (generation, release_only)
+        with self._observation_lock:
+            flight = self._observation_flights.get(key)
+            leader = flight is None or flight.done()
+            if leader:
+                flight = Future()
+                self._observation_flights[key] = flight
+        if not leader:
+            _, pending = wait((flight,), timeout=max(0., deadline - time.monotonic()))
+            if pending or time.monotonic() >= deadline:
+                raise EvidenceUnavailable('Native evidence observation wait exceeded deadline')
+            # A caller's cancellation/timeout never cancels another reader.
+            return deepcopy(flight.result())
+        try:
+            result = self._observe(generation, release_only=release_only)
+            own_result = deepcopy(result)
+            flight.set_result(result)
+            return own_result
+        except BaseException as error:
+            flight.set_exception(error)
+            raise
+        finally:
+            with self._observation_lock:
+                if self._observation_flights.get(key) is flight:
+                    del self._observation_flights[key]
 
     def _nas_states(self, pods, generation, cancel, deadline):
         """All owned NAS nodes, including those without SMF; unknown is not health."""
@@ -449,7 +538,47 @@ cat /proc/net/sctp/assocs | enc; printf '\n'
         Keep OAM, kernel residuals and generation/Pod UID fencing unchanged;
         mark traffic unavailable so this snapshot cannot prove establishment.
         """
-        return self._observe(generation, release_only=True)
+        return self._shared_observation(generation, release_only=True)
+
+    @staticmethod
+    def _probe_inputs(current, pods, native, *, release_only):
+        """Join owned Pods and SMF targets without waiting for kernel dumps."""
+        owned, rows = {}, {}
+        for pod in pods:
+            meta = pod.get('metadata', {})
+            if meta.get('labels', {}).get('cityverse.io/managed-by') != 'onprem-ue-controller':
+                continue
+            supis = json.loads(meta.get('annotations', {}).get('cityverse.io/supis', '[]'))
+            if (not isinstance(supis, list) or not 1 <= len(supis) <= 250
+                    or any(not isinstance(supi, str) or not re.fullmatch(r'imsi-[0-9]{15}', supi) for supi in supis)):
+                raise EvidenceUnavailable('Owned UE Pod has malformed SUPI allocation')
+            for supi in supis:
+                if supi in owned:
+                    raise EvidenceUnavailable('A SUPI is owned by multiple UE Pods')
+                owned[supi] = pod
+        for item in native['ues']:
+            row = deepcopy(item)
+            supi = row['supi']
+            if supi not in rows:
+                rows[supi] = row
+                continue
+            previous = rows[supi]
+            if (not release_only or previous.get('amf', {}).get('registered') is row.get('amf', {}).get('registered')
+                    or {previous.get('amf', {}).get('registered'), row.get('amf', {}).get('registered')} != {True, False}):
+                raise EvidenceUnavailable('Duplicate native OAM identity')
+            active, residual = (previous, row) if previous['amf']['registered'] else (row, previous)
+            rows[supi] = {**active, 'smf': residual.get('smf', active.get('smf', {}))}
+        batches = defaultdict(list)
+        allocated = {item['supi']: item['slice'] for item in current['allocation']}
+        for supi in set(rows) | set(owned):
+            row = rows.setdefault(supi, {'supi': supi})
+            pod = owned.get(supi)
+            row['generation'] = int(pod['metadata']['labels']['cityverse.io/generation']) if pod else -1
+            smf = row.get('smf', {})
+            if pod and smf.get('established') is True and supi in allocated:
+                batches[pod['metadata']['name']].append(
+                    {'supi': supi, 'smf': deepcopy(smf), 'endpoint': ENDPOINTS[allocated[supi]]})
+        return owned, rows, batches
 
     def _observe(self, generation, *, release_only):
         current = self.store.current()
@@ -462,56 +591,82 @@ cat /proc/net/sctp/assocs | enc; printf '\n'
         deadline = snapshot_started + 12
         started = timestamp()
         phase = "native_sources"
+        observation_id = uuid.uuid4().hex[:12]
+        source_lock = Lock()
+        source_timings = {name: {"state": "pending"} for name in (
+            "kubernetes_pods", "native_oam", "subscriber_pool",
+            "gnb_ngap", "ue_nas", "ue_tun_probes", "generation_uid_recheck",
+            *(f"native_upf_{name}" for name in SLICES))}
+        if release_only:
+            for name in ("subscriber_pool", "gnb_ngap", "ue_nas", "ue_tun_probes"):
+                source_timings[name] = {"state": "skipped"}
+        failure_type = None
+
+        def timed_source(name, function, *args, **kwargs):
+            source_started = time.monotonic()
+            with source_lock:
+                source_timings[name] = {"state": "running"}
+            try:
+                value = function(*args, **kwargs)
+            except Exception as error:
+                with source_lock:
+                    source_timings[name] = {"state": "failed",
+                        "elapsedMs": round((time.monotonic() - source_started) * 1000),
+                        "errorType": _timing_error_type(error)}
+                raise
+            with source_lock:
+                source_timings[name] = {"state": "complete",
+                    "elapsedMs": round((time.monotonic() - source_started) * 1000)}
+            return value
+
         try:
             with ThreadPoolExecutor(max_workers=8) as executor:
-                native_future = executor.submit(self.native.collect, cancel=cancel, deadline=deadline)
-                subscriber_future = None if release_only else executor.submit(self.subscribers.collect)
-                upf_futures = {name: executor.submit(self._upf, name) for name in SLICES}
-                pod_future = executor.submit(self.driver.kubectl, "get", "pods", "-o", "json")
+                native_future = executor.submit(timed_source, "native_oam", self.native.collect,
+                                                cancel=cancel, deadline=deadline)
+                subscriber_future = None if release_only else executor.submit(
+                    timed_source, "subscriber_pool", self.subscribers.collect)
+                upf_futures = {name: executor.submit(timed_source, f"native_upf_{name}", self._upf, name)
+                               for name in SLICES}
+                pod_future = executor.submit(timed_source, "kubernetes_pods", self._pod_list,
+                                             deadline=deadline)
                 phase = "kubernetes_pods"
                 pods = pod_future.result()["items"]
                 phase = "native_oam"
                 native = native_future.result()
                 phase = "subscriber_pool"
                 subscribers = subscriber_future.result() if subscriber_future else {}
+                phase = 'pod_ownership'
+                owned, rows, batches = self._probe_inputs(current, pods, native, release_only=release_only)
+                pod_by_name = {pod['metadata']['name']: pod for pod in owned.values()}
+                # Probe inputs depend on Pod ownership and SMF, not UPF dumps.
+                # Start these independent reads on the same capture deadline;
+                # publish only after their complete cross-source join below.
+                gnb_future = None if release_only else executor.submit(
+                    timed_source, 'gnb_ngap', self._gnb, pods)
+                nas_future = None if release_only else executor.submit(
+                    timed_source, 'ue_nas', self._nas_states, list(pod_by_name.values()), generation, cancel, deadline)
+                probe_future = None if release_only else executor.submit(
+                    timed_source, 'ue_tun_probes', self.prober.probe_many,
+                    [(pod_by_name[name], group) for name, group in batches.items()], cancel=cancel, deadline=deadline)
                 dumps = {}
-                for name, future in upf_futures.items():
-                    phase = f"native_upf_{name}"
-                    dumps[name] = future.result()
+                try:
+                    for name, future in upf_futures.items():
+                        phase = f"native_upf_{name}"
+                        dumps[name] = future.result()
+                    phase = 'ue_tun_probes'
+                    probed = probe_future.result() if probe_future else []
+                    nas_states = nas_future.result() if nas_future else {}
+                    phase = 'gnb_ngap'
+                    gnb = gnb_future.result() if gnb_future else {}
+                except Exception:
+                    cancel.set()
+                    raise
             if time.monotonic() >= deadline:
                 raise EvidenceUnavailable("Native source snapshot exceeded freshness deadline")
-            owned = {}
-            phase = "pod_ownership"
-            for pod in pods:
-                meta = pod.get("metadata", {})
-                if meta.get("labels", {}).get("cityverse.io/managed-by") != "onprem-ue-controller":
-                    continue
-                pod_supis = json.loads(meta.get("annotations", {}).get("cityverse.io/supis", "[]"))
-                if not isinstance(pod_supis, list) or not 1 <= len(pod_supis) <= 250 or any(not isinstance(supi, str) or not re.fullmatch(r"imsi-[0-9]{15}", supi) for supi in pod_supis):
-                    raise EvidenceUnavailable("Owned UE Pod has malformed SUPI allocation")
-                for supi in pod_supis:
-                    if supi in owned:
-                        raise EvidenceUnavailable("A SUPI is owned by multiple UE Pods")
-                    owned[supi] = pod
-            rows = {}
-            for item in native["ues"]:
-                row = dict(item); supi = row["supi"]
-                if supi not in rows:
-                    rows[supi] = row
-                    continue
-                previous = rows[supi]
-                # During release, AMF may retain a registered UE context with
-                # PduSessions:null while the durable SMF reference remains an
-                # independent release obligation.  Preserve both facts in one
-                # row; null never means the AMF context is absent.
-                if (not release_only or previous.get("amf", {}).get("registered") is row.get("amf", {}).get("registered")
-                        or {previous.get("amf", {}).get("registered"), row.get("amf", {}).get("registered")} != {True, False}):
-                    raise EvidenceUnavailable("Duplicate native OAM identity")
-                active, residual_row = (previous, row) if previous["amf"]["registered"] else (row, previous)
-                rows[supi] = {**active, "smf": residual_row.get("smf", active.get("smf", {}))}
             phase = "source_join"
-            if not release_only and len(rows) != len(native["ues"]):
-                raise EvidenceUnavailable("Duplicate native OAM identity")
+            # _probe_inputs already rejects duplicate native SUPIs. Its rows
+            # also include owned UEs not yet present in OAM; those must remain
+            # observable as pending rather than invalidate the entire snapshot.
             sessions = {}
             residual = []
             for name, dump in dumps.items():
@@ -521,8 +676,6 @@ cat /proc/net/sctp/assocs | enc; printf '\n'
                         raise EvidenceUnavailable("Duplicate or incorrectly attributed UPF PDU IP")
                     sessions[ip] = session
                 residual.extend(dump["residuals"])
-            batches = defaultdict(list)
-            allocated = {item["supi"]: item["slice"] for item in current["allocation"]}
             matched_ips = set()
             for supi in set(rows) | set(owned):
                 row = rows.setdefault(supi, {"supi": supi})
@@ -534,20 +687,6 @@ cat /proc/net/sctp/assocs | enc; printf '\n'
                     matched_ips.add(smf["ip"])
                     row["upf"] = {**upf, "sessionId": smf["sessionId"]}
                     smf["upf"] = upf["upf"]
-                if pod and smf.get("established") is True and supi in allocated:
-                    batches[pod["metadata"]["name"]].append({"supi": supi, "smf": smf, "endpoint": ENDPOINTS[allocated[supi]]})
-            pod_by_name = {pod["metadata"]["name"]: pod for pod in owned.values()}
-            phase = "ue_tun_probes"
-            with ThreadPoolExecutor(max_workers=2) as executor:
-                # RAN peer readback is independent of the joined UE probe
-                # requests. Share the unchanged capture deadline instead of
-                # consuming it serially before the TUN probes can start.
-                gnb_future = None if release_only else executor.submit(self._gnb, pods)
-                nas_future = None if release_only else executor.submit(self._nas_states, list(pod_by_name.values()), generation, cancel, deadline)
-                probed = [] if release_only else self.prober.probe_many([(pod_by_name[name], group) for name, group in batches.items()], cancel=cancel, deadline=deadline)
-                nas_states = nas_future.result() if nas_future else {}
-                phase = "gnb_ngap"
-                gnb = gnb_future.result() if gnb_future else {}
             if not release_only and generation == 0 and not all(item.get("ngapAssociated") is True for item in gnb.values()):
                 raise EvidenceUnavailable("Native bootstrap awaits all four gNB NGAP associations")
             for probe in probed:
@@ -562,7 +701,8 @@ cat /proc/net/sctp/assocs | enc; printf '\n'
                 rows[key] = {"supi": key, "generation": -1, "upf": state}
             latest = self.store.current()
             phase = "generation_uid_recheck"
-            current_pods = self.driver.kubectl("get", "pods", "-l", LABEL, "-o", "json")["items"]
+            current_pods = timed_source("generation_uid_recheck", self._pod_list,
+                                        deadline=deadline, managed=True)["items"]
             current_uids = {pod["metadata"]["name"]: pod["metadata"]["uid"] for pod in current_pods}
             original_uids = {pod["metadata"]["name"]: pod["metadata"]["uid"] for pod in pods if pod.get("metadata", {}).get("labels", {}).get("cityverse.io/managed-by") == "onprem-ue-controller"}
             latest_generation = latest["generation"] if latest else 0
@@ -583,9 +723,27 @@ cat /proc/net/sctp/assocs | enc; printf '\n'
                     "sources": sources, "ues": list(rows.values()), "gnb": gnb, "subscriberPool": subscribers}
         except Exception as exc:
             cancel.set()
+            failure_type = _timing_error_type(exc)
             # Only a fixed phase and exception class cross the API boundary;
             # raw database/HTTP errors can contain credentials or private URLs.
             raise EvidenceUnavailable(f"Native evidence unavailable: phase={phase}; errorType={type(exc).__name__}") from None
+        finally:
+            try:
+                finished = time.monotonic()
+                elapsed_ms = round((finished - snapshot_started) * 1000)
+                if failure_type is not None or elapsed_ms >= 500:
+                    with source_lock:
+                        sources = {name: dict(value) for name, value in source_timings.items()}
+                    row = {"wallTimeUnixMs": round(time.time() * 1000),
+                           "observationId": observation_id, "phase": phase,
+                           "outcome": "failed" if failure_type is not None else "complete",
+                           "elapsedMs": elapsed_ms,
+                           "deadlineRemainingMs": round((deadline - finished) * 1000),
+                           "sourceMs": sources,
+                           "errorType": failure_type}
+                    logger.warning("native_observation_timing %s", json.dumps(row, sort_keys=True))
+            except Exception:
+                pass  # Diagnostic logging must never alter native evidence semantics.
 
 
 def authoritative_inventory_options(environ, smf_url):

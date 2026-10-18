@@ -11,13 +11,14 @@ import subprocess
 import time
 
 from backend.onprem.runtime.ue import EvidenceUnavailable, timestamp
+from backend.onprem.evidence.free_ran_read_transport import ping_command
 
 PDU_COMPLETE = re.compile(r"\bUE ([0-9]{15}) PDU session establishment complete\b")
 
 
 class FreeRanTunProber:
-    def __init__(self, driver, runner=subprocess.run):
-        self.driver, self.runner = driver, runner
+    def __init__(self, driver, runner=subprocess.run, *, read_transport=None):
+        self.driver, self.runner, self.read_transport = driver, runner, read_transport
 
     def _run(self, *args, timeout=12):
         result = self.runner(["kubectl", "--context", self.driver.context,
@@ -56,12 +57,15 @@ class FreeRanTunProber:
         if cancel.is_set() or time.monotonic() >= deadline:
             raise EvidenceUnavailable("Free-RAN UE probe cancelled")
         started = time.time()
-        logs = self._run("logs", name, "-c", "ue", timeout=min(30, max(1, deadline - time.monotonic())))
+        budget = min(30, max(1, deadline - time.monotonic()))
+        logs = (self.read_transport.execute('logs', pod, timeout=budget) if self.read_transport else
+                self._run("logs", name, "-c", "ue", timeout=budget))
         completed = ["imsi-" + value for value in PDU_COMPLETE.findall(logs)]
         if any(completed.count(supi) != 1 for supi in requested):
             raise EvidenceUnavailable("Per-SUPI UE PDU completion log missing or duplicated")
-        raw = self._run("exec", name, "-c", "ue", "--", "ip", "-j", "addr", "show",
-                        timeout=min(12, max(1, deadline - time.monotonic())))
+        budget = min(12, max(1, deadline - time.monotonic()))
+        raw = (self.read_transport.execute('addresses', pod, timeout=budget) if self.read_transport else
+               self._run("exec", name, "-c", "ue", "--", "ip", "-j", "addr", "show", timeout=budget))
         try:
             addresses = json.loads(raw)
         except (TypeError, ValueError):
@@ -89,16 +93,10 @@ class FreeRanTunProber:
             if len(matches) != 1:
                 raise EvidenceUnavailable("Free-RAN UE TUN/IP does not match owned SUPI and native SMF")
             bindings[supi] = (interface, smf, endpoint)
-        script = ["set -eu"]
-        for index, (supi, (interface, _smf, endpoint)) in enumerate(bindings.items()):
-            script.append(f"(if ping -n -I {shlex.quote(interface)} -c 1 -W 2 {shlex.quote(endpoint)} >/dev/null 2>&1; "
-                          f"then code=0; else code=1; fi; printf '%s\\t%s\\t%s\\n' "
-                          f"{shlex.quote(supi)} {shlex.quote(interface)} \"$code\") &")
-            if (index + 1) % fanout == 0:
-                script.append("wait")
-        script.append("wait")
-        output = self._run("exec", name, "-c", "ue", "--", "sh", "-c", "\n".join(script),
-                           timeout=min(12, max(1, deadline - time.monotonic())))
+        budget = min(12, max(1, deadline - time.monotonic()))
+        output = (self.read_transport.execute('ping', pod, bindings=bindings, fanout=fanout, timeout=budget)
+                  if self.read_transport else self._run("exec", name, "-c", "ue", "--",
+                                                       *ping_command(bindings, fanout), timeout=budget))
         outcomes = {}
         for line in output.splitlines():
             fields = line.split("\t")
@@ -108,7 +106,9 @@ class FreeRanTunProber:
             outcomes[fields[0]] = fields[2] == "0"
         if set(outcomes) != requested or cancel.is_set() or time.monotonic() >= deadline:
             raise EvidenceUnavailable("Free-RAN UE ping readback incomplete or expired")
-        after = self.driver.kubectl("get", "pod", name, "-o", "json")
+        read_pod = getattr(self.driver, 'read_pod', None)
+        after = (read_pod(name) if callable(read_pod) else
+                 self.driver.kubectl("get", "pod", name, "-o", "json"))
         if (after.get("metadata", {}).get("uid") != uid
                 or after.get("metadata", {}).get("annotations", {}).get("cityverse.io/supis")
                    != meta.get("annotations", {}).get("cityverse.io/supis")

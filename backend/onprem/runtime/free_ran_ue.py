@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import os
 import re
 import subprocess
 from threading import Lock
@@ -102,6 +103,9 @@ class FreeRanKubeadmDriver(KubeadmDriver):
 
     def __init__(self, *args, image: str = UE_IMAGE, init_image: str = INIT_IMAGE, **kwargs):
         super().__init__(*args, image=image, init_image=init_image, **kwargs)
+        self.ran_evidence_transport = os.environ.get('CITYVERSE_ONPREM_RAN_EVIDENCE_TRANSPORT', 'kubectl')
+        if self.ran_evidence_transport not in {'kubectl', 'pod-http'}:
+            raise ValueError('Unsupported trusted RAN evidence transport')
 
     def pod_manifest(self, generation: int, index: int, shard: dict):
         manifest = pod_manifest(generation, index, shard, self.namespace,
@@ -155,7 +159,7 @@ class FreeRanKubeadmDriver(KubeadmDriver):
 
         try:
             try:
-                pods = self.kubectl("get", "pods", "-o", "json").get("items", [])
+                pods = self.read_pods().get("items", [])
             except (EvidenceUnavailable, subprocess.TimeoutExpired, OSError,
                     KeyError, TypeError, ValueError, json.JSONDecodeError, AttributeError) as error:
                 record_failure("all", "podGet", error, "pod_query_failed")
@@ -171,17 +175,27 @@ class FreeRanKubeadmDriver(KubeadmDriver):
                     phase, reason_code = "fence", "pod_uid_fence_unavailable"
                     self._check_gnb_identity(name, identity)
                     phase, reason_code = "infoExec", "info_exec_unavailable"
-                    script = ("import json,urllib.request;"
-                              "print(json.dumps(json.load(urllib.request.urlopen("
-                              "'http://127.0.0.1:40104/api/gnb/info',timeout=5))))")
-                    result = self.runner(["kubectl", "--context", self.context, "--namespace", self.namespace,
-                                          "exec", identity["pod"], "-c", "gnb-evidence", "--",
-                                          "python", "-c", script],
-                                          text=True, capture_output=True, timeout=exec_timeout, check=False)
-                    if result.returncode or len(result.stdout.encode()) > 1024 * 1024:
-                        raise EvidenceUnavailable("Free-RAN gNB context API unavailable")
+                    if self.ran_evidence_transport == 'pod-http':
+                        from backend.onprem.evidence.ran_http import RanEvidenceClient
+                        envelope = json.loads(RanEvidenceClient().read(matches[0], time.monotonic() + exec_timeout))
+                        if (envelope.get('schemaVersion') != 'cityverse.ran-evidence/v1'
+                                or envelope.get('role') != 'gnb'
+                                or not -1 <= time.time() - seconds(envelope.get('observedAt')) <= 15):
+                            raise EvidenceUnavailable('Free-RAN gNB evidence unavailable or stale')
+                        info_body = envelope['info']
+                    else:
+                        script = ("import json,urllib.request;"
+                                  "print(json.dumps(json.load(urllib.request.urlopen("
+                                  "'http://127.0.0.1:40104/api/gnb/info',timeout=5))))")
+                        result = self.runner(["kubectl", "--context", self.context, "--namespace", self.namespace,
+                                              "exec", identity["pod"], "-c", "gnb-evidence", "--",
+                                              "python", "-c", script],
+                                              text=True, capture_output=True, timeout=exec_timeout, check=False)
+                        if result.returncode or len(result.stdout.encode()) > 1024 * 1024:
+                            raise EvidenceUnavailable("Free-RAN gNB context API unavailable")
+                        info_body = json.loads(result.stdout)
                     phase, reason_code = "schema", "info_schema_invalid"
-                    info = json.loads(result.stdout)["gnbInfo"]
+                    info = info_body["gnbInfo"]
                     if (info.get("gnbName") != "cv-fru-" + name
                             or info.get("plmnId") != "20893"
                             or info.get("snssai") != {"sst": str(SLICES[name]["sst"]), "sd": SLICES[name]["sd"]}

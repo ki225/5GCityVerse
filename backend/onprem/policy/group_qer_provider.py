@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from backend.onprem.policy.group_qer import GroupQerAdapter, GroupQerBlocked, _ambr_qer
-from backend.onprem.scenarios.rounds import SCENARIO_SLICES as EVENT_SLICES
+from backend.onprem.scenarios.contracts import SCENARIO_SLICES as EVENT_SLICES
 from backend.onprem.runtime.ue import SLICES, seconds
 
 
@@ -88,6 +88,7 @@ class OnpremGroupQerProvider:
         self._journal_path = None
         self._profiles = None
         self._grants = {}
+        self._fixture_batches = {}
         self._round_reader = None
 
     def _service(self):
@@ -161,6 +162,7 @@ class OnpremGroupQerProvider:
 
     def begin(self, record, round_reader, profiles):
         """Authorize only a durable exact-cohort action with live commissioning."""
+        self._reject_normal_write(record.get("snapshot") if isinstance(record, dict) else None)
         if (self._profiles is None or round_reader is not self._round_reader or profiles != self._profiles
                 or record.get("state") != "intent"
                 or record.get("profileId") not in self._profiles
@@ -170,6 +172,7 @@ class OnpremGroupQerProvider:
 
     def begin_restore(self, record, round_reader):
         """Revoked commissioning cannot prevent restoration of a durable owner."""
+        self._reject_normal_write(record.get("snapshot") if isinstance(record, dict) else None)
         if (round_reader is not self._round_reader or record.get("state") != "rollback"
                 or record.get("profileId") not in (self._profiles or {})):
             raise GroupQerBlocked("No durable QER restoration authority")
@@ -177,6 +180,17 @@ class OnpremGroupQerProvider:
 
     def end(self, authority):
         self._grants.pop(authority, None)
+
+    def _reject_normal_write(self, snapshot):
+        if self._journal_path is None:
+            return
+        from backend.onprem.validation.normal import normal_claim_for_snapshot
+        try:
+            claim = normal_claim_for_snapshot(self._journal_path, snapshot)
+        except Exception as exc:
+            raise GroupQerBlocked("Scenario fixture write authority unavailable") from exc
+        if claim is not None:
+            raise GroupQerBlocked("Normal validation track forbids QER writes")
 
     def _token(self):
         secret = self.driver.kubectl("get", "secret", self.secret_name, "-o", "json")
@@ -268,8 +282,10 @@ class OnpremGroupQerProvider:
 
     def request(self, supi, uplink_kbps, downlink_kbps, *, authority=None, phase=None):
         """Single SUPI selector. Response body is sanitized at the adapter boundary."""
+        current_snapshot = self._round_reader() if self._round_reader is not None else None
+        self._reject_normal_write(current_snapshot)
         grant = self._grants.get(authority)
-        current = self._fence(grant["roundReader"]()) if isinstance(grant, dict) else None
+        current = self._fence(current_snapshot) if isinstance(grant, dict) else None
         owned = (self._owner_fence(current) == self._owner_fence(grant["fence"])
                  if isinstance(grant, dict) and grant.get("mode") == "restore"
                  else current == grant["fence"] if isinstance(grant, dict) else False)
@@ -305,10 +321,194 @@ class OnpremGroupQerProvider:
             parsed = {}
         return status, parsed if isinstance(parsed, dict) else {}
 
+    def begin_fixture_batch(self, journal_path, snapshot, *, expected_config_sha256,
+                            expected_quarantine_registry, phase="fixture_install"):
+        """Commission fixed SMF once for a separate, non-model fixture batch."""
+        from backend.onprem.validation.constrained import ConstrainedFixtureBlocked, constrained_claim_for_snapshot, read_constrained_receipt
+        if self._round_reader is None or self._profiles is None:
+            raise GroupQerBlocked("Fixture provider has no trusted round source")
+        current = self._round_reader()
+        self._reject_normal_write(current)
+        if current != snapshot or self.capability(current, tuple(self._profiles)) is None:
+            raise GroupQerBlocked("Fixture SMF or owner commissioning is unavailable")
+        try:
+            claim = constrained_claim_for_snapshot(
+                journal_path, current, expected_quarantine_registry=expected_quarantine_registry)
+            record = read_constrained_receipt(journal_path, current["requestId"])
+        except ConstrainedFixtureBlocked as exc:
+            raise GroupQerBlocked("Fixture batch source is unavailable") from exc
+        expected_state = {"fixture_install": "active", "fixture_restore": "inner_restored"}.get(phase)
+        if (expected_state is None or record["state"] != expected_state
+                or record["writePossible"] is not True
+                or claim["configSha256"] != expected_config_sha256):
+            raise GroupQerBlocked("Fixture batch is not active")
+        token = self._token()
+        authority = secrets.token_urlsafe(32)
+        restore_pin = None
+        if phase == "fixture_restore":
+            from backend.onprem.validation.restore import create_restore_pin
+            restore_pin = create_restore_pin(
+                journal_path, current,
+                expected_quarantine_registry=expected_quarantine_registry)
+        self._fixture_batches[authority] = {
+            "journalPath": str(journal_path), "requestId": claim["requestId"],
+            "guardId": record["guardId"], "roundId": claim["roundId"],
+            "generation": claim["generation"], "fleetLeaseDigest": claim["fleetLeaseDigest"],
+            "cohortSha256": claim["cohortSha256"], "configSha256": expected_config_sha256,
+            "registry": str(expected_quarantine_registry), "token": token,
+            "phase": phase, "restorePin": restore_pin}
+        return authority
+
+    def end_fixture_batch(self, authority):
+        self._fixture_batches.pop(authority, None)
+
+    def begin_fixture_restore_intent(self, journal_path, snapshot, supi, *,
+                                     batch_authority, expected_quarantine_registry):
+        """Reserve one original-rate intent under a deep-verified batch pin."""
+        from backend.onprem.validation.restore import begin_fixture_restore_intent
+        batch = self._fixture_batches.get(batch_authority)
+        if (type(batch) is not dict or batch.get("phase") != "fixture_restore"
+                or batch.get("journalPath") != str(journal_path)
+                or batch.get("registry") != str(expected_quarantine_registry)
+                or batch.get("requestId") != snapshot.get("requestId")
+                or not callable(self._round_reader)
+                or self._round_reader() != snapshot):
+            raise GroupQerBlocked("Original-rate batch source changed")
+        return begin_fixture_restore_intent(
+            journal_path, snapshot, supi,
+            expected_quarantine_registry=expected_quarantine_registry,
+            _pin=batch["restorePin"])
+
+    def request_fixture_install(self, journal_path, snapshot, intent_id, *,
+                                batch_authority, expected_config_sha256,
+                                expected_quarantine_registry):
+        """Send one controlled fixture POST under a distinct durable authority.
+
+        This path never creates a model grant or adds 50 kbps to model profiles.
+        A committed dispatch intent is consumed even if HTTP never returns.
+        """
+        from backend.onprem.validation.constrained import ConstrainedFixtureBlocked, finish_fixture_install_attempt, reserve_fixture_install_dispatch
+        batch = self._fixture_batches.get(batch_authority)
+        if (not isinstance(snapshot, dict) or not isinstance(batch, dict) or self._round_reader is None
+                or not callable(self._round_reader)
+                or batch["journalPath"] != str(journal_path)
+                or batch["requestId"] != snapshot.get("requestId")
+                or batch["configSha256"] != expected_config_sha256
+                or batch["registry"] != str(expected_quarantine_registry)
+                or batch["phase"] != "fixture_install"):
+            raise GroupQerBlocked("Fixture provider has no trusted round source")
+        current = self._round_reader()
+        self._reject_normal_write(current)
+        if current != snapshot:
+            raise GroupQerBlocked("Fixture owner changed before dispatch")
+        from backend.onprem.validation import normal as fixture_common
+        if (batch["roundId"] != snapshot.get("roundId")
+                or batch["generation"] != snapshot.get("generation")
+                or batch["fleetLeaseDigest"] != fixture_common._digest(snapshot.get("fleetLease"))
+                or batch["cohortSha256"] != fixture_common.cohort_digest(snapshot.get("perUe"))):
+            raise GroupQerBlocked("Fixture batch owner changed")
+        token = batch["token"]
+        try:
+            dispatched = reserve_fixture_install_dispatch(
+                journal_path, snapshot, intent_id, fresh_snapshot_reader=self._round_reader,
+                expected_config_sha256=expected_config_sha256,
+                expected_quarantine_registry=expected_quarantine_registry)
+        except ConstrainedFixtureBlocked as exc:
+            raise GroupQerBlocked("Exact fixture dispatch authority is unavailable") from exc
+        rates, supi = dispatched["rates"], dispatched["supi"]
+        if self._round_reader() != snapshot:
+            try:
+                finish_fixture_install_attempt(journal_path, snapshot, intent_id, None, None)
+            except ConstrainedFixtureBlocked:
+                pass
+            raise GroupQerBlocked("Fixture owner changed after dispatch; no resend")
+        body = {"supi": supi, "uplinkMbrKbps": rates["ul"],
+                "downlinkMbrKbps": rates["dl"]}
+        req = Request(self.smf_url + QER_PATH, data=json.dumps(body).encode(), method="POST",
+                      headers={"Content-Type": "application/json",
+                               "X-SMF-QER-Actuator-Token": token})
+        status, parsed = None, None
+        try:
+            with self.opener.open(req, timeout=self.timeout) as response:
+                status, raw = response.status, response.read(65537)
+            if len(raw) <= 65536:
+                decoded = json.loads(raw)
+                parsed = decoded if type(decoded) is dict else None
+        except HTTPError as error:
+            status = error.code
+        except Exception:
+            pass
+        try:
+            return finish_fixture_install_attempt(journal_path, snapshot, intent_id,
+                                                  status, parsed)
+        except ConstrainedFixtureBlocked as exc:
+            raise GroupQerBlocked("Fixture SMF outcome is not accepted; no resend") from exc
+
+    def request_fixture_restore(self, journal_path, snapshot, intent_id, *,
+                                batch_authority, expected_config_sha256,
+                                expected_quarantine_registry):
+        """Send one exact original-rate POST after its durable restore dispatch."""
+        from backend.onprem.validation.restore import reserve_fixture_restore_dispatch, finish_fixture_restore_attempt
+        from backend.onprem.validation.constrained import ConstrainedFixtureBlocked
+        from backend.onprem.validation import normal as fixture_common
+        batch = self._fixture_batches.get(batch_authority)
+        if (type(snapshot) is not dict or type(batch) is not dict
+                or batch.get("phase") != "fixture_restore"
+                or batch.get("journalPath") != str(journal_path)
+                or batch.get("requestId") != snapshot.get("requestId")
+                or batch.get("configSha256") != expected_config_sha256
+                or batch.get("registry") != str(expected_quarantine_registry)
+                or not callable(self._round_reader)):
+            raise GroupQerBlocked("Original-rate batch authority is unavailable")
+        current = self._round_reader()
+        self._reject_normal_write(current)
+        if (current != snapshot or batch["roundId"] != snapshot.get("roundId")
+                or batch["generation"] != snapshot.get("generation")
+                or batch["fleetLeaseDigest"] != fixture_common._digest(snapshot.get("fleetLease"))
+                or batch["cohortSha256"] != fixture_common.cohort_digest(snapshot.get("perUe"))):
+            raise GroupQerBlocked("Original-rate owner changed before dispatch")
+        try:
+            dispatched = reserve_fixture_restore_dispatch(
+                journal_path, snapshot, intent_id, fresh_snapshot_reader=self._round_reader,
+                expected_quarantine_registry=expected_quarantine_registry,
+                _pin=batch["restorePin"])
+        except ConstrainedFixtureBlocked as exc:
+            raise GroupQerBlocked("Exact original-rate dispatch is unavailable") from exc
+        if self._round_reader() != snapshot:
+            try:
+                finish_fixture_restore_attempt(journal_path, snapshot, intent_id, None, None)
+            except ConstrainedFixtureBlocked:
+                pass
+            raise GroupQerBlocked("Original-rate owner changed after dispatch; no resend")
+        rates, supi = dispatched["rates"], dispatched["supi"]
+        body = {"supi": supi, "uplinkMbrKbps": rates["ul"],
+                "downlinkMbrKbps": rates["dl"]}
+        req = Request(self.smf_url + QER_PATH, data=json.dumps(body).encode(), method="POST",
+                      headers={"Content-Type": "application/json",
+                               "X-SMF-QER-Actuator-Token": batch["token"]})
+        status, parsed = None, None
+        try:
+            with self.opener.open(req, timeout=self.timeout) as response:
+                status, raw = response.status, response.read(65537)
+            if len(raw) <= 65536:
+                decoded = json.loads(raw)
+                parsed = decoded if type(decoded) is dict else None
+        except HTTPError as error:
+            status = error.code
+        except Exception:
+            pass
+        try:
+            return finish_fixture_restore_attempt(journal_path, snapshot, intent_id,
+                                                  status, parsed)
+        except ConstrainedFixtureBlocked as exc:
+            raise GroupQerBlocked("Original-rate SMF outcome is unknown; no resend") from exc
+
     native_receipt_context = True
 
-    def native(self, snapshot, *, action_id=None, phase=None):
+    def native(self, snapshot, *, action_id=None, phase=None, _fixture_raw_sink=None):
         """Join current round identities to independent UPF kernel QER/PDR state."""
+        if _fixture_raw_sink is not None and (type(_fixture_raw_sink) is not dict or _fixture_raw_sink):
+            raise GroupQerBlocked("Fixture raw capture must be empty")
         if (action_id is None) != (phase is None) or (action_id is not None and
                 (not isinstance(action_id, str) or not action_id or
                  phase not in {"baseline", "pre_apply", "installed", "pre_restore", "restored"})):
@@ -390,6 +590,8 @@ class OnpremGroupQerProvider:
         observed = datetime.fromtimestamp(min(stamps), timezone.utc).isoformat()
         proof = {"source": "native-upf-qer", "observedAt": observed, "sessions": joined}
         self._record_native(snapshot, proof, action_id=action_id, phase=phase)
+        if _fixture_raw_sink is not None:
+            _fixture_raw_sink.update(dumps)
         return proof
 
     def _record_native(self, snapshot, proof, *, action_id=None, phase=None):
