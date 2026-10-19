@@ -32,8 +32,11 @@ def validate_round(body):
     Public admission must use validate_scenario_request before this validator.
     Historical 0/500-UE journals remain readable and recoverable.
     """
-    if not isinstance(body, dict) or set(body) != {"requestId", "baselineUes", "events", "strategy"}:
+    required = {"requestId", "baselineUes", "events", "strategy"}
+    if not isinstance(body, dict) or not required <= set(body) or set(body) - required - {"trafficMode", "serviceRequirements"}:
         raise ValueError("Provide requestId, baselineUes, events and strategy")
+    if "trafficMode" in body and body["trafficMode"] not in ("functional", "qos"):
+        raise ValueError("trafficMode must be functional or qos")
     request_id = body["requestId"]
     if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 128:
         raise ValueError("requestId must be a nonempty string of at most 128 characters")
@@ -45,8 +48,13 @@ def validate_round(body):
         raise ValueError("UE counts must be integers from 0 to 500")
     if sum(values) > 500:
         raise ValueError("Baseline plus all event UE counts must not exceed 500")
+    if body.get("trafficMode") == "qos" and not 1 <= sum(values) <= MAX_ROUND_UES:
+        raise ValueError("QoS experiments require 1 to 100 traffic UEs")
     if body["strategy"] not in ("none", "static", "ai"):
         raise ValueError("strategy must be none, static or ai")
+    if "serviceRequirements" in body:
+        from backend.onprem.scenarios.service_requirements import ServiceRequirementCompiler
+        ServiceRequirementCompiler.compile(body["serviceRequirements"], body, traffic_mode=body.get("trafficMode"))
     return deepcopy(body)
 
 def validate_scenario_request(body):
@@ -54,9 +62,11 @@ def validate_scenario_request(body):
     # Validate types/shape before adding; bool and numeric strings are invalid.
     try:
         valid = validate_round(body)
+    except ScenarioRequestError:
+        raise
     except ValueError as exc:
         # Counts above the historical envelope still have the public limit code.
-        if (isinstance(body, dict) and set(body) == {"requestId", "baselineUes", "events", "strategy"}
+        if (isinstance(body, dict) and set(body) - {"trafficMode", "serviceRequirements"} == {"requestId", "baselineUes", "events", "strategy"}
                 and isinstance(body.get("events"), dict) and set(body["events"]) == set(EVENT_SLICES)):
             values = [body["baselineUes"], *body["events"].values()]
             if all(type(n) is int and n >= 0 for n in values) and sum(values) > MAX_ROUND_UES:

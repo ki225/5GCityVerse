@@ -13,6 +13,44 @@ from backend.onprem.capacity.admission import CalibrationAdmission, CalibrationB
 from backend.onprem.runtime.errors import RoundRuntimeBlocked, NativeWindowFailure, ReleaseProofBlocked
 from backend.onprem.runtime.round_resources import native_window_reason, fresh, action, failure_code, safe_reason, validate_window, RESIDENT_FRESHNESS_ERRORS
 
+class _ShardReservations:
+    """One cohort transaction, retaining the callable single-shard port."""
+    def __init__(self, coordinator, snapshot, stage):
+        self.coordinator, self.snapshot, self.stage = coordinator, snapshot, stage
+        self.journals = []
+
+    def _journal(self, token, bindings, jobs, rates, budget, *, workload, shard_index,
+                 shard_count, detached_reservation=None):
+        journal = action('traffic_window', stage=self.stage, mode='batch', token=token,
+            bindings=bindings, jobs=jobs, offeredBySupi=rates, aggregateKbps=budget,
+            workload=deepcopy(workload), cleanupVerified=False, shardIndex=shard_index,
+            shardCount=shard_count)
+        if detached_reservation is not None:
+            journal.update(executionMode='detached-shard-v1', detachedReservation=deepcopy(detached_reservation))
+        return journal
+
+    def __call__(self, *args, **kwargs):
+        self.coordinator._check_cancel()
+        journal = self._journal(*args, **kwargs)
+        if (journal['shardIndex'] != len(self.journals) or not 2 <= journal['shardCount'] <= 10
+                or any(j['shardCount'] != journal['shardCount'] for j in self.journals)):
+            raise RoundRuntimeBlocked('Batch shard reservation order or count changed')
+        self.coordinator.ledger.reserve_batch_action(self.snapshot['roundId'], self.snapshot['generation'], journal)
+        self.journals.append(journal)
+        return True
+
+    def reserve_many(self, requests):
+        self.coordinator._check_cancel()
+        if self.journals or not isinstance(requests, list) or not 2 <= len(requests) <= 10:
+            raise RoundRuntimeBlocked('Batch cohort reservation changed')
+        journals = [self._journal(**request) for request in requests]
+        if any(j['shardIndex'] != i or j['shardCount'] != len(journals) for i,j in enumerate(journals)):
+            raise RoundRuntimeBlocked('Batch cohort reservation is incomplete')
+        self.coordinator.ledger.reserve_batch_actions(self.snapshot['roundId'], self.snapshot['generation'], journals)
+        self.journals.extend(journals)
+        return True
+
+
 class NativeRoundCoordinator:
     """Serial scenario lifecycle and adaptive AI; UEController owns the process fence.
 
@@ -96,6 +134,8 @@ class NativeRoundCoordinator:
         self._lock = asyncio.Lock()
         self._task = None
         self._cancel = asyncio.Event()
+        from backend.onprem.storage.scenario_queue import ScenarioScheduleRepository
+        self.schedule = ScenarioScheduleRepository(ledger)
 
     def _update(self, **patch):
         current = self.ledger.current()
@@ -214,6 +254,8 @@ class NativeRoundCoordinator:
             replay = self.ledger.replay_request(body)
             if replay is not None:
                 return replay
+            from backend.onprem.traffic.admission import admit_traffic
+            admit_traffic(body)
             current = self.ledger.current()
             # The ledger checks duplicate fingerprints before baseline gating.
             if current.get("requestId") == body["requestId"]:
@@ -312,6 +354,10 @@ class NativeRoundCoordinator:
             if current["roundId"] and current["stage"] != "completed" and (not self._task or self._task.done()):
                 self._task = asyncio.create_task(self._recover())
 
+    def execution_drained(self):
+        """Release publication can precede the final fixture journal closeout."""
+        return self._task is None or self._task.done()
+
     async def wait(self):
         if self._task:
             await asyncio.shield(self._task)
@@ -346,6 +392,7 @@ class NativeRoundCoordinator:
                                     reused=existing is not None,
                                     snapshot_patch={"generation": result["generation"], "stage": "registering"})
                 await self._established()
+                await asyncio.to_thread(self.schedule.patch_lifecycle, round_id, evaluationState='running')
                 if (snapshot.get("strategy") == "ai" and 1 <= snapshot["allocation"]["total"] <= 100
                         and self.adaptive_runtime is not None):
                     from backend.onprem.validation.normal import claim_normal
@@ -353,13 +400,15 @@ class NativeRoundCoordinator:
                     fixture_claim = await asyncio.to_thread(
                         claim_normal, self.adaptive_runtime.journal_path, self.ledger.current(),
                         expected_config_sha256=self.adaptive_runtime.fixture_config_sha256)
-                    controlled_claim = await asyncio.to_thread(
-                        self.adaptive_runtime.claim_constrained, self.ledger.current())
-                    if fixture_claim is not None and controlled_claim is not None:
-                        raise RoundRuntimeBlocked("Conflicting validation tracks")
                     if fixture_claim is not None:
                         self._action(action("scenario_validation_track", accepted=True,
                                             fixtureClaim=fixture_claim))
+                    controlled_claim = await asyncio.to_thread(
+                        self.adaptive_runtime.claim_constrained, self.ledger.current())
+                    if snapshot.get("trafficMode") == "qos" and (fixture_claim is not None or controlled_claim is not None):
+                        raise RoundRuntimeBlocked("QoS experiment conflicts with a diagnostic validation track")
+                    if fixture_claim is not None and controlled_claim is not None:
+                        raise RoundRuntimeBlocked("Conflicting validation tracks")
                     if controlled_claim is not None:
                         if controlled_claim.get("schema") != CONSTRAINED_SCHEMA:
                             raise RoundRuntimeBlocked("Controlled validation track is invalid")
@@ -384,13 +433,26 @@ class NativeRoundCoordinator:
                               "reason": "No UE, traffic worker or AI action started"})
             self._check_cancel()
             if snapshot["allocation"]["total"]:
-                if publication is not None:
+                persistent = (snapshot.get('strategy') == 'ai'
+                              and getattr(self.adaptive_runtime, 'persistent', False))
+                if persistent:
+                    # Keep the native execution stage at measuring_result. The
+                    # separate evaluation lifecycle announces completion;
+                    # results_ready is a terminal publication, not a loop state.
+                    pass
+                elif publication is not None:
                     await asyncio.to_thread(self.ledger.publish_batch_results, publication)
                 else:
                     await asyncio.to_thread(self._update, stage="results_ready", executionOutcome="passed")
                 if (snapshot.get("strategy") == "ai" and 1 <= snapshot["allocation"]["total"] <= 100):
                     await asyncio.to_thread(self._action, action("adaptive_ai_outcomes", outcomes=outcomes,
-                                        accepted=True, cleanupVerified=True))
+                                        accepted=True, cleanupVerified=not persistent))
+                    await asyncio.to_thread(self.schedule.patch_lifecycle, round_id,
+                        evaluationState='completed', cyclesCompleted=min(5, len(outcomes)),
+                        stopReason='cycle_limit_reached')
+                    if persistent:
+                        await self._hold_configuration(round_id)
+                        await asyncio.to_thread(self._update, executionOutcome='passed')
                 await asyncio.sleep(self.result_seconds)
             else:
                 # There is no measurement result or UE generation for zero work.
@@ -406,6 +468,22 @@ class NativeRoundCoordinator:
                     await asyncio.to_thread(complete_normal, self.adaptive_runtime.journal_path, current)
                     await self._release_constrained_fixture(current)
 
+    async def _hold_configuration(self, round_id):
+        """Keep the declared traffic/owned policy running after LLM evaluation.
+
+        Native windows retain their individual bounds and exact cleanup. The
+        scenario has no elapsed-time deadline; cancel/handoff ends this loop.
+        """
+        while not self._cancel.is_set():
+            current = await asyncio.to_thread(self.ledger.current)
+            if current['roundId'] != round_id:
+                raise RoundRuntimeBlocked('Persistent scenario ownership changed')
+            await self._measure('measuring_result')
+            try:
+                await asyncio.wait_for(self._cancel.wait(), timeout=max(.05, self.poll_seconds))
+            except TimeoutError:
+                pass
+
     async def _release_constrained_fixture(self, current):
         from backend.onprem.validation.constrained import SCHEMA as CONSTRAINED_SCHEMA
         from backend.onprem.validation.restore import release_restored_fixture
@@ -414,6 +492,16 @@ class NativeRoundCoordinator:
                       and type(item.get("fixtureClaim")) is dict
                       and item["fixtureClaim"].get("schema") == CONSTRAINED_SCHEMA]
         if not controlled:
+            runtime=self.adaptive_runtime
+            from backend.onprem.validation.constrained import fixture_path, read_constrained_receipt, retire_unclaimed_constrained
+            if runtime is not None and fixture_path(runtime.journal_path).exists():
+                record=await asyncio.to_thread(read_constrained_receipt,runtime.journal_path,current['requestId'])
+                if record is not None and record['state']=='armed':
+                    if not await asyncio.to_thread(self.ledger.released_snapshot_matches,current):
+                        raise RoundRuntimeBlocked('Unclaimed fixture round is not durably released')
+                    await asyncio.to_thread(retire_unclaimed_constrained,runtime.journal_path,current,
+                        expected_config_sha256=runtime.fixture_config_sha256,
+                        expected_quarantine_registry=runtime.fixture_quarantine_registry)
             return
         if (len(controlled) != 1 or self.adaptive_runtime is None
                 or current.get("stage") != "completed"
@@ -436,8 +524,16 @@ class NativeRoundCoordinator:
         receipt = {**action("execution_failure"), "requested": False,
                    "stage": stage if stage in stages else "unknown",
                    "code": failure_code(exc), "observedAt": timestamp(),
-                   "errorType": "PolicyBlocked" if isinstance(exc, PolicyBlocked) else
+                   "errorType": "EvidenceUnavailable" if type(exc) is EvidenceUnavailable else
+                       "PolicyBlocked" if isinstance(exc, PolicyBlocked) else
                        "RoundRuntimeBlocked" if isinstance(exc, RoundRuntimeBlocked) else "UnexpectedError"}
+        if type(exc) is EvidenceUnavailable:
+            blocker = {
+                'Current UE generation requires operator reconciliation before resize or retirement': 'ue.generation_not_ready',
+                'Durable UE retirement quarantine blocks controller mutation': 'ue.retirement_quarantine',
+            }.get(str(exc))
+            if blocker:
+                receipt['nativeRequestBlocker'] = blocker
         if isinstance(getattr(exc, "nativeSnapshotDiagnostic", None), dict):
             receipt["nativeSnapshotDiagnostic"] = deepcopy(exc.nativeSnapshotDiagnostic)
         self._update(executionOutcome="cancelled" if self._cancel.is_set() else "failed",
@@ -501,7 +597,45 @@ class NativeRoundCoordinator:
             await asyncio.sleep(self.poll_seconds)
         raise RoundRuntimeBlocked("Native connectivity setup deadline exceeded")
 
-    async def _measure(self, stage):
+    async def _measure_with_deadline(self, stage, deadline):
+        return await self._measure(stage, deadline=deadline)
+
+    async def _measure(self, stage, *, deadline=None):
+        publication = await self._measure_traffic(stage)
+        observe = getattr(self.resources, "measure_rtt", None)
+        if not callable(observe) or self._cancel.is_set() or (deadline is not None and self._monotonic() >= deadline):
+            return publication
+        try:
+            snapshot = await asyncio.to_thread(self.ledger.current)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("rtt.sidecar_scope_unavailable errorType=%s", type(exc).__name__)
+            return publication
+        windows = [a for a in snapshot.get("actions", []) if a.get("accepted") is True
+                   and a.get("kind") in {"traffic_window", "traffic_aggregate"} and a.get("stage") == stage]
+        if not windows:
+            return publication
+        traffic_id = windows[-1]["id"]
+        # A failed/unsupported diagnostic cannot overwrite receiver evidence or
+        # turn a real traffic result into a synthetic success/failure.
+        try:
+            observed = await observe(snapshot, cancelled=self._cancel.is_set,
+                                     deadline=min(time.monotonic()+12, deadline) if deadline is not None else time.monotonic()+12)
+        except Exception:
+            from backend.onprem.evidence.rtt import cohort_fingerprint
+            observed = {"roundId": snapshot["roundId"], "generation": snapshot["generation"],
+                        "cohortSha256": cohort_fingerprint(snapshot),
+                        "status": "missing", "source": "native-ue-tun-icmp", "statistic": "mean",
+                        "rows": [], "reason": "rtt.probe_unavailable", "startedAt": None, "finishedAt": None,
+                        "relation": "adjacent-probe-window", "sameTrafficWindow": False}
+        if observed is not None and not self._cancel.is_set():
+            try:
+                await asyncio.to_thread(self.ledger.save_rtt_observation, snapshot["roundId"], snapshot["generation"], traffic_id, observed)
+            except Exception as exc:
+                logging.getLogger(__name__).warning("rtt.sidecar_persistence_failed roundId=%s trafficActionId=%s errorType=%s",
+                    snapshot["roundId"], traffic_id, type(exc).__name__)
+        return publication
+
+    async def _measure_traffic(self, stage):
         self._check_cancel()
         snapshot = await asyncio.to_thread(self._update, stage=stage, measurements=[])
         self._check_cancel()
@@ -642,88 +776,100 @@ class NativeRoundCoordinator:
             observed_at=timestamp(min(r['finishedAt'] for r in reports)))
 
     async def _measure_batch_shards(self, stage, snapshot):
-        journals = []
-        def reserve(token, bindings, jobs, rates, budget, *, workload, shard_index, shard_count,
-                    detached_reservation=None):
-            self._check_cancel()
-            if (shard_index != len(journals) or not 2 <= shard_count <= 10
-                    or any(item.get("shardCount") != shard_count for item in journals)):
-                raise RoundRuntimeBlocked("Batch shard reservation order or count changed")
-            journal = action("traffic_window", stage=stage, mode="batch", token=token,
-                             bindings=bindings, jobs=jobs, offeredBySupi=rates,
-                             aggregateKbps=budget, workload=deepcopy(workload),
-                             cleanupVerified=False, shardIndex=shard_index, shardCount=shard_count)
-            if detached_reservation is not None:
-                # The provider validates the complete schema against its typed
-                # jobs before this callback. Preserve it byte-for-byte in the
-                # same atomic action reservation; never add it after dispatch.
-                journal["executionMode"] = "detached-shard-v1"
-                journal["detachedReservation"] = deepcopy(detached_reservation)
-            self.ledger.reserve_batch_action(snapshot['roundId'], snapshot['generation'], journal)
-            journals.append(journal)
-            return True
+        from backend.onprem.traffic.timing import MeasurementTiming
+        from backend.onprem.storage.measurement_timings import MeasurementTimingRepository
+        timing, outcome = MeasurementTiming(snapshot, stage), 'error'
         try:
-            result = await self.resources.batch.sample_shards(
-                snapshot, reserve, cancelled=self._cancel.is_set)
+            with timing.bind():
+                result = await self._measure_batch_shards_recorded(stage, snapshot, timing)
+            outcome = 'ok'
+            return result
+        except Exception as exc:
+            timing.metadata.update(errorType=type(exc).__name__, failureCode=native_window_reason(exc))
+            raise
+        finally:
+            # Preserve the native result/exception. No additional persistence is
+            # allowed to consume its freshness budget before parent validation.
+            record = timing.snapshot(outcome)
+            try:
+                await asyncio.to_thread(MeasurementTimingRepository(self.ledger.path).append, record)
+            except Exception as exc:
+                logging.getLogger(__name__).warning('Measurement timing persistence failed window=%s errorType=%s',
+                    record['windowId'], type(exc).__name__)
+
+    async def _measure_batch_shards_recorded(self, stage, snapshot, timing):
+        reserve = _ShardReservations(self, snapshot, stage)
+        journals = reserve.journals
+        try:
+            with timing.span('provider.sample_shards'):
+                result = await self.resources.batch.sample_shards(
+                    snapshot, reserve, cancelled=self._cancel.is_set)
         except Exception:
             self._check_cancel()
             raise
         self._check_cancel()  # sample_shards drains every submitted worker before returning.
-        action_ids = result.get("shardActionIds")
-        receipts = result.get("shardReceipts")
-        jobs, reports, aggregate = result.get("jobs"), result.get("reports"), result.get("aggregate")
-        if (not journals or not isinstance(action_ids, list) or action_ids != [row["id"] for row in journals]
-                or not isinstance(receipts, list) or len(receipts) != len(journals)
-                or result.get("cleanupVerified") is not True or not isinstance(jobs, list)
-                or not isinstance(reports, list) or len(jobs) != len(reports)
-                or result.get("workload") != journals[0].get("workload")
-                or not isinstance(aggregate, dict)):
-            raise RoundRuntimeBlocked("Sharded batch receipt lacks exact durable ownership and cleanup")
-        for index, (journal, receipt) in enumerate(zip(journals, receipts)):
-            if (receipt != {"actionId": journal["id"], "token": journal["token"],
-                            "shardIndex": index, "cleanupVerified": True}
-                    or journal["jobs"] != jobs[sum(len(row["jobs"]) for row in journals[:index]):
-                                                   sum(len(row["jobs"]) for row in journals[:index + 1])]):
-                raise RoundRuntimeBlocked("Sharded batch action receipt changed")
-        owners = {row["supi"]: row for row in snapshot["perUe"]}
-        expected = {(supi, direction) for supi in owners for direction in ("ul", "dl")}
-        if (len(jobs) != len(expected) or {(job.get("supi"), job.get("direction")) for job in jobs} != expected
-                or aggregate.get("flowCount") != len(expected)
-                or aggregate.get("source") != "native-iperf3-receiver"):
-            raise RoundRuntimeBlocked("Sharded batch must cover every owned UE in both directions")
-        rows, now = {}, time.time()
-        for job, report in zip(jobs, reports):
-            owner = owners.get(job.get("supi"))
-            if owner is None:
-                raise RoundRuntimeBlocked("Sharded batch contains an unowned UE")
-            binding = {**owner, "ip": owner["ueIp"], "generation": snapshot["generation"]}
-            if (job.get("generation") != snapshot["generation"] or job.get("ue_ip") != owner["ueIp"]
-                    or job.get("session_id") != owner["sessionId"] or job.get("ue_uid") != owner["podUid"]
-                    or job.get("tun") != owner["tun"] or job.get("upf_name") != owner["upf"]
-                    or any(job.get(k) != owner.get(v) for k, v in (("sm_context_ref", "smContextRef"),
-                        ("pfcp_seid", "pfcpSeid"), ("upf_epoch", "upfEpoch"), ("dnn", "dnn"),
-                        ("sst", "sst"), ("sd", "sd")))):
-                raise RoundRuntimeBlocked("Sharded batch receipt belongs to another native PDU")
-            validate_window({"binding": binding, "direction": job["direction"],
-                             "receiver_uid": job["receiver_uid"], "endpoint": job["endpoint"],
-                             "port": job["port"], "duration": job["duration"],
-                             "offered_mbps": job["offered_kbps"] / 1000}, report,
-                            now=now, maximum_age=35)
-            row = rows.setdefault(job["supi"], {k: owner[k] for k in
-                                  ("supi", "scenario", "sessionId", "podUid", "ueIp", "tun", "upf")}
-                                  | {"roundId": snapshot["roundId"], "generation": snapshot["generation"],
-                                     "policyRevision": snapshot["policyRevision"], "source": "receiver",
-                                     "upfEpoch": owner.get("upfEpoch"), "observedAt": None,
-                                     "receivedUplinkMbps": None, "receivedDownlinkMbps": None,
-                                     "rttMs": None, "lossPercent": None, "windows": []})
-            row["receivedUplinkMbps" if job["direction"] == "ul" else "receivedDownlinkMbps"] = report["receivedMbps"]
-            row["windows"].append(report)
-            row["observedAt"] = timestamp(min(window["finishedAt"] for window in row["windows"]))
-        return await asyncio.to_thread(self.ledger.finish_batch_shards,
-            snapshot["roundId"], snapshot["generation"], action_ids, stage=stage, jobs=jobs,
-            reports=reports, shard_receipts=receipts, aggregate=aggregate, finished_at=timestamp(),
-            measurements=list(rows.values()),
-            observed_at=timestamp(aggregate["effectiveFinishedAt"]))
+        with timing.span('parent.validate'):
+            action_ids = result.get("shardActionIds")
+            receipts = result.get("shardReceipts")
+            jobs, reports, aggregate = result.get("jobs"), result.get("reports"), result.get("aggregate")
+            if (not journals or not isinstance(action_ids, list) or action_ids != [row["id"] for row in journals]
+                    or not isinstance(receipts, list) or len(receipts) != len(journals)
+                    or result.get("cleanupVerified") is not True or not isinstance(jobs, list)
+                    or not isinstance(reports, list) or len(jobs) != len(reports)
+                    or result.get("workload") != journals[0].get("workload")
+                    or not isinstance(aggregate, dict)):
+                raise RoundRuntimeBlocked("Sharded batch receipt lacks exact durable ownership and cleanup")
+            for index, (journal, receipt) in enumerate(zip(journals, receipts)):
+                if (receipt != {"actionId": journal["id"], "token": journal["token"],
+                                "shardIndex": index, "cleanupVerified": True}
+                        or journal["jobs"] != jobs[sum(len(row["jobs"]) for row in journals[:index]):
+                                                       sum(len(row["jobs"]) for row in journals[:index + 1])]):
+                    raise RoundRuntimeBlocked("Sharded batch action receipt changed")
+            owners = {row["supi"]: row for row in snapshot["perUe"]}
+            expected = {(supi, direction) for supi in owners for direction in ("ul", "dl")}
+            if (len(jobs) != len(expected) or {(job.get("supi"), job.get("direction")) for job in jobs} != expected
+                    or aggregate.get("flowCount") != len(expected)
+                    or aggregate.get("source") != "native-iperf3-receiver"):
+                raise RoundRuntimeBlocked("Sharded batch must cover every owned UE in both directions")
+            rows, now = {}, time.time()
+            timing.metrics['parentValidationNowUnix'] = now
+            finished = [r.get('finishedAt') for r in reports if isinstance(r, dict)]
+            ages = [now-stamp for stamp in finished if type(stamp) in (int, float) and math.isfinite(stamp)]
+            if ages:
+                timing.metrics['parentMaximumEvidenceAgeSeconds'] = max(ages)
+            for job, report in zip(jobs, reports):
+                owner = owners.get(job.get("supi"))
+                if owner is None:
+                    raise RoundRuntimeBlocked("Sharded batch contains an unowned UE")
+                binding = {**owner, "ip": owner["ueIp"], "generation": snapshot["generation"]}
+                if (job.get("generation") != snapshot["generation"] or job.get("ue_ip") != owner["ueIp"]
+                        or job.get("session_id") != owner["sessionId"] or job.get("ue_uid") != owner["podUid"]
+                        or job.get("tun") != owner["tun"] or job.get("upf_name") != owner["upf"]
+                        or any(job.get(k) != owner.get(v) for k, v in (("sm_context_ref", "smContextRef"),
+                            ("pfcp_seid", "pfcpSeid"), ("upf_epoch", "upfEpoch"), ("dnn", "dnn"),
+                            ("sst", "sst"), ("sd", "sd")))):
+                    raise RoundRuntimeBlocked("Sharded batch receipt belongs to another native PDU")
+                validate_window({"binding": binding, "direction": job["direction"],
+                                 "receiver_uid": job["receiver_uid"], "endpoint": job["endpoint"],
+                                 "port": job["port"], "duration": job["duration"],
+                                 "offered_mbps": job["offered_kbps"] / 1000}, report,
+                                now=now, maximum_age=35)
+                row = rows.setdefault(job["supi"], {k: owner[k] for k in
+                                      ("supi", "scenario", "sessionId", "podUid", "ueIp", "tun", "upf")}
+                                      | {"roundId": snapshot["roundId"], "generation": snapshot["generation"],
+                                         "policyRevision": snapshot["policyRevision"], "source": "receiver",
+                                         "upfEpoch": owner.get("upfEpoch"), "observedAt": None,
+                                         "receivedUplinkMbps": None, "receivedDownlinkMbps": None,
+                                         "rttMs": None, "lossPercent": None, "windows": []})
+                row["receivedUplinkMbps" if job["direction"] == "ul" else "receivedDownlinkMbps"] = report["receivedMbps"]
+                row["windows"].append(report)
+                row["observedAt"] = timestamp(min(window["finishedAt"] for window in row["windows"]))
+        with timing.span('parent.publish'):
+            return await asyncio.to_thread(self.ledger.finish_batch_shards,
+                snapshot["roundId"], snapshot["generation"], action_ids, stage=stage, jobs=jobs,
+                reports=reports, shard_receipts=receipts, aggregate=aggregate, finished_at=timestamp(),
+                measurements=list(rows.values()),
+                observed_at=timestamp(aggregate["effectiveFinishedAt"]))
 
     async def _recover(self):
         current = self.ledger.current()
@@ -746,7 +892,8 @@ class NativeRoundCoordinator:
             if adapter is None:
                 raise RoundRuntimeBlocked("Adaptive QER journal is unavailable")
             try:
-                result = await asyncio.to_thread(adapter.cleanup, snapshot["roundId"])
+                resume = getattr(self.adaptive_runtime, 'cleanup_group_policy', None)
+                result = await asyncio.to_thread(resume, snapshot) if callable(resume) else await asyncio.to_thread(adapter.cleanup, snapshot["roundId"])
                 records = result.get("actions") if isinstance(result, dict) else None
                 if (result.get("roundId") != snapshot["roundId"]
                         or result.get("cleanupVerified") is not True
@@ -767,7 +914,6 @@ class NativeRoundCoordinator:
     async def _cleanup(self):
         snapshot = await asyncio.to_thread(self._update, stage="cleaning", cleanupStatus="pending")
         try:
-            deadline = self._monotonic() + self.cleanup_timeout
             await self._cleanup_group_policy(snapshot)
             from backend.onprem.validation.constrained import SCHEMA as CONSTRAINED_SCHEMA
             current = await asyncio.to_thread(self.ledger.current)
@@ -795,6 +941,10 @@ class NativeRoundCoordinator:
                                         policies=deepcopy(results))
                 elif cleanup.get("accepted") is not True:
                     raise RoundRuntimeBlocked("Policy cleanup outcome unknown; never retry blindly")
+            # Restorations retain their own exact-once/write timeout protocols.
+            # Their already-permitted work must not consume the later native
+            # release observation budget before its first probe can run.
+            deadline = self._monotonic() + self.cleanup_timeout
             while not await self.resources.prepare_cleanup(snapshot):
                 if self._monotonic() >= deadline:
                     raise RoundRuntimeBlocked("Owned worker or policy release is not yet proven")

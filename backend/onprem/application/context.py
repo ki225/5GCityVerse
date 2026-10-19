@@ -32,6 +32,10 @@ class ApplicationContext:
         self.service = city_service if city_service is not None else CityService(
             ExecutionRepository(settings.state_file), ue_controller=self.ue_controller)
         self.round_ledger = round_ledger if round_ledger is not None else RoundLedger(settings.round_state_file)
+        from backend.onprem.storage.scenario_queue import ScenarioScheduleRepository
+        from backend.onprem.application.scenario_queue import ScenarioScheduler
+        self.scenario_schedule = ScenarioScheduleRepository(self.round_ledger)
+        self.scenario_scheduler = ScenarioScheduler(self)
         self.round_coordinator = coordinator
         self.application_admission_lock = asyncio.Lock()
         self.application_shutting_down = False
@@ -118,7 +122,7 @@ class ApplicationContext:
         await self.service.state.load()
         # Read the durable retirement marker only after acquire obtains the UE
         # process lock, before acquire can rewrite its raw status bytes.
-        self.ue_controller.startup_quarantine_check = lambda: maintenance_pending(self.round_ledger.current())
+        self.ue_controller.startup_quarantine_check = self.round_ledger.has_pending_maintenance
         self.ue_controller.acquire()
         try:
             self.service.daily_observer = await asyncio.to_thread(self.configured_daily_native_observer)
@@ -161,11 +165,13 @@ class ApplicationContext:
                             application_lock=self.application_admission_lock,
                             coordinator_lock=self.round_coordinator._lock, now=time.time)
                     await self.round_coordinator.recover()
+                    await self.scenario_scheduler.start()
             yield
         finally:
             async with self.application_admission_lock:
                 self.application_shutting_down = True
             try:
+                await self.scenario_scheduler.close()
                 if self.round_coordinator is not None and not self.application_maintenance:
                     await drain_native_task(asyncio.create_task(self.round_coordinator.close()))
             finally:
