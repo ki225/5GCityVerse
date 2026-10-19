@@ -1,4 +1,5 @@
 """ASGI application factory and explicit route registration."""
+import os
 from starlette.applications import Starlette
 from starlette.middleware.cors import CORSMiddleware
 from starlette.routing import Route, WebSocketRoute
@@ -10,6 +11,8 @@ from backend.onprem.api.http import application_error_handler
 from backend.onprem.application.context import ApplicationContext
 from backend.onprem.application.errors import ApplicationError
 from backend.onprem.settings import ApiSettings
+from backend.onprem.api.topology import TopologyController
+from backend.onprem.application.topology import topology_lifespan
 
 
 def create_app(*, settings=None, context=None):
@@ -26,10 +29,24 @@ def create_app(*, settings=None, context=None):
     observations = ObservationController(context)
     scenarios = ScenarioController(context)
     ues = UeController(context)
-    app = Starlette(debug=False, lifespan=context.lifespan, routes=[
+    topology = TopologyController(context)
+    app = Starlette(debug=False, lifespan=topology_lifespan(context), routes=[
+        Route("/api/onprem/topology", topology.status, methods=["GET"]),
         Route("/api/onprem/bootstrap", ues.bootstrap_status, methods=["GET"]),
         Route("/api/onprem/bootstrap/start", ues.bootstrap_start, methods=["POST"]),
         Route("/api/onprem/scenario-rounds/current", scenarios.current, methods=["GET"]),
+        Route("/api/onprem/scenario-rounds/queue", scenarios.queue, methods=["GET"]),
+        Route("/api/onprem/scenario-rounds/queue/{queue_id:str}/cancel", scenarios.cancel_queued, methods=["POST"]),
+        Route("/api/onprem/service-profiles", scenarios.service_capabilities, methods=["GET"]),
+        Route("/api/onprem/scenario-rounds/preview", scenarios.preview, methods=["POST"]),
+        Route("/api/onprem/scenario-rounds/{round_id:str}/sla", scenarios.sla, methods=["GET"]),
+        Route("/api/onprem/scenario-rounds/{round_id:str}/resources", scenarios.resources, methods=["GET"]),
+        Route("/api/onprem/scenario-rounds/{round_id:str}/observability", scenarios.observability, methods=["GET"]),
+        Route("/api/onprem/scenario-rounds/{round_id:str}/action-evidence", scenarios.action_evidence, methods=["GET"]),
+        Route("/api/onprem/scenario-rounds/{round_id:str}/action-logs", scenarios.action_logs, methods=["GET"]),
+        Route("/api/onprem/scenario-rounds/{round_id:str}/events", scenarios.observation_events, methods=["GET"]),
+        Route("/api/onprem/scenario-rounds/{round_id:str}/measurements", scenarios.observation_measurements, methods=["GET"]),
+        Route("/api/onprem/scenario-rounds/{round_id:str}/measurement-timings", scenarios.measurement_timings, methods=["GET"]),
         Route("/api/onprem/scenario-rounds", scenarios.start, methods=["POST"]),
         Route("/api/onprem/scenario-rounds/{round_id:str}/cancel", scenarios.cancel, methods=["POST"]),
         Route("/api/onprem/ue", ues.status, methods=["GET"]),
@@ -54,6 +71,11 @@ def create_app(*, settings=None, context=None):
     app.add_middleware(CORSMiddleware,
         allow_origins=list(context.settings.cors_origins), allow_credentials=True,
         allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-CityVerse-Session-Id", "X-Session-Id"],
+        allow_headers=["Authorization", "Content-Type", "X-CityVerse-Session-Id", "X-Session-Id", "X-CityVerse-Request-Id"],
+        expose_headers=['X-CityVerse-Request-Id', 'Server-Timing'],
     )
+    timing_path = os.environ.get('CITYVERSE_HTTP_TIMING_FILE')
+    if timing_path:
+        from backend.onprem.api.timing import RequestTimingMiddleware
+        app.add_middleware(RequestTimingMiddleware, path=timing_path)
     return app

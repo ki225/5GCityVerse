@@ -139,30 +139,27 @@ def configured_daily_native_observer(context):
     placeholders = {name: f"unavailable-{name}" for name in ("embb", "urllc", "mmtc", "v2x")}
     amf_pod = "unavailable-amf"
     gnb_pods, upf_pods, n6_pods = dict(placeholders), dict(placeholders), dict(placeholders)
-    if ran_backend == "free-ran-ue":
-        inventory = json.loads(kubectl(["get", "pods", "-n", driver.namespace, "-o", "json"], timeout=5))
+    def resolve_pods(*, timeout):
+        inventory = json.loads(kubectl(["get", "pods", "-n", driver.namespace, "-o", "json"], timeout=timeout))
 
         def one(*, app=None, nf=None, role=None, runtime=None):
-            matches = []
-            for pod in inventory.get("items", []):
-                labels = pod.get("metadata", {}).get("labels", {})
-                if ((app is None or labels.get("app.kubernetes.io/name") == app)
-                        and (nf is None or labels.get("nf") == nf)
-                        and (role is None or labels.get("cityverse.io/role") == role)
-                        and (runtime is None or labels.get("cityverse.io/runtime") == runtime)):
-                    matches.append(pod.get("metadata", {}).get("name"))
-            if len(matches) != 1 or not isinstance(matches[0], str):
-                raise LocalKubernetesError("Daily native pod inventory is ambiguous or incomplete")
-            return matches[0]
+            from backend.onprem.evidence.pod_identity import select_unique_pod
+            try:
+                return select_unique_pod(inventory.get("items", []), app=app, nf=nf, role=role, runtime=runtime)["metadata"]["name"]
+            except ValueError as exc:
+                raise LocalKubernetesError("Daily native pod inventory is ambiguous or incomplete") from exc
 
-        amf_pod = one(app="free5gc-amf", nf="amf")
-        gnb_pods = {name: one(app=f"gnb-{name}", role="ran", runtime="kubeadm") for name in placeholders}
-        upf_pods = {name: one(app=f"upf-{name}", role="upf") for name in placeholders}
-        n6_pods = {name: one(app=f"n6-{name}", role="upf") for name in placeholders}
+        return {
+            "amf": one(app="free5gc-amf", nf="amf"),
+            "gnb": {name: one(app=f"gnb-{name}", role="ran", runtime="kubeadm") for name in placeholders},
+            "upf": {name: one(app=f"upf-{name}", role="upf") for name in placeholders},
+            "n6": {name: one(app=f"n6-{name}", role="upf") for name in placeholders},
+        }
     return CityDailyNativeObserver(
         kubectl, lambda timeout: context.ue_controller.status(), driver.namespace, amf_pod,
         gnb_pods, {name: f"upf-{name}-evidence" for name in placeholders}, upf_pods, n6_pods,
         ran_backend=ran_backend,
+        pod_resolver=resolve_pods if ran_backend == "free-ran-ue" else None,
     )
 
 async def configured_round_coordinator(context):
@@ -195,7 +192,15 @@ async def configured_round_coordinator(context):
     if not kubeconfig.is_absolute() or not kubeconfig.is_file():
         raise RoundRuntimeBlocked("NONE scenarios require one explicit existing KUBECONFIG shared with the native driver")
     if not await asyncio.to_thread(context.runtime_policy_clear):
-        raise RoundRuntimeBlocked("Configured policy inventory or quarantine is unresolved")
+        from backend.onprem.validation.restore import restored_cleanup_boot_allowed
+        inventory = Path(os.environ.get('CITYVERSE_ONPREM_POLICY_JOURNAL_INVENTORY', ''))
+        recoverable = (inventory.is_absolute() and policy_inventory_clear(inventory)
+            and await asyncio.to_thread(restored_cleanup_boot_allowed,
+                context.settings.round_state_file, context.policy_quarantine_registry,
+                os.environ.get('CITYVERSE_ONPREM_AI100_CONFIG_FILE'),
+                os.environ.get('CITYVERSE_ONPREM_AI100_CONFIG_SHA256')))
+        if not recoverable:
+            raise RoundRuntimeBlocked("Configured policy inventory or quarantine is unresolved")
     pods = (await asyncio.to_thread(driver.kubectl, "get", "pods", "-o", "json"))["items"]
     native_receiver_pods(pods, driver.namespace)
     traffic = IperfCapabilityTraffic("kubectl", kubeconfig, driver.context, driver.namespace)

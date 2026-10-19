@@ -23,6 +23,45 @@ class ScenarioController:
         value = await self.service.current(request.query_params.get("view", "full"))
         return await asyncio.to_thread(JSONResponse, value)
 
+    async def queue(self, request):
+        return JSONResponse(await self.service.queue(request.query_params.get('requestId')), headers={'Cache-Control': 'no-store'})
+
+    async def resources(self, request):
+        return JSONResponse(await self.service.resources(request.path_params['round_id']), headers={'Cache-Control': 'no-store'})
+
+    async def cancel_queued(self, request):
+        async for _chunk in request.stream():
+            pass
+        return JSONResponse(await self.service.cancel_queued(request.path_params['queue_id']), status_code=202)
+
+    async def observability(self, request):
+        return JSONResponse(await self.service.observability(request.path_params["round_id"]))
+
+    async def observation_events(self, request):
+        return JSONResponse(await self.service.observation_events(request.path_params["round_id"],
+            after=request.query_params.get("after", "0"), limit=request.query_params.get("limit", "100"),
+            cycle=request.query_params.get("cycle"), action_id=request.query_params.get("actionId"), call_id=request.query_params.get("callId"), role=request.query_params.get("role")))
+
+    async def action_logs(self, request):
+        return JSONResponse(await self.service.action_logs(request.path_params["round_id"],
+            cycle=request.query_params.get("cycle"), action_id=request.query_params.get("actionId"),
+            call_id=request.query_params.get("callId"), role=request.query_params.get("role"),
+            after=request.query_params.get("after", "0"), limit=request.query_params.get("limit", "100")))
+
+    async def action_evidence(self, request):
+        return JSONResponse(await self.service.action_evidence(request.path_params["round_id"],
+            cycle=request.query_params.get("cycle"), action_id=request.query_params.get("actionId"), call_id=request.query_params.get("callId")))
+
+    async def observation_measurements(self, request):
+        return JSONResponse(await self.service.observation_measurements(request.path_params["round_id"],
+            after=request.query_params.get("after", "0"), limit=request.query_params.get("limit", "100"),
+            scenario=request.query_params.get("scenario")))
+
+    async def measurement_timings(self, request):
+        return JSONResponse(await self.service.measurement_timings(request.path_params['round_id'],
+            after=request.query_params.get('after', '0'), limit=request.query_params.get('limit', '10')),
+            headers={'Cache-Control': 'no-store'})
+
     async def start(self, request):
         try:
             result = await self.service.start(await request.json())
@@ -31,6 +70,20 @@ class ScenarioController:
         except (ValueError, TypeError, UnicodeDecodeError) as exc:
             return json_error(400, "INVALID_SCENARIO_ALLOCATION", str(exc))
         return JSONResponse(result, status_code=202)
+
+    async def preview(self, request):
+        try:
+            return JSONResponse(await self.service.preview(await request.json()))
+        except ScenarioRequestError as exc:
+            return json_error(400, exc.code, str(exc))
+        except (ValueError, TypeError, UnicodeDecodeError):
+            return json_error(400, "INVALID_SERVICE_REQUIREMENTS", "Invalid service preview request")
+
+    async def service_capabilities(self, request):
+        return JSONResponse(await self.service.service_capabilities())
+
+    async def sla(self, request):
+        return JSONResponse(await self.service.sla(request.path_params["round_id"]), headers={"Cache-Control": "no-store"})
 
     async def cancel(self, request):
         # Consume the body before changing network state, including chunked bodies.

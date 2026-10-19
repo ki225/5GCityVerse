@@ -1,6 +1,6 @@
 """Transactional scenario round repository and durable publication/maintenance state."""
 from __future__ import annotations
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from backend.onprem.evidence import batch_receipts as batch_receipts
 import hashlib
@@ -43,16 +43,21 @@ def _maintenance_uuid(value):
         return False
 
 class RoundLedger:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, qos_objectives=None):
+        from backend.onprem.scenarios.objectives import configured_objectives, validate_objectives
+        self.qos_objectives = validate_objectives(qos_objectives) if qos_objectives is not None else configured_objectives()
         self.path = Path(path)
         self._exclusive_connections = set()
         self._exclusive_precommit_guards = {}
+        self._batch_control_projection = batch_receipts.BatchControlProjection()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connection() as db:
             db.execute("CREATE TABLE IF NOT EXISTS rounds (ordinal INTEGER PRIMARY KEY AUTOINCREMENT, "
                        "round_id TEXT UNIQUE NOT NULL, request_id TEXT UNIQUE NOT NULL, "
                        "fingerprint TEXT NOT NULL, snapshot TEXT NOT NULL, released INTEGER NOT NULL DEFAULT 0)")
             db.execute(batch_receipts.TABLE)
+            db.execute("CREATE TABLE IF NOT EXISTS rtt_observations (round_id TEXT NOT NULL, generation INTEGER NOT NULL, "
+                       "traffic_action_id TEXT NOT NULL, observation TEXT NOT NULL, PRIMARY KEY(round_id,generation,traffic_action_id))")
 
     @classmethod
     def open_existing(cls, path: Path):
@@ -67,6 +72,7 @@ class RoundLedger:
         ledger.path = path
         ledger._exclusive_connections = set()
         ledger._exclusive_precommit_guards = {}
+        ledger._batch_control_projection = batch_receipts.BatchControlProjection()
         with sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=10) as db:
             db.execute("PRAGMA query_only=ON")
             tables = {row[0] for row in db.execute(
@@ -171,6 +177,74 @@ class RoundLedger:
             batch_receipts.control_projection(db, snapshot)
             return snapshot
 
+    def has_pending_maintenance(self):
+        """Fresh maintenance metadata under the existing read/exclusive fence.
+
+        Checking quarantine never needs to reserve a writer or reconstruct
+        native traffic reports. Unknown maintenance markers still block.
+        """
+        return maintenance_pending(self.summary_snapshot())
+
+    def observation_snapshot(self, round_id, *, hydrate=True):
+        """Exact historical display evidence; never reserve a writer or hydrate a live probe."""
+        with closing(sqlite3.connect(self.path.resolve(strict=True).as_uri() + "?mode=ro",
+                             uri=True, timeout=10)) as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            row = db.execute("SELECT snapshot FROM rounds WHERE round_id=?", (round_id,)).fetchone()
+            if row is None:
+                raise KeyError(round_id)
+            snapshot = json.loads(row[0])
+            if hydrate:
+                snapshot = batch_receipts.hydrate(db, snapshot)
+                if db.execute("SELECT 1 FROM sqlite_master WHERE name='rtt_observations'").fetchone():
+                    snapshot["rttObservations"] = {r[0]: json.loads(r[1]) for r in db.execute(
+                        "SELECT traffic_action_id,observation FROM rtt_observations WHERE round_id=? AND generation=?",
+                        (round_id, snapshot.get("generation")))}
+            return snapshot
+
+    def observation_display_snapshot(self, round_id):
+        """Fresh display reports with raw binding/hash checks, without raw materialization.
+
+        Public full snapshots and independent acceptance still hydrate every
+        raw worker record. A display poll never grants mutation authority.
+        """
+        with self._read_connection() as db:
+            row = db.execute('SELECT snapshot FROM rounds WHERE round_id=?',(round_id,)).fetchone()
+            if row is None:
+                raise KeyError(round_id)
+            snapshot = json.loads(row[0])
+            batch_receipts.control_projection(db, snapshot)
+            for action in snapshot.get('actions',[]):
+                diagnostics = action.get('workerDiagnostics')
+                if isinstance(diagnostics,dict) and 'rawRecordsRef' in diagnostics:
+                    batch_receipts.receipt(db,snapshot,action)
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='rtt_observations'").fetchone():
+                snapshot['rttObservations']={r[0]:json.loads(r[1]) for r in db.execute(
+                    'SELECT traffic_action_id,observation FROM rtt_observations WHERE round_id=? AND generation=?',
+                    (round_id,snapshot.get('generation')))}
+            return snapshot
+
+    def save_rtt_observation(self, round_id, generation, traffic_action_id, observation):
+        """Sidecar diagnostics never advance the authoritative publication fence."""
+        if not isinstance(observation, dict) or observation.get("roundId") != round_id or observation.get("generation") != generation:
+            raise RoundConflict("RTT observation belongs to another round")
+        with self.connection() as db:
+            row = db.execute("SELECT snapshot FROM rounds WHERE round_id=?", (round_id,)).fetchone()
+            snapshot = json.loads(row[0]) if row else {}
+            from backend.onprem.evidence.rtt import cohort_fingerprint
+            if (snapshot.get("generation") != generation or snapshot.get("stage") not in {"measuring_baseline", "measuring_result"}
+                    or observation.get("cohortSha256") != cohort_fingerprint(snapshot)
+                    or not any(a.get("id") == traffic_action_id and a.get("kind") in {"traffic_window", "traffic_aggregate"}
+                               and a.get("accepted") is True for a in snapshot.get("actions", []))):
+                raise RoundConflict("RTT observation does not own a traffic window")
+            encoded = json.dumps(observation, sort_keys=True, allow_nan=False)
+            prior = db.execute("SELECT observation FROM rtt_observations WHERE round_id=? AND generation=? AND traffic_action_id=?",
+                (round_id, generation, traffic_action_id)).fetchone()
+            if prior and prior[0] != encoded:
+                raise RoundConflict("RTT observation is immutable")
+            db.execute("INSERT OR IGNORE INTO rtt_observations VALUES(?,?,?,?)", (round_id, generation, traffic_action_id, encoded))
+
     def released_snapshot_matches(self, snapshot):
         """Read-only proof that this exact snapshot is the latest released round."""
         if not isinstance(snapshot, dict) or not isinstance(snapshot.get("roundId"), str):
@@ -203,9 +277,17 @@ class RoundLedger:
 
     def batch_control(self):
         """Fresh compact ownership read, never a measurement/acceptance snapshot."""
+        return self._read_control(ownership_only=False)
+
+    def ownership_control(self):
+        """Same fresh immutable reference checks; omit unused action copies."""
+        return self._read_control(ownership_only=True)
+
+    def _read_control(self, *, ownership_only):
         with self._read_connection() as db:
             row = db.execute("SELECT snapshot FROM rounds ORDER BY ordinal DESC LIMIT 1").fetchone()
-            return batch_receipts.control_projection(db, json.loads(row[0]) if row else idle_snapshot())
+            return (self._batch_control_projection.read(db, row[0], ownership_only=ownership_only) if row else
+                    batch_receipts.control_projection(db, idle_snapshot()))
 
     def replay_request(self, body):
         """Resolve retries before native reads, even after another round started."""
@@ -247,6 +329,17 @@ class RoundLedger:
             snapshot["allocation"] = {"baselineUes": body["baselineUes"], "events": body["events"],
                                       "total": body["baselineUes"] + sum(body["events"].values())}
             snapshot["requestedSliceUes"] = slice_counts(snapshot["allocation"])
+            if "trafficMode" in body:
+                snapshot["trafficMode"] = body["trafficMode"]
+            if "serviceRequirements" in body:
+                from backend.onprem.scenarios.service_requirements import ServiceRequirementCompiler
+                snapshot["serviceRequirements"] = deepcopy(body["serviceRequirements"])
+                snapshot["resolvedRequirements"] = ServiceRequirementCompiler.compile(
+                    body["serviceRequirements"], snapshot["allocation"], traffic_mode=body.get("trafficMode"))
+            from backend.onprem.scenarios.objectives import freeze_objectives
+            frozen = freeze_objectives(getattr(self, "qos_objectives", None), snapshot["allocation"])
+            if frozen is not None:
+                snapshot["qosObjectives"] = frozen
             db.execute("INSERT INTO rounds(round_id,request_id,fingerprint,snapshot) VALUES(?,?,?,?)",
                        (snapshot["roundId"], body["requestId"], fingerprint, json.dumps(snapshot)))
             return snapshot
@@ -370,9 +463,19 @@ class RoundLedger:
         This is ownership metadata only: it cannot accept a measurement or alter
         prior evidence. Existing raw hashes are verified by _publication_owner.
         """
+        return self.reserve_batch_actions(round_id, generation, [journal])
+
+    def reserve_batch_actions(self, round_id, generation, journals):
+        """Commit all cohort launch intents atomically before any worker starts."""
+        if not isinstance(journals, list) or not 1 <= len(journals) <= 10:
+            raise RoundConflict('Invalid batch intent cohort')
+        if len(journals) > 1 and any(j.get('shardIndex') != i or j.get('shardCount') != len(journals)
+                                     for i, j in enumerate(journals) if isinstance(j, dict)):
+            raise RoundConflict('Batch intent cohort is incomplete')
         with self.connection() as db:
             original, snapshot = self._publication_owner(db, round_id, generation)
-            if (not isinstance(journal, dict) or journal.get('kind') != 'traffic_window'
+            for journal in journals:
+                if (not isinstance(journal, dict) or journal.get('kind') != 'traffic_window'
                     or journal.get('mode') != 'batch' or journal.get('stage') != snapshot['stage']
                     or snapshot['stage'] not in ('measuring_baseline', 'measuring_result')
                     or journal.get('requested') is not True
@@ -385,8 +488,8 @@ class RoundLedger:
                     or any(k in journal for k in ('workerDiagnostics', 'reports', 'maintenance'))
                     or any(a.get('id') == journal['id'] or a.get('token') == journal['token']
                            for a in snapshot['actions'])):
-                raise RoundConflict('Invalid or duplicate batch launch intent')
-            snapshot['actions'].append(deepcopy(journal))
+                    raise RoundConflict('Invalid or duplicate batch launch intent')
+                snapshot['actions'].append(deepcopy(journal))
             # Also fence malformed references/reservations in the new intent.
             batch_receipts.control_projection(db, snapshot)
             return self._publication_commit(db, original, snapshot)

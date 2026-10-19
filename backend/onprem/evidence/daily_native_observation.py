@@ -10,6 +10,7 @@ from datetime import datetime
 import ipaddress,json,re,subprocess,threading,time
 
 from backend.onprem.evidence.collector import RAN_EXEC_SLOTS,canonical_fru_imsi,sctp_associations
+from backend.onprem.evidence.pod_identity import pod_incarnation
 
 SLICES=('embb','urllc','mmtc','v2x')
 SOURCE='amf+smf-pdu+native-ue+free-ran-ue-imsi-sctp+upf-n6/v1'
@@ -35,7 +36,7 @@ class CityDailyNativeObserver:
         return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
 
     def __init__(self,kubectl,native_reader,namespace,amf_pod,gnb_pods,upf_services,upf_pods,n6_pods,
-                 *,clock=time.time,monotonic=time.monotonic,ran_backend='free-ran-ue'):
+                 *,clock=time.time,monotonic=time.monotonic,ran_backend='free-ran-ue',pod_resolver=None):
         self._need(callable(kubectl) and callable(native_reader) and callable(clock) and callable(monotonic))
         self._need(set(gnb_pods)==set(upf_services)==set(upf_pods)==set(n6_pods)==set(SLICES))
         names=[namespace,amf_pod,*gnb_pods.values(),*upf_services.values(),*upf_pods.values(),*n6_pods.values()]
@@ -45,6 +46,7 @@ class CityDailyNativeObserver:
         self.gnb_pods,self.upf_services,self.upf_pods,self.n6_pods=dict(gnb_pods),dict(upf_services),dict(upf_pods),dict(n6_pods)
         self.clock,self.monotonic=clock,monotonic;self.lock=threading.Lock()
         self._need(ran_backend in ('free-ran-ue','ueransim'));self.ran_backend=ran_backend
+        self._need(pod_resolver is None or callable(pod_resolver));self.pod_resolver=pod_resolver
 
     def read(self):
         unavailable={'schemaVersion':'cityverse.daily-native-observation/v1','available':False,
@@ -76,22 +78,26 @@ class CityDailyNativeObserver:
             remaining()
             self._need(isinstance(raw,str) and len(raw.encode())<=16*1024*1024);return raw
         def get(args): return json.loads(run(args))
+        if self.pod_resolver is not None:
+            self._phase='pod_inventory'
+            resolved=self.pod_resolver(timeout=remaining())
+            self._need(isinstance(resolved,dict) and set(resolved)=={'amf','gnb','upf','n6'})
+            self._need(all(isinstance(resolved[k],dict) and set(resolved[k])==set(SLICES)
+                           for k in ('gnb','upf','n6')))
+            names=[resolved['amf'],*(name for k in ('gnb','upf','n6') for name in resolved[k].values())]
+            self._need(all(isinstance(name,str) and re.fullmatch(r'[a-z0-9][a-z0-9.-]{0,252}',name) for name in names))
+            # The read lock freezes this set until the closing incarnation check.
+            self.amf_pod=resolved['amf']
+            self.gnb_pods,self.upf_pods,self.n6_pods=(dict(resolved[k]) for k in ('gnb','upf','n6'))
+            remaining()
         def fresh(stamp, *, guest=False):
             # VM clocks may lead the Windows host by a few seconds after a
             # retained KVM lab resumes. Native controller timestamps come
             # from this host; NF and gNB timestamps come from the guests.
             self._need((-10 if guest else -1)<=self.clock()-self._seconds(stamp)<=15)
         def pod(name,container):
-            p=get(['get','pod',name,'-n',self.namespace,'-o','json']);m,s=p['metadata'],p['status']
-            rows=[x for x in s.get('containerStatuses',[]) if x.get('name')==container]
-            self._need(m.get('name')==name and m.get('namespace')==self.namespace and not m.get('deletionTimestamp'))
-            self._need(s.get('phase')=='Running' and len(rows)==1 and rows[0].get('ready') is True)
-            c=rows[0];identity={'podUid':m.get('uid'),'containerId':c.get('containerID'),'imageId':c.get('imageID'),
-                'restartCount':c.get('restartCount'),'startedAt':c.get('state',{}).get('running',{}).get('startedAt')}
-            self._need(all(isinstance(identity[k],str) and identity[k] for k in ('podUid','containerId','imageId','startedAt')))
-            self._need(type(identity['restartCount']) is int and identity['restartCount']>=0)
-            self._need(re.fullmatch(r'.+@sha256:[0-9a-f]{64}',identity['imageId']));self._need(self._seconds(identity['startedAt'])<=self.clock()+1)
-            return identity
+            return pod_incarnation(get(['get','pod',name,'-n',self.namespace,'-o','json']),
+                name=name,container=container,namespace=self.namespace,now=self.clock())
         identity_specs={'amf':(self.amf_pod,'amf')}
         for slice_name in SLICES:
             identity_specs['gnb-'+slice_name]=(self.gnb_pods[slice_name],'gnb-'+slice_name)
