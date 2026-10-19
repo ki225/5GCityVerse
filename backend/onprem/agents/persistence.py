@@ -23,6 +23,9 @@ class GraphArtifacts:
                     thread_id TEXT, op TEXT, value TEXT, PRIMARY KEY(thread_id,op));
                 CREATE TABLE IF NOT EXISTS graph_events (
                     ordinal INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT, value TEXT);
+                CREATE TABLE IF NOT EXISTS graph_event_retention (
+                    thread_id TEXT PRIMARY KEY, pruned_through INTEGER NOT NULL);
+                CREATE INDEX IF NOT EXISTS graph_events_thread_ordinal ON graph_events(thread_id,ordinal);
                 CREATE TABLE IF NOT EXISTS graph_outcomes (
                     thread_id TEXT, cycle INTEGER, value TEXT, PRIMARY KEY(thread_id,cycle));
             """)
@@ -60,15 +63,81 @@ class GraphArtifacts:
         return json.loads(row[0]) if row else None
 
     def audit(self, **event):
-        allowed = {"role", "phase", "tool", "response_id", "status", "cycle", "code", "model"}
+        allowed = {"role", "phase", "tool", "response_id", "status", "cycle", "code", "model",
+                   "kind", "call_id", "turn", "started_at", "ended_at", "duration_ms",
+                   "input_summary", "output_summary", "plan_ref", "before_ref", "after_ref",
+                   "action_ref", "verification_ref", "display_ref", "action", "targetRefs"}
         if set(event) - allowed:
             raise ValueError("Unbounded audit field")
+        event.setdefault("tool", None)
+        if "targetRefs" in event:
+            from backend.onprem.agents.topology_observability import clean_targets
+            if clean_targets(event["targetRefs"]) != event["targetRefs"]:
+                raise ValueError("Invalid audit targets")
+        # Do not accept prompt/model/tool blobs through the bounded event channel.
+        encoded = json.dumps(event, allow_nan=False)
+        if len(encoded) > 4096 or any(isinstance(value, str) and len(value) > 256 for value in event.values()):
+            raise ValueError("Unbounded audit value")
+        for key in ("input_summary", "output_summary"):
+            if key in event and (type(event[key]) is not dict or set(event[key]) - {"type", "fieldCount", "itemCount"}
+                    or event[key].get("type") not in {"object", "array", "string", "number", "boolean", "null"}
+                    or any(type(v) is not int or not 0 <= v <= 1000000 for k, v in event[key].items() if k != "type")):
+                raise ValueError("Unbounded audit summary")
         event["at"] = time.time()
         with self.db() as db:
-            db.execute("INSERT INTO graph_events(thread_id,value) VALUES(?,?)", (self.thread_id, json.dumps(event)))
+            inserted = db.execute("INSERT INTO graph_events(thread_id,value) VALUES(?,?)", (self.thread_id, json.dumps(event)))
+            cutoff = db.execute("SELECT ordinal FROM graph_events WHERE thread_id=? ORDER BY ordinal DESC LIMIT 1 OFFSET 10000",
+                                (self.thread_id,)).fetchone()
+            if cutoff:
+                db.execute("INSERT INTO graph_event_retention VALUES(?,?) ON CONFLICT(thread_id) DO UPDATE SET "
+                           "pruned_through=MAX(pruned_through,excluded.pruned_through)", (self.thread_id, cutoff[0]))
             db.execute("DELETE FROM graph_events WHERE thread_id=? AND ordinal NOT IN "
                        "(SELECT ordinal FROM graph_events WHERE thread_id=? ORDER BY ordinal DESC LIMIT 10000)",
                        (self.thread_id, self.thread_id))
+        return {**event, "ordinal": inserted.lastrowid}
+
+    @staticmethod
+    def read_events(path: Path, thread_id: str, *, after=0, limit=100, role=None, cycle=None, call_id=None, cycles=None):
+        """Read an existing event cursor without initializing or mutating storage."""
+        if (not isinstance(path, Path) or not path.is_absolute() or path.is_symlink()
+                or not isinstance(thread_id, str) or not 1 <= len(thread_id) <= 256
+                or type(after) is not int or after < 0
+                or type(limit) is not int or not 1 <= limit <= 500
+                or role is not None and role not in {"planner", "executor", "validator"}
+                or cycle is not None and (type(cycle) is not int or not 0 <= cycle <= 10000)
+                or call_id is not None and (not isinstance(call_id, str) or not 1 <= len(call_id) <= 256)
+                or cycles is not None and (not isinstance(cycles, (set, list, tuple)) or len(cycles) > 10000
+                    or any(type(c) is not int or not 0 <= c <= 10000 for c in cycles))):
+            raise ValueError("Invalid event cursor")
+        empty = {"events": [], "nextCursor": after, "hasMore": False, "gap": False,
+                 "oldestCursor": None, "prunedThroughCursor": 0}
+        if not path.is_file():
+            return empty
+        db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=10)
+        try:
+            # A read transaction keeps the retention watermark and page coherent.
+            db.execute("BEGIN")
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "graph_events" not in tables:
+                return empty
+            oldest = db.execute("SELECT MIN(ordinal) FROM graph_events WHERE thread_id=?", (thread_id,)).fetchone()[0]
+            retention = db.execute("SELECT pruned_through FROM graph_event_retention WHERE thread_id=?", (thread_id,)).fetchone() if "graph_event_retention" in tables else None
+            pruned = retention[0] if retention else 0
+            query, parameters = "SELECT ordinal,value FROM graph_events WHERE thread_id=? AND ordinal>?", [thread_id, after]
+            for key, value in (("role", role), ("cycle", cycle), ("call_id", call_id)):
+                if value is not None:
+                    query += " AND json_extract(value,'$." + key + "')=?"
+                    parameters.append(value)
+            if cycles is not None:
+                query += " AND json_extract(value,'$.cycle') IN (" + ",".join("?" for _ in cycles) + ")"
+                parameters.extend(sorted(cycles))
+            rows = db.execute(query + " ORDER BY ordinal LIMIT ?", [*parameters, limit + 1]).fetchall()
+            events = [{**json.loads(row[1]), "ordinal": row[0]} for row in rows[:limit]]
+            return {"events": events, "nextCursor": events[-1]["ordinal"] if events else after,
+                    "hasMore": len(rows) > limit, "gap": after < pruned,
+                    "oldestCursor": oldest, "prunedThroughCursor": pruned}
+        finally:
+            db.close()
 
     def outcome(self, cycle, value):
         with self.db() as db:

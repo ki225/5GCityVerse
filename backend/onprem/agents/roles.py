@@ -6,9 +6,12 @@ import json
 import math
 from pathlib import Path
 import re
+from threading import Lock
+import time
 import urllib.request
 
-from backend.onprem.agents.contracts import AgentLoopBlocked
+from backend.onprem.agents.contracts import AgentLoopBlocked, _digest
+from backend.onprem.agents.tool_execution import ParallelReadTools
 
 
 def object_schema(properties=None):
@@ -53,6 +56,7 @@ class StageTool:
     handler: object
     terminal: bool = False
     writes: bool = False
+    parallel_safe: bool = False
 
     def definition(self):
         return {"type": "function", "name": self.name, "description": self.description,
@@ -61,6 +65,17 @@ class StageTool:
 
 PHASE_ROLES = {"plan": "planner", "precheck": "validator", "apply": "executor",
                "postcheck": "validator", "restore": "executor", "restoration": "validator"}
+PARALLEL_READ_PHASES = frozenset({'precheck'})
+
+
+def _shape_summary(value):
+    """Only report shape; never copy tool keys, identifiers or free text."""
+    if isinstance(value, dict):
+        return {"type": "object", "fieldCount": min(len(value), 1000000)}
+    if isinstance(value, (list, tuple)):
+        return {"type": "array", "itemCount": min(len(value), 1000000)}
+    return {"type": ("null" if value is None else "boolean" if isinstance(value, bool)
+                     else "number" if isinstance(value, (int, float)) else "string")}
 
 
 class ResponsesToolModel:
@@ -75,7 +90,8 @@ class ResponsesToolModel:
     def complete(self, *, role, phase, messages, tools, instruction):
         payload = {"model": self.model, "store": False, "input": messages,
                    "instructions": instruction, "tools": tools, "tool_choice": "required",
-                   "parallel_tool_calls": False, "max_output_tokens": self.client.max_output_tokens}
+                   "parallel_tool_calls": role == 'validator' and phase in PARALLEL_READ_PHASES,
+                   "max_output_tokens": self.client.max_output_tokens}
         request = urllib.request.Request(self.client.API_URL, data=json.dumps(payload).encode(),
             headers={"Authorization": "Bearer " + self.client._api_key, "Content-Type": "application/json"}, method="POST")
         try:
@@ -96,25 +112,97 @@ class ResponsesToolModel:
 class RoleAgent:
     """The model selects tools. Only this dispatcher can execute permitted calls."""
 
-    def __init__(self, role, model, *, maximum_turns=8, maximum_calls=24, audit=None):
+    def __init__(self, role, model, *, maximum_turns=8, maximum_calls=24, audit=None, evidence=None, targets=None,
+                 maximum_parallel_reads=4):
         if role not in set(PHASE_ROLES.values()) or maximum_turns < 1 or maximum_calls < 1:
             raise ValueError("Invalid role budget")
         self.role, self.model = role, model
         self.maximum_turns, self.maximum_calls = maximum_turns, maximum_calls
         self.audit = audit or (lambda **_: None)
+        self.evidence = evidence
+        self.targets = targets
+        self.parallel_reads = ParallelReadTools(maximum_parallel_reads)
+        # Graph evidence callbacks share display/target state. Keep those
+        # writes ordered while independent handlers run outside this lock.
+        self._callback_lock = Lock()
         self.knowledge = (Path(__file__).parent / "knowledge" / (role + ".md")).read_text(encoding="utf-8")
 
     def run(self, phase, view, tools):
+        started = time.time()
+        clock = time.monotonic()
+        metadata = {"role": self.role, "phase": phase, "kind": "agent", "started_at": started}
+        self.audit(**metadata, status="entered")
+        try:
+            result = self._run(phase, view, tools)
+        except Exception:
+            self.audit(**metadata, status="failed", ended_at=time.time(),
+                       duration_ms=round((time.monotonic() - clock) * 1000, 3))
+            raise
+        self.audit(**metadata, status="finished", ended_at=time.time(),
+                   duration_ms=round((time.monotonic() - clock) * 1000, 3))
+        return result
+
+    def _run(self, phase, view, tools):
         if PHASE_ROLES.get(phase) != self.role:
             raise AgentLoopBlocked("tool.role_phase_denied")
         registry = {tool.name: tool for tool in tools}
-        if len(registry) != len(tools) or not any(tool.terminal for tool in tools):
+        if (len(registry) != len(tools) or not any(tool.terminal for tool in tools)
+                or "decline_stage" in registry
+                or any(tool.parallel_safe and (tool.writes or tool.terminal) for tool in tools)):
             raise ValueError("Invalid stage tool registry")
+        def decline(reason):
+            # A model may refuse to act, including when its only other terminal
+            # performs a write. No policy/default decision is synthesized here.
+            self.audit(role=self.role, phase=phase, kind='agent', status='failed',
+                       code='model.stage_declined.'+reason)
+            raise AgentLoopBlocked("model.stage_declined")
+        tools = [*tools, StageTool("decline_stage",
+            "Decline this stage without applying or restoring policy; fail closed.",
+            object_schema({"reason": {"type": "string", "enum": [
+                "insufficient_evidence", "unconfirmed_authority", "insufficient_budget"]}}),
+            decline, terminal=True)]
         messages = [{"role": "user", "content": json.dumps(view, sort_keys=True, allow_nan=False)}]
         used = 0
-        for _ in range(self.maximum_turns):
-            response = self.model.complete(role=self.role, phase=phase, messages=messages,
-                tools=[tool.definition() for tool in tools], instruction=self.knowledge + "\nCurrent phase: " + phase)
+        for turn in range(self.maximum_turns):
+            remaining_calls = self.maximum_calls - used
+            if remaining_calls < 1:
+                raise AgentLoopBlocked("model.stage_budget_exhausted")
+            terminal_required = turn == self.maximum_turns - 1 or remaining_calls == 1
+            offered = [tool for tool in tools if not terminal_required or tool.terminal]
+            registry = {tool.name: tool for tool in offered}
+            budget = {"turns_remaining": self.maximum_turns - turn,
+                "tool_calls_remaining": remaining_calls,
+                "terminal_tools": [tool.name for tool in tools if tool.terminal],
+                "terminal_required": terminal_required,
+                "maximum_calls_this_response": 1 if terminal_required else remaining_calls - 1}
+            parallel_names = [tool.name for tool in offered if tool.parallel_safe
+                              and not tool.writes and not tool.terminal] if phase in PARALLEL_READ_PHASES else []
+            budget['parallel_read_tools'] = parallel_names
+            budget['maximum_parallel_reads'] = self.parallel_reads.maximum_concurrency if parallel_names else 1
+            instruction = (self.knowledge + "\nCurrent phase: " + phase
+                + "\nStage budget: " + json.dumps(budget, sort_keys=True)
+                + "\nRemaining turns include this response. Prioritize necessary reads; do not exhaust the budget "
+                  "enumerating every tool. Finish with one terminal tool. If evidence or authority is insufficient, "
+                  "choose decline_stage; never invent a proposal, validation, or write to meet the budget.")
+            if parallel_names:
+                instruction += ("\nRequest independent tools from parallel_read_tools together in one response; "
+                    "their results arrive together before your next response. Use the supplied view directly "
+                    "when it already answers a question. Request dependent reads only after their inputs arrive. "
+                    "Never mix a terminal or write tool with another call. The terminal validation rechecks "
+                    "required live authority; do not enumerate optional reads as a mandatory checklist.")
+            model_started, model_clock = time.time(), time.monotonic()
+            model_metadata = {"role": self.role, "phase": phase, "kind": "model",
+                              "turn": turn, "started_at": model_started}
+            self.audit(**model_metadata, status="waiting")
+            try:
+                response = self.model.complete(role=self.role, phase=phase, messages=messages,
+                    tools=[tool.definition() for tool in offered], instruction=instruction)
+            except Exception:
+                self.audit(**model_metadata, status="failed", ended_at=time.time(),
+                           duration_ms=round((time.monotonic() - model_clock) * 1000, 3))
+                raise
+            self.audit(**model_metadata, status="received", ended_at=time.time(),
+                       duration_ms=round((time.monotonic() - model_clock) * 1000, 3))
             calls, response_id = response.get("calls"), response.get("response_id")
             if (not isinstance(calls, list) or not calls or len(calls) > self.maximum_calls - used
                     or not isinstance(response_id, str) or not response_id):
@@ -131,22 +219,46 @@ class RoleAgent:
                 check_arguments(call["arguments"], registry[call["name"]].schema)
             if len(calls) > 1 and any(registry[c["name"]].writes or registry[c["name"]].terminal for c in calls):
                 raise AgentLoopBlocked("tool.serial_stage_required")
+            if len(calls) == remaining_calls and not any(registry[c["name"]].terminal for c in calls):
+                raise AgentLoopBlocked("model.terminal_budget_reserved")
             messages.extend(response.get("continuation") or [
                 {"type": "function_call", "call_id": c["id"], "name": c["name"], "arguments": json.dumps(c["arguments"])} for c in calls])
-            for call in calls:
-                tool = registry[call["name"]]
-                used += 1
-                metadata = {"role": self.role, "phase": phase, "tool": tool.name, "response_id": response_id,
-                            "model": getattr(self.model, "model", "configured-model")}
-                self.audit(**metadata, status="started")
-                try:
-                    result = tool.handler(**call["arguments"])
-                except Exception:
-                    self.audit(**metadata, status="failed")
-                    raise
-                self.audit(**metadata, status="completed")
+            used += len(calls)
+            def execute(call):
+                return self._execute(phase, turn, response_id, registry[call['name']], call)
+            if len(calls) > 1 and all(call['name'] in parallel_names for call in calls):
+                results = self.parallel_reads.run(calls, execute)
+            else:
+                results = [execute(call) for call in calls]
+            for call, result in zip(calls, results):
+                tool = registry[call['name']]
                 if tool.terminal:
                     return {"result": result, "response_id": response_id}
                 messages.append({"type": "function_call_output", "call_id": call["id"],
                                  "output": json.dumps(result, sort_keys=True, allow_nan=False)})
         raise AgentLoopBlocked("model.stage_budget_exhausted")
+
+    def _execute(self, phase, turn, response_id, tool, call):
+        with self._callback_lock:
+            metadata = {"role": self.role, "phase": phase, "tool": tool.name, "response_id": response_id,
+                        "model": getattr(self.model, "model", "configured-model"), "kind": "tool",
+                        "turn": turn, "call_id": _digest([self.role, phase, response_id, call['id'], turn]),
+                        "started_at": time.time(), "input_summary": _shape_summary(call['arguments'])}
+            if self.targets:
+                metadata['targetRefs'] = self.targets(metadata, call['arguments'])
+            tool_clock = time.monotonic()
+            self.audit(**metadata, status='started')
+        try:
+            result = tool.handler(**call['arguments'])
+        except Exception:
+            with self._callback_lock:
+                self.audit(**metadata, status='failed', ended_at=time.time(),
+                           duration_ms=round((time.monotonic() - tool_clock) * 1000, 3))
+            raise
+        with self._callback_lock:
+            evidence_ref = self.evidence(metadata, result, call['arguments']) if self.evidence else None
+            self.audit(**metadata, status='completed', ended_at=time.time(),
+                       duration_ms=round((time.monotonic() - tool_clock) * 1000, 3),
+                       output_summary=_shape_summary(result),
+                       **({'display_ref': evidence_ref} if evidence_ref else {}))
+        return result

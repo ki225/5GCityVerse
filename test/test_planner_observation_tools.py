@@ -38,6 +38,8 @@ class Driver:
     def kubectl(self, *args):
         self.calls.append(args)
         assert args[0] == "get" and "secrets" not in args
+        if args[1] == "pod":
+            return deepcopy(next(p for p in self.data["pods"]["items"] if p["metadata"]["name"] == args[2]))
         key = "metrics" if args[1] == "--raw" else args[1]
         return deepcopy(self.data[key])
 
@@ -143,8 +145,11 @@ def test_logs_and_events_keep_diagnostics_without_returning_credentials():
     result = service.read("get_nf_log_excerpt", target=_ref("pod", "uid-1"), limit=10, window_seconds=60)
     assert result["data"]["categories"] == {"error": 1, "authentication": 1, "pfcp": 1, "timeout": 1}
     assert "private-credential" not in json.dumps(result) and "secret=value" not in json.dumps(result)
-    command = driver.calls[-1]
+    command = next(call for call in driver.calls if "logs" in call)
     assert "--tail=10" in command and "--since=60s" in command and "amf-one" in command
+    assert driver.calls[-1] == ("get", "pod", "amf-one", "-o", "json")
+    assert service.log_evidence[_ref("pod", "uid-1")]["podUid"] == "uid-1"
+    assert "private-credential" not in json.dumps(service.log_evidence)
     events = service.read("get_k8s_events")
     assert events["data"][0]["reason"] == "BackOff" and "private-credential" not in json.dumps(events)
 

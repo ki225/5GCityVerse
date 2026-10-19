@@ -7,6 +7,7 @@ class AgentGraphState(TypedDict, total=False):
     contract_digest: str
     cycle: int
     before_ref: str
+    before_seal_ref: str
     after_ref: str
     plan_ref: str
     validated_ref: str

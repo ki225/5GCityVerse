@@ -9,7 +9,7 @@ import math
 from types import MappingProxyType
 from typing import Any
 
-from backend.onprem.scenarios.rounds import EVENT_SLICES
+from backend.onprem.scenarios.contracts import EVENT_SLICES
 
 
 class AgentLoopBlocked(RuntimeError):
@@ -49,9 +49,15 @@ class ScenarioContract:
     maximum_policy_changes: int = 3
     minimum_cycles_between_changes: int = 1
     baseline_ues: int = 0
+    traffic_mode: str = "functional"
+    service_requirements_revision: str | None = None
 
     def __post_init__(self) -> None:
-        if (not self.scenario_id or set(self.event_counts) != set(EVENT_SLICES)
+        if self.service_requirements_revision is not None and (not isinstance(self.service_requirements_revision, str)
+                or len(self.service_requirements_revision) != 64 or any(c not in '0123456789abcdef' for c in self.service_requirements_revision)):
+            raise ValueError("Invalid service requirement revision")
+        if (self.traffic_mode not in ("functional", "qos")
+                or not self.scenario_id or set(self.event_counts) != set(EVENT_SLICES)
                 or any(type(n) is not int or n < 0 for n in self.event_counts.values())
                 or type(self.baseline_ues) is not int or self.baseline_ues < 0
                 or not 1 <= self.total_ues <= 100
@@ -94,4 +100,6 @@ class ScenarioContract:
                         "minimumImprovementPercent": self.minimum_improvement_percent,
                         "holdoutTolerancePercent": self.holdout_tolerance_percent,
                         "profiles": {name: dict(rates) for name, rates in self.profiles.items()},
-                        "maximumEvidenceAgeSeconds": self.maximum_evidence_age_seconds})
+                        "maximumEvidenceAgeSeconds": self.maximum_evidence_age_seconds,
+                        **({"trafficMode": "qos"} if self.traffic_mode == "qos" else {}),
+                        **({"serviceRequirementsRevision": self.service_requirements_revision} if self.service_requirements_revision else {})})

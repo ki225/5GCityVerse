@@ -9,7 +9,8 @@ from copy import deepcopy
 import math
 
 from backend.onprem.agents.contracts import AgentLoopBlocked
-from backend.onprem.scenarios.rounds import SCENARIO_SLICES as EVENT_SLICES
+from backend.onprem.scenarios.contracts import SCENARIO_SLICES as EVENT_SLICES
+from backend.onprem.traffic.planning import valid_rate, direction_rate
 
 
 def native_observation(snapshot: dict) -> dict:
@@ -42,8 +43,19 @@ def native_observation(snapshot: dict) -> dict:
     else:
         windows = [a for a in actions if a.get("kind") == "traffic_window"
                    and a.get("stage") == stage]
-        if len(windows) != 1:
+        if not windows:
             raise AgentLoopBlocked("Native traffic window is ambiguous")
+        if len(windows) > 1:
+            # Repeated evaluations append windows. Select the newest intent,
+            # never fall back to an older accepted result after a failed window.
+            from backend.onprem.agents.contracts import _digest
+            latest = windows[-1]
+            reports = latest.get('reports')
+            measured_reports = [report for row in measurements for report in row.get('windows', [])]
+            if (not isinstance(reports, list) or not reports
+                    or sorted(_digest(r) for r in reports) != sorted(_digest(r) for r in measured_reports)):
+                raise AgentLoopBlocked('Native latest window differs from current receiver rows')
+            windows = [latest]
     offered = {}
     for window in windows:
         rates = window.get("offeredBySupi")
@@ -65,7 +77,7 @@ def native_observation(snapshot: dict) -> dict:
                 or received.get("generation") != snapshot.get("generation")
                 or received.get("sessionId") != owner.get("sessionId")
                 or received.get("upfEpoch") != owner.get("upfEpoch")
-                or type(rate) is not int or rate <= 0):
+                or not valid_rate(rate)):
             raise AgentLoopBlocked("Native receiver row is not bound to its PDU session")
         if any(type(received.get(key)) not in (int, float)
                or not math.isfinite(received[key]) or received[key] < 0
@@ -73,11 +85,15 @@ def native_observation(snapshot: dict) -> dict:
             raise AgentLoopBlocked("Native receiver throughput is incomplete")
         rows.append({**deepcopy(owner),
                      "eventId": event, "requestedSlice": EVENT_SLICES[event],
-                     "offeredUplinkMbps": rate / 1000,
-                     "offeredDownlinkMbps": rate / 1000,
+                     "offeredUplinkMbps": direction_rate(rate, "ul") / 1000,
+                     "offeredDownlinkMbps": direction_rate(rate, "dl") / 1000,
                      **{key: received.get(key) for key in
                         ("receivedUplinkMbps", "receivedDownlinkMbps", "rttMs", "lossPercent")}})
-    return {**deepcopy(snapshot), "_actuatorSnapshot": deepcopy(snapshot), "perUe": rows,
+    service_sla = {}
+    if "serviceRequirements" in snapshot:
+        from backend.onprem.scenarios.objectives import round_sla_assessment
+        service_sla["sla"] = round_sla_assessment(snapshot)
+    return {**deepcopy(snapshot), **service_sla, "_actuatorSnapshot": deepcopy(snapshot), "perUe": rows,
             "scenarioActive": True,
             "network": {"throughputMbps": sum(row["receivedUplinkMbps"]
                                                + row["receivedDownlinkMbps"] for row in rows),

@@ -11,7 +11,7 @@ import time
 
 from backend.onprem.agents.roles import StageTool, object_schema
 from backend.onprem.agents.contracts import AgentLoopBlocked, _seconds
-from backend.onprem.scenarios.rounds import SCENARIO_SLICES
+from backend.onprem.scenarios.contracts import SCENARIO_SLICES
 from backend.onprem.runtime.ue import SLICES
 
 
@@ -80,6 +80,7 @@ class PlannerObservations:
         self.clock, self.cache_seconds, self.maximum_age = clock, cache_seconds, maximum_age
         self.cache = {}
         self.history = deque(maxlen=256)
+        self.log_evidence = {}  # Private side channel; never inserted in the LLM view.
 
     def tools(self):
         return [StageTool(name, description, QUERY_SCHEMA,
@@ -127,7 +128,29 @@ class PlannerObservations:
                 continue
             meta, status = pod.get("metadata", {}), pod.get("status", {})
             containers = status.get("containerStatuses", [])
+            desired, owner_ready = None, None
+            owner = next((o for o in meta.get("ownerReferences", []) if o.get("controller") is True), None)
+            kinds = {"ReplicaSet": "replicasets", "Deployment": "deployments", "StatefulSet": "statefulsets", "DaemonSet": "daemonsets"}
+            if isinstance(owner, dict) and owner.get("kind") in kinds:
+                try:
+                    controllers = self._get(kinds[owner["kind"]]).get("items", [])
+                    matches = [c for c in controllers if c.get("metadata", {}).get("uid") == owner.get("uid")
+                               and c.get("metadata", {}).get("name") == owner.get("name")]
+                    if len(matches) == 1:
+                        controller = matches[0]
+                        desired = (controller.get("status", {}).get("desiredNumberScheduled") if owner["kind"] == "DaemonSet"
+                                   else controller.get("spec", {}).get("replicas"))
+                        owner_ready = controller.get("status", {}).get("numberReady" if owner["kind"] == "DaemonSet" else "readyReplicas")
+                        desired = desired if type(desired) is int and desired >= 0 else None
+                        owner_ready = owner_ready if type(owner_ready) is int and owner_ready >= 0 else None
+                except Exception:
+                    pass  # Controller availability must not fabricate counts.
             rows.append({"workload_ref": _ref("pod", meta.get("uid")), "nf_type": role,
+                "pod_uid": meta.get("uid"), "pod_name": meta.get("name"),
+                "owner_refs": [{"kind": o.get("kind"), "uid": o.get("uid"), "name": o.get("name")}
+                               for o in meta.get("ownerReferences", []) if isinstance(o, dict)][:4],
+                "desired_pods": desired, "owner_ready_pods": owner_ready,
+                "replica_scope": "controller" if desired is not None else "unknown",
                 "phase": status.get("phase"), "ready": bool(containers) and all(c.get("ready") is True for c in containers),
                 "restarts": sum(c.get("restartCount", 0) for c in containers),
                 "waiting_reasons": [c.get("state", {}).get("waiting", {}).get("reason") for c in containers
@@ -142,18 +165,83 @@ class PlannerObservations:
                 "nrf_registration": None, "application_health": None})
         return rows
 
+    def _upf_bindings(self, snapshot):
+        """Fence a pod-specific native exporter to a Kubernetes incarnation.
+
+        Use the same deployment labels and incarnation fields as the existing
+        daily observer; neither an UPF name nor its kernel epoch is a Pod UID.
+        Only an explicitly executed observation tool performs these reads.
+        """
+        from backend.onprem.evidence.pod_identity import pod_incarnation, select_unique_pod
+        owners = snapshot.get("perUe", [])
+        keys = sorted({(r.get("slice"), r.get("upf"), r.get("upfEpoch")) for r in owners
+                       if all(isinstance(r.get(k), str) and r[k] for k in ("slice", "upf", "upfEpoch"))})
+        output = []
+        for slice_id, upf, epoch in keys[:16]:
+            binding = {"slice": slice_id, "upf": upf, "upfEpoch": epoch, "status": "unknown",
+                       "podUid": None, "workloadRef": None, "sharing": "unknown", "source": "pod-native-exporter+incarnation"}
+            shared = len({s for s, u, _ in keys if u == upf}) > 1
+            if shared:
+                binding["sharing"] = "shared"
+                output.append(binding)
+                continue
+            try:
+                pod = select_unique_pod(self._pods(), app=upf, role="upf")
+                name = pod["metadata"]["name"]
+                if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,252}", name):
+                    raise ValueError
+                def incarnation(value):
+                    return pod_incarnation(value, name=name, container=upf, namespace=self.driver.namespace, now=self.clock())
+                before = incarnation(pod)
+                def resolve():
+                    path = f"/api/v1/namespaces/{self.driver.namespace}/pods/{name}:9081/proxy/v1/upf-state"
+                    native = self.driver.kubectl("get", "--raw", path)
+                    after = self.driver.kubectl("get", "pod", name, "-o", "json")
+                    if (incarnation(after) != before or native.get("schemaVersion") != "cityverse.upf/v1"
+                            or native.get("source") != "gtp5g-netlink" or native.get("available") is not True
+                            or native.get("upf") != upf or native.get("epoch") != epoch or native.get("errors") != []
+                            or not -1 <= self.clock() - _seconds(native.get("observedAt")) <= 15):
+                        raise ValueError
+                    return {"podUid": before["podUid"], "workloadRef": _ref("pod", before["podUid"]),
+                            "observedAt": native["observedAt"], "status": "bound", "sharing": "dedicated"}
+                binding.update(self._cached(("upf-binding", tuple(before.values()), epoch), resolve))
+            except Exception:
+                pass  # Unknown is display data and never a permission fallback.
+            output.append(binding)
+        return output
+
     def _metrics(self, target, *, only_nfs=False):
         if self.driver is None:
             raise LookupError("not_configured")
         path = f"/apis/metrics.k8s.io/v1beta1/namespaces/{self.driver.namespace}/pods"
-        data = self._cached("metrics", lambda: self.driver.kubectl("get", "--raw", path))
         pods = {p["metadata"]["name"]: p for p in self._targets(target)}
+        def collect():
+            data = self.driver.kubectl("get", "--raw", path)
+            self._metrics_pod_uids = {p["metadata"]["name"]: p["metadata"].get("uid") for p in self._pods()}
+            return data
+        data = self._cached("metrics", collect)
         rows, times = [], []
         for item in data.get("items", []):
             pod = pods.get(item.get("metadata", {}).get("name"))
             if pod is None or (only_nfs and self._role(pod) is None):
                 continue
+            uid = pod["metadata"].get("uid")
+            metric_uid = item.get("metadata", {}).get("uid")
+            if (getattr(self, "_metrics_pod_uids", {}).get(item.get("metadata", {}).get("name")) != uid
+                    or metric_uid is not None and metric_uid != uid):
+                continue  # A recycled name must never inherit its old Pod's usage.
+            identity_status = "uid_matched" if metric_uid == uid and uid else "unverified"
+            if metric_uid is None and uid:
+                try:
+                    window = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)(ms|s|m)", item.get("window", ""))
+                    duration = float(window[1]) * {"ms": .001, "s": 1, "m": 60}[window[2]] if window else None
+                    created = _seconds(pod["metadata"]["creationTimestamp"])
+                    if duration is not None and _seconds(item["timestamp"]) - duration >= created:
+                        identity_status = "creation_time_fenced"
+                except (ValueError, TypeError, KeyError):
+                    pass
             rows.append({"workload_ref": _ref("pod", pod["metadata"].get("uid")), "nf_type": self._role(pod),
+                "pod_uid": uid, "identity_status": identity_status,
                 "observed_at": item.get("timestamp"), "window": item.get("window"),
                 "containers": [{"name": c.get("name"), "cpu_cores": _quantity(c.get("usage", {}).get("cpu"), cpu=True),
                                 "memory_bytes": _quantity(c.get("usage", {}).get("memory")),
@@ -184,6 +272,40 @@ class PlannerObservations:
             epochs = sorted({str(r.get("upfEpoch")) for r in snapshot.get("perUe", [])})
             self.history.append((identity, epochs, snapshot.get("observedAt"),
                 {name: self._traffic(snapshot, name) for name in SLICES}))
+
+    def resource_snapshot(self):
+        """Explicit numeric Planner inputs; unknown/stale resources never become zero."""
+        observation = self.read('get_k8s_resource_usage')
+        result = {'source': observation['source'], 'observed_at': observation['observed_at'],
+                  'status': observation['status'], 'scope': 'shared-workloads-not-slice-attributed',
+                  'cpu': {'usage_cores': None}, 'memory': {'usage_bytes': None}, 'workloads': [],
+                  'missing_fields': list(observation['missing_fields'])}
+        if observation['status'] not in {'available', 'partial'}:
+            return result
+        for row in observation.get('data') or []:
+            valid = row.get('identity_status') in {'uid_matched', 'creation_time_fenced'}
+            for container in row.get('containers', []):
+                requests, limits = container.get('requests') or {}, container.get('limits') or {}
+                result['workloads'].append({
+                    'workload_ref': row.get('workload_ref'), 'nf_type': row.get('nf_type'),
+                    'observed_at': row.get('observed_at'), 'identity_status': row.get('identity_status'),
+                    'container': container.get('name'),
+                    'cpu_usage_cores': container.get('cpu_cores') if valid else None,
+                    'cpu_request_cores': _quantity(requests.get('cpu'), cpu=True),
+                    'cpu_limit_cores': _quantity(limits.get('cpu'), cpu=True),
+                    'memory_usage_bytes': container.get('memory_bytes') if valid else None,
+                    'memory_request_bytes': _quantity(requests.get('memory')),
+                    'memory_limit_bytes': _quantity(limits.get('memory')),
+                    'cpu_throttling': None, 'shared': True})
+        for name, field, target in [('cpu', 'cpu_usage_cores', 'usage_cores'), ('memory', 'memory_usage_bytes', 'usage_bytes')]:
+            values = [row[field] for row in result['workloads']]
+            if values and all(type(v) in (int, float) and math.isfinite(v) for v in values):
+                result[name][target] = sum(values)
+            else:
+                result['missing_fields'].append(field)
+        if not result['workloads'] or result['missing_fields']:
+            result['status'] = 'partial'
+        return result
 
     def read(self, name, *, target=None, slice_id=None, window_seconds=None, limit=None):
         from backend.onprem.agents.roles import check_arguments
@@ -257,20 +379,33 @@ class PlannerObservations:
                 if source_time is None:
                     envelope.update(status="partial", missing_fields=["measurement_timestamp_or_samples"])
             elif name == "get_nf_log_excerpt":
+                self.log_evidence.pop(target, None)
                 pods = self._targets(target)
                 if target is None or len(pods) != 1 or self._role(pods[0]) is None:
                     raise AgentLoopBlocked("observation.exact_nf_instance_required")
                 pod = pods[0]
-                container = next((c.get("name") for c in pod.get("spec", {}).get("containers", [])
-                                  if c.get("name") == self._role(pod)), None)
-                if container is None:
+                containers = [c.get("name") for c in pod.get("spec", {}).get("containers", [])
+                    if c.get("name") in {self._role(pod), pod.get("metadata", {}).get("labels", {}).get("app.kubernetes.io/name")}]
+                if len(containers) != 1:
                     raise LookupError("unsupported")
+                container = containers[0]
                 command = ["kubectl", "--context", self.driver.context, "--namespace", self.driver.namespace,
                     "logs", pod["metadata"]["name"], "--container", container,
                     "--since=" + str(window_seconds) + "s", "--tail=" + str(limit)]
                 result = self.driver.runner(command, text=True, capture_output=True, timeout=10, check=False)
                 if result.returncode:
                     raise ValueError
+                # Bind the captured text to the exact Pod incarnation. This is
+                # collected only by the explicitly chosen tool, never by GET.
+                live = self.driver.kubectl("get", "pod", pod["metadata"]["name"], "-o", "json")
+                if live.get("metadata", {}).get("uid") != pod.get("metadata", {}).get("uid"):
+                    raise AgentLoopBlocked("observation.log_pod_changed")
+                from backend.onprem.agents.topology_observability import redact_log_lines
+                self.log_evidence[target] = {"workloadRef": _ref("pod", pod["metadata"]["uid"]),
+                    "podUid": pod["metadata"]["uid"], "container": container, "observedAt": _stamp(now),
+                    "lines": redact_log_lines(result.stdout, limit=limit)}
+                while len(self.log_evidence) > 32:
+                    del self.log_evidence[next(iter(self.log_evidence))]
                 # Only normalized diagnostic categories leave this reader. Raw
                 # log text can contain credentials even without recognizable keys.
                 categories = Counter()
@@ -353,4 +488,6 @@ class PlannerObservations:
             envelope.update(status="unavailable", errors=["reader_unavailable"], data=None)
         envelope["observed_at"] = _stamp(source_time) if source_time is not None else None
         envelope["collected_finished_at"] = _stamp(self.clock())
+        if name in {"get_k8s_workloads", "get_nf_inventory", "get_nf_health", "get_k8s_resource_usage", "get_nf_resource_usage"}:
+            envelope["upf_bindings"] = self._upf_bindings(snapshot) if self.driver is not None else []
         return envelope

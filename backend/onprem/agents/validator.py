@@ -5,8 +5,8 @@ import math
 import time
 from typing import Callable
 
-from backend.onprem.agents.contracts import AgentLoopBlocked, ScenarioContract, _seconds
-from backend.onprem.scenarios.rounds import SCENARIO_SLICES as EVENT_SLICES
+from backend.onprem.agents.contracts import AgentLoopBlocked, ScenarioContract, _seconds, _digest
+from backend.onprem.scenarios.contracts import SCENARIO_SLICES as EVENT_SLICES
 
 
 class ValidatorAgent:
@@ -70,7 +70,7 @@ class ValidatorAgent:
             raise AgentLoopBlocked("Candidate cohort or profile differs from native identity")
         return selected
 
-    def qer_inventory(self, snapshot: dict) -> dict[str, dict]:
+    def qer_inventory(self, snapshot: dict, *, sealed_rows=None) -> dict[str, dict]:
         proof = self.qer_reader(snapshot)
         try:
             age = self.clock() - _seconds(proof["observedAt"])
@@ -80,7 +80,16 @@ class ValidatorAgent:
         if (proof.get("source") != "native-upf-qer" or not -1 <= age <= self.contract.maximum_evidence_age_seconds
                 or not isinstance(sessions, list)):
             raise AgentLoopBlocked("Native QER evidence is unavailable or stale")
-        expected = self.observe(snapshot)
+        if sealed_rows is None:
+            expected = self.observe(snapshot)
+        else:
+            # The graph already replayed the decision-time observation seal.
+            # Its cohort may be historical; this native QER proof must be fresh.
+            if (not isinstance(sealed_rows, dict) or len(sealed_rows) != self.contract.total_ues
+                    or _digest(list(sealed_rows.values())) != _digest(snapshot.get('perUe'))
+                    or any(key != row.get('supi') for key, row in sealed_rows.items())):
+                raise AgentLoopBlocked('Sealed QER cohort differs from the accepted observation')
+            expected = sealed_rows
         actual = {}
         for session in sessions:
             if not isinstance(session, dict):
@@ -140,7 +149,12 @@ class ValidatorAgent:
                 raise AgentLoopBlocked("Independent native QER readback differs from the action")
 
     def effect(self, before: dict, after: dict, selected: dict) -> tuple[str, float | None]:
-        baseline, result = self.observe(before), self.observe(after)
+        return self._effect_rows(before, after, selected, self.observe(before))
+
+    def _effect_rows(self, before: dict, after: dict, selected: dict, baseline: dict) -> tuple[str, float | None]:
+        # Graph alone supplies rows from its immutable, freshly validated before seal.
+        # This helper grants no execution authority; result freshness is always checked.
+        result = self.observe(after)
         if ((before["roundId"], before["generation"]) != (after["roundId"], after["generation"])
                 or after["sequence"] <= before["sequence"]
                 or set(baseline) != set(result)

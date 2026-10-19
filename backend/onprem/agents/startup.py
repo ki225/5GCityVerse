@@ -8,12 +8,11 @@ from pathlib import Path
 import re
 
 from backend.onprem.agents.native_runtime import NativeAdaptiveRuntime
-from backend.onprem.agents.planner import PlannerAgent
 from backend.onprem.agents.roles import ResponsesToolModel
 from backend.onprem.integrations.openai.openai_client import ALLOWED_MODEL, OpenAIClient
 from backend.onprem.policy.group_qer_provider import OnpremGroupQerProvider
 from backend.onprem.runtime.ue import SLICES
-from backend.onprem.scenarios.capacity_promotion import verify_capacity_promotion
+from backend.onprem.capacity.promotion import verify_capacity_promotion
 from backend.onprem.evidence.batch_receipts import same_json
 
 
@@ -239,11 +238,13 @@ def load_adaptive_startup(environ, driver, traffic_image, round_ledger=None):
             raise AdaptiveStartupBlocked("Invalid LangGraph runtime budget: " + name)
         return int(value)
     runtime = NativeAdaptiveRuntime(
-        planner=PlannerAgent(client), qer_provider=provider, profiles=profiles,
+        planner=None, qer_provider=provider, profiles=profiles,
         journal_path=_journal_path(config["journalPath"]),
         memory_path=_journal_path(config["memoryPath"]),
-        duration_seconds=budget("CITYVERSE_AI_SCENARIO_SECONDS", 180, 30, 86400),
-        maximum_cycles=budget("CITYVERSE_AI_MAX_CYCLES", 1000, 1, 10000),
+        fixture_config_sha256=expected,
+        fixture_quarantine_registry=(Path(environ["CITYVERSE_ONPREM_POLICY_QUARANTINE_REGISTRY"])
+            if environ.get("CITYVERSE_ONPREM_POLICY_QUARANTINE_REGISTRY") else None),
+        maximum_cycles=budget("CITYVERSE_AI_MAX_CYCLES", 5, 1, 5),
         maximum_turns=budget("CITYVERSE_AI_MAX_TURNS", 8, 1, 30),
         maximum_tool_calls=budget("CITYVERSE_AI_MAX_TOOL_CALLS", 24, 1, 100),
         interval_seconds=budget("CITYVERSE_AI_INTERVAL_SECONDS", 1, 0, 60),

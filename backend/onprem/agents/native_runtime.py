@@ -5,6 +5,7 @@ import asyncio
 from dataclasses import dataclass
 from copy import deepcopy
 from pathlib import Path
+import re
 import time
 
 from backend.onprem.agents.contracts import AgentLoopBlocked, ScenarioContract
@@ -18,27 +19,30 @@ from backend.onprem.agents.validator import ValidatorAgent
 class _NativeObserver:
     """Worker-thread bridge; all coordinator and ledger writes stay on its event loop."""
 
-    def __init__(self, coordinator, event_loop, *, deadline, max_result_windows):
+    def __init__(self, coordinator, event_loop):
         self.coordinator, self.event_loop = coordinator, event_loop
-        self.deadline, self.max_result_windows = deadline, max_result_windows
         self.reads = 0
         self.publication = None
 
     def read(self):
-        if self.reads and ((self.max_result_windows is not None and self.reads > self.max_result_windows)
-                           or time.monotonic() >= self.deadline):
+        if self.reads and not self.scenario_active():
             return {"scenarioActive": False}
         if self.reads:
+            window = self.coordinator._measure("measuring_result")
             future = asyncio.run_coroutine_threadsafe(
-                self.coordinator._measure("measuring_result"), self.event_loop)
+                window, self.event_loop)
             self.publication = future.result()
         self.reads += 1
         snapshot = self.coordinator.ledger.current()
         self.coordinator._check_cancel()
         return native_observation(snapshot)
 
+    def scenario_active(self):
+        """Pure budget check used before scheduling another native window."""
+        return not self.coordinator._cancel.is_set()
+
     def can_start_policy(self):
-        return time.monotonic() + 30 < self.deadline
+        return self.scenario_active()
 
 
 @dataclass
@@ -50,15 +54,16 @@ class NativeAdaptiveRuntime:
     profiles: dict[str, dict[str, int]]
     journal_path: Path
     memory_path: Path
+    fixture_config_sha256: str | None = None
+    fixture_quarantine_registry: Path | None = None
     metric: str = "receivedUplinkMbps"
     direction: str = "increase"
     minimum_improvement_percent: float = 5
     holdout_tolerance_percent: float = 5
-    duration_seconds: int = 180
-    maximum_result_windows: int | None = None
     commissioning_wait_seconds: int = 120
     role_models: dict | None = None
-    maximum_cycles: int = 1000
+    maximum_cycles: int = 5
+    persistent: bool = True
     maximum_turns: int = 8
     maximum_tool_calls: int = 24
     interval_seconds: float = 1
@@ -68,10 +73,14 @@ class NativeAdaptiveRuntime:
     def __post_init__(self):
         if (not isinstance(self.journal_path, Path) or not self.journal_path.is_absolute()
                 or not isinstance(self.memory_path, Path) or not self.memory_path.is_absolute()
-                or type(self.duration_seconds) is not int or not 30 <= self.duration_seconds <= 86400
-                or (self.maximum_result_windows is not None and (type(self.maximum_result_windows) is not int
-                    or not 2 <= self.maximum_result_windows <= 1000))
-                or type(self.maximum_cycles) is not int or not 1 <= self.maximum_cycles <= 10000
+                or (self.fixture_config_sha256 is not None and
+                    (type(self.fixture_config_sha256) is not str or
+                     re.fullmatch(r"[0-9a-f]{64}", self.fixture_config_sha256) is None))
+                or (self.fixture_quarantine_registry is not None and
+                    (not isinstance(self.fixture_quarantine_registry, Path)
+                     or not self.fixture_quarantine_registry.is_absolute()))
+                or type(self.maximum_cycles) is not int or not 1 <= self.maximum_cycles <= 5
+                or type(self.persistent) is not bool
                 or type(self.maximum_turns) is not int or not 1 <= self.maximum_turns <= 30
                 or type(self.maximum_tool_calls) is not int or not 1 <= self.maximum_tool_calls <= 100
                 or type(self.interval_seconds) not in (int, float) or not 0 <= self.interval_seconds <= 60
@@ -80,13 +89,14 @@ class NativeAdaptiveRuntime:
                 or type(self.commissioning_wait_seconds) is not int
                 or not 30 <= self.commissioning_wait_seconds <= 300
                 or not isinstance(self.profiles, dict) or not 1 <= len(self.profiles) <= 3
-                or not callable(getattr(self.planner, "plan", None))
+                or (self.role_models is None and not callable(getattr(self.planner, "plan", None)))
                 or not callable(getattr(self.qer_provider, "native", None))
                 or not callable(getattr(self.qer_provider, "adapter", None))
                 or not callable(getattr(self.qer_provider, "commissioning_scope", None))
                 or not callable(getattr(self.qer_provider, "capability", None))):
             raise ValueError("Adaptive runtime requires bounded native providers and durable paths")
         self.adapter = None
+        self._round_db = None
         self._graph_status = {}
         if self.role_models is None and getattr(self.planner, "client", None) is not None:
             self.role_models = {role: ResponsesToolModel(self.planner.client)
@@ -102,9 +112,142 @@ class NativeAdaptiveRuntime:
         if self.adapter is not None:
             raise ValueError("Adaptive QER journal is already bound")
         self.adapter = self.qer_provider.adapter(self.journal_path, round_reader, self.profiles)
+        self._round_db = getattr(getattr(round_reader, '__self__', None), 'path', None)
+
+    def fixture_owned_quiet(self, snapshot, registry):
+        """Internal exact-round exception; external admission never calls this."""
+        if (self.fixture_config_sha256 is None or self.fixture_quarantine_registry is None
+                or registry != self.fixture_quarantine_registry or type(snapshot) is not dict):
+            return False
+        from backend.onprem.validation.constrained import ConstrainedFixtureBlocked, fixture_path, owned_fixture_quarantine_clear
+        if not fixture_path(self.journal_path).exists():
+            return False
+        try:
+            return owned_fixture_quarantine_clear(
+                self.journal_path, snapshot,
+                expected_config_sha256=self.fixture_config_sha256,
+                expected_quarantine_registry=registry)
+        except (ConstrainedFixtureBlocked, OSError, ValueError, TypeError):
+            return False
+
+    def fixture_restored_quiet(self, snapshot, registry):
+        """Internal cleanup exception only after all original QER values replay."""
+        if (self.fixture_config_sha256 is None or self.fixture_quarantine_registry is None
+                or registry != self.fixture_quarantine_registry or type(snapshot) is not dict):
+            return False
+        from backend.onprem.validation.constrained import ConstrainedFixtureBlocked, fixture_path
+        from backend.onprem.validation.restore import restored_fixture_cleanup_clear
+        if not fixture_path(self.journal_path).exists():
+            return False
+        try:
+            return restored_fixture_cleanup_clear(
+                self.journal_path, snapshot,
+                expected_config_sha256=self.fixture_config_sha256,
+                expected_quarantine_registry=registry)
+        except (ConstrainedFixtureBlocked, OSError, ValueError, TypeError):
+            return False
+
+    def claim_constrained(self, snapshot):
+        """Claim only the separately armed controlled fixture for this round."""
+        if self.fixture_config_sha256 is None or self.fixture_quarantine_registry is None:
+            return None
+        from backend.onprem.validation.constrained import claim_constrained
+        return claim_constrained(
+            self.journal_path, snapshot,
+            expected_config_sha256=self.fixture_config_sha256,
+            expected_quarantine_registry=self.fixture_quarantine_registry, round_db=self._round_db)
+
+    def install_constrained(self, coordinator, claim):
+        from backend.onprem.validation.controller import install_constrained_fixture
+        return install_constrained_fixture(
+            self.qer_provider, self.journal_path, coordinator.ledger.current, claim,
+            expected_config_sha256=self.fixture_config_sha256,
+            expected_quarantine_registry=self.fixture_quarantine_registry,
+            check_cancel=coordinator._check_cancel)
+
+    def cleanup_group_policy(self, snapshot):
+        """Resume outer-restored cleanup without demanding obsolete cap rates."""
+        from backend.onprem.validation.constrained import read_constrained_receipt, fixture_path
+        from backend.onprem.validation.native import seal_native_receipt
+        from backend.onprem.validation.restore import reconcile_original_restored_model
+        record = (read_constrained_receipt(self.journal_path, snapshot.get('requestId'))
+                  if fixture_path(self.journal_path).exists() else None)
+        if record is None or record['state'] != 'original_restored':
+            return self.adapter.cleanup(snapshot['roundId'])
+        dumps = {}
+        proof = self.qer_provider.native(snapshot, _fixture_raw_sink=dumps)
+        native = seal_native_receipt(snapshot, record['claim'], proof, dumps, 'original_restored')
+        return reconcile_original_restored_model(self.journal_path, snapshot, native,
+            expected_config_sha256=self.fixture_config_sha256,
+            expected_quarantine_registry=self.fixture_quarantine_registry)
+
+    def restore_constrained(self, coordinator, claim):
+        """Model cleanup must be durable before the outer original-rate restore."""
+        from backend.onprem.validation.constrained import read_constrained_receipt, constrained_claim_for_snapshot
+        from backend.onprem.validation.native import seal_native_receipt
+        from backend.onprem.validation.restore import seal_inner_restored
+        from backend.onprem.validation.controller import restore_constrained_fixture
+        snapshot = coordinator.ledger.current()
+        if constrained_claim_for_snapshot(
+                self.journal_path, snapshot,
+                expected_quarantine_registry=self.fixture_quarantine_registry) != claim:
+            raise AgentLoopBlocked("Controlled fixture changed before cleanup")
+        record = read_constrained_receipt(self.journal_path, snapshot["requestId"])
+        if record['state'] == 'unwritten':
+            return {'claim': claim, 'unwritten': True}
+        cleanup = [item for item in snapshot.get("actions", [])
+                   if type(item) is dict and item.get("kind") == "adaptive_qer_cleanup"]
+        if (len(cleanup) != 1 or cleanup[0].get("cleanupVerified") is not True
+                or cleanup[0].get("reconciliationRequired") is not False
+                or (record["state"] in {"inner_restored", "original_restored", "reconciled"}
+                    and cleanup[0].get("policyActionIds") != record["modelPolicyActionIds"])):
+            raise AgentLoopBlocked("Controlled model cleanup differs from durable fixture")
+        if record['state'] == 'active':
+            from contextlib import closing
+            import sqlite3
+            from backend.onprem.validation.constrained import fixture_path
+            with closing(sqlite3.connect(fixture_path(self.journal_path).as_uri()+'?mode=ro',uri=True)) as db:
+                partial = db.execute('SELECT 1 FROM fixture_attempts WHERE request_id=? LIMIT 1',
+                                     (snapshot['requestId'],)).fetchone()
+            if partial:
+                from backend.onprem.operations.recovery.partial_fixture import PartialFixtureRecovery
+                return PartialFixtureRecovery(self.qer_provider,self.journal_path,coordinator.ledger.current,
+                    config_sha256=self.fixture_config_sha256,registry=self.fixture_quarantine_registry).restore()
+            from backend.onprem.validation.restore import retire_unwritten_fixture
+            dumps = {}
+            proof = self.qer_provider.native(snapshot, _fixture_raw_sink=dumps)
+            unchanged = seal_native_receipt(snapshot, claim, proof, dumps, 'original_restored')
+            return retire_unwritten_fixture(self.journal_path, snapshot, unchanged,
+                expected_config_sha256=self.fixture_config_sha256,
+                expected_quarantine_registry=self.fixture_quarantine_registry)
+        if record["state"] in {"original_restored", "reconciled"}:
+            return {"claim": claim, "originalRestoredNative":
+                    record["originalRestoredNative"]}
+        if record["state"] == "fixture_installed":
+            dumps = {}
+            proof = self.qer_provider.native(snapshot, _fixture_raw_sink=dumps)
+            inner = seal_native_receipt(snapshot, claim, proof, dumps, "inner_restored")
+            seal_inner_restored(
+                self.journal_path, snapshot, inner,
+                expected_quarantine_registry=self.fixture_quarantine_registry)
+        elif record["state"] != "inner_restored":
+            raise AgentLoopBlocked("Controlled fixture cleanup requires reconciliation")
+        def check_restore_owner():
+            # Cleanup remains authorized after forward simulation is cancelled.
+            # The provider independently fences every exact original-rate write.
+            current = coordinator.ledger.current()
+            if (not isinstance(current, dict)
+                    or any(current.get(key) != claim[key]
+                           for key in ('requestId', 'roundId', 'generation'))):
+                raise AgentLoopBlocked('Controlled fixture owner changed during restoration')
+        return restore_constrained_fixture(
+            self.qer_provider, self.journal_path, coordinator.ledger.current, claim,
+            expected_config_sha256=self.fixture_config_sha256,
+            expected_quarantine_registry=self.fixture_quarantine_registry,
+            check_cancel=check_restore_owner)
 
     async def _await_commissioning(self, coordinator):
-        from backend.onprem.scenarios.round_runtime import action
+        from backend.onprem.runtime.round_resources import action
         snapshot = coordinator.ledger.current()
         scope = self.qer_provider.commissioning_scope(snapshot, tuple(self.profiles))
         intent = action("adaptive_qer_commissioning", scope=scope, accepted=False)
@@ -137,20 +280,59 @@ class NativeAdaptiveRuntime:
             raise AgentLoopBlocked("Three tool-using role models are not configured")
         await self._await_commissioning(coordinator)
         snapshot = coordinator.ledger.current()
+        from backend.onprem.validation.normal import normal_claim_for_snapshot
+        try:
+            normal_claim = normal_claim_for_snapshot(self.journal_path, snapshot)
+        except Exception as exc:
+            raise AgentLoopBlocked("Normal fixture authority unavailable") from exc
+        if normal_claim is not None:
+            published = [item for item in snapshot.get("actions", [])
+                         if isinstance(item, dict) and item.get("kind") == "scenario_validation_track"]
+            if (len(published) != 1 or published[0].get("accepted") is not True
+                    or published[0].get("fixtureClaim") != normal_claim
+                    or normal_claim.get("configSha256") != self.fixture_config_sha256):
+                raise AgentLoopBlocked("Normal fixture claim was not published by this runtime")
+        from backend.onprem.validation.constrained import SCHEMA as CONSTRAINED_SCHEMA, constrained_claim_for_snapshot, read_constrained_receipt
+        controlled = [item for item in snapshot.get("actions", [])
+                      if isinstance(item, dict) and item.get("kind") == "scenario_validation_track"
+                      and isinstance(item.get("fixtureClaim"), dict)
+                      and item["fixtureClaim"].get("schema") == CONSTRAINED_SCHEMA]
+        if controlled:
+            if (normal_claim is not None or len(controlled) != 1
+                    or controlled[0].get("accepted") is not True
+                    or self.fixture_quarantine_registry is None
+                    or controlled[0]["fixtureClaim"] != constrained_claim_for_snapshot(
+                        self.journal_path, snapshot,
+                        expected_quarantine_registry=self.fixture_quarantine_registry)
+                    or controlled[0]["fixtureClaim"].get("configSha256") != self.fixture_config_sha256
+                    or read_constrained_receipt(self.journal_path, snapshot["requestId"])["state"]
+                    != "fixture_installed"):
+                raise AgentLoopBlocked("Controlled fixture is not installed for this round")
         contract = ScenarioContract(
             scenario_id=snapshot["roundId"], event_counts=snapshot["allocation"]["events"],
             metric=self.metric, direction=self.direction,
             minimum_improvement_percent=self.minimum_improvement_percent,
             holdout_tolerance_percent=self.holdout_tolerance_percent,
             profiles=self.profiles, baseline_ues=snapshot["allocation"]["baselineUes"],
-            maximum_policy_changes=self.maximum_policy_changes,
+            traffic_mode=snapshot.get("trafficMode", "functional"),
+            service_requirements_revision=snapshot.get("resolvedRequirements", {}).get("revision"),
+            maximum_policy_changes=0 if normal_claim is not None else self.maximum_policy_changes,
             minimum_cycles_between_changes=self.minimum_cycles_between_changes)
-        observer = _NativeObserver(coordinator, asyncio.get_running_loop(),
-                                   deadline=time.monotonic() + self.duration_seconds,
-                                   max_result_windows=self.maximum_result_windows)
+        observer = _NativeObserver(coordinator, asyncio.get_running_loop())
+        progress_counts = {}
         def progress(event):
             self._graph_status = {"roundId": snapshot["roundId"], "generation": snapshot["generation"],
                                   **event, "updatedAt": time.time()}
+            cycle = event.get('cycle')
+            if type(cycle) is int and 0 <= cycle < 5:
+                patch = {'cyclesAttempted': cycle + 1}
+                if (event.get('kind') == 'decision' and event.get('role') == 'validator'
+                        and event.get('phase') == 'learn'):
+                    patch['cyclesCompleted'] = cycle + 1
+                changed = {k: v for k, v in patch.items() if progress_counts.get(k) != v}
+                if changed:
+                    coordinator.schedule.patch_lifecycle(snapshot['roundId'], **changed)
+                    progress_counts.update(changed)
         loop = LangGraphAgentLoop(contract, observer, ExecutorAgent(self.adapter),
             ValidatorAgent(contract, self.qer_provider.native), ValidatedMemory(self.memory_path),
             self.role_models,
@@ -159,7 +341,7 @@ class NativeAdaptiveRuntime:
             current_reader=coordinator.ledger.current, check_cancel=coordinator._check_cancel,
             stage_callback=progress, interval_seconds=self.interval_seconds,
             maximum_cycles=self.maximum_cycles, maximum_turns=self.maximum_turns,
-            maximum_calls=self.maximum_tool_calls)
+            maximum_calls=self.maximum_tool_calls, retain_on_completion=self.persistent)
         loop.observations = PlannerObservations(lambda: loop.current,
             driver=getattr(self.qer_provider, "driver", None), qer_reader=self.qer_provider.native)
         try:

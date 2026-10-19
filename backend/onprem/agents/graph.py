@@ -2,20 +2,26 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 import sqlite3
 import time
+from types import SimpleNamespace
 
 from langgraph.graph import StateGraph, START, END
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langsmith import tracing_context
 
-from backend.onprem.agents.contracts import AgentLoopBlocked, _digest
+from backend.onprem.agents.contracts import AgentLoopBlocked, _digest, _seconds
 from backend.onprem.agents.native_observation import commissioned_candidates
 from backend.onprem.agents.observations import PlannerObservations
 from backend.onprem.agents.persistence import GraphArtifacts
 from backend.onprem.agents.roles import RoleAgent, StageTool, object_schema
 from backend.onprem.agents.state import AgentGraphState
+
+
+class _ScenarioEnded(Exception):
+    """A supported observer's pure clock ended before new work could begin."""
 
 
 class LangGraphAgentLoop:
@@ -25,24 +31,27 @@ class LangGraphAgentLoop:
                  checkpoint_path: Path, artifacts_path: Path, current_reader=None,
                  observations=None, check_cancel=None, stage_callback=None,
                  clock=time.time, sleep=time.sleep, interval_seconds=0,
-                 maximum_cycles=1000, maximum_turns=8, maximum_calls=24):
+                 maximum_cycles=5, maximum_turns=8, maximum_calls=24, retain_on_completion=False):
         if set(models) != {"planner", "executor", "validator"}:
             raise ValueError("Three configured LLM role models are required")
-        if type(maximum_cycles) is not int or not 1 <= maximum_cycles <= 10000:
+        if type(maximum_cycles) is not int or not 1 <= maximum_cycles <= 5:
             raise ValueError("Invalid graph cycle budget")
         for path in (checkpoint_path, artifacts_path):
             if not isinstance(path, Path) or not path.is_absolute() or path.is_symlink():
                 raise ValueError("Durable graph paths must be absolute and non-symlink")
         self.contract, self.observer, self.executor, self.validator, self.memory = contract, observer, executor, validator, memory
-        self.execution_digest = _digest({"contract": contract.digest, "graph_version": 1,
+        self.execution_digest = _digest({"contract": contract.digest, "graph_version": 6,
             "maximum_policy_changes": contract.maximum_policy_changes,
             "minimum_cycles_between_changes": contract.minimum_cycles_between_changes,
+            "retain_on_completion": bool(retain_on_completion),
             "maximum_cycles": maximum_cycles, "maximum_turns": maximum_turns, "maximum_calls": maximum_calls})
         self.models, self.checkpoint_path, self.artifacts_path = models, checkpoint_path, artifacts_path
         self.current_reader, self.check_cancel = current_reader, check_cancel or (lambda: None)
         self.stage_callback = stage_callback or (lambda _: None)
         self.clock, self.sleep, self.interval_seconds = clock, sleep, interval_seconds
         self.maximum_cycles, self.maximum_turns, self.maximum_calls = maximum_cycles, maximum_turns, maximum_calls
+        self.retain_on_completion = bool(retain_on_completion)
+        self.policy_retained = False
         self.observations = observations
         self.current = None
         self.artifacts = None
@@ -51,22 +60,103 @@ class LangGraphAgentLoop:
 
     def _audit(self, **event):
         event["cycle"] = self.cycle
-        self.artifacts.audit(**event)
-        self.stage_callback(deepcopy(event))
+        if event.get("call_id"):
+            event["call_id"] = _digest([self.cycle, event["call_id"]])
+        stored = self.artifacts.audit(**event)
+        self.stage_callback(deepcopy(stored if isinstance(stored, dict) else event))
 
-    def _role(self, phase, view, tools):
+    def _role(self, phase, view, tools, *, finish_accepted=None):
         from backend.onprem.agents.roles import PHASE_ROLES
         role = PHASE_ROLES[phase]
         self.check_cancel()
-        return RoleAgent(role, self.models[role], maximum_turns=self.maximum_turns,
-            maximum_calls=self.maximum_calls, audit=self._audit).run(phase, view, tools)
+        model = self.models[role]
+        if self.contract.service_requirements_revision:
+            view = {**view, "service_requirements_revision": self.contract.service_requirements_revision,
+                    "sla_verdict_authority": "deterministic-native-evidence-only"}
+        marker = {"scenario_ended": True}
+        if phase in {"plan", "precheck", "apply", "postcheck"} and callable(getattr(self.observer, "scenario_active", None)):
+            def permitted():
+                return (self._scenario_active() is not False
+                        or phase == "postcheck" and callable(finish_accepted) and finish_accepted())
+            def require_active():
+                if not permitted():
+                    raise _ScenarioEnded()
+            require_active()
+            def complete(**kwargs):
+                require_active()
+                # Schema/allowlist validation still sees the genuine response,
+                # including a malformed response returned as time expires.
+                return self.models[role].complete(**kwargs)
+            model = SimpleNamespace(model=getattr(model, "model", "configured-model"), complete=complete)
+            def guard(handler):
+                def call(**kwargs):
+                    if not permitted():
+                        return marker
+                    return handler(**kwargs)
+                return call
+            tools = [replace(tool, handler=guard(tool.handler)) for tool in tools]
+        result = RoleAgent(role, model, maximum_turns=self.maximum_turns,
+            maximum_calls=self.maximum_calls, audit=self._audit, evidence=self._tool_evidence,
+            targets=self._tool_targets).run(phase, view, tools)
+        if result["result"] is marker:
+            raise _ScenarioEnded()
+        return result
 
-    def _tool(self, name, handler, schema=None, *, terminal=False, writes=False):
-        return StageTool(name, name.replace("_", " "), schema or object_schema(), handler, terminal, writes)
+    def _tool_evidence(self, metadata, result, arguments):
+        from backend.onprem.agents.action_observability import project_tool_evidence
+        evidence = project_tool_evidence(metadata["tool"], result, self.current or {}, arguments)
+        if evidence is None:
+            return None
+        evidence.update(roundId=self.round_id, generation=self.generation, cycle=self.cycle,
+                        callId=_digest([self.cycle, metadata["call_id"]]), role=metadata["role"],
+                        phase=metadata["phase"], tool=metadata["tool"])
+        from backend.onprem.agents.topology_observability import evidence_targets
+        evidence["targetRefs"] = evidence_targets(evidence, self.current or {}) or metadata.get("targetRefs", [])
+        metadata["targetRefs"] = evidence["targetRefs"]
+        captured = getattr(getattr(self, "observations", None), "log_evidence", {})
+        if metadata["tool"] == "get_nf_log_excerpt":
+            saved = captured.pop(arguments.get("target"), None)
+            if saved:
+                evidence["savedLogs"] = saved
+        self._known_targets = list({json_key: row for row in
+            getattr(self, "_known_targets", []) + evidence["targetRefs"]
+            for json_key in [str(sorted(row.items()))]}.values())[-100:]
+        return self.artifacts.put("tool_observability", evidence)
+
+    def _tool_targets(self, metadata, arguments):
+        from backend.onprem.agents.topology_observability import resolve_targets
+        scope = dict(arguments)
+        # A validated reference is code-owned and carries the selected cohort;
+        # its profile name alone never determines a target NF.
+        ref = arguments.get("validated_plan_ref")
+        if ref:
+            try:
+                selected = self.artifacts.get(ref).get("selected") or {}
+                scope["group_id"] = selected.get("eventId")
+            except AgentLoopBlocked:
+                pass
+        return resolve_targets(self.current or {}, scope, getattr(self, "_known_targets", []))
+
+    def _scenario_active(self):
+        predicate = getattr(self.observer, "scenario_active", None)
+        if not callable(predicate):
+            return None  # Generic observers retain their original read contract.
+        value = predicate()
+        if type(value) is not bool:
+            raise AgentLoopBlocked("graph.scenario_clock_unavailable")
+        return value
+
+    def _tool(self, name, handler, schema=None, *, terminal=False, writes=False, parallel_safe=False):
+        return StageTool(name, name.replace("_", " "), schema or object_schema(), handler,
+                         terminal, writes, parallel_safe)
 
     def _guard(self, before):
         self.check_cancel()
         self.validator.observe(before)
+        self._guard_scope(before)
+
+    def _guard_scope(self, before):
+        self.check_cancel()
         if self.current_reader:
             live = self.current_reader()
             expected = before.get("_actuatorSnapshot", before)
@@ -76,6 +166,23 @@ class LangGraphAgentLoop:
     def _before(self, state):
         return self.artifacts.get(state["before_ref"])
 
+    def _capture_before(self, observed):
+        validated_at = self.validator.clock()
+        self.validator.observe(observed)
+        self._guard_scope(observed)
+        ref = self.artifacts.put('observation', observed)
+        seal = dict(schema='cityverse.validated-traffic-before/v1', before_ref=ref,
+            round_id=observed['roundId'], generation=observed['generation'], sequence=observed['sequence'],
+            rows_digest=_digest(observed['perUe']), validated_at=validated_at)
+        return dict(before_ref=ref, before_seal_ref=self.artifacts.put('observation_seal',seal))
+
+    def _accepted_before(self, state):
+        before = self._before(state)
+        seal = self.artifacts.get(state['before_seal_ref'])
+        rows = self._sealed_before_rows(before, state['before_ref'], seal)
+        self._guard_scope(before)
+        return rows, seal
+
     @staticmethod
     def _candidate_view(candidates):
         return [{"group_id": c["eventId"], "profile_id": c["profileId"],
@@ -84,7 +191,14 @@ class LangGraphAgentLoop:
     def _observe(self, state):
         self.cycle = state["cycle"]
         self.check_cancel()
-        observed = self.observer.read()
+        active = self._scenario_active()
+        if active is False:
+            return {"route": "cleanup", "stop_reason": "scenario_ended", "phase": "cleanup"}
+        if active is True and state.get("after_ref"):
+            observed = self.artifacts.get(state["after_ref"])
+            self._guard(observed)
+        else:
+            observed = self.observer.read()
         if observed.get("scenarioActive") is not True:
             return {"route": "cleanup", "stop_reason": "scenario_ended", "phase": "cleanup"}
         self.validator.observe(observed)
@@ -101,7 +215,7 @@ class LangGraphAgentLoop:
             active = self.artifacts.get(state["active_ref"])
             self.validator.installation(active["receipt"], active["selected"], active["qer_before"],
                                         self.validator.qer_inventory(observed))
-        return {"before_ref": self.artifacts.put("observation", observed), "phase": "plan", "route": "plan",
+        return {**self._capture_before(observed), "phase": "plan", "route": "plan",
                 "plan_ref": "", "validated_ref": "", "action_ref": "", "verification_ref": "", "outcome_ref": ""}
 
     def _plan(self, state):
@@ -111,13 +225,33 @@ class LangGraphAgentLoop:
         previous = self.artifacts.outcomes()
         active = self.artifacts.get(state["active_ref"])["selected"] if state.get("active_ref") else None
         active_view = {"group_id": active["eventId"], "profile_id": active["profileId"]} if active else None
+        used = state.get("changes", 0)
+        remaining = max(0, self.contract.maximum_policy_changes - used)
+        cycles_until_change = max(0, self.contract.minimum_cycles_between_changes - (
+            state["cycle"] - state.get("last_change", -self.contract.minimum_cycles_between_changes)))
+        can_change = remaining > 0 and cycles_until_change == 0
+        available = [candidate for candidate in candidates
+                     if can_change or active and candidate["id"] == active["id"]]
+        permitted = ["hold"] + (["apply_group_qer"] if can_change else [])
+        if active:
+            permitted.append("monitor_current_policy")
+        budget = {"maximum_changes": self.contract.maximum_policy_changes,
+                  "changes_used": used, "changes_remaining": remaining,
+                  "cycles_until_next_change": cycles_until_change}
         tools = self.observations.tools()
         tools.extend([
             self._tool("get_traffic_demand", lambda: {"total_ues": self.contract.total_ues,
-                "groups": self.contract.group_counts, "metric": self.contract.metric, "direction": self.contract.direction}),
+                "groups": self.contract.group_counts, "metric": self.contract.metric, "direction": self.contract.direction,
+                "traffic_mode": before.get("trafficMode", "functional"),
+                "demand_source": "user-service-requirements" if "serviceRequirements" in before else "declared-scenario-profile",
+                "service_requirements": before.get("resolvedRequirements"),
+                "sla": before.get("sla"),
+                "load": next(({k: a["workload"].get(k) for k in
+                    ("requestedUplinkKbps", "requestedDownlinkKbps", "appliedUplinkKbps", "appliedDownlinkKbps", "capReason")}
+                    for a in reversed(before.get("actions", [])) if isinstance(a.get("workload"), dict)), None)}),
             self._tool("get_network_snapshot", lambda: self.observations.read("get_environment_overview")),
-            self._tool("list_policy_capabilities", lambda: {"actions": ["apply_group_qer", "hold"],
-                "groups_and_profiles": self._candidate_view(candidates),
+            self._tool("list_policy_capabilities", lambda: {"actions": permitted,
+                "groups_and_profiles": self._candidate_view(available), "change_budget": budget,
                 "rates_kbps": {key: dict(value) for key, value in self.contract.profiles.items()}}),
             self._tool("search_lessons", lambda: self.memory.search(self.contract)),
             self._tool("get_previous_decision", lambda: previous[-1] if previous else None),
@@ -132,14 +266,24 @@ class LangGraphAgentLoop:
                 raise AgentLoopBlocked("plan.hold_has_policy_arguments")
             if plan["action"] == "apply" and not any(c["eventId"] == plan["group_id"] and c["profileId"] == plan["profile_id"] for c in candidates):
                 raise AgentLoopBlocked("plan.unsupported_capability")
+            if plan["action"] == "apply" and not any(
+                    c["eventId"] == plan["group_id"] and c["profileId"] == plan["profile_id"] for c in available):
+                raise AgentLoopBlocked("plan.change_budget_exhausted")
             return plan
         tools.append(self._tool("propose_policy", propose, schema, terminal=True))
         result = self._role("plan", {"total_ues": self.contract.total_ues, "groups": self.contract.group_counts,
-            "capabilities": self._candidate_view(candidates), "last_decision": previous[-1] if previous else None,
-            "active_policy": active_view,
+            "capabilities": self._candidate_view(available), "last_decision": previous[-1] if previous else None,
+            "authorized_actions": permitted, "policy_change_budget": budget,
+            "active_policy": active_view, "active_policy_scope": "agent-owned-policy-only",
+            **({"service_requirements": before.get("resolvedRequirements"), "sla": before.get("sla")}
+               if self.contract.service_requirements_revision else {}),
+            "resources": self.observations.resource_snapshot(),
             "environment": self.observations.read("get_environment_overview")}, tools)
         plan = {**result["result"], "response_id": result["response_id"], "before_ref": state["before_ref"]}
-        return {"plan_ref": self.artifacts.put("plan", plan), "phase": "precheck"}
+        plan_ref = self.artifacts.put("plan", plan)
+        self._audit(kind="decision", role="planner", phase="plan", status="proposed",
+                    action=plan["action"], plan_ref=plan_ref, before_ref=state["before_ref"])
+        return {"plan_ref": plan_ref, "phase": "precheck"}
 
     def _precheck(self, state):
         before, plan = self._before(state), self.artifacts.get(state["plan_ref"])
@@ -147,8 +291,8 @@ class LangGraphAgentLoop:
         selected = next((c for c in candidates if c["eventId"] == plan["group_id"] and c["profileId"] == plan["profile_id"]), None)
         decision = {"candidateId": selected["id"] if plan["action"] == "apply" and selected else None}
         def validate():
-            self._guard(before)
-            chosen = self.validator.proposal(decision, candidates, self.validator.observe(before))
+            rows, seal = self._accepted_before(state)
+            chosen = self.validator.proposal(decision, candidates, rows)
             active = self.artifacts.get(state["active_ref"]) if state.get("active_ref") else None
             replace = bool(active and chosen and chosen["id"] != active["selected"]["id"])
             if active and chosen and chosen["id"] == active["selected"]["id"]:
@@ -161,19 +305,57 @@ class LangGraphAgentLoop:
                 can_apply = getattr(self.observer, "can_start_policy", None)
                 if callable(can_apply) and not can_apply():
                     chosen = None
+            fresh_hold = plan["action"] == "hold" and active is None
             proof = {"plan_ref": state["plan_ref"], "before_ref": state["before_ref"], "selected": chosen,
-                     "replace": replace, "qer_before": self.validator.qer_inventory(before) if chosen and not replace else None}
+                     "replace": replace, "fresh_hold": fresh_hold,
+                     "qer_before": self.validator.qer_inventory(before, sealed_rows=rows) if fresh_hold or chosen and not replace else None}
+            if fresh_hold or chosen and not replace:
+                proof['hold_seal'] = seal
             return {"validated_ref": self.artifacts.put("validated", proof), "replace": replace, "apply": chosen is not None}
+        def freshness():
+            rows, seal = self._accepted_before(state)
+            return {'baseline_fresh_at_capture': bool(rows), 'validated_at': seal['validated_at'],
+                    'scope': 'historical-baseline-with-live-owner-fence'}
         result = self._role("precheck", {"plan": {k: plan[k] for k in ("action", "group_id", "profile_id", "reason")}}, [
-            self._tool("inspect_plan", lambda: {k: plan[k] for k in ("action", "group_id", "profile_id", "reason")}),
-            self._tool("check_round_scope", lambda: {"selected_ues": len(self.validator.observe(before)), "matches": True}),
-            self._tool("check_observation_freshness", lambda: {"fresh": bool(self.validator.observe(before))}),
-            self._tool("check_policy_capability", lambda: self._candidate_view(candidates)),
-            self._tool("read_native_qer", lambda: {"verified_sessions": len(self.validator.qer_inventory(before))}),
+            self._tool("inspect_plan", lambda: {k: plan[k] for k in ("action", "group_id", "profile_id", "reason")}, parallel_safe=True),
+            self._tool("check_round_scope", lambda: {"selected_ues": len(self._accepted_before(state)[0]), "matches": True}, parallel_safe=True),
+            self._tool("check_observation_freshness", freshness, parallel_safe=True),
+            self._tool("check_policy_capability", lambda: self._candidate_view(candidates), parallel_safe=True),
+            self._tool("read_native_qer", lambda: {"verified_sessions": len(self.validator.qer_inventory(before, sealed_rows=self._accepted_before(state)[0]))}, parallel_safe=True),
             self._tool("validate_plan", validate, terminal=True)])
         proof = result["result"]
-        route = "restore_replace" if proof["replace"] else "apply" if proof["apply"] else "postcheck"
+        validated = self.artifacts.get(proof["validated_ref"])
+        if validated["fresh_hold"] or validated["selected"] is not None:
+            proof["validated_ref"] = self.artifacts.put("validated", {
+                **validated, "precheck_response_id": result["response_id"]})
+        route = ("restore_replace" if proof["replace"] else "apply" if proof["apply"]
+                 else "confirm_hold" if validated["fresh_hold"] else "postcheck")
         return {"validated_ref": proof["validated_ref"], "route": route, "phase": route}
+
+    def _confirm_hold(self, state):
+        """Executor chooses a read-only terminal; no actuator operation exists."""
+        proof = self.artifacts.get(state["validated_ref"])
+        plan, before = self.artifacts.get(state["plan_ref"]), self._before(state)
+        if (not proof.get("fresh_hold") or proof["selected"] is not None or state.get("active_ref")
+                or proof["plan_ref"] != state["plan_ref"] or proof["before_ref"] != state["before_ref"]
+                or plan["action"] != "hold" or plan["group_id"] is not None or plan["profile_id"] is not None):
+            raise AgentLoopBlocked("graph.no_validated_hold")
+        def confirm(validated_plan_ref):
+            if validated_plan_ref != state["validated_ref"]:
+                raise AgentLoopBlocked("graph.validated_reference_denied")
+            rows, _ = self._accepted_before(state)
+            if self.validator.qer_inventory(before, sealed_rows=rows) != proof["qer_before"]:
+                raise AgentLoopBlocked("graph.hold_native_changed")
+            self._accepted_before(state)
+            return {"confirmed": True}
+        result = self._role("apply", {"validated_plan_ref": state["validated_ref"],
+            "operation": "confirm_hold_without_write"}, [
+            self._tool("get_validated_plan", lambda: {"validated_plan_ref": state["validated_ref"], "action": "hold"}),
+            self._tool("confirm_validated_hold", confirm,
+                object_schema({"validated_plan_ref": {"type": "string", "maxLength": 256}}), terminal=True)])
+        return {"validated_ref": self.artifacts.put("validated", {**proof, "hold_confirmation": {
+            "validated_plan_ref": state["validated_ref"], "executor_response_id": result["response_id"]}}),
+            "phase": "postcheck"}
 
     def _apply(self, state):
         proof = self.artifacts.get(state["validated_ref"])
@@ -188,7 +370,7 @@ class LangGraphAgentLoop:
         def apply(validated_plan_ref):
             if validated_plan_ref != state["validated_ref"]:
                 raise AgentLoopBlocked("graph.validated_reference_denied")
-            self._guard(before)
+            rows, _ = self._accepted_before(state)
             prior = self.artifacts.operation(op)
             if prior is not None:
                 if prior["state"] == "completed":
@@ -200,7 +382,7 @@ class LangGraphAgentLoop:
                     if len(matches) != 1 or matches[0].get("state") != "installed" or matches[0].get("uncertain"):
                         raise AgentLoopBlocked("graph.uncertain_operation_requires_reconciliation")
                     receipt = self.executor.adapter.view(matches[0])
-                self.validator.installation(receipt, selected, proof["qer_before"], self.validator.qer_inventory(before))
+                self.validator.installation(receipt, selected, proof["qer_before"], self.validator.qer_inventory(before, sealed_rows=rows))
             else:
                 can_apply = getattr(self.observer, "can_start_policy", None)
                 if callable(can_apply) and not can_apply():
@@ -209,45 +391,112 @@ class LangGraphAgentLoop:
                 receipt = self.executor.apply(before, selected, model_response_id=plan["response_id"])
             self.artifacts.operation(op, {"state": "completed", "receipt": receipt})
             return {"action_ref": self.artifacts.put("action", {"receipt": receipt, "selected": selected,
-                "qer_before": proof["qer_before"], "before_ref": state["before_ref"]})}
+                "qer_before": proof["qer_before"], "before_ref": state["before_ref"],
+                "before_seal": proof.get("hold_seal"), "validated_ref": state["validated_ref"]})}
         result = self._role("apply", {"validated_plan_ref": state["validated_ref"], "operation": "apply_exact_plan"}, [
             self._tool("get_validated_plan", lambda: {"validated_plan_ref": state["validated_ref"], "group_id": plan["group_id"], "profile_id": plan["profile_id"]}),
             self._tool("get_action_status", lambda: {"state": (self.artifacts.operation(op) or {}).get("state", "not_started")}),
             self._tool("apply_validated_plan", apply, schema, terminal=True, writes=True)])
-        return {"action_ref": result["result"]["action_ref"], "changes": state.get("changes", 0) + 1,
+        executed = self.artifacts.get(result["result"]["action_ref"])
+        action_ref = self.artifacts.put("action", {**executed, "executor_response_id": result["response_id"]})
+        self._audit(kind="decision", role="executor", phase="apply", status="installed",
+                    action="apply", plan_ref=state["plan_ref"], action_ref=action_ref,
+                    before_ref=state["before_ref"])
+        return {"action_ref": action_ref, "changes": state.get("changes", 0) + 1,
                 "last_change": state["cycle"], "phase": "postcheck"}
 
+    def _sealed_before_rows(self, before, before_ref, seal):
+        # The content-addressed before_ref binds the complete accepted measurement;
+        # this seal records when its rows passed the real decision-time guards.
+        if (not isinstance(seal, dict) or seal.get("schema") != "cityverse.validated-traffic-before/v1"
+                or before_ref != "observation:" + _digest(before)
+                or seal.get("before_ref") != before_ref or seal.get("round_id") != before["roundId"]
+                or type(seal.get("generation")) is not int or seal["generation"] != before["generation"]
+                or type(seal.get("sequence")) is not int or seal["sequence"] != before["sequence"]
+                or seal.get("rows_digest") != _digest(before["perUe"])
+                or type(seal.get("validated_at")) not in (int, float)
+                or not -1 <= seal["validated_at"] - _seconds(before["observedAt"]) <= self.contract.maximum_evidence_age_seconds):
+            raise AgentLoopBlocked("graph.hold_before_seal_invalid")
+        return {row["supi"]: row for row in before["perUe"]}
+
     def _postcheck(self, state):
+        if self._scenario_active() is False:
+            raise _ScenarioEnded()
         before = self._before(state)
         action_ref = state.get("action_ref") or state.get("active_ref")
         installed = self.artifacts.get(action_ref) if action_ref else None
+        validated = self.artifacts.get(state["validated_ref"])
+        fresh_hold = validated.get("fresh_hold") is True
+        hold_rows = None
+        if fresh_hold:
+            hold_rows = self._sealed_before_rows(before, state["before_ref"], validated.get("hold_seal"))
         result_holder = {}
+        def current_qer():
+            after = result_holder.get('after')
+            if after is not None:
+                return self.validator.qer_inventory(after)
+            if fresh_hold:
+                # A delayed hold validates the captured traffic seal while
+                # independently reading fresh QERs under the unchanged owner.
+                self._guard_scope(before)
+                return self.validator.qer_inventory(before, sealed_rows=hold_rows)
+            if not installed:
+                return self.validator.qer_inventory(before)
+            policy_before = self.artifacts.get(installed['before_ref'])
+            rows = self._sealed_before_rows(policy_before, installed['before_ref'], installed.get('before_seal'))
+            self._guard_scope(policy_before)
+            return self.validator.qer_inventory(policy_before, sealed_rows=rows)
         def installation():
             if installed:
                 self.validator.installation(installed["receipt"], installed["selected"], installed["qer_before"],
-                                            self.validator.qer_inventory(before))
+                                            current_qer())
             return {"installed": bool(installed), "policy_action": bool(installed)}
         def measure():
             if "after" not in result_holder:
                 after = self.observer.read()
                 if after.get("scenarioActive") is not True:
-                    if installed:
+                    if installed or fresh_hold:
                         raise AgentLoopBlocked("graph.result_window_unavailable")
                     after = None
                 if after:
                     self.validator.observe(after)
+                    self.current = after
                 result_holder["after"] = after
             return {"available": result_holder["after"] is not None, "scope": "selected-round-ues"}
         def compare():
             measure()
             after = result_holder["after"]
             if not installed:
+                if fresh_hold:
+                    if not validated.get("hold_confirmation") or after is None:
+                        raise AgentLoopBlocked("graph.hold_confirmation_unavailable")
+                    self._guard(after)
+                    first, last = hold_rows, self.validator.observe(after)
+                    if ((before["roundId"], before["generation"], before.get("policyRevision"))
+                            != (after["roundId"], after["generation"], after.get("policyRevision"))
+                            or after["sequence"] <= before["sequence"] or set(first) != set(last)
+                            or any(any(first[s].get(k) != last[s].get(k) for k in
+                                ("eventId", "slice", "requestedSlice", "offeredUplinkMbps", "offeredDownlinkMbps"))
+                                for s in first)):
+                        raise AgentLoopBlocked("graph.hold_result_scope_changed")
+                    actual = self.validator.qer_inventory(after)
+                    if actual != validated["qer_before"]:
+                        raise AgentLoopBlocked("graph.hold_native_changed")
+                    self._guard(after)
+                    return {"outcome": "no_op", "improvement_percent": None,
+                        "result_available": True, "metric": self.contract.metric,
+                        "hold_verified": True, "native_digest": _digest(actual)}
                 return {"outcome": "no_op", "improvement_percent": None,
                         "result_available": after is not None, "metric": self.contract.metric}
             self.validator.installation(installed["receipt"], installed["selected"], installed["qer_before"],
                                         self.validator.qer_inventory(after))
             policy_before = self.artifacts.get(installed["before_ref"])
-            outcome, improvement = self.validator.effect(policy_before, after, installed["selected"])
+            seal = installed.get("before_seal")
+            if seal is not None:
+                baseline = self._sealed_before_rows(policy_before, installed["before_ref"], seal)
+                outcome, improvement = self.validator._effect_rows(policy_before, after, installed["selected"], baseline)
+            else:
+                outcome, improvement = self.validator.effect(policy_before, after, installed["selected"])
             return {"outcome": outcome, "improvement_percent": improvement, "metric": self.contract.metric,
                     "treatment_count": len(installed["selected"]["treatmentSupis"]),
                     "holdout_count": len(installed["selected"]["holdoutSupis"]),
@@ -258,13 +507,18 @@ class LangGraphAgentLoop:
             after = result_holder["after"]
             return {"outcome": comparison["outcome"], "improvement_percent": comparison["improvement_percent"],
                     "after_ref": self.artifacts.put("observation", after) if after else "",
-                    "restore": installed is not None and comparison["outcome"] != "effect_verified"}
+                    "restore": installed is not None and comparison["outcome"] != "effect_verified",
+                    **({"hold_verified": True, "native_digest": comparison["native_digest"]}
+                       if comparison.get("hold_verified") else {})}
         result = self._role("postcheck", {"installation_to_check": bool(installed), "metric": self.contract.metric}, [
-            self._tool("read_native_qer", lambda: {"verified_sessions": len(self.validator.qer_inventory(before))}),
+            self._tool("read_native_qer", lambda: {"verified_sessions": len(current_qer())}),
             self._tool("verify_installation", installation), self._tool("measure_result_window", measure, writes=True),
             self._tool("compare_traffic_windows", compare, writes=True),
-            self._tool("verify_effect", verify, terminal=True)])
+            self._tool("verify_effect", verify, terminal=True)],
+            finish_accepted=lambda: result_holder.get("after") is not None)
         verdict = result["result"]
+        if verdict.get("hold_verified"):
+            verdict = {**verdict, "validator_response_id": result["response_id"]}
         return {"verification_ref": self.artifacts.put("verdict", verdict), "after_ref": verdict["after_ref"],
                 "active_ref": action_ref if installed else "", "route": "restore" if verdict["restore"] else "learn",
                 "phase": "restore" if verdict["restore"] else "learn"}
@@ -306,6 +560,8 @@ class LangGraphAgentLoop:
         self._role("restoration", {"owned_action_ref": ref}, [
             self._tool("read_native_qer", lambda: {"verified_sessions": len(self.validator.qer_inventory(self._before(state)))}),
             self._tool("verify_restoration", verify, terminal=True)])
+        self._audit(kind="decision", role="validator", phase="restoration", status="restored",
+                    action="restore", action_ref=ref, plan_ref=state["plan_ref"])
         patch = {"active_ref": "", "phase": "learn"}
         if not state.get("verification_ref"):
             patch["verification_ref"] = self.artifacts.put("verdict", {"outcome": "no_op", "improvement_percent": None,
@@ -319,17 +575,76 @@ class LangGraphAgentLoop:
         candidate_id = checked["selected"]["id"] if checked else None
         outcome = {"iteration": state["cycle"], "candidateId": candidate_id,
                    "outcome": verdict["outcome"], "improvementPercent": verdict["improvement_percent"], "responseId": plan["response_id"]}
-        self.memory.record(self.contract, state["cycle"], before, candidate_id, verdict["outcome"],
+        if checked_ref:
+            outcome["actionRef"] = checked_ref
+        if verdict.get("hold_verified"):
+            outcome.update(verificationKind="policy_maintained", planRef=state["plan_ref"],
+                validatedRef=state["validated_ref"], verificationRef=state["verification_ref"],
+                beforeRef=state["before_ref"], afterRef=verdict["after_ref"])
+        learned = self.artifacts.get(verdict["after_ref"]) if self.contract.service_requirements_revision and verdict.get("after_ref") else before
+        self.memory.record(self.contract, state["cycle"], learned, candidate_id, verdict["outcome"],
                            verdict["improvement_percent"], plan["response_id"], now=self.clock())
         self.artifacts.outcome(state["cycle"], outcome)
+        # Keep the authoritative outcome byte-compatible with pre-observability
+        # checkpoints. Display-only references live in a separate artifact so a
+        # crash after outcome() can replay with the original strict equality.
+        display = {**outcome, "cycle": state["cycle"], "action": plan["action"],
+                   "planRef": state["plan_ref"], "validatedRef": state["validated_ref"],
+                   "verificationRef": state["verification_ref"],
+                   "beforeRef": checked["before_ref"] if checked else state["before_ref"],
+                   "afterRef": verdict.get("after_ref", "")}
+        display_ref = self.artifacts.put("cycle_observability", display)
+        self._audit(kind="decision", role="validator", phase="learn", status=verdict["outcome"],
+                    action=plan["action"], plan_ref=state["plan_ref"], before_ref=display["beforeRef"],
+                    after_ref=display["afterRef"], verification_ref=state["verification_ref"], display_ref=display_ref,
+                    **({"action_ref": checked_ref} if checked_ref else {}))
         if state["cycle"] + 1 >= self.maximum_cycles:
-            raise AgentLoopBlocked("graph.cycle_budget_exhausted")
+            return {"cycle": state["cycle"] + 1, "phase": "cleanup", "route": "cleanup",
+                    "stop_reason": "cycle_limit_reached"}
         self.sleep(self.interval_seconds)
         return {"cycle": state["cycle"] + 1, "phase": "observe"}
 
     def _cleanup(self, state):
+        retaining = (self.retain_on_completion and state.get('stop_reason') == 'cycle_limit_reached'
+                     and not state.get('error_code'))
         # Deterministic: loss of an LLM must never suppress owned restoration.
-        self.executor.restore(self.round_id)
+        if not retaining:
+            self.executor.restore(self.round_id)
+        outcomes = self.artifacts.outcomes()
+        if outcomes and all(o.get("verificationKind") == "policy_maintained" for o in outcomes):
+            verified_ref = outcomes[-1]["afterRef"]
+            latest_ref = state.get("after_ref") or verified_ref
+            last = self.artifacts.get(latest_ref)
+            verified = self.artifacts.get(verified_ref)
+            if last["sequence"] < verified["sequence"]:
+                raise AgentLoopBlocked("graph.hold_cleanup_scope_changed")
+            validated = self.artifacts.get(outcomes[0]["validatedRef"])
+            def owner_guard():
+                if self.current_reader:
+                    expected = last.get("_actuatorSnapshot", last)
+                    live = self.current_reader()
+                    if any(live.get(k) != expected.get(k) for k in
+                           ("roundId", "generation", "sequence", "policyRevision", "perUe", "fleetLease")):
+                        raise AgentLoopBlocked("graph.native_fence_changed")
+            owner_guard()
+            # Cleanup proves fresh native identities/QERs; it does not pretend
+            # that a historical traffic observation is fresh again.
+            proof = self.validator.qer_reader(last)
+            if (proof.get("source") != "native-upf-qer"
+                    or not -1 <= self.validator.clock() - _seconds(proof["observedAt"]) <= self.contract.maximum_evidence_age_seconds
+                    or not isinstance(proof.get("sessions"), list) or len(proof["sessions"]) != self.contract.total_ues):
+                raise AgentLoopBlocked("graph.hold_cleanup_native_unavailable")
+            actual = {row["supi"]: row for row in proof["sessions"]}
+            if actual != validated["qer_before"]:
+                raise AgentLoopBlocked("graph.hold_native_changed")
+            owner_guard()
+            self.artifacts.put("hold_cleanup", {"after_ref": latest_ref, "verified_after_ref": verified_ref,
+                "native_digest": _digest(actual), "cleanup_verified": True})
+        if retaining:
+            # A no-write hold still requires its final independent QER read.
+            # Installed policies stay owned by the coordinator until stop.
+            self.policy_retained = True
+            return {'phase': 'completed', 'route': 'completed'}
         self.cleanup_verified = True
         return {"phase": "completed", "route": "completed"}
 
@@ -338,6 +653,11 @@ class LangGraphAgentLoop:
             self.cycle = state.get("cycle", 0)
             try:
                 return method(state)
+            except _ScenarioEnded:
+                patch = {"route": "cleanup", "phase": "cleanup", "stop_reason": "scenario_ended"}
+                if self.current is not None:
+                    patch["after_ref"] = self.artifacts.put("observation", self.current)
+                return patch
             except Exception as exc:
                 # Local fixed error codes only, never transport exception text.
                 code = str(exc) if type(exc) is AgentLoopBlocked and len(str(exc)) < 160 and str(exc).startswith(("graph.", "tool.", "model.", "plan.", "observation.")) else "graph.stage_failed"
@@ -350,12 +670,14 @@ class LangGraphAgentLoop:
     def build(self, saver):
         builder = StateGraph(AgentGraphState)
         methods = {"observe": self._observe, "plan": self._plan, "precheck": self._precheck,
-                   "apply": self._apply, "postcheck": self._postcheck, "restore": self._restore,
+                   "apply": self._apply, "confirm_hold": self._confirm_hold,
+                   "postcheck": self._postcheck, "restore": self._restore,
                    "restoration": self._restoration, "learn": self._learn, "cleanup": self._cleanup}
         for name, method in methods.items():
             builder.add_node(name, self._node(name, method))
         builder.add_edge(START, "observe")
-        normal = {"plan": "precheck", "apply": "postcheck", "restore": "restoration", "restoration": "learn", "learn": "observe"}
+        normal = {"plan": "precheck", "apply": "postcheck", "confirm_hold": "postcheck",
+                  "restore": "restoration", "restoration": "learn", "learn": "observe"}
         for name in methods:
             if name == "cleanup":
                 builder.add_edge(name, END)
@@ -367,7 +689,8 @@ class LangGraphAgentLoop:
                 builder.add_conditional_edges(name, lambda s: "cleanup" if s.get("error_code") else s["route"])
             else:
                 destination = normal[name]
-                builder.add_conditional_edges(name, lambda s, dest=destination: "cleanup" if s.get("error_code") else dest)
+                builder.add_conditional_edges(name, lambda s, dest=destination:
+                    "cleanup" if s.get("error_code") or s.get("phase") == "cleanup" else dest)
         return builder.compile(checkpointer=saver, name="cityverse-policy-agents")
 
     def run(self, *, round_id, generation):
@@ -375,6 +698,11 @@ class LangGraphAgentLoop:
             raise AgentLoopBlocked("graph.round_contract_mismatch")
         self.round_id, self.generation = round_id, generation
         self.cleanup_verified = False
+        self._known_targets = []
+        self.policy_retained = False
+        captured = getattr(getattr(self, "observations", None), "log_evidence", None)
+        if isinstance(captured, dict):
+            captured.clear()
         thread_id = f"{round_id}:{generation}"
         self.artifacts = GraphArtifacts(self.artifacts_path, thread_id)
         config = {"configurable": {"thread_id": thread_id}, "recursion_limit": self.maximum_cycles * 12 + 20}
@@ -386,6 +714,11 @@ class LangGraphAgentLoop:
             saved = graph.get_state(config)
             if saved.values and saved.values.get("contract_digest") != self.execution_digest:
                 raise AgentLoopBlocked("graph.checkpoint_contract_changed")
+            if (self.retain_on_completion and saved.values and not saved.next
+                    and saved.values.get('stop_reason') == 'cycle_limit_reached'):
+                # Restart recovery belongs to the coordinator. An old terminal
+                # checkpoint cannot authorize retaining a current native policy.
+                raise AgentLoopBlocked('graph.completed_checkpoint_not_resumable')
             initial = {"thread_id": thread_id, "contract_digest": self.execution_digest,
                        "cycle": 0, "changes": 0, "last_change": -self.contract.minimum_cycles_between_changes,
                        "active_ref": "", "error_code": "", "phase": "observe"}
@@ -400,7 +733,7 @@ class LangGraphAgentLoop:
             return self.artifacts.outcomes()
         finally:
             try:
-                if not self.cleanup_verified:
+                if not self.cleanup_verified and not self.policy_retained:
                     self.executor.restore(round_id)
             finally:
                 connection.close()
