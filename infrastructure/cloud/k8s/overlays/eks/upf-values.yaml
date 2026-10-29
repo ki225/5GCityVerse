@@ -1,8 +1,0 @@
-upf:
-  nodeSelector:
-    plane: user-plane
-  tolerations:
-  - key: plane
-    operator: Equal
-    value: user-plane
-    effect: NoSchedule
