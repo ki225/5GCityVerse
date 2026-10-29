@@ -21,6 +21,17 @@ _RECEIPT_FIELDS = {"schema", "phase", "roundId", "generation", "fleetLeaseDigest
                    "cohortSha256", "workloadContractDigest", "observedAt", "native"}
 
 
+def same_rule_state(left, right):
+    """Compare validated QER/PDR state; raw receipts retain every observation clock."""
+    def state(value):
+        if isinstance(value, dict):
+            return {key: state(item) for key, item in value.items() if key != 'observedAt'}
+        if isinstance(value, list):
+            return [state(item) for item in value]
+        return value
+    return state(left) == state(right)
+
+
 def _integer(value, *, minimum=0, maximum=500_000):
     return type(value) is int and minimum <= value <= maximum
 

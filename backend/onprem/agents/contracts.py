@@ -90,7 +90,7 @@ class ScenarioContract:
 
     @property
     def group_counts(self) -> dict[str, int]:
-        return {"baseline": self.baseline_ues, **self.event_counts}
+        return {"web_browsing": self.baseline_ues, **self.event_counts}
 
     @property
     def digest(self) -> str:

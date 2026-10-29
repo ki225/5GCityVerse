@@ -273,9 +273,13 @@ class PlannerObservations:
             self.history.append((identity, epochs, snapshot.get("observedAt"),
                 {name: self._traffic(snapshot, name) for name in SLICES}))
 
+    def environment_snapshot(self):
+        """Planner preload needs metadata; explicit tools keep native bindings."""
+        return self.read('get_environment_overview', include_bindings=False)
+
     def resource_snapshot(self):
         """Explicit numeric Planner inputs; unknown/stale resources never become zero."""
-        observation = self.read('get_k8s_resource_usage')
+        observation = self.read('get_k8s_resource_usage', include_bindings=False)
         result = {'source': observation['source'], 'observed_at': observation['observed_at'],
                   'status': observation['status'], 'scope': 'shared-workloads-not-slice-attributed',
                   'cpu': {'usage_cores': None}, 'memory': {'usage_bytes': None}, 'workloads': [],
@@ -307,7 +311,7 @@ class PlannerObservations:
             result['status'] = 'partial'
         return result
 
-    def read(self, name, *, target=None, slice_id=None, window_seconds=None, limit=None):
+    def read(self, name, *, target=None, slice_id=None, window_seconds=None, limit=None, include_bindings=True):
         from backend.onprem.agents.roles import check_arguments
         if name not in CATALOG:
             raise AgentLoopBlocked("tool.not_allowed")
@@ -343,7 +347,7 @@ class PlannerObservations:
             elif name == "get_environment_overview":
                 parts = {}
                 for tool in ("get_k8s_cluster_health", "get_nf_inventory", "get_slice_status", "get_ran_status"):
-                    parts[tool] = self.read(tool, slice_id=slice_id, limit=limit)
+                    parts[tool] = self.read(tool, slice_id=slice_id, limit=limit, include_bindings=include_bindings)
                 envelope["data"] = parts
                 if any(p["status"] != "available" for p in parts.values()):
                     envelope["status"] = "partial"
@@ -488,6 +492,6 @@ class PlannerObservations:
             envelope.update(status="unavailable", errors=["reader_unavailable"], data=None)
         envelope["observed_at"] = _stamp(source_time) if source_time is not None else None
         envelope["collected_finished_at"] = _stamp(self.clock())
-        if name in {"get_k8s_workloads", "get_nf_inventory", "get_nf_health", "get_k8s_resource_usage", "get_nf_resource_usage"}:
+        if include_bindings and name in {"get_k8s_workloads", "get_nf_inventory", "get_nf_health", "get_k8s_resource_usage", "get_nf_resource_usage"}:
             envelope["upf_bindings"] = self._upf_bindings(snapshot) if self.driver is not None else []
         return envelope

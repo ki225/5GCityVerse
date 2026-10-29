@@ -1,5 +1,6 @@
 """Composition of native K8s, observation, traffic and policy adapters."""
 from __future__ import annotations
+from backend.onprem.storage.current_state import current_reader, read_cleanup
 import asyncio
 from datetime import datetime, timezone
 import hashlib
@@ -64,7 +65,7 @@ def terminal_cleanup_authorizer(controller, ledger, *, recovery_receipt=None):
     """Internal durable failed-round authority; no HTTP grant or status rewrite."""
     def authorize(pod):
         denied = 'Failed-round terminal cleanup ownership is not proven'
-        snapshot = ledger.current()
+        snapshot = read_cleanup(ledger)
         if (snapshot.get('stage') != 'cleaning' or snapshot.get('executionOutcome') not in {'failed', 'cancelled'}
                 or not snapshot.get('roundId') or type(snapshot.get('generation')) is not int):
             raise EvidenceUnavailable(denied)
@@ -100,7 +101,7 @@ def terminal_cleanup_authorizer(controller, ledger, *, recovery_receipt=None):
                 or labels.get('cityverse.io/slice') != part['slice'] or supis != part['supis']
                 or not isinstance(meta.get('uid'), str) or not meta['uid']):
             raise EvidenceUnavailable(denied)
-        again = ledger.current()
+        again = read_cleanup(ledger)
         keys = ('roundId', 'generation', 'stage', 'executionOutcome')
         if any(again.get(k) != snapshot.get(k) for k in keys):
             raise EvidenceUnavailable(denied)
@@ -164,6 +165,8 @@ def configured_daily_native_observer(context):
 
 async def configured_round_coordinator(context):
     """Start only receipt-verified AI100 or explicit unverified commissioning."""
+    from backend.onprem.policy.pcf_http import configured_pcf_query_reader
+    pcf_query_reader = configured_pcf_query_reader(os.environ)
     from backend.onprem.traffic.transports.cri_read import configured_read_transport
     from backend.onprem.traffic.transports.cri_release import configured_release_transport
     from backend.onprem.traffic.transports.cri_postflight import configured_postflight_transport
@@ -201,14 +204,20 @@ async def configured_round_coordinator(context):
                 os.environ.get('CITYVERSE_ONPREM_AI100_CONFIG_SHA256')))
         if not recoverable:
             raise RoundRuntimeBlocked("Configured policy inventory or quarantine is unresolved")
-    pods = (await asyncio.to_thread(driver.kubectl, "get", "pods", "-o", "json"))["items"]
+    pods = (await asyncio.to_thread(driver._read_kubectl, "get", "pods", "-o", "json"))["items"]
     native_receiver_pods(pods, driver.namespace)
     traffic = IperfCapabilityTraffic("kubectl", kubeconfig, driver.context, driver.namespace)
     from backend.onprem.policy.absence import PcfRoundAbsence
+    from backend.onprem.runtime.owned_native_teardown_adapter import configured_owned_native_teardown_factory
+    native_teardown_factory=configured_owned_native_teardown_factory(context,os.environ)
     resources = NativeRoundResources(context.ue_controller, traffic, policy_quiet=context.runtime_policy_clear,
-        pcf_absence=PcfRoundAbsence(driver, context.round_ledger.current,
+        session_workload_compiler=getattr(context,'intent_session_workload_compiler',None),
+        owned_native_teardown_factory=native_teardown_factory or getattr(context,'owned_native_teardown_factory',None),
+        pcf_absence=PcfRoundAbsence(driver, getattr(context.round_ledger, 'control_snapshot', current_reader(context.round_ledger)),
                                     release_reader=context.round_ledger.released_snapshot_matches,
-                                    generation_reader=context.ue_controller.store.read_generation),
+                                    generation_reader=context.ue_controller.store.read_generation,
+                                    held_reader=getattr(context.round_ledger, 'intent_traffic_held', None),
+                                    query_reader=pcf_query_reader),
         duration=5, concurrency=4)
     resources.subset_leasing_enabled = True
     from backend.onprem.traffic.batch import NativeRoundBatch
@@ -225,12 +234,34 @@ async def configured_round_coordinator(context):
     detached_postflight_transport = configured_postflight_transport(
         os.environ, driver, detached_enabled=detached_enabled)
     manager_transport = configured_manager_transport(os.environ, detached_enabled=detached_enabled)
+    if manager_transport is not None:
+        from backend.onprem.evidence.kubernetes_pod_read import KubernetesPodRead
+        from backend.onprem.traffic.transports.failure_capture import ManagerFailureCapture
+        try:
+            diagnostic_reader = await asyncio.to_thread(KubernetesPodRead,
+                driver.context, driver.namespace, kubeconfig=kubeconfig, capacity=1)
+            capture = ManagerFailureCapture(diagnostic_reader,
+                context.settings.round_state_file.parent / 'manager-failure-captures.jsonl')
+            context.manager_failure_capture = capture
+            manager_transport.failure_capture = capture
+        except Exception:
+            # Optional diagnostic availability never changes admission authority.
+            pass
     traffic_tuning = tuning_from_environment(os.environ)
     if batch_enabled and detached_enabled:
         # Fail before serving or admitting UE work when a reboot has reset the
         # kernel limits. Keep the per-window check for later setting changes.
         await asyncio.to_thread(verify_host_socket_tuning, traffic_tuning)
-    resources.batch = NativeRoundBatch(resources, context.round_ledger,
+    typed_batch_flag = os.environ.get('CITYVERSE_ONPREM_V2_BATCH_ENABLED', 'false')
+    if typed_batch_flag not in {'true', 'false'}:
+        raise RoundRuntimeBlocked('V2 batch opt-in must be exactly true or false')
+    batch_class = NativeRoundBatch
+    if typed_batch_flag == 'true':
+        if not (batch_enabled and detached_enabled) or getattr(driver, 'backend', None) != 'free-ran-ue':
+            raise RoundRuntimeBlocked('Typed V2 batch requires commissioned FreeRAN detached batch transport')
+        from backend.onprem.traffic.v2_batch import V2NativeRoundBatch
+        batch_class = V2NativeRoundBatch
+    resources.batch = batch_class(resources, context.round_ledger,
         enabled=batch_enabled, detached=detached_enabled,
         traffic_tuning=traffic_tuning, detached_read_transport=detached_read_transport,
         detached_release_transport=detached_release_transport,
@@ -242,7 +273,14 @@ async def configured_round_coordinator(context):
     capacity_grant, capacity_grant_reader, adaptive_runtime = await asyncio.to_thread(
         load_adaptive_startup, os.environ, driver, TRAFFIC_IMAGE, context.round_ledger)
     ai_trial = type(capacity_grant) is UnverifiedAiTrial
-    if capacity_grant is None and not calibration.enabled:
+    from backend.onprem.capacity.typed_web_receipts import configured_scoped_capacity
+    from backend.onprem.intents.integration import load_configuration
+    scoped_capacity = configured_scoped_capacity(load_configuration(), driver, context.round_ledger)
+    if scoped_capacity is not None:
+        # A configured manifest must verify before startup; trial-only captures
+        # convey no capacity and still require existing commissioning admission.
+        await asyncio.to_thread(scoped_capacity.read_grant)
+    if capacity_grant is None and not calibration.enabled and scoped_capacity is None:
         raise CapacityStartupBlocked(
             "Scenario backend requires a verified capacity grant, explicit AI trial, or unverified commissioning")
     if capacity_grant is not None and calibration.enabled:
@@ -270,9 +308,14 @@ async def configured_round_coordinator(context):
         resources.fixture_cleanup_quiet = fixture_cleanup_quiet
     coordinator = NativeRoundCoordinator(
         context.round_ledger, resources,
-        verified_max_ues=0 if ai_trial or capacity_grant is None else capacity_grant.verified_max_ues,
+        verified_max_ues=(1 if capacity_grant is None and scoped_capacity is not None and not calibration.enabled
+                          else 0 if ai_trial or capacity_grant is None else capacity_grant.verified_max_ues),
         capacity_grant=capacity_grant, capacity_grant_reader=capacity_grant_reader,
         adaptive_runtime=adaptive_runtime, calibration=calibration,
+        scoped_capacity=scoped_capacity,
+        measurement_timings=context.measurement_timings,
+        intent_traffic_restorer=getattr(context,'intent_traffic_restorer',None),
+        intent_traffic_renewer=getattr(context,'intent_traffic_renewer',None),
         group_ai_reason=("100-UE adaptive AI unavailable: complete capacity receipts, "
                          "patched SMF QER actuator and native UPF readback "
                          "are not configured"))

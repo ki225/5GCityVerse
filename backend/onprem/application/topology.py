@@ -58,7 +58,7 @@ class TopologyMonitor:
     def from_context(cls, context):
         return cls(PodTopologyCollector.from_context(context),
             TopologyHistory(context.settings.round_state_file.with_name('topology-health.sqlite3')),
-            context.round_ledger.summary_snapshot)
+            context.round_ledger.ownership_control)
 
     def poll_due(self):
         """A slow read never overlaps or causes catch-up bursts; GETs cannot trigger it."""

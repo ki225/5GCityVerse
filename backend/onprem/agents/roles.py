@@ -64,7 +64,8 @@ class StageTool:
 
 
 PHASE_ROLES = {"plan": "planner", "precheck": "validator", "apply": "executor",
-               "postcheck": "validator", "restore": "executor", "restoration": "validator"}
+               "postcheck": "validator", "restore": "executor", "restoration": "validator",
+               "learn": "validator"}
 PARALLEL_READ_PHASES = frozenset({'precheck'})
 
 
@@ -78,6 +79,40 @@ def _shape_summary(value):
                      else "number" if isinstance(value, (int, float)) else "string")}
 
 
+class SafeModelFailure(AgentLoopBlocked):
+    """Fixed public diagnostic fields; no provider body, prompt or exception text."""
+    reasons=frozenset({'transport','timeout','incomplete','refusal','tool','schema','validation','cancelled'})
+    stages=frozenset({'transport','response','tool','proposal_schema','validation'})
+    def __init__(self,reason,stage,*,http_status=None,response_id=None,field_path=None):
+        if reason not in self.reasons or stage not in self.stages:
+            raise ValueError('Invalid safe model diagnostic')
+        super().__init__('model.response_unavailable')
+        self.safe_evidence={'status':'unavailable','reason':reason,'stage':stage}
+        if type(http_status) is int and 400<=http_status<=599:
+            self.safe_evidence['http_status']=http_status
+        if isinstance(response_id,str) and re.fullmatch(r'[A-Za-z0-9_-]{1,128}',response_id):
+            self.safe_evidence['response_id']=response_id
+        if isinstance(field_path,str) and re.fullmatch(r'root(?:\.(?:field|item)\[[0-9]+\])*',field_path):
+            self.safe_evidence['field_path']=field_path[:256]
+
+
+def safe_transport_failure(error):
+    current=error;seen=set();status=None;reason='transport'
+    for _ in range(6):
+        if current is None or id(current) in seen:break
+        seen.add(id(current))
+        if isinstance(current,TimeoutError) or isinstance(getattr(current,'reason',None),TimeoutError) or type(current).__name__ in {'APITimeoutError','ReadTimeout','ConnectTimeout','WriteTimeout','PoolTimeout'}:
+            reason='timeout'
+        code=getattr(current,'code',None)
+        if type(code) is int and 400<=code<=599:status=code
+        # The existing client replaces HTTPError with this exact local template.
+        if type(current).__name__=='OpenAIError':
+            match=re.fullmatch(r'OpenAI API returned HTTP ([0-9]{3})',str(current))
+            if match:status=int(match.group(1))
+        current=current.__cause__ or current.__context__
+    return SafeModelFailure(reason,'transport',http_status=status)
+
+
 class ResponsesToolModel:
     """Use the existing private OpenAI transport; prompts contain role views only."""
 
@@ -88,32 +123,61 @@ class ResponsesToolModel:
             raise ValueError("Invalid role model configuration")
 
     def complete(self, *, role, phase, messages, tools, instruction):
+        from backend.onprem.intents.model_contracts import strict_schema,validate,SchemaMismatch,schema_hash
+        try:
+            for tool in tools:
+                if tool.get('strict') is not True:raise ValueError
+                strict_schema(tool['parameters'])
+        except (ValueError,KeyError,TypeError):raise SafeModelFailure('schema','tool') from None
         payload = {"model": self.model, "store": False, "input": messages,
                    "instructions": instruction, "tools": tools, "tool_choice": "required",
                    "parallel_tool_calls": role == 'validator' and phase in PARALLEL_READ_PHASES,
                    "max_output_tokens": self.client.max_output_tokens}
         request = urllib.request.Request(self.client.API_URL, data=json.dumps(payload).encode(),
             headers={"Authorization": "Bearer " + self.client._api_key, "Content-Type": "application/json"}, method="POST")
+        response_id=None
         try:
             raw = self.client._send_with_retry(request)
+        except Exception as error:
+            raise safe_transport_failure(error) from None
+        try:
             if len(raw) > 2 * 1024 * 1024:
-                raise ValueError
+                raise SafeModelFailure('validation','response')
             body = json.loads(raw)
+            response_id=body.get('id')
+            if isinstance(body,dict) and body.get('status')=='incomplete':
+                raise SafeModelFailure('incomplete','response',response_id=response_id)
+            if any(part.get('type')=='refusal' for item in body.get('output',[]) if isinstance(item,dict)
+                    for part in item.get('content',[]) if isinstance(part,dict)):
+                raise SafeModelFailure('refusal','response',response_id=response_id)
             if (body.get("status") != "completed" or not isinstance(body.get("id"), str)
                     or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", body["id"])):
-                raise ValueError
+                raise SafeModelFailure('validation','response')
+        except SafeModelFailure:
+            raise
+        except Exception:
+            raise SafeModelFailure('schema','response') from None
+        try:
             calls = [{"id": item["call_id"], "name": item["name"], "arguments": json.loads(item["arguments"])}
                      for item in body["output"] if item.get("type") == "function_call"]
-            return {"response_id": body["id"], "calls": calls, "continuation": body["output"]}
+            if not calls:raise ValueError
+            schemas={t['name']:t['parameters'] for t in tools}
+            for call in calls:
+                if call['name'] not in schemas:raise ValueError
+                validate(call['arguments'],schemas[call['name']])
+            return {"response_id": body["id"], "calls": calls, "continuation": body["output"],
+                'tool_schema_sha256':{name:schema_hash(s) for name,s in schemas.items()}}
+        except SchemaMismatch as error:
+            raise SafeModelFailure('schema','tool',response_id=response_id,field_path=error.path) from None
         except Exception:
-            raise AgentLoopBlocked("model.response_unavailable") from None
+            raise SafeModelFailure('tool','tool',response_id=response_id) from None
 
 
 class RoleAgent:
     """The model selects tools. Only this dispatcher can execute permitted calls."""
 
     def __init__(self, role, model, *, maximum_turns=8, maximum_calls=24, audit=None, evidence=None, targets=None,
-                 maximum_parallel_reads=4):
+                 maximum_parallel_reads=4, knowledge=None):
         if role not in set(PHASE_ROLES.values()) or maximum_turns < 1 or maximum_calls < 1:
             raise ValueError("Invalid role budget")
         self.role, self.model = role, model
@@ -125,7 +189,7 @@ class RoleAgent:
         # Graph evidence callbacks share display/target state. Keep those
         # writes ordered while independent handlers run outside this lock.
         self._callback_lock = Lock()
-        self.knowledge = (Path(__file__).parent / "knowledge" / (role + ".md")).read_text(encoding="utf-8")
+        self.knowledge = knowledge if knowledge is not None else (Path(__file__).parent / "knowledge" / (role + ".md")).read_text(encoding="utf-8")
 
     def run(self, phase, view, tools):
         started = time.time()

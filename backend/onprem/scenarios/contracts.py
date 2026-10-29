@@ -1,10 +1,9 @@
 """Scenario demand, slice allocation and durable round envelope contracts."""
 from copy import deepcopy
 
-EVENT_SLICES = {"concert": "embb", "typhoon": "urllc", "accident": "v2x",
-                "medical": "urllc", "iot_surge": "mmtc"}
-
-SCENARIO_SLICES = {"baseline": "embb", **EVENT_SLICES}
+from .profiles import PROFILE_SLICES
+SCENARIO_SLICES = dict(PROFILE_SLICES)
+EVENT_SLICES = {key:value for key,value in SCENARIO_SLICES.items() if key != 'web_browsing'}
 
 MAX_ROUND_UES = 100
 
@@ -33,7 +32,7 @@ def validate_round(body):
     Historical 0/500-UE journals remain readable and recoverable.
     """
     required = {"requestId", "baselineUes", "events", "strategy"}
-    if not isinstance(body, dict) or not required <= set(body) or set(body) - required - {"trafficMode", "serviceRequirements"}:
+    if not isinstance(body, dict) or not required <= set(body) or set(body) - required - {"trafficMode", "serviceRequirements", "topologyRevision", "demandGroups"}:
         raise ValueError("Provide requestId, baselineUes, events and strategy")
     if "trafficMode" in body and body["trafficMode"] not in ("functional", "qos"):
         raise ValueError("trafficMode must be functional or qos")
@@ -42,7 +41,7 @@ def validate_round(body):
         raise ValueError("requestId must be a nonempty string of at most 128 characters")
     events = body["events"]
     if not isinstance(events, dict) or set(events) != set(EVENT_SLICES):
-        raise ValueError("Provide exactly the five event UE counts")
+        raise ValueError("Provide exactly the four non-web profile counts")
     values = [body["baselineUes"], *events.values()]
     if any(type(value) is not int or not 0 <= value <= 500 for value in values):
         raise ValueError("UE counts must be integers from 0 to 500")
@@ -52,12 +51,14 @@ def validate_round(body):
         raise ValueError("QoS experiments require 1 to 100 traffic UEs")
     if body["strategy"] not in ("none", "static", "ai"):
         raise ValueError("strategy must be none, static or ai")
+    from .spatial import validate_spatial_request
+    validate_spatial_request(body)
     if "serviceRequirements" in body:
         from backend.onprem.scenarios.service_requirements import ServiceRequirementCompiler
         ServiceRequirementCompiler.compile(body["serviceRequirements"], body, traffic_mode=body.get("trafficMode"))
     return deepcopy(body)
 
-def validate_scenario_request(body):
+def validate_scenario_request(body, *, allow_none=False):
     """Public traffic admission: exact counts, AI only, 1..100 participants."""
     # Validate types/shape before adding; bool and numeric strings are invalid.
     try:
@@ -66,7 +67,7 @@ def validate_scenario_request(body):
         raise
     except ValueError as exc:
         # Counts above the historical envelope still have the public limit code.
-        if (isinstance(body, dict) and set(body) - {"trafficMode", "serviceRequirements"} == {"requestId", "baselineUes", "events", "strategy"}
+        if (isinstance(body, dict) and set(body) - {"trafficMode", "serviceRequirements", "topologyRevision", "demandGroups"} == {"requestId", "baselineUes", "events", "strategy"}
                 and isinstance(body.get("events"), dict) and set(body["events"]) == set(EVENT_SLICES)):
             values = [body["baselineUes"], *body["events"].values()]
             if all(type(n) is int and n >= 0 for n in values) and sum(values) > MAX_ROUND_UES:
@@ -77,7 +78,9 @@ def validate_scenario_request(body):
         raise ScenarioRequestError("UE_LIMIT_EXCEEDED", f"Requested total {total} exceeds limit {MAX_ROUND_UES}")
     if total == 0:
         raise ScenarioRequestError("EMPTY_TRAFFIC_REQUEST", "Request 1 to 100 traffic UEs; cancel an existing round to stop it")
-    if valid["strategy"] != "ai":
+    from backend.onprem.scenarios.intent_bridge import require_diagnostic_strategy
+    require_diagnostic_strategy(valid)
+    if valid["strategy"] != "ai" and not (allow_none and valid["strategy"] == "none"):
         raise ScenarioRequestError("STRATEGY_DISABLED", "Only ai strategy is currently enabled")
     return valid
 
@@ -99,13 +102,17 @@ def bind_scenarios(allocation, identities):
         queues[row["slice"]].append(deepcopy(row))
     if {key: len(value) for key, value in queues.items()} != slice_counts(allocation):
         raise ValueError("Observed allocation differs from reserved slice counts")
-    groups = [("baseline", "embb", allocation["baselineUes"])]
+    if allocation.get("demandGroups"):
+        for queue in queues.values():
+            queue.sort(key=lambda row: row["supi"])
+    groups = [("web_browsing", "embb", allocation["baselineUes"])]
     groups += [(event, slice_name, allocation["events"][event]) for event, slice_name in EVENT_SLICES.items()]
     result = []
     for scenario, slice_name, count in groups:
         rows, queues[slice_name] = queues[slice_name][:count], queues[slice_name][count:]
         result.extend({**row, "scenario": scenario} for row in rows)
-    return result
+    from .spatial import bind_spatial_groups
+    return bind_spatial_groups(allocation, result)
 
 def idle_snapshot():
     return {"roundId": None, "generation": None, "policyRevision": 0, "sequence": 0,

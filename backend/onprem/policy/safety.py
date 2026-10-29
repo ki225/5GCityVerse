@@ -4,6 +4,7 @@ Registry entries are retained after release for audit. Missing/corrupt reference
 journals are not interpreted as empty policy state. No HTTP unlock is provided.
 """
 import json
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 
@@ -42,6 +43,50 @@ def policy_inventory_clear(inventory: Path) -> bool:
         return False
 
 
+def policy_guards_clear(items, *, parse_record=json.loads) -> bool:
+    """Read every guard afresh using one short transaction per journal.
+
+    Released history shares a journal. Reopening it for every historical guard
+    multiplies connection work across concurrent traffic controls. No guard
+    state or read authority survives this call.
+    """
+    try:
+        journals, seen = {}, set()
+        for item in items:
+            if (not isinstance(item, dict) or not isinstance(item.get("journal"), str)
+                    or not isinstance(item.get("actionId"), str) or not item["actionId"]):
+                return False
+            path = Path(item["journal"])
+            identity = (path, item["actionId"])
+            if not path.is_absolute() or identity in seen:
+                return False
+            seen.add(identity)
+            journals.setdefault(path, []).append(item["actionId"])
+        for path, identifiers in journals.items():
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+                db.execute("BEGIN")
+                # One snapshot, bounded bind counts, and all exact guard bytes
+                # read afresh. No result or dispatch authority survives the call.
+                for offset in range(0, len(identifiers), 256):
+                    selected = identifiers[offset:offset+256]
+                    placeholders = ','.join('?' for _ in selected)
+                    # Transfer one row across the SQLite/Python boundary. Keep
+                    # record as a JSON string: json(record) would alter the
+                    # original duplicate-key/NaN/custom-parser semantics.
+                    envelope = db.execute('SELECT json_group_array(json_array(id,record)) '
+                        'FROM policy_actions WHERE id IN ('+placeholders+')', selected).fetchone()
+                    rows = json.loads(envelope[0])
+                    actual = {row[0] for row in rows}
+                    if len(rows) != len(selected) or actual != set(selected):
+                        return False
+                    for _, raw in rows:
+                        if parse_record(raw).get("state") not in {"released", "rejected", "guard_rejected"}:
+                            return False
+        return True
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error):
+        return False
+
+
 def policy_quarantine_clear(registry: Path) -> bool:
     if not registry.exists():
         return True
@@ -49,17 +94,6 @@ def policy_quarantine_clear(registry: Path) -> bool:
         data = json.loads(registry.read_text(encoding="utf-8"))
         if data.get("version") != 1 or not isinstance(data.get("actions"), list) or not data["actions"]:
             return False
-        for item in data["actions"]:
-            path = Path(item["journal"])
-            if not path.is_absolute():
-                return False
-            db = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)
-            try:
-                row = db.execute("SELECT record FROM policy_actions WHERE id=?", (item["actionId"],)).fetchone()
-            finally:
-                db.close()
-            if not row or json.loads(row[0]).get("state") not in {"released", "rejected", "guard_rejected"}:
-                return False
-        return True
+        return policy_guards_clear(data["actions"])
     except (OSError, ValueError, TypeError, KeyError, AttributeError, sqlite3.Error):
         return False

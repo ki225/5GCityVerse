@@ -10,7 +10,7 @@ import ipaddress
 import json
 import os
 
-from backend.onprem.policy.policy_callback import CallbackStore, recovery_fence_enabled
+from backend.onprem.storage.callbacks import CallbackStore, recovery_fence_enabled
 
 
 def create_app(store, admin_token):

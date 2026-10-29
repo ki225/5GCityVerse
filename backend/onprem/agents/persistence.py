@@ -21,6 +21,9 @@ class GraphArtifacts:
                     thread_id TEXT, ref TEXT, value TEXT, PRIMARY KEY(thread_id,ref));
                 CREATE TABLE IF NOT EXISTS graph_operations (
                     thread_id TEXT, op TEXT, value TEXT, PRIMARY KEY(thread_id,op));
+                CREATE TABLE IF NOT EXISTS graph_snapshots (
+                    thread_id TEXT, snapshot_key TEXT, value TEXT,
+                    PRIMARY KEY(thread_id,snapshot_key));
                 CREATE TABLE IF NOT EXISTS graph_events (
                     ordinal INTEGER PRIMARY KEY AUTOINCREMENT, thread_id TEXT, value TEXT);
                 CREATE TABLE IF NOT EXISTS graph_event_retention (
@@ -60,6 +63,19 @@ class GraphArtifacts:
                 db.execute("INSERT INTO graph_operations VALUES(?,?,?) ON CONFLICT(thread_id,op) DO UPDATE SET value=excluded.value",
                            (self.thread_id, op, json.dumps(value, sort_keys=True, allow_nan=False)))
             row = db.execute("SELECT value FROM graph_operations WHERE thread_id=? AND op=?", (self.thread_id, op)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def freeze(self, key, value=None):
+        """Read a snapshot, or persist a non-None first writer's replay input."""
+        if not isinstance(key, str) or not key or len(key) > 256:
+            raise ValueError("Invalid snapshot key")
+        with self.db() as db:
+            if value is not None:
+                encoded = json.dumps(value, sort_keys=True, allow_nan=False)
+                db.execute("INSERT OR IGNORE INTO graph_snapshots VALUES(?,?,?)",
+                           (self.thread_id, key, encoded))
+            row = db.execute("SELECT value FROM graph_snapshots WHERE thread_id=? AND snapshot_key=?",
+                             (self.thread_id, key)).fetchone()
         return json.loads(row[0]) if row else None
 
     def audit(self, **event):

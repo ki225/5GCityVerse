@@ -222,7 +222,7 @@ class GroupQerAdapter:
                 and results[0].get("sst") == supi["sst"]
                 and results[0].get("sd") == supi["sd"])
 
-    def _request(self, record, supi, rates, phase):
+    def _request(self, record, supi, rates, phase, *, journal_phase=None):
         # Never persist the raw response: server errors can echo secrets.
         try:
             status, body = self.transport.request(supi, rates["ul"], rates["dl"],
@@ -232,7 +232,7 @@ class GroupQerAdapter:
             status, accepted = None, False
         if phase == "apply" and status in (None, 207):
             record["uncertain"] = True
-        record["attempts"].append({"supi": supi, "phase": phase,
+        record["attempts"].append({"supi": supi, "phase": journal_phase or phase,
                                    "httpStatus": status if type(status) is int else None,
                                    "pfcpAccepted": accepted, "observedAt": self.clock()})
         self._put(record)
@@ -243,8 +243,13 @@ class GroupQerAdapter:
         self._put(record)
         # Only a still-owned identity can safely receive a compensating write.
         try:
-            if record["id"] not in self._authorities:
-                self._authorities[record["id"]] = self.transport.begin_restore(record, self.round_reader)
+            # An interrupted apply may still hold its apply-only grant. Revoke
+            # it before obtaining a separately fenced restoration authority.
+            # A failed revocation must stop compensation without a new grant.
+            previous = self._authorities.pop(record["id"], None)
+            if previous is not None:
+                self.transport.end(previous)
+            self._authorities[record["id"]] = self.transport.begin_restore(record, self.round_reader)
             self._current(record["fence"], restore=True)
             actual = self._inventory(record["snapshot"], action_id=record["id"], phase="pre_restore")
             for supi in record["attemptedSupis"]:
@@ -380,6 +385,70 @@ class GroupQerAdapter:
                 self._put(record)
             return self.view(record)
 
+    def repair_restore(self, action_id):
+        """One observed-state compensation after an incomplete restore.
+
+        Never replay the original batch. Preserve unknown HTTP outcomes and
+        write only still-owned AMBR rules observed at this action's installed
+        rate. A durable one-use intent prevents another write after a crash.
+        """
+        with self._lock:
+            with self._db() as db:
+                row = db.execute("SELECT record FROM group_qer_actions WHERE id=?", (action_id,)).fetchone()
+            if row is None:
+                raise GroupQerBlocked("Unknown group QER action")
+            record = json.loads(row[0])
+            if (record["state"] != "quarantined" or record.get("uncertain") is not False
+                    or record.get("restoreRepair") is not None):
+                return self.reconcile(action_id)
+            self._current(record["fence"], restore=True)
+            actual = self._inventory(record["snapshot"], action_id=action_id, phase="pre_restore")
+            pending = []
+            for supi, pinned in record["baseline"].items():
+                current = self._shape(actual[supi])
+                if current == pinned:
+                    continue
+                expected = deepcopy(pinned)
+                _ambr_qer(expected["qers"])["mbrKbps"] = record["profileRates"]
+                if (supi not in record["attemptedSupis"] or supi not in record["treatmentSupis"]
+                        or current != expected):
+                    raise GroupQerBlocked("Restore compensation encountered foreign native state")
+                pending.append(supi)
+            if not pending:
+                return self.reconcile(action_id)
+            prior = row[0]
+            record["state"] = "rollback"
+            record["restoreRepair"] = {"state": "intent", "supis": sorted(pending),
+                "createdAt": self.clock(), "nativeBeforeSha256": hashlib.sha256(
+                    json.dumps(actual, sort_keys=True, allow_nan=False).encode()).hexdigest()}
+            with self._db() as db:
+                changed = db.execute("UPDATE group_qer_actions SET record=? WHERE id=? AND record=?",
+                    (json.dumps(record, sort_keys=True, allow_nan=False), action_id, prior)).rowcount
+                if changed != 1:
+                    raise GroupQerBlocked("Restore compensation lost durable ownership")
+            try:
+                self._authorities[action_id] = self.transport.begin_restore(record, self.round_reader)
+                for supi in pending:
+                    self._current(record["fence"], restore=True)
+                    current = self._inventory(record["snapshot"], action_id=action_id, phase="pre_restore")
+                    if self._shape(current[supi]) != self._shape(actual[supi]):
+                        raise GroupQerBlocked("Restore compensation native owner changed")
+                    rates = _ambr_qer(record["baseline"][supi]["qers"])["mbrKbps"]
+                    if not self._request(record, supi, rates, "restore", journal_phase="restore_repair"):
+                        raise GroupQerBlocked("Restore compensation outcome unresolved")
+                self._guard_inventory(record, restore=True)
+                record["restoreRepair"]["state"] = "verified"
+                record["state"] = "restored"
+            except Exception:
+                record["restoreRepair"]["state"] = "unresolved"
+                record["state"] = "quarantined"
+            finally:
+                self._put(record)
+                authority = self._authorities.pop(action_id, None)
+                if authority is not None:
+                    self.transport.end(authority)
+            return self.view(record)
+
     def cleanup(self, round_id):
         with self._lock:
             records = self._records(round_id)
@@ -389,6 +458,8 @@ class GroupQerAdapter:
                     self._restore(record)
                 elif record["state"] != "restored":
                     self.reconcile(record["id"])
+                    if next(r for r in self._records(round_id) if r["id"] == record["id"])["state"] == "quarantined":
+                        self.repair_restore(record["id"])
                 else:
                     # A durable "restored" label is not a fresh UPF readback.
                     # Recheck on every cleanup/restart before releasing the round.

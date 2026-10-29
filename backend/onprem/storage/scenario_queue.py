@@ -23,6 +23,8 @@ class ScenarioScheduleRepository:
                        'state TEXT NOT NULL, round_id TEXT, submitted_at REAL NOT NULL, error_code TEXT)')
             db.execute('CREATE TABLE IF NOT EXISTS scenario_lifecycle ('
                        'round_id TEXT PRIMARY KEY, value TEXT NOT NULL)')
+            db.execute('CREATE INDEX IF NOT EXISTS scenario_submission_state_ordinal '
+                       'ON scenario_submissions(state,ordinal)')
 
     @staticmethod
     def _encoded(body):
@@ -140,4 +142,10 @@ class ScenarioScheduleRepository:
                 value['evaluationState'] = 'running'
         if snapshot.get('cleanupStatus') in {'blocked', 'verification_unavailable'}:
             value.update(resourceState='unknown', canSubmitEvaluation=False, submissionMode='blocked')
+        # A baseline can fail before the model loop updates its own lifecycle.
+        # The durable execution failure ends pending/running evaluation only;
+        # it does not prove resource release or undo a completed evaluation.
+        if (snapshot.get('executionOutcome') == 'failed'
+                and value['evaluationState'] in {'pending', 'running'}):
+            value['evaluationState'] = 'failed'
         return value

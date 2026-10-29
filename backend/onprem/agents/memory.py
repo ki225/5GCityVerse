@@ -38,6 +38,11 @@ class ValidatedMemory:
                         **({"trafficMode": "qos"} if contract.traffic_mode == "qos" else {}),
                         **({"serviceRequirementsRevision": contract.service_requirements_revision} if contract.service_requirements_revision else {})})
 
+    @staticmethod
+    def context_key(contract: ScenarioContract) -> str:
+        """Public identity for matching aggregate lessons, never write authority."""
+        return ValidatedMemory._context(contract)
+
     def record(self, contract: ScenarioContract, iteration: int, observation: dict,
                candidate_id: str | None, outcome: str, improvement: float | None,
                response_id: str,

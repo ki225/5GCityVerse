@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from backend.onprem.validation import normal as common
 from backend.onprem.validation import constrained as state
-from backend.onprem.validation.native import validate_native_receipt
+from backend.onprem.validation.native import validate_native_receipt, same_rule_state
 
 
 @dataclass(frozen=True)
@@ -111,19 +111,32 @@ def accepted_restore_supis(journal_path, snapshot):
     path = state.fixture_path(journal_path)
     with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
         rows = list(db.execute(
-            "SELECT record FROM fixture_attempts WHERE request_id=? AND phase='fixture_restore'",
+            "SELECT record FROM fixture_attempts WHERE request_id=? AND phase IN ('fixture_restore','fixture_restore_repair')",
             (snapshot["requestId"],)))
     accepted = set()
-    for (raw,) in rows:
-        item = common._read_json(raw)
-        if (type(item) is not dict or item.get("state") != "accepted"
+    attempts = [common._read_json(raw) for (raw,) in rows]
+    for item in attempts:
+        if item.get('phase') == 'fixture_restore_repair':
+            if item.get('state') != 'accepted':
+                raise state.ConstrainedFixtureBlocked('Fixture compensation is unresolved')
+            continue
+        if (type(item) is not dict or not _settled_restore(item, attempts)
                 or item.get("supi") in accepted):
             raise state.ConstrainedFixtureBlocked("Original-rate outcome is unresolved or repeated")
         accepted.add(item["supi"])
     if accepted != {item["supi"] for item in record["acceptedSmfAttempts"]
-                    if item["phase"] == "fixture_restore"}:
+                    if item["phase"] in {"fixture_restore", "fixture_restore_repair"}}:
         raise state.ConstrainedFixtureBlocked("Original-rate accepted summary changed")
     return accepted
+
+
+def _settled_restore(item, attempts):
+    if item.get('state') == 'accepted':
+        return True
+    return (item.get('phase') == 'fixture_restore' and item.get('state') == 'unknown'
+            and len([a for a in attempts if a.get('phase') == 'fixture_restore_repair'
+                     and a.get('supi') == item.get('supi') and a.get('rates') == item.get('rates')
+                     and a.get('state') == 'accepted']) == 1)
 
 
 def seal_inner_restored(journal_path, snapshot, native_receipt, *,
@@ -139,12 +152,12 @@ def seal_inner_restored(journal_path, snapshot, native_receipt, *,
     if (len(cleanup) != 1 or cleanup[0].get("cleanupVerified") is not True
             or cleanup[0].get("reconciliationRequired") is not False
             or type(cleanup[0].get("policyActionIds")) is not list
-            or any(type(value) is not str or not state._HEX.fullmatch(value)
+            or any(type(value) is not str or not state._MODEL_ACTION.fullmatch(value)
                    for value in cleanup[0]["policyActionIds"])):
         raise state.ConstrainedFixtureBlocked("Model cleanup has no exact durable proof")
     validate_native_receipt(native_receipt, snapshot, claim, "inner_restored")
-    if (native_receipt["native"]["perUe"]
-            != record["fixtureInstalledNative"]["native"]["perUe"]):
+    if not same_rule_state(native_receipt["native"]["perUe"],
+                           record["fixtureInstalledNative"]["native"]["perUe"]):
         raise state.ConstrainedFixtureBlocked("Model cleanup did not restore exact fixture rates")
     ids = cleanup[0]["policyActionIds"]
     new = {**record, "state": "inner_restored", "innerRestoredNative": native_receipt,
@@ -158,7 +171,7 @@ def seal_inner_restored(journal_path, snapshot, native_receipt, *,
 
 
 def begin_fixture_restore_intent(journal_path, snapshot, supi, *,
-                                 expected_quarantine_registry, _pin=None):
+                                 expected_quarantine_registry, _pin=None, _repair=False):
     """Reserve the original per-UE rate, never a hardcoded nominal rate."""
     record = (_compact_record(journal_path, snapshot, _pin) if _pin is not None else
               state.read_constrained_receipt(journal_path, snapshot.get("requestId")))
@@ -171,7 +184,8 @@ def begin_fixture_restore_intent(journal_path, snapshot, supi, *,
     if record["state"] != "inner_restored":
         raise state.ConstrainedFixtureBlocked("Inner native restoration is not sealed")
     rates = state._original_rates(record, supi)
-    intent = {"intentId": uuid4().hex, "supi": supi, "phase": "fixture_restore",
+    intent = {"intentId": uuid4().hex, "supi": supi,
+              "phase": "fixture_restore_repair" if _repair else "fixture_restore",
               "rates": rates, "state": "intent", "httpStatus": None,
               "pfcpAccepted": False, "observedAt": None, "uncertain": True}
     with closing(state._database(state.fixture_path(journal_path))) as db:
@@ -184,7 +198,14 @@ def begin_fixture_restore_intent(journal_path, snapshot, supi, *,
             prior = [common._read_json(item[0]) for item in db.execute(
                 "SELECT record FROM fixture_attempts WHERE request_id=?",
                 (snapshot["requestId"],))]
-            if any(type(item) is not dict or item.get("state") != "accepted" for item in prior):
+            originals = [a for a in prior if a.get('phase') == 'fixture_restore' and a.get('supi') == supi]
+            repair_target = originals[0] if _repair and len(originals) == 1 else None
+            if _repair and (repair_target is None or repair_target.get('state') != 'unknown'
+                    or repair_target.get('rates') != rates
+                    or any(a.get('phase') == 'fixture_restore_repair' and a.get('supi') == supi for a in prior)):
+                raise state.ConstrainedFixtureBlocked('Fixture compensation is unavailable or already attempted')
+            if any(type(item) is not dict or (not _settled_restore(item, prior)
+                    and item != repair_target) for item in prior):
                 raise state.ConstrainedFixtureBlocked("Prior fixture outcome is unresolved")
             try:
                 db.execute("INSERT INTO fixture_attempts VALUES (?,?,?,?,?)",
@@ -197,7 +218,7 @@ def begin_fixture_restore_intent(journal_path, snapshot, supi, *,
 
 def reserve_fixture_restore_dispatch(journal_path, snapshot, intent_id, *,
                                      fresh_snapshot_reader, expected_quarantine_registry,
-                                     _pin=None):
+                                     _pin=None, _repair=False):
     """Consume one exact intent after a fresh owner and foreign-guard fence."""
     if type(intent_id) is not str or not re.fullmatch(r"[0-9a-f]{32}", intent_id):
         raise state.ConstrainedFixtureBlocked("Restore intent identity is invalid")
@@ -248,14 +269,22 @@ def reserve_fixture_restore_dispatch(journal_path, snapshot, intent_id, *,
             if owner_row is None or common._read_json(owner_row[0]) != record:
                 raise state.ConstrainedFixtureBlocked("Restore owner changed before dispatch")
             selected = None
+            attempts = [common._read_json(raw) for _, raw in rows]
+            target = next((a for a in attempts if a.get('intentId') == intent_id), None)
+            originals = [a for a in attempts if target is not None
+                         and a.get('phase') == 'fixture_restore' and a.get('supi') == target.get('supi')]
+            repair_original = originals[0] if _repair and len(originals) == 1 else None
+            if _repair and (repair_original is None or repair_original.get('state') != 'unknown'):
+                raise state.ConstrainedFixtureBlocked('Fixture compensation original changed')
             for row_id, raw in rows:
                 item = common._read_json(raw)
                 if row_id == intent_id:
-                    if (item.get("state") != "intent" or item.get("phase") != "fixture_restore"
+                    if (item.get("state") != "intent" or item.get("phase") != (
+                            'fixture_restore_repair' if _repair else 'fixture_restore')
                             or item.get("rates") != state._original_rates(record, item.get("supi"))):
                         raise state.ConstrainedFixtureBlocked("Exact restore intent changed")
                     selected = (raw, item)
-                elif item.get("state") != "accepted":
+                elif not _settled_restore(item, attempts) and item != repair_original:
                     raise state.ConstrainedFixtureBlocked("Another fixture outcome is unresolved")
             if selected is None:
                 raise state.ConstrainedFixtureBlocked("Exact restore intent is missing")
@@ -267,7 +296,7 @@ def reserve_fixture_restore_dispatch(journal_path, snapshot, intent_id, *,
     return dispatched
 
 
-def finish_fixture_restore_attempt(journal_path, snapshot, intent_id, status, body):
+def finish_fixture_restore_attempt(journal_path, snapshot, intent_id, status, body, *, _repair=False):
     """A rejected, timed-out or ambiguous result remains one-shot unknown."""
     with closing(state._database(state.fixture_path(journal_path))) as db:
         with db:
@@ -280,7 +309,7 @@ def finish_fixture_restore_attempt(journal_path, snapshot, intent_id, status, bo
                 raise state.ConstrainedFixtureBlocked("Restore intent is absent")
             record, intent = common._read_json(row[0]), common._read_json(attempt_row[0])
             if (record.get("state") != "inner_restored" or intent.get("state") != "dispatched"
-                    or intent.get("phase") != "fixture_restore"
+                    or intent.get("phase") != ('fixture_restore_repair' if _repair else 'fixture_restore')
                     or record.get("claim", {}).get("roundId") != snapshot.get("roundId")
                     or record.get("claim", {}).get("generation") != snapshot.get("generation")
                     or record.get("claim", {}).get("fleetLeaseDigest")
@@ -325,7 +354,7 @@ def seal_original_restored(journal_path, snapshot, native_receipt, *,
     validate_native_receipt(native_receipt, snapshot, claim, "original_restored")
     new = {**record, "state": "original_restored", "writePossible": False,
            "originalRestoredNative": native_receipt}
-    if (native_receipt["native"]["perUe"] != record["originalNative"]["native"]["perUe"]):
+    if not same_rule_state(native_receipt["native"]["perUe"], record["originalNative"]["native"]["perUe"]):
         raise state.ConstrainedFixtureBlocked("Outer native restoration differs from original")
     before_qos = record["originalNative"]["native"]["qosBySlice"]
     after_qos = native_receipt["native"]["qosBySlice"]
@@ -351,7 +380,7 @@ def restored_fixture_cleanup_clear(journal_path, snapshot, *,
     claim = state.constrained_claim_for_snapshot(
         journal_path, snapshot, expected_quarantine_registry=expected_quarantine_registry)
     record = state.read_constrained_receipt(journal_path, snapshot["requestId"])
-    if (record["state"] != "original_restored" or record["writePossible"] is not False
+    if (record["state"] not in {"original_restored", "reconciled"} or record["writePossible"] is not False
             or claim["configSha256"] != expected_config_sha256):
         raise state.ConstrainedFixtureBlocked("Original native restoration is not closed")
     own = {"journal": str(state.fixture_path(journal_path)), "actionId": record["guardId"]}
@@ -378,6 +407,166 @@ def restored_fixture_cleanup_clear(journal_path, snapshot, *,
     return True
 
 
+def original_restored_model_records(journal, snapshot, record):
+    """Replay the inner restore that the later full fixture restore superseded."""
+    if record['state'] != 'original_restored' or record.get('innerRestoredNative') is None:
+        raise state.ConstrainedFixtureBlocked('Outer restoration has no inner proof')
+    with closing(sqlite3.connect(journal.as_uri()+'?mode=ro', uri=True, timeout=2)) as db:
+        actions = [common._read_json(row[0]) for row in db.execute(
+            'SELECT record FROM group_qer_actions WHERE round_id=?', (snapshot['roundId'],))]
+    if sorted(a.get('id') for a in actions) != sorted(record['modelPolicyActionIds']):
+        raise state.ConstrainedFixtureBlocked('Outer restoration model set changed')
+    for action in actions:
+        attempted = action.get('attemptedSupis')
+        restores = [a for a in action.get('attempts', []) if a.get('phase') == 'restore']
+        repairs = [a for a in action.get('attempts', []) if a.get('phase') == 'restore_repair']
+        repair = action.get('restoreRepair')
+        repaired = set()
+        if repairs:
+            if (not isinstance(repair, dict) or repair.get('state') != 'verified'
+                    or sorted(a.get('supi') for a in repairs) != repair.get('supis')
+                    or len({a.get('supi') for a in repairs}) != len(repairs)
+                    or any(a.get('httpStatus') != 200 or a.get('pfcpAccepted') is not True for a in repairs)):
+                raise state.ConstrainedFixtureBlocked('Inner restore compensation is unresolved')
+            repaired = {a['supi'] for a in repairs}
+        if (action.get('state') not in {'restored', 'quarantined'} or action.get('uncertain') is not False
+                or not isinstance(attempted, list) or len(set(attempted)) != len(attempted)
+                or sorted(a.get('supi') for a in restores) != sorted(attempted)
+                or repaired - set(attempted)
+                or any((a.get('httpStatus') != 200 or a.get('pfcpAccepted') is not True)
+                       and a.get('supi') not in repaired for a in restores)):
+            raise state.ConstrainedFixtureBlocked('Inner model restore is unresolved')
+    return actions
+
+
+def reconcile_original_restored_model(journal, snapshot, native_receipt, *,
+                                     expected_config_sha256, expected_quarantine_registry):
+    """Fresh original-rate proof replaces the superseded intermediate cap check.
+
+    Performs no network writes. Keeps both the model baseline and every restore
+    attempt unchanged, and records the outer receipt that supersedes that cap.
+    """
+    restored_fixture_cleanup_clear(journal, snapshot,
+        expected_config_sha256=expected_config_sha256,
+        expected_quarantine_registry=expected_quarantine_registry)
+    record = state.read_constrained_receipt(journal, snapshot['requestId'])
+    actions = original_restored_model_records(journal, snapshot, record)
+    validate_native_receipt(native_receipt, snapshot, record['claim'], 'original_restored')
+    if not same_rule_state(native_receipt['native']['perUe'], record['originalNative']['native']['perUe']):
+        raise state.ConstrainedFixtureBlocked('Current original rates changed after restoration')
+    for name, old in record['originalNative']['native']['qosBySlice'].items():
+        current = native_receipt['native']['qosBySlice'].get(name, {})
+        if any(old.get(k) != current.get(k) for k in ('epoch', 'enabled', 'readback')):
+            raise state.ConstrainedFixtureBlocked('Current original QoS scope changed')
+    with closing(sqlite3.connect(journal, timeout=2)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        for action in actions:
+            row = db.execute('SELECT record FROM group_qer_actions WHERE id=?', (action['id'],)).fetchone()
+            if row is None or common._read_json(row[0]) != action:
+                raise state.ConstrainedFixtureBlocked('Superseded model restore lost CAS')
+            updated = {**action, 'state': 'restored',
+                       'supersededByOriginalFixtureRestore': common._digest(record['originalRestoredNative'])}
+            db.execute('UPDATE group_qer_actions SET record=? WHERE id=? AND record=?',
+                       (common._canonical(updated).decode(), action['id'], row[0]))
+    return {'roundId': snapshot['roundId'], 'cleanupVerified': True,
+            'actions': [{'id': a['id'], 'state': 'restored'} for a in actions]}
+
+
+def restored_cleanup_boot_allowed(round_db, registry, config_file, config_sha256):
+    """Read-only startup exception for one failed owner with fully restored native rules.
+
+    New admission stays quarantined. This permits the backend to finish its
+    normal worker/lease cleanup and only then release the original guard.
+    """
+    try:
+        import hashlib
+        from pathlib import Path
+        from backend.onprem.storage.rounds import RoundLedger
+        if not isinstance(config_sha256, str) or not state._HEX.fullmatch(config_sha256):
+            return False
+        path = common._check_file(Path(config_file), mode=0o600 if state.os.name == 'posix' else None)
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != config_sha256:
+            return False
+        config = common._read_json(raw)
+        journal = Path(config['journalPath'])
+        snapshot = RoundLedger.open_existing(Path(round_db)).current()
+        if (snapshot.get('stage') != 'cleaning' or snapshot.get('cleanupStatus') != 'blocked'
+                or snapshot.get('executionOutcome') not in {'failed', 'cancelled'}):
+            return False
+        record = state.read_constrained_receipt(journal, snapshot.get('requestId'))
+        if record is None or record['state'] not in {'original_restored','reconciled'}:
+            return False
+        cleanup = [a for a in snapshot.get('actions', []) if a.get('kind') == 'adaptive_qer_cleanup']
+        if (len(cleanup) != 1 or cleanup[0].get('policyActionIds') != record['modelPolicyActionIds']):
+            return False
+        if record['state'] == 'reconciled':
+            with closing(sqlite3.connect(journal.as_uri()+'?mode=ro',uri=True)) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='group_qer_actions'").fetchone():
+                    if db.execute('SELECT 1 FROM group_qer_actions WHERE round_id=? LIMIT 1',(snapshot['roundId'],)).fetchone():
+                        return False
+        else:
+            original_restored_model_records(journal, snapshot, record)
+        return restored_fixture_cleanup_clear(journal, snapshot,
+            expected_config_sha256=config_sha256, expected_quarantine_registry=Path(registry))
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+        return False
+
+
+def retire_unwritten_fixture(journal_path, snapshot, native_receipt, *,
+                             expected_config_sha256, expected_quarantine_registry):
+    """Close a cancelled fixture only when no durable dispatch exists and QER is unchanged."""
+    if (type(snapshot) is not dict or snapshot.get('stage') != 'cleaning'
+            or snapshot.get('executionOutcome') not in {'failed', 'cancelled'}):
+        raise state.ConstrainedFixtureBlocked('Unwritten fixture is not cancelled cleanup')
+    claim = state.constrained_claim_for_snapshot(
+        journal_path, snapshot, expected_quarantine_registry=expected_quarantine_registry)
+    record = state.read_constrained_receipt(journal_path, snapshot['requestId'])
+    cleanups = [a for a in snapshot.get('actions', []) if a.get('kind') == 'adaptive_qer_cleanup']
+    if (record['state'] != 'active' or claim['configSha256'] != expected_config_sha256
+            or record['acceptedSmfAttempts'] or record['modelPolicyActionIds']
+            or len(cleanups) != 1 or cleanups[0].get('cleanupVerified') is not True
+            or cleanups[0].get('reconciliationRequired') is not False
+            or cleanups[0].get('policyActionIds') != []):
+        raise state.ConstrainedFixtureBlocked('Unwritten fixture has policy obligations')
+    validate_native_receipt(native_receipt, snapshot, claim, 'original_restored')
+    if not same_rule_state(native_receipt['native']['perUe'], record['originalNative']['native']['perUe']):
+        raise state.ConstrainedFixtureBlocked('Unwritten fixture QER changed')
+    before = record['originalNative']['native']['qosBySlice']
+    after = native_receipt['native']['qosBySlice']
+    if (set(before) != set(after) or any(any(before[s].get(k) != after[s].get(k)
+            for k in ('epoch', 'enabled', 'readback')) for s in before)):
+        raise state.ConstrainedFixtureBlocked('Unwritten fixture QoS scope changed')
+    registry = state._registry_path(expected_quarantine_registry)
+    path = state.fixture_path(journal_path)
+    own = {'journal': str(path), 'actionId': record['guardId']}
+    with state._registry_lock(registry):
+        if sum(item == own for item in state._read_registry(registry)['actions']) != 1:
+            raise state.ConstrainedFixtureBlocked('Unwritten fixture registry changed')
+        with closing(state._database(path)) as db:
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                old = db.execute('SELECT record FROM constrained_arms WHERE request_id=?',
+                                 (snapshot['requestId'],)).fetchone()
+                attempts = db.execute('SELECT 1 FROM fixture_attempts WHERE request_id=? LIMIT 1',
+                                      (snapshot['requestId'],)).fetchone()
+                guard = db.execute('SELECT record FROM policy_actions WHERE id=?', (record['guardId'],)).fetchone()
+                if (old is None or common._read_json(old[0]) != record or attempts is not None
+                        or guard is None or common._read_json(guard[0]) != {
+                            'state': 'intent', 'purpose': state.PURPOSE, 'manifestDigest': record['manifestDigest']}):
+                    raise state.ConstrainedFixtureBlocked('Unwritten fixture has a dispatch or changed owner')
+                updated = {**record, 'state': 'unwritten', 'writePossible': False,
+                           'originalRestoredNative': native_receipt}
+                db.execute('UPDATE constrained_arms SET record=? WHERE request_id=? AND record=?',
+                           (common._canonical(updated).decode(), snapshot['requestId'], old[0]))
+                db.execute('UPDATE policy_actions SET record=? WHERE id=?', (common._canonical({
+                    'state': 'released', 'purpose': state.PURPOSE, 'manifestDigest': record['manifestDigest']}).decode(), record['guardId']))
+    final = state.read_constrained_receipt(journal_path, snapshot['requestId'])
+    if final['state'] != 'unwritten':
+        raise state.ConstrainedFixtureBlocked('Unwritten fixture failed replay')
+    return {'claim': claim, 'unwritten': True, 'originalUnchangedNativeSha256': common._digest(native_receipt)}
+
+
 def release_restored_fixture(journal_path, completed_snapshot, *,
                              expected_config_sha256,
                              expected_quarantine_registry):
@@ -390,7 +579,11 @@ def release_restored_fixture(journal_path, completed_snapshot, *,
         journal_path, completed_snapshot,
         expected_quarantine_registry=expected_quarantine_registry)
     record = state.read_constrained_receipt(journal_path, completed_snapshot["requestId"])
-    if (record["state"] not in {"original_restored", "released"}
+    if record['state'] == 'unwritten' and claim['configSha256'] == expected_config_sha256:
+        return {'schema': state.SCHEMA, 'requestId': completed_snapshot['requestId'],
+                'state': 'unwritten', 'manifestDigest': record['manifestDigest'],
+                'originalUnchangedNativeSha256': common._digest(record['originalRestoredNative'])}
+    if (record["state"] not in {"original_restored", "released", "reconciled", "reconciled_released"}
             or record["writePossible"] is not False
             or claim["configSha256"] != expected_config_sha256):
         raise state.ConstrainedFixtureBlocked("Original QER restoration is not complete")
@@ -401,7 +594,8 @@ def release_restored_fixture(journal_path, completed_snapshot, *,
         entries = state._read_registry(registry)["actions"]
         if sum(entry == own for entry in entries) != 1:
             raise state.ConstrainedFixtureBlocked("Restored guard registry changed")
-        if record["state"] == "released":
+        released_state = 'reconciled_released' if record['state'] in {'reconciled','reconciled_released'} else 'released'
+        if record["state"] in {"released", "reconciled_released"}:
             with closing(state._database(path)) as db:
                 guard = db.execute("SELECT record FROM policy_actions WHERE id=?",
                                    (record["guardId"],)).fetchone()
@@ -410,7 +604,7 @@ def release_restored_fixture(journal_path, completed_snapshot, *,
                     "manifestDigest": record["manifestDigest"]}):
                 raise state.ConstrainedFixtureBlocked("Released guard readback changed")
             return {"schema": state.SCHEMA, "requestId": completed_snapshot["requestId"],
-                    "state": "released", "manifestDigest": record["manifestDigest"],
+                    "state": released_state, "manifestDigest": record["manifestDigest"],
                     "originalRestoredNativeSha256": common._digest(record["originalRestoredNative"])}
         with closing(state._database(path)) as db:
             with db:
@@ -424,7 +618,7 @@ def release_restored_fixture(journal_path, completed_snapshot, *,
                             "state": "intent", "purpose": state.PURPOSE,
                             "manifestDigest": record["manifestDigest"]}):
                     raise state.ConstrainedFixtureBlocked("Restored guard changed before release")
-                released = {**record, "state": "released"}
+                released = {**record, "state": released_state}
                 if db.execute("UPDATE constrained_arms SET record=? WHERE request_id=? AND record=?",
                               (common._canonical(released).decode(),
                                completed_snapshot["requestId"], row[0])).rowcount != 1:
@@ -434,8 +628,8 @@ def release_restored_fixture(journal_path, completed_snapshot, *,
                                                "manifestDigest": record["manifestDigest"]}).decode(),
                             record["guardId"]))
     final = state.read_constrained_receipt(journal_path, completed_snapshot["requestId"])
-    if final["state"] != "released":
+    if final["state"] != released_state:
         raise state.ConstrainedFixtureBlocked("Released fixture failed private replay")
     return {"schema": state.SCHEMA, "requestId": completed_snapshot["requestId"],
-            "state": "released", "manifestDigest": final["manifestDigest"],
+            "state": released_state, "manifestDigest": final["manifestDigest"],
             "originalRestoredNativeSha256": common._digest(final["originalRestoredNative"])}

@@ -58,7 +58,7 @@ def _uuid(value):
 def _events(value):
     return (type(value) is dict and set(value) == set(EVENT_SLICES)
             and all(type(count) is int and 0 <= count <= 100 for count in value.values())
-            and value.get("medical") == 0 and 1 <= sum(value.values()) <= 100)
+            and value.get("realtime_control") == 0 and 1 <= sum(value.values()) <= 100)
 
 
 def workload_contract_digest(events):
@@ -256,10 +256,11 @@ def read_normal_receipt(journal_path, request_id):
         proof = record["retirement"]
         if (record["state"] != "released" or claim is not None or type(proof) is not dict
                 or set(proof) != {"schema", "track", "requestId", "roundId", "generation", "manifestDigest", "roundSha256"}
-                or proof.get("schema") != "cityverse.normal-unclaimed-retirement/v1"
+                or proof.get("schema") not in {"cityverse.normal-unclaimed-retirement/v1", "cityverse.normal-unwritten-retirement/v1"}
                 or proof.get("track") != "normal"
                 or proof.get("requestId") != request_id or not _uuid(proof.get("roundId"))
-                or type(proof.get("generation")) is not int or proof["generation"] <= 0
+                or (proof.get('generation') is not None if proof.get('schema') == 'cityverse.normal-unwritten-retirement/v1'
+                    else type(proof.get("generation")) is not int or proof["generation"] <= 0)
                 or proof.get("manifestDigest") != record["manifestDigest"]
                 or type(proof.get("roundSha256")) is not str or not _HEX.fullmatch(proof["roundSha256"])):
             raise FixtureBlocked("Unclaimed fixture retirement is invalid")
@@ -496,13 +497,26 @@ def complete_normal(journal_path, snapshot):
             raise FixtureBlocked("Unclaimed normal fixture has execution side effects")
         manifest = record["manifest"]
         allocation = snapshot.get("allocation", {})
+        intents = [a for a in snapshot.get('actions', []) if a.get('kind') == 'ue_allocation']
+        unwritten = (snapshot.get('generation') is None and snapshot.get('fleetLease') is None
+            and snapshot.get('perUe') == [] and snapshot.get('measurements') == []
+            and snapshot.get('policyRevision') == 0 and len(intents) == 1
+            and intents[0].get('requested') is True
+            and all(intents[0].get(k) is False for k in ('accepted', 'installed', 'effectVerified'))
+            and intents[0].get('generation') is None
+            and intents[0].get('reconciliation') == 'native_write_not_observed'
+            and all(snapshot.get('releaseProof', {}).get(k) is True for k in
+                ('trafficStopped','policiesAbsent','rulesRestored','uesReleased','podsAbsent'))
+            and all(a.get('kind') in {'ue_allocation','execution_failure','adaptive_qer_cleanup'}
+                    for a in snapshot.get('actions', [])))
         if (snapshot.get("requestId") != manifest["requestId"] or snapshot.get("strategy") != "ai"
                 or allocation.get("baselineUes") != 0 or allocation.get("events") != manifest["events"]
                 or allocation.get("total") != sum(manifest["events"].values())
-                or not _uuid(snapshot.get("roundId")) or type(snapshot.get("generation")) is not int
-                or snapshot["generation"] <= 0 or not fleet_ownership_valid(snapshot)):
+                or not _uuid(snapshot.get("roundId")) or (not unwritten and
+                    (type(snapshot.get("generation")) is not int or snapshot["generation"] <= 0
+                     or not fleet_ownership_valid(snapshot)))):
             raise FixtureBlocked("Unclaimed fixture retirement does not own this round")
-        closure = {"schema": "cityverse.normal-unclaimed-retirement/v1", "track": "normal", "requestId": request_id,
+        closure = {"schema": 'cityverse.normal-unwritten-retirement/v1' if unwritten else "cityverse.normal-unclaimed-retirement/v1", "track": "normal", "requestId": request_id,
                    "roundId": snapshot["roundId"], "generation": snapshot["generation"],
                    "manifestDigest": record["manifestDigest"], "roundSha256": _digest(snapshot)}
     elif (record.get("state") not in {"cohort_sealed", "released"} or not isinstance(claim, dict)
@@ -513,8 +527,12 @@ def complete_normal(journal_path, snapshot):
             or _digest(snapshot.get("fleetLease")) != claim.get("fleetLeaseDigest")
             or cohort_digest(rows) != claim.get("cohortSha256")
             or workload_metadata(rows)["comparisonFingerprint"] != claim.get("comparisonFingerprint")
-            or len(published) != 1 or published[0].get("accepted") is not True
-            or published[0].get("fixtureClaim") != claim):
+            or (not (not published and snapshot.get('executionOutcome') in {'failed','cancelled'}
+                         and snapshot.get('measurements') == []
+                         and all(a.get('kind') in {'ue_allocation','execution_failure','adaptive_qer_cleanup','ue_stop'}
+                                 for a in snapshot.get('actions', [])))
+                and (len(published) != 1 or published[0].get("accepted") is not True
+                     or published[0].get("fixtureClaim") != claim))):
         raise FixtureBlocked("Normal fixture release is not verified")
     else:
         closure = claim

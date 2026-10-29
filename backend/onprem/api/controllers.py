@@ -2,14 +2,10 @@
 from __future__ import annotations
 import asyncio
 import json
-import os
-from uuid import uuid4
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.websockets import WebSocket, WebSocketDisconnect
 from backend.onprem.api.http import json_error, request_session_id
-from backend.onprem.application.catalog import EVENT_CONFIG, EVENT_DURATION_SECONDS
-from backend.onprem.application.views import public_record, utc_now
 from backend.onprem.application.scenarios import ScenarioService
 from backend.onprem.integrations.openai.openai_client import OpenAIError
 from backend.onprem.runtime.errors import LocalKubernetesError
@@ -17,6 +13,7 @@ from backend.onprem.scenarios.contracts import ScenarioRequestError
 
 class ScenarioController:
     def __init__(self, context):
+        self.context = context
         self.service = ScenarioService(context)
 
     async def current(self, request):
@@ -36,6 +33,12 @@ class ScenarioController:
 
     async def observability(self, request):
         return JSONResponse(await self.service.observability(request.path_params["round_id"]))
+
+    async def observation_view(self, request):
+        value = await self.service.observation_view(request.path_params['round_id'],
+            after=request.query_params.get('after', '0'), limit=request.query_params.get('limit', '100'),
+            scenario=request.query_params.get('scenario'), view=request.query_params.get('view', 'current'))
+        return await asyncio.to_thread(JSONResponse, value, headers={'Cache-Control': 'no-store'})
 
     async def observation_events(self, request):
         return JSONResponse(await self.service.observation_events(request.path_params["round_id"],
@@ -59,12 +62,44 @@ class ScenarioController:
 
     async def measurement_timings(self, request):
         return JSONResponse(await self.service.measurement_timings(request.path_params['round_id'],
-            after=request.query_params.get('after', '0'), limit=request.query_params.get('limit', '10')),
+            after=request.query_params.get('after', '0'), limit=request.query_params.get('limit', '10'),
+            legacy_after=request.query_params.get('legacyAfter', '0')),
             headers={'Cache-Control': 'no-store'})
 
+    async def _body(self, request):
+        content = bytearray()
+        async for chunk in request.stream():
+            content.extend(chunk)
+            if len(content) > 65536:
+                raise ScenarioRequestError("REQUEST_TOO_LARGE", "Scenario request exceeds 64 KiB")
+        value = json.loads(content)
+        if not isinstance(value, dict):
+            raise ScenarioRequestError("INVALID_SCENARIO_ALLOCATION", "Request must be an object")
+        from backend.onprem.scenarios.profile_request import parse_profile_request
+        if 'intent' in value:
+            binding = value.pop('intent')
+            return {**parse_profile_request(value), 'intent': binding}
+        return parse_profile_request(value)
+
     async def start(self, request):
+        from backend.onprem.intents.repository import IntentConflict, IntentNotFound
         try:
-            result = await self.service.start(await request.json())
+            payload = await self._body(request)
+            if isinstance(payload, dict) and 'intent' in payload:
+                from backend.onprem.intents.api import IntentController
+                from backend.onprem.scenarios.intent_bridge import CityIntentBridge
+                authority = IntentController(self.context)
+                denied = authority.authorize_write(request)
+                if denied:
+                    return denied
+                result = await CityIntentBridge(self.context,self.service).submit(payload,
+                    authority.owner(request),request.headers.get('idempotency-key',''))
+            else:
+                result = await self.service.start(payload)
+        except IntentNotFound:
+            return json_error(404, 'INTENT_NOT_FOUND', 'Intent or operation not found')
+        except IntentConflict as exc:
+            return json_error(409, 'INTENT_CONFLICT', str(exc))
         except ScenarioRequestError as exc:
             return json_error(400, exc.code, str(exc))
         except (ValueError, TypeError, UnicodeDecodeError) as exc:
@@ -73,7 +108,7 @@ class ScenarioController:
 
     async def preview(self, request):
         try:
-            return JSONResponse(await self.service.preview(await request.json()))
+            return JSONResponse(await self.service.preview(await self._body(request)))
         except ScenarioRequestError as exc:
             return json_error(400, exc.code, str(exc))
         except (ValueError, TypeError, UnicodeDecodeError):
@@ -108,7 +143,10 @@ class UeController:
         return JSONResponse(result, status_code=202)
 
     async def bootstrap_status(self, _request):
-        return JSONResponse(await self.context.city_bootstrap.status())
+        from backend.onprem.runtime.execution_admission import execution_admission
+        status = await self.context.city_bootstrap.status()
+        status['executionAdmission'] = await execution_admission(self.context, status)
+        return JSONResponse(status, headers={'Cache-Control': 'no-store'})
 
     async def bootstrap_start(self, _request):
         async with self.context.application_admission_lock:
@@ -127,13 +165,17 @@ class NetworkController:
         return JSONResponse(await asyncio.to_thread(self.context.service.runtime_status))
 
     async def slices(self, _request: Request) -> JSONResponse:
-        return JSONResponse((await self.context.service.snapshot())["slices"])
+        return JSONResponse((await self.context.service.snapshot(include_daily=False))["slices"])
 
     async def metrics(self, _request: Request) -> JSONResponse:
-        return JSONResponse((await self.context.service.snapshot())["metrics"])
+        return JSONResponse((await self.context.service.snapshot(include_daily=False))["metrics"])
 
-    async def free5gc(self, _request: Request) -> JSONResponse:
-        return JSONResponse((await self.context.service.snapshot())["free5gc"])
+    async def free5gc(self, request: Request) -> JSONResponse:
+        values = request.query_params.getlist("includeDaily")
+        if len(values) > 1 or (values and values[0] not in {"true", "false"}):
+            return json_error(400, "INVALID_REQUEST", "includeDaily must be true or false")
+        include_daily = not values or values[0] == "true"
+        return JSONResponse((await self.context.service.snapshot(include_daily=include_daily))["free5gc"])
 
     async def websocket_endpoint(self, websocket: WebSocket) -> None:
         session_id = websocket.query_params.get("sessionId", "")[:256]
@@ -149,114 +191,6 @@ class NetworkController:
             pass
         finally:
             self.context.service.websockets.pop(websocket, None)
-
-class EventController:
-    def __init__(self, context):
-        self.context = context
-
-    async def trigger(self, request: Request) -> JSONResponse:
-        if os.environ.get("CITYVERSE_ONPREM_RUNTIME", "legacy") == "kubeadm":
-            return json_error(409, "USE_UE_ORCHESTRATION", "Configure four slice UE counts through /api/onprem/ue")
-        try:
-            body = await request.json()
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            return json_error(400, "INVALID_REQUEST", "Request body must be valid JSON")
-        if not isinstance(body, dict):
-            return json_error(400, "INVALID_REQUEST", "Request body must be a JSON object")
-        raw_scenarios = body.get("scenarios")
-        scenarios = raw_scenarios if isinstance(raw_scenarios, list) else [body]
-        if not scenarios:
-            return json_error(400, "INVALID_REQUEST", "At least one scenario is required")
-        if len(scenarios) > len(EVENT_CONFIG):
-            return json_error(400, "INVALID_REQUEST", f"At most {len(EVENT_CONFIG)} scenarios are supported")
-        normalized: list[tuple[str, int]] = []
-        for item in scenarios:
-            if not isinstance(item, dict):
-                return json_error(400, "INVALID_REQUEST", "Each scenario must be an object")
-            event_type = str(item.get("event_type") or "")
-            if event_type not in EVENT_CONFIG:
-                return json_error(400, "INVALID_REQUEST", f"Unknown event_type: {event_type or '(missing)'}")
-            try:
-                event_scale = int(item.get("event_scale", 1))
-            except (TypeError, ValueError):
-                return json_error(400, "INVALID_REQUEST", "event_scale must be an integer")
-            if event_scale < 1:
-                return json_error(400, "INVALID_REQUEST", "event_scale must be at least 1")
-            normalized.append((event_type, event_scale))
-        try:
-            city_residents = int(body.get("city_residents", 1))
-        except (TypeError, ValueError):
-            return json_error(400, "INVALID_REQUEST", "city_residents must be an integer")
-        if city_residents < 1:
-            return json_error(400, "INVALID_REQUEST", "city_residents must be at least 1")
-        session_id = request_session_id(request)
-        locale = str(body.get("locale") or "en")
-        slice_strategy = str(body.get("slice_strategy") or "none")
-        records = [
-            await self.context.service.create_execution(event_type, event_scale, city_residents, locale, session_id, slice_strategy)
-            for event_type, event_scale in normalized
-        ]
-        batch_id = records[0]["executionId"] if len(records) == 1 else str(uuid4())
-        payload = {
-            "executionId": batch_id,
-            "executionIds": [record["executionId"] for record in records],
-            "events": [
-                {"executionId": record["executionId"], "eventType": record["eventType"],
-                 "eventScale": record["eventScale"], "eventDurationSeconds": EVENT_DURATION_SECONDS}
-                for record in records
-            ],
-            "status": "AGENT_QUEUED",
-            "mode": "onprem",
-        }
-        return JSONResponse(payload, status_code=202)
-
-    async def execution_status(self, request: Request) -> JSONResponse:
-        execution_id = request.path_params["execution_id"]
-        record = self.context.service.state.executions.get(execution_id)
-        if not record or record.get("sessionId") != request_session_id(request):
-            return json_error(404, "NOT_FOUND", "Execution not found in this browser session")
-        return JSONResponse(public_record(record))
-
-    async def traffic_rendered(self, request: Request) -> JSONResponse:
-        execution_id = request.path_params["execution_id"]
-        record = self.context.service.state.executions.get(execution_id)
-        if not record or record.get("sessionId") != request_session_id(request):
-            return json_error(404, "NOT_FOUND", "Execution not found in this browser session")
-        if not record.get("runtimePrime", {}).get("observedBeforePlanning"):
-            return json_error(409, "TRAFFIC_NOT_READY", "No measured local bearer traffic is available")
-        edges = (((record.get("free5gc") or {}).get("networkSnapshot") or {}).get("edges") or [])
-        measured = [edge for edge in edges if edge.get("active") and edge.get("plane") != "control" and float(edge.get("throughputMbps") or 0) > 0]
-        if not measured:
-            return json_error(409, "TRAFFIC_NOT_READY", "No measured bearer edge is available")
-        await self.context.service.state.update(execution_id, {"awaitingTrafficRenderAck": False, "progressStage": "traffic_rendered"})
-        self.context.service.traffic_rendered.setdefault(execution_id, asyncio.Event()).set()
-        return JSONResponse({"executionId": execution_id, "trafficRenderedAt": utc_now(), "measuredEdgeCount": len(measured)})
-
-    async def reset(self, request: Request) -> JSONResponse:
-        if os.environ.get("CITYVERSE_ONPREM_RUNTIME", "legacy") == "kubeadm":
-            return json_error(409, "USE_SCENARIO_ROUND_CANCELLATION",
-                              "Cancel the owned scenario round; legacy cleanup cannot manage native resources")
-        session_id = request_session_id(request)
-        reset_id = str(uuid4())
-        self.context.service.resets[reset_id] = {
-            "resetId": reset_id, "sessionId": session_id, "status": "queued",
-            "progressStage": "queued", "progressPercent": 0, "message": "Local scenario cleanup queued",
-        }
-        task = asyncio.create_task(self.context.service.reset_session(reset_id, session_id))
-        self.context.service.tasks.add(task)
-        task.add_done_callback(self.context.service.tasks.discard)
-        return JSONResponse({
-            "resetId": reset_id, "status": "queued", "progressStage": "queued",
-            "progressPercent": 0, "message": "Local scenario cleanup queued",
-            "statusUrl": f"/events/reset/{reset_id}",
-        }, status_code=202)
-
-    async def reset_status(self, request: Request) -> JSONResponse:
-        reset_id = request.path_params["reset_id"]
-        reset_record = self.context.service.resets.get(reset_id)
-        if not reset_record or reset_record.get("sessionId") != request_session_id(request):
-            return json_error(404, "NOT_FOUND", "Reset job not found in this browser session")
-        return JSONResponse({key: value for key, value in reset_record.items() if key != "sessionId"})
 
 class ObservationController:
     def __init__(self, context):

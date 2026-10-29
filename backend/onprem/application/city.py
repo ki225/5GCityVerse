@@ -12,7 +12,6 @@ from typing import Any
 from uuid import uuid4
 from starlette.websockets import WebSocket, WebSocketDisconnect
 from backend.onprem.settings import PROJECT_ROOT
-from backend.onprem.application.catalog import EVENT_CONFIG, EVENT_DURATION_SECONDS
 from backend.onprem.application.views import utc_now, epoch_millis, unavailable_metrics, configured_slices, unavailable_free5gc_status, public_record
 from backend.onprem.storage.executions import ExecutionRepository
 from backend.onprem.integrations.openai.openai_client import ALLOWED_MODEL, OpenAIClient, OpenAIError
@@ -65,7 +64,7 @@ class CityService:
             cached = self._daily_observation_cache
             if (not force and cached is not None
                     and now - self._daily_observation_cached_at <= self.daily_observation_ttl):
-                return deepcopy(cached)
+                return await asyncio.to_thread(deepcopy, cached)
             if self.daily_observer is None:
                 observed = {
                     "schemaVersion": "cityverse.daily-native-observation/v1",
@@ -84,9 +83,11 @@ class CityService:
                 observed = await asyncio.to_thread(self.daily_observer.read)
                 if not isinstance(observed, dict):
                     raise LocalKubernetesError("Daily native observer returned an invalid result")
-                observed = deepcopy(observed)
-            observed["snapshotId"] = self._daily_snapshot_id(observed)
-            self._daily_observation_cache = deepcopy(observed)
+            def seal():
+                value = deepcopy(observed)
+                value["snapshotId"] = self._daily_snapshot_id(value)
+                return value, deepcopy(value)
+            observed, self._daily_observation_cache = await asyncio.to_thread(seal)
             self._daily_observation_cached_at = self._monotonic()
             return observed
 
@@ -225,7 +226,7 @@ class CityService:
                 "When ueCount and UPF session counts are zero, say no UE traffic was observed. Facts:\n"
                 + json.dumps(input_summary, ensure_ascii=False, allow_nan=False)
             )
-            generated = await asyncio.to_thread(client.generate_text, prompt, self.system_instruction("en"))
+            generated = await asyncio.to_thread(client.generate_text, prompt, self.system_instruction())
         except OpenAIError as exc:
             self._ai_verified_status = "authentication_failed" if "HTTP 401" in str(exc) else "unavailable"
             raise
@@ -284,9 +285,9 @@ class CityService:
             "persistence": {"type": "json", "path": str(self.state.path)},
         }
 
-    async def snapshot(self, *, force: bool = False) -> dict[str, Any]:
+    async def snapshot(self, *, force: bool = False, include_daily: bool = True) -> dict[str, Any]:
         if os.environ.get("CITYVERSE_ONPREM_RUNTIME", "legacy") == "kubeadm":
-            status = self.ue_controller.status()
+            status = await asyncio.to_thread(self.ue_controller.status)
             from backend.onprem.runtime.ue import ran_connected
             ran_ready = ran_connected(status)
             connected = status["status"] in {"established", "stopped"} and ran_ready
@@ -299,11 +300,14 @@ class CityService:
                        "metrics": metrics, "slices": slice_values, "checkedAt": status["observedAt"],
                        "source": status["evidenceSources"], "error": "; ".join(status["errors"]) or ("" if ran_ready else "Current NGAP/SCTP peer proof unavailable"),
                        "ranHealth": status.get('ranHealth'), "ue": status}
-            daily = await self.daily_native_observation(force=force)
-            public_daily = self.public_daily_observation(daily)
-            free5gc["dailyNativeObservation"] = public_daily
-            return {"runtime": self.runtime_status(observed=status)["kubernetes"], "free5gc": free5gc,
-                    "metrics": metrics, "slices": slice_values, "dailyNativeObservation": public_daily}
+            result = {"runtime": self.runtime_status(observed=status)["kubernetes"], "free5gc": free5gc,
+                      "metrics": metrics, "slices": slice_values}
+            if include_daily:
+                daily = await self.daily_native_observation(force=force)
+                public_daily = self.public_daily_observation(daily)
+                free5gc["dailyNativeObservation"] = public_daily
+                result["dailyNativeObservation"] = public_daily
+            return result
         return await asyncio.to_thread(self.kubernetes.snapshot, force=force)
 
     async def broadcast(self, message: dict[str, Any], session_id: str = "") -> None:
@@ -318,232 +322,13 @@ class CityService:
         for socket in stale:
             self.websockets.pop(socket, None)
 
-    async def reset_session(self, reset_id: str, session_id: str) -> None:
-        reset = self.resets[reset_id]
-        reset.update({"status": "running", "progressStage": "cleanup", "progressPercent": 10})
-        records = [record for record in self.state.executions.values() if record.get("sessionId") == session_id]
-        try:
-            for index, record in enumerate(records):
-                execution_id = str(record.get("executionId") or "")
-                if execution_id:
-                    await asyncio.to_thread(self.kubernetes.cleanup_execution, execution_id)
-                reset["progressPercent"] = 10 + int(80 * (index + 1) / max(1, len(records)))
-            previous = await self.state.clear_session(session_id)
-            for record in previous:
-                self.traffic_rendered.pop(str(record.get("executionId") or ""), None)
-                await self.broadcast({
-                    "type": "event_reset",
-                    "payload": {"executionId": record.get("executionId"), "eventType": record.get("eventType"), "status": "AGENT_CANCELLED", "reason": "session reset"},
-                }, session_id)
-            reset.update({"status": "success", "progressStage": "complete", "progressPercent": 100, "message": f"Cleaned {len(previous)} execution(s) owned by this browser session"})
-        except LocalKubernetesError as exc:
-            reset.update({"status": "failed", "progressStage": "failed", "progressPercent": 100, "message": "Local scenario cleanup failed", "error": str(exc)})
-
-    async def create_execution(
-        self, event_type: str, event_scale: int, city_residents: int,
-        locale: str, session_id: str, slice_strategy: str,
-    ) -> dict[str, Any]:
-        execution_id = str(uuid4())
-        now = utc_now()
-        snapshot = await self.snapshot()
-        runtime_ready = bool(snapshot["free5gc"].get("connected"))
-        runtime_prime = {
-            "executionId": execution_id,
-            "eventType": event_type,
-            "status": "queued" if runtime_ready else "blocked",
-            "startedAt": now,
-            "observedBeforePlanning": False,
-            "awaitingTrafficRenderAck": False,
-            "expectedScenarios": [event_type],
-            "observedScenarios": [],
-            "missingScenarios": [event_type],
-            "actions": [],
-            "reason": None if runtime_ready else snapshot["runtime"].get("detail"),
-            "detail": "Queued for live on-prem scenario creation" if runtime_ready else "Local free5GC is unavailable",
-        }
-        record = {
-            "executionId": execution_id,
-            "eventType": event_type,
-            "eventScale": event_scale,
-            "cityResidents": city_residents,
-            "sliceStrategy": slice_strategy,
-            "locale": locale,
-            "sessionId": session_id,
-            "status": "AGENT_QUEUED",
-            "progressStage": "queued",
-            "runtimePrime": runtime_prime,
-            "awaitingTrafficRenderAck": False,
-            "free5gc": snapshot["free5gc"],
-            "runtime": self.runtime_status(),
-            "created_at": now,
-            "updated_at": now,
-        }
-        await self.state.put(execution_id, record)
-        task = asyncio.create_task(self.run_workflow(execution_id))
-        self.tasks.add(task)
-        task.add_done_callback(self.tasks.discard)
-        return record
-
-    async def run_workflow(self, execution_id: str) -> None:
-        record = self.state.executions.get(execution_id)
-        if not record:
-            return
-        session_id = str(record.get("sessionId") or "")
-        await self.state.update(execution_id, {"status": "AGENT_RUNNING", "progressStage": "runtime_priming"})
-        await self.broadcast({
-            "type": "event_started",
-            "payload": {"executionId": execution_id, "eventType": record["eventType"], "status": "AGENT_RUNNING"},
-        }, session_id)
-        try:
-            cfg = EVENT_CONFIG[record["eventType"]]
-            live = await asyncio.to_thread(
-                self.kubernetes.start_scenario,
-                record["eventType"], cfg, execution_id,
-            )
-            snapshot = live["snapshot"]
-            started_ms = epoch_millis()
-            runtime_prime = {
-                "executionId": execution_id,
-                "eventType": record["eventType"],
-                "status": "success",
-                "startedAt": record["created_at"],
-                "trafficStartedEpochMillis": started_ms,
-                "trafficEndsEpochMillis": started_ms + EVENT_DURATION_SECONDS * 1000,
-                "observedBeforePlanning": True,
-                "awaitingTrafficRenderAck": True,
-                "expectedScenarios": [record["eventType"]],
-                "observedScenarios": [record["eventType"]],
-                "missingScenarios": [],
-                "actions": live["actions"],
-                "detail": f"Verified bearer traffic at {live['throughputMbps']} Mbps",
-                "requestedTrafficProfile": live["requestedTrafficProfile"],
-                "appliedTrafficProfile": live["appliedTrafficProfile"],
-                "localTrafficCapMbps": live["localTrafficCapMbps"],
-                "localTrafficCapPps": live["localTrafficCapPps"],
-            }
-            await self.state.update(execution_id, {
-                "progressStage": "traffic_observed",
-                "runtimePrime": runtime_prime,
-                "awaitingTrafficRenderAck": True,
-                "free5gc": snapshot["free5gc"],
-            })
-            await self.broadcast({"type": "metrics_update", "payload": snapshot["metrics"]}, session_id)
-            render_event = self.traffic_rendered.setdefault(execution_id, asyncio.Event())
-            try:
-                await asyncio.wait_for(render_event.wait(), timeout=90)
-            except asyncio.TimeoutError as exc:
-                raise LocalKubernetesError("frontend did not acknowledge rendering measured traffic within 90s") from exc
-            await self.state.update(execution_id, {"progressStage": "planning", "awaitingTrafficRenderAck": False})
-            client = OpenAIClient.from_env()
-            prompt = self.build_prompt(record)
-            generated = await asyncio.to_thread(client.generate_text, prompt, self.system_instruction(record["locale"]))
-            decision = self.build_decision(record, generated, client.model, live)
-            finished = utc_now()
-            updated = await self.state.update(execution_id, {
-                "status": "AGENT_COMPLETE",
-                "progressStage": "complete",
-                "agentDecision": decision,
-                "ai": {"provider": "openai", "model": client.model, "status": "success", "generatedAt": finished},
-                "detail": "Live on-prem bearer traffic was created and verified; QER changes remain proposed",
-                "completed_at": finished,
-            })
-            if updated:
-                await self.broadcast({"type": "agent_decision", "payload": decision}, session_id)
-        except (OpenAIError, LocalKubernetesError) as exc:
-            finished = utc_now()
-            detail = str(exc)
-            runtime_prime = record.get("runtimePrime") or {}
-            if isinstance(exc, ScenarioRuntimeError):
-                runtime_prime = {
-                    **runtime_prime,
-                    **exc.evidence,
-                    "status": "traffic_not_observed",
-                    "reason": detail,
-                    "detail": detail,
-                    "missingScenarios": [record["eventType"]],
-                }
-            await self.state.update(execution_id, {
-                "status": "AGENT_FAILED" if isinstance(exc, OpenAIError) else "AGENT_BLOCKED",
-                "progressStage": "ai_failed" if isinstance(exc, OpenAIError) else "runtime_blocked",
-                "error": "AI_GENERATION_FAILED" if isinstance(exc, OpenAIError) else "LOCAL_RUNTIME_FAILED",
-                "detail": detail,
-                "runtimePrime": runtime_prime,
-                "ai": {"provider": "openai", "status": "failed", "error": detail} if isinstance(exc, OpenAIError) else {"provider": "openai", "status": "not_started"},
-                "completed_at": finished,
-            })
-            await self.broadcast({
-                "type": "event_blocked",
-                "payload": {"executionId": execution_id, "error": "AI_GENERATION_FAILED" if isinstance(exc, OpenAIError) else "LOCAL_RUNTIME_FAILED", "detail": detail, "runtimePrime": runtime_prime},
-            }, session_id)
-
     @staticmethod
-    def system_instruction(locale: str) -> str:
-        language = "Traditional Chinese (Taiwan)" if locale == "zh-TW" else "English"
+    def system_instruction() -> str:
         return (
-            "You are a careful 5G network slicing planner. Write in " + language + ". "
+            "You are a careful 5G network slicing planner. Write in Traditional Chinese (Taiwan). "
             "The supplied runtime facts are authoritative observations from a local Kubernetes/free5GC lab. "
             "Describe verified bearer traffic as observed, but never claim a QER or policy was applied. "
             "Label network policy changes as proposed. Keep the answer under 180 words. "
             "Return plain text, not JSON or Markdown."
         )
-
-    @staticmethod
-    def build_prompt(record: dict[str, Any]) -> str:
-        cfg = EVENT_CONFIG[record["eventType"]]
-        facts = {
-            "scenario": record["eventType"],
-            "eventScale": record["eventScale"],
-            "cityResidents": record["cityResidents"],
-            "sliceStrategy": record["sliceStrategy"],
-            "configuredSlice": {"type": str(cfg.slice_type), "sst": cfg.slice_sst, "sd": cfg.slice_sd},
-            "configuredPolicy": {"fiveQi": cfg.five_qi, "dnn": cfg.dnn, "trafficProfile": cfg.traffic_profile},
-            "evidence": record.get("runtimePrime") or {},
-        }
-        return "Recommend a safe handling plan for this scenario. Facts:\n" + json.dumps(facts, ensure_ascii=False)
-
-    @staticmethod
-    def build_decision(record: dict[str, Any], generated: str, model: str, live: dict[str, Any]) -> dict[str, Any]:
-        cfg = EVENT_CONFIG[record["eventType"]]
-        now = utc_now()
-        slice_name = str(cfg.slice_type)
-        throughput = float(live.get("throughputMbps") or 0)
-        requested_profile = live.get("requestedTrafficProfile") or {}
-        applied_profile = live.get("appliedTrafficProfile") or {}
-        requested_mbps = float(requested_profile.get("aggregateRateMbps", requested_profile.get("rateMbps")) or 0)
-        applied_mbps = float(applied_profile.get("aggregateRateMbps", applied_profile.get("rateMbps")) or 0)
-        packet_bytes = int(applied_profile.get("packetBytes") or 0)
-        return {
-            "executionId": record["executionId"],
-            "agentName": f"OpenAI Planner ({model})",
-            "riskLevel": str(cfg.risk),
-            "decision": generated.strip(),
-            "observations": [
-                {"label": "Scenario intent", "value": f"{record['eventType']} -> {slice_name} SST={cfg.slice_sst} 5QI={cfg.five_qi}", "severity": str(cfg.risk), "source": "event_config"},
-                {"label": "Runtime evidence", "value": f"PDU session and {throughput} Mbps UE-TUN traffic verified", "severity": "low", "source": "local-kubernetes"},
-                {"label": "Local workload cap", "value": f"Requested aggregate {requested_mbps:g} Mbps; generated aggregate {applied_mbps:g} Mbps with {packet_bytes}-byte packets", "severity": "medium", "source": "onprem-safety-cap"},
-            ],
-            "hypotheses": ["A QER adjustment may improve the measured scenario, but remains proposed until an actuator confirms it."],
-            "selectedPlan": {
-                "name": "OpenAI configuration recommendation (unapplied)",
-                "rationale": generated.strip(),
-                "expectedImpact": "Preserve the verified bearer while reviewing the proposed policy",
-                "status": "proposed",
-            },
-            "rejectedPlans": [],
-            "actions": [
-                {"type": "free-ran-ue", "description": f"Started {record['eventType']} UE with local capped aggregate traffic ({applied_mbps:g} Mbps, {packet_bytes} bytes; requested aggregate {requested_mbps:g} Mbps)", "api": "local kubectl", "status": "success", "httpStatus": 200, "because": "Execution-owned resources passed readback and sustained receiver verification", "expectedImpact": "Bounded local scenario traffic", "verificationMetric": f"{throughput} Mbps at destination receiver"},
-                {"type": "free5gc_qer", "description": f"Proposed {slice_name} policy for {record['eventType']}", "api": "QER actuator", "status": "skipped", "httpStatus": 0, "because": "No actuator confirmation was produced", "expectedImpact": "Not applied", "verificationMetric": "unavailable"},
-            ],
-            "verification": [
-                {"metric": "UE bearer throughput", "before": 0, "target": "> 0 Mbps", "actual": throughput, "status": "passed", "passCondition": "PDU session log and UE-TUN iperf3 sample"},
-                {"metric": "Requested scenario throughput", "before": 0, "target": requested_mbps, "actual": throughput, "status": "passed" if throughput >= requested_mbps else "failed", "passCondition": "Destination receiver throughput meets the original requested profile", "detail": f"Local generator was capped at {applied_mbps:g} Mbps"},
-            ],
-            "verificationSummary": {"status": "degraded", "passed": 1, "failed": 1 if throughput < requested_mbps else 0, "pending": 1, "detail": "Sustained bearer verified under the local workload cap; original requested throughput was not exercised and QER remains unverified"},
-            "expectedOutcome": "Bounded local bearer verified; original requested load and proposed policy remain unverified",
-            "startedAt": record["created_at"],
-            "completedAt": now,
-            "evidenceLevel": "live_bearer",
-            "aiProvider": "openai",
-            "aiModel": model,
-        }
 

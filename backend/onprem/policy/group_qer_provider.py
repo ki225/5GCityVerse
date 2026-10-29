@@ -9,6 +9,7 @@ import base64
 import binascii
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import datetime, timezone
 import json
 import math
@@ -363,7 +364,7 @@ class OnpremGroupQerProvider:
         self._fixture_batches.pop(authority, None)
 
     def begin_fixture_restore_intent(self, journal_path, snapshot, supi, *,
-                                     batch_authority, expected_quarantine_registry):
+                                     batch_authority, expected_quarantine_registry, _repair=False):
         """Reserve one original-rate intent under a deep-verified batch pin."""
         from backend.onprem.validation.restore import begin_fixture_restore_intent
         batch = self._fixture_batches.get(batch_authority)
@@ -377,7 +378,21 @@ class OnpremGroupQerProvider:
         return begin_fixture_restore_intent(
             journal_path, snapshot, supi,
             expected_quarantine_registry=expected_quarantine_registry,
-            _pin=batch["restorePin"])
+            _pin=batch["restorePin"], _repair=_repair)
+
+    def _log_fixture_transport_failure(self, snapshot, phase, error, status=None):
+        """Keep a bounded failure category without response, URL or token text."""
+        import logging
+        known = {'TimeoutError','URLError','ConnectionRefusedError','ConnectionResetError',
+                 'RemoteDisconnected','HTTPError','JSONDecodeError','OSError','BrokenPipeError'}
+        category = type(error).__name__
+        reason = type(getattr(error, 'reason', None)).__name__
+        number = getattr(getattr(error, 'reason', error), 'errno', None)
+        logging.getLogger(__name__).warning(
+            'SMF fixture transport failure generation=%s phase=%s errorType=%s reasonType=%s reasonErrno=%s httpStatus=%s',
+            snapshot.get('generation'), phase, category if category in known else 'other',
+            reason if reason in known else 'none_or_other', number if type(number) is int else None,
+            status if type(status) is int else None)
 
     def request_fixture_install(self, journal_path, snapshot, intent_id, *,
                                 batch_authority, expected_config_sha256,
@@ -436,8 +451,9 @@ class OnpremGroupQerProvider:
                 parsed = decoded if type(decoded) is dict else None
         except HTTPError as error:
             status = error.code
-        except Exception:
-            pass
+            self._log_fixture_transport_failure(snapshot, 'fixture_install', error, status)
+        except Exception as error:
+            self._log_fixture_transport_failure(snapshot, 'fixture_install', error, status)
         try:
             return finish_fixture_install_attempt(journal_path, snapshot, intent_id,
                                                   status, parsed)
@@ -446,7 +462,7 @@ class OnpremGroupQerProvider:
 
     def request_fixture_restore(self, journal_path, snapshot, intent_id, *,
                                 batch_authority, expected_config_sha256,
-                                expected_quarantine_registry):
+                                expected_quarantine_registry, _repair=False):
         """Send one exact original-rate POST after its durable restore dispatch."""
         from backend.onprem.validation.restore import reserve_fixture_restore_dispatch, finish_fixture_restore_attempt
         from backend.onprem.validation.constrained import ConstrainedFixtureBlocked
@@ -471,12 +487,12 @@ class OnpremGroupQerProvider:
             dispatched = reserve_fixture_restore_dispatch(
                 journal_path, snapshot, intent_id, fresh_snapshot_reader=self._round_reader,
                 expected_quarantine_registry=expected_quarantine_registry,
-                _pin=batch["restorePin"])
+                _pin=batch["restorePin"], _repair=_repair)
         except ConstrainedFixtureBlocked as exc:
             raise GroupQerBlocked("Exact original-rate dispatch is unavailable") from exc
         if self._round_reader() != snapshot:
             try:
-                finish_fixture_restore_attempt(journal_path, snapshot, intent_id, None, None)
+                finish_fixture_restore_attempt(journal_path, snapshot, intent_id, None, None, _repair=_repair)
             except ConstrainedFixtureBlocked:
                 pass
             raise GroupQerBlocked("Original-rate owner changed after dispatch; no resend")
@@ -495,11 +511,12 @@ class OnpremGroupQerProvider:
                 parsed = decoded if type(decoded) is dict else None
         except HTTPError as error:
             status = error.code
-        except Exception:
-            pass
+            self._log_fixture_transport_failure(snapshot, 'fixture_restore', error, status)
+        except Exception as error:
+            self._log_fixture_transport_failure(snapshot, 'fixture_restore', error, status)
         try:
             return finish_fixture_restore_attempt(journal_path, snapshot, intent_id,
-                                                  status, parsed)
+                                                  status, parsed, _repair=_repair)
         except ConstrainedFixtureBlocked as exc:
             raise GroupQerBlocked("Original-rate SMF outcome is unknown; no resend") from exc
 
@@ -620,12 +637,13 @@ class OnpremGroupQerProvider:
         receipt = {**identity, "cohortSha256": hashlib.sha256(canonical(owners)).hexdigest(),
                    "actionId": action_id, "phase": phase, "capturedAt": self.clock(),
                    "proof": proof}
-        with sqlite3.connect(self._journal_path) as db:
-            db.execute("CREATE TABLE IF NOT EXISTS native_qer_receipts ("
-                       "id INTEGER PRIMARY KEY AUTOINCREMENT, round_id TEXT NOT NULL, "
-                       "generation INTEGER NOT NULL, receipt TEXT NOT NULL)")
-            db.execute("INSERT INTO native_qer_receipts (round_id, generation, receipt) VALUES (?, ?, ?)",
-                       (identity["roundId"], identity["generation"], canonical(receipt).decode()))
+        with closing(sqlite3.connect(self._journal_path)) as db:
+            with db:
+                db.execute("CREATE TABLE IF NOT EXISTS native_qer_receipts ("
+                           "id INTEGER PRIMARY KEY AUTOINCREMENT, round_id TEXT NOT NULL, "
+                           "generation INTEGER NOT NULL, receipt TEXT NOT NULL)")
+                db.execute("INSERT INTO native_qer_receipts (round_id, generation, receipt) VALUES (?, ?, ?)",
+                           (identity["roundId"], identity["generation"], canonical(receipt).decode()))
 
     def adapter(self, journal_path, round_reader, profiles):
         if self._journal_path is not None:

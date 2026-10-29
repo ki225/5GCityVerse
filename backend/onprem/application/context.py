@@ -4,6 +4,7 @@ import asyncio
 from contextlib import asynccontextmanager
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -21,6 +22,25 @@ from backend.onprem.runtime.errors import LocalKubernetesError
 from backend.onprem.storage.rounds import RoundLedger, maintenance_pending, maintenance_digest
 from backend.onprem.runtime.errors import RoundRuntimeBlocked
 
+
+def _log_manager_capture_close(result=None, *, failed=False):
+    """Bounded shutdown diagnostics; never stringify an exception or result."""
+    try:
+        result = result if type(result) is dict else {}
+        def flag(name):
+            value = result.get(name)
+            return value if type(value) is bool else None
+        def count(name):
+            value = result.get(name)
+            return value if type(value) is int and 0 <= value <= (1 << 63) - 1 else None
+        logging.getLogger('uvicorn.error').info(
+            'manager.failure_capture_close category=%s drained=%s pending=%s workerAlive=%s failed=%s',
+            'generic_failed' if failed else 'result', flag('drained'), count('pending'),
+            flag('workerAlive'), count('failed'))
+    except Exception:
+        pass
+
+
 class ApplicationContext:
     """Own stores, services, admission lock and lifecycle without module globals."""
 
@@ -31,7 +51,10 @@ class ApplicationContext:
             GenerationStore(settings.ue_state_file), driver=configured_driver())
         self.service = city_service if city_service is not None else CityService(
             ExecutionRepository(settings.state_file), ue_controller=self.ue_controller)
-        self.round_ledger = round_ledger if round_ledger is not None else RoundLedger(settings.round_state_file)
+        self.round_ledger = round_ledger if round_ledger is not None else RoundLedger(
+            settings.round_state_file, canonical_reports=settings.canonical_reports)
+        from backend.onprem.storage.measurement_timings import MeasurementTimingRepository
+        self.measurement_timings = MeasurementTimingRepository(self.round_ledger.path)
         from backend.onprem.storage.scenario_queue import ScenarioScheduleRepository
         from backend.onprem.application.scenario_queue import ScenarioScheduler
         self.scenario_schedule = ScenarioScheduleRepository(self.round_ledger)
@@ -40,6 +63,7 @@ class ApplicationContext:
         self.application_admission_lock = asyncio.Lock()
         self.application_shutting_down = False
         self.application_maintenance = False
+        self.manager_failure_capture = None
         self.round_unavailable_reason = 'Native scenario traffic/policy capability verification is incomplete'
         self.policy_quarantine_registry = policy_quarantine_registry_from_environment(os.environ)
         self.city_bootstrap = CityBootstrap(self.ue_controller, submit_baseline=self.submit_city_baseline,
@@ -48,7 +72,7 @@ class ApplicationContext:
     def bootstrap_blocker(self):
         if self.application_shutting_down or self.maintenance_blocked():
             return 'Runtime is draining or maintenance is unresolved'
-        current = self.round_ledger.current()
+        current = self.round_ledger.batch_control()
         if current.get('roundId') and current.get('stage') != 'completed':
             return 'An active scenario owns UE resources'
         if not self.runtime_policy_clear():
@@ -65,13 +89,13 @@ class ApplicationContext:
         async with self.application_admission_lock:
             if self.application_shutting_down or self.maintenance_blocked() or not self.runtime_policy_clear():
                 raise EvidenceUnavailable("City bootstrap admission is blocked")
-            current_round = self.round_ledger.current()
+            current_round = self.round_ledger.batch_control()
             if current_round.get("roundId") and current_round.get("stage") != "completed":
                 raise EvidenceUnavailable("An active scenario owns UE resources")
             await self.ue_controller.request(counts)
 
     def maintenance_blocked(self):
-        return self.application_maintenance or maintenance_pending(self.round_ledger.current())
+        return self.application_maintenance or self.round_ledger.has_pending_maintenance()
 
     def load_maintenance_startup(self):
         """Trusted startup-only reservation. No physical dispatch or acknowledgement.
@@ -84,7 +108,7 @@ class ApplicationContext:
                  "CITYVERSE_ONPREM_MAINTENANCE_DRAIN_FILE", "CITYVERSE_ONPREM_MAINTENANCE_DRAIN_SHA256")
         values = [os.environ.get(name, "") for name in names]
         if not any(values) and os.environ.get("CITYVERSE_ONPREM_MAINTENANCE_ENABLED") != "true":
-            return maintenance_pending(self.round_ledger.current())
+            return self.round_ledger.has_pending_maintenance()
         if not all(values) or os.environ.get("CITYVERSE_ONPREM_MAINTENANCE_ENABLED") != "true":
             raise RoundRuntimeBlocked("Complete trusted maintenance startup configuration required")
         def read(path, digest):
@@ -149,6 +173,8 @@ class ApplicationContext:
                 ue_task = asyncio.create_task(self.ue_controller.run(self.service.broadcast, stop=stop))
                 try:
                     self.round_coordinator = await self.configured_round_coordinator()
+                    if self.round_coordinator is not None:
+                        self.round_coordinator.resources.service_routes = getattr(self, 'intent_service_routes', None)
                 except CapacityStartupBlocked:
                     raise
                 except RoundRuntimeBlocked as exc:
@@ -174,16 +200,31 @@ class ApplicationContext:
                 await self.scenario_scheduler.close()
                 if self.round_coordinator is not None and not self.application_maintenance:
                     await drain_native_task(asyncio.create_task(self.round_coordinator.close()))
+                    traffic = getattr(getattr(self.round_coordinator, "resources", None), "traffic", None)
+                    close_traffic = getattr(traffic, "close", None)
+                    if callable(close_traffic):
+                        await drain_native_task(asyncio.create_task(asyncio.to_thread(close_traffic)))
             finally:
-                stop.set()
                 try:
-                    if ue_task is not None:
-                        await drain_native_task(ue_task)
+                    stop.set()
+                    try:
+                        if ue_task is not None:
+                            await drain_native_task(ue_task)
+                    finally:
+                        await asyncio.to_thread(self.measurement_timings.close, 5.)
+                        self.ue_controller.release()
+                        self.round_coordinator = None
+                        self.application_shutting_down = False
+                        self.application_maintenance = False
                 finally:
-                    self.ue_controller.release()
-                    self.round_coordinator = None
-                    self.application_shutting_down = False
-                    self.application_maintenance = False
+                    capture, self.manager_failure_capture = self.manager_failure_capture, None
+                    if capture is not None:
+                        try:
+                            close_result = await asyncio.to_thread(capture.close, 2.)
+                        except Exception:
+                            _log_manager_capture_close(failed=True)
+                        else:
+                            _log_manager_capture_close(close_result)
             for task in list(self.service.tasks):
                 task.cancel()
             if self.service.tasks:

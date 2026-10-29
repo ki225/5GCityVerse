@@ -6,6 +6,8 @@ is installed before a later owner may activate the guard or dispatch a write.
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
+from collections import OrderedDict
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import hashlib
@@ -14,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+from threading import Lock
 from uuid import uuid4
 
 from backend.onprem.validation import normal as common
@@ -24,10 +27,48 @@ SCHEMA = "cityverse.scenario-constrained-fixture/v1"
 PURPOSE = "controlled_qer_fixture"
 PROFILE = "controlled_qer_probe_v1"
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
+_MODEL_ACTION = re.compile(r"(?:[0-9a-f]{64}|group-qer-[0-9a-f]{32})\Z")
 
 
 class ConstrainedFixtureBlocked(ValueError):
     pass
+
+
+class _VerifiedReplayCache:
+    """Bounded pure archive projections; fresh bytes still fence every lookup."""
+    def __init__(self):
+        self._lock = Lock()
+        self._keys = OrderedDict()
+
+    def contains(self, key):
+        with self._lock:
+            if key not in self._keys:
+                return False
+            self._keys.move_to_end(key)
+            return True
+
+    def control(self, key):
+        with self._lock:
+            if key not in self._keys:
+                return None
+            self._keys.move_to_end(key)
+            return deepcopy(self._keys[key])
+
+    def remember(self, key, control):
+        with self._lock:
+            self._keys[key] = deepcopy(control)
+            self._keys.move_to_end(key)
+            while len(self._keys) > 16:
+                self._keys.popitem(last=False)
+
+
+_VERIFIED_REPLAYS = _VerifiedReplayCache()
+
+
+def _require_registered_guard(record, journal):
+    registry = _registry_path(record['manifest']['quarantineRegistry'])
+    if {'journal': str(journal), 'actionId': record['guardId']} not in _read_registry(registry)['actions']:
+        raise ConstrainedFixtureBlocked('Controlled fixture guard is not registered')
 
 
 def fixture_path(journal_path):
@@ -188,8 +229,18 @@ def arm_constrained(journal_path, request_id, events, config_sha256,
             prior = list(db.execute("SELECT request_id,record FROM constrained_arms"))
         for old_request_id, old_raw in prior:
             old = read_constrained_receipt(journal_path, old_request_id)
-            if old is None or old["state"] != "released" or old != common._read_json(old_raw):
+            if old is None or old["state"] not in {"released", "unwritten", "withdrawn", "reconciled_released"} or old != common._read_json(old_raw):
                 raise ConstrainedFixtureBlocked("Earlier controlled fixture is not released")
+            if old['state'] in {'unwritten','reconciled_released'}:
+                with closing(sqlite3.connect(Path(round_db).as_uri()+'?mode=ro', uri=True, timeout=2)) as completed_db:
+                    row = completed_db.execute('SELECT snapshot,released FROM rounds WHERE round_id=?',
+                                               (old['claim']['roundId'],)).fetchone()
+                completed = common._read_json(row[0]) if row else {}
+                if (row is None or row[1] != 1 or completed.get('stage') != 'completed'
+                        or completed.get('cleanupStatus') != 'verified'
+                        or completed.get('executionOutcome') not in {'failed','cancelled'}
+                        or any(completed.get(k) != old['claim'][k] for k in ('roundId','requestId','generation'))):
+                    raise ConstrainedFixtureBlocked('Recovered fixture lacks completed owned cleanup')
     with closing(_database(journal)) as db:
         with db:
             db.execute("BEGIN IMMEDIATE")
@@ -209,22 +260,50 @@ def arm_constrained(journal_path, request_id, events, config_sha256,
             "requestId": request_id, "manifestDigest": manifest_digest, "guardId": guard_id}
 
 
-def read_constrained_receipt(journal_path, request_id):
+def _fixture_control(record):
+    """Private dispatch metadata, never a native receipt or write permission."""
+    return deepcopy({key: record[key] for key in
+        ('manifest','manifestDigest','guardId','state','writePossible','claim')})
+
+
+def read_constrained_receipt(journal_path, request_id, *, _control_only=False):
     if not common._uuid(request_id):
         raise ConstrainedFixtureBlocked("Controlled fixture request is invalid")
     journal = common._check_file(fixture_path(journal_path), mode=0o600 if os.name == "posix" else None)
     if os.name == "posix" and journal.stat().st_uid != common._OWNER_UID:
         raise ConstrainedFixtureBlocked("Controlled fixture owner changed")
     with closing(sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
-        raw = db.execute("SELECT record FROM constrained_arms WHERE request_id=?", (request_id,)).fetchone()
+        db.execute('BEGIN')
+        try:
+            raw = db.execute("SELECT record,json_extract(record,'$.guardId') FROM constrained_arms WHERE request_id=?", (request_id,)).fetchone()
+        except sqlite3.Error as exc:
+            raise ConstrainedFixtureBlocked('Controlled fixture archive is unreadable') from exc
         if raw is None:
             return None
-        record = common._read_json(raw[0])
         guard = db.execute("SELECT record FROM policy_actions WHERE id=?",
-                           (record.get("guardId"),)).fetchone()
+                           (raw[1],)).fetchone()
         attempt_rows = list(db.execute(
             "SELECT id,request_id,phase,supi,record FROM fixture_attempts WHERE request_id=? ORDER BY rowid",
             (request_id,)))
+        from backend.onprem.validation.partial import compensation_rows, validate_compensations
+        compensations = compensation_rows(db, request_id)
+    # All authoritative bytes are read on every call. Only successful pure
+    # replay is memoized; adding/changing any intent, guard or archive misses.
+    fingerprint = hashlib.sha256(b'cityverse.constrained-replay/v3')
+    for part in (str(journal), raw[0], guard[0] if guard else None,
+                 common._canonical(attempt_rows), common._canonical(compensations)):
+        data = b'0' if part is None else b'1' + (part if isinstance(part,bytes) else part.encode())
+        fingerprint.update(len(data).to_bytes(8,'big'));fingerprint.update(data)
+    replay_key = fingerprint.hexdigest()
+    if _control_only:
+        control = _VERIFIED_REPLAYS.control(replay_key)
+        if control is not None:
+            _require_registered_guard(control, journal)
+            return control
+    record = common._read_json(raw[0])
+    if _VERIFIED_REPLAYS.contains(replay_key):
+        _require_registered_guard(record, journal)
+        return _fixture_control(record) if _control_only else record
     manifest = record.get("manifest") if type(record) is dict else None
     if (type(record) is not dict or set(record) != {"manifest", "manifestDigest", "guardId",
                                                     "state", "writePossible", "claim",
@@ -255,18 +334,19 @@ def read_constrained_receipt(journal_path, request_id):
             or record.get("guardId") != common._digest({"requestId": request_id,
                                                          "manifestDigest": record["manifestDigest"]})
             or record.get("state") not in {"armed", "cohort_sealed", "active", "fixture_installed",
-                                            "inner_restored", "original_restored", "released"}
+                                             "inner_restored", "original_restored", "released", "unwritten", "withdrawn",
+                                             "reconciled", "reconciled_released"}
             or record.get("writePossible") is not (record.get("state") in {"active", "fixture_installed",
                                                                      "inner_restored"})
             or type(record.get("acceptedSmfAttempts")) is not list
             or type(record.get("modelPolicyActionIds")) is not list
-            or any(type(item) is not str or not _HEX.fullmatch(item)
+            or any(type(item) is not str or not _MODEL_ACTION.fullmatch(item)
                    for item in record["modelPolicyActionIds"])
             or len(record["modelPolicyActionIds"]) != len(set(record["modelPolicyActionIds"]))
-            or (record.get("state") in {"armed", "cohort_sealed", "active", "fixture_installed"}
+            or (record.get("state") in {"armed", "withdrawn", "cohort_sealed", "active", "fixture_installed"}
                 and any(record.get(key) is not None for key in
                         ("innerRestoredNative", "originalRestoredNative", "modelActionId")))
-            or (record.get("state") in {"armed", "cohort_sealed", "active", "fixture_installed"}
+            or (record.get("state") in {"armed", "withdrawn", "cohort_sealed", "active", "fixture_installed"}
                 and record["modelPolicyActionIds"] != [])
             or (record.get("state") in {"inner_restored", "original_restored", "released"}
                 and record.get("modelActionId") != (
@@ -277,17 +357,17 @@ def read_constrained_receipt(journal_path, request_id):
                 and record.get("fixtureInstalledNative") is not None)
             or (record.get("state") not in {"inner_restored", "original_restored", "released"}
                 and record.get("innerRestoredNative") is not None)
-            or (record.get("state") not in {"original_restored", "released"}
+            or (record.get("state") not in {"original_restored", "released", "unwritten", "reconciled", "reconciled_released"}
                 and record.get("originalRestoredNative") is not None)
             or (record.get("state") in {"inner_restored", "original_restored", "released"}
                 and record.get("modelActionId") is not None
                 and (type(record["modelActionId"]) is not str
-                     or not _HEX.fullmatch(record["modelActionId"])))
+                     or not _MODEL_ACTION.fullmatch(record["modelActionId"])))
             or guard is None
             or common._read_json(guard[0]) != {
-                "state": ("released" if record["state"] == "released" else
+                "state": ("released" if record["state"] in {"released", "unwritten", "reconciled_released"} else
                           "intent" if record["state"] in {"active", "fixture_installed",
-                                                         "inner_restored", "original_restored"}
+                                                         "inner_restored", "original_restored", "reconciled"}
                           else "rejected"),
                 "purpose": PURPOSE, "manifestDigest": record["manifestDigest"]}):
         raise ConstrainedFixtureBlocked("Controlled fixture arm is invalid")
@@ -300,7 +380,7 @@ def read_constrained_receipt(journal_path, request_id):
                                                    "observedAt", "uncertain"}
                 or (item.get("intentId"), row_request_id, item.get("phase"), item.get("supi"))
                    != (attempt_id, request_id, row_phase, row_supi)
-                or item.get("phase") not in {"fixture_install", "fixture_restore"}
+                or item.get("phase") not in {"fixture_install", "fixture_restore", "fixture_restore_repair"}
                 or type(item.get("rates")) is not dict
                 or set(item["rates"]) != {"ul", "dl"}
                 or any(type(item["rates"][d]) is not int or not 1 <= item["rates"][d] <= 500_000
@@ -321,9 +401,15 @@ def read_constrained_receipt(journal_path, request_id):
         all_attempts.append(item)
     if accepted != record["acceptedSmfAttempts"]:
         raise ConstrainedFixtureBlocked("Fixture accepted summary differs from durable intents")
+    for item in all_attempts:
+        if item['phase'] == 'fixture_restore_repair':
+            originals = [a for a in all_attempts if a['phase'] == 'fixture_restore' and a['supi'] == item['supi']]
+            if len(originals) != 1 or originals[0]['state'] != 'unknown' or originals[0]['rates'] != item['rates']:
+                raise ConstrainedFixtureBlocked('Fixture repair lacks its unchanged uncertain original')
     claim = record["claim"]
-    if record["state"] == "armed":
-        if claim is not None or record["ownerSnapshot"] is not None or record["originalNative"] is not None:
+    if record["state"] in {"armed", "withdrawn"}:
+        if (claim is not None or record["ownerSnapshot"] is not None or record["originalNative"] is not None
+                or all_attempts):
             raise ConstrainedFixtureBlocked("Unclaimed fixture carries an owner")
     elif (type(claim) is not dict
           or set(claim) != {"schema", "purpose", "track", "requestId", "roundId",
@@ -341,7 +427,7 @@ def read_constrained_receipt(journal_path, request_id):
           or any(type(claim.get(key)) is not str or not _HEX.fullmatch(claim[key])
                  for key in ("fleetLeaseDigest", "comparisonFingerprint", "cohortSha256"))):
         raise ConstrainedFixtureBlocked("Controlled fixture claim is invalid")
-    if record["state"] != "armed":
+    if record["state"] not in {"armed", "withdrawn"}:
         owner = record["ownerSnapshot"]
         if (type(owner) is not dict or set(owner) != {"requestId", "roundId", "generation", "fleetLease", "perUe"}
                 or owner["requestId"] != request_id
@@ -354,7 +440,7 @@ def read_constrained_receipt(journal_path, request_id):
             if record["originalNative"] is not None:
                 raise ConstrainedFixtureBlocked("Unactivated fixture has native source")
         else:
-            from backend.onprem.validation.native import FixtureNativeBlocked, validate_native_receipt
+            from backend.onprem.validation.native import FixtureNativeBlocked, validate_native_receipt, same_rule_state
             try:
                 validate_native_receipt(record["originalNative"], owner, claim, "original")
                 if record["state"] in {"fixture_installed", "inner_restored",
@@ -365,14 +451,14 @@ def read_constrained_receipt(journal_path, request_id):
                 if record["state"] in {"inner_restored", "original_restored", "released"}:
                     validate_native_receipt(record["innerRestoredNative"], owner, claim,
                                             "inner_restored")
-                    if (record["innerRestoredNative"]["native"]["perUe"]
-                            != record["fixtureInstalledNative"]["native"]["perUe"]):
+                    if not same_rule_state(record["innerRestoredNative"]["native"]["perUe"],
+                                           record["fixtureInstalledNative"]["native"]["perUe"]):
                         raise ConstrainedFixtureBlocked("Inner model restoration differs from fixture cap")
-                if record["state"] in {"original_restored", "released"}:
+                if record["state"] in {"original_restored", "released", "unwritten", "reconciled", "reconciled_released"}:
                     validate_native_receipt(record["originalRestoredNative"], owner, claim,
                                             "original_restored")
-                    if (record["originalRestoredNative"]["native"]["perUe"]
-                            != record["originalNative"]["native"]["perUe"]):
+                    if not same_rule_state(record["originalRestoredNative"]["native"]["perUe"],
+                                           record["originalNative"]["native"]["perUe"]):
                         raise ConstrainedFixtureBlocked("Outer restoration differs from original QER")
                     before_qos = record["originalNative"]["native"]["qosBySlice"]
                     after_qos = record["originalRestoredNative"]["native"]["qosBySlice"]
@@ -381,26 +467,32 @@ def read_constrained_receipt(journal_path, request_id):
                                        for key in ("epoch", "enabled", "readback"))
                                    for name in before_qos)):
                         raise ConstrainedFixtureBlocked("Outer restoration changed original QoS scope")
-                    _check_restored(record)
+                    if record["state"] == "unwritten":
+                        if (all_attempts or record['acceptedSmfAttempts'] or record['modelPolicyActionIds']
+                                or record['modelActionId'] is not None or record['fixtureInstalledNative'] is not None
+                                or record['innerRestoredNative'] is not None):
+                            raise ConstrainedFixtureBlocked('Unwritten fixture has a dispatch or model action')
+                    elif record['state'] not in {'reconciled', 'reconciled_released'}:
+                        _check_restored(record)
             except FixtureNativeBlocked as exc:
                 raise ConstrainedFixtureBlocked("Fixture native archive replay failed") from exc
     if (record["state"] not in {"inner_restored", "original_restored", "released"}
-            and any(item["phase"] == "fixture_restore" for item in all_attempts)):
+            and any(item["phase"] in {"fixture_restore", "fixture_restore_repair"} for item in all_attempts)):
         raise ConstrainedFixtureBlocked("Outer restoration precedes inner native seal")
     if record["state"] in {"inner_restored", "original_restored", "released"}:
         for item in all_attempts:
-            if item["phase"] == "fixture_restore" and item["rates"] != _original_rates(
+            if item["phase"] in {"fixture_restore", "fixture_restore_repair"} and item["rates"] != _original_rates(
                     record, item["supi"]):
                 raise ConstrainedFixtureBlocked("Outer restoration intent changed original rate")
-    registry = _registry_path(manifest["quarantineRegistry"])
-    data = _read_registry(registry)
-    if {"journal": str(journal), "actionId": record["guardId"]} not in data["actions"]:
-        raise ConstrainedFixtureBlocked("Controlled fixture guard is not registered")
-    return record
+    validate_compensations(record, compensations)
+    _require_registered_guard(record, journal)
+    _VERIFIED_REPLAYS.remember(replay_key, _fixture_control(record))
+    return _fixture_control(record) if _control_only else record
 
 
 def _check_installed(record):
     """Only the selected AMBR QER MBR may differ from each owned original."""
+    from backend.onprem.validation.native import same_rule_state
     original = record["originalNative"]["native"]["perUe"]
     installed = record["fixtureInstalledNative"]["native"]["perUe"]
     cap = record["claim"]["fixtureCapKbps"]
@@ -414,7 +506,7 @@ def _check_installed(record):
             or len(original) != len(installed)):
         raise ConstrainedFixtureBlocked("Installed fixture lacks exact accepted writes")
     for before, after in zip(original, installed):
-        if (before["supi"] != after["supi"] or before["pdrs"] != after["pdrs"]
+        if (before["supi"] != after["supi"] or not same_rule_state(before["pdrs"], after["pdrs"])
                 or before["originalAmbrQerId"] != after["originalAmbrQerId"]
                 or before["qosEnabled"] is not True or after["qosEnabled"] is not True):
             raise ConstrainedFixtureBlocked("Installed native owner or PDR changed")
@@ -423,7 +515,7 @@ def _check_installed(record):
         if selected is None:
             raise ConstrainedFixtureBlocked("Original AMBR QER is absent")
         selected["mbrKbps"] = {"ul": cap, "dl": cap}
-        if expected != after["qers"]:
+        if not same_rule_state(expected, after["qers"]):
             raise ConstrainedFixtureBlocked("Installed native QER differs from exact fixture cap")
 
 
@@ -442,7 +534,7 @@ def _original_rates(record, supi):
 def _check_restored(record):
     original = record["originalNative"]["native"]["perUe"]
     attempts = [item for item in record["acceptedSmfAttempts"]
-                if item["phase"] == "fixture_restore"]
+                if item["phase"] in {"fixture_restore", "fixture_restore_repair"}]
     if (len(attempts) != len(original)
             or len({item["supi"] for item in attempts}) != len(original)
             or {item["supi"] for item in attempts} != {row["supi"] for row in original}
@@ -512,8 +604,22 @@ def _claim(snapshot, record, expected_config_sha256):
             "probeKbpsPerDirection": manifest["probeKbpsPerDirection"]}
 
 
+def _prior_is_released(record, round_db):
+    if record['state'] in {'released', 'withdrawn'}:
+        return True
+    if record['state'] not in {'unwritten', 'reconciled_released'} or round_db is None:
+        return False
+    with closing(sqlite3.connect(Path(round_db).resolve(strict=True).as_uri()+'?mode=ro',uri=True,timeout=2)) as db:
+        row=db.execute('SELECT snapshot,released FROM rounds WHERE round_id=?',
+                       (record['claim']['roundId'],)).fetchone()
+    completed=common._read_json(row[0]) if row else {}
+    return (row is not None and row[1]==1 and completed.get('stage')=='completed'
+        and completed.get('cleanupStatus')=='verified' and completed.get('executionOutcome') in {'failed','cancelled'}
+        and all(completed.get(k)==record['claim'][k] for k in ('roundId','requestId','generation')))
+
+
 def claim_constrained(journal_path, snapshot, *, expected_config_sha256,
-                      expected_quarantine_registry):
+                      expected_quarantine_registry, round_db=None):
     """Bind a non-writing fixture to the exact established UE cohort."""
     path = fixture_path(journal_path)
     if not path.exists():
@@ -527,7 +633,7 @@ def claim_constrained(journal_path, snapshot, *, expected_config_sha256,
             prior_ids = [row[0] for row in db.execute("SELECT request_id FROM constrained_arms")]
         if (not prior_ids or not all(
                 (prior := read_constrained_receipt(journal_path, item)) is not None
-                and prior["state"] == "released" for item in prior_ids)
+                and _prior_is_released(prior, round_db) for item in prior_ids)
                 or not policy_quarantine_clear(expected_quarantine_registry)):
             raise ConstrainedFixtureBlocked("Controlled fixture arm is missing or unresolved")
         return None
@@ -609,8 +715,14 @@ def constrained_claim_for_snapshot(journal_path, snapshot, *, expected_quarantin
     if type(snapshot) is not dict or not common._uuid(snapshot.get("requestId")):
         raise ConstrainedFixtureBlocked("Controlled fixture snapshot is invalid")
     record = read_constrained_receipt(journal_path, snapshot["requestId"])
+    return _claim_from_record(record, snapshot, expected_quarantine_registry=expected_quarantine_registry)
+
+
+def _claim_from_record(record, snapshot, *, expected_quarantine_registry):
+    """Check exact scope against one freshly verified coherent record."""
     if record is None or record["state"] not in {"cohort_sealed", "active", "fixture_installed",
-                                                 "inner_restored", "original_restored", "released"}:
+                                                  "inner_restored", "original_restored", "released", "unwritten",
+                                                  "reconciled", "reconciled_released"}:
         raise ConstrainedFixtureBlocked("Controlled fixture owner is unsealed")
     if (record["manifest"]["quarantineRegistry"]
             != str(_registry_path(expected_quarantine_registry))):
@@ -628,16 +740,19 @@ def constrained_claim_for_snapshot(journal_path, snapshot, *, expected_quarantin
     return claim
 
 
-def owned_fixture_quarantine_clear(journal_path, snapshot, *, guard_id,
+def owned_fixture_quarantine_clear(journal_path, snapshot, *, guard_id=None,
                                    expected_config_sha256, expected_quarantine_registry):
     """Read one exact healthy owned exception; all other registry guards remain hard gates.
 
     This is an internal dispatch predicate, never a replacement for global
     admission or the separate mandatory policy inventory and lease fences.
     """
-    claim = constrained_claim_for_snapshot(
-        journal_path, snapshot, expected_quarantine_registry=expected_quarantine_registry)
-    record = read_constrained_receipt(journal_path, snapshot["requestId"])
+    if type(snapshot) is not dict or not common._uuid(snapshot.get('requestId')):
+        raise ConstrainedFixtureBlocked('Controlled fixture snapshot is invalid')
+    record = read_constrained_receipt(journal_path, snapshot["requestId"], _control_only=True)
+    claim = _claim_from_record(record, snapshot, expected_quarantine_registry=expected_quarantine_registry)
+    if guard_id is None:
+        guard_id = record['guardId']
     if (record["state"] not in {"active", "fixture_installed"} or record["writePossible"] is not True
             or record["guardId"] != guard_id
             or claim["configSha256"] != expected_config_sha256):
@@ -648,6 +763,9 @@ def owned_fixture_quarantine_clear(journal_path, snapshot, *, guard_id,
             "SELECT 1 FROM fixture_attempts WHERE request_id=? AND "
             "json_extract(record,'$.state') != 'accepted' LIMIT 1",
             (snapshot["requestId"],)).fetchone()
+        from backend.onprem.validation.partial import compensation_rows
+        if compensation_rows(db, snapshot['requestId']):
+            raise ConstrainedFixtureBlocked('Fixture original-rate compensation has started')
     if unresolved is not None:
         raise ConstrainedFixtureBlocked("Owned fixture has an unresolved write intent")
     registry = _registry_path(expected_quarantine_registry)
@@ -655,23 +773,17 @@ def owned_fixture_quarantine_clear(journal_path, snapshot, *, guard_id,
     own = {"journal": str(fixture_path(journal_path)), "actionId": guard_id}
     if sum(item == own for item in items) != 1:
         raise ConstrainedFixtureBlocked("Owned fixture guard registry entry changed")
+    foreign = []
     for item in items:
         if item == own:
             continue
         path = Path(item["journal"])
         if not path.is_absolute() or path.is_symlink() or path.resolve() != path:
             raise ConstrainedFixtureBlocked("Foreign policy guard path is unsafe")
-        try:
-            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
-                row = db.execute("SELECT record FROM policy_actions WHERE id=?",
-                                 (item["actionId"],)).fetchone()
-            if row is None or common._read_json(row[0]).get("state") not in {
-                    "released", "rejected", "guard_rejected"}:
-                raise ConstrainedFixtureBlocked("Another policy guard is unresolved")
-        except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as exc:
-            if isinstance(exc, ConstrainedFixtureBlocked):
-                raise
-            raise ConstrainedFixtureBlocked("Foreign policy guard is unreadable") from exc
+        foreign.append(item)
+    from backend.onprem.policy.safety import policy_guards_clear
+    if not policy_guards_clear(foreign, parse_record=common._read_json):
+        raise ConstrainedFixtureBlocked("Another policy guard is unresolved or unreadable")
     return True
 
 
@@ -841,6 +953,81 @@ def finish_fixture_install_attempt(journal_path, snapshot, intent_id, status, bo
     return summary
 
 
+def retire_unclaimed_constrained(journal_path, snapshot, *, expected_config_sha256,
+                                expected_quarantine_registry):
+    """Retire a never-claimed arm after its round releases policy/traffic ownership.
+
+    A created fleet may remain online after cancellation. This closes only an
+    unused fixture reservation; it does not claim that the fleet was retired.
+    """
+    from backend.onprem.policy.absence import scope_for_round
+    proof = snapshot.get('releaseProof') or {}
+    generation = snapshot.get('generation')
+    full_release = all(proof.get(k) is True for k in ('uesReleased','podsAbsent'))
+    lease_release = (type(generation) is int and generation > 0
+        and proof.get('generation') == generation
+        and proof.get('scope') in {'pre-established-round-resources-only','round-resources-only'}
+        and proof.get('ueLeaseReleased') is True and proof.get('fleetPreserved') is True)
+    if (snapshot.get('stage')!='completed' or snapshot.get('cleanupStatus')!='verified'
+            or snapshot.get('executionOutcome') not in {'failed','cancelled'}
+            or snapshot.get('strategy')!='ai' or not (full_release or lease_release)
+            or any(proof.get(k) is not True for k in ('trafficStopped','policiesAbsent','rulesRestored'))
+            or (generation is None and (snapshot.get('fleetLease') is not None
+                or scope_for_round(snapshot)['kind']!='not_created'))
+            or (generation is not None and (type(generation) is not int or generation < 1))):
+        raise ConstrainedFixtureBlocked('Unclaimed arm has no verified empty resource closure')
+    record=read_constrained_receipt(journal_path,snapshot['requestId'])
+    if (record is None or record['state']!='armed' or record.get('claim') is not None
+            or record['manifest']['configSha256']!=expected_config_sha256
+            or record['manifest']['quarantineRegistry']!=str(_registry_path(expected_quarantine_registry))
+            or snapshot['allocation']['baselineUes']!=0
+            or record['manifest']['events']!=snapshot['allocation']['events']):
+        raise ConstrainedFixtureBlocked('Unclaimed arm owner differs')
+    with closing(sqlite3.connect(Path(journal_path).as_uri()+'?mode=ro',uri=True,timeout=2)) as models:
+        if models.execute('SELECT 1 FROM group_qer_actions WHERE round_id=?',(snapshot['roundId'],)).fetchone():
+            raise ConstrainedFixtureBlocked('Unclaimed arm has model policies')
+    with closing(_database(fixture_path(journal_path))) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        row=db.execute('SELECT record FROM constrained_arms WHERE request_id=?',(snapshot['requestId'],)).fetchone()
+        if (row is None or common._read_json(row[0])!=record
+                or db.execute('SELECT 1 FROM fixture_attempts WHERE request_id=?',(snapshot['requestId'],)).fetchone()):
+            raise ConstrainedFixtureBlocked('Unclaimed arm changed before retirement')
+        db.execute('UPDATE constrained_arms SET record=? WHERE request_id=? AND record=?',
+            (common._canonical({**record,'state':'withdrawn'}).decode(),snapshot['requestId'],row[0]))
+    return {'schema':'cityverse.constrained-unclaimed-retirement/v1','requestId':snapshot['requestId'],
+            'roundId':snapshot['roundId'],'roundSha256':common._digest(snapshot),'state':'withdrawn'}
+
+
+def withdraw_unadmitted_constrained(journal_path, request_id, *, round_db, ue_db):
+    """Withdraw a never-claimed, never-dispatched arm while durable fleet is zero."""
+    record = read_constrained_receipt(journal_path, request_id)
+    if record is None or record['state'] != 'armed' or record['claim'] is not None:
+        raise ConstrainedFixtureBlocked('Fixture is not an unused arm')
+    zero = common._zero_source(round_db, ue_db)
+    rounds = common._check_file(Path(round_db))
+    path = fixture_path(journal_path)
+    with closing(_database(path)) as db:
+        db.execute('ATTACH DATABASE ? AS round_ledger', (str(rounds),))
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute("SELECT 1 FROM round_ledger.rounds WHERE json_extract(snapshot,'$.requestId')=?",
+                          (request_id,)).fetchone():
+                raise ConstrainedFixtureBlocked('Admitted fixture requires owned cleanup')
+            row=db.execute('SELECT record FROM constrained_arms WHERE request_id=?',(request_id,)).fetchone()
+            if (row is None or common._read_json(row[0]) != record
+                    or db.execute('SELECT 1 FROM fixture_attempts WHERE request_id=?',(request_id,)).fetchone()
+                    or common._zero_source(round_db, ue_db) != zero):
+                raise ConstrainedFixtureBlocked('Unused fixture changed before withdrawal')
+            new={**record,'state':'withdrawn'}
+            db.execute('UPDATE constrained_arms SET record=? WHERE request_id=? AND record=?',
+                       (common._canonical(new).decode(),request_id,row[0]))
+    final=read_constrained_receipt(journal_path,request_id)
+    if final['state'] != 'withdrawn':
+        raise ConstrainedFixtureBlocked('Unused fixture withdrawal failed replay')
+    return {'schema':'cityverse.constrained-unadmitted-withdrawal/v1','requestId':request_id,
+            'manifestDigest':record['manifestDigest'],'zeroSource':zero,'state':'withdrawn'}
+
+
 def _cli():
     parser = argparse.ArgumentParser(description="Controlled QER fixture authority")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -852,6 +1039,9 @@ def _cli():
     inspect = sub.add_parser("inspect")
     inspect.add_argument("--journal-path", type=Path, required=True)
     inspect.add_argument("--request-id", required=True)
+    withdraw = sub.add_parser('withdraw-constrained')
+    for flag in ('ai100-config','config-sha256','round-db','ue-db','request-id'):
+        withdraw.add_argument('--'+flag,required=True)
     args = parser.parse_args()
     if args.command == "inspect":
         result = read_constrained_receipt(args.journal_path, args.request_id)
@@ -865,6 +1055,11 @@ def _cli():
                 or config.get("schemaVersion") not in {
                     "cityverse.adaptive-ai100-trial/v1", "cityverse.adaptive-ai100-startup/v1"}):
             raise ConstrainedFixtureBlocked("Pinned AI100 journal is invalid")
+        if args.command == 'withdraw-constrained':
+            result=withdraw_unadmitted_constrained(config['journalPath'],args.request_id,
+                round_db=Path(args.round_db),ue_db=Path(args.ue_db))
+            print(common._canonical(result).decode())
+            return
         result = arm_constrained(config["journalPath"], args.request_id,
             common._read_json(args.events_json), args.config_sha256,
             args.workload_contract_sha256, round_db=Path(args.round_db),

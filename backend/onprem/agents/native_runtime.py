@@ -1,5 +1,6 @@
 """Run the adaptive agents against serial, durable native round measurements."""
 from __future__ import annotations
+from backend.onprem.storage.current_state import current_reader, read_current
 
 import asyncio
 from dataclasses import dataclass
@@ -33,7 +34,7 @@ class _NativeObserver:
                 window, self.event_loop)
             self.publication = future.result()
         self.reads += 1
-        snapshot = self.coordinator.ledger.current()
+        snapshot = current_reader(self.coordinator.ledger)()
         self.coordinator._check_cancel()
         return native_observation(snapshot)
 
@@ -160,7 +161,7 @@ class NativeAdaptiveRuntime:
     def install_constrained(self, coordinator, claim):
         from backend.onprem.validation.controller import install_constrained_fixture
         return install_constrained_fixture(
-            self.qer_provider, self.journal_path, coordinator.ledger.current, claim,
+            self.qer_provider, self.journal_path, current_reader(coordinator.ledger), claim,
             expected_config_sha256=self.fixture_config_sha256,
             expected_quarantine_registry=self.fixture_quarantine_registry,
             check_cancel=coordinator._check_cancel)
@@ -187,7 +188,7 @@ class NativeAdaptiveRuntime:
         from backend.onprem.validation.native import seal_native_receipt
         from backend.onprem.validation.restore import seal_inner_restored
         from backend.onprem.validation.controller import restore_constrained_fixture
-        snapshot = coordinator.ledger.current()
+        snapshot = read_current(coordinator.ledger)
         if constrained_claim_for_snapshot(
                 self.journal_path, snapshot,
                 expected_quarantine_registry=self.fixture_quarantine_registry) != claim:
@@ -211,7 +212,7 @@ class NativeAdaptiveRuntime:
                                      (snapshot['requestId'],)).fetchone()
             if partial:
                 from backend.onprem.operations.recovery.partial_fixture import PartialFixtureRecovery
-                return PartialFixtureRecovery(self.qer_provider,self.journal_path,coordinator.ledger.current,
+                return PartialFixtureRecovery(self.qer_provider,self.journal_path,current_reader(coordinator.ledger),
                     config_sha256=self.fixture_config_sha256,registry=self.fixture_quarantine_registry).restore()
             from backend.onprem.validation.restore import retire_unwritten_fixture
             dumps = {}
@@ -235,27 +236,27 @@ class NativeAdaptiveRuntime:
         def check_restore_owner():
             # Cleanup remains authorized after forward simulation is cancelled.
             # The provider independently fences every exact original-rate write.
-            current = coordinator.ledger.current()
+            current = read_current(coordinator.ledger)
             if (not isinstance(current, dict)
                     or any(current.get(key) != claim[key]
                            for key in ('requestId', 'roundId', 'generation'))):
                 raise AgentLoopBlocked('Controlled fixture owner changed during restoration')
         return restore_constrained_fixture(
-            self.qer_provider, self.journal_path, coordinator.ledger.current, claim,
+            self.qer_provider, self.journal_path, current_reader(coordinator.ledger), claim,
             expected_config_sha256=self.fixture_config_sha256,
             expected_quarantine_registry=self.fixture_quarantine_registry,
             check_cancel=check_restore_owner)
 
     async def _await_commissioning(self, coordinator):
         from backend.onprem.runtime.round_resources import action
-        snapshot = coordinator.ledger.current()
+        snapshot = read_current(coordinator.ledger)
         scope = self.qer_provider.commissioning_scope(snapshot, tuple(self.profiles))
         intent = action("adaptive_qer_commissioning", scope=scope, accepted=False)
         coordinator._action(intent)
         deadline = time.monotonic() + self.commissioning_wait_seconds
         while True:
             coordinator._check_cancel()
-            current = coordinator.ledger.current()
+            current = read_current(coordinator.ledger)
             if ((current.get("roundId"), current.get("generation"))
                     != (scope["roundId"], scope["generation"])):
                 raise AgentLoopBlocked("Adaptive round changed during QER commissioning")
@@ -271,7 +272,7 @@ class NativeAdaptiveRuntime:
     async def run(self, coordinator):
         from backend.onprem.agents.graph import LangGraphAgentLoop
         from backend.onprem.agents.observations import PlannerObservations
-        snapshot = coordinator.ledger.current()
+        snapshot = read_current(coordinator.ledger)
         if (snapshot.get("strategy") != "ai"
                 or not 1 <= snapshot.get("allocation", {}).get("total", 0) <= 100
                 or self.adapter is None):
@@ -279,7 +280,7 @@ class NativeAdaptiveRuntime:
         if self.role_models is None:
             raise AgentLoopBlocked("Three tool-using role models are not configured")
         await self._await_commissioning(coordinator)
-        snapshot = coordinator.ledger.current()
+        snapshot = read_current(coordinator.ledger)
         from backend.onprem.validation.normal import normal_claim_for_snapshot
         try:
             normal_claim = normal_claim_for_snapshot(self.journal_path, snapshot)
@@ -319,9 +320,10 @@ class NativeAdaptiveRuntime:
             maximum_policy_changes=0 if normal_claim is not None else self.maximum_policy_changes,
             minimum_cycles_between_changes=self.minimum_cycles_between_changes)
         observer = _NativeObserver(coordinator, asyncio.get_running_loop())
+        progress_scope = {key: snapshot[key] for key in ('roundId', 'generation')}
         progress_counts = {}
         def progress(event):
-            self._graph_status = {"roundId": snapshot["roundId"], "generation": snapshot["generation"],
+            self._graph_status = {**progress_scope,
                                   **event, "updatedAt": time.time()}
             cycle = event.get('cycle')
             if type(cycle) is int and 0 <= cycle < 5:
@@ -331,24 +333,31 @@ class NativeAdaptiveRuntime:
                     patch['cyclesCompleted'] = cycle + 1
                 changed = {k: v for k, v in patch.items() if progress_counts.get(k) != v}
                 if changed:
-                    coordinator.schedule.patch_lifecycle(snapshot['roundId'], **changed)
+                    coordinator.schedule.patch_lifecycle(progress_scope['roundId'], **changed)
                     progress_counts.update(changed)
         loop = LangGraphAgentLoop(contract, observer, ExecutorAgent(self.adapter),
             ValidatorAgent(contract, self.qer_provider.native), ValidatedMemory(self.memory_path),
             self.role_models,
             checkpoint_path=self.journal_path.with_name(self.journal_path.stem + ".graph-checkpoints.db"),
             artifacts_path=self.journal_path.with_name(self.journal_path.stem + ".graph-evidence.db"),
-            current_reader=coordinator.ledger.current, check_cancel=coordinator._check_cancel,
+            current_reader=current_reader(coordinator.ledger), check_cancel=coordinator._check_cancel,
             stage_callback=progress, interval_seconds=self.interval_seconds,
             maximum_cycles=self.maximum_cycles, maximum_turns=self.maximum_turns,
             maximum_calls=self.maximum_tool_calls, retain_on_completion=self.persistent)
         loop.observations = PlannerObservations(lambda: loop.current,
             driver=getattr(self.qer_provider, "driver", None), qer_reader=self.qer_provider.native)
+        del snapshot  # The progress callback retains only scalar ownership.
         try:
-            outcomes = await asyncio.to_thread(loop.run, round_id=snapshot["roundId"], generation=snapshot["generation"])
+            outcomes = await asyncio.to_thread(loop.run, round_id=progress_scope["roundId"], generation=progress_scope["generation"])
         except Exception:
             progress({"phase": "failed", "status": "failed"})
             raise
+        finally:
+            # Durable graph artifacts own audit evidence. Drop transient trees
+            # even if a model exception traceback retains the loop object.
+            loop.current = None
+            loop.observations = None
+            loop.stage_callback = lambda _event: None
         progress({"phase": "completed", "status": "completed"})
         if observer.publication is None:
             raise AgentLoopBlocked("No post-decision native receiver window was published")

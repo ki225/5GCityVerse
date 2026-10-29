@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -20,6 +21,37 @@ from backend.onprem.scenarios.presentation import _action, _object, _scalar
 
 
 SCHEMA = "cityverse.round-observability/v1"
+
+
+@dataclass(frozen=True)
+class _ObservationProjection:
+    """Request-owned display data, never native acceptance or mutation proof."""
+    snapshot: dict
+    samples: list
+    performance: dict
+    changes: list
+
+
+def _display_changes(snapshot):
+    changes = []
+    for action in snapshot.get("actions", []):
+        if (isinstance(action, dict) and any(token in str(action.get("kind", "")) for token in ("qer", "policy", "pod", "scale"))
+                and action.get("kind") != "no_additional_policy"):
+            row = _action(action)
+            changes.append({k: row.get(k) for k in ("id", "kind", "requested", "accepted", "installed", "effectVerified", "profileId", "policyRevision")}
+                           | {"podChange": "unknown", "before": None, "after": None})
+    return changes
+
+
+def _derive_observation(snapshot):
+    # Complete reports remain available until all original pure verdicts derive.
+    samples, performance = measurement_samples(snapshot), capacity_verdict(snapshot)
+    scope = {key: snapshot[key] for key in
+             ("roundId", "generation", "sequence", "observedAt", "agentRuntime", "perUe") if key in snapshot}
+    cleanup_fields = ("kind", "cleanupVerified", "reconciliationRequired", "policyActionIds", "finishedAt")
+    scope['actions'] = [{key: action[key] for key in cleanup_fields if key in action}
+                        for action in snapshot.get('actions', []) if isinstance(action, dict)]
+    return scope, samples, performance, _display_changes(snapshot)
 
 
 def page_arguments(after=0, limit=100):
@@ -283,7 +315,8 @@ def measurement_page(snapshot, *, after=0, limit=100, scenario=None):
     after, limit = page_arguments(after, limit)
     if scenario is not None and scenario not in SCENARIO_SLICES:
         raise ValueError("Unknown scenario")
-    samples = [r for r in measurement_samples(snapshot) if r["sequence"] > after
+    derived = snapshot.samples if isinstance(snapshot, _ObservationProjection) else measurement_samples(snapshot)
+    samples = [r for r in derived if r["sequence"] > after
                and (scenario is None or r["scenario"] == scenario)]
     page = samples[:limit]
     return {"samples": page, "nextCursor": page[-1]["sequence"] if page else after,
@@ -460,11 +493,14 @@ def event_page(path, snapshot, *, after=0, limit=100, cycle=None, action_id=None
 
 
 def observability(snapshot, *, graph_path=None, journal_path=None, runtime_status=None, capabilities=None):
+    projection = snapshot if isinstance(snapshot, _ObservationProjection) else None
+    if projection is not None:
+        snapshot = projection.snapshot
     decisions, changes = graph_views(graph_path, snapshot)
     from backend.onprem.agents.action_observability import action_summaries
     from backend.onprem.agents.topology_observability import clean_targets, node_states
     actions = action_summaries(snapshot, graph_path=graph_path, journal_path=journal_path)
-    samples = measurement_samples(snapshot)
+    samples = projection.samples if projection is not None else measurement_samples(snapshot)
     latest = {s["scenario"]: s for s in samples}
     status = runtime_status if _same_scope(runtime_status, snapshot) else snapshot.get("agentRuntime")
     if status is not None and not _same_scope(status, snapshot):
@@ -490,15 +526,10 @@ def observability(snapshot, *, graph_path=None, journal_path=None, runtime_statu
             agent = {k: _scalar(event.get(k)) for k in ("role", "phase", "tool", "status", "cycle")}
             agent.update(callId=event.get("call_id"), startedAt=_time(event.get("started_at")), updatedAt=_time(event.get("at")))
             agent["targetRefs"] = clean_targets(event.get("targetRefs", []))
-    for action in snapshot.get("actions", []):
-        if (isinstance(action, dict) and any(token in str(action.get("kind", "")) for token in ("qer", "policy", "pod", "scale"))
-                and action.get("kind") != "no_additional_policy"):
-            row = _action(action)
-            changes.append({k: row.get(k) for k in ("id", "kind", "requested", "accepted", "installed", "effectVerified", "profileId", "policyRevision")}
-                           | {"podChange": "unknown", "before": None, "after": None})
+    changes.extend(projection.changes if projection is not None else _display_changes(snapshot))
     return {"schemaVersion": SCHEMA, "roundId": snapshot.get("roundId"), "generation": snapshot.get("generation"),
             "observedAt": snapshot.get("observedAt"), "agent": agent, "decisions": decisions,
             "changes": changes[-200:], "latestQos": list(latest.values()), "actions": actions,
             "nodeStates": node_states(snapshot, graph_path),
             "capabilities": {"podScaling": False, "qerPolicy": (capabilities or {}).get("aiPolicy", False)},
-            "performance": capacity_verdict(snapshot)}
+            "performance": projection.performance if projection is not None else capacity_verdict(snapshot)}

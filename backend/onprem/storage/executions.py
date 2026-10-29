@@ -5,7 +5,8 @@ import json
 import os
 from pathlib import Path
 from typing import Any
-from backend.onprem.application.catalog import TERMINAL_STATUSES
+TERMINAL_STATUSES = frozenset({'AGENT_COMPLETE', 'AGENT_DEGRADED', 'AGENT_BLOCKED', 'AGENT_FAILED',
+    'AGENT_CANCELLED', 'SIMULATION_COMPLETE', 'SIMULATION_DEGRADED', 'SIMULATION_BLOCKED'})
 from backend.onprem.application.views import utc_now
 
 class ExecutionRepository:

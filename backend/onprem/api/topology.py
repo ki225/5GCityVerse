@@ -28,8 +28,8 @@ class TopologyController:
                 generation = int(query['generation'])
                 if generation < 1 or str(generation) != query['generation']:
                     raise ValueError()
-                scope = await asyncio.to_thread(self.context.round_ledger.observation_snapshot,
-                                               query['roundId'], hydrate=False)
+                scope = await asyncio.to_thread(self.context.round_ledger.observation_event_scope,
+                                               query['roundId'])
                 if scope['generation'] != generation:
                     raise ValueError()
                 args = dict(at=moment.timestamp(), round_id=query['roundId'], generation=generation)
