@@ -1,8 +1,0 @@
-**
-!backend/
-!backend/onprem/
-!backend/onprem/evidence/
-!backend/onprem/evidence/capture_worker.py
-!backend/onprem/evidence/capture_contract.py
-!backend/onprem/policy/
-!backend/onprem/policy/policy_observer.py
