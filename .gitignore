@@ -32,6 +32,7 @@ infrastructure/cloud/terraform/builds/
 .cache/
 .codebase-memory/
 .claude/
+/.agent/
 .agents/
 .tools/
 backend/onprem/traffic_manager/iperf3
