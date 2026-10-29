@@ -12,7 +12,7 @@ describe('handleMessage dispatch', () => {
     const before = useAppStore.getState().agentLog.length
     handleMessage({
       type: 'event_started',
-      payload: { executionId: 'exec-1', eventType: 'concert', status: 'AGENT_RUNNING' },
+      payload: { executionId: 'exec-1', profileId: 'video_streaming', status: 'AGENT_RUNNING' },
     })
     const state = useAppStore.getState()
     expect(state.orchestrationStage).toBe('runtime_priming')
@@ -20,13 +20,13 @@ describe('handleMessage dispatch', () => {
   })
 
   it('event_blocked sets blocked stage, clears active event and simulating', () => {
-    useAppStore.getState().setActiveEvent('concert')
+    useAppStore.getState().setActiveEvent('video_streaming')
     useAppStore.getState().setSimulating(true)
     handleMessage({
       type: 'event_blocked',
       payload: {
         executionId: 'exec-1d',
-        eventType: 'concert',
+        profileId: 'video_streaming',
         error: 'LOCAL_RUNTIME_FAILED',
         detail: 'receiver traffic did not remain positive for 35s',
         runtimePrime: {
@@ -101,12 +101,12 @@ describe('handleMessage dispatch', () => {
   })
 
   it('event_reset clears active event and simulating, resets orchestration stage', () => {
-    useAppStore.getState().setActiveEvent('concert')
+    useAppStore.getState().setActiveEvent('video_streaming')
     useAppStore.getState().setSimulating(true)
     useAppStore.getState().setOrchestrationStage('planning')
     handleMessage({
       type: 'event_reset',
-      payload: { executionId: 'exec-1', eventType: 'concert', status: 'AGENT_CANCELLED', reason: 'Scenario was reset during execution.' },
+      payload: { executionId: 'exec-1', profileId: 'video_streaming', status: 'AGENT_CANCELLED', reason: 'Scenario was reset during execution.' },
     })
     const state = useAppStore.getState()
     expect(state.orchestrationStage).toBe('idle')
@@ -125,7 +125,7 @@ describe('handleMessage dispatch', () => {
   it('runtime_priming sets runtimePrime status to running', () => {
     handleMessage({
       type: 'runtime_priming',
-      payload: { eventType: 'concert', executionId: 'exec-2' },
+      payload: { profileId: 'video_streaming', executionId: 'exec-2' },
     })
     expect(useAppStore.getState().runtimePrime?.status).toBe('running')
   })
@@ -133,7 +133,7 @@ describe('handleMessage dispatch', () => {
   it('runtime_primed updates runtimePrime and sets traffic_observed stage', () => {
     handleMessage({
       type: 'runtime_primed',
-      payload: { eventType: 'concert', status: 'success', observedBeforePlanning: true, observedScenarios: ['concert'] },
+      payload: { profileId: 'video_streaming', status: 'success', observedBeforePlanning: true, observedScenarios: ['video_streaming'] },
     })
     const state = useAppStore.getState()
     expect(state.runtimePrime?.observedBeforePlanning).toBe(true)

@@ -1,18 +1,18 @@
+import { readFileSync } from 'node:fs'
+const palette = JSON.parse(readFileSync(new URL('./src/theme/colors.json', import.meta.url), 'utf8'))
 /** @type {import('tailwindcss').Config} */
 export default {
   content: ['./index.html', './src/**/*.{js,ts,jsx,tsx}'],
   theme: {
     extend: {
       colors: {
-        embb: '#3b82f6',      // blue-500
-        urllc: '#ef4444',     // red-500
-        mmtc: '#22c55e',      // green-500
-        v2x: '#f97316',       // orange-500
+        ...palette,
+        ...palette.slice,
         city: {
-          bg: '#eef3f8',
-          panel: '#ffffff',
-          border: '#dbe3ec',
-          accent: '#2563eb',
+          bg: palette.surface.app,
+          panel: palette.surface.panel,
+          border: palette.slate[200],
+          accent: palette.primary[600],
         },
       },
       animation: {

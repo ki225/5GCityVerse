@@ -4,7 +4,7 @@ import { acceptScenarioSnapshot, parseScenarioSnapshot, type ScenarioSnapshot } 
 function fixture(): ScenarioSnapshot {
   return { roundId: 'round', generation: 4, sequence: 9, policyRevision: 0, observedAt: '2026-10-15T00:00:00Z',
     stage: 'applying_policy', executionOutcome: null, cleanupStatus: 'pending',
-    allocation: { baselineUes: 1, events: { concert: 0, typhoon: 0, accident: 0, medical: 0, iot_surge: 0 }, total: 1 },
+    allocation: { baselineUes: 1, events: { video_streaming: 0,  connected_traffic: 0, realtime_control: 0, factory_iot: 0 }, total: 1 },
     counts: { allocated: 0, registered: 0, pduEstablished: 0, trafficVerified: 0 }, capabilities: {},
     perUe: [], measurements: [], actions: [], errors: [],
     agentRuntime: { roundId: 'round', generation: 4, phase: 'apply', role: 'executor', status: 'started',

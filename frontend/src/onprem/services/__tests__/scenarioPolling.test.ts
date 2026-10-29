@@ -81,3 +81,52 @@ it.each([0, 1200])('observes a two-second result window with %ims GET latency wi
   expect(scenarioPollInterval({ stage: 'idle' })).toBe(3000)
   stop()
 })
+
+it('starts owned status reads immediately, then every two seconds, and uses fresh terminal state for the next interval', async () => {
+  let stage = 'measuring_result'
+  const read = vi.fn(async () => ({ stage }))
+  const receive = vi.fn(), failed = vi.fn()
+  const stop = startScenarioPolling(read, receive, failed, { intervalMs: scenarioPollInterval })
+  expect(read).toHaveBeenCalledTimes(1)
+  await vi.advanceTimersByTimeAsync(6000)
+  expect(read).toHaveBeenCalledTimes(4) // starts at 0, 2, 4 and 6 seconds
+  expect(receive).toHaveBeenCalledTimes(4)
+  stage = 'completed'
+  await vi.advanceTimersByTimeAsync(2000)
+  expect(read).toHaveBeenCalledTimes(5)
+  expect(receive).toHaveBeenLastCalledWith({ stage: 'completed' })
+  await vi.advanceTimersByTimeAsync(2999)
+  expect(read).toHaveBeenCalledTimes(5)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(read).toHaveBeenCalledTimes(6)
+  expect(failed).not.toHaveBeenCalled()
+  stop()
+  expect(vi.getTimerCount()).toBe(0)
+  await vi.advanceTimersByTimeAsync(10000)
+  expect(read).toHaveBeenCalledTimes(6)
+})
+
+it('does not overlap or defer a slow owned status read beyond its existing two-second start cadence', async () => {
+  const complete: (() => void)[] = []
+  let active = 0, peak = 0
+  const read = vi.fn(() => new Promise<{ stage: string }>((resolve) => {
+    active += 1; peak = Math.max(peak, active)
+    complete.push(() => { active -= 1; resolve({ stage: 'measuring_result' }) })
+  }))
+  const failed = vi.fn()
+  const stop = startScenarioPolling(read, vi.fn(), failed, { intervalMs: scenarioPollInterval })
+  await vi.advanceTimersByTimeAsync(3000)
+  expect(read).toHaveBeenCalledTimes(1)
+  complete[0]()
+  await vi.advanceTimersByTimeAsync(1)
+  expect(read).toHaveBeenCalledTimes(2) // The slow request already consumed the interval.
+  await vi.advanceTimersByTimeAsync(3000)
+  expect(read).toHaveBeenCalledTimes(2)
+  expect(peak).toBe(1)
+  expect(failed).not.toHaveBeenCalled()
+  stop()
+  complete[1]()
+  await vi.advanceTimersByTimeAsync(10000)
+  expect(read).toHaveBeenCalledTimes(2)
+  expect(vi.getTimerCount()).toBe(0)
+})

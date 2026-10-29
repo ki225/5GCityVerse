@@ -155,7 +155,7 @@ function normalizeMetrics(metrics: Partial<NetworkMetrics> | undefined): Network
 function withResidentProbe(metrics: NetworkMetrics): NetworkMetrics {
   if (metrics.ueTunProbe) return metrics
   const sample = [...(metrics.scenarioTraffic ?? [])].reverse().find((item) =>
-    (item.scenario === 'baseline' || item.scenario === 'residential')
+    (item.scenario === 'web_browsing' || item.scenario === 'residential')
       && item.bearerReady === true
       && typeof item.throughputMbps === 'number'
       && Number.isFinite(item.throughputMbps)

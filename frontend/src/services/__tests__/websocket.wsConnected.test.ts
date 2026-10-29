@@ -1,7 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { connectWebSocket } from '../websocket'
 import { useAppStore } from '../../store/appStore'
-import { clearAccessToken, hasAccessToken, setAccessToken } from '../auth'
 
 class FakeWebSocket {
   static OPEN = 1
@@ -39,7 +38,6 @@ describe('wsConnected tracking', () => {
   beforeEach(() => {
     FakeWebSocket.instances = []
     FakeWebSocket.urls = []
-    setAccessToken('ws token/+?')
     useAppStore.getState().reset()
     originalWebSocket = (globalThis as any).WebSocket
     ;(globalThis as any).WebSocket = FakeWebSocket
@@ -48,6 +46,7 @@ describe('wsConnected tracking', () => {
   afterEach(() => {
     cleanup?.()
     cleanup = null
+    vi.useRealTimers()
     ;(globalThis as any).WebSocket = originalWebSocket
     vi.unstubAllEnvs()
   })
@@ -61,7 +60,7 @@ describe('wsConnected tracking', () => {
 
     expect(useAppStore.getState().wsConnected).toBe(true)
     const connectedUrl = FakeWebSocket.urls[FakeWebSocket.urls.length - 1]
-    expect(connectedUrl).toContain('token=ws+token%2F%2B%3F')
+    expect(connectedUrl).not.toContain('token=')
     expect(connectedUrl).not.toContain('ws token/+?')
   })
 
@@ -85,15 +84,33 @@ describe('wsConnected tracking', () => {
     expect(useAppStore.getState().wsConnected).toBe(false)
   })
 
-  it('clears an invalid token when the handshake closes before opening', () => {
+  it('retries when the backend handshake is unavailable', () => {
+    vi.useFakeTimers()
     cleanup = connectWebSocket()
     FakeWebSocket.instances[FakeWebSocket.instances.length - 1].rejectAuthorization()
-    expect(hasAccessToken()).toBe(false)
+    const count = FakeWebSocket.instances.length
+    vi.advanceTimersByTime(3000)
+    expect(FakeWebSocket.instances.length).toBe(count + 1)
+    const reconnected = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]
+    cleanup?.()
+    expect(reconnected.readyState).toBe(FakeWebSocket.CLOSED)
+    vi.advanceTimersByTime(6000)
+    expect(FakeWebSocket.instances.length).toBe(count + 1)
+    vi.useRealTimers()
+  })
+
+  it('stops retrying after an explicit backend policy rejection', () => {
+    vi.useFakeTimers()
+    cleanup = connectWebSocket()
+    const socket = FakeWebSocket.instances[FakeWebSocket.instances.length - 1]
+    socket.onclose?.({ code: 4403 })
+    const count = FakeWebSocket.instances.length
+    vi.advanceTimersByTime(6000)
+    expect(FakeWebSocket.instances.length).toBe(count)
   })
 
   it('uses the local on-prem WebSocket without a token query when no token exists', () => {
-    vi.stubEnv('VITE_RUNTIME_PROFILE', 'onprem')
-    clearAccessToken()
+
     useAppStore.getState().reset()
     cleanup = connectWebSocket()
 

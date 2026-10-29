@@ -23,15 +23,15 @@ describe('submitted round session state', () => {
     stubSessionStorage()
 
     saveSessionState({
-      activeEvent: 'medical',
+      activeEvent: 'realtime_control',
       activeScenarios: [{
-        type: 'medical',
+        type: 'realtime_control',
         label: 'ER Surge',
         startedAt: 100,
         endsAt: 200,
         eventScale: 650,
         cityResidents: 180_000,
-        executionId: 'exec-medical',
+        executionId: 'exec-realtime_control',
       }],
       isSimulating: true,
       sliceStrategy: 'ai',
@@ -40,13 +40,13 @@ describe('submitted round session state', () => {
       agentDecisionHistory: [],
       roundReportReady: false,
       agentLog: ['accepted'],
-      runtimePrime: { status: 'running', executionId: 'exec-medical', eventType: 'medical' },
+      runtimePrime: { status: 'running', executionId: 'exec-realtime_control', profileId: 'realtime_control' },
       orchestrationStage: 'runtime_priming',
     })
 
     expect(loadSessionState()).toMatchObject({
-      activeEvent: 'medical',
-      activeScenarios: [{ executionId: 'exec-medical', type: 'medical' }],
+      activeEvent: 'realtime_control',
+      activeScenarios: [{ executionId: 'exec-realtime_control', type: 'realtime_control' }],
       isSimulating: true,
       sliceStrategy: 'ai',
       submittedSliceStrategy: 'ai',
@@ -59,7 +59,7 @@ describe('submitted round session state', () => {
     values.set('5gcityverse.sessionState', JSON.stringify({
       version: 1,
       savedAt: Date.now(),
-      activeScenarios: [{ type: 'concert' }],
+      activeScenarios: [{ type: 'video_streaming' }],
       isSimulating: true,
       sliceStrategy: 'ai',
     }))
@@ -73,7 +73,7 @@ describe('submitted round session state', () => {
     values.set('5gcityverse.sessionState', JSON.stringify({
       version: 1,
       savedAt: Date.now() - 25 * 60 * 60 * 1000,
-      activeScenarios: [{ type: 'concert', executionId: 'old' }],
+      activeScenarios: [{ type: 'video_streaming', executionId: 'old' }],
       isSimulating: true,
       sliceStrategy: 'ai',
     }))

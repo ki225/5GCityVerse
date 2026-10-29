@@ -1,4 +1,3 @@
-import { notifyAuthorizationRequired } from '../../services/auth'
 import { sessionHeaders } from '../../services/browserSession'
 import { apiBaseUrl } from '../../services/runtimeConfig'
 
@@ -11,6 +10,33 @@ export interface BootstrapStatus {
   message: string
   retryable: boolean
   error?: { code: string; detail: string; retryable: boolean }
+  executionAdmission?: {
+    schemaVersion: 'cityverse.native-execution-admission/v1'
+    mode: 'baseline-device-reservation'
+    state: 'ready_to_start' | 'unavailable'
+    observedAt: string
+    validUntil: string
+    generation?: number
+    coreRanReady: boolean
+    nativeFleetEmpty: boolean
+    profileValid: boolean
+    existingUePduReady: false
+    serviceEffectVerified: false
+  }
+}
+
+/** Permission to create a new UE is separate from existing UE/PDU readiness. */
+export function nativeDeviceAdmissionReady(status: BootstrapStatus | null, now = Date.now()): boolean {
+  const a = status?.executionAdmission
+  if (status?.state !== 'absent' || status.stage !== 'ue' || !a) return false
+  const observed = Date.parse(a.observedAt), until = Date.parse(a.validUntil)
+  return a.schemaVersion === 'cityverse.native-execution-admission/v1'
+    && a.mode === 'baseline-device-reservation' && a.state === 'ready_to_start'
+    && a.coreRanReady === true && a.nativeFleetEmpty === true && a.profileValid === true
+    && a.existingUePduReady === false && a.serviceEffectVerified === false
+    && Number.isSafeInteger(a.generation) && a.generation! >= 0
+    && Number.isFinite(observed) && Number.isFinite(until)
+    && observed <= now + 1000 && now - observed <= 15000 && until > now && until - observed <= 5000
 }
 
 export class BootstrapRequestError extends Error {
@@ -34,7 +60,6 @@ export async function requestBootstrapStatus(method: 'GET' | 'POST' = 'GET', sig
     headers: sessionHeaders(),
     signal,
   })
-  if (response.status === 401 || response.status === 403) notifyAuthorizationRequired()
   const payload: unknown = await response.json().catch(() => null)
   if (!isBootstrapStatus(payload)) throw new BootstrapRequestError(`Bootstrap API: invalid response (HTTP ${response.status})`)
   if (!response.ok) throw new BootstrapRequestError(payload.error?.detail || payload.message || `HTTP ${response.status}`, payload)
@@ -50,9 +75,8 @@ export async function operatorCalibrationViewAllowed(bootstrap: BootstrapStatus,
 export async function operatorZeroResidentViewAllowed(bootstrap: BootstrapStatus, mode: 'calibration' | 'ai100', signal?: AbortSignal): Promise<boolean> {
   if (bootstrap.state !== 'absent' || bootstrap.stage !== 'ue') return false
   try {
-    const roundPath = mode === 'ai100'
-      ? '/api/onprem/scenario-rounds/current'
-      : '/api/onprem/scenario-rounds/current?view=summary'
+    // This gate needs release/capacity metadata, not raw traffic reports.
+    const roundPath = '/api/onprem/scenario-rounds/current?view=summary'
     const paths = [roundPath, '/api/onprem/ue']
     const responses = await Promise.all(paths.map(path => fetch(`${apiBaseUrl()}${path}`, {
       method: 'GET', headers: sessionHeaders(), signal,

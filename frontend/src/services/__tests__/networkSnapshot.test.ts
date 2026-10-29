@@ -23,7 +23,7 @@ describe('local bearer edge normalization', () => {
       metrics,
       slices: [],
       edges: [{
-        id: 'local-concert-ran',
+        id: 'local-video_streaming-ran',
         sourceNodeId: 'mall',
         targetNodeId: 'gnb1',
         sliceType: 'eMBB',

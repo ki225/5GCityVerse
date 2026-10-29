@@ -167,8 +167,8 @@ describe('setFree5gcStatus live evidence normalization', () => {
       eventSubscribers: [],
       metrics: {
         scenarioTraffic: [
-          { scenario: 'concert', bearerReady: true, throughputMbps: 80 },
-          { scenario: 'baseline', bearerReady: true, throughputMbps: 1.02 },
+          { scenario: 'video_streaming', bearerReady: true, throughputMbps: 80 },
+          { scenario: 'web_browsing', bearerReady: true, throughputMbps: 1.02 },
         ],
       },
       slices: [],

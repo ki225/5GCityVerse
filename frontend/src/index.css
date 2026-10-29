@@ -18,7 +18,7 @@
   }
   * {
     scrollbar-width: thin;
-    scrollbar-color: rgba(148, 163, 184, 0.7) transparent;
+    scrollbar-color: color-mix(in srgb, var(--color-slate-400) 70%, transparent) transparent;
   }
 }
 
@@ -34,56 +34,9 @@
            border border-transparent disabled:opacity-40 disabled:cursor-not-allowed;
   }
   .btn-primary {
-    @apply btn bg-sky-600 hover:bg-sky-500 active:scale-95;
+    @apply btn bg-primary-600 text-white hover:bg-primary-700 active:scale-95;
   }
   .btn-danger {
     @apply btn bg-red-700 hover:bg-red-600 active:scale-95;
   }
-}
-
-/* SVG packet animation */
-.packet-flow {
-  stroke-dasharray: 8 6;
-  animation: packet-march 0.8s linear infinite;
-}
-@keyframes packet-march {
-  to { stroke-dashoffset: -28; }
-}
-
-/* Measured scenario traffic: opposing particles share one UL/DL lane. */
-.topology-flow-particle {
-  position: absolute;
-  top: 50%;
-  left: 0;
-  width: 6px;
-  height: 6px;
-  border: 1px solid white;
-  border-radius: 9999px;
-  box-shadow: 0 0 8px currentColor;
-  will-change: left;
-}
-.topology-flow-forward { animation-name: topology-flow-forward; animation-timing-function: linear; animation-iteration-count: infinite; }
-.topology-flow-reverse { animation-name: topology-flow-reverse; animation-timing-function: linear; animation-iteration-count: infinite; }
-.topology-flow-slow { animation-duration: 2.4s; }
-.topology-flow-normal { animation-duration: 1.7s; }
-.topology-flow-fast { animation-duration: 1.15s; }
-@keyframes topology-flow-forward {
-  from { left: 0; transform: translate(-50%, -50%); }
-  to { left: 100%; transform: translate(-50%, -50%); }
-}
-@keyframes topology-flow-reverse {
-  from { left: 100%; transform: translate(-50%, -50%); }
-  to { left: 0; transform: translate(-50%, -50%); }
-}
-@media (prefers-reduced-motion: reduce) {
-  .topology-flow-particle { animation: none; left: 50%; }
-}
-
-/* Node pulse when pod is scaling */
-.node-scaling {
-  animation: node-glow 1s ease-in-out infinite alternate;
-}
-@keyframes node-glow {
-  from { filter: drop-shadow(0 0 4px currentColor); }
-  to   { filter: drop-shadow(0 0 12px currentColor); }
 }

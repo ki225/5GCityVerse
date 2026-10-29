@@ -42,5 +42,5 @@ export function startScenarioPolling<T>(read: (signal: AbortSignal) => Promise<T
 }
 
 export function scenarioPollInterval(value: { stage: string }) {
-  return value.stage === 'idle' || value.stage === 'completed' ? 3000 : 500
+  return value.stage === 'idle' || value.stage === 'completed' ? 3000 : 2000
 }
