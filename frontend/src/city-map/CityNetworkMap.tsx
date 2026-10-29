@@ -157,7 +157,7 @@ export function CityNetworkMap() {
     </div>
     <footer className="city-legend">
       <span>{'建築・基地台・機房'}</span>
-      <span>{monitor ? '實線：已驗證 · 虛線：配置／未知' : '點選設備讀取即時 Pod'}</span>
+      <span>{monitor ? '流帶：服務路徑 · 光段：UL／DL 方向 · 虛線：配置／未知' : '點選設備讀取即時 Pod'}</span>
       <span>{monitor ? '健康燈表示 NF 工作負載狀態；機房位置為圖面配置。' : 'Central 位於地圖中央。'}</span>
     </footer>
   </section>;

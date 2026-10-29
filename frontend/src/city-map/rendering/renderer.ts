@@ -39,6 +39,7 @@ export class CityMapRenderer {
   private statsTimer: ReturnType<typeof setTimeout> | null = null
   private destroyed = false
   private frameListeners = new Set<() => void>()
+  private transportLinksVisible = true
   private showLabels: boolean
   private detail = new ViewportDetailCache()
   private refineTimer: ReturnType<typeof setTimeout> | null = null
@@ -105,7 +106,7 @@ export class CityMapRenderer {
       if (this.visibility.landscape) for (const object of this.map.ordered('landscape')) if (isGroundObject(object)) rendered += this.drawObject(object, this.baseContext)
       this.baseKey = key; this.stats.baseBuilds++
     }
-    const sceneKey = `${key}:${this.map.getRevision()}:${this.visibility.network}:${this.visibility.ue}`
+    const sceneKey = `${key}:${this.map.getRevision()}:${this.visibility.network}:${this.visibility.ue}:${this.transportLinksVisible}`
     if (sceneKey !== this.sceneKey) {
       this.sceneContext.setTransform(1, 0, 0, 1, 0, 0); this.sceneContext.drawImage(this.base, 0, 0)
       this.applyTransform(this.sceneContext)
@@ -196,6 +197,7 @@ export class CityMapRenderer {
     return 1
   }
   private drawLinks(ctx: CanvasRenderingContext2D, external: boolean) {
+    if (!this.transportLinksVisible) return
     ctx.lineWidth = 1.1; ctx.strokeStyle = '#39889a99'; ctx.setLineDash([])
     for (const link of this.map.links) {
       const from = this.map.get(link.from), to = this.map.get(link.to)
@@ -273,6 +275,11 @@ export class CityMapRenderer {
   toScreen(object: CityObject) { return this.screenPosition(object) }
   /** Lightweight overlays share the current camera without rebuilding the scene. */
   subscribeFrame(listener: () => void) { this.frameListeners.add(listener); return () => { this.frameListeners.delete(listener) } }
+  setTransportLinksVisible(visible: boolean) {
+    if (this.transportLinksVisible === visible) return
+    this.transportLinksVisible = visible; this.invalidate()
+    if (this.zoom > 1 || this.pan.x || this.pan.y) this.scheduleRefinement()
+  }
   pick(point: Point): CityObject | null {
     const world = this.projection.unproject(point), tolerance = 10 / this.projection.scale
     const candidates = [...this.map.nearby(world, tolerance + 4)]
