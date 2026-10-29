@@ -23,6 +23,7 @@ Commands:
   build-kernel-symbols   Build matching WSL kernel symbols with max JOBS.
   build-gtp5g            Apply repo patch and build gtp5g.ko.
   load-gtp5g             Load the built module only when vermagic matches.
+  verify-nobtf-artifact   Check the fallback module sections without loading it.
   all                    Run prepare-sources, build-kernel-symbols, build-gtp5g.
 
 Environment:
@@ -101,6 +102,10 @@ prepare_sources() {
 
 build_kernel_symbols() {
   require_wsl_kernel
+  # The running WSL kernel omits the SCM dirty-tree suffix. Kernel make adds
+  # '+' when LOCALVERSION is unset, even with CONFIG_LOCALVERSION_AUTO=n.
+  # An explicitly empty value preserves the exact running release/vermagic.
+  export LOCALVERSION=""
   local kernel_src="${build_root}/src/WSL2-Linux-Kernel"
   [[ -d "${kernel_src}" ]] || die "missing kernel source: ${kernel_src}"
   make -C "${kernel_src}" KCONFIG_CONFIG=Microsoft/config-wsl olddefconfig
@@ -115,6 +120,7 @@ build_kernel_symbols() {
 
 build_gtp5g() {
   require_wsl_kernel
+  export LOCALVERSION=""
   local kernel_src="${build_root}/src/WSL2-Linux-Kernel"
   local gtp5g_src="${build_root}/src/gtp5g"
   [[ -s "${kernel_src}/Module.symvers" ]] || die "missing Module.symvers; run build-kernel-symbols first"
@@ -142,6 +148,25 @@ build_gtp5g() {
   fi
 }
 
+verify_nobtf_sections() {
+  local module_path="${1:?module path required}"
+  local sections
+  sections="$(readelf -SW "${module_path}")" || die "cannot read module sections: ${module_path}"
+  grep -Eq '[[:space:]]__versions[[:space:]]' <<<"${sections}" || die "no-BTF artifact lost __versions"
+  if grep -Eq '[[:space:]]\.BTF([[:space:]]|$)' <<<"${sections}"; then
+    die "no-BTF artifact still contains BTF sections"
+  fi
+}
+
+verify_nobtf_artifact() {
+  require_wsl_kernel
+  local module_path="$(artifact_base)-nobtf.ko"
+  [[ -s "${module_path}" ]] || die "missing no-BTF module: ${module_path}"
+  [[ "$(modinfo -F vermagic "${module_path}")" == "$(uname -r)"* ]] || die "no-BTF vermagic mismatch"
+  verify_nobtf_sections "${module_path}"
+  log "verified no-BTF artifact: ${module_path}"
+}
+
 load_gtp5g() {
   require_wsl_kernel
   local artifact_prefix
@@ -163,12 +188,7 @@ load_gtp5g() {
   if ! insmod "${module_path}"; then
     log "plain artifact failed to load; trying no-BTF artifact without changing vermagic or __versions"
     dmesg | tail -n 8 >&2 || true
-    [[ -s "${nobtf_module_path}" ]] || die "missing no-BTF module: ${nobtf_module_path}"
-    [[ "$(modinfo -F vermagic "${nobtf_module_path}")" == "$(uname -r)"* ]] || die "no-BTF vermagic mismatch"
-    readelf -S "${nobtf_module_path}" | grep -q '__versions' || die "no-BTF artifact lost __versions"
-    if readelf -S "${nobtf_module_path}" | grep -q 'BTF'; then
-      die "no-BTF artifact still contains BTF sections"
-    fi
+    verify_nobtf_artifact
     insmod "${nobtf_module_path}"
     loaded_module_path="${nobtf_module_path}"
   fi
@@ -188,6 +208,7 @@ main() {
     prepare-sources) prepare_sources ;;
     build-kernel-symbols) build_kernel_symbols ;;
     build-gtp5g) build_gtp5g ;;
+    verify-nobtf-artifact) verify_nobtf_artifact ;;
     load-gtp5g) load_gtp5g ;;
     all)
       prepare_sources
@@ -199,4 +220,6 @@ main() {
   esac
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

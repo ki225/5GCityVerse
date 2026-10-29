@@ -45,7 +45,7 @@ def native_errors(snapshot, case, now):
         return errors + ['Malformed per-UE identity']
     if len({row['supi'] for row in rows}) != case['total'] or len({row['ueIp'] for row in rows}) != case['total'] or len({(row['podUid'], row['tun']) for row in rows}) != case['total']:
         errors.append('Duplicate SUPI/IP/TUN identity')
-    expected_groups = Counter({'baseline': case['baselineUes'], **{key: value for key, value in case['events'].items() if value}})
+    expected_groups = Counter({'web_browsing': case['baselineUes'], **{key: value for key, value in case['events'].items() if value}})
     if Counter(row['scenario'] for row in rows) != expected_groups: errors.append('Scenario ownership is not disjoint/exact')
     proof = snapshot.get('connectivityEvidence')
     if not isinstance(proof, dict): return errors + ['Missing native connectivity stability evidence']

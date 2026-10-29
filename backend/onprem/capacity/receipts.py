@@ -115,7 +115,7 @@ def _native_and_windows(result, entry, candidate):
         slices = {row["slice"] for row in result["perUe"]}
         if len(slices) == 1:
             return "concentrated:" + next(iter(slices))
-        required_groups = {"baseline", "concert", "typhoon", "accident", "medical", "iot_surge"}
+        required_groups = {"web_browsing", "video_streaming", "realtime_control", "connected_traffic", "factory_iot"}
         if slices == {"embb", "urllc", "mmtc", "v2x"} and {row["scenario"] for row in result["perUe"]} == required_groups:
             return "mixed"
         raise ValueError("Trial does not cover a declared calibration distribution")
@@ -186,7 +186,7 @@ def _native_and_windows(result, entry, candidate):
     slices = {row["slice"] for row in result["perUe"]}
     if len(slices) == 1:
         return "concentrated:" + next(iter(slices))
-    required_groups = {"baseline", "concert", "typhoon", "accident", "medical", "iot_surge"}
+    required_groups = {"web_browsing", "video_streaming", "realtime_control", "connected_traffic", "factory_iot"}
     if slices == {"embb", "urllc", "mmtc", "v2x"} and (candidate < 6 or
             {row["scenario"] for row in result["perUe"]} == required_groups):
         return "mixed"

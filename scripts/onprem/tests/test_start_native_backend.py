@@ -46,3 +46,35 @@ def test_smf_inventory_image_override_requires_exact_immutable_cityverse_digest(
                     candidate.upper(), candidate + '/suffix'):
         with pytest.raises(SystemExit, match='immutable'):
             helper.validate_smf_inventory_image(invalid)
+
+@pytest.mark.skipif(helper.fcntl is None, reason='requires POSIX flock')
+def test_wsl_launcher_lifetime_lock_excludes_offline_owner(tmp_path):
+    first = helper.acquire_backend_lifetime_lock(tmp_path, profile='wsl-kubeadm')
+    try:
+        with pytest.raises(SystemExit, match='Offline maintenance owns'):
+            helper.acquire_backend_lifetime_lock(tmp_path, profile='wsl-kubeadm')
+    finally:
+        first.close()
+
+
+def test_legacy_launcher_does_not_use_wsl_lifetime_lock(tmp_path):
+    assert helper.acquire_backend_lifetime_lock(tmp_path, profile='legacy-windows') is None
+
+
+def test_detached_batch_launcher_flag_is_wsl_batch_scenario_only():
+    assert helper.validate_detached_batch_mode(
+        profile='wsl-kubeadm', detached=True, batch=True, scenario=True) is True
+    assert helper.validate_detached_batch_mode(
+        profile='legacy-windows', detached=False, batch=False, scenario=False) is False
+    for values in (
+            dict(profile='legacy-windows', detached=True, batch=True, scenario=True),
+            dict(profile='wsl-kubeadm', detached=True, batch=False, scenario=True),
+            dict(profile='wsl-kubeadm', detached=True, batch=True, scenario=False)):
+        with pytest.raises(SystemExit, match='WSL profile'):
+            helper.validate_detached_batch_mode(**values)
+
+
+def test_formal_chart_and_native_inventory_launcher_pin_the_same_smf_image():
+    import yaml
+    values = yaml.safe_load((source.parents[2] / 'infrastructure/onprem/values.yaml').read_text())
+    assert values['images']['smf'] == helper.SMF_INVENTORY_IMAGE

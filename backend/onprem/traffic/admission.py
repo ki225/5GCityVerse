@@ -22,7 +22,7 @@ def admit_traffic(body, environ=None):
             or len(raw) > 6 or not 1 <= int(raw) <= QOS_MAX_KBPS):
         raise TrafficAdmissionBlocked("TRAFFIC_GENERATOR_LIMIT_UNAVAILABLE",
                                       "QoS generator limit configuration is invalid")
-    counts = {"baseline": body["baselineUes"], **body["events"]}
+    counts = {"web_browsing": body["baselineUes"], **body["events"]}
     if "serviceRequirements" in body:
         from backend.onprem.scenarios.service_requirements import ServiceRequirementCompiler
         resolved = ServiceRequirementCompiler.compile(body["serviceRequirements"], body)

@@ -8,9 +8,9 @@ import math
 from pathlib import Path
 import time
 
-from backend.onprem.policy.policy_traffic import IperfCapabilityTraffic, sender_summary
+from backend.onprem.traffic.capability import IperfCapabilityTraffic, sender_summary
 from backend.onprem.runtime.ue import ENDPOINTS, seconds
-from backend.onprem.scenarios.round_runtime import native_receiver_pods
+from backend.onprem.runtime.round_resources import native_receiver_pods
 
 
 IDENTITY = ('supi', 'slice', 'generation', 'ip', 'sessionId', 'podUid',

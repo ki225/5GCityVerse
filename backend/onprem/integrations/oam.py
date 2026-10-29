@@ -1,8 +1,8 @@
 """Native free5GC v4.2.2 AMF/SMF OAM adapter.
 
 Verified sources: AMF 02675d949f207a95379af458c7e80fabe802d728,
-SMF 2232d2992f204207e58830ac8ee55bf0cd832f92 plus the pinned read-only
-inventory-v1 patch in custom-smf/inventory-v1.
+SMF 2232d2992f204207e58830ac8ee55bf0cd832f92 plus the historical
+read-only inventory-v1 patch (retained in Git history).
 SMF OAM does NOT populate Tunnel. This adapter never invents PFCP evidence.
 """
 from __future__ import annotations
@@ -20,6 +20,7 @@ from urllib.parse import quote, unquote, urlsplit
 from urllib.request import Request, urlopen
 
 from backend.onprem.runtime.ue import BASE_IMSI, EvidenceUnavailable, timestamp
+from backend.onprem.evidence.read_diagnostics import diagnosed, stage, failure
 
 
 def sm_context_reference(value):
@@ -81,18 +82,23 @@ class NativeOamAdapter:
             with sqlite3.connect(self.reference_db) as database:
                 database.execute("DELETE FROM smf_refs WHERE origin=? AND ref=?", (self.smf_url, ref))
 
+    @diagnosed('oam')
     def _fetch(self, url):
+        stage('request')
         try:
             request = Request(url, headers=self._authorization_headers(url))
             with urlopen(request, timeout=5) as response:
+                stage('json_decode')
                 return json.load(response)
         except HTTPError as exc:
             # Pinned SMF OAM returns JSON null (not generic router text) for a
             # missing reference. Only this exact response proves its release.
             if exc.code == 404 and "/ue-pdu-session-info/" in url and exc.read().strip() == b"null":
                 return None
+            failure(exc, http_status=exc.code)
             raise EvidenceUnavailable("Native AMF/SMF OAM request failed") from None
-        except Exception:
+        except Exception as error:
+            failure(error)
             raise EvidenceUnavailable("Native AMF/SMF OAM request failed") from None
 
     def _authorization_headers(self, url):
@@ -101,6 +107,28 @@ class NativeOamAdapter:
             return {"Authorization": f"Bearer {self.inventory_token}"}
         return {"Authorization": f"Bearer {self.token}"} if self.token else {}
 
+    def collect_registered_devices(self):
+        """AMF registration only; never flatten multiple PDU sessions by SUPI.
+
+        The device observer joins its independent atomic native SMF census.
+        This port makes no SMF completeness or session-establishment claim.
+        """
+        contexts=self.fetch(f"{self.amf_url}/namf-oam/v1/registered-ue-context")
+        observed=timestamp()
+        if contexts is None:
+            contexts=[]
+        if (not isinstance(contexts,list) or len(contexts)>4096
+                or any(not isinstance(row,dict) or not isinstance(row.get('Supi'),str)
+                       or row.get('AccessType')!='3GPP_ACCESS' for row in contexts)
+                or len({row['Supi'] for row in contexts})!=len(contexts)):
+            raise EvidenceUnavailable('Complete AMF device registration schema unavailable')
+        return {'ues':[{'supi':row['Supi'],'amf':{'registered':True,'observedAt':observed}}
+                       for row in contexts],
+                'sources':{'amf':{'available':True,'observedAt':observed,
+                    'source':'free5gc-v4.2.2:namf-oam/v1','contextCount':len(contexts),
+                    'scope':'all-native-amf-registered-contexts'}}}
+
+    @diagnosed('oam')
     def collect(self, *, cancel=None, deadline=None):
         """Read current registered identities and join real SMF contexts.
 
@@ -109,10 +137,12 @@ class NativeOamAdapter:
         generations, so a scale-down cannot hide residual registrations.
         """
         deadline = deadline or time.monotonic() + 12
+        stage('deadline', deadline=deadline)
         if (cancel is not None and cancel.is_set()) or time.monotonic() >= deadline:
             raise EvidenceUnavailable("Native OAM collection cancelled or timed out")
         if not self.amf_url or not self.smf_url:
             raise EvidenceUnavailable("AMF and SMF OAM URLs are required")
+        stage('schema_validate', kind='smf_health')
         health = self.fetch(f"{self.smf_url}/nsmf-oam/v1/")
         if not isinstance(health, dict) or health.get("status") != "Service Available":
             raise EvidenceUnavailable("Native SMF OAM capability probe failed")
@@ -121,6 +151,7 @@ class NativeOamAdapter:
         inventory_metadata = None
         inventory_received_at = None
         if self.prototype_inventory or self.authoritative_inventory:
+            stage('schema_validate', kind='smf_inventory_open')
             inventory = self.fetch(f"{self.smf_url}/nsmf-oam/v1/sm-contexts")
             # Consumer freshness is measured at receipt on this host. The SMF
             # producer's linearization timestamp remains separately exposed.
@@ -129,6 +160,7 @@ class NativeOamAdapter:
                 inventory_by_ref, inventory_metadata = self._validate_authoritative_inventory(inventory)
             else:
                 inventory_by_ref = self._validate_inventory(inventory)
+        stage('schema_validate', kind='amf_contexts')
         contexts = self.fetch(f"{self.amf_url}/namf-oam/v1/registered-ue-context")
         amf_observed = timestamp()
         # Pinned AMF declares a nil UEContexts slice; HTTP 200 serializes its
@@ -137,6 +169,7 @@ class NativeOamAdapter:
             contexts = []
         if not isinstance(contexts, list):
             raise EvidenceUnavailable("AMF OAM returned an incompatible schema")
+        native_amf_context_count=len(contexts)  # Before managed-SUPI/access projection.
         pool = {f"imsi-{BASE_IMSI + index}" for index in range(1000)}
         contexts = [item for item in contexts if item.get("Supi") in pool and item.get("AccessType") == "3GPP_ACCESS"]
         if len(contexts) > 1000 or len({item['Supi'] for item in contexts}) != len(contexts):
@@ -145,6 +178,7 @@ class NativeOamAdapter:
             unknown = sorted({str(item["Supi"]) for item in inventory_by_ref.values()} - pool)
             if unknown:
                 raise EvidenceUnavailable("Authoritative SMF inventory contains an unknown residual identity")
+        stage('reference_join')
         active_refs = set()
         for context in contexts:
             for session in context.get("PduSessions") or []:
@@ -161,6 +195,7 @@ class NativeOamAdapter:
         for _, ref, supi, session in remembered:
             if ref in durable and durable[ref] != (supi, session):
                 raise EvidenceUnavailable("SMF context reference changed durable identity")
+        stage('reference_persist')
         if self.reference_db is None:
             self._references.update({ref: (supi, session) for _, ref, supi, session in remembered})
         else:
@@ -172,14 +207,19 @@ class NativeOamAdapter:
         residual_contexts = [{"Supi": supi, "PduSessions": [{"SmContextRef": ref, "PduSessionId": session}], "_residual": True}
                              for ref, (supi, session) in self._known().items() if ref not in active_refs]
         with ThreadPoolExecutor(max_workers=32) as executor:
+            @diagnosed('oam')
             def collect_context(context):
+                stage('context_schema', kind='smf_context', deadline=deadline)
                 if cancel is not None and cancel.is_set() or time.monotonic() >= deadline:
                     raise EvidenceUnavailable("Native OAM collection cancelled or timed out")
-                row = self._context(context)
+                row = (self._context(context, inventory_by_ref=inventory_by_ref,
+                                     inventory_observed_at=inventory_received_at)
+                       if self.authoritative_inventory else self._context(context))
                 if row is not None:
                     row['amf']['observedAt'] = amf_observed
                 return row
             futures = [executor.submit(collect_context, item) for item in [*contexts, *residual_contexts]]
+            stage('context_wait', requestedCount=len(futures))
             try:
                 rows = [row for future in as_completed(futures, timeout=max(0.01, deadline - time.monotonic())) if (row := future.result()) is not None]
             except Exception:
@@ -188,13 +228,17 @@ class NativeOamAdapter:
                 for future in futures:
                     future.cancel()
                 raise EvidenceUnavailable("Native OAM evidence collection failed or exceeded deadline") from None
+        stage('deadline')
         if (cancel is not None and cancel.is_set()) or time.monotonic() >= deadline:
             raise EvidenceUnavailable("Native OAM collection cancelled or timed out")
         if self.authoritative_inventory:
+            stage('schema_validate', kind='smf_inventory_close')
             closing_inventory = self.fetch(f"{self.smf_url}/nsmf-oam/v1/sm-contexts")
             closing_contexts, closing_metadata = self._validate_authoritative_inventory(closing_inventory)
+            stage('boot_epoch_check')
             if closing_metadata["bootEpoch"] != inventory_metadata["bootEpoch"]:
                 raise EvidenceUnavailable("SMF boot epoch changed during evidence collection")
+            stage('inventory_seal')
             if closing_contexts != inventory_by_ref:
                 raise EvidenceUnavailable("Authoritative SMF inventory changed during evidence collection")
             if (cancel is not None and cancel.is_set()) or time.monotonic() >= deadline:
@@ -203,7 +247,8 @@ class NativeOamAdapter:
         if self.authoritative_inventory:
             observed = inventory_received_at
         return {"ues": rows, "sources": {
-            "amf": {"available": True, "observedAt": amf_observed, "source": "free5gc-v4.2.2:namf-oam/v1"},
+            "amf": {"available": True, "observedAt": amf_observed, "source": "free5gc-v4.2.2:namf-oam/v1",
+                    "contextCount":native_amf_context_count,"scope":"all-native-amf-registered-contexts"},
             "smf": {"available": True, "observedAt": observed, "source": "free5gc-v4.2.2:nsmf-oam/v1",
                     "inventoryComplete": bool(self.authoritative_inventory),
                     **({"schemaVersion": "cityverse.smf-oam/v2",
@@ -282,7 +327,7 @@ class NativeOamAdapter:
             supis.add(data["Supi"])
         return result
 
-    def _context(self, context):
+    def _context(self, context, *, inventory_by_ref=None, inventory_observed_at=None):
         supi = context["Supi"]
         sessions = context.get("PduSessions") or []
         row = {"supi": supi, "amf": {"registered": not context.get("_residual", False), "observedAt": timestamp()}, "smf": {"sessionCount": len(sessions)}}
@@ -292,7 +337,14 @@ class NativeOamAdapter:
         reference = sm_context_reference(reference)
         if not reference:
             raise EvidenceUnavailable("AMF session lacks SMF context reference")
-        data = self.fetch(f"{self.smf_url}/nsmf-oam/v1/ue-pdu-session-info/{quote(reference, safe='')}")
+        # The explicit v2 producer atomically projects these same native fields.
+        # Reuse only this collection's validated snapshot, whose membership,
+        # projection and boot epoch are checked again before returning. Missing
+        # references still require an individual native 404 to retire a durable
+        # obligation; a missing inventory entry alone never proves absence.
+        projected = inventory_by_ref is not None and reference in inventory_by_ref
+        data = (inventory_by_ref[reference] if projected else
+                self.fetch(f"{self.smf_url}/nsmf-oam/v1/ue-pdu-session-info/{quote(reference, safe='')}"))
         if data is None:
             self._forget(reference)
             return None if context.get("_residual") else row
@@ -300,7 +352,8 @@ class NativeOamAdapter:
             raise EvidenceUnavailable("SMF OAM identity/session mismatch")
         row["smf"].update({"sessionId": str(data["PDUSessionID"]), "sst": int(data["Sst"]), "sd": data["Sd"],
                            "dnn": data["Dnn"], "ip": data["PDUAddress"], "established": data.get("UpCnxState") == "ACTIVATED",
-                           "smContextRef": reference, "observedAt": timestamp()})
+                            "smContextRef": reference,
+                            "observedAt": inventory_observed_at if projected else timestamp()})
         return row
 
 

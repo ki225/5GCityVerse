@@ -6,7 +6,7 @@ responsibility; this contract freezes only exact SUPI/scenario/slice/rates.
 import json
 import math
 
-from backend.onprem.traffic.planning import PROFILE_ID, PROBE_PROFILE_ID, plan_workload, plan_probe_workload
+from backend.onprem.traffic.planning import PROFILE_ID, PROBE_PROFILE_ID, QOS_PROFILE_ID, SERVICE_PROFILE_ID, QOS_MAX_KBPS, plan_workload, plan_probe_workload, rate_budget
 
 
 SCHEMA = "cityverse.round-workload/v1"
@@ -25,10 +25,14 @@ def _equal(left, right):
         return False
 
 
-def workload_metadata(owners):
+def workload_metadata(owners, *, traffic_mode="functional"):
     """Return only safe, fixed-profile allocation metadata (including zero UE)."""
-    plan = plan_workload(owners, budget_kbps=BUDGET_KBPS)
-    return _metadata(plan)
+    plan = plan_workload(owners, budget_kbps=QOS_MAX_KBPS if traffic_mode == "qos" else BUDGET_KBPS,
+                         traffic_mode=traffic_mode)
+    metadata = _metadata(plan)
+    if traffic_mode == "qos":
+        metadata["trafficMode"] = "qos"
+    return metadata
 
 
 def _metadata(plan):
@@ -59,11 +63,18 @@ def probe_workload_metadata(owners, probe_kbps=100):
 
 def workload_metadata_for_snapshot(snapshot):
     """Select a probe only when the actual published fixture claim owns this round."""
+    traffic_mode = snapshot.get("trafficMode", "functional")
+    if traffic_mode not in ("functional", "qos"):
+        raise WorkloadContractError("Unknown round traffic mode")
     actions = [a for a in snapshot.get("actions", []) if a.get("kind") == "scenario_validation_track"]
+    if traffic_mode == "qos" and actions:
+        raise WorkloadContractError("QoS experiments cannot substitute a diagnostic validation track")
     constrained = [a for a in actions if isinstance(a.get("fixtureClaim"), dict)
                    and a["fixtureClaim"].get("track") == "constrained"]
     if not constrained:
-        return workload_metadata(snapshot["perUe"])
+        if "serviceRequirements" in snapshot:
+            return service_workload_metadata(snapshot)
+        return workload_metadata(snapshot["perUe"], traffic_mode=traffic_mode)
     if len(actions) != 1 or len(constrained) != 1 or constrained[0].get("accepted") is not True:
         raise WorkloadContractError("Diagnostic probe has conflicting or unaccepted fixture claims")
     claim = constrained[0]["fixtureClaim"]
@@ -95,7 +106,44 @@ def workload_metadata_for_snapshot(snapshot):
 
 
 def applied_rates(metadata):
+    if metadata.get("profileId") == SERVICE_PROFILE_ID:
+        return {row["supi"]: {"ul": row["appliedUplinkKbps"], "dl": row["appliedDownlinkKbps"]}
+                for row in metadata["perUe"]}
     return {row["supi"]: row["appliedKbps"] for row in metadata["perUe"]}
+
+
+def protocol_options(metadata):
+    """Only an explicit QoS workload opts into the higher compiler bound."""
+    if metadata.get("profileId") in {QOS_PROFILE_ID, SERVICE_PROFILE_ID} and metadata.get("trafficMode") == "qos":
+        return {"traffic_mode": "qos"}
+    return {}
+
+
+def service_workload_metadata(snapshot):
+    from backend.onprem.scenarios.service_requirements import ServiceRequirementCompiler
+    import hashlib
+    contract = ServiceRequirementCompiler.from_snapshot(snapshot)
+    original = workload_metadata(snapshot["perUe"], traffic_mode="qos")
+    counts = {name: sum(row['scenario'] == name for row in original['perUe']) for name in contract['services']}
+    if (any(row['scenario'] not in contract['services'] for row in original['perUe'])
+            or any(counts[name] != service['ueCount'] for name, service in contract['services'].items())):
+        raise WorkloadContractError('Service workload differs from the frozen UE allocation')
+    rows = []
+    for owner in original["perUe"]:
+        service = contract["services"][owner["scenario"]]
+        ul, dl = service["offeredUplinkKbpsPerUe"], service["offeredDownlinkKbpsPerUe"]
+        rows.append({**{k: owner[k] for k in ("supi", "scenario", "slice")},
+                     "requestedUplinkKbps": ul, "requestedDownlinkKbps": dl,
+                     "appliedUplinkKbps": ul, "appliedDownlinkKbps": dl})
+    ul, dl = (sum(row[key] for row in rows) for key in ("appliedUplinkKbps", "appliedDownlinkKbps"))
+    metadata = {**original, "profileId": SERVICE_PROFILE_ID, "perUe": rows,
+                "serviceContractRevision": contract["revision"],
+                "requestedUplinkKbps": ul, "requestedDownlinkKbps": dl, "requestedCombinedKbps": ul + dl,
+                "appliedUplinkKbps": ul, "appliedDownlinkKbps": dl, "appliedCombinedKbps": ul + dl,
+                "capReason": None}
+    canonical = {k: metadata[k] for k in ("profileId", "perUe", "serviceContractRevision", "budgetKbpsPerDirection")}
+    metadata["comparisonFingerprint"] = hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return metadata
 
 
 def _windows(snapshot):
@@ -118,10 +166,17 @@ def _candidate_100_shards(snapshot):
 def _expected_shard_count(snapshot, population):
     if population == 100:
         return len(_candidate_100_shards(snapshot))
-    return min(10, (population + 9) // 10)
+    count = min(10, (population + 9) // 10)
+    proof = snapshot.get('typedCohortProof') or {}
+    if (snapshot.get('schemaVersion') == 'cityverse.current-state/v2'
+            and proof.get('schema') == 'cityverse.typed-measurement-cohort/v1'
+            and proof.get('deviceCount') == proof.get('sessionCount') == population
+            and population >= 10):
+        return max(2, count)
+    return count
 
 
-def plan_for_stage(snapshot):
+def plan_for_stage(snapshot, *, current_only=False):
     """Freeze at baseline and demand exactly that plan at result measurement."""
     if snapshot.get("controlOnly") is True:
         raise WorkloadContractError("A control projection cannot authorize a new measurement plan")
@@ -135,6 +190,12 @@ def plan_for_stage(snapshot):
     if any(a.get('stage') not in {'measuring_baseline','measuring_result'} for a in history):
         raise WorkloadContractError('Unknown traffic window stage')
     windows = [a for a in history if a.get('stage') == 'measuring_baseline']
+    if (current_only and stage == 'measuring_result' and not windows
+            and history and all(a.get('stage') == 'measuring_result' for a in history)):
+        # The latest completed result carries the same frozen workload contract.
+        # Validate its entire current cohort; never fall back to archived receipts.
+        _validate_result_history(snapshot, metadata)
+        return metadata
     if stage == "measuring_baseline":
         if history:
             raise WorkloadContractError("Baseline workload intent already exists")
@@ -246,7 +307,7 @@ def validate_record_workload(record, snapshot, *, allow_legacy):
                                                      for supi, slice_name in selected.items())
                 or not _equal(record.get('offeredBySupi'), {supi: expected[supi] for supi in selected})
                 or type(record.get('aggregateKbps')) is not int
-                or record['aggregateKbps'] != sum(expected[supi] for supi in selected)):
+                or record['aggregateKbps'] != rate_budget({supi: expected[supi] for supi in selected})):
             raise WorkloadContractError('Durable shard workload differs from round plan')
         candidate = _candidate_100_shards(snapshot)
         if candidate is not None and (count != len(candidate)
@@ -258,7 +319,7 @@ def validate_record_workload(record, snapshot, *, allow_legacy):
         return metadata
     if (not _equal(record.get("offeredBySupi"), expected)
             or type(record.get("aggregateKbps")) is not int
-            or record["aggregateKbps"] != metadata["appliedUplinkKbps"]):
+            or record["aggregateKbps"] != rate_budget(expected)):
         raise WorkloadContractError("Durable worker rates differ from the workload plan")
     rows = record.get("bindings", [])
     if (len(rows) != len(expected) or len({r.get("supi") for r in rows}) != len(rows)

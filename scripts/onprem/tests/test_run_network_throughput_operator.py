@@ -3,13 +3,9 @@ import json
 from pathlib import Path
 import sys
 
-from backend.onprem.evidence.network_telemetry_bundle import capture_bundle as real_capture_bundle
-from backend.onprem.tests.test_onprem_network_telemetry_bundle import (
-    config as telemetry_config,
-    executors as telemetry_executors,
-    receiver_result as telemetry_receiver_result,
-)
-from backend.onprem.tests.test_onprem_network_telemetry_cli import Clock
+from backend.onprem.operations.diagnostics.network_telemetry_bundle import capture_bundle as real_capture_bundle
+from test.subsystems.onprem.test_onprem_network_telemetry_bundle import config as telemetry_config, executors as telemetry_executors, receiver_result as telemetry_receiver_result
+from test.subsystems.onprem.test_onprem_network_telemetry_cli import Clock
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "run_network_throughput_operator.py"
@@ -106,7 +102,7 @@ def test_cli_default_is_observe_only_and_creates_no_artifact(tmp_path, capsys):
     assert capability["throughputRunner"]["profile"] == "network-throughput"
     assert capability["functionalTrafficReports"] == {
         "status": "available",
-        "producer": "backend.onprem.evidence.functional_traffic_adapter.run_functional_traffic",
+        "producer": "backend.onprem.operations.validation.functional_traffic_adapter.run_functional_traffic",
         "profile": {"directions": ["ul", "dl"], "rateMbps": 10,
                     "packetBytes": 1200, "flowCount": 1, "gso": False},
         "requirements": ["fresh-native-pdu-tun-guard", "exact-ue-pod-uid",

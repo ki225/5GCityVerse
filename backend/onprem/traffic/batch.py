@@ -4,19 +4,25 @@ No caller-supplied shell or evidence. Public status identities originate in the
 native collector; remote worker execution begins only after the round journal
 contains the full immutable job set. Enabling this does not raise admission.
 """
+from backend.onprem.storage.current_state import read_current, read_cleanup, mutate_current
+from backend.onprem.traffic.planning import rate_budget
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from contextvars import ContextVar
 from dataclasses import asdict
+from functools import wraps
 import hashlib
 import json
 import logging
 import math
 import re
+import sqlite3
 import subprocess
 from threading import Event, Lock
 import time
 from uuid import uuid4
+from backend.onprem.traffic.timing import MeasurementTiming, PhaseTimeline, span, timed
 
 from backend.onprem.traffic.protocol import (BATCH_ERROR_CODES, DETACHED_SCHEMA,
     SHARD_DURATION_SECONDS, SHARD_EVIDENCE_MAX_AGE_SECONDS, SHARD_POST_CLEANUP_MAX_AGE_SECONDS, BatchReleaseBarrier,
@@ -31,8 +37,8 @@ from backend.onprem.traffic.capability import receiver_summary
 from backend.onprem.runtime.errors import RoundRuntimeBlocked
 from backend.onprem.runtime.round_resources import action, fresh, native_receiver_pods
 from backend.onprem.scenarios.contracts import RoundConflict
-from backend.onprem.traffic.workload import applied_rates, plan_for_stage, validate_record_workload
-from backend.onprem.runtime.ue import EvidenceVerifier, SLICES, blank_status, seconds
+from backend.onprem.traffic.workload import applied_rates, plan_for_stage, validate_record_workload, protocol_options
+from backend.onprem.runtime.ue import EvidenceVerifier, SLICES, seconds
 from backend.onprem.traffic.tuning import (
     DEFAULT_TUNING, TUNED_SCHEMA, tuning_manifest, validate_tuning,
     verify_host_socket_tuning, verify_report_tuning)
@@ -52,6 +58,23 @@ DETACHED_SERVER_CHILD_SECONDS = 68
 DETACHED_TRANSPORT_SECONDS = 73
 DETACHED_LEGACY_DEADLINE_SECONDS = frozenset(((47, 40, 48, 52), (52, 58, 63, 68)))
 logger = logging.getLogger(__name__)
+_ownership_timing_source = ContextVar('ownership_timing_source', default={})
+
+
+def _ownership_span(part):
+    return span('ownership.' + part, **_ownership_timing_source.get())
+
+
+def _measurement_context(function):
+    """Propagate diagnostics only into an existing executor task."""
+    recorder = MeasurementTiming.current()
+    if recorder is None:
+        return function
+    @wraps(function)
+    def invoke(*args, **kwargs):
+        with recorder.bind():
+            return function(*args, **kwargs)
+    return invoke
 
 
 class _DetachedIdentityObservations:
@@ -113,7 +136,7 @@ class _ReceiverStartupSlots:
     def __init__(self, uids):
         self._slots = {uid: Lock() for uid in uids}
 
-    def run(self, uid, reservation, *, cancelled, owned, dispatch):
+    def run(self, uid, reservation, *, cancelled, owned, dispatch, finish=None):
         slot = self._slots.get(uid)
         if slot is None:
             raise RoundRuntimeBlocked("Detached receiver startup identity is unknown")
@@ -124,20 +147,42 @@ class _ReceiverStartupSlots:
         deadline = min(deadlines)
 
         def remaining():
-            if cancelled() or not owned():
-                raise RoundRuntimeBlocked("Detached receiver startup cancelled or ownership changed")
+            if cancelled():
+                raise RoundRuntimeBlocked("Detached receiver startup cancelled")
             value = deadline - detached_boottime()
             if value <= 0:
                 raise RoundRuntimeBlocked("Detached receiver startup admission deadline expired")
             return value
 
+        remaining()
+        if not owned():
+            raise RoundRuntimeBlocked("Detached receiver startup ownership changed")
+        # Waiting grants no dispatch authority. Re-reading SQLite/native fixture
+        # archives on each 50 ms wait made every contender delay the current
+        # holder. Check authority again only after this waiter owns the slot.
         while not slot.acquire(timeout=min(.05, remaining())):
             pass
+        acquired_at = time.monotonic()
         try:
-            remaining()  # Cancellation/deadlines can change while acquire waits.
-            return dispatch()  # Exactly once; actual exec retains its own <=10s bound.
+            if not owned():
+                raise RoundRuntimeBlocked("Detached receiver startup ownership changed")
+            remaining()  # Cancellation/deadlines can change during ownership reads.
+            result = dispatch()  # Exactly once; actual exec retains its own <=10s bound.
         finally:
+            held_seconds = time.monotonic() - acquired_at
             slot.release()
+        # Only socket preparation is serialized. A successful HTTP reply grants
+        # no acceptance: the caller still finishes its fresh identity fences.
+        if finish is None:
+            return result
+        finishing_at = time.monotonic()
+        try:
+            return finish(result)
+        finally:
+            logger.warning('Detached receiver startup slot timing generation=%s podUid=%s '
+                           'heldSeconds=%.6f postflightSeconds=%.6f',
+                           reservation.get('generation'), uid, held_seconds,
+                           time.monotonic() - finishing_at)
 
 
 def detached_boottime():
@@ -255,11 +300,15 @@ def validate_detached_reservation(value, *, round_id, generation, shard_index, s
     if any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in times):
         return False
     origin, admission, client_child, server_child, transport = times
-    offsets = (admission - origin, client_child - origin,
-               server_child - origin, transport - origin)
-    if offsets not in DETACHED_LEGACY_DEADLINE_SECONDS | {
-            (DETACHED_ADMISSION_SECONDS, DETACHED_CLIENT_CHILD_SECONDS,
-             DETACHED_SERVER_CHILD_SECONDS, DETACHED_TRANSPORT_SECONDS)}:
+    # Reproduce the builder's addition: subtracting across a binary exponent
+    # boundary can round a valid 52-second offset to 52.000000000000114.
+    # Exact forward comparison rejects even one-ULP deadline alterations.
+    allowed_offsets = DETACHED_LEGACY_DEADLINE_SECONDS | {
+        (DETACHED_ADMISSION_SECONDS, DETACHED_CLIENT_CHILD_SECONDS,
+         DETACHED_SERVER_CHILD_SECONDS, DETACHED_TRANSPORT_SECONDS)}
+    if not any((admission, client_child, server_child, transport)
+               == tuple(origin + offset for offset in offsets)
+               for offsets in allowed_offsets):
         return False
     roles = value.get("roles")
     expected = {("server", j.receiver_pod, j.receiver_uid) for j in jobs} | {
@@ -315,7 +364,7 @@ def status_error_diagnostic(errors):
     phases = {"native_sources", "kubernetes_pods", "native_oam", "subscriber_pool", "gnb_ngap",
               "pod_ownership", "source_join", "ue_tun_probes", "generation_uid_recheck",
               "native_upf_embb", "native_upf_urllc", "native_upf_mmtc", "native_upf_v2x"}
-    error_types = {"TimeoutExpired", "TimeoutError", "CalledProcessError", "OSError", "ValueError",
+    error_types = {"EvidenceUnavailable", "TimeoutExpired", "TimeoutError", "CalledProcessError", "OSError", "ValueError",
                    "KeyError", "TypeError", "RuntimeError", "JSONDecodeError", "ConnectionError"}
     if type(errors) is not list:
         return {"statusErrorCodes": ["malformed_error_list"], "statusErrorCount": None,
@@ -338,6 +387,15 @@ class NativeBatchSnapshotBlocked(RoundRuntimeBlocked):
         super().__init__("Fresh native batch snapshot required")
         self.code = "batch.native_snapshot_unavailable"
         self.nativeSnapshotDiagnostic = diagnostic
+        # The exception may be normalized by outer runtime boundaries. Keep its
+        # bounded local diagnosis in the existing measurement record as well.
+        recorder = MeasurementTiming.current()
+        if recorder is not None:
+            try:
+                recorder.record('native_snapshot.rejected', time.perf_counter(), status='error',
+                                nativeSnapshotDiagnostic=deepcopy(diagnostic))
+            except Exception:
+                pass  # Diagnostics must never change the native rejection.
 
 
 class NativeRoundBatch:
@@ -365,13 +423,13 @@ class NativeRoundBatch:
         """
         from backend.onprem.operations.recovery.retired_epoch import validate, require
         from backend.onprem.operations.recovery.retired_epoch_worker import command
-        current = self.ledger.current()
+        current = read_current(self.ledger)
         require(enabled is True and self._owned(current))
         matches = [a for a in current['actions'] if a.get('maintenance')]
         require(len(matches) == 1)
         record = matches[0]
         jobs = build_jobs(record['bindings'], aggregate_kbps=record['aggregateKbps'],
-                          offered_by_supi=record['offeredBySupi'])
+                          offered_by_supi=record['offeredBySupi'], **protocol_options(record.get('workload', {})))
         require([asdict(job) for job in jobs] == record['jobs'])
         validate_record_workload(record, current, allow_legacy=True)
         maintenance = record['maintenance']
@@ -391,13 +449,22 @@ class NativeRoundBatch:
         return command(approval, receipt), receipt
 
     def _owned(self, snapshot):
-        current = self.ledger.batch_control()
-        generation = self.resources.current_generation()
-        current_fence, expected_fence = self._lease_fence(current), self._lease_fence(snapshot)
-        policy_quiet = self.resources.policy_quiet() is True
+        with _ownership_span('control_read'):
+            current = self.ledger.ownership_control()
+        with _ownership_span('generation_read'):
+            generation = self.resources.current_generation()
+        return self._ownership_matches(snapshot, current, generation)
+
+    def _ownership_matches(self, snapshot, current, generation):
+        """Evaluate one freshly read owner pair; never retain dispatch authority."""
+        with _ownership_span('lease_fences'):
+            current_fence, expected_fence = self._lease_fence(current), self._lease_fence(snapshot)
+        with _ownership_span('policy_quiet'):
+            policy_quiet = self.resources.policy_quiet() is True
         if not policy_quiet:
             scoped = getattr(self.resources, "fixture_policy_quiet", None)
-            policy_quiet = callable(scoped) and scoped(snapshot) is True
+            with _ownership_span('fixture_policy_quiet'):
+                policy_quiet = callable(scoped) and scoped(snapshot) is True
         return (current.get("roundId") == snapshot.get("roundId")
                 and current.get("generation") == snapshot.get("generation")
                 and current_fence is not False and expected_fence is not False
@@ -465,6 +532,10 @@ class NativeRoundBatch:
     def _jobs_owned(self, jobs, snapshot, *, shard=False):
         if not self._owned(snapshot):
             return False
+        return self._job_cohort_matches(jobs, snapshot, shard=shard)
+
+    @staticmethod
+    def _job_cohort_matches(jobs, snapshot, *, shard=False):
         expected = set(snapshot.get("fleetLease", {}).get("supis", [])) if snapshot.get("fleetLease") else {
             row.get("supi") for row in snapshot.get("perUe", [])}
         actual = {job.supi for job in jobs}
@@ -518,39 +589,50 @@ class NativeRoundBatch:
         return row["containerID"], row["restartCount"]
 
     def _evicted_client_terminal_closure(self, record, jobs, snapshot, *, role, name, uid):
-        """Prove an exact evicted UE role has no surviving Pod sandbox.
+        """Prove an exact evicted client or N6 receiver has no surviving sandbox.
 
         This is cleanup-only evidence.  It cannot execute, collect, or turn the
         failed round into accepted measurement evidence.
         """
-        if role != "client" or not self._detached_recovery_owned(record, snapshot):
+        if role not in {"client", "server"} or not self._detached_recovery_owned(record, snapshot):
             raise RoundRuntimeBlocked("Detached terminal absence lacks cleanup ownership")
         pod = self.resources.traffic.pod(name, uid)
         metadata, spec, status = pod.get("metadata", {}), pod.get("spec", {}), pod.get("status", {})
-        expected_jobs = [job for job in jobs if (job.ue_pod, job.ue_uid) == (name, uid)]
-        if (not expected_jobs or any((job.receiver_pod, job.receiver_uid) == (name, uid) for job in jobs)
+        client_jobs = [j for j in jobs if (j.ue_pod, j.ue_uid) == (name, uid)]
+        receiver_jobs = [j for j in jobs if (j.receiver_pod, j.receiver_uid) == (name, uid)]
+        expected_jobs = client_jobs if role == "client" else receiver_jobs
+        if (not expected_jobs or bool(client_jobs) == bool(receiver_jobs)
                 or metadata.get("namespace") != self.resources.controller.driver.namespace
                 or metadata.get("name") != name or metadata.get("uid") != uid
-                or metadata.get("deletionTimestamp")
-                or metadata.get("labels", {}).get("cityverse.io/managed-by") != "onprem-ue-controller"
-                or any(metadata.get("labels", {}).get("cityverse.io/generation") != str(job.generation)
-                       for job in expected_jobs)):
+                or metadata.get("deletionTimestamp")):
             raise RoundRuntimeBlocked("Detached evicted Pod ownership changed")
-        try:
-            supis = json.loads(metadata.get("annotations", {}).get("cityverse.io/supis", "[]"))
-        except (TypeError, ValueError):
-            raise RoundRuntimeBlocked("Detached evicted Pod ownership changed") from None
         containers = spec.get("containers", [])
-        if (any(job.supi not in supis for job in expected_jobs)
-                or not any(row.get("name") == "traffic" and row.get("image") == TRAFFIC_IMAGE
-                           for row in containers)
-                or not any(row.get("name") == "ue" and row.get("image") == self.resources.controller.driver.image
-                           for row in containers)):
+        if not any(row.get("name") == "traffic" and row.get("image") == TRAFFIC_IMAGE for row in containers):
             raise RoundRuntimeBlocked("Detached evicted Pod pinned identity changed")
+        labels = metadata.get("labels", {})
+        if role == "client":
+            try:
+                supis = json.loads(metadata.get("annotations", {}).get("cityverse.io/supis", "[]"))
+            except (TypeError, ValueError):
+                raise RoundRuntimeBlocked("Detached evicted Pod ownership changed") from None
+            if (labels.get("cityverse.io/managed-by") != "onprem-ue-controller"
+                    or any(labels.get("cityverse.io/generation") != str(j.generation) or j.supi not in supis for j in expected_jobs)
+                    or not any(row.get("name") == "ue" and row.get("image") == self.resources.controller.driver.image for row in containers)):
+                raise RoundRuntimeBlocked("Detached evicted Pod ownership changed")
+            limit = "16Mi"
+        else:
+            traffic = next(row for row in containers if row.get("name") == "traffic")
+            volumes = [v for v in spec.get("volumes", []) if v.get("name") == "traffic-tmp"]
+            if (labels.get("cityverse.io/runtime") != "kubeadm" or labels.get("cityverse.io/role") != "upf"
+                    or any(labels.get("app.kubernetes.io/name") != "n6-" + j.upf_name.removeprefix("upf-") for j in expected_jobs)
+                    or traffic.get("resources", {}).get("limits", {}).get("memory") != TRAFFIC_RECEIVER_MEMORY_LIMIT
+                    or len(volumes) != 1 or volumes[0].get("emptyDir", {}).get("sizeLimit") != "64Mi"):
+                raise RoundRuntimeBlocked("Detached evicted receiver ownership changed")
+            limit = "64Mi"
         message = status.get("message")
         if (status.get("phase") != "Failed" or status.get("reason") != "Evicted"
                 or not isinstance(message, str)
-                or re.fullmatch(r'Usage of EmptyDir volume "traffic-tmp" exceeds the limit "16Mi"\.\s*', message) is None):
+                or re.fullmatch(r'Usage of EmptyDir volume "traffic-tmp" exceeds the limit "' + limit + r'"\.\s*', message) is None):
             raise RoundRuntimeBlocked("Detached Pod is not an exact traffic-tmp eviction")
         conditions = {row.get("type"): row for row in status.get("conditions", [])}
         if (conditions.get("PodReadyToStartContainers", {}).get("status") != "False"
@@ -572,7 +654,7 @@ class NativeRoundBatch:
             raise RoundRuntimeBlocked("Detached evicted traffic epoch is inconsistent")
         evidence = {
             "kind": "kubernetes-terminal-pod-absence-v1", "pod": name, "podUid": uid,
-            "phase": "Failed", "reason": "Evicted", "volume": "traffic-tmp", "limit": "16Mi",
+            "phase": "Failed", "reason": "Evicted", "volume": "traffic-tmp", "limit": limit,
             "podSandboxReady": False, "appContainersTerminal": sorted(app_names),
             "recordedContainerID": selected["containerID"],
             "recordedRestartCount": selected["restartCount"],
@@ -635,7 +717,7 @@ class NativeRoundBatch:
             return identity_observations.observe(identity, jobs, snapshot, shard_index)
         with ThreadPoolExecutor(max_workers=min(4, len(identities))) as pool:
             futures = {identity: pool.submit(
-                observe, identity)
+                _measurement_context(observe), identity)
                        for identity in sorted(identities)}
             for identity, future in futures.items():
                 observed[identity] = future.result()
@@ -676,7 +758,7 @@ class NativeRoundBatch:
                 "selectedBootId": selected["bootId"], "selectedNetns": selected["netns"]}
 
     def _detached_control(self, action_name, record, jobs, snapshot, *, role, name, uid,
-                          epoch=0, recovery=False):
+                          epoch=0, recovery=False, _defer_postflight=False):
         """Execute one short detached control command with exact durable identity.
 
         Recovery never replays a start or release, even when a previous receipt
@@ -684,6 +766,8 @@ class NativeRoundBatch:
         """
         if recovery and action_name in {"start", "release"}:
             raise RoundRuntimeBlocked("Detached start or release cannot be replayed during recovery")
+        if _defer_postflight and (action_name != 'start' or role != 'server' or recovery):
+            raise RoundRuntimeBlocked('Only live receiver start may defer postflight')
         if action_name not in {"capability", "start", "status", "release", "collect", "cancel"}:
             raise RoundRuntimeBlocked("Invalid detached control action")
         if (action_name == "release") != (type(epoch) is int and epoch > 0):
@@ -703,6 +787,8 @@ class NativeRoundBatch:
         if selected["pod"] != name:
             raise RoundRuntimeBlocked("Detached command Pod name changed")
         command = detached_worker_command(action_name, reservation, epoch=epoch)
+        def control_span(part):
+            return span('transport.'+part, action=action_name, role=role, shardIndex=record['shardIndex'])
         def blocked(substage, exc):
             failure = RoundRuntimeBlocked("Detached control command failed")
             failure.code = "batch.detached_control_failed"
@@ -714,7 +800,8 @@ class NativeRoundBatch:
             }
             return failure
         try:
-            before = self._pod(name, uid, jobs)
+            with control_span('pod_preflight'):
+                before = self._pod(name, uid, jobs)
         except (RoundRuntimeBlocked, PolicyBlocked, LocalKubernetesError,
                 subprocess.TimeoutExpired) as exc:
             if recovery and action_name == "cancel":
@@ -746,24 +833,25 @@ class NativeRoundBatch:
                    if action_name == "collect" else 1024)
         exec_started = time.monotonic()
         try:
-            if self.manager_transport is not None:
-                raw = self.manager_transport.execute(action_name, before, reservation=reservation,
-                    epoch=epoch, timeout=timeout, maximum=maximum)
-            elif self.detached_read_transport is not None and action_name in {"capability", "status"}:
-                raw = self.detached_read_transport.execute(
-                    action_name, selected["containerID"], command, reservation=reservation,
-                    timeout=timeout, maximum=1024)
-            elif action_name == "release" and self.detached_release_transport is not None:
-                raw = self.detached_release_transport.execute(
-                    action_name, selected["containerID"], command, reservation=reservation,
-                    epoch=epoch, timeout=timeout, maximum=1024)
-            elif action_name in {"collect", "cancel"} and self.detached_postflight_transport is not None:
-                raw = self.detached_postflight_transport.execute(
-                    action_name, selected["containerID"], command, reservation=reservation,
-                    timeout=timeout, maximum=maximum)
-            else:
-                raw = self.resources.traffic._run(
-                    ["exec", name, "-c", "traffic", "--", *command], timeout=timeout)
+            with control_span('request'):
+                if self.manager_transport is not None:
+                    raw = self.manager_transport.execute(action_name, before, reservation=reservation,
+                        epoch=epoch, timeout=timeout, maximum=maximum)
+                elif self.detached_read_transport is not None and action_name in {"capability", "status"}:
+                    raw = self.detached_read_transport.execute(
+                        action_name, selected["containerID"], command, reservation=reservation,
+                        timeout=timeout, maximum=1024)
+                elif action_name == "release" and self.detached_release_transport is not None:
+                    raw = self.detached_release_transport.execute(
+                        action_name, selected["containerID"], command, reservation=reservation,
+                        epoch=epoch, timeout=timeout, maximum=1024)
+                elif action_name in {"collect", "cancel"} and self.detached_postflight_transport is not None:
+                    raw = self.detached_postflight_transport.execute(
+                        action_name, selected["containerID"], command, reservation=reservation,
+                        timeout=timeout, maximum=maximum)
+                else:
+                    raw = self.resources.traffic._run(
+                        ["exec", name, "-c", "traffic", "--", *command], timeout=timeout)
         except (PolicyBlocked, TimeoutError, LocalKubernetesError, subprocess.CalledProcessError,
                 subprocess.TimeoutExpired) as exc:
             logger.warning('Detached control failed action=%s role=%s errorType=%s '
@@ -773,21 +861,36 @@ class NativeRoundBatch:
             raise blocked("exec", exc) from exc
         if len(raw.encode()) > maximum:
             raise RoundRuntimeBlocked("Detached control response is oversized")
-        try:
-            after = self._pod(name, uid, jobs)
-        except (PolicyBlocked, LocalKubernetesError, subprocess.TimeoutExpired) as exc:
-            raise blocked("postflight_pod", exc) from exc
-        owned = (self._detached_recovery_owned(record, snapshot) if recovery
-                 else self._owned(snapshot))
-        if (self._traffic_epoch(after) != (selected["containerID"], selected["restartCount"])
-                or not owned):
-            raise RoundRuntimeBlocked("Detached command postflight identity changed")
-        result = parse_detached_response(action_name, raw, token=record["token"], epoch=epoch)
-        if action_name == "capability":
-            encoded = json.dumps(reservation, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-            if result["stateDigest"] != hashlib.sha256(encoded).hexdigest():
-                raise RoundRuntimeBlocked("Detached capability tuning digest changed")
-        return result
+        finished = False
+        def finish():
+            nonlocal finished
+            if finished:
+                raise RoundRuntimeBlocked('Detached postflight cannot be consumed twice')
+            finished = True
+            try:
+                with control_span('pod_postflight'):
+                    after = self._pod(name, uid, jobs)
+            except (PolicyBlocked, LocalKubernetesError, subprocess.TimeoutExpired) as exc:
+                raise blocked("postflight_pod", exc) from exc
+            with control_span('ownership'):
+                source = _ownership_timing_source.set(dict(action=action_name, role=role,
+                    shardIndex=record['shardIndex']))
+                try:
+                    owned = (self._detached_recovery_owned(record, snapshot) if recovery
+                             else self._owned(snapshot))
+                finally:
+                    _ownership_timing_source.reset(source)
+            if (self._traffic_epoch(after) != (selected["containerID"], selected["restartCount"])
+                    or not owned):
+                raise RoundRuntimeBlocked("Detached command postflight identity changed")
+            with control_span('parse'):
+                result = parse_detached_response(action_name, raw, token=record["token"], epoch=epoch)
+            if action_name == "capability":
+                encoded = json.dumps(reservation, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+                if result["stateDigest"] != hashlib.sha256(encoded).hexdigest():
+                    raise RoundRuntimeBlocked("Detached capability tuning digest changed")
+            return result
+        return finish if _defer_postflight else finish()
 
     def _transport(self, jobs, snapshot, cancelled=lambda: False, *, shard=False):
         max_timeout = 52 if shard else 38
@@ -883,10 +986,12 @@ class NativeRoundBatch:
 
     def _native_guard_scope(self, snapshot):
         """Return the exact live round/generation/stage scope, or fail closed."""
-        current = self.ledger.batch_control()
-        generation = self.resources.current_generation()
+        with _ownership_span('control_read'):
+            current = self.ledger.ownership_control()
+        with _ownership_span('generation_read'):
+            generation = self.resources.current_generation()
         stage = snapshot.get("stage")
-        if (not self._owned(snapshot) or not isinstance(stage, str)
+        if (not self._ownership_matches(snapshot, current, generation) or not isinstance(stage, str)
                 or current.get("roundId") != snapshot.get("roundId")
                 or current.get("generation") != snapshot.get("generation")
                 or current.get("stage") != stage or generation is None
@@ -894,14 +999,15 @@ class NativeRoundBatch:
             return None
         return (snapshot.get("roundId"), snapshot.get("generation"), stage)
 
-    def _native_guard_observation(self, key, generation, snapshot):
+    def _native_guard_observation(self, key, generation, snapshot, *, refresh=False):
         """Singleflight one immutable native observation for a very short scope."""
         with self._native_guard_lock:
             now = time.monotonic()
             cached = self._native_guard_cache
-            if (cached is not None and cached[0] == key
+            if (not refresh and cached is not None and cached[0] == key
                     and 0 <= now - cached[1] <= self._NATIVE_GUARD_TTL_SECONDS):
-                return deepcopy(cached[2])
+                with span('native_guard.cache_copy', cacheMode='hit'):
+                    return deepcopy(cached[2])
             event = self._native_guard_inflight.get(key)
             leader = event is None
             if leader:
@@ -910,28 +1016,40 @@ class NativeRoundBatch:
                 # An expired success must never survive a newer failed read.
                 self._native_guard_cache = None
         if not leader:
-            event.wait()
+            with span('native_guard.singleflight_wait'):
+                event.wait()
             with self._native_guard_lock:
                 cached = self._native_guard_cache
                 if cached is None or cached[0] != key:
                     return None
-                return deepcopy(cached[2])
+                with span('native_guard.cache_copy', cacheMode='joined'):
+                    return deepcopy(cached[2])
 
         status = None
         try:
-            evidence = deepcopy(self.resources.controller.adapter.observe(generation["generation"]))
-            candidate = EvidenceVerifier(stable_seconds=0).evaluate(generation, evidence)
+            with span('native_guard.capture'):
+                observed = self.resources.controller.adapter.observe(generation["generation"])
+            with span('native_guard.evidence_copy'):
+                evidence = deepcopy(observed)
+            del observed  # Restore the original temporary capture's lifetime.
+            with span('native_guard.evaluate'):
+                candidate = EvidenceVerifier(stable_seconds=0).evaluate(generation, evidence)
             if self._native_guard_scope(snapshot) == key:
-                status = deepcopy(candidate)
+                with span('native_guard.candidate_copy'):
+                    status = deepcopy(candidate)
         except Exception:
             # Unavailable or malformed native evidence remains a closed guard.
             status = None
         finally:
             with self._native_guard_lock:
-                self._native_guard_cache = (key, time.monotonic(), deepcopy(status))
+                cached_at = time.monotonic()
+                with span('native_guard.cache_store_copy'):
+                    cached_status = deepcopy(status)
+                self._native_guard_cache = (key, cached_at, cached_status)
                 self._native_guard_inflight.pop(key, None)
                 event.set()
-        return deepcopy(status)
+        with span('native_guard.return_copy'):
+            return deepcopy(status)
 
     def _native_guard(self, jobs, snapshot, *, shard=False):
         if not self._jobs_owned(jobs, snapshot, shard=shard):
@@ -943,23 +1061,77 @@ class NativeRoundBatch:
         if generation is None or generation.get("generation") != key[1]:
             return False
         status = self._native_guard_observation(key, generation, snapshot)
-        if status is None or self._native_guard_scope(snapshot) != key:
+        with span('native_guard.identity_check'):
+            return self._guard_from_observation(jobs, snapshot, key, status, shard=shard)
+
+    def _guard_from_observation(self, jobs, snapshot, key, status, *, shard, diagnostic=None):
+        """Validate an immutable source without changing its original freshness."""
+        def decline(code, **details):
+            if diagnostic is not None:
+                diagnostic.update(failedConjuncts=[code], **details)
             return False
-        if status.get("status") != "established" or not fresh(status.get("observedAt")):
-            return False
+        if self._native_guard_scope(snapshot) != key:
+            return decline('ownership')
+        if status is None:
+            return decline('observation_unavailable')
+        if status.get('status') != 'established':
+            return decline('status', status=status.get('status'), **status_error_diagnostic(status.get('errors')))
+        if not fresh(status.get('observedAt')):
+            return decline('freshness', observedAt=status.get('observedAt'), observerNow=time.time(), freshnessMaxSeconds=15)
         try:
             selected = self._selected_rows(snapshot, status["perUe"])
         except RoundRuntimeBlocked:
-            return False
+            return decline('lease_identity')
         rows = {r["supi"]: r for r in selected}
         if not ({j.supi for j in jobs} <= set(rows) if shard else set(rows) == {j.supi for j in jobs}):
-            return False
+            return decline('cohort_membership', observedCount=len(rows), expectedCount=len({j.supi for j in jobs}))
         for job in jobs:
+            if job.route_binding_id:
+                try:
+                    route = self.resources.service_route(snapshot, rows[job.supi])
+                    if (route['binding_id'], route['version'], route['path_revision'], route['application_pod_uid'], route['address'], route['receiver_peer']) != (
+                            job.route_binding_id, job.route_version, job.route_path_revision, job.receiver_uid, job.endpoint, job.receiver_peer):
+                        return decline('native_service_route')
+                except Exception:
+                    return decline('native_service_route')
             expected = (job.supi, job.generation, job.ue_ip, job.session_id, job.ue_uid, job.tun,
                         job.upf_name, job.sm_context_ref, job.pfcp_seid, job.dnn, job.sst, job.sd, job.upf_epoch)
             if tuple(rows[job.supi].get(k) for k in IDENTITY_FIELDS) != expected:
-                return False
-        return self._native_guard_scope(snapshot) == key and self._jobs_owned(jobs, snapshot, shard=shard)
+                return decline('native_identity', fields=[k for k,v in zip(IDENTITY_FIELDS,expected) if rows[job.supi].get(k)!=v])
+        if (self._native_guard_scope(snapshot) != key
+                or not self._job_cohort_matches(jobs, snapshot, shard=shard)):
+            return decline('ownership')
+        return True
+
+    def _prepare_detached_native_preflight(self, jobs, snapshot):
+        key = self._native_guard_scope(snapshot)
+        generation = self.resources.current_generation()
+        if key is None or generation is None or generation.get('generation') != key[1]:
+            raise RoundRuntimeBlocked('Detached cohort native scope changed')
+        for attempt in range(2):
+            diagnostic = {'phase':'cohort_preflight','attempt':attempt+1,'expectedGeneration':key[1]}
+            status = self._native_guard_observation(key, generation, snapshot, refresh=attempt>0)
+            if self._guard_from_observation(jobs, snapshot, key, status, shard=False, diagnostic=diagnostic):
+                break
+            retryable = diagnostic['failedConjuncts'][0] in {'observation_unavailable','status','freshness'}
+            logger.warning('Detached cohort native preflight rejected generation=%s attempt=%s diagnostic=%s',
+                           key[1], attempt+1, json.dumps(diagnostic, sort_keys=True))
+            if attempt or not retryable or self._native_guard_scope(snapshot) != key:
+                raise NativeBatchSnapshotBlocked(diagnostic)
+        else:
+            raise NativeBatchSnapshotBlocked(diagnostic)
+        def check_shard(selected):
+            details={'phase':'shard_preflight','expectedGeneration':key[1]}
+            started=time.monotonic()
+            accepted=self._guard_from_observation(selected, snapshot, key, status, shard=True, diagnostic=details)
+            if not accepted:
+                details.update(elapsedSeconds=round(time.monotonic()-started,6),
+                               observedAt=status.get('observedAt') if isinstance(status,dict) else None,
+                               observerNow=time.time())
+                logger.warning('Detached shard native preflight rejected generation=%s diagnostic=%s',
+                               key[1],json.dumps(details,sort_keys=True))
+            return accepted
+        return check_shard
 
     def _require_snapshot(self, snapshot, status):
         owned = self._owned(snapshot)
@@ -983,6 +1155,7 @@ class NativeRoundBatch:
             except (TypeError, ValueError):
                 age = None
             raise NativeBatchSnapshotBlocked({
+                "reason": "snapshot_rejected",
                 "failedConjuncts": failed,
                 "owned": owned,
                 "expectedGeneration": snapshot["generation"],
@@ -1004,22 +1177,39 @@ class NativeRoundBatch:
         generation = self.resources.current_generation()
         if generation is None or generation.get("generation") != snapshot.get("generation"):
             raise RoundRuntimeBlocked("Batch generation changed before native observation")
+        acquisition_phase = 'observe'
         try:
-            evidence = deepcopy(self.resources.controller.adapter.observe(generation["generation"]))
+            with span('bindings.observe'):
+                observed = self.resources.controller.adapter.observe(generation["generation"])
+                if not isinstance(observed, dict):
+                    raise ValueError('Native snapshot is not an object')
+            acquisition_phase = 'evidence_copy'
+            with span('bindings.evidence_copy'):
+                evidence = deepcopy(observed)
+            del observed
         except Exception as exc:
-            status = blank_status(generation["generation"], generation["desired"])
-            status.update(status="verification_unavailable", errors=[
-                "Native evidence unavailable: phase=native_sources; errorType=" + type(exc).__name__])
-            self._require_snapshot(snapshot, status)
-            raise  # Defensive: unavailable evidence must never be accepted.
-        status = EvidenceVerifier(stable_seconds=0).evaluate(generation, evidence)
+            error_type = type(exc).__name__
+            if error_type not in {'EvidenceUnavailable', 'TimeoutError', 'TimeoutExpired', 'OSError',
+                                  'ValueError', 'TypeError', 'KeyError', 'AttributeError', 'RuntimeError',
+                                  'JSONDecodeError', 'ConnectionError', 'RemoteDisconnected', 'HTTPError', 'URLError'}:
+                error_type = 'UnexpectedError'
+            owned = self._owned(snapshot)
+            # No snapshot exists to age or evaluate. In particular a missing
+            # observedAt must not turn an acquisition error into a stale claim.
+            raise NativeBatchSnapshotBlocked(dict(reason='acquisition_failed',
+                failureCode='native_snapshot.acquisition_failed', acquisitionPhase=acquisition_phase,
+                errorType=error_type, failedConjuncts=['acquisition'] + ([] if owned else ['ownership']),
+                owned=owned, expectedGeneration=snapshot['generation'])) from None
+        with span('bindings.evaluate_before_pods'):
+            status = EvidenceVerifier(stable_seconds=0).evaluate(generation, evidence)
         self._require_snapshot(snapshot, status)
-        pods = self.resources._pods()  # Pod GET only; no pre-intent worker exec.
+        with span('bindings.pods'):
+            pods = self.resources._pods()  # Pod GET only; no pre-intent worker exec.
         # Re-evaluate the same immutable source snapshot after Pod I/O. Its
         # oldest individual source can expire even when observedAt is fresh.
-        status = EvidenceVerifier(stable_seconds=0).evaluate(generation, evidence)
+        with span('bindings.evaluate_after_pods'):
+            status = EvidenceVerifier(stable_seconds=0).evaluate(generation, evidence)
         self._require_snapshot(snapshot, status)
-        receivers = native_receiver_pods(pods, self.resources.controller.driver.namespace)
         selected = self._selected_rows(snapshot, status.get("perUe", []))
         rows = {r["supi"]: r for r in selected}
         if len(rows) != len(selected) or set(rows) != {r["supi"] for r in snapshot["perUe"]}:
@@ -1036,10 +1226,12 @@ class NativeRoundBatch:
             ue = [p for p in pods if p.get("metadata", {}).get("uid") == owner["podUid"]]
             if len(ue) != 1:
                 raise RoundRuntimeBlocked("Unique batch UE Pod required")
-            receiver = receivers[owner["slice"]]["metadata"]
+            receiver_pod, endpoint, route = self.resources.service_receiver(snapshot, owner, pods)
+            receiver = receiver_pod["metadata"]
             bindings.append({**{k: row.get(k) for k in IDENTITY_FIELDS if k != "interface"},
                              "slice": owner["slice"], "tun": row["interface"], "pod": ue[0]["metadata"]["name"],
-                             "receiverPod": receiver["name"], "receiverUid": receiver["uid"]})
+                             "receiverPod": receiver["name"], "receiverUid": receiver["uid"],
+                              **({"serviceRoute": route} if route else {})})
         self._require_snapshot(snapshot, status)
         return bindings
 
@@ -1081,29 +1273,34 @@ class NativeRoundBatch:
                 return self._detached_control("capability", record, jobs, snapshot,
                     role=role["role"], name=role["pod"], uid=role["podUid"])
             with ThreadPoolExecutor(max_workers=4) as pool:
-                list(pool.map(probe, probes))
+                list(pool.map(_measurement_context(probe), probes))
 
+    @timed('batch.total')
     def _sample_shards(self, snapshot, reserve_shard, cancelled):
-        bindings = sorted(self._bindings(snapshot), key=lambda row: row['supi'])
-        if len(bindings) < 50:
-            raise RoundRuntimeBlocked('Sharded path requires at least 50 UEs')
-        workload = plan_for_stage(snapshot)
-        rates = applied_rates(workload)
-        budget = workload['appliedUplinkKbps']
-        shards = build_shards(bindings, round_id=snapshot['roundId'], generation=snapshot['generation'],
-                              aggregate_kbps=budget, offered_by_supi=rates)
+        with span('batch.plan'):
+            bindings = sorted(self._bindings(snapshot), key=lambda row: row['supi'])
+            if len(bindings) < getattr(self, 'minimum_shard_population', 50):
+                raise RoundRuntimeBlocked('Sharded population is below the trusted provider minimum')
+            workload = plan_for_stage(snapshot, current_only=True)
+            rates = applied_rates(workload)
+            budget = max(workload['appliedUplinkKbps'], workload['appliedDownlinkKbps'])
+            shards = build_shards(bindings, round_id=snapshot['roundId'], generation=snapshot['generation'],
+                                  aggregate_kbps=budget, offered_by_supi=rates,
+                                  minimum_shards=getattr(self, 'minimum_shards', 1), **protocol_options(workload))
         intents = []
         identity_observations = _DetachedIdentityObservations(self, snapshot, cancelled) if self.detached else None
         reservations = [None] * len(shards)
+        native_preflight = None
         if self.detached:
             # Observe each container once before starting any admission clock.
             # Later shard reads still check its current Pod/container epoch.
             identities = ({("server", job.receiver_pod, job.receiver_uid) for jobs in shards for job in jobs} |
                           {("client", job.ue_pod, job.ue_uid) for jobs in shards for job in jobs})
             all_jobs = [job for jobs in shards for job in jobs]
-            with ThreadPoolExecutor(max_workers=min(4, len(identities))) as pool:
-                list(pool.map(lambda identity: identity_observations.observe(
-                    identity, all_jobs, snapshot, -1), sorted(identities)))
+            with span('prepare.identities'):
+                with ThreadPoolExecutor(max_workers=min(4, len(identities))) as pool:
+                    list(pool.map(_measurement_context(lambda identity: identity_observations.observe(
+                        identity, all_jobs, snapshot, -1)), sorted(identities)))
             # Serial role observations previously consumed early shards' fixed
             # child deadlines while constructing later shards. Prepare the
             # independent intents together; journal all of them before starts.
@@ -1112,8 +1309,40 @@ class NativeRoundBatch:
                 return self._build_detached_reservation(
                     shards[index], snapshot, token=tokens[index], shard_index=index,
                     shard_count=len(shards), identity_observations=identity_observations)
-            with ThreadPoolExecutor(max_workers=min(4, len(shards))) as pool:
-                reservations = list(pool.map(prepare, range(len(shards))))
+            with span('prepare.reservations'):
+                with ThreadPoolExecutor(max_workers=min(4, len(shards))) as pool:
+                    reservations = list(pool.map(_measurement_context(prepare), range(len(shards))))
+            # Capability reads create no worker or dispatch authority. Finish
+            # them before reserving a worker's fixed lifetime, then re-observe
+            # the same role epochs and commit newly timed immutable intents.
+            probe_reservations = reservations
+            with span('prepare.capabilities'):
+                self._preflight_detached_tuning([
+                    ({'executionMode': 'detached-shard-v1', 'token': tokens[index],
+                      'shardIndex': index, 'shardCount': len(shards),
+                      'detachedReservation': reservation}, shards[index])
+                    for index, reservation in enumerate(probe_reservations)], snapshot, cancelled)
+            with span('prepare.refence'):
+                with ThreadPoolExecutor(max_workers=min(4, len(shards))) as pool:
+                    reservations = list(pool.map(_measurement_context(prepare), range(len(shards))))
+                clock_fields = {'createdMonotonic', 'admissionDeadline', 'clientChildDeadline',
+                                'serverChildDeadline', 'transportDeadline'}
+                for probed, reserved in zip(probe_reservations, reservations):
+                    if ({k: v for k, v in probed.items() if k not in clock_fields}
+                            != {k: v for k, v in reserved.items() if k not in clock_fields}):
+                        raise RoundRuntimeBlocked('Detached capability scope changed before reservation')
+            with span('prepare.native_preflight'):
+                native_preflight = self._prepare_detached_native_preflight(all_jobs, snapshot)
+            # No worker exists yet. Every role and capability has been checked;
+            # assign a common immutable origin only after all preparation drains.
+            origin = detached_boottime()
+            for reservation in reservations:
+                reservation.update(createdMonotonic=origin,
+                    admissionDeadline=origin+DETACHED_ADMISSION_SECONDS,
+                    clientChildDeadline=origin+DETACHED_CLIENT_CHILD_SECONDS,
+                    serverChildDeadline=origin+DETACHED_SERVER_CHILD_SECONDS,
+                    transportDeadline=origin+DETACHED_TRANSPORT_SECONDS)
+        requests = []
         for index, jobs in enumerate(shards):
             # Shards are deliberately striped across immutable UE Pod owners;
             # reconstruct the reserved rows from their exact compiled SUPIs.
@@ -1128,20 +1357,28 @@ class NativeRoundBatch:
                                   shard_count=len(shards))
             if detached_reservation is not None:
                 reserve_kwargs["detached_reservation"] = detached_reservation
-            if cancelled() or reserve_shard(token, deepcopy(rows), [asdict(j) for j in jobs],
-                                            shard_rates, sum(shard_rates.values()),
-                                            **reserve_kwargs) is not True:
-                raise RoundRuntimeBlocked('Shard intent reservation failed')
-            action_rows = [a for a in self.ledger.batch_control()['actions']
-                           if a.get('kind') == 'traffic_window' and a.get('token') == token]
-            if len(action_rows) != 1 or action_rows[0].get('jobs') != [asdict(j) for j in jobs]:
-                raise RoundRuntimeBlocked('Shard intent was not durably recorded')
-            intents.append((token, action_rows[0]['id'], rows, shard_rates, action_rows[0]))
-        # Preflight every exact role across every shard before ANY remote start.
-        # A missing binary feature must not leave other shards sending traffic.
-        self._preflight_detached_tuning(
-            [(record, shards[index]) for index, (_, _, _, _, record) in enumerate(intents)],
-            snapshot, cancelled)
+            requests.append(dict(token=token, bindings=deepcopy(rows), jobs=[asdict(j) for j in jobs],
+                                 rates=shard_rates, budget=rate_budget(shard_rates), **reserve_kwargs))
+        with span('batch.reserve_and_verify'):
+            reserve_many = getattr(reserve_shard, 'reserve_many', None)
+            if cancelled():
+                raise RoundRuntimeBlocked('Shard intent reservation cancelled')
+            if callable(reserve_many):
+                if reserve_many(requests) is not True:
+                    raise RoundRuntimeBlocked('Shard cohort reservation failed')
+            else:
+                for request in requests:
+                    if cancelled() or reserve_shard(request['token'], request['bindings'], request['jobs'],
+                            request['rates'], request['budget'], **{k:v for k,v in request.items()
+                            if k not in {'token','bindings','jobs','rates','budget'}}) is not True:
+                        raise RoundRuntimeBlocked('Shard intent reservation failed')
+            committed = self.ledger.batch_control()['actions']
+            for index, (jobs, request) in enumerate(zip(shards, requests)):
+                token, rows, shard_rates = request['token'], request['bindings'], request['rates']
+                action_rows = [a for a in committed if a.get('kind') == 'traffic_window' and a.get('token') == token]
+                if len(action_rows) != 1 or action_rows[0].get('jobs') != [asdict(j) for j in jobs]:
+                    raise RoundRuntimeBlocked('Shard intent reservation failed')
+                intents.append((token, action_rows[0]['id'], rows, shard_rates, action_rows[0]))
         release_barrier = BatchReleaseBarrier(
             len(shards), cancelled=cancelled,
             monotonic=detached_boottime if self.detached else time.monotonic)
@@ -1149,7 +1386,14 @@ class NativeRoundBatch:
             job.receiver_uid for jobs in shards for job in jobs) if self.detached else None
         startup_aborted = Event()
         failure_lock, first_failure = Lock(), []
+        timing = MeasurementTiming.current()
         def run(index):
+            # ThreadPoolExecutor does not propagate ContextVar state.
+            if timing is not None:
+                with timing.bind(), timing.span('shard.total', shardIndex=index):
+                    return run_shard(index)
+            return run_shard(index)
+        def run_shard(index):
             jobs = shards[index]
             token, _, rows, shard_rates, record = intents[index]
             try:
@@ -1157,7 +1401,8 @@ class NativeRoundBatch:
                     return self._run_detached_shard(
                         record, jobs, snapshot, cancelled, release_barrier.schedule,
                         startup_slots=startup_slots,
-                        startup_cancelled=lambda: cancelled() or startup_aborted.is_set())
+                        startup_cancelled=lambda: cancelled() or startup_aborted.is_set(),
+                        native_preflight=native_preflight)
                 batch = BatchTraffic(
                     execute=self._transport(jobs, snapshot, cancelled, shard=True),
                     fence=lambda: self._owned(snapshot),
@@ -1168,8 +1413,8 @@ class NativeRoundBatch:
                     release_barrier=release_barrier.schedule)
                 return batch.sample(rows, token=token,
                                     reserve=lambda actual, observed: actual == token and observed == jobs,
-                                    aggregate_kbps=sum(shard_rates.values()), offered_by_supi=shard_rates,
-                                    profile=SHARD_PROFILE, shard_index=index)
+                                    aggregate_kbps=rate_budget(shard_rates), offered_by_supi=shard_rates,
+                                    profile=SHARD_PROFILE, shard_index=index, **protocol_options(workload))
             except BaseException as exc:
                 # Save the cause before waking peers: their barrier/queue
                 # cancellation failures must not mask it by submission order.
@@ -1179,15 +1424,16 @@ class NativeRoundBatch:
                 startup_aborted.set()
                 release_barrier.abort()
                 raise
-        with ThreadPoolExecutor(max_workers=len(shards)) as pool:
-            futures = [pool.submit(run, index) for index in range(len(shards))]
-            results, errors = [], []
-            for future in futures:
-                try:
-                    results.append(future.result())
-                except Exception as exc:
-                    results.append(None)
-                    errors.append(exc)
+        with span('batch.workers_drain'):
+            with ThreadPoolExecutor(max_workers=len(shards)) as pool:
+                futures = [pool.submit(run, index) for index in range(len(shards))]
+                results, errors = [], []
+                for future in futures:
+                    try:
+                        results.append(future.result())
+                    except Exception as exc:
+                        results.append(None)
+                        errors.append(exc)
         if errors:
             raise first_failure[0]  # All submitted workers have drained.
         receipts = [dict(roundId=snapshot['roundId'], generation=snapshot['generation'],
@@ -1200,21 +1446,28 @@ class NativeRoundBatch:
                     record['detachedReservation'], shards[index], round_id=snapshot['roundId'],
                     generation=snapshot['generation'], shard_index=index, shard_count=len(shards),
                     token=record['token'])
-        aggregate = aggregate_shards(shards, receipts, round_id=snapshot['roundId'],
-                                     generation=snapshot['generation'], now=time.time(),
-                                     execution_mode='detached-shard-v1' if self.detached else 'attached',
-                                     observer_boottime=detached_boottime() if self.detached else None)
-        owners = {row['supi']: row for row in snapshot['perUe']}
-        reports = []
-        for sample in aggregate['samples']:
-            job = sample['job']
-            receiver = receiver_summary(sample['server'] if job.direction == 'ul' else sample['client'])
-            reports.append({**{key: value for key, value in sample.items() if key != 'job'},
-                'binding': {**owners[job.supi], 'ip': job.ue_ip, 'generation': job.generation},
-                'direction': job.direction, 'receiverPodUid': job.receiver_uid,
-                'endpoint': job.endpoint, 'port': job.port, 'durationSeconds': job.duration,
-                'offeredTargetMbps': job.offered_kbps / 1000, 'receivedBytes': receiver['bytes'],
-                'source': 'native-iperf3-receiver'})
+        with span('batch.aggregate'):
+            aggregate = aggregate_shards(shards, receipts, round_id=snapshot['roundId'],
+                                         generation=snapshot['generation'], now=time.time(),
+                                         execution_mode='detached-shard-v1' if self.detached else 'attached',
+                                         observer_boottime=detached_boottime() if self.detached else None)
+        with span('batch.reports'):
+            owners = {row['supi']: row for row in snapshot['perUe']}
+            reports = []
+            for sample in aggregate['samples']:
+                job = sample['job']
+                receiver = receiver_summary(sample['server'] if job.direction == 'ul' else sample['client'])
+                reports.append({**{key: value for key, value in sample.items() if key != 'job'},
+                    'binding': {**owners[job.supi], 'ip': job.ue_ip, 'generation': job.generation},
+                    'direction': job.direction, 'receiverPodUid': job.receiver_uid,
+                    'endpoint': job.endpoint, 'port': job.port, 'durationSeconds': job.duration,
+                    'offeredTargetMbps': job.offered_kbps / 1000, 'receivedBytes': receiver['bytes'],
+                    'source': 'native-iperf3-receiver'})
+            if workload.get('serviceContractRevision'):
+                from backend.onprem.evidence.sla import native_intervals
+                for report in reports:
+                    report['slaIntervals'] = native_intervals(report['client'], report['server'], report['direction'],
+                        started_at=report['effectiveStartedAt'], finished_at=report['effectiveFinishedAt'])
         return {'shardActionIds': [item[1] for item in intents],
                 'shardReceipts': [{'actionId': intents[i][1], 'token': intents[i][0],
                                    'shardIndex': i, 'cleanupVerified': results[i]['cleanupVerified']}
@@ -1226,7 +1479,7 @@ class NativeRoundBatch:
                 'workload': workload, 'cleanupVerified': True}
 
     def _run_detached_shard(self, record, jobs, snapshot, cancelled, release_schedule=None,
-                            *, startup_slots=None, startup_cancelled=None):
+                            *, startup_slots=None, startup_cancelled=None, native_preflight=None):
         """Run one opt-in shard through bounded, short detached control execs."""
         roles = [(row["role"], row["pod"], row["podUid"])
                  for row in record["detachedReservation"]["roles"]]
@@ -1239,23 +1492,40 @@ class NativeRoundBatch:
             startup_slots = _ReceiverStartupSlots(uid for role, _, uid in roles if role == "server")
         preparation_started = time.monotonic()
         preparation_marks, preparation_controls, timing_lock = {}, [], Lock()
+        timeline = PhaseTimeline(record['shardIndex'])
+        timeline.advance('shard.native_preflight')
         def control(action_name, identity, *, epoch=0):
             role, name, uid = identity
+            requested_counter, requested_phase = time.perf_counter(), phase
             requested_at, dispatched_at, accepted = time.monotonic(), None, False
             def dispatch():
                 nonlocal dispatched_at, accepted
                 dispatched_at = time.monotonic()
                 result = self._detached_control(action_name, record, jobs, snapshot,
-                                                role=role, name=name, uid=uid, epoch=epoch)
+                                                role=role, name=name, uid=uid, epoch=epoch,
+                                                _defer_postflight=action_name == 'start' and role == 'server')
+                accepted = not callable(result)
+                return result
+            def finish(completion):
+                nonlocal accepted
+                result = completion()
                 accepted = True
                 return result
             try:
                 if action_name == "start" and role == "server":
                     return startup_slots.run(
                         uid, record["detachedReservation"], cancelled=startup_cancelled or cancelled,
-                        owned=lambda: self._owned(snapshot), dispatch=dispatch)
+                        owned=lambda: self._owned(snapshot), dispatch=dispatch,
+                        finish=finish)
                 return dispatch()
             finally:
+                if timeline.recorder is not None:
+                    finished = time.monotonic()
+                    timeline.recorder.record('control.'+action_name, requested_counter,
+                        status='ok' if accepted else 'error', shardIndex=record['shardIndex'],
+                        role=role, phaseAtRequest=requested_phase, dispatched=dispatched_at is not None,
+                        queueMs=((dispatched_at if dispatched_at is not None else finished)-requested_at)*1000,
+                        dispatchMs=(finished-dispatched_at)*1000 if dispatched_at is not None else 0.)
                 if action_name in {"collect", "cancel"}:
                     logger.warning('Detached postflight timing control generation=%s stage=%s shard=%s phase=%s action=%s role=%s '
                                 'elapsedSeconds=%.6f accepted=%s',
@@ -1271,8 +1541,13 @@ class NativeRoundBatch:
                             "dispatched": dispatched_at is not None, "accepted": accepted})
         def all_controls(action_name, *, epoch=0, identities=None):
             selected_roles = roles if identities is None else identities
+            def invoke(identity):
+                if timeline.recorder is not None:
+                    with timeline.recorder.bind():
+                        return control(action_name, identity, epoch=epoch)
+                return control(action_name, identity, epoch=epoch)
             with ThreadPoolExecutor(max_workers=min(4, len(selected_roles))) as pool:
-                futures = [pool.submit(control, action_name, identity, epoch=epoch) for identity in selected_roles]
+                futures = [pool.submit(invoke, identity) for identity in selected_roles]
                 return [future.result() for future in futures]
         diagnostic = self._diagnostic_reporter(snapshot, jobs)
         failure = self._failure_reporter(snapshot)
@@ -1287,12 +1562,47 @@ class NativeRoundBatch:
                 timing[name + "Min"] = min(observed) if observed else None
                 timing[name + "Max"] = max(observed) if observed else None
             checkpoint_started = time.monotonic()
+            checkpoint_counter = time.perf_counter()
             accepted = False
             try:
                 accepted = diagnostic(record["token"], checkpoint_phase, records, timing) is True
                 if not accepted:
                     raise RoundRuntimeBlocked("Detached diagnostic checkpoint failed")
+            except Exception as error:
+                code = getattr(error, 'sqlite_errorcode', None) if isinstance(error, sqlite3.Error) else None
+                name = getattr(error, 'sqlite_errorname', None) if isinstance(error, sqlite3.Error) else None
+                code = code if type(code) is int and 0 <= code <= 2**31 - 1 else None
+                if (type(name) is not str or not re.fullmatch(
+                        r'SQLITE_(?:BUSY|LOCKED|READONLY|FULL|IOERR|CANTOPEN|CORRUPT|NOTADB|'
+                        r'PROTOCOL|NOMEM|INTERRUPT|ERROR|INTERNAL|PERM|ABORT)(?:_[A-Z0-9]+)?', name)
+                        or code is None or getattr(sqlite3, name, None) != code):
+                    name = None
+                category = type(error).__name__
+                try:
+                    transaction_phase = getattr(error, 'onprem_transaction_phase', None)
+                    if (type(transaction_phase) is not str
+                            or transaction_phase not in {'configure', 'begin', 'body', 'commit'}):
+                        transaction_phase = 'unavailable'
+                    transaction_elapsed = getattr(error, 'onprem_transaction_elapsed_ms', None)
+                    if (type(transaction_elapsed) not in (int, float)
+                            or not 0 <= transaction_elapsed <= 86400000
+                            or not math.isfinite(transaction_elapsed)):
+                        transaction_elapsed = None
+                    logger.warning('Detached checkpoint failed generation=%s shard=%s phase=%s '
+                        'errorType=%s sqliteErrorCode=%s sqliteErrorName=%s '
+                        'transactionPhase=%s transactionElapsedMs=%s',
+                        snapshot.get('generation'), record.get('shardIndex'), checkpoint_phase,
+                        category if category in {'OperationalError', 'DatabaseError', 'IntegrityError',
+                            'ProgrammingError', 'RoundRuntimeBlocked', 'RoundConflict', 'ValueError'} else 'other',
+                        code, name, transaction_phase, transaction_elapsed)
+                except Exception:
+                    pass
+                raise
             finally:
+                if timeline.recorder is not None:
+                    timeline.recorder.record('checkpoint.persist', checkpoint_counter,
+                        status='ok' if accepted else 'error', shardIndex=record['shardIndex'],
+                        checkpointPhase=checkpoint_phase)
                 logger.warning('Detached postflight timing checkpoint generation=%s stage=%s shard=%s phase=%s '
                             'elapsedSeconds=%.6f accepted=%s',
                             snapshot.get("generation"), snapshot.get("stage"), record.get("shardIndex"), checkpoint_phase,
@@ -1304,9 +1614,11 @@ class NativeRoundBatch:
                 0., detached_boottime() - record["detachedReservation"]["createdMonotonic"])
             if (not self._owned(snapshot) or cancelled()
                     or record['detachedReservation']['clockBootId'] != detached_clock_boot_id()
-                    or self._native_guard(jobs, snapshot, shard=True) is not True):
+                    or (native_preflight(jobs) if native_preflight is not None else
+                        self._native_guard(jobs, snapshot, shard=True)) is not True):
                 raise RoundRuntimeBlocked("Detached native preflight changed")
             phase = "receiver_prepare"
+            timeline.advance('shard.start')
             preparation_marks["nativePreflightSeconds"] = time.monotonic() - preparation_started
             start_attempted = True
             started = all_controls("start")
@@ -1314,12 +1626,14 @@ class NativeRoundBatch:
             if any(row["bootId"] != selected["bootId"] or row["netns"] != selected["netns"]
                    for row, selected in zip(started, record["detachedReservation"]["roles"])):
                 raise RoundRuntimeBlocked("Detached start acknowledgement identity changed")
+            timeline.advance('shard.readiness')
             statuses = all_controls("status")
             preparation_marks["allStatusesAfterSeconds"] = time.monotonic() - preparation_started
             if any(row["state"] != ("LISTENING" if identity[0] == "server" else "ARMED")
                    or row["releaseEpoch"] is not None for identity, row in zip(roles, statuses)):
                 raise RoundRuntimeBlocked("Detached shard did not arm exactly once")
             phase = "client_measurement"
+            timeline.advance('shard.release_barrier')
             if release_schedule is None:
                 raise RoundRuntimeBlocked("Detached common release barrier is unavailable")
             mono_before = detached_boottime()
@@ -1335,10 +1649,12 @@ class NativeRoundBatch:
             if detached_boottime() >= release_deadline:
                 raise RoundRuntimeBlocked("Detached common release dispatch deadline expired")
             client_roles = [identity for identity in roles if identity[0] == "client"]
+            timeline.advance('shard.release_dispatch')
             released = all_controls("release", epoch=release_epoch, identities=client_roles)
             if any(row["releaseEpoch"] != release_epoch for row in released):
                 raise RoundRuntimeBlocked("Detached shard release epoch changed")
             deadline = record["detachedReservation"]["transportDeadline"]
+            timeline.advance('shard.wait_sealed')
             while True:
                 if cancelled() or detached_boottime() >= deadline:
                     raise RoundRuntimeBlocked("Detached shard completion deadline expired")
@@ -1349,7 +1665,9 @@ class NativeRoundBatch:
                 if states == {"SEALED"}:
                     break
                 time.sleep(.1)
+            timeline.advance('shard.collect')
             collected = all_controls("collect")
+            timeline.advance('shard.decode')
             by_key = {}
             for identity, receipt in zip(roles, collected):
                 role, _, uid = identity
@@ -1382,11 +1700,14 @@ class NativeRoundBatch:
             # ownership, native identity, durable raw receipts, closure, and the
             # existing final freshness check must still all succeed below.
             phase = "evidence_reduce"
+            timeline.advance('shard.reduce_acquired')
             reduce_evidence(jobs, records, now=time.time(), profile=SHARD_PROFILE,
                              maximum_age=SHARD_EVIDENCE_MAX_AGE_SECONDS, receiver_contract=receiver_contract,
                              observer_boottime=detached_boottime())
             phase = "native_postflight"
+            timeline.advance('shard.postflight_checkpoint')
             checkpoint(phase)
+            timeline.advance('shard.native_postflight')
             native_started = time.monotonic()
             native_accepted = False
             try:
@@ -1399,19 +1720,24 @@ class NativeRoundBatch:
                             snapshot.get("generation"), snapshot.get("stage"), record.get("shardIndex"),
                             time.monotonic() - native_started, native_accepted)
             phase = "evidence_reduce"
+            timeline.advance('shard.closure_checkpoint')
             checkpoint(phase)
+            timeline.advance('shard.cleanup')
             closures = all_controls("cancel")
             if len(closures) != len(roles) or any("closureDigest" not in row for row in closures):
                 raise RoundRuntimeBlocked("Detached shard closure is incomplete")
             start_attempted = False
             phase = "final_freshness"
+            timeline.advance('shard.freshness_checkpoint')
             checkpoint(phase)
+            timeline.advance('shard.final_freshness')
             reduce_evidence(jobs, records, now=time.time(), profile=SHARD_PROFILE,
                             maximum_age=SHARD_POST_CLEANUP_MAX_AGE_SECONDS, receiver_contract=receiver_contract,
                             observer_boottime=detached_boottime())
             return {"rawRecords": records, "cleanupVerified": True}
         except Exception as exc:
             primary_exc = exc
+            timeline.advance('shard.failure_diagnostics', status='error')
             logger.warning('Detached shard preparation failed roundId=%s generation=%s shard=%s phase=%s '
                            'errorType=%s elapsedSeconds=%.3f timing=%s controls=%s',
                            snapshot.get("roundId"), snapshot.get("generation"), record.get("shardIndex"), phase,
@@ -1441,6 +1767,7 @@ class NativeRoundBatch:
                 exc.diagnostic_persistence_failed = True
             raise
         finally:
+            timeline.advance('shard.emergency_cleanup')
             if start_attempted:
                 try:
                     closures = all_controls("cancel")
@@ -1455,6 +1782,7 @@ class NativeRoundBatch:
                         failure(record["token"], "cleanup", "batch.cleanup_unverified", secondary)
                     except Exception:
                         primary_exc.diagnostic_persistence_failed = True
+            timeline.close('error' if primary_exc is not None else 'ok')
 
     def _diagnostic_reporter(self, snapshot, jobs):
         """Persist bounded unvalidated worker receipts, never promote evidence."""
@@ -1504,118 +1832,23 @@ class NativeRoundBatch:
 
     def _failure_reporter(self, snapshot):
         def persist(token, phase, code, exits):
-            phases = {"native_preflight", "receiver_prepare", "client_measurement", "native_postflight",
-                      "evidence_reduce", "cleanup", "final_freshness"}
-            if phase not in phases or code not in BATCH_ERROR_CODES or not isinstance(exits, list) or len(exits) > 100:
+            try:
+                scope = self.ledger.batch_failure_scope(snapshot['roundId'], snapshot['generation'], token)
+                self.ledger.record_batch_failure(snapshot['roundId'], snapshot['generation'], token,
+                    scope, phase, code, exits)
+                return True
+            except (RoundConflict, ValueError):
                 return False
-            for _ in range(3):
-                current = self.ledger.current()
-                if any(current.get(k) != snapshot.get(k) for k in ("roundId", "generation")):
-                    return False
-                records = [a for a in current["actions"] if a.get("kind") == "traffic_window" and a.get("token") == token]
-                if len(records) != 1:
-                    return False
-                record = records[0]
-                maximum_budget = 52 if record.get('shardIndex') is not None else 38
-                keys = {j["key"] for j in record["jobs"]}
-                for row in exits:
-                    if not isinstance(row, dict):
-                        return False
-                    if row.get("kind") == "transport":
-                        if (set(row) != {"kind", "role", "pod", "transportSubstage", "elapsedSeconds", "budgetSeconds"}
-                                or row.get("role") not in {"server", "client", "ready", "client_ready", "release", "cancel", "unknown"}
-                                or not isinstance(row.get("pod"), str) or len(row["pod"]) > 253
-                                or row.get("transportSubstage") not in {"command_validate", "before_preflight_read",
-                                                                        "preflight_fence", "dispatch_nonzero",
-                                                                        "after_preflight_read", "dispatch", "after_dispatch",
-                                                                        "postflight_fence", "after_postflight_read", "complete"}
-                                or any(type(row.get(k)) not in (int, float) or not math.isfinite(row[k]) or row[k] < 0
-                                       for k in ("elapsedSeconds", "budgetSeconds"))
-                                or row["budgetSeconds"] > maximum_budget):
-                            return False
-                    elif row.get("kind") == "detached_preparation_timing":
-                        timing_fields = {"reservationAgeAtPreflightSeconds", "nativePreflightSeconds", "allStartsAfterSeconds", "allStatusesAfterSeconds"}
-                        controls = row.get("controlTimings")
-                        role_uids = {(r.get("role"), r.get("podUid")) for r in
-                                     record.get("detachedReservation", {}).get("roles", [])}
-                        if (set(row) != timing_fields | {"kind", "elapsedSeconds", "controlTimings"}
-                                or type(row.get("elapsedSeconds")) not in (int, float)
-                                or not math.isfinite(row["elapsedSeconds"]) or row["elapsedSeconds"] < 0
-                                or any(v is not None and (type(v) not in (int, float) or not math.isfinite(v) or v < 0)
-                                       for k, v in row.items() if k in timing_fields)
-                                or not isinstance(controls, list) or len(controls) > 22):
-                            return False
-                        for control_row in controls:
-                            if (not isinstance(control_row, dict)
-                                    or set(control_row) != {"action", "role", "podUid", "requestedAfterSeconds",
-                                                          "queueSeconds", "dispatchSeconds", "dispatched", "accepted"}
-                                    or (control_row.get("role"), control_row.get("podUid")) not in role_uids
-                                    or control_row.get("action") not in {"start", "status"}
-                                    or type(control_row.get("accepted")) is not bool
-                                    or type(control_row.get("dispatched")) is not bool
-                                    or control_row["accepted"] and not control_row["dispatched"]
-                                    or any(type(control_row.get(k)) not in (int, float)
-                                           or not math.isfinite(control_row[k]) or control_row[k] < 0
-                                           for k in ("requestedAfterSeconds", "queueSeconds", "dispatchSeconds"))):
-                                return False
-                    elif row.get("kind") == "release_budget":
-                        if (set(row) != {"kind", "reasonCode", "observerMonotonic", "childDeadline",
-                                         "transportDeadline", "requiredSeconds", "remainingSeconds"}
-                                or row.get("reasonCode") not in {"insufficient_child_completion",
-                                    "no_release_dispatch_budget", "common_release_deadline_expired"}
-                                or any(type(v) not in (int, float) or not math.isfinite(v) or v < 0
-                                       for k, v in row.items() if k not in {"kind", "reasonCode"})):
-                            return False
-                    elif row.get("kind") == "detached_control":
-                        if (set(row) != {"kind", "role", "action", "substage", "errorCategory"}
-                                or row.get("role") not in {"client", "server"}
-                                or row.get("action") not in {"start", "status", "release", "collect", "cancel"}
-                                or row.get("substage") not in {"preflight_pod", "exec", "postflight_pod"}
-                                or row.get("errorCategory") not in {"blocked", "timeout", "nonzero"}):
-                            return False
-                    elif row.get("kind") == "worker_result":
-                        if (set(row) != {"kind", "role", "pod", "podUid", "jobKeys", "substage",
-                                         "errorCategory", "elapsedSeconds", "budgetSeconds"}
-                                or row.get("role") not in {"client", "server"}
-                                or row.get("substage") not in {"wait", "parse"}
-                                or row.get("errorCategory") not in {"timeout", "blocked", "invalid_value", "other"}
-                                or not isinstance(row.get("jobKeys"), list)
-                                or any(not isinstance(k, str) for k in row["jobKeys"])
-                                or any(type(row.get(k)) not in (int, float) or not math.isfinite(row[k]) or row[k] < 0
-                                       for k in ("elapsedSeconds", "budgetSeconds"))
-                                or row["budgetSeconds"] > maximum_budget):
-                            return False
-                        prefix = "ue" if row["role"] == "client" else "receiver"
-                        expected = sorted(j["key"] for j in record["jobs"]
-                                          if j.get(prefix + "_pod") == row.get("pod")
-                                          and j.get(prefix + "_uid") == row.get("podUid"))
-                        if not expected or row["jobKeys"] != expected:
-                            return False
-                    elif (set(row) - {"key", "clientExit", "serverExit"}
-                          or row.get("key") not in keys
-                          or any(type(v) is not int or not -128 <= v <= 255 for k, v in row.items() if k != "key")):
-                        return False
-                if any(a.get("kind") == "traffic_failure" and a.get("trafficActionId") == record["id"]
-                       and a.get("phase") == phase and a.get("code") == code for a in current["actions"]):
-                    return True
-                receipt = action("traffic_failure", trafficActionId=record["id"], phase=phase,
-                                 code=code, workerExits=deepcopy(exits))
-                try:
-                    self.ledger.update(current["roundId"], current["sequence"], {"actions": [*current["actions"], receipt]})
-                    return True
-                except RoundConflict:
-                    continue
-            return False
         return persist
 
     def _sample(self, snapshot, reserve, cancelled):
         bindings = sorted(self._bindings(snapshot), key=lambda row: row["supi"])
         # Requested and applied loads are distinct, explicit and frozen before
         # any remote operation. No caller-selected profile or hidden scaling.
-        workload = plan_for_stage(snapshot)
+        workload = plan_for_stage(snapshot, current_only=True)
         rates = applied_rates(workload)
-        budget = workload["appliedUplinkKbps"]
-        jobs = build_jobs(bindings, aggregate_kbps=budget, offered_by_supi=rates)
+        budget = max(workload["appliedUplinkKbps"], workload["appliedDownlinkKbps"])
+        jobs = build_jobs(bindings, aggregate_kbps=budget, offered_by_supi=rates, **protocol_options(workload))
         token = uuid4().hex
         def persist(actual_token, actual_jobs):
             if actual_token != token or actual_jobs != jobs:
@@ -1626,7 +1859,7 @@ class NativeRoundBatch:
                              native_guard=lambda observed: not cancelled() and observed == jobs and self._native_guard(jobs, snapshot),
                              diagnostic_reporter=self._diagnostic_reporter(snapshot, jobs),
                              failure_reporter=self._failure_reporter(snapshot), cancelled=cancelled)
-        result = batch.sample(bindings, token=token, reserve=persist, aggregate_kbps=budget, offered_by_supi=rates)
+        result = batch.sample(bindings, token=token, reserve=persist, aggregate_kbps=budget, offered_by_supi=rates, **protocol_options(workload))
         samples = reduce_evidence(jobs, result["rawRecords"], now=time.time())
         owners = {r["supi"]: r for r in snapshot["perUe"]}
         reports = []
@@ -1639,6 +1872,11 @@ class NativeRoundBatch:
                 "endpoint": job.endpoint, "port": job.port, "durationSeconds": job.duration,
                 "offeredTargetMbps": job.offered_kbps / 1000, "receivedBytes": receiver["bytes"],
                 "source": "native-iperf3-receiver"})
+        if workload.get('serviceContractRevision'):
+            from backend.onprem.evidence.sla import native_intervals
+            for report in reports:
+                report['slaIntervals'] = native_intervals(report['client'], report['server'], report['direction'],
+                    started_at=report['effectiveStartedAt'], finished_at=report['effectiveFinishedAt'])
         return {"token": token, "reports": reports, "jobs": [asdict(j) for j in jobs],
                 "workload": workload, "cleanupVerified": result["cleanupVerified"]}
 
@@ -1654,7 +1892,8 @@ class NativeRoundBatch:
             jobs = build_jobs(record["bindings"], aggregate_kbps=record["aggregateKbps"],
                               offered_by_supi=record["offeredBySupi"],
                               profile=SHARD_PROFILE if shard else LEGACY_PROFILE,
-                              shard_index=record['shardIndex'] if shard else 0)
+                              shard_index=record['shardIndex'] if shard else 0,
+                              **protocol_options(record.get('workload', {})))
             if [asdict(j) for j in jobs] != record.get("jobs"):
                 raise RoundRuntimeBlocked("Durable batch job identities are inconsistent")
             if record.get("executionMode") == "detached-shard-v1":
@@ -1691,13 +1930,12 @@ class NativeRoundBatch:
                                      fence=lambda: self._owned(snapshot), native_guard=lambda _: False)
                 batch.recover(record["bindings"], token=record["token"],
                               profile=SHARD_PROFILE if shard else LEGACY_PROFILE,
-                              jobs=record["jobs"] if shard else None)
+                              jobs=record["jobs"] if shard or record.get("workload", {}).get("trafficMode") == "qos" else None,
+                              **protocol_options(record.get('workload', {})))
             # Persist recovery before a normal UE stop removes these exact Pods.
-            current = self.ledger.current()
-            actions = deepcopy(current["actions"])
-            matches = [a for a in actions if a.get("id") == record["id"] and a.get("token") == record["token"]]
+            current = read_cleanup(self.ledger)
+            matches = [a for a in current['actions'] if a.get('id') == record['id'] and a.get('token') == record['token']]
             if len(matches) != 1:
-                raise RoundRuntimeBlocked("Batch cleanup ownership changed")
-            matches[0]["cleanupVerified"] = True
-            self.ledger.update(current["roundId"], current["sequence"], {"actions": actions})
+                raise RoundRuntimeBlocked('Batch cleanup ownership changed')
+            mutate_current(self.ledger, action_id=record['id'], action_patch={'cleanupVerified': True})
         return True

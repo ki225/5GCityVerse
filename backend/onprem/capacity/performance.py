@@ -29,6 +29,8 @@ For this pinned single-stream/no-omit/no-GSO profile only, accept a sequence
 excess of zero or one, expose it, and cap unique delivery credit by the sender's
 byte-accounted datagrams. Never repair raw counters or inflate offered bytes.
 """
+from backend.onprem.traffic.planning import rate_budget
+from backend.onprem.traffic.workload import protocol_options
 from dataclasses import asdict, dataclass
 from ipaddress import ip_address
 import math
@@ -42,7 +44,8 @@ from backend.onprem.evidence.batch_receipts import encoded, digest, same_json
 from backend.onprem.traffic.capability import receiver_summary, sender_summary
 from backend.onprem.traffic.workload import validate_record_workload
 from backend.onprem.traffic.planning import shard_supis
-from backend.onprem.traffic.protocol import AccountingObservation, reduce_evidence, SHARD_PROFILE
+from backend.onprem.traffic.protocol import (AccountingObservation, reduce_evidence, SHARD_PROFILE,
+    SHARD_POST_CLEANUP_MAX_AGE_SECONDS)
 from backend.onprem.runtime.ue import seconds as observation_seconds
 
 
@@ -228,6 +231,17 @@ def _individual_flows(window, snapshot, owners):
 
 
 def sharded_capacity_windows(snapshot, *, expected_ues=100):
+    """The existing general profile always requires BOTH original stages."""
+    return _partitioned_capacity_windows(snapshot, expected_ues=expected_ues,
+        stages=('measuring_baseline', 'measuring_result'))
+
+
+def scoped_result_capacity_windows(snapshot):
+    """Distinct predeclared typedweb profile: exact result-only100 cohort."""
+    return _partitioned_capacity_windows(snapshot, expected_ues=100, stages=('measuring_result',))
+
+
+def _partitioned_capacity_windows(snapshot, *, expected_ues, stages):
     """Return exact compiler-partitioned windows for the requested population.
 
     The compiler is the source of truth for disjoint bounded shards, ports,
@@ -240,9 +254,8 @@ def sharded_capacity_windows(snapshot, *, expected_ues=100):
         raise ValueError("Exact requested UE population required")
     windows = [a for a in snapshot["actions"] if a.get("kind") == "traffic_window"]
     aggregates = [a for a in snapshot["actions"] if a.get("kind") == "traffic_aggregate"]
-    stages = ("measuring_baseline", "measuring_result")
     shard_count = len(shard_supis(snapshot["perUe"]))
-    if len(windows) != 2 * shard_count or len(aggregates) != 2:
+    if len(windows) != len(stages) * shard_count or len(aggregates) != len(stages):
         raise ValueError("Both complete compiler-partitioned stages required")
     result = {}
     used_ids, used_tokens = set(), set()
@@ -267,7 +280,8 @@ def sharded_capacity_windows(snapshot, *, expected_ues=100):
             raise ValueError("Missing or duplicated shard owner")
         expected = build_shards(bindings, round_id=snapshot["roundId"],
                                 generation=snapshot["generation"],
-                                aggregate_kbps=sum(rates.values()), offered_by_supi=rates)
+                                aggregate_kbps=rate_budget(rates), offered_by_supi=rates,
+                                **protocol_options(selected[0].get('workload', {})))
         if len(expected) != shard_count:
             raise ValueError("Unexpected shard plan")
         reports_by_flow = {}
@@ -319,7 +333,8 @@ def sharded_capacity_windows(snapshot, *, expected_ues=100):
                 try:
                     actual = reduce_evidence(jobs, {j.key: {**raw[j.key], 'job': j} for j in jobs},
                         now=observation['observerNow'], observer_boottime=observation['observerBoottime'],
-                        maximum_age=25, profile=SHARD_PROFILE, receiver_contract=contract)
+                        maximum_age=SHARD_POST_CLEANUP_MAX_AGE_SECONDS,
+                        profile=SHARD_PROFILE, receiver_contract=contract)
                 except (PolicyBlocked, KeyError, TypeError, ValueError) as exc:
                     raise ValueError('Original accounting evidence failed independent reduction') from exc
                 recomputed = {sample['job'].key: sample for sample in actual}
@@ -472,7 +487,8 @@ def audit_capacity(snapshot):
             validate_record_workload(window, snapshot, allow_legacy=False)
             if any(window.get(k) is not True for k in ("accepted", "installed", "effectVerified", "cleanupVerified")):
                 raise ValueError("Unfinished window")
-            jobs = build_jobs(window["bindings"], aggregate_kbps=window["aggregateKbps"], offered_by_supi=window["offeredBySupi"])
+            jobs = build_jobs(window["bindings"], aggregate_kbps=window["aggregateKbps"], offered_by_supi=window["offeredBySupi"],
+                              **protocol_options(window.get('workload', {})))
             if window["jobs"] != [asdict(j) for j in jobs] or len(window["reports"]) != 2 * len(owners):
                 raise ValueError("Exact complete job manifest required")
             reports = {(r["binding"]["supi"], r["direction"]): r for r in window["reports"]}

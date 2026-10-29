@@ -7,13 +7,14 @@ never authorize a targeted mutation.
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-import ipaddress,json,re,subprocess,threading,time
+import ipaddress,json,logging,re,subprocess,threading,time
 
 from backend.onprem.evidence.collector import RAN_EXEC_SLOTS,canonical_fru_imsi,sctp_associations
 from backend.onprem.evidence.pod_identity import pod_incarnation
 
 SLICES=('embb','urllc','mmtc','v2x')
 SOURCE='amf+smf-pdu+native-ue+free-ran-ue-imsi-sctp+upf-n6/v1'
+logger=logging.getLogger(__name__)
 
 class _CoherenceChanged(ValueError):
     def __init__(self,fields):
@@ -95,19 +96,32 @@ class CityDailyNativeObserver:
             # retained KVM lab resumes. Native controller timestamps come
             # from this host; NF and gNB timestamps come from the guests.
             self._need((-10 if guest else -1)<=self.clock()-self._seconds(stamp)<=15)
-        def pod(name,container):
-            return pod_incarnation(get(['get','pod',name,'-n',self.namespace,'-o','json']),
-                name=name,container=container,namespace=self.namespace,now=self.clock())
         identity_specs={'amf':(self.amf_pod,'amf')}
         for slice_name in SLICES:
             identity_specs['gnb-'+slice_name]=(self.gnb_pods[slice_name],'gnb-'+slice_name)
             identity_specs['upf-'+slice_name]=(self.upf_pods[slice_name],'upf-'+slice_name)
             identity_specs['n6-'+slice_name]=(self.n6_pods[slice_name],'n6-'+slice_name)
         def identities():
-            keys=list(identity_specs)
-            with ThreadPoolExecutor(max_workers=len(keys),thread_name_prefix='daily-pod-read') as executor:
-                values=executor.map(lambda key:pod(*identity_specs[key]),keys)
-            return dict(zip(keys,values))
+            # One fresh inventory for each fence, never reuse the initial list
+            # at the closing check. Validate every required Pod/container with
+            # the same incarnation verifier used by individual Pod reads.
+            inventory=get(['get','pods','-n',self.namespace,'-o','json'])
+            self._need(isinstance(inventory,dict) and isinstance(inventory.get('items'),list))
+            required={name for name,_ in identity_specs.values()};selected={}
+            for value in inventory['items']:
+                metadata=value.get('metadata') if isinstance(value,dict) else None
+                name=metadata.get('name') if isinstance(metadata,dict) else None
+                if name in required:
+                    self._need(name not in selected)
+                    selected[name]=value
+            self._need(set(selected)==required)
+            result={}
+            for key,(name,container) in identity_specs.items():
+                remaining()
+                result[key]=pod_incarnation(selected[name],name=name,container=container,
+                    namespace=self.namespace,now=self.clock())
+            remaining()
+            return result
         self._phase='pod_identity_initial';pins=identities()
         self._phase='native_controller_initial'
         native=self.native_reader(timeout=remaining());remaining()
@@ -145,18 +159,35 @@ class CityDailyNativeObserver:
         amf_evidence=get(['get','--raw',f'/api/v1/namespaces/{self.namespace}/pods/{self.amf_pod}:9083/proxy/v1/evidence'])
         self._need(amf_evidence.get('schemaVersion')=='cityverse.ran-evidence/v1' and amf_evidence.get('role')=='amf')
         fresh(amf_evidence.get('observedAt'), guest=True);amf_sctp=amf_evidence['sctp']
+        queued=self.monotonic()
         def read_gnb(slice_name):
+            call_started=self.monotonic();attempts=0;outcome='failed'
             gnb=self.gnb_pods[slice_name];container='gnb-'+slice_name
             def once():
+                nonlocal attempts
+                attempts+=1
                 observed=get(['get','--raw',f'/api/v1/namespaces/{self.namespace}/pods/{gnb}:9083/proxy/v1/evidence'])
                 self._need(observed.get('schemaVersion')=='cityverse.ran-evidence/v1' and observed.get('role')=='gnb')
                 fresh(observed.get('observedAt'), guest=True)
                 return observed['config'],observed
-            try:return once()
-            except subprocess.TimeoutExpired:return once()
-        # Daily observation deliberately uses only one of the two shared slots,
-        # permanently reserving capacity for the controller reconciler.
-        with ThreadPoolExecutor(max_workers=1,thread_name_prefix='daily-gnb-read') as executor:
+            try:
+                try:result=once()
+                except subprocess.TimeoutExpired:result=once()
+                outcome='complete'
+                return result
+            finally:
+                try:
+                    logger.warning('daily_gnb_proxy_timing %s',json.dumps({
+                        'slice':slice_name,'wallTimeUnixMs':round(self.clock()*1000),
+                        'queueWaitMs':max(0,round((call_started-queued)*1000,3)),
+                        'durationMs':max(0,round((self.monotonic()-call_started)*1000,3)),
+                        'attempts':attempts,'outcome':outcome},sort_keys=True))
+                except Exception:
+                    pass  # Diagnostic logging must not alter evidence or failure semantics.
+        # Pod proxy GETs do not use the shared exec slots. Limit this reader to
+        # two concurrent GETs; N6 execs below retain the global stream ceiling.
+        # Context exit drains every submitted read before final identity fences.
+        with ThreadPoolExecutor(max_workers=2,thread_name_prefix='daily-gnb-read') as executor:
             gnb_observations=dict(zip(SLICES,executor.map(read_gnb,SLICES)))
         for slice_name in SLICES:
             self._phase='slice_'+slice_name

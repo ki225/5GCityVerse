@@ -8,6 +8,7 @@ import subprocess
 import time
 
 from backend.onprem.runtime.ue import EvidenceUnavailable
+from backend.onprem.evidence.read_diagnostics import diagnosed, stage, failure
 from backend.onprem.traffic.transports.cri_read import (
     CRI_BINARY, ENVIRONMENT_KEY as READ_ENVIRONMENT_KEY, configured_read_transport,
 )
@@ -64,22 +65,41 @@ class LocalCriUeReadTransport:
         return (meta['name'], meta['uid'], statuses[0]['containerID'], statuses[0]['restartCount'],
                 specs[0]['image'], meta.get('annotations', {}).get('cityverse.io/supis'))
 
-    def _pod(self, name):
+    def _pod(self, name, deadline=None):
+        if deadline is not None:
+            remaining = deadline-time.monotonic()
+            if remaining <= 0:
+                raise EvidenceUnavailable('Local UE read deadline expired')
+            metadata = getattr(self.driver, '_metadata_pod_reader', None)
+            if metadata is not None:
+                return metadata.pod(name, deadline=deadline)
+            result = self.driver.runner(['kubectl', '--context', self.driver.context,
+                '--namespace', self.driver.namespace, 'get', 'pod', name, '-o', 'json'],
+                text=True, capture_output=True, timeout=remaining, check=False)
+            if result.returncode or len(result.stdout.encode()) > 4*1024*1024:
+                raise EvidenceUnavailable('Local UE read identity unavailable')
+            return json.loads(result.stdout)
         reader = getattr(self.driver, 'read_pod', None)
         return reader(name) if callable(reader) else self.driver.kubectl('get', 'pod', name, '-o', 'json')
 
+    @diagnosed('ue_read')
     def execute(self, kind, pod, *, timeout, bindings=None, fanout=64):
-        if (kind not in {'logs', 'addresses', 'ping'} or type(timeout) not in (int, float)
+        if (kind not in {'logs', 'addresses', 'ping', 'rtt'} or type(timeout) not in (int, float)
                 or not math.isfinite(timeout) or not 0 < timeout <= 30):
             raise EvidenceUnavailable('Invalid bounded local UE read')
-        if kind != 'ping' and bindings is not None:
+        if kind not in {'ping', 'rtt'} and bindings is not None:
             raise EvidenceUnavailable('Unexpected local UE read arguments')
         if kind != 'logs' and timeout > 12:
             raise EvidenceUnavailable('Local UE exec read exceeds original bound')
-        command = ping_command(bindings, fanout) if kind == 'ping' else ['ip', '-j', 'addr', 'show']
+        if kind == 'rtt':
+            from backend.onprem.evidence.rtt import rtt_command
+            command = rtt_command(bindings, fanout)
+        else:
+            command = ping_command(bindings, fanout) if kind == 'ping' else ['ip', '-j', 'addr', 'show']
         deadline = time.monotonic()+timeout
+        stage('epoch_preflight', kind=kind, deadline=deadline)
         epoch = self._epoch(pod)
-        if self._epoch(self._pod(epoch[0])) != epoch:
+        if self._epoch(self._pod(epoch[0], deadline=deadline)) != epoch:
             raise EvidenceUnavailable('Local UE read preflight identity changed')
         cid = epoch[2][len('containerd://'):]
         base = [CRI_BINARY.as_posix(), '--runtime-endpoint', 'unix:///run/containerd/containerd.sock']
@@ -89,17 +109,26 @@ class LocalCriUeReadTransport:
         if kind == 'logs':
             argv = [*base, 'logs', cid]
         else:
-            if kind == 'ping':
+            if kind in {'ping', 'rtt'}:
                 owned = json.loads(epoch[5])
                 if any(supi not in owned or value[0] != 'ueTun'+str(owned.index(supi))
                        for supi, value in bindings.items()):
                     raise EvidenceUnavailable('Local UE ping ownership changed')
             argv = [*base, 'exec', '--sync', '--timeout', str(math.ceil(remaining)), cid, *command]
+        stage('dispatch')
         try:
             result = self.runner(argv, capture_output=True, text=False, shell=False,
                                  timeout=remaining, check=False)
-        except (OSError, subprocess.TimeoutExpired):
+        except subprocess.TimeoutExpired as error:
+            failure(error)
+            if kind == 'rtt':
+                raise TimeoutError('rtt.transport_deadline') from None
             raise EvidenceUnavailable('Local UE read dispatch failed; no fallback') from None
+        except OSError as error:
+            failure(error)
+            raise EvidenceUnavailable('Local UE read dispatch failed; no fallback') from None
+        stage('output_bound', returnCode=result.returncode,
+              outputBytes=len(result.stdout) if isinstance(result.stdout, bytes) else -1)
         if (type(result.returncode) is not int or result.returncode != 0
                 or not isinstance(result.stdout, bytes) or not isinstance(result.stderr, bytes)
                 or len(result.stderr) > (4*1024*1024 if kind == 'logs' else 1024)
@@ -112,17 +141,21 @@ class LocalCriUeReadTransport:
             # checks count per-SUPI records and do not depend on stream ordering.
             wire += result.stderr
         else:
+            stage('wire_frame')
             if not wire.endswith(b'\n\n'):
                 raise EvidenceUnavailable('Local UE read framing invalid')
             wire = wire[:-2]  # Installed ExecSync CLI appends LF for each remote stream.
         if len(wire) > 4*1024*1024:
             raise EvidenceUnavailable('Local UE read exceeded output bound')
+        stage('utf8_decode')
         try:
             output = wire.decode('utf-8')
         except UnicodeError:
             raise EvidenceUnavailable('Local UE read encoding invalid') from None
-        if self._epoch(self._pod(epoch[0])) != epoch:
+        stage('epoch_postflight')
+        if self._epoch(self._pod(epoch[0], deadline=deadline)) != epoch:
             raise EvidenceUnavailable('Local UE read postflight identity changed')
+        stage('deadline')
         if time.monotonic() >= deadline:
             raise EvidenceUnavailable('Local UE read deadline expired')
         return output

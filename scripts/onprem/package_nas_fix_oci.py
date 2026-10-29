@@ -25,7 +25,7 @@ MODES = {
         "target": "free-ran-ue/free-ran-ue",
         "image": "docker.io/cityverse/free-ran-ue",
         "tag": "docker.io/cityverse/free-ran-ue:ngap-guard-20261003",
-        "patch": ROOT / "infrastructure/onprem/kubeadm/patches/fru-gnb-ngap-id-guard.patch",
+        "patch": ROOT / "backend/onprem/images/patches/fru-gnb-ngap-id-guard.patch",
         "output": FRU / "build/free-ran-ue-ngap-guard-reviewed.oci.tar",
     },
     "udm": {
@@ -36,7 +36,7 @@ MODES = {
         "target": "free5gc/udm",
         "image": "docker.io/cityverse/udm",
         "tag": "docker.io/cityverse/udm:auth-get-retry-20261003",
-        "patch": ROOT / "infrastructure/onprem/kubeadm/patches/udm-udr-auth-get-retry.patch",
+        "patch": ROOT / "backend/onprem/images/patches/udm-udr-auth-get-retry.patch",
         "output": UDM / "build/udm-auth-get-retry-reviewed.oci.tar",
     },
 }

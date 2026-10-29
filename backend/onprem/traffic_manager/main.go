@@ -65,12 +65,17 @@ type reservation struct {
 	SelectedNetns string `json:"selectedNetns"`
 	Roles         []role `json:"roles"`
 }
+type tokenLock struct {
+	mutex sync.Mutex
+	refs  int // Active holder plus all registered waiters, protected by manager.mu.
+}
 type manager struct {
 	token, uid, pod, namespace, boot, netns string
 	scripts                                 map[string]string
 	batchScripts                            map[string]bool
+	tunedSHA, capabilityScript              string
 	mu                                      sync.Mutex
-	locks                                   map[string]*sync.Mutex
+	locks                                   map[string]*tokenLock
 	children                                map[int]bool
 	slots                                   chan struct{}
 	longSlots                               chan struct{}
@@ -114,7 +119,7 @@ func newManager(token, uid, pod, namespace string) (*manager, error) {
 	}
 	m := &manager{token: token, uid: uid, pod: pod, namespace: namespace,
 		boot: strings.TrimSpace(string(b)), netns: netns, scripts: map[string]string{},
-		locks: map[string]*sync.Mutex{}, children: map[int]bool{}, slots: make(chan struct{}, 8),
+		locks: map[string]*tokenLock{}, children: map[int]bool{}, slots: make(chan struct{}, 8),
 		batchScripts: map[string]bool{}, longSlots: make(chan struct{}, 16)}
 	for _, name := range []string{"legacy", "tuned", "batch", "batch-free-ran", "batch-shard", "batch-shard-free-ran"} {
 		b, err := scripts.ReadFile("scripts/" + name + ".sh")
@@ -122,10 +127,18 @@ func newManager(token, uid, pod, namespace string) (*manager, error) {
 			return nil, err
 		}
 		m.scripts[digest(b)] = string(b)
+		if name == "tuned" {
+			m.tunedSHA = digest(b)
+		}
 		if strings.HasPrefix(name, "batch") {
 			m.batchScripts[digest(b)] = true
 		}
 	}
+	probe, err := scripts.ReadFile("scripts/tuned-capability.sh")
+	if err != nil {
+		return nil, err
+	}
+	m.capabilityScript = string(probe)
 	return m, nil
 }
 
@@ -259,6 +272,41 @@ func (b *boundedBuffer) Write(p []byte) (int, error) {
 	}
 	return b.Buffer.Write(p)
 }
+func (m *manager) acquireToken(ctx context.Context, token string) (func(), error) {
+	m.mu.Lock()
+	entry := m.locks[token]
+	if entry == nil {
+		if len(m.locks) >= 256 {
+			m.mu.Unlock()
+			return nil, errors.New("manager reservation capacity exhausted")
+		}
+		entry = &tokenLock{}
+		m.locks[token] = entry
+	}
+	entry.refs++ // Register before waiting: holders must not evict a waiter's lock.
+	m.mu.Unlock()
+	unref := func() {
+		m.mu.Lock()
+		entry.refs--
+		if entry.refs == 0 && m.locks[token] == entry {
+			delete(m.locks, token)
+		}
+		m.mu.Unlock()
+	}
+	for !entry.mutex.TryLock() {
+		select {
+		case <-ctx.Done():
+			unref()
+			return nil, ctx.Err()
+		case <-time.After(time.Millisecond):
+		}
+	}
+	return func() {
+		entry.mutex.Unlock()
+		unref()
+	}, nil
+}
+
 func (m *manager) execute(ctx context.Context, q request) (string, error) {
 	r, raw, err := m.validate(q)
 	if err != nil {
@@ -292,28 +340,22 @@ func (m *manager) execute(ctx context.Context, q request) (string, error) {
 	if q.Action == "status" {
 		return m.status(r, raw)
 	}
-	m.mu.Lock()
-	lock := m.locks[r.Token]
-	if lock == nil {
-		if len(m.locks) >= 256 {
-			m.mu.Unlock()
-			return "", errors.New("manager reservation capacity exhausted")
-		}
-		lock = &sync.Mutex{}
-		m.locks[r.Token] = lock
+	release, err := m.acquireToken(ctx, r.Token)
+	if err != nil {
+		return "", err
 	}
-	m.mu.Unlock()
-	// No waiting goroutine is left holding the lock after request cancellation.
-	for !lock.TryLock() {
-		select {
-		case <-ctx.Done():
-			return "", ctx.Err()
-		case <-time.After(time.Millisecond):
-		}
-	}
-	defer lock.Unlock()
+	defer release()
 	if err := ctx.Err(); err != nil {
 		return "", err
+	}
+	if q.Action == "capability" && r.Schema == "cityverse.detached-shard/v2" &&
+		q.ScriptSHA == m.tunedSHA && m.capabilityScript != "" {
+		// Bash command substitution in the full worker removes all trailing LF.
+		// Preserve those exact bytes and the original child sed/identity checks;
+		// do not re-encode JSON or format the receipt from parsed fields.
+		raw = bytes.TrimRight(raw, "\n")
+		return m.run(ctx, q, []string{"-c", m.capabilityScript, "cityverse-capability",
+			q.Action, string(raw), strconv.FormatInt(q.Epoch, 10), digest(raw)})
 	}
 	return m.run(ctx, q, []string{"-c", m.scripts[q.ScriptSHA], "cityverse-detached", q.Action, q.Encoded, strconv.FormatInt(q.Epoch, 10)})
 }
@@ -390,6 +432,9 @@ func (m *manager) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 	result, err := m.execute(ctx, q)
 	if err != nil || ctx.Err() != nil {
+		// Log only fixed failure reasons / filesystem errors; never request bytes,
+		// authorization headers, worker output, or the management credential.
+		log.Printf("traffic control action=%s phase=reject reason=%q deadline=%t", q.Action, err, ctx.Err() != nil)
 		http.Error(w, "control unavailable", 409)
 		return
 	}
@@ -474,10 +519,16 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	go func() {
+		gcTicker := time.NewTicker(30 * time.Second)
+		defer gcTicker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-gcTicker.C:
+				if removed := m.gcClosed("/tmp"); removed > 0 {
+					log.Printf("traffic closed-reservation gc removed=%d", removed)
+				}
 			case <-time.After(time.Second):
 				m.reap()
 			}

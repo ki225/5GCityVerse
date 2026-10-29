@@ -4,7 +4,7 @@ No observed counter is derived from intent, pod replicas, or success log text.
 The collector contract is deliberately versioned; missing collectors fail closed.
 """
 from __future__ import annotations
-from backend.onprem.runtime.errors import EvidenceUnavailable
+from backend.onprem.runtime.errors import EvidenceUnavailable, RequestGuardDiagnostic
 from backend.onprem.runtime.topology import BASE_IMSI, ENDPOINTS, SLICES
 from backend.onprem.storage.readonly import decode_generation
 from backend.onprem.storage.recovery_guard import assert_recovery_clear
@@ -101,10 +101,22 @@ def shards(allocation: list[dict[str, Any]], batch_size: int = 50) -> list[dict[
         raise ValueError("batch_size must be between 1 and 250")
     result: list[dict[str, Any]] = []
     for item in allocation:
+        if 'device' in item:
+            from .device_sessions import DeviceAllocation
+            device=DeviceAllocation.from_dict(item['device'])
+            if (device.supi,device.access_slice,device.credential_group)!=(item['supi'],item['slice'],item['credentialGroup']):
+                raise ValueError('Device generation allocation identity mismatch')
+            result.append({'slice':item['slice'],'credentialGroup':item['credentialGroup'],
+                           'supis':[item['supi']],'device':device.to_dict(),
+                           **{k:item[k] for k in ('podIndex','deviceBirthId','deviceBornAt',
+                               'spatialAccess','sourceLocation','demandGroupId','servingCellId','demandProfile') if k in item}})
+            continue
         if (not result or result[-1]["slice"] != item["slice"]
+                or 'device' in result[-1]
+                or result[-1].get('spatialAccess') != item.get('spatialAccess')
                 or result[-1]["credentialGroup"] != item["credentialGroup"]
                 or len(result[-1]["supis"]) >= batch_size):
-            result.append({"slice": item["slice"], "credentialGroup": item["credentialGroup"], "supis": []})
+            result.append({"slice": item["slice"], "credentialGroup": item["credentialGroup"], "supis": [], **({"spatialAccess": item["spatialAccess"]} if "spatialAccess" in item else {})})
         result[-1]["supis"].append(item["supi"])
     return result
 
@@ -136,6 +148,14 @@ def ran_connected(status, now=None):
     except (ValueError,TypeError,KeyError):return False
 
 
+def population_revision(value):
+    """Membership metadata is an exact integer, never a truthy/defaulted proof."""
+    revision=value.get('populationRevision',0)
+    if type(revision) is not int or revision<0:
+        raise EvidenceUnavailable('Invalid current population revision')
+    return revision
+
+
 class GenerationStore:
     """SQLite transactions serialize intent writers across server processes."""
 
@@ -164,6 +184,12 @@ class GenerationStore:
                                 "AND name='ue_unrecorded_host_reboots'").fetchone()):
                 raise EvidenceUnavailable("Unrecorded host reboot quarantine forbids empty ledger bootstrap")
             db.execute("CREATE TABLE IF NOT EXISTS generations (id INTEGER PRIMARY KEY AUTOINCREMENT, desired TEXT NOT NULL, allocation TEXT NOT NULL, created REAL NOT NULL, status TEXT NOT NULL)")
+            from .ue_reservation import HeldUERepository
+            HeldUERepository.initialize(db)
+            from .population import PopulationRepository
+            PopulationRepository.initialize(db)
+            from .owned_drain import OwnedDrainRepository
+            OwnedDrainRepository.initialize(db)
             db.execute("CREATE TABLE IF NOT EXISTS ue_reconciliation_watchdogs (generation_id INTEGER PRIMARY KEY, last_established REAL NOT NULL)")
             db.execute("CREATE TABLE IF NOT EXISTS ue_exceptional_recoveries (generation_id INTEGER PRIMARY KEY, plan_sha TEXT NOT NULL, baseline_sha TEXT NOT NULL, phase TEXT NOT NULL, record TEXT NOT NULL)")
             legacy = db.execute("SELECT g.id,g.desired,g.created,g.status FROM generations g LEFT JOIN ue_reconciliation_watchdogs w ON w.generation_id=g.id WHERE w.generation_id IS NULL AND g.id=(SELECT MAX(id) FROM generations)").fetchone()
@@ -180,7 +206,17 @@ class GenerationStore:
 
     def current(self):
         with self.connect() as db:
-            return self.decode(db.execute("SELECT g.*, w.last_established FROM generations g LEFT JOIN ue_reconciliation_watchdogs w ON w.generation_id=g.id ORDER BY g.id DESC LIMIT 1").fetchone())
+            value=self.decode(db.execute("SELECT g.*, w.last_established FROM generations g LEFT JOIN ue_reconciliation_watchdogs w ON w.generation_id=g.id ORDER BY g.id DESC LIMIT 1").fetchone())
+            from .population import PopulationRepository
+            population=PopulationRepository._read(db)
+            if value:
+                if population and population['generation']==value['generation']:
+                    value['populationRevision']=population_revision({'populationRevision':population['revision']})
+                else:
+                    if population_revision(value['result'])!=0:
+                        raise EvidenceUnavailable('Current positive population journal is unavailable')
+                    value['populationRevision']=0
+            return value
 
     def read_generation(self, generation):
         """Read immutable allocation ownership for a historical generation."""
@@ -210,18 +246,25 @@ class GenerationStore:
         with self.connect() as db:
             return {item["supi"] for row in db.execute("SELECT allocation FROM generations") for item in json.loads(row[0])}
 
-    def request(self, counts: dict[str, int]):
+    def request(self, counts: dict[str, int], *, allocation_builder=None):
         counts = validate_counts(counts)
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             self._assert_recovery_clear(db, require_fresh=True)
+            from .ue_reservation import HeldUERepository
+            HeldUERepository.assert_no_held(db)
+            from .population import PopulationRepository
+            PopulationRepository.assert_no_pending(db,allow_stop=not any(counts.values()))
             current = self.decode(db.execute("SELECT * FROM generations ORDER BY id DESC LIMIT 1").fetchone())
             if current and db.execute("SELECT 1 FROM ue_exceptional_recoveries WHERE generation_id=? AND phase!='completed'", (current["generation"],)).fetchone():
                 raise EvidenceUnavailable("Exceptional recovery owns the current generation")
-            if current and current["desired"] == counts:
+            allocation = allocate(counts)
+            if allocation_builder is not None:
+                allocation = allocation_builder(allocation)
+            if current and current["desired"] == counts and current["allocation"] == allocation:
                 return current, False
             cursor = db.execute("INSERT INTO generations(desired, allocation, created, status) VALUES (?, ?, ?, ?)",
-                                (json.dumps(counts), json.dumps(allocate(counts)), time.time(), "{}"))
+                                (json.dumps(counts), json.dumps(allocation), time.time(), "{}"))
             result = blank_status(cursor.lastrowid, counts)
             db.execute("UPDATE generations SET status=? WHERE id=?", (json.dumps(result), cursor.lastrowid))
             return self.decode(db.execute("SELECT * FROM generations WHERE id=?", (cursor.lastrowid,)).fetchone()), True
@@ -311,6 +354,28 @@ class EvidenceVerifier:
 
     def evaluate(self, generation: dict, evidence: dict, now: float | None = None):
         now = time.time() if now is None else now
+        if any('device' in r for r in generation['allocation']):
+            try:
+                revision=population_revision(generation)
+                if population_revision(evidence)!=revision:
+                    raise EvidenceUnavailable('Native device population revision changed')
+                from .device_verification import verified_device_state
+                result,epoch=verified_device_state(generation,evidence,now=now,maximum_age=self.max_age)
+                result['populationRevision']=revision
+                if self._generation!=generation['generation'] or self._epoch!=epoch or self._last is None or now-self._last>self.max_age:
+                    self._since=None
+                self._since=now if self._since is None else self._since
+                self._generation,self._epoch,self._last=generation['generation'],epoch,now
+                result['stableSince']=timestamp(self._since)
+                duration=max(0,min(now-self._since,seconds(result['observedAt'])-seconds(result['stableSince'])))
+                result['status']='established' if duration>=self.stable_seconds else 'verifying_traffic'
+            except (EvidenceUnavailable,ValueError,TypeError,KeyError,AttributeError):
+                self.reset()
+                result=blank_status(generation['generation'],generation['desired'])
+                result.update(status='verification_unavailable',errors=['Native device establishment proof unavailable'])
+            for item in result['slices'].values():
+                item['status']=result['status']
+            return result
         result = blank_status(generation["generation"], generation["desired"])
         # Retain original native source times/identities for UI and AI. Zero UE
         # cleanup can still be verified while transport health is unavailable.
@@ -469,6 +534,10 @@ class UEController:
         self.verifier = EvidenceVerifier()
         self.poll_seconds = poll_seconds
         self._lock = asyncio.Lock()
+        import threading
+        self._owned_native_thread=threading.local()
+        self._owned_native_adapter=None
+        self._owned_native_factory=None
         self._process_lock = None
         self.timeout = float(os.environ.get("CITYVERSE_ONPREM_UE_TIMEOUT", "900"))
         # Never write recovery state until this process owns the OS fence.
@@ -482,21 +551,27 @@ class UEController:
             if self._bootstrap_result.get("status") == "stopped" and time.time() - seconds(self._bootstrap_result.get("observedAt")) > self.verifier.max_age:
                 self._bootstrap_result = blank_status()
                 self._bootstrap_result.update(status="verification_unavailable", errors=["Native bootstrap observation expired"])
-            return self._bootstrap_result
+            return dict(self._bootstrap_result,populationRevision=0)
+        revision=population_revision(current)
         if self._needs_recovery:
             result = blank_status(current["generation"], current["desired"])
             result.update(status="verification_unavailable", errors=["Runtime reconciliation pending after backend restart"])
             for item in result["slices"].values():
                 item["status"] = result["status"]
-            return result
-        result = current["result"]
+            return dict(result,populationRevision=revision)
+        result = dict(current["result"])
+        if population_revision(result)!=revision:
+            # Current membership is metadata; old native proof cannot certify it.
+            result=blank_status(current['generation'],current['desired'])
+            result.update(status='verification_unavailable',errors=['Current population revision lacks matching native evidence'])
+            for item in result['slices'].values():item['status']=result['status']
         if result.get("status") in {"established", "stopped"} and (not result.get("observedAt") or time.time() - seconds(result["observedAt"]) > self.verifier.max_age):
             self.verifier.reset()
             result = blank_status(current["generation"], current["desired"])
             result.update(status="verification_unavailable", errors=["Last observation expired"])
             for item in result["slices"].values():
                 item["status"] = result["status"]
-        return result
+        return dict(result,populationRevision=revision)
 
     def acquire(self):
         """One controller process owns a state DB; OS releases lock on crash."""
@@ -544,27 +619,381 @@ class UEController:
         if getattr(self, "_startup_quarantined", False) or (guard is not None and guard()):
             raise EvidenceUnavailable("Durable UE retirement quarantine blocks controller mutation")
 
-    async def request(self, counts):
+    async def reserve(self,counts,*,owner_id,operation_id,request_id,network_scope,valid_until,profile):
+        """Observe an empty fleet, then hold identities without a runnable generation."""
+        from .ue_reservation import HeldUERepository,UEAdmissionLaunchProfile
         async with self._lock:
             self._assert_startup_not_quarantined()
-            blocker = self.mutation_blocker(counts)
+            if type(profile) is not UEAdmissionLaunchProfile or self.driver is None:
+                raise EvidenceUnavailable('needs_measurement:commissioned_ue_launch_profile_missing')
+            import importlib
+            source=getattr(importlib.import_module(type(self.driver).__module__),'CONFIG_INIT',None)
+            actual_digest=getattr(self.driver,'reservation_configuration_digest',None)
+            actual_digest=actual_digest or (hashlib.sha256(source.encode()).hexdigest() if isinstance(source,str) else None)
+            image=getattr(self.driver,'image','').split('@')[-1]
+            if actual_digest!=profile.configuration_digest or image!=profile.image_digest:
+                raise EvidenceUnavailable('needs_measurement:ue_launch_profile_differs_from_driver')
+            if profile.device_sessions:
+                device_profile=getattr(self.driver,'device_profile',None)
+                if device_profile is None or device_profile.driver!=getattr(self.driver,'backend','ueransim') or device_profile.image_digest!=image or any(len(rows)>device_profile.maximum_sessions for _,rows in profile.device_sessions):
+                    raise EvidenceUnavailable('needs_measurement:multi_session_driver_profile_missing')
+            current=self.store.current()
+            if current and (current['allocation'] or any(current['desired'].values())):
+                raise EvidenceUnavailable('Empty native fleet is required before reserving new sessions')
+            evidence=await asyncio.to_thread(self.adapter.observe,current['generation'] if current else 0)
+            observed=self.verifier.evaluate(current or self._bootstrap,evidence)
+            if observed.get('status')!='stopped' or observed.get('errors') or observed.get('perUe'):
+                raise EvidenceUnavailable('needs_measurement:fresh_empty_native_fleet_required')
+            if current:
+                self.store.save(observed)
+            else:
+                self._bootstrap_result=observed
+            return HeldUERepository(self.store).reserve(counts,owner_id=owner_id,operation_id=operation_id,
+                request_id=request_id,network_scope=network_scope,valid_until=valid_until,profile=profile,
+                runtime_policy_digest=getattr(self.driver, 'runtime_policy_digest', ''))
+
+    async def request(self, counts, *, expected_generation=None, admission_guard=None,reservation=None,spatial_request=None):
+        async with self._lock:
+            self._assert_startup_not_quarantined()
+            if expected_generation is not None:
+                current = self.store.current()
+                if current is None or current.get('generation') != expected_generation:
+                    failure = EvidenceUnavailable('UE allocation generation changed during native refresh')
+                    failure.nativeRequestDiagnostic = {'sourceStatusCode': 'generation_changed',
+                        'generation': current.get('generation') if current else 0}
+                    raise failure
+            diagnostic = {}
+            blocker = self.mutation_blocker(counts, diagnostic=diagnostic)
             if blocker:
                 # All callers, including internal round/runtime adapters, must
                 # obey the same residual-generation quarantine as the HTTP
                 # route.  Do not let a new durable generation hide the failed
                 # one before a separately authorized operator reconciliation.
-                raise EvidenceUnavailable(blocker)
-            current, changed = self.store.request(counts)
+                failure = EvidenceUnavailable(blocker)
+                failure.nativeRequestDiagnostic = diagnostic
+                raise failure
+            if admission_guard is not None:
+                admission_guard()
+            if (reservation is not None and getattr(reservation, 'devices', ())
+                    and getattr(getattr(self.driver, 'device_profile', None), 'driver', None) == 'free-ran-ue'
+                    and spatial_request is None):
+                # Formal V2 FreeRAN readback pins a commissioned city gNB UID.
+                # Reject before consuming held subscriptions, never after launch.
+                raise EvidenceUnavailable('commissioned_free_ran_spatial_request_required')
+            allocation_builder = None
+            if spatial_request is not None:
+                from .spatial_ran import configured_registry, native_readouts, resolve_groups, assign_allocation
+                registry = configured_registry()
+                resolution = await asyncio.to_thread(lambda: resolve_groups(spatial_request, registry, native_readouts(self.driver, registry)))
+                allocation_builder = lambda allocation: assign_allocation(allocation, spatial_request, resolution)
+            if reservation is not None:
+                from .ue_reservation import HeldUERepository
+                if (getattr(reservation, 'devices', ()) and getattr(reservation, 'runtime_policy_digest', '')
+                        != getattr(self.driver, 'runtime_policy_digest', '')):
+                    raise EvidenceUnavailable('held_device_runtime_policy_changed')
+                current,changed=HeldUERepository(self.store).consume(reservation,counts,allocation_builder=allocation_builder)
+            else:
+                current, changed = self.store.request(counts, allocation_builder=allocation_builder)
             if changed:
                 self.verifier.reset()
             return current["result"]
 
-    def mutation_blocker(self, counts):
+    def _owned_native_guard(self):
+        from contextlib import contextmanager
+        @contextmanager
+        def guarded():
+            if not getattr(self._owned_native_thread,'authorized',False) or not self._lock.locked():
+                raise EvidenceUnavailable('Native teardown requires the existing controller mutation fence')
+            yield
+        return guarded()
+
+    def _owned_native_call(self,callback,*args):
+        # Only called by this controller while holding its asyncio mutation lock.
+        previous=getattr(self._owned_native_thread,'authorized',False)
+        self._owned_native_thread.authorized=True
+        try:return callback(*args)
+        finally:self._owned_native_thread.authorized=previous
+
+    async def _owned_native_async(self,callback,*args):
+        # Cancellation cannot release the sole writer while native thread work
+        # is still running. Drain the exact worker, never start a replacement.
+        worker=asyncio.create_task(asyncio.to_thread(self._owned_native_call,callback,*args))
+        cancelled=False
+        while True:
+            try:
+                value=await asyncio.shield(worker)
+                break
+            except asyncio.CancelledError:
+                cancelled=True
+                if worker.cancelled():raise
+        if cancelled:raise asyncio.CancelledError()
+        return value
+
+    async def request_owned_native_stop(self,snapshot,lease,permit,*,admission_guard,factory):
+        """Healthy ordinary stop with a pre-NAS baseline and atomic typed zero receipt."""
+        from .owned_drain import OwnedNormalStopRepository
+        async with self._lock:
+            self._assert_startup_not_quarantined()
+            admission_guard()
+            adapter=await self._owned_native_async(factory,snapshot,self._owned_native_guard)
+            if adapter.source.driver is not self.driver:
+                raise EvidenceUnavailable('Native teardown must use the existing sole UE driver')
+            baseline=await self._owned_native_async(adapter.prepare_drain_baseline,snapshot)
+            if baseline.lease!=lease.to_dict() or baseline.permit['release_operation_id']!=permit.release_operation_id:
+                raise EvidenceUnavailable('Native baseline does not own the requested formal stop')
+            journal=OwnedNormalStopRepository(self.store)
+            receipt=journal.replay(baseline)
+            if receipt is None:
+                diagnostic={}
+                blocker=self.mutation_blocker(dict.fromkeys(SLICES,0),diagnostic=diagnostic)
+                if blocker:
+                    failure=EvidenceUnavailable(blocker);failure.nativeRequestDiagnostic=diagnostic
+                    raise failure
+                permit.validate(lease,time.time())
+                admission_guard()
+                result,receipt=journal.stop(baseline)
+                self.verifier.reset()
+            else:result=journal.validate(receipt)['result']
+            await self._owned_native_async(adapter.bind_stop_receipt,receipt)
+            self._owned_native_adapter=adapter
+            self.driver.owned_native_teardown=self._retire_owned_native
+            self.driver.owned_native_nas=self._owned_native_nas
+            self.driver.owned_native_nas_ack=adapter.acknowledge_nas
+            return result
+
+    def _owned_native_nas(self,pod,dispatch):
+        with self._owned_native_guard():
+            if self._owned_native_adapter is None:raise EvidenceUnavailable('Native NAS baseline unavailable')
+            return self._owned_native_adapter.nas_shutdown(pod,dispatch)
+
+    def _retire_owned_native(self):
+        if self._owned_native_adapter is None:
+            raise EvidenceUnavailable('Durable native teardown adapter is not hydrated')
+        with self._owned_native_guard():
+            results=self._owned_native_adapter.retire()
+            if not results or any(r.get('core_contexts_gone') is not True for r in results):
+                raise EvidenceUnavailable('Owned native core teardown awaits independently verified absence')
+            return results
+
+    def _hydrate_owned_native(self,current):
+        # Reconstruct only the persisted baseline/stop pair after restart.
+        from .owned_drain import OwnedNormalStopRepository
+        stop_journal=OwnedNormalStopRepository(self.store)
+        receipt=stop_journal.read()
+        if receipt is not None and current['generation']==receipt.zero_generation and stop_journal.active():
+            if self._owned_native_adapter is None:
+                if not callable(self._owned_native_factory):
+                    raise EvidenceUnavailable('Owned native teardown restart factory is unavailable')
+                snapshot=self._owned_native_snapshot_reader()
+                self._owned_native_adapter=self._owned_native_factory(snapshot,self._owned_native_guard)
+                baseline=self._owned_native_adapter.prepare_drain_baseline()
+                if baseline!=receipt.baseline:
+                    raise EvidenceUnavailable('Restarted native teardown baseline changed')
+            self._owned_native_adapter.bind_stop_receipt(receipt)
+            self.driver.owned_native_teardown=self._retire_owned_native
+            self.driver.owned_native_nas=self._owned_native_nas
+            self.driver.owned_native_nas_ack=self._owned_native_adapter.acknowledge_nas
+        else:
+            self._owned_native_adapter=None
+            self.driver.owned_native_teardown=None
+            self.driver.owned_native_nas=None
+            self.driver.owned_native_nas_ack=None
+        return receipt if self._owned_native_adapter is not None else None
+
+    def _advance_owned_stop_before_observe(self,current):
+        """Progress exact typed shutdown, never manufacture release evidence."""
+        from .owned_drain import OwnedNormalStopRepository
+        from .owned_native_teardown import TeardownBlocked
+        journal=OwnedNormalStopRepository(self.store)
+        receipt=journal.read()
+        if receipt is None or not journal.active():return
+        if current['generation']!=receipt.zero_generation:
+            raise EvidenceUnavailable('Typed owned stop current generation changed')
+        journal.validate(receipt)
+        self._hydrate_owned_native(current)
+        adapter=self._owned_native_adapter
+        # This checks current operation/lease and the immutable pre-NAS baseline
+        # even when the in-memory adapter was already hydrated on a prior poll.
+        if adapter.prepare_drain_baseline()!=receipt.baseline:
+            raise EvidenceUnavailable('Typed owned stop baseline changed')
+        _,_,scope=adapter.authority.check(adapter.round_id)
+        pods=adapter.source.pods()
+        adapter.source.validate_inventory(pods,scope['devices'])
+        owned={d['podUid'] for d in scope['devices']}
+        cohort=[p for p in pods if p.get('metadata',{}).get('uid') in owned]
+        try:
+            # Existing ACK-only mode strips all source proof. It can progress
+            # journalled NAS/terminal-core stages, but cannot authorize DELETE.
+            self.driver._retire_cohort(cohort,{},maximum_generation=receipt.baseline.original_generation,
+                                       watchdog_ack_only=True)
+        except (EvidenceUnavailable,TeardownBlocked):
+            pass  # Original observer below must still independently prove release.
+
+    def _reconcile_owned_native(self,current,evidence):
+        self._hydrate_owned_native(current)
+        return self.driver.reconcile(current,evidence)
+
+    async def request_owned_drain(self,lease,permit,*,expected_generation,original_allocation,owned_snapshot,admission_guard=None):
+        """Private native-zero quarantine recovery for the original formal owner.
+
+        Ordinary active UE shutdown keeps using request(zeros). This exceptional
+        entry cannot terminate a running UE or reassign quarantined identities.
+        """
+        from .owned_drain import OwnedDrainRepository,authority,native_zero,sha
+        async with self._lock:
+            self._assert_startup_not_quarantined()
+            self.store.assert_no_active_exceptional()
+            if not callable(admission_guard) or self.driver is None or not callable(getattr(self.driver,'owned_failed_drain_pods',None)):
+                raise EvidenceUnavailable('Owned drain durable authority guard/native driver unavailable')
+            admission_guard()
+            allocation_sha=authority(lease,permit,expected_generation,original_allocation,owned_snapshot,time.time())
+            repository=OwnedDrainRepository(self.store)
+            replay=repository.replay(lease,expected_generation,allocation_sha)
+            if replay is not None:
+                admission_guard()
+                return replay  # Command readback, never a native-gone claim.
+            current=self.store.current()
+            if not current or current['generation']!=expected_generation or sha(current['allocation'])!=allocation_sha:
+                raise EvidenceUnavailable('Owned drain original generation/allocation changed')
+            if any(k in current['result'] for k in ('recoveryMode','exceptionalRecovery','hostStateLoss')):
+                raise EvidenceUnavailable('Exceptional recovery cannot use owned quarantine drain')
+            pods=await asyncio.to_thread(self.driver.owned_failed_drain_pods,current,owned_snapshot)
+            observer=getattr(self.adapter,'observe_release',None)
+            if not callable(observer):
+                raise EvidenceUnavailable('Owned drain native release reader unavailable')
+            evidence=await asyncio.to_thread(observer,expected_generation)
+            native_zero(evidence,expected_generation,original_allocation)
+            closing=await asyncio.to_thread(self.driver.owned_failed_drain_pods,current,owned_snapshot)
+            if closing!=pods:
+                raise EvidenceUnavailable('Owned drain residual Pod incarnation changed during native observation')
+            admission_guard()
+            authority(lease,permit,expected_generation,original_allocation,owned_snapshot,time.time())
+            proof_clock=native_zero(evidence,expected_generation,original_allocation)
+            result=repository.stop(lease,permit,expected_generation,allocation_sha,proof_clock,pods)
+            self.verifier.reset()
+            return result
+
+    async def reserve_population(self,add_counts,remove_device_ids,*,lease,expected_population_revision,
+                                 operation_id,profile,idempotency_key,valid_until,replacement_constraint=None):
+        from .population import PopulationRuntime,PopulationRepository
+        async with self._lock:
+            self._assert_startup_not_quarantined()
+            self.store.assert_no_active_exceptional()
+            from .ue_reservation import UEAdmissionLaunchProfile
+            if type(profile) is not UEAdmissionLaunchProfile:
+                raise EvidenceUnavailable('typed_population_profile_required')
+            if self.driver is None or getattr(self.driver,'device_profile',None) is None:
+                raise EvidenceUnavailable('v2_device_population_driver_required')
+            if (profile.image_digest!=self.driver.image.split('@')[-1]
+                    or profile.configuration_digest!=self.driver.reservation_configuration_digest):
+                raise EvidenceUnavailable('population_profile_driver_mismatch')
+            current=self.store.current()
+            if not current:
+                raise EvidenceUnavailable('population_requires_active_generation')
+            recorded=PopulationRepository(self.store).current()
+            if recorded and recorded.get('idempotency_key')==idempotency_key:
+                baseline=recorded.get('baseline_snapshot')
+            else:
+                observer=PopulationRuntime(self).observer()
+                if (not current['allocation'] and recorded and recorded['generation']==current['generation']
+                        and (recorded.get('delta') or {}).get('state')=='committed' and not recorded['births']):
+                    from .population import HeldPopulationDelta
+                    baseline=await asyncio.to_thread(observer.observe_population,HeldPopulationDelta.from_dict(recorded['delta']),())
+                else:
+                    baseline=await asyncio.to_thread(observer.observe,current['generation'])
+            from .current_sessions import session_rows
+            session_rows(baseline)
+            if not (recorded and recorded.get('idempotency_key')==idempotency_key) and not -1<=time.time()-seconds(baseline.get('observedAt'))<=15:
+                raise EvidenceUnavailable('population_baseline_expired')
+            return PopulationRepository(self.store).reserve(add_counts,remove_device_ids,lease=lease,
+                expected_population_revision=expected_population_revision,operation_id=operation_id,
+                profile=profile,idempotency_key=idempotency_key,valid_until=valid_until,baseline_snapshot=baseline,
+                replacement_constraint=replacement_constraint)
+
+    async def consume_population(self,delta):
+        from .population import PopulationRepository,PopulationRuntime
+        async with self._lock:
+            self._assert_startup_not_quarantined()
+            PopulationRepository(self.store).authorize(delta,'adding')
+            return await asyncio.to_thread(PopulationRuntime(self).readback,delta)
+
+    async def retire_population(self,delta):
+        from .population import PopulationRepository,PopulationRuntime
+        async with self._lock:
+            self._assert_startup_not_quarantined()
+            PopulationRepository(self.store).authorize(delta,'retiring')
+            return await asyncio.to_thread(PopulationRuntime(self).readback,delta)
+
+    async def population_readback(self,delta):
+        from .population import PopulationRuntime
+        async with self._lock:
+            return await asyncio.to_thread(PopulationRuntime(self).readback,delta)
+
+    def population_empty_readback(self,delta):
+        """Synchronous read-only native refresh for a committed empty cohort."""
+        from .population import PopulationRepository,PopulationRuntime
+        repository=PopulationRepository(self.store)
+        with self.store.connect() as db:
+            before=repository._owned(db,delta)
+        if before['delta']['state']!='committed' or before['births']:
+            raise EvidenceUnavailable('Current committed empty population required')
+        result=PopulationRuntime(self).readback(delta)
+        with self.store.connect() as db:
+            after=repository._owned(db,delta)
+        if (after['delta']['state']!='committed' or after['births'] or after['revision']!=before['revision']
+                or after['delta']['version']!=before['delta']['version'] or not result.ready
+                or not result.current_snapshot or not result.current_snapshot.get('nativeEmptyPopulation')):
+            raise EvidenceUnavailable('Empty population changed during native refresh')
+        return result
+
+    async def quiesce_population(self,lease):
+        from .population import PopulationRepository
+        async with self._lock:
+            self._assert_startup_not_quarantined()
+            PopulationRepository(self.store).quiesce(lease)
+
+    async def confirm_population_stopped(self,lease,proof):
+        from .population import PopulationRepository
+        async with self._lock:
+            self._assert_startup_not_quarantined()
+            PopulationRepository(self.store).confirm_stopped(lease,proof)
+
+    @staticmethod
+    def request_guard_diagnostic(current, status):
+        code = ('observation_expired' if status.get('errors') == ['Last observation expired'] else
+            'reconciliation_pending' if status.get('errors') == ['Runtime reconciliation pending after backend restart'] else
+            'ready' if status.get('status') in {'stopped', 'established'} and not status.get('errors') else
+            'native_status_unavailable')
+        result = {'sourceStatusCode': code, 'generation': current.get('generation') if current else 0}
+        try:
+            observed = status.get('observedAt') or (current or {}).get('result', {}).get('observedAt')
+            result['observationAgeSeconds'] = time.time() - seconds(observed)
+        except (ValueError, TypeError, AttributeError):
+            pass
+        return RequestGuardDiagnostic.project(result) or {}
+
+    def expired_stopped_generation(self, counts):
+        """Only an ordinary empty fleet with a previously valid expired stop."""
+        current = self.store.current()
+        if (not any(counts.values()) or current is None or current.get('desired') != dict.fromkeys(SLICES, 0)
+                or current.get('allocation') != [] or current['result'].get('status') != 'stopped'
+                or current['result'].get('errors') != [] or any(key in current['result'] for key in
+                    ('recoveryMode', 'hostStateLoss', 'exceptionalRecovery'))):
+            return None
+        status = self.status()
+        if (status.get('generation') == current['generation'] and status.get('status') == 'verification_unavailable'
+                and status.get('errors') == ['Last observation expired']):
+            return current
+        return None
+
+    def mutation_blocker(self, counts, *, diagnostic=None):
         """Return a fixed fail-closed reason for unsafe generation changes."""
         current = self.store.current()
         if current is None or current.get("desired") == counts:
             return None
         status = self.status()
+        if diagnostic is not None:
+            diagnostic.update(self.request_guard_diagnostic(current, status))
         recovery = current["result"].get("exceptionalRecovery", {})
         record = self.store.exceptional_record(current["generation"]) if recovery else None
         if (current["result"].get("status") == "failed"
@@ -610,10 +1039,33 @@ class UEController:
 
     async def reconcile(self):
         async with self._lock:
-            self._assert_startup_not_quarantined()
+            await asyncio.to_thread(self._assert_startup_not_quarantined)
             self.store.assert_no_active_exceptional()
             self._needs_recovery = False
             current = self.store.current()
+            from .population import PopulationRepository,PopulationRuntime
+            population=PopulationRepository(self.store).current()
+            if (population and population['generation']==(current or {}).get('generation') and population.get('delta')
+                    and population['delta']['state'] not in {'committed','expired'}):
+                # Keep the preceding proved cohort's status while a newcomer
+                # is pending. Never run global timeout cleanup for this delta.
+                from .population import HeldPopulationDelta
+                try:
+                    await asyncio.to_thread(PopulationRuntime(self).reconcile)
+                    state=await asyncio.to_thread(PopulationRuntime(self).readback,HeldPopulationDelta.from_dict(population['delta']))
+                    snapshot=state.current_snapshot if state.ready else state.committed_snapshot
+                    if snapshot is not None:
+                        ids={row['deviceId'] for row in snapshot['devices']}
+                        latest=self.store.current()
+                        subset=[row for row in latest['allocation'] if row['device']['device_id'] in ids]
+                        projection=dict(latest,allocation=subset,desired={name:sum(row['slice']==name for row in subset) for name in SLICES})
+                        result=self.verifier.evaluate(projection,snapshot)
+                        result.update(populationRevision=state.population_revision,populationPending=not state.ready)
+                        self.store.save(result)
+                        return result
+                except (EvidenceUnavailable,ValueError):
+                    pass  # Keep existing proof's original timestamp; never refresh by intent.
+                return self.status()
             if current is None:
                 if os.environ.get("CITYVERSE_ONPREM_EVIDENCE_MODE") == "native":
                     try:
@@ -661,6 +1113,8 @@ class UEController:
                     self.store.save(result)
                     return result
                 self.store.assert_no_active_exceptional()
+                if self.driver is not None:
+                    await self._owned_native_async(self._advance_owned_stop_before_observe,current)
                 retirement = self.driver is not None and hasattr(self.driver, 'retirement_required') and await asyncio.to_thread(self.driver.retirement_required, current)
                 observer = getattr(self.adapter, 'observe_release', self.adapter.observe) if retirement else self.adapter.observe
                 evidence = await asyncio.to_thread(observer, current["generation"])
@@ -669,7 +1123,7 @@ class UEController:
                 try:
                     if self.driver is not None:
                         self.store.assert_no_active_exceptional()
-                        await asyncio.to_thread(self.driver.reconcile, current, evidence)
+                        await self._owned_native_async(self._reconcile_owned_native,current,evidence)
                     reconcile_phase = "before_evaluate"
                 finally:
                     _postcapture_timing(evidence, (time.monotonic() - reconcile_started) * 1000, reconcile_phase)
@@ -690,12 +1144,21 @@ class UEController:
             # Keep reconciliation alive until it finishes before releasing the
             # process fence, even if the surrounding server is cancelled.
             active = asyncio.create_task(self.reconcile())
+            result = None
             try:
                 result = await asyncio.shield(active)
             except asyncio.CancelledError:
                 await asyncio.shield(active)
                 raise
-            await broadcast({"type": "ue_status", "payload": result})
+            except sqlite3.OperationalError as exc:
+                code = getattr(exc, 'sqlite_errorcode', None)
+                if type(code) is not int or code & 255 not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                    raise
+                # No new status/timestamp is saved or broadcast on this failure.
+                # Exclusive maintenance still blocks every physical operation.
+                logger.warning('UE observation deferred: durable ledger is busy')
+            if result is not None:
+                await broadcast({"type": "ue_status", "payload": result})
             try:
                 await asyncio.wait_for(stop.wait(), timeout=self.poll_seconds)
             except asyncio.TimeoutError:

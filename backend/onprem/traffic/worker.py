@@ -475,6 +475,45 @@ socket_buffer=$(sed -n 's/.*"socketBufferBytes":\([0-9]*\).*/\1/p' "$directory/r
     '  finished=$(date +%s.%N); encoded=$(printf \'%s\' "$output" | base64 -w0)',
     '  deadline_wall_timestamp || return 73\n  finished=$deadline_wall_value; encoded=$(printf \'%s\' "$output" | base64 -w0)', 1)
 
+# Publish the complete immutable release epoch before making its name visible.
+# O_EXCL on the final path creates an observable empty file before printf runs;
+# a waiting supervisor can reject that partial epoch and exit without a job.
+TUNED_RELEASE_PUBLISH = r'''  release_pending=$(mktemp "$directory/.release.XXXXXXXX") || exit 5
+  trap 'rm -f -- "$release_pending"' EXIT
+  printf '%s\n' "$epoch" > "$release_pending"
+  chmod 400 "$release_pending"; sync -- "$release_pending"
+  if ln -- "$release_pending" "$directory/release" 2>/dev/null; then
+    rm -f -- "$release_pending"; sync -- "$directory"
+  else
+    [[ -f $directory/release && ! -L $directory/release && $(< "$directory/release") == "$epoch" ]] || exit 4
+  fi'''
+
+TUNED_SCRIPT = TUNED_SCRIPT.replace(
+    r'''  if ( set -o noclobber; printf '%s\n' "$epoch" > "$directory/release" ) 2>/dev/null; then chmod 400 "$directory/release"; sync -- "$directory/release"; sync -- "$directory"
+  else [[ -f $directory/release && $(< "$directory/release") == "$epoch" ]] || exit 4; fi''',
+    TUNED_RELEASE_PUBLISH, 1).replace(
+    # GNU timeout otherwise gives each iperf its own process group, outside the
+    # exact supervisor group that cancel validates and terminates. iperf uses
+    # threads; foreground mode retains the same deadlines and kill-after grace.
+    'timeout --signal=TERM --kill-after=2',
+    'timeout --foreground --signal=TERM --kill-after=2', 2)
+
+# The manager has already decoded the reservation. Keep the child-side identity,
+# clock, feature and receipt expressions byte-for-byte from the full worker;
+# only base64 decoding and SHA calculation move to Go. Full worker bytes stay
+# unchanged, including the script hash used by existing reservations.
+TUNED_CAPABILITY_SCRIPT = (
+    TUNED_SCRIPT[:TUNED_SCRIPT.index('monotonic_now()')]
+    .replace('[[ $# == 3 ]] || exit 2', '[[ $# == 4 ]] || exit 2', 1)
+    .replace('action=$1; encoded=$2; epoch=$3', 'action=$1; raw=$2; epoch=$3; digest=$4', 1)
+    .replace('raw=$(printf \'%s\' "$encoded" | base64 --decode) || exit 2\n', '', 1)
+    .replace('digest=$(printf \'%s\' "$raw" | sha256sum); digest=${digest%% *}\n', '', 1)
+    + next(line + '\n' for line in TUNED_SCRIPT.splitlines() if line.startswith('json_number()'))
+    + TUNED_CLOCK_HELPERS
+    + TUNED_SCRIPT[TUNED_SCRIPT.index('if [[ $action == capability ]]; then'):
+                   TUNED_SCRIPT.index('if [[ $action == start ]]; then')]
+)
+
 FIELDS = {"schemaVersion","profile","roundId","generation","shardIndex","shardCount","token",
           "manifestSha256","createdMonotonic","admissionDeadline","clientChildDeadline",
           "serverChildDeadline","transportDeadline","clockSource","clockBootId","roles","selectedRole","selectedPodUid",

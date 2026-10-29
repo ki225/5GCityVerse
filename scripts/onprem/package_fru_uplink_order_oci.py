@@ -21,7 +21,7 @@ oci.MODES["gnb"] = {
     "image": "docker.io/cityverse/free-ran-ue",
     "tag": "docker.io/cityverse/free-ran-ue:uplink-order-20261004",
     "created_by": "cityverse gNB uplink ordering correction",
-    "patch": ROOT / "infrastructure/onprem/kubeadm/patches/fru-gnb-uplink-order.patch",
+    "patch": ROOT / "backend/onprem/images/patches/fru-gnb-uplink-order.patch",
     "output": ARTIFACTS / "free-ran-ue-uplink-order-verified.oci.tar",
 }
 

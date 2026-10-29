@@ -15,12 +15,28 @@ import re
 
 
 PROFILE_ID = "scenario-offered-load-v1"
+QOS_PROFILE_ID = "scenario-qos-offered-load-v1"
+SERVICE_PROFILE_ID = "scenario-service-offered-load-v1"
+QOS_MAX_KBPS = 400_000  # Public limit: 100 participants, at most 4,000 each.
 PROBE_PROFILE_ID = "controlled_qer_probe_v1"
-_PROFILES = {
-    "baseline": ("embb", 1000), "concert": ("embb", 4000),
-    "typhoon": ("urllc", 2000), "accident": ("v2x", 2000),
-    "medical": ("urllc", 2000), "iot_surge": ("mmtc", 1000),
-}
+from backend.onprem.scenarios.profiles import DEFAULT_TRAFFIC
+_PROFILES = {name:(row['slice'],round(max(row['offeredUplinkMbpsPerUe'],row['offeredDownlinkMbpsPerUe'])*1000)) for name,row in DEFAULT_TRAFFIC.items()}
+
+
+def valid_rate(value):
+    return (type(value) is int and value >= 1 or isinstance(value, dict)
+            and set(value) == {"ul", "dl"} and all(type(v) is int and v >= 1 for v in value.values()))
+
+
+def direction_rate(value, direction):
+    if direction not in {"ul", "dl"} or not valid_rate(value):
+        raise ValueError("Invalid directional offered load")
+    return value if type(value) is int else value[direction]
+
+
+def rate_budget(rates):
+    """One scalar envelope bounds each direction, including asymmetric cohorts."""
+    return max((sum(direction_rate(v, d) for v in rates.values()) for d in ("ul", "dl")), default=0)
 
 
 @dataclass(frozen=True)
@@ -72,17 +88,22 @@ def _apportion(requested, budget):
     return rates
 
 
-def plan_workload(bindings, *, budget_kbps=10_000):
+def plan_workload(bindings, *, budget_kbps=10_000, traffic_mode="functional"):
     """Return an immutable plan for 0..500 exact SUPI/scenario/slice assignments.
 
     Budget must be integer 1..10000 kbps and sufficient for one kbps per UE.
     Extra native-binding fields are not trusted or copied; this is allocation
     planning, not validation of a live UE. No caller data is mutated.
     """
-    if type(budget_kbps) is not int or not 1 <= budget_kbps <= 10_000:
+    if traffic_mode not in ("functional", "qos"):
+        raise ValueError("Unknown traffic mode")
+    limit = QOS_MAX_KBPS if traffic_mode == "qos" else 10_000
+    if type(budget_kbps) is not int or not 1 <= budget_kbps <= limit:
         raise ValueError("Budget must be integer 1..10000 kbps per direction")
     if not isinstance(bindings, (list, tuple)) or len(bindings) > 500:
         raise ValueError("Bindings must contain 0..500 exact UE assignments")
+    if traffic_mode == "qos" and not 1 <= len(bindings) <= 100:
+        raise ValueError("QoS experiments require 1..100 exact UE assignments")
     rows, seen = [], set()
     for binding in bindings:
         if not isinstance(binding, Mapping):
@@ -102,14 +123,17 @@ def plan_workload(bindings, *, budget_kbps=10_000):
         raise ValueError("Budget cannot provide positive traffic to every UE")
     requested = [row[3] for row in rows]
     total = sum(requested)
+    if traffic_mode == "qos" and total > budget_kbps:
+        raise ValueError("QoS workload exceeds generator limit; load cannot be reduced")
     capped = total > budget_kbps
     applied = _apportion(requested, budget_kbps) if capped else requested
     per_ue = tuple(UEWorkload(*row, rate) for row, rate in zip(rows, applied))
     applied_total = sum(applied)
-    canonical = {"profileId": PROFILE_ID, "budgetKbpsPerDirection": budget_kbps,
+    profile_id = QOS_PROFILE_ID if traffic_mode == "qos" else PROFILE_ID
+    canonical = {"profileId": profile_id, "budgetKbpsPerDirection": budget_kbps,
                  "perUe": [asdict(row) for row in per_ue]}
     fingerprint = hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    return WorkloadPlan(PROFILE_ID, budget_kbps, per_ue, total, total, 2 * total,
+    return WorkloadPlan(profile_id, budget_kbps, per_ue, total, total, 2 * total,
                         applied_total, applied_total, 2 * applied_total,
                         "requested_per_direction_load_exceeds_budget" if capped else None,
                         fingerprint)
@@ -131,7 +155,7 @@ def plan_probe_workload(bindings, *, probe_kbps=100, budget_kbps=10_000):
 
 import math
 
-def shard_supis(rows):
+def shard_supis(rows, *, minimum_shards=1):
     if not rows or len(rows) > 500:
         raise ValueError("Shard population must contain 1..500 unique owned UEs")
     pods, seen = {}, set()
@@ -144,7 +168,9 @@ def shard_supis(rows):
         pods.setdefault(uid, []).append(supi)
     # Retain the existing efficient 2x50 partition; all other layouts are valid.
     paired = len(rows) == 100 and len(pods) == 2 and all(len(p) == 50 for p in pods.values())
-    count = 5 if paired else min(10, math.ceil(len(rows) / 10))
+    if type(minimum_shards) is not int or not 1 <= minimum_shards <= min(10,len(rows)):
+        raise ValueError('Invalid minimum shard count')
+    count = max(minimum_shards, 5 if paired else min(10, math.ceil(len(rows) / 10)))
     buckets = [[] for _ in range(count)]
     cursor = 0
     for uid in sorted(pods):

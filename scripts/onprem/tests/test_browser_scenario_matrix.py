@@ -20,7 +20,7 @@ def capability():
 
 def observation(strategy='none'):
     case = matrix.matrix_cases(6)[matrix.STRATEGIES.index(strategy)]
-    bindings = [dict(scenario='baseline', supi=f'imsi-{i}', sessionId='1', podUid='pod1', ueIp=f'10.101.0.{i+1}', tun=f'uesimtun{i}', upf='upf-embb') for i in range(6)]
+    bindings = [dict(scenario='web_browsing', supi=f'imsi-{i}', sessionId='1', podUid='pod1', ueIp=f'10.101.0.{i+1}', tun=f'uesimtun{i}', upf='upf-embb') for i in range(6)]
     value = dict(roundId='round1', generation=1, policyRevision=0, sequence=30, observedAt=ISO,
                  stage='results_ready', executionOutcome='passed', cleanupStatus='pending',
                  allocation={key: case[key] for key in ('baselineUes','events','total')},
@@ -100,7 +100,7 @@ def test_complete_receivers_and_separate_policy_states_pass(strategy):
 @pytest.mark.parametrize('change',[
     {'source':'ping'}, {'roundId':'other'}, {'generation':True}, {'policyRevision':2},
     {'ueIp':'10.1.1.1'}, {'podUid':'other'}, {'tun':'different'}, {'supi':'other'},
-    {'scenario':'medical'}, {'observedAt':None}, {'receivedUplinkMbps':True},
+    {'scenario':'realtime_control'}, {'observedAt':None}, {'receivedUplinkMbps':True},
     {'receivedUplinkMbps':float('nan')}, {'receivedUplinkMbps':None,'receivedDownlinkMbps':None},
     {'receivedDownlinkMbps':None},
 ])

@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from backend.onprem.scenarios.network_throughput import build_manifest
+from backend.onprem.evidence.throughput import build_manifest
 
 
 PROFILE = "network-throughput"

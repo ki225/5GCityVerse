@@ -1,8 +1,9 @@
 """Plan-only by default: operator-selected NONE calibration, not 96-case acceptance.
 
---execute permits only rendered UI mutations against loopback endpoints. Every
-candidate remains unverified; this harness never promotes capability. Raw API,
-DOM, intent, workload and cleanup receipts are preserved, including failures.
+--execute uses the rendered UI for 5..50 UE; 100 UE uses an explicit operator
+API submission because the normal UI exposes AI only. Both paths preserve raw
+API, DOM, intent, workload and cleanup receipts, including failures. This
+harness never promotes capability.
 """
 import argparse
 import json
@@ -14,16 +15,18 @@ import re
 import sys
 import time
 from urllib.parse import urlsplit
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from backend.onprem.scenarios.calibration_manifest import _native_and_windows
-from backend.onprem.policy.capacity_performance import audit_capacity, criteria_metadata
-from backend.onprem.scenarios.round_workload import plan_for_stage, validate_record_workload, workload_metadata
-from backend.onprem.scenarios.workload_plan import PROFILE_ID
+from backend.onprem.capacity.receipts import _native_and_windows
+from backend.onprem.capacity.performance import audit_capacity, criteria_metadata
+from backend.onprem.traffic.workload import plan_for_stage, validate_record_workload, workload_metadata
+from backend.onprem.traffic.planning import PROFILE_ID
 from run_browser_scenario_matrix import EVENTS, LABELS, read_snapshot, released, result_errors, write_json
 from run_browser_native_smoke import (clean_owned, confirmed_owner, open_scenario_console,
     read_rendered_result, record_failure, rendered_result_errors, zero_result_valid)
@@ -92,21 +95,21 @@ def captured_result_errors(capture, case, candidate):
 
 
 def cases(candidate, include_zero=False):
-    if type(candidate) is not int or candidate not in (5, 10, 25, 50):
-        raise ValueError("Candidate must be 5, 10, 25 or 50")
+    if type(candidate) is not int or candidate not in (5, 10, 25, 50, 100):
+        raise ValueError("Candidate must be 5, 10, 25, 50 or 100")
     def case(identifier, groups):
-        return {"id": identifier, "strategy": "none", "baselineUes": groups.count("baseline"),
+        return {"id": identifier, "strategy": "none", "baselineUes": groups.count("web_browsing"),
                 "events": {event: groups.count(event) for event in EVENTS}, "total": len(groups)}
     result = [case("concentrated-" + slice_name, [group] * candidate) for slice_name, group in
-              (("embb", "concert"), ("urllc", "typhoon"), ("v2x", "accident"), ("mmtc", "iot_surge"))]
-    groups = ["baseline", "typhoon", "accident", "iot_surge", "concert", "medical"]
-    result.append(case("mixed", [groups[i % 6] for i in range(candidate)]))
+              (("embb", "video_streaming"), ("urllc", "realtime_control"), ("v2x", "connected_traffic"), ("mmtc", "factory_iot"))]
+    groups = ["web_browsing", "realtime_control", "connected_traffic", "factory_iot", "video_streaming"]
+    result.append(case("mixed", [groups[i % len(groups)] for i in range(candidate)]))
     return ([case("zero", [])] if include_zero else []) + result
 
 
 def capability_errors(snapshot, candidate):
     caps = snapshot.get("capabilities", {})
-    expected = {"start": True, "verifiedMaxUes": 1, "commissioningEnabled": True,
+    expected = {"start": True, "verifiedMaxUes": 0, "commissioningEnabled": True,
         "candidateMaxUes": candidate, "admissionMaxUes": candidate,
         "commissioningProfile": PROFILE_ID, "commissioningLabel": "Unverified commissioning",
         "staticPolicy": False, "aiPolicy": False}
@@ -119,14 +122,16 @@ def calibration_result_errors(snapshot, case, now, candidate):
     if errors:
         return errors
     try:
-        windows = [a for a in snapshot["actions"] if a.get("kind") == "traffic_window" and a.get("mode") == "batch"]
-        if len(windows) != 2 or {a.get("stage") for a in windows} != {"measuring_baseline", "measuring_result"}:
-            raise ValueError("Exact baseline and result windows required")
-        for record in windows:
-            validate_record_workload(record, snapshot, allow_legacy=False)
-        baseline = next(a for a in windows if a["stage"] == "measuring_baseline")
-        # Use the same admission-free baseline/result freeze contract as provider.
-        plan_for_stage({**snapshot, "stage": "measuring_result", "actions": [baseline]})
+        if candidate < 100:
+            windows = [a for a in snapshot["actions"] if a.get("kind") == "traffic_window" and a.get("mode") == "batch"]
+            if len(windows) != 2 or {a.get("stage") for a in windows} != {"measuring_baseline", "measuring_result"}:
+                raise ValueError("Exact baseline and result windows required")
+            for record in windows:
+                validate_record_workload(record, snapshot, allow_legacy=False)
+            baseline = next(a for a in windows if a["stage"] == "measuring_baseline")
+            plan_for_stage({**snapshot, "stage": "measuring_result", "actions": [baseline]})
+        # For 100 UE, _native_and_windows validates the complete shard/aggregate
+        # pair and frozen workload. A single shard cannot represent all UEs.
         plan = workload_metadata(snapshot["perUe"])
         coverage = _native_and_windows(snapshot, {
             "resultCapturedAt": datetime.fromtimestamp(now, timezone.utc).isoformat(),
@@ -240,12 +245,62 @@ def capture_traffic_observation(api, page, destination):
     return receipt
 
 
+def retryable_ui_clock_skew(receipt):
+    """A same-sequence pre-measurement timestamp can precede the UI's 1s clock tick."""
+    snapshot = receipt.get('snapshot', {})
+    if (receipt.get('errors') != ['Native traffic map freshness differs from backend snapshot']
+            or snapshot.get('stage') not in {'preflight', 'allocating', 'registering',
+                                              'establishing_pdu', 'verifying_connectivity'}):
+        return False
+    rows = receipt.get('dom')
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        return False
+    row = rows[0]
+    expected = {'roundId': snapshot.get('roundId') or '',
+                'generation': str(snapshot.get('generation')) if snapshot.get('generation') is not None else '',
+                'sequence': str(snapshot.get('sequence')) if snapshot.get('sequence') is not None else '',
+                'policyRevision': str(snapshot.get('policyRevision')) if snapshot.get('policyRevision') is not None else '',
+                'stage': snapshot.get('stage') or '',
+                'observedAt': snapshot.get('observedAt') or ''}
+    if any(row.get(key) != value for key, value in expected.items()):
+        return False
+    try:
+        observed = datetime.fromisoformat(snapshot['observedAt'].replace('Z', '+00:00')).timestamp()
+        skew = observed - receipt['uiReceivedAt']
+        return 0 <= skew <= 1
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def capture_traffic_with_clock_grace(api, page, destination, *, retry_window_seconds=2):
+    """Bound retry scheduling; each transport retains its own I/O timeout."""
+    receipt = capture_traffic_observation(api, page, destination)
+    if not retryable_ui_clock_skew(receipt):
+        return receipt
+    deadline, attempt = time.monotonic() + retry_window_seconds, 0
+    while time.monotonic() < deadline:
+        page.wait_for_timeout(250)
+        attempt += 1
+        retry_path = destination.with_name(f'{destination.stem}-clock-retry-{attempt:02d}.json')
+        receipt = capture_traffic_observation(api, page, retry_path)
+        if not retryable_ui_clock_skew(receipt):
+            break
+    return receipt
+
+
+def safe_observation_failure_cleanup(snapshot, round_id):
+    """Only a published result may be explicitly cleaned after observer failure."""
+    return (isinstance(snapshot, dict) and snapshot.get('roundId') == round_id
+            and snapshot.get('stage') == 'results_ready'
+            and snapshot.get('executionOutcome') == 'passed')
+
+
 def calibration_dom_errors(dom, snapshot, candidate, *, result=False):
     errors = []
     rows = dom.get("admission")
     if not isinstance(rows, list) or len(rows) != 1:
         return ["Missing unique visible commissioning admission label"]
-    expected = {"verifiedMaxUes": "1", "candidateMaxUes": str(candidate), "admissionMaxUes": str(candidate),
+    expected = {"verifiedMaxUes": "0", "candidateMaxUes": str(candidate), "admissionMaxUes": str(candidate),
                 "commissioningEnabled": "true", "profileId": PROFILE_ID}
     if any(rows[0].get(k) != v for k, v in expected.items()) or "Unverified commissioning" not in rows[0].get("text", ""):
         errors.append("Rendered verified/candidate admission labels differ")
@@ -262,6 +317,25 @@ def calibration_dom_errors(dom, snapshot, candidate, *, result=False):
                 errors.append("Rendered requested/applied workload differs from frozen plan")
         except Exception:
             errors.append("Rendered workload contract is malformed")
+    return errors
+
+
+def wait_for_configured_calibration_dom(page, snapshot, candidate, *, require_workload=False, timeout_seconds=10):
+    """Wait only for the exact rendered admission state to hydrate."""
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        dom = read_calibration_dom(page)
+        errors = calibration_dom_errors(dom, snapshot, candidate, result=require_workload)
+        if not errors or time.monotonic() >= deadline:
+            return dom, errors
+        page.wait_for_timeout(250)
+
+
+def operator_preflight_snapshot_errors(before, after):
+    errors = capability_errors(after, 100)
+    if (after.get('roundId'), after.get('sequence'), after.get('stage')) != (
+            before.get('roundId'), before.get('sequence'), before.get('stage')):
+        errors.append('Round changed during operator UI preflight')
     return errors
 
 
@@ -295,12 +369,33 @@ def intent_rejection(status, accepted, owned_round, posted, case):
         detail = ('Fresh known-scope resource baseline is unavailable'
                   if code == 'ROUND_CONFLICT' and accepted.get('detail') == 'Fresh known-scope resource baseline is unavailable'
                   else 'Request was not accepted; inspect the saved intent receipt')
-        return f'Actual UI API rejection: HTTP {status}; {code}; {detail}'
+        return f'Round API rejection: HTTP {status}; {code}; {detail}'
     if not owned_round:
-        return 'Actual UI response did not confirm request ownership'
+        return 'Round API response did not confirm request ownership'
     if any(posted.get(k) != case[k] for k in ('baselineUes', 'events', 'strategy')):
-        return 'Actual UI request allocation or strategy differs from planned case'
+        return 'Round API request allocation or strategy differs from planned case'
     return None
+
+
+def operator_intent(case):
+    return {'requestId': str(uuid4()), 'baselineUes': case['baselineUes'],
+            'events': case['events'], 'strategy': 'none'}
+
+
+def submit_operator_none(api, posted):
+    """Submit one 100 UE calibration round via the same server route as the UI."""
+    request = Request(api + '/api/onprem/scenario-rounds',
+        data=json.dumps(posted).encode('utf-8'),
+        headers={'Content-Type': 'application/json'}, method='POST')
+    try:
+        with urlopen(request, timeout=30) as response:
+            return response.status, posted, json.load(response)
+    except HTTPError as error:
+        try:
+            accepted = json.load(error)
+        except (ValueError, UnicodeDecodeError):
+            accepted = {}
+        return error.code, posted, accepted
 
 
 def execute(args, selected, summary):
@@ -320,7 +415,7 @@ def execute(args, selected, summary):
         page.on("console", lambda item: browser_errors.append(item.text) if item.type == "error" else None)
         summary["status"] = "running"
         try:
-            page.goto(args.ui_url)
+            page.goto(args.ui_url + ('/?operator-calibration=1' if args.candidate == 100 else ''))
             page.wait_for_load_state("networkidle")
             language = page.get_by_role("button", name=re.compile("English"))
             if language.count():
@@ -337,26 +432,50 @@ def execute(args, selected, summary):
                 destination = args.output / case["id"]
                 destination.mkdir()
                 open_scenario_console(page, expect)
-                dom = read_calibration_dom(page)
-                invalid = calibration_dom_errors(dom, before, args.candidate)
-                write_json(destination / "configured-admission.json", dom)
+                scenario_dom, invalid = wait_for_configured_calibration_dom(page, before, args.candidate)
+                write_json(destination / "configured-admission.json", scenario_dom)
                 if invalid:
                     raise RuntimeError("; ".join(invalid))
-                page.locator("#scenario-baseline-ues").fill(str(case["baselineUes"]))
-                for event, label in zip(EVENTS, LABELS):
-                    page.get_by_label("Include " + label, exact=True).set_checked(bool(case["events"][event]))
-                    if case["events"][event]:
-                        page.locator("#scenario-ues-" + event).fill(str(case["events"][event]))
-                page.locator('input[name="onprem-strategy"][value="none"]').check()
-                page.screenshot(path=str(destination / "configured.png"), full_page=True)
+                if args.candidate == 100:
+                    page.get_by_role('navigation', name='Experiment steps').get_by_role(
+                        'button', name=re.compile(r'Outcomes$')).click()
+                    dom, invalid = wait_for_configured_calibration_dom(page, before, 100, require_workload=True)
+                    write_json(destination / 'configured-workload.json', dom)
+                    if invalid:
+                        raise RuntimeError('; '.join(invalid))
+                    open_scenario_console(page, expect)
+                    scenario_dom, invalid = wait_for_configured_calibration_dom(page, before, 100)
+                    write_json(destination / 'configured-admission-before-intent.json', scenario_dom)
+                    after = read_snapshot(args.api_url)
+                    invalid += operator_preflight_snapshot_errors(before, after)
+                    if invalid:
+                        raise RuntimeError('; '.join(invalid))
                 phase = "intent_submission"
-                with page.expect_response(lambda r: r.request.method == "POST" and urlsplit(r.url).path == "/api/onprem/scenario-rounds") as response:
-                    page.get_by_role("button", name="Submit actual UE scenarios", exact=True).click()
-                response = response.value
-                posted, accepted = response.request.post_data_json, response.json()
+                if args.candidate == 100:
+                    # The public form exposes AI only. Record its visible state,
+                    # then use the operator's loopback API submission explicitly.
+                    page.screenshot(path=str(destination / 'operator-before-submit.png'), full_page=True)
+                    posted = operator_intent(case)
+                    pending_request = posted
+                    status, posted, accepted = submit_operator_none(args.api_url, posted)
+                    submission = 'operator-loopback-api'
+                else:
+                    page.locator("#scenario-baseline-ues").fill(str(case["baselineUes"]))
+                    for event, label in zip(EVENTS, LABELS):
+                        page.get_by_label("Include " + label, exact=True).set_checked(bool(case["events"][event]))
+                        if case["events"][event]:
+                            page.locator("#scenario-ues-" + event).fill(str(case["events"][event]))
+                    page.locator('input[name="onprem-strategy"][value="none"]').check()
+                    page.screenshot(path=str(destination / "configured.png"), full_page=True)
+                    with page.expect_response(lambda r: r.request.method == "POST" and urlsplit(r.url).path == "/api/onprem/scenario-rounds") as response:
+                        page.get_by_role("button", name="Submit actual UE scenarios", exact=True).click()
+                    response = response.value
+                    status, posted, accepted = response.status, response.request.post_data_json, response.json()
+                    submission = 'rendered-ui'
                 owned_round = confirmed_owner(accepted, posted.get("requestId"), previous_round)
-                write_json(destination / "intent.json", {"status": response.status, "request": posted, "response": accepted})
-                rejection = intent_rejection(response.status, accepted, owned_round, posted, case)
+                write_json(destination / "intent.json", {"status": status, "request": posted, "response": accepted,
+                    "submission": submission})
+                rejection = intent_rejection(status, accepted, owned_round, posted, case)
                 if rejection:
                     raise RuntimeError(rejection)
                 round_id = owned_round
@@ -381,9 +500,9 @@ def execute(args, selected, summary):
                     if summary_snapshot.get('executionOutcome') == 'failed':
                         failure = "Backend execution failed"
                     if decision.persist_summary or decision.full_boundary or (result_capture and summary_snapshot['stage'] == 'results_ready'):
-                        traffic = capture_traffic_observation(args.api_url, page,
+                        traffic = capture_traffic_with_clock_grace(args.api_url, page,
                             destination / f'traffic-observation-{index:05d}.json')
-                        if traffic['errors'] and traffic['errors'] != ['Native traffic map is not the sampled backend snapshot']:
+                        if traffic['errors']:
                             raise RuntimeError('; '.join(traffic['errors']))
                         if not traffic['errors']:
                             visible = traffic['dom'][0]
@@ -479,7 +598,14 @@ def execute(args, selected, summary):
                     summary["reconciliationErrorType"] = type(reconcile_error).__name__
             if owned_round:
                 try:
-                    summary["failureCleanup"] = clean_owned(page, args.api_url, owned_round, args.timeout)
+                    cleanup_snapshot = read_snapshot(args.api_url)
+                    if safe_observation_failure_cleanup(cleanup_snapshot, owned_round):
+                        summary["failureCleanup"] = clean_owned(page, args.api_url, owned_round, args.timeout)
+                    else:
+                        summary["failureCleanupDeferred"] = {
+                            'roundId': owned_round, 'stage': cleanup_snapshot.get('stage'),
+                            'sequence': cleanup_snapshot.get('sequence'),
+                            'reason': 'Observer failure cannot cancel an active or blocked round'}
                 except Exception as cleanup_error:
                     summary["cleanupErrorType"] = type(cleanup_error).__name__
             raise
@@ -492,7 +618,7 @@ def execute(args, selected, summary):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--candidate", type=int, choices=(5, 10, 25, 50), required=True)
+    parser.add_argument("--candidate", type=int, choices=(5, 10, 25, 50, 100), required=True)
     parser.add_argument("--include-zero", action="store_true")
     parser.add_argument("--case", choices=("zero", "concentrated-embb", "concentrated-urllc", "concentrated-v2x", "concentrated-mmtc", "mixed"), action="append")
     parser.add_argument("--execute", action="store_true")
@@ -507,7 +633,7 @@ def main(argv=None):
     selected = [c for c in cases(args.candidate, args.include_zero) if not args.case or c["id"] in args.case]
     args.output.mkdir(parents=True, exist_ok=False)
     summary = {"scope": "NONE-capacity-calibration-not-96-case-matrix", "candidateMaxUes": args.candidate,
-        "verifiedMaxUes": 1, "promotionEligible": False, "coverageComplete": False,
+        "verifiedMaxUes": 0, "promotionEligible": False, "coverageComplete": False,
         "profileId": PROFILE_ID, "planned": selected, "executed": [], "status": "plan-only"}
     summary["capacityCriteria"] = criteria_metadata()
     summary["protocolPredeclarationVerified"] = False

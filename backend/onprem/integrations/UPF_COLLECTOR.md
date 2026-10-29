@@ -1,6 +1,6 @@
 # Native UPF kernel collector
 
-`onprem_upf.py` is an executable, standard-library-only HTTP sidecar. It reads
+`integrations/upf.py` is an executable, standard-library-only HTTP sidecar. It reads
 the real Linux `gtp5g` generic-netlink family. It does not consume backend desired
 counts, simulation traffic, PFCP success logs or uploaded evidence files.
 
@@ -86,7 +86,7 @@ count zero, to detect residual contexts.
 
 ## Verification performed
 
-`backend/onprem/tests/test_onprem_upf.py` tests binary Linux ABI fixtures, endian/nested
+`test/subsystems/onprem/test_onprem_upf.py` tests binary Linux ABI fixtures, endian/nested
 TLV parsing, incomplete/failed forwarding, orphan FARs, deletion, namespace and
 collector restart, duplicate IP/TEID, interrupted/replayed messages and a real
 local HTTP server's 200-to-503 transition. The protocol fixtures are constructed

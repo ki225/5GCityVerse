@@ -19,6 +19,7 @@ import time
 
 from backend.onprem.policy.errors import PolicyBlocked
 from backend.onprem.traffic.capability import receiver_summary, sender_summary
+from backend.onprem.traffic.planning import direction_rate, valid_rate, rate_budget
 from backend.onprem.traffic.worker import (
     SCHEMA as DETACHED_SCHEMA, SCRIPT as DETACHED_WORKER_SCRIPT,
     command as detached_worker_command,
@@ -258,6 +259,9 @@ class BatchJob:
     upf_name: str
     upf_epoch: str
     duration: int = 5
+    route_binding_id: str = ""
+    route_version: str = ""
+    route_path_revision: str = ""
 
 
 @dataclass(frozen=True)
@@ -326,13 +330,18 @@ def _text(value, pattern, label):
 
 
 def build_jobs(bindings, *, aggregate_kbps=10_000, offered_by_supi=None, profile=LEGACY_PROFILE,
-               shard_index=0):
+               shard_index=0, traffic_mode="functional"):
     """Compile immutable, shell-safe jobs; no resource/Pod ownership inference.
 
     Caller must supply exact observed resource identities, then fence them
     before every remote operation. No caller-supplied commands are accepted.
     """
     v2 = _profile(profile)
+    if traffic_mode not in ("functional", "qos"):
+        raise PolicyBlocked("Unknown traffic mode")
+    qos = traffic_mode == "qos"
+    if qos and (v2 or offered_by_supi is None):
+        raise PolicyBlocked("QoS requires explicit rates and cannot use commissioning profiles")
     if type(shard_index) is not int or not 0 <= shard_index < 10 or (profile != SHARD_PROFILE and shard_index):
         raise PolicyBlocked('Invalid batch shard index')
     if v2 and (not isinstance(bindings,(list,tuple)) or len(bindings)!=2
@@ -343,7 +352,7 @@ def build_jobs(bindings, *, aggregate_kbps=10_000, offered_by_supi=None, profile
         raise PolicyBlocked("Batch requires 1 to 50 actual UE bindings")
     if any(not isinstance(b, dict) for b in bindings):
         raise PolicyBlocked('Each batch binding must be an observed object')
-    if type(aggregate_kbps) is not int or not len(bindings) <= aggregate_kbps <= 10_000:
+    if type(aggregate_kbps) is not int or not len(bindings) <= aggregate_kbps <= (400_000 if qos else 10_000):
         raise PolicyBlocked("Aggregate offered load must be bounded integer kbps")
     jobs, identities, addresses = [], set(), set()
     generations = set()
@@ -352,9 +361,11 @@ def build_jobs(bindings, *, aggregate_kbps=10_000, offered_by_supi=None, profile
     if offered_by_supi is not None:
         if (not isinstance(offered_by_supi, dict) or
                 set(offered_by_supi) != {b.get('supi') for b in bindings} or
-                any(type(v) is not int or v < 1 for v in offered_by_supi.values()) or
-                sum(offered_by_supi.values()) > aggregate_kbps):
+                any(not valid_rate(v) or (not qos and type(v) is not int) for v in offered_by_supi.values()) or
+                rate_budget(offered_by_supi) > aggregate_kbps):
             raise PolicyBlocked('Per-UE offered load must fit the explicit aggregate budget')
+        if qos and any(direction_rate(v, d) > 4000 for v in offered_by_supi.values() for d in ('ul', 'dl')):
+            raise PolicyBlocked('QoS per-UE load exceeds scenario limit')
     for index, binding in enumerate(bindings):
         try:
             slice_name = binding['slice']
@@ -367,7 +378,8 @@ def build_jobs(bindings, *, aggregate_kbps=10_000, offered_by_supi=None, profile
             uid = _text(binding['podUid'], r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', 'UE UID')
             receiver_uid = _text(binding['receiverUid'], r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', 'receiver UID')
             pod = _text(binding['pod'], r'cv-ue-g[0-9]+-[0-9]+', 'UE Pod')
-            receiver = _text(binding['receiverPod'], rf'n6-{slice_name}-[a-z0-9]+-[a-z0-9]+', 'receiver Pod')
+            route = binding.get('serviceRoute')
+            receiver = _text(binding['receiverPod'], r'[a-z0-9][a-z0-9.-]{0,252}' if route else rf'n6-{slice_name}-[a-z0-9]+-[a-z0-9]+', 'receiver Pod')
             tun = _text(binding['tun'], r'(?:uesimtun|ueTun)[0-9]+', 'TUN')
             generation = binding['generation']
             session_id = _text(binding['sessionId'], r'[1-9][0-9]*', 'NAS PDU session ID')
@@ -384,7 +396,7 @@ def build_jobs(bindings, *, aggregate_kbps=10_000, offered_by_supi=None, profile
             pfcp_ids.add((upf_epoch, pfcp_seid))
             if (binding['dnn'] != 'internet' or type(binding['sst']) is not int
                     or (binding['sst'], binding['sd']) != _NSSAI[slice_name]
-                    or binding['upf'] != 'upf-' + slice_name):
+                    or (not route and binding['upf'] != 'upf-' + slice_name)):
                 raise PolicyBlocked('Native DNN/S-NSSAI/UPF identity mismatch')
             if type(generation) is not int or generation < 1 or not pod.startswith(f'cv-ue-g{generation}-'):
                 raise PolicyBlocked("Batch generation mismatch")
@@ -394,7 +406,7 @@ def build_jobs(bindings, *, aggregate_kbps=10_000, offered_by_supi=None, profile
                 if name in pod_uids and pod_uids[name] != observed_uid:
                     raise PolicyBlocked('One Pod name cannot refer to multiple UID epochs')
                 pod_uids[name] = observed_uid
-            if slice_name in receiver_by_slice and receiver_by_slice[slice_name] != (receiver, receiver_uid):
+            if not route and slice_name in receiver_by_slice and receiver_by_slice[slice_name] != (receiver, receiver_uid):
                 raise PolicyBlocked('Each slice requires exactly one receiver identity')
             receiver_by_slice[slice_name] = (receiver, receiver_uid)
             if (pod, tun) in interfaces:
@@ -403,13 +415,28 @@ def build_jobs(bindings, *, aggregate_kbps=10_000, offered_by_supi=None, profile
             identities.add(supi)
             addresses.add(ip)
             generations.add(generation)
+            endpoint, peer = _ENDPOINTS[slice_name], _SNAT_PEERS[slice_name]
+            if route:
+                from backend.onprem.intents.service_routes import ServiceRouteBinding
+                try:
+                    ServiceRouteBinding(**{k: route[k] for k in ServiceRouteBinding.__dataclass_fields__})
+                except Exception:
+                    raise PolicyBlocked('Invalid commissioned service route') from None
+                if (route['application_pod_uid'] != receiver_uid or route['receiver_pod'] != receiver
+                        or route['upf_target_id'] != binding['upf'] or route['upf_epoch'] != upf_epoch
+                        or str(route['pfcp_seid']) != pfcp_seid or route['generation'] != generation
+                        or json.loads(route['session_key'])[1:] != [supi, int(session_id), sm_context_ref]
+                        or not route['accepting'] or not route.get('path_revision')):
+                    raise PolicyBlocked('Service route differs from exact native flow identity')
+                endpoint, peer = route['address'], route['receiver_peer']
             ue_rate = rate if offered_by_supi is None else offered_by_supi[supi]
             for offset, direction in enumerate(('ul', 'dl')):
                 jobs.append(BatchJob(f'u{index:02d}-{direction}', supi, generation, pod, uid,
-                                     receiver, receiver_uid, ip, tun, _ENDPOINTS[slice_name], _SNAT_PEERS[slice_name],
-                                     direction, 5200 + shard_index * 100 + index * 2 + offset, ue_rate,
+                                     receiver, receiver_uid, ip, tun, endpoint, peer,
+                                     direction, 5200 + shard_index * 100 + index * 2 + offset, direction_rate(ue_rate, direction),
                                      session_id, pfcp_seid, sm_context_ref, binding['dnn'], binding['sst'], binding['sd'],
-                                     binding['upf'], upf_epoch))
+                                     binding['upf'], upf_epoch, route_binding_id=route['binding_id'] if route else '',
+                                     route_version=route['version'] if route else '', route_path_revision=route['path_revision'] if route else ''))
         except (KeyError, TypeError, ValueError) as exc:
             raise PolicyBlocked("Incomplete or malformed batch binding") from exc
     if len(generations) != 1:
@@ -422,18 +449,21 @@ def build_jobs(bindings, *, aggregate_kbps=10_000, offered_by_supi=None, profile
     return tuple(jobs)
 
 
-def build_shards(bindings, *, round_id, generation, aggregate_kbps, offered_by_supi):
+def build_shards(bindings, *, round_id, generation, aggregate_kbps, offered_by_supi, traffic_mode="functional", minimum_shards=1):
     """Compile exact 1..500 round bindings into bounded, port-disjoint shards."""
     _text(round_id, _UUID, 'round ID')
-    if (not isinstance(bindings, (list, tuple)) or not 1 <= len(bindings) <= 500
+    if traffic_mode not in ('functional', 'qos'):
+        raise PolicyBlocked('Unknown traffic mode')
+    qos = traffic_mode == 'qos'
+    if (not isinstance(bindings, (list, tuple)) or not 1 <= len(bindings) <= (100 if qos else 500)
             or type(generation) is not int or generation < 1
             or any(not isinstance(b, dict) or b.get('generation') != generation for b in bindings)
-            or type(aggregate_kbps) is not int or not len(bindings) <= aggregate_kbps <= 10_000
+            or type(aggregate_kbps) is not int or not len(bindings) <= aggregate_kbps <= (400_000 if qos else 10_000)
             or not isinstance(offered_by_supi, dict)
             or set(offered_by_supi) != {b.get('supi') for b in bindings}
             or len(offered_by_supi) != len(bindings)
-            or any(type(v) is not int or v < 1 for v in offered_by_supi.values())
-            or sum(offered_by_supi.values()) > aggregate_kbps):
+            or any(not valid_rate(v) or (not qos and type(v) is not int) for v in offered_by_supi.values())
+            or rate_budget(offered_by_supi) > aggregate_kbps):
         raise PolicyBlocked('Invalid exact round batch population or budget')
     # Use every available shard once the population exceeds ten, and stripe
     # each immutable UE-Pod population across those shards.  Common release
@@ -443,7 +473,7 @@ def build_shards(bindings, *, round_id, generation, aggregate_kbps, offered_by_s
     # flows while retaining the ten-shard global barrier and port partition.
     from backend.onprem.traffic.planning import shard_supis
     try:
-        partition = shard_supis(bindings)
+        partition = shard_supis(bindings, minimum_shards=minimum_shards)
     except ValueError as exc:
         raise PolicyBlocked(str(exc)) from None
     by_supi = {row['supi']: row for row in bindings}
@@ -451,8 +481,8 @@ def build_shards(bindings, *, round_id, generation, aggregate_kbps, offered_by_s
     shards = []
     for index, rows in enumerate(buckets):
         rates = {b['supi']: offered_by_supi[b['supi']] for b in rows}
-        shards.append(build_jobs(rows, aggregate_kbps=sum(rates.values()), offered_by_supi=rates,
-                                 profile=SHARD_PROFILE, shard_index=index))
+        shards.append(build_jobs(rows, aggregate_kbps=rate_budget(rates), offered_by_supi=rates,
+                                 profile=SHARD_PROFILE, shard_index=index, traffic_mode=traffic_mode))
     jobs = [job for shard in shards for job in shard]
     if (len(jobs) != 2 * len(bindings) or len({(j.supi, j.direction) for j in jobs}) != len(jobs)
             or len({j.port for j in jobs}) != len(jobs)
@@ -1600,7 +1630,7 @@ class BatchTraffic:
             if not math.isfinite(now) or now < 0 or self.monotonic() > deadline:
                 raise BatchBlocked('batch.window_unverified','Clock catch-up clock or deadline invalid')
 
-    def recover(self, bindings, *, token, profile=LEGACY_PROFILE, jobs=None):
+    def recover(self, bindings, *, token, profile=LEGACY_PROFILE, jobs=None, traffic_mode="functional"):
         """Cancel a caller-journaled token after restart; never create workers.
 
         Requires the same external ownership and Pod-UID fenced transport.
@@ -1611,7 +1641,7 @@ class BatchTraffic:
         if jobs is None:
             if profile == SHARD_PROFILE:
                 raise PolicyBlocked('Shard recovery requires exact durable job manifest')
-            jobs = build_jobs(bindings, profile=profile)
+            jobs = build_jobs(bindings, profile=profile, traffic_mode=traffic_mode)
         else:
             try:
                 jobs = tuple(job if isinstance(job, BatchJob) else BatchJob(**job) for job in jobs)
@@ -1621,9 +1651,16 @@ class BatchTraffic:
                 raise PolicyBlocked('Invalid durable batch job manifest')
             rates = {}
             for job in jobs:
-                previous = rates.setdefault(job.supi, job.offered_kbps)
-                if previous != job.offered_kbps:
+                directions = rates.setdefault(job.supi, {})
+                if job.direction in directions:
+                    raise PolicyBlocked('Duplicate durable directional job')
+                directions[job.direction] = job.offered_kbps
+            if any(set(v) != {'ul', 'dl'} for v in rates.values()):
+                raise PolicyBlocked('Incomplete durable directional rates')
+            if traffic_mode != 'qos':
+                if any(v['ul'] != v['dl'] for v in rates.values()):
                     raise PolicyBlocked('Durable batch job rates changed')
+                rates = {k: v['ul'] for k, v in rates.items()}
             if set(rates) != {row.get('supi') for row in bindings}:
                 raise PolicyBlocked('Durable batch job population changed')
             shard_index = 0
@@ -1631,8 +1668,8 @@ class BatchTraffic:
                 minimum_port = min(job.port for job in jobs)
                 shard_index = (minimum_port - 5200) // 100
             expected = build_jobs(
-                bindings, aggregate_kbps=sum(rates.values()), offered_by_supi=rates,
-                profile=profile, shard_index=shard_index)
+                bindings, aggregate_kbps=rate_budget(rates), offered_by_supi=rates,
+                profile=profile, shard_index=shard_index, traffic_mode=traffic_mode)
             if jobs != expected:
                 raise PolicyBlocked('Durable batch job manifest changed')
         _text(token, r'[a-f0-9]{32}', 'durable recovery token')
@@ -1708,13 +1745,13 @@ class BatchTraffic:
                 abort.set()
 
     def sample(self, bindings, *, token, reserve, aggregate_kbps=10_000, offered_by_supi=None,
-               profile=LEGACY_PROFILE, shard_index=0):
+               profile=LEGACY_PROFILE, shard_index=0, traffic_mode="functional"):
         if self.operation_observer is not None:
             if self._operation_used:
                 raise PolicyBlocked('Observed batch operation cannot be replayed')
             self._operation_used = True
         jobs = build_jobs(bindings, aggregate_kbps=aggregate_kbps, offered_by_supi=offered_by_supi,
-                          profile=profile, shard_index=shard_index)
+                          profile=profile, shard_index=shard_index, traffic_mode=traffic_mode)
         measurement_duration = (SHARD_DURATION_SECONDS if profile == SHARD_PROFILE
                                 else 10 if profile == COMMISSIONING_PROFILE else 5)
         extra_duration = measurement_duration - 5

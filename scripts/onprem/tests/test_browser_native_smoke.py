@@ -116,7 +116,7 @@ def test_zero_result_requires_no_actual_ue_or_traffic_state(smoke):
                    {'actions': [{'kind': 'zero_workload', 'requested': True}]}):
         assert not smoke.zero_result_valid({**value, **change})
     changed = deepcopy(value)
-    changed['allocation']['events']['medical'] = 1
+    changed['allocation']['events']['realtime_control'] = 1
     assert not smoke.zero_result_valid(changed)
 
 
@@ -186,13 +186,13 @@ def test_progress_does_not_treat_previous_result_frame_as_cleanup_motion(smoke):
 
 def test_browser_errors_are_isolated_per_case(smoke):
     journal = smoke.BrowserErrorJournal()
-    first = journal.begin('concert')
+    first = journal.begin('video_streaming')
     journal.capture('console', 'first failed')
-    second = journal.begin('typhoon')
+    second = journal.begin('realtime_control')
     journal.capture('pageerror', 'second failed')
     assert first == ['console: first failed']
     assert second == ['pageerror: second failed']
-    assert journal.history == {'concert': first, 'typhoon': second}
+    assert journal.history == {'video_streaming': first, 'realtime_control': second}
 
 
 def test_hydrated_results_navigates_scenario_before_asserting_console(smoke):

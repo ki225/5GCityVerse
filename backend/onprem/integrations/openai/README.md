@@ -22,11 +22,11 @@ so AI inference requires outbound HTTPS connectivity.
 ```powershell
 $env:OPENAI_API_KEY = '<your key>'
 $env:OPENAI_MODEL = 'gpt-5.5'
-python backend/adapters/openai/openai_client.py --prompt "Explain 5G network slicing in one sentence."
+python -m backend.onprem.integrations.openai.openai_client --prompt "Explain 5G network slicing in one sentence."
 ```
 
 Unit tests mock the network and do not consume API credits:
 
 ```powershell
-python -m unittest backend.onprem.integrations.openai.test_openai_client -v
+python -m unittest test.subsystems.onprem.test_openai_client -v
 ```

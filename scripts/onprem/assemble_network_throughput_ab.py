@@ -20,7 +20,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from backend.onprem.evidence.network_telemetry import validate_run_evidence
-from backend.onprem.scenarios.network_throughput import (
+from backend.onprem.evidence.throughput import (
     CLAIM_READ_BACK, EvidenceIdentity, PROFILE_ID, ThroughputManifest,
     ThroughputRun, build_manifest, compare_ab,
 )

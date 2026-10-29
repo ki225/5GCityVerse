@@ -7,10 +7,10 @@ import sys
 
 import pytest
 
-from backend.onprem.scenarios.network_throughput import build_manifest
-from backend.onprem.tests.test_onprem_network_telemetry import complete_run
-from backend.onprem.evidence.functional_traffic_acceptance import assemble_functional_acceptance
-from backend.onprem.tests.test_onprem_functional_traffic_acceptance import fixture as functional_fixture
+from backend.onprem.evidence.throughput import build_manifest
+from test.subsystems.onprem.test_onprem_network_telemetry import complete_run
+from backend.onprem.operations.validation.functional_traffic_acceptance import assemble_functional_acceptance
+from test.subsystems.onprem.test_onprem_functional_traffic_acceptance import fixture as functional_fixture
 from scripts.onprem.tests.test_run_network_throughput_benchmark import (
     FixtureKubectl, request as runner_request)
 from scripts.onprem import run_network_throughput_benchmark as live_runner

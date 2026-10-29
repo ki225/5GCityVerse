@@ -17,7 +17,7 @@ oci.MODES["gnb"] = {
     "image": "docker.io/cityverse/free-ran-ue",
     "tag": "docker.io/cityverse/free-ran-ue:pdu-timeout-release-safe-20261005",
     "created_by": "cityverse gNB connection-anchored PDU timeout and release-safe AMF completion",
-    "patch": ROOT / "infrastructure/onprem/kubeadm/patches/fru-gnb-pdu-timeout.patch",
+    "patch": ROOT / "backend/onprem/images/patches/fru-gnb-pdu-timeout.patch",
     "output": ARTIFACTS / "free-ran-ue-pdu-timeout-release-safe.oci.tar",
 }
 

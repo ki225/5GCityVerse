@@ -22,19 +22,10 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from backend.onprem.evidence.network_telemetry_bundle import capture_bundle, observe_bundle
-from backend.onprem.evidence.network_lifecycle_receipts import (
-    LifecycleReceiptError,
-    collect_network_lifecycle_receipts,
-)
-from backend.onprem.evidence.functional_traffic_acceptance import (
-    assemble_functional_acceptance,
-)
-from backend.onprem.evidence.functional_traffic_adapter import (
-    FunctionalTrafficBlocked,
-    run_functional_traffic,
-    validate_functional_traffic_config,
-)
+from backend.onprem.operations.diagnostics.network_telemetry_bundle import capture_bundle, observe_bundle
+from backend.onprem.operations.validation.network_lifecycle_receipts import LifecycleReceiptError, collect_network_lifecycle_receipts
+from backend.onprem.operations.validation.functional_traffic_acceptance import assemble_functional_acceptance
+from backend.onprem.operations.validation.functional_traffic_adapter import FunctionalTrafficBlocked, run_functional_traffic, validate_functional_traffic_config
 from scripts.onprem import run_network_throughput_benchmark as benchmark_runner
 
 
@@ -91,19 +82,19 @@ def build_plan(config: Mapping[str, object]) -> dict[str, object]:
                     "telemetryReceiverSchema": "completed benchmark result"},
                 "functionalTrafficReports": {
                     "status": "available",
-                    "producer": "backend.onprem.evidence.functional_traffic_adapter.run_functional_traffic",
+                    "producer": "backend.onprem.operations.validation.functional_traffic_adapter.run_functional_traffic",
                     "profile": {"directions": ["ul", "dl"], "rateMbps": 10,
                                 "packetBytes": 1200, "flowCount": 1, "gso": False},
                     "requirements": ["fresh-native-pdu-tun-guard", "exact-ue-pod-uid",
                                      "exact-n6-pod-uid", "pinned-traffic-sidecars"]},
                 "lifecycleReceipts": {
                     "status": "available",
-                    "producer": "backend.onprem.evidence.network_lifecycle_receipts.collect_network_lifecycle_receipts",
-                    "commands": ["backend.onprem.evidence.native_session_readback",
-                                 "backend.onprem.evidence.owned_resource_cleanup"]},
+                    "producer": "backend.onprem.operations.validation.network_lifecycle_receipts.collect_network_lifecycle_receipts",
+                    "commands": ["backend.onprem.operations.diagnostics.native_session_readback",
+                                 "backend.onprem.operations.diagnostics.owned_resource_cleanup"]},
                 "functionalAcceptance": {
                     "status": "available",
-                    "producer": "backend.onprem.evidence.functional_traffic_acceptance.assemble_functional_acceptance"},
+                    "producer": "backend.onprem.operations.validation.functional_traffic_acceptance.assemble_functional_acceptance"},
                 "missingRequiredAdapters": [],
                 "livePrerequisites": ["existing-owned-resource-registry",
                                       "native-oam-and-upf-evidence-endpoints",

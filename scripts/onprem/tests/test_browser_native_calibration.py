@@ -6,13 +6,14 @@ from pathlib import Path
 
 import pytest
 
-from backend.onprem.scenarios.calibration import CalibrationAdmission
-from backend.onprem.scenarios.round_workload import workload_metadata
-from backend.onprem.tests.test_onprem_calibration_manifest import trial, stamp, RELEASE
-from backend.onprem.tests.test_onprem_capacity_performance import complete_capacity_fixture, revise_receiver
+from backend.onprem.capacity.admission import CalibrationAdmission
+from backend.onprem.traffic.workload import workload_metadata
+from test.subsystems.onprem.test_onprem_calibration_manifest import trial, stamp, RELEASE
+from test.subsystems.onprem.test_onprem_capacity_performance import complete_capacity_fixture, revise_receiver
 
 
-def test_threshold_failure_after_normal_cleanup_keeps_case_and_browser_evidence(harness,monkeypatch,tmp_path):
+@pytest.mark.parametrize('candidate', [25, 100])
+def test_threshold_failure_after_normal_cleanup_keeps_case_and_browser_evidence(harness,monkeypatch,tmp_path,candidate):
     import sys
     from types import SimpleNamespace
     from contextlib import nullcontext
@@ -47,7 +48,7 @@ def test_threshold_failure_after_normal_cleanup_keeps_case_and_browser_evidence(
     monkeypatch.setattr(harness,'read_snapshot',lambda *args:{'stage':'idle'})
     monkeypatch.setattr(harness,'capability_errors',lambda *args:[])
     monkeypatch.setattr(harness,'calibration_dom_errors',lambda *args,**kwargs:[])
-    monkeypatch.setattr(harness,'read_calibration_dom',lambda *args:{'fixture':True})
+    monkeypatch.setattr(harness,'read_calibration_dom',lambda *args:{'fixture':True,'workload':[{}]})
     monkeypatch.setattr(harness,'capture_result_dom',lambda *args:{'rendered':{'fixture':True},'uiReceivedAt':100})
     monkeypatch.setattr(harness,'capture_traffic_observation',lambda *args:{'errors':[], 'dom':[{'particles':0}],
         'snapshot':{'stage':'completed'}})
@@ -63,8 +64,10 @@ def test_threshold_failure_after_normal_cleanup_keeps_case_and_browser_evidence(
     monkeypatch.setattr(harness,'released',lambda value:value.get('cleanupStatus')=='verified')
     monkeypatch.setattr(harness,'cleanup_errors',lambda *args:[])
     monkeypatch.setattr(harness,'clean_owned',lambda *args:events.append('cleanup-reconcile') or snapshots[-1])
-    case={'id':'concentrated-mmtc','baselineUes':0,'events':dict.fromkeys(harness.EVENTS,0),'total':25}
-    args=SimpleNamespace(output=tmp_path,ui_url='http://127.0.0.1',api_url='http://127.0.0.1',candidate=25,timeout=30)
+    monkeypatch.setattr(harness,'submit_operator_none',lambda api,posted:(202,posted,{'roundId':'owned','requestId':posted['requestId']}))
+    case={'id':'concentrated-mmtc','baselineUes':0,'events':dict.fromkeys(harness.EVENTS,0),'total':candidate}
+    case['events']['factory_iot']=candidate
+    args=SimpleNamespace(output=tmp_path,ui_url='http://127.0.0.1',api_url='http://127.0.0.1',candidate=candidate,timeout=30)
     summary={'executed':[{'case':'prior','status':'passed'}],'status':'planned'}
     with pytest.raises(RuntimeError,match='capacity_threshold_failed'):harness.execute(args,[case],summary)
     stored=json.loads((tmp_path/'summary.json').read_text())
@@ -73,6 +76,11 @@ def test_threshold_failure_after_normal_cleanup_keeps_case_and_browser_evidence(
     assert failed['stage']=='results_ready' and failed['cleanupObserved'] is True and failed['reason']==reason
     assert stored['error']==reason and stored['status']=='failed' and stored['coverageComplete'] is False
     assert json.loads((tmp_path/case['id']/'cleanup.json').read_text())==snapshots[-1]
+    intent=json.loads((tmp_path/case['id']/'intent.json').read_text())
+    assert intent['submission']==('operator-loopback-api' if candidate==100 else 'rendered-ui')
+    if candidate==100:
+        assert intent['request']['strategy']=='none' and intent['request']['events']['factory_iot']==100
+        assert not (tmp_path/case['id']/'configured.png').exists()
     assert json.loads((tmp_path/case['id']/'capacity-audit.json').read_text())['passed'] is False
     for suffix in ('failed-result.png','failed-result.html','failed-result.json','failure.png','failure.html','failure.json'):
         assert (tmp_path/case['id']/suffix).exists()
@@ -102,10 +110,102 @@ def harness(monkeypatch):
     return module
 
 
+def test_configured_admission_waits_for_exact_hydration_and_fails_closed(harness, monkeypatch):
+    from test.subsystems.onprem.test_onprem_capacity_100_shards import shard_snapshot
+    snapshot = shard_snapshot()
+    metadata = workload_metadata(snapshot['perUe'])
+    expected = {'verifiedMaxUes': '0', 'candidateMaxUes': '100', 'admissionMaxUes': '100',
+                'commissioningEnabled': 'true', 'profileId': harness.PROFILE_ID,
+                'text': 'Unverified commissioning'}
+    pending = {'admission': [{**expected, 'candidateMaxUes': ''}], 'workload': []}
+    hydrated = {'admission': [expected], 'workload': [
+        {**{key: str(value) for key, value in metadata.items()}, 'qosEffectClaimed': 'false'}]}
+    views = iter([pending, hydrated])
+    monkeypatch.setattr(harness, 'read_calibration_dom', lambda page: next(views))
+    class Page:
+        def __init__(self): self.waits = []
+        def wait_for_timeout(self, ms): self.waits.append(ms)
+    page = Page()
+    dom, errors = harness.wait_for_configured_calibration_dom(page, snapshot, 100, require_workload=True, timeout_seconds=1)
+    assert dom == hydrated and errors == [] and page.waits == [250]
+    monkeypatch.setattr(harness, 'read_calibration_dom', lambda page: pending)
+    dom, errors = harness.wait_for_configured_calibration_dom(page, snapshot, 100, require_workload=True, timeout_seconds=0)
+    assert dom == pending and 'Rendered verified/candidate admission labels differ' in errors
+    assert 'Missing unique visible frozen workload panel' in errors
+    for malformed in ({}, {**hydrated['workload'][0], 'comparisonFingerprint': 'wrong'}):
+        monkeypatch.setattr(harness, 'read_calibration_dom', lambda page: {
+            'admission': [expected], 'workload': [malformed]})
+        _, errors = harness.wait_for_configured_calibration_dom(page, snapshot, 100, require_workload=True, timeout_seconds=0)
+        assert 'Rendered requested/applied workload differs from frozen plan' in errors
+
+
+def test_operator_ui_preflight_rejects_changed_round_before_intent(harness):
+    caps = {'start': True, **CalibrationAdmission(True, 100).capabilities(),
+            'verifiedMaxUes': 0}
+    before = {'roundId': 'old', 'sequence': 2194, 'stage': 'completed', 'capabilities': caps}
+    assert harness.operator_preflight_snapshot_errors(before, dict(before)) == []
+    for change in ({'roundId': 'new'}, {'sequence': 2195}, {'stage': 'preflight'}):
+        assert 'Round changed during operator UI preflight' in harness.operator_preflight_snapshot_errors(
+            before, {**before, **change})
+
+
+def test_pre_measurement_future_clock_skew_retries_exact_receipts(harness, monkeypatch, tmp_path):
+    observed_at = '2026-10-13T15:53:50.971414+00:00'
+    snapshot = {'roundId': 'round', 'generation': 34, 'policyRevision': 0,
+                'sequence': 2216, 'stage': 'registering',
+                'observedAt': observed_at}
+    dom = [{'roundId': 'round', 'generation': '34', 'policyRevision': '0',
+            'sequence': '2216', 'stage': 'registering', 'observedAt': observed_at}]
+    transient = {'snapshot': snapshot, 'uiReceivedAt': 1791906830.515782,
+                 'dom': dom,
+                 'errors': ['Native traffic map freshness differs from backend snapshot']}
+    fresh = {'snapshot': snapshot, 'uiReceivedAt': 1791906831.1, 'dom': dom, 'errors': []}
+    assert harness.retryable_ui_clock_skew(transient)
+    receipts = iter([transient, fresh])
+    paths = []
+    monkeypatch.setattr(harness, 'capture_traffic_observation',
+                        lambda api, page, path: paths.append(path.name) or next(receipts))
+    class Page:
+        def wait_for_timeout(self, ms): assert ms == 250
+    assert harness.capture_traffic_with_clock_grace('api', Page(), tmp_path/'traffic.json') == fresh
+    assert paths == ['traffic.json', 'traffic-clock-retry-01.json']
+
+
+def test_clock_skew_grace_rejects_real_stale_and_identity_mismatch(harness):
+    snapshot = {'roundId': 'round', 'generation': 34, 'policyRevision': 0,
+                'sequence': 2216, 'stage': 'registering',
+                'observedAt': '2026-10-13T15:53:50.971414+00:00'}
+    dom = {'roundId': 'round', 'generation': '34', 'policyRevision': '0',
+           'sequence': '2216', 'stage': 'registering', 'observedAt': snapshot['observedAt']}
+    receipt = {'snapshot': snapshot, 'uiReceivedAt': 1791906830.515782,
+               'dom': [dom],
+               'errors': ['Native traffic map freshness differs from backend snapshot']}
+    for changed in (
+            {'uiReceivedAt': 1791906850},
+            {'snapshot': {**snapshot, 'stage': 'measuring_baseline'}},
+            {'dom': [{**dom, 'roundId': 'other'}]},
+            {'dom': [{**dom, 'sequence': '2215'}]},
+            {'dom': [{**dom, 'observedAt': '2026-10-13T15:53:40+00:00'}]},
+            {'errors': ['Native traffic map is not the sampled backend snapshot']},
+            {'errors': ['Native traffic map receiver count differs from backend join']}):
+        assert not harness.retryable_ui_clock_skew({**receipt, **changed})
+
+
+def test_observer_failure_cannot_cancel_registering_or_blocked_round(harness):
+    current = {'roundId': 'owned', 'stage': 'results_ready', 'executionOutcome': 'passed'}
+    assert harness.safe_observation_failure_cleanup(current, 'owned')
+    for changed in ({'roundId': 'other'}, {'stage': 'registering'},
+                    {'stage': 'cleaning', 'executionOutcome': 'cancelled'},
+                    {'stage': 'cleaning', 'cleanupStatus': 'blocked'},
+                    {'executionOutcome': 'failed'}):
+        assert not harness.safe_observation_failure_cleanup({**current, **changed}, 'owned')
+
+
 def result_fixture(harness):
     case = harness.cases(5)[0]
-    result, _, cleanup, _ = trial(["concert"] * 5, "round-test")
-    result["capabilities"] = {"start": True, **CalibrationAdmission(True, 5).capabilities()}
+    result, _, cleanup, _ = trial(["video_streaming"] * 5, "round-test")
+    result["capabilities"] = {"start": True, **CalibrationAdmission(True, 5).capabilities(),
+                              "verifiedMaxUes": 0}
     complete_capacity_fixture(result)
     return result, case, cleanup
 
@@ -169,12 +269,12 @@ def test_valid_full_boundary_still_requires_unchanged_native_gates(harness, monk
 
 def dom_fixture(result):
     workload = workload_metadata(result["perUe"])
-    return {"admission": [{"verifiedMaxUes": "1", "candidateMaxUes": "5", "admissionMaxUes": "5",
+    return {"admission": [{"verifiedMaxUes": "0", "candidateMaxUes": "5", "admissionMaxUes": "5",
         "commissioningEnabled": "true", "profileId": workload["profileId"], "text": "Unverified commissioning"}],
         "workload": [{**{k: str(v) for k, v in workload.items()}, "qosEffectClaimed": "false"}]}
 
 
-def traffic_fixture(snapshot, *, scenario='concert', particles=9, badge='FRESH RECEIVER EVIDENCE'):
+def traffic_fixture(snapshot, *, scenario='video_streaming', particles=9, badge='FRESH RECEIVER EVIDENCE'):
     return [{'roundId': snapshot['roundId'], 'generation': str(snapshot['generation']),
         'sequence': str(snapshot['sequence']), 'policyRevision': str(snapshot['policyRevision']),
         'stage': snapshot['stage'], 'observedAt': snapshot['observedAt'], 'fresh': 'true',
@@ -218,7 +318,7 @@ def test_native_traffic_gate_requires_matching_raw_receiver_and_loading(harness)
 
 def test_native_traffic_map_badge_cannot_claim_other_scenario_receiver(harness):
     result, _, _ = result_fixture(harness)
-    other = traffic_fixture(result, scenario='baseline', particles=0, badge='FRESH RECEIVER EVIDENCE')
+    other = traffic_fixture(result, scenario='web_browsing', particles=0, badge='FRESH RECEIVER EVIDENCE')
     other[0]['selectedReceiverRows'] = '0'
     assert harness.traffic_dom_errors(other, result, 106) == [
         'Native traffic loading badge claims receiver evidence without selected flow']
@@ -237,7 +337,7 @@ def test_native_traffic_receipt_keeps_distinct_raw_and_dom_times(harness, monkey
     assert json.loads(path.read_text()) == receipt
 
 
-@pytest.mark.parametrize("candidate", [5, 10, 25, 50])
+@pytest.mark.parametrize("candidate", [5, 10, 25, 50, 100])
 def test_plan_only_never_imports_browser_or_reads_native(harness, monkeypatch, tmp_path, candidate):
     monkeypatch.setattr(harness, "read_snapshot", lambda *_: pytest.fail("No native API in planning"))
     monkeypatch.setattr(harness, "execute", lambda *_: pytest.fail("No execution without --execute"))
@@ -245,19 +345,19 @@ def test_plan_only_never_imports_browser_or_reads_native(harness, monkeypatch, t
     harness.main(["--candidate", str(candidate), "--output", str(output)])
     summary = json.loads((output / "summary.json").read_text())
     assert summary["status"] == "plan-only" and summary["executed"] == []
-    assert summary["verifiedMaxUes"] == 1 and not summary["promotionEligible"]
+    assert summary["verifiedMaxUes"] == 0 and not summary["promotionEligible"]
     assert not summary["coverageComplete"] and "not-96" in summary["scope"]
     assert len(summary["planned"]) == 5
     plan = json.loads((output / "plan.json").read_text())
     assert plan["capacityCriteria"] == harness.criteria_metadata()
     assert not plan["protocolPredeclarationVerified"] and plan["declaredAt"]
     embb = next(c for c in summary["planned"] if c["id"] == "concentrated-embb")
-    assert embb["baselineUes"] == 0 and embb["events"]["concert"] == candidate
+    assert embb["baselineUes"] == 0 and embb["events"]["video_streaming"] == candidate
     for case in summary["planned"]:
         assert case["strategy"] == "none" and case["total"] == candidate
         assert case["baselineUes"] + sum(case["events"].values()) == candidate
     mixed = next(c for c in summary["planned"] if c["id"] == "mixed")
-    assert mixed["baselineUes"] > 0 and all(mixed["events"][k] > 0 for k in ("typhoon", "accident", "iot_surge"))
+    assert mixed["baselineUes"] > 0 and all(mixed["events"][k] > 0 for k in ("realtime_control", "connected_traffic", "factory_iot"))
     if candidate >= 10:
         assert all(mixed["events"].values())
 
@@ -268,6 +368,26 @@ def test_optional_zero_subset_does_not_claim_coverage(harness, tmp_path):
     summary = json.loads((output / "summary.json").read_text())
     assert len(summary["planned"]) == 1 and summary["planned"][0]["total"] == 0
     assert not summary["coverageComplete"]
+
+
+def test_operator_100_none_intent_uses_loopback_round_route(harness, monkeypatch):
+    import io
+    case = harness.cases(100)[-1]
+    posted = harness.operator_intent(case)
+    assert posted['strategy'] == 'none' and posted['baselineUes'] + sum(posted['events'].values()) == 100
+    seen = []
+    class Response(io.StringIO):
+        status = 202
+    def fetch(request, timeout):
+        seen.append((request, timeout))
+        return Response(json.dumps({'roundId': 'round-100', 'requestId': posted['requestId']}))
+    monkeypatch.setattr(harness, 'urlopen', fetch)
+    status, submitted, accepted = harness.submit_operator_none('http://127.0.0.1:8000', posted)
+    assert status == 202 and submitted == posted and accepted['requestId'] == posted['requestId']
+    request, timeout = seen[0]
+    assert request.full_url == 'http://127.0.0.1:8000/api/onprem/scenario-rounds'
+    assert request.get_method() == 'POST' and timeout == 30
+    assert json.loads(request.data) == posted
 
 
 @pytest.mark.parametrize("url", ["https://localhost", "http://remote", "http://127.0.0.1.evil", "http://user@localhost",
@@ -296,7 +416,7 @@ def test_exact_native_workload_and_rendered_contract(harness):
     assert workload["appliedUplinkKbps"] == 10000 and workload["capReason"]
 
 
-@pytest.mark.parametrize("key,value", [("verifiedMaxUes", 5), ("verifiedMaxUes", True),
+@pytest.mark.parametrize("key,value", [("verifiedMaxUes", 1), ("verifiedMaxUes", 5), ("verifiedMaxUes", True),
     ("candidateMaxUes", 10), ("admissionMaxUes", 50), ("commissioningEnabled", False),
     ("staticPolicy", True), ("aiPolicy", True), ("commissioningProfile", "custom"),
     ("commissioningLabel", "Verified 50 UE capacity")])
@@ -304,6 +424,19 @@ def test_capability_promotion_or_policy_claims_rejected(harness, key, value):
     result, _, _ = result_fixture(harness)
     result["capabilities"][key] = value
     assert harness.capability_errors(result, 5)
+
+
+def test_100_ue_commissioning_rejects_verified_one_in_api_and_dom(harness):
+    caps = {"start": True, **CalibrationAdmission(True, 100).capabilities(),
+            "verifiedMaxUes": 0}
+    assert harness.capability_errors({"capabilities": caps}, 100) == []
+    assert harness.capability_errors({"capabilities": {**caps, "verifiedMaxUes": 1}}, 100)
+    admission = {"verifiedMaxUes": "0", "candidateMaxUes": "100",
+                 "admissionMaxUes": "100", "commissioningEnabled": "true",
+                 "profileId": harness.PROFILE_ID, "text": "Unverified commissioning"}
+    assert harness.calibration_dom_errors({"admission": [admission]}, {}, 100) == []
+    assert harness.calibration_dom_errors({"admission": [
+        {**admission, "verifiedMaxUes": "1"}]}, {}, 100)
 
 
 @pytest.mark.parametrize("mutation", ["rate", "metadata", "missing_direction", "cookie", "pfcp", "future", "ui_metric", "baseline_incomplete"])
@@ -321,7 +454,8 @@ def test_raw_or_frozen_workload_mutation_fails(harness, mutation):
     assert harness.calibration_result_errors(result, case, 106, 5)
 
 
-@pytest.mark.parametrize("section,key,value", [("admission", "verifiedMaxUes", "5"),
+@pytest.mark.parametrize("section,key,value", [("admission", "verifiedMaxUes", "1"),
+    ("admission", "verifiedMaxUes", "5"),
     ("admission", "text", "Verified capacity"), ("workload", "appliedCombinedKbps", "100000"),
     ("workload", "comparisonFingerprint", "wrong"), ("workload", "qosEffectClaimed", "true")])
 def test_dom_does_not_turn_configuration_into_capacity_or_qos(harness, section, key, value):

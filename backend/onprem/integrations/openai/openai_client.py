@@ -19,6 +19,23 @@ class OpenAIError(RuntimeError):
     """A configuration, transport, or generation failure without secret details."""
 
 
+class StructuredOutputError(OpenAIError):
+    """Bounded per-response evidence, without model text, identities or prompts."""
+    def __init__(self,category,*,response_id=None,schema_sha256=None,field_path=None):
+        codes={'refusal':'model_refused','incomplete':'model_response_incomplete',
+            'schema':'model_response_schema_invalid','transport':'model_transport_unavailable'}
+        if category not in codes:raise ValueError('Unknown structured model failure')
+        self.category=category;self.code=codes[category]
+        super().__init__(self.code)
+        self.safe_evidence={'code':self.code,'category':category,'stage':'response'}
+        if isinstance(response_id,str) and re.fullmatch(r'[A-Za-z0-9_-]{1,128}',response_id):
+            self.safe_evidence['response_id']=response_id
+        if isinstance(schema_sha256,str) and re.fullmatch('[0-9a-f]{64}',schema_sha256):
+            self.safe_evidence['schema_sha256']=schema_sha256
+        if isinstance(field_path,str) and re.fullmatch(r'root(?:\.(?:field|item)\[[0-9]+\])*',field_path):
+            self.safe_evidence['field_path']=field_path[:256]
+
+
 class OpenAIClient:
     API_URL = "https://api.openai.com/v1/responses"
     ALLOWED_MODEL = ALLOWED_MODEL
@@ -69,6 +86,47 @@ class OpenAIClient:
         )
 
     def generate_text(self, prompt: str, system_instruction: str = "") -> str:
+        return self.generate_text_with_metadata(prompt, system_instruction)[0]
+
+    def generate_structured_with_metadata(self,prompt,system_instruction,*,name,schema):
+        """Actual Responses strict JSON-schema request; never falls back to text."""
+        from backend.onprem.intents.model_contracts import strict_schema,schema_hash,validate,SchemaMismatch
+        strict_schema(schema);digest=schema_hash(schema)
+        if not isinstance(prompt,str) or not prompt.strip() or not re.fullmatch('[A-Za-z0-9_-]{1,64}',name):
+            raise OpenAIError('Invalid structured request')
+        payload={'model':self.model,'store':False,'input':prompt,'instructions':system_instruction,
+            'max_output_tokens':self.max_output_tokens,'reasoning':{'effort':self.reasoning_effort},
+            'text':{'format':{'type':'json_schema','name':name,'strict':True,'schema':schema}}}
+        request=urllib.request.Request(self.API_URL,data=json.dumps(payload,allow_nan=False).encode(),
+            headers={'Authorization':'Bearer '+self._api_key,'Content-Type':'application/json'},method='POST')
+        try:raw=self._send_with_retry(request)
+        except Exception:raise StructuredOutputError('transport',schema_sha256=digest) from None
+        response_id=None
+        try:
+            if len(raw)>2*1024*1024:raise ValueError
+            body=json.loads(raw)
+            response_id=body.get('id')
+            if body.get('status')=='incomplete':
+                raise StructuredOutputError('incomplete',response_id=response_id,schema_sha256=digest)
+            if any(part.get('type')=='refusal' for item in body.get('output',[]) if isinstance(item,dict)
+                   for part in item.get('content',[]) if isinstance(part,dict)):
+                raise StructuredOutputError('refusal',response_id=response_id,schema_sha256=digest)
+            if body.get('status')!='completed' or not isinstance(response_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',response_id):
+                raise ValueError
+            texts=[part['text'] for item in body.get('output',[]) if item.get('type')=='message'
+                for part in item.get('content',[]) if part.get('type')=='output_text' and isinstance(part.get('text'),str)]
+            if len(texts)!=1:raise ValueError
+            value=json.loads(texts[0],parse_constant=lambda _:(_ for _ in ()).throw(ValueError()))
+            validate(value,schema)
+        except StructuredOutputError:raise
+        except SchemaMismatch as error:
+            raise StructuredOutputError('schema',response_id=response_id,schema_sha256=digest,field_path=error.path) from None
+        except Exception:
+            raise StructuredOutputError('schema',response_id=response_id,schema_sha256=digest) from None
+        return value,{'response_id':response_id,'output_format':'json_schema','strict':True,'schema_sha256':digest}
+
+    def generate_text_with_metadata(self, prompt: str, system_instruction: str = "") -> tuple[str, dict]:
+        """Return this response's bounded identity without mutable shared state."""
         if not isinstance(prompt, str) or not prompt.strip():
             raise OpenAIError("A non-empty text prompt is required")
         payload = {"model": self.model, "input": prompt, "max_output_tokens": self.max_output_tokens,
@@ -90,6 +148,10 @@ class OpenAIClient:
                 raise ValueError
             if body.get("status") not in {None, "completed"}:
                 raise OpenAIError("OpenAI did not return a complete answer")
+            response_id = body.get("id")
+            metadata = {}
+            if isinstance(response_id, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,128}', response_id):
+                metadata = {'response_id': response_id}
             text = "".join(
                 part["text"]
                 for item in body.get("output", [])
@@ -102,7 +164,7 @@ class OpenAIClient:
             raise OpenAIError("OpenAI returned an invalid response") from None
         if not text.strip():
             raise OpenAIError("OpenAI returned no answer text")
-        return text
+        return text, metadata
 
     def _send_with_retry(self, request: urllib.request.Request) -> bytes:
         for attempt in range(self.max_retries + 1):

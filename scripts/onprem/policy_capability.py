@@ -15,8 +15,9 @@ from urllib.parse import quote
 from urllib.request import urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from backend.onprem.policy.policy import OfficialN5Adapter, PolicyBlocked, PolicyJournal, http_request
-from backend.onprem.policy.policy_traffic import IperfCapabilityTraffic, native_qos_enabled
+from archive.legacy.policy.policy import OfficialN5Adapter, PolicyJournal, http_request
+from backend.onprem.policy.errors import PolicyBlocked
+from backend.onprem.traffic.capability import IperfCapabilityTraffic, native_qos_enabled
 
 
 def get(url):

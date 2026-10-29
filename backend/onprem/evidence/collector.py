@@ -203,14 +203,20 @@ class NativeCollector:
         if reader is not None:
             return reader.pods(deadline=deadline, managed=managed)
         args = ['get', 'pods', *(['-l', LABEL] if managed else []), '-o', 'json']
-        return self.driver.kubectl(*args)
+        return self.driver._read_kubectl(*args)
 
     @staticmethod
     def _fetch(url):
         with urlopen(url, timeout=5) as response:
             return json.load(response)
 
-    def _upf(self, name):
+    def _upf(self, name,*,upf_scope=None,finalize_scope=True):
+        if upf_scope is not None:
+            from backend.onprem.intents.resource_adapters import KubectlResourceClient
+            dump=upf_scope.kernel(name,KubectlResourceClient(context=self.driver.context,
+                namespace=self.driver.namespace,runner=self.driver.runner,timeout=5))
+            if finalize_scope:upf_scope.finish()
+            return dump
         data = self.fetch(self.upf_urls[name].rstrip("/") + "/v1/upf-state")
         if (not isinstance(data, dict) or data.get("schemaVersion") != "cityverse.upf/v1"
                 or data.get("available") is not True or data.get("upf") != f"upf-{name}"
@@ -227,6 +233,14 @@ class NativeCollector:
         return data
 
     def _gnb(self, pods):
+        if getattr(self.driver,'device_profile',None) is not None:
+            from .device_ran import NativeDeviceRanReader
+            from .free_ran_device_sessions import FreeRanDeviceRanReader
+            reader=getattr(self.driver,'device_ran_reader',None)
+            expected=FreeRanDeviceRanReader if self.driver.device_profile.driver=='free-ran-ue' else NativeDeviceRanReader
+            if not isinstance(reader,expected) or reader.driver is not self.driver:
+                raise EvidenceUnavailable('Commissioned isolated RAN prelaunch reader unavailable')
+            return reader(pods)
         if getattr(self.driver, 'backend', None) == 'free-ran-ue':
             return self._gnb_free_ran(pods)
         started=timestamp();deadline=time.monotonic()+10
@@ -303,6 +317,21 @@ cat /proc/net/sctp/assocs | enc; printf '\n'
 
     def _gnb_free_ran(self, pods):
         """Current free-ran-ue API plus reciprocal kernel SCTP, never a TCP-ready proxy."""
+        if (os.environ.get('CITYVERSE_ONPREM_SPATIAL_RAN_CONFIG')
+                or os.environ.get('CITYVERSE_ONPREM_CITY_VALUES')):
+            from backend.onprem.runtime.spatial_ran import configured_registry, native_readouts
+            catalog = configured_registry()
+            native = native_readouts(self.driver, catalog, pods=pods)
+            result = {}
+            for name in SLICES:
+                rows = [r for r in catalog['gnbs'] if name in r['slices']]
+                primary = next((r for r in rows if r['app'] == 'gnb-' + name), None)
+                if primary is None:
+                    raise EvidenceUnavailable('Commissioned primary slice gNB unavailable')
+                proofs = [native[r['gnbId']] for r in rows]
+                result[name] = dict(native[primary['gnbId']], spatialReadouts=proofs,
+                    ueCount=len({s for proof in proofs for s in proof['supis']}))
+            return result
         started = timestamp()
         deadline = time.monotonic() + 15
         def unavailable():
@@ -586,6 +615,18 @@ cat /proc/net/sctp/assocs | enc; printf '\n'
             current = {"generation": 0, "allocation": []}
         if current is None or current["generation"] != generation:
             raise EvidenceUnavailable("No matching durable generation")
+        if not release_only and any('device' in row for row in current['allocation']):
+            observer=getattr(self,'device_observer',None)
+            if observer is None or not callable(getattr(observer,'observe',None)):
+                raise EvidenceUnavailable('Native device observer is not commissioned')
+            # Before Pods exist the ordinary native inventory authorizes launch;
+            # it cannot satisfy the strict v2 readiness verifier. Once every
+            # device Pod exists, only the exact native multi-PDU join is accepted.
+            from backend.onprem.runtime.ue import shards
+            expected={f"cv-ue-g{generation}-{unit.get('podIndex',index)}" for index,unit in enumerate(shards(current['allocation'],self.driver.batch_size))}
+            present={p.get('metadata',{}).get('name') for p in self._pod_list(deadline=time.monotonic()+5,managed=True).get('items',[])}
+            if expected <= present:
+                return observer.observe(generation)
         cancel = Event()
         snapshot_started = time.monotonic()
         deadline = snapshot_started + 12
@@ -718,6 +759,8 @@ cat /proc/net/sctp/assocs | enc; printf '\n'
             sources.update({"upf": {"available": True, "source": "gtp5g-netlink:four-upf", "epoch": json.dumps({name: dump["epoch"] for name, dump in dumps.items()}, sort_keys=True), "observedAt": min(dump["observedAt"] for dump in dumps.values())},
                             "ue": {"available": True, "source": ue_source, "observedAt": ue_observed},
                             "traffic": {"available": not release_only, "source": "not-collected:release-only" if release_only else "ue-tun:icmp-request-reply", "observedAt": ue_observed}})
+            sources['upf']['inventories']={name:{'epoch':dump['epoch'],'sessionCount':len(dump['sessions']),
+                'residualCount':len(dump['residuals']),'observedAt':dump['observedAt']} for name,dump in dumps.items()}
             return {"schemaVersion": "cityverse.evidence/v1", "generation": generation, "observedAt": timestamp(),
                     "captureDurationMs": round((time.monotonic() - snapshot_started) * 1000),
                     "sources": sources, "ues": list(rows.values()), "gnb": gnb, "subscriberPool": subscribers}
@@ -803,4 +846,9 @@ def configured_native_collector(store, driver=None):
     urls = json.loads(os.environ.get("CITYVERSE_ONPREM_UPF_EVIDENCE_URLS", "{}"))
     if not urls:
         urls = {name: f"http://upf-{name}-evidence.{driver.namespace}.svc:9081" for name in SLICES}
-    return NativeCollector(store, driver, native, reader, urls)
+    collector=NativeCollector(store, driver, native, reader, urls)
+    if getattr(driver,'device_profile',None) is not None:
+        from backend.onprem.intents.integration import load_configuration
+        from backend.onprem.evidence.device_sessions import configured_native_device_observer
+        collector.device_observer=configured_native_device_observer(collector,load_configuration())
+    return collector
