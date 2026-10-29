@@ -1,38 +1,26 @@
-# On-prem IaC
+# On-prem infrastructure as code
 
-只保留 **Helm／Kustomize 宣告、values 與 4 支 Bash 腳本**。
-`Chart.yaml` 直接依賴官方 [free5gc-helm](https://github.com/free5gc/free5gc-helm)
-`v4.2.2`／chart `1.1.7`；Git revision 鎖在 `upstream.lock.yaml`。
-不包含 Python renderer、API 原始碼 ConfigMap、Docker build context、測試或 KVM 復原流程。
+This directory contains only **Helm and Kustomize declarations, values, and four Bash scripts**. `Chart.yaml` depends directly on the official [free5gc-helm](https://github.com/free5gc/free5gc-helm) version `v4.2.2`, chart `1.1.7`; `upstream.lock.yaml` pins the Git revision. It contains no Python renderer, API source ConfigMap, Docker build context, tests, or KVM recovery flow.
 
-## 必要設定
+## Required configuration
 
-| 設定 | `values.yaml` 位置 |
+| Setting | Location in `values.yaml` |
 | --- | --- |
-| AMF／AUSF／NRF／PCF／UDM／UDR／WebUI 資源與 nodeSelector | `free5gc.free5gc-<nf>.<nf>` |
-| MongoDB 資源、storageClass、nodeSelector | `free5gc.mongodb` |
-| SMF／NSSF 資源與站點 | `city.core` |
-| 各 slice UPF 資源、站點與網段 | `city.slices` |
-| 7 gNB 身分、座標、slice、資源 | `city.gnbs`、`city.gnbResources` |
-| 3 Distributed、1 Central、4 個保留 Edge 位置 | `city.sites` |
-| N3 距離延遲模型 | `city.transportDelay` |
+| AMF, AUSF, NRF, PCF, UDM, UDR, and WebUI resources and node selectors | `free5gc.free5gc-<nf>.<nf>` |
+| MongoDB resources, storage class, and node selector | `free5gc.mongodb` |
+| SMF and NSSF resources and sites | `city.core` |
+| Per-slice UPF resources, sites, and subnets | `city.slices` |
+| Seven gNB identities, coordinates, slices, and resources | `city.gnbs`, `city.gnbResources` |
+| Three Distributed, one Central, and four reserved Edge locations | `city.sites` |
+| N3 distance-delay model | `city.transportDelay` |
 
-官方一般 NF／MongoDB 模板直接沿用。該版本的 Multus SMF／NSSF／UPF 模板具有固定
-slice／拓樸，因此以薄的 Helm templates 定義城市四 slice、7 gNB、N6 endpoint 和 NAD。
-`patches/` 只保存 AMF Recreate 與穩定 NF identity。固定網路位址的 NF 採單副本。
-增加 UPF 副本仍需新 PFCP 位址、SMF 拓樸與 session drain。
-座標／容量比例不會自動建立硬體；Edge 目前僅為保留的放置目標。
-啟用 `city.transportDelay` 會產生延遲計畫；**render／Helm 安裝本身不會執行 tc**。
+The standard upstream NF and MongoDB templates are reused. In this version, the Multus SMF, NSSF, and UPF templates have a fixed slice topology, so thin Helm templates define the city's four slices, seven gNBs, N6 endpoints, and NADs. `patches/` stores only AMF Recreate and stable NF identity changes. NFs with fixed network addresses use one replica. Adding UPF replicas still requires new PFCP addresses, SMF topology, and session draining. Coordinates and capacity ratios do not create hardware; Edge remains a reserved placement target. Enabling `city.transportDelay` produces a delay plan; **rendering or installing Helm does not run tc**.
 
-## 環境與 render
+## Environment and rendering
 
-以 Ubuntu 為主機環境，需要既有 kubeadm、primary CNI、Multus、ipvlan／static CNI binaries、相容的
-gtp5g／SCTP module 與可用的 `cityverse-local` StorageClass。
-UPF host 須有 `cityverse.io/gtp5g-ready=true`。實體環境須提供對應站點標籤與 N2／N3／N4／N6 網路。
-MongoDB 沿用官方 tini bootstrap，首次部署需要 Debian 套件網路存取。
+The host environment is Ubuntu with existing kubeadm, primary CNI, Multus, ipvlan/static CNI binaries, compatible gtp5g and SCTP modules, and an available `cityverse-local` StorageClass. UPF hosts need `cityverse.io/gtp5g-ready=true`. Physical deployments must supply corresponding site labels and N2, N3, N4, and N6 networks. MongoDB retains the upstream tini bootstrap; first deployment needs network access for Debian packages.
 
-單機部署使用 `values-single-node.example.yaml`，先將 hostname placeholder 全部填入實際值。
-僅單機模擬可執行 `sudo bash scripts/host-network.sh --apply`；不要用它取代實體 VLAN。
+For a single-node deployment, fill every hostname placeholder in `values-single-node.example.yaml`. Only a single-node simulation may run `sudo bash scripts/host-network.sh --apply`; this is no substitute for physical VLANs.
 
 ```bash
 git clone --depth 1 --branch v4.2.2 https://github.com/free5gc/free5gc-helm.git /tmp/free5gc-helm
@@ -41,13 +29,11 @@ bash infrastructure/onprem/scripts/render.sh \
   --output /path/to/new-render-directory
 ```
 
-略過 `--values` 採實體站點模式。腳本會驗證 revision／乾淨工作樹、strict lint、
-兩次 render 一致性與 Kustomize，輸出 `runtime.yaml`、`Chart.lock` 和 chart package。
-render 不連線叢集，不執行 Python。
+Omit `--values` for physical-site mode. The script checks the revision and clean working tree, strict lint, identical results from two renders, and Kustomize. It outputs `runtime.yaml`, `Chart.lock`, and a chart package. Rendering neither connects to the cluster nor runs Python.
 
-## 安裝
+## Installation
 
-審查差異後，用明確 kubeconfig／context／namespace 部署：
+Review the diff, then deploy with explicit kubeconfig, context, and namespace:
 
 ```bash
 kubectl --kubeconfig "$KUBECONFIG" --context "$CONTEXT" -n free5gc-onprem \
@@ -59,70 +45,48 @@ helm upgrade --install cityverse /path/to/render/cityverse-onprem-0.2.0.tgz \
 kubectl --kubeconfig "$KUBECONFIG" --context "$CONTEXT" label namespace free5gc-onprem cityverse.io/platform=kubeadm --overwrite
 ```
 
-現場手動部署的 NF／客製映像須先審查 Helm ownership、Pod spec、PVC 和映像差異。
-本次目錄清理沒有重新部署或覆蓋現場 NF。Backend 的 observer、callback、capture、
-subscriber provisioning 和 UE lifecycle 由後端管理，不嵌入此 chart。
+Before adopting manually deployed NFs or custom images, review Helm ownership, Pod specs, PVCs, and image differences. This directory cleanup did not redeploy or overwrite live NFs. The backend manages its observer, callback, capture, subscriber provisioning, and UE lifecycle; they are not embedded in this chart.
 
-## Backend 邊界
+## Backend boundary
 
-- PFCP：`backend/onprem/operations/diagnostics/pfcp_preflight.py`
-- Callback／capture helpers：`backend/onprem/operations/deployment/`
-- UE 實測：`backend/onprem/operations/validation/city_smoke.py`
-  （`--context`、`--kubeconfig`、`--values`、`--site-values`、`--scenario`、`--supi`）。
-- NF image builds／補丁：`backend/onprem/images/`
+- PFCP: `backend/onprem/operations/diagnostics/pfcp_preflight.py`
+- Callback and capture helpers: `backend/onprem/operations/deployment/`
+- Live UE verification: `backend/onprem/operations/validation/city_smoke.py` with `--context`, `--kubeconfig`, `--values`, `--site-values`, `--scenario`, and `--supi`.
+- NF image builds and patches: `backend/onprem/images/`
 
-舊 KVM、離線 recovery／stage inventory、Python renderer、四 gNB cutover 工具及
-其專用測試已刪除。後端／測試的有效引用不再指向 `infrastructure/onprem/kubeadm`。
+Legacy KVM, offline recovery and stage inventory, Python renderer, four-gNB cutover tools, and their dedicated tests were removed. Active backend and test references no longer point to `infrastructure/onprem/kubeadm`.
 
-## 腳本驗證與需求
+## Script verification and requirements
 
-採手寫最小 CLI，依 Bash skill `docs/script-patterns.md → Argument Parsing Patterns`。
+The scripts use a small handwritten CLI following the Bash skill's `docs/script-patterns.md → Argument Parsing Patterns` guidance.
 
-| 需求 | 實作 |
+| Requirement | Implementation |
 | --- | --- |
-| REQ-001 官方來源鎖定 | `render.sh` 檢查 revision／dirty tree |
-| REQ-002 純 IaC | Helm templates ＋ `post-render.sh` 的宣告式 patches |
-| REQ-003 本機網路明確操作 | `host-network.sh` 要求 root 與 `--apply` |
-| REQ-D1 N3 上下行距離延遲 | `transport-delay.yaml` 計算每對 gNB／UPF 的預算，`n3-delay.sh` 安裝 peer filter |
-| REQ-D2 不覆蓋其他 shaping | 拒絕 host netns／非自有 qdisc；只移除保留 handle `c170:` |
-| REQ-D3 infra 不放 API 邏輯 | Bash 僅收 PID／endpoint JSON；Kubernetes 操作與驗證放 backend |
+| REQ-001 Pin the upstream source | `render.sh` checks revision and dirty tree |
+| REQ-002 Pure IaC | Helm templates and declarative patches in `post-render.sh` |
+| REQ-003 Explicit local network action | `host-network.sh` requires root and `--apply` |
+| REQ-D1 N3 uplink and downlink distance delay | `transport-delay.yaml` computes each gNB/UPF budget; `n3-delay.sh` installs peer filters |
+| REQ-D2 Preserve other shaping | Reject host netns and foreign qdiscs; remove only reserved handle `c170:` |
+| REQ-D3 No API logic in infrastructure | Bash consumes only PID and endpoint JSON; Kubernetes operations and verification belong to the backend |
 
-使用 `bash -n`、system ShellCheck 及實際 Helm render 驗證。Helm contract 測試位於
-`backend/onprem/validation/tests/test_infra_chart.py`。
+Verification used `bash -n`, system ShellCheck, and an actual Helm render. Helm contract tests live at `backend/onprem/validation/tests/test_infra_chart.py`.
 
-## N3 距離延遲
+## N3 distance delay
 
-單向延遲：`ceil((abs(dx)+abs(dy)) × routeStretch × fibreUsPerKm + processingUs[tier])` 微秒。
-目前使用網格路徑長、繞路係數 1.3、光纖傳播 5 µs/km；額外 transport 處理預算
-Edge 250 µs、Distributed 1000 µs、Central 4000 µs。後者是可調的模擬假設，
-不是 3GPP 規定或「100 km 必然等於幾 ms」。不另外累加實體主機本身的延遲。
+One-way delay is `ceil((abs(dx)+abs(dy)) × routeStretch × fibreUsPerKm + processingUs[tier])` microseconds. The current model uses grid-path length, route stretch 1.3, and fiber propagation 5 µs/km. Additional transport processing budgets are Edge 250 µs, Distributed 1000 µs, and Central 4000 µs. These are adjustable simulation assumptions, not 3GPP requirements or a claim that 100 km always equals a particular number of milliseconds. Physical host latency is not added separately.
 
-`templates/transport-delay.yaml` 輸出 `cityverse-transport-delay` ConfigMap 的
-`n3-delay.json`。每個 endpoint 對應一個現存 gNB／UPF 的 `n3` 介面，
-`peers` 含對端 IP、站點、tier、路徑 km 及單向 delayUs。gNB N3 egress 延遲上行；
-UPF N3 egress 延遲下行；同一 UPF 的不同 gNB 各用獨立 band。
-只有送往指定 N3 peer 的 IPv4 UDP 進入 netem（含 GTP-U 的所有 IP 分段；
-若只比對 UDP port，非首段會被漏掉），
-其他流量走不加延遲的 band。N2／N4／SBI／N6 本次不注入延遲。
+`templates/transport-delay.yaml` produces `n3-delay.json` in the `cityverse-transport-delay` ConfigMap. Each endpoint maps to an existing gNB or UPF `n3` interface. `peers` includes the peer IP, site, tier, path distance in km, and one-way `delayUs`. gNB N3 egress delays uplink traffic; UPF N3 egress delays downlink traffic. Different gNBs sharing a UPF get separate bands. Only IPv4 UDP addressed to a named N3 peer enters netem, including every IP fragment of GTP-U; matching only the UDP port would miss later fragments. Other traffic uses an undelayed band. This change injects no delay into N2, N4, SBI, or N6.
 
-Host 需要 `tc`、`jq`、`nsenter` 與 `sch_netem`／`sch_prio`／`cls_u32`。
-若 Ubuntu 主機缺少模組，使用與執行中核心相符的 headers 或原始碼及 Module.symvers 編譯外掛模組，
-安裝到 `/lib/modules/$(uname -r)/extra/` 後 `depmod -a`／`modprobe`；不更換核心。
+Hosts need `tc`, `jq`, `nsenter`, and `sch_netem`, `sch_prio`, and `cls_u32`. If Ubuntu lacks a module, build it against headers or source and `Module.symvers` for the running kernel, install it under `/lib/modules/$(uname -r)/extra/`, then run `depmod -a` and `modprobe`; do not replace the kernel.
 
 ```bash
-# Backend／operator 先核對 Pod UID、sandbox PID、node bootID，取出該 endpoint。
+# The backend/operator first verifies Pod UID, sandbox PID, and node bootID for this endpoint.
 jq '.endpoints["gnb-concert"]' n3-delay.json > gnb-concert-delay.json
 sudo bash infrastructure/onprem/scripts/n3-delay.sh apply "$SANDBOX_PID" gnb-concert-delay.json
 sudo bash infrastructure/onprem/scripts/n3-delay.sh show "$SANDBOX_PID" gnb-concert-delay.json
 sudo bash infrastructure/onprem/scripts/n3-delay.sh remove "$SANDBOX_PID" gnb-concert-delay.json
 ```
 
-需同時套用 gNB 與 UPF endpoint，才有完整的雙向距離效果。`c170:` 是本模組保留的 root handle。
-不支援接管既有 shaping。Pod 換 namespace、rollout、主機重啟後需重新解析 PID 並套用；
-目前沒有常駐 reconciliation controller，也不會自動遷移 NF／PDU session。
-停用 `enabled` 或刪除 ConfigMap 不會清除仍存活 Pod 的 qdisc；先用保留的 endpoint
-JSON 對兩端執行 `remove`，再停用設定。
-同機驗收入口見 [backend 驗證說明](../../backend/onprem/operations/validation/TRANSPORT.md)。
+Apply both gNB and UPF endpoints for the full bidirectional distance effect. `c170:` is this module's reserved root handle; taking over existing shaping is unsupported. Resolve the PID and apply again after a Pod changes namespace, a rollout, or a host restart. There is no resident reconciliation controller, and NF or PDU sessions are not migrated automatically. Disabling `enabled` or deleting the ConfigMap does not clear qdiscs from surviving Pods. Run `remove` on both endpoints with the retained endpoint JSON before disabling the configuration. See [backend transport validation](../../backend/onprem/operations/validation/TRANSPORT.md) for same-host acceptance.
 
-依據：[tc-netem](https://man7.org/linux/man-pages/man8/tc-netem.8.html)、
-[3GPP TS 23.501](https://portal.3gpp.org/desktopmodules/Specifications/SpecificationDetails.aspx?specificationId=3144)。
+References: [tc-netem](https://man7.org/linux/man-pages/man8/tc-netem.8.html), [3GPP TS 23.501](https://portal.3gpp.org/desktopmodules/Specifications/SpecificationDetails.aspx?specificationId=3144).

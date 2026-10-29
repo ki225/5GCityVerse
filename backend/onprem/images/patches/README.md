@@ -1,49 +1,32 @@
 # NRF 200 update ID preservation
 
-## PCF UDR policy GET transport retry（2026-10-18）
+## PCF UDR policy GET transport retry (2026-10-18)
 
-gen142 的 50 UE URLLC 有一個 UE 未建立 PDU。PCF 對 UDR 的 AM policy
-GET 出現 `http2: client conn could not be established`，未建立 AM policy；
-後續 SM policy 請求因此收到 `POLICY_CONTEXT_DENIED`。此輪已取消，失敗結果保留。
+In the generation 142, 50-UE URLLC round, one UE did not establish a PDU. The PCF's AM policy GET to UDR failed with `http2: client conn could not be established`, so no AM policy was created. The later SM policy request received `POLICY_CONTEXT_DENIED`. The round was canceled and its failure result retained.
 
-`pcf-udr-policy-get-retry.patch` 套用於 PCF `df6c0daacbc7fe5f610f19665e169f013eb05721`
-及既有 OAM 修補，涵蓋 AM／SM policy GET。只有 `*url.Error` 包含上述
-連線建立錯誤時才重試，最多三次嘗試，等待 50／100ms；保留 context cancellation。
-實際 HTTP 錯誤回應與政策寫入不重試。
+`pcf-udr-policy-get-retry.patch` applies to PCF `df6c0daacbc7fe5f610f19665e169f013eb05721` with the existing OAM patch and covers AM and SM policy GETs. It retries only when `*url.Error` contains that connection-establishment error, for at most three attempts with 50/100 ms waits, while honoring context cancellation. HTTP error responses and policy writes are not retried.
 
-`test/api/pcf_udr_policy_get_test.go` 使用實際 PCF consumer、OpenAPI client
-和 HTTP server，兩種 GET 各驗證暫時錯誤後成功、重試耗盡、503、401。
-修正前 4 failed／4 passed；修正後 **8 passed**。
+`test/api/pcf_udr_policy_get_test.go` uses the real PCF consumer, OpenAPI client, and an HTTP server to test success after a transient error, retry exhaustion, 503, and 401 for both GETs. Before the fix, four cases failed and four passed; afterward, **all eight passed**.
 
-在零 UE、無 UE Pod 時，以 Deployment UID／resourceVersion／舊映像 CAS
-部署並讀回 Ready；保留 Recreate：
+With zero UEs and no UE Pods, the image was deployed using Deployment UID, resourceVersion, and old-image CAS checks; Ready was read back and the Recreate strategy retained:
 `docker.io/cityverse/free5gc-pcf@sha256:832a8ed1a5f8191a3ced78d82c341f41568dbab9d16ea3d12c3bfd45644111de`。
-回復映像為
+The rollback image is
 `docker.io/cityverse/free5gc-pcf@sha256:ca5b9622ed9dda89143730bbf080a9b001220ddc833402ddacf7b046fec9d6d9`。
-部署與來源／binary／OCI 收據保存在 `.tmp/live-ai50-20261018/r20/`。
-局部 API 測試不代表完整連續 AI E2E 通過。
+Deployment and source, binary, and OCI receipts are stored in `.tmp/live-ai50-20261018/r20/`. Local API tests do not establish a passed continuous AI E2E run.
 
-## AUSF NRF discovery transport retry（2026-10-18）
+## AUSF NRF discovery transport retry (2026-10-18)
 
-gen116 的 50 UE round 有一個 UE 被 Registration Reject。對照 AUSF／AMF
-紀錄，原因是 AUSF 到 NRF 的 UDM discovery GET 回傳
-`http2: client conn could not be established`，並非 UE 金鑰不符。
+In the generation 116, 50-UE round, one UE received Registration Reject. AUSF and AMF records showed that the AUSF-to-NRF UDM discovery GET failed with `http2: client conn could not be established`; the UE key was not mismatched.
 
-在上述 v1.4.3／NRF ID 修補來源上套用 `ausf-nrf-discovery-retry.patch`。
-只對該連線建立錯誤重試兩次，等待 50／100ms，保留 context cancellation；
-實際 HTTP 回應與認證寫入不重試。來源若從 Windows cache 複製，先將待修補的
-`nrf_service.go` 正規化為 LF，再使用 `patch --fuzz=0`。
+Apply `ausf-nrf-discovery-retry.patch` to the v1.4.3 source with the NRF ID fix above. It retries only that connection-establishment error twice, waiting 50/100 ms and honoring context cancellation. HTTP responses and authentication writes are not retried. If the source came from a Windows cache, normalize `nrf_service.go` to LF before applying `patch --fuzz=0`.
 
-API regression：`test/api/ausf_nrf_discovery_test.go`，四個 HTTP 邊界案例。
-修正前的兩個重試案例失敗，修正後四案均通過。
+`test/api/ausf_nrf_discovery_test.go` covers four HTTP boundary cases. The two retry cases failed before the fix; all four passed afterward.
 
-本次部署映像：
+The deployed image is:
 `docker.io/cityverse/ausf@sha256:e783724a36cc0b2eef4c6b16fc208097274a03b7fc9be3a027fbd6703031a6d9`。
-operator inventory 的 `ausfImage` 可選用此 pin。實際部署在零 UE 時以
-UID/resourceVersion CAS 更新，採單一 replica、Recreate；原 NRF ID 修補保留。
-此局部修正與 API 測試不代表 50 UE AI E2E 通過。
+The operator inventory's `ausfImage` can select this pin. The deployment was updated with UID/resourceVersion CAS checks at zero UEs, using one replica and Recreate; the NRF ID fix remains. This local fix and its API tests do not establish a passed 50-UE AI E2E run.
 
-## 既有 ID 修補與其他 NF 修補
+## Existing ID and other NF patches
 
 The pinned NRF persists NF profiles. On a core restart, registering the same
 stable NF ID returns HTTP 200 with no `Location`. Upstream AUSF and AMF used

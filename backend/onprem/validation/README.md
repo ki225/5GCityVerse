@@ -1,21 +1,21 @@
 # Native scenario validation
 
-用於驗收 AI 在正常流量維持政策，以及受控限速時調整 QER 的能力。這些程式仍由 coordinator／Agent runtime 使用，因此保留為現用模組。
+These modules validate whether AI can retain policy during normal traffic and adjust QER under controlled constraints. The coordinator and Agent runtime still use them.
 
-| 檔案 | 職責 |
+| File | Responsibility |
 | --- | --- |
-| `normal.py` | 正常情境的 arm、ownership claim 與完成收據。 |
-| `constrained.py` | 限速情境的註冊、claim、安裝 intent、quarantine 與狀態。 |
-| `controller.py` | 協調 fixture 安裝／還原，委派原生 QER adapter。 |
-| `native.py` | 原始／安裝後／內層還原／完整還原的原生 snapshot 與身分驗證。 |
-| `restore.py` | 綁定原始值，保存 restore intent，驗證並釋放已還原的 fixture。 |
+| `normal.py` | Arm, ownership claim, and completion receipts for a normal scenario. |
+| `constrained.py` | Registration, claim, installation intent, quarantine, and status for a constrained scenario. |
+| `controller.py` | Coordinate fixture installation and restoration through the native QER adapter. |
+| `native.py` | Native snapshots and identity checks for original, installed, inner-restored, and fully restored states. |
+| `restore.py` | Bind original values, save restore intent, verify restoration, and release a restored fixture. |
 
-此處保存驗收流程，不預先填入本輪流量人數。人數與 slice 組合仍由 API 請求決定。既有設定 schema、journal 欄位及還原順序保留。
+This module stores the acceptance workflow without pre-filling the current round's traffic population. The API request still determines the population and slice mix. Existing configuration schemas, journal fields, and restoration order remain.
 
-CLI 改為 `python -m backend.onprem.validation.normal ...`／`backend.onprem.validation.constrained ...`；`test/ai100_live_e2e.py` 已同步使用新路徑。搬檔與 API regression 不代表 live QER 效果驗收通過。
+The CLIs are now `python -m backend.onprem.validation.normal ...` and `python -m backend.onprem.validation.constrained ...`. `test/ai100_live_e2e.py` uses the new paths. Moving files and passing API regression do not establish live QER effect acceptance.
 
-正常情境完成後，runner 使用 `normal release-normal` 對照實際 ledger 結案準備紀錄。已建立 claim 時仍要求原生 cohort 身分相符。若註冊失敗或在建立 claim 前取消，則核對原請求、allocation 所有權、已驗證的 round 清理、流量視窗清理及無政策寫入，保存獨立的 `retirement` 紀錄並保留 `claim=null`；不要求失敗的 UE 先建立 PDU，也不產生 AI／QER 效果證明。
+After a normal scenario completes, the runner uses `normal release-normal` against the ledger's actual closure preparation record. If a claim exists, the native cohort identity must still match. If registration fails or the round is canceled before the claim is established, the runner checks the original request, allocation ownership, verified round cleanup, traffic-window cleanup, and absence of policy writes. It saves a separate `retirement` record with `claim=null`. It does not require a failed UE to establish a PDU first or claim AI or QER effect evidence.
 
-Coordinator 在 1～100 UE 都會於量測前建立正常／限速情境的 claim。API regression 包含 3 UE、50 UE，以及部分註冊後取消並提交下一筆請求。
+The coordinator establishes a normal or constrained scenario claim before measurement for populations of 1–100 UEs. API regression includes 3-UE and 50-UE cases and cancellation after partial registration followed by a new request.
 
-明確收到 admission 503、沒有建立 round 時，runner 使用 `normal withdraw-normal`；此操作要求原生零 UE 證據，並確認所有 durable round 都沒有該 requestId。只結案未使用的準備紀錄，不修改網路或把拒絕改成通過。
+If admission explicitly returns 503 and no round was created, the runner uses `normal withdraw-normal`. This operation requires native zero-UE evidence and confirms that no durable round contains the request ID. It closes only the unused preparation record; it neither changes the network nor turns a rejection into a pass.

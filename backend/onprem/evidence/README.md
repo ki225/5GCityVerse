@@ -1,18 +1,18 @@
 # Evidence
 
-現用的唯讀原生觀測、身分對齊與證據判讀。
+Current read-only native observation, identity alignment, and evidence interpretation.
 
-| 模組 | 職責 |
+| Module | Responsibility |
 | --- | --- |
-| `collector.py` | `NativeCollector`、subscriber inventory 與 AMF／SMF／UPF／RAN 觀測組裝。 |
-| `daily_native_observation.py` | 跨來源一致的每日觀測，遮蔽 UE 身分。 |
-| `free_ran_probe.py`、`free_ran_read_transport.py`、`probe.py` | FRU／舊 runtime 的 TUN probe 與唯讀傳輸。 |
-| `kubernetes_pod_read.py` | 綁定 Pod 身分的 Kubernetes 唯讀 adapter。 |
-| `ran_http.py` | `RanEvidenceClient`，共用有時間／回應大小上限的 Pod HTTP 讀取；用於 RAN 觀測及清理前的 gNB UE context 核對。 |
-| `ambr.py` | 原生 AMF UE-AMBR 解碼與身分／時效檢查。 |
-| `batch_receipts.py` | 流量收據的引用、摘要與控制資料一致性。 |
-| `scenario_receipts.py` | Backend 與瀏覽器驗收工具共用的原生結果／release 收據純驗證；正式服務不匯入測試腳本。 |
-| `ownership.py` | 通用唯讀 round／policy ownership reader。 |
-| `network_telemetry.py`、`throughput.py` | Kernel／socket／網卡遙測解析，以及 throughput A/B 判讀。 |
+| `collector.py` | Assemble `NativeCollector`, subscriber inventory, and AMF, SMF, UPF, and RAN observations. |
+| `daily_native_observation.py` | Cross-source daily observations with UE identities masked. |
+| `free_ran_probe.py`, `free_ran_read_transport.py`, `probe.py` | TUN probes and read-only transport for FRU and the legacy runtime. |
+| `kubernetes_pod_read.py` | Read-only Kubernetes adapter bound to Pod identity. |
+| `ran_http.py` | `RanEvidenceClient` provides Pod HTTP reads with time and response-size limits for RAN observations and gNB UE context checks before cleanup. |
+| `ambr.py` | Decode native AMF UE-AMBR and check identity and freshness. |
+| `batch_receipts.py` | Traffic receipt references, summaries, and control-data consistency. |
+| `scenario_receipts.py` | Pure validation of native result and release receipts shared by backend and browser acceptance tools; the production service does not import test scripts. |
+| `ownership.py` | General read-only round and policy ownership reader. |
+| `network_telemetry.py`, `throughput.py` | Parse kernel, socket, and interface telemetry and interpret throughput A/B results. |
 
-會執行命令、輸出 artifact 的診斷／驗收入口位於 `operations/diagnostics/`、`operations/validation/`。固定 commissioning／capture 工具位於 `archive/legacy/evidence/`。觀測不可用必須保留 unavailable，不能用 catalog 或歷史值填成即時成功。
+Diagnostic and acceptance entry points that run commands or write artifacts live in `operations/diagnostics/` and `operations/validation/`. Fixed commissioning and capture tools live in `archive/legacy/evidence/`. An unavailable observation must remain unavailable; catalog data or historical values cannot be presented as current success.

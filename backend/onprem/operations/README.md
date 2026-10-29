@@ -1,15 +1,15 @@
 # Operations
 
-明確執行的維運工具與現行恢復 adapter。匯入模組不代表已執行命令；有副作用的工作仍需由其 CLI／上層協調者啟動。
+Explicitly invoked operational tools and current recovery adapters. Importing a module does not execute a command; side-effecting work must be started by its CLI or a higher-level coordinator.
 
-| 目錄 | 內容 |
+| Directory | Contents |
 | --- | --- |
-| `provisioning/` | Subscriber 建置，保留 WebConsole 認證與 runtime SQN 保護。 |
-| `diagnostics/` | 網路遙測計畫／bundle、原生 session readback、owned-resource cleanup 證據。 |
-| `validation/` | Functional traffic producer／acceptance、network lifecycle 收據；委派現用 collector 與 traffic adapter。 |
-| `recovery/` | `retired_epoch.py`、`retired_epoch_worker.py`；現行 batch 使用的通用舊 process epoch 清理協定。 |
+| `provisioning/` | Subscriber provisioning with WebConsole authentication and runtime SQN protection. |
+| `diagnostics/` | Network telemetry plans and bundles, native session readback, and owned-resource cleanup evidence. |
+| `validation/` | Functional traffic production and acceptance, plus network lifecycle receipts; delegates to current collectors and traffic adapters. |
+| `recovery/` | `retired_epoch.py` and `retired_epoch_worker.py`: the general retired process epoch cleanup protocol used by current batches. |
 
-命令以專案根目錄為工作目錄：
+Run commands from the project root:
 
 ```sh
 python -m backend.onprem.operations.diagnostics.network_telemetry_cli --help
@@ -18,4 +18,4 @@ python -m backend.onprem.operations.validation.functional_traffic_acceptance --h
 python -m backend.onprem.operations.provisioning.subscribers --help
 ```
 
-特定 gen／missing-pod／WSL 事故工具已搬到 `archive/legacy/operations/recovery/`，不屬於日常 backend 的啟動流程。既有明示 startup recovery intent 仍會延遲載入對應 legacy adapter，不會因搬檔而被忽略。
+Incident-specific generation, missing-Pod, and WSL tools moved to `archive/legacy/operations/recovery/` and are not part of normal backend startup. An existing explicit startup recovery intent still loads its legacy adapter on demand and is not ignored because of the move.

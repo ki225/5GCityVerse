@@ -1,46 +1,47 @@
-# 城市地圖模組
+# City map module
 
-## 目錄與職責
+## Directory layout and responsibilities
 
 ```text
 city-map/
-├── CityNetworkMap.tsx       # 產品地圖入口與互動整合
-├── components/             # Canvas、建築需求卡、需求流程、infra 卡片
-├── context/                # 城市需求草稿與正式 intent 狀態
-├── domain/                 # 地圖物件、地標、需求編譯及其測試
-├── rendering/              # Renderer、投影、幾何、解析度與需求標記
-│   └── painters/           # 建築、人物、地標及網路設備繪製器
-├── data/                   # 城市預設配置、匯出的 infra 配置
-├── services/               # Infra 讀取與回應驗證及其測試
-└── styles/                 # 地圖、產品版面與需求卡樣式
+├── CityNetworkMap.tsx       # Product map entry point and interaction integration
+├── components/              # Canvas, building demand cards, demand flow, and infrastructure cards
+├── context/                 # City demand drafts and formal intent state
+├── domain/                  # Map objects, landmarks, demand compilation, and tests
+├── rendering/               # Renderer, projection, geometry, resolution, and demand markers
+│   └── painters/            # Building, person, landmark, and network-device painters
+├── data/                   # City presets and exported infrastructure configuration
+├── services/               # Infrastructure reads, response validation, and tests
+└── styles/                 # Map, product layout, and demand card styles
 ```
 
-測試與被測程式放在同一目錄。外部使用者直接匯入入口、元件或 context 的實際路徑；沒有舊路徑轉接檔。
+Tests live beside the code they cover. External consumers import the actual entry point, component, or context path; there are no legacy path shims.
 
-`domain` 定義物件與需求資料，`rendering` 負責繪圖；`data/presets.ts` 組合城市配置。`context/CityDemandContext.tsx` 管理需求草稿，`context/FormalIntentContext.tsx` 管理正式提交與重試。資料夾搬移不改變座標、元件外觀、事件驅動繪圖或 API 契約。
+`domain` defines objects and demand data, while `rendering` draws the map. `data/presets.ts` assembles city configuration. `context/CityDemandContext.tsx` manages demand drafts, and `context/FormalIntentContext.tsx` manages formal submissions and retries. Moving folders did not change coordinates, component appearance, event-driven drawing, or API contracts.
 
-## Infra 資訊卡
+## Infrastructure information card
 
-點擊地圖上的 DataCenter／gNB，會在地圖區右側共用詳情區開啟 `InfraCard`，建築也使用同一區域。開卡時 Canvas 使用 CSS transform 平滑向左位移，關卡回復；元件切換不重建 renderer。NF 會解析到其所屬機房。卡片在地圖範圍內獨立捲動，不會增加頁面高度。
-關閉按鈕、Escape、選取空白處或卸載所屬插件會關閉卡片。Central 保留城外座標；設備清單與臨時事件入口目前暫時隱藏，畫布不再繪製固定 Central 插圖與其連線。
+Selecting a DataCenter or gNB on the map opens `InfraCard` in the shared detail area to the map's right. Buildings use the same area. When the card opens, a CSS transform moves the Canvas smoothly left; closing restores it without recreating the renderer. An NF resolves to its data center. The card scrolls independently within the map area without increasing page height.
 
-卡片分為兩個資料來源：
+The close button, Escape, selecting empty space, or unmounting the owning plugin closes the card. Central retains its off-city coordinate. The device list and temporary event entry point are currently hidden; the Canvas no longer draws the fixed Central illustration or its link.
 
-- **即時 Pod**：只讀 `GET /api/onprem/city-infra`，顯示觀測時間、Pod phase／Ready、Node、IP、容器 requests／limits、重啟次數與映像。CPU／記憶體使用量尚未提供，不能將 requests 當作實際使用量。
-- **配置定義**：由 `infrastructure/onprem/values.yaml` 匯出，與目前執行狀態分開顯示。Edge 目前為預留站點，沒有配置的 NF Pod。
+The card has two data sources:
 
-後端優先採用 Pod 的站點標記；缺少有效標記時按 workload 的配置歸屬對照，卡片會標明。
-讀取失敗不顯示為「零 Pod」，也不把配置值當作即時值。Pod API 不傳回 env、Secret 或 volume 定義。
+- **Live Pods:** Read-only `GET /api/onprem/city-infra` shows observation time, Pod phase and readiness, Node, IP, container requests and limits, restart count, and image. CPU and memory usage are not yet available; requests must not be presented as actual usage.
+- **Configured definitions:** Exported from `infrastructure/onprem/values.yaml` and displayed separately from running state. Edge is currently a reserved site with no configured NF Pod.
 
-## 執行與資料來源
+The backend prefers Pod site labels. If a valid label is missing, it matches the workload's configured site and labels this fallback in the card. Failed reads are not shown as “zero Pods,” and configured values are not presented as live values. The Pod API does not return environment variables, Secrets, or volume definitions.
 
-地圖只由產品主入口掛載，使用 frontend/server.mjs 的正式同源 API 代理。沒有 standalone lab 入口或另一組 Vite 配置。
-其他來源可用 VITE_CITY_INFRA_API_URL 指定 endpoint，或注入 InfraSource。
-選取／手動更新時才發送讀取，切換與關閉會取消 pending request；12 秒逾時。
-讀取不建立持續 Canvas 繪圖迴圈，移動地圖物件不會遷移 Pod。
+## Execution and data sources
 
-更新配置資料：
+Only the main product entry point mounts the map. It uses the production same-origin API proxy in `frontend/server.mjs`; there is no standalone lab entry point or second Vite configuration. Other sources can set `VITE_CITY_INFRA_API_URL` or inject an `InfraSource`.
 
-    python -m backend.onprem.application.city_infra --export-config frontend/src/city-map/data/infra-config.json
+Reads occur only on selection or manual refresh. Switching or closing cancels pending requests, with a 12-second timeout. Reads do not create a continuous Canvas rendering loop, and moving map objects does not migrate Pods.
 
-驗證使用 frontend/ 的 npm test 與 npm run test:e2e。詳見 [產品啟動與正式需求流程](../../README.md)。
+Update exported configuration data with:
+
+```sh
+python -m backend.onprem.application.city_infra --export-config frontend/src/city-map/data/infra-config.json
+```
+
+Verify with `npm test` and `npm run test:e2e` from `frontend/`. See [product startup and formal demand flow](../../README.md).

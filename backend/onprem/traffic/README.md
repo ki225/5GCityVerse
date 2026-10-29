@@ -1,18 +1,18 @@
 # Traffic
 
-流量控制與量測 adapter；情境生命週期由 `scenarios/coordinator.py` 管理，原生資源由 `runtime/round_resources.py` 提供。
+Traffic control and measurement adapters. `scenarios/coordinator.py` manages scenario lifecycles, and `runtime/round_resources.py` provides native resources.
 
-| 檔案／目錄 | 職責 |
+| File or directory | Responsibility |
 | --- | --- |
-| `planning.py` | 根據需求與每 UE workload 產生流量／shard 計畫。 |
-| `workload.py` | 綁定量測、正常／限速驗收需求與實際 offered load。 |
-| `protocol.py` | 不可變 reservation、身分／deadline、量測收據及 worker 協定。 |
-| `batch.py` | `NativeRoundBatch`：並行準備、共同開始、結果收集與清理。 |
-| `worker.py` | iperf3 的 Pod 內執行協定及程式；常駐 Go manager 會使用對應 scripts。 |
-| `capability.py` | 原生 iperf 能力、sender／receiver 視窗及摘要驗證。 |
-| `tuning.py` | 可配置 socket／offload 執行設定與主機讀回檢查。 |
-| `transports/` | 常駐 manager、CRI read／release／postflight 的控制傳輸 adapter。 |
+| `planning.py` | Build traffic and shard plans from requests and per-UE workloads. |
+| `workload.py` | Bind measurements, normal and constrained acceptance requirements, and actual offered load. |
+| `protocol.py` | Immutable reservations, identity and deadlines, measurement receipts, and worker contracts. |
+| `batch.py` | `NativeRoundBatch` prepares work in parallel, starts it together, collects results, and cleans up. |
+| `worker.py` | In-Pod iperf3 execution contract and programs; the resident Go manager uses the corresponding scripts. |
+| `capability.py` | Validate native iperf capabilities, sender and receiver windows, and summaries. |
+| `tuning.py` | Configurable socket and offload execution settings with host readback checks. |
+| `transports/` | Control transport adapters for the resident manager and CRI read, release, and postflight operations. |
 
-本次未改動 worker 的程式字串與流量參數。`traffic_manager/scripts/` 是 Go embed 的建置輸入，仍需保留。歷史固定 commissioning 僅在明確的相容 profile 分支延遲載入。
+This move did not change worker program strings or traffic parameters. `traffic_manager/scripts/` remains a Go embed build input. Historical fixed commissioning is loaded only through an explicit compatibility profile branch.
 
-Manager HTTP 連線持續重用；client 在閒置 60 秒後，於下一筆請求送出前重建連線，避免重用已被 server 的 120 秒 idle timeout 關閉的 socket。傳送後的連線失敗仍不自動重送，維持寫入結果不明時的保護。此行為由 `test/api/test_traffic_manager_connection_api.py` 的真實 HTTP socket 案例驗證。
+Manager HTTP connections are reused. After 60 seconds idle, the client rebuilds the connection before the next request to avoid reusing a socket closed by the server's 120-second idle timeout. Connection failures after sending are not retried automatically, preserving protection when a write outcome is unknown. A real HTTP socket case in `test/api/test_traffic_manager_connection_api.py` verifies this behavior.

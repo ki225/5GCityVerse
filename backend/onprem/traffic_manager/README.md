@@ -89,13 +89,11 @@ automatically replayed or sent through exec as a fallback.
 
 Smoke tests do not establish UE TUN, AI or 50-UE E2E acceptance. iperf3 startup,
 native observations and network performance remain separate measurements.
-# iperf 計量時間
+# iperf accounting time
 
-固定 ESnet 3.21 的選用建置另外套用 `patches/iperf3-3.21-accounting-clock.patch`。
-單 stream、無 omit 的單向 UDP JSON 會在 `start.accounting_timestamp` 加上
-`CLOCK_BOOTTIME` 微秒讀取，包住原生 monotonic 計量起點；不改 socket、timer 或 counters。
-後端以同一 Linux boot 的起點、local accounting duration 與 collector boot clock 核對共同區間／時效，避免牆上時間校正改變驗證結果。
-UTC 僅供顯示，由該次觀測時刻換算；不把連線建立／程序收尾時間當作計量起點。
-缺少此欄位的舊 binary 仍使用保守推算；格式錯誤不會退回舊路徑冒充有效。
-建置收據另外保存 accounting patch SHA256。
+The optional build pinned to ESnet 3.21 also applies `patches/iperf3-3.21-accounting-clock.patch`.
+For a single, unidirectional UDP stream without omit time, JSON includes a `CLOCK_BOOTTIME` microsecond reading in `start.accounting_timestamp` around the native monotonic accounting start. The patch does not change sockets, timers, or counters.
+The backend compares this start, local accounting duration, and collector boot clock within the same Linux boot to check a common interval and freshness. Wall-clock adjustments cannot change the validation result.
+UTC is derived from the observation time for display only. Connection setup and process teardown are not treated as accounting start times.
+Older binaries without this field use conservative estimation; malformed fields do not fall back to the old path and masquerade as valid. Build receipts also record the accounting patch SHA256.
 

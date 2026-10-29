@@ -1,16 +1,16 @@
 # Policy
 
-現用的政策 adapter 與安全檢查。AI 的推理與流程位於 `agents/`，流量量測位於 `traffic/`。
+Current policy adapters and safety checks. AI reasoning and workflow live in `agents/`; traffic measurement lives in `traffic/`.
 
-| 檔案 | 職責 |
+| File | Responsibility |
 | --- | --- |
-| `group_qer.py` | `GroupQerAdapter`：綁定本輪 UE，記錄政策 intent，套用、讀回與還原 QER。 |
-| `group_qer_provider.py` | `OnpremGroupQerProvider`：介接真實 SMF／UPF，提供 commissioned capability 與原生觀測。 |
-| `identity.py` | Canonical JSON、fleet lease 身分驗證；供正式與歷史 adapter 共用。 |
-| `errors.py` | 共用的 `PolicyBlocked`／`InvalidPolicyDecision`，避免匯入舊政策實作。 |
-| `safety.py` | 檢查持久化 policy inventory 與 quarantine，拒絕把缺失／損毀紀錄當成安全。 |
-| `absence.py` | 對已知原生 binding 唯讀查詢 PCF absence；歷史事故 proof 延遲交給 `archive/legacy/policy/pcf_history.py`。 |
+| `group_qer.py` | `GroupQerAdapter` binds UEs for the current round, records policy intent, and applies, reads back, and restores QER. |
+| `group_qer_provider.py` | `OnpremGroupQerProvider` connects to real SMF and UPF services and provides commissioned capabilities and native observations. |
+| `identity.py` | Canonical JSON and fleet lease identity validation shared by production and legacy adapters. |
+| `errors.py` | Shared `PolicyBlocked` and `InvalidPolicyDecision` errors without importing legacy policy implementations. |
+| `safety.py` | Checks persisted policy inventory and quarantine; missing or corrupt records are not treated as safe. |
+| `absence.py` | Read-only PCF absence checks for known native bindings; historical incident proof delegates on demand to `archive/legacy/policy/pcf_history.py`. |
 
-舊 N5、oracle 與 commissioning 已移至 `archive/legacy/policy/`。正常／限速驗收情境位於 `validation/`；AF callback 持久化位於 `storage/callbacks.py`。
+Legacy N5, oracle, and commissioning logic moved to `archive/legacy/policy/`. Normal and constrained acceptance fixtures live in `validation/`; AF callback persistence lives in `storage/callbacks.py`.
 
-組裝由 `application/providers.py` 與 `agents/startup.py` 負責；Controller 不直接建立政策 adapter。此模組沒有獨立公開 HTTP API。
+`application/providers.py` and `agents/startup.py` assemble these adapters. Controllers do not create policy adapters directly. This module has no standalone public HTTP API.
