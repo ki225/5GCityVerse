@@ -3,17 +3,19 @@ import type { CityMap, Point } from '../domain/model'
 import { DataCenter, Gnb } from '../domain/model'
 import type { CityMapRenderer } from '../rendering/renderer'
 import { useCityMonitor } from '../context/CityMonitorContext'
+import { observationMatchesCity } from '../services/observability'
 import { freshUntil, healthLabels, healthSymbols, segmentState, siteState } from '../services/observability'
 import { ribbonWaypoints, roundedRibbon } from '../rendering/trafficRibbon'
 
 /** A small projection layer; camera updates move overlays, never recreate city objects. */
 export function CityObservationOverlay({ map, renderer }: { map: CityMap; renderer: CityMapRenderer | null }) {
   const monitor = useCityMonitor()
+  const spatiallyBound = observationMatchesCity(monitor?.snapshot)
   const root = useRef<HTMLDivElement>(null)
   const animations = useRef(new Map<HTMLElement, Animation>())
-  const paths = useMemo(() => monitor?.showPaths && monitor.mode === 'monitor' ? monitor.snapshot?.paths.filter(p =>
+  const paths = useMemo(() => spatiallyBound && monitor?.showPaths && monitor.mode === 'monitor' ? monitor.snapshot?.paths.filter(p =>
     p.id === monitor.pathId || (!monitor.pathId && p.sourceLocation.buildingId === monitor.selectedId)) ?? [] : [],
-    [monitor?.showPaths, monitor?.mode, monitor?.snapshot, monitor?.pathId, monitor?.selectedId])
+    [spatiallyBound, monitor?.showPaths, monitor?.mode, monitor?.snapshot, monitor?.pathId, monitor?.selectedId])
   const sites = map.objects.filter(o => o instanceof Gnb || o instanceof DataCenter)
   useEffect(() => {
     renderer?.setTransportLinksVisible(!(monitor?.showPaths && monitor.mode === 'monitor'))
@@ -110,7 +112,7 @@ export function CityObservationOverlay({ map, renderer }: { map: CityMap; render
       return <span key={`${p.id}-${i}-${direction}`} className="city-flow-glint" data-flow-route={`${n}-${i}`} data-direction={direction} aria-hidden="true"/>
     })))}
     {sites.filter(site => monitor.showHealth || site.space === 'external' && paths.some(p => p.segments.some(s => s.toId === site.id))).map(site => {
-      const health = monitor.snapshot?.infra.find(s => s.id === site.id)
+      const health = spatiallyBound ? monitor.snapshot?.infra.find(s => s.id === site.id) : undefined
       const state = site instanceof DataCenter && site.tier === 'edge' && !health ? 'reserved' : siteState(health, monitor.now, Boolean(monitor.error))
       return <button key={site.id} type="button" className={`city-health-lamp ${site.space === 'external' ? 'city-external-endpoint' : ''}`}
         data-lamp-id={site.id} data-health={state} onClick={() => choose(site.id)}

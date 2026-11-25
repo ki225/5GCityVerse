@@ -21,7 +21,7 @@ export interface ServicePath {
   traffic: null | { ulMbps: number | null; dlMbps: number | null; source: string; observedAt: string; validUntil: string; windowStart: string; windowEnd: string }
 }
 export interface CityObservation {
-  schemaVersion: 'cityverse.city-observability/v1'; topologyRevision: number | null; topologyDigest: string
+  schemaVersion: 'cityverse.city-observability/v1'; topologyRevision: number | string | null; topologyDigest: string
   scope: null | { roundId: string; generation: number; populationRevision: number; sequence: number; topologyRevision: number }
   infra: SiteHealth[]; paths: ServicePath[]; pathStatus: string; usageAvailable: false
 }
@@ -34,7 +34,7 @@ const finite = (v: unknown) => v === null || (typeof v === 'number' && Number.is
 export function parseCityObservation(raw: unknown): CityObservation {
   const v = raw as CityObservation
   if (!v || v.schemaVersion !== 'cityverse.city-observability/v1' || typeof v.topologyDigest !== 'string'
-    || !count(v.topologyRevision) || typeof v.pathStatus !== 'string' || v.usageAvailable !== false
+    || !(count(v.topologyRevision) || typeof v.topologyRevision === 'string') || typeof v.pathStatus !== 'string' || v.usageAvailable !== false
     || (v.scope !== null && (!v.scope || typeof v.scope.roundId !== 'string' || !count(v.scope.generation) || !count(v.scope.populationRevision) || !count(v.scope.sequence)))
     || !Array.isArray(v.infra) || v.infra.length > 128 || !Array.isArray(v.paths) || v.paths.length > 200
     || new Set(v.infra.map(s => s.id)).size !== v.infra.length || new Set(v.paths.map(p => p.id)).size !== v.paths.length
@@ -44,7 +44,7 @@ export function parseCityObservation(raw: unknown): CityObservation {
         && typeof w.function === 'string' && healthStates.includes(w.health) && typeof w.reason === 'string' && count(w.desiredReplicas) && count(w.readyReplicas)))
     || !v.paths.every(p => p && typeof p.id === 'string' && typeof p.profileId === 'string' && typeof p.demandGroupId === 'string'
       && count(p.deviceCount) && count(p.sessionCount) && count(p.requestedUes) && p.sourceLocation?.position
-      && ['x', 'y'].every(k => { const n = p.sourceLocation.position[k as 'x' | 'y']; return typeof n === 'number' && Number.isFinite(n) && n >= 0 && n <= 24 })
+      && ['x', 'y'].every(k => { const n = p.sourceLocation.position[k as 'x' | 'y']; return typeof n === 'number' && Number.isFinite(n) })
       && Array.isArray(p.segments) && p.segments.length <= 3 && p.segments.every(s => s && ['access', 'N3', 'N6'].includes(s.interface)
         && ['verified', 'configured', 'unknown'].includes(s.state) && timestamp(s.observedAt) && timestamp(s.validUntil)
         && (s.fromId === null || typeof s.fromId === 'string') && (s.toId === null || typeof s.toId === 'string'))
@@ -55,6 +55,8 @@ export function parseCityObservation(raw: unknown): CityObservation {
   }
   return v
 }
+/** Retired legacy overlay cannot become current geometry or connectivity proof. */
+export const observationMatchesCity = (_observation: CityObservation | null | undefined): boolean => false
 export const freshUntil = (until: string | null, now: number) => until !== null && Date.parse(until) > now
 export function siteState(site: SiteHealth | undefined, now: number, unavailable = false): Health {
   return !site || unavailable || !freshUntil(site.validUntil, now) ? 'unknown' : site.health
