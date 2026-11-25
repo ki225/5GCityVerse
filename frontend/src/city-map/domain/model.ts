@@ -136,7 +136,7 @@ export class NetworkLink {
   constructor(readonly id: string, readonly from: string, readonly to: string, readonly protocol: 'N2' | 'N3' | 'N4' | 'N6' | 'transport' = 'transport') {}
 }
 
-export interface CityMapConfig { width: number; height: number; splitX?: number; splitY?: number }
+export interface CityMapConfig { width: number; height: number; minX?: number; minY?: number; splitX?: number; splitY?: number }
 export interface CityMapPlugin { readonly id: string; install(map: CityMap): () => void }
 
 /** Spatial hash bounds candidate lookup independently of the total number of UEs. */
@@ -187,7 +187,7 @@ export class CityMap {
   private version = 0
   private groundVersion = 0
 
-  constructor(config: CityMapConfig) { this.config = this.normalizeConfig(config); this.createQuadrants() }
+  constructor(config: CityMapConfig) { this.config = this.normalizeConfig(config); this.index = new SpatialIndex(Math.max(config.width,config.height)/32); this.createQuadrants() }
   get dimensions() { return this.config }
   get quadrants() { return this.regions }
   get objects(): readonly CityObject[] { return [...this.items.values()] }
@@ -212,17 +212,18 @@ export class CityMap {
 
   private normalizeConfig(config: CityMapConfig): Readonly<Required<CityMapConfig>> {
     const width = positive(config.width, '地圖寬'), height = positive(config.height, '地圖長')
-    const splitX = positive(config.splitX ?? width / 2, '分區 x'), splitY = positive(config.splitY ?? height / 2, '分區 y')
-    if (splitX >= width || splitY >= height) throw new Error('象限分界必須位於地圖內')
-    return Object.freeze({ width, height, splitX, splitY })
+    const minX = finite(config.minX ?? 0, '最小 x'), minY = finite(config.minY ?? 0, '最小 y')
+    const splitX = finite(config.splitX ?? minX + width / 2, '分區 x'), splitY = finite(config.splitY ?? minY + height / 2, '分區 y')
+    if (splitX <= minX || splitY <= minY || splitX >= minX+width || splitY >= minY+height) throw new Error('象限分界必須位於地圖內')
+    return Object.freeze({ width, height, minX, minY, splitX, splitY })
   }
   private createQuadrants() {
-    const { width: w, height: h, splitX: x, splitY: y } = this.config
+    const { width: w, height: h, minX, minY, splitX: x, splitY: y } = this.config
     this.regions = Object.freeze([
-      new Quadrant('nw', '住宅・醫療', { x: 0, y: 0, width: x, height: y }, '#d8e4b5'),
-      new Quadrant('ne', '演唱會・商業', { x, y: 0, width: w - x, height: y }, '#e5e6be'),
-      new Quadrant('sw', '工業・港口', { x: 0, y, width: x, height: h - y }, '#cad9b4'),
-      new Quadrant('se', '交通・車站', { x, y, width: w - x, height: h - y }, '#d6e1c1'),
+      new Quadrant('nw', '圖面區域 NW', { x: minX, y: minY, width: x-minX, height: y-minY }, '#d8e4b5'),
+      new Quadrant('ne', '圖面區域 NE', { x, y: minY, width: minX+w-x, height: y-minY }, '#e5e6be'),
+      new Quadrant('sw', '圖面區域 SW', { x: minX, y, width: x-minX, height: minY+h-y }, '#cad9b4'),
+      new Quadrant('se', '圖面區域 SE', { x, y, width: minX+w-x, height: minY+h-y }, '#d6e1c1'),
     ])
   }
 
@@ -230,14 +231,16 @@ export class CityMap {
   configure(config: CityMapConfig, scaleObjects = false) {
     const next = this.normalizeConfig(config)
     if (!scaleObjects) for (const item of this.items.values()) {
-      if (item.space === 'city' && (item.position.x > next.width || item.position.y > next.height)) throw new Error(`${item.label} 超出新地圖範圍；請啟用等比配置`)
+      if (item.space === 'city' && (item.position.x < next.minX || item.position.y < next.minY || item.position.x > next.minX+next.width || item.position.y > next.minY+next.height)) throw new Error(`${item.label} 超出新地圖範圍`)
     }
     const sx = next.width / this.config.width, sy = next.height / this.config.height
     this.batch(() => {
+      const previous = this.config
       this.config = next
+      this.index = new SpatialIndex(Math.max(next.width,next.height)/32); this.indexDirty = true
       this.createQuadrants()
       if (scaleObjects) for (const item of this.items.values()) if (item.space === 'city') {
-        item[APPLY_POSITION]({ x: item.position.x * sx, y: item.position.y * sy })
+        item[APPLY_POSITION]({ x: next.minX+(item.position.x-previous.minX)*sx, y: next.minY+(item.position.y-previous.minY)*sy })
         item.setSize(item.size.width * sx, item.size.depth * sy, item.size.height)
       }
       this.changed('landscape')
@@ -245,7 +248,7 @@ export class CityMap {
   }
   validatePosition(object: CityObject, point: Point) {
     finite(point.x, 'x'); finite(point.y, 'y')
-    if (object.space === 'city' && (point.x < 0 || point.y < 0 || point.x > this.config.width || point.y > this.config.height)) throw new Error('座標必須位於城市範圍內')
+    if (object.space === 'city' && (point.x < this.config.minX || point.y < this.config.minY || point.x > this.config.minX+this.config.width || point.y > this.config.minY+this.config.height)) throw new Error('座標必須位於城市範圍內')
   }
   add<T extends CityObject>(object: T): T {
     if (this.items.has(object.id)) throw new Error(`重複物件 ID：${object.id}`)
