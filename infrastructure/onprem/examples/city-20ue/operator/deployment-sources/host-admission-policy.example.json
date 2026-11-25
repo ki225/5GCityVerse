@@ -1,0 +1,19 @@
+{
+  "auxiliaryJournalPaths": {
+    "service-routes": "REPLACE_WITH_ABSOLUTE_STATE_DIR/journals/service-routes.sqlite3"
+  },
+  "commissionDigest": "REPLACE_WITH_COMMISSION_DIGEST",
+  "context": "REPLACE_WITH_KUBE_CONTEXT",
+  "journalPaths": {
+    "application-journal": "REPLACE_WITH_ABSOLUTE_STATE_DIR/journals/applications.sqlite3",
+    "city-allocations": "REPLACE_WITH_ABSOLUTE_STATE_DIR/journals/intents.sqlite3",
+    "intent-journal": "REPLACE_WITH_ABSOLUTE_STATE_DIR/journals/intents.sqlite3",
+    "resident-population": "REPLACE_WITH_ABSOLUTE_STATE_DIR/journals/ue.population.db",
+    "runtime-generations": "REPLACE_WITH_ABSOLUTE_STATE_DIR/journals/ue.sqlite3",
+    "upf-journal": "REPLACE_WITH_ABSOLUTE_STATE_DIR/journals/upf.sqlite3"
+  },
+  "lockPath": "REPLACE_WITH_ABSOLUTE_STATE_DIR/journals/writers.lock",
+  "mode": "bootstrap-exclusive",
+  "namespace": "free5gc-onprem",
+  "schemaVersion": "cityverse.host-admission/v2"
+}
