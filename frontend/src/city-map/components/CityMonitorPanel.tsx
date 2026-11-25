@@ -8,17 +8,18 @@ import { apiBaseUrl } from '../../services/runtimeConfig'
 import { sessionHeaders } from '../../services/browserSession'
 import { demandNames } from '../domain/demand'
 import type { ScenarioGroup } from '../../domain/scenarios'
-import { freshUntil, healthLabels, healthSymbols, reasonLabels, segmentState, siteState } from '../services/observability'
+import { freshUntil, healthLabels, healthSymbols, reasonLabels, segmentState, siteState, observationMatchesCity } from '../services/observability'
 
 export function CityMonitorPanel({ onClose }: { onClose?: () => void }) {
   const monitor = useCityMonitor()!, city = useCityDemand()!
   const [podSite, setPodSite] = useState<string | null>(null)
   const source = useMemo(() => new HttpInfraSource(`${apiBaseUrl()}/api/onprem/city-infra`, sessionHeaders), [])
-  const object = monitor.selectedId ? city.map.get(monitor.selectedId) : null
-  const site = monitor.snapshot?.infra.find(s => s.id === monitor.selectedId)
+  const object = monitor.selectedId ? city.map?.get(monitor.selectedId) : null
+  const spatiallyBound = observationMatchesCity(monitor.snapshot)
+  const site = spatiallyBound ? monitor.snapshot?.infra.find(s => s.id === monitor.selectedId) : undefined
   const paths = monitor.snapshot?.paths.filter(p => monitor.pathId ? p.id === monitor.pathId : p.sourceLocation.buildingId === monitor.selectedId) ?? []
   const state = siteState(site, monitor.now, Boolean(monitor.error))
-  const label = (id: string | null) => id ? city.map.get(id)?.label ?? '位置尚未確認' : '位置尚未確認'
+  const label = (id: string | null) => id ? city.map?.get(id)?.label ?? '位置尚未確認' : '位置尚未確認'
   const closeButton = useRef<HTMLButtonElement>(null)
   const reset = () => { monitor.setSelectedId(null); monitor.setPathId(null); onClose?.() }
   const closeAction = useRef(reset)
@@ -33,6 +34,7 @@ export function CityMonitorPanel({ onClose }: { onClose?: () => void }) {
   return <div className="city-monitor-panel" data-testid="city-monitor-panel">
     <div className="city-monitor-heading"><div><p className="city-eyebrow">NETWORK MONITOR</p><h2>{object?.label ?? '城市網路監看'}</h2></div><button ref={closeButton} onClick={reset} aria-label="關閉網路資訊卡">×</button></div>
     {monitor.error && <p role="status" className="city-monitor-notice">{monitor.error}。目前狀態顯示未知；城市需求仍可編輯。</p>}
+    {monitor.snapshot && !spatiallyBound && <p role="status">Legacy／未綁定城市版本的歷史觀測：不投影座標或宣稱目前設施健康。</p>}
     {object instanceof Gnb || object instanceof DataCenter ? <>
       <div className="city-monitor-section"><h3>站點 NF 健康</h3>
         <p><span className="city-health-inline" data-health={state}>{healthSymbols[state]} {healthLabels[state]}</span>　{site?.readyReplicas ?? '—'} / {site?.desiredReplicas ?? '—'} Ready</p>
@@ -55,8 +57,8 @@ export function CityMonitorPanel({ onClose }: { onClose?: () => void }) {
         </article>
       })}
     </>}
-    <div className="city-monitor-section"><h3>Infra 健康摘要</h3>{city.map.objects.filter(o => o instanceof Gnb || o instanceof DataCenter && o.tier !== 'edge').map(o => {
-      const s = monitor.snapshot?.infra.find(s => s.id === o.id), health = siteState(s, monitor.now, Boolean(monitor.error))
+    <div className="city-monitor-section"><h3>Infra 健康摘要</h3>{city.map?.objects.filter(o => o instanceof Gnb || o instanceof DataCenter && o.tier !== 'edge').map(o => {
+      const s = spatiallyBound ? monitor.snapshot?.infra.find(s => s.id === o.id) : undefined, health = siteState(s, monitor.now, Boolean(monitor.error))
       return <button className="city-monitor-site" key={o.id} onClick={() => { monitor.setSelectedId(o.id); monitor.setPathId(null) }}><span className="city-health-inline" data-health={health}>{healthSymbols[health]}</span><span>{o.label}</span><small>{healthLabels[health]} · {s?.readyReplicas ?? '—'} / {s?.desiredReplicas ?? '—'}</small></button>
     })}</div>
   </div>
