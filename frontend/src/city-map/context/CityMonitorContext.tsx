@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react'
 import { apiBaseUrl } from '../../services/runtimeConfig'
 import { sessionHeaders } from '../../services/browserSession'
+import { interruptedObservationMessage } from '../../services/observation/observationError'
 import { parseCityObservation, type CityObservation } from '../services/observability'
 
 function useMonitorState() {
@@ -25,7 +26,7 @@ function useMonitorState() {
         const data = parseCityObservation(JSON.parse(body))
         if (!stopped) { setSnapshot(data); setPathId(id => id && data.paths.some(p => p.id === id) ? id : null); setError(''); setNow(Date.now()) }
       } catch (e) {
-        if (!stopped && !document.hidden) setError(e instanceof Error ? e.message : '城市監看暫不可用')
+        if (!stopped && !document.hidden) setError(interruptedObservationMessage(e) ?? (e instanceof Error ? e.message : '城市監看暫不可用'))
       } finally { clearTimeout(timeout); pending = false }
     }
     const visibility = () => { setNow(Date.now()); if (document.hidden) request?.abort(); else void poll() }
