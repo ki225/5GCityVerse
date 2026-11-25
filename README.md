@@ -17,6 +17,21 @@
 
 ## On-prem deployment
 
+**One-command start.** `scripts/setup.sh` runs everything from
+building images to a verified 20-of-20 registration. It uses scripts/onprem/init-city.sh
+for image preparation, city rendering and infrastructure commissioning, then checks the
+environment, starts the applications, provisions subscribers and registers UEs in batches. It
+asks for sudo once and needs no manual **由伺服器核對並繼續註冊** clicks. A
+`--yes` run is unattended. On-prem is the default target. Pass --onprem as the first argument to select it explicitly.
+
+```bash
+sudo ./scripts/setup.sh --gnb-artifact-dir DIR --traffic-manager-archive FILE --webconsole-credentials FILE [--smf-archive FILE] --yes
+```
+
+It prints a new `WORK` and `STATE` directory for each cold start. Pass the
+`STATE` directory to `scripts/destroy.sh` to stop and remove the
+deployment. Use ./scripts/stop.sh --state-file "$STATE/runtime.json" to stop only the applications.
+
 ### Prerequisites
 
 On Ubuntu 24.04 with an existing Kubernetes cluster, install:
@@ -26,7 +41,7 @@ On Ubuntu 24.04 with an existing Kubernetes cluster, install:
 - Node.js 22.12+ with npm
 - `kubectl` and Helm 3
 
-See the [infrastructure guide](infrastructure/onprem/README.md) for host preparation and the [startup guide](scripts/onprem/README.md) for the backend environment.
+See the [infrastructure guide](infrastructure/onprem/README.md) for host preparation and the [startup guide](docs/onprem-launchers.md) for the backend environment.
 
 ### AI API key
 
@@ -35,7 +50,7 @@ See the [infrastructure guide](infrastructure/onprem/README.md) for host prepara
 
 ### Deploy the network
 
-Run from the repository root on Ubuntu. Prepare Kubernetes and Helm using the [infrastructure guide](infrastructure/onprem/README.md), and the Python environment using the [startup guide](scripts/onprem/README.md).
+Run from the repository root on Ubuntu. Prepare Kubernetes and Helm using the [infrastructure guide](infrastructure/onprem/README.md), and the Python environment using the [startup guide](docs/onprem-launchers.md).
 
 1. Generate deployment files using [value.yaml](infrastructure/onprem/value.yaml).
 
@@ -80,15 +95,15 @@ Run from the repository root on Ubuntu. Prepare Kubernetes and Helm using the [i
 2. Start both services.
 
    ```bash
-   bash scripts/onprem/start-onprem.sh
+   ./scripts/setup.sh --start
    ```
 
 3. Stop both services.
 
    ```bash
-   bash scripts/onprem/stop-onprem.sh
+   ./scripts/stop.sh
    ```
 
 Defaults: backend `http://127.0.0.1:8000`, frontend `http://127.0.0.1:5173`.
 
-For native 5G integration, custom state files and resource controllers, use the [startup guide](scripts/onprem/README.md).
+For native 5G integration, custom state files and resource controllers, use the [startup guide](docs/onprem-launchers.md).
