@@ -3,6 +3,12 @@ import { facade, gable, ivory, line, polygon, prism, shadow, tile } from '../geo
 import type { Material, ObjectPainter, PaintContext } from '../geometry'
 import type { Bounds } from '../../domain/model'
 
+/** Highest painted part, including pitched roofs, rooftop equipment and chimneys. */
+export function buildingVisualHeight(building: Building) {
+  const factor = { house: 1.54, school: 1.84, hospital: 1.27, factory: 1.8, warehouse: 1.1, station: 1, arena: 1.2, shop: 1.22 }[building.buildingType]
+  return Math.max(.1, building.size.height) * factor
+}
+
 /** A building's parts are local geometry; its footprint, identity and position remain one object. */
 export const buildingPainter: ObjectPainter = (object, context) => {
   const building = object as Building, b = building.bounds, { x, y, width: w, height: d } = b

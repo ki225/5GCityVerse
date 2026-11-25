@@ -1,8 +1,8 @@
-import type { Bounds, CityObject, Point } from '../domain/model'
+import type { Bounds, CityMap, CityObject, Point } from '../domain/model'
 import { IsometricProjection } from './projection'
 import { colors } from '../../theme/colors'
 
-export interface PaintContext { ctx: CanvasRenderingContext2D; projection: IsometricProjection; showLabels?: boolean }
+export interface PaintContext { ctx: CanvasRenderingContext2D; projection: IsometricProjection; showLabels?: boolean; map?: CityMap }
 export type ObjectPainter = (object: CityObject, context: PaintContext) => void
 export type Material = readonly [top: string, left: string, right: string]
 export const ivory: Material = [colors.map.ivory.top, colors.map.ivory.left, colors.map.ivory.right]
