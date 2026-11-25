@@ -1,15 +1,15 @@
-"""HTTP response conventions for the on-prem API."""
-from starlette.responses import JSONResponse
+"""Compatibility imports for the former shared HTTP helper module."""
 
+from backend.onprem.api.common.errors import (
+    application_error_handler,
+    attachment_definition_error_handler,
+    json_error,
+)
+from backend.onprem.api.common.request import request_session_id
 
-def json_error(status, error, detail):
-    return JSONResponse({"error": error, "detail": detail}, status_code=status)
-
-
-async def application_error_handler(_request, error):
-    return json_error(error.status, error.code, error.detail)
-
-
-def request_session_id(request):
-    return (request.headers.get("x-cityverse-session-id")
-            or request.headers.get("x-session-id") or "local-session")[:256]
+__all__ = (
+    "application_error_handler",
+    "attachment_definition_error_handler",
+    "json_error",
+    "request_session_id",
+)
