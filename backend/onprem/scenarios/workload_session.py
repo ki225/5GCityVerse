@@ -9,16 +9,36 @@ def observation_target(row):
     return (row.get('activation') or {}).get('target') or _reused(row).get('target')
 
 
+READBACK_REQUIRED_REASON = 'application-or-workload-readback-required'
+
+
 def historical_readback_eligible(row):
     """True when a saved demand can have its original receiver read after the job ended."""
-    run_ids = row.get('trafficRunIds')
-    if not run_ids or not observation_target(row):
+    if type(row) is not dict:
         return False
-    if row.get('reason') == 'application-or-workload-readback-required':
+    run_ids = row.get('trafficRunIds')
+    try:
+        if type(run_ids) is not list or not run_ids or type(observation_target(row)) is not dict:
+            return False
+    except (AttributeError, TypeError):
+        return False
+    if row.get('reason') == READBACK_REQUIRED_REASON:
         return True
-    reports = row.get('workloadReports') or ()
-    return row.get('state') == 'traffic-active' and all(
-        any(r.get('nativeJobId') == run_id for r in reports) for run_id in run_ids)
+    reports = row.get('workloadReports')
+    if row.get('state') != 'traffic-active' or type(reports) is not list:
+        return False
+    return all(any(type(r) is dict and r.get('nativeJobId') == run_id for r in reports) for run_id in run_ids)
+
+
+def historical_readback_first(row):
+    """Rows already marked readback-required never had current proof; others try current proof first."""
+    return type(row) is dict and row.get('reason') == READBACK_REQUIRED_REASON
+
+
+def historical_readback_failure_reason(error):
+    """The manager hides why it refused (a job that ended naturally is the usual cause)."""
+    from backend.onprem.policy.errors import ManagerResponseRejected
+    return 'manager-refused-readback' if isinstance(error, ManagerResponseRejected) else 'receiver-readback-unavailable'
 
 
 def observation_session_key(row):
