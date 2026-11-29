@@ -17,6 +17,7 @@ export function CityMapCanvas(props: CityMapCanvasProps) {
   callbacks.current = props
   useEffect(() => {
     const renderer = new CityMapRenderer(canvasRef.current!, props.map, {
+      introStart: callbacks.current.introStart,
       showLabels: callbacks.current.showLabels,
       onSelect: object => callbacks.current.onSelect?.(object),
       onMapClick: (point, object) => callbacks.current.onMapClick?.(point, object) ?? false,
@@ -27,5 +28,5 @@ export function CityMapCanvas(props: CityMapCanvasProps) {
     return () => { renderer.destroy(); rendererRef.current = null; callbacks.current.onReady?.(null) }
   }, [props.map])
   useEffect(() => { if (props.showLabels !== undefined) rendererRef.current?.setLabelsVisible(props.showLabels) }, [props.showLabels, props.map])
-  return <canvas ref={canvasRef} className={props.className} aria-label="等角城市地圖，可拖曳平移與滾輪縮放；可直接點選建築設定需求或點選設備查看狀態" />
+  return <canvas ref={canvasRef} className={props.className} aria-label="等角城市地圖，可拖曳平移與滾輪縮放；點選節點查看狀態" />
 }

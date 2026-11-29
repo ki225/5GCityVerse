@@ -1,3 +1,4 @@
+import { api } from '../../../services/apiPaths'
 import { sessionHeaders } from '../../../services/browserSession'
 import { apiBaseUrl } from '../../../services/runtimeConfig'
 import { parseCityCatalog, type CityAccessCatalog } from './cityCatalog'
@@ -43,7 +44,8 @@ export function parseBootstrapStatus(value: unknown): BootstrapStatus {
   return structuredClone(s)
 }
 export async function requestBootstrapStatus(method: 'GET' | 'POST' = 'GET', signal?: AbortSignal): Promise<BootstrapStatus> {
-  const response = await fetch(apiBaseUrl() + '/api/onprem/bootstrap' + (method === 'POST' ? '/start' : ''), {
+  const response = await fetch(apiBaseUrl() + (method === 'POST' ? api.startBootstrap : api.bootstrapStatus), {
+    // A city-wide start uses zero bytes. A JSON object selects batch registration.
     method, cache:'no-store', headers:sessionHeaders(), signal,
   })
   const status = parseBootstrapStatus(await response.json().catch(()=>null))
@@ -61,7 +63,7 @@ export async function readBootstrapObservation(signal?: AbortSignal): Promise<Bo
 async function readRetainedScenario(status: BootstrapStatus, signal?: AbortSignal): Promise<string | null> {
   if (status.state !== 'blocked' || status.gateReason !== 'bootstrap-prerequisite-missing') return null
   try {
-    const reply = await fetch(apiBaseUrl() + '/api/onprem/scenario-rounds/current', {
+    const reply = await fetch(apiBaseUrl() + api.current, {
       signal, cache:'no-store', headers:sessionHeaders(),
     })
     if (!reply.ok) return null

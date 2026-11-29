@@ -101,7 +101,6 @@ export function DailyNativeObservationPanel({ placement = 'floating' }: {
           </span>;
         })}
       </div>
-      <p className="mt-1 text-xs text-slate-400">{'僅供群體趨勢；不可授權特定 UE 操作'}</p>
       {!available && observation?.reason && <p data-testid="daily-native-reason" className="mt-2 text-xs text-amber-300">{observation.reason}</p>}
       {trend && <p data-testid="daily-native-trend" data-snapshot-id={trend.snapshotId} data-observed-at={trend.observedAt} className="mt-3 rounded-md bg-slate-800 p-3">{trend.trend}</p>}
       {error && <p role="alert" className="mt-2 text-xs text-rose-300">{error}</p>}

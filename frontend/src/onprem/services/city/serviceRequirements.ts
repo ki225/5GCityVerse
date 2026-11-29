@@ -1,3 +1,4 @@
+import { api } from '../../../services/apiPaths'
 import { SERVICE_PROFILE_IDS } from '../../../domain/scenarios'
 import { apiBaseUrl } from '../../../services/runtimeConfig'
 import { sessionHeaders } from '../../../services/browserSession'
@@ -134,7 +135,7 @@ export function validServiceWorkload(w: any, profiles: Record<string, readonly [
 }
 
 export async function readServiceCapabilities(signal?: AbortSignal): Promise<ServiceCapabilities> {
-  const response = await fetch(`${apiBaseUrl()}/api/onprem/service-profiles`, { signal, cache:'no-store', headers: sessionHeaders() })
+  const response = await fetch(apiBaseUrl() + api.serviceProfiles, { signal, cache:'no-store', headers: sessionHeaders() })
   if (!response.ok) throw new Error(`Service requirement capabilities unavailable (HTTP ${response.status})`)
   const value = await response.json()
   if (value.schemaVersion !== 'cityverse.service-requirements/v2' || !object(value.trafficDefaults) || !finite(value.maxOfferedKbpsPerUePerDirection)) throw new Error('Invalid service requirement capabilities')

@@ -2,15 +2,16 @@ import http from 'node:http'
 import https from 'node:https'
 import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
+import api from './src/services/apiPaths.json' with { type: 'json' }
 import sirv from 'sirv'
 
-const API_PATH = /^\/(?:api|free5gc|metrics|network|events|health)(?:\/|\?|$)/
-export const capabilityRequest = (method, url) => method === 'GET' && /^\/api\/capabilities(?:\?|$)/.test(url ?? '')
-const readinessRequest = (method, url) => method === 'GET' && /^\/api\/onprem\/scenario-rounds\/[^/?]+\/readiness(?:\?|$)/.test(url ?? '')
-const nativeRoundCommand = (method, url) => method === 'POST' && /^\/api\/onprem\/scenario-rounds\/[^/?]+\/(?:ai\/retry|cancel)(?:\?|$)/.test(url ?? '')
+const pathname = url => url?.split('?', 1)[0]
+const API_PATH = /^\/api\//
+export const capabilityRequest = (method, url) => method === 'GET' && pathname(url) === api.capabilities
+const readinessRequest = (method, url) => method === 'GET' && pathname(url) === api.readiness
+const nativeRoundCommand = (method, url) => method === 'POST' && [api.retryDecision, api.end, api.start].includes(pathname(url))
 const bootstrapRequest = (method, url) =>
-  (method === 'GET' && /^\/api\/onprem\/bootstrap(?:\?|$)/.test(url ?? ''))
-  || (method === 'POST' && url === '/api/onprem/bootstrap/start')
+  (method === 'GET' && pathname(url) === api.bootstrapStatus) || (method === 'POST' && pathname(url) === api.startBootstrap)
 /** One production server for local use and deployment; no Vite development runtime. */
 export function createFrontendServer({ directory = fileURLToPath(new URL('./dist', import.meta.url)), backend = 'http://127.0.0.1:8000' } = {}) {
   const target = new URL(backend)
@@ -32,12 +33,11 @@ export function createFrontendServer({ directory = fileURLToPath(new URL('./dist
         else response.destroy()
         upstream.destroy()
       }, 180000)
-      else if (nativeRoundCommand(request.method, request.url)
-        || (request.method==='POST' && /^\/api\/cities\/[^/?]+\/scenario-demands\/[^/?]+\/start(?:\?|$)/.test(request.url ?? ''))) {
+      else if (nativeRoundCommand(request.method, request.url)) {
         // The backend bounds each native observation, model and handoff stage.
         upstream.setTimeout(0)
       }
-      else if (request.method==='POST' && /^\/api\/onprem\/scenario-rounds\/[^/?]+\/startup\/reconcile$/.test(request.url ?? '')) {
+      else if (request.method === 'POST' && pathname(request.url) === api.reconcileStartup) {
         upstream.setTimeout(15 * 60 * 1000, () => upstream.destroy())
       }
       else if (bootstrapRequest(request.method, request.url)) {
@@ -56,7 +56,7 @@ export function createFrontendServer({ directory = fileURLToPath(new URL('./dist
     })
   })
   server.on('upgrade', (request, socket, head) => {
-    if (!/^\/ws(?:\?|$)/.test(request.url ?? '')) { socket.destroy(); return }
+    if (pathname(request.url) !== api.stream) { socket.destroy(); return }
     const upstream = transport.request(new URL(request.url, target), { headers: { ...request.headers, host: target.host } })
     upstream.on('upgrade', (result, peer, peerHead) => {
       socket.write('HTTP/1.1 101 Switching Protocols\r\n' + Object.entries(result.headers).map(([key, value]) => key + ': ' + value).join('\r\n') + '\r\n\r\n')

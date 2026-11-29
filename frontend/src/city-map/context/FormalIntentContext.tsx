@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useState, type ReactNode } from 'react'
 import { getIntentCapabilities, getServiceIntent,
   type IntentCapabilities, type IntentSubmission, type ServiceIntentView } from '../../services/intent/intents'
 import { ACTIVE_CITY_INTENT, PENDING_CITY_INTENT, parseIntentSubmission } from '../../services/intent/cityIntent'
@@ -15,7 +15,6 @@ function useFormalIntentState() {
   const pending = false
   const [uncertain, setUncertain] = useState(false)
   const [editDemandRevision, setEditDemandRevision] = useState(0)
-  const [workspace, setWorkspace] = useState<{ intentId: string; serial: number } | null>(null)
   useEffect(() => {
     try {
       // Preserve old pending evidence, but never retry an obsolete mutation contract.
@@ -50,8 +49,7 @@ function useFormalIntentState() {
     }
     void poll(); return () => { abort.abort(); clearTimeout(timer) }
   }, [submission, capRevision])
-  const openWorkspace = useCallback((intentId = '') => setWorkspace(current => ({ intentId, serial: (current?.serial ?? 0) + 1 })), [])
-  return { editDemandRevision, editDemand: () => setEditDemandRevision(value => value + 1), caps, capError, capLoading, active, activeObservedAt, submission, pending, uncertain, error, workspace, openWorkspace,
+  return { editDemandRevision, editDemand: () => setEditDemandRevision(value => value + 1), caps, capError, capLoading, active, activeObservedAt, submission, pending, uncertain, error,
     refresh: () => { setCaps(null); setCapError(''); setCapLoading(true); setCapRevision(value => value + 1) },
 
   }

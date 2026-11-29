@@ -1,53 +1,166 @@
-import { FormalIntentProgress } from './FormalIntentProgress';
-import { useEffect, useState } from 'react';
-import { CityNetworkMap } from '../../city-map/CityNetworkMap';
-import { CityDemandConsole } from '../../city-map/components/demand/CityDemandConsole';
-import { ScenarioLaunchProgress } from '../../city-map/components/scenario/ScenarioLaunchProgress';
-import { ScenarioStopLog } from '../../city-map/components/scenario/ScenarioStopLog';
-import { useFormalIntent } from '../../city-map/context/FormalIntentContext';
-import { useOnpremScenario } from '../../onprem/components/OnpremRuntime/ScenarioContext';
-import { ScenarioFlowProvider, useScenarioFlow } from '../../onprem/components/OnpremRuntime/ScenarioFlowContext';
-import { NetworkAiPanel } from '../../onprem/components/OnpremRuntime/results/NetworkAiPanel';
-import { CityMonitorProvider } from '../../city-map/context/CityMonitorContext';
-import '../../city-map/styles/city-workspace.css';
-import '../../city-map/styles/city-observability.css';
-const STEPS = ['全城需求', '既有情境', '歷史執行與結果'] as const;
-const STEP_HELP = ['編輯、保存與凍結逐 UE／服務需求', '查看既有情境；運行中不修改五類需求', '查看既有需求與歷史結果'] as const;
+import {CityDiscussionView} from '../../city-map/components/scenario/CityDiscussionView'
+import {useEffect,useMemo,useRef,useState} from 'react'
+import {FormalIntentProgress} from './FormalIntentProgress'
+import type {DemandSelection} from '../../city-map/components/demand/DemandEditor'
+import {CityNetworkMap} from '../../city-map/CityNetworkMap'
+import {CityDemandWorkspaceView,CityStartupView,useDemandWorkspace} from '../../city-map/components/demand/CityDemandWorkspace'
+import {ScenarioLaunchProgress} from '../../city-map/components/scenario/ScenarioLaunchProgress'
+import {EventLogDrawer,DrawerProvider,useEventEntries} from '../../city-map/components/scenario/EventLogDrawer'
+import {useCityDemand} from '../../city-map/context/CityDemandContext'
+import {useFormalIntent} from '../../city-map/context/FormalIntentContext'
+import {CityMonitorProvider} from '../../city-map/context/CityMonitorContext'
+import {CatalogState} from '../../city-map/components/demand/CatalogState'
+import {operationStatus,statusMeta,verdictMeta} from '../../theme/status'
+import {StatusBadge} from '../../theme/StatusBadge'
+import {terms,workspaceMessage} from '../../i18n/terms'
+import {useOnpremScenario} from '../../onprem/components/OnpremRuntime/ScenarioContext'
+import {ScenarioFlowProvider,useScenarioFlow} from '../../onprem/components/OnpremRuntime/ScenarioFlowContext'
+import {CityBootstrapBadge,useBootstrapReason} from '../../onprem/components/OnpremRuntime/CityBootstrapGate'
+import {IntentVerificationSummary} from '../../onprem/components/OnpremRuntime/results/IntentVerificationSummary'
+import {NetworkDiagnostics,ResourceChangeSummary} from '../../onprem/components/OnpremRuntime/results/NetworkAiPanel'
+import {ExecutionTimeline} from '../../onprem/components/OnpremRuntime/results/ExecutionTimeline'
+import {QosTimeline} from '../../onprem/components/OnpremRuntime/results/QosTimeline'
+import {IntentWorkspace} from '../../onprem/components/IntentWorkspace/IntentWorkspace'
+import {watchConnectionProgress,type ConnectionPollState} from '../../onprem/services/progress/ueConnectionProgress'
+import {summarizeReceivers} from '../../city-map/domain/startupDisplay'
+import {mayCancelQueuedSubmission,mayStopCurrentRound} from '../../onprem/services/scenarioStop'
+import {intentEvidence} from '../../onprem/components/IntentWorkspace/intentPresentation'
+import '../../city-map/styles/city-workspace.css'
+import '../../city-map/styles/city-observability.css'
+import { PulseValue, useCityIntro } from '../../city-map/components/CityMotion'
+import '../../city-map/styles/city-motion.css'
+const STEPS = ['全城需求', '情境進度', '結果'] as const;
 export function formalJourneyStep(_stage: string | undefined, operationStatus?: string, submitting = false): number {
   if (operationStatus === 'needs_definition') return 2;
   return operationStatus ? 3 : submitting ? 2 : 1;
 }
-export function LearningLab({ runtimeBusy }: {runtimeBusy: boolean}) {
-  return <CityMonitorProvider><ScenarioFlowProvider><LearningWorkspace runtimeBusy={runtimeBusy}/></ScenarioFlowProvider></CityMonitorProvider>;
+export function LearningLab() {
+  return <CityMonitorProvider><ScenarioFlowProvider><LearningWorkspace/></ScenarioFlowProvider></CityMonitorProvider>;
 }
-function LearningWorkspace({runtimeBusy}: {runtimeBusy: boolean}) {
-  const adapter = useOnpremScenario()!, formal = useFormalIntent()!, flow = useScenarioFlow();
-  const operation = formal.active?.latest_operation;
-  const needsDefinition = operation?.status === 'needs_definition' || formal.active?.status === 'needs_definition';
-  const [step, setStep] = useState(formal.submission ? 3 : 1);
-  useEffect(() => { if (formal.submission) setStep(3); }, [formal.submission?.intent_id]);
-  useEffect(() => { if (needsDefinition) setStep(flow.reference ? 2 : 1); }, [needsDefinition]);
-  // Freshness controls submission; a transient read must not interrupt editing.
-  useEffect(() => { if (step === 2 && (!flow.binding || flow.stopping || flow.cleanupFailed)) setStep(1); }, [flow.binding, flow.stopping, flow.cleanupFailed, step]);
-  useEffect(() => { if (formal.editDemandRevision > 0) setStep(flow.reference ? 2 : 1); }, [formal.editDemandRevision]);
-  return <div className="city-lab-shell bg-slate-50 text-slate-900"><main className="city-layout-main">
-    {runtimeBusy && <p role="status" className="mb-3 rounded bg-amber-50 p-3 text-sm">網路變更進行中，請等待接入檢查。</p>}
-    <div data-testid="learning-workspace" className="city-experiment-workspace"><CityNetworkMap/>
-      <section className="city-flow-panel flex min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm" aria-label="三階段城市實驗">
-        <div className="city-flow-heading"><div><h2>城市服務實驗</h2><p>從城市需求，觀察網路服務成效</p></div><button type="button" onClick={() => formal.openWorkspace(formal.submission?.intent_id ?? '')}>需求紀錄</button></div>
-        <nav className="city-flow-steps" aria-label="實驗步驟">
-          {STEPS.map((label,index) => <button key={label} type="button" disabled={index === 1 ? !flow.reference : index === 2 && !formal.submission} title={STEP_HELP[index]} onClick={() => setStep(index+1)} aria-current={step === index+1 ? 'step' : undefined}><span className="city-flow-step-number">{index+1}</span><span>{label}</span></button>)}
-        </nav>
-        <div className="city-flow-content min-h-0 flex-1 overflow-y-auto">
-          <FormalIntentProgress submission={formal.submission} intent={formal.active} observedAt={formal.activeObservedAt} now={adapter.now} error={formal.error} openWorkspace={formal.openWorkspace}/>
-          {step === 1 && <ScenarioLaunchProgress/>}
-          <ScenarioStopLog/>
-          <div hidden={step === 3}><CityDemandConsole phase={step === 1 ? 'review' : 'launch'} onNext={() => { if (flow.reference) setStep(2); }}/></div>
-          {needsDefinition && <p role="status" className="my-3 rounded bg-amber-50 p-3 text-xs">歷史 AI 需求需補充定義；城市情境命令尚未配置，不從此頁重送。</p>}
-          <div hidden={step !== 3}><NetworkAiPanel currentRound={Boolean(flow.sameRound || formal.submission?.traffic_request_id === adapter.snapshot?.requestId)} onEditDemand={() => setStep(flow.reference ? 2 : 1)}/></div>
-          {step !== 1 && (flow.reference || flow.queued) && <section className="experiment-launch-actions"><button type="button" data-testid="scenario-stop" disabled={flow.submitting || flow.stopping || flow.uncertain || (flow.cleanupFailed && !flow.cleanupRetryable)} onClick={() => void flow.stop()}>{flow.cleanupRetryable ? '重新確認並回收' : flow.cleanupFailed ? '資源回收失敗' : flow.stopping ? '正在停止並釋放資源…' : '停止情境與流量'}</button>{flow.error && <p role="alert">{flow.error}</p>}</section>}
+const emptyConnection:ConnectionPollState={progress:null,logs:[],receivedAt:0,fetching:false,error:false,more:false}
+function LearningWorkspace(){
+  const city=useCityDemand()!, catalog=city.caps?.cityAccessCatalog
+  const intro = useCityIntro(Boolean(catalog), Boolean(city.catalogError))
+  const lastCatalog=useRef(catalog)
+  if(catalog)lastCatalog.current=catalog
+  const {model,state}=useDemandWorkspace({cityId:lastCatalog.current?.cityId??'',revision:lastCatalog.current?.configRevision??''})
+  const flow=useScenarioFlow(),adapter=useOnpremScenario()!,formal=useFormalIntent()!
+  const bootstrap=useBootstrapReason()
+  const [step,setStep]=useState(formal.submission?3:1)
+  const [selection,setSelection]=useState<DemandSelection>(null)
+  useEffect(()=>setSelection(null),[model,step])
+  const [host,setHost]=useState<HTMLDivElement|null>(null)
+  const native=state.nativeDraft, sub=native?.nativeExecution.submission
+  const directions = useMemo(() => {
+    const byResident = new Map<string,string>()
+    for (const demand of native?.serviceDemands ?? []) {
+      const profile = state.catalog?.catalog.services[demand.serviceId]?.trafficProfiles[demand.traffic.profileId]
+      if (!profile) continue
+      const direction = profile.direction.toLowerCase()
+      const id = 'resident/'+demand.ueId, previous = byResident.get(id)
+      byResident.set(id, previous && previous!==direction ? 'bidirectional' : direction)
+    }
+    return byResident
+  }, [native?.serviceDemands,state.catalog])
+  const roundId=sub?.status==='active'?sub.roundId:null
+  const [nativeConnection,setConnection]=useState(emptyConnection)
+  useEffect(()=>{
+    setConnection(emptyConnection)
+    if(roundId && roundId!==flow.reference?.roundId)return watchConnectionProgress(roundId,setConnection)
+  },[roundId,flow.reference?.roundId])
+  const round=sub?roundId:flow.reference?.roundId
+  const observed=roundId && roundId!==flow.reference?.roundId?nativeConnection:flow.connection
+  const connection=round && observed.progress?.roundId===round ? observed : emptyConnection
+  const fresh=!connection.error && adapter.now-connection.receivedAt<=20000
+  const scope=native?.scenarioRunId??flow.reference?.roundId
+  const currentRound=!!adapter.snapshot && (sub ? sub.roundId===adapter.snapshot.roundId && sub.requestId===adapter.snapshot.requestId : flow.sameRound || Boolean(formal.submission && formal.submission.traffic_request_id===adapter.snapshot.requestId))
+  const scoped=currentRound?adapter:{...adapter,snapshot:null,observation:undefined,fresh:false}
+  const intent=native && formal.active?.scenario_binding?.roundId!==scope ? null:formal.active
+  const sameDraft=state.draft?.scenarioRunId===native?.scenarioRunId
+  const discussion=native?.orchestration??(sameDraft?state.admission?.orchestration:undefined)??scoped.snapshot?.orchestration??intent?.latest_operation?.orchestration
+  const summary=summarizeReceivers(native?.nativeExecution.demands)
+  const met=discussion?.observedFulfilment==='met'||(!native && intent && intentEvidence(intent,adapter.now/1000).satisfied)
+  const failed=discussion?.observedFulfilment==='not_met'
+  const stopNative=Boolean(sub && !['completed','cancelled'].includes(sub.status))
+  const stopBusy=stopNative?state.nativeStopRequested:flow.stopping
+  const retryRelease=stopNative?Boolean(native?.nativeExecution.resumeEndCommandKey || state.nativeStopRequested && state.uncertain || state.stopFailed):flow.cleanupRetryable
+  const oldStop=mayStopCurrentRound(flow.reference,adapter.snapshot,adapter.fresh&&!adapter.error&&!adapter.blockingError&&!adapter.uncertain) ||
+    !flow.reference && mayCancelQueuedSubmission(flow.queued)
+  useEffect(()=>{if(formal.editDemandRevision)setStep(1)},[formal.editDemandRevision])
+  const draft=state.draft
+  const completed = [Boolean(draft?.status==='frozen'), Boolean(sub?.status==='completed' || (fresh && connection.progress?.status==='ready')), Boolean(met || failed)]
+  const completedBefore = useRef(completed)
+  const celebrated = useRef(new Set<string>())
+  const stepTabs = useRef<HTMLElement>(null)
+  useEffect(() => {
+    completed.forEach((done,i) => {
+      const key = (scope ?? draft?.scenarioRunId ?? '')+'/'+i
+      if (done && !completedBefore.current[i] && !celebrated.current.has(key)) {
+        celebrated.current.add(key)
+        stepTabs.current?.children[i]?.classList.add('celebrate')
+      }
+    })
+    completedBefore.current = completed
+  })
+  const entries=useEventEntries([
+    {source:terms.save,level:'success',scope:draft?.scenarioRunId,message:draft?.status==='frozen'?terms.locked:terms.saved,
+      detail:draft && {revision:draft.revision,status:draft.status}},
+
+    {source:terms.bootstrap,detail:bootstrap},
+    {source:terms.failed,level:'error',scope,detail:state.error||formal.error||flow.error},
+    {source:terms.admission,message:state.admission?terms.admission+" · "+statusMeta[operationStatus(state.admission.status)].label:undefined,scope:state.draft?.scenarioRunId,detail:state.admission},
+    {source:terms.startup,scope,message:native?terms.startup+' · '+statusMeta[native.nativeExecution.status==='running'?'running':operationStatus(native.nativeExecution.status)].label:undefined,detail:native?.nativeExecution??flow.queued},
+    {source:terms.connection,scope:round,detail:connection.progress && {progress:connection.progress,logs:connection.logs}},
+    {source:terms.formal,scope:intent?.intent_id,detail:intent?.latest_operation},
+    {source:terms.stopLog,scope:sub?scope:flow.stopLog?.roundId,detail:sub?(state.nativeStopRequested?{requested:true}:null):flow.stopLog},
+  ])
+  return <DrawerProvider value={host}><div className="city-lab-shell bg-slate-50 text-slate-900"><main className="city-layout-main">
+    <div data-testid="learning-workspace" className="city-experiment-workspace" data-intro={intro.phase}>
+      {intro.phase!=='done' && <div className="city-intro-loader" aria-hidden="true"><i/></div>}
+      <CityNetworkMap planning={step===1} model={model} state={state} selection={selection} onSelectDemand={setSelection} directions={directions} introStart={intro.start} round={state.nativeStopRequested || flow.stopping || connection.progress?.status==='stopped' ? null : round ?? null} progress={fresh?connection.progress:null}/>
+      <section className="city-flow-panel flex min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white" aria-label="三階段城市實驗">
+        <header className="city-flow-heading"><h2>城市服務實驗</h2><CityBootstrapBadge/></header>
+        <nav ref={stepTabs} className="city-flow-steps" aria-label="實驗步驟">{STEPS.map((label,i)=><button key={label} onAnimationEnd={e=>{if(e.animationName==='celebrate') e.currentTarget.classList.remove('celebrate')}} type="button" onClick={()=>setStep(i+1)} aria-current={step===i+1?'step':undefined}><span className="city-flow-step-number">{i+1}</span>{label}</button>)}</nav>
+        <div className="city-flow-content min-h-0 flex-1 space-y-3 overflow-y-auto">
+          {step===1 && (catalog ? <CityDemandWorkspaceView onSelectDemand={setSelection} model={model} state={state} onStarted={()=>setStep(2)}/>:
+            <CatalogState failed={Boolean(city.catalogError)} refresh={city.refreshCatalog}/>)}
+          {step===2 && <>
+            {sub ? <><CityStartupView state={state} refresh={model.refreshNative}
+              resumeApplication={model.hasPendingApplication()?()=>void model.resumePendingStartup():undefined}
+              readReceiver={model.hasRetainedReceiver()?()=>void model.readRetainedReceiver():undefined}
+              recoverWorkload={model.hasRetainedWorkload()?()=>void model.readRetainedReceiver(true):undefined}
+              retryProbe={id=>void model.resumePendingStartup(id)} runDiscussion={model.runDiscussion} canRunDiscussion={model.canRunDiscussion()}/>
+              {!['completed','cancelled','blocked','interrupted'].includes(sub.status) && <ScenarioLaunchProgress connection={connection}/>}</> : <ScenarioLaunchProgress/>}
+            {!sub&&!flow.reference&&!flow.queued&&!flow.pending && <p>{terms.noScenario}</p>}
+            <FormalIntentProgress submission={native&&!intent?null:formal.submission} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} error={formal.error}/>
+            {(sub?stopNative:flow.queued||flow.reference) && <button className="stop-control" data-testid="scenario-stop"
+              disabled={stopNative?state.pending || !(model.canStopNative()||state.nativeStopRequested&&state.uncertain):!oldStop||flow.submitting||flow.stopping||flow.uncertain||(flow.cleanupFailed&&!flow.cleanupRetryable)}
+              onClick={()=>void (stopNative ? state.uncertain?model.retry():model.stopNative() : flow.stop())}>
+              {retryRelease?terms.retryRelease:stopBusy?terms.stopping:terms.stop}</button>}
+            {state.error && <p role="alert">{workspaceMessage(state.error)}</p>}
+          </>}
+          {step===3 && <>
+            <section className="result-card" data-testid="result-card"><header><h3>{terms.result}</h3>
+              <StatusBadge status={met?'running':failed?'error':'unknown'} label={verdictMeta[met?'met':failed?'notMet':'undecided'].label}/></header>
+              <dl><div><dt>{terms.measured}</dt><dd>{native?summary.measured+' / '+summary.total:'—'}</dd></div>
+                <div><dt>{terms.rate}</dt><dd><PulseValue value={summary.measured?summary.mbps:undefined}>{summary.measured?summary.mbps.toFixed(2):'—'} <small>Mbps</small></PulseValue></dd></div></dl></section>
+            <ExecutionTimeline activity={scope ? entries.filter(e=>e.scope===scope && e.source!==terms.failed) : []} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} disconnected={Boolean(formal.error)}/>
+            <IntentWorkspace/>
+            <QosTimeline adapter={scoped}/>
+            {state.draft?.status==='frozen' && <button disabled={state.pending||state.uncertain} onClick={()=>{model.newScenario();setStep(1)}}>{terms.nextDemand}</button>}
+          </>}
         </div>
+        <EventLogDrawer entries={entries} setHost={setHost}>
+          <details><summary>{terms.technical}</summary>
+            <CityDiscussionView view={discussion}/>
+            <pre>{JSON.stringify({readiness:state.nativeReadiness,blocker:state.discussionBlocker},null,2)}</pre>
+            {intent && <><IntentVerificationSummary intent={intent} now={adapter.now}/><ResourceChangeSummary intent={intent} now={adapter.now}/></>}
+            <NetworkDiagnostics adapter={scoped}/>
+          </details>
+          {state.uncertain && !state.launchStage && !state.nativeStopRequested && state.draft?.status==='frozen' && <button disabled={state.pending} onClick={model.retry}>{terms.reconcile}</button>}
+          {flow.uncertain && <button disabled={flow.pending} onClick={()=>void flow.retry()}>{terms.reconcile}</button>}
+        </EventLogDrawer>
       </section>
     </div>
-  </main></div>;
+  </main></div></DrawerProvider>
 }

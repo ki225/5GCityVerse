@@ -1,3 +1,4 @@
+import type { IsometricProjection } from './projection'
 import type { Point } from '../domain/model'
 
 /** Schematic world-grid routing; these bends do not imply physical transport geometry. */
@@ -24,4 +25,8 @@ export function roundedRibbon(points: Point[], radius = 9): string {
   }
   const last = unique[unique.length - 1]
   return `${path}L${last.x},${last.y}`
+}
+
+export function accessRibbon(from: Point, to: Point, camera: IsometricProjection) {
+  return roundedRibbon(ribbonWaypoints(from, to).map(point => camera.project(point)))
 }

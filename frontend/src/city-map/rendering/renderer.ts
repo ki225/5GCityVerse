@@ -1,14 +1,17 @@
-import { CityMap, CityObject, DataCenter, Gnb } from '../domain/model'
+import { accessRibbon } from './trafficRibbon'
+import { skyline, streets } from '../data/scenery'
+import { layoutCallouts, type Pin } from './calloutLayout'
+import { CityMap, CityObject } from '../domain/model'
 import { colors } from '../../theme/colors'
 import type { MapLayer, Point } from '../domain/model'
 import { IsometricProjection } from './projection'
-import { box, builtinPainters, polygon, textAt, tile } from './painters/painters'
+import { box, builtinPainters, polygon, tile } from './painters/painters'
 import type { ObjectPainter, PaintContext } from './painters/painters'
 import { getActorBatchPainter } from './painters/actor-painters'
 import { canvasPixelRatio, ViewportDetailCache } from './resolution'
 
 export interface RenderStats { durationMs: number; rendered: number; total: number; frames: number; baseBuilds: number; detailBuilds: number; pixelRatio: number }
-export interface RendererOptions { onSelect?: (object: CityObject | null) => void; onMapClick?: (point: Point, object: CityObject | null) => boolean; onStats?: (stats: RenderStats) => void; showLabels?: boolean }
+export interface RendererOptions { introStart?: number; onSelect?: (object: CityObject | null) => void; onMapClick?: (point: Point, object: CityObject | null) => boolean; onStats?: (stats: RenderStats) => void; showLabels?: boolean }
 
 /** Demand-driven renderer: one RAF per invalidation, zero rendering while idle. */
 export class CityMapRenderer {
@@ -16,6 +19,9 @@ export class CityMapRenderer {
   readonly stats: RenderStats = { durationMs: 0, rendered: 0, total: 0, frames: 0, baseBuilds: 0, detailBuilds: 0, pixelRatio: 1 }
   private ctx: CanvasRenderingContext2D
   private base: HTMLCanvasElement
+  private maskCamera = ''
+  private sceneryMask = document.createElement('canvas')
+  private mask = this.sceneryMask.getContext('2d', {willReadFrequently:true})!
   private baseContext: CanvasRenderingContext2D
   private sceneSurface: HTMLCanvasElement
   private sceneContext: CanvasRenderingContext2D
@@ -27,6 +33,11 @@ export class CityMapRenderer {
   private unsubscribe: () => void
   private width = 1
   private height = 1
+  private illustration = new IsometricProjection()
+  pins = new Map<string, Pin>()
+  private districts: {label:string;point:Point}[] = []
+  private layoutKey = ''
+  private reduced = matchMedia('(prefers-reduced-motion: reduce)')
   private zoom = 1
   private pan: Point = { x: 0, y: 0 }
   private frame: number | null = null
@@ -104,6 +115,7 @@ export class CityMapRenderer {
     if (key !== this.baseKey) {
       this.applyTransform(this.baseContext)
       this.drawGround(this.baseContext)
+      this.drawScenery(this.baseContext, Infinity)
       if (this.visibility.landscape) for (const object of this.map.ordered('landscape')) if (isGroundObject(object)) rendered += this.drawObject(object, this.baseContext)
       this.baseKey = key; this.stats.baseBuilds++
     }
@@ -115,10 +127,13 @@ export class CityMapRenderer {
       this.sceneKey = sceneKey; this.cachedObjects = rendered
     }
     this.projection.fit(width, height, this.width, this.height, this.zoom, this.pan, this.map.dimensions.minX, this.map.dimensions.minY)
+    const elapsed = this.reduced.matches ? Infinity : started - (this.options.introStart ?? -Infinity)
+    const entering = elapsed < 850
     if (this.refineRequested && !this.pointer) {
       this.refineRequested = false
       this.detail.capture(this.projection, this.stats.pixelRatio, this.sceneKey, ctx => {
         this.drawGround(ctx)
+        this.drawScenery(ctx, Infinity)
         if (this.visibility.landscape) for (const object of this.map.ordered('landscape')) if (isGroundObject(object)) this.drawObject(object, ctx)
         this.drawCityContents(ctx)
       })
@@ -126,14 +141,43 @@ export class CityMapRenderer {
     }
     this.applyTransform(this.ctx)
     this.ctx.fillStyle = colors.map.background; this.ctx.fillRect(0, 0, this.width, this.height)
-    const ratio = this.projection.scale / this.reference.scale
-    this.ctx.save()
-    this.ctx.translate(this.projection.origin.x - this.reference.origin.x * ratio, this.projection.origin.y - this.reference.origin.y * ratio)
-    this.ctx.scale(ratio, ratio)
-    this.ctx.drawImage(this.sceneSurface, 0, 0, this.width, this.height)
-    this.ctx.restore()
-    this.detail.composite(this.ctx, this.projection, this.width, this.height, this.sceneKey)
-    if (this.showLabels) this.drawLabels()
+    if (entering) {
+      this.ctx.save()
+      this.ctx.globalAlpha = Math.min(1, Math.max(0, elapsed / 220))
+      this.drawGround(this.ctx)
+      this.drawScenery(this.ctx, elapsed)
+      this.ctx.globalAlpha = Math.min(1, Math.max(0, (elapsed-590)/250))
+      this.drawCityContents(this.ctx)
+      this.ctx.restore()
+      this.invalidate()
+    } else {
+      const ratio = this.projection.scale / this.reference.scale
+      this.ctx.save()
+      this.ctx.translate(this.projection.origin.x - this.reference.origin.x * ratio, this.projection.origin.y - this.reference.origin.y * ratio)
+      this.ctx.scale(ratio, ratio)
+      this.ctx.drawImage(this.sceneSurface, 0, 0, this.width, this.height)
+      this.ctx.restore()
+      this.detail.composite(this.ctx, this.projection, this.width, this.height, this.sceneKey)
+    }
+    const camera = this.projection
+    const layoutKey = [sceneKey, camera.scale, camera.origin.x, camera.origin.y, this.showLabels].join(':')
+    if (layoutKey !== this.layoutKey) {
+      const layout = layoutCallouts(this.map.objects, camera, this.artCamera(), this.ctx, this.width, this.height, this.showLabels)
+      this.pins = layout.pins
+      this.districts = layout.districts
+      this.layoutKey = layoutKey
+    }
+    if (this.showLabels && elapsed > 550) {
+      this.ctx.save()
+      this.ctx.font = '600 11px system-ui, sans-serif'
+      this.ctx.fillStyle = colors.primary[800]
+      this.ctx.globalAlpha = .65
+      this.ctx.textAlign = 'center'
+      this.ctx.textBaseline = 'middle'
+      for (const {label, point} of this.districts) this.ctx.fillText(label, point.x, point.y)
+      this.ctx.restore()
+    }
+    ctxScale(this.ctx, this.width, this.height, this.projection.scale, Math.min(width, height) / 8)
     if (this.selected?.space === 'city' && this.visibility[this.selected.layer]) this.drawSelection(this.selected)
     // UI annotations stay above all city geometry and use the actual camera,
     // avoiding depth occlusion and bitmap-scaled text while zooming.
@@ -179,17 +223,11 @@ export class CityMapRenderer {
     ctx.fillStyle = colors.map.background; ctx.fillRect(0, 0, this.width, this.height)
     const { width, height, minX, minY } = this.map.dimensions, context = this.context(ctx), p = this.projection
     const bottom = [p.project({ x: minX, y: minY+height }), p.project({ x: minX+width, y: minY+height }), p.project({ x: minX+width, y: minY })]
-    const below = bottom.map(point => ({ x: point.x, y: point.y + Math.min(12, p.scale * .32) }))
+    const below = bottom.map(point => ({ x: point.x, y: point.y + Math.min(12, Math.min(width,height)*p.scale/75) }))
     polygon(ctx, [bottom[0], bottom[1], below[1], below[0]], '#a0ab80')
     polygon(ctx, [bottom[1], bottom[2], below[2], below[1]], '#859371')
-    // Bounded tile count even when callers create a very large world.
-    const step = Math.max(1, Math.ceil(Math.max(width, height) / 32))
-    for (const quadrant of this.map.quadrants) {
-      const b = quadrant.bounds
-      for (let x = b.x; x < b.x + b.width; x += step) for (let y = b.y; y < b.y + b.height; y += step) {
-        tile(context, x, y, Math.min(step, b.x + b.width - x), Math.min(step, b.y + b.height - y), quadrant.color, 0, '#92a27340')
-      }
-    }
+    for (const {bounds:b,color} of this.map.quadrants) tile(context, b.x, b.y, b.width, b.height, color)
+
   }
   private screenPosition(object: CityObject): Point {
     return this.projection.project(object.position)
@@ -211,39 +249,39 @@ export class CityMapRenderer {
       const from = this.map.get(link.from), to = this.map.get(link.to)
       if (!from || !to) continue
       if ((to.space === 'external' || from.space === 'external') !== external) continue
-      const a = this.screenPosition(from), b = this.screenPosition(to)
-      ctx.setLineDash(to.space === 'external' || from.space === 'external' ? [4, 5] : [])
-      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke()
+      const ribbon = accessRibbon(from.position, to.position, this.projection)
+      ctx.setLineDash(link.expected || to.space === 'external' || from.space === 'external' ? [4, 5] : [])
+      ctx.stroke(new Path2D(ribbon))
     }
     ctx.setLineDash([])
   }
-  private drawLabels() {
-    const context = this.context(), { width, height, minX, minY } = this.map.dimensions
-    for (const quadrant of this.map.quadrants) {
-      const b = quadrant.bounds
-      const point = this.projection.project({ x: b.x + b.width / 2, y: b.y + b.height / 2 })
-      const north = b.y === minY
-      textAt(context, quadrant.label, point.x, point.y + (north ? -1 : 1) * Math.max(50, this.projection.scale * 3), '#48624b', 12)
+  private artCamera() {
+    const { width, height, minX, minY } = this.map.dimensions
+    const unit = Math.min(width, height) / 24
+    this.illustration.origin = this.projection.project({ x: minX+(width-unit*24)/2, y: minY+(height-unit*24)/2 })
+    this.illustration.scale = this.projection.scale * unit
+    return this.illustration
+  }
+  private drawScenery(ctx: CanvasRenderingContext2D, elapsed: number) {
+    if (!this.visibility.landscape) return
+    const context = { ...this.context(ctx), projection: this.artCamera() }
+    const reveal = (start: number, duration: number) => 1 - (1-Math.min(1,Math.max(0,(elapsed-start)/duration)))**3
+    ctx.save()
+    ctx.globalAlpha = reveal(100, 260)
+    for (const road of streets) this.painters.get(road.kind)?.(road, context)
+    for (const object of skyline) {
+      const fraction = reveal(210+(object.position.x+object.position.y)*5, 310)
+      if (!fraction) continue
+      ctx.save()
+      ctx.globalAlpha = fraction
+      ctx.translate(0, (1-fraction)*12)
+      this.painters.get(object.kind)?.(object, context)
+      ctx.restore()
     }
-    const origin = this.projection.project({ x: minX, y: minY })
-    textAt(context, `(${minX}, ${minY}) m`, origin.x, origin.y - 18, '#7c8c78', 10)
-    const far = this.projection.project({ x: minX+width, y: minY+height })
-    textAt(context, `(${minX+width}, ${minY+height}) m`, far.x, far.y + 25, '#7c8c78', 10)
-    if (this.visibility.network) for (const object of this.map.ordered('network')) {
-      if (object instanceof Gnb && object.space === 'city' && object !== this.selected) {
-        const point = this.projection.project(object.position)
-        textAt(context, object.label, point.x, point.y - 24, '#42686b', 9)
-      }
-      if (object instanceof DataCenter && object.space === 'city' && object !== this.selected) {
-        const point = this.projection.project(object.position)
-        const distributed = object.tier === 'distributed'
-        textAt(context, `${object.label} · 宣告`, point.x, point.y + (distributed ? 31 : 21), '#42686b', 9)
-      }
-    }
-    ctxScale(context.ctx, this.width, this.height, this.projection.scale, Math.min(width,height)/8)
+    ctx.restore()
   }
   private drawSelection(object: CityObject) {
-    const point = this.screenPosition(object), ctx = this.ctx
+    const ctx = this.ctx
     const b = object.bounds, padding = .12
     const corners = [
       { x: b.x - padding, y: b.y - padding },
@@ -262,19 +300,39 @@ export class CityMapRenderer {
       ctx.lineTo(corner.x + (next.x - corner.x) * .24, corner.y + (next.y - corner.y) * .24)
     })
     ctx.stroke(); ctx.restore()
-    textAt(this.context(), object.label, point.x, point.y - object.size.height * this.projection.scale - 17, colors.primary[700], 11)
+
   }
 
   setLayerVisible(layer: MapLayer, visible: boolean) { this.visibility[layer] = visible; this.invalidate(); if (this.zoom > 1 || this.pan.x || this.pan.y) this.scheduleRefinement() }
   setLabelsVisible(visible: boolean) { this.showLabels = visible; this.invalidate() }
-  setZoom(value: number) { this.zoom = Math.max(.75, Math.min(4, value)); this.invalidate(); this.scheduleRefinement() }
+  setZoom(value: number) { this.zoom = Math.max(.3, Math.min(12, value)); this.invalidate(); this.scheduleRefinement() }
   zoomBy(factor: number) { this.setZoom(this.zoom * factor) }
   resetView() { this.zoom = 1; this.pan = { x: 0, y: 0 }; if (this.refineTimer) clearTimeout(this.refineTimer); this.refineTimer = null; this.refineRequested = false; this.invalidate() }
   select(object: CityObject | null) { this.selected = object; this.options.onSelect?.(object); this.invalidate() }
+  sceneryAt(world:Point) {
+    if (!this.visibility.landscape) return false
+    // Paint only when placement first needs a hit test at this camera. Artists'
+    // silhouettes include roof details and do not become selectable map objects.
+    const camera = [this.width,this.height,this.projection.scale,this.projection.origin.x,this.projection.origin.y].join('/')
+    if (camera !== this.maskCamera) {
+      this.sceneryMask.width = Math.ceil(this.width)
+      this.sceneryMask.height = Math.ceil(this.height)
+      const art = {...this.context(this.mask),projection:this.artCamera()}
+      for (const item of skyline) this.painters.get(item.kind)?.(item,art)
+      this.maskCamera = camera
+    }
+    const p=this.projection.project(world)
+    if(p.x<0 || p.y<0 || p.x>=this.sceneryMask.width || p.y>=this.sceneryMask.height)return false
+    return this.mask.getImageData(Math.floor(p.x),Math.floor(p.y),1,1).data[3]>0
+  }
+  focusPoint(world:Point) {
+    const point=this.projection.project(world)
+    this.pan = { x: this.pan.x + this.width / 2 - point.x, y: this.pan.y + this.height / 2 - point.y }
+    this.invalidate(); this.scheduleRefinement()
+  }
   focus(object: CityObject) {
-    const point = this.screenPosition(object)
-    if (object.space === 'city') this.pan = { x: this.pan.x + this.width / 2 - point.x, y: this.pan.y + this.height / 2 - point.y }
-    this.select(object); this.scheduleRefinement()
+    if(object.space==='city')this.focusPoint(object.position)
+    this.select(object)
   }
   registerPainter(kind: string, painter: ObjectPainter, overlay?: { hitTest?: (object: CityObject, point: Point, context: PaintContext) => boolean }) {
     const previous = this.painters.get(kind)
@@ -308,7 +366,7 @@ export class CityMapRenderer {
     // Otherwise an infra tolerance halo can steal a click on a large building.
     for (const padding of [0, tolerance]) for (const object of candidates) {
       if (this.overlayPainters.has(object.kind)) continue
-      if (object.space !== 'city' || !this.visibility[object.layer] || ['road', 'water', 'park', 'tree', 'landmark:railway'].includes(object.kind)) continue
+      if (object.space !== 'city' || !this.visibility[object.layer] || object.layer === 'landscape') continue
       const b = object.bounds
       const minHeight = Math.max(0, b.x - padding - world.x, b.y - padding - world.y)
       const maxHeight = Math.min(Math.max(object.size.height, .1), b.x + b.width + padding - world.x, b.y + b.height + padding - world.y)
@@ -371,8 +429,9 @@ function isGroundObject(object: CityObject) {
 }
 
 function ctxScale(ctx: CanvasRenderingContext2D, width: number, height: number, scale: number, metres: number) {
-  const x = 28, y = height - 28, length = scale * metres * Math.sqrt(1.25)
-  ctx.strokeStyle = '#75826c'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x, y - 4); ctx.lineTo(x, y); ctx.lineTo(x + length, y); ctx.lineTo(x + length, y - 4); ctx.stroke()
-  ctx.font = '10px system-ui'; ctx.fillStyle = '#75826c'; ctx.textAlign = 'left'; ctx.fillText(`${metres} m`, x, y - 9)
-  ctx.textAlign = 'right'; ctx.fillText('拖曳平移 · 滾輪縮放', width - 22, height - 24)
+  const length = scale * metres * Math.sqrt(1.25)
+  const x = width - length - 22, y = height - 20
+  ctx.strokeStyle = colors.slate[500]; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x, y - 4); ctx.lineTo(x, y); ctx.lineTo(x + length, y); ctx.lineTo(x + length, y - 4); ctx.stroke()
+  ctx.font = '10px system-ui'; ctx.fillStyle = colors.slate[500]; ctx.textAlign = 'left'; ctx.fillText(`${metres} m`, x, y - 9)
+
 }

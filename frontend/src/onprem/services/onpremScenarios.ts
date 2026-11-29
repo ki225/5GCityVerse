@@ -1,3 +1,4 @@
+import { api, withQuery } from '../../services/apiPaths'
 import { decodeScopedTrafficCapabilities, type ScopedTrafficCapability } from './scopedTrafficCapabilities'
 import { apiBaseUrl } from '../../services/runtimeConfig';
 import { validServiceRequirements, validServiceSla, validServiceWorkload, type ServiceRequirements, type ServiceSlaAssessment } from './city/serviceRequirements';
@@ -189,6 +190,7 @@ export type LegacySlaAssessment = {
 };
 export type SlaAssessment = LegacySlaAssessment | ServiceSlaAssessment;
 export type ScenarioSnapshot = {
+    releaseProof?: {networkContinuity?: 'proven' | 'unproven'};
     orchestration?: DiscussionView;
     nativeSessionBindings?: NativeSessionBindings;
     populationRevision?: number;
@@ -339,7 +341,7 @@ export function admissionLimit(c: ScenarioSnapshot['capabilities'] | undefined):
         || c.verifiedMaxUes! < 0 || c.verifiedMaxUes! > MAX_HISTORICAL_UES) return null;
     const limit = c.admissionMaxUes!;
     // Traffic admission describes population capacity. Formal AI authority is
-    // independently checked through /api/capabilities, not legacy aiPolicy.
+    // independently checked through the capabilities endpoint, not legacy aiPolicy.
     if (c.commissioningEnabled) {
         return c.verifiedMaxUes === 0 && c.candidateMaxUes === limit && c.aiPolicy === false
             && [5, 10, 20, 25, 50, 100, 250, 500].includes(limit)
@@ -745,14 +747,8 @@ export function scenarioErrorText(cause: unknown): string {
         return '輪次狀態衝突，請求未被接受（HTTP 409）。';
     return `情境 API 無法完成請求：HTTP ${cause.status}`;
 }
-export async function scenarioRead<T>(path: string, signal?: AbortSignal): Promise<T> {
-    return scenarioRequest(path, undefined, signal) as Promise<T>;
-}
-async function scenarioRequest(path: string, body?: unknown, signal?: AbortSignal, cache?: RequestCache): Promise<unknown> {
-    const response = await fetch(`${apiBaseUrl()}/api/onprem/scenario-rounds${path}`, {
-        method: body ? 'POST' : 'GET', headers: { ...sessionHeaders(), ...(body ? { 'Content-Type': 'application/json' } : {}) },
-        ...(body ? { body: JSON.stringify(body) } : {}), signal, cache,
-    });
+export async function scenarioRead<T>(path: string, signal?: AbortSignal, cache?: RequestCache): Promise<T> {
+    const response = await fetch(apiBaseUrl() + path, { headers: sessionHeaders(), signal, cache });
     if (!response.ok) {
         // Store only allowlisted classifications, never arbitrary server detail.
         let body: unknown;
@@ -766,7 +762,5 @@ async function scenarioRequest(path: string, body?: unknown, signal?: AbortSigna
     }
     return response.json();
 }
-async function scenarioFetch(path: string, body?: unknown, signal?: AbortSignal, cache?: RequestCache): Promise<ScenarioSnapshot> {
-    return parseScenarioSnapshot(await scenarioRequest(path, body, signal, cache));
-}
-export const getScenarioRound = (signal?: AbortSignal) => scenarioFetch('/current?view=summary', undefined, signal, 'no-store');
+export const getScenarioRound = async (signal?: AbortSignal) =>
+    parseScenarioSnapshot(await scenarioRead(withQuery(api.current,{view:'summary'}), signal, 'no-store'));

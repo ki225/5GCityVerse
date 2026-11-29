@@ -1,4 +1,6 @@
+import { api, withQuery } from '../apiPaths'
 /** Local workspace transport. Operation identity is assigned by the server. */
+import {pointWithinBounds, type MetreBounds} from '../../onprem/services/city/cityCatalog'
 import { apiBaseUrl } from '../runtimeConfig'
 import { validateCityDemandRequest, type CityDemandRequest } from './cityDemand'
 import {parseScenarioSubmission,parseScenarioReadiness,type ScenarioSubmission} from '../../onprem/services/scenarioFlow'
@@ -8,12 +10,15 @@ import type {DemandLimits} from '../../domain/scenarioLimits'
 export type QualityLevel = '基本' | '高品質'
 export type ContinuityRequirement = '嚴格連線保持' | '僅觀測連線狀態'
 export interface ServiceDemand {
+  position?: {x:number; y:number}
   demandId: string; ueId: string; serviceId: string
   traffic: { profileId: string; loadParameters: { targetSendRateBps?: number } }
   qualityLevel: QualityLevel; continuityRequirement: ContinuityRequirement
 }
 export interface TrafficChoice { supportsTargetSendRate: boolean; minBps?: number; maxBps?: number; defaultBps?: number; protocol: string; direction: string }
 export interface DemandCatalog {
+  positionedDemands?: boolean
+  bounds?: MetreBounds
   schemaVersion: 'cityverse.demand-catalog/v1'
   cityDefinitionRef: CityDemandRequest['cityDefinitionRef']
   catalogRef: {version: string; digest: string}
@@ -42,7 +47,7 @@ export interface NativeExecution {
   status: 'not_started'|'queued'|'running'|'partial'|'failed'|'completed'|'unknown'|'cancelled'|'blocked'
   operationRef?: {kind:'scenario_startup';operationId:string}|null
   submission?: ScenarioSubmission|null
-  demands?: Array<{demandId:string;ueId:string;state:string;reason?:string;registrationObserved?:true;pduSessionId?:number;applicationReady?:boolean;probeRetryAvailable?:true;retryableProbeCommandId?:string;trafficRunIds?:string[];receiverTrafficObserved?:boolean;receiverMeasurementInvalid?:true;receiverMeasurement?:{nativeJobId:string;receivedBytes:number;receivedMbps:number;packets:number;lostPackets:number;seconds:number}}>
+  demands?: Array<{demandId:string;ueId:string;position?:ServiceDemand['position'];positionSource?:'demand'|'bootstrap';state:string;reason?:string;registrationObserved?:true;pduSessionId?:number;applicationReady?:boolean;probeRetryAvailable?:true;retryableProbeCommandId?:string;trafficRunIds?:string[];receiverTrafficObserved?:boolean;receiverMeasurementInvalid?:true;receiverMeasurement?:{nativeJobId:string;receivedBytes:number;receivedMbps:number;packets:number;lostPackets:number;seconds:number}}>
   qualityVerified?: false
 }
 export interface CityAdmission {
@@ -86,6 +91,12 @@ export function parseDemandCatalog(value: unknown, expected: CityDemandRequest['
       || JSON.stringify(value.continuityRequirements)===JSON.stringify(['嚴格連線保持','僅觀測連線狀態']))
     || !object(value.actionAvailability) || typeof value.actionAvailability.create!=='boolean' || value.actionAvailability.execute!==false
     || !strings(value.reasonCodes)) invalid()
+  if(value.positionedDemands!==undefined && typeof value.positionedDemands!=='boolean') invalid()
+  const coordinates=city.coordinates
+  const bounds=coordinates?.bounds
+  if(coordinates!==undefined && (coordinates?.system!=='local-cartesian' || coordinates.unit!=='m' || !bounds
+    || ![bounds.xMin,bounds.xMax,bounds.yMin,bounds.yMax].every(Number.isFinite)
+    || bounds.xMin>=bounds.xMax || bounds.yMin>=bounds.yMax)) invalid()
   const limits=parseLimits(value.limits)
   const ids=new Set<string>()
   for (const ue of city.ueRoster) {
@@ -108,15 +119,41 @@ export function parseDemandCatalog(value: unknown, expected: CityDemandRequest['
   }
   return {schemaVersion:value.schemaVersion,cityDefinitionRef:{...value.cityDefinitionRef},catalogRef:{...value.catalogRef},
     cityDefinition:{cityId:city.cityId,ueRoster:city.ueRoster.map((ue:any)=>({ueId:ue.ueId,serviceIds:[...ue.serviceIds]}))},
+    ...(bounds?{bounds:{...bounds}}:{}),
+    ...(value.positionedDemands===undefined?{}:{positionedDemands:value.positionedDemands}),
     catalog:{version:catalog.version,digest:catalog.digest,services},
     actionAvailability:{create:value.actionAvailability.create,execute:false},
     continuityRequirements:[...value.continuityRequirements],...(limits?{limits}:{}),reasonCodes:[...value.reasonCodes]}
 }
+export function validatePosition(point:unknown, bounds?:MetreBounds) {
+  if (!object(point) || !keys(point,['x','y']) || !Number.isFinite(point.x) || !Number.isFinite(point.y)) invalid('draft.position_invalid')
+  if(bounds && !pointWithinBounds({x:point.x,y:point.y},bounds)) invalid('draft.position_out_of_bounds')
+}
+export function validateDemandPositions(rows: ServiceDemand[], bounds?: MetreBounds) {
+  const positions=new Map<string,ServiceDemand['position']>()
+  for(const row of rows) {
+    if(!object(row)) invalid('invalid_service_demands')
+    const point=row.position
+    if(point!==undefined)validatePosition(point,bounds)
+    const previous=positions.get(row.ueId)
+    if(positions.has(row.ueId) && (previous?.x!==point?.x || previous?.y!==point?.y))invalid('draft.position_conflict')
+    positions.set(row.ueId,point)
+  }
+}
+export function requestDemands(demands:ServiceDemand[], catalog:DemandCatalog) {
+  // Project both sides of the dirty check into wire order, independent of JSON key order on readback.
+  return demands.map(({demandId,ueId,serviceId,qualityLevel,continuityRequirement,traffic,position})=>({
+    demandId,ueId,serviceId,qualityLevel,continuityRequirement,
+    traffic:{profileId:traffic.profileId,loadParameters:{...traffic.loadParameters}},
+    ...(catalog.positionedDemands===true && position ? {position:{x:position.x,y:position.y}} : {})
+  }))
+}
 export function validateServiceDemands(value: unknown, catalog: DemandCatalog): asserts value is ServiceDemand[] {
   if (!Array.isArray(value) || value.length>1024) invalid('invalid_service_demands')
+  validateDemandPositions(value,catalog.bounds)
   const ids=new Set<string>()
   for(const d of value) {
-    if (!keys(d,['demandId','ueId','serviceId','traffic','qualityLevel','continuityRequirement']) || !string(d.demandId)
+    if (!keys(d,['position','demandId','ueId','serviceId','traffic','qualityLevel','continuityRequirement']) || !string(d.demandId)
       || ids.has(d.demandId) || !string(d.ueId) || !string(d.serviceId)
       || !['基本','高品質'].includes(d.qualityLevel)
       || !(catalog.continuityRequirements??['嚴格連線保持']).includes(d.continuityRequirement)
@@ -141,14 +178,24 @@ export function parseDemandDraft(value: unknown, catalog: DemandCatalog, expecte
     || !pin(value.catalogRef) || !samePin(value.catalogRef,catalog.catalogRef) || !['draft','frozen'].includes(value.status)
     || typeof value.editable!=='boolean' || (value.status==='frozen' && value.editable) || !strings(value.reasonCodes)
     || !object(value.nativeExecution) || !string(value.nativeExecution.status)) invalid()
-  validateServiceDemands(value.serviceDemands,catalog)
+  // Read only editable fields. Future server annotations must not enter the next update.
+  if(!Array.isArray(value.serviceDemands) || value.serviceDemands.length>1024)invalid('invalid_service_demands')
+  const rows=value.serviceDemands.map(row=>{
+    if(!object(row) || !object(row.traffic) || !object(row.traffic.loadParameters))invalid('invalid_service_demands')
+    const {demandId,ueId,serviceId,qualityLevel,continuityRequirement,position}=row
+    const {profileId,loadParameters:{targetSendRateBps}}=row.traffic
+    return {demandId,ueId,serviceId,qualityLevel,continuityRequirement,
+      traffic:{profileId,loadParameters:targetSendRateBps===undefined?{}:{targetSendRateBps}},
+      ...(position===undefined?{}:{position})}
+  })
+  validateServiceDemands(rows,catalog)
   return {schemaVersion:value.schemaVersion,scenarioRunId:value.scenarioRunId,revision:value.revision,
     cityDefinitionRef:{...value.cityDefinitionRef},scenarioDemandRef:{scenarioRunId:value.scenarioRunId,revision:value.revision},catalogRef:{...value.catalogRef},
-    status:value.status,editable:value.editable,serviceDemands:structuredClone(value.serviceDemands),
-    reasonCodes:[...value.reasonCodes],nativeExecution:parseNativeExecution(value.nativeExecution),
+    status:value.status,editable:value.editable,serviceDemands:structuredClone(rows),
+    reasonCodes:[...value.reasonCodes],nativeExecution:parseNativeExecution(value.nativeExecution,catalog.bounds),
     ...(value.orchestration===undefined?{}:{orchestration:parseDiscussion(value.orchestration)})}
 }
-function parseNativeExecution(value:Record<string,any>):NativeExecution {
+function parseNativeExecution(value:Record<string,any>, bounds?:MetreBounds):NativeExecution {
   if(!['not_started','queued','running','partial','failed','completed','unknown','cancelled','blocked'].includes(value.status))invalid()
   const result:NativeExecution={status:value.status}
   if(value.resumeEndCommandKey!==undefined){
@@ -199,7 +246,9 @@ function parseNativeExecution(value:Record<string,any>):NativeExecution {
         else receiverMeasurement={nativeJobId:sample.nativeJobId,receivedBytes:sample.receivedBytes,receivedMbps:sample.receivedMbps,
           packets:sample.packets,lostPackets:sample.lostPackets,seconds:sample.seconds}
       }
-      return {demandId:row.demandId,ueId:row.ueId,state:row.state,reason:row.reason,
+      if(row.positionSource!==undefined && !['demand','bootstrap'].includes(row.positionSource))invalid()
+      if(row.position!==undefined)validatePosition(row.position,bounds)
+      return {...(row.positionSource===undefined?{}:{positionSource:row.positionSource}),...(row.position===undefined?{}:{position:{...row.position}}),demandId:row.demandId,ueId:row.ueId,state:row.state,reason:row.reason,
         probeRetryAvailable:row.probeRetryAvailable,retryableProbeCommandId:row.retryableProbeCommandId,
         registrationObserved:row.registrationObserved,pduSessionId:row.pduSessionId,applicationReady:row.applicationReady,trafficRunIds:row.trafficRunIds,
         receiverTrafficObserved:row.receiverTrafficObserved,receiverMeasurement,...(receiverMeasurementInvalid?{receiverMeasurementInvalid}:{})}
@@ -227,7 +276,8 @@ export class WorkspaceError extends Error {
   constructor(readonly status:number,readonly code:string){super(code)}
 }
 const publicErrorCodes=new Set([
-  'principal_owner_mismatch','scenario_revision_conflict',
+  'control_not_steady','authentication_required','EVIDENCE_UNAVAILABLE','EVIDENCE_CONFLICT','MANUAL_INTERVENTION_REQUIRED',
+  'draft.position_invalid','draft.position_out_of_bounds','draft.position_conflict','principal_owner_mismatch','scenario_revision_conflict',
   'draft.not_found','draft.revision_not_found','draft.stored_definition_invalid','draft.catalog_version_conflict',
   'draft.profile_version_conflict','draft.request_conflict','draft.not_frozen','draft.version_conflict','draft.frozen',
   'draft.city_version_conflict','draft.startup_mapping_not_commissioned',
@@ -269,26 +319,25 @@ export async function workspaceRequest(path:string, options:RequestInit={}, time
     return value
   } finally {clearTimeout(timer);options.signal?.removeEventListener('abort',relay)}
 }
-const root=(cityId:string)=>'/api/cities/'+encodeURIComponent(cityId)+'/scenario-demands'
 export const readDemandCatalog=async(ref:CityDemandRequest['cityDefinitionRef'],signal?:AbortSignal)=>
-  parseDemandCatalog(await workspaceRequest('/api/cities/'+encodeURIComponent(ref.cityId)+'/demand-catalog',{signal}),ref)
+  parseDemandCatalog(await workspaceRequest(withQuery(api.demandCatalog,{cityId:ref.cityId}),{signal}),ref)
 export const createDemandDraft=async(catalog:DemandCatalog,demands:ServiceDemand[],requestId:string,signal?:AbortSignal)=>{
   validateServiceDemands(demands,catalog)
-  return parseDemandDraft(await workspaceRequest(root(catalog.cityDefinitionRef.cityId),{method:'POST',signal,
-    headers:{'Idempotency-Key':requestId},body:JSON.stringify({schemaVersion:'cityverse.scenario-demands/v1',requestId,cityDefinitionRef:catalog.cityDefinitionRef,serviceDemands:demands})}),catalog)
+  return parseDemandDraft(await workspaceRequest(api.createDraft,{method:'POST',signal,
+    headers:{'Idempotency-Key':requestId},body:JSON.stringify({cityId:catalog.cityDefinitionRef.cityId,schemaVersion:'cityverse.scenario-demands/v1',requestId,cityDefinitionRef:catalog.cityDefinitionRef,serviceDemands:requestDemands(demands,catalog)})}),catalog)
 }
 export const readDemandDraft=async(catalog:DemandCatalog,runId:string,signal?:AbortSignal)=>
-  parseDemandDraft(await workspaceRequest(root(catalog.cityDefinitionRef.cityId)+'/'+encodeURIComponent(runId),{signal}),catalog,runId)
+  parseDemandDraft(await workspaceRequest(withQuery(api.draft,{cityId:catalog.cityDefinitionRef.cityId,runId}),{signal}),catalog,runId)
 export const saveDemandDraft=async(catalog:DemandCatalog,draft:DemandDraft,demands:ServiceDemand[],signal?:AbortSignal)=>{
   if(!draft.editable || draft.status!=='draft') invalid('scenario_demands_frozen')
   validateServiceDemands(demands,catalog)
-  return parseDemandDraft(await workspaceRequest(root(catalog.cityDefinitionRef.cityId)+'/'+encodeURIComponent(draft.scenarioRunId),{method:'PUT',signal,
-    body:JSON.stringify({schemaVersion:'cityverse.scenario-demands/v1',expectedRevision:draft.revision,serviceDemands:demands})}),catalog,draft.scenarioRunId)
+  return parseDemandDraft(await workspaceRequest(api.updateDraft,{method:'POST',signal,
+    body:JSON.stringify({cityId:catalog.cityDefinitionRef.cityId,runId:draft.scenarioRunId,schemaVersion:'cityverse.scenario-demands/v1',expectedRevision:draft.revision,serviceDemands:requestDemands(demands,catalog)})}),catalog,draft.scenarioRunId)
 }
 export const freezeDemandDraft=async(catalog:DemandCatalog,draft:DemandDraft,signal?:AbortSignal)=>{
   try {
-    const result=await workspaceRequest(root(catalog.cityDefinitionRef.cityId)+'/'+encodeURIComponent(draft.scenarioRunId)+'/freeze',{
-      method:'POST',signal,body:JSON.stringify({schemaVersion:'cityverse.scenario-demands/v1',expectedRevision:draft.revision}),
+    const result=await workspaceRequest(api.freeze,{
+      method:'POST',signal,body:JSON.stringify({cityId:catalog.cityDefinitionRef.cityId,runId:draft.scenarioRunId,schemaVersion:'cityverse.scenario-demands/v1',expectedRevision:draft.revision}),
     })
     return parseDemandDraft(result,catalog,draft.scenarioRunId)
   } catch(error) {
@@ -301,22 +350,22 @@ export const freezeDemandDraft=async(catalog:DemandCatalog,draft:DemandDraft,sig
 }
 export const startDemandDraft=async(catalog:DemandCatalog,draft:DemandDraft,signal?:AbortSignal,retryCancelledQueueId?:string,retryProbe?:string)=>{
   if(draft.status!=='frozen')invalid('frozen_demands_required')
-  const result=parseDemandDraft(await workspaceRequest(root(catalog.cityDefinitionRef.cityId)+'/'+encodeURIComponent(draft.scenarioRunId)+'/start',{method:'POST',signal,
-    body:JSON.stringify({schemaVersion:'cityverse.scenario-demands/v1',expectedRevision:draft.revision,
+  const result=parseDemandDraft(await workspaceRequest(api.start,{method:'POST',signal,
+    body:JSON.stringify({cityId:catalog.cityDefinitionRef.cityId,runId:draft.scenarioRunId,schemaVersion:'cityverse.scenario-demands/v1',expectedRevision:draft.revision,
       ...(retryCancelledQueueId?{retryCancelledQueueId}:{}),...(retryProbe?{retryProbe}:{})})},null),catalog,draft.scenarioRunId)
   if(result.status!=='frozen'||result.revision!==draft.revision||!result.nativeExecution.submission)invalid()
   return result
 }
 export const readDemandReadiness=async(submission:ScenarioSubmission,signal?:AbortSignal)=>{
   if(!submission.roundId)invalid('scenario_round_not_started')
-  const value=parseScenarioReadiness(await workspaceRequest('/api/onprem/scenario-rounds/'+encodeURIComponent(submission.roundId)+'/readiness',{signal},190000),submission.roundId)
+  const value=parseScenarioReadiness(await workspaceRequest(withQuery(api.readiness,{roundId:submission.roundId}),{signal},190000),submission.roundId)
   if(value.requestId!==submission.requestId||value.binding?.requestId!==submission.requestId||value.binding?.roundId!==submission.roundId)invalid()
   return value
 }
 export const submitStructuredCityDemand=async(payload:CityDemandRequest,key:string,signal?:AbortSignal)=>{
   validateCityDemandRequest(payload)
   if (!/^[A-Za-z0-9:-]{1,256}$/.test(key)) invalid('invalid_idempotency_key')
-  return parseCityAdmission(await workspaceRequest('/api/intents',{method:'POST',signal,headers:{'Idempotency-Key':key},body:JSON.stringify(payload)}),{requestId:payload.requestId})
+  return parseCityAdmission(await workspaceRequest(api.submit,{method:'POST',signal,headers:{'Idempotency-Key':key},body:JSON.stringify(payload)}),{requestId:payload.requestId})
 }
 export const readCityAdmission=async(intentId:string,operationId:string,signal?:AbortSignal)=>
-  parseCityAdmission(await workspaceRequest('/api/operations/'+encodeURIComponent(operationId),{signal}),{intentId,operationId})
+  parseCityAdmission(await workspaceRequest(withQuery(api.operation,{operationId}),{signal}),{intentId,operationId})

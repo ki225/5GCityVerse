@@ -1,16 +1,16 @@
+import { api, withQuery } from './apiPaths'
 import type { Free5gcStatus } from '../types'
 import { sessionHeaders } from './browserSession'
 import { apiBaseUrl, type RuntimeStatus } from './runtimeConfig'
 
 export async function getMetrics() {
-  const res = await fetch(`${apiBaseUrl()}/metrics/current`, { headers: sessionHeaders() })
+  const res = await fetch(apiBaseUrl() + api.metrics, { headers: sessionHeaders() })
   if (!res.ok) throw new Error(await errorMessage(res))
   return res.json()
 }
 
 export async function getFree5gcStatus(options?: { includeDaily?: boolean }): Promise<Free5gcStatus> {
-  const query = options?.includeDaily === undefined ? '' : `?includeDaily=${options.includeDaily}`
-  const res = await fetch(`${apiBaseUrl()}/free5gc/status${query}`, { headers: sessionHeaders() })
+  const res = await fetch(apiBaseUrl() + withQuery(api.coreStatus, {includeDaily: options?.includeDaily}), { headers: sessionHeaders() })
   if (!res.ok) throw new Error(await errorMessage(res))
   return res.json() as Promise<Free5gcStatus>
 }
@@ -43,25 +43,21 @@ export interface DailyTrend {
 }
 
 export async function getDailyNativeObservation(): Promise<DailyNativeObservation> {
-  const res = await fetch(`${apiBaseUrl()}/api/onprem/daily-observation`, { headers: sessionHeaders() })
+  const res = await fetch(apiBaseUrl() + api.dailyObservation, { headers: sessionHeaders() })
   if (!res.ok) throw new Error(await errorMessage(res))
   return res.json() as Promise<DailyNativeObservation>
 }
 
 export async function requestDailyTrend(): Promise<DailyTrend> {
-  const res = await fetch(`${apiBaseUrl()}/api/onprem/daily-trend`, { method: 'POST', headers: sessionHeaders() })
+  const res = await fetch(apiBaseUrl() + api.analyzeDailyTrend, { method: 'POST', body: '{}', headers: {...sessionHeaders(), 'Content-Type':'application/json'} })
   if (!res.ok) throw new Error(await errorMessage(res))
   return res.json() as Promise<DailyTrend>
 }
 
 export async function getRuntimeStatus(): Promise<RuntimeStatus> {
-  const primary = await fetch(`${apiBaseUrl()}/api/runtime/status`)
-  if (primary.ok) return primary.json() as Promise<RuntimeStatus>
-  if (primary.status !== 404) throw new Error(await errorMessage(primary))
-
-  const fallback = await fetch(`${apiBaseUrl()}/health`)
-  if (!fallback.ok) throw new Error(await errorMessage(fallback))
-  return fallback.json() as Promise<RuntimeStatus>
+  const response = await fetch(apiBaseUrl() + api.health, { headers: sessionHeaders() })
+  if (!response.ok) throw new Error(await errorMessage(response))
+  return response.json() as Promise<RuntimeStatus>
 }
 
 async function errorMessage(res: Response): Promise<string> {

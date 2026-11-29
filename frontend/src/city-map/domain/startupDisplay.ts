@@ -1,3 +1,4 @@
+import { terms } from '../../i18n/terms'
 import type { NativeExecution } from '../../services/intent/cityDemandWorkspace'
 
 type Row = NonNullable<NativeExecution['demands']>[number]
@@ -10,7 +11,7 @@ export interface ReceiverSummary {
 export function noMeasurementReason(row: Row): string {
   if (row.receiverMeasurementInvalid) return '量測資料異常（收包量為零或全部丟包），不計入'
   if (['blocked', 'failed', 'unknown'].includes(row.state) && row.reason) return row.reason
-  if (row.pduSessionId === undefined) return 'PDU 尚未建立'
+  if (row.pduSessionId === undefined) return '資料連線尚未建立'
   if (row.applicationReady === false) return '接收端應用尚未就緒'
   if (row.trafficRunIds?.length) return '流量已啟動，等待首筆收包量測'
   return '尚未啟動流量'
@@ -31,7 +32,7 @@ export function summarizeReceivers(rows: Row[] | undefined): ReceiverSummary {
 }
 
 export function receiverSummaryText(summary: ReceiverSummary): string {
-  if (summary.measured === 0) return `接收端量測 0/${summary.total} 支 UE：尚無量測`
-  return `接收端量測 ${summary.measured}/${summary.total} 支 UE 已有量測 · 合計實收 ${summary.mbps.toFixed(3)} Mbps · `
+  if (summary.measured === 0) return `接收端量測 0/${summary.total} 個 UE：尚無量測`
+  return `接收端量測 ${summary.measured}/${summary.total} 個 UE 已有量測 · 合計${terms.receiverRate} ${summary.mbps.toFixed(3)} Mbps · `
     + (summary.lostPackets === 0 ? '零丟包' : `丟包 ${summary.lostPackets.toLocaleString()}/${summary.packets.toLocaleString()} 包`)
 }

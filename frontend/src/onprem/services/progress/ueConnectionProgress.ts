@@ -1,3 +1,4 @@
+import { api, withQuery } from '../../../services/apiPaths'
 import { apiBaseUrl } from '../../../services/runtimeConfig'
 import { sessionHeaders } from '../../../services/browserSession'
 import { parseOperationProgress, resolveOperationProgress, type OperationProgress } from './progressState'
@@ -60,7 +61,7 @@ export function connectionProgressState(value: ConnectionProgress): OperationPro
   unavailable && !confirmedRow && ['preparing', 'blocked'].includes(value.status) ? 'waiting_evidence' : value.status, value.stage)
 }
 export async function getConnectionProgress(roundId: string, after: number, signal: AbortSignal): Promise<ConnectionProgress> {
- const response = await fetch(apiBaseUrl() + '/api/onprem/scenario-rounds/' + encodeURIComponent(roundId) + '/connection-progress?after=' + after + '&limit=200', {cache:'no-store', headers:sessionHeaders(), signal})
+ const response = await fetch(apiBaseUrl() + withQuery(api.connectionProgress,{roundId,after,limit:200}), {cache:'no-store', headers:sessionHeaders(), signal})
  if (!response.ok) throw Error('connection_progress_http')
  return parseConnectionProgress(await response.json(), roundId)
 }

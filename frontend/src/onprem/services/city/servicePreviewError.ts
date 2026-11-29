@@ -10,9 +10,9 @@ const messages: Record<string, string> = {
   SPATIAL_CAPACITY_EXCEEDED: '目前基地台可用容量不足，請調整 UE 需求或資源配置。',
   INVALID_SERVICE_PREVIEW: '預覽回應格式無法確認，請稍後重新預覽。',
   POPULATION_NOT_INITIALIZED: '尚未建立固定城市人口，請先明確初始化。',
-  POPULATION_EXHAUSTED: '可分配的既有市民不足，請減少 UE 數量或先停止其他情境。',
+  POPULATION_EXHAUSTED: '可分配的 UE不足，請減少 UE 數量或先停止其他情境。',
   POPULATION_REVISION_CONFLICT: '城市人口或分配已更新，請更新人口資訊並重新預覽。',
-  POPULATION_DEVICE_UNAVAILABLE: '指定市民目前不可分配，請更新人口資訊並重新預覽。',
+  POPULATION_DEVICE_UNAVAILABLE: '指定 UE 目前不可分配，請更新人口資訊並重新預覽。',
 }
 const knownCode = (value: string): boolean => Object.prototype.hasOwnProperty.call(messages, value)
 const detailCodes: Record<string, string> = {

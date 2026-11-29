@@ -1,48 +1,54 @@
-import { useEffect, useMemo, useRef } from 'react'
+import { useCityDemand } from '../context/CityDemandContext'
+import { residentStatus, statusMeta } from '../../theme/status'
+import { AccessFlow } from './AccessFlow'
+import type { ConnectionProgress } from '../../onprem/services/progress/ueConnectionProgress'
+import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
 import type { CityMap, Point } from '../domain/model'
-import { DataCenter, Gnb } from '../domain/model'
 import type { CityMapRenderer } from '../rendering/renderer'
 import { useCityMonitor } from '../context/CityMonitorContext'
 import { observationMatchesCity } from '../services/observability'
-import { freshUntil, healthLabels, healthSymbols, segmentState, siteState } from '../services/observability'
+import { observationFresh, healthStatus, segmentState, siteState } from '../services/observability'
 import { ribbonWaypoints, roundedRibbon } from '../rendering/trafficRibbon'
 
 /** A small projection layer; camera updates move overlays, never recreate city objects. */
-export function CityObservationOverlay({ map, renderer }: { map: CityMap; renderer: CityMapRenderer | null }) {
+export function CityObservationOverlay({ map, renderer, labels, progress, round, directions, onChoose }: { onChoose?:()=>void; map: CityMap; renderer: CityMapRenderer | null; labels:boolean; progress:ConnectionProgress|null; round:string|null; directions?:ReadonlyMap<string,string> }) {
   const monitor = useCityMonitor()
-  const spatiallyBound = observationMatchesCity(monitor?.snapshot)
+  const city = useCityDemand()!
+  const revision = useSyncExternalStore(map.subscribe,map.getRevision,map.getRevision)
+  const spatiallyBound = observationMatchesCity(monitor?.snapshot, city.caps?.cityAccessCatalog, monitor?.now) && !monitor?.error
   const root = useRef<HTMLDivElement>(null)
-  const animations = useRef(new Map<HTMLElement, Animation>())
-  const paths = useMemo(() => spatiallyBound && monitor?.showPaths && monitor.mode === 'monitor' ? monitor.snapshot?.paths.filter(p =>
-    p.id === monitor.pathId || (!monitor.pathId && p.sourceLocation.buildingId === monitor.selectedId)) ?? [] : [],
-    [spatiallyBound, monitor?.showPaths, monitor?.mode, monitor?.snapshot, monitor?.pathId, monitor?.selectedId])
-  const sites = map.objects.filter(o => o instanceof Gnb || o instanceof DataCenter)
+
+  const paths = useMemo(() => spatiallyBound && monitor?.showPaths ? monitor.snapshot?.paths.filter(p =>
+    (p.id === monitor.pathId || !monitor.pathId && (!monitor.selectedId || p.segments.some(s => s.toId === monitor.selectedId || s.fromId === monitor.selectedId))) && p.segments.some(s => observationFresh(s, monitor.now))) ?? [] : [],
+    [spatiallyBound, monitor?.showPaths, monitor?.snapshot, monitor?.pathId, monitor?.selectedId, monitor?.now])
+  const sites = map.objects.filter(o => o.layer === 'network' || o.layer === 'ue')
   useEffect(() => {
-    renderer?.setTransportLinksVisible(!(monitor?.showPaths && monitor.mode === 'monitor'))
+    renderer?.setTransportLinksVisible(Boolean(monitor?.showPaths))
     return () => renderer?.setTransportLinksVisible(true)
-  }, [renderer, monitor?.showPaths, monitor?.mode])
-  useEffect(() => () => { animations.current.forEach(animation => animation.cancel()); animations.current.clear() }, [])
+  }, [renderer, monitor?.showPaths])
   useEffect(() => {
     if (!renderer || !root.current) return
-    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
-    let settleTimer: ReturnType<typeof setTimeout> | null = null
-    const stop = (element: HTMLElement) => {
-      animations.current.get(element)?.cancel(); animations.current.delete(element)
-      delete element.dataset.geometry; element.hidden = true
-    }
     const update = () => {
       const bounds = renderer.canvas.getBoundingClientRect()
       const point = (id: string | null, fallback?: Point) => {
         const o = id ? map.get(id) : null
-        if (o?.space === 'external') return renderer.projection.unproject({ x: bounds.width - 88, y: 42 })
+        if (o?.space === 'external') return renderer.projection.unproject({ x: bounds.width - 88, y: 84 })
         return o?.position ?? fallback ?? null
       }
-      for (const element of animations.current.keys()) if (!root.current!.contains(element)) stop(element)
-      for (const node of root.current!.querySelectorAll<HTMLElement>('[data-lamp-id]')) {
-        const o = map.get(node.dataset.lampId!)
-        if (!o || o.space === 'external') continue
-        const p = renderer.projection.project(o.position, o.size.height)
-        node.style.left = `${p.x}px`; node.style.top = `${p.y - 12}px`
+      for (const node of root.current!.querySelectorAll<HTMLElement>('[data-pin-id]')) {
+        const pin = renderer.pins.get(node.dataset.pinId!)
+        if (!pin) { node.hidden = true; continue }
+        node.hidden = false
+        node.style.left = pin.anchor.x+'px'
+        node.style.top = pin.anchor.y+'px'
+        const pill = node.querySelector<HTMLElement>('.pin-pill')
+        if (!pill) continue
+        pill.hidden = !pin.label
+        if (pin.label) {
+          pill.style.left = pin.label.x-pin.anchor.x+8+'px'
+          pill.style.top = pin.label.y-pin.anchor.y+8+'px'
+          pill.style.width = pin.label.width+'px'
+        }
       }
       paths.forEach((path, n) => path.segments.forEach((segment, i) => {
         const group = root.current!.querySelector<SVGGElement>(`[data-route-index="${n}-${i}"]`)
@@ -50,74 +56,42 @@ export function CityObservationOverlay({ map, renderer }: { map: CityMap; render
         const a = point(segment.fromId, i === 0 ? path.sourceLocation.position : undefined), b = point(segment.toId)
         const same = segment.interface === 'N6' && segment.fromId === segment.toId
         const d = a && b ? roundedRibbon(ribbonWaypoints(a, b, same).map(p => renderer.projection.project(p, .04))) : ''
-        const core = group.querySelector<SVGPathElement>('.city-observed-route')!
-        const moved = core.getAttribute('d') !== d
-        group.querySelectorAll('path').forEach(node => node.setAttribute('d', d))
-        for (const element of root.current!.querySelectorAll<HTMLElement>(`[data-flow-route="${n}-${i}"]`)) {
-          if (!d || document.hidden || reducedMotion.matches) { stop(element); continue }
-          // During drag/zoom, move the ribbon immediately and resume light segments
-          // after the camera settles; don't rebuild animation keyframes every frame.
-          if (moved) {
-            stop(element)
-            if (settleTimer) clearTimeout(settleTimer)
-            settleTimer = setTimeout(() => { settleTimer = null; update() }, 100)
-            continue
-          }
-          const geometry = `${d}:${element.dataset.direction}`
-          if (element.dataset.geometry === geometry && animations.current.has(element)) continue
-          const previous = animations.current.get(element)
-          const phase = typeof previous?.currentTime === 'number' ? previous.currentTime : 0
-          previous?.cancel()
-          const reverse = element.dataset.direction === 'dl', length = core.getTotalLength()
-          if (length < 1) { stop(element); continue }
-          // Transform keyframes run without a per-frame JS loop or city repaint.
-          const frames = Array.from({ length: 33 }, (_, index) => {
-            const distance = length * (reverse ? 1 - index / 32 : index / 32)
-            const p = core.getPointAtLength(distance)
-            const next = core.getPointAtLength(Math.max(0, Math.min(length, distance + (reverse ? -.5 : .5))))
-            const angle = Math.atan2(next.y - p.y, next.x - p.x)
-            return { transform: `translate(${p.x - 3.5}px, ${p.y - 1.5}px) rotate(${angle}rad)` }
-          })
-          element.hidden = false; element.dataset.geometry = geometry
-          const animation = element.animate(frames, { duration: 2400, iterations: Infinity, easing: 'linear' })
-          animation.currentTime = phase % 2400
-          animations.current.set(element, animation)
-        }
+        group.querySelectorAll('path').forEach(node => { if (node.getAttribute('d') !== d) node.setAttribute('d', d) })
       }))
     }
     update()
-    const unsubscribe = renderer.subscribeFrame(update)
-    document.addEventListener('visibilitychange', update)
-    reducedMotion.addEventListener('change', update)
-    return () => { unsubscribe(); if (settleTimer) clearTimeout(settleTimer); document.removeEventListener('visibilitychange', update); reducedMotion.removeEventListener('change', update) }
-  }, [map, renderer, paths, monitor?.now, monitor?.error])
+    return renderer.subscribeFrame(update)
+  }, [map, renderer, paths, revision, labels, round, monitor?.showHealth])
   if (!monitor) return null
-  const transmitting = (p: typeof paths[number]) => !monitor.error && p.traffic && freshUntil(p.traffic.validUntil, monitor.now)
-  let motionBudget = 12
-  const choose = (id: string) => { monitor.setSelectedId(id); monitor.setPathId(null); monitor.setMode('monitor') }
+  const residents = new Map(city.population?.residents.map(row=>[row.deviceId,row]))
+  const choose = (id: string) => { onChoose?.(); monitor.setSelectedId(id); monitor.setPathId(null) }
   return <div ref={root} className="city-observation-overlay" aria-label="城市網路觀測">
+    {monitor.showPaths && <AccessFlow directions={directions} renderer={renderer} progress={round ? progress : null}/>}
     <svg className="city-route-layer" aria-label="所選服務路徑">
-      {paths.flatMap((p, n) => p.segments.map((s, i) => <g key={`${p.id}-${i}`} data-route-index={`${n}-${i}`}
+      {paths.flatMap((p, n) => p.segments.map((s, i) => observationFresh(s, monitor.now) && <g key={`${p.id}-${i}`} data-route-index={`${n}-${i}`}
         className="city-ribbon-group" data-state={segmentState(s, monitor.now, Boolean(monitor.error))}
         role="button" tabIndex={0} aria-label={`${s.interface} 服務路徑`}
         onClick={() => monitor.setPathId(p.id)} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); monitor.setPathId(p.id) } }}>
-        <title>{s.interface} · {segmentState(s, monitor.now, Boolean(monitor.error))}</title>
-        <path className="city-ribbon-bed"/><path className="city-observed-route"/><path className="city-ribbon-hit"/>
+        <title>{s.interface}</title>
+        <path className="city-ribbon-bed"/><path className="city-observed-route"/>
+        {round && (!monitor.snapshot?.scope || monitor.snapshot.scope.roundId===round) && s.state==='verified' &&
+          p.traffic && observationFresh(p.traffic,monitor.now) && (['ul','dl'] as const).map(dir =>
+            (p.traffic?.[dir==='ul'?'ulMbps':'dlMbps'] ?? 0)>0 && <path key={dir} className="route-dash" data-direction={dir}/>)}
+        <path className="city-ribbon-hit"/>
       </g>))}
     </svg>
-    {paths.flatMap((p, n) => p.segments.flatMap((s, i) => ['ul', 'dl'].flatMap(direction => {
-      const value = direction === 'ul' ? p.traffic?.ulMbps : p.traffic?.dlMbps
-      if (!transmitting(p) || segmentState(s, monitor.now) !== 'verified' || !(value && value > 0) || motionBudget <= 0) return []
-      motionBudget--
-      return <span key={`${p.id}-${i}-${direction}`} className="city-flow-glint" data-flow-route={`${n}-${i}`} data-direction={direction} aria-hidden="true"/>
-    })))}
-    {sites.filter(site => monitor.showHealth || site.space === 'external' && paths.some(p => p.segments.some(s => s.toId === site.id))).map(site => {
+    {(monitor.showHealth || labels) && sites.map(site => {
       const health = spatiallyBound ? monitor.snapshot?.infra.find(s => s.id === site.id) : undefined
-      const state = site instanceof DataCenter && site.tier === 'edge' && !health ? 'reserved' : siteState(health, monitor.now, Boolean(monitor.error))
-      return <button key={site.id} type="button" className={`city-health-lamp ${site.space === 'external' ? 'city-external-endpoint' : ''}`}
-        data-lamp-id={site.id} data-health={state} onClick={() => choose(site.id)}
-        title={`${site.label} · ${healthLabels[state]}`} aria-label={`${site.label} NF 健康：${healthLabels[state]}`}>
-        {site.space === 'external' ? <>Central ↗ <span>{healthSymbols[state]}</span></> : healthSymbols[state]}
+      const state = siteState(health, monitor.now, Boolean(monitor.error))
+      const resident = site.layer==='ue' ? residents.get(site.label) : undefined
+      const status = resident ? city.populationError ? 'unknown' : residentStatus[resident.status] : healthStatus[state]
+      const description = site.label+' · '+statusMeta[status].label
+      return <button key={site.id} type="button" className="city-pin" data-pin-id={site.id}
+        data-lamp-id={monitor.showHealth ? site.id : undefined} data-health={state} data-status={monitor.showHealth ? status : undefined}
+        style={{color:monitor.showHealth ? statusMeta[status].color : undefined}}
+        onClick={() => choose(site.id)} title={description} aria-label={description}>
+        {monitor.showHealth && <i className="pin-dot"/>}
+        {labels && <span className="pin-pill">{site.label}</span>}
       </button>
     })}
   </div>

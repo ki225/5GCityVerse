@@ -1,3 +1,4 @@
+import { operationStatus, statusMeta } from '../../../theme/status'
 import { resolveOperationProgress, type OperationProgress } from './progressState'
 export type ExecutionEvent = {
   sequence: number; kind: 'agent' | 'model' | 'tool'; role: 'planner' | 'executor' | 'validator' | null;
@@ -5,9 +6,10 @@ export type ExecutionEvent = {
   durationMs: number | null; summary: { type: string; fieldCount?: number; itemCount?: number } | null;
 }
 export type ExecutionProgress = { operationProgress: OperationProgress; operationId: string; status: string; availability: 'available' | 'no_events' | 'unavailable'; events: ExecutionEvent[]; gap: boolean; hasMore: boolean; decision: { actionCount: number; actionKinds: string[] } | null }
-export const actionLabel: Record<string, string> = { update_qos: '調整流量政策', resize_nf: '調整網元容量', add_upf: '增加 UPF', place_nf: '配置網元位置',
-  place_application: '部署應用', assign_sessions: '分配連線', establish_sessions: '建立連線', reestablish_sessions: '重建連線',
-  bind_application_endpoint: '切換應用路徑', drain_application_endpoint: '排空應用路徑', drain_and_remove: '排空並回收', start_service_flows: '啟動服務流量', provision_node: '配置節點' }
+import { actionLabels as actionLabel } from '../../../i18n/terms'
+export { actionLabel }
+// The execution feed accepts a narrower action schema than the historical reports.
+const reportOnlyActions = new Set(['remove_application', 'drain_application', 'stop_service_flows'])
 const object = (v: unknown): Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {}
 const code = (v: unknown): string | null => typeof v === 'string' && /^[a-z][a-z0-9_]{0,95}$/.test(v) && !/token|secret|password|authorization|supi|imsi/.test(v) ? v : null
 const publicPurposes = ['檢查模型回傳的候選方案格式', '提出資源配置候選方案', '指出仍缺少的網路量測', '執行已核准的資源方案', '還原本次操作持有的資源']
@@ -37,12 +39,11 @@ export function executionProgress(value: unknown, operationId: string): Executio
   const decision = object(row.decision)
   return { operationProgress: resolveOperationProgress(row.operationProgress, String(row.status), 'execution'), operationId, status: String(row.status), availability: row.availability as ExecutionProgress['availability'], events, gap: row.gap, hasMore: row.hasMore,
     decision: Number.isSafeInteger(decision.actionCount) && (decision.actionCount as number) >= 0 && (decision.actionCount as number) <= 1000
-      && Array.isArray(decision.actionKinds) && decision.actionKinds.length <= 30 && decision.actionKinds.every(kind => typeof kind === 'string' && Object.prototype.hasOwnProperty.call(actionLabel, kind))
+      && Array.isArray(decision.actionKinds) && decision.actionKinds.length <= 30 && decision.actionKinds.every(kind => typeof kind === 'string' && !reportOnlyActions.has(kind) && Object.prototype.hasOwnProperty.call(actionLabel, kind))
       ? { actionCount: decision.actionCount as number, actionKinds: decision.actionKinds as string[] } : null }
 }
-export const executionStateLabel = (status: string) => ({ accepted: '已受理', waiting_evidence: '等待證據更新', retrying: '正在重試', needs_input: '需要補充設定', not_started: '尚未開始', started: '已開始', running: '執行中',
-  completed: '已完成', succeeded: '已完成', failed: '失敗', cancelled: '已取消', waiting: '等待中', finished: '已結束' }[status] ?? '已記錄')
-export const roleLabel = (role: ExecutionEvent['role']) => role === 'planner' ? 'Planner · 觀察與規劃'
-  : role === 'executor' ? 'Executor · 執行配置' : role === 'validator' ? 'Validator · 檢查與學習' : '協調流程'
+export const executionStateLabel = (status: string) => statusMeta[operationStatus(status)].label
+export const roleLabel = (role: ExecutionEvent['role']) => role === 'planner' ? '規劃'
+  : role === 'executor' ? '執行' : role === 'validator' ? '驗證' : '協調流程'
 export const phaseLabel = (phase: string | null) => ({ plan: '規劃', planning: '規劃', precheck: '執行前檢查', apply: '套用配置',
   postcheck: '驗證執行結果', restore: '還原配置', restore_check: '確認還原', learn: '記錄經驗', observe: '觀察需求與網路', validate: '檢查計畫', check: '核對執行', effect: '檢查服務效果' }[phase ?? ''] ?? '執行紀錄')

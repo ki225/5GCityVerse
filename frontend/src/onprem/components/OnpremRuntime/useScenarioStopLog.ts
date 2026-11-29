@@ -51,7 +51,7 @@ export function useScenarioStopLog(reference: ScenarioReference | null, connecti
      : cleanup.status === 'needs_input' ? '資源回收需要處理，請查看診斷。'
      : cleanup.status === 'succeeded' ? '清理步驟已完成，等待最終資源釋放確認。'
      : cleanup.status === 'running' ? '正在停止流量並回收情境資源。'
-     : cleanup.status === 'accepted' ? '已受理資源清理，等待處理。'
+     : cleanup.status === 'accepted' ? '已送出資源清理，等待處理。'
      : `${cleanup.status === 'retrying' ? '正在重新核對' : '正在等待'}：${progressWaitingLabel(cleanup)}。`
     const reason = progressReasonLabel(cleanup)
     return append(current, entry(message + (reason ? ` ${reason}` : ''), 'server', failed ? 'error' : 'info', {...cleanup}), failed ? 'failed' : 'waiting', signature)
@@ -66,7 +66,7 @@ export function useScenarioStopLog(reference: ScenarioReference | null, connecti
    entry('正在送出停止請求，等待後端回覆。', 'client', 'info'), 'waiting', `request:${Date.now()}`))
  }
  function accepted(key: string, queued = false) {
-  setRecord(previous => previous?.key === key ? append(previous, entry(queued ? '後端已確認取消排隊情境。' : '後端已受理停止請求，等待資源釋放確認。', 'server', queued ? 'success' : 'info'), queued ? 'completed' : 'waiting', 'accepted') : previous)
+  setRecord(previous => previous?.key === key ? append(previous, entry(queued ? '後端已確認取消排隊情境。' : '後端已送出停止請求，等待資源釋放確認。', 'server', queued ? 'success' : 'info'), queued ? 'completed' : 'waiting', 'accepted') : previous)
  }
  function failed(key: string) {
   setRecord(previous => previous?.key === key ? append(previous, entry('停止請求未能確認，請查看錯誤並核對資源狀態。', 'client', 'error'), 'failed', 'request-failed') : previous)

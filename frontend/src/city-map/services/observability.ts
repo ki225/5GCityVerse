@@ -1,3 +1,4 @@
+import { statusMeta, type NetworkStatus } from '../../theme/status'
 export type Health = 'healthy' | 'degraded' | 'error' | 'unknown' | 'reserved' | 'inactive'
 export type EvidenceState = 'verified' | 'configured' | 'unknown'
 export interface WorkloadHealth {
@@ -22,6 +23,7 @@ export interface ServicePath {
 }
 export interface CityObservation {
   schemaVersion: 'cityverse.city-observability/v1'; topologyRevision: number | string | null; topologyDigest: string
+  cityId: string; configDigest: string
   scope: null | { roundId: string; generation: number; populationRevision: number; sequence: number; topologyRevision: number }
   infra: SiteHealth[]; paths: ServicePath[]; pathStatus: string; usageAvailable: false
 }
@@ -55,17 +57,26 @@ export function parseCityObservation(raw: unknown): CityObservation {
   }
   return v
 }
-/** Retired legacy overlay cannot become current geometry or connectivity proof. */
-export const observationMatchesCity = (_observation: CityObservation | null | undefined): boolean => false
+type Window = {observedAt: string | null; validUntil: string | null}
 export const freshUntil = (until: string | null, now: number) => until !== null && Date.parse(until) > now
+export function observationFresh(window: Window, now: number) {
+  return window.observedAt !== null && Date.parse(window.observedAt) <= now && freshUntil(window.validUntil, now)
+}
+export function observationMatchesCity(snapshot: CityObservation | null | undefined, city?: {cityId:string;configDigest:string}, now = Date.now()) {
+  return Boolean(snapshot && city?.cityId && snapshot.cityId === city.cityId && /^(sha256:)?[0-9a-f]{64}$/.test(city.configDigest) && snapshot.configDigest === city.configDigest &&
+    (snapshot.infra.some(site => observationFresh(site, now)) ||
+     snapshot.paths.some(path => path.segments.some(segment => observationFresh(segment, now)))))
+}
 export function siteState(site: SiteHealth | undefined, now: number, unavailable = false): Health {
-  return !site || unavailable || !freshUntil(site.validUntil, now) ? 'unknown' : site.health
+  return !site || unavailable || !observationFresh(site, now) ? 'unknown' : site.health
 }
 export function segmentState(segment: PathSegment, now: number, unavailable = false): EvidenceState {
-  return segment.state === 'configured' ? 'configured' : unavailable || !freshUntil(segment.validUntil, now) ? 'unknown' : segment.state
+  return unavailable || !observationFresh(segment, now) ? 'unknown' : segment.state
 }
-export const healthLabels: Record<Health, string> = { healthy: '正常', degraded: '降級', error: '不可用', unknown: '未知', reserved: '預留', inactive: '未啟用' }
-export const healthSymbols: Record<Health, string> = { healthy: '✓', degraded: '!', error: '×', unknown: '?', reserved: '–', inactive: '○' }
+export const healthStatus: Record<Health, NetworkStatus> = {
+  healthy:'running', degraded:'error', error:'error', unknown:'unknown', reserved:'idle', inactive:'idle',
+}
+export const healthLabel = (health: Health) => statusMeta[healthStatus[health]].label
 export const reasonLabels: Record<string, string> = {
   replicas_not_ready: '部分副本未就緒', rollout_pending: '更新／啟動中', required_replicas_ready: '必要副本已就緒',
   required_replicas_unavailable: '必要副本尚未就緒', container_restarted: '容器曾異常重啟', configured_workload_missing: '缺少配置的工作負載',

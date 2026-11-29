@@ -5,12 +5,10 @@ import { useAppStore } from './store/appStore';
 import { LearningLab } from './components/LearningLab/LearningLab';
 import { OnpremScenarioProvider } from './onprem/components/OnpremRuntime/ScenarioContext';
 import { CityBootstrapGate } from './onprem/components/OnpremRuntime/CityBootstrapGate';
-import { IntentWorkspace } from './onprem/components/IntentWorkspace/IntentWorkspace';
 import { CityDemandProvider } from './city-map/context/CityDemandContext';
 import { FormalIntentProvider } from './city-map/context/FormalIntentContext';
 export default function App() {
     const wsConnected = useAppStore((state) => state.wsConnected);
-    const runtimeBusy = useAppStore((state) => state.runtimeBusy);
     useEffect(() => {
         let cleanup: (() => void) | undefined;
         try {
@@ -63,8 +61,7 @@ export default function App() {
     }, [wsConnected]);
     return <CityDemandProvider><FormalIntentProvider><div className="city-app-shell">
     <CityBootstrapGate><OnpremScenarioProvider>
-      <LearningLab runtimeBusy={runtimeBusy}/>
+      <LearningLab/>
     </OnpremScenarioProvider></CityBootstrapGate>
-    <IntentWorkspace />
   </div></FormalIntentProvider></CityDemandProvider>;
 }

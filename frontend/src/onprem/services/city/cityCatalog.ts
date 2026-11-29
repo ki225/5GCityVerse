@@ -37,7 +37,7 @@ export function parseCityCatalog(raw: unknown): CityAccessCatalog {
     || !v.gnbs.every(g => g && text(g.cellId) && g.position && pointWithinBounds(g.position,b)
       && g.runtime === null && g.effectState === 'declared' && Array.isArray(g.serviceIds) && g.serviceIds.every(text))
     || new Set([...v.sites.map(s=>s.siteId),...v.gnbs.map(g=>g.cellId)]).size !== v.sites.length+v.gnbs.length) {
-    throw Error('城市宣告目錄無效或非正式公尺 v2；不使用舊 registry／固定地圖 fallback。')
+    throw Error('無法載入城市設定')
   }
   return structuredClone(v)
 }

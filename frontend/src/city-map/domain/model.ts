@@ -133,7 +133,7 @@ export class Quadrant {
 }
 
 export class NetworkLink {
-  constructor(readonly id: string, readonly from: string, readonly to: string, readonly protocol: 'N2' | 'N3' | 'N4' | 'N6' | 'transport' = 'transport') {}
+  constructor(readonly id: string, readonly from: string, readonly to: string, readonly protocol: 'N2' | 'N3' | 'N4' | 'N6' | 'transport' = 'transport', readonly expected = false) {}
 }
 
 export interface CityMapConfig { width: number; height: number; minX?: number; minY?: number; splitX?: number; splitY?: number }
@@ -220,10 +220,10 @@ export class CityMap {
   private createQuadrants() {
     const { width: w, height: h, minX, minY, splitX: x, splitY: y } = this.config
     this.regions = Object.freeze([
-      new Quadrant('nw', '圖面區域 NW', { x: minX, y: minY, width: x-minX, height: y-minY }, '#d8e4b5'),
-      new Quadrant('ne', '圖面區域 NE', { x, y: minY, width: minX+w-x, height: y-minY }, '#e5e6be'),
-      new Quadrant('sw', '圖面區域 SW', { x: minX, y, width: x-minX, height: minY+h-y }, '#cad9b4'),
-      new Quadrant('se', '圖面區域 SE', { x, y, width: minX+w-x, height: minY+h-y }, '#d6e1c1'),
+      new Quadrant('nw', '西北', { x: minX, y: minY, width: x-minX, height: y-minY }, '#d8e4b5'),
+      new Quadrant('ne', '東北', { x, y: minY, width: minX+w-x, height: y-minY }, '#e5e6be'),
+      new Quadrant('sw', '西南', { x: minX, y, width: x-minX, height: minY+h-y }, '#cad9b4'),
+      new Quadrant('se', '東南', { x, y, width: minX+w-x, height: minY+h-y }, '#d6e1c1'),
     ])
   }
 

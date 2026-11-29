@@ -27,7 +27,7 @@ The close button, Escape, selecting empty space, or unmounting the owning plugin
 
 The card has two data sources:
 
-- **Live Pods:** Read-only `GET /api/onprem/city-infra` shows observation time, Pod phase and readiness, Node, IP, container requests and limits, restart count, and image. CPU and memory usage are not yet available; requests must not be presented as actual usage.
+- **Live Pods:** Read-only `GET /api/city/infra` shows observation time, Pod phase and readiness, Node, IP, container requests and limits, restart count, and image. CPU and memory usage are not yet available; requests must not be presented as actual usage.
 - **Configured definitions:** Exported from `infrastructure/onprem/values.yaml` and displayed separately from running state. Edge is currently a reserved site with no configured NF Pod.
 
 The backend prefers Pod site labels. If a valid label is missing, it matches the workload's configured site and labels this fallback in the card. Failed reads are not shown as “zero Pods,” and configured values are not presented as live values. The Pod API does not return environment variables, Secrets, or volume definitions.

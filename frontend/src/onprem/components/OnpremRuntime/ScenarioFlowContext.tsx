@@ -51,7 +51,7 @@ function useFlow() {
    if (['blocked','interrupted','cancelled'].includes(value.status)) { setQueued(value); setUncertain(false); setError('情境啟動未完成；請先結束這次請求，再核對網路狀態。'); return }
    if (!queued) { setQueued(value); setUncertain(false); return }
    setError('')
-  } catch { if (!abort.signal.aborted) setError('切換回條暫時無法確認；保留原提交並繼續查詢。') }
+  } catch { if (!abort.signal.aborted) setError('正在確認情境切換結果。') }
    if (!abort.signal.aborted) timer = setTimeout(poll, 3000)
   }
   void poll(); return () => { abort.abort(); clearTimeout(timer) }
@@ -134,7 +134,7 @@ function useFlow() {
    const value = await getScenarioSubmission(frozen.current.request.requestId)
    if ((value.status === 'active' || value.status === 'completed') && value.roundId) activate(frozen.current,value.roundId,null)
    else { setQueued(value); setUncertain(false) }
-  } catch { setError('尚未確認受理回條，會繼續查詢；未重複啟動情境。') } },
+  } catch { setError('正在確認送出結果。') } },
   stop: async () => { const canStopRound = mayStopCurrentRound(reference, adapter.snapshot, adapter.fresh && !adapter.blockingError && !adapter.error && !adapter.uncertain)
    const queuedOnly = !reference && mayCancelQueuedSubmission(queued)
    if ((!canStopRound && !queuedOnly) || busy.current || stopping || (cleanupFailed && !cleanupRetryable)) return
@@ -159,7 +159,7 @@ function useFlow() {
      const active = currentActive.current
      if (active.reference?.roundId === reference.roundId) sessionStorage.setItem(ACTIVE, JSON.stringify({request: active.request, binding: active.reference, startedAt: active.startedAt, stopping: true}))
     }
-   } catch { stopLog.failed(key); setStopping(false); setError('停止請求未能確認：請查看停止日誌並核對資源狀態；可能仍有 AI 需求持有資源。') } finally { busy.current = false; setPending(false) } }
+   } catch { stopLog.failed(key); setStopping(false); setError('停止請求未能確認：請查看停止紀錄並核對資源狀態；可能仍有 AI 需求持有資源。') } finally { busy.current = false; setPending(false) } }
  }
 }
 type Flow = ReturnType<typeof useFlow>

@@ -1,3 +1,5 @@
+import {demandNames} from '../../../../domain/scenarios'
+import {terms, actionLabels} from '../../../../i18n/terms'
 import { useState } from 'react';
 import { colors } from '../../../../theme/colors';
 import { SCENARIO_EVENTS, type ScenarioGroup } from '../../../services/onpremScenarios';
@@ -56,7 +58,7 @@ function WindowTrack({ samples, decisions, selected, select, selectDecision }: {
     const times = [...windows.flatMap((s) => [observationTime(s.startedAt), observationTime(s.finishedAt)]), ...timedActions.map((a) => a.at)];
     const start = Math.min(...times), end = Math.max(start + 1000, ...times);
     const x = (at: number) => 36 + (at - start) / (end - start) * 528;
-    return <div className="rounded-lg border border-slate-200 bg-slate-50 px-2 pt-2" data-testid="qos-window-track"><p className="text-[10px] text-slate-500">{'灰色區間未量測 · 綠線是決策紀錄時間，非政策生效時刻'}</p>
+    return <div className="rounded-lg border border-slate-200 bg-slate-50 px-2 pt-2" data-testid="qos-window-track">
     <svg viewBox="0 0 600 88" className="w-full" role="img" aria-label={'量測窗口與決策紀錄時間'}>
       <path d="M36 47H564" stroke={colors.slate[300]} strokeWidth="10" strokeLinecap="round"/>
       {windows.map((s, i) => <g key={s.id} tabIndex={0} role="button" aria-label={`${'選擇量測'} ${i + 1}`} aria-pressed={selected?.id === s.id} onClick={() => select(s)} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') {
@@ -65,12 +67,12 @@ function WindowTrack({ samples, decisions, selected, select, selectDecision }: {
         } }} className="cursor-pointer">
         <rect x={x(observationTime(s.startedAt))} y="38" width={Math.max(2, x(observationTime(s.finishedAt)) - x(observationTime(s.startedAt)))} height="18" rx="3" fill={s.quality === 'observed' ? selected?.id === s.id ? colors.primary[600] : colors.slate[500] : colors.slate[200]}/>
         <text x={(x(observationTime(s.startedAt)) + x(observationTime(s.finishedAt))) / 2} y="31" textAnchor="middle" fontSize="11" fill={colors.slate[600]}>W{i + 1}</text>
-        <title>{s.startedAt} → {s.finishedAt}</title>
+        <title>{`${s.startedAt} → ${s.finishedAt}`}</title>
       </g>)}
-      {timedActions.map(({ d, i, at }) => <g key={d.id} tabIndex={0} role="button" aria-label={`A${i + 1} ${d.action ?? ''}`} onClick={() => selectDecision(d)} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') {
+      {timedActions.map(({ d, i, at }) => <g key={d.id} tabIndex={0} role="button" aria-label={`A${i + 1} ${actionLabels[d.action??'']??''}`} onClick={() => selectDecision(d)} onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
         selectDecision(d);
-    } }} className="cursor-pointer"><path d={`M${x(at)} 28V62`} stroke={colors.primary[600]} strokeWidth="2"/><circle cx={x(at)} cy="24" r="9" fill={colors.primary[600]}/><text x={x(at)} y="13" textAnchor="middle" fontSize="11" fill={colors.primary[700]}>A{i + 1}</text><title>{d.at}: {d.action}</title></g>)}
+    } }} className="cursor-pointer"><path d={`M${x(at)} 28V62`} stroke={colors.primary[600]} strokeWidth="2"/><circle cx={x(at)} cy="24" r="9" fill={colors.primary[600]}/><text x={x(at)} y="13" textAnchor="middle" fontSize="11" fill={colors.primary[700]}>A{i + 1}</text><title>{terms.decisionObserved} · {displayTime(d.at)}</title></g>)}
       {[0, 0.5, 1].map((ratio) => <text key={ratio} x={36 + ratio * 528} y="78" textAnchor={ratio === 0 ? 'start' : ratio === 1 ? 'end' : 'middle'} fontSize="11" fill={colors.slate[500]}>{Math.round(ratio * (end - start) / 1000)}s</text>)}
     </svg>
   </div>;
@@ -129,16 +131,16 @@ function MetricHistory({ metric, samples, selected, select }: {
       {valid.map((s) => <g key={s.id}>
         {s.id === selected.id && <path d={`M${x(s)} 30V128`} stroke={metric.color} strokeDasharray="3 3" opacity="0.3"/>}
         <circle cx={x(s)} cy={y(s[metric.key]!)} r={s.id === selected.id ? 6 : 4} stroke="white" strokeWidth="2" fill={metric.color}/>
-        <circle data-testid="qos-history-point" data-sample-id={s.id} data-metric={metric.key} cx={x(s)} cy={y(s[metric.key]!)} r="11" fill="transparent" tabIndex={0} role="button" aria-label={`${s.stage} ${s.observedAt} ${metric.key} ${s[metric.key]}`} aria-pressed={s.id === selected.id} onMouseEnter={() => setHovered(s.id)} onMouseLeave={() => setHovered(null)} onFocus={() => setHovered(s.id)} onBlur={() => setHovered(null)} onClick={() => select(s)} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') {
+        <circle data-testid="qos-history-point" data-sample-id={s.id} data-metric={metric.key} cx={x(s)} cy={y(s[metric.key]!)} r="11" fill="transparent" tabIndex={0} role="button" aria-label={`${displayTime(s.observedAt)} ${metric.label} ${s[metric.key]}`} aria-pressed={s.id === selected.id} onMouseEnter={() => setHovered(s.id)} onMouseLeave={() => setHovered(null)} onFocus={() => setHovered(s.id)} onBlur={() => setHovered(null)} onClick={() => select(s)} onKeyDown={(event) => { if (event.key === 'Enter' || event.key === ' ') {
             event.preventDefault();
             select(s);
         } }}>
-          <title>{s.observedAt}: {s[metric.key]} {metric.unit}</title>
+          <title>{`${s.observedAt}: ${s[metric.key]} ${metric.unit}`}</title>
         </circle>
       </g>)}
       {[0, 0.5, 1].map((ratio) => <text key={ratio} x={66 + ratio * 490} y="151" fontSize="11" fill={colors.slate[500]} textAnchor={ratio === 0 ? 'start' : ratio === 1 ? 'end' : 'middle'}>{((start + ratio * (end - start) - origin) / 1000).toFixed(0)}s</text>)}
     </svg>
-    <p className="min-h-8 text-[10px] text-slate-600" data-testid={`qos-point-detail-${metric.key}`}><b style={{ color: metric.color }}>{detail ? format(detail[metric.key]) : '—'} {metric.unit}</b> · {detail ? displayTime(detail.observedAt) + ' UTC+8' : '—'}<br />{'點選數值點，可同步查看該窗口。未量測的期間不連線。'}</p>
+    <p className="min-h-8 text-[10px] text-slate-600" data-testid={`qos-point-detail-${metric.key}`}><b style={{ color: metric.color }}>{detail ? format(detail[metric.key]) : '—'} {metric.unit}</b> · {detail ? displayTime(detail.observedAt) + ' UTC+8' : '—'}</p>
   </article>;
 }
 export function QosTimeline({ adapter }: {
@@ -169,9 +171,9 @@ export function QosTimeline({ adapter }: {
     return <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-3" data-testid="qos-timeline" data-chart-view={view}>
     <header className="flex flex-wrap items-center justify-between gap-2">
       <h3 className="text-sm font-bold">{'QoS 量測比較'}</h3>
-      <label className="text-[10px] text-slate-500">{'情境'} <select aria-label={'曲線情境'} value={scenario} onChange={(e) => adapter.selectScenario?.(e.target.value as ScenarioGroup)} className="rounded border border-slate-200 p-1 text-slate-800">{(['web_browsing', ...SCENARIO_EVENTS] as ScenarioGroup[]).map((group) => <option key={group} value={group}>{group}</option>)}</select></label>
+      <label className="text-[10px] text-slate-500">{'情境'} <select aria-label={'曲線情境'} value={scenario} onChange={(e) => adapter.selectScenario?.(e.target.value as ScenarioGroup)} className="rounded border border-slate-200 p-1 text-slate-800">{(['web_browsing', ...SCENARIO_EVENTS] as ScenarioGroup[]).map((group) => <option key={group} value={group}>{demandNames[group]}</option>)}</select></label>
     </header>
-    {!samples.length ? <p className="py-8 text-center text-xs text-slate-500" data-testid="qos-timeline-empty">{'尚無歷史量測窗口；取得實測資料後顯示圖表。'}</p> : <>
+    {!samples.length ? <p className="py-8 text-center text-xs text-slate-500" data-testid="qos-timeline-empty">{terms.noWindows}</p> : <>
       <div className="flex flex-wrap items-center justify-between gap-2"><div className="inline-flex rounded-lg bg-slate-100 p-1" role="group" aria-label={'QoS 圖表呈現'}>
         {(['comparison', 'timeline'] as const).map((mode) => <button key={mode} type="button" aria-pressed={view === mode} onClick={() => setView(mode)} className={`min-h-8 rounded-md px-3 text-xs ${view === mode ? 'bg-white font-semibold text-primary-800 shadow-sm' : 'text-slate-600'}`}>{mode === 'comparison' ? '前後比較' : '量測時間軸'}</button>)}
       </div><span className="text-[10px] text-slate-500">{samples.filter((s) => s.quality === 'observed').length} {'個有效量測窗口'} · {'歷史資料'}</span></div>
@@ -185,11 +187,10 @@ export function QosTimeline({ adapter }: {
           <div className={view === 'comparison' ? 'mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2' : 'mt-2 space-y-3'}>
             {metrics.map((metric) => view === 'comparison' ? <MetricComparison key={metric.key} metric={metric} before={before} selected={selected} comparable={comparable}/> : <MetricHistory key={metric.key} metric={metric} samples={samples} selected={selected} select={select}/>)}
           </div>
-          <p className={`mt-2 text-[10px] ${comparable ? 'text-slate-500' : 'text-amber-800'}`}>{comparable ? '同負載窗口的觀測差異；並非 AI 因果效果判定。' : '不可比較：窗口、負載識別或量測證據不足。'}</p>
+          {!comparable && <p className="mt-2 text-[10px] text-amber-800">{terms.compareUnavailable}</p>}
         </div>
-        <details className="rounded-lg border border-slate-200 text-[10px] text-slate-500"><summary className="cursor-pointer p-2">{'量測時間與來源'}</summary><div className="space-y-2 border-t border-slate-100 p-2">{[{ label: '基準', sample: before }, { label: '所選', sample: selected }].map(({ label, sample: s }) => s && <p key={label} className="break-all">{label}: {s.startedAt ?? '—'} → {s.finishedAt ?? '—'}<br />{s.source} · {s.sampleCount} UE · {s.id}</p>)}</div></details>
       </>}
-      <div className="border-t border-slate-100 pt-3"><h4 className="text-[10px] font-semibold text-slate-600">{'對應 AI 決策'}</h4><div className="mt-2 flex flex-wrap gap-2">{decisions.map((d, i) => <button key={d.id} type="button" onClick={() => selectDecision(d)} aria-pressed={adapter.selectedDecisionId === d.id} className={`min-h-9 rounded-lg border px-3 text-[10px] ${adapter.selectedDecisionId === d.id ? 'border-primary-400 bg-primary-50 text-primary-800' : 'border-slate-200 text-slate-600'}`}>A{i + 1} · {d.action === 'hold' ? '維持現況' : d.action} · {d.at ? displayTime(d.at) + ' UTC+8' : '時間未記錄'}</button>)}{!decisions.length && <p className="text-[10px] text-slate-500">{'尚無連結此情境量測的 AI 決策。'}</p>}</div></div>
+      <div className="border-t border-slate-100 pt-3"><h4 className="text-[10px] font-semibold text-slate-600">{'對應 AI 決策'}</h4><div className="mt-2 flex flex-wrap gap-2">{decisions.map((d, i) => <button key={d.id} type="button" onClick={() => selectDecision(d)} aria-pressed={adapter.selectedDecisionId === d.id} className={`min-h-9 rounded-lg border px-3 text-[10px] ${adapter.selectedDecisionId === d.id ? 'border-primary-400 bg-primary-50 text-primary-800' : 'border-slate-200 text-slate-600'}`}>A{i + 1} · {d.action === 'hold' ? '維持現況' : actionLabels[d.action??'']??'資源調整'} · {d.at ? displayTime(d.at) + ' UTC+8' : '時間未記錄'}</button>)}{!decisions.length && <p className="text-[10px] text-slate-500">{'尚無連結此情境量測的 AI 決策。'}</p>}</div></div>
     </>}
   </section>;
 }

@@ -1,3 +1,4 @@
+import { api, withQuery } from '../../../services/apiPaths'
 import { SCENARIO_EVENTS, scenarioRead, freshTimestamp, type ScenarioGroup } from '../onpremScenarios'
 import { parseActionSummary, type ActionSummary } from './actionEvidence'
 import {parseDiscussion,type DiscussionView,type DomainRole} from '../../../services/intent/discussion'
@@ -142,17 +143,15 @@ function parsePage<T>(value: CursorPage<T>, cursor: number): CursorPage<T> {
   return value
 }
 export async function readObservability(roundId: string, generation: number, signal: AbortSignal) {
-  const value=await scenarioRead<RoundObservability>(`/${encodeURIComponent(roundId)}/observability`, signal)
-  if(value.orchestration!==undefined)value.orchestration=parseDiscussion(value.orchestration)
-  return parseObservation(value, roundId, generation)
+  return (await readObservationView(roundId, generation, 0, signal)).observability
 }
 export async function readAgentEvents(roundId: string, after: number, signal: AbortSignal, filter: { cycle?: number | null; actionId?: string | null; callId?: string | null; role?: AgentRole | null } = {}) {
-  const params = new URLSearchParams({ after: String(after), limit: '100' })
+  const params = new URLSearchParams({ roundId, after: String(after), limit: '100' })
   if (filter.cycle != null) params.set('cycle', String(filter.cycle))
   if (filter.actionId) params.set('actionId', filter.actionId)
   if (filter.callId) params.set('callId', filter.callId)
   if (filter.role) params.set('role', filter.role)
-  const page = parsePage(await scenarioRead<CursorPage<{ events: AgentEvent[];orchestration?:DiscussionView }>>(`/${encodeURIComponent(roundId)}/events?${params}`, signal), after)
+  const page = parsePage(await scenarioRead<CursorPage<{ events: AgentEvent[];orchestration?:DiscussionView }>>(withQuery(api.events,params), signal), after)
   if(page.orchestration!==undefined)page.orchestration=parseDiscussion(page.orchestration)
   if (!Array.isArray(page.events) || page.events.length > 100 || page.events.some((e) => !e || !integer(e.sequence)
     || e.sequence <= after || e.sequence > page.nextCursor || (e.status != null && typeof e.status !== 'string') || (e.durationMs !== undefined && !numberOrNull(e.durationMs))
@@ -162,7 +161,7 @@ export async function readAgentEvents(roundId: string, after: number, signal: Ab
   return page
 }
 export async function readQosMeasurements(roundId: string, generation: number, after: number, signal: AbortSignal) {
-  return parseMeasurements(await scenarioRead<CursorPage<{ samples: QosSample[] }>>(`/${encodeURIComponent(roundId)}/measurements?after=${after}&limit=100`, signal), roundId, generation, after)
+  return (await readObservationView(roundId, generation, after, signal)).measurements
 }
 function parseMeasurements(value: CursorPage<{ samples: QosSample[] }>, roundId: string, generation: number, after: number) {
   const page = parsePage(value, after)
@@ -173,7 +172,7 @@ function parseMeasurements(value: CursorPage<{ samples: QosSample[] }>, roundId:
 }
 
 export async function readObservationView(roundId: string, generation: number, after: number, signal: AbortSignal): Promise<RoundObservationView> {
-  const value = await scenarioRead<RoundObservationView>(`/${encodeURIComponent(roundId)}/observation-view?after=${after}&limit=100&view=current`, signal)
+  const value = await scenarioRead<RoundObservationView>(withQuery(api.observationView,{roundId,after,limit:100,view:'current'}), signal)
   // This sequence is the persisted source, not a global clock for live Agent
   // or topology overlays. Their original timestamps remain in the subviews.
   if (!value || value.schemaVersion !== 'cityverse.round-observation-view/v1' || value.roundId !== roundId

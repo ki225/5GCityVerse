@@ -1,3 +1,4 @@
+import { api } from '../../services/apiPaths'
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react'
 import { apiBaseUrl } from '../../services/runtimeConfig'
 import { sessionHeaders } from '../../services/browserSession'
@@ -5,7 +6,6 @@ import { interruptedObservationMessage } from '../../services/observation/observ
 import { parseCityObservation, type CityObservation } from '../services/observability'
 
 function useMonitorState() {
-  const [mode, setMode] = useState<'demand' | 'monitor'>('demand')
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [pathId, setPathId] = useState<string | null>(null)
   const [showHealth, setShowHealth] = useState(true), [showPaths, setShowPaths] = useState(true)
@@ -19,7 +19,7 @@ function useMonitorState() {
       const controller = new AbortController(); request = controller
       const timeout = setTimeout(() => controller.abort(), 25000)
       try {
-        const response = await fetch(`${apiBaseUrl()}/api/onprem/city-observability`, { signal: controller.signal, headers: sessionHeaders(), cache: 'no-store' })
+        const response = await fetch(apiBaseUrl() + api.observability, { signal: controller.signal, headers: sessionHeaders(), cache: 'no-store' })
         if (!response.ok) throw new Error(`城市監看暫不可用（HTTP ${response.status}）`)
         const body = await response.text()
         if (body.length > 1024 * 1024) throw new Error('監看資料超過顯示上限')
@@ -36,7 +36,7 @@ function useMonitorState() {
     void poll()
     return () => { stopped = true; request?.abort(); clearInterval(timer); clearInterval(expiry); document.removeEventListener('visibilitychange', visibility) }
   }, [])
-  return { mode, setMode, selectedId, setSelectedId, pathId, setPathId, showHealth, setShowHealth, showPaths, setShowPaths, snapshot, error, now }
+  return { selectedId, setSelectedId, pathId, setPathId, showHealth, setShowHealth, showPaths, setShowPaths, snapshot, error, now }
 }
 const Context = createContext<ReturnType<typeof useMonitorState> | null>(null)
 export function CityMonitorProvider({ children }: { children: ReactNode }) {

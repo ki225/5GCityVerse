@@ -1,3 +1,4 @@
+import { api, withQuery } from '../apiPaths'
 import { validIntentPolicyCatalog, type IntentPolicyCatalog } from './intentPolicies'
 import { sessionHeaders } from '../browserSession'
 import { apiBaseUrl } from '../runtimeConfig'
@@ -153,7 +154,7 @@ export async function getIntentOperationDetail(id: string, intentId: string, sig
     if (controller.signal.aborted) stop()
   })
   try {
-    const payload = await Promise.race([request<unknown>(`/api/operations/${encodeURIComponent(id)}`, { signal: controller.signal }, 256 * 1024), cancelled])
+    const payload = await Promise.race([request<unknown>(withQuery(api.operation,{operationId:id}), { signal: controller.signal }, 256 * 1024), cancelled])
     const row = object(payload)
     if (row.operation_id !== id || row.intent_id !== intentId) throw new Error('operation_not_in_selected_intent')
     const error = object(row.error), readback = object(row.readback)
@@ -188,13 +189,13 @@ function pageOffset(value: number): number {
 }
 
 export const listServiceIntents = (signal?: AbortSignal, offset = 0) =>
-  request<{ items: ServiceIntentView[] }>(`/api/intents?schemaVersion=cityverse.legacy-native/v1&limit=20&offset=${pageOffset(offset)}`, { signal })
+  request<{ items: ServiceIntentView[] }>(withQuery(api.list,{schemaVersion:'cityverse.legacy-native/v1',limit:20,offset:pageOffset(offset)}), { signal })
 export const getServiceIntent = (id: string, signal?: AbortSignal) =>
-  request<ServiceIntentView>(`/api/intents/${encodeURIComponent(id)}`, { signal })
+  request<ServiceIntentView>(withQuery(api.get,{intentId:id}), { signal })
 export const getIntentOperation = (id: string, signal?: AbortSignal) =>
-  request<IntentOperation>(`/api/operations/${encodeURIComponent(id)}`, { signal })
+  request<IntentOperation>(withQuery(api.operation,{operationId:id}), { signal })
 export const getIntentMembers = (id: string, signal?: AbortSignal, offset = 0) =>
-  request<{ items: unknown[]; total: number; rejected: unknown[] }>(`/api/intents/${encodeURIComponent(id)}/members?limit=100&offset=${pageOffset(offset)}`, { signal })
+  request<{ items: unknown[]; total: number; rejected: unknown[] }>(withQuery(api.members,{intentId:id,limit:100,offset:pageOffset(offset)}), { signal })
 /** A bounded background read; cancellation never retains a previous write grant. */
 export async function getIntentCapabilities(signal?: AbortSignal): Promise<IntentCapabilities> {
   const controller = new AbortController()
@@ -209,7 +210,7 @@ export async function getIntentCapabilities(signal?: AbortSignal): Promise<Inten
   if (signal?.aborted) relay()
   try {
     const read = async () => {
-      const response = await fetch(`${apiBaseUrl()}/api/capabilities`, { signal: controller.signal, headers: sessionHeaders() })
+      const response = await fetch(apiBaseUrl() + api.capabilities, { signal: controller.signal, headers: sessionHeaders() })
       if (!response.ok) { void response.body?.cancel().catch(() => undefined); throw new Error(response.status === 504 ? 'capabilities_timeout' : response.status === 502 || response.status === 503 ? 'capabilities_connection' : 'capabilities_http') }
       let value: unknown
       try { value = await boundedJson(response, 256 * 1024, controller.signal) }
@@ -239,4 +240,4 @@ export function submitCityDemand(payload: CityDemandRequest, key: string, signal
   })
 }
 export const releaseServiceIntent = (id: string) =>
-  request<{ operation_id: string }>(`/api/intents/${encodeURIComponent(id)}/release`, { method: 'POST', body: '{}' })
+  request<{ operation_id: string }>(api.release, { method: 'POST', body: JSON.stringify({intentId:id}) })

@@ -1,3 +1,4 @@
+import { api, withQuery } from '../../../services/apiPaths'
 import { scenarioRead, type ScenarioGroup } from '../onpremScenarios'
 import { validTargetRefs, type AgentEvent, type AgentRole, type RoundObservability, type TargetRef } from './roundObservability'
 
@@ -83,7 +84,7 @@ export function shortActivityLabel(name: string | null | undefined): [string, st
     get_nf_resource_usage: ['資源', 'Resources'], get_k8s_resource_usage: ['資源', 'Resources'],
     get_nf_inventory: ['盤點', 'Inventory'], get_k8s_workloads: ['Pod', 'Pods'], get_nf_health: ['健康', 'Health'],
     get_environment_overview: ['網路', 'Network'], get_slice_status: ['切片', 'Slice'], get_slice_topology: ['路徑', 'Path'],
-    get_slice_qos: ['QoS', 'QoS'], get_upf_dataplane_state: ['UPF', 'UPF'], get_nf_log_excerpt: ['日誌', 'Logs'],
+    get_slice_qos: ['QoS', 'QoS'], get_upf_dataplane_state: ['UPF', 'UPF'], get_nf_log_excerpt: ['紀錄', 'Logs'],
     get_k8s_events: ['事件', 'Events'], get_traffic_metrics: ['流量', 'Traffic'], get_metric_trend: ['趨勢', 'Trend'],
     read_native_qer: ['QER', 'QER'], verify_effect: ['驗證', 'Verify'], verify_installation: ['安裝', 'Install'],
     apply_validated_plan: ['套用', 'Apply'], restore_owned_policy: ['還原', 'Restore'], validate_plan: ['檢查', 'Check'],
@@ -139,11 +140,11 @@ export function parseActionEvidence(value: unknown, roundId: string, generation:
 }
 
 export async function readActionEvidence(roundId: string, generation: number, action: ActionSummary, signal: AbortSignal) {
-  const query = new URLSearchParams()
+  const query = new URLSearchParams({roundId})
   if (action.cycle !== null) query.set('cycle', String(action.cycle))
   if (action.actionId) query.set('actionId', action.actionId)
   if (action.callId) query.set('callId', action.callId)
-  return parseActionEvidence(await scenarioRead(`/${encodeURIComponent(roundId)}/action-evidence?${query}`, signal), roundId, generation, action)
+  return parseActionEvidence(await scenarioRead(withQuery(api.actionEvidence,query), signal), roundId, generation, action)
 }
 
 export function evidenceForRole(evidence: ActionEvidence, role: AgentRole | null): ActionEvidence {
@@ -180,10 +181,10 @@ export function parseActionLogs(value: unknown, roundId: string, generation: num
 }
 
 export async function readActionLogs(roundId: string, generation: number, action: ActionSummary, after: number, signal: AbortSignal, role: AgentRole | null = null) {
-  const query = new URLSearchParams({ after: String(after), limit: '100' })
+  const query = new URLSearchParams({ roundId, after: String(after), limit: '100' })
   if (action.cycle !== null) query.set('cycle', String(action.cycle))
   if (action.actionId) query.set('actionId', action.actionId)
   if (action.callId) query.set('callId', action.callId)
   if (role) query.set('role', role)
-  return parseActionLogs(await scenarioRead(`/${encodeURIComponent(roundId)}/action-logs?${query}`, signal), roundId, generation, action, after, role)
+  return parseActionLogs(await scenarioRead(withQuery(api.actionLogs,query), signal), roundId, generation, action, after, role)
 }

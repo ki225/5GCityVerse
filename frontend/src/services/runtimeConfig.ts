@@ -1,3 +1,4 @@
+import { api } from './apiPaths'
 export type RuntimeProfile = 'onprem'
 
 export interface RuntimeCapabilityStatus {
@@ -12,6 +13,9 @@ export interface RuntimeCapabilityStatus {
 }
 
 export interface RuntimeStatus {
+  ok?: boolean
+  ue?: Record<string, unknown>
+  runtimeUe?: Record<string, unknown> | null
   mode?: RuntimeProfile | string
   ai?: RuntimeCapabilityStatus
   kubernetes?: RuntimeCapabilityStatus
@@ -20,7 +24,7 @@ export interface RuntimeStatus {
 }
 
 const LOCAL_API_URL = ''
-const LOCAL_WS_URL = 'ws://127.0.0.1:8000/ws'
+const LOCAL_WS_URL = 'ws://127.0.0.1:8000' + api.stream
 
 export function runtimeProfile(): RuntimeProfile {
   return 'onprem'
@@ -36,7 +40,7 @@ export function webSocketUrl(): string {
   const value = import.meta.env.VITE_WS_URL
   if (value) return String(value)
   const origin = typeof location !== 'undefined' ? location.origin : undefined
-  return origin ? origin.replace(/^http/, 'ws') + '/ws' : LOCAL_WS_URL
+  return origin ? origin.replace(/^http/, 'ws') + api.stream : LOCAL_WS_URL
 }
 
 export function runtimeTargetLabel(_status?: RuntimeStatus | null): string {

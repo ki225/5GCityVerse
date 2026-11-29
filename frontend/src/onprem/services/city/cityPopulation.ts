@@ -1,3 +1,4 @@
+import { api } from '../../../services/apiPaths'
 import { apiBaseUrl } from '../../../services/runtimeConfig'
 import { sessionHeaders } from '../../../services/browserSession'
 
@@ -8,6 +9,7 @@ export interface CityResident {
   status: 'available' | 'allocated' | 'unavailable'
   scenarioId: string | null
   position: { x: number; y: number } | null
+  positionSource?: 'demand' | 'bootstrap'
   sourceLocation: unknown
 }
 export interface CityPopulation {
@@ -21,6 +23,11 @@ export interface CityPopulation {
   unavailable: number
   residents: CityResident[]
 }
+export function residentForDemand(population: CityPopulation | null | undefined, ueId: string) {
+  return population?.residents.find(row => row.citizenId === ueId)
+    ?? population?.residents.find(row => row.positionSource === undefined && row.deviceId === ueId)
+}
+
 const identifier = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,160}$/.test(value)
 const count = (value: unknown): value is number => Number.isSafeInteger(value) && Number(value) >= 0
 function position(value: unknown): CityResident['position'] {
@@ -40,6 +47,7 @@ export function parseCityPopulation(raw: unknown): CityPopulation {
   const seen = new Set<string>(), citizens = new Set<string>()
   const residents = value.residents.map(row => {
     if (!row || !identifier(row.deviceId) || !identifier(row.citizenId) || seen.has(row.deviceId) || citizens.has(row.citizenId)
+      || (row.positionSource !== undefined && !['demand','bootstrap'].includes(row.positionSource))
       || typeof row.enabled !== 'boolean' || !['available', 'allocated', 'unavailable'].includes(row.status)
       || !(row.scenarioId === null || identifier(row.scenarioId))
       || (row.status === 'allocated' && row.scenarioId === null)
@@ -47,7 +55,10 @@ export function parseCityPopulation(raw: unknown): CityPopulation {
     seen.add(row.deviceId); citizens.add(row.citizenId)
     const location = row.sourceLocation as { position?: unknown; x?: number; y?: number } | null
     return { citizenId: row.citizenId, deviceId: row.deviceId, enabled: row.enabled, status: row.status, scenarioId: row.scenarioId,
-      position: position(row.position ?? location?.position ?? (location && 'x' in location ? location : null)), sourceLocation: undefined }
+      positionSource:row.positionSource,
+      position: position(row.positionSource === undefined
+        ? row.position ?? location?.position ?? (location && 'x' in location ? location : null)
+        : row.position), sourceLocation: undefined }
   })
   if (residents.filter(row => row.status === 'available').length !== value.available
     || residents.filter(row => row.status === 'allocated').length !== value.allocated
@@ -58,11 +69,11 @@ export function parseCityPopulation(raw: unknown): CityPopulation {
 }
 
 const errorMessages: Record<string, string> = {
-  POPULATION_OBSERVATION_UNAVAILABLE: '市民名冊暫時無法讀取，請稍後更新。',
-  POPULATION_NOT_INITIALIZED: '尚未接納核准的城市人口名冊，請確認城市配置與既有名冊對應。',
-  POPULATION_EXHAUSTED: '可分配的既有市民不足；請減少 UE 數量或先停止其他情境。',
+  POPULATION_OBSERVATION_UNAVAILABLE: 'UE 清單暫時無法讀取，請稍後更新。',
+  POPULATION_NOT_INITIALIZED: '尚未建立 UE 清單，請確認城市設定。',
+  POPULATION_EXHAUSTED: '可分配的 UE不足；請減少 UE 數量或先停止其他情境。',
   POPULATION_REVISION_CONFLICT: '城市人口或分配已更新，請更新人口資訊並重新預覽。',
-  POPULATION_DEVICE_UNAVAILABLE: '指定市民目前不可分配，請更新人口資訊並重新預覽。',
+  POPULATION_DEVICE_UNAVAILABLE: '指定 UE 目前不可分配，請更新人口資訊並重新預覽。',
   POPULATION_ALREADY_INITIALIZED: '城市人口已存在，請更新人口資訊。',
 }
 export function populationErrorMessage(cause: unknown): string {
@@ -78,7 +89,7 @@ export class PopulationHttpError extends Error {
   }
 }
 export async function readCityPopulation(signal?: AbortSignal): Promise<CityPopulation> {
-  const response = await fetch(`${apiBaseUrl()}/api/onprem/population`, {
+  const response = await fetch(apiBaseUrl() + api.population, {
     method: 'GET', cache: 'no-store', signal, headers: sessionHeaders(),
   })
   const text = await response.text()

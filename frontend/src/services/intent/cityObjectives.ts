@@ -1,8 +1,8 @@
 import type { ServiceRequirement } from '../../onprem/services/city/serviceRequirements'
 const targetMetrics = [
-  ['minUplinkMbps', 'ul_throughput', '最低上行吞吐量'],
-  ['minDownlinkMbps', 'dl_throughput', '最低下行吞吐量'],
-  ['maxMeanRttMs', 'rtt', '最高平均 RTT'],
+  ['minUplinkMbps', 'ul_throughput', '最低上傳速率'],
+  ['minDownlinkMbps', 'dl_throughput', '最低下載速率'],
+  ['maxMeanRttMs', 'rtt', '最高平均延遲'],
   ['maxLossPercent', 'loss', '最高封包遺失率'],
 ] as const
 export type ObjectiveIssue = { code: 'CITY_OBJECTIVES_REQUIRED' | 'CITY_OBJECTIVE_METRIC_UNAUTHORIZED' | 'CITY_OBJECTIVES_CONFLICT' | 'CITY_OBJECTIVES_SCOPE_UNSUPPORTED' | 'CITY_OBJECTIVES_EVALUATION_UNSUPPORTED' | 'objective_target_invalid' | 'objective_catalog_unavailable'; profile?: string; message: string }
@@ -31,8 +31,8 @@ export function cityObjectiveIssues(services: Partial<Record<string, ServiceRequ
       if (!allowedMetrics.includes(metric)) issues.push({ code: 'CITY_OBJECTIVE_METRIC_UNAUTHORIZED', profile, message: label + '尚未獲准作為本次正式目標；請移除或改用核准指標。' })
     }
   }
-  if (!targets) issues.push({ code: 'CITY_OBJECTIVES_REQUIRED', message: '請至少設定一項明確的服務 SLA 目標，例如每 UE 最低下行吞吐量；提供流量不是 SLA 目標。' })
-  if (targets && (missingProfiles || new Set(vectors).size > 1)) issues.push({ code: 'CITY_OBJECTIVES_CONFLICT', message: '本輪所有服務必須明確使用相同的完整 SLA 與評估設定；目前有服務尚未設定或彼此不同，未自動合併。' })
+  if (!targets) issues.push({ code: 'CITY_OBJECTIVES_REQUIRED', message: '請至少設定一項服務目標，例如每個 UE 的最低下載速率。' })
+  if (targets && (missingProfiles || new Set(vectors).size > 1)) issues.push({ code: 'CITY_OBJECTIVES_CONFLICT', message: '本輪所有服務必須明確使用相同的服務目標與評估設定；目前有服務尚未設定或彼此不同，未自動合併。' })
   return issues
 }
 /** Called only after an explicit apply action; preserves all other configured targets. */

@@ -1,0 +1,61 @@
+import {useEffect,useRef,useState} from 'react'
+import {terms,continuityLabels,positionText,serviceName,trafficName} from '../../../i18n/terms'
+import type {DemandCatalog,ServiceDemand} from '../../../services/intent/cityDemandWorkspace'
+import type {Point} from '../../domain/model'
+
+export type DemandSelection = {kind:'place'} | {kind:'new';row:ServiceDemand} | {kind:'edit';id:string;focus?:boolean} | null
+
+function servicesFor(catalog:DemandCatalog,ueId:string) {
+  const ue=catalog.cityDefinition.ueRoster.find(row=>row.ueId===ueId)
+  return ue?.serviceIds.filter(id=>Object.keys(catalog.catalog.services[id]?.trafficProfiles??{}).length)??[]
+}
+export function availableUes(catalog:DemandCatalog,demands:ServiceDemand[],editing?:ServiceDemand) {
+  const used=new Set(demands.filter(d=>d.demandId!==editing?.demandId).map(d=>d.ueId))
+  return catalog.cityDefinition.ueRoster.filter(ue=>(ue.ueId===editing?.ueId || !used.has(ue.ueId)) && servicesFor(catalog,ue.ueId).length)
+}
+function chooseProfile(catalog:DemandCatalog, ueId:string, serviceId=servicesFor(catalog,ueId)[0], profileId?:string) {
+  const profiles=catalog.catalog.services[serviceId].trafficProfiles
+  const id=profileId??Object.keys(profiles)[0], profile=profiles[id]
+  return {ueId,serviceId,traffic:{profileId:id,loadParameters:profile.supportsTargetSendRate?{targetSendRateBps:profile.defaultBps??profile.minBps}:{}}}
+}
+export function newDemand(catalog:DemandCatalog,ueId:string,position:Point):ServiceDemand {
+  return {demandId:crypto.randomUUID(),...chooseProfile(catalog,ueId),position,qualityLevel:terms.basic,continuityRequirement:'嚴格連線保持'}
+}
+function Choices({label,values,selected,onChange,dropdown=false}:{dropdown?:boolean;label:string;values:[string,string][];selected:string;onChange:(id:string)=>void}) {
+  if(values.length===1)return <div className="demand-value"><span>{label}</span><strong>{values[0][1]}</strong></div>
+  if(dropdown)return <label className="demand-value"><span>{label}</span>
+    <select value={selected} onChange={e=>onChange(e.target.value)}>{values.map(([id,name])=><option key={id} value={id}>{name}</option>)}</select></label>
+  return <fieldset className="demand-choices"><legend>{label}</legend><div>{values.map(([id,name])=>
+    <button type="button" key={id} aria-pressed={selected===id} onClick={()=>onChange(id)}>{name}</button>)}</div></fieldset>
+}
+export function DemandEditor({catalog,demands,initial,position,editing,editable,onSave,onClose,onRemove}:{
+  catalog:DemandCatalog;demands:ServiceDemand[];initial:ServiceDemand;position?:Point;editing:boolean;editable:boolean
+  onSave:(row:ServiceDemand)=>void;onClose:()=>void;onRemove:()=>void
+}) {
+  const [row,setRow]=useState(initial)
+  const header=useRef<HTMLHeadingElement>(null)
+  useEffect(()=>{header.current?.focus({preventScroll:true})},[])
+  const services=servicesFor(catalog,row.ueId)
+  const profiles=catalog.catalog.services[row.serviceId].trafficProfiles, profile=profiles[row.traffic.profileId]
+  const rate=row.traffic.loadParameters.targetSendRateBps??profile.defaultBps
+  return <section className="demand-editor" role="dialog" aria-labelledby="demand-editor-title" data-testid="demand-editor">
+    <header><h3 id="demand-editor-title" ref={header} tabIndex={-1}>{editing?terms.editUe:terms.placeUe}</h3><small>{positionText(position)}</small></header>
+    <fieldset className="demand-inputs" disabled={!editable}>
+      <Choices dropdown label={terms.ue} values={availableUes(catalog,demands,editing?initial:undefined).map(ue=>[ue.ueId,ue.ueId])} selected={row.ueId}
+        onChange={id=>setRow({...row,...chooseProfile(catalog,id)})}/>
+      <Choices label={terms.service} values={services.map((id,i)=>[id,serviceName(id,i)])} selected={row.serviceId}
+        onChange={id=>setRow({...row,...chooseProfile(catalog,row.ueId,id)})}/>
+      <Choices label={terms.trafficType} values={Object.entries(profiles).map(([id,p],i)=>[id,trafficName(p.protocol,p.direction,i)])}
+        selected={row.traffic.profileId} onChange={id=>setRow({...row,...chooseProfile(catalog,row.ueId,row.serviceId,id)})}/>
+      <label className="demand-rate"><span>{terms.sendRate}</span><output>{rate?.toLocaleString()} bps</output>
+        {profile.supportsTargetSendRate && <input aria-label={terms.sendRate} type="range" min={profile.minBps} max={profile.maxBps} step="any"
+          value={rate??profile.minBps} onChange={e=>setRow({...row,traffic:{...row.traffic,loadParameters:{targetSendRateBps:Number(e.target.value)}}})}/>}</label>
+      <Choices label={terms.serviceQuality} values={([terms.basic,terms.highQuality] as const).map(q=>[q,q])} selected={row.qualityLevel}
+        onChange={q=>setRow({...row,qualityLevel:q as ServiceDemand['qualityLevel']})}/>
+      <Choices label={terms.continuity} values={(catalog.continuityRequirements??['嚴格連線保持']).map(c=>[c,continuityLabels[c]])} selected={row.continuityRequirement}
+        onChange={c=>setRow({...row,continuityRequirement:c as ServiceDemand['continuityRequirement']})}/>
+    </fieldset>
+    <footer>{editing && <button disabled={!editable} className="remove" onClick={onRemove}>{terms.remove}</button>}
+      <button onClick={onClose}>{terms.cancel}</button><button disabled={!editable} className="confirm" onClick={()=>onSave(row)}>{editing?terms.apply:terms.add}</button></footer>
+  </section>
+}

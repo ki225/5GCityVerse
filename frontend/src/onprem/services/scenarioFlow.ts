@@ -1,3 +1,4 @@
+import { api, withQuery } from '../../services/apiPaths'
 import { apiBaseUrl } from '../../services/runtimeConfig'
 import { sessionHeaders } from '../../services/browserSession'
 import { ScenarioHttpError } from './onpremScenarios'
@@ -25,12 +26,12 @@ export function parseDiscussionOperation(value:unknown,scenarioRunId:string):Dis
  return {schemaVersion:row.schemaVersion,scenarioRunId,orchestration:parseDiscussion(row.orchestration)}
 }
 export const retryCityDiscussion = async (id:string,commandKey:string,signal?:AbortSignal):Promise<DiscussionOperation> =>
- parseDiscussionOperation(await workspaceRequest('/api/onprem/scenario-rounds/'+encodeURIComponent(id)+'/ai/retry',{
-  method:'POST',body:'{}',signal,headers:{'Idempotency-Key':commandKey},
+ parseDiscussionOperation(await workspaceRequest(api.retryDecision,{
+  method:'POST',body:JSON.stringify({roundId:id}),signal,headers:{'Idempotency-Key':commandKey},
  },null),id)
 export async function reconcileReceiver(id:string,commandKey:string,signal?:AbortSignal,recoverWorkload=false):Promise<void>{
- const receipt=await workspaceRequest('/api/onprem/scenario-rounds/'+encodeURIComponent(id)+'/startup/reconcile',{
-  method:'POST',body:JSON.stringify(recoverWorkload?{recoverWorkload:true}:{}),signal,headers:{'Idempotency-Key':commandKey},
+ const receipt=await workspaceRequest(api.reconcileStartup,{
+  method:'POST',body:JSON.stringify({roundId:id,...(recoverWorkload?{recoverWorkload:true}:{})}),signal,headers:{'Idempotency-Key':commandKey},
  },recoverWorkload?15*60*1000:190000) as {commandKey?:unknown;result?:{scenarioRunId?:unknown}}|null
  if(receipt?.commandKey!==commandKey || receipt.result?.scenarioRunId!==id)throw Error('receiver_reconciliation_unconfirmed')
 }
@@ -46,34 +47,33 @@ export function provedScenarioReady(value: ScenarioReadiness | null, binding: Sc
  // Display progress neither grants nor vetoes independently verified readiness.
  return Boolean(value && binding && value.schemaVersion === 'cityverse.scenario-readiness/v1' && value.ready === true && value.status === 'ready' && value.requestedUes > 0 && value.observedUes === value.requestedUes && Number.isFinite(observedAt) && observedAt > 0 && now >= observedAt - 1000 && now - observedAt <= 10000 && Object.keys(binding).every(key => value[key as keyof ScenarioBinding] === binding[key as keyof ScenarioBinding] && value.binding?.[key as keyof ScenarioBinding] === binding[key as keyof ScenarioBinding]) && checks.every(key => value.checks?.[key] === true) && Array.isArray(value.blockers) && value.blockers.length === 0)
 }
-async function request(path: string, body?: unknown, signal?: AbortSignal) {
- if(body!==undefined)return workspaceRequest('/api/onprem/scenario-rounds'+path,{method:'POST',body:JSON.stringify(body),signal})
+async function read(path: string, signal?: AbortSignal) {
  const controller = new AbortController(), cancel = () => controller.abort()
  if (signal?.aborted) controller.abort()
  signal?.addEventListener('abort',cancel,{once:true})
  const timeout = setTimeout(cancel,30000)
  try {
- const response = await fetch(apiBaseUrl() + '/api/onprem/scenario-rounds' + path, { method: body ? 'POST' : 'GET', cache: 'no-store', headers: { ...sessionHeaders(), ...(body ? {'Content-Type':'application/json'} : {}) }, ...(body ? { body: JSON.stringify(body) } : {}), signal:controller.signal })
+ const response = await fetch(apiBaseUrl() + path, { cache: 'no-store', headers: sessionHeaders(), signal:controller.signal })
  if (!response.ok) { const value = await response.json().catch(() => ({})); throw new ScenarioHttpError(response.status, value) }
  return await response.json()
  } finally { clearTimeout(timeout); signal?.removeEventListener('abort',cancel) }
 }
 export const getScenarioSubmission = async (id: string, signal?: AbortSignal) => {
- const value = parseScenarioSubmission(await request('/queue?requestId=' + encodeURIComponent(id), undefined, signal))
+ const value = parseScenarioSubmission(await read(withQuery(api.queue,{requestId:id}), signal))
  if (value.requestId !== id) throw Error('scenario_submission_identity_changed')
  return value
 }
-export const cancelScenarioSubmission = (id: string) => request('/queue/' + encodeURIComponent(id) + '/cancel', {})
+export const cancelScenarioSubmission = (id: string) => workspaceRequest(api.cancelQueued, {method:'POST',body:JSON.stringify({queueId:id})})
 export function parseScenarioReadiness(input: unknown, id: string): ScenarioReadiness {
  const value = input as ScenarioReadiness
  if (!value || value.schemaVersion !== 'cityverse.scenario-readiness/v1' || value.roundId !== id || typeof value.ready !== 'boolean' || !['ready','not_ready','traffic_generator_limited'].includes(value.status) || !Array.isArray(value.blockers) || value.blockers.length > 32 || value.blockers.some(row => !row || typeof row.code !== 'string' || !/^[A-Za-z0-9_:.\-]{1,128}$/.test(row.code)) || !checks.every(key => typeof value.checks?.[key] === 'boolean') || (value.generation !== null && (!Number.isSafeInteger(value.generation) || value.generation < 0))) throw Error('scenario_readiness_invalid')
  return value
 }
 export const getScenarioReadiness = async (id: string, signal?: AbortSignal): Promise<ScenarioReadiness> =>
- parseScenarioReadiness(await request('/' + encodeURIComponent(id) + '/readiness', undefined, signal), id)
+ parseScenarioReadiness(await read(withQuery(api.readiness,{roundId:id}), signal), id)
 export const stopCityScenario = (id: string, commandKey:string) =>
- workspaceRequest('/api/onprem/scenario-rounds/'+encodeURIComponent(id)+'/cancel',{
-  method:'POST',body:'{}',headers:{'Idempotency-Key':commandKey},
+ workspaceRequest(api.end,{
+  method:'POST',body:JSON.stringify({roundId:id}),headers:{'Idempotency-Key':commandKey},
  },null)
 /** Presentation follows server progress; ready remains guarded by exact fresh evidence. */
 export function scenarioFlowProgress(value: ScenarioReadiness | null, pending: boolean, uncertain: boolean): OperationProgress {
