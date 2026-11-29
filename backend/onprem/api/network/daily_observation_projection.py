@@ -7,7 +7,7 @@ from typing import Any
 from backend.onprem.domain.evidence.measurements import daily_observation_summary
 
 
-def public_daily_observation(observation: dict[str, Any], *, now: float) -> dict[str, Any]:
+def public_daily_observation(observation: dict[str, Any]) -> dict[str, Any]:
     """Expose aggregate evidence without subscriber identities."""
     result = {key: observation.get(key) for key in (
         "schemaVersion", "snapshotId", "available", "reason", "observedAt", "generation", "source", "evidenceTrust",
@@ -18,8 +18,7 @@ def public_daily_observation(observation: dict[str, Any], *, now: float) -> dict
     result["ues"] = []
     result["detailsRedacted"] = True
     if observation.get("available") is True:
-        # This view reports evidence availability; it does not authorize AI work.
-        result["slices"] = daily_observation_summary(observation, now=now, require_fresh=False)["slices"]
+        result["slices"] = daily_observation_summary(observation)["slices"]
     else:
         result["slices"] = {}
     return result

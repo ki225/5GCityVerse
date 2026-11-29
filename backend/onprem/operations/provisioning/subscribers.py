@@ -10,7 +10,6 @@ Credentials come from a mounted Secret JSON file, never command-line flags.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import os
 import re
@@ -20,7 +19,14 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from backend.onprem.core.settings import BASE_IMSI, SLICES
-from backend.onprem.runtime.sources.bootstrap_population_reader import credentials
+def credentials(path: Path):
+    groups = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(groups, list) or len(groups) != 4 or any(
+        not isinstance(group, dict) or any(not isinstance(group.get(key), str) or not re.fullmatch(r"[0-9a-fA-F]{32}", group[key]) for key in ("key", "opc"))
+        for group in groups
+    ):
+        raise ValueError("Credential Secret must contain four key/opc groups, each 32 hex digits")
+    return groups
 
 
 def subscriber(index: int, groups: list[dict]):
@@ -42,39 +48,6 @@ def subscriber(index: int, groups: list[dict]):
             "SmfSelectionSubscriptionData": {"subscribedSnssaiInfos": {f"{snssai['sst']:02d}{snssai['sd']}": {"dnnInfos": [{"dnn": "internet"}]} for snssai in snssais}},
             "AmPolicyData": {"subscCats": ["5GCityVerse-onprem"]},
             "SmPolicyData": {"smPolicySnssaiData": {f"{snssai['sst']:02d}{snssai['sd']}": {"snssai": snssai, "smPolicyDnnData": {"internet": {"dnn": "internet"}}} for snssai in snssais}}}
-
-
-def managed_projection(body, template=None):
-    """Compare managed fields, ignoring server defaults without hiding drift.
-
-    The pinned SubsData Go field WebAuthenticationSubscription has JSON tag
-    AuthenticationSubscription. Its SQN is a web copy, NOT live AKA state.
-    """
-    if template is None:
-        result = deepcopy(body)
-        result.pop("_id", None)
-        result.get("AuthenticationSubscription", {}).pop("sequenceNumber", None)
-        return result
-
-    def project(value, expected, key=""):
-        if isinstance(expected, dict):
-            if not isinstance(value, dict):
-                return None
-            if key in {"subscribedSnssaiInfos", "smPolicySnssaiData", "dnnConfigurations", "smPolicyDnnData"} and set(value) != set(expected):
-                return None
-            return {name: project(value.get(name), child, name) for name, child in expected.items()
-                    if name != "sequenceNumber"}
-        if isinstance(expected, list):
-            if not isinstance(value, list) or len(value) != len(expected):
-                return None
-            if not expected:
-                return []
-            # Slice order and MongoDB document order are not identity.
-            order = lambda item: json.dumps(item.get("singleNssai", item) if isinstance(item, dict) else item, sort_keys=True)
-            left, right = sorted(value, key=order), sorted(expected, key=order)
-            return [project(item, schema) for item, schema in zip(left, right)]
-        return value if type(value) is type(expected) else None
-    return project(body, template)
 
 
 class WebConsole:
@@ -168,36 +141,17 @@ def provision(client, groups, *, subscriber_index=None, indices=None):
     code, listed = client.request("GET", "/api/subscriber")
     if code != 200 or not isinstance(listed, list) or any(not isinstance(item, dict) for item in listed):
         raise RuntimeError("Subscriber list API is unavailable or malformed")
-    existing_ids = [item.get("ueId") for item in listed]
-    if any(not isinstance(value, str) for value in existing_ids) or len(existing_ids) != len(set(existing_ids)):
-        raise RuntimeError("Subscriber list contains missing or duplicate identities")
-    existing = set(existing_ids)
+    existing = {item['ueId'] for item in listed}
     changed = 0
-    digests = []
     for index in indices:
-        expected = subscriber(index, groups)
-        path = f"/api/subscriber/{expected['ueId']}/20893"
-        if expected["ueId"] not in existing:
-            status, _ = client.request("POST", path + "/1", expected)
-            if not 200 <= status < 300:
-                raise RuntimeError("Subscriber write failed; provisioning stopped")
-            changed += 1
-        status, actual = client.request("GET", path)
-        if status != 200 or managed_projection(actual, expected) != managed_projection(expected, expected):
-            # Pinned WebConsole PUT/PATCH rebuild runtime AuthenticationSubscription
-            # from stale web SQN. Refuse rather than resetting live AKA state.
-            raise RuntimeError("Subscriber drift or incompatible read-back; refusing unsafe WebConsole overwrite")
-        digests.append(hashlib.sha256(json.dumps(managed_projection(actual, expected), sort_keys=True).encode()).hexdigest())
-    status, listed = client.request("GET", "/api/subscriber")
-    expected_ids = {f"imsi-{BASE_IMSI + index}" for index in indices}
-    if status != 200 or not isinstance(listed, list) or any(not isinstance(item, dict) for item in listed):
-        raise RuntimeError("Subscriber uniqueness verification unavailable")
-    ids = [item.get("ueId") for item in listed if item.get("ueId") in expected_ids]
-    if len(ids) != len(expected_ids) or set(ids) != expected_ids:
-        raise RuntimeError("Subscriber pool is missing identities or contains duplicates")
-    return {"verifiedCount": len(expected_ids), "changed": changed, "webCredentialsMatched": True,
-            "runtimeCredentialsVerified": False, "verificationSource": "free5gc-v4.2.2-webconsole",
-            "contentChecksum": hashlib.sha256("".join(digests).encode()).hexdigest()}
+        supi = f'imsi-{BASE_IMSI + index}'
+        if supi in existing:
+            continue
+        status, _ = client.request('POST', f'/api/subscriber/{supi}/20893/1', subscriber(index, groups))
+        if not 200 <= status < 300:
+            raise RuntimeError(f'Subscriber {supi} create returned HTTP {status}')
+        changed += 1
+    return {'requested': len(indices), 'changed': changed, 'existing': len(indices) - changed}
 
 
 def main():
@@ -208,21 +162,17 @@ def main():
                            help="Commission identity mapping (roster); provisions exactly its SUPIs")
     selection.add_argument("--subscriber-index", type=int, help="Provision only this zero-based installation pool index")
     selection.add_argument("--commissioned-environment", type=Path,
-        help="Provision the exact roster through the verified WebConsole Service for this native environment")
-    parser.add_argument("--wait-for-webconsole", metavar="SECONDS", type=int, default=0,
-                        help="Wait for the commissioned WebConsole endpoint during cold start")
+        help="Provision the exact roster through the WebConsole Service for this native environment")
     parser.add_argument("--apply", action="store_true", help="Explicitly provision the roster subscribers")
     args = parser.parse_args()
     if not args.apply:
         parser.error("--apply is required for subscriber database writes")
     if bool(args.commissioned_environment) == bool(args.credentials_file):
         parser.error("use --credentials-file for an explicit roster/index, or --commissioned-environment")
-    if args.wait_for_webconsole < 0 or (args.wait_for_webconsole and not args.commissioned_environment):
-        parser.error("--wait-for-webconsole requires a nonnegative timeout and a commissioned environment")
     try:
         if args.commissioned_environment:
             from backend.onprem.operations.provisioning.commissioned_subscribers import resolve
-            url, groups, indices = resolve(args.commissioned_environment, os.environ["KUBECONFIG"], args.wait_for_webconsole)
+            url, groups, indices = resolve(args.commissioned_environment, os.environ["KUBECONFIG"])
         else:
             url = None
             groups = credentials(args.credentials_file)
@@ -233,8 +183,8 @@ def main():
     try:
         result = provision(WebConsole.from_env(url=url), groups,
                            subscriber_index=args.subscriber_index, indices=indices)
-    except Exception:
-        raise SystemExit("Subscriber provisioning failed; no credentials emitted. Check API capability and mounted Secret.") from None
+    except RuntimeError as error:
+        raise SystemExit(str(error)) from None
     print(json.dumps(result))
 
 

@@ -1,24 +1,4 @@
-"""Native backend environment for ``scripts/setup.sh --start --native`` (stdlib only).
-
-The backend enables the native runtime, AI action providers and city
-infrastructure only when a fixed set of switches and operator files is present.
-Without them every native port answers a generic ``not_configured``. This module
-sets the fixed switches and checks each operator-supplied value up front, naming
-the exact missing item and how to produce it.
-
-Configuration owners (paths relative to backend/onprem):
-- runtime switches and drivers: orchestration/composition/census_controllers.py
-- commission, deployment and observation sources: runtime/sources/bootstrap_configuration.py
-- host admission and source staging: storage/core/host_admission.py and
-  operations/deployment/source_staging.py
-- intent settings and resource providers: intents/interfaces/configuration.py
-  and orchestration/composition/resource_providers.py
-- infrastructure policy: orchestration/city_bootstrap/city_infrastructure.py
-- policy journal checks: runtime/policy/safety.py
-- OpenAI model: agents/model/model_client.py
-
-Values are never printed; only variable names, paths' problems and fixes.
-"""
+"""Load the native launcher environment and validate its configuration files."""
 from __future__ import annotations
 
 import argparse
@@ -31,24 +11,16 @@ EXAMPLE = "infrastructure/onprem/examples/city-20ue"
 
 FIXED = {
     "CITYVERSE_ONPREM_RUNTIME": "kubeadm",
-    "CITYVERSE_ONPREM_EVIDENCE_MODE": "native",
     "CITYVERSE_ONPREM_UE_MUTATIONS_ENABLED": "true",
     "CITYVERSE_ONPREM_SCENARIO_ROUNDS_ENABLED": "true",
     "CITYVERSE_ONPREM_RAN_BACKEND": "free-ran-ue",
     "CITYVERSE_ONPREM_PROFILE": "wsl-kubeadm",
 }
 
-STAGED = "written by native_runtime --stage-sources; pass --native-environment <dir>/environment.json [note 1]"
-STAGED_NOTE = ("[note 1] python -m backend.onprem.operations.deployment.native_runtime --stage-sources "
-               "--current-city-inputs <city-inputs.json> --commission-template <commission-template.json> "
-               "--deployment-sources-template <deployment-sources.json> --chart-directory infrastructure/onprem "
-               "--output-directory <new dir>; city-inputs.json and commission-template.json come from "
-               f"`python {EXAMPLE}/generate.py materialize --context <ctx> --output <dir>`")
-
-# Keys that native_runtime --stage-sources writes into environment.json.
+STAGED = "written by commission_city into environment.json"
 STAGED_KEYS = ("CITYVERSE_BOOTSTRAP_COMMISSION_FILE", "CITYVERSE_DEPLOYMENT_SOURCES_FILE",
                "CITYVERSE_OBSERVATION_SOURCES_FILE", "CITYVERSE_CITY_INPUTS_FILE",
-               "CITYVERSE_HOST_ADMISSION_POLICY_FILE", "CITYVERSE_ONPREM_UE_STATE_FILE",
+               "CITYVERSE_ONPREM_UE_STATE_FILE",
                "CITYVERSE_LOCAL_STATE_FILE", "KUBECONFIG")
 
 
@@ -116,39 +88,15 @@ def _intent_configuration(value):
     if not isinstance(document, dict) or document.get("schema") != "cityverse.intent-configuration/v1":
         return "schema must be 'cityverse.intent-configuration/v1'"
     missing = []
-    qos = document.get("providers", {}).get("qos") if isinstance(document.get("providers"), dict) else None
-    if not isinstance(qos, dict) or not qos.get("origin"):
-        missing.append("providers.qos.origin (SMF QER controller; city infrastructure needs update_qos)")
-    if not isinstance(document.get("budgets"), dict) or not document["budgets"]:
-        missing.append("budgets (without it no planner is built)")
-    if not isinstance(document.get("targets"), list) or not document["targets"]:
-        missing.append("targets")
-    authority = document.get("authority")
-    for name in ("priority_policy_ids", "degradation_policy_ids", "resource_budget_ids"):
-        values = authority.get(name) if isinstance(authority, dict) else None
-        if not isinstance(values, list) or len(values) != 1:
-            missing.append(f"authority.{name} (exactly one id)")
     iteration = document.get("scenario_ai_iteration")
-    keys = {"revision", "decisionTimeoutSeconds", "observationTimeoutSeconds", "actionTimeoutSeconds",
-            "verificationTimeoutSeconds", "receiptValiditySeconds", "measurementProtocol", "allowedActions"}
-    if not isinstance(iteration, dict) or set(iteration) != keys:
-        missing.append("scenario_ai_iteration (exactly: " + ", ".join(sorted(keys)) + ")")
-    elif not set(iteration["allowedActions"] or ()) <= {"resize_nf", "update_qos", "scale_nf", "reattach_ue", "deploy_gnb", "add_upf", "assign_sessions"}:
-        missing.append("scenario_ai_iteration.allowedActions must be a subset of resize_nf, update_qos, scale_nf, reattach_ue, deploy_gnb, add_upf, assign_sessions")
+    if not isinstance(iteration, dict):
+        missing.append("scenario_ai_iteration")
+    else:
+        for field, default, upper in (("maxRounds", 5, 1000), ("intervalSeconds", 30, 86400)):
+            value = iteration.get(field, default)
+            if type(value) is not int or not 1 <= value <= upper:
+                missing.append(f"scenario_ai_iteration.{field} must be an integer from 1 to {upper}")
     return "missing " + "; ".join(missing) if missing else None
-
-
-def _policy_inventory(value):
-    document, problem = _json_file(value)
-    if problem:
-        return problem
-    journals = document.get("journals") if isinstance(document, dict) else None
-    if document.get("version") != 1 or not isinstance(journals, list) or not journals:
-        return "needs {\"version\": 1, \"journals\": [<absolute AF policy journal sqlite paths>]} (non-empty)"
-    bad = [j for j in journals if not isinstance(j, str) or not Path(j).is_absolute() or not Path(j).is_file()]
-    if bad:
-        return f"{len(bad)} journal path(s) are not existing absolute files"
-    return None
 
 
 def _nonempty(value):
@@ -168,15 +116,10 @@ REQUIRED = (
     ("CITYVERSE_OBSERVATION_SOURCES_FILE", _schema("schemaVersion", "cityverse.observation-sources/v2"), STAGED),
     ("CITYVERSE_CITY_INPUTS_FILE", _schema("schemaVersion", "cityverse.city-inputs/v1"),
      f"`python {EXAMPLE}/generate.py materialize --context <ctx> --output <dir>` writes <dir>/city-inputs.json"),
-    ("CITYVERSE_HOST_ADMISSION_POLICY_FILE", _absolute_file, STAGED),
-    ("CITYVERSE_ONPREM_UE_STATE_FILE", _writable_path, STAGED + " (journalPaths.runtime-generations)"),
+    ("CITYVERSE_ONPREM_UE_STATE_FILE", _writable_path, STAGED),
     ("CITYVERSE_LOCAL_STATE_FILE", _writable_path, STAGED),
     ("CITYVERSE_INTENT_CONFIG_FILE", _intent_configuration,
      f"copy {EXAMPLE}/operator/intent-configuration.example.json, fill origins/targets, set the absolute path"),
-    ("CITYVERSE_ONPREM_CITY_INFRASTRUCTURE_POLICY_FILE", _schema("schema_version", "cityverse.infrastructure-policy/v2"),
-     f"copy {EXAMPLE}/operator/city-infrastructure-policy.example.json, fill live cluster/namespace/target UIDs"),
-    ("CITYVERSE_ONPREM_POLICY_JOURNAL_INVENTORY", _policy_inventory,
-     f"copy {EXAMPLE}/operator/policy-journal-inventory.example.json, list the AF policy journal files"),
     ("OPENAI_API_KEY", _nonempty, "set OPENAI_API_KEY in the environment or --env-file"),
     ("OPENAI_MODEL", _openai_model, "set OPENAI_MODEL=gpt-5.5 (the launcher defaults it when unset)"),
 )
@@ -242,8 +185,6 @@ def read_staged(path):
 def format_problems(problems):
     lines = ["Native backend is not configured; fix the following before starting:"]
     lines += [f"  - {line}" for line in problems]
-    if any("[note 1]" in line for line in problems):
-        lines.append(STAGED_NOTE)
     return "\n".join(lines)
 
 
@@ -251,7 +192,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Check (dry-run) the native backend environment")
     parser.add_argument("--env-file", type=Path, help="dotenv file; values are read, never printed")
     parser.add_argument("--native-environment", type=Path,
-                        help="environment.json produced by native_runtime --stage-sources")
+                        help="environment.json produced by commission_city")
     parser.add_argument("--deep", action="store_true", help="also load the commission with the backend loader")
     args = parser.parse_args(argv)
     base = {}

@@ -111,7 +111,6 @@ spec:
             - {name: SMF_SESSION_QER_STATE_DIR, value: /var/lib/cityverse/smf-intent-state}
             {{- with $native.smf.managedQos }}
             - {name: CITYVERSE_MANAGED_QOS_SOCKET, value: /run/cityverse-qos/smf.sock}
-            - {name: CITYVERSE_MANAGED_QOS_LOCK, value: /run/cityverse-admission.lock}
             {{- end }}
             - {name: SMF_QER_ACTUATOR_SUPI_ONLY, value: "true"}
             - name: SMF_SESSION_QER_UPF_ORIGINS
@@ -128,7 +127,6 @@ spec:
             - {name: native-session-intent-state, mountPath: /var/lib/cityverse/smf-intent-state}
             {{- with $native.smf.managedQos }}
             - {name: managed-qos, mountPath: /run/cityverse-qos}
-            - {name: admission-lock, mountPath: /run/cityverse-admission.lock, readOnly: true}
             {{- end }}
             {{- end }}
       volumes:
@@ -141,8 +139,6 @@ spec:
         {{- with $native.smf.managedQos }}
         - name: managed-qos
           hostPath: {path: {{ .socketDirectory | quote }}, type: Directory}
-        - name: admission-lock
-          hostPath: {path: {{ .lockFile | quote }}, type: File}
         {{- end }}
         {{- end }}
 ---

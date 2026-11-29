@@ -1,5 +1,4 @@
 {
-  "managed_workload_interruption_seconds": 30,
   "schema": "cityverse.intent-configuration/v1",
   "providers": {
     "qos": {
@@ -18,7 +17,13 @@
       "ready_timeout_seconds": 120
     }
   },
-  "authority": {
+  "scenario_ai_iteration": {
+    "maxRounds": 5,
+    "intervalSeconds": 30,
+    "decisionTimeoutSeconds": 150,
+    "actionTimeoutSeconds": 180
+  },
+  "policy_catalog": {
     "allowed_metrics": [
       "ul_throughput",
       "rtt",
@@ -32,97 +37,6 @@
     ],
     "resource_budget_ids": [
       "city-budget"
-    ]
-  },
-  "budgets": {
-    "city-budget": {
-      "maximum_cost": 10,
-      "allowed_actions": [
-        "update_qos",
-        "scale_nf",
-        "reattach_ue"
-      ]
-    }
-  },
-  "targets": [
-    {
-      "target_id": "upf",
-      "action": "update_qos",
-      "preserves_guarantees": true,
-      "numeric_bounds": {
-        "rates_kbps.ul": [
-          100,
-          100000
-        ],
-        "rates_kbps.dl": [
-          100,
-          100000
-        ]
-      }
-    },
-    {
-      "target_id": "nrf",
-      "action": "scale_nf",
-      "preserves_guarantees": true,
-      "fixed_cost": 1,
-      "disruption_seconds": 0,
-      "numeric_bounds": {
-        "replicas": [
-          1,
-          3
-        ]
-      },
-      "fixed_parameters": {
-        "nf_type": "NRF"
-      }
-    },
-    {
-      "target_id": "udm",
-      "action": "scale_nf",
-      "preserves_guarantees": true,
-      "fixed_cost": 1,
-      "disruption_seconds": 0,
-      "numeric_bounds": {
-        "replicas": [
-          1,
-          3
-        ]
-      },
-      "fixed_parameters": {
-        "nf_type": "UDM"
-      }
-    },
-    {
-      "target_id": "imsi-208930100000001",
-      "action": "reattach_ue",
-      "preserves_guarantees": true,
-      "fixed_cost": 1,
-      "disruption_seconds": 30,
-      "fixed_parameters": {
-        "supi": "imsi-208930100000001",
-        "target_gnb_id": "gnb-2"
-      }
-    }
-  ],
-  "scenario_ai_iteration": {
-    "revision": "city-20ue-ai-v1",
-    "decisionTimeoutSeconds": 150,
-    "observationTimeoutSeconds": 600,
-    "actionTimeoutSeconds": 180,
-    "verificationTimeoutSeconds": 900,
-    "receiptValiditySeconds": 300,
-    "measurementProtocol": {
-      "minimum_window_seconds": 5,
-      "consecutive_windows": 7,
-      "minimum_evaluation_seconds": 30,
-      "warmup_seconds": 5,
-      "warmup_source_ref": "city-20ue-ai-v1",
-      "closing_native_budget_seconds": 600
-    },
-    "allowedActions": [
-      "update_qos",
-      "scale_nf",
-      "reattach_ue"
     ]
   }
 }

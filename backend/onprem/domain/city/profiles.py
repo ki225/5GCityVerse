@@ -252,17 +252,6 @@ class StartupPolicy(Value):
 # inventory and ONE demand's revalidation+send; every demand gets its own window instead of
 # sharing one. A scenario takes one opening inventory, one shared verification inventory per
 # dispatch round and at most MAX_STARTUP_REPLANS extra rounds for stale candidates.
-MAX_STARTUP_REPLANS = 1
-
-
-def startup_window_ms(policy: StartupPolicy) -> int:
-    return policy.attempt_timeout_ms
-
-
-def startup_budget_ms(policy: StartupPolicy, demand_count: int) -> int:
-    """Upper bound of the inventory and send windows of one startup; grows by one window per demand."""
-    inventories = 2 + MAX_STARTUP_REPLANS  # opening + verification + replan rounds
-    return (inventories + max(0, demand_count) * (1 + MAX_STARTUP_REPLANS)) * startup_window_ms(policy)
 
 
 class ProfileRecord(Value):
@@ -319,10 +308,6 @@ class ProfileCatalog:
                 return record, msgspec.json.decode(record.payload, type=TYPES[kind])
         raise LookupError("profile reference is not present in the supplied catalog")
 
-import re
-
-
-NATIVE_IMAGE_DIGEST = re.compile(r"(?:^|@)(sha256:[0-9a-f]{64})$")
 
 DIRECTIONAL_RECEIVER_INTERVAL_SECONDS = 5
 

@@ -12,21 +12,6 @@ class NetworkController:
 
     async def health(self, _request: Request) -> JSONResponse:
         runtime = await asyncio.to_thread(self.context.network_queries.runtime_status)
-        commission = getattr(self.context, 'bootstrap_commission', None)
-        if commission is not None:
-            report = await self.context.city_bootstrap.status()
-            complete = report.get('protocolEvidenceComplete') is True and report.get('evidenceScope') == 'full-bootstrap'
-            runtime['runtimeUe'] = runtime.get('ue')
-            runtime['ue'] = {
-                **(runtime['runtimeUe'] or {}),
-                'source': 'commissioned-city-bootstrap',
-                'requested': commission.count,
-                'registered': report.get('registeredUes') if complete else None,
-                'pduEstablished': report.get('pduSessionCount') if complete else None,
-                'status': report['state'],
-                'observedAt': report.get('observedAt'),
-                'reason': report.get('gateReason'),
-            }
         return JSONResponse({"ok": runtime.get("status") == "ready", **runtime})
 
     async def metrics(self, _request: Request) -> JSONResponse:
@@ -45,7 +30,7 @@ class NetworkController:
         self.context.event_publisher.connections[websocket] = session_id
         try:
             await websocket.send_json({"type": "runtime_status", "payload": await asyncio.to_thread(self.context.network_queries.runtime_status)})
-            await websocket.send_json({"type": "ue_status", "payload": self.context.ue_controller.status()})
+            await websocket.send_json({"type": "ue_status", "payload": self.context.network_queries.observed_status()})
             while True:
                 # API Gateway clients can send keepalive messages; accept and ignore them.
                 await websocket.receive_text()
@@ -53,8 +38,6 @@ class NetworkController:
             pass
         finally:
             self.context.event_publisher.connections.pop(websocket, None)
-
-import time
 
 
 from backend.onprem.api.network.daily_observation_projection import public_daily_observation
@@ -68,7 +51,7 @@ class ObservationController:
 
     async def daily_native_observation(self, _request: Request) -> JSONResponse:
         observation = await self.context.service.daily_native_observation()
-        return JSONResponse(public_daily_observation(observation, now=time.time()))
+        return JSONResponse(public_daily_observation(observation))
 
     async def daily_trend(self, _request: Request) -> JSONResponse:
         try:

@@ -241,7 +241,6 @@ from copy import deepcopy
 import hashlib
 
 
-
 def _error(code: str, path: str) -> None:
     raise CityDemandValidationError(code, path)
 
@@ -414,7 +413,7 @@ def _public_catalog(catalog: Any) -> None:
 
 def _validate_public_source(source: dict) -> None:
     _public_object(source, {
-        "owner", "cityDefinitionRef", "scenarioDemandRef", "cityDefinition",
+        "cityDefinitionRef", "scenarioDemandRef", "cityDefinition",
         "serviceDemands", "catalog", "continuityProfile", "operationProfile",
     }, "$")
     _public_city(source.get("cityDefinition"))
@@ -530,17 +529,17 @@ def _city_roster(city: Any, city_id: str) -> dict[str, set[str]]:
     return roster
 
 
-def resolve_city_intent(request: Any, *, principal: str, source: Any) -> dict[str, Any]:
+def resolve_city_intent(request: Any, *, source: Any) -> dict[str, Any]:
     """Resolve exact whole-city references without inference or external I/O.
 
-    Source keys: owner, cityDefinitionRef, scenarioDemandRef, cityDefinition,
+    Source keys: cityDefinitionRef, scenarioDemandRef, cityDefinition,
     serviceDemands, catalog; optional continuityProfile and operationProfile.
     Catalog contains version/digest and services indexed by serviceId, with slice,
     dnn, trafficProfiles, qualityProfiles. Missing approved definitions are kept
     as needs_definition; identity/authorization/mapping conflicts are rejected.
     """
     requested = parse_city_demand_request(request)
-    if not _text(principal) or type(source) is not dict or source.get("owner") != principal:
+    if type(source) is not dict:
         _error("source_not_authorized", "$")
     for key in ("cityDefinitionRef", "scenarioDemandRef"):
         if source.get(key) != requested[key]:
@@ -621,7 +620,7 @@ def resolve_city_intent(request: Any, *, principal: str, source: Any) -> dict[st
                 continuity, demand['continuityRequirement']) else None,
         })
     # A content identity is not an authorization token and never grants mutation.
-    identity = {"request": requested, "principal": principal, "source": source}
+    identity = {"request": requested, "source": source}
     try:
         encoded = json.dumps(identity, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
     except (TypeError, ValueError, UnicodeError, RecursionError):

@@ -1,17 +1,7 @@
 """traffic worker responsibilities."""
-from backend.onprem.domain.scenarios.batch_contracts import worker_manifest
 from backend.onprem.domain.scenarios.batch_contracts import SHARD_CLIENT_CHILD_TIMEOUT_SECONDS, SHARD_SERVER_CHILD_TIMEOUT_SECONDS
-import base64
-import re
-from backend.onprem.domain.intents.policy_errors import PolicyBlocked
-from backend.onprem.domain.scenarios.batch_contracts import COMMISSIONING_PROFILE
-from backend.onprem.domain.scenarios.batch_contracts import LEGACY_PROFILE
-from backend.onprem.domain.scenarios.batch_contracts import SHARD_DURATION_SECONDS
 from backend.onprem.domain.scenarios.batch_contracts import SHARD_LAUNCH_INTERVAL_MS
-from backend.onprem.domain.scenarios.batch_contracts import SHARD_PROFILE
 from backend.onprem.domain.scenarios.batch_contracts import SHARD_SERVER_READINESS_ATTEMPTS
-from backend.onprem.domain.scenarios.batch_contracts import _profile
-from backend.onprem.domain.scenarios.batch_contracts import _text
 
 WORKER_SCRIPT = r'''#!/usr/bin/env bash
 set -Eeuo pipefail
@@ -685,29 +675,3 @@ FREE_RAN_SHARD_WORKER_SCRIPT = _fixed_worker_variant((_PINNED_PORT_GUARD, _SHARD
     (_PINNED_AUDIT_FILES, _SHARD_AUDIT_FILES),
     (_CLIENT_LAUNCH_POINT, _SHARD_CLIENT_LAUNCH),
     (_CHILD_TIMEOUT, _SHARD_CHILD_TIMEOUT))
-
-
-def worker_command(role, token, jobs=(), *, epoch=0, profile=LEGACY_PROFILE):
-    """Only fixed shell code plus validated argv; never eval/interpolate inputs."""
-    v2=_profile(profile)
-    if v2:
-        from backend.onprem.domain.evidence.batch import validate_jobs
-        validate_jobs(jobs,partial=True)
-    elif any(j.duration != (SHARD_DURATION_SECONDS if profile == SHARD_PROFILE else 5) for j in jobs):
-        raise PolicyBlocked('Worker duration does not match profile')
-    _text(token, r'[a-f0-9]{32}', 'worker token')
-    if role not in ('server', 'client', 'ready', 'client_ready', 'release', 'cancel', 'status') or type(epoch) is not int or epoch < 0:
-        raise PolicyBlocked('Invalid worker mode or schedule')
-    if role=='status' and (profile not in (COMMISSIONING_PROFILE, SHARD_PROFILE) or not jobs or epoch!=0):
-        raise PolicyBlocked('Readonly status requires an exact retained-audit manifest')
-    if role in ('server', 'client', 'client_ready', 'release') and (not jobs or len(jobs) > 100):
-        raise PolicyBlocked('Empty or oversized worker group')
-    families = {('free-ran-ue' if re.fullmatch(r'ueTun[0-9]+', j.tun) else 'ueransim') for j in jobs}
-    if len(families) > 1:
-        raise PolicyBlocked('Mixed RAN TUN families cannot share a worker group')
-    script = ((FREE_RAN_SHARD_WORKER_SCRIPT if families == {'free-ran-ue'} else SHARD_WORKER_SCRIPT)
-              if profile == SHARD_PROFILE else
-              (FREE_RAN_WORKER_SCRIPT if families == {'free-ran-ue'} else WORKER_SCRIPT))
-    manifest = worker_manifest(jobs, profile=profile)
-    return ['bash', '-c', script, 'cityverse-batch', role, token, str(epoch),
-            base64.b64encode(manifest.encode()).decode()]

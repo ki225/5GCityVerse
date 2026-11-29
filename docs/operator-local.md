@@ -1,5 +1,8 @@
 # Local operational command port
 
+> 歷史操作紀錄（P3 以前）。現行安裝、操作與清除方式見 [on-prem 執行文件](../backend/onprem/README.md)。
+
+
 The optional Linux Unix socket reuses the live `IntentService`, capacity checks,
 native adapters and durable operation ownership. It has no approval file, login
 token, peer-UID authentication or manually maintained hash allowlist.

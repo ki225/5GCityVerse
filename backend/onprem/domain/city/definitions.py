@@ -154,26 +154,10 @@ class Resources(Value):
     def fits(self, cap: "Resources") -> bool:
         return self.cpu_millicores <= cap.cpu_millicores and self.memory_bytes <= cap.memory_bytes
 
-class CityModelError(Value):
-    code: str
-    reason: str
-
-
-class DefinitionDiff(Value):
-    before_revision: str
-    after_revision: str
-    changed_paths: tuple[str, ...]
-    requires_explicit_execution: bool
-
-class SessionKey(Value):
-    ue_id: str
-    pdu_session_id: int
-    generation: str
 
 from copy import deepcopy
 import math
 import re
-
 
 
 def bounds(coordinates):
@@ -200,8 +184,6 @@ def position(value, coordinates):
             or not b['yMin'] <= value['y'] <= b['yMax']):
         raise ValueError('Position must lie within the configured metre bounds')
     return deepcopy(value)
-
-
 
 
 def parse_topology_revision(value):

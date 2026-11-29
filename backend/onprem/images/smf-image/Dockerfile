@@ -37,10 +37,14 @@ RUN sed -i 's/\r$//' /tmp/path-cache-concurrency.patch \
     && go test -mod=mod -p 1 ./internal/context ./internal/pfcp/message ./internal/sbi/... -count=1 \
     && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/smf ./cmd/main.go
 
+COPY managed/context/*.go /src/internal/context/
+COPY managed/processor/*.go /src/internal/sbi/processor/
 COPY managed/*.go /src/internal/sbi/
 COPY patches/managed-qos.patch /tmp/managed-qos.patch
-RUN sed -i 's/\r$//' /tmp/managed-qos.patch \
+COPY patches/direct-session-selection.patch /tmp/direct-session-selection.patch
+RUN sed -i 's/\r$//' /tmp/direct-session-selection.patch /tmp/managed-qos.patch \
     && git apply /tmp/managed-qos.patch \
+    && git apply /tmp/direct-session-selection.patch \
     && go test -mod=mod -p 1 ./internal/sbi/... -count=1 \
     && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/smf ./cmd/main.go
 

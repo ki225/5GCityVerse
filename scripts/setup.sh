@@ -9,8 +9,7 @@
 #
 # Standalone operations: ./scripts/setup.sh [--onprem] --check|--start [options]
 # Use --yes for unattended commissioning. The server brings up core and RAN,
-# then returns the UE selection for batched registration. Each batch has a
-# stable idempotency key and the final readiness checks cover the entire city.
+# then registers the complete resident roster in one request.
 set -euo pipefail
 umask 077
 
@@ -29,7 +28,7 @@ case ${1:-} in
 esac
 
 NODE_BIN='' GNB_DIR='' TM_ARCHIVE='' WEB_CREDS='' SMF_ARCHIVE='' ASSUME_YES=0
-KUBECONFIG_PATH=/etc/kubernetes/admin.conf PY='' TIMEOUT_MIN=240 INTERVAL=60 STALL_LIMIT=20
+KUBECONFIG_PATH=/etc/kubernetes/admin.conf PY='' TIMEOUT_MIN=240 INTERVAL=1
 FRONTEND_PORT=5173 BACKEND_PORT=8000
 while [[ $# -gt 0 ]]; do
   case $1 in
@@ -42,7 +41,6 @@ while [[ $# -gt 0 ]]; do
     --kubeconfig) KUBECONFIG_PATH=$2; shift 2;;
     --timeout-minutes) TIMEOUT_MIN=$2; shift 2;;      # bootstrap + subscriber wall-clock limit
     --retry-interval) INTERVAL=$2; shift 2;;          # seconds between status polls
-    --stall-limit) STALL_LIMIT=$2; shift 2;;          # retries without any progress before giving up
     --yes) ASSUME_YES=1; shift;;
     -h|--help) usage 0;;
     *) echo "Unknown option: $1" >&2; usage;;
@@ -139,148 +137,61 @@ env -u CITYVERSE_CITY_INPUTS_FILE ONPREM_PYTHON="$PY" PATH="$NODE_BIN:$VENV_BIN:
 # ---------------------------------------------------------------- bootstrap + subscribers
 stage bootstrap
 deadline=$(( $(date +%s) + TIMEOUT_MIN*60 ))
-post_pid='' subs_pid='' posts=0 stall=0 last_progress='' ready_reads=0 blocked_reads=0 BLOCKED_LIMIT=30
-post_start() {
-  local remaining=$((deadline-$(date +%s)))
-  ((remaining > 0)) || die "bootstrap deadline reached"
-  posts=$((posts+1)); log "bootstrap: request continuation #$posts"
-  curl -sS -X POST -H 'X-CityVerse-Registration-Mode: batch' --max-time "$remaining" -o "$WORK/bootstrap-post-$posts.json" -w '%{http_code}\n' \
-    "$API/api/city/start-bootstrap" >>"$LOG" 2>&1 &
-  post_pid=$!
+status_file="$WORK/bootstrap-status.json"
+post_bootstrap() {
+  local reply=$1
+  shift
+  curl --fail-with-body -sS --max-time 20 -o "$reply" -X POST "$@" "$API/api/city/start-bootstrap" ||
+    die "bootstrap POST failed (see $reply)"
 }
-register_batches() {
-  local handoff=$1 payload key code remaining receipt
-  local -a payloads
-  local batches
-  batches=$(python3 -c '
-import json, sys
-ids = json.load(sys.stdin)["batchUeIds"]
-if not isinstance(ids, list) or not ids or not all(isinstance(i, str) and i for i in ids) or len(set(ids)) != len(ids):
-    sys.exit("Invalid registration handoff")
-for offset in range(0, len(ids), 4):
-    print(json.dumps({"ueIds": sorted(ids)[offset:offset+4]}, separators=(",", ":")))
-' <<<"$handoff") || die "invalid batch handoff"
-  mapfile -t payloads <<<"$batches"
-  for payload in "${payloads[@]}"; do
-    key=$(printf '%s' "$payload" | sha256sum | cut -d' ' -f1)
-    receipt="$WORK/registration-$key.json"
-    log "registration: submitting $payload"
-    while :; do
-      remaining=$((deadline-$(date +%s)))
-      ((remaining > 0)) || die "registration deadline reached (receipt $receipt)"
-      code=$(curl -sS --max-time "$((remaining < 90 ? remaining : 90))" -o "$receipt" -w '%{http_code}' \
-        -H 'Content-Type: application/json' -H "Idempotency-Key: $key" \
-        --data-binary "$payload" "$API/api/city/start-bootstrap") || code=000
-      case $code in
-        200)
-          python3 -c '
-import json, sys
-with open(sys.argv[1]) as f:
-    r = json.load(f)
-ids = json.loads(sys.argv[2])["ueIds"]
-rows = r["perUe"]
-sys.exit(0 if r["complete"] is True and sorted(i["ueId"] for i in rows) == ids
-         and all(i["state"] == "registered" for i in rows) else 1)
-' "$receipt" "$payload" || die "invalid completed registration receipt: $receipt"
-          log "registration: verified $payload"
-          break ;;
-        503) sleep 5 ;; # Backend evidence Retry-After (seconds).
-        202|000|502|504) sleep 2 ;; # Same key resumes durable readback after a lost reply.
-        *) die "registration returned HTTP $code (see $receipt)" ;;
-      esac
-    done
-  done
-}
-subs_start() {
-  log "subscribers: provisioning (waits for WebConsole)"
-  env KUBECONFIG="$KUBECONFIG" CITYVERSE_ONPREM_WEBCONSOLE_CREDENTIALS_FILE="$WEB_CREDS" \
-    "$PY" -m backend.onprem.operations.provisioning.subscribers \
-    --commissioned-environment "$STATE/environment.json" --wait-for-webconsole 5400 --apply \
-    >"$WORK/subscribers.out" 2>&1 &
-  subs_pid=$!
-}
-post_start
-subs_start
-subs_rc=
-batch_handoff=''
-while :; do
-  if [[ -n $post_pid || -n $batch_handoff ]]; then
-    sleep 2  # Checking a local child does not trigger a native census.
-  else
-    sleep "$INTERVAL"
-  fi
-  [[ $(date +%s) -lt $deadline ]] || die "bootstrap did not reach ready within $TIMEOUT_MIN minutes"
-  if [[ -n $subs_pid && -z $subs_rc ]] && ! kill -0 "$subs_pid" 2>/dev/null; then
-    wait "$subs_pid" && subs_rc=0 || subs_rc=$?
-    log "subscribers: exit=$subs_rc $(tail -c 400 "$WORK/subscribers.out" | tr '\n' ' ')"
-    [[ $subs_rc -eq 0 ]] || die "subscriber provisioning failed (see $WORK/subscribers.out)"
-  fi
-  if [[ -n $post_pid ]]; then
-    kill -0 "$post_pid" 2>/dev/null && continue
-    if wait "$post_pid"; then
-      post_result=$(cat "$WORK/bootstrap-post-$posts.json")
-      reason=$(json "d.get('scheduleReason', '')" <<<"$post_result") || die "invalid bootstrap response"
-      post_pid=''
-      case $reason in
-        registration-batch-ready)
-          log "bootstrap: infrastructure ready; server handed off UE registration"
-          batch_handoff=$post_result ;;
-        explicit-retry-required|unsettled-dispatch|failed-or-unknown-evidence|readback-timeout)
-          die "bootstrap paused: $reason (see $WORK/bootstrap-post-$posts.json)" ;;
-      esac
+wait_status() {
+  local phase=$1 state
+  while (( $(date +%s) < deadline )); do
+    if curl -fsS --max-time 10 -o "$status_file" "$API/api/city/bootstrap-status"; then
+      state=$(json "d['state']" <"$status_file") || die "invalid bootstrap status"
+      [[ $state != failed && $state != blocked ]] || die "bootstrap $state: $(json "d['message']" <"$status_file") (see $status_file)"
+      if [[ $phase == webconsole ]]; then
+        [[ $(json "d['webConsoleReady']" <"$status_file") != True ]] || return 0
+      elif [[ $phase == infrastructure ]]; then
+        [[ $(json "d['infrastructureReady']" <"$status_file") != True ]] || return 0
+      elif [[ $state == ready ]]; then
+        return 0
+      fi
     fi
-    post_pid=''
-  fi
-  if [[ -n ${batch_handoff:-} ]]; then
-    [[ $subs_rc == 0 ]] || continue
-    register_batches "$batch_handoff"
-    batch_handoff=''
-    post_start  # Finalize adoption with a fresh full-city observation.
-    continue
-  fi
-  status=$(curl -fsS --max-time 180 "$API/api/city/bootstrap-status" || true)
-  [[ -n $status ]] || { ready_reads=0; log "bootstrap: status unavailable"; continue; }
-  read -r state retry reg exp ready_t total_t gate < <(json \
-    "' '.join(str(x) for x in (d.get('state'), d.get('retryable'), d.get('registeredUes'), d.get('expectedUes'),
-     sum(t.get('state')=='ready' for t in d.get('targets') or []), len(d.get('targets') or []), d.get('gateReason')))" \
-    <<<"$status") || { ready_reads=0; log "bootstrap: unreadable status: ${status:0:200}"; continue; }
-  log "bootstrap: state=$state targets=$ready_t/$total_t ues=$reg/$exp gate=$gate retryable=$retry"
-  case $(json "d.get('scheduleReason', '')" <<<"$status") in
-    explicit-retry-required|unsettled-dispatch|failed-or-unknown-evidence|readback-timeout)
-      die "server paused bootstrap: $(json "d.get('scheduleReason')" <<<"$status")" ;;
-  esac
-  # Readiness must hold on two consecutive reads: a status read can flap to "blocked" while
-  # the native evidence fence is unstable (pods still changing), then recover on its own.
-  if [[ $state == ready && $exp =~ ^[1-9][0-9]*$ && $reg == "$exp" && $subs_rc == 0 ]]; then
-    ready_reads=$((ready_reads+1)); [[ $ready_reads -lt 2 ]] || break
-    continue
-  fi
-  ready_reads=0
-  if [[ $state == blocked && $gate == bootstrap-prerequisite-missing ]]; then
-    # Observation evidence unavailable. No mutation happened; wait for a stable read.
-    blocked_reads=$((blocked_reads+1))
-    [[ $blocked_reads -le $BLOCKED_LIMIT ]] || die "status stayed blocked for $BLOCKED_LIMIT reads: $(json "d.get('message')" <<<"$status")"
-    continue
-  fi
-  blocked_reads=0
-  [[ $state == starting ]] && continue                                         # server-side operation in progress
-  progress="$ready_t/$reg"
-  if [[ $progress == "$last_progress" ]]; then stall=$((stall+1)); else stall=0; last_progress=$progress; fi
-  [[ $stall -lt $STALL_LIMIT ]] || die "no bootstrap progress after $STALL_LIMIT continuations (state=$state gate=$gate)"
-  if [[ $retry == True && $state =~ ^(absent|pending|partial|unknown)$ ]]; then
-    post_start
-  elif [[ $state == ready ]]; then
-    continue   # network ready; waiting for subscriber provisioning to finish
-  else
-    die "bootstrap stopped and the server does not offer continuation (state=$state gate=$gate): $(json "d.get('message')" <<<"$status")"
-  fi
-done
+    sleep "$INTERVAL"
+  done
+  die "$phase timed out (see $status_file)"
+}
+
+post_bootstrap "$WORK/bootstrap-post.json"
+wait_status webconsole
+env KUBECONFIG="$KUBECONFIG" CITYVERSE_ONPREM_WEBCONSOLE_CREDENTIALS_FILE="$WEB_CREDS" \
+  "$PY" -m backend.onprem.operations.provisioning.subscribers \
+  --commissioned-environment "$STATE/environment.json" --apply \
+  >"$WORK/subscribers.out" 2>&1 &
+subs_pid=$!
+trap 'if [[ -n ${subs_pid:-} ]]; then kill "$subs_pid" 2>/dev/null || true; wait "$subs_pid" 2>/dev/null || true; fi' EXIT
+wait_status infrastructure
+wait "$subs_pid" || die "subscriber provisioning failed (see $WORK/subscribers.out)"
+subs_pid=''
+log "infrastructure and subscribers ready"
+stage registration
+payload=$(python3 -c '
+import json, sys
+rows = json.load(sys.stdin)["perUe"]
+ids = [r["ueId"] for r in rows]
+if len(set(ids)) != 20 or len(ids) != 20:
+    sys.exit("Expected the 20-UE reference roster")
+print(json.dumps({"ueIds": ids}))
+' <"$status_file") || die "invalid UE roster"
+post_bootstrap "$WORK/registration-post.json" -H 'Content-Type: application/json' --data-binary "$payload"
+wait_status registration
 
 # ---------------------------------------------------------------- done
 stage finish
 chown -R "$OWNER" "$WORK"
 total=$(( $(date +%s) - T0 ))
-log "READY: 20-UE city registered in $((total/60))m$((total%60))s ($posts bootstrap requests)"
+log "READY: 20-UE city registered in $((total/60))m$((total%60))s"
 log "Frontend: http://127.0.0.1:$FRONTEND_PORT   Backend: $API"
 log "Run variables: source $WORK/run.env   Stage timings: grep STAGE- $LOG"
 log "Stop and remove: sudo bash scripts/destroy.sh --state-dir $STATE"

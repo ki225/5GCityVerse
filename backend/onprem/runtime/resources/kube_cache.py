@@ -1,0 +1,196 @@
+"""Shared list/watch view of one deployment namespace and its cluster nodes."""
+import asyncio
+import json
+import logging
+from contextlib import aclosing, asynccontextmanager
+from urllib.parse import quote, urlencode
+
+LOG = logging.getLogger(__name__)
+RESOURCES = {
+    'Pod': ('api/v1', 'pods'), 'Service': ('api/v1', 'services'),
+    'Endpoints': ('api/v1', 'endpoints'), 'Node': ('api/v1', 'nodes'),
+    'Deployment': ('apis/apps/v1', 'deployments'),
+    'ReplicaSet': ('apis/apps/v1', 'replicasets'),
+    'StatefulSet': ('apis/apps/v1', 'statefulsets'),
+}
+
+
+class KubectlError(RuntimeError):
+    pass
+
+
+class ResourceExpired(KubectlError):
+    pass
+
+
+class Kubectl:
+    def __init__(self, context, namespace):
+        self.namespace = namespace
+        self.argv = ('kubectl', '--context', context, '--namespace', namespace)
+
+    @asynccontextmanager
+    async def process(self, *args, stdin=None):
+        proc = await asyncio.create_subprocess_exec(
+            *self.argv, *args, stdin=stdin, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE, limit=8 * 1024 * 1024)
+        try:
+            yield proc
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.communicate()
+
+    @staticmethod
+    def check(proc, stderr):
+        if proc.returncode:
+            message = stderr.decode(errors='replace').strip()
+            if any(word in message.lower() for word in ('(expired)', 'resourceexpired', 'too old resource version', '(gone)', '410 gone')):
+                raise ResourceExpired('Kubernetes resourceVersion expired')
+            raise KubectlError(message[:400] or f'kubectl exited with status {proc.returncode}')
+
+    async def run(self, *args, document=None, timeout=20):
+        data = json.dumps(document).encode() if document is not None else None
+        async with self.process(*args, stdin=asyncio.subprocess.PIPE if data else None) as proc:
+            try:
+                stdout, stderr = await asyncio.wait_for(proc.communicate(data), timeout)
+            except TimeoutError:
+                raise KubectlError(f'kubectl {args[0]} timed out after {timeout:g}s') from None
+            if proc.returncode and document is not None and 'kind' in document:
+                # Kubernetes validation errors can quote the submitted Secret or container environment.
+                kind, name = document['kind'], document['metadata']['name']
+                reason = stderr.decode(errors='replace')
+                code = next((r for r in ('AlreadyExists', 'Forbidden', 'Unauthorized', 'Invalid', 'NotFound',
+                                        'BadRequest', 'Conflict', 'Timeout') if r in reason), 'create failed')
+                raise KubectlError(f'{kind}/{name}: {code}')
+            self.check(proc, stderr)
+            return stdout.decode()
+
+    async def watch(self, url):
+        async with self.process('get', '--raw', url, '--request-timeout=75s') as proc:
+            stderr = asyncio.create_task(proc.stderr.read())
+            try:
+                async for line in proc.stdout:
+                    yield json.loads(line)
+                await proc.wait()
+                self.check(proc, await stderr)
+            finally:
+                stderr.cancel()
+                await asyncio.gather(stderr, return_exceptions=True)
+
+
+class KubeCache:
+    def __init__(self, client):
+        self.client = client
+        self.namespace = client.namespace
+        self._objects = {}
+        self._tasks = []
+        self._changed = asyncio.Event()
+        self.version = 0
+        self.errors = {}
+        self.synced = set()
+
+    def _notify(self):
+        self.version += 1
+        self._changed.set()
+        self._changed = asyncio.Event()
+
+    def list(self, kind, selector=None, *, namespace=None):
+        namespace = ('' if kind == 'Node' else self.namespace) if namespace is None else namespace
+        return [obj for (k, ns, _, _), obj in self._objects.copy().items() if (k, ns) == (kind, namespace)
+                and all(obj['metadata'].get('labels', {}).get(key) == value
+                        for key, value in (selector or {}).items())]
+
+    def get(self, kind, name, *, namespace=None, uid=None):
+        ns = namespace if namespace is not None else ('' if kind == 'Node' else self.namespace)
+        if uid is not None:
+            return self._objects.get((kind, ns, name, uid))
+        return next((obj for (k, n, key, _), obj in self._objects.copy().items()
+                     if (k, n, key) == (kind, ns, name)), None)
+
+    async def wait_for(self, predicate, timeout):
+        async def wait():
+            while True:
+                changed = self._changed
+                result = predicate(self)
+                if result:
+                    return result
+                await changed.wait()
+        return await asyncio.wait_for(wait(), timeout)
+
+    def _key(self, kind, obj):
+        meta = obj['metadata']
+        return kind, meta.get('namespace', ''), meta['name'], meta['uid']
+
+    def _event(self, kind, event):
+        obj = event['object']
+        action = event['type']
+        if action == 'ERROR':
+            if obj.get('code') == 410 or obj.get('reason') in ('Expired', 'Gone'):
+                raise ResourceExpired('Kubernetes resourceVersion expired')
+            raise KubectlError(obj.get('message', 'Kubernetes watch failed'))
+        rv = obj['metadata']['resourceVersion']
+        if action == 'BOOKMARK':
+            return rv
+        key = self._key(kind, obj)
+        if action == 'DELETED':
+            self._objects.pop(key, None)
+        elif action in ('ADDED', 'MODIFIED'):
+            for old in tuple(self._objects):
+                if old[:3] == key[:3] and old != key:
+                    del self._objects[old]
+            self._objects[key] = obj
+        else:
+            raise ValueError(f'Unknown Kubernetes watch event {action}')
+        self._notify()
+        return rv
+
+    async def _follow(self, kind):
+        group, plural = RESOURCES[kind]
+        scope = '' if kind == 'Node' else '/namespaces/' + quote(self.namespace, safe='')
+        route = f'/{group}{scope}/{plural}'
+        rv, delay = None, 0.25
+        while True:
+            try:
+                if rv is None:
+                    listing = json.loads(await self.client.run('get', '--raw', route))
+                    fresh = {self._key(kind, obj): obj for obj in listing['items']}
+                    rv = listing['metadata']['resourceVersion']
+                    self._objects = {k: v for k, v in self._objects.items() if k[0] != kind}
+                    self._objects.update(fresh)
+                    self.synced.add(kind)
+                    self.errors.pop(kind, None)
+                    self._notify()
+                query = urlencode(dict(watch='true', resourceVersion=rv,
+                                       allowWatchBookmarks='true', timeoutSeconds=60))
+                async with aclosing(self.client.watch(route + '?' + query)) as stream:
+                    async for event in stream:
+                        rv = self._event(kind, event)
+                        self.errors.pop(kind, None)
+                        delay = 0.25
+            except ResourceExpired:
+                self.synced.discard(kind)
+                rv = None
+                self._objects = {key: obj for key, obj in self._objects.items() if key[0] != kind}
+                self._notify()
+            except (OSError, RuntimeError, ValueError, KeyError) as error:
+                self.errors[kind] = str(error)
+                LOG.warning('Kubernetes %s watch reconnecting: %s', kind, error)
+            await asyncio.sleep(delay)
+            delay = min(8, delay * 2)
+
+    def start(self):
+        if not self._tasks:
+            self._tasks = [asyncio.create_task(self._follow(kind)) for kind in RESOURCES]
+
+    async def close(self):
+        for task in self._tasks:
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks.clear()
+        self.synced.clear()
+        self._objects.clear()
+        self.errors.clear()
+        self._notify()

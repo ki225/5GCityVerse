@@ -1344,6 +1344,13 @@ func (m *manager) shutdown() {
 }
 
 func main() {
+	if len(os.Args) == 6 && os.Args[1] == "--round-probe" {
+		if err := roundProbe(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) == 3 && (os.Args[1] == "--application-echo" || os.Args[1] == "--application-echo-check") {
 		if err := applicationEchoMain(os.Args[1], os.Args[2]); err != nil {
 			fmt.Fprintln(os.Stderr, "application echo unavailable")

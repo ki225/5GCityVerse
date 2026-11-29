@@ -1,39 +1,18 @@
 package sbi
 
 import (
+	"encoding/json"
 	"net"
-	"os"
 	"path/filepath"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/free5gc/smf/internal/sbi/processor"
 )
 
-func TestManagedQosRetainsOnlyCommissionedLock(t *testing.T) {
-	for _, foreign := range []bool{false, true} {
+func TestManagedQosDirectRequest(t *testing.T) {
+	for _, phase := range []string{"direct", "apply"} {
 		dir := t.TempDir()
-		lock := filepath.Join(dir, "host.lock")
-		probe, err := os.CreateTemp(dir, "probe")
-		if err != nil {
-			t.Fatal(err)
-		}
-		probe.Close()
-		if err := os.WriteFile(lock, []byte{1}, 0600); err != nil {
-			t.Fatal(err)
-		}
-		transfer := lock
-		if foreign {
-			transfer = probe.Name()
-		}
-		file, err := os.OpenFile(transfer, os.O_RDWR, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX); err != nil {
-			t.Fatal(err)
-		}
 		addr := &net.UnixAddr{Name: filepath.Join(dir, "s"), Net: "unixpacket"}
 		listener, err := net.ListenUnix("unixpacket", addr)
 		if err != nil {
@@ -47,29 +26,25 @@ func TestManagedQosRetainsOnlyCommissionedLock(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := client.WriteMsgUnix([]byte(`{"phase":"apply"}`), syscall.UnixRights(int(file.Fd())), nil); err != nil {
+		body, err := json.Marshal(map[string]string{"phase": phase})
+		if err != nil {
 			t.Fatal(err)
 		}
-		file.Close()
+		if _, err := client.Write(body); err != nil {
+			t.Fatal(err)
+		}
 		called := false
-		serveManagedQos(server, lock, func(request processor.SessionQerRequest) (processor.SessionQerView, error) {
+		serveManagedQos(server, func(request processor.SessionQerRequest) (map[string]interface{}, error) {
 			called = true
-			other, err := os.Open(lock)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer other.Close()
-			if syscall.Flock(int(other.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != syscall.EWOULDBLOCK {
-				t.Fatal("shared lock lost during PFCP")
-			}
-			return processor.SessionQerView{}, nil
+			return map[string]interface{}{"applied": true}, nil
 		})
 		client.SetReadDeadline(time.Now().Add(time.Second))
-		_, err = client.Read(make([]byte, 128))
+		var reply struct{ Applied bool }
+		err = json.NewDecoder(client).Decode(&reply)
 		client.Close()
 		listener.Close()
-		if called == foreign || (err == nil) == foreign {
-			t.Fatal("wrong lock admission", foreign, err)
+		if called != (phase == "direct") || reply.Applied != called || (err == nil) != called {
+			t.Fatal("unexpected response", phase, reply, err)
 		}
 	}
 }

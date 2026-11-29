@@ -9,7 +9,7 @@ import tempfile
 
 import yaml
 
-from backend.onprem.domain.intents.bootstrap_continuation import require
+from backend.onprem.core.config_files import require
 
 
 def read_json(path):
@@ -123,7 +123,7 @@ def configure(state, plan, apply):
     if apply and not known:
         current = json.loads(output('ip','-j','link','show','dev',parent))
         require(len(current) == 1 and current[0]['ifindex'] == recorded['ifindex'],
-                'N6 parent changed during the address census')
+                'N6 parent changed during address setup')
         subprocess.run(['ip','addr','add',anchor+'/32','dev',parent,'scope','host','noprefixroute'], check=True)
     if apply or known:
         output('ip','-4','route','get',gateway,'from',upf,'iif',parent)
@@ -159,8 +159,6 @@ def main():
         env = read_json(state/'environment.json')
         root = read_json(env['CITYVERSE_DEPLOYMENT_SOURCES_FILE'])
         pre = read_json(root['deploymentPlan']['path'])
-        require(root['commissionDigest'] == pre['commissionDigest'] == owner['commission'],
-                'Deployment commission changed')
         manifests = Path(pre['renderedManifest']['path']).resolve(strict=True)
         require(manifests.is_relative_to(state), 'Expected the installed deployment render')
         plan = n6_plan(list(yaml.safe_load_all(manifests.read_bytes())))

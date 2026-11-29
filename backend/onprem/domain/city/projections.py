@@ -1,12 +1,6 @@
 """Read the pinned compiler authority and project declared infrastructure."""
 from copy import deepcopy
 
-from backend.onprem.core.config_files import compiled_values
-
-
-def project_infra(supplied=None):
-    return infra_from_compiled(compiled_values(supplied))
-
 
 def infra_from_compiled(values):
     city, contract = values['city'], values['compiledCity']
@@ -67,7 +61,3 @@ def city_projection(values):
         runtimeProfile=deepcopy(contract['runtimeProfile']), bootstrap=deepcopy(values['bootstrap']),
         effectState='declared', nativeBootstrapExecuted=False)
     return city
-
-
-def city_values():
-    return city_projection(compiled_values())

@@ -52,7 +52,6 @@ def routes(*, network, topology, observations, city_infra, city_observability, p
         Route('/api/intents/capabilities', intents.capabilities, methods=['GET']),
     ]
 
-from backend.onprem.core.errors import AttachmentConflict
 from backend.onprem.domain.intents.contracts import AttachmentDefinitionError
 from backend.onprem.api.common.http_boundary import attachment_definition_error_handler
 import os
@@ -88,9 +87,8 @@ def create_app(*, settings=None, context=None):
     observations = ObservationController(context)
     from backend.onprem.api.scenarios.query_scenarios import ScenarioQueries
     from backend.onprem.api.network.query_network import NetworkQueries
-    context.network_queries = NetworkQueries(context.ue_controller, context.service.state,
-        context.service.ai_runtime_status, context.service.daily_native_observation)
-    scenario_queries = ScenarioQueries(scenario_query_ports(context), context.scenario_service.control)
+    context.network_queries = NetworkQueries(context)
+    scenario_queries = ScenarioQueries(context)
     scenarios = ScenarioController(context, service=context.scenario_service, queries=scenario_queries)
     from backend.onprem.api.city.city import ResidentPopulationController
     population = ResidentPopulationController(context, service=context.population_service)
@@ -108,7 +106,7 @@ def create_app(*, settings=None, context=None):
         network=network, topology=topology, observations=observations, city_infra=city_infra,
         city_observability=city_observability, population=population, bootstrap=ues, drafts=city_demands,
         scenarios=scenarios, intents=intents),
-        exception_handlers={**domain_error_handlers(), AttachmentConflict: attachment_conflict_handler,
+        exception_handlers={**domain_error_handlers(),
             AttachmentDefinitionError: attachment_definition_error_handler,
             ApplicationError: application_error_handler})
     app.state.context = context
@@ -123,19 +121,3 @@ def create_app(*, settings=None, context=None):
         from backend.onprem.api.common.http_boundary import RequestTimingMiddleware
         app.add_middleware(RequestTimingMiddleware, path=timing_path)
     return app
-
-
-def scenario_query_ports(context):
-    from backend.onprem.api.scenarios.query_scenarios import ScenarioQueryPorts
-    return ScenarioQueryPorts(
-        context.round_ledger,
-        context.scenario_schedule,
-        lambda: context.round_coordinator, lambda: context.scenario_scheduler,
-        lambda: context.application_shutting_down, lambda: context.application_maintenance,
-        context.runtime_policy_clear, lambda: context.round_unavailable_reason,
-        lambda: getattr(context, 'topology_monitor', None), context.city_access_catalog)
-
-
-async def attachment_conflict_handler(request, error):
-    from backend.onprem.api.common.http_boundary import json_error
-    return json_error(409, error.code, error.detail)

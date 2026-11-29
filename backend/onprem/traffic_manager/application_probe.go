@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
@@ -316,4 +317,22 @@ func applicationEchoMain(mode, address string) error {
 	go func() { <-ctx.Done(); server.Close() }()
 	go server.Serve(listener)
 	return serveApplicationEcho(ctx, conn, cohorts)
+}
+
+func roundProbe(args []string) error {
+	var profile applicationProbeProfile
+	if err := json.Unmarshal([]byte(args[3]), &profile); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	binding := continuousBinding{Tun: args[0], UEIP: args[1], Endpoint: args[2]}
+	r, err := (&manager{}).applicationProbe(ctx, continuousReservation{Jobs: []continuousBinding{binding}}, profile)
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(os.Stdout).Encode(map[string]interface{}{
+		"windowStart": r.WindowStart, "windowEnd": r.WindowEnd, "rttMs": r.RTT,
+		"lossRatio": r.LossRatio, "sent": r.Sent, "received": r.ReceivedOnTime,
+	})
 }

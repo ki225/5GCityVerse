@@ -73,27 +73,6 @@ def project_validated_city(validated, compiled):
     }
 
 
-def read_operator_city_inputs():
-    """One existing authority owns the public city and its typed source profiles."""
-    from infrastructure.onprem.city_compiler.authority import from_environment
-    from infrastructure.onprem.city_compiler.input import load_city
-    from backend.onprem.domain.city.profiles import ProfileCatalog, profile_record
-    from backend.onprem.domain.city.validation import validate_definition
-    compiled, manifest = from_environment()
-    definition, records, _runtime = load_city(manifest["cityInput"])
-    catalog = ProfileCatalog(tuple(profile_record(r["ref"], r["version"], r["kind"], r["data"]) for r in records))
-    result = validate_definition(definition, catalog)
-    if not result.valid:
-        raise ValueError("Approved city input failed validation")
-    return result.normalized, compiled, catalog
-
-
-def read_operator_city_definition():
-    """Revalidate the operator-pinned compiler and load its exact identity input."""
-    city, compiled, _ = read_operator_city_inputs()
-    return project_validated_city(city, compiled)
-
-
 def read_operator_intent_catalog():
     path = os.environ.get("CITYVERSE_DEMAND_CATALOG_FILE")
     if not path:
@@ -106,45 +85,18 @@ def read_operator_intent_catalog():
     return _json_record(raw.decode("utf-8"))
 
 
-def read_operator_city_observation(commission):
-    """Reuse existing pinned observation/deployment inputs; perform no probes."""
-    from backend.onprem.runtime.sources.bootstrap_configuration import (
-        configured_observation_sources,
-        configured_deployment_sources,
-        ObservationSourcesConfiguration,
-    )
-    configuration = configured_observation_sources(os.environ, commission)
-    if configuration is None:
-        deployment = configured_deployment_sources(os.environ, commission)
-        if deployment is not None:
-            configuration = ObservationSourcesConfiguration(**deployment.read()["observationSources"], commission=commission)
-    return configuration.read() if configuration is not None else None
-
-
-def read_operator_application_controller():
-    from backend.onprem.orchestration.managed_rounds.intent_setup import configured_application_controller_config
-    if not os.environ.get("CITYVERSE_APPLICATION_CONTROLLER_CONFIG_FILE"):
-        return None
-    return configured_application_controller_config()
-
-
 class OperatorCityDemandAuthority:
-    def __init__(self, *, city_reader=None, catalog_reader=None, commission_reader=None,
-                 observation_reader=None, controller_reader=None):
-        self.city_reader = city_reader or read_operator_city_definition
-        self.catalog_reader = catalog_reader or read_operator_intent_catalog
-        self.commission_reader = commission_reader or self._commission
-        self.observation_reader = observation_reader or read_operator_city_observation
-        self.controller_reader = controller_reader or read_operator_application_controller
+    def __init__(self, commission, resources):
+        self.commission = commission
+        self.resources = resources
+        self.projection = project_validated_city(commission.city, commission.compiled) if commission else None
+        self.catalog = read_operator_intent_catalog() if os.environ.get("CITYVERSE_DEMAND_CATALOG_FILE") else None
 
-    @staticmethod
-    def _commission():
-        from backend.onprem.runtime.sources.bootstrap_configuration import configured_commission
-        return configured_commission(os.environ)
-
-    def city(self, city_id, owner):
+    def city(self, city_id):
         try:
-            projection = self.city_reader()
+            projection = self.projection
+            if projection is None:
+                _unavailable()
             if projection["cityDefinitionRef"]["cityId"] != city_id:
                 raise ApplicationError(404, "intent.city_not_found", "Approved city not found")
             return deepcopy(projection)
@@ -153,10 +105,10 @@ class OperatorCityDemandAuthority:
         except Exception:
             _unavailable()
 
-    def read(self, city_id, owner):
-        projection = self.city(city_id, owner)
+    def read(self, city_id):
+        projection = self.city(city_id)
         try:
-            record = self.catalog_reader()
+            record = self.catalog
             allowed = {"schemaVersion", "cityDefinitionRef", "catalog", "continuityProfile", "operationProfile", "startup"}
             if (type(record) is not dict or set(record) - allowed
                     or record.get("schemaVersion") != CATALOG_SCHEMA
@@ -174,26 +126,26 @@ class OperatorCityDemandAuthority:
             if "startup" in record:
                 import msgspec
                 startup = msgspec.convert(record["startup"], type=StartupMapping, strict=True)
-                city, _, profiles = read_operator_city_inputs()
+                city, profiles = self.commission.city, ProfileCatalog(self.commission.source_profiles)
                 if projection["cityDefinitionRef"] != {"cityId": city.definition.city_id,
                                                        "revision": city.config_revision}:
                     raise ValueError("Startup profiles belong to another city revision")
                 validate_catalog_workloads(catalog, startup, profiles, city)
-            source = {"owner": owner, "cityDefinitionRef": projection["cityDefinitionRef"],
+            source = {"cityDefinitionRef": projection["cityDefinitionRef"],
                       "scenarioDemandRef": {"scenarioRunId": "catalog-validation", "revision": "1"},
                       "cityDefinition": projection["cityDefinition"], "serviceDemands": [],
                       "catalog": deepcopy(catalog), "continuityProfile": deepcopy(record.get("continuityProfile")),
                       "operationProfile": deepcopy(record.get("operationProfile"))}
             request = {"schemaVersion": "cityverse.city-demand/v1", "requestId": "catalog-validation",
                        "cityDefinitionRef": source["cityDefinitionRef"], "scenarioDemandRef": source["scenarioDemandRef"]}
-            resolve_city_intent(request, principal=owner, source=source)
+            resolve_city_intent(request, source=source)
             return source
         except ApplicationError:
             raise
         except Exception:
             _unavailable("intent.system_catalog_invalid")
 
-    def prepare_startup(self, source, owner):
+    def prepare_startup(self, source):
         """Resolve private native inputs without publishing file paths/identities.
 
         Source remains the frozen public demand DTO. Startup configuration stays
@@ -202,24 +154,11 @@ class OperatorCityDemandAuthority:
         runtime history is intentionally never selected by a latest-row lookup.
         """
         import msgspec
-        from backend.onprem.core.struct_digest import digest
         from backend.onprem.domain.city.scenario import ScenarioDefinition
-        city_id = source["cityDefinitionRef"]["cityId"]
-        if source.get("owner") != owner:
-            invalid("draft.startup_owner_conflict", 403)
         try:
-            current = self.read(city_id, owner)
-            if any(current[key] != source[key] for key in
-                   ("cityDefinitionRef", "cityDefinition", "catalog", "continuityProfile", "operationProfile")):
-                invalid("draft.startup_source_changed", 409)
-            record = self.catalog_reader()
-            if "startup" not in record:
+            record = self.catalog
+            if not record or "startup" not in record:
                 invalid("draft.startup_mapping_not_configured")
-            # Fence the two file reads against rotation between public validation
-            # and private compilation, using content not only claimed versions.
-            if any(record.get(key) != current[key] for key in
-                   ("cityDefinitionRef", "catalog", "continuityProfile", "operationProfile")):
-                invalid("draft.startup_source_changed", 409)
             mapping = msgspec.convert(record["startup"], type=StartupMapping, strict=True)
             path = Path(mapping.scenario_definition.path)
             if path.stat().st_size > 4 * 1024 * 1024:
@@ -228,12 +167,7 @@ class OperatorCityDemandAuthority:
             if len(raw) > 4 * 1024 * 1024:
                 invalid()
             template = msgspec.convert(_json_record(raw.decode("utf-8")), type=ScenarioDefinition, strict=True)
-            commission = self.commission_reader()
-            observation = self.observation_reader(commission) if commission is not None else None
-            controller_configuration = self.controller_reader() if commission is not None else None
-            return compile_startup(source, owner, commission, mapping, template,
-                                   catalog_digest=digest(record), template_digest=hashlib.sha256(raw).hexdigest(),
-                                   observation=observation, controller_configuration=controller_configuration)
+            return compile_startup(source, self.commission, mapping, template, self.resources)
         except ApplicationError:
             raise
         except Exception:
@@ -241,21 +175,21 @@ class OperatorCityDemandAuthority:
 
 
 class FrozenCityDemandSource:
-    """The production CityDemandSource port reads only a final frozen revision."""
+    """Read the city demand revision named by the client."""
     def __init__(self, workspace):
         self.workspace = workspace
 
-    def read(self, request, principal):
-        return self.workspace.read_source(request, principal)
+    def read(self, request):
+        ref = request['scenarioDemandRef']
+        return self.workspace.repository.intent_source(request['cityDefinitionRef']['cityId'],
+                                                      ref['scenarioRunId'], ref['revision'])
 
-    def discussion(self, canonical, principal):
+    def discussion(self, canonical):
         ref = canonical['scenarioDemandRef']
         return self.workspace.repository.discussion_view(canonical['cityDefinitionRef']['cityId'],
-            ref['scenarioRunId'], principal, ref['revision'])
+            ref['scenarioRunId'], ref['revision'])
 
 from typing import Literal
-import math
-import re
 
 import msgspec
 
@@ -285,7 +219,6 @@ class StartupServiceMapping(Value):
     required_capabilities: tuple[str, ...]
     traffic_profile_refs: dict[str, str]
     quality_qos: dict[Literal["基本", "高品質"], QualityQosMapping]
-    authorize_pdu_creation: bool
 
 
 class StartupMapping(Value):
@@ -327,66 +260,10 @@ def validate_catalog_workloads(catalog, mapping, profiles, city):
                 raise ValueError("Public workload options must match the exact pinned native traffic profile")
 
 
-def validate_native_application_sources(document, commission, scenario, controller_configuration):
-    """Read-only validation of the executor's existing static application inputs.
-
-    Reuse the controller's pure catalog validation without constructing its
-    journal, Kubernetes client or native readback. Runtime observations remain
-    the responsibility of scenario admission, not this static compilation step.
-    """
-    from backend.onprem.runtime.resources.applications import ApplicationLifecycleController
-    app = document.get("applications") if type(document) is dict else None
-    if app is None:
-        invalid("draft.startup_application_sources_not_configured")
-    if (document.get("commissionDigest") != commission.digest
-            or type(app) is not dict or set(app) != {"applicationJournal", "routeJournal",
-                "requestTimeoutSeconds", "maximumAgeSeconds", "templates", "slots", "profileBindings", "managerImage"}):
-        invalid("draft.startup_application_configuration_invalid")
-    if controller_configuration is None:
-        invalid("draft.startup_application_controller_not_configured")
-    if (controller_configuration.get("context") != commission.context
-            or controller_configuration.get("namespace") != commission.namespace
-            or controller_configuration.get("journal") != app["applicationJournal"]
-            or controller_configuration.get("binding_registry") != app["routeJournal"]
-            or controller_configuration.get("templates") != app["templates"]
-            or controller_configuration.get("slots") != app["slots"]):
-        invalid("draft.startup_application_controller_conflict")
-    try:
-        if (any(type(app[key]) is not str or not app[key].strip() for key in ("applicationJournal", "routeJournal"))
-                or any(type(app[key]) not in (int, float) or not math.isfinite(app[key]) or app[key] <= 0
-                       for key in ("requestTimeoutSeconds", "maximumAgeSeconds"))
-                or type(app["managerImage"]) is not str
-                or re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", app["managerImage"]) is None
-                or type(app["profileBindings"]) is not dict
-                or set(app["slots"]) != set(app["profileBindings"])):
-            raise ValueError("Exact application source configuration required")
-        ApplicationLifecycleController.validate_catalog(app["templates"], app["slots"])
-        # configure_city_application supports exactly one physical host; its
-        # dynamic node UID/readiness remains a native observation, not a guess.
-        if len({node for slot in app["slots"].values() for node in slot["node_ids"]}) != 1:
-            raise ValueError("Single-host application placement required")
-        available = set()
-        for target, pin in app["profileBindings"].items():
-            _, profile = commission.source_profile(pin, "application")
-            template = app["templates"][app["slots"][target]["template_id"]]
-            server = [c for c in template["pod"]["spec"]["containers"] if c["name"] == template["container"]]
-            if len(server) != 1 or server[0]["image"] != profile.server_image_ref:
-                raise ValueError("Application template and profile image differ")
-            from backend.onprem.runtime.resources.city_deployment_executor import CityDeploymentExecutor
-            _, cpu, memory = CityDeploymentExecutor._envelope(template["pod"])
-            if (cpu, memory) != (profile.resources.cpu_millicores, profile.resources.memory_bytes):
-                raise ValueError("Application template resource envelope differs from typed profile")
-            available.add(pin["ref"])
-        if {d.application_profile_ref for d in scenario.demands} - available:
-            invalid("draft.startup_application_binding_missing")
-        # Slots are the commissioned capacity: refuse at submission what could never all start.
-        from backend.onprem.domain.scenarios.spatial import check_demands_fit_slots
-        check_demands_fit_slots([d.application_profile_ref for d in scenario.demands], app["profileBindings"])
-    except ApplicationError:
-        raise
-    except (ValueError, TypeError, LookupError, AttributeError):
-        invalid("draft.startup_application_configuration_invalid")
-    return digest(app), digest(controller_configuration)
+def validate_native_application_sources(document, scenario):
+    from backend.onprem.domain.scenarios.spatial import check_demands_fit_slots
+    check_demands_fit_slots([d.application_profile_ref for d in scenario.demands],
+                            document['applications']['profileBindings'])
 
 
 def invalid(code="draft.startup_mapping_invalid", status=503):
@@ -412,8 +289,7 @@ def _qos(mapping, quality):
     return QosDemand(latency, int(throughput) if throughput is not None else None, mapping.five_qi)
 
 
-def compile_startup(source, owner, commission, mapping, template, *, catalog_digest, template_digest,
-                    observation=None, controller_configuration=None):
+def compile_startup(source, commission, mapping, template, resources):
     """Return a private JSON-safe payload accepted by ScenarioCommands.start.
 
     No execution, resource reservation, observer call or default selection occurs.
@@ -421,7 +297,7 @@ def compile_startup(source, owner, commission, mapping, template, *, catalog_dig
     """
     request = {"schemaVersion": "cityverse.city-demand/v1", "requestId": "startup-resolution",
                "cityDefinitionRef": source["cityDefinitionRef"], "scenarioDemandRef": source["scenarioDemandRef"]}
-    resolved = resolve_city_intent(request, principal=owner, source=source)
+    resolved = resolve_city_intent(request, source=source)
     if resolved["resolutionStatus"] != "ready":
         invalid("draft.definition_incomplete", 422)
     if commission is None:
@@ -442,7 +318,7 @@ def compile_startup(source, owner, commission, mapping, template, *, catalog_dig
             or any(position_issues(item.position, commission.city.definition, "$.participants")
                    for item in template.participants)):
         invalid("draft.startup_scenario_invalid")
-    demands, traffic_refs, authorized, participants = [], {}, [], {}
+    demands, traffic_refs, participants = [], {}, {}
     for demand in resolved["serviceDemands"]:
         ue_id, service_id = demand["ueId"], demand["serviceId"]
         override = Position(**demand["position"]) if "position" in demand else None
@@ -481,8 +357,6 @@ def compile_startup(source, owner, commission, mapping, template, *, catalog_dig
         demands.append(ServiceDemand(demand["demandId"], ue_id, service_id,
                                      service.application_profile_ref, service.required_capabilities, int(rate), qos))
         traffic_refs[demand["demandId"]] = profile_ref
-        if service.authorize_pdu_creation:
-            authorized.append(demand["demandId"])
         participants[ue_id] = ScenarioUe(ue_id, override, layout) if override is not None else ScenarioUe(ue_id, layout)
     ref = source["scenarioDemandRef"]
     scenario = ScenarioDefinition(ref["scenarioRunId"], ref["revision"], commission.city.config_revision,
@@ -492,16 +366,11 @@ def compile_startup(source, owner, commission, mapping, template, *, catalog_dig
     if not checked.valid:
         invalid("draft.startup_definition_invalid", 422)
     scenario = checked.normalized.scenario
-    application_digest, controller_digest = validate_native_application_sources(
-        observation, commission, scenario, controller_configuration)
+    validate_native_application_sources(resources, scenario)
     return {
-        "sourceManifest": {"schemaVersion": "cityverse.startup-source-manifest/v1",
-                           "commissionDigest": commission.digest, "catalogDigest": catalog_digest,
-                           "scenarioTemplateDigest": template_digest, "mappingDigest": digest(mapping),
-                           "applicationConfigurationDigest": application_digest,
-                           "applicationControllerConfigurationDigest": controller_digest,
-                           "sourceDigest": digest(source)},
         "payload": {"cityScenarioDefinition": msgspec.json.decode(msgspec.json.encode(scenario)),
                     "cityScenarioDefinitionDigest": digest(scenario),
-                    "trafficProfileRefs": traffic_refs, "pduCreationAuthorizedDemands": authorized},
+                    "qualityTargets": {d["demandId"]: d["resolvedQualityProfile"]["targets"]
+                                       for d in resolved["serviceDemands"]},
+                    "trafficProfileRefs": traffic_refs},
     }

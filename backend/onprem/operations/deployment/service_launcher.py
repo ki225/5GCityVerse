@@ -232,20 +232,6 @@ def native_environment(env: dict, staged_file: str | None) -> dict:
         problems = native_env.deep_problems(environment)
     if problems:
         raise RuntimeError(native_env.format_problems(problems))
-    transport = 'CITYVERSE_ONPREM_K8S_POD_READ_TRANSPORT'
-    if staged is not None and transport not in environment:
-        # Large city cuts need the original API server's fixed, pooled GETs
-        # for fresh Pod and UPF proofs. Exec/auth plugins still use kubectl.
-        from backend.onprem.runtime.sources.kubernetes import KubernetesPodRead
-        from backend.onprem.core.errors import EvidenceUnavailable
-        from backend.onprem.runtime.sources.bootstrap_configuration import load_commission
-        commission = load_commission(environment['CITYVERSE_BOOTSTRAP_COMMISSION_FILE'])
-        try:
-            KubernetesPodRead(commission.context, commission.namespace, kubeconfig=environment['KUBECONFIG'])
-        except EvidenceUnavailable:
-            pass
-        else:
-            environment[transport] = 'api-https'
     return environment
 
 
@@ -279,7 +265,7 @@ def main() -> int:
     parser.add_argument("--native", action="store_true",
                         help="Start the backend with the native runtime profile (see native_env.py)")
     parser.add_argument("--native-environment",
-                        help="environment.json from native_runtime --stage-sources (implies --native)")
+                        help="environment.json from commission_city (implies --native)")
     parser.add_argument("--readiness-timeout", type=float, default=120)
     args = parser.parse_args()
     args.native = args.native or bool(args.native_environment)

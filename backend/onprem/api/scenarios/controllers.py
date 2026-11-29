@@ -1,10 +1,9 @@
 """Serve scenario commands and their city demand workspace."""
 from __future__ import annotations
 from backend.onprem.api.common.http_boundary import command_body, query_id, required_id
-from backend.onprem.api.projections.scenarios import present_round_result
+from backend.onprem.api.scenarios.direct_views import current_view
 import asyncio
 from starlette.responses import JSONResponse
-from backend.onprem.api.common.http_boundary import json_error
 from backend.onprem.api.projections.scenarios import project_submission
 
 class ScenarioController:
@@ -15,15 +14,15 @@ class ScenarioController:
     async def current(self, request):
         value = await self.queries.current(request.query_params.get("view", "full"))
         from backend.onprem.api.projections.scenarios import with_runtime_discussion
-        value = await with_runtime_discussion(self.context, value, self._local_operator(request))
+        value = await with_runtime_discussion(self.context, value)
         return await asyncio.to_thread(JSONResponse, value)
 
     async def queue(self, request):
         from backend.onprem.api.projections.scenarios import with_runtime_discussion
         value = project_submission(await self.queries.queue(request.query_params.get('requestId')))
         if isinstance(value.get('entries'), list):
-            value = dict(value, entries=[await with_runtime_discussion(self.context, row, self._local_operator(request)) for row in value['entries']])
-        value = await with_runtime_discussion(self.context, value, self._local_operator(request))
+            value = dict(value, entries=[await with_runtime_discussion(self.context, row) for row in value['entries']])
+        value = await with_runtime_discussion(self.context, value)
         return JSONResponse(value, headers={'Cache-Control': 'no-store'})
 
     async def readiness(self, request):
@@ -33,7 +32,7 @@ class ScenarioController:
 
     async def _discussion(self, request, value, round_id):
         from backend.onprem.api.projections.scenarios import with_runtime_discussion
-        return await with_runtime_discussion(self.context, value, self._local_operator(request),
+        return await with_runtime_discussion(self.context, value,
                                              run_id=round_id)
 
     async def connection_progress(self, request):
@@ -44,9 +43,7 @@ class ScenarioController:
 
     async def cancel_queued(self, request):
         body = await command_body(request)
-        principal = self._local_operator(request)
-        return JSONResponse(project_submission(await self.service.cancel_queued(required_id(body.get('queueId'), 'queueId'),
-            principal_id=principal)), status_code=202)
+        return JSONResponse(project_submission(await self.service.cancel_queued(required_id(body.get('queueId'), 'queueId'))), status_code=202)
 
     async def observation_view(self, request):
         round_id = query_id(request, 'roundId')
@@ -59,19 +56,10 @@ class ScenarioController:
     async def observation_events(self, request):
         round_id = query_id(request, 'roundId')
         view = await self._discussion(request, dict(roundId=round_id), round_id)
-        if 'orchestration' in view:
-            from backend.onprem.api.network.query_observations import page_arguments
-            try:
-                after, _ = page_arguments(request.query_params.get('after', '0'), request.query_params.get('limit', '100'))
-            except ValueError:
-                return json_error(400, 'INVALID_OBSERVABILITY_QUERY', 'Invalid event cursor')
-            return JSONResponse(dict(schemaVersion='cityverse.discussion-events/v1',
-                roundId=round_id, events=[], nextCursor=after, hasMore=False, gap=False,
-                historicalOnly=False, reason='discussion_trace_in_orchestration', orchestration=view['orchestration']))
         value = await self.queries.observation_events(round_id,
             after=request.query_params.get("after", "0"), limit=request.query_params.get("limit", "100"),
             cycle=request.query_params.get("cycle"), action_id=request.query_params.get("actionId"), call_id=request.query_params.get("callId"), role=request.query_params.get("role"))
-        return JSONResponse(dict(value, historicalOnly=True, evidenceScope='legacy-operation-history'))
+        return JSONResponse({**view, **value, 'historicalOnly': False})
 
     async def action_logs(self, request):
         round_id = query_id(request, 'roundId')
@@ -115,53 +103,34 @@ class ScenarioController:
         # Consume the body before changing network state, including chunked bodies.
         body = await command_body(request)
         round_id = required_id(body.pop('roundId', None), 'roundId')
-        from backend.onprem.api.intents.intents import IntentController
-        self._local_operator(request)
-        result = await self.service.cancel(round_id,
-            principal_id=IntentController(self.context).owner(request),
-            command_key=request.headers.get('idempotency-key'))
+        result = await self.service.cancel(round_id)
         result = await self._discussion(request, result, round_id)
+        result.pop('initialInterfaces', None)
         if isinstance(result, dict) and (result.get('schemaVersion') == 'cityverse.city-scenario-runtime/v1'
                                          or result.get('phase') == 'complete'):
             return JSONResponse(result, status_code=202, headers={'Cache-Control': 'no-store'})
-        return JSONResponse(present_round_result(result), status_code=202)
+        return JSONResponse(current_view(result, self.context, False), status_code=202)
 
     async def reconcile_startup(self, request):
         from backend.onprem.core.errors import ApplicationError
-        principal = self._local_operator(request)
         body = await command_body(request)
         round_id = required_id(body.pop('roundId', None), 'roundId')
         recover = body.get('recoverWorkload') is True and set(body) == {'recoverWorkload'}
         if body and not recover:
             raise ApplicationError(422, 'scenario.reconcile_body_forbidden',
                                    'Expected {} or an explicit recoverWorkload request')
-        result = await self.service.reconcile_startup(round_id,
-            principal_id=principal, command_key=request.headers.get('idempotency-key'),
-            **({'recover_workload': True} if recover else {}))
+        result = await self.service.reconcile_startup(round_id)
         result = await self._discussion(request, result, round_id)
         return JSONResponse(result, headers={'Cache-Control': 'no-store'})
 
     async def retry_iterations(self, request):
-        from backend.onprem.api.intents.intents import IntentController
         from backend.onprem.core.errors import ApplicationError
-        self._local_operator(request)
         body = await command_body(request)
         round_id = required_id(body.pop('roundId', None), 'roundId')
         if body:
-            raise ApplicationError(422, 'scenario.retry_body_forbidden',
-                                   'Retry takes only the local operation owner and Idempotency-Key')
-        result = await self.service.retry_iterations(round_id,
-            principal_id=IntentController(self.context).owner(request),
-            command_key=request.headers.get('idempotency-key'))
-        from backend.onprem.api.projections.scenarios import with_runtime_discussion
-        result = await with_runtime_discussion(self.context, result, self._local_operator(request),
-                                               run_id=round_id)
+            raise ApplicationError(422, 'scenario.retry_body_forbidden', 'Retry takes only roundId')
+        result = await self.service.retry_iterations(round_id)
         return JSONResponse(result, status_code=202, headers={'Cache-Control': 'no-store'})
-
-    @staticmethod
-    def _local_operator(request):
-        from backend.onprem.api.common.http_boundary import LOCAL_OPERATOR
-        return LOCAL_OPERATOR
 
 from backend.onprem.api.intents.intents import IntentController
 from backend.onprem.intents.application.execution import invoke
@@ -170,7 +139,6 @@ from backend.onprem.intents.application.execution import invoke
 class CityDemandController(IntentController):
     async def _call(self, request, method, *, body=False, status=200):
         async def action():
-            owner = self.city_owner(request)
             payload = await command_body(request, max_bytes=1024 * 1024,
                                          workspace_demands=method in {'create', 'update'}) if body else None
             identifiers = ('cityId',) if method in {'create', 'catalog'} else ('cityId', 'runId')
@@ -178,7 +146,6 @@ class CityDemandController(IntentController):
                     for name in identifiers]
             if body:
                 args.append(payload)
-            args.append(owner)
             return await invoke(getattr(self.context.city_demand_workspace, method), *args)
         return await self.dispatch(request, action, status=status)
 

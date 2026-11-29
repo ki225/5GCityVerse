@@ -34,21 +34,21 @@ def import_image(archive, pinned, *, address='/run/containerd/containerd.sock'):
         return {parts[0]: (parts[2], parts[-1].split(',')) for line in result.splitlines()[1:]
                 if len(parts := line.split()) >= 4}
 
-    records = inventory()
     aliases = (pinned, canonical)
-    for ref in {*aliases, raw_tag}:
-        if ref in records and records[ref][0] != digest:
-            raise ValueError(f'Existing containerd alias points to another manifest: {ref}')
+    # A rebuilt image moves its mutable tag; workloads start by the pinned digest.
     subprocess.run(command + ['import', '--platform', 'linux/amd64', '--digests', str(archive)], check=True)
     records = inventory()
     source_tag = next((ref for ref in (raw_tag, canonical) if records.get(ref, (None,))[0] == digest), None)
     if not source_tag:
-        raise ValueError('Imported archive tag did not resolve to the approved manifest')
+        source_tag = next((ref for ref, (actual, _) in records.items() if actual == digest), None)
+    if not source_tag:
+        raise ValueError('Imported archive did not resolve to the approved manifest')
     for ref in aliases:
+        if ref in records and records[ref][0] != digest:
+            subprocess.run(command + ['rm', ref], check=True)
+            records.pop(ref)
         if ref not in records:
             subprocess.run(command + ['tag', source_tag, ref], check=True)
-        elif records[ref][0] != digest:
-            raise ValueError(f'Containerd alias changed while importing: {ref}')
         subprocess.run(command + ['label', ref, 'io.cri-containerd.image=managed'], check=True)
     final = inventory()
     for ref in aliases:

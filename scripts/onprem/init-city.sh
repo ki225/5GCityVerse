@@ -42,7 +42,7 @@ init_city_infrastructure() {
     --city-inputs "$WORK/city/city-inputs.json" --commission-template "$WORK/city/commission-template.json"
     --chart "$WORK/render/cityverse-onprem-0.2.0.tgz" --state-dir "$STATE"
     --kubeconfig "$KUBECONFIG" --node "$NODE" --credentials "$CITY/commission/credential-groups.json"
-    --gnb-artifact "$GNB_DIR" --ue-artifact "$GNB_DIR")
+    --gnb-artifact "$GNB_DIR")
   "${commission[@]}" >"$WORK/commission-plan.out" 2>&1 || { cat "$WORK/commission-plan.out" >&2; die "commission plan failed"; }
   chown "$OWNER" "$WORK/commission-plan.out"
   if [[ $ASSUME_YES -ne 1 ]]; then
@@ -51,5 +51,4 @@ init_city_infrastructure() {
     [[ $answer == [yY] ]] || die "commissioning not approved"
   fi
   "${commission[@]}" --apply >>"$LOG" 2>&1 || die "commission apply failed (see $LOG)"
-  install -d -m 0700 "$STATE/journals/qer-campaign"
 }

@@ -10,12 +10,6 @@
     "namespace": "free5gc-onprem",
     "initImage": "python:3.11-slim@sha256:e41613d42d4891e4930f79523f93f81bbc7632584ec65e36ab055f41a800b41e",
     "policy": {
-      "max_attempts_per_target": 2,
-      "observation_timeout_ms": 30000,
-      "batch_interval_seconds": 2,
-      "tempo_ms": 500,
-      "launch_burst": 2,
-      "max_pending": 4,
       "ue_memory_limit_bytes": 134217728
     }
   }

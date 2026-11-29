@@ -1,5 +1,4 @@
 {
-  "commissionDigest": "REPLACE_WITH_COMMISSION_DIGEST",
   "creates": [
     {
       "bootstrapKind": "core",
@@ -107,458 +106,245 @@
       "siteId": "central"
     }
   ],
-  "renderedManifest": {
-    "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/rendered.yaml"
-  },
   "retained": [
     {
       "kind": "ServiceAccount",
-      "name": "mongodb",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-ServiceAccount-mongodb.json"
-      }
+      "name": "mongodb"
     },
     {
       "kind": "ConfigMap",
-      "name": "cityverse-bootstrap-contract",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-ConfigMap-cityverse-bootstrap-contract.json"
-      }
+      "name": "cityverse-bootstrap-contract"
     },
     {
       "kind": "ConfigMap",
-      "name": "cityverse-city-inventory",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-ConfigMap-cityverse-city-inventory.json"
-      }
+      "name": "cityverse-city-inventory"
     },
     {
       "kind": "ConfigMap",
-      "name": "cityverse-free5gc-amf-configmap",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-ConfigMap-cityverse-free5gc-amf-configmap.json"
-      }
+      "name": "cityverse-free5gc-amf-configmap"
     },
     {
       "kind": "ConfigMap",
-      "name": "cityverse-free5gc-ausf-configmap",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-ConfigMap-cityverse-free5gc-ausf-configmap.json"
-      }
+      "name": "cityverse-free5gc-ausf-configmap"
     },
     {
       "kind": "ConfigMap",
-      "name": "cityverse-free5gc-nrf-configmap",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-ConfigMap-cityverse-free5gc-nrf-configmap.json"
-      }
+      "name": "cityverse-free5gc-nrf-configmap"
     },
     {
       "kind": "ConfigMap",
-      "name": "cityverse-free5gc-pcf-configmap",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-ConfigMap-cityverse-free5gc-pcf-configmap.json"
-      }
+      "name": "cityverse-free5gc-pcf-configmap"
     },
     {
       "kind": "ConfigMap",
-      "name": "cityverse-free5gc-udm-configmap",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-ConfigMap-cityverse-free5gc-udm-configmap.json"
-      }
+      "name": "cityverse-free5gc-udm-configmap"
     },
     {
       "kind": "ConfigMap",
-      "name": "cityverse-free5gc-udr-configmap",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-ConfigMap-cityverse-free5gc-udr-configmap.json"
-      }
+      "name": "cityverse-free5gc-udr-configmap"
     },
     {
       "kind": "ConfigMap",
-      "name": "cityverse-ran-evidence-config",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-ConfigMap-cityverse-ran-evidence-config.json"
-      }
+      "name": "cityverse-ran-evidence-config"
     },
     {
       "kind": "ConfigMap",
-      "name": "cityverse-transport-delay",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-ConfigMap-cityverse-transport-delay.json"
-      }
+      "name": "cityverse-transport-delay"
     },
     {
       "kind": "ConfigMap",
-      "name": "cityverse-virtual-sites",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-ConfigMap-cityverse-virtual-sites.json"
-      }
+      "name": "cityverse-virtual-sites"
     },
     {
       "kind": "ConfigMap",
-      "name": "free5gc-public-certs",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-ConfigMap-free5gc-public-certs.json"
-      }
+      "name": "free5gc-public-certs"
     },
     {
       "kind": "ConfigMap",
-      "name": "gnb-2-config",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-ConfigMap-gnb-2-config.json"
-      }
+      "name": "gnb-2-config"
     },
     {
       "kind": "ConfigMap",
-      "name": "gnb-3-config",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-ConfigMap-gnb-3-config.json"
-      }
+      "name": "gnb-3-config"
     },
     {
       "kind": "ConfigMap",
-      "name": "gnb-4-config",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-ConfigMap-gnb-4-config.json"
-      }
+      "name": "gnb-4-config"
     },
     {
       "kind": "ConfigMap",
-      "name": "gnb-embb-config",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-ConfigMap-gnb-embb-config.json"
-      }
+      "name": "gnb-embb-config"
     },
     {
       "kind": "ConfigMap",
-      "name": "mongodb-common-scripts",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-ConfigMap-mongodb-common-scripts.json"
-      }
+      "name": "mongodb-common-scripts"
     },
     {
       "kind": "ConfigMap",
-      "name": "nssf-config",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-ConfigMap-nssf-config.json"
-      }
+      "name": "nssf-config"
     },
     {
       "kind": "ConfigMap",
-      "name": "smf-config",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-ConfigMap-smf-config.json"
-      }
+      "name": "smf-config"
     },
     {
       "kind": "ConfigMap",
-      "name": "upf-shared-config",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-ConfigMap-upf-shared-config.json"
-      }
+      "name": "upf-shared-config"
     },
     {
       "kind": "ConfigMap",
-      "name": "webui-configmap",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-ConfigMap-webui-configmap.json"
-      }
+      "name": "webui-configmap"
     },
     {
       "kind": "Secret",
-      "name": "cityverse-af-tls-secret",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Secret-cityverse-af-tls-secret.json"
-      }
+      "name": "cityverse-af-tls-secret"
     },
     {
       "kind": "Secret",
-      "name": "cityverse-amf-tls-secret",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Secret-cityverse-amf-tls-secret.json"
-      }
+      "name": "cityverse-amf-tls-secret"
     },
     {
       "kind": "Secret",
-      "name": "cityverse-ausf-tls-secret",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Secret-cityverse-ausf-tls-secret.json"
-      }
+      "name": "cityverse-ausf-tls-secret"
     },
     {
       "kind": "Secret",
-      "name": "cityverse-chf-tls-secret",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Secret-cityverse-chf-tls-secret.json"
-      }
+      "name": "cityverse-chf-tls-secret"
     },
     {
       "kind": "Secret",
-      "name": "cityverse-n3iwf-tls-secret",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Secret-cityverse-n3iwf-tls-secret.json"
-      }
+      "name": "cityverse-n3iwf-tls-secret"
     },
     {
       "kind": "Secret",
-      "name": "cityverse-nef-tls-secret",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Secret-cityverse-nef-tls-secret.json"
-      }
+      "name": "cityverse-nef-tls-secret"
     },
     {
       "kind": "Secret",
-      "name": "cityverse-nrf-tls-secret",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Secret-cityverse-nrf-tls-secret.json"
-      }
+      "name": "cityverse-nrf-tls-secret"
     },
     {
       "kind": "Secret",
-      "name": "cityverse-nssf-tls-secret",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Secret-cityverse-nssf-tls-secret.json"
-      }
+      "name": "cityverse-nssf-tls-secret"
     },
     {
       "kind": "Secret",
-      "name": "cityverse-pcf-tls-secret",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Secret-cityverse-pcf-tls-secret.json"
-      }
+      "name": "cityverse-pcf-tls-secret"
     },
     {
       "kind": "Secret",
-      "name": "cityverse-root-tls-secret",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Secret-cityverse-root-tls-secret.json"
-      }
+      "name": "cityverse-root-tls-secret"
     },
     {
       "kind": "Secret",
-      "name": "cityverse-smf-tls-secret",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Secret-cityverse-smf-tls-secret.json"
-      }
+      "name": "cityverse-smf-tls-secret"
     },
     {
       "kind": "Secret",
-      "name": "cityverse-tngf-tls-secret",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Secret-cityverse-tngf-tls-secret.json"
-      }
+      "name": "cityverse-tngf-tls-secret"
     },
     {
       "kind": "Secret",
-      "name": "cityverse-udm-tls-secret",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Secret-cityverse-udm-tls-secret.json"
-      }
+      "name": "cityverse-udm-tls-secret"
     },
     {
       "kind": "Secret",
-      "name": "cityverse-udr-tls-secret",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Secret-cityverse-udr-tls-secret.json"
-      }
+      "name": "cityverse-udr-tls-secret"
     },
     {
       "kind": "Service",
-      "name": "cityverse-free5gc-amf-service",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Service-cityverse-free5gc-amf-service.json"
-      }
+      "name": "cityverse-free5gc-amf-service"
     },
     {
       "kind": "Service",
-      "name": "cityverse-free5gc-ausf-service",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Service-cityverse-free5gc-ausf-service.json"
-      }
+      "name": "cityverse-free5gc-ausf-service"
     },
     {
       "kind": "Service",
-      "name": "cityverse-free5gc-pcf-service",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Service-cityverse-free5gc-pcf-service.json"
-      }
+      "name": "cityverse-free5gc-pcf-service"
     },
     {
       "kind": "Service",
-      "name": "cityverse-free5gc-udm-service",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Service-cityverse-free5gc-udm-service.json"
-      }
+      "name": "cityverse-free5gc-udm-service"
     },
     {
       "kind": "Service",
-      "name": "cityverse-free5gc-udr-service",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Service-cityverse-free5gc-udr-service.json"
-      }
+      "name": "cityverse-free5gc-udr-service"
     },
     {
       "kind": "Service",
-      "name": "gnb-2",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Service-gnb-2.json"
-      }
+      "name": "gnb-2"
     },
     {
       "kind": "Service",
-      "name": "gnb-3",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Service-gnb-3.json"
-      }
+      "name": "gnb-3"
     },
     {
       "kind": "Service",
-      "name": "gnb-4",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Service-gnb-4.json"
-      }
+      "name": "gnb-4"
     },
     {
       "kind": "Service",
-      "name": "gnb-embb",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Service-gnb-embb.json"
-      }
+      "name": "gnb-embb"
     },
     {
       "kind": "Service",
-      "name": "mongodb",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Service-mongodb.json"
-      }
+      "name": "mongodb"
     },
     {
       "kind": "Service",
-      "name": "nrf-nnrf",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Service-nrf-nnrf.json"
-      }
+      "name": "nrf-nnrf"
     },
     {
       "kind": "Service",
-      "name": "nssf",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Service-nssf.json"
-      }
+      "name": "nssf"
     },
     {
       "kind": "Service",
-      "name": "smf",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Service-smf.json"
-      }
+      "name": "smf"
     },
     {
       "kind": "Service",
-      "name": "upf-shared-evidence",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Service-upf-shared-evidence.json"
-      }
+      "name": "upf-shared-evidence"
     },
     {
       "kind": "Service",
-      "name": "webui-nbiling",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Service-webui-nbiling.json"
-      }
+      "name": "webui-nbiling"
     },
     {
       "kind": "Service",
-      "name": "webui-service",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-Service-webui-service.json"
-      }
+      "name": "webui-service"
     },
     {
       "kind": "PersistentVolume",
-      "name": "cityverse-mongodb",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-PersistentVolume-cityverse-mongodb.json"
-      }
+      "name": "cityverse-mongodb"
     },
     {
       "kind": "PodDisruptionBudget",
-      "name": "mongodb",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-PodDisruptionBudget-mongodb.json"
-      }
+      "name": "mongodb"
     },
     {
       "kind": "NetworkAttachmentDefinition",
-      "name": "n2",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-NetworkAttachmentDefinition-n2.json"
-      }
+      "name": "n2"
     },
     {
       "kind": "NetworkAttachmentDefinition",
-      "name": "n3-embb",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-NetworkAttachmentDefinition-n3-embb.json"
-      }
+      "name": "n3-embb"
     },
     {
       "kind": "NetworkAttachmentDefinition",
-      "name": "n4",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-NetworkAttachmentDefinition-n4.json"
-      }
+      "name": "n4"
     },
     {
       "kind": "NetworkAttachmentDefinition",
-      "name": "n6-embb",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-NetworkAttachmentDefinition-n6-embb.json"
-      }
+      "name": "n6-embb"
     },
     {
       "kind": "NetworkPolicy",
-      "name": "mongodb",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-NetworkPolicy-mongodb.json"
-      }
+      "name": "mongodb"
     }
   ],
-  "retainedDependencies": [
-    {
-      "claimTemplate": "datadir",
-      "kind": "PersistentVolumeClaim",
-      "name": "datadir-mongodb-0",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-PersistentVolumeClaim-datadir-mongodb-0.json"
-      },
-      "ordinal": 0,
-      "workloadName": "mongodb"
-    }
-  ],
-  "retainedExternalDependencies": [
-    {
-      "kind": "ConfigMap",
-      "name": "cityverse-ran-evidence-source",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-ConfigMap-cityverse-ran-evidence-source.json"
-      }
-    },
-    {
-      "kind": "ConfigMap",
-      "name": "cityverse-upf-collector-source",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-ConfigMap-cityverse-upf-collector-source.json"
-      }
-    },
-    {
-      "kind": "ServiceAccount",
-      "name": "default",
-      "observedObject": {
-        "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observed-ServiceAccount-default.json"
-      }
-    }
-  ],
-  "schemaVersion": "cityverse.bootstrap-deployment-plan/v1"
+  "renderedManifest": {
+    "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/rendered.yaml"
+  }
 }

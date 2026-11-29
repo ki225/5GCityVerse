@@ -22,13 +22,8 @@ func startManagedQos() {
 	}
 	managedQosOnce.Do(func() {
 		path := os.Getenv("CITYVERSE_MANAGED_QOS_SOCKET")
-		lock := os.Getenv("CITYVERSE_MANAGED_QOS_LOCK")
-		if !filepath.IsAbs(path) || !filepath.IsAbs(lock) {
-			panic("absolute managed QoS paths required")
-		}
-		info, err := os.Stat(lock)
-		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
-			panic("private admission lock required")
+		if !filepath.IsAbs(path) {
+			panic("absolute managed QoS socket path required")
 		}
 		addr := &net.UnixAddr{Name: path, Net: "unixpacket"}
 		// Recreate the socket after a Pod restart. The directory lock
@@ -64,73 +59,28 @@ func startManagedQos() {
 				if err != nil {
 					return
 				}
-				serveManagedQos(conn, lock, applyManagedQos)
+				serveManagedQos(conn, processor.DirectSessionRates)
 			}
 		}()
 	})
 }
 
-func serveManagedQos(conn *net.UnixConn, lock string, apply func(processor.SessionQerRequest) (processor.SessionQerView, error)) {
+func serveManagedQos(conn *net.UnixConn, apply func(processor.SessionQerRequest) (map[string]interface{}, error)) {
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(5 * time.Second))
-	raw, err := conn.SyscallConn()
-	if err != nil {
-		return
-	}
-	var cred *syscall.Ucred
-	if raw.Control(func(fd uintptr) {
-		cred, _ = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
-	}) != nil || cred == nil {
-		return
-	}
-	body, control := make([]byte, 65536), make([]byte, syscall.CmsgSpace(4))
-	n, oob, flags, _, err := conn.ReadMsgUnix(body, control)
-	if err != nil {
-		return
-	}
-	messages, err := syscall.ParseSocketControlMessage(control[:oob])
-	if err != nil || len(messages) != 1 {
-		return
-	}
-	fds, err := syscall.ParseUnixRights(&messages[0])
-	if err != nil {
-		return
-	}
-	for _, fd := range fds {
-		defer syscall.Close(fd)
-	}
-	if len(fds) != 1 || flags&(syscall.MSG_TRUNC|syscall.MSG_CTRUNC) != 0 {
-		return
-	}
-	var actual, commissioned syscall.Stat_t
-	if syscall.Fstat(fds[0], &actual) != nil || syscall.Stat(lock, &commissioned) != nil ||
-		actual.Dev != commissioned.Dev || actual.Ino != commissioned.Ino ||
-		actual.Mode&syscall.S_IFMT != syscall.S_IFREG || actual.Uid != cred.Uid {
-		return
-	}
-	// SCM_RIGHTS retains the same locked open file description while PFCP is
-	// pending, even if the backend times out, disconnects or exits.
-	if syscall.Flock(fds[0], syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+	body := make([]byte, 65536)
+	n, _, flags, _, err := conn.ReadMsgUnix(body, nil)
+	if err != nil || flags&(syscall.MSG_TRUNC|syscall.MSG_CTRUNC) != 0 {
 		return
 	}
 	var request processor.SessionQerRequest
-	if json.Unmarshal(body[:n], &request) != nil || request.Phase != "apply" || request.Restore != nil {
+	if json.Unmarshal(body[:n], &request) != nil || request.Phase != "direct" {
 		return
 	}
-	view, err := apply(request)
+	reply, err := apply(request)
 	if err != nil {
-		return
+		reply = map[string]interface{}{"error": err.Error()}
 	}
-	reply, err := json.Marshal(map[string]interface{}{"accepted": true, "session_key": view.Key})
-	if err == nil {
-		conn.Write(reply)
-	}
-}
-
-func applyManagedQos(request processor.SessionQerRequest) (processor.SessionQerView, error) {
-	engine, err := processor.NewNativeSessionQerEngine()
-	if err != nil {
-		return processor.SessionQerView{}, err
-	}
-	return engine.Actuate(request)
+	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	json.NewEncoder(conn).Encode(reply)
 }

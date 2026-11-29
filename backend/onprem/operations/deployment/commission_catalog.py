@@ -1,11 +1,7 @@
 """Bind the managed iperf3 demand catalog and scenario layout to the exact city revision."""
 
-import argparse
-from copy import deepcopy
 import json
 import os
-import shlex
-from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from backend.onprem.domain.city.profiles import ProfileCatalog
@@ -93,7 +89,6 @@ def catalog_document(commission, directory):
         if supported:
             mappings[key] = dict(
                 applicationProfileRef=app.ref,
-                authorizePduCreation=True,
                 requiredCapabilities=[],
                 trafficProfileRefs={traffic.ref: traffic.ref},
                 qualityQos={
@@ -132,79 +127,3 @@ def catalog_document(commission, directory):
 
 def write_catalog(commission, directory):
     return save_exact(directory / 'system-catalog.json', catalog_document(commission, directory))
-
-
-def legacy_catalog(document):
-    """Identify the exact installer-owned v1 content eligible for in-place migration."""
-    old = deepcopy(document)
-    catalog = old['catalog']
-    catalog['version'] = 'managed-iperf3-receiver-v1'
-    for service in catalog['services'].values():
-        for quality in service['qualityProfiles'].values():
-            target, = quality['targets']
-            target['targetId'] = f"receiver-{target['threshold']}bps"
-            quality['version'] = target['targetId'] + '-v1'
-            quality['digest'] = catalog_digest(quality)
-    catalog['digest'] = catalog_digest(catalog)
-    return old
-
-
-def migrate_catalog(commission, path):
-    if path.name != 'system-catalog.json' or path.is_symlink():
-        raise ValueError('Expected the installed regular system catalog')
-    new = catalog_document(commission, path.parent)
-    if not path.exists():
-        return save_exact(path, new)
-    old = json.loads(path.read_bytes())
-    if old == new:
-        return path
-    if old != legacy_catalog(new):
-        raise ValueError('Catalog differs from the exact commissioned v1 content')
-    save_exact(path.with_name('system-catalog.v1.json'), old)
-    with NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent, delete=False) as stream:
-        json.dump(new, stream, ensure_ascii=False, indent=2)
-        stream.write('\n')
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(stream.name, path)
-    return path
-
-
-def main():
-    """Install the demand catalog or migrate the exact commissioned v1 catalog in place."""
-    from backend.onprem.runtime.sources.bootstrap_configuration import configured_commission
-
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--state-dir', type=Path, required=True)
-    args = parser.parse_args()
-    directory = args.state_dir.resolve(strict=True)
-    import fcntl
-
-    with (directory / 'commission.lock').open('r') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        upgrade(directory, configured_commission)
-
-
-def upgrade(directory, configured_commission):
-    environment = json.loads((directory / 'environment.json').read_bytes())
-    operator = directory / 'operator.env'
-    current = operator.read_text(encoding='utf-8')
-    for line in current.splitlines():
-        if line.startswith('export CITYVERSE_DEMAND_CATALOG_FILE='):
-            path = Path(shlex.split(line)[1].split('=', 1)[1])
-            if not path.is_absolute() or not path.resolve().is_relative_to(directory):
-                raise ValueError('Configured catalog is outside the commissioned state')
-            migrate_catalog(configured_commission(environment), path)
-            print(path)
-            return
-    path = write_catalog(configured_commission(environment), directory)
-    with NamedTemporaryFile(mode='w', encoding='utf-8', dir=directory, delete=False) as stream:
-        stream.write(
-            current.rstrip('\n') + '\nexport CITYVERSE_DEMAND_CATALOG_FILE=' + shlex.quote(str(path)) + '\n'
-        )
-    os.replace(stream.name, operator)
-    print(path)
-
-
-if __name__ == '__main__':
-    main()

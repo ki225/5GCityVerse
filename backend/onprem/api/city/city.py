@@ -1,12 +1,9 @@
 """Serve city infrastructure and resident state through the city HTTP controllers."""
 from __future__ import annotations
-"""Product functions grouped by responsibility; composed by orchestration.composition.bootstrap."""
 from backend.onprem.core.time_codec import iso_datetime
-from backend.onprem.core.time_codec import COMMISSION_WINDOW, EVIDENCE_WINDOW, is_fresh
+from backend.onprem.core.time_codec import COMMISSION_WINDOW
 from datetime import datetime
 from datetime import timezone
-import hashlib
-import json
 import math
 
 
@@ -130,161 +127,32 @@ def stamp(value):
         return None
 
 
-def fresh(value, now):
-    value = stamp(value)
-    return value is not None and is_fresh(value, now, EVIDENCE_WINDOW)
-
-
-def digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()[:24]
-
-
-def actual_site(pod, node_sites, config):
-    site = node_sites.get(pod.get('spec', {}).get('nodeName'))
-    return site if site in {s['id'] for s in config['sites']} else None
-
-
-def predates_proof(pod, observed):
-    """A replaced/restarted target cannot inherit its predecessor's session proof."""
-    states = pod.get('status', {}).get('containerStatuses', [])
-    return bool(states) and all(stamp(c.get('state', {}).get('running', {}).get('startedAt')) is not None
-        and stamp(c['state']['running']['startedAt']) <= observed for c in states)
-
-
-def project_paths(raw, config, pods, node_sites, now, *, topology_revision=None):
-    from backend.onprem.domain.evidence.sessions import IDENTITY_FIELDS
-    from backend.onprem.domain.scenarios.demand import PROFILE_SLICES
-    from backend.onprem.api.projections.scenarios import project_native_session_bindings
-    if not raw or not raw.get('roundId') or raw.get('stage') in ('completed', 'cleaning'):
+def project_paths(raw, config, *, topology_revision):
+    if not raw or raw.get('stage') not in ('starting', 'running'):
         return [], None, 'no_active_round'
-    spatial = raw.get('spatialDemand') or {}
-    revision = spatial.get('topologyRevision')
-    scope = {k: raw.get(k) for k in ('roundId', 'generation', 'populationRevision', 'sequence')}
-    scope['populationRevision'] = raw.get('populationRevision', 0)
-    scope['sequence'] = raw.get('sequence', 0)
-    scope['topologyRevision'] = revision
-    if revision is None or (topology_revision is not None and revision != topology_revision):
-        return [], scope, 'topology_revision_unavailable_or_changed'
-    # Old registry/ordinal history is not today's city authority. Only an
-    # explicit frozen formal city reference can qualify geography projection.
-    if (raw.get('cityDefinitionRef') != {'cityId':config.get('cityId'),
-            'revision':config.get('configRevision')}
-            or config.get('coordinates', {}).get('unit') != 'm'):
-        return [], scope, 'formal_city_reference_unavailable_or_changed'
-    groups = spatial.get('requestedGroups', raw.get('allocation', {}).get('demandGroups', []))
-    if not isinstance(groups, list) or len(groups) > 100:
-        return [], scope, 'invalid_demand_groups'
-    resolved = {r['groupId']: r for r in (spatial.get('resolution') or {}).get('resolvedGroups', [])}
-    by_uid = {p['metadata'].get('uid'): p for p in pods if not p['metadata'].get('deletionTimestamp')}
-    fence = project_native_session_bindings(raw, now=now)
-    bindings = fence.get('bindings', []) if fence.get('available') else []
-    # Use producer-owned exact-session windows; never use wrapper totals as traffic.
-    reports = [r for a in raw.get('actions', []) if a.get('kind') == 'traffic_window'
-               for r in a.get('reports', [])]
-    reports += [w for m in raw.get('measurements', []) for w in m.get('windows', [])]
+    scope = {key: raw.get(key) for key in ('roundId', 'generation', 'sequence')}
+    scope.update(populationRevision=raw.get('populationRevision', 0), topologyRevision=topology_revision)
+    sites = {w['workload']: w['siteId'] for w in config['workloads']}
     paths = []
-    for group in groups:
-        profile, gid = group.get('profileId'), group.get('groupId')
-        if profile not in PROFILE_SLICES or not isinstance(gid, str):
+    for row in raw.get('startupReceipt', {}).get('demands', []):
+        point = row.get('position')
+        if not point:
             continue
-        location = group.get('sourceLocation') or {}
-        point = location.get('position') or {}
-        from backend.onprem.domain.city.definitions import position
-        try:
-            position(point, config['coordinates'])
-        except (ValueError, KeyError):
-            continue
-        members = [b for b in bindings if b.get('demandGroupId') == gid and b.get('scenario') == profile
-                   and b.get('sourceLocation') == location]
-        if not members:
-            access = resolved.get(gid, {})
-            segments = [dict(fromId=location.get('buildingId'), toId=access.get('gnbId'), interface='access', state='configured', observedAt=None, validUntil=None),
-                        dict(fromId=access.get('gnbId'), toId=None, interface='N3', state='unknown', observedAt=None, validUntil=None)]
-            paths.append(dict(id=digest([scope, gid, 'configured']), demandGroupId=gid, profileId=profile,
-                slice=PROFILE_SLICES[profile], sourceLocation=location, deviceCount=None, sessionCount=None,
-                requestedUes=group.get('ueCount'), segments=segments, application=None, traffic=None,
-                state='configured', reason='native_session_evidence_unavailable'))
-            continue
-        # Exact routes remain separate when a building is split across gNBs/UPFs/apps.
-        aggregates = {}
-        for binding in members:
-            proof = binding['proof']
-            radio = proof['spatialRan']
-            gnb = radio.get('gnbId')
-            gnb_workload = next((w for w in config['workloads'] if w['siteId'] == gnb and w['category'] == 'ran'), None)
-            gnb_pod = by_uid.get(radio.get('gnbPodUid'))
-            if not gnb_workload or not gnb_pod:
-                continue
-            labels = gnb_pod['metadata'].get('labels', {})
-            if labels.get('app.kubernetes.io/name') != gnb_workload['workload']:
-                continue
-            upf_pods = [p for p in by_uid.values() if p['metadata'].get('labels', {}).get('app.kubernetes.io/name') == binding['upf']]
-            observed = min(stamp(proof['observedAt']), stamp(radio['observedAt']), stamp(fence['observedAt']))
-            upf_site = actual_site(upf_pods[0], node_sites, config) if len(upf_pods) == 1 and predates_proof(upf_pods[0], observed) else None
-            segments = [dict(fromId=location.get('buildingId'), toId=gnb, interface='access', state='verified', observedAt=iso(observed), validUntil=iso(EVIDENCE_WINDOW.valid_until(observed))),
-                        dict(fromId=gnb, toId=upf_site, interface='N3', state='verified' if upf_site else 'unknown', observedAt=iso(observed), validUntil=iso(EVIDENCE_WINDOW.valid_until(observed)))]
-            latest = {}
-            for report in reports:
-                owner = report.get('binding') or {}
-                if (report.get('source') != 'native-iperf3-receiver' or report.get('direction') not in ('ul', 'dl')
-                        or any(owner.get(k) != binding.get(k) for k in (*IDENTITY_FIELDS, 'pfcpSeid'))
-                        or not fresh(report.get('finishedAt'), now) or not fresh(report.get('receiverFinishedAt'), now)
-                        or type(report.get('receivedMbps')) not in (int, float) or not math.isfinite(report['receivedMbps']) or report['receivedMbps'] < 0):
-                    continue
-                start, end = stamp(report.get('startedAt')), stamp(report.get('finishedAt'))
-                if start is None or not start < end:
-                    continue
-                direction = report['direction']
-                if direction not in latest or end > stamp(latest[direction]['finishedAt']):
-                    latest[direction] = report
-            app = None
-            for report in latest.values():
-                try:
-                    from backend.onprem.domain.intents.effect_evidence import PathEvidence
-                    evidence = PathEvidence.from_dict(report.get('pathEvidence'))
-                    app_pod = by_uid.get(evidence.application_pod_uid)
-                    app_site = actual_site(app_pod, node_sites, config) if app_pod and predates_proof(app_pod, evidence.window_started_at) else None
-                    if (not app_site or evidence.session_key != binding['sessionKey'] or evidence.upf_epoch != binding['upfEpoch']
-                            or evidence.pfcp_seid != binding['pfcpSeid'] or evidence.round_id != raw['roundId']
-                            or evidence.generation != raw['generation'] or evidence.receiver_id != report.get('receiverPodUid')
-                            or evidence.application_pod_uid != report.get('receiverPodUid') or evidence.flow_id != report.get('flow_id')
-                            or abs(evidence.observed_at - stamp(report['finishedAt'])) > .001):
-                        continue
-                    app = dict(id=evidence.application_instance_id, siteId=app_site)
-                    segments.append(dict(fromId=upf_site, toId=app_site, interface='N6', state='verified' if upf_site else 'unknown',
-                        observedAt=iso(evidence.observed_at), validUntil=iso(EVIDENCE_WINDOW.valid_until(evidence.observed_at))))
-                    break
-                except (ValueError, TypeError, KeyError, AttributeError):
-                    pass
-            # Exact measurement intervals are part of grouping: never average unrelated windows.
-            window_key = [(d, r.get('startedAt'), r.get('finishedAt')) for d, r in sorted(latest.items())]
-            key = digest([gnb, binding['upf'], binding['upfEpoch'], app, window_key])
-            if key not in aggregates:
-                aggregates[key] = dict(id=digest([scope, gid, key]), demandGroupId=gid, profileId=profile,
-                    slice=PROFILE_SLICES[profile], sourceLocation=location, requestedUes=group.get('ueCount'),
-                    deviceCount=0, sessionCount=0, segments=segments, application=app,
-                    state='verified' if app and upf_site else 'partial', reason='native_session_path', traffic=None, _devices=set())
-            path = aggregates[key]
-            for previous, incoming in zip(path['segments'], segments):
-                if previous['observedAt'] and incoming['observedAt']:
-                    earliest = min(stamp(previous['observedAt']), stamp(incoming['observedAt']))
-                    previous.update(observedAt=iso(earliest), validUntil=iso(EVIDENCE_WINDOW.valid_until(earliest)))
-            path['_devices'].add(binding['deviceId'])
-            path['sessionCount'] += 1
-            if latest:
-                if path['traffic'] is None:
-                    path['traffic'] = dict(ulMbps=None, dlMbps=None, source='native-iperf3-receiver',
-                        observedAt=iso(min(stamp(r['finishedAt']) for r in latest.values())),
-                        validUntil=iso(EVIDENCE_WINDOW.valid_until(min(stamp(r['finishedAt']) for r in latest.values()))),
-                        windowStart=iso(min(stamp(r['startedAt']) for r in latest.values())),
-                        windowEnd=iso(max(stamp(r['finishedAt']) for r in latest.values())))
-                for direction, r in latest.items():
-                    metric = direction + 'Mbps'
-                    path['traffic'][metric] = (path['traffic'][metric] or 0) + r['receivedMbps']
-        for path in aggregates.values():
-            path['deviceCount'] = len(path.pop('_devices'))
-            paths.append(path)
-    return paths, scope, 'available' if paths else 'native_path_unavailable'
+        cell = row.get('actualGnbId') or row.get('expectedGnbId')
+        site = sites.get(row.get('upfId'))
+        location = dict(position=point)
+        if row.get('buildingId'):
+            location['buildingId'] = row['buildingId']
+        segments = [dict(fromId=location.get('buildingId'), toId=cell, interface='access',
+                         state='configured' if cell else 'unknown', observedAt=None, validUntil=None),
+                    dict(fromId=cell, toId=site, interface='N3', state='configured' if site else 'unknown',
+                         observedAt=None, validUntil=None)]
+        paths.append(dict(id=row['demandId'], demandGroupId=row['demandId'], profileId=row['serviceId'],
+                          slice=row['serviceId'], state=row['state'], reason=row.get('reason') or row['state'],
+                          sourceLocation=location, deviceCount=int(row.get('registered', False)),
+                          sessionCount=int(row.get('pduEstablished', False)), requestedUes=1,
+                          segments=segments, application=None, traffic=None))
+    return paths[:200], scope, 'available' if paths else 'native_path_unavailable'
 
 
 def project_pods(inventory, config, namespace):
@@ -354,7 +222,6 @@ def project_city_catalog(city):
         raise ValueError('Validated metre city catalog required')
     return catalog(city)
 
-from backend.onprem.core.errors import EvidenceError
 import asyncio
 from starlette.responses import JSONResponse
 
@@ -369,10 +236,8 @@ class CityInfraController:
         try:
             if self.reader is None:
                 raise ValueError('Not configured')
-            data = await asyncio.to_thread(self.reader.snapshot)
+            data = await asyncio.to_thread(self.reader)
             return JSONResponse(data, headers={'Cache-Control': 'no-store'})
-        except EvidenceError:
-            raise
         except Exception:
             # Do not leak kubectl stderr, raw Pod manifests or credential paths.
             return JSONResponse({'error': 'INFRA_OBSERVATION_UNAVAILABLE'}, status_code=503,
@@ -389,9 +254,7 @@ class CityObservabilityController:
         try:
             if self.reader is None:
                 raise ValueError('Not configured')
-            return JSONResponse(await asyncio.to_thread(self.reader.snapshot), headers=headers)
-        except EvidenceError:
-            raise
+            return JSONResponse(await asyncio.to_thread(self.reader), headers=headers)
         except Exception:
             return JSONResponse({'error': 'CITY_OBSERVABILITY_UNAVAILABLE'}, status_code=503, headers=headers)
 
@@ -412,30 +275,7 @@ class UeController:
         self.context = context
 
     async def bootstrap_status(self, request):
-        operation_ids = request.query_params.getlist('operationId') if request is not None else []
-        if operation_ids:
-            if len(operation_ids) != 1 or not self._bootstrap_request_token(operation_ids[0]):
-                return json_error(400, 'INVALID_BOOTSTRAP_OPERATION_ID', 'A single bounded operationId is required')
-            result, status = await self.context.city_bootstrap.registration_batch_status(operation_ids[0])
-            return self._bootstrap_response(result, status)
-        from backend.onprem.orchestration.commission.admission import scenario_admission
-        status = await self.context.city_bootstrap.status()
-        # Prequeue configuration only: registration readiness remains in status;
-        # actual typed admission still requires its own fresh scenario capture.
-        status['scenarioAdmission'] = await scenario_admission(self.context)
-        return JSONResponse(status, headers={'Cache-Control': 'no-store'})
-
-    @staticmethod
-    def _bootstrap_request_token(value):
-        return 0 < len(value) <= 128 and all('!' <= char <= '~' for char in value)
-
-    @staticmethod
-    def _bootstrap_response(result, status):
-        from backend.onprem.core.errors import EVIDENCE_RETRY_AFTER_SECONDS
-        headers = {'Cache-Control': 'no-store'}
-        if result.get('error') == 'EVIDENCE_UNAVAILABLE':
-            headers['Retry-After'] = str(EVIDENCE_RETRY_AFTER_SECONDS)
-        return JSONResponse(result, status_code=status, headers=headers)
+        return JSONResponse(await self.context.city_bootstrap.status(), headers={'Cache-Control': 'no-store'})
 
     async def bootstrap_start(self, request):
         from backend.onprem.api.common.http_boundary import bounded_request_body
@@ -454,18 +294,5 @@ class UeController:
                     raise ValueError('Expected a nonempty list of distinct UE IDs')
         except (ValueError, UnicodeError):
             return json_error(400, 'INVALID_BOOTSTRAP_UE_IDS', 'A nonempty list of distinct UE IDs is required')
-        keys = request.headers.getlist('idempotency-key') if request is not None else []
-        if raw:
-            if len(keys) != 1 or not self._bootstrap_request_token(keys[0]):
-                return json_error(400, 'INVALID_BOOTSTRAP_IDEMPOTENCY_KEY', 'A single bounded Idempotency-Key is required')
-            result, status = await self.context.city_bootstrap.start_registration_batch(ue_ids, idempotency_key=keys[0])
-            return self._bootstrap_response(result, status)
-        if keys:
-            return json_error(400, 'INVALID_BOOTSTRAP_UE_IDS', 'Idempotency-Key requires an explicit UE list')
-        if self.context.city_bootstrap.start_in_progress:
-            result = await self.context.city_bootstrap.status()
-            return JSONResponse(result, status_code=202, headers={'Cache-Control': 'no-store'})
-        handoff = request is not None and request.headers.get('X-CityVerse-Registration-Mode') == 'batch'
-        async with self.context.application_admission_lock:
-            result, status = await self.context.city_bootstrap.start(**({'batch_handoff': True} if handoff else {}))
-        return self._bootstrap_response(result, status)
+        result, status = await self.context.city_bootstrap.start(ue_ids if raw else None)
+        return JSONResponse(result, status_code=status, headers={'Cache-Control': 'no-store'})

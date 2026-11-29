@@ -91,7 +91,7 @@ def protected_error(source, name):
         return
     target = name.removeprefix(PREFIX)
     if _inside(source, 'storage.core') and not any(_inside(target, p) for p in (
-            'storage.core', 'core.json_codec', 'core.errors', 'core.journal_sources')):
+            'storage.core', 'core.errors')):
         return 'storage/core dependency outside its allowlist'
     projection = _inside(source, 'api.projections') or source == 'api.network.daily_observation_projection'
     if projection and any(_inside(target, p) for p in (
@@ -114,26 +114,24 @@ def forbidden_dependencies(source, target):
     policy types in those features are independently checked by the layer ratchet.
     """
     outer = ('api', 'orchestration', 'agents', 'operations', 'validation', 'integrations')
-    drivers = ('runtime.clients', 'runtime.resources', 'runtime.scenarios', 'runtime.teardown',
-               'runtime.ue', 'runtime.scenarios.native_round_resources')
+    drivers = ('runtime.clients', 'runtime.resources', 'runtime.scenarios',
+               'runtime.ue')
     if any(_inside(source, p) for p in (
             'domain.scenarios', 'domain.evidence', 'domain.city.population', 'domain.intents')):
         return (*outer, *drivers, 'storage', 'runtime.sources', 'intents.application',
                 'intents.interfaces', 'intents.planning')
     if _inside(source, 'storage'):
         return (*outer, *drivers, 'intents.application', 'intents.interfaces')
-    if source in {'core.errors', 'core.contracts', 'core.json_codec', 'core.time_codec'}:
+    if source in {'core.errors', 'core.time_codec'}:
         return (*outer, *drivers, 'storage', 'intents.application', 'intents.interfaces', 'runtime.sources')
     if _inside(source, 'agents'):
         return ('api', 'orchestration')
     driver_source = source.startswith(('runtime.clients.', 'runtime.resources.', 'runtime.scenarios.',
-                                       'runtime.teardown.', 'runtime.ue.')) or source in {
-        'runtime.sources.capture_timing', 'runtime.sources.dispatch_observation',
-        'runtime.sources.observation_scope', 'runtime.scenarios.native_round_resources'}
+                                       'runtime.ue.'))
     if driver_source or _inside(source, 'intents.application'):
         # The scenario resource adapter and model client retained their previous
         # callers when moved. Their new cross-layer edges still use the ratchet.
-        if target in {'runtime.scenarios.native_round_resources', 'agents.model.model_client'}:
+        if target == 'agents.model.model_client':
             return ()
         return ('api', 'orchestration', 'agents', 'validation', 'operations')
     return ()

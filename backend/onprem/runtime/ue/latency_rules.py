@@ -26,7 +26,6 @@ from backend.onprem.domain.city.definitions import distance_m
 from dataclasses import dataclass, field
 import hashlib
 import ipaddress
-import json
 import re
 
 from backend.onprem.runtime.ue import latency_model as lm
@@ -468,32 +467,4 @@ def compare(plan, state):
     return False, 'missing' if expected_rules and not own_seen else 'changed'
 
 
-def foreign_roots(state):
-    return {dev: ' '.join(s['root'][:2]) for dev, s in state.items()
-            if s['present'] and root_owner(s['root']) == 'foreign'}
-
-
 # ---- serialisation (mutation target <-> plan) -----------------------------
-
-def plan_to_json(plan):
-    def netem(n):
-        return None if n is None else dict(delayUs=n.delay_us, jitterUs=n.jitter_us, lossPct=n.loss_pct)
-    return dict(pod=plan.pod, container=plan.container, role=plan.role, interfaces=[dict(
-        dev=i.dev, root=netem(i.root), segment=i.segment, wait=i.wait, classes=[dict(
-            minor=r.minor, dst=r.dst, proto=r.proto, netem=netem(r.netem), peer=r.peer, segment=r.segment)
-            for r in i.classes]) for i in plan.interfaces])
-
-
-def plan_from_json(raw):
-    def netem(n):
-        return None if n is None else Netem(int(n['delayUs']), int(n['jitterUs']), float(n['lossPct']))
-    if raw['role'] not in MANAGED or [i['dev'] for i in raw['interfaces']] != list(MANAGED[raw['role']]):
-        raise ValueError('latency plan must cover exactly the managed interfaces of its role')
-    return PodPlan(raw['pod'], raw['container'], raw['role'], tuple(InterfacePlan(
-        i['dev'], netem(i['root']), tuple(ClassRule(int(r['minor']), str(ipaddress.IPv4Address(r['dst'])),
-            None if r['proto'] is None else int(r['proto']), netem(r['netem']), r['peer'], r['segment'])
-            for r in i['classes']), i['segment'], bool(i['wait'])) for i in raw['interfaces']))
-
-
-def plan_digest(plan):
-    return hashlib.sha256(json.dumps(plan_to_json(plan), sort_keys=True, separators=(',', ':')).encode()).hexdigest()

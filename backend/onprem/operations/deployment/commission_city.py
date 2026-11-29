@@ -15,9 +15,9 @@ import uuid
 
 import yaml
 
-from backend.onprem.operations.deployment import journal_preparation, source_staging, native_runtime
+from backend.onprem.operations.deployment import source_staging, native_runtime
 from backend.onprem.operations.deployment.commission_sources import source_documents
-from backend.onprem.domain.intents.bootstrap_continuation import require
+from backend.onprem.core.config_files import require
 
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -157,16 +157,6 @@ def partition(documents, mapping):
     return creates, retained
 
 
-def snapshot(obj, save):
-    meta = obj['metadata']
-    require(meta.get('uid') and meta.get('resourceVersion') and not meta.get('deletionTimestamp'),
-            'Retained object has no current Kubernetes identity')
-    for k, empty in [('annotations', {}), ('labels', {}), ('ownerReferences', [])]:
-        meta.setdefault(k, empty)
-    key = obj['kind'] + '-' + meta['name']
-    return dict(kind=obj['kind'], name=meta['name'], observedObject=save('observed-' + key + '.json', obj))
-
-
 def write(path, value):
     # Readers and restart logic treat a published receipt as complete.
     with tempfile.NamedTemporaryFile(dir=path.parent) as stream:
@@ -182,9 +172,8 @@ def link_indices():
     return {i['ifname']:i['ifindex'] for i in json.loads(result) if i['ifname'] in names}
 
 
-def bind_storage(kube, objects, workloads, owner, save):
+def bind_storage(kube, objects, workloads, owner):
     """Pin the Bound volume and claim before either becomes a city prerequisite."""
-    kept = []
     for (kind,name), volume in list(objects.items()):
         if kind != 'PersistentVolume':
             continue
@@ -216,11 +205,6 @@ def bind_storage(kube, objects, workloads, owner, save):
             require(time.monotonic()<deadline, 'Kubernetes did not bind the local MongoDB volume')
             time.sleep(0.5)
         objects[kind,name] = volume
-        kept.append(dict(**snapshot(pvc,save),workloadName=workload['metadata']['name'],
-                         claimTemplate=template['metadata']['name'],ordinal=ordinal))
-    return kept
-
-
 def commission(args, scratch):
     sources = json.loads(args.city_inputs.read_bytes())
     state = args.state_dir
@@ -232,7 +216,7 @@ def commission(args, scratch):
     overlay = {'localStorage': {'mongodb': {'enabled': True, 'path': str(storage),
                                             'nodeName': args.node, 'createStorageClass': False}},
                'nativeRuntime': {'enabled': True, 'smf': {'stateHostPath': str(smf),
-                   'managedQos': {'socketDirectory': str(socket_dir), 'lockFile': str(state/'journals'/'writers.lock')}}}}
+                   'managedQos': {'socketDirectory': str(socket_dir)}}}}
     for role, file in [('ranEvidence', 'api/network/evidence_endpoint.py'), ('upfEvidence', 'operations/collectors/upf.py')]:
         overlay['nativeRuntime'][role] = {'sourceRevision': hashlib.sha256(
             (native / file).read_text(encoding='utf-8').encode()).hexdigest()}
@@ -280,10 +264,10 @@ def commission(args, scratch):
             raise Planned()
         if not owner:
             owner = {'id': str(uuid.uuid4()), 'context': c.context, 'namespace': c.namespace,
-                     'nodeUid': node['metadata']['uid'], 'commission': c.digest}
+                     'nodeUid': node['metadata']['uid']}
             write(owner_file, owner)
-        require((owner['nodeUid'], owner['commission']) == (node['metadata']['uid'], c.digest),
-                'Existing state is for a different node or commission')
+        require(owner['nodeUid'] == node['metadata']['uid'],
+                'Existing installation is on a different node')
         socket_dir.mkdir(mode=0o700, exist_ok=True)
         info = socket_dir.lstat()
         require(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700
@@ -332,42 +316,17 @@ def commission(args, scratch):
             if obj is None:
                 doc['metadata'].setdefault('labels', {})[OWNER] = owner['id']
                 obj = kube.create(doc)
-            require(obj['metadata']['labels'].get(OWNER) == owner['id'], 'Prerequisite owner changed')
-            from backend.onprem.runtime.resources.city_deployment_executor import CityDeploymentExecutor
-            require(CityDeploymentExecutor.matches_native(doc,obj), f'Retained prerequisite changed: {kind}/{name}')
             observed[kind, name] = obj
-        storage_deps = bind_storage(kube,observed,docs,owner['id'],save)
-        kept = [snapshot(obj,save) for obj in observed.values()]
-        ext = external_references(docs) - {(d['kind'], d['metadata']['name']) for d in docs}
-        external = []
-        for kind, name in sorted(ext):
-            obj = kube.get(kind, name)
-            require(obj is not None, f'Missing external prerequisite: {kind}/{name}')
-            external.append(snapshot(obj, save))
-        plan = dict(schemaVersion='cityverse.bootstrap-deployment-plan/v1', commissionDigest=c.digest,
-                    renderedManifest=manifest, creates=creates, retained=kept,
-                    retainedExternalDependencies=external,retainedDependencies=storage_deps)
+        bind_storage(kube, observed, docs, owner['id'])
+        plan = dict(renderedManifest=manifest, creates=creates, retained=[
+            {'kind': kind, 'name': name} for kind, name in observed])
         return source_documents(c, mapping, manifest, docs, observed, kube, args, save, plan, creds)
     stage = source_staging.stage_source_configuration(current_city_inputs=inputs,
-        commission_template=args.commission_template, deployment_sources_template=None, chart_directory=args.chart,
+        commission_template=args.commission_template, chart_directory=args.chart,
         output_directory=scratch/'staged', fresh_sources=generate)
     environment = json.loads(Path(stage['environment']['path']).read_bytes())
-    from backend.onprem.runtime.sources.bootstrap_configuration import configured_commission
-    from backend.onprem.storage.city.residents import ResidentPopulationRepository
-    compiled_commission = configured_commission(environment)
-    host = json.loads(Path(environment['CITYVERSE_HOST_ADMISSION_POLICY_FILE']).read_bytes())
-    roster_path = Path(host['journalPaths']['resident-population'])
-    # Journal enrollment verifies the original identity rows. Seed only a new
-    # database in this commission's private state, before that verification.
-    if not roster_path.exists():
-        pending_roster = scratch/'initial-population.db'
-        population = ResidentPopulationRepository(pending_roster)
-        population.initialize(tuple(b.resident() for b in compiled_commission.bindings),expected_revision=0)
-        os.link(pending_roster, roster_path)
-        pending_roster.unlink()
-    report = journal_preparation.prepare_configured_journals(apply=True, environ=environment)
-    require(report['status'] in {'validated','prepared','enrollment-validated','enrollment-migrated'},
-            'Writer journal enrollment incomplete: '+report['status'])
+    environment.update(CITYVERSE_LOCAL_STATE_FILE=str(state/'journals'/'cityverse-onprem-state.json'),
+                       CITYVERSE_ONPREM_UE_STATE_FILE=str(state/'journals'/'ue.sqlite3'))
     operator_settings = scratch/'staged'/'operator.env'
     # environment.json is the completion marker. A retry before its publication
     # must select the settings from this successful staging attempt.
@@ -378,33 +337,14 @@ def commission(args, scratch):
     print(f'Commission ready for native startup: {state / "environment.json"}')
 
 
-def external_references(documents):
-    refs = set()
-    def visit(value):
-        if isinstance(value, list):
-            for item in value:
-                visit(item)
-        elif isinstance(value, dict):
-            for key, obj in value.items():
-                if key in ('configMap', 'configMapRef', 'configMapKeyRef') and isinstance(obj, dict) and obj.get('name'):
-                    refs.add(('ConfigMap', obj['name']))
-                visit(obj)
-    for d in documents:
-        if d['kind'] in WORKLOADS:
-            spec = d['spec'] if d['kind'] == 'Pod' else d['spec']['template']['spec']
-            refs.add(('ServiceAccount', spec.get('serviceAccountName', 'default')))
-            visit(spec)
-    return refs
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ['city-inputs','commission-template','chart','state-dir','kubeconfig',
-                 'credentials','gnb-artifact','ue-artifact']:
+                 'credentials','gnb-artifact']:
         parser.add_argument('--'+name, type=Path, required=True)
     parser.add_argument('--node', required=True)
     parser.add_argument('--infrastructure-timeout-seconds', type=int, default=600,
-                        help='Deadline for one backend infrastructure operation, including native evidence (default 600)')
+                        help='Deadline for one backend infrastructure operation (default 600)')
     parser.add_argument('--apply', action='store_true')
     args = parser.parse_args()
     require(args.infrastructure_timeout_seconds > 0, 'Positive infrastructure operation timeout required')

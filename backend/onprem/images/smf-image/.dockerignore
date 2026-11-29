@@ -11,3 +11,5 @@
 !patches/managed-qos.patch
 !managed/
 !managed/*.go
+!managed/processor/
+!managed/processor/*.go

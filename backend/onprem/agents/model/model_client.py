@@ -157,7 +157,42 @@ class OpenAIClient:
 
     def generate_structured_with_metadata(self,prompt,system_instruction,*,name,schema):
         """Actual Responses strict JSON-schema request; never falls back to text."""
-        from backend.onprem.domain.intents.proposal_schema import strict_schema, validate, SchemaMismatch
+        request, digest = self._structured_request(prompt, system_instruction, name, schema)
+        try:raw=self._send_with_retry(request)
+        except asyncio.CancelledError as error:
+            _record_transport_failure(error,'responses_send')
+            raise
+        except Exception as error:
+            failure=StructuredOutputError('transport',schema_sha256=digest)
+            failure.transport_diagnostic=_record_transport_failure(error,'responses_send')
+            raise failure from None
+        return self._structured_result(raw, schema, digest)
+
+    async def structured(self, prompt, instructions, *, name, schema):
+        """One cancellable Responses request. The scheduler owns the next attempt."""
+        import httpx
+        request, digest = self._structured_request(prompt, instructions, name, schema)
+        async with httpx.AsyncClient(timeout=self.timeout) as client:
+            async with client.stream('POST', self.API_URL, headers=dict(request.header_items()),
+                                     content=request.data) as response:
+                if not response.is_success:
+                    try:
+                        failure = json.loads(await response.aread()).get('error', {})
+                        detail = str(failure.get('code') or failure.get('type') or '')[:90]
+                        if response.status_code == 400:
+                            detail += ' ' + str(failure.get('message') or '')[:220]
+                    except (TypeError, ValueError, AttributeError):
+                        detail = ''
+                    raise OpenAIError(f'Responses API HTTP {response.status_code} {detail}'.rstrip())
+                raw = bytearray()
+                async for chunk in response.aiter_bytes():
+                    raw.extend(chunk)
+                    if len(raw) > 2 * 1024 * 1024:
+                        raise OpenAIError('Responses API exceeded size limit')
+        return self._structured_result(raw, schema, digest)
+
+    def _structured_request(self, prompt, system_instruction, name, schema):
+        from backend.onprem.domain.intents.proposal_schema import strict_schema
         from backend.onprem.domain.intents.contracts import compact_json_digest as schema_hash
         strict_schema(schema);digest=schema_hash(schema)
         if not isinstance(prompt,str) or not prompt.strip() or not re.fullmatch('[A-Za-z0-9_-]{1,64}',name):
@@ -167,14 +202,11 @@ class OpenAIClient:
             'text':{'format':{'type':'json_schema','name':name,'strict':True,'schema':schema}}}
         request=urllib.request.Request(self.API_URL,data=json.dumps(payload,allow_nan=False).encode(),
             headers={'Authorization':'Bearer '+self._api_key,'Content-Type':'application/json'},method='POST')
-        try:raw=self._send_with_retry(request)
-        except asyncio.CancelledError as error:
-            _record_transport_failure(error,'responses_send')
-            raise
-        except Exception as error:
-            failure=StructuredOutputError('transport',schema_sha256=digest)
-            failure.transport_diagnostic=_record_transport_failure(error,'responses_send')
-            raise failure from None
+        return request, digest
+
+    @staticmethod
+    def _structured_result(raw, schema, digest):
+        from backend.onprem.domain.intents.proposal_schema import validate, SchemaMismatch
         response_id=None
         try:
             if len(raw)>2*1024*1024:raise ValueError
@@ -197,7 +229,7 @@ class OpenAIClient:
             raise StructuredOutputError('schema',response_id=response_id,schema_sha256=digest,field_path=error.path) from None
         except Exception:
             raise StructuredOutputError('schema',response_id=response_id,schema_sha256=digest) from None
-        return value,{'response_id':response_id,'output_format':'json_schema','strict':True,'schema_sha256':digest}
+        return value,{'response_id':response_id,'reported_model':body.get('model'),'output_format':'json_schema','strict':True,'schema_sha256':digest}
 
     def generate_text_with_metadata(self, prompt: str, system_instruction: str = "") -> tuple[str, dict]:
         """Return this response's bounded identity without mutable shared state."""

@@ -2,11 +2,12 @@
 import argparse
 import json
 from pathlib import Path
+import stat
 import subprocess
 import time
 
 from backend.onprem.operations.deployment.commission_city import Cluster, OWNER, ROOT
-from backend.onprem.domain.intents.bootstrap_continuation import require
+from backend.onprem.core.config_files import require
 
 
 def main():
@@ -60,10 +61,17 @@ def main():
             subprocess.run(['bash',str(ROOT/'infrastructure/onprem/scripts/remove-host-network.sh'),
                 '--kubeconfig',str(a.kubeconfig),'--context',owner['context'],
                 '--owned-links-file',str(state/'links.json'),'--apply'],check=True)
-    if a.apply:
-        from backend.onprem.operations.deployment.qer_campaign import archive_removed_city
-        archive_removed_city(state,kube,owner)
-    print('Private local journals, artifacts and database files retained at',state)
+    directory = state / 'managed-qos'
+    if directory.is_dir() and not directory.is_symlink():
+        socket_path = directory / 'smf.sock'
+        if socket_path.exists():
+            require(stat.S_ISSOCK(socket_path.lstat().st_mode), 'Unexpected file at the SMF socket path')
+            print('Remove SMF socket' if a.apply else 'Would remove SMF socket', socket_path)
+            if a.apply:
+                socket_path.unlink()
+        if a.apply and not any(directory.iterdir()):
+            directory.rmdir()
+    print('Private installation records, artifacts and databases retained at', state)
 
 
 if __name__ == '__main__':

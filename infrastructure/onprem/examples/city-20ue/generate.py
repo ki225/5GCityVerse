@@ -58,9 +58,7 @@ RESIDENT_POD_BUDGET = {
     "config": {"requests": {"cpuMillicores": 10, "memoryBytes": 16 * MIB}, "memoryLimitBytes": 32 * MIB},
 }
 UE_MEMORY_LIMIT_BYTES = 128 * MIB
-EXECUTION_POLICY = {"max_attempts_per_target": 2, "observation_timeout_ms": 30000,
-                    "batch_interval_seconds": 2, "tempo_ms": 500, "launch_burst": 2,
-                    "max_pending": 4, "ue_memory_limit_bytes": UE_MEMORY_LIMIT_BYTES}
+EXECUTION_POLICY = {"ue_memory_limit_bytes": UE_MEMORY_LIMIT_BYTES}
 REGISTRATION_TIMEOUTS = {"registrationMilliseconds": 60000, "activationMilliseconds": 30000,
                          "controlMilliseconds": 45000, "stopMilliseconds": 15000}
 

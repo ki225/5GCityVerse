@@ -1,81 +1,8 @@
 {
   "smfOrigin": "REPLACE_WITH_SMF_HTTP_ORIGIN",
   "requestTimeoutSeconds": 5,
-  "mode": "current-native-session-cut/v1",
   "networkScope": "cityverse-onprem",
-  "bindingMode": "commissioned-deployment-owners/v1",
   "targets": {
-    "upf-shared": {
-      "pod_name": null,
-      "pod_uid": null,
-      "native_upf_id": null,
-      "container": "upf-shared",
-      "n6_interface": "n6"
-    }
-  },
-  "instanceIds": {
-    "smf": {
-      "smf": "smf"
-    },
-    "upf": {
-      "upf-shared": "upf"
-    },
-    "gnb": {
-      "gnb-1": "gnb-1",
-      "gnb-2": "gnb-2",
-      "gnb-3": "gnb-3",
-      "gnb-4": "gnb-4"
-    }
-  },
-  "candidateObservation": {
-    "mode": "commissioned-ip-reachability/v1",
-    "targets": {
-      "upf-shared": {
-        "sessionLimit": 20,
-        "smfId": "smf",
-        "gnbId": "gnb-1",
-        "gnbPodName": null,
-        "gnbContainer": "gnb-embb",
-        "gnbN3Interface": "n3",
-        "dataNetworkId": "internet",
-        "probe": {
-          "container": "upf-evidence",
-          "interfaces": {
-            "n3": "172.22.31.10",
-            "n4": "172.22.4.21",
-            "n6": "172.22.61.10"
-          },
-          "peers": {
-            "n3": "172.22.31.31",
-            "n6": "172.22.61.1"
-          },
-          "method": "python-icmp",
-          "transport": "kubectl"
-        },
-        "additionalGnbPaths": [
-          {
-            "gnbId": "gnb-2",
-            "gnbPodName": null,
-            "gnbContainer": "gnb-2",
-            "gnbN3Interface": "n3",
-            "n3Peer": "172.22.31.32"
-          },
-          {
-            "gnbId": "gnb-3",
-            "gnbPodName": null,
-            "gnbContainer": "gnb-3",
-            "gnbN3Interface": "n3",
-            "n3Peer": "172.22.31.33"
-          },
-          {
-            "gnbId": "gnb-4",
-            "gnbPodName": null,
-            "gnbContainer": "gnb-4",
-            "gnbN3Interface": "n3",
-            "n3Peer": "172.22.31.34"
-          }
-        ]
-      }
-    }
+    "upf-shared": {}
   }
 }

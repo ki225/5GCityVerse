@@ -21,18 +21,6 @@ async def bounded_request_body(request, *, max_bytes=65536, size_error=_size_err
     return bytes(content)
 
 
-def decode_request_json(content, *, object_error=None):
-    value = json.loads(content)
-    if object_error is not None and not isinstance(value, dict):
-        raise object_error()
-    return value
-
-
-async def json_request_body(request):
-    return decode_request_json(await bounded_request_body(request),
-        object_error=lambda: ContractError('Request must be an object'))
-
-
 def required_id(value, name):
     from backend.onprem.core.errors import ApplicationError
     if not isinstance(value, str) or not value.strip():
@@ -57,15 +45,12 @@ async def command_body(request, *, max_bytes=65536, workspace_demands=False):
     except (ValueError, UnicodeError):
         raise ApplicationError(400, 'INVALID_REQUEST', 'A bounded JSON object is required') from None
 
-LOCAL_OPERATOR = 'local-operator'
 
 from starlette.responses import JSONResponse
 
 
 def json_error(status, error, detail):
-    from backend.onprem.core.errors import EVIDENCE_RETRY_AFTER_SECONDS
-    headers = {'Retry-After': str(EVIDENCE_RETRY_AFTER_SECONDS)} if error == 'EVIDENCE_UNAVAILABLE' else None
-    return JSONResponse({"error": error, "detail": detail}, status_code=status, headers=headers)
+    return JSONResponse({"error": error, "detail": detail}, status_code=status)
 
 
 async def application_error_handler(_request, error):
@@ -98,8 +83,6 @@ import time
 from uuid import uuid4
 from urllib.parse import parse_qs
 
-from backend.onprem.orchestration.commission.admission import _ADMISSION_CONTEXT, _AdmissionTiming, _current_task
-
 
 class RequestTimingMiddleware:
     def __init__(self, app, *, path):
@@ -118,13 +101,6 @@ class RequestTimingMiddleware:
                          if k.lower() == b'x-cityverse-request-id'), '')
         request_id = supplied if re.fullmatch(r'[A-Za-z0-9_-]{1,64}', supplied) else uuid4().hex
         status, first_byte, completed, outcome = 500, None, False, 'application_error'
-        admission, admission_token = None, None
-        if scope.get('method') == 'POST' and scope.get('path') == '/api/scenarios/start':
-            try:
-                admission = _AdmissionTiming(started,_current_task())
-                admission_token = _ADMISSION_CONTEXT.set(admission)
-            except Exception:
-                admission = None
         request_view = None
         if scope.get('path') == '/api/scenarios/current':
             try:
@@ -158,18 +134,6 @@ class RequestTimingMiddleware:
                 path=scope.get('path'), status=status, outcome=outcome, responseCompleted=completed,
                 applicationMs=first_byte, totalMs=round((time.perf_counter()-started)*1000, 3),
                 source='asgi-perf-counter', pid=os.getpid())
-            if admission is not None:
-                try:
-                    value.update(admission.close())
-                except Exception:
-                    admission.closed = True
-                    value['admissionSpansTruncated'] = True
-                finally:
-                    if admission_token is not None:
-                        try:
-                            _ADMISSION_CONTEXT.reset(admission_token)
-                        except Exception:
-                            pass
             if request_view is not None:
                 value['requestView'] = request_view
             try:

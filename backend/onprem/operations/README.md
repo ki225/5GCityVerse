@@ -1,17 +1,6 @@
 # Operations
 
-操作員可從 repo 根目錄以 Python 模組或 launcher 腳本執行部署、診斷與復原。
-
-| 功能 | 職責與程式入口 |
-| --- | --- |
-| [deployment/](deployment/) | 準備委任設定與日誌、啟停應用程式，依部署紀錄拆除城市。[commission_city](deployment/commission_city.py)、[native_runtime](deployment/native_runtime.py)、[service_launcher](deployment/service_launcher.py)、[decommission_city](deployment/decommission_city.py) |
-| [provisioning/](provisioning/) | 按名冊讀寫 WebConsole 訂閱，核對讀回結果並保護既有 AKA 狀態。[subscribers](provisioning/subscribers.py)、[commissioned_subscribers](provisioning/commissioned_subscribers.py) |
-| [diagnostics/](diagnostics/) | 讀取城市模型，檢查原生 PFCP 前置條件。[city_model](diagnostics/city_model.py)、[pfcp_preflight](diagnostics/pfcp_preflight.py) |
-| [calibration/](calibration/) | 採集路徑及 NF 容量，以 Unix socket 將校準命令交給執行中的後端。[managed_path](calibration/managed_path.py)、[nf](calibration/nf.py)、[operator_local](calibration/operator_local.py) |
-| [collectors/](collectors/) | 在 UPF 的網路命名空間讀取 gtp5g 規則，以獨立 HTTP listener 提供證據。[upf](collectors/upf.py) |
-| [recovery/](recovery/) | 以原始資料庫、資源身分與拆除收據對帳刪網前未送流量的情境。[reconcile_deleted_network](recovery/reconcile_deleted_network.py)、[deleted_network_recovery](recovery/deleted_network_recovery.py) |
-
-[啟停指南](../../../docs/onprem-launchers.md) · [刪網後復原](../../../docs/deleted-network-recovery.md) · [UPF collector](collectors/UPF_COLLECTOR.md)
+`deployment/commission_city.py` renders the workload plan, configures local storage and publishes the native environment. `service_launcher.py` manages the API and UI processes. `decommission_city.py` removes the recorded namespace, volumes and network links.
 
 ## Pinned WebConsole subscriber contract
 

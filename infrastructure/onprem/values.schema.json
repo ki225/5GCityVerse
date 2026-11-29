@@ -454,10 +454,9 @@
             "managedQos": {
               "type": "object",
               "additionalProperties": false,
-              "required": ["socketDirectory", "lockFile"],
+              "required": ["socketDirectory"],
               "properties": {
-                "socketDirectory": {"type":"string","pattern":"^/var/lib/[a-zA-Z0-9/_-]+$"},
-                "lockFile": {"type":"string","pattern":"^/var/lib/[a-zA-Z0-9/_.-]+$"}
+                "socketDirectory": {"type":"string","pattern":"^/var/lib/[a-zA-Z0-9/_-]+$"}
               }
             },
             "dynamicUpfTemplates": {

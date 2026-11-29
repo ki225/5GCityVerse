@@ -1,5 +1,8 @@
 # Retained pre-traffic scenario after complete network removal
 
+> 歷史操作紀錄（P3 以前）。現行安裝、操作與清除方式見 [on-prem 執行文件](../backend/onprem/README.md)。
+
+
 Use this operator step only when an existing fixed-population scenario failed
 before traffic started and its UE allocation remains quarantined after complete
 network teardown. An explicitly cancelled scenario is also accepted only when

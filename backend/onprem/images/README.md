@@ -12,13 +12,12 @@ B1 已刪除 12 個未被建置流程使用的 patch。清單見 [commit 70fc3ba
 | 入站 `GET /api/gnb/ue-membership` | 無 | 讀取 gNB 成員快照，包含程序世代及成員修訂。 |
 | 入站 `GET /v1/status`（UE 管理 socket） | 無 | 查詢常駐 UE 的管理狀態。 |
 | 入站 `POST /v1/activate`（UE 管理 socket） | 服務組合 `dnn`、`sst`、`sd` | 啟用已授權的服務。常駐 UE 可先完成 NAS 註冊，再受理 PDU session 啟用。 |
-| 入站 `GET /nsmf-oam/v1/sm-contexts` | 無 body | 回傳 SMF v2 原子成員及欄位快照，與新 census 共用程序啟動身分及 pool 修訂。 |
+| 入站 `GET /nsmf-oam/v1/sm-contexts` | 無 body | 回傳 SMF v2 原子成員及欄位快照，包含程序啟動身分及 pool 修訂。 |
 | 入站 `GET /nsmf-oam/v1/session-active-inventory`、`GET /nsmf-oam/v1/upf-control-capability`、`GET /nsmf-oam/v1/session-qer-capability` | 無 body | 分別查詢活動 session、UPF 控制能力與 QER 能力。 |
 | 入站 `POST /nsmf-oam/v1/upf-control/read` | targetId | 查詢單一 UPF 狀態。 |
 | 入站 `POST /nsmf-oam/v1/upf-control/register`、`POST /nsmf-oam/v1/upf-control/selection`、`POST /nsmf-oam/v1/upf-control/unregister` | targetId、ownerId、operationId、expectedVersion；註冊含 node、linkTo，選擇含 accepting | 登錄 UPF、切換接納、移除 UPF。 |
-| 入站 `POST /nsmf-oam/v1/session-admissions` | networkScope、supi、pduSessionId、nonce、ownerId、operationId、expectedVersion、targetUpfId、validFrom、validUntil | 登記指定 UE 的限時 session 准入。 |
-| 入站 `GET /nsmf-oam/v1/session-admissions/:nonce`、`POST /nsmf-oam/v1/session-admissions/:nonce/release` | 路徑 nonce；釋放另帶 ownerId、operationId、expectedVersion | 讀取與釋放指定准入紀錄。 |
 | 入站 `POST /nsmf-oam/v1/session-qer-inventory`、`POST /nsmf-oam/v1/session-qer-actuation` | 讀取含 session_keys；變更含 identity、ratesKbps、ownerId、operationId、expectedVersion、phase | 讀取指定 session 的 QER 或依版本變更速率。 |
+| 入站 `POST /nsmf-oam/v1/session-selection` | supi、pduSessionId、選填 target | 多 UPF 情境指定下次 PDU 使用的 UPF，省略 target 則讀取既有 session 的實際 UPF。 |
 | 入站 `POST /nsmf-oam/v1/qer-actuation` | smContextRef、supi、dnn、sst、sd、uplinkMbrKbps、downlinkMbrKbps | 依工作階段調整 QER 上下行速率。 |
 | 入站 `GET /health`（callback TCP 9082） | 無 | 供容器健康檢查。Callback 應用另接收 HTTP/1 管理請求與 PCF 的 HTTP/2 prior-knowledge callback，完整的路徑與欄位見 [API 獨立服務表](../api/README.md#獨立服務)。 |
 | 入站 PCF `/oam` 路由群組 | 依既有 OAM 操作 | PCF 修補沿用既有 OAM handler；`GET /missing-supi` 是測試註冊的路徑。 |
@@ -59,7 +58,7 @@ B1 已刪除 12 個未被建置流程使用的 patch。清單見 [commit 70fc3ba
 | `fru-traffic-image/build.py` | 驗證固定 UE 基底與 iperf 建置憑據，產生僅附加 iperf 的 OCI 產物。 |
 | `fru-traffic-image/README.md` | 說明 iperf 來源、基底封存、建置憑據與 runtime 保留範圍。 |
 | `oci_overlay.py` | 提供 OCI 封存與 blob 處理，以及在固定基底上封裝執行檔的共用邏輯。 |
-| `patches/amf-membership-v1.patch` | 加入 AMF 成員同步、程序世代、修訂及 OAM census。 |
+| `patches/amf-membership-v1.patch` | 加入 AMF 成員同步、程序世代、修訂及 OAM 成員清單。 |
 | `patches/amf-oam-empty-array.patch` | 使空的已註冊 UE 清單序列化為 JSON `[]`，並附回歸測試。 |
 | `patches/amf-stale-context-map.md` | 說明 SUPI map 移除修正的來源、重現步驟及生命週期限制。 |
 | `patches/amf-stale-context-map.patch` | 改用 `CompareAndDelete` 移除 SUPI 對應，並加入回歸測試。 |
@@ -69,7 +68,7 @@ B1 已刪除 12 個未被建置流程使用的 patch。清單見 [commit 70fc3ba
 | `patches/fru-gnb-service-slices.patch` | 新增多切片設定、驗證與 NG Setup 切片清單。 |
 | `patches/fru-gnb-serving-cell.patch` | 驗證 gNB ID 長度，並用設定的 gNB ID 組成 NGAP 服務小區身分。 |
 | `patches/fru-gnb-uplink-order.patch` | 加入有序的 gNB 上行處理、工作等待及丟棄計數。 |
-| `patches/fru-membership-v1.patch` | 將 gNB 成員變動納入同步管理並提供 census 路由。 |
+| `patches/fru-membership-v1.patch` | 將 gNB 成員變動納入同步管理並提供成員清單。 |
 | `patches/fru-registration-nssai-v1.patch` | 依授權服務組成 Requested NSSAI，並驗證註冊回應的 Allowed NSSAI。 |
 | `patches/fru-registration-v1.patch` | 新增常駐管理式 UE、註冊與 PDU 啟用分離，以及本機控制介面。 |
 | `patches/pcf-oam-cors-handler.md` | 記錄 PCF OAM middleware 問題、修補範圍及回歸測試流程。 |
@@ -93,7 +92,7 @@ B1 已刪除 12 個未被建置流程使用的 patch。清單見 [commit 70fc3ba
 | `smf-image/patches/onprem-deployed-baseline.patch` | 重建 on-prem SMF 基線，含 SM context 發布順序、既有盤點、SUPI QER 及 SDM GET 重試。 |
 | `smf-image/patches/path-cache-concurrency.patch` | 加入路徑快取鎖及競態回歸，協調讀取與填充。 |
 | `smf-image/patches/session-ambr-authorization.patch` | 將授權 AMBR 與 session rule ID 納入 session QER 檢視及授權處理。 |
-| `smf-image/patches/session-qer-actuator.patch` | 新增精確 session QER、session census、准入及 UPF 管理。 |
+| `smf-image/patches/session-qer-actuator.patch` | 新增指定 session 的 QER、session 清單與 UPF 管理。 |
 | `smf-image/SESSION_INTENT_NATIVE.md` | 說明 native session／UPF 控制介面、既有 inventory 契約與 managed QoS 鎖交接。 |
 | `smf-image/upstream/smf-2232d2992f204207e58830ac8ee55bf0cd832f92.tar` | 供 Dockerfile 以 SHA-256 校驗後解包的固定 SMF 上游原始碼。 |
 | `ueransim-device-image/cityverse-rls-monotonic.patch` | 加入單調時鐘，讓相對 RLS 協定期限免受系統時間調整影響。 |
@@ -102,6 +101,5 @@ B1 已刪除 12 個未被建置流程使用的 patch。清單見 [commit 70fc3ba
 
 ### 已確認的邊界
 
-- AMF 成員快照的鎖涵蓋身分發布與成員變更。可變的註冊／session 狀態須獨立讀取，並以前後一致的 census 修訂夾住讀取。已註冊 UE 清單回傳 `[]` 時，仍無法據此判定成員缺席。`amf-upstream-image/README.md:17–27`、`patches/amf-oam-empty-array.patch` 的目標 `internal/sbi/processor/oam.go:54`。
 - SMF 的本機 OAM token 檢查已移除，管理操作仍倚賴各自的請求驗證。啟用 managed QoS 時，修補明確回絕兩個 HTTP QER 寫入 handler，其餘管理介面仍須按各自的控制邊界判讀。`smf-image/SESSION_INTENT_NATIVE.md:5`、`smf-image/patches/managed-qos.patch` 的目標 `internal/sbi/api_oam.go:65`、`internal/sbi/api_session_qer.go:6`。
 - PCF 啟動憑據只證明新程序在 SBI listener 啟動前的 UE、AF、BDT pools 為空。前一程序世代與其他 5GC 元件須另行驗證。`pcf-boot-receipt-image/source.lock.json:21`。

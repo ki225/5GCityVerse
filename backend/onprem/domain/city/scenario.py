@@ -6,8 +6,7 @@ import msgspec
 
 from .definitions import Issue, Position, Value
 from backend.onprem.domain.city.profiles import ProfileCatalog
-from backend.onprem.core.struct_digest import digest
-from .validation import ProfilePin, ValidatedCity, position_issues
+from .validation import ValidatedCity, position_issues
 
 
 class ScenarioUe(Value, omit_defaults=True):
@@ -49,10 +48,6 @@ class ScenarioDefinition(Value):
 
 class ValidatedScenario(Value):
     scenario: ScenarioDefinition
-    scenario_digest: str
-    application_pins: tuple[ProfilePin, ...]
-    startup_policy_pin: ProfilePin
-    admission_policy_pin: ProfilePin
 
 
 class ScenarioValidationResult(Value):
@@ -93,15 +88,8 @@ def validate_scenario_references(city: ValidatedCity, raw: object,
             issues.extend(position_issues(participant.layout_position, city.definition, f"$.participants[{index}].layoutPosition"))
     service_ids = {s.id for s in city.profile(city.definition.service_catalog_ref, "services").services}
     app_ids = set(city.profile(city.definition.application_services.profile_catalog_ref, "applications").profile_ids)
-    pins = {}
-    startup_pin = admission_pin = None
     try:
-        record, policy = profiles.resolve(scenario.startup_policy_ref, "startup")
-        startup_pin = ProfilePin(record.ref, record.version, record.digest, record.kind)
-        if policy.max_attempts_per_demand <= 0 or policy.attempt_timeout_ms <= 0 or not policy.smf_instance_id.strip():
-            error("$.startupPolicyRef", "explicit positive attempt limit/timeout and SMF identity required")
-        record, _ = profiles.resolve(policy.admission_profile_ref, "admission")
-        admission_pin = ProfilePin(record.ref, record.version, record.digest, record.kind)
+        profiles.resolve(scenario.startup_policy_ref, "startup")
     except (LookupError, ValueError) as exc:
         error("$.startupPolicyRef", str(exc), "unresolved-reference")
     for index, demand in enumerate(scenario.demands):
@@ -125,7 +113,7 @@ def validate_scenario_references(city: ValidatedCity, raw: object,
             error(path + ".applicationProfileRef", "application not in configured catalog", "unresolved-reference")
             continue
         try:
-            record, application = profiles.resolve(demand.application_profile_ref, "application")
+            _, application = profiles.resolve(demand.application_profile_ref, "application")
         except (LookupError, ValueError) as exc:
             error(path + ".applicationProfileRef", str(exc), "unresolved-reference")
             continue
@@ -136,14 +124,10 @@ def validate_scenario_references(city: ValidatedCity, raw: object,
             error(path + ".applicationProfileRef", "explicit version/images/positive concurrency and resources required")
         if demand.service_id not in application.service_ids:
             error(path + ".applicationProfileRef", "application does not support requested service", "capability-mismatch")
-        pins[record.ref] = ProfilePin(record.ref, record.version, record.digest, record.kind)
     if set(participant_ids) != {d.ue_id for d in scenario.demands}:
         error("$.demands", "each participant requires at least one explicit demand; empty success is not inferred")
     if not participant_ids and city.definition.ues.count:
         error("$.participants", "nonempty city scenario needs an explicit participating UE set")
     if issues:
         return ScenarioValidationResult(False, None, tuple(issues))
-    app_pins = tuple(sorted(pins.values(), key=lambda p: p.ref))
-    return ScenarioValidationResult(True, ValidatedScenario(
-        scenario, digest((scenario, app_pins, startup_pin, admission_pin)), app_pins,
-        startup_pin, admission_pin), ())
+    return ScenarioValidationResult(True, ValidatedScenario(scenario), ())

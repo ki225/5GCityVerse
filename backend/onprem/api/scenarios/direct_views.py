@@ -1,0 +1,147 @@
+"""HTTP views of a city's persisted demand milestones and receiver counters."""
+import time
+
+from backend.onprem.domain.evidence.topology import project_topology
+from backend.onprem.domain.scenarios.connection_progress import project_connections
+from backend.onprem.domain.scenarios.demand import SCENARIO_SLICES
+from backend.onprem.domain.scenarios.lifecycle import scenario_lifecycle, round_released
+
+
+def scenario_for(slice_name, fallback=None):
+    if slice_name not in SCENARIO_SLICES.values() and fallback:
+        slice_name = fallback[1].native_access_slice
+    return next((name for name, value in SCENARIO_SLICES.items() if value == slice_name), 'web_browsing')
+
+
+def current_view(snapshot, context, summary):
+    stage = snapshot['stage']
+    life = scenario_lifecycle(snapshot, {})
+    can_start = stage == 'idle' or round_released(snapshot)
+    control = {'queued': 'preparing_scenario', 'starting': 'starting_traffic', 'running': 'steady',
+               'failed': 'recovery_required', 'cleaning': 'releasing_current'}.get(stage, 'idle')
+    life.update(controlState='idle' if can_start else control, controlRevision=snapshot['sequence'], revision=snapshot['sequence'],
+                canSubmit=can_start, userActionEligible=stage != 'cleaning')
+    if stage in ('queued', 'starting'):
+        life.update(scenarioState='preparing', resourceState='reserved')
+    if stage == 'failed':
+        life.update(scenarioState='failed', evaluationState='failed')
+    result = dict(snapshot, lifecycle=life, capabilities=dict(snapshot['capabilities'], start=can_start, reason=None))
+    for key in ('initialInterfaces', 'aiDecisions', 'aiEvents'):
+        result.pop(key, None)
+    if snapshot.get('aiDecisions'):
+        from backend.onprem.domain.scenarios.decision_results import discussion
+        result['orchestration'] = discussion(snapshot)
+    if summary:
+        result['viewSchema'] = 'cityverse.round-summary/v1'
+    if not snapshot.get('roundId'):
+        return result
+    bootstrap = context.city_bootstrap
+    commission = context.bootstrap_commission
+    cells = commission.compiled['city']['gnbs'] if commission else ()
+    progress = project_connections(snapshot, bootstrap.residents, context.kube_cache, 0, 1, cells=cells)
+    rows = []
+    allocation = dict.fromkeys(snapshot['allocation']['events'], 0)
+    for row in progress['ues']:
+        binding = bootstrap.bindings.get(row['deviceId'])
+        scenario = scenario_for(row['profileId'], binding)
+        if scenario in allocation:
+            allocation[scenario] += 1
+        if row['podUid'] and binding:
+            rows.append(dict(row, scenario=scenario, slice=SCENARIO_SLICES[scenario], supi=binding[1].supi,
+                             generation=snapshot['generation']))
+    counts = progress['counts']
+    total = progress['requestedUes']
+    stamp = next((s['observedAt'] for s in reversed(snapshot.get('recentIntervals', []))), None)
+    result.update(perUe=rows, allocation=dict(total=total, baselineUes=total-sum(allocation.values()), events=allocation),
+                  counts=dict(allocated=counts['allocated'], registered=counts['registered'],
+                              pduEstablished=counts['pduEstablished'], trafficVerified=counts['receiverVerified']),
+                  trafficCounts=dict(scope='selected-round-ues', selected=len(rows), requested=total,
+                      registered=counts['registered'], pduEstablished=counts['pduEstablished'],
+                      connectivityVerified=counts['receiverVerified'], observedAt=stamp,
+                      observedTransmitting=counts['receiverVerified'] if stamp else None,
+                      measurementScope='last-receiver-window' if stamp else 'unavailable'))
+    return result
+
+
+def page(rows, key, after, limit):
+    pending = [row for row in rows if row['sequence'] > after]
+    items = pending[:limit]
+    return {key: items, 'nextCursor': items[-1]['sequence'] if items else after,
+            'hasMore': len(pending) > limit, 'gap': False}
+
+
+def observation_view(value, context, after, limit, scenario, archived=None):
+    scope = {k: value[k] for k in ('roundId', 'generation')}
+    def sample(row):
+        binding = context.city_bootstrap.bindings.get(row['ueId'])
+        name = scenario_for(row['serviceId'], binding)
+        uplink = row['direction'] == 'ul'
+        probe = row.get('applicationProbe') or {}
+        count = probe.get('received', 0)
+        rtt = probe.get('rttMs') or {}
+        return dict(**scope, id=f"{value['roundId']}:{row['sequence']}", sequence=row['sequence'],
+            demandId=row['demandId'], ueId=row['ueId'], nativeJobId=row['nativeJobId'], scenario=name,
+            slice=SCENARIO_SLICES[name], stage='traffic-active', source='receiver', quality='observed',
+            startedAt=None, finishedAt=None, observedAt=row['observedAt'], sampleCount=max(1, count),
+            receivedUplinkMbps=row['receivedMbps'] if uplink else None,
+            receivedDownlinkMbps=row['receivedMbps'] if not uplink else None,
+            rttMs=rtt.get('mean'), rttP95Ms=rtt.get('p95') if count >= 20 else None, packets=row['packets'], lostPackets=row['lostPackets'],
+            lossPercent=row['receiverInterval'].get('lost_percent'), policyRevision=value['policyRevision'],
+            comparisonFingerprint=None, targets=None)
+    samples = [sample(row) for row in value.get('recentIntervals', [])]
+    latest = {s['demandId']: s for s in samples}
+    selected = [sample(row) for row in archived] if archived is not None else [
+        s for s in samples if scenario is None or s['scenario'] == scenario]
+    measurements = page(selected, 'samples', after, limit)
+    from backend.onprem.domain.scenarios.decision_results import discussion
+    decisions, changes = [], []
+    for d in value.get('aiDecisions', []):
+        refs = {k:d.get(k, [])[:6] for k in ('beforeSampleIds','afterSampleIds')}
+        decisions.append(dict(id=d['id'], cycle=d['cycle'], action=d['action'], reason=d.get('error') or d['reason'],
+                              outcome=d.get('outcome', d['phase']), at=d['at'], improvementPercent=None,
+                              beforeRef=None, afterRef=None, actionRef=d['id'], **refs))
+        if d.get('choice') and d['action'] != 'hold':
+            demand = d['choice'].get('demandId')
+            sample = latest.get(demand) or {}
+            changes.append(dict(id=d['id'], kind='qer-policy' if d['action']=='update_qos' else d['action'],
+                decisionId=d['id'], cycle=d['cycle'], scenario=sample.get('scenario'), requested=True,
+                accepted=d['applied'], installed=d['applied'], effectVerified=d['improved'],
+                profileId=None, policyRevision=None, podChange='unknown', **refs))
+    runner = getattr(getattr(context, 'intent_service', None), 'scenario_iteration_runner', None)
+    catalog = runner.catalog if runner else {}
+    view = discussion(value)
+    observation = dict(schemaVersion='cityverse.round-observability/v1', **scope, observedAt=value['observedAt'],
+                       latestQos=list(latest.values()), decisions=decisions, changes=changes, actions=[], agent=None,
+                       orchestration=view,
+                       capabilities=dict(podScaling='scale_nf' in catalog, qerPolicy='update_qos' in catalog),
+                       nodeStates=project_topology({'items': context.kube_cache.list('Pod') if context.kube_cache else []}, observed_at=time.time()))
+    return dict(schemaVersion='cityverse.round-observation-view/v1', **scope, sequence=value['sequence'],
+                observability=observation, measurements=measurements, orchestration=view)
+
+
+def decision_evidence(snapshot, answer):
+    cycle, action, call = (answer[key] for key in ('cycle', 'actionId', 'callId'))
+    decision = next((d for d in snapshot.get('aiDecisions', ()) if
+        (cycle is None or d['cycle'] == cycle) and
+        (action is None or d['id'] == action) and (call is None or d['id'] == call)), None)
+    if decision is None:
+        answer['qer']['reason'] = 'action_not_found'
+        return answer
+    answer['cycle'] = decision['cycle']
+    result = decision.get('readback') or {}
+    answer['toolEvidence'] = [{k: decision.get(k) for k in (
+        'id', 'action', 'phase', 'reason', 'applied', 'improved', 'readback', 'error', 'comparisons')}]
+    answer['toolEvidence'][0].update({k: decision[k] for k in (
+        'at', 'endedAt', 'phaseTimings', 'timingSettings', 'failedPhase', 'cancelledPhase',
+        'operationStep', 'timeoutSource') if k in decision})
+    if decision['action'] == 'update_qos' and result:
+        def rates(key):
+            return dict(ueCount=1, **{name: dict(min=result[key][direction], max=result[key][direction])
+                for direction, name in (('ul', 'uplinkKbps'), ('dl', 'downlinkKbps'))})
+        from datetime import datetime, timezone
+        answer['qer'] = dict(status='observed', consistency='consistent', receiptId=decision['id'],
+            observedAt=datetime.fromtimestamp(result['readbackAt'], timezone.utc).isoformat(),
+            requested=dict(profileId='session-ambr', uplinkKbps=decision['choice']['uplinkKbps'],
+                           downlinkKbps=decision['choice']['downlinkKbps']),
+            before=rates('beforeAmbrKbps'), readback=rates('afterAmbrKbps'))
+    return answer

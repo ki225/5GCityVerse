@@ -1,8 +1,0 @@
-{
-  "context": "REPLACE_WITH_KUBE_CONTEXT",
-  "existing_targets": {},
-  "journal": "REPLACE_WITH_ABSOLUTE_STATE_DIR/journals/upf.sqlite3",
-  "namespace": "free5gc-onprem",
-  "schema": "cityverse.upf-controller/v1",
-  "templates": {}
-}

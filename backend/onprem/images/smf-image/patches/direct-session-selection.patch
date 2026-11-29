@@ -1,0 +1,40 @@
+--- a/internal/sbi/api_oam.go
++++ b/internal/sbi/api_oam.go
+@@ -17,9 +17,7 @@
+ 		{Name: "Native UPF register", Method: http.MethodPost, Pattern: "/upf-control/register", APIFunc: s.HTTPIntentUPFRegister},
+ 		{Name: "Native UPF selection", Method: http.MethodPost, Pattern: "/upf-control/selection", APIFunc: s.HTTPIntentUPFSelection},
+ 		{Name: "Native UPF unregister", Method: http.MethodPost, Pattern: "/upf-control/unregister", APIFunc: s.HTTPIntentUPFUnregister},
+-		{Name: "Native pending session admission", Method: http.MethodPost, Pattern: "/session-admissions", APIFunc: s.HTTPIntentAdmissionRegister},
+-		{Name: "Native session admission read", Method: http.MethodGet, Pattern: "/session-admissions/:nonce", APIFunc: s.HTTPIntentAdmissionRead},
+-		{Name: "Native session admission release", Method: http.MethodPost, Pattern: "/session-admissions/:nonce/release", APIFunc: s.HTTPIntentAdmissionRelease},
++		{Name: "Select serving UPF", Method: http.MethodPost, Pattern: "/session-selection", APIFunc: s.directSessionSelection},
+ 		{
+ 			Name:    "Index",
+ 			Method:  http.MethodGet,
+--- a/internal/context/user_plane_information.go
++++ b/internal/context/user_plane_information.go
+@@ -908,12 +908,7 @@
+ 	}
+ 	UPFList = upi.sortUPFListByName(UPFList)
+ 	sortedUPFList := createUPFListForSelection(UPFList)
+-	filtered, bindIntent, releaseIntent, intentErr := BeginIntentUPFSelection(selection.IntentContext, sortedUPFList)
+-	if intentErr != nil {
+-		return nil, nil, false
+-	}
+-	defer releaseIntent()
+-	sortedUPFList = filtered
++	sortedUPFList = directSessionCandidates(selection.IntentContext, sortedUPFList)
+ 	for _, upf := range sortedUPFList {
+ 		logger.CtxLog.Debugf("check start UPF: %s",
+ 			upi.GetUPFNameByIp(upf.NodeID.ResolveNodeIdToIp().String()))
+@@ -931,10 +926,6 @@
+ 			logger.CtxLog.Debugf("check start UEIPPool(%+v)", pool.ueSubNet)
+ 			addr := pool.Allocate(selection.PDUAddress)
+ 			if addr != nil {
+-				if err := bindIntent(upf); err != nil {
+-					pool.Release(addr)
+-					return nil, nil, false
+-				}
+ 				logger.CtxLog.Infof("Selected UPF: %s",
+ 					upi.GetUPFNameByIp(upf.NodeID.ResolveNodeIdToIp().String()))
+ 				return upf, addr, useStaticIPPool

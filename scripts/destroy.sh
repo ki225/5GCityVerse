@@ -67,10 +67,13 @@ fi
 # 4. Verify.
 fail=0
 ns_uid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["uid"])' "$STATE/namespace.json")
-if kubectl get ns -o json | python3 -c 'import json,sys; u=sys.argv[1]
-sys.exit(0 if any(n["metadata"]["uid"]==u for n in json.load(sys.stdin)["items"]) else 1)' "$ns_uid"; then
-  log "CHECK FAIL: namespace uid $ns_uid still exists"; fail=1
-else log "check ok: project namespace removed"; fi
+context=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["context"])' "$STATE/ownership.json")
+namespaces=$(kubectl --context "$context" get ns -o json) || die "could not verify namespace cleanup"
+if python3 -c 'import json,sys
+sys.exit(1 if any(n["metadata"]["uid"] == sys.argv[1] for n in json.load(sys.stdin)["items"]) else 0)' "$ns_uid" <<<"$namespaces"; then
+  log "check ok: project namespace removed"
+else log "CHECK FAIL: namespace uid $ns_uid still exists or could not be verified"; fail=1; fi
+if [[ -e $STATE/managed-qos/smf.sock ]]; then log "CHECK FAIL: SMF socket still present"; fail=1; fi
 if [[ -f $STATE/links.json ]]; then
   for link in $(python3 -c 'import json,sys; print(" ".join(json.load(open(sys.argv[1]))["links"]))' "$STATE/links.json"); do
     if ip link show "$link" >/dev/null 2>&1; then log "CHECK FAIL: link $link still present"; fail=1; fi

@@ -1,7 +1,5 @@
-"""Product functions grouped by responsibility; composed by orchestration.composition.bootstrap."""
 from __future__ import annotations
 from dataclasses import dataclass
-from functools import cache
 from dotenv import load_dotenv
 from pathlib import Path
 import os
@@ -19,9 +17,6 @@ SLICES = {
 BASE_IMSI = 208930100000001
 
 
-ENDPOINTS = {name: f"172.22.{61 + index}.20" for index, name in enumerate(SLICES)}
-
-
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -35,12 +30,6 @@ def traffic_image(environment=None):
     if not isinstance(value, str) or not re.fullmatch(r'[^\s@]+@sha256:[0-9a-f]{64}', value):
         raise ValueError('Traffic image must be digest pinned')
     return value
-
-
-@cache
-def native_traffic_image():
-    """One image for the native lifetime; ordinary settings reads do not resolve it."""
-    return traffic_image()
 
 
 @dataclass(frozen=True)
