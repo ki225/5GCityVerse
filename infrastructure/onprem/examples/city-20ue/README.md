@@ -45,18 +45,18 @@ Follow the [official on-prem flow](../../../../README.md#on-prem-deployment) fro
 ## Known limits
 
 - **IMSI range.** SUPIs start at the native credential adapter base
-  `BASE_IMSI = 208930100000001` (`backend/onprem/settings.py`). The free5GC
+  `BASE_IMSI = 208930100000001` (`backend/onprem/core/settings.py`). The free5GC
   WebConsole default range `imsi-208930000000001..` is rejected by
   `compile_commission` ("Native credential adapter cannot represent the
   explicit identity"); the same 1000-slot base is assumed in `free_ran.py`,
-  `residents.py`, `ue_population.py`, `policy/absence.py` and `evidence/sources/oam.py`.
+  `residents.py`, `ue_population.py`, `runtime/policy/absence.py` and `runtime/sources/oam.py`.
 - **Four gNBs, UEs by position.** `runtime.json` adds `gnb-2`, `gnb-3` and `gnb-4`
   to the selected `gnb-1` (workload `gnb-embb`). Each has its own N2 and N3
   address ending in .31 through .34. `bootstrap.accessMode` is `nearest-deployed-gnb` and each
   roster identity carries `bootstrapPosition` (the same position as `ue-positions.json`),
   so bootstrap registration builds each UE Pod with `GNB_HOST` = its nearest deployed gNB:
   five on each gNB. Moving a registered UE to another gNB is
-  `backend/onprem/runtime/ue/reattach` (deregister + register + PDU session; brief outage,
+  `backend/onprem/runtime/ue/reattach_operation.py` (deregister + register + PDU session; brief outage,
   not a handover). Verified only through the compiler, Helm template rendering and the
   registration manifest builder, not on a cluster.
 - **Deployment-sources templates.** [`operator/deployment-sources/`](operator/deployment-sources/README.md)

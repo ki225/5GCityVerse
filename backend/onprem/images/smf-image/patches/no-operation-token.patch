@@ -1,0 +1,304 @@
+--- a/internal/sbi/api_oam.go
++++ b/internal/sbi/api_oam.go
+@@ -1,9 +1,7 @@
+ package sbi
+ 
+ import (
+-	"crypto/subtle"
+ 	"net/http"
+-	"os"
+ 	"strings"
+ 
+ 	"github.com/gin-gonic/gin"
+@@ -63,28 +61,7 @@
+ 	DownlinkMBRKbps uint64 `json:"downlinkMbrKbps"`
+ }
+ 
+-func qerActuatorAuthorized(c *gin.Context) (bool, int, string) {
+-	tokenFile := strings.TrimSpace(os.Getenv("SMF_QER_ACTUATOR_TOKEN_FILE"))
+-	if tokenFile == "" {
+-		return false, http.StatusServiceUnavailable, "actuator token is not configured"
+-	}
+-	expectedBytes, err := os.ReadFile(tokenFile)
+-	if err != nil || strings.TrimSpace(string(expectedBytes)) == "" {
+-		return false, http.StatusServiceUnavailable, "actuator token is unavailable"
+-	}
+-	expected := []byte(strings.TrimSpace(string(expectedBytes)))
+-	provided := []byte(c.GetHeader("X-SMF-QER-Actuator-Token"))
+-	if len(expected) != len(provided) || subtle.ConstantTimeCompare(expected, provided) != 1 {
+-		return false, http.StatusUnauthorized, "unauthorized"
+-	}
+-	return true, http.StatusOK, ""
+-}
+-
+ func (s *Server) HTTPActuateQER(c *gin.Context) {
+-	if ok, status, message := qerActuatorAuthorized(c); !ok {
+-		c.JSON(status, gin.H{"error": message})
+-		return
+-	}
+ 	var request qerActuationRequest
+ 	if err := c.ShouldBindJSON(&request); err != nil {
+ 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON body"})
+@@ -120,15 +97,5 @@
+ }
+ 
+ func (s *Server) HTTPGetSMContextInventory(c *gin.Context) {
+-	expected := os.Getenv("CITYVERSE_SMF_INVENTORY_TOKEN")
+-	if expected == "" {
+-		c.Status(http.StatusNotFound)
+-		return
+-	}
+-	provided := strings.TrimPrefix(c.GetHeader("Authorization"), "Bearer ")
+-	if subtle.ConstantTimeCompare([]byte(provided), []byte(expected)) != 1 {
+-		c.Status(http.StatusUnauthorized)
+-		return
+-	}
+ 	s.Processor().HandleOAMGetSMContextInventory(c)
+ }
+--- a/internal/sbi/api_session_qer.go
++++ b/internal/sbi/api_session_qer.go
+@@ -2,72 +2,41 @@
+ 
+ import "github.com/gin-gonic/gin"
+ 
+-func sessionQerAuthorized(c *gin.Context) bool {
+-	if ok, status, message := qerActuatorAuthorized(c); !ok {
+-		c.JSON(status, gin.H{"error": message})
+-		return false
+-	}
+-	return true
+-}
+ func (s *Server) HTTPActuateSessionQER(c *gin.Context) {
+-	if sessionQerAuthorized(c) {
+-		s.Processor().HandleSessionQerActuation(c)
+-	}
++	s.Processor().HandleSessionQerActuation(c)
+ }
+ func (s *Server) HTTPGetSessionQERInventory(c *gin.Context) {
+-	if sessionQerAuthorized(c) {
+-		s.Processor().HandleSessionQerInventory(c)
+-	}
++	s.Processor().HandleSessionQerInventory(c)
+ }
+ func (s *Server) HTTPGetSessionQERCapability(c *gin.Context) {
+-	if sessionQerAuthorized(c) {
+-		s.Processor().HandleSessionQerCapability(c)
+-	}
++	s.Processor().HandleSessionQerCapability(c)
+ }
+ 
+ func (s *Server) HTTPGetSessionActiveInventory(c *gin.Context) {
+-	if sessionQerAuthorized(c) {
+-		s.Processor().HandleSessionActiveInventory(c)
+-	}
++	s.Processor().HandleSessionActiveInventory(c)
+ }
+ 
+ func (s *Server) HTTPIntentUPFRead(c *gin.Context) {
+-	if sessionQerAuthorized(c) {
+-		s.Processor().HandleIntentUPFRead(c)
+-	}
++	s.Processor().HandleIntentUPFRead(c)
+ }
+ func (s *Server) HTTPIntentUPFCapability(c *gin.Context) {
+-	if sessionQerAuthorized(c) {
+-		s.Processor().HandleIntentUPFCapability(c)
+-	}
++	s.Processor().HandleIntentUPFCapability(c)
+ }
+ func (s *Server) HTTPIntentUPFRegister(c *gin.Context) {
+-	if sessionQerAuthorized(c) {
+-		s.Processor().HandleIntentUPFRegister(c)
+-	}
++	s.Processor().HandleIntentUPFRegister(c)
+ }
+ func (s *Server) HTTPIntentUPFSelection(c *gin.Context) {
+-	if sessionQerAuthorized(c) {
+-		s.Processor().HandleIntentUPFSelection(c)
+-	}
++	s.Processor().HandleIntentUPFSelection(c)
+ }
+ func (s *Server) HTTPIntentUPFUnregister(c *gin.Context) {
+-	if sessionQerAuthorized(c) {
+-		s.Processor().HandleIntentUPFUnregister(c)
+-	}
++	s.Processor().HandleIntentUPFUnregister(c)
+ }
+ func (s *Server) HTTPIntentAdmissionRegister(c *gin.Context) {
+-	if sessionQerAuthorized(c) {
+-		s.Processor().HandleIntentAdmissionRegister(c)
+-	}
++	s.Processor().HandleIntentAdmissionRegister(c)
+ }
+ func (s *Server) HTTPIntentAdmissionRead(c *gin.Context) {
+-	if sessionQerAuthorized(c) {
+-		s.Processor().HandleIntentAdmissionRead(c)
+-	}
++	s.Processor().HandleIntentAdmissionRead(c)
+ }
+ func (s *Server) HTTPIntentAdmissionRelease(c *gin.Context) {
+-	if sessionQerAuthorized(c) {
+-		s.Processor().HandleIntentAdmissionRelease(c)
+-	}
++	s.Processor().HandleIntentAdmissionRelease(c)
+ }
+--- a/internal/sbi/api_oam_inventory_test.go
++++ b/internal/sbi/api_oam_inventory_test.go
+@@ -17,14 +17,12 @@
+ // Exercise actual route registration and successful processor projection. A binary
+ // missing the deployed route must fail before any rollout, even for zero UEs.
+ func TestDeployedInventoryRouteCompatibility(t *testing.T) {
+-	t.Setenv("CITYVERSE_SMF_INVENTORY_TOKEN", "inventory-test-only")
+ 	server := &Server{ServerSmf: inventoryTestApp{}}
+ 	router := gin.New()
+ 	applyRoutes(router.Group("/nsmf-oam/v1"), server.getOAMRoutes())
+ 	var epoch string
+ 	for i := 0; i < 2; i++ {
+ 		r := httptest.NewRequest(http.MethodGet, "/nsmf-oam/v1/sm-contexts", nil)
+-		r.Header.Set("Authorization", "Bearer inventory-test-only")
+ 		w := httptest.NewRecorder()
+ 		router.ServeHTTP(w, r)
+ 		if w.Code != 200 {
+@@ -44,31 +42,13 @@
+ 	}
+ }
+ 
+-func TestSMContextInventoryRequiresConfiguredBearer(t *testing.T) {
+-	tests := []struct {
+-		name       string
+-		token      string
+-		authorize  string
+-		wantStatus int
+-	}{
+-		{name: "disabled", wantStatus: http.StatusNotFound},
+-		{name: "missing bearer", token: "secret", wantStatus: http.StatusUnauthorized},
+-		{name: "wrong bearer", token: "secret", authorize: "Bearer wrong", wantStatus: http.StatusUnauthorized},
+-	}
+-
+-	for _, test := range tests {
+-		t.Run(test.name, func(t *testing.T) {
+-			t.Setenv("CITYVERSE_SMF_INVENTORY_TOKEN", test.token)
+-			response := httptest.NewRecorder()
+-			ctx, _ := gin.CreateTestContext(response)
+-			ctx.Request = httptest.NewRequest(http.MethodGet, "/nsmf-oam/v1/sm-contexts", nil)
+-			if test.authorize != "" {
+-				ctx.Request.Header.Set("Authorization", test.authorize)
+-			}
+-			(&Server{}).HTTPGetSMContextInventory(ctx)
+-			if ctx.Writer.Status() != test.wantStatus {
+-				t.Fatalf("status = %d, want %d", ctx.Writer.Status(), test.wantStatus)
+-			}
+-		})
++func TestSMContextInventoryWithoutManagementCredential(t *testing.T) {
++	server := &Server{ServerSmf: inventoryTestApp{}}
++	response := httptest.NewRecorder()
++	ctx, _ := gin.CreateTestContext(response)
++	ctx.Request = httptest.NewRequest(http.MethodGet, "/nsmf-oam/v1/sm-contexts", nil)
++	server.HTTPGetSMContextInventory(ctx)
++	if response.Code != http.StatusOK {
++		t.Fatalf("status = %d, want 200: %s", response.Code, response.Body.String())
+ 	}
+ }
+--- a/internal/sbi/api_oam_qer_test.go
++++ b/internal/sbi/api_oam_qer_test.go
+@@ -3,7 +3,6 @@
+ import (
+ 	"net/http"
+ 	"net/http/httptest"
+-	"os"
+ 	"strings"
+ 	"testing"
+ 
+@@ -11,27 +10,19 @@
+ 	"github.com/stretchr/testify/require"
+ )
+ 
+-func TestQERActuatorRequiresTokenAndExactSUPI(t *testing.T) {
++func TestQERActuatorRequiresExactSUPIWithoutManagementCredential(t *testing.T) {
+ 	gin.SetMode(gin.TestMode)
+ 	server := &Server{}
+-	request := func(body, token string) int {
++	request := func(body string) int {
+ 		recorder := httptest.NewRecorder()
+ 		context, _ := gin.CreateTestContext(recorder)
+ 		context.Request = httptest.NewRequest(http.MethodPost, "/nsmf-oam/v1/qer-actuation", strings.NewReader(body))
+ 		context.Request.Header.Set("Content-Type", "application/json")
+-		context.Request.Header.Set("X-SMF-QER-Actuator-Token", token)
+ 		server.HTTPActuateQER(context)
+ 		return recorder.Code
+ 	}
+ 	validRates := `"uplinkMbrKbps":1000,"downlinkMbrKbps":1000`
+-	t.Setenv("SMF_QER_ACTUATOR_TOKEN_FILE", "")
+-	require.Equal(t, http.StatusServiceUnavailable, request(`{"supi":"imsi-208930100000001",`+validRates+`}`, "secret"))
+-
+-	secret := t.TempDir() + "/token"
+-	require.NoError(t, os.WriteFile(secret, []byte("secret"), 0600))
+-	t.Setenv("SMF_QER_ACTUATOR_TOKEN_FILE", secret)
+-	require.Equal(t, http.StatusUnauthorized, request(`{"supi":"imsi-208930100000001",`+validRates+`}`, "wrong"))
+-	require.Equal(t, http.StatusBadRequest, request(`{"dnn":"internet",`+validRates+`}`, "secret"))
+-	require.Equal(t, http.StatusBadRequest, request(`{"smContextRef":"ref","supi":"imsi-208930100000001",`+validRates+`}`, "secret"))
+-	require.Equal(t, http.StatusBadRequest, request(`{"supi":"imsi-208930100000001","uplinkMbrKbps":0,"downlinkMbrKbps":1000}`, "secret"))
++	require.Equal(t, http.StatusBadRequest, request(`{"dnn":"internet",`+validRates+`}`))
++	require.Equal(t, http.StatusBadRequest, request(`{"smContextRef":"ref","supi":"imsi-208930100000001",`+validRates+`}`))
++	require.Equal(t, http.StatusBadRequest, request(`{"supi":"imsi-208930100000001","uplinkMbrKbps":0,"downlinkMbrKbps":1000}`))
+ }
+--- /dev/null
++++ b/internal/sbi/api_operation_no_token_test.go
+@@ -0,0 +1,57 @@
++package sbi
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/gin-gonic/gin"
++)
++
++func TestOperationHandlersWithoutManagementCredential(t *testing.T) {
++	t.Setenv("SMF_SESSION_QER_NETWORK_SCOPE", "test-city")
++	t.Setenv("SMF_SESSION_QER_STATE_DIR", t.TempDir())
++	t.Setenv("SMF_SESSION_QER_UPF_ORIGINS", `{"test-upf":"http://127.0.0.1:1"}`)
++	server := &Server{ServerSmf: inventoryTestApp{}}
++	for _, test := range []struct {
++		name string
++		handler gin.HandlerFunc
++		want int
++	}{
++		{"qer capability", server.HTTPGetSessionQERCapability, 200},
++		{"upf capability", server.HTTPIntentUPFCapability, 200},
++		{"qer actuation body", server.HTTPActuateSessionQER, 400},
++		{"qer inventory body", server.HTTPGetSessionQERInventory, 400},
++		{"upf read body", server.HTTPIntentUPFRead, 400},
++		{"upf register body", server.HTTPIntentUPFRegister, 400},
++		{"upf selection body", server.HTTPIntentUPFSelection, 400},
++		{"upf unregister body", server.HTTPIntentUPFUnregister, 400},
++		{"admission register body", server.HTTPIntentAdmissionRegister, 400},
++		{"admission read precondition", server.HTTPIntentAdmissionRead, 409},
++		{"admission release body", server.HTTPIntentAdmissionRelease, 400},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			w := httptest.NewRecorder()
++			c, _ := gin.CreateTestContext(w)
++			c.Request = httptest.NewRequest(http.MethodPost, "/", strings.NewReader("{"))
++			c.Request.Header.Set("Content-Type", "application/json")
++			test.handler(c)
++			if w.Code != test.want {
++				t.Fatalf("status %d want %d: %s", w.Code, test.want, w.Body.String())
++			}
++		})
++	}
++}
++
++func TestActiveInventoryWithoutManagementCredentialKeepsConfigurationGuard(t *testing.T) {
++	t.Setenv("SMF_SESSION_QER_NETWORK_SCOPE", "")
++	server := &Server{ServerSmf: inventoryTestApp{}}
++	w := httptest.NewRecorder()
++	c, _ := gin.CreateTestContext(w)
++	c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
++	server.HTTPGetSessionActiveInventory(c)
++	if w.Code != 503 {
++		t.Fatalf("status %d want native configuration guard 503: %s", w.Code, w.Body.String())
++	}
++}

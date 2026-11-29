@@ -28,31 +28,34 @@ commands settle only after complete SMF/kernel absence; no command is replayed.
 
 ## Trusted server configuration
 
-At application startup set both:
+At application startup set:
 
 * `CITYVERSE_ONPREM_NATIVE_TEARDOWN_CONFIG_FILE`: absolute private JSON file.
-* `CITYVERSE_ONPREM_NATIVE_TEARDOWN_CONFIG_SHA256`: SHA256 of its exact bytes.
 
-No configuration means the new path is unconfigured. `application/providers.py`
-loads the pinned file and installs a lazy factory on the real resources/controller
+No configuration means the new path is unconfigured. `orchestration/composition/bootstrap.py`
+loads the configured file and installs a lazy factory on the real resources/controller
 chain. It resolves `context.intent_service.repository`, `context.round_ledger`,
 the existing `NativeCollector` and the same UE driver at drain time. No second
 controller, public URL argument, lock or credential fallback is introduced.
 
-The JSON object has exactly these keys:
+The local SBI clients have no login or management token configuration. Endpoint
+origins remain fixed by server configuration. Subscriber AKA credentials,
+Kubernetes credentials and external model API keys are separate and retained.
+
+The JSON object has these required keys (optional `host_cri` and `registry_read` bindings may be added):
 
 ```json
 {
   "schema": "owned-native-teardown-configuration/v1",
   "native": {
     "journal_file": "/private/owned-teardown.sqlite3",
-    "smf_sbi": {"origin": "http://127.0.0.1:18081", "auth_mode": "bearer", "token_file": "/private/smf-standard-sbi-token"},
-    "pcf_sbi": {"origin": "http://127.0.0.1:18082", "auth_mode": "bearer", "token_file": "/private/pcf-standard-sbi-token"},
-    "amf_sbi": {"origin": "http://127.0.0.1:18083", "auth_mode": "bearer", "token_file": "/private/amf-standard-sbi-token"}
+    "smf_sbi": {"origin": "http://127.0.0.1:18081"},
+    "pcf_sbi": {"origin": "http://127.0.0.1:18082"},
+    "amf_sbi": {"origin": "http://127.0.0.1:18083"}
   },
-  "smf_read": {"origin": "http://127.0.0.1:18081", "token_file": "/private/smf-qer-token"},
-  "amf_read": {"origin": "http://127.0.0.1:18083", "auth_mode": "bearer", "token_file": "/private/amf-oam-token"},
-  "pcf_read": {"origin": "http://127.0.0.1:18082", "auth_mode": "bearer", "token_file": "/private/pcf-oam-token"},
+  "smf_read": {"origin": "http://127.0.0.1:18081"},
+  "amf_read": {"origin": "http://127.0.0.1:18083"},
+  "pcf_read": {"origin": "http://127.0.0.1:18082"},
   "upfs": [],
   "protected_nfs": []
 }
@@ -67,7 +70,7 @@ and actual SMF UUID/N4 census; there is no name alias or guessed UUID. Fill
 `process_pid`. The complete live namespace outside the exact owned UE Pod UIDs
 must equal these selectors. Selectors for only seven core roles cannot stand in
 for a real 23-Pod namespace. POSIX files and credential references must be private.
-Read and standard-SBI credential references are separate and are never logged.
+`smf_read` and optional `registry_read` contain only a fixed `origin`. Local reads require no credential reference. Any explicitly configured external standard SBI credential is private and never logged.
 
 ## Current supported boundary
 
@@ -90,7 +93,7 @@ automatically falls back or substitutes Pod age or another container's PID.
 
 For the distroless SMF only, set its exact protected selector to
 `"process_identity": "host_cri"` (role/container `smf`, process PID `1`) and add
-this optional top-level object to the same SHA256-pinned private configuration:
+this optional top-level object to the same server-side configuration:
 
 ```json
 {

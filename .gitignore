@@ -47,3 +47,26 @@ archive/
 tmp/
 **/node_modules/
 .codex-work/
+**/test/
+**/tests/
+# Offline acceptance gates for the on-prem dependency migration.
+!/tests/
+/tests/*
+!/tests/onprem/
+
+# Include the reviewed design record without exposing other local docs.
+!/docs/
+/docs/*
+!/docs/onprem-launchers.md
+!/docs/onprem-walkthrough.md
+!/docs/deleted-network-recovery.md
+!/docs/operator-local.md
+!/docs/superpowers/
+/docs/superpowers/*
+!/docs/superpowers/specs/
+/docs/superpowers/specs/*
+!/docs/superpowers/specs/2026-11-08-onprem-dependency-migration-design.md
+!/docs/superpowers/specs/2026-11-09-city-experiment-feedback-design.md
+.kube/
+.pytest_cache/
+.ruff_cache/

@@ -1,0 +1,24 @@
+{
+  "schemaVersion": "cityverse.observation-sources/v2",
+  "commissionDigest": "REPLACE_WITH_COMMISSION_DIGEST",
+  "cityId": "city-20ue-4gnb-example",
+  "configRevision": "REPLACE_WITH_CONFIG_REVISION",
+  "configDigest": "REPLACE_WITH_CONFIG_DIGEST",
+  "context": "REPLACE_WITH_KUBE_CONTEXT",
+  "namespace": "free5gc-onprem",
+  "inventory": {
+    "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/inventory.json"
+  },
+  "population": {
+    "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/population.json"
+  },
+  "sessions": {
+    "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/sessions.json"
+  },
+  "applications": {
+    "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/applications.json"
+  },
+  "pendingSources": {
+    "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/pending-sources.json"
+  }
+}

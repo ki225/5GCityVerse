@@ -1,0 +1,97 @@
+# How every image the on-prem network uses is produced and selected.
+# Read by scripts/build-images.py; it only calls the builders named here and
+# never pushes, imports or restarts anything. Local inputs (paths on this
+# host) are NOT written here: pass them with --input NAME=PATH.
+#
+# kind: built    - produced by a repo builder; its receipt supplies the digest
+#       pinned   - pulled/prebuilt by digest; the digest lives in values.yaml
+#                  (single source), this file only records the role
+schemaVersion: cityverse.image-build/v1
+
+images:
+  gnb:
+    role: ran
+    kind: built
+    chartValue: images.gnb               # key an operational overlay must set
+    repository: docker.io/cityverse/free-ran-ue
+    tag: service-slices-v1
+    upstream:
+      repository: https://github.com/free-ran-ue/free-ran-ue
+      commit: f5f7848585d69dabe2e2023de388833bb80e6581
+    description: >-
+      Pinned free-ran-ue gNB with multi-slice NG Setup; applies the reviewed,
+      SHA-256-pinned patches in backend/onprem/images/patches and repacks onto
+      the approved base OCI. gNB only; do not use it for UE Pods.
+    builder:
+      script: backend/onprem/images/fru-gnb-image/build.py
+      args:
+        --source-repo: {input: source_repo}
+        --base-oci: {input: base_oci}
+        --base-sha256: {input: base_sha256}
+        --go: {input: go}
+        --module-cache: {input: module_cache}
+        --output: {output: dir}          # must not exist
+    inputs:
+      source_repo: {kind: path, help: Local clone of free-ran-ue/free-ran-ue that contains the pinned commit}
+      base_oci: {kind: path, help: Approved gNB base image as an OCI archive (manifest sha256:be15100a...2228)}
+      base_sha256: {kind: value, help: SHA-256 of that base archive file}
+      go: {kind: path, help: Exact Go 1.25.5 binary (.../go1.25.5/bin/go)}
+      module_cache: {kind: path, help: Go module cache directory (GOMODCACHE) already populated}
+    artifact: free-ran-ue-service-slices.oci.tar
+    receipt: build-receipt.json          # JSON; fields image, manifestDigest, archive, sourceCommit
+
+  ue:
+    role: ue
+    kind: built
+    chartValue: null                     # not a Helm value; selected by the backend UE runtime
+    repository: docker.io/cityverse/free-ran-ue
+    tag: registration-v1-nssai
+    upstream:
+      repository: https://github.com/free-ran-ue/free-ran-ue
+      commit: f5f7848585d69dabe2e2023de388833bb80e6581
+    description: >-
+      Native gNB/UE pair for deferred PDU registration and NSSAI authorization.
+      Use values --native-pair-dir with this build for native commissioning.
+    builder:
+      script: backend/onprem/images/fru-registration-image-v1/build.py
+      args:
+        --source-repo: {input: source_repo}
+        --base-oci: {input: base_oci}
+        --base-sha256: {input: base_sha256}
+        --go: {input: go}
+        --module-cache: {input: module_cache}
+        --output: {output: dir}
+    inputs:
+      source_repo: {kind: path, help: Local clone of free-ran-ue containing the pinned commit}
+      base_oci: {kind: path, help: Approved UE base image as an OCI archive}
+      base_sha256: {kind: value, help: SHA-256 of that base archive file}
+      go: {kind: path, help: Go toolchain binary required by that recipe}
+      module_cache: {kind: path, help: Populated Go module cache}
+    artifact: free-ran-ue-registration.oci.tar
+    receipt: build-receipt.json
+
+  traffic-manager:
+    role: traffic
+    kind: built
+    chartValue: images.traffic
+    repository: docker.io/cityverse/traffic-manager
+    tag: null
+    description: >-
+      Source-built traffic manager. backend/onprem/traffic_manager/build.py builds the Go
+      binary; packaging it into an image is not driven by this tool.
+    builder:
+      script: backend/onprem/traffic_manager/build.py
+      args: {}
+    inputs: {}
+    artifact: null
+    receipt: null
+
+  # Pinned images: digests are in values.yaml, not repeated here.
+  smf:           {role: 5gc-nf, kind: pinned, chartValue: images.smf, recipe: backend/onprem/images/smf-image/Dockerfile}
+  nssf:          {role: 5gc-nf, kind: pinned, chartValue: images.nssf}
+  upf:           {role: 5gc-nf, kind: pinned, chartValue: images.upf}
+  amf:           {role: 5gc-nf, kind: pinned, chartValue: null, recipe: backend/onprem/images/amf-upstream-image/README.md}
+  upfEvidence:   {role: observability, kind: pinned, chartValue: images.upfEvidence}
+  ranEvidence:   {role: observability, kind: pinned, chartValue: images.ranEvidence}
+  curl:          {role: utility, kind: pinned, chartValue: images.curl}
+  probe:         {role: utility, kind: pinned, chartValue: images.probe}

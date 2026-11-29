@@ -3,10 +3,10 @@
 # REQ-T3: Retain host data/PVs; REQ-T4: never reset shared cluster/CNI.
 set -euo pipefail
 usage() {
-  echo 'Usage: teardown.sh --kubeconfig FILE --context NAME --namespace free5gc-onprem --namespace-uid UID [--canary-uid UID] [--delete-retained-pv-definitions] --apply' >&2
+  echo 'Usage: teardown.sh --kubeconfig FILE --context NAME --namespace free5gc-onprem --namespace-uid UID [--canary-uid UID] [--delete-retained-pv-definitions] [--remove-stopped-sandboxes --pod-inventory FILE] --apply' >&2
 }
 kubeconfig='' context='' namespace='' expected_uid='' canary_uid='' apply=false
-delete_pv=false
+delete_pv=false remove_sandboxes=false pod_inventory=''
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --kubeconfig) kubeconfig=${2:?}; shift 2 ;;
@@ -15,12 +15,18 @@ while [[ $# -gt 0 ]]; do
     --namespace-uid) expected_uid=${2:?}; shift 2 ;;
     --canary-uid) canary_uid=${2:?}; shift 2 ;;
     --delete-retained-pv-definitions) delete_pv=true; shift ;;
+    --remove-stopped-sandboxes) remove_sandboxes=true; shift ;;
+    --pod-inventory) pod_inventory=${2:?}; shift 2 ;;
     --apply) apply=true; shift ;;
     *) usage; exit 2 ;;
   esac
 done
 [[ "$kubeconfig" == /* && -f "$kubeconfig" && -n "$context" && "$namespace" == free5gc-onprem && -n "$expected_uid" ]] || { usage; exit 2; }
 for tool in kubectl helm python3; do command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 2; }; done
+if "$remove_sandboxes"; then
+  [[ -n "$pod_inventory" && -f "$pod_inventory" ]] || { echo 'Retained Pod inventory required' >&2; exit 2; }
+  command -v crictl >/dev/null || { echo 'Missing crictl' >&2; exit 2; }
+fi
 k=(kubectl --kubeconfig "$kubeconfig" --context "$context")
 h=(helm --kubeconfig "$kubeconfig" --kube-context "$context")
 check_namespace() {
@@ -85,5 +91,10 @@ assert x["status"]["phase"]=="Released","PV is not released"
 ' "$pv" "$uid" "$claim_uid" "$local_path"
     "${k[@]}" delete pv "$pv" --wait=true --timeout=60s
   done <<< "$pv_records"
+fi
+if "$remove_sandboxes"; then
+  script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+  python3 "$script_dir/cleanup/remove-stopped-sandboxes.py" --kubeconfig "$kubeconfig" \
+    --context "$context" --pod-inventory "$pod_inventory" --apply
 fi
 echo 'Project namespace runtime removed; shared kubeadm, CNI, Docker and local PV data preserved'

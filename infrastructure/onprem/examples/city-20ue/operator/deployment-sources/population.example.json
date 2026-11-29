@@ -1,0 +1,188 @@
+{
+  "configuration": {
+    "context": "kubernetes-admin@cityverse-wsl",
+    "namespace": "free5gc-onprem",
+    "smf_label_key": "app.kubernetes.io/name",
+    "smf_label_value": "smf",
+    "amf": {
+      "logical_id": "amf",
+      "role": "amf",
+      "pod_name": null,
+      "container": "amf",
+      "image": "REPLACE_WITH_COMMISSIONED_AMF_IMAGE",
+      "runtime_image_id": "REPLACE_WITH_COMMISSIONED_AMF_RUNTIME_IMAGE_ID",
+      "port": 8080,
+      "process_executable": "/free5gc/amf"
+    },
+    "smfs": [
+      {
+        "logical_id": "smf",
+        "role": "smf",
+        "pod_name": null,
+        "container": "smf",
+        "image": "REPLACE_WITH_COMMISSIONED_SMF_IMAGE",
+        "runtime_image_id": "REPLACE_WITH_COMMISSIONED_SMF_RUNTIME_IMAGE_ID",
+        "port": 8000,
+        "process_executable": null
+      }
+    ],
+    "gnb": {
+      "logical_id": "gnb-1",
+      "role": "gnb",
+      "pod_name": null,
+      "container": "gnb-embb",
+      "image": "REPLACE_WITH_COMMISSIONED_GNB-1_IMAGE",
+      "runtime_image_id": "REPLACE_WITH_COMMISSIONED_GNB-1_RUNTIME_IMAGE_ID",
+      "port": 40104,
+      "process_executable": "/free-ran-ue/free-ran-ue",
+      "read_container": "gnb-evidence",
+      "read_image": "REPLACE_WITH_COMMISSIONED_GNB-1_READ_IMAGE"
+    },
+    "gnb_id": "000351",
+    "gnb_name": "cv-fru-embb",
+    "additional_gnbs": [
+      {
+        "target": {
+          "logical_id": "gnb-2",
+          "role": "gnb",
+          "pod_name": null,
+          "container": "gnb-2",
+          "image": "REPLACE_WITH_COMMISSIONED_GNB-2_IMAGE",
+          "runtime_image_id": "REPLACE_WITH_COMMISSIONED_GNB-2_RUNTIME_IMAGE_ID",
+          "port": 40104,
+          "process_executable": "/free-ran-ue/free-ran-ue",
+          "read_container": "gnb-evidence",
+          "read_image": "REPLACE_WITH_COMMISSIONED_GNB-2_READ_IMAGE"
+        },
+        "gnb_id": "000352",
+        "gnb_name": "cv-fru-2"
+      },
+      {
+        "target": {
+          "logical_id": "gnb-3",
+          "role": "gnb",
+          "pod_name": null,
+          "container": "gnb-3",
+          "image": "REPLACE_WITH_COMMISSIONED_GNB-3_IMAGE",
+          "runtime_image_id": "REPLACE_WITH_COMMISSIONED_GNB-3_RUNTIME_IMAGE_ID",
+          "port": 40104,
+          "process_executable": "/free-ran-ue/free-ran-ue",
+          "read_container": "gnb-evidence",
+          "read_image": "REPLACE_WITH_COMMISSIONED_GNB-3_READ_IMAGE"
+        },
+        "gnb_id": "000353",
+        "gnb_name": "cv-fru-3"
+      },
+      {
+        "target": {
+          "logical_id": "gnb-4",
+          "role": "gnb",
+          "pod_name": null,
+          "container": "gnb-4",
+          "image": "REPLACE_WITH_COMMISSIONED_GNB-4_IMAGE",
+          "runtime_image_id": "REPLACE_WITH_COMMISSIONED_GNB-4_RUNTIME_IMAGE_ID",
+          "port": 40104,
+          "process_executable": "/free-ran-ue/free-ran-ue",
+          "read_container": "gnb-evidence",
+          "read_image": "REPLACE_WITH_COMMISSIONED_GNB-4_READ_IMAGE"
+        },
+        "gnb_id": "000354",
+        "gnb_name": "cv-fru-4"
+      }
+    ],
+    "request_timeout_seconds": 30,
+    "plmn": "20893",
+    "membership_census": true
+  },
+  "sourceTargets": {
+    "gnb-1": "gnb-1",
+    "gnb-2": "gnb-2",
+    "gnb-3": "gnb-3",
+    "gnb-4": "gnb-4",
+    "amf": "amf",
+    "smf": "smf"
+  },
+  "bindingMode": "commissioned-deployment-owners/v1",
+  "bindings": [
+    {
+      "ueId": "ue-001",
+      "podName": "cv-ue-g1-0"
+    },
+    {
+      "ueId": "ue-002",
+      "podName": "cv-ue-g1-1"
+    },
+    {
+      "ueId": "ue-003",
+      "podName": "cv-ue-g1-2"
+    },
+    {
+      "ueId": "ue-004",
+      "podName": "cv-ue-g1-3"
+    },
+    {
+      "ueId": "ue-005",
+      "podName": "cv-ue-g1-4"
+    },
+    {
+      "ueId": "ue-006",
+      "podName": "cv-ue-g1-5"
+    },
+    {
+      "ueId": "ue-007",
+      "podName": "cv-ue-g1-6"
+    },
+    {
+      "ueId": "ue-008",
+      "podName": "cv-ue-g1-7"
+    },
+    {
+      "ueId": "ue-009",
+      "podName": "cv-ue-g1-8"
+    },
+    {
+      "ueId": "ue-010",
+      "podName": "cv-ue-g1-9"
+    },
+    {
+      "ueId": "ue-011",
+      "podName": "cv-ue-g1-10"
+    },
+    {
+      "ueId": "ue-012",
+      "podName": "cv-ue-g1-11"
+    },
+    {
+      "ueId": "ue-013",
+      "podName": "cv-ue-g1-12"
+    },
+    {
+      "ueId": "ue-014",
+      "podName": "cv-ue-g1-13"
+    },
+    {
+      "ueId": "ue-015",
+      "podName": "cv-ue-g1-14"
+    },
+    {
+      "ueId": "ue-016",
+      "podName": "cv-ue-g1-15"
+    },
+    {
+      "ueId": "ue-017",
+      "podName": "cv-ue-g1-16"
+    },
+    {
+      "ueId": "ue-018",
+      "podName": "cv-ue-g1-17"
+    },
+    {
+      "ueId": "ue-019",
+      "podName": "cv-ue-g1-18"
+    },
+    {
+      "ueId": "ue-020",
+      "podName": "cv-ue-g1-19"
+    }
+  ]
+}

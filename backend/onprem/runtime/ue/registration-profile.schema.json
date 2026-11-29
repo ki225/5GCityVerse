@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "cityverse.native-registration-profile/v1",
+  "title": "Commissioned native UE profile (not a public intent)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "startupMode", "image", "identityMappingVersion", "authorizations", "timeouts"],
+  "properties": {
+    "schemaVersion": {"const": "cityverse.native-registration-profile/v1"},
+    "startupMode": {"const": "registration-only-v1"},
+    "image": {"type": "string", "pattern": "^[^@\\s]+@sha256:[0-9a-f]{64}$"},
+    "identityMappingVersion": {"type": "string", "minLength": 1, "maxLength": 128},
+    "authorizations": {
+      "type": "array", "minItems": 1,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["supi", "services"],
+        "properties": {
+          "supi": {"type": "string", "pattern": "^imsi-[0-9]{15}$"},
+          "services": {
+            "type": "array", "minItems": 1, "maxItems": 1024, "uniqueItems": true,
+            "items": {
+              "type": "object", "additionalProperties": false, "required": ["dnn", "sst", "sd"],
+              "properties": {
+                "dnn": {"type": "string", "pattern": "^[a-z0-9][a-z0-9.-]{0,99}$"},
+                "sst": {"type": "integer", "minimum": 0, "maximum": 255},
+                "sd": {"type": "string", "pattern": "^[0-9a-f]{6}$"}
+              }
+            }
+          }
+        }
+      }
+    },
+    "timeouts": {
+      "type": "object", "additionalProperties": false,
+      "required": ["registrationMilliseconds", "activationMilliseconds", "controlMilliseconds", "stopMilliseconds"],
+      "properties": {
+        "registrationMilliseconds": {"$ref": "#/$defs/budget"},
+        "activationMilliseconds": {"$ref": "#/$defs/budget"},
+        "controlMilliseconds": {"$ref": "#/$defs/budget"},
+        "stopMilliseconds": {"$ref": "#/$defs/budget"}
+      }
+    }
+  },
+  "$defs": {"budget": {"type": "integer", "minimum": 1, "maximum": 86400000}}
+}

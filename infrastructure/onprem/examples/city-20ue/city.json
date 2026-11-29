@@ -1,0 +1,199 @@
+{
+  "schemaVersion": "cityverse.city-input/v1",
+  "definition": {
+    "apiVersion": "cityverse.example/city-v1-draft",
+    "cityId": "city-20ue-4gnb-example",
+    "coordinates": {
+      "system": "local-cartesian",
+      "unit": "m",
+      "bounds": {
+        "xMin": 0,
+        "xMax": 24000,
+        "yMin": 0,
+        "yMax": 24000
+      },
+      "displayBounds": "same-as-city-bounds"
+    },
+    "deployment": {
+      "mode": "single-host-ubuntu",
+      "hostRef": "single-ubuntu-host"
+    },
+    "resourceAllocation": {
+      "mode": "shared-host-with-site-caps",
+      "reserveForEmptySites": false,
+      "siteCapsMutableByAi": false
+    },
+    "ues": {
+      "count": 20,
+      "identityProfileRef": "city-roster",
+      "registration": "all-on-bootstrap",
+      "positionSource": "scenario",
+      "pduSessionCreation": "on-scenario-demand",
+      "applicationTraffic": "off-until-scenario"
+    },
+    "serviceCatalogRef": "operator-services",
+    "scenarioStartup": {
+      "strategy": "reuse-qualified-connection-first",
+      "onNoReusableConnection": "greedy",
+      "candidateScope": "deployed-and-service-ready",
+      "distanceMetric": "euclidean-2d",
+      "gnbDistanceFrom": "ue",
+      "upfDistanceFrom": "selected-gnb",
+      "tieBreak": "stable-id",
+      "fallback": "next-eligible-candidate",
+      "allowPartialStartup": true,
+      "zeroTrafficStartupFailure": "wait-for-user",
+      "provisionNfOrRan": false,
+      "aiAdjustment": "after-traffic-observed"
+    },
+    "scenarioLifecycle": {
+      "endTriggers": [
+        "manual-end",
+        "manual-submit-next-scenario"
+      ],
+      "userActionGate": "ai-iteration-stopped",
+      "automaticEnd": false,
+      "emergencyAbort": "manual-before-gate-allowed"
+    },
+    "scenarioHandoff": {
+      "networkState": "continue-observed-state",
+      "retainValidRegistration": true,
+      "sessionReuse": "revalidate-against-next-demand",
+      "applicationOrder": "stop-save-cleanup-then-prepare-next",
+      "applicationTrafficGapAllowed": true
+    },
+    "aiIteration": {
+      "maxDecisionRounds": 5,
+      "stopOnExplicitNoOp": true,
+      "sequencing": "decide-apply-verify-observe",
+      "onExecutionFailureOrUnknown": "pause-for-manual-retry",
+      "retryConsumesDecisionRound": false
+    },
+    "applicationServices": {
+      "preparation": "on-scenario-demand",
+      "placement": "central-only",
+      "instanceSharing": "scenario-run-exclusive",
+      "cleanupOnManualEnd": "automatic-after-results-saved",
+      "profileCatalogRef": "applications"
+    },
+    "facilities": [
+      {
+        "id": "central",
+        "kind": "central",
+        "position": {
+          "x": 12000,
+          "y": 12000
+        },
+        "capacityProfileRef": "central-capacity",
+        "allowedNfProfileRef": "core-capabilities"
+      },
+      {
+        "id": "distributed-north",
+        "kind": "distributed",
+        "position": {
+          "x": 12000,
+          "y": 5000
+        },
+        "capacityProfileRef": "distributed-capacity",
+        "allowedNfProfileRef": "upf-capabilities"
+      },
+      {
+        "id": "distributed-south",
+        "kind": "distributed",
+        "position": {
+          "x": 12000,
+          "y": 19000
+        },
+        "capacityProfileRef": "distributed-capacity",
+        "allowedNfProfileRef": "upf-capabilities"
+      },
+      {
+        "id": "edge-nw",
+        "kind": "edge",
+        "position": {
+          "x": 6000,
+          "y": 6000
+        },
+        "capacityProfileRef": "edge-capacity",
+        "allowedNfProfileRef": "edge-capabilities"
+      },
+      {
+        "id": "edge-ne",
+        "kind": "edge",
+        "position": {
+          "x": 18000,
+          "y": 6000
+        },
+        "capacityProfileRef": "edge-capacity",
+        "allowedNfProfileRef": "edge-capabilities"
+      },
+      {
+        "id": "edge-sw",
+        "kind": "edge",
+        "position": {
+          "x": 6000,
+          "y": 18000
+        },
+        "capacityProfileRef": "edge-capacity",
+        "allowedNfProfileRef": "edge-capabilities"
+      },
+      {
+        "id": "edge-se",
+        "kind": "edge",
+        "position": {
+          "x": 18000,
+          "y": 18000
+        },
+        "capacityProfileRef": "edge-capacity",
+        "allowedNfProfileRef": "edge-capabilities"
+      },
+      {
+        "id": "gnb-1",
+        "kind": "gnb",
+        "position": {
+          "x": 18000,
+          "y": 12000
+        }
+      },
+      {
+        "id": "gnb-2",
+        "kind": "gnb",
+        "position": {
+          "x": 12000,
+          "y": 18000
+        }
+      },
+      {
+        "id": "gnb-3",
+        "kind": "gnb",
+        "position": {
+          "x": 6000,
+          "y": 12000
+        }
+      },
+      {
+        "id": "gnb-4",
+        "kind": "gnb",
+        "position": {
+          "x": 12000,
+          "y": 6000
+        }
+      }
+    ],
+    "connectivityProfileRef": "declared-transport",
+    "bootstrap": {
+      "centralSiteId": "central",
+      "coreProfileRef": "operator-core",
+      "upfCount": 1,
+      "gnbId": "gnb-1",
+      "ranImplementation": "free-ran",
+      "accessMode": "nearest-deployed-gnb",
+      "checkVirtualGeographicCoverage": false,
+      "onPartialFailure": "retain-and-resume-incomplete"
+    }
+  },
+  "profileFiles": [
+    "profiles.json"
+  ],
+  "runtimeProfileFile": "runtime.json"
+}

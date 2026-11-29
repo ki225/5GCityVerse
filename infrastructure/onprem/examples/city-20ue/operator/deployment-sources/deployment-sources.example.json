@@ -1,0 +1,30 @@
+{
+  "schemaVersion": "cityverse.deployment-sources/v2",
+  "commissionDigest": "REPLACE_WITH_COMMISSION_DIGEST",
+  "cityId": "city-20ue-4gnb-example",
+  "configRevision": "REPLACE_WITH_CONFIG_REVISION",
+  "configDigest": "REPLACE_WITH_CONFIG_DIGEST",
+  "context": "REPLACE_WITH_KUBE_CONTEXT",
+  "namespace": "free5gc-onprem",
+  "observationSources": {
+    "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/observation-sources.json"
+  },
+  "hostAdmissionPolicy": {
+    "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/host-admission-policy.json"
+  },
+  "artifactPolicy": {
+    "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/artifact-policy.json"
+  },
+  "deploymentPlan": {
+    "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/deployment-plan.json"
+  },
+  "infrastructureResourceTimeoutMilliseconds": 600000,
+  "observationOperationTimeoutMilliseconds": 420000,
+  "bootstrapPhase": "full",
+  "runtimeAbsence": {
+    "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/runtime-absence.json"
+  },
+  "bootstrapSubscriptions": {
+    "path": "REPLACE_WITH_ABSOLUTE_SOURCES_DIR/bootstrap-subscriptions.json"
+  }
+}

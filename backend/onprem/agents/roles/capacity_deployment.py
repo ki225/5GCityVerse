@@ -1,6 +1,6 @@
 """Capacity and deployment specialist; pure reads, never a provisioning actor."""
-from .base import DomainAgent
-from .tools import CAPACITY, DEPLOYMENT
+from backend.onprem.agents.roles.domain_roles import DomainAgent
+from .domain_roles import CAPACITY, DEPLOYMENT
 
 definition = DomainAgent('CapacityDeploymentAgent', 'capacity_deployment',
     '5G city capacity and deployment engineer',

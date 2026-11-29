@@ -1,0 +1,396 @@
+--- a/gnb/gnb.go
++++ b/gnb/gnb.go
+@@ -2,11 +2,13 @@
+ 
+ import (
+ 	"context"
++	"crypto/rand"
+ 	"encoding/hex"
+ 	"errors"
+ 	"fmt"
+ 	"net"
+ 	"net/http"
++	"sort"
+ 	"strconv"
+ 	"sync"
+ 	"sync/atomic"
+@@ -49,6 +51,9 @@
+ }
+ 
+ type Gnb struct {
++	membershipMu         sync.Mutex
++	membershipEpoch      string
++	membershipRevision   uint64
+ 	deferredPdu          bool
+ 	pduCompletionTimeout time.Duration
+ 	amfN2Ip              string
+@@ -343,7 +348,7 @@
+ 				ranUe.ActivateNrdc()
+ 			}
+ 
+-			g.ranUeConns.Store(ranUe.GetRanUeId(), ranUe)
++			g.storeRanMembership(ranUe)
+ 			go g.handleRanConnection(ctx, ranUe)
+ 		}
+ 	}()
+@@ -640,7 +645,7 @@
+ 			g.RanLog.Errorf("Error closing UE connection: %v", err)
+ 		}
+ 		g.RanLog.Infof("Closed UE connection from: %v", ranUe.GetN1Conn().RemoteAddr())
+-		g.ranUeConns.Delete(ranUe.GetRanUeId())
++		g.removeRanMembership(ranUe)
+ 		ranUe.Release(g.ranUeNgapIdGenerator, g.teidGenerator)
+ 	}()
+ 
+@@ -776,7 +781,10 @@
+ 	if err := nasMessage.GmmMessageDecode(&ueRegistrationRequest); err != nil {
+ 		return fmt.Errorf("error decode ue registration request from UE: %v", err)
+ 	}
++	g.membershipMu.Lock()
+ 	ranUe.SetMobileIdentity5GS(nasMessage.GmmMessage.RegistrationRequest.MobileIdentity5GS)
++	g.membershipRevision++
++	g.membershipMu.Unlock()
+ 	g.NasLog.Debugf("Receive UE %s registration request from UE", ranUe.GetMobileIdentityIMSI())
+ 
+ 	ueInitialMessage, err := getInitialUeMessage(ranUe.GetRanUeId(), ueRegistrationRequest, g.plmnId, g.tai)
+@@ -1168,6 +1176,7 @@
+ 
+ func (g *Gnb) initApiRoutes() util.Routes {
+ 	return util.Routes{
++		{Name: "Atomic UE membership", Method: http.MethodGet, Pattern: "/ue-membership", HandlerFunc: g.handleUeMembership},
+ 		{
+ 			Name:        "Console GNB Info",
+ 			Method:      constant.API_GNB_INFO_METHOD,
+@@ -1183,6 +1192,88 @@
+ 	}
+ }
+ 
++// This lock protects membership and identity publication only, not protocol state.
++func (g *Gnb) storeRanMembership(ue *RanUe) {
++	g.membershipMu.Lock()
++	defer g.membershipMu.Unlock()
++	g.ranUeConns.Store(ue.GetRanUeId(), ue)
++	g.membershipRevision++
++}
++
++func (g *Gnb) removeRanMembership(ue *RanUe) {
++	g.membershipMu.Lock()
++	defer g.membershipMu.Unlock()
++	if g.ranUeConns.CompareAndDelete(ue.GetRanUeId(), ue) {
++		g.membershipRevision++
++	}
++}
++
++func (g *Gnb) storeXnMembership(ue *XnUe) {
++	g.membershipMu.Lock()
++	defer g.membershipMu.Unlock()
++	g.xnUeConns.Store(ue, struct{}{})
++	g.membershipRevision++
++}
++
++func (g *Gnb) removeXnMembership(ue *XnUe) {
++	g.membershipMu.Lock()
++	defer g.membershipMu.Unlock()
++	if _, exists := g.xnUeConns.LoadAndDelete(ue); exists {
++		g.membershipRevision++
++	}
++}
++
++func validMembershipSupi(s string) bool {
++	if len(s) < 10 || len(s) > 20 || s[:5] != "imsi-" {
++		return false
++	}
++	for _, c := range s[5:] {
++		if c < '0' || c > '9' {
++			return false
++		}
++	}
++	return true
++}
++
++func (g *Gnb) ueMembership() map[string]any {
++	g.membershipMu.Lock()
++	defer g.membershipMu.Unlock()
++	if g.membershipEpoch == "" {
++		var b [16]byte
++		if _, err := rand.Read(b[:]); err != nil {
++			panic(err)
++		}
++		b[6] = (b[6] & 15) | 64
++		b[8] = (b[8] & 63) | 128
++		g.membershipEpoch = fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
++	}
++	members := make([]string, 0)
++	seen := make(map[string]bool)
++	inflight, count := 0, 0
++	add := func(s string) {
++		count++
++		if !validMembershipSupi(s) {
++			inflight++
++			return
++		}
++		if !seen[s] {
++			seen[s] = true
++			members = append(members, s)
++		}
++	}
++	g.ranUeConns.Range(func(_, v any) bool { add(v.(*RanUe).GetMobileIdentityIMSI()); return true })
++	g.xnUeConns.Range(func(k, _ any) bool { add(k.(*XnUe).GetIMSI()); return true })
++	sort.Strings(members)
++	plmn := util.PlmnIdToModels(g.plmnId)
++	return map[string]any{"SchemaVersion": "cityverse.ran-membership/v1", "Consistency": "atomic-membership",
++		"BootEpoch": g.membershipEpoch, "Revision": g.membershipRevision, "ObservedAt": time.Now().UTC().Format(time.RFC3339Nano),
++		"Scope": map[string]string{"AccessType": "3GPP_ACCESS", "Plmn": plmn.Mcc + plmn.Mnc,
++			"GnbId": hex.EncodeToString(g.gnbId), "GnbName": g.gnbName},
++		"Members": members, "MemberCount": len(members), "ContextCount": count, "InflightCount": inflight, "Complete": inflight == 0}
++}
++
++func (g *Gnb) handleUeMembership(c *gin.Context) { c.JSON(http.StatusOK, g.ueMembership()) }
++
+ func (g *Gnb) handleConsoleGnbInfo(c *gin.Context) {
+ 	g.ApiLog.Infoln("Handling console get gnb info")
+ 
+--- a/gnb/ranUe.go
++++ b/gnb/ranUe.go
+@@ -3,6 +3,7 @@
+ import (
+ 	"fmt"
+ 	"net"
++	"strings"
+ 	"sync"
+ 	"time"
+ 
+@@ -53,6 +54,7 @@
+ 	ranUeNgapId int64
+ 
+ 	mobileIdentity5GS nasType.MobileIdentity5GS
++	identityMu        sync.Mutex
+ 
+ 	ulTeid aper.OctetString
+ 	dlTeid aper.OctetString
+@@ -129,9 +131,24 @@
+ 	return r.ranUeNgapId
+ }
+ 
+-func (r *RanUe) GetMobileIdentityIMSI() string {
+-	suci := r.mobileIdentity5GS.GetSUCI()
+-	return fmt.Sprintf("%s%s%s%s", constant.UE_IMSI_PREFIX, suci[7:10], suci[11:13], suci[20:])
++func (r *RanUe) GetMobileIdentityIMSI() (supi string) {
++	r.identityMu.Lock()
++	defer r.identityMu.Unlock()
++	// Malformed or concealed identities cannot establish absence for anyone.
++	defer func() {
++		if recover() != nil {
++			supi = ""
++		}
++	}()
++	parts := strings.Split(r.mobileIdentity5GS.GetSUCI(), "-")
++	if len(parts) != 8 || parts[0] != "suci" || parts[1] != "0" || parts[5] != "0" || len(parts[2]) != 3 || (len(parts[3]) != 2 && len(parts[3]) != 3) {
++		return ""
++	}
++	supi = constant.UE_IMSI_PREFIX + parts[2] + parts[3] + parts[7]
++	if !validMembershipSupi(supi) {
++		return ""
++	}
++	return supi
+ }
+ 
+ func (r *RanUe) GetUlTeid() aper.OctetString {
+@@ -161,6 +178,9 @@
+ }
+ 
+ func (r *RanUe) SetMobileIdentity5GS(mobileIdentity5GS nasType.MobileIdentity5GS) {
++	r.identityMu.Lock()
++	defer r.identityMu.Unlock()
++	mobileIdentity5GS.Buffer = append([]byte(nil), mobileIdentity5GS.Buffer...)
+ 	r.mobileIdentity5GS = mobileIdentity5GS
+ }
+ 
+--- a/gnb/xn.go
++++ b/gnb/xn.go
+@@ -139,7 +139,7 @@
+ 	}
+ 
+ 	xnUe := NewXnUe(imsi, g.teidGenerator.AllocateTeid(), nil)
+-	g.xnUeConns.Store(xnUe, struct{}{})
++	g.storeXnMembership(xnUe)
+ 	g.XnLog.Debugf("Allocated DLTEID for XnUe: %s", hex.EncodeToString(xnUe.GetDlTeid()))
+ 
+ 	for _, ie := range pduSessionResourceSetupRequestTransfer.ProtocolIEs.List {
+@@ -261,7 +261,7 @@
+ 	g.XnLog.Tracef("Get PDUSessionResourceModifyIndicationTransfer: %+v", pduSessionResourceModifyIndicationTransfer)
+ 
+ 	xnUe := NewXnUe(imsi, g.teidGenerator.AllocateTeid(), nil)
+-	g.xnUeConns.Store(xnUe, struct{}{})
++	g.storeXnMembership(xnUe)
+ 	g.XnLog.Debugf("Allocated DLTEID for XnUe: %s", hex.EncodeToString(xnUe.GetDlTeid()))
+ 
+ 	// DC QoS Flow per TNL Information
+@@ -414,7 +414,7 @@
+ 	xnUe.Release(g.teidGenerator)
+ 	g.XnLog.Debugf("Released XN UE %s with DL TEID %s", xnUe.GetIMSI(), hex.EncodeToString(xnUe.GetDlTeid()))
+ 
+-	g.xnUeConns.Delete(xnUe)
++	g.removeXnMembership(xnUe)
+ 	g.XnLog.Debugf("Deleted XN UE %s from xnUeConns", xnUe.GetIMSI())
+ 
+ 	return true
+--- /dev/null
++++ b/gnb/cityverse_membership_test.go
+@@ -0,0 +1,156 @@
++package gnb
++
++import (
++	"encoding/json"
++	"github.com/free5gc/nas/nasType"
++	"github.com/free5gc/ngap/ngapType"
++	"github.com/gin-gonic/gin"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"sync"
++	"testing"
++)
++
++func TestMembershipHTTPRoute(t *testing.T) {
++	g := membershipGnb()
++	router := gin.New()
++	found := false
++	for _, r := range g.initApiRoutes() {
++		if r.Pattern == "/ue-membership" {
++			router.GET("/api/gnb"+r.Pattern, r.HandlerFunc)
++			found = true
++		}
++	}
++	if !found {
++		t.Fatal("membership route not registered")
++	}
++	response := httptest.NewRecorder()
++	router.ServeHTTP(response, httptest.NewRequest("GET", "/api/gnb/ue-membership", nil))
++	var body map[string]any
++	if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &body) != nil || body["Complete"] != true {
++		t.Fatal(response.Body.String())
++	}
++	if len(body["BootEpoch"].(string)) != 36 || body["ObservedAt"] == "" || body["Scope"].(map[string]any)["Plmn"] != "20893" {
++		t.Fatal(body)
++	}
++	if dir := os.Getenv("CITYVERSE_MEMBERSHIP_SAMPLE_DIR"); dir != "" {
++		if err := os.WriteFile(filepath.Join(dir, "ran-membership-http.json"), response.Body.Bytes(), 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++}
++
++func membershipGnb() *Gnb {
++	return &Gnb{gnbId: []byte{0, 0, 1}, gnbName: "gnb", plmnId: ngapType.PLMNIdentity{Value: []byte{0x02, 0xf8, 0x39}}}
++}
++func membershipIdentity() nasType.MobileIdentity5GS {
++	return nasType.MobileIdentity5GS{Len: 13, Buffer: []byte{1, 2, 0xf8, 0x39, 0xf0, 0xff, 0, 0, 0, 0, 0, 0, 0x10}}
++}
++
++func TestMembershipInflightIdentityAndReplacement(t *testing.T) {
++	g := membershipGnb()
++	a := NewRanUe(nil, NewRanUeNgapIdGenerator())
++	g.storeRanMembership(a)
++	s := g.ueMembership()
++	if s["Complete"] != false || s["InflightCount"] != 1 || s["ContextCount"] != 1 {
++		t.Fatal(s)
++	}
++	g.membershipMu.Lock()
++	a.SetMobileIdentity5GS(membershipIdentity())
++	g.membershipRevision++
++	g.membershipMu.Unlock()
++	s = g.ueMembership()
++	if s["Complete"] != true || s["MemberCount"] != 1 || s["Members"].([]string)[0] != "imsi-208930000000001" {
++		t.Fatal(s)
++	}
++	b := NewRanUe(nil, NewRanUeNgapIdGenerator())
++	b.SetMobileIdentity5GS(membershipIdentity())
++	g.storeRanMembership(b)
++	g.removeRanMembership(a)
++	if g.ueMembership()["MemberCount"] != 1 {
++		t.Fatal("stale owner removed replacement")
++	}
++	g.removeRanMembership(b)
++	if g.ueMembership()["ContextCount"] != 0 {
++		t.Fatal("current owner not removed")
++	}
++}
++
++func TestMembershipMalformedAndXn(t *testing.T) {
++	g := membershipGnb()
++	a := NewRanUe(nil, NewRanUeNgapIdGenerator())
++	g.storeRanMembership(a)
++	for _, b := range [][]byte{nil, {}, {1}, {1, 2, 3}, {255, 255, 255, 255, 255, 255, 255, 255}} {
++		a.SetMobileIdentity5GS(nasType.MobileIdentity5GS{Buffer: b, Len: uint16(len(b))})
++		if g.ueMembership()["Complete"] != false {
++			t.Fatal("malformed identity accepted")
++		}
++	}
++	x := NewXnUe("imsi-208930000000001", nil, nil)
++	g.storeXnMembership(x)
++	if g.ueMembership()["MemberCount"] != 1 {
++		t.Fatal("Xn not represented")
++	}
++	g.removeXnMembership(x)
++	if g.ueMembership()["MemberCount"] != 0 {
++		t.Fatal("Xn not removed")
++	}
++}
++
++func TestMembershipConcurrentReadersWriters(t *testing.T) {
++	g := membershipGnb()
++	first := g.ueMembership()
++	var wg sync.WaitGroup
++	for w := 0; w < 4; w++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for i := 0; i < 100; i++ {
++				x := NewXnUe("imsi-208930000000001", nil, nil)
++				g.storeXnMembership(x)
++				g.ueMembership()
++				g.removeXnMembership(x)
++			}
++		}()
++	}
++	for i := 0; i < 100; i++ {
++		s := g.ueMembership()
++		if s["BootEpoch"] != first["BootEpoch"] {
++			t.Fatal("epoch changed")
++		}
++	}
++	wg.Wait()
++	last := g.ueMembership()
++	if last["ContextCount"] != 0 || last["Revision"].(uint64) != 800 {
++		t.Fatal(last)
++	}
++}
++
++func TestMembershipConcurrentIdentityPublication(t *testing.T) {
++	g := membershipGnb()
++	ue := NewRanUe(nil, NewRanUeNgapIdGenerator())
++	g.storeRanMembership(ue)
++	var wg sync.WaitGroup
++	wg.Add(1)
++	go func() {
++		defer wg.Done()
++		for i := 0; i < 100; i++ {
++			g.membershipMu.Lock()
++			ue.SetMobileIdentity5GS(membershipIdentity())
++			g.membershipRevision++
++			g.membershipMu.Unlock()
++			g.removeRanMembership(ue)
++			g.storeRanMembership(ue)
++		}
++	}()
++	for i := 0; i < 100; i++ {
++		g.ueMembership()
++		ue.GetMobileIdentityIMSI()
++	}
++	wg.Wait()
++	g.removeRanMembership(ue)
++	if g.ueMembership()["ContextCount"] != 0 {
++		t.Fatal("retained removed UE")
++	}
++}

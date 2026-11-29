@@ -1,0 +1,410 @@
+[
+  {
+    "ref": "central-capacity",
+    "kind": "capacity",
+    "version": "metre-example-v1",
+    "data": {
+      "cap": {
+        "cpuMillicores": 2300,
+        "memoryBytes": 2415919104
+      }
+    }
+  },
+  {
+    "ref": "distributed-capacity",
+    "kind": "capacity",
+    "version": "metre-example-v1",
+    "data": {
+      "cap": {
+        "cpuMillicores": 900,
+        "memoryBytes": 939524096
+      }
+    }
+  },
+  {
+    "ref": "edge-capacity",
+    "kind": "capacity",
+    "version": "metre-example-v1",
+    "data": {
+      "cap": {
+        "cpuMillicores": 400,
+        "memoryBytes": 402653184
+      }
+    }
+  },
+  {
+    "ref": "core-capabilities",
+    "kind": "nf",
+    "version": "metre-example-v1",
+    "data": {
+      "limits": [
+        {
+          "nfType": "AMF",
+          "maxInstances": 1
+        },
+        {
+          "nfType": "AUSF",
+          "maxInstances": 1
+        },
+        {
+          "nfType": "UDM",
+          "maxInstances": 1
+        },
+        {
+          "nfType": "UDR",
+          "maxInstances": 1
+        },
+        {
+          "nfType": "NRF",
+          "maxInstances": 1
+        },
+        {
+          "nfType": "SMF",
+          "maxInstances": 1
+        },
+        {
+          "nfType": "UPF",
+          "maxInstances": 2
+        },
+        {
+          "nfType": "PCF",
+          "maxInstances": 1
+        },
+        {
+          "nfType": "NSSF",
+          "maxInstances": 1
+        }
+      ]
+    }
+  },
+  {
+    "ref": "upf-capabilities",
+    "kind": "nf",
+    "version": "metre-example-v1",
+    "data": {
+      "limits": [
+        {
+          "nfType": "UPF",
+          "maxInstances": 2
+        }
+      ]
+    }
+  },
+  {
+    "ref": "edge-capabilities",
+    "kind": "nf",
+    "version": "metre-example-v1",
+    "data": {
+      "limits": [
+        {
+          "nfType": "UPF",
+          "maxInstances": 1
+        }
+      ]
+    }
+  },
+  {
+    "ref": "operator-services",
+    "kind": "services",
+    "version": "metre-example-v1",
+    "data": {
+      "services": [
+        {
+          "id": "embb",
+          "sst": 1,
+          "sd": "000001",
+          "dnn": "internet"
+        },
+        {
+          "id": "urllc",
+          "sst": 2,
+          "sd": "000002",
+          "dnn": "internet"
+        },
+        {
+          "id": "mmtc",
+          "sst": 3,
+          "sd": "000004",
+          "dnn": "internet"
+        },
+        {
+          "id": "v2x",
+          "sst": 4,
+          "sd": "000005",
+          "dnn": "internet"
+        }
+      ]
+    }
+  },
+  {
+    "ref": "example-identities",
+    "kind": "identity",
+    "version": "metre-example-v1",
+    "data": {
+      "identities": [],
+      "perUeResources": {
+        "cpuMillicores": 0,
+        "memoryBytes": 0
+      }
+    }
+  },
+  {
+    "ref": "operator-core",
+    "kind": "core",
+    "version": "metre-example-v1",
+    "data": {
+      "approved": true,
+      "components": [
+        {
+          "name": "amf",
+          "dependsOn": ["nrf"],
+          "kind": "nf",
+          "nfType": "AMF",
+          "count": 1,
+          "resources": {
+            "cpuMillicores": 160,
+            "memoryBytes": 159383552
+          }
+        },
+        {
+          "name": "ausf",
+          "dependsOn": ["nrf"],
+          "kind": "nf",
+          "nfType": "AUSF",
+          "count": 1,
+          "resources": {
+            "cpuMillicores": 150,
+            "memoryBytes": 134217728
+          }
+        },
+        {
+          "name": "udm",
+          "dependsOn": ["nrf"],
+          "kind": "nf",
+          "nfType": "UDM",
+          "count": 1,
+          "resources": {
+            "cpuMillicores": 150,
+            "memoryBytes": 134217728
+          }
+        },
+        {
+          "name": "udr",
+          "dependsOn": ["nrf"],
+          "kind": "nf",
+          "nfType": "UDR",
+          "count": 1,
+          "resources": {
+            "cpuMillicores": 150,
+            "memoryBytes": 134217728
+          }
+        },
+        {
+          "name": "nrf",
+          "dependsOn": ["mongodb"],
+          "readinessProbe": {"protocol": "nrf-http", "containerName": "nrf", "port": 8000},
+          "kind": "nf",
+          "nfType": "NRF",
+          "count": 1,
+          "resources": {
+            "cpuMillicores": 150,
+            "memoryBytes": 134217728
+          }
+        },
+        {
+          "name": "smf",
+          "dependsOn": ["nrf"],
+          "kind": "nf",
+          "nfType": "SMF",
+          "count": 1,
+          "resources": {
+            "cpuMillicores": 150,
+            "memoryBytes": 134217728
+          }
+        },
+        {
+          "name": "upf",
+          "dependsOn": ["nrf"],
+          "kind": "nf",
+          "nfType": "UPF",
+          "count": 1,
+          "resources": {
+            "cpuMillicores": 350,
+            "memoryBytes": 335544320
+          }
+        },
+        {
+          "name": "pcf",
+          "dependsOn": ["nrf"],
+          "kind": "nf",
+          "nfType": "PCF",
+          "count": 1,
+          "resources": {
+            "cpuMillicores": 150,
+            "memoryBytes": 134217728
+          }
+        },
+        {
+          "name": "nssf",
+          "dependsOn": ["nrf"],
+          "kind": "nf",
+          "nfType": "NSSF",
+          "count": 1,
+          "resources": {
+            "cpuMillicores": 150,
+            "memoryBytes": 134217728
+          }
+        },
+        {
+          "name": "webui",
+          "dependsOn": ["nrf"],
+          "kind": "platform",
+          "nfType": null,
+          "count": 1,
+          "resources": {
+            "cpuMillicores": 150,
+            "memoryBytes": 134217728
+          }
+        },
+        {
+          "name": "mongodb",
+          "dependsOn": [],
+          "readinessProbe": {"protocol": "mongodb-ping", "containerName": "mongodb", "port": 27017},
+          "kind": "platform",
+          "nfType": null,
+          "count": 1,
+          "resources": {
+            "cpuMillicores": 500,
+            "memoryBytes": 536870912
+          }
+        }
+      ],
+      "supportedServiceIds": [
+        "embb",
+        "urllc",
+        "mmtc",
+        "v2x"
+      ],
+      "ranResources": {
+        "cpuMillicores": 110,
+        "memoryBytes": 159383552
+      },
+      "maxRegisteredUes": 100
+    }
+  },
+  {
+    "ref": "declared-transport",
+    "kind": "connectivity",
+    "version": "metre-example-v1",
+    "data": {
+      "links": [
+        {
+          "fromId": "gnb-0-0",
+          "toId": "central",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 4.748
+        },
+        {
+          "fromId": "central",
+          "toId": "gnb-0-0",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 4.748
+        },
+        {
+          "fromId": "gnb-0-1",
+          "toId": "central",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 4.689
+        },
+        {
+          "fromId": "central",
+          "toId": "gnb-0-1",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 4.689
+        },
+        {
+          "fromId": "gnb-0-2",
+          "toId": "central",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 4.728
+        },
+        {
+          "fromId": "central",
+          "toId": "gnb-0-2",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 4.728
+        },
+        {
+          "fromId": "gnb-0-3",
+          "toId": "central",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 4.728
+        },
+        {
+          "fromId": "central",
+          "toId": "gnb-0-3",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 4.728
+        },
+        {
+          "fromId": "gnb-0-4",
+          "toId": "central",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 4.67
+        },
+        {
+          "fromId": "central",
+          "toId": "gnb-0-4",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 4.67
+        },
+        {
+          "fromId": "gnb-0-5",
+          "toId": "central",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 4.631
+        },
+        {
+          "fromId": "central",
+          "toId": "gnb-0-5",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 4.631
+        },
+        {
+          "fromId": "gnb-0-6",
+          "toId": "central",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 4.67
+        },
+        {
+          "fromId": "central",
+          "toId": "gnb-0-6",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 4.67
+        }
+      ]
+    }
+  },
+  {
+    "ref": "applications",
+    "kind": "applications",
+    "version": "metre-example-v1",
+    "data": {
+      "profileIds": []
+    }
+  }
+]

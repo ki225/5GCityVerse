@@ -1,6 +1,6 @@
-{{- range $gnb := .Values.city.gnbs }}
-{{- $slice := index $.Values.city.slices $gnb.slice }}
-{{- $labels := dict "app.kubernetes.io/name" $gnb.workload "cityverse.io/runtime" "kubeadm" "cityverse.io/role" "ran" "cityverse.io/component" "gnb" "cityverse.io/slice" $gnb.slice }}
+{{- $transport := include "cityverse.bootstrapUpf" . | fromJson }}
+{{- range $gnb := include "cityverse.deployedGnbs" . | fromJsonArray }}
+{{- $labels := dict "app.kubernetes.io/name" $gnb.workload "cityverse.io/runtime" "kubeadm" "cityverse.io/role" "ran" "cityverse.io/component" "gnb" }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -17,10 +17,11 @@ metadata:
   namespace: {{ $.Release.Namespace }}
   labels:
     cityverse.io/site: {{ $gnb.id }}
+    cityverse.io/cell-id: {{ $gnb.id }}
   annotations:
     cityverse.io/map-object: {{ $gnb.id }}
-    cityverse.io/position-km: {{ $gnb.position | toJson | quote }}
-    cityverse.io/serving-site: {{ $slice.site }}
+    cityverse.io/position-m: {{ $gnb.position | toJson | quote }}
+    cityverse.io/serving-site: {{ $.Values.bootstrap.centralSiteId }}
 spec:
   replicas: 1
   strategy: {type: Recreate}
@@ -31,14 +32,19 @@ spec:
       labels:
         {{- $labels | toYaml | nindent 8 }}
         cityverse.io/site: {{ $gnb.id }}
+        cityverse.io/cell-id: {{ $gnb.id }}
       annotations:
         cityverse.io/map-object: {{ $gnb.id }}
-        cityverse.io/position-km: {{ $gnb.position | toJson | quote }}
+        cityverse.io/position-m: {{ $gnb.position | toJson | quote }}
         checksum/config: {{ include "cityverse.gnbConfig" (list $ $gnb) | sha256sum }}
+        {{- with $.Values.compiledCity }}
+        cityverse.io/config-revision: {{ .configRevision | quote }}
+        cityverse.io/runtime-profile-digest: {{ .runtimeProfile.digest | quote }}
+        {{- end }}
         {{- if $.Values.nativeRuntime.enabled }}
         checksum/ran-evidence: {{ $.Values.nativeRuntime.ranEvidence | toJson | sha256sum }}
         {{- end }}
-        k8s.v1.cni.cncf.io/networks: {{ list (dict "name" "n2" "interface" "n2" "ips" (list (printf "172.22.2.%d/24" (add 30 $gnb.networkIndex)))) (dict "name" (printf "n3-%s" $gnb.slice) "interface" "n3" "ips" (list (printf "%s.%d/24" $slice.n3Subnet (int $gnb.n3Host)))) | toJson | quote }}
+        k8s.v1.cni.cncf.io/networks: {{ list (dict "name" "n2" "interface" "n2" "ips" (list (printf "172.22.2.%d/24" (add 30 $gnb.networkIndex)))) (dict "name" $transport.n3Network "interface" "n3" "ips" (list (printf "%s.%d/24" $transport.n3Subnet (int $gnb.n3Host)))) | toJson | quote }}
     spec:
       automountServiceAccountToken: false
       nodeSelector: {{ include "cityverse.ranSelector" (list $ $gnb) | nindent 8 }}
@@ -58,9 +64,10 @@ spec:
             capabilities: {drop: [ALL], add: [NET_ADMIN]}
           resources: {{ default $.Values.city.gnbResources $gnb.resources | toYaml | nindent 12 }}
           readinessProbe:
-            tcpSocket: {port: 31413}
+            httpGet: {path: /v1/evidence, port: 9083}
             initialDelaySeconds: 5
             periodSeconds: 5
+            timeoutSeconds: 3
           volumeMounts:
             - {name: config, mountPath: /etc/cityverse, readOnly: true}
         {{- if $.Values.nativeRuntime.enabled }}
@@ -73,7 +80,7 @@ spec:
         - name: ran-evidence-source
           configMap:
             name: {{ required "nativeRuntime.ranEvidence.existingSourceConfigMap is required" $.Values.nativeRuntime.ranEvidence.existingSourceConfigMap }}
-            items: [{key: onprem__api__evidence_endpoint.py, path: onprem/api/evidence_endpoint.py}]
+            items: [{key: onprem__api__network__evidence_endpoint.py, path: onprem/api/network/evidence_endpoint.py}]
         {{- end }}
 ---
 apiVersion: v1

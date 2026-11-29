@@ -1,0 +1,514 @@
+{
+  "schemaVersion": "cityverse.native-registration-profile/v1",
+  "startupMode": "registration-only-v1",
+  "image": "docker.io/cityverse/free-ran-ue@sha256:c673574edba1328ef3664d13aae5224ba6518522d991fac59ac15c7c93a8f3de",
+  "identityMappingVersion": "free5gc-test-roster-v1",
+  "authorizations": [
+    {
+      "supi": "imsi-208930100000001",
+      "services": [
+        {
+          "dnn": "internet",
+          "sst": 1,
+          "sd": "000001"
+        },
+        {
+          "dnn": "internet",
+          "sst": 2,
+          "sd": "000002"
+        },
+        {
+          "dnn": "internet",
+          "sst": 3,
+          "sd": "000004"
+        },
+        {
+          "dnn": "internet",
+          "sst": 4,
+          "sd": "000005"
+        }
+      ]
+    },
+    {
+      "supi": "imsi-208930100000002",
+      "services": [
+        {
+          "dnn": "internet",
+          "sst": 1,
+          "sd": "000001"
+        },
+        {
+          "dnn": "internet",
+          "sst": 2,
+          "sd": "000002"
+        },
+        {
+          "dnn": "internet",
+          "sst": 3,
+          "sd": "000004"
+        },
+        {
+          "dnn": "internet",
+          "sst": 4,
+          "sd": "000005"
+        }
+      ]
+    },
+    {
+      "supi": "imsi-208930100000003",
+      "services": [
+        {
+          "dnn": "internet",
+          "sst": 1,
+          "sd": "000001"
+        },
+        {
+          "dnn": "internet",
+          "sst": 2,
+          "sd": "000002"
+        },
+        {
+          "dnn": "internet",
+          "sst": 3,
+          "sd": "000004"
+        },
+        {
+          "dnn": "internet",
+          "sst": 4,
+          "sd": "000005"
+        }
+      ]
+    },
+    {
+      "supi": "imsi-208930100000004",
+      "services": [
+        {
+          "dnn": "internet",
+          "sst": 1,
+          "sd": "000001"
+        },
+        {
+          "dnn": "internet",
+          "sst": 2,
+          "sd": "000002"
+        },
+        {
+          "dnn": "internet",
+          "sst": 3,
+          "sd": "000004"
+        },
+        {
+          "dnn": "internet",
+          "sst": 4,
+          "sd": "000005"
+        }
+      ]
+    },
+    {
+      "supi": "imsi-208930100000005",
+      "services": [
+        {
+          "dnn": "internet",
+          "sst": 1,
+          "sd": "000001"
+        },
+        {
+          "dnn": "internet",
+          "sst": 2,
+          "sd": "000002"
+        },
+        {
+          "dnn": "internet",
+          "sst": 3,
+          "sd": "000004"
+        },
+        {
+          "dnn": "internet",
+          "sst": 4,
+          "sd": "000005"
+        }
+      ]
+    },
+    {
+      "supi": "imsi-208930100000006",
+      "services": [
+        {
+          "dnn": "internet",
+          "sst": 1,
+          "sd": "000001"
+        },
+        {
+          "dnn": "internet",
+          "sst": 2,
+          "sd": "000002"
+        },
+        {
+          "dnn": "internet",
+          "sst": 3,
+          "sd": "000004"
+        },
+        {
+          "dnn": "internet",
+          "sst": 4,
+          "sd": "000005"
+        }
+      ]
+    },
+    {
+      "supi": "imsi-208930100000007",
+      "services": [
+        {
+          "dnn": "internet",
+          "sst": 1,
+          "sd": "000001"
+        },
+        {
+          "dnn": "internet",
+          "sst": 2,
+          "sd": "000002"
+        },
+        {
+          "dnn": "internet",
+          "sst": 3,
+          "sd": "000004"
+        },
+        {
+          "dnn": "internet",
+          "sst": 4,
+          "sd": "000005"
+        }
+      ]
+    },
+    {
+      "supi": "imsi-208930100000008",
+      "services": [
+        {
+          "dnn": "internet",
+          "sst": 1,
+          "sd": "000001"
+        },
+        {
+          "dnn": "internet",
+          "sst": 2,
+          "sd": "000002"
+        },
+        {
+          "dnn": "internet",
+          "sst": 3,
+          "sd": "000004"
+        },
+        {
+          "dnn": "internet",
+          "sst": 4,
+          "sd": "000005"
+        }
+      ]
+    },
+    {
+      "supi": "imsi-208930100000009",
+      "services": [
+        {
+          "dnn": "internet",
+          "sst": 1,
+          "sd": "000001"
+        },
+        {
+          "dnn": "internet",
+          "sst": 2,
+          "sd": "000002"
+        },
+        {
+          "dnn": "internet",
+          "sst": 3,
+          "sd": "000004"
+        },
+        {
+          "dnn": "internet",
+          "sst": 4,
+          "sd": "000005"
+        }
+      ]
+    },
+    {
+      "supi": "imsi-208930100000010",
+      "services": [
+        {
+          "dnn": "internet",
+          "sst": 1,
+          "sd": "000001"
+        },
+        {
+          "dnn": "internet",
+          "sst": 2,
+          "sd": "000002"
+        },
+        {
+          "dnn": "internet",
+          "sst": 3,
+          "sd": "000004"
+        },
+        {
+          "dnn": "internet",
+          "sst": 4,
+          "sd": "000005"
+        }
+      ]
+    },
+    {
+      "supi": "imsi-208930100000011",
+      "services": [
+        {
+          "dnn": "internet",
+          "sst": 1,
+          "sd": "000001"
+        },
+        {
+          "dnn": "internet",
+          "sst": 2,
+          "sd": "000002"
+        },
+        {
+          "dnn": "internet",
+          "sst": 3,
+          "sd": "000004"
+        },
+        {
+          "dnn": "internet",
+          "sst": 4,
+          "sd": "000005"
+        }
+      ]
+    },
+    {
+      "supi": "imsi-208930100000012",
+      "services": [
+        {
+          "dnn": "internet",
+          "sst": 1,
+          "sd": "000001"
+        },
+        {
+          "dnn": "internet",
+          "sst": 2,
+          "sd": "000002"
+        },
+        {
+          "dnn": "internet",
+          "sst": 3,
+          "sd": "000004"
+        },
+        {
+          "dnn": "internet",
+          "sst": 4,
+          "sd": "000005"
+        }
+      ]
+    },
+    {
+      "supi": "imsi-208930100000013",
+      "services": [
+        {
+          "dnn": "internet",
+          "sst": 1,
+          "sd": "000001"
+        },
+        {
+          "dnn": "internet",
+          "sst": 2,
+          "sd": "000002"
+        },
+        {
+          "dnn": "internet",
+          "sst": 3,
+          "sd": "000004"
+        },
+        {
+          "dnn": "internet",
+          "sst": 4,
+          "sd": "000005"
+        }
+      ]
+    },
+    {
+      "supi": "imsi-208930100000014",
+      "services": [
+        {
+          "dnn": "internet",
+          "sst": 1,
+          "sd": "000001"
+        },
+        {
+          "dnn": "internet",
+          "sst": 2,
+          "sd": "000002"
+        },
+        {
+          "dnn": "internet",
+          "sst": 3,
+          "sd": "000004"
+        },
+        {
+          "dnn": "internet",
+          "sst": 4,
+          "sd": "000005"
+        }
+      ]
+    },
+    {
+      "supi": "imsi-208930100000015",
+      "services": [
+        {
+          "dnn": "internet",
+          "sst": 1,
+          "sd": "000001"
+        },
+        {
+          "dnn": "internet",
+          "sst": 2,
+          "sd": "000002"
+        },
+        {
+          "dnn": "internet",
+          "sst": 3,
+          "sd": "000004"
+        },
+        {
+          "dnn": "internet",
+          "sst": 4,
+          "sd": "000005"
+        }
+      ]
+    },
+    {
+      "supi": "imsi-208930100000016",
+      "services": [
+        {
+          "dnn": "internet",
+          "sst": 1,
+          "sd": "000001"
+        },
+        {
+          "dnn": "internet",
+          "sst": 2,
+          "sd": "000002"
+        },
+        {
+          "dnn": "internet",
+          "sst": 3,
+          "sd": "000004"
+        },
+        {
+          "dnn": "internet",
+          "sst": 4,
+          "sd": "000005"
+        }
+      ]
+    },
+    {
+      "supi": "imsi-208930100000017",
+      "services": [
+        {
+          "dnn": "internet",
+          "sst": 1,
+          "sd": "000001"
+        },
+        {
+          "dnn": "internet",
+          "sst": 2,
+          "sd": "000002"
+        },
+        {
+          "dnn": "internet",
+          "sst": 3,
+          "sd": "000004"
+        },
+        {
+          "dnn": "internet",
+          "sst": 4,
+          "sd": "000005"
+        }
+      ]
+    },
+    {
+      "supi": "imsi-208930100000018",
+      "services": [
+        {
+          "dnn": "internet",
+          "sst": 1,
+          "sd": "000001"
+        },
+        {
+          "dnn": "internet",
+          "sst": 2,
+          "sd": "000002"
+        },
+        {
+          "dnn": "internet",
+          "sst": 3,
+          "sd": "000004"
+        },
+        {
+          "dnn": "internet",
+          "sst": 4,
+          "sd": "000005"
+        }
+      ]
+    },
+    {
+      "supi": "imsi-208930100000019",
+      "services": [
+        {
+          "dnn": "internet",
+          "sst": 1,
+          "sd": "000001"
+        },
+        {
+          "dnn": "internet",
+          "sst": 2,
+          "sd": "000002"
+        },
+        {
+          "dnn": "internet",
+          "sst": 3,
+          "sd": "000004"
+        },
+        {
+          "dnn": "internet",
+          "sst": 4,
+          "sd": "000005"
+        }
+      ]
+    },
+    {
+      "supi": "imsi-208930100000020",
+      "services": [
+        {
+          "dnn": "internet",
+          "sst": 1,
+          "sd": "000001"
+        },
+        {
+          "dnn": "internet",
+          "sst": 2,
+          "sd": "000002"
+        },
+        {
+          "dnn": "internet",
+          "sst": 3,
+          "sd": "000004"
+        },
+        {
+          "dnn": "internet",
+          "sst": 4,
+          "sd": "000005"
+        }
+      ]
+    }
+  ],
+  "timeouts": {
+    "registrationMilliseconds": 60000,
+    "activationMilliseconds": 30000,
+    "controlMilliseconds": 45000,
+    "stopMilliseconds": 15000
+  }
+}

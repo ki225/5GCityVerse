@@ -1,28 +1,24 @@
-{{- if .Values.city.transportDelay.enabled }}
-{{- $endpoints := dict }}
-{{- range $gnb := .Values.city.gnbs }}
-{{- $slice := index $.Values.city.slices $gnb.slice }}
-{{- $site := index $.Values.city.sites $slice.site }}
-{{- $dx := subf (index $gnb.position 0) (index $site.position 0) }}
-{{- $dy := subf (index $gnb.position 1) (index $site.position 1) }}
-{{- if lt $dx 0.0 }}{{ $dx = mulf $dx -1 }}{{ end }}
-{{- if lt $dy 0.0 }}{{ $dy = mulf $dy -1 }}{{ end }}
-{{- $km := mulf (addf $dx $dy) $.Values.city.transportDelay.routeStretch }}
-{{- $us := int (ceil (addf (mulf $km $.Values.city.transportDelay.fibreUsPerKm) (index $.Values.city.transportDelay.processingUs $site.tier))) }}
-{{- $upf := printf "upf-%s" $gnb.slice }}
-{{- $upfIp := printf "%s.10" $slice.n3Subnet }}
-{{- $gnbIp := printf "%s.%d" $slice.n3Subnet (int $gnb.n3Host) }}
-{{- $meta := dict "site" $slice.site "tier" $site.tier "routeKm" $km "delayUs" $us }}
-{{- $_ := set $endpoints $gnb.workload (dict "interface" "n3" "peers" (list (merge (dict "ip" $upfIp) $meta))) }}
-{{- $existing := get $endpoints $upf | default (dict "interface" "n3" "peers" list) }}
-{{- $_ := set $existing "peers" (append $existing.peers (merge (dict "ip" $gnbIp) $meta)) }}
-{{- $_ := set $endpoints $upf $existing }}
-{{- end }}
+{{- $links := include "cityverse.n3Links" . | fromJsonArray -}}
+{{- $endpoints := dict -}}
+{{- range $link := $links -}}
+{{- $entry := get $endpoints $link.sourceId | default (dict "interface" "n3" "peers" (list)) -}}
+{{- $peer := dict "ip" $link.peerIp "site" $link.computeSiteId "tier" $link.tier "delayUs" $link.delayUs -}}
+{{- $_ := set $entry "peers" (append $entry.peers $peer) -}}
+{{- $_ := set $endpoints $link.sourceId $entry -}}
+{{- end -}}
+{{- $payload := dict "schemaVersion" "cityverse.n3-delay/v1" "enabled" .Values.city.transportDelay.enabled "model" "declared directional connectivity profile; coordinates do not derive delay" "endpoints" $endpoints -}}
+{{- /* Segmented actuator (runtime-profile latencyModel): omitted numbers use the backend defaults in runtime/ue/latency_model.py. */ -}}
+{{- with .Values.city.transportDelay.latencyModel -}}
+{{- $_ := set $payload "latencyModel" (dict "formula" "rttMs = 2 * (accessM * aMsPerMetre + backhaulM * bMsPerMetre + tierMs[UPF tier])" "overrides" . "appliedBy" "backend, tc netem in UE (ueTun0), gNB (eth0, n3) and UPF (n3, n6) Pods") -}}
+{{- end -}}
+{{- $revision := .Values.city | toJson | sha256sum -}}
+{{- $_ := set $payload "topologyRevision" $revision -}}
+{{- $digest := $payload | toJson | sha256sum -}}
+{{- $_ := set $payload "contentSha256" $digest -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: cityverse-transport-delay
   namespace: {{ .Release.Namespace }}
 data:
-  n3-delay.json: {{ dict "schemaVersion" "cityverse.n3-delay/v1" "model" "Manhattan km * routeStretch * fibreUsPerKm + tier processingUs; each direction" "endpoints" $endpoints | toJson | quote }}
-{{- end }}
+  n3-delay.json: {{ $payload | toJson | quote }}

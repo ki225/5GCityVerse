@@ -1,4 +1,4 @@
-import type { IntentOperation } from '../../../services/intents'
+import type { IntentOperation } from '../../../services/intent/intents'
 
 const verdicts: Record<string, string> = {
   passed: '回報通過', failed: '回報未通過', unknown: '尚未確認', unverified: '尚未驗證',

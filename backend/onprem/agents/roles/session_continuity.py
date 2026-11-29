@@ -1,6 +1,6 @@
 """Session preservation specialist; replicas alone are not stateful HA."""
-from .base import DomainAgent
-from .tools import PATHS, CONTINUITY
+from backend.onprem.agents.roles.domain_roles import DomainAgent
+from .domain_roles import PATHS, CONTINUITY
 
 definition = DomainAgent('SessionContinuityAgent', 'session_continuity',
     '5G session continuity and reliability engineer',

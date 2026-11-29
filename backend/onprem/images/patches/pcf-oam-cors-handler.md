@@ -1,6 +1,6 @@
 # PCF OAM request-time middleware growth repair
 
-Scope: free5gc PCF source commit `df6c0daacbc7fe5f610f19665e169f013eb05721` (cached v4.2.2 source). This is a source patch and regression test, NOT a deployed image or native acceptance claim.
+Scope: free5gc PCF source commit `df6c0daacbc7fe5f610f19665e169f013eb05721` (cached v4.2.2 source). The patch changes the pinned PCF source.
 
 `internal/sbi/api_oam.go:setCorsHeader` previously called `router.Use(cors.New(...))` on every OAM request. Gin's global handler chain therefore grew without bound, mutating shared router state during requests; rebuilding fallback handlers eventually panicked with `too many handlers`.
 
@@ -9,25 +9,9 @@ The patch removes that request-time registration, its unused cors import and con
 ## Artifacts and application
 
 - `pcf-oam-cors-handler.patch`: source-only unified patch.
-- `pcf-oam-cors-regression_test.go`: copy into exact source checkout as `internal/sbi/pcf_oam_cors_regression_test.go` (package `sbi`). Preserve any existing destination first; do not overwrite unrelated work.
 - SHA-256 of patch: `be2dcaa1e06acd222b12666e018341785e92e26bbf7c2b2e8e918fc78f7fd220`.
 
-On an independently verified exact source checkout, first run `git apply --check /absolute/path/pcf-oam-cors-handler.patch`, then apply it. The patch does not contain the test file; install the adjacent test separately. No automatic build/deploy integration is added by this change.
-
-Run baseline before applying the patch:
-
-```text
-go test ./internal/sbi -run TestOAMCorsSequential -count=1 -v
-```
-
-Then run patched checks:
-
-```text
-go test ./internal/sbi -run TestOAMCors -count=1 -v
-go test -race ./internal/sbi -run TestOAMCors -count=1 -v
-```
-
-The regression uses real Gin routing, the production OAM route/handler and real in-memory processor. A narrow embedded app adapter supplies only `Processor()`; no network listener, external NF or database is started. It exercises 256 sequential requests and 256 requests across 16 goroutines, exact existing CORS headers, real unknown-SUPI 404 response, present-SUPI 200 response, missing-SUPI 400 response, and router-level 404. It is not an end-to-end OAuth/PCF deployment test.
+On an independently verified exact source checkout, first run `git apply --check /absolute/path/pcf-oam-cors-handler.patch`, then apply it. See the [image recipe](../pcf-oam-image/README.md) for build inputs.
 
 ## Actual local evidence, 2026-09-29
 

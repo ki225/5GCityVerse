@@ -1,0 +1,609 @@
+diff --git a/cmd/gnb.go b/cmd/gnb.go
+index 456811f..86185f4 100644
+--- a/cmd/gnb.go
++++ b/cmd/gnb.go
+@@ -2,6 +2,7 @@ package cmd
+ 
+ import (
+ 	"context"
++	"encoding/json"
+ 	"os"
+ 	"os/signal"
+ 	"syscall"
+@@ -10,7 +11,6 @@ import (
+ 	"github.com/free-ran-ue/free-ran-ue/v2/gnb"
+ 	"github.com/free-ran-ue/free-ran-ue/v2/logger"
+ 	"github.com/free-ran-ue/free-ran-ue/v2/model"
+-	"github.com/free-ran-ue/util"
+ 	"github.com/spf13/cobra"
+ )
+ 
+@@ -24,6 +24,7 @@ var gnbCmd = &cobra.Command{
+ 
+ func init() {
+ 	gnbCmd.Flags().StringP("config", "c", "config/gnb.yaml", "config file path")
++	gnbCmd.Flags().Bool("validate-config", false, "validate and report service slices without opening sockets")
+ 	if err := gnbCmd.MarkFlagRequired("config"); err != nil {
+ 		panic(err)
+ 	}
+@@ -36,14 +37,33 @@ func gnbFunc(cmd *cobra.Command, args []string) {
+ 		panic(err)
+ 	}
+ 
+-	gnbConfig := model.GnbConfig{}
+-	if err := util.LoadFromYaml(gnbConfigFilePath, &gnbConfig); err != nil {
++	gnbConfig, err := model.LoadGnbConfig(gnbConfigFilePath)
++	if err != nil {
+ 		panic(err)
+ 	}
+ 
+-	if err := util.ValidateGnb(&gnbConfig); err != nil {
++	if err := gnb.ValidateGnbConfig(&gnbConfig); err != nil {
++		panic(err)
++	}
++	validateOnly, err := cmd.Flags().GetBool("validate-config")
++	if err != nil {
+ 		panic(err)
+ 	}
++	if validateOnly {
++		items, _ := gnbConfig.Gnb.ServiceSNSSAIs()
++		slices := make([]map[string]string, 0, len(items))
++		for _, item := range items {
++			slices = append(slices, map[string]string{"sst": item.Sst, "sd": item.Sd})
++		}
++		if err := json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]interface{}{
++			"capability": model.GnbSliceListCapability, "snssaiList": slices,
++			"legacySingular": gnbConfig.Gnb.SnssaiList == nil,
++			"networkStarted": false,
++		}); err != nil {
++			panic(err)
++		}
++		return
++	}
+ 
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 	defer cancel()
+diff --git a/console/model/gnb.go b/console/model/gnb.go
+index b33f0c3..5a8fb90 100644
+--- a/console/model/gnb.go
++++ b/console/model/gnb.go
+@@ -16,7 +16,8 @@ type GnbInfo struct {
+ 
+ 	PlmnId string `json:"plmnId"`
+ 
+-	Snssai SnssaiIE `json:"snssai"`
++	Snssai     *SnssaiIE  `json:"snssai,omitempty"`
++	SnssaiList []SnssaiIE `json:"snssaiList"`
+ 
+ 	RanUeList []RanUeInfo `json:"ranUeList"`
+ 	XnUeList  []XnUeInfo  `json:"xnUeList"`
+diff --git a/gnb/gnb.go b/gnb/gnb.go
+index 168e4b2..f83b548 100644
+--- a/gnb/gnb.go
++++ b/gnb/gnb.go
+@@ -71,9 +71,9 @@ type Gnb struct {
+ 	gnbId   []byte
+ 	gnbName string
+ 
+-	plmnId ngapType.PLMNIdentity
+-	tai    ngapType.TAI
+-	snssai ngapType.SNSSAI
++	plmnId     ngapType.PLMNIdentity
++	tai        ngapType.TAI
++	snssaiList []ngapType.SNSSAI
+ 
+ 	staticNrdc bool
+ 
+@@ -155,19 +155,14 @@ func NewGnb(config *model.GnbConfig, gnbLogger *logger.GnbLogger) *Gnb {
+ 		return nil
+ 	}
+ 
+-	sstInt, err := strconv.Atoi(config.Gnb.Snssai.Sst)
+-	if err != nil {
+-		gnbLogger.CfgLog.Errorf("Error converting sst to int: %v", err)
+-		return nil
+-	}
+-	snssai, err := util.SNssaiToNgap(models.Snssai{
+-		Sst: int32(sstInt),
+-		Sd:  config.Gnb.Snssai.Sd,
+-	})
++	snssaiList, err := serviceSlices(config.Gnb)
+ 	if err != nil {
+ 		gnbLogger.CfgLog.Errorf("Error converting snssai to ngap: %v", err)
+ 		return nil
+ 	}
++	if config.Gnb.SnssaiList == nil {
++		gnbLogger.CfgLog.Warnln("Deprecated gnb.snssai migrated to one-entry service list; configure gnb.snssaiList")
++	}
+ 
+ 	return &Gnb{
+ 		amfN2Ip:           config.Gnb.AmfN2Ip,
+@@ -187,9 +182,9 @@ func NewGnb(config *model.GnbConfig, gnbLogger *logger.GnbLogger) *Gnb {
+ 		gnbId:   gnbId,
+ 		gnbName: config.Gnb.GnbName,
+ 
+-		plmnId: plmnId,
+-		tai:    tai,
+-		snssai: snssai,
++		plmnId:     plmnId,
++		tai:        tai,
++		snssaiList: snssaiList,
+ 
+ 		staticNrdc: config.Gnb.StaticNrdc,
+ 		xnInterface: xnInterface{
+@@ -477,7 +472,7 @@ func (g *Gnb) connectToUpf() error {
+ func (g *Gnb) setupN2() error {
+ 	g.RanLog.Infoln("Setting up N2")
+ 
+-	request, err := getNgapSetupRequest(g.gnbId, g.gnbName, g.plmnId, g.tai, g.snssai)
++	request, err := getNgapSetupRequest(g.gnbId, g.gnbName, g.plmnId, g.tai, g.snssaiList...)
+ 	if err != nil {
+ 		return fmt.Errorf("error getting NGAP setup request: %v", err)
+ 	}
+@@ -518,8 +513,10 @@ func (g *Gnb) setupN2() error {
+ 	tai := ngapConvert.TaiToModels(g.tai)
+ 	g.NgapLog.Infof("TAC: %v, broadcast PLMN ID: %v", tai.Tac, tai.PlmnId)
+ 
+-	snssai := ngapConvert.SNssaiToModels(g.snssai)
+-	g.NgapLog.Infof("SST: %v, SD: %v", snssai.Sst, snssai.Sd)
++	for _, item := range g.snssaiList {
++		snssai := ngapConvert.SNssaiToModels(item)
++		g.NgapLog.Infof("SST: %v, SD: %v", snssai.Sst, snssai.Sd)
++	}
+ 
+ 	g.NgapLog.Infoln("====================================")
+ 
+@@ -1176,7 +1173,15 @@ func (g *Gnb) handleConsoleGnbInfo(c *gin.Context) {
+ 	g.ApiLog.Infoln("Handling console get gnb info")
+ 
+ 	plmnId := util.PlmnIdToModels(g.plmnId)
+-	snssai := util.SNssaiToModels(g.snssai)
++	slices := make([]consoleModel.SnssaiIE, 0, len(g.snssaiList))
++	for _, item := range g.snssaiList {
++		slice := util.SNssaiToModels(item)
++		slices = append(slices, consoleModel.SnssaiIE{Sst: strconv.Itoa(int(slice.Sst)), Sd: slice.Sd})
++	}
++	var single *consoleModel.SnssaiIE
++	if len(slices) == 1 {
++		single = &slices[0]
++	}
+ 
+ 	ranUeList := []consoleModel.RanUeInfo{}
+ 	g.ranUeConns.Range(func(key, value any) bool {
+@@ -1205,10 +1210,8 @@ func (g *Gnb) handleConsoleGnbInfo(c *gin.Context) {
+ 
+ 			PlmnId: plmnId.Mcc + plmnId.Mnc,
+ 
+-			Snssai: consoleModel.SnssaiIE{
+-				Sst: strconv.Itoa(int(snssai.Sst)),
+-				Sd:  snssai.Sd,
+-			},
++			Snssai:     single,
++			SnssaiList: slices,
+ 
+ 			RanUeList: ranUeList,
+ 			XnUeList:  xnUeList,
+diff --git a/gnb/ngapBuilder.go b/gnb/ngapBuilder.go
+index 93a8f6f..c594353 100644
+--- a/gnb/ngapBuilder.go
++++ b/gnb/ngapBuilder.go
+@@ -9,7 +9,7 @@ import (
+ 	"github.com/free5gc/ngap/ngapType"
+ )
+ 
+-func buildNgapSetupRequest(gnbId []byte, gnbName string, plmnId ngapType.PLMNIdentity, tai ngapType.TAI, snssai ngapType.SNSSAI) ngapType.NGAPPDU {
++func buildNgapSetupRequest(gnbId []byte, gnbName string, plmnId ngapType.PLMNIdentity, tai ngapType.TAI, slices ...ngapType.SNSSAI) ngapType.NGAPPDU {
+ 	pdu := ngapType.NGAPPDU{}
+ 
+ 	pdu.Present = ngapType.NGAPPDUPresentInitiatingMessage
+@@ -74,12 +74,14 @@ func buildNgapSetupRequest(gnbId []byte, gnbName string, plmnId ngapType.PLMNIde
+ 	broadcastPLMNItem.PLMNIdentity.Value = tai.PLMNIdentity.Value
+ 
+ 	sliceSupportList := &broadcastPLMNItem.TAISliceSupportList
+-	sliceSupportItem := ngapType.SliceSupportItem{}
+-	sliceSupportItem.SNSSAI.SST.Value = aper.OctetString(snssai.SST.Value)
+-	sliceSupportItem.SNSSAI.SD = new(ngapType.SD)
+-	sliceSupportItem.SNSSAI.SD.Value = aper.OctetString(snssai.SD.Value)
+-
+-	sliceSupportList.List = append(sliceSupportList.List, sliceSupportItem)
++	for _, snssai := range slices {
++		sliceSupportItem := ngapType.SliceSupportItem{}
++		sliceSupportItem.SNSSAI.SST.Value = append(aper.OctetString(nil), snssai.SST.Value...)
++		if snssai.SD != nil {
++			sliceSupportItem.SNSSAI.SD = &ngapType.SD{Value: append(aper.OctetString(nil), snssai.SD.Value...)}
++		}
++		sliceSupportList.List = append(sliceSupportList.List, sliceSupportItem)
++	}
+ 
+ 	broadcastPLMNList.List = append(broadcastPLMNList.List, broadcastPLMNItem)
+ 
+@@ -100,8 +102,8 @@ func buildNgapSetupRequest(gnbId []byte, gnbName string, plmnId ngapType.PLMNIde
+ 	return pdu
+ }
+ 
+-func getNgapSetupRequest(gnbId []byte, gnbName string, plmnId ngapType.PLMNIdentity, tai ngapType.TAI, snssai ngapType.SNSSAI) ([]byte, error) {
+-	return ngap.Encoder(buildNgapSetupRequest(gnbId, gnbName, plmnId, tai, snssai))
++func getNgapSetupRequest(gnbId []byte, gnbName string, plmnId ngapType.PLMNIdentity, tai ngapType.TAI, slices ...ngapType.SNSSAI) ([]byte, error) {
++	return ngap.Encoder(buildNgapSetupRequest(gnbId, gnbName, plmnId, tai, slices...))
+ }
+ 
+ func buildInitialUeMessage(ranUeNgapId int64, ueRegistrationRequest []byte, plmnId ngapType.PLMNIdentity, tai ngapType.TAI) ngapType.NGAPPDU {
+diff --git a/gnb/service_slices.go b/gnb/service_slices.go
+new file mode 100644
+index 0000000..28eb672
+--- /dev/null
++++ b/gnb/service_slices.go
+@@ -0,0 +1,39 @@
++package gnb
++
++import (
++	"github.com/free-ran-ue/free-ran-ue/v2/model"
++	"github.com/free-ran-ue/util"
++	"github.com/free5gc/ngap/ngapType"
++	"github.com/free5gc/openapi/models"
++	"strconv"
++)
++
++// ValidateGnbConfig retains every upstream non-slice check. The pinned util
++// understands only a singular one-digit SST; validate real slices independently
++// and give that legacy checker a private compatibility projection, never mutate
++// the service configuration or use that placeholder in NG Setup.
++func ValidateGnbConfig(config *model.GnbConfig) error {
++	if _, err := config.Gnb.ServiceSNSSAIs(); err != nil {
++		return err
++	}
++	legacy := *config
++	legacy.Gnb.Snssai = model.SnssaiIE{Sst: "1", Sd: "000001"}
++	return util.ValidateGnb(&legacy)
++}
++
++func serviceSlices(config model.GnbIE) ([]ngapType.SNSSAI, error) {
++	items, err := config.ServiceSNSSAIs()
++	if err != nil {
++		return nil, err
++	}
++	result := make([]ngapType.SNSSAI, 0, len(items))
++	for _, item := range items {
++		sst, _ := strconv.Atoi(item.Sst) // ServiceSNSSAIs already bounded this.
++		slice, err := util.SNssaiToNgap(models.Snssai{Sst: int32(sst), Sd: item.Sd})
++		if err != nil {
++			return nil, err
++		}
++		result = append(result, slice)
++	}
++	return result, nil
++}
+diff --git a/gnb/service_slices_test.go b/gnb/service_slices_test.go
+new file mode 100644
+index 0000000..1c766f6
+--- /dev/null
++++ b/gnb/service_slices_test.go
+@@ -0,0 +1,95 @@
++package gnb
++
++import (
++	"fmt"
++	loggerUtil "github.com/Alonza0314/logger-go/v2/util"
++	"github.com/free-ran-ue/free-ran-ue/v2/logger"
++	"github.com/free-ran-ue/free-ran-ue/v2/model"
++	"github.com/free5gc/ngap"
++	"github.com/free5gc/ngap/ngapType"
++	"gopkg.in/yaml.v2"
++	"os"
++	"reflect"
++	"strings"
++	"testing"
++)
++
++func TestConfiguredServiceSlicesNGSetupRoundTrip(t *testing.T) {
++	// Includes upstream singular migration and ASN.1 SliceSupportList bounds.
++	for _, count := range []int{1, 3, 1024} {
++		t.Run(fmt.Sprint(count), func(t *testing.T) {
++			config := model.GnbConfig{}
++			raw, err := os.ReadFile("../config/gnb.yaml")
++			if err != nil {
++				t.Fatal(err)
++			}
++			if count != 1 {
++				var document map[interface{}]interface{}
++				if err := yaml.Unmarshal(raw, &document); err != nil {
++					t.Fatal(err)
++				}
++				gnbDocument := document["gnb"].(map[interface{}]interface{})
++				delete(gnbDocument, "snssai")
++				items := make([]map[string]string, 0, count)
++				for i := 0; i < count; i++ {
++					items = append(items, map[string]string{"sst": fmt.Sprint(i % 256), "sd": fmt.Sprintf("%06x", i)})
++				}
++				gnbDocument["snssaiList"] = items
++				raw, err = yaml.Marshal(document)
++				if err != nil {
++					t.Fatal(err)
++				}
++			}
++			if err := yaml.Unmarshal(raw, &config); err != nil {
++				t.Fatal(err)
++			}
++			if err := ValidateGnbConfig(&config); err != nil {
++				t.Fatal(err)
++			}
++			log := logger.NewGnbLogger(loggerUtil.LEVEL_STRING_ERROR, "", true)
++			g := NewGnb(&config, &log)
++			if g == nil || len(g.snssaiList) != count {
++				t.Fatal("constructor lost service slices")
++			}
++			encoded, err := getNgapSetupRequest(g.gnbId, g.gnbName, g.plmnId, g.tai, g.snssaiList...)
++			if err != nil {
++				t.Fatal(err)
++			}
++			decoded, err := ngap.Decoder(encoded)
++			if err != nil {
++				t.Fatal(err)
++			}
++			var actual []ngapType.SNSSAI
++			for _, ie := range decoded.InitiatingMessage.Value.NGSetupRequest.ProtocolIEs.List {
++				if ie.Id.Value == ngapType.ProtocolIEIDSupportedTAList {
++					for _, ta := range ie.Value.SupportedTAList.List {
++						for _, plmn := range ta.BroadcastPLMNList.List {
++							for _, item := range plmn.TAISliceSupportList.List {
++								actual = append(actual, item.SNSSAI)
++							}
++						}
++					}
++				}
++			}
++			if !reflect.DeepEqual(actual, g.snssaiList) {
++				t.Fatalf("NGSetup list mismatch: expected %d actual %d", count, len(actual))
++			}
++			config.Gnb.Api.Port = 0
++			if err := ValidateGnbConfig(&config); err == nil {
++				t.Fatal("lost upstream non-slice validation")
++			}
++		})
++	}
++}
++
++// Guard the actual CLI wiring too: changing the CLI back to util.ValidateGnb
++// silently rejects list configs before the constructor can encode them.
++func TestCLIUsesServiceListValidator(t *testing.T) {
++	raw, err := os.ReadFile("../cmd/gnb.go")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !strings.Contains(string(raw), "gnb.ValidateGnbConfig(&gnbConfig)") || strings.Contains(string(raw), "util.ValidateGnb(&gnbConfig)") {
++		t.Fatal("CLI bypasses multi-slice validator")
++	}
++}
+diff --git a/model/gnb.go b/model/gnb.go
+index 6f51f42..32c18cf 100644
+--- a/model/gnb.go
++++ b/model/gnb.go
+@@ -27,8 +27,9 @@ type GnbIE struct {
+ 
+ 	PlmnId PlmnIdIE `yaml:"plmnId" valid:"required"`
+ 
+-	Tai    TaiIE    `yaml:"tai" valid:"required"`
+-	Snssai SnssaiIE `yaml:"snssai" valid:"required"`
++	Tai        TaiIE      `yaml:"tai" valid:"required"`
++	Snssai     SnssaiIE   `yaml:"snssai"`
++	SnssaiList []SnssaiIE `yaml:"snssaiList"`
+ 
+ 	StaticNrdc bool `yaml:"staticNrdc"`
+ 
+diff --git a/model/gnb_slices.go b/model/gnb_slices.go
+new file mode 100644
+index 0000000..1010056
+--- /dev/null
++++ b/model/gnb_slices.go
+@@ -0,0 +1,117 @@
++package model
++
++import (
++	"encoding/hex"
++	"fmt"
++	"gopkg.in/yaml.v2"
++	"os"
++	"strconv"
++	"strings"
++)
++
++const GnbSliceListCapability = "cityverse.free-ran-gnb.snssai-list/v1"
++
++// LoadGnbConfig rejects duplicate and unknown YAML keys before the CLI can
++// contact the network. The generic upstream loader uses permissive Unmarshal.
++func LoadGnbConfig(path string) (GnbConfig, error) {
++	var config GnbConfig
++	raw, err := os.ReadFile(path)
++	if err != nil {
++		return config, err
++	}
++	err = yaml.UnmarshalStrict(raw, &config)
++	return config, err
++}
++
++// Decode both YAML and JSON-form YAML without treating an explicitly empty or
++// null list as permission to fall back to the legacy singular setting.
++func (g *GnbIE) UnmarshalYAML(unmarshal func(interface{}) error) error {
++	type plain GnbIE
++	var decoded plain
++	if err := unmarshal(&decoded); err != nil {
++		return err
++	}
++	var keys map[string]interface{}
++	if err := unmarshal(&keys); err != nil {
++		return err
++	}
++	_, singular := keys["snssai"]
++	_, plural := keys["snssaiList"]
++	if singular == plural {
++		return fmt.Errorf("exactly one of snssai or snssaiList is required")
++	}
++	if plural && len(decoded.SnssaiList) == 0 {
++		return fmt.Errorf("snssaiList cannot be empty or null")
++	}
++	if singular {
++		if err := validateSliceWire(keys["snssai"]); err != nil {
++			return err
++		}
++	} else {
++		items, ok := keys["snssaiList"].([]interface{})
++		if !ok {
++			return fmt.Errorf("snssaiList must be an array")
++		}
++		for _, item := range items {
++			if err := validateSliceWire(item); err != nil {
++				return err
++			}
++		}
++	}
++	*g = GnbIE(decoded)
++	_, err := g.ServiceSNSSAIs()
++	return err
++}
++
++func validateSliceWire(value interface{}) error {
++	item, ok := value.(map[interface{}]interface{})
++	if !ok || len(item) != 2 {
++		return fmt.Errorf("S-NSSAI requires exactly string sst and sd; absent SD is unsupported by this adapter")
++	}
++	if _, ok := item["sst"].(string); !ok {
++		return fmt.Errorf("SST must be a string")
++	}
++	if _, ok := item["sd"].(string); !ok {
++		return fmt.Errorf("SD must be a string; absent SD is unsupported by this adapter")
++	}
++	return nil
++}
++
++// ServiceSNSSAIs validates the configured service list and returns an owned,
++// canonical copy. Never select only the first entry for NG Setup.
++func (g GnbIE) ServiceSNSSAIs() ([]SnssaiIE, error) {
++	items := g.SnssaiList
++	if items != nil {
++		if g.Snssai != (SnssaiIE{}) {
++			return nil, fmt.Errorf("snssai and snssaiList cannot coexist")
++		}
++	} else {
++		items = []SnssaiIE{g.Snssai}
++	}
++	if len(items) < 1 || len(items) > 1024 {
++		return nil, fmt.Errorf("service slice count must be 1..1024")
++	}
++	result := make([]SnssaiIE, 0, len(items))
++	seen := make(map[string]bool)
++	for _, item := range items {
++		if item.Sst == "" || strings.Trim(item.Sst, "0123456789") != "" {
++			return nil, fmt.Errorf("SST must be a decimal string")
++		}
++		sst, err := strconv.ParseUint(item.Sst, 10, 8)
++		if err != nil {
++			return nil, fmt.Errorf("SST must be 0..255")
++		}
++		sd, err := hex.DecodeString(item.Sd)
++		if err != nil || len(sd) != 3 {
++			return nil, fmt.Errorf("SD must be exactly six hexadecimal digits")
++		}
++		canonical := SnssaiIE{Sst: strconv.Itoa(int(sst)), Sd: strings.ToLower(item.Sd)}
++		key := canonical.Sst + ":" + canonical.Sd
++		if seen[key] {
++			return nil, fmt.Errorf("duplicate service S-NSSAI %s", key)
++		}
++		seen[key] = true
++		result = append(result, canonical)
++	}
++	return result, nil
++}
+diff --git a/model/gnb_slices_test.go b/model/gnb_slices_test.go
+new file mode 100644
+index 0000000..ace9c21
+--- /dev/null
++++ b/model/gnb_slices_test.go
+@@ -0,0 +1,88 @@
++package model
++
++import (
++	"fmt"
++	"gopkg.in/yaml.v2"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestServiceSNSSAIConfig(t *testing.T) {
++	valid := []string{
++		`gnb: {snssai: {sst: "1", sd: "000001"}}`,
++		`gnb: {snssaiList: [{sst: "0", sd: "000000"}, {sst: "255", sd: "ABCDEF"}]}`,
++		`{"gnb":{"snssaiList":[{"sst":"1","sd":"000001"},{"sst":"2","sd":"000002"}]}}`,
++	}
++	for _, input := range valid {
++		var config GnbConfig
++		if err := yaml.Unmarshal([]byte(input), &config); err != nil {
++			t.Fatalf("%s: %v", input, err)
++		}
++		items, err := config.Gnb.ServiceSNSSAIs()
++		if err != nil || len(items) == 0 {
++			t.Fatalf("%s: %v", input, err)
++		}
++		items[0].Sst = "bad"
++		if _, err := config.Gnb.ServiceSNSSAIs(); err != nil {
++			t.Fatal("result aliased config")
++		}
++	}
++	invalid := []string{
++		`gnb: {}`, `gnb: {snssaiList: []}`, `gnb: {snssaiList: null}`,
++		`gnb: {snssai: null}`, `gnb: {snssai: {sst: "1", sd: "000001"}, snssaiList: []}`,
++		`gnb: {snssai: {}, snssaiList: [{sst: "1", sd: "000001"}]}`,
++		`gnb: {snssaiList: [{sst: "1", sd: "000001"}, {sst: "01", sd: "000001"}]}`,
++		`gnb: {snssaiList: [{sst: "1", sd: "abcdef"}, {sst: "1", sd: "ABCDEF"}]}`,
++		`gnb: {snssaiList: [{sst: "256", sd: "000001"}]}`,
++		`gnb: {snssaiList: [{sst: "-1", sd: "000001"}]}`,
++		`gnb: {snssaiList: [{sst: "+1", sd: "000001"}]}`,
++		`gnb: {snssaiList: [{sst: "1", sd: "001"}]}`,
++		`gnb: {snssaiList: [{sst: "1", sd: "xyzxyz"}]}`,
++		`gnb: {snssaiList: [{sst: "1"}]}`,
++		`gnb: {snssaiList: [{sst: 1, sd: "000001"}]}`,
++		`gnb: {snssaiList: [{sst: "1", sd: 123456}]}`,
++	}
++	for _, input := range invalid {
++		var config GnbConfig
++		if err := yaml.Unmarshal([]byte(input), &config); err == nil {
++			t.Fatalf("accepted %s", input)
++		}
++	}
++}
++
++func TestStrictCLIConfigRejectsDuplicateKeys(t *testing.T) {
++	for _, raw := range []string{
++		"gnb: {snssaiList: [{sst: '1', sd: '000001'}], snssaiList: [{sst: '2', sd: '000002'}]}",
++		"gnb: {snssaiList: [{sst: '1', sst: '2', sd: '000001'}]}",
++		"gnb: {snssaiList: [{sst: '1', sd: '000001', sd: '000002'}]}",
++		"gnb: {snssai: {sst: '1', sd: '000001'}}\ngnb: {snssai: {sst: '2', sd: '000002'}}",
++		"gnb: {snssaiList: [{sst: '1', sd: '000001'}], typo: 123}",
++	} {
++		path := filepath.Join(t.TempDir(), "gnb.yaml")
++		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
++			t.Fatal(err)
++		}
++		if _, err := LoadGnbConfig(path); err == nil {
++			t.Fatalf("accepted ambiguous config %s", raw)
++		}
++	}
++}
++
++func TestServiceSNSSAIListBounds(t *testing.T) {
++	config := GnbIE{SnssaiList: make([]SnssaiIE, 1024)}
++	for i := range config.SnssaiList {
++		config.SnssaiList[i] = SnssaiIE{Sst: "1", Sd: fmt.Sprintf("%06x", i)}
++	}
++	if _, err := config.ServiceSNSSAIs(); err != nil {
++		t.Fatal(err)
++	}
++	config.SnssaiList = append(config.SnssaiList, SnssaiIE{Sst: "1", Sd: "000400"})
++	if _, err := config.ServiceSNSSAIs(); err == nil {
++		t.Fatal("accepted 1025 entries")
++	}
++	config.SnssaiList = []SnssaiIE{}
++	if _, err := config.ServiceSNSSAIs(); err == nil {
++		t.Fatal("accepted empty list")
++	}
++}

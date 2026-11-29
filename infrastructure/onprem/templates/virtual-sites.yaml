@@ -1,0 +1,39 @@
+{{- $sites := list -}}
+{{- range $id, $site := .Values.city.sites -}}
+{{- $sites = append $sites (dict "siteId" $id "tier" $site.tier "positionM" $site.position "admissionBudget" $site.admissionBudget "allowedWorkloadKinds" $site.allowedWorkloadKinds "allowedNfTypes" $site.allowedNfTypes "instanceLimits" $site.instanceLimits "hostRef" $site.hostRef "deploymentEligibility" $site.deploymentEligibility "servingCandidate" false) -}}
+{{- end -}}
+{{- $cells := list -}}
+{{- $workloads := list -}}
+{{- $upf := include "cityverse.bootstrapUpf" . | fromJson -}}
+{{- $selected := include "cityverse.bootstrapGnb" . | fromJson -}}
+{{- $additional := default (list) .Values.bootstrap.additionalGnbIds -}}
+{{- range $gnb := .Values.city.gnbs -}}
+  {{- $resources := default $.Values.city.gnbResources $gnb.resources -}}
+  {{- $active := or (eq $gnb.id $selected.id) (has $gnb.id $additional) -}}
+  {{- $cell := dict "cellId" $gnb.id "gnbWorkload" $gnb.workload "positionM" $gnb.position "serviceIds" $gnb.serviceIds "bootstrapSelected" (eq $gnb.id $selected.id) "ranResources" $resources -}}
+  {{- if $additional }}{{ $_ := set $cell "deployed" $active }}{{ end -}}
+  {{- $cells = append $cells $cell -}}
+  {{- if $active -}}
+  {{- $workloads = append $workloads (dict "workloadId" $gnb.workload "kind" "gNB" "serviceIds" $gnb.serviceIds "cellId" $gnb.id "resources" $resources) -}}
+  {{- end -}}
+{{- end -}}
+{{- $workloads = append $workloads (dict "workloadId" "smf" "kind" "SMF" "computeSiteId" .Values.city.core.smf.site "resources" .Values.city.core.smf.resources) -}}
+{{- $workloads = append $workloads (dict "workloadId" "nssf" "kind" "NSSF" "computeSiteId" .Values.city.core.nssf.site "resources" .Values.city.core.nssf.resources) -}}
+{{- $workloads = append $workloads (dict "workloadId" $upf.name "kind" "UPF" "serviceIds" (keys .Values.city.slices | sortAlpha) "computeSiteId" .Values.bootstrap.centralSiteId "resources" $upf.resources) -}}
+{{- range $nf := list "amf" "ausf" "nrf" "pcf" "udm" "udr" "webui" -}}
+  {{- $config := index (index $.Values.free5gc (printf "free5gc-%s" $nf)) $nf -}}
+  {{- $site := $.Values.bootstrap.centralSiteId -}}
+  {{- $workloads = append $workloads (dict "workloadId" (printf "%s-free5gc-%s-%s" $.Release.Name $nf $nf) "kind" (upper $nf) "computeSiteId" $site "resources" $config.resources) -}}
+{{- end -}}
+{{- $mongoSite := .Values.bootstrap.centralSiteId -}}
+{{- $workloads = append $workloads (dict "workloadId" "mongodb" "kind" "MongoDB" "computeSiteId" $mongoSite "resources" .Values.free5gc.mongodb.resources) -}}
+{{- $core := dict "sites" $sites "cells" $cells "fixedWorkloads" $workloads "links" (include "cityverse.n3Links" . | fromJsonArray) "hostEnvelope" .Values.city.hostEnvelope "coordinates" .Values.city.coordinates "compiledCity" .Values.compiledCity -}}
+{{- $digest := $core | toJson | sha256sum -}}
+{{- $payload := merge (dict "schemaVersion" "cityverse.virtual-sites/v1" "topologyRevision" (.Values.city | toJson | sha256sum) "contentSha256" $digest "effectState" "declared") $core -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cityverse-virtual-sites
+  namespace: {{ .Release.Namespace }}
+data:
+  virtual-sites.json: {{ $payload | toJson | quote }}

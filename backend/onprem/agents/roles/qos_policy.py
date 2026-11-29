@@ -1,6 +1,6 @@
 """Quality and policy specialist; demand targets are not negotiable."""
-from .base import DomainAgent
-from .tools import QUALITY, RELATIONSHIPS
+from backend.onprem.agents.roles.domain_roles import DomainAgent
+from .domain_roles import QUALITY, RELATIONSHIPS
 
 definition = DomainAgent('QoSPolicyAgent', 'qos_policy',
     '5G service quality and policy engineer',

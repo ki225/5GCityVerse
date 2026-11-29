@@ -1,4 +1,5 @@
-import type { ServiceIntentView } from '../../../services/intents'
+import type { ServiceIntentView } from '../../../services/intent/intents'
+import { operationPresentation } from '../../services/evidence/operationPresentation'
 
 export type EvidenceRow = Record<string, unknown>
 export const record = (value: unknown): EvidenceRow => value !== null && typeof value === 'object' && !Array.isArray(value) ? value as EvidenceRow : {}
@@ -32,7 +33,7 @@ export function nextEvidenceDeadline(intent: ServiceIntentView | null, now: numb
   const observed = originalTime(after.observed_at), age = after.maximum_age_seconds
   const candidates = [originalTime(intent.valid_from), originalTime(intent.valid_until)]
   if (observed !== null && typeof age === 'number' && Number.isFinite(age) && age > 0) {
-    candidates.push(observed - 1, observed + age)
+    candidates.push(observed - 1, observed + Math.min(age,15) + .001)
   }
   const future = candidates.filter((v): v is number => v !== null && Number.isFinite(v) && v > now)
   return future.length ? Math.min(...future) : null
@@ -51,27 +52,28 @@ export function intentEvidence(intent: ServiceIntentView, now = Date.now() / 100
     && Object.keys(record(intent.selector)).length > 0 && typeof intent.provenance === 'string' && !!intent.provenance
     && start !== null && expiry !== null && expiry > start
     && !rows(intent.definition_issues).length && intentState !== 'needs_definition'
-  const planned = !!plan.plan_id && plan.intent_id === intent.intent_id && plan.intent_revision === intent.revision && Array.isArray(plan.actions)
+  const summary = operationPresentation(intent), summarized = op?.presentation_summary !== undefined
+  const planned = summarized ? summary?.planned === true : !!plan.plan_id && plan.intent_id === intent.intent_id && plan.intent_revision === intent.revision && Array.isArray(plan.actions)
   const actions = rows(plan.actions), receipts = rows(op?.receipts)
   const currentInstallStatus = ['applying', 'verifying', 'completed'].includes(String(op?.status))
-  const installed = planned && currentInstallStatus && actions.length > 0 && actions.every(action => receipts.some(receipt => {
+  const installed = summarized ? planned && currentInstallStatus && summary?.installation_verified === true : planned && currentInstallStatus && actions.length > 0 && actions.every(action => receipts.some(receipt => {
     const request = record(receipt.request)
     return receipt.action_id === action.action_id && request.operation_id === op?.operation_id
       && request.action === action.kind && request.target_id === action.target_id
       && Object.keys(record(receipt.installed)).length > 0 && ['installation_confirmed', 'effect_verified'].includes(String(receipt.state))
   }))
-  const historicalInstall = planned && actions.length > 0 && actions.every(action => receipts.some(receipt => receipt.action_id === action.action_id
+  const historicalInstall = summarized ? planned && summary?.installation_historical === true : planned && actions.length > 0 && actions.every(action => receipts.some(receipt => receipt.action_id === action.action_id
     && (typeof receipt.installation_confirmed_at === 'number' || ['installation_confirmed', 'effect_verified'].includes(String(receipt.state)))
     && Object.keys(record(receipt.installed)).length > 0))
-  const observed = originalTime(after.observed_at), ageLimit = after.maximum_age_seconds
+  const observed = summarized ? summary?.observed_at ?? null : originalTime(after.observed_at), ageLimit = summarized ? summary?.maximum_age_seconds : after.maximum_age_seconds
   const pending = membership.pending_count
-  const currentWindow = observed !== null && typeof ageLimit === 'number' && Number.isFinite(ageLimit) && ageLimit > 0 && now - observed >= -1 && now - observed <= ageLimit
+  const currentWindow = observed !== null && typeof ageLimit === 'number' && Number.isFinite(ageLimit) && ageLimit > 0 && now - observed >= -1 && now - observed <= Math.min(ageLimit,15)
   const satisfied = contract && planned && start !== null && now >= start && !blocked && intentState === 'satisfied' && op?.status === 'completed'
     && effect.met === true && effect.protected_services_met === true && effect.same_membership === true && effect.fresh_window === true
-    && effect.operation_id === op.operation_id && effect.owner_id === intent.intent_id && effect.source === 'current-native-receiver'
-    && !!effect.observation_id && effect.observation_id === after.observation_id && effect.observed_at === after.observed_at
-    && rows(effect.objectives).length > 0 && rows(effect.objectives).every(v => v.status === 'passed')
-    && membership.effect_invalidated !== true && (pending === 0 || pending === undefined && rows(membership.pending_members).length === 0)
+    && (summarized ? summary?.effect_verified === true : effect.operation_id === op.operation_id && effect.owner_id === intent.intent_id && effect.source === 'current-native-receiver'
+      && !!effect.observation_id && effect.observation_id === after.observation_id && effect.observed_at === after.observed_at
+      && rows(effect.objectives).length > 0 && rows(effect.objectives).every(v => v.status === 'passed'))
+    && membership.effect_invalidated !== true && (pending === 0 || !summarized && pending === undefined && rows(membership.pending_members).length === 0)
     && currentWindow
   const milestones: Milestone[] = [
     { key: 'understood', state: contract ? ended ? 'historical' : 'confirmed' : 'unverified', reason: contract ? 'contract_recorded' : 'contract_evidence_missing' },

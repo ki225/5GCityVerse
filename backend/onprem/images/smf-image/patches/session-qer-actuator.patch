@@ -2224,12 +2224,36 @@ index 0000000..802342e
 +		t.Fatal("original baseline lost after failed predecessor")
 +	}
 +}
+diff --git a/internal/sbi/processor/oam_candidate_services_test.go b/internal/sbi/processor/oam_candidate_services_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/sbi/processor/oam_candidate_services_test.go
+@@ -0,0 +1,19 @@
++package processor
++
++import (
++ "testing"
++ smf_context "github.com/free5gc/smf/internal/context"
++)
++
++func TestIntentUPFServicesWithoutSessions(t *testing.T) {
++ node := &smf_context.UPNode{UPF: &smf_context.UPF{SNssaiInfos: []*smf_context.SnssaiUPFInfo{
++  {SNssai: &smf_context.SNssai{Sst: 1, Sd: "000001"}, DnnList: []*smf_context.DnnUPFInfoItem{{Dnn: "internet"}}},
++ }}}
++ rows, complete := intentUPFServices(node)
++ if !complete || len(rows) != 1 || rows[0]["dnn"] != "internet" || rows[0]["sd"] != "000001" {
++  t.Fatalf("runtime service advertisement missing: %#v %v", rows, complete)
++ }
++ node.UPF.SNssaiInfos[0].DnnList[0].Dnn = ""
++ if _, complete := intentUPFServices(node); complete { t.Fatal("malformed DNN reported complete") }
++ if _, complete := intentUPFServices(nil); complete { t.Fatal("missing UPF reported complete") }
++}
 diff --git a/internal/sbi/processor/oam_upf_control.go b/internal/sbi/processor/oam_upf_control.go
 new file mode 100644
 index 0000000..b7e3e08
 --- /dev/null
 +++ b/internal/sbi/processor/oam_upf_control.go
-@@ -0,0 +1,402 @@
+@@ -0,0 +1,427 @@
 +package processor
 +
 +import (
@@ -2272,11 +2296,33 @@ index 0000000..b7e3e08
 +	return r.Target != "" && r.Owner != "" && len(r.Owner) <= 256 && r.Operation != "" && len(r.Operation) <= 256 && r.Expected != ""
 +}
 +
++// Called under the topology read lock: runtime selection support, not desired templates.
++func intentUPFServices(node *smf_context.UPNode) ([]gin.H, bool) {
++	rows := []gin.H{}
++	if node == nil || node.UPF == nil {
++		return rows, false
++	}
++	for _, slice := range node.UPF.SNssaiInfos {
++		if slice == nil || slice.SNssai == nil {
++			return rows, false
++		}
++		for _, dn := range slice.DnnList {
++			if dn == nil || dn.Dnn == "" {
++				return rows, false
++			}
++			rows = append(rows, gin.H{"sst": slice.SNssai.Sst, "sd": slice.SNssai.Sd, "dnn": dn.Dnn})
++		}
++	}
++	return rows, true
++}
++
 +func intentUPFView(target string) (gin.H, error) {
 +	censusRevision := smf_context.IntentSessionCensusRevision()
 +	upi := smf_context.GetUserPlaneInformation()
 +	upi.Mu.RLock()
 +	node := upi.UPFs[target]
++	services, servicesComplete := intentUPFServices(node)
++	servicesPin, _ := json.Marshal(services)
 +	id := ""
 +	if node != nil {
 +		id = node.UPF.UUID()
@@ -2318,13 +2364,16 @@ index 0000000..b7e3e08
 +	smf_context.IntentControlMu.Lock()
 +	fresh, stateErr := smf_context.IntentUPFStateLocked(target)
 +	unchanged := upi.UPFs[target] == node && stateErr == nil && fresh == state
++	closingServices, closingComplete := intentUPFServices(upi.UPFs[target])
++	closingPin, _ := json.Marshal(closingServices)
++	unchanged = unchanged && servicesComplete == closingComplete && string(servicesPin) == string(closingPin)
 +	smf_context.IntentControlMu.Unlock()
 +	upi.Mu.RUnlock()
 +	if !unchanged {
 +		return nil, errors.New("UPF topology or ownership changed during census")
 +	}
 +	complete = complete && censusRevision == smf_context.IntentSessionCensusRevision()
-+	return gin.H{"source": "native-smf-upf/v1", "observed_at": intentNow(), "boot_epoch": smf_context.IntentBootEpoch, "smf_boot_epoch": smf_context.IntentBootEpoch, "target_id": target, "target_upf_id": id, "node_ip": ip, "registered": node != nil, "owner_id": state.Owner, "operation_id": state.Operation, "accepting": state.Accepting, "version": smf_context.IntentUPFVersion(state, id), "pfcp_associated": associated, "active_session_keys": active, "active_pfcp_seids": seids, "inflight_session_keys": inflight, "sessions": details, "complete": complete, "census_revision": censusRevision}, nil
++	return gin.H{"source": "native-smf-upf/v1", "observed_at": intentNow(), "boot_epoch": smf_context.IntentBootEpoch, "smf_boot_epoch": smf_context.IntentBootEpoch, "target_id": target, "target_upf_id": id, "node_ip": ip, "registered": node != nil, "owner_id": state.Owner, "operation_id": state.Operation, "accepting": state.Accepting, "version": smf_context.IntentUPFVersion(state, id), "pfcp_associated": associated, "active_session_keys": active, "active_pfcp_seids": seids, "inflight_session_keys": inflight, "sessions": details, "complete": complete, "census_revision": censusRevision, "network_scope": os.Getenv("SMF_SESSION_QER_NETWORK_SCOPE"), "services": services, "services_complete": servicesComplete}, nil
 +}
 +func (p *Processor) HandleIntentUPFRead(c *gin.Context) {
 +	var r struct {

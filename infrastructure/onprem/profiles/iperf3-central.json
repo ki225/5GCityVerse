@@ -1,0 +1,131 @@
+[
+  {
+    "ref": "ue-managed-execution-v1",
+    "version": "v1",
+    "kind": "application-execution",
+    "data": {
+      "probe": {
+        "maxAttempts": 1,
+        "timeoutMs": 5000
+      },
+      "startupRetry": {
+        "maxAttempts": 1,
+        "timeoutMs": 120000
+      },
+      "drain": {
+        "timeoutMs": 30000,
+        "onTimeout": "retain-and-wait-for-user"
+      },
+      "retention": {
+        "mode": "manual-removal",
+        "ttlSeconds": null,
+        "resultsStoreRef": "scenario-application-results",
+        "requireContentDigest": true
+      },
+      "requireUeUserPlaneProbe": true,
+      "requireReturnPath": true,
+      "stopScope": "scenario-owned-traffic",
+      "requireStopProof": true,
+      "requireSavedResultsBeforeCleanup": true,
+      "requireEmptyConsumerCensus": true
+    }
+  },
+  {
+    "ref": "ue-iperf3-central-v1",
+    "version": "v1",
+    "kind": "application",
+    "data": {
+      "adapter": "iperf3-traffic-manager",
+      "serverImageRef": "docker.io/cityverse/traffic-manager@sha256:96abe80109f4fadb56c188b5edb628753bfa1cfa460f65b7b77de3ec2764c8bd",
+      "clientImageRef": "docker.io/cityverse/traffic-manager@sha256:96abe80109f4fadb56c188b5edb628753bfa1cfa460f65b7b77de3ec2764c8bd",
+      "toolVersion": "iperf 3.21",
+      "serviceIds": [
+        "embb"
+      ],
+      "maxConcurrentFlowsPerInstance": 1,
+      "resources": {
+        "cpuMillicores": 4,
+        "memoryBytes": 33554432
+      },
+      "placement": "central-only",
+      "executionPolicyRef": "ue-managed-execution-v1",
+      "ports": [
+        {
+          "name": "ul-tcp",
+          "protocol": "TCP",
+          "port": 5201,
+          "purpose": "workload",
+          "direction": "uplink"
+        },
+        {
+          "name": "ul-udp",
+          "protocol": "UDP",
+          "port": 5201,
+          "purpose": "workload",
+          "direction": "uplink"
+        },
+        {
+          "name": "dl-tcp",
+          "protocol": "TCP",
+          "port": 5203,
+          "purpose": "workload",
+          "direction": "downlink"
+        },
+        {
+          "name": "dl-udp",
+          "protocol": "UDP",
+          "port": 5203,
+          "purpose": "workload",
+          "direction": "downlink"
+        }
+      ]
+    }
+  },
+  {
+    "ref": "ue-udp-ul-1200k-5s-v1",
+    "version": "v1",
+    "kind": "traffic",
+    "data": {
+      "adapter": "iperf3-traffic-manager",
+      "purpose": "workload",
+      "protocol": "UDP",
+      "direction": "uplink",
+      "offeredBps": 1200000,
+      "parallelFlows": 1,
+      "measurementWindowMs": 5000,
+      "repeatWorkload": true
+    }
+  },
+  {
+    "ref": "ue-requests-admission-v1",
+    "version": "v1",
+    "kind": "admission",
+    "data": {
+      "resourceBasis": "requests",
+      "overcommit": "forbidden",
+      "nfRules": [
+        {
+          "nfType": "UPF",
+          "requiredInterfaces": [
+            "N3",
+            "N4",
+            "N6"
+          ],
+          "requirePfcp": true,
+          "allowNearLimit": false
+        }
+      ]
+    }
+  },
+  {
+    "ref": "ue-reuse-first-startup-v1",
+    "version": "v1",
+    "kind": "startup",
+    "data": {
+      "admissionProfileRef": "ue-requests-admission-v1",
+      "maxAttemptsPerDemand": 1,
+      "attemptTimeoutMs": 120000,
+      "smfInstanceId": "smf"
+    }
+  }
+]

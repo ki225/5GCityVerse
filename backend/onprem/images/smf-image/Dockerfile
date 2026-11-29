@@ -9,16 +9,39 @@ RUN echo "82fbdd1ca722aaae4f955d855e78d027e8f93d162cc96f900649476a583ad6b0  /tmp
 
 COPY patches/onprem-deployed-baseline.patch /tmp/qer-actuator.patch
 COPY patches/session-qer-actuator.patch /tmp/session-qer-actuator.patch
+COPY patches/no-operation-token.patch /tmp/no-operation-token.patch
+COPY patches/session-ambr-authorization.patch /tmp/session-ambr-authorization.patch
 RUN sed -i 's/\r$//' /tmp/qer-actuator.patch \
     && git apply --check /tmp/qer-actuator.patch \
     && git apply /tmp/qer-actuator.patch \
     && git apply --check /tmp/session-qer-actuator.patch \
     && git apply /tmp/session-qer-actuator.patch \
+    && sed -i 's/\r$//' /tmp/no-operation-token.patch \
+    && git apply --check /tmp/no-operation-token.patch \
+    && git apply /tmp/no-operation-token.patch \
+    && sed -i 's/\r$//' /tmp/session-ambr-authorization.patch \
+    && git apply /tmp/session-ambr-authorization.patch \
     && go get golang.org/x/crypto@v0.52.0 golang.org/x/net@v0.55.0 \
     # Several upstream packages bind the fixed PFCP UDP port 8805 during tests.
     # Run packages serially so Docker's shared build network namespace cannot
     # make otherwise independent package tests race for the same port.
     && go test -mod=mod -p 1 ./internal/context ./internal/pfcp/message ./internal/sbi/... -count=1 \
+    && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/smf ./cmd/main.go
+
+COPY patches/path-cache-concurrency.patch /tmp/path-cache-concurrency.patch
+RUN sed -i 's/\r$//' /tmp/path-cache-concurrency.patch \
+    && git apply --check /tmp/path-cache-concurrency.patch \
+    && git apply /tmp/path-cache-concurrency.patch \
+    && gofmt -w internal/context/user_plane_information.go internal/context/user_plane_path_concurrency_test.go \
+    && go test -mod=mod -race -p 1 ./internal/context -run '^TestConcurrentDefaultPathCache$' -count=1 \
+    && go test -mod=mod -p 1 ./internal/context ./internal/pfcp/message ./internal/sbi/... -count=1 \
+    && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/smf ./cmd/main.go
+
+COPY managed/*.go /src/internal/sbi/
+COPY patches/managed-qos.patch /tmp/managed-qos.patch
+RUN sed -i 's/\r$//' /tmp/managed-qos.patch \
+    && git apply /tmp/managed-qos.patch \
+    && go test -mod=mod -p 1 ./internal/sbi/... -count=1 \
     && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/smf ./cmd/main.go
 
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab

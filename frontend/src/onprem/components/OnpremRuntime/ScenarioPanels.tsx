@@ -1,13 +1,22 @@
 import { admissionLimit, diagnosticFields, receiverEvidenceCoverage, roundIsReleased, validWorkload, validSessionWorkloadSummary, validCapacityPerformance, validSlaAssessment, verifiedReceiverMeasurements, type ScenarioSnapshot } from '../../services/onpremScenarios';
 import { useOnpremScenario, type ScenarioAdapter } from './ScenarioContext';
-import { ServiceSlaResults } from './ServiceSlaResults';
+import { ServiceSlaResults } from './results/ServiceSlaResults';
 import { useFormalIntent } from '../../../city-map/context/FormalIntentContext';
+import { mayStopCurrentRound } from '../../services/scenarioStop';
+import { hasV2SessionPublication } from '../../services/onpremScenarios';
 export function ScenarioLifecyclePanel({ adapter }: {
     adapter: ScenarioAdapter;
 }) {
     const state = adapter.snapshot?.lifecycle;
     if (!state || !adapter.snapshot?.requestId) return null;
+    const snapshot = adapter.snapshot;
+    const canEnd = mayStopCurrentRound(snapshot.roundId ? { roundId: snapshot.roundId, requestId: snapshot.requestId!, generation: snapshot.generation } : null,
+        snapshot, adapter.fresh && !adapter.blockingError && !adapter.error && !adapter.uncertain);
     const labels: Record<string, string> = {
+        preparing_scenario: '準備情境', starting_traffic: '啟動流量', baseline_measuring: '量測基線',
+        planning: '規劃資源', applying: '調整資源', measuring: '量測結果', optimizing: '持續調整',
+        settling: '確認完成', steady: '穩定運作', releasing_current: '釋放本輪需求',
+        recovery_required: '需要復原', shutting_down: '系統終止中',
         idle: '閒置', preparing: '建立環境中', running: '運作中',
         stopping: '停止中', stopped: '已停止', pending: '等待評估',
         completed: '評估完成', failed: '失敗', cancelled: '已取消',
@@ -16,9 +25,9 @@ export function ScenarioLifecyclePanel({ adapter }: {
         dispatching: '開始處理', blocked: '受阻'
     };
     return <section data-testid="scenario-lifecycle" className="space-y-2 rounded-xl border border-primary-200 bg-primary-50 p-3 text-xs">
-    {state && <><div className="grid grid-cols-3 gap-2"><p>{'情境'}<b className="block">{labels[state.scenarioState] ?? state.scenarioState}</b></p><p>{'AI 評估'}<b className="block">{labels[state.evaluationState] ?? state.evaluationState} · {state.cyclesCompleted}/{state.maximumCycles}</b></p><p>{'資源'}<b className="block">{labels[state.resourceState] ?? state.resourceState}</b></p></div>
-      {state.scenarioState === 'preparing' && <p>{'環境建立期間無法提交評估。'}</p>}
-      {state.scenarioState === 'running' && state.evaluationState === 'completed' && <p>{'設定持續運作，直到停止或下一筆情境接替。'}</p>}</>}
+    {state && <><div className="grid grid-cols-3 gap-2"><p>{'系統狀態'}<b className="block">{labels[state.controlState ?? state.scenarioState] ?? state.controlState ?? state.scenarioState}</b></p><p>{'AI 評估'}<b className="block">{labels[state.evaluationState] ?? state.evaluationState} · {state.cyclesCompleted}/{state.maximumCycles}</b></p><p>{'資源'}<b className="block">{labels[state.resourceState] ?? state.resourceState}</b></p></div>
+      {state.controlState === 'steady' && <p>{canEnd ? '伺服器已確認本輪正常結束資格；能否提交新情境須另依提交狀態。' : '穩定狀態不代表 AI 決策已完成；尚未取得本輪正常結束資格。'}</p>}
+      {state.controlState && state.controlState !== 'idle' && state.controlState !== 'steady' && <p>{'本輪仍在處理或需要復原，暫不接受新情境或手動結束。'}</p>}</>}
 
   </section>;
 }
@@ -46,6 +55,7 @@ export function OnpremRoundOutcome({ snapshot: s, compact = false }: {
             : s?.cleanupStatus === 'pending' ? '待確認' : '尚未驗證';
     return <div role="status" data-testid="onprem-round-outcome" data-execution-outcome={s?.executionOutcome ?? ''} data-cleanup-status={s?.cleanupStatus ?? ''} className={`rounded-lg border px-3 py-2 text-sm font-bold ${aborted ? 'border-amber-300 bg-amber-50 text-amber-950' : 'border-slate-300 bg-slate-50 text-slate-900'}`}>
     <span>{'執行結果'}: {outcome}</span><span> · {'清理'}: {cleanup}</span>
+    {s && !hasV2SessionPublication(s) && <p data-testid="legacy-session-read-only" className="mt-1 text-xs">舊版連線資料僅供歷史讀取，不支援目前 session／UPF 身分與流量證明。</p>}
     <p data-testid="onprem-capacity-verdict" data-performance-status={performance?.status ?? 'unavailable'} className={`mt-1 text-xs ${performance?.status === 'failed' ? 'text-red-800' : 'text-slate-700'}`}>
       {'流量品質（本輪歷史量測）'}: {performance?.status === 'passed'
             ? '達標' : performance?.status === 'failed' ? '未達標'
@@ -86,11 +96,11 @@ export function OnpremRoundEvidence({ adapter }: {
     </p>}
     <p className="break-all text-xs text-slate-600">{s?.roundId ?? '—'} · generation {s?.generation ?? '—'} · policy {s?.policyRevision ?? '—'} · snapshot {s?.sequence ?? '—'}</p>
     <div data-testid="onprem-calibration-admission" data-verified-max-ues={cap?.verifiedMaxUes ?? ''} data-candidate-max-ues={cap?.candidateMaxUes ?? ''} data-admission-max-ues={limit ?? ''} data-commissioning-enabled={String(cap?.commissioningEnabled === true)} data-profile-id={cap?.commissioningProfile ?? ''} className="rounded bg-amber-50 p-2 text-xs">
-      <b>{cap?.capacityStatus === 'unverified_ai_trial' ? '100 UE AI 實驗：容量未驗證' : cap?.commissioningEnabled === true ? '未驗證校準' : '校準未啟用'}</b>
+      <b>{cap?.capacityStatus === 'unverified_ai_trial' ? `${limit ?? '—'} UE AI 實驗：容量未驗證` : cap?.commissioningEnabled === true ? '未驗證校準' : '校準未啟用'}</b>
       <p>{'已驗證情境流量上限'}: {cap?.verifiedMaxUes ?? '—'} · {'候選上限'}: {cap?.candidateMaxUes ?? '—'} · {'准入上限'}: {limit ?? '—'}</p>
     </div>
     {cap?.scopedVerifiedTrafficProfiles?.filter(profile => profile.validUntil === null || profile.validUntil > Date.now() / 1000).map(profile => <p key={profile.profileId} data-testid="onprem-scoped-capacity" className="text-xs">
-      限定 web_browsing：已驗證 {profile.verifiedDevices}/100 UE · 每 UE 1 PDU · UL/DL 各 100 kbps
+      限定 web_browsing：已驗證 {profile.verifiedDevices} UE · 每 UE 1 PDU · UL/DL 各 100 kbps
       {profile.validUntil !== null && ` · 有效至 ${new Date(profile.validUntil * 1000).toISOString()}`}
       {' · 僅限已驗證地理與資源配置；不是目前 UE 連線或政策寫入授權。'}
     </p>)}

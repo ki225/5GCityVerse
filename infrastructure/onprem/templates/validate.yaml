@@ -1,24 +1,50 @@
-{{- if ne (len .Values.city.gnbs) 7 }}{{ fail "city requires exactly seven gNBs" }}{{ end -}}
-{{- $central := 0 -}}{{- $distributed := 0 -}}
+{{- if not .Values.compiledCity }}{{ fail "validated metre CityDefinition compilation required; legacy city values are retired" }}{{ end -}}
+{{- if ne .Values.city.coordinates.unit "m" }}{{ fail "city coordinates must be metres" }}{{ end -}}
+{{- $central := 0 -}}
 {{- range $site := .Values.city.sites -}}
   {{- if eq $site.tier "central" }}{{ $central = add1 $central }}{{ end -}}
-  {{- if eq $site.tier "distributed" }}{{ $distributed = add1 $distributed }}{{ end -}}
 {{- end -}}
-{{- if or (ne (int $central) 1) (ne (int $distributed) 3) }}{{ fail "city requires one Central and three Distributed sites" }}{{ end -}}
+{{- if ne (int $central) 1 }}{{ fail "city requires exactly one Central site" }}{{ end -}}
+{{- $centralSite := index .Values.city.sites .Values.bootstrap.centralSiteId -}}
+{{- if or (not $centralSite) (ne $centralSite.tier "central") }}{{ fail "bootstrap.centralSiteId must reference the Central site" }}{{ end -}}
+{{- $selected := include "cityverse.bootstrapGnb" . | fromJson -}}
+{{- $transport := include "cityverse.bootstrapUpf" . | fromJson -}}
+{{- if or (not (hasKey .Values.networks $transport.n3Network)) (not (hasKey .Values.networks $transport.n6Network)) }}{{ fail "bootstrap UPF references an unknown network" }}{{ end -}}
+{{- if eq $transport.n4Address "172.22.4.10" }}{{ fail "bootstrap UPF PFCP address collides with SMF" }}{{ end -}}
 {{- if contains "REPLACE" (.Values.city.placement | toJson) }}{{ fail "fill the nodeSelector placeholder" }}{{ end -}}
-{{- $ids := dict -}}{{- $names := dict -}}{{- $n2 := dict -}}{{- $n3 := dict -}}
+{{- $deployedIds := dict -}}
+{{- range $gnb := include "cityverse.deployedGnbs" . | fromJsonArray -}}
+  {{- if or (not $gnb.networkIndex) (not $gnb.n3Host) }}{{ fail "deployed gNB transport required" }}{{ end -}}
+  {{- if or (hasKey $deployedIds $gnb.id) (hasKey $deployedIds (printf "n%v" $gnb.networkIndex)) (hasKey $deployedIds (printf "h%v" $gnb.n3Host)) }}{{ fail "duplicate deployed gNB identity or address" }}{{ end -}}
+  {{- $_ := set $deployedIds $gnb.id true -}}{{- $_ := set $deployedIds (printf "n%v" $gnb.networkIndex) true -}}{{- $_ := set $deployedIds (printf "h%v" $gnb.n3Host) true -}}
+{{- end -}}
+{{- $ids := dict -}}{{- $names := dict -}}
 {{- range $gnb := .Values.city.gnbs -}}
-  {{- if not (hasKey $.Values.city.slices $gnb.slice) }}{{ fail "gNB references an unknown slice" }}{{ end -}}
-  {{- $slice := index $.Values.city.slices $gnb.slice -}}
-  {{- $n2Address := toString $gnb.networkIndex -}}
-  {{- $n3Address := printf "%s.%d" $slice.n3Subnet (int $gnb.n3Host) -}}
-  {{- if or (hasKey $ids $gnb.id) (hasKey $names $gnb.workload) (hasKey $n2 $n2Address) (hasKey $n3 $n3Address) }}{{ fail "duplicate gNB identity or N2/N3 address" }}{{ end -}}
-  {{- $_ := set $ids $gnb.id true -}}{{- $_ := set $names $gnb.workload true -}}{{- $_ := set $n2 $n2Address true -}}{{- $_ := set $n3 $n3Address true -}}
+  {{- if hasKey $gnb "slice" }}{{ fail "retired singular gNB slice" }}{{ end -}}
+  {{- range $service := $gnb.serviceIds -}}
+    {{- if not (hasKey $.Values.city.slices $service) }}{{ fail "gNB references unknown service" }}{{ end -}}
+  {{- end -}}
+  {{- if and (not (hasKey $deployedIds $gnb.id)) (or (hasKey $gnb "networkIndex") (hasKey $gnb "n3Host")) }}{{ fail "undeployed gNB must not reserve transport addresses" }}{{ end -}}
+  {{- if or (hasKey $ids $gnb.id) (hasKey $names $gnb.workload) }}{{ fail "duplicate gNB identity" }}{{ end -}}
+  {{- $_ := set $ids $gnb.id true -}}{{- $_ := set $names $gnb.workload true -}}
 {{- end -}}
+{{- if or (not $selected.networkIndex) (not $selected.n3Host) }}{{ fail "selected RAN transport required" }}{{ end -}}
+{{- $uePools := dict -}}{{- $services := dict -}}
 {{- range $slice := .Values.city.slices -}}
-  {{- if not (hasKey $.Values.city.sites $slice.site) }}{{ fail "UPF references an unknown site" }}{{ end -}}
-  {{- if ne (int (default 1 $slice.replicas)) 1 }}{{ fail "fixed-address UPFs require one replica" }}{{ end -}}
+  {{- $identity := printf "%v/%s/%s" $slice.sst $slice.sd $slice.dnn -}}
+  {{- if or (hasKey $uePools $slice.uePool) (hasKey $services $identity) }}{{ fail "duplicate service identity or UE pool" }}{{ end -}}
+  {{- $_ := set $uePools $slice.uePool true -}}{{- $_ := set $services $identity true -}}
 {{- end -}}
+{{- range $nf := list .Values.city.core.smf .Values.city.core.nssf -}}
+  {{- if ne $nf.site $.Values.bootstrap.centralSiteId }}{{ fail "bootstrap core NFs must use the Central site" }}{{ end -}}
+{{- end -}}
+{{/* Site caps are ceilings, not host reservations. The post-render validator
+     checks actual baseline requests plus explicitly owned reserve categories. */}}
 {{- range $image := .Values.images -}}
   {{- if not (regexMatch "^[^@]+@sha256:[0-9a-f]{64}$" $image) }}{{ fail "images must use immutable SHA-256 digests" }}{{ end -}}
+{{- end -}}
+{{- range $nf := list "amf" "ausf" "nrf" "pcf" "udm" "udr" "webui" -}}
+  {{- $image := (index (index $.Values.free5gc (printf "free5gc-%s" $nf)) $nf).image -}}
+  {{- $reference := printf "%s:%s" $image.name $image.tag -}}
+  {{- if not (regexMatch "^[^@\\s]+@sha256:[0-9a-f]{64}$" $reference) }}{{ fail (printf "%s image must use an immutable SHA-256 digest" $nf) }}{{ end -}}
 {{- end -}}

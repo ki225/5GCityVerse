@@ -1,13 +1,13 @@
 {{- $topology := dict -}}
+{{- $upf := include "cityverse.bootstrapUpf" . | fromJson -}}
+{{- $groups := include "cityverse.serviceGroups" . | fromJson -}}
 {{- range $name, $slice := .Values.city.slices -}}
-{{- $_ := set $topology $name (dict "sst" $slice.sst "sd" $slice.sd "uePool" $slice.uePool "n3Subnet" $slice.n3Subnet "n4Address" $slice.n4Address) -}}
+{{- $_ := set $topology $name (dict "sst" $slice.sst "sd" $slice.sd "dnn" (default "internet" $slice.dnn) "uePool" $slice.uePool) -}}
 {{- end -}}
 {{- $native := .Values.nativeRuntime -}}
 {{- $origins := dict -}}
 {{- if $native.enabled -}}
-{{- range $name, $slice := .Values.city.slices -}}
-{{- $_ := set $origins $slice.n4Address (printf "http://upf-%s-evidence.%s.svc.cluster.local:9081" $name $.Release.Namespace) -}}
-{{- end -}}
+{{- $_ := set $origins $upf.n4Address (printf "http://%s-evidence.%s.svc.cluster.local:9081" $upf.name .Release.Namespace) -}}
 {{- $origins = mergeOverwrite $origins (deepCopy $native.smf.extraUpfOrigins) -}}
 {{- end -}}
 apiVersion: v1
@@ -17,7 +17,7 @@ metadata:
   namespace: {{ .Release.Namespace }}
 data:
   smfcfg.yaml: |
-    info: {version: 1.0.7, description: City four-slice topology}
+    info: {version: 1.0.7, description: Central shared-UPF bootstrap}
     configuration:
       smfName: SMF
       sbi: {scheme: http, registerIPv4: smf, bindingIPv4: 0.0.0.0, port: 8000}
@@ -31,29 +31,40 @@ data:
         assocFailRetryInterval: 5s
         assocFailAlertInterval: 5m
       snssaiInfos:
-      {{- range $slice := .Values.city.slices }}
+      {{- range $slice := $groups }}
         - sNssai: {sst: {{ $slice.sst }}, sd: {{ $slice.sd | quote }}}
-          dnnInfos: [{dnn: internet, dns: {ipv4: 1.1.1.1}}]
+          dnnInfos:
+          {{- range $service := $slice.services }}
+            - {dnn: {{ $service.dnn | quote }}, dns: {ipv4: 1.1.1.1}}
+          {{- end }}
       {{- end }}
       plmnList: [{mcc: "208", mnc: "93"}]
       userplaneInformation:
         upNodes:
           ran-access: {type: AN}
-        {{- range $name, $slice := .Values.city.slices }}
-          upf-{{ $name }}:
+          {{ $upf.name }}:
             type: UPF
-            nodeID: {{ $slice.n4Address }}
-            addr: {{ $slice.n4Address }}
+            nodeID: {{ $upf.n4Address }}
+            addr: {{ $upf.n4Address }}
             sNssaiUpfInfos:
+            {{- range $slice := $groups }}
               - sNssai: {sst: {{ $slice.sst }}, sd: {{ $slice.sd | quote }}}
-                dnnUpfInfoList: [{dnn: internet, pools: [{cidr: {{ $slice.uePool }}}]}]
+                dnnUpfInfoList:
+                {{- range $service := $slice.services }}
+                  - {dnn: {{ $service.dnn | quote }}, pools: [{cidr: {{ $service.uePool }}}]}
+                {{- end }}
+            {{- end }}
             interfaces:
-              - {interfaceType: N3, endpoints: [{{ $slice.n3Subnet }}.10], networkInstances: [internet]}
-        {{- end }}
+              - interfaceType: N3
+                endpoints: [{{ $upf.n3Subnet }}.10]
+                networkInstances:
+                {{- $dnns := list }}
+                {{- range $slice := .Values.city.slices }}
+                {{- $dnns = append $dnns (default "internet" $slice.dnn) }}
+                {{- end }}
+                {{- $dnns | uniq | toYaml | nindent 18 }}
         links:
-        {{- range $name, $_ := .Values.city.slices }}
-          - {A: ran-access, B: upf-{{ $name }}}
-        {{- end }}
+          - {A: ran-access, B: {{ $upf.name }}}
       locality: area1
       urrPeriod: 10
       urrThreshold: 1000000
@@ -62,7 +73,7 @@ data:
       t3592: {enable: true, expireTime: 16s, maxRetryTimes: 3}
     logger: {enable: true, level: info, reportCaller: false}
   uerouting.yaml: |
-    info: {version: 1.0.7, description: Per-slice selection}
+    info: {version: 1.0.7, description: Shared bootstrap anchor; runtime candidates are separate}
     ueRoutingInfo: {}
 ---
 apiVersion: apps/v1
@@ -70,7 +81,7 @@ kind: Deployment
 metadata:
   name: smf
   namespace: {{ .Release.Namespace }}
-  labels: {cityverse.io/site: {{ .Values.city.core.smf.site }}}
+  labels: {cityverse.io/site: {{ .Values.city.core.smf.site }}, cityverse.io/compute-site-id: {{ .Values.city.core.smf.site }}}
 spec:
   replicas: 1
   strategy: {type: Recreate}
@@ -78,9 +89,9 @@ spec:
     matchLabels: {app.kubernetes.io/name: smf, cityverse.io/runtime: kubeadm, cityverse.io/role: core}
   template:
     metadata:
-      labels: {app.kubernetes.io/name: smf, cityverse.io/runtime: kubeadm, cityverse.io/role: core, cityverse.io/site: {{ .Values.city.core.smf.site }}}
+      labels: {app.kubernetes.io/name: smf, cityverse.io/runtime: kubeadm, cityverse.io/role: core, cityverse.io/site: {{ .Values.city.core.smf.site }}, cityverse.io/compute-site-id: {{ .Values.city.core.smf.site }}}
       annotations:
-        checksum/config: {{ $topology | toJson | sha256sum }}
+        checksum/config: {{ dict "services" $topology "transport" $upf | toJson | sha256sum }}
         {{- if $native.enabled }}
         checksum/native-config: {{ $native.smf | toJson | sha256sum }}
         {{- end }}
@@ -91,19 +102,18 @@ spec:
       containers:
         - name: smf
           image: {{ .Values.images.smf }}
+          imagePullPolicy: IfNotPresent
           command: [/free5gc/smf, -c, /etc/cityverse/smfcfg.yaml, -u, /etc/cityverse/uerouting.yaml]
           env:
             - {name: SMF_NF_INSTANCE_ID, value: "23e12894-5c6a-4fb4-8bd0-010000000005"}
             {{- if $native.enabled }}
             - {name: SMF_SESSION_QER_NETWORK_SCOPE, value: {{ $native.networkScope | quote }}}
             - {name: SMF_SESSION_QER_STATE_DIR, value: /var/lib/cityverse/smf-intent-state}
-            - {name: SMF_QER_ACTUATOR_TOKEN_FILE, value: /var/run/secrets/5gcityverse/qer-actuator/token}
+            {{- with $native.smf.managedQos }}
+            - {name: CITYVERSE_MANAGED_QOS_SOCKET, value: /run/cityverse-qos/smf.sock}
+            - {name: CITYVERSE_MANAGED_QOS_LOCK, value: /run/cityverse-admission.lock}
+            {{- end }}
             - {name: SMF_QER_ACTUATOR_SUPI_ONLY, value: "true"}
-            - name: CITYVERSE_SMF_INVENTORY_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ required "nativeRuntime.smf.inventoryTokenSecret is required" $native.smf.inventoryTokenSecret }}
-                  key: token
             - name: SMF_SESSION_QER_UPF_ORIGINS
               value: {{ $origins | toJson | quote }}
             - name: SMF_DYNAMIC_UPF_TEMPLATES
@@ -116,7 +126,10 @@ spec:
             - {name: config, mountPath: /etc/cityverse, readOnly: true}
             {{- if $native.enabled }}
             - {name: native-session-intent-state, mountPath: /var/lib/cityverse/smf-intent-state}
-            - {name: qer-actuator-token, mountPath: /var/run/secrets/5gcityverse/qer-actuator, readOnly: true}
+            {{- with $native.smf.managedQos }}
+            - {name: managed-qos, mountPath: /run/cityverse-qos}
+            - {name: admission-lock, mountPath: /run/cityverse-admission.lock, readOnly: true}
+            {{- end }}
             {{- end }}
       volumes:
         - {name: config, configMap: {name: smf-config}}
@@ -125,11 +138,12 @@ spec:
           hostPath:
             path: {{ required "nativeRuntime.smf.stateHostPath is required" $native.smf.stateHostPath | quote }}
             type: Directory
-        - name: qer-actuator-token
-          secret:
-            secretName: {{ required "nativeRuntime.smf.existingTokenSecret is required" $native.smf.existingTokenSecret }}
-            defaultMode: 0444
-            items: [{key: token, path: token}]
+        {{- with $native.smf.managedQos }}
+        - name: managed-qos
+          hostPath: {path: {{ .socketDirectory | quote }}, type: Directory}
+        - name: admission-lock
+          hostPath: {path: {{ .lockFile | quote }}, type: File}
+        {{- end }}
         {{- end }}
 ---
 apiVersion: v1

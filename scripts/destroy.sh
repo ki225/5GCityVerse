@@ -37,7 +37,7 @@ export KUBECONFIG=$KUBECONFIG_PATH
 T0=$(date +%s)
 
 # 1. Active round check (only possible while the backend runs).
-if current=$(curl -fsS --max-time 20 "http://127.0.0.1:$BACKEND_PORT/api/onprem/scenario-rounds/current" 2>/dev/null); then
+if current=$(curl -fsS --max-time 20 "http://127.0.0.1:$BACKEND_PORT/api/scenarios/current" 2>/dev/null); then
   active=$(python3 -c 'import json,sys
 d=json.load(sys.stdin); s=d.get("stage")
 print(d.get("roundId") if s and s not in ("idle","completed","cleaning") else "")' <<<"$current" || true)

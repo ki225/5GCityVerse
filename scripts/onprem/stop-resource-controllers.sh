@@ -3,4 +3,4 @@
 set -euo pipefail
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 python_bin=${ONPREM_PYTHON:-python3}
-exec "$python_bin" "$script_dir/stop_resource_controllers.py" "$@"
+PYTHONPATH="$script_dir/../..${PYTHONPATH:+:$PYTHONPATH}" exec "$python_bin" -m backend.onprem.operations.deployment.stop_resource_controllers "$@"

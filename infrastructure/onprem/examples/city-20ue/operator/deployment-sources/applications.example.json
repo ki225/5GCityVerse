@@ -1,0 +1,535 @@
+{
+  "applicationJournal": "REPLACE_WITH_ABSOLUTE_STATE_DIR/journals/applications.sqlite3",
+  "managerImage": "docker.io/cityverse/traffic-manager@sha256:96abe80109f4fadb56c188b5edb628753bfa1cfa460f65b7b77de3ec2764c8bd",
+  "maximumAgeSeconds": 30,
+  "profileBindings": {
+    "central-traffic-0": {
+      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "ref": "ue-iperf3-central-v1",
+      "version": "v2"
+    },
+    "central-traffic-1": {
+      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "ref": "ue-iperf3-central-v1",
+      "version": "v2"
+    },
+    "central-traffic-10": {
+      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "ref": "ue-iperf3-central-v1",
+      "version": "v2"
+    },
+    "central-traffic-11": {
+      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "ref": "ue-iperf3-central-v1",
+      "version": "v2"
+    },
+    "central-traffic-12": {
+      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "ref": "ue-iperf3-central-v1",
+      "version": "v2"
+    },
+    "central-traffic-13": {
+      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "ref": "ue-iperf3-central-v1",
+      "version": "v2"
+    },
+    "central-traffic-14": {
+      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "ref": "ue-iperf3-central-v1",
+      "version": "v2"
+    },
+    "central-traffic-15": {
+      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "ref": "ue-iperf3-central-v1",
+      "version": "v2"
+    },
+    "central-traffic-16": {
+      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "ref": "ue-iperf3-central-v1",
+      "version": "v2"
+    },
+    "central-traffic-17": {
+      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "ref": "ue-iperf3-central-v1",
+      "version": "v2"
+    },
+    "central-traffic-18": {
+      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "ref": "ue-iperf3-central-v1",
+      "version": "v2"
+    },
+    "central-traffic-19": {
+      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "ref": "ue-iperf3-central-v1",
+      "version": "v2"
+    },
+    "central-traffic-2": {
+      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "ref": "ue-iperf3-central-v1",
+      "version": "v2"
+    },
+    "central-traffic-3": {
+      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "ref": "ue-iperf3-central-v1",
+      "version": "v2"
+    },
+    "central-traffic-4": {
+      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "ref": "ue-iperf3-central-v1",
+      "version": "v2"
+    },
+    "central-traffic-5": {
+      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "ref": "ue-iperf3-central-v1",
+      "version": "v2"
+    },
+    "central-traffic-6": {
+      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "ref": "ue-iperf3-central-v1",
+      "version": "v2"
+    },
+    "central-traffic-7": {
+      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "ref": "ue-iperf3-central-v1",
+      "version": "v2"
+    },
+    "central-traffic-8": {
+      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "ref": "ue-iperf3-central-v1",
+      "version": "v2"
+    },
+    "central-traffic-9": {
+      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "ref": "ue-iperf3-central-v1",
+      "version": "v2"
+    }
+  },
+  "requestTimeoutSeconds": 30,
+  "routeJournal": "REPLACE_WITH_ABSOLUTE_STATE_DIR/journals/service-routes.sqlite3",
+  "slots": {
+    "central-traffic-0": {
+      "endpoint_id": "cityverse-central-traffic-0",
+      "node_ids": [
+        "REPLACE_WITH_NODE_NAME"
+      ],
+      "pod_name": "cityverse-central-traffic-0",
+      "service_name": "cityverse-central-traffic-0",
+      "template_id": "ue-iperf3-central-v1"
+    },
+    "central-traffic-1": {
+      "endpoint_id": "cityverse-central-traffic-1",
+      "node_ids": [
+        "REPLACE_WITH_NODE_NAME"
+      ],
+      "pod_name": "cityverse-central-traffic-1",
+      "service_name": "cityverse-central-traffic-1",
+      "template_id": "ue-iperf3-central-v1"
+    },
+    "central-traffic-10": {
+      "endpoint_id": "cityverse-central-traffic-10",
+      "node_ids": [
+        "REPLACE_WITH_NODE_NAME"
+      ],
+      "pod_name": "cityverse-central-traffic-10",
+      "service_name": "cityverse-central-traffic-10",
+      "template_id": "ue-iperf3-central-v1"
+    },
+    "central-traffic-11": {
+      "endpoint_id": "cityverse-central-traffic-11",
+      "node_ids": [
+        "REPLACE_WITH_NODE_NAME"
+      ],
+      "pod_name": "cityverse-central-traffic-11",
+      "service_name": "cityverse-central-traffic-11",
+      "template_id": "ue-iperf3-central-v1"
+    },
+    "central-traffic-12": {
+      "endpoint_id": "cityverse-central-traffic-12",
+      "node_ids": [
+        "REPLACE_WITH_NODE_NAME"
+      ],
+      "pod_name": "cityverse-central-traffic-12",
+      "service_name": "cityverse-central-traffic-12",
+      "template_id": "ue-iperf3-central-v1"
+    },
+    "central-traffic-13": {
+      "endpoint_id": "cityverse-central-traffic-13",
+      "node_ids": [
+        "REPLACE_WITH_NODE_NAME"
+      ],
+      "pod_name": "cityverse-central-traffic-13",
+      "service_name": "cityverse-central-traffic-13",
+      "template_id": "ue-iperf3-central-v1"
+    },
+    "central-traffic-14": {
+      "endpoint_id": "cityverse-central-traffic-14",
+      "node_ids": [
+        "REPLACE_WITH_NODE_NAME"
+      ],
+      "pod_name": "cityverse-central-traffic-14",
+      "service_name": "cityverse-central-traffic-14",
+      "template_id": "ue-iperf3-central-v1"
+    },
+    "central-traffic-15": {
+      "endpoint_id": "cityverse-central-traffic-15",
+      "node_ids": [
+        "REPLACE_WITH_NODE_NAME"
+      ],
+      "pod_name": "cityverse-central-traffic-15",
+      "service_name": "cityverse-central-traffic-15",
+      "template_id": "ue-iperf3-central-v1"
+    },
+    "central-traffic-16": {
+      "endpoint_id": "cityverse-central-traffic-16",
+      "node_ids": [
+        "REPLACE_WITH_NODE_NAME"
+      ],
+      "pod_name": "cityverse-central-traffic-16",
+      "service_name": "cityverse-central-traffic-16",
+      "template_id": "ue-iperf3-central-v1"
+    },
+    "central-traffic-17": {
+      "endpoint_id": "cityverse-central-traffic-17",
+      "node_ids": [
+        "REPLACE_WITH_NODE_NAME"
+      ],
+      "pod_name": "cityverse-central-traffic-17",
+      "service_name": "cityverse-central-traffic-17",
+      "template_id": "ue-iperf3-central-v1"
+    },
+    "central-traffic-18": {
+      "endpoint_id": "cityverse-central-traffic-18",
+      "node_ids": [
+        "REPLACE_WITH_NODE_NAME"
+      ],
+      "pod_name": "cityverse-central-traffic-18",
+      "service_name": "cityverse-central-traffic-18",
+      "template_id": "ue-iperf3-central-v1"
+    },
+    "central-traffic-19": {
+      "endpoint_id": "cityverse-central-traffic-19",
+      "node_ids": [
+        "REPLACE_WITH_NODE_NAME"
+      ],
+      "pod_name": "cityverse-central-traffic-19",
+      "service_name": "cityverse-central-traffic-19",
+      "template_id": "ue-iperf3-central-v1"
+    },
+    "central-traffic-2": {
+      "endpoint_id": "cityverse-central-traffic-2",
+      "node_ids": [
+        "REPLACE_WITH_NODE_NAME"
+      ],
+      "pod_name": "cityverse-central-traffic-2",
+      "service_name": "cityverse-central-traffic-2",
+      "template_id": "ue-iperf3-central-v1"
+    },
+    "central-traffic-3": {
+      "endpoint_id": "cityverse-central-traffic-3",
+      "node_ids": [
+        "REPLACE_WITH_NODE_NAME"
+      ],
+      "pod_name": "cityverse-central-traffic-3",
+      "service_name": "cityverse-central-traffic-3",
+      "template_id": "ue-iperf3-central-v1"
+    },
+    "central-traffic-4": {
+      "endpoint_id": "cityverse-central-traffic-4",
+      "node_ids": [
+        "REPLACE_WITH_NODE_NAME"
+      ],
+      "pod_name": "cityverse-central-traffic-4",
+      "service_name": "cityverse-central-traffic-4",
+      "template_id": "ue-iperf3-central-v1"
+    },
+    "central-traffic-5": {
+      "endpoint_id": "cityverse-central-traffic-5",
+      "node_ids": [
+        "REPLACE_WITH_NODE_NAME"
+      ],
+      "pod_name": "cityverse-central-traffic-5",
+      "service_name": "cityverse-central-traffic-5",
+      "template_id": "ue-iperf3-central-v1"
+    },
+    "central-traffic-6": {
+      "endpoint_id": "cityverse-central-traffic-6",
+      "node_ids": [
+        "REPLACE_WITH_NODE_NAME"
+      ],
+      "pod_name": "cityverse-central-traffic-6",
+      "service_name": "cityverse-central-traffic-6",
+      "template_id": "ue-iperf3-central-v1"
+    },
+    "central-traffic-7": {
+      "endpoint_id": "cityverse-central-traffic-7",
+      "node_ids": [
+        "REPLACE_WITH_NODE_NAME"
+      ],
+      "pod_name": "cityverse-central-traffic-7",
+      "service_name": "cityverse-central-traffic-7",
+      "template_id": "ue-iperf3-central-v1"
+    },
+    "central-traffic-8": {
+      "endpoint_id": "cityverse-central-traffic-8",
+      "node_ids": [
+        "REPLACE_WITH_NODE_NAME"
+      ],
+      "pod_name": "cityverse-central-traffic-8",
+      "service_name": "cityverse-central-traffic-8",
+      "template_id": "ue-iperf3-central-v1"
+    },
+    "central-traffic-9": {
+      "endpoint_id": "cityverse-central-traffic-9",
+      "node_ids": [
+        "REPLACE_WITH_NODE_NAME"
+      ],
+      "pod_name": "cityverse-central-traffic-9",
+      "service_name": "cityverse-central-traffic-9",
+      "template_id": "ue-iperf3-central-v1"
+    }
+  },
+  "templates": {
+    "ue-iperf3-central-v1": {
+      "application_probe": {
+        "container": "application-echo",
+        "count": 1000,
+        "intervalMs": 5,
+        "lateGraceMs": 100,
+        "measurementDefinitionRef": "udp-application-echo-roundtrip-v1",
+        "port": 5301,
+        "responseTimeoutMs": 200
+      },
+      "container": "traffic",
+      "direction_listeners": {
+        "dl": {
+          "container": "traffic-dl",
+          "port": 5203
+        },
+        "ul": {
+          "container": "traffic",
+          "port": 5201
+        }
+      },
+      "pod": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "labels": {}
+        },
+        "spec": {
+          "containers": [
+            {
+              "command": [
+                "iperf3",
+                "-s",
+                "-p",
+                "5201",
+                "--json-stream",
+                "--forceflush",
+                "-i",
+                "5"
+              ],
+              "env": [
+                {
+                  "name": "TMPDIR",
+                  "value": "/dev/shm"
+                }
+              ],
+              "image": "docker.io/cityverse/traffic-manager@sha256:96abe80109f4fadb56c188b5edb628753bfa1cfa460f65b7b77de3ec2764c8bd",
+              "name": "traffic",
+              "ports": [
+                {
+                  "containerPort": 5201,
+                  "protocol": "TCP"
+                },
+                {
+                  "containerPort": 5201,
+                  "protocol": "UDP"
+                }
+              ],
+              "readinessProbe": {
+                "periodSeconds": 5,
+                "tcpSocket": {
+                  "port": 5201
+                },
+                "timeoutSeconds": 2
+              },
+              "resources": {
+                "limits": {
+                  "memory": "32Mi"
+                },
+                "requests": {
+                  "cpu": "2m",
+                  "memory": "16Mi"
+                }
+              },
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                },
+                "readOnlyRootFilesystem": true
+              }
+            },
+            {
+              "command": [
+                "iperf3",
+                "-s",
+                "-p",
+                "5203",
+                "--json-stream",
+                "--forceflush",
+                "-i",
+                "5"
+              ],
+              "env": [
+                {
+                  "name": "TMPDIR",
+                  "value": "/dev/shm"
+                }
+              ],
+              "image": "docker.io/cityverse/traffic-manager@sha256:96abe80109f4fadb56c188b5edb628753bfa1cfa460f65b7b77de3ec2764c8bd",
+              "name": "traffic-dl",
+              "ports": [
+                {
+                  "containerPort": 5203,
+                  "protocol": "TCP"
+                },
+                {
+                  "containerPort": 5203,
+                  "protocol": "UDP"
+                }
+              ],
+              "readinessProbe": {
+                "periodSeconds": 5,
+                "tcpSocket": {
+                  "port": 5203
+                },
+                "timeoutSeconds": 2
+              },
+              "resources": {
+                "limits": {
+                  "memory": "32Mi"
+                },
+                "requests": {
+                  "cpu": "2m",
+                  "memory": "16Mi"
+                }
+              },
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                },
+                "readOnlyRootFilesystem": true
+              }
+            },
+            {
+              "command": [
+                "/usr/local/bin/cityverse-traffic-manager",
+                "--application-echo",
+                ":5301"
+              ],
+              "image": "docker.io/cityverse/traffic-manager@sha256:96abe80109f4fadb56c188b5edb628753bfa1cfa460f65b7b77de3ec2764c8bd",
+              "name": "application-echo",
+              "readinessProbe": {
+                "exec": {
+                  "command": [
+                    "/usr/local/bin/cityverse-traffic-manager",
+                    "--application-echo-check",
+                    "127.0.0.1:5301"
+                  ]
+                },
+                "periodSeconds": 2,
+                "timeoutSeconds": 1
+              },
+              "resources": {
+                "limits": {
+                  "cpu": "100m",
+                  "memory": "32Mi"
+                },
+                "requests": {
+                  "cpu": "10m",
+                  "memory": "16Mi"
+                }
+              },
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                },
+                "readOnlyRootFilesystem": true,
+                "runAsNonRoot": true,
+                "runAsUser": 65532,
+                "seccompProfile": {
+                  "type": "RuntimeDefault"
+                }
+              }
+            }
+          ],
+          "restartPolicy": "Always",
+          "securityContext": {
+            "runAsGroup": 1000,
+            "runAsNonRoot": true,
+            "runAsUser": 1000,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          }
+        }
+      },
+      "port": 5201,
+      "protocol": "TCP",
+      "service": {
+        "apiVersion": "v1",
+        "kind": "Service",
+        "spec": {
+          "ports": [
+            {
+              "name": "ul-tcp",
+              "port": 5201,
+              "protocol": "TCP",
+              "targetPort": 5201
+            },
+            {
+              "name": "ul-udp",
+              "port": 5201,
+              "protocol": "UDP",
+              "targetPort": 5201
+            },
+            {
+              "name": "dl-tcp",
+              "port": 5203,
+              "protocol": "TCP",
+              "targetPort": 5203
+            },
+            {
+              "name": "dl-udp",
+              "port": 5203,
+              "protocol": "UDP",
+              "targetPort": 5203
+            },
+            {
+              "name": "application-probe",
+              "port": 5301,
+              "protocol": "UDP",
+              "targetPort": 5301
+            },
+            {
+              "name": "application-cohort",
+              "port": 5301,
+              "protocol": "TCP",
+              "targetPort": 5301
+            }
+          ]
+        }
+      }
+    }
+  }
+}

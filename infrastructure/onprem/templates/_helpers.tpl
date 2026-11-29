@@ -11,6 +11,11 @@
 {{- end -}}
 {{- end -}}
 
+{{/* Declared directional delay is compiled from the versioned connectivity profile. */}}
+{{- define "cityverse.n3Links" -}}
+{{- required "validated metre city compilation required" .Values.city.n3Links | toJson -}}
+{{- end -}}
+
 {{/* Read-only Pod-local endpoint; implementation remains in the backend-owned source CM. */}}
 {{- define "cityverse.ranEvidenceContainer" -}}
 {{- $root := index . 0 -}}
@@ -19,7 +24,7 @@ name: {{ $role }}-evidence
 image: {{ $root.Values.images.ranEvidence }}
 imagePullPolicy: IfNotPresent
 workingDir: /opt/cityverse
-command: [python, -m, backend.onprem.api.evidence_endpoint]
+command: [python, -m, backend.onprem.api.network.evidence_endpoint]
 args: [--role, {{ $role }}, --host, "$(POD_IP)", --port, "9083"]
 env:
   - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
@@ -54,16 +59,32 @@ volumeMounts:
 {{- define "cityverse.gnbConfig" -}}
 {{- $root := index . 0 -}}
 {{- $gnb := index . 1 -}}
-{{- $slice := index $root.Values.city.slices $gnb.slice -}}
-{{- dict "gnb" (dict
+{{- $snssais := list -}}
+{{- $perGnb := default (dict) $root.Values.bootstrap.gnbConfigurations -}}
+{{- if hasKey $perGnb $gnb.id -}}
+{{- index $perGnb $gnb.id | toJson -}}
+{{- else if and $root.Values.bootstrap.gnbConfiguration (eq $gnb.id $root.Values.bootstrap.selectedGnbId) -}}
+{{- $root.Values.bootstrap.gnbConfiguration | toJson -}}
+{{- else -}}
+{{- range $group := (include "cityverse.serviceGroups" $root | fromJson) -}}
+{{- $snssais = append $snssais (dict "sst" (toString $group.sst) "sd" $group.sd) -}}
+{{- end -}}
+{{- $transport := include "cityverse.bootstrapUpf" $root | fromJson -}}
+{{- $config := dict "gnb" (dict
   "amfN2Ip" "172.22.2.10" "ranN2Ip" (printf "172.22.2.%d" (add 30 $gnb.networkIndex))
-  "upfN3Ip" (printf "%s.10" $slice.n3Subnet) "ranN3Ip" (printf "%s.%d" $slice.n3Subnet (int $gnb.n3Host))
+  "upfN3Ip" (printf "%s.10" $transport.n3Subnet) "ranN3Ip" (printf "%s.%d" $transport.n3Subnet (int $gnb.n3Host))
   "ranControlPlaneIp" "0.0.0.0" "ranDataPlaneIp" "0.0.0.0"
   "amfN2Port" 38412 "ranN2Port" 38413 "upfN3Port" 2152 "ranN3Port" 2152
   "ranControlPlanePort" 31413 "ranDataPlanePort" 31414
   "gnbId" (printf "00035%d" (int $gnb.networkIndex)) "gnbName" (printf "cv-fru-%s" (trimPrefix "gnb-" $gnb.workload))
   "plmnId" (dict "mcc" "208" "mnc" "93")
   "tai" (dict "tac" "000001" "broadcastPlmnId" (dict "mcc" "208" "mnc" "93"))
-  "snssai" (dict "sst" (toString $slice.sst) "sd" $slice.sd)
-  "api" (dict "ip" "127.0.0.1" "port" 40104)) "logger" (dict "level" "info") | toJson -}}
+  "snssaiList" $snssais
+  "api" (dict "ip" "127.0.0.1" "port" 40104)) "logger" (dict "level" "info") -}}
+{{- with $root.Values.bootstrap.nativePair -}}
+{{- $_ := set $config.gnb "pduLifecycleMode" .pduLifecycleMode -}}
+{{- $_ := set $config.gnb "pduCompletionTimeoutMilliseconds" .pduCompletionTimeoutMilliseconds -}}
+{{- end -}}
+{{- $config | toJson -}}
+{{- end -}}
 {{- end -}}

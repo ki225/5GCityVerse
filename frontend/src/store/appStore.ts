@@ -14,7 +14,7 @@ import type {
   RuntimeStatus,
   SliceStatus,
 } from '../types'
-import { normalizeNetworkSnapshot, snapshotFromMetrics } from '../services/networkSnapshot'
+import { normalizeNetworkSnapshot } from '../services/observation/networkSnapshot'
 import { clearSessionState, loadSessionState, saveSessionState } from '../services/sessionState'
 
 export type SliceStrategy = 'none' | 'static' | 'ai'
@@ -344,15 +344,10 @@ export const useAppStore = create<AppState>((set) => ({
   updateMetrics: (m) =>
     set((state) => {
       const metrics = normalizeMetrics(m)
-      const networkSnapshot = snapshotFromMetrics(metrics, state.slices)
       return {
         metrics,
         metricsHistory: [...state.metricsHistory.slice(-59), metrics],
         pods: metrics.podComponents ? mergePodComponents(metrics.podComponents, metrics) : syncPodsFromMetrics(state.pods, metrics),
-        previousNetworkSnapshot: state.networkSnapshot,
-        networkSnapshot,
-        snapshotTransitionStartedAt: Date.now(),
-        packetFlows: packetFlowsFromSnapshot(networkSnapshot),
       }
     }),
 
@@ -427,6 +422,9 @@ export const useAppStore = create<AppState>((set) => ({
           slices: DEFAULT_SLICES,
           pods: DEFAULT_PODS,
           packetFlows: [],
+          networkSnapshot: null,
+          previousNetworkSnapshot: null,
+          snapshotTransitionStartedAt: 0,
         }
       }
       const registeredUeCount = status.registeredUeCount ?? status.registeredUes?.length ?? status.metrics?.registeredUeCount ?? 0
@@ -440,7 +438,7 @@ export const useAppStore = create<AppState>((set) => ({
       const slices = normalizeSlices(status?.slices)
       const networkSnapshot = status?.networkSnapshot
         ? normalizeNetworkSnapshot(status.networkSnapshot, metrics, slices)
-        : snapshotFromMetrics(metrics, slices)
+        : null
       const podComponents = status?.podComponents || metrics.podComponents
       return {
         free5gcStatus: {

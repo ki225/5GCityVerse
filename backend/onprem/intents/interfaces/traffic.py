@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, AsyncContextManager, Protocol
 
-from backend.onprem.scenarios.intent_traffic import ServiceIntentTrafficLease
+from backend.onprem.domain.scenarios.readiness import ServiceIntentTrafficLease
 
 
 class ScenarioTrafficPort(Protocol):

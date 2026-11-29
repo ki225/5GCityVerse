@@ -1,0 +1,168 @@
+{
+  "schemaVersion": "cityverse.example-ue-positions/v1",
+  "note": "Scenario participant positions (ScenarioUe shape). The city schema has no per-UE position; positions are scenario input. Bootstrap registration uses the same position copied into the identity profile as bootstrapPosition (accessMode nearest-deployed-gnb).",
+  "participants": [
+    {
+      "ueId": "ue-001",
+      "position": {
+        "x": 18300,
+        "y": 12000
+      }
+    },
+    {
+      "ueId": "ue-002",
+      "position": {
+        "x": 12300,
+        "y": 18000
+      }
+    },
+    {
+      "ueId": "ue-003",
+      "position": {
+        "x": 6300,
+        "y": 12000
+      }
+    },
+    {
+      "ueId": "ue-004",
+      "position": {
+        "x": 12300,
+        "y": 6000
+      }
+    },
+    {
+      "ueId": "ue-005",
+      "position": {
+        "x": 18155,
+        "y": 12476
+      }
+    },
+    {
+      "ueId": "ue-006",
+      "position": {
+        "x": 12155,
+        "y": 18476
+      }
+    },
+    {
+      "ueId": "ue-007",
+      "position": {
+        "x": 6155,
+        "y": 12476
+      }
+    },
+    {
+      "ueId": "ue-008",
+      "position": {
+        "x": 12155,
+        "y": 6476
+      }
+    },
+    {
+      "ueId": "ue-009",
+      "position": {
+        "x": 17434,
+        "y": 12411
+      }
+    },
+    {
+      "ueId": "ue-010",
+      "position": {
+        "x": 11434,
+        "y": 18411
+      }
+    },
+    {
+      "ueId": "ue-011",
+      "position": {
+        "x": 5434,
+        "y": 12411
+      }
+    },
+    {
+      "ueId": "ue-012",
+      "position": {
+        "x": 11434,
+        "y": 6411
+      }
+    },
+    {
+      "ueId": "ue-013",
+      "position": {
+        "x": 17757,
+        "y": 11824
+      }
+    },
+    {
+      "ueId": "ue-014",
+      "position": {
+        "x": 11757,
+        "y": 17824
+      }
+    },
+    {
+      "ueId": "ue-015",
+      "position": {
+        "x": 5757,
+        "y": 11824
+      }
+    },
+    {
+      "ueId": "ue-016",
+      "position": {
+        "x": 11757,
+        "y": 5824
+      }
+    },
+    {
+      "ueId": "ue-017",
+      "position": {
+        "x": 18155,
+        "y": 11524
+      }
+    },
+    {
+      "ueId": "ue-018",
+      "position": {
+        "x": 12155,
+        "y": 17524
+      }
+    },
+    {
+      "ueId": "ue-019",
+      "position": {
+        "x": 6155,
+        "y": 11524
+      }
+    },
+    {
+      "ueId": "ue-020",
+      "position": {
+        "x": 12155,
+        "y": 5524
+      }
+    }
+  ],
+  "expectedNearestGnb": {
+    "ue-001": "gnb-1",
+    "ue-002": "gnb-2",
+    "ue-003": "gnb-3",
+    "ue-004": "gnb-4",
+    "ue-005": "gnb-1",
+    "ue-006": "gnb-2",
+    "ue-007": "gnb-3",
+    "ue-008": "gnb-4",
+    "ue-009": "gnb-1",
+    "ue-010": "gnb-2",
+    "ue-011": "gnb-3",
+    "ue-012": "gnb-4",
+    "ue-013": "gnb-1",
+    "ue-014": "gnb-2",
+    "ue-015": "gnb-3",
+    "ue-016": "gnb-4",
+    "ue-017": "gnb-1",
+    "ue-018": "gnb-2",
+    "ue-019": "gnb-3",
+    "ue-020": "gnb-4"
+  }
+}

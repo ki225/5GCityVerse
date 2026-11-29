@@ -1,0 +1,9 @@
+**
+!source/
+!source/**
+!modules-cache/
+!modules-cache/**
+source/.git
+!source-receipt.json
+!Dockerfile
+!Dockerfile.dockerignore

@@ -1,7 +1,7 @@
-import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
-import { getIntentCapabilities, getServiceIntent, IntentRequestError, submitServiceIntent,
-  type IntentCapabilities, type IntentCityTraffic, type IntentSubmission, type ServiceIntentView } from '../../services/intents'
-import { ACTIVE_CITY_INTENT, PENDING_CITY_INTENT, parseIntentSubmission, parsePendingCityIntent, validateCityIntent, type PendingCityIntent } from '../../services/cityIntent'
+import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react'
+import { getIntentCapabilities, getServiceIntent,
+  type IntentCapabilities, type IntentSubmission, type ServiceIntentView } from '../../services/intent/intents'
+import { ACTIVE_CITY_INTENT, PENDING_CITY_INTENT, parseIntentSubmission } from '../../services/intent/cityIntent'
 
 function useFormalIntentState() {
   const [caps, setCaps] = useState<IntentCapabilities | null>(null)
@@ -12,21 +12,19 @@ function useFormalIntentState() {
   const [active, setActive] = useState<ServiceIntentView | null>(null)
   const [activeObservedAt, setActiveObservedAt] = useState(0)
   const [error, setError] = useState('')
-  const [pending, setPending] = useState(false)
+  const pending = false
   const [uncertain, setUncertain] = useState(false)
+  const [editDemandRevision, setEditDemandRevision] = useState(0)
   const [workspace, setWorkspace] = useState<{ intentId: string; serial: number } | null>(null)
-  const busy = useRef(false), mounted = useRef(false), frozen = useRef<PendingCityIntent | null>(null)
   useEffect(() => {
-    mounted.current = true
-    sessionStorage.removeItem('cityverse:formal-intent:pending:v1')
-    sessionStorage.removeItem('cityverse:formal-intent:active:v1')
     try {
-      const raw = sessionStorage.getItem(PENDING_CITY_INTENT)
-      if (raw) { frozen.current = parsePendingCityIntent(raw); setUncertain(true) }
+      // Preserve old pending evidence, but never retry an obsolete mutation contract.
+      if (sessionStorage.getItem(PENDING_CITY_INTENT) || sessionStorage.getItem('cityverse:formal-intent:pending:v1')) {
+        setUncertain(true); setError('legacy_intent_requires_review')
+      }
       const accepted = sessionStorage.getItem(ACTIVE_CITY_INTENT)
       if (accepted) setSubmission(parseIntentSubmission(JSON.parse(accepted)))
     } catch { setError('saved_intent_requires_review'); setUncertain(true) }
-    return () => { mounted.current = false }
   }, [])
   useEffect(() => {
     const abort = new AbortController(); setCaps(null); setCapError(''); setCapLoading(true)
@@ -52,37 +50,10 @@ function useFormalIntentState() {
     }
     void poll(); return () => { abort.abort(); clearTimeout(timer) }
   }, [submission, capRevision])
-  const dispatch = async (record: PendingCityIntent) => {
-    if (busy.current) return
-    busy.current = true; setPending(true); setError('')
-    const abort = new AbortController(), timeout = setTimeout(() => abort.abort(), 30000)
-    try {
-      const result = { ...parseIntentSubmission(await submitServiceIntent(record.payload.text, record.payload.city_traffic, record.key, abort.signal)), traffic_request_id: record.payload.city_traffic.requestId }
-      // Persist the accepted identity before removing the exact retry journal.
-      sessionStorage.setItem(ACTIVE_CITY_INTENT, JSON.stringify(result))
-      sessionStorage.removeItem(PENDING_CITY_INTENT)
-      frozen.current = null
-      if (mounted.current) { setSubmission(result); setActive(null); setUncertain(false) }
-    } catch (cause) {
-      if (cause instanceof IntentRequestError && cause.definitive) {
-        sessionStorage.removeItem(PENDING_CITY_INTENT); frozen.current = null
-        if (mounted.current) { setUncertain(false); setError(cause.code) }
-      } else if (mounted.current) { setUncertain(true); setError('intent_submission_outcome_unknown') }
-    } finally { clearTimeout(timeout); busy.current = false; if (mounted.current) setPending(false) }
-  }
   const openWorkspace = useCallback((intentId = '') => setWorkspace(current => ({ intentId, serial: (current?.serial ?? 0) + 1 })), [])
-  return { caps, capError, capLoading, active, activeObservedAt, submission, pending, uncertain, error, workspace, openWorkspace,
+  return { editDemandRevision, editDemand: () => setEditDemandRevision(value => value + 1), caps, capError, capLoading, active, activeObservedAt, submission, pending, uncertain, error, workspace, openWorkspace,
     refresh: () => { setCaps(null); setCapError(''); setCapLoading(true); setCapRevision(value => value + 1) },
-    submit: async (text: string, traffic: IntentCityTraffic) => {
-      if (busy.current || uncertain) return
-      const record = { key: `city-intent:${traffic.requestId}`, payload: { text: text.trim(), city_traffic: structuredClone(traffic) } }
-      try {
-        validateCityIntent(record.payload)
-        sessionStorage.setItem(PENDING_CITY_INTENT, JSON.stringify(record))
-      } catch { setError('city_intent_cannot_be_saved'); return }
-      frozen.current = record; await dispatch(record)
-    },
-    retry: async () => { if (frozen.current && !busy.current) await dispatch(frozen.current) },
+
   }
 }
 type FormalIntentState = ReturnType<typeof useFormalIntentState>

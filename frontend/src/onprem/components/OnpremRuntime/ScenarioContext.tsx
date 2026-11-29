@@ -1,8 +1,8 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
 import { scenarioErrorText, acceptScenarioSnapshot, freshTimestamp, getScenarioRound, selectedActiveScenario, type ScenarioSnapshot, type ScenarioGroup } from '../../services/onpremScenarios';
 import { scenarioPollInterval, startScenarioPolling } from '../../services/scenarioPolling';
-import type { AgentRole, ObservationState } from '../../services/roundObservability';
-import { useRoundObservability } from './useRoundObservability';
+import type { AgentRole, ObservationState } from '../../services/evidence/roundObservability';
+import { useRoundObservability } from './results/useRoundObservability';
 /** Read-only telemetry. All service mutations are owned by the formal intent API. */
 export type ScenarioAdapter = {
     snapshot: ScenarioSnapshot | null;

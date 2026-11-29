@@ -6,21 +6,16 @@ Without them every native port answers a generic ``not_configured``. This module
 sets the fixed switches and checks each operator-supplied value up front, naming
 the exact missing item and how to produce it.
 
-Sources of each requirement (current code, not the retired launcher):
-- switches: orchestration/bootstrap.py scenario_runtime_enabled,
-  configured_round_coordinator, configured_driver; policy/pcf_http.py
-- commission/deployment/observation files: orchestration/bootstrap_contract.py
-  configured_commission / configured_deployment_sources / configured_observation_sources
-- KUBECONFIG: orchestration/bootstrap.py configured_round_coordinator
-- city inputs: infrastructure/onprem/city_compiler/authority.py from_environment
-- host admission policy and journals: storage/core/host_admission.py host_admission_gate,
-  operations/deployment/native_runtime.py stage_source_configuration
-- intent configuration: intents/configuration.py, orchestration/intent_setup.py
-  (_policy, _managed_policy, configured_resource_providers)
-- city infrastructure policy: orchestration/city_infrastructure.py
-- policy journal inventory: orchestration/bootstrap.py runtime_policy_clear,
-  policy/safety.py policy_inventory_clear
-- OpenAI model: backend/onprem/model_client.py ALLOWED_MODEL
+Configuration owners (paths relative to backend/onprem):
+- runtime switches and drivers: orchestration/composition/census_controllers.py
+- commission, deployment and observation sources: runtime/sources/bootstrap_configuration.py
+- host admission and source staging: storage/core/host_admission.py and
+  operations/deployment/source_staging.py
+- intent settings and resource providers: intents/interfaces/configuration.py
+  and orchestration/composition/resource_providers.py
+- infrastructure policy: orchestration/city_bootstrap/city_infrastructure.py
+- policy journal checks: runtime/policy/safety.py
+- OpenAI model: agents/model/model_client.py
 
 Values are never printed; only variable names, paths' problems and fixes.
 """
@@ -51,8 +46,8 @@ STAGED_NOTE = ("[note 1] python -m backend.onprem.operations.deployment.native_r
                f"`python {EXAMPLE}/generate.py materialize --context <ctx> --output <dir>`")
 
 # Keys that native_runtime --stage-sources writes into environment.json.
-STAGED_KEYS = ("CITYVERSE_T01_BOOTSTRAP_COMMISSION_FILE", "CITYVERSE_T01_DEPLOYMENT_SOURCES_FILE",
-               "CITYVERSE_T01_OBSERVATION_SOURCES_FILE", "CITYVERSE_CITY_INPUTS_FILE",
+STAGED_KEYS = ("CITYVERSE_BOOTSTRAP_COMMISSION_FILE", "CITYVERSE_DEPLOYMENT_SOURCES_FILE",
+               "CITYVERSE_OBSERVATION_SOURCES_FILE", "CITYVERSE_CITY_INPUTS_FILE",
                "CITYVERSE_HOST_ADMISSION_POLICY_FILE", "CITYVERSE_ONPREM_UE_STATE_FILE",
                "CITYVERSE_LOCAL_STATE_FILE", "KUBECONFIG")
 
@@ -138,8 +133,8 @@ def _intent_configuration(value):
             "verificationTimeoutSeconds", "receiptValiditySeconds", "measurementProtocol", "allowedActions"}
     if not isinstance(iteration, dict) or set(iteration) != keys:
         missing.append("scenario_ai_iteration (exactly: " + ", ".join(sorted(keys)) + ")")
-    elif not set(iteration["allowedActions"] or ()) <= {"resize_nf", "update_qos", "scale_nf", "reattach_ue"}:
-        missing.append("scenario_ai_iteration.allowedActions must be a subset of resize_nf, update_qos, scale_nf, reattach_ue")
+    elif not set(iteration["allowedActions"] or ()) <= {"resize_nf", "update_qos", "scale_nf", "reattach_ue", "deploy_gnb", "add_upf", "assign_sessions"}:
+        missing.append("scenario_ai_iteration.allowedActions must be a subset of resize_nf, update_qos, scale_nf, reattach_ue, deploy_gnb, add_upf, assign_sessions")
     return "missing " + "; ".join(missing) if missing else None
 
 
@@ -168,9 +163,9 @@ def _openai_model(value):
 REQUIRED = (
     ("KUBECONFIG", _absolute_file,
      "export KUBECONFIG=<absolute kubeconfig shared with the native driver>, e.g. /etc/kubernetes/admin.conf"),
-    ("CITYVERSE_T01_BOOTSTRAP_COMMISSION_FILE", _schema("schemaVersion", "cityverse.bootstrap-commission/v1"), STAGED),
-    ("CITYVERSE_T01_DEPLOYMENT_SOURCES_FILE", _schema("schemaVersion", "cityverse.deployment-sources/v2"), STAGED),
-    ("CITYVERSE_T01_OBSERVATION_SOURCES_FILE", _schema("schemaVersion", "cityverse.observation-sources/v2"), STAGED),
+    ("CITYVERSE_BOOTSTRAP_COMMISSION_FILE", _schema("schemaVersion", "cityverse.bootstrap-commission/v1"), STAGED),
+    ("CITYVERSE_DEPLOYMENT_SOURCES_FILE", _schema("schemaVersion", "cityverse.deployment-sources/v2"), STAGED),
+    ("CITYVERSE_OBSERVATION_SOURCES_FILE", _schema("schemaVersion", "cityverse.observation-sources/v2"), STAGED),
     ("CITYVERSE_CITY_INPUTS_FILE", _schema("schemaVersion", "cityverse.city-inputs/v1"),
      f"`python {EXAMPLE}/generate.py materialize --context <ctx> --output <dir>` writes <dir>/city-inputs.json"),
     ("CITYVERSE_HOST_ADMISSION_POLICY_FILE", _absolute_file, STAGED),
@@ -219,13 +214,13 @@ def build_native_environment(env, staged=None):
 def deep_problems(environment):
     """Load the commission with the real backend loader; report its exact refusal."""
     try:
-        from backend.onprem.orchestration.bootstrap_contract import load_commission
+        from backend.onprem.runtime.sources.bootstrap_configuration import load_commission
     except ImportError as error:
-        return [f"backend import failed ({error.name}); install backend/onprem/requirements.txt"]
+        return [f"backend import failed ({error.name}); install backend/onprem/operations/deployment/requirements.txt"]
     try:
-        commission = load_commission(environment["CITYVERSE_T01_BOOTSTRAP_COMMISSION_FILE"])
+        commission = load_commission(environment["CITYVERSE_BOOTSTRAP_COMMISSION_FILE"])
     except (ValueError, TypeError, KeyError, OSError) as error:
-        return [f"CITYVERSE_T01_BOOTSTRAP_COMMISSION_FILE: commission rejected: {error}"]
+        return [f"CITYVERSE_BOOTSTRAP_COMMISSION_FILE: commission rejected: {error}"]
     problems = []
     identity = commission.city.profile(commission.city.definition.ues.identity_profile_ref, "identity")
     if commission.count and identity.resident_pod is None:

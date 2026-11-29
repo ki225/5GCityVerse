@@ -1,0 +1,717 @@
+--- a/ue/managed_state.go
++++ b/ue/managed_state.go
+@@ -6,11 +6,42 @@
+ 	"fmt"
+ 	"github.com/free-ran-ue/free-ran-ue/v2/model"
+ 	"regexp"
++	"sort"
+ 	"sync"
+ 	"time"
+ )
+ 
+ const ManagedCapability = "cityverse.free-ran-ue.registration-only/v1"
++const ManagedNSSAIServiceCapability = "cityverse.ue-nssai-authorization/v1"
++
++type ManagedSNSSAI struct {
++	SST int32  `json:"sst"`
++	SD  string `json:"sd"`
++}
++
++func RequestedManagedNSSAI(services []model.ManagedService) ([]ManagedSNSSAI, error) {
++	seen := map[ManagedSNSSAI]bool{}
++	for _, service := range services {
++		if service.SST < 0 || service.SST > 255 || !regexp.MustCompile(`^[0-9a-f]{6}$`).MatchString(service.SD) {
++			return nil, fmt.Errorf("invalid requested S-NSSAI")
++		}
++		seen[ManagedSNSSAI{service.SST, service.SD}] = true
++	}
++	if len(seen) == 0 || len(seen) > 8 {
++		return nil, fmt.Errorf("explicit supported requested NSSAI count required")
++	}
++	result := make([]ManagedSNSSAI, 0, len(seen))
++	for value := range seen {
++		result = append(result, value)
++	}
++	sort.Slice(result, func(i, j int) bool {
++		if result[i].SST != result[j].SST {
++			return result[i].SST < result[j].SST
++		}
++		return result[i].SD < result[j].SD
++	})
++	return result, nil
++}
+ 
+ func ValidateManagedServices(supi string, services []model.ManagedService) error {
+ 	_, err := newManagedState(supi, services)
+@@ -29,23 +60,26 @@
+ }
+ 
+ type ManagedSnapshot struct {
+-	SchemaVersion       string                 `json:"schemaVersion"`
+-	Capability          string                 `json:"capability"`
+-	SUPI                string                 `json:"supi"`
+-	Incarnation         string                 `json:"incarnation"`
+-	Revision            uint64                 `json:"revision"`
+-	RegistrationState   string                 `json:"registrationState"`
+-	SessionState        string                 `json:"sessionState"`
+-	OperationID         string                 `json:"operationId"`
+-	LastProtocolEventAt string                 `json:"lastProtocolEventAt"`
+-	Reason              string                 `json:"reason"`
+-	DNN                 string                 `json:"dnn"`
+-	SST                 int32                  `json:"sst"`
+-	SD                  string                 `json:"sd"`
+-	UEIP                string                 `json:"ueIp"`
+-	MaximumSessions     int                    `json:"maximumSessions"`
+-	NextPDUSessionID    int                    `json:"nextPduSessionId"`
+-	AuthorizedServices  []model.ManagedService `json:"authorizedServices"`
++	SchemaVersion              string                 `json:"schemaVersion"`
++	Capability                 string                 `json:"capability"`
++	SUPI                       string                 `json:"supi"`
++	Incarnation                string                 `json:"incarnation"`
++	Revision                   uint64                 `json:"revision"`
++	RegistrationState          string                 `json:"registrationState"`
++	SessionState               string                 `json:"sessionState"`
++	OperationID                string                 `json:"operationId"`
++	LastProtocolEventAt        string                 `json:"lastProtocolEventAt"`
++	Reason                     string                 `json:"reason"`
++	DNN                        string                 `json:"dnn"`
++	SST                        int32                  `json:"sst"`
++	SD                         string                 `json:"sd"`
++	UEIP                       string                 `json:"ueIp"`
++	MaximumSessions            int                    `json:"maximumSessions"`
++	NextPDUSessionID           int                    `json:"nextPduSessionId"`
++	AuthorizedServices         []model.ManagedService `json:"authorizedServices"`
++	RequestedNSSAI             []ManagedSNSSAI        `json:"requestedNssai"`
++	AllowedNSSAI               []ManagedSNSSAI        `json:"allowedNssai"`
++	SliceAuthorizationVerified bool                   `json:"sliceAuthorizationVerified"`
+ }
+ 
+ // Process-owned state. Losing this process changes its random incarnation;
+@@ -69,6 +103,10 @@
+ 		}
+ 		seen[s] = true
+ 	}
++	requested, err := RequestedManagedNSSAI(services)
++	if err != nil {
++		return nil, err
++	}
+ 	token := make([]byte, 16)
+ 	if _, err := rand.Read(token); err != nil {
+ 		return nil, err
+@@ -76,7 +114,49 @@
+ 	return &ManagedState{snapshot: ManagedSnapshot{SchemaVersion: "cityverse.ue-control/v1",
+ 		Capability: ManagedCapability, SUPI: supi, Incarnation: hex.EncodeToString(token), Revision: 1,
+ 		RegistrationState: "registering", SessionState: "absent", AuthorizedServices: append([]model.ManagedService(nil), services...),
+-		MaximumSessions: 1, NextPDUSessionID: constant.PDU_SESSION_ID}}, nil
++		RequestedNSSAI: requested, AllowedNSSAI: make([]ManagedSNSSAI, 0), MaximumSessions: 1, NextPDUSessionID: constant.PDU_SESSION_ID}}, nil
++}
++
++func (m *ManagedState) beginNssaiRegistration() ([]ManagedSNSSAI, uint64) {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	m.snapshot.RegistrationState = "registering"
++	m.snapshot.AllowedNSSAI = make([]ManagedSNSSAI, 0)
++	m.snapshot.SliceAuthorizationVerified = false
++	m.snapshot.Revision++
++	return append([]ManagedSNSSAI{}, m.snapshot.RequestedNSSAI...), m.snapshot.Revision
++}
++
++func (m *ManagedState) finishNssaiRegistration(revision uint64, allowed []ManagedSNSSAI, registrationError error) error {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	if m.snapshot.Revision != revision || m.snapshot.RegistrationState != "registering" {
++		return fmt.Errorf("stale registration NSSAI result")
++	}
++	m.snapshot.Revision++
++	m.snapshot.LastProtocolEventAt = time.Now().UTC().Format(time.RFC3339Nano)
++	if registrationError == nil {
++		if len(allowed) != len(m.snapshot.RequestedNSSAI) {
++			registrationError = fmt.Errorf("allowed NSSAI mismatch")
++		} else {
++			for i, value := range allowed {
++				if value != m.snapshot.RequestedNSSAI[i] {
++					registrationError = fmt.Errorf("allowed NSSAI mismatch")
++					break
++				}
++			}
++		}
++	}
++	if registrationError != nil {
++		m.snapshot.RegistrationState = "unknown"
++		m.snapshot.Reason = "registration-or-slice-authorization-unproven"
++		return registrationError
++	}
++	m.snapshot.AllowedNSSAI = append([]ManagedSNSSAI{}, allowed...)
++	m.snapshot.SliceAuthorizationVerified = true
++	m.snapshot.RegistrationState = "registered"
++	m.snapshot.Reason = ""
++	return nil
+ }
+ 
+ func validOperationTimeout(n int64) bool { return n > 0 && n <= int64((24*time.Hour)/time.Millisecond) }
+@@ -85,6 +165,8 @@
+ func (m *ManagedState) copySnapshot() ManagedSnapshot {
+ 	s := m.snapshot
+ 	s.AuthorizedServices = append([]model.ManagedService(nil), s.AuthorizedServices...)
++	s.RequestedNSSAI = append([]ManagedSNSSAI{}, s.RequestedNSSAI...)
++	s.AllowedNSSAI = append([]ManagedSNSSAI{}, s.AllowedNSSAI...)
+ 	return s
+ }
+ 
+@@ -94,6 +176,8 @@
+ 	if m.snapshot.RegistrationState == "registered" && m.snapshot.SessionState == "absent" && m.health != nil {
+ 		if err := m.health(); err != nil {
+ 			m.snapshot.RegistrationState = "unknown"
++			m.snapshot.AllowedNSSAI = make([]ManagedSNSSAI, 0)
++			m.snapshot.SliceAuthorizationVerified = false
+ 			m.snapshot.Reason = "registration-transport-unavailable"
+ 			m.snapshot.Revision++
+ 		}
+@@ -134,11 +218,15 @@
+ 	if !allowed {
+ 		return reject("service-not-authorized")
+ 	}
+-	if m.snapshot.RegistrationState != "registered" || m.snapshot.SessionState != "absent" {
++	if m.snapshot.RegistrationState != "registered" || m.snapshot.SessionState != "absent" || !m.snapshot.SliceAuthorizationVerified {
+ 		return reject("registration-not-ready-or-session-unknown")
+ 	}
+ 	if m.health != nil {
+ 		if err := m.health(); err != nil {
++			m.snapshot.RegistrationState = "unknown"
++			m.snapshot.AllowedNSSAI = make([]ManagedSNSSAI, 0)
++			m.snapshot.SliceAuthorizationVerified = false
++			m.snapshot.Revision++
+ 			return reject("registration-transport-unavailable")
+ 		}
+ 	}
+--- a/ue/managed_ue.go
++++ b/ue/managed_ue.go
+@@ -34,6 +34,10 @@
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if u.managedRegistration != nil {
++		return nil, fmt.Errorf("existing managed registration cannot be replaced")
++	}
++	u.managedRegistration = state
+ 	if u.ranControlPlaneConn == nil {
+ 		u.ranControlPlaneConn, err = net.DialTimeout("tcp", net.JoinHostPort(u.ranControlPlaneIp, fmt.Sprint(u.ranControlPlanePort)), timeout)
+ 		if err != nil {
+@@ -54,9 +58,6 @@
+ 	}
+ 	ctx, cancel := context.WithCancel(context.Background())
+ 	managed := &ManagedUE{ManagedState: state, ue: u, cancel: cancel}
+-	state.snapshot.RegistrationState = "registered"
+-	state.snapshot.LastProtocolEventAt = time.Now().UTC().Format(time.RFC3339Nano)
+-	state.snapshot.Revision++
+ 	state.health = func() error { return idleTCPHealth(u.ranControlPlaneConn) }
+ 	state.activate = func(request ActivationRequest) (string, error) {
+ 		timeout := time.Duration(request.TimeoutMilliseconds) * time.Millisecond
+@@ -134,6 +135,8 @@
+ 		m.workers.Wait()
+ 		m.mu.Lock()
+ 		m.snapshot.RegistrationState = "stopping"
++		m.snapshot.AllowedNSSAI = make([]ManagedSNSSAI, 0)
++		m.snapshot.SliceAuthorizationVerified = false
+ 		m.snapshot.Revision++
+ 		m.mu.Unlock()
+ 		u := m.ue
+--- a/ue/ue.go
++++ b/ue/ue.go
+@@ -71,9 +71,10 @@
+ }
+ 
+ type Ue struct {
+-	ranControlPlaneIp string
+-	ranDataPlaneIp    string
+-	localDataPlaneIp  string
++	managedRegistration *ManagedState
++	ranControlPlaneIp   string
++	ranDataPlaneIp      string
++	localDataPlaneIp    string
+ 
+ 	ranControlPlanePort int
+ 	ranDataPlanePort    int
+@@ -330,8 +331,19 @@
+ 	return nil
+ }
+ 
+-func (u *Ue) processUeRegistration() error {
++func (u *Ue) processUeRegistration() (registrationError error) {
+ 	u.RanLog.Infoln("Processing UE Registration")
++	var requestedNSSAI *nasType.RequestedNSSAI
++	var allowed []ManagedSNSSAI
++	if u.managedRegistration != nil {
++		state := u.managedRegistration
++		requested, revision := state.beginNssaiRegistration()
++		defer func() { registrationError = state.finishNssaiRegistration(revision, allowed, registrationError) }()
++		requestedNSSAI, registrationError = encodeManagedRequestedNSSAI(requested)
++		if registrationError != nil {
++			return registrationError
++		}
++	}
+ 
+ 	mobileIdentity5GS := buildUeMobileIdentity5GS(u.supi)
+ 	u.NasLog.Tracef("Mobile identity 5GS: %+v", mobileIdentity5GS)
+@@ -340,7 +352,7 @@
+ 	u.NasLog.Tracef("UE security capability: %+v", ueSecurityCapability)
+ 
+ 	// send ue registration request
+-	registrationRequest, err := getUeRegistrationRequest(nasMessage.RegistrationType5GSInitialRegistration, &mobileIdentity5GS, nil, &ueSecurityCapability, nil, nil, nil)
++	registrationRequest, err := getUeRegistrationRequest(nasMessage.RegistrationType5GSInitialRegistration, &mobileIdentity5GS, requestedNSSAI, &ueSecurityCapability, nil, nil, nil)
+ 	if err != nil {
+ 		return fmt.Errorf("error get ue registration request: %+v", err)
+ 	}
+@@ -442,7 +454,7 @@
+ 	copy(u.kNasInt[:], kint[16:32])
+ 
+ 	// send nas security mode complete message
+-	registrationRequestWith5Gmm, err := getUeRegistrationRequest(nasMessage.RegistrationType5GSInitialRegistration, &mobileIdentity5GS, nil, &ueSecurityCapability, u.get5GmmCapability(), nil, nil)
++	registrationRequestWith5Gmm, err := getUeRegistrationRequest(nasMessage.RegistrationType5GSInitialRegistration, &mobileIdentity5GS, requestedNSSAI, &ueSecurityCapability, u.get5GmmCapability(), nil, nil)
+ 	if err != nil {
+ 		return fmt.Errorf("error get ue registration request with 5GMM: %+v", err)
+ 	}
+@@ -484,6 +496,15 @@
+ 	}
+ 	u.NasLog.Tracef("NAS registration accept: %+v", nasPdu)
+ 	u.NasLog.Debugln("Receive NAS Registration Accept from RAN")
++	if u.managedRegistration != nil {
++		if nasPdu.RegistrationAccept.RejectedNSSAI != nil {
++			return fmt.Errorf("registration rejected NSSAI")
++		}
++		allowed, err = decodeManagedAllowedNSSAI(nasPdu.RegistrationAccept.AllowedNSSAI, u.managedRegistration.Snapshot().RequestedNSSAI)
++		if err != nil {
++			return err
++		}
++	}
+ 
+ 	// send nas registration complete message to RAN
+ 	nasRegistrationCompleteMessage, err := getNasRegistrationCompleteMessage(nil)
+--- a/ue/nas.go
++++ b/ue/nas.go
+@@ -6,6 +6,7 @@
+ 	"errors"
+ 	"fmt"
+ 	"reflect"
++	"sort"
+ 
+ 	"github.com/free-ran-ue/util"
+ 	"github.com/free5gc/nas"
+@@ -15,6 +16,63 @@
+ 	"github.com/free5gc/nas/security"
+ 	"github.com/free5gc/openapi/models"
+ )
++
++// The commissioned profile is non-roaming and always has an explicit SST+SD.
++// Other wire forms are unsupported, never silently reduced to the first slice.
++func encodeManagedRequestedNSSAI(values []ManagedSNSSAI) (*nasType.RequestedNSSAI, error) {
++	if len(values) == 0 || len(values) > 8 {
++		return nil, fmt.Errorf("invalid requested NSSAI count")
++	}
++	buffer := make([]byte, 0, len(values)*5)
++	seen := map[ManagedSNSSAI]bool{}
++	for _, value := range values {
++		sd, err := hex.DecodeString(value.SD)
++		if err != nil || len(sd) != 3 || value.SST < 0 || value.SST > 255 || seen[value] {
++			return nil, fmt.Errorf("invalid requested S-NSSAI")
++		}
++		seen[value] = true
++		buffer = append(buffer, 4, byte(value.SST))
++		buffer = append(buffer, sd...)
++	}
++	ie := nasType.NewRequestedNSSAI(nasMessage.RegistrationRequestRequestedNSSAIType)
++	ie.SetLen(uint8(len(buffer)))
++	ie.SetSNSSAIValue(buffer)
++	return ie, nil
++}
++
++func decodeManagedAllowedNSSAI(value *nasType.AllowedNSSAI, requested []ManagedSNSSAI) ([]ManagedSNSSAI, error) {
++	if value == nil || len(value.Buffer) == 0 || int(value.Len) != len(value.Buffer) {
++		return nil, fmt.Errorf("missing or malformed allowed NSSAI")
++	}
++	seen := map[ManagedSNSSAI]bool{}
++	allowed := make([]ManagedSNSSAI, 0)
++	for offset := 0; offset < len(value.Buffer); offset += 5 {
++		if value.Buffer[offset] != 4 || offset+5 > len(value.Buffer) {
++			return nil, fmt.Errorf("unsupported or truncated allowed S-NSSAI")
++		}
++		item := ManagedSNSSAI{int32(value.Buffer[offset+1]), hex.EncodeToString(value.Buffer[offset+2 : offset+5])}
++		if seen[item] {
++			return nil, fmt.Errorf("duplicate allowed S-NSSAI")
++		}
++		seen[item] = true
++		allowed = append(allowed, item)
++	}
++	sort.Slice(allowed, func(i, j int) bool {
++		if allowed[i].SST != allowed[j].SST {
++			return allowed[i].SST < allowed[j].SST
++		}
++		return allowed[i].SD < allowed[j].SD
++	})
++	if len(allowed) != len(requested) {
++		return nil, fmt.Errorf("allowed NSSAI does not cover commissioned requested set")
++	}
++	for i, item := range requested {
++		if allowed[i] != item {
++			return nil, fmt.Errorf("allowed NSSAI differs from commissioned requested set")
++		}
++	}
++	return allowed, nil
++}
+ 
+ func nasDecode(ue *Ue, securityHeaderType uint8, payload []byte) (*nas.Message, error) {
+ 	if payload == nil {
+--- a/ue/managed_test.go
++++ b/ue/managed_test.go
+@@ -13,6 +13,7 @@
+ 	"net"
+ 	"os"
+ 	"path/filepath"
++	"reflect"
+ 	"sync"
+ 	"testing"
+ 	"time"
+@@ -25,7 +26,17 @@
+ // Downlink messages use the upstream test-supported plain NAS encoding. This
+ // is protocol/lifecycle testing, not end-to-end integrity/security acceptance.
+ func registeredWithNASPeer(t *testing.T) (*ManagedUE, net.Conn) {
++	return registeredWithNSSAINASPeer(t, []byte{0x15, 10, 4, 1, 1, 2, 3, 4, 2, 0, 0, 2}, false)
++}
++
++func registeredWithNSSAINASPeer(t *testing.T, acceptExtra []byte, wantFailure bool, selected ...[]model.ManagedService) (*ManagedUE, net.Conn) {
+ 	t.Helper()
++	services := allowedServices
++	if len(selected) > 0 {
++		services = selected[0]
++	}
++	requested, _ := RequestedManagedNSSAI(services)
++	wantRequested, _ := encodeManagedRequestedNSSAI(requested)
+ 	raw, err := os.ReadFile("../config/ue.yaml")
+ 	if err != nil {
+ 		t.Fatal(err)
+@@ -44,9 +55,48 @@
+ 	u.ranControlPlaneConn = client
+ 	peerErrors := make(chan error, 1)
+ 	go func() {
+-		read := func() error { b := make([]byte, 2048); _, e := peer.Read(b); return e }
++		reads := 0
++		read := func() error {
++			b := make([]byte, 2048)
++			n, e := peer.Read(b)
++			reads++
++			if e != nil || reads != 2 {
++				return e
++			}
++			if n < 8 {
++				return fmt.Errorf("missing protected security mode complete")
++			}
++			payload := b[7:n]
++			msg := nas.NewMessage()
++			if e = msg.PlainNasDecode(&payload); e != nil {
++				return e
++			}
++			if msg.SecurityModeComplete == nil || msg.SecurityModeComplete.NASMessageContainer == nil {
++				return fmt.Errorf("missing enclosed registration")
++			}
++			payload = msg.SecurityModeComplete.NASMessageContainer.Buffer
++			msg = nas.NewMessage()
++			if e = msg.PlainNasDecode(&payload); e != nil {
++				return e
++			}
++			if msg.RegistrationRequest == nil || msg.RegistrationRequest.RequestedNSSAI == nil || !reflect.DeepEqual(msg.RegistrationRequest.RequestedNSSAI.Buffer, wantRequested.Buffer) {
++				return fmt.Errorf("security mode enclosed requested NSSAI differs")
++			}
++			return nil
++		}
+ 		write := func(b []byte) error { _, e := peer.Write(b); return e }
+-		if err := read(); err != nil {
++		initial := make([]byte, 2048)
++		n, err := peer.Read(initial)
++		if err == nil {
++			payload := initial[:n]
++			message := nas.NewMessage()
++			err = message.PlainNasDecode(&payload)
++			if err == nil && (message.RegistrationRequest == nil || message.RegistrationRequest.RequestedNSSAI == nil ||
++				!reflect.DeepEqual(message.RegistrationRequest.RequestedNSSAI.Buffer, wantRequested.Buffer)) {
++				err = fmt.Errorf("initial NAS did not request every authorized slice")
++			}
++		}
++		if err != nil {
+ 			peerErrors <- err
+ 			return
+ 		}
+@@ -82,7 +132,7 @@
+ 			peerErrors <- err
+ 			return
+ 		}
+-		if err = write([]byte{0x7e, 0, 0x42, 1, 1}); err != nil {
++		if err = write(append([]byte{0x7e, 0, 0x42, 1, 1}, acceptExtra...)); err != nil {
+ 			peerErrors <- err
+ 			return
+ 		}
+@@ -92,7 +142,13 @@
+ 		}
+ 		peerErrors <- write([]byte{0x7e, 0, 0x54})
+ 	}()
+-	managed, err := u.RegisterOnly(2*time.Second, allowedServices)
++	managed, err := u.RegisterOnly(2*time.Second, services)
++	if wantFailure {
++		if err == nil {
++			t.Fatal("unproven NSSAI became registered")
++		}
++		return &ManagedUE{ManagedState: u.managedRegistration, ue: u}, peer
++	}
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+@@ -192,6 +248,8 @@
+ func TestManagedCASConcurrentDuplicatesAndForeignRequests(t *testing.T) {
+ 	state, _ := newManagedState("imsi-208930000000001", allowedServices)
+ 	state.snapshot.RegistrationState = "registered"
++	state.snapshot.SliceAuthorizationVerified = true
++	state.snapshot.AllowedNSSAI = append([]ManagedSNSSAI{}, state.snapshot.RequestedNSSAI...)
+ 	entered, release := make(chan struct{}), make(chan struct{})
+ 	calls := 0
+ 	state.activate = func(r ActivationRequest) (string, error) { calls++; close(entered); <-release; return "10.0.0.1", nil }
+@@ -225,6 +283,8 @@
+ func TestManagedSocketStrictContractAndOwnership(t *testing.T) {
+ 	state, _ := newManagedState("imsi-208930000000001", allowedServices)
+ 	state.snapshot.RegistrationState = "registered"
++	state.snapshot.SliceAuthorizationVerified = true
++	state.snapshot.AllowedNSSAI = append([]ManagedSNSSAI{}, state.snapshot.RequestedNSSAI...)
+ 	state.activate = func(ActivationRequest) (string, error) { return "10.0.0.1", nil }
+ 	path := filepath.Join(t.TempDir(), "ue.sock")
+ 	if err := os.Chmod(filepath.Dir(path), 0700); err != nil {
+@@ -279,6 +339,8 @@
+ func TestManagedSnapshotCannotChangeAuthorization(t *testing.T) {
+ 	state, _ := newManagedState("imsi-208930000000001", allowedServices)
+ 	state.snapshot.RegistrationState = "registered"
++	state.snapshot.SliceAuthorizationVerified = true
++	state.snapshot.AllowedNSSAI = append([]ManagedSNSSAI{}, state.snapshot.RequestedNSSAI...)
+ 	state.Snapshot().AuthorizedServices[0].DNN = "foreign"
+ 	r := requestFor(state.Snapshot())
+ 	r.DNN, r.SST, r.SD = "foreign", 1, "010203"
+--- /dev/null
++++ b/ue/nssai_authorization_test.go
+@@ -0,0 +1,172 @@
++package ue
++
++import (
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	"github.com/free-ran-ue/free-ran-ue/v2/model"
++	"github.com/free5gc/nas"
++	"github.com/free5gc/nas/nasMessage"
++	"github.com/free5gc/nas/nasType"
++	"os"
++	"path/filepath"
++	"reflect"
++	"testing"
++	"time"
++)
++
++func TestNSSAIAllFourServicesRegisterWithoutAutomaticPDU(t *testing.T) {
++	services := []model.ManagedService{{DNN: "internet", SST: 1, SD: "000001"}, {DNN: "internet", SST: 2, SD: "000002"}, {DNN: "internet", SST: 3, SD: "000004"}, {DNN: "internet", SST: 4, SD: "000005"}}
++	requested, _ := RequestedManagedNSSAI(services)
++	ie, _ := encodeManagedRequestedNSSAI(requested)
++	managed, peer := registeredWithNSSAINASPeer(t, append([]byte{0x15, ie.Len}, ie.Buffer...), false, services)
++	s := managed.Snapshot()
++	if len(s.RequestedNSSAI) != 4 || !reflect.DeepEqual(s.RequestedNSSAI, s.AllowedNSSAI) || !s.SliceAuthorizationVerified || s.SessionState != "absent" {
++		t.Fatal(s)
++	}
++	if directory := os.Getenv("CITYVERSE_NSSAI_SAMPLE_DIR"); directory != "" {
++		socket := filepath.Join(t.TempDir(), "ue.sock")
++		if err := os.Chmod(filepath.Dir(socket), 0700); err != nil {
++			t.Fatal(err)
++		}
++		server, listener, err := ServeManaged(socket, managed.ManagedState, time.Second)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer server.Close()
++		defer listener.Close()
++		body, err := ManagedControlRequest(socket, "status", nil, time.Second)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err = os.WriteFile(filepath.Join(directory, "ue-nssai-status.json"), body, 0600); err != nil {
++			t.Fatal(err)
++		}
++		if err = os.WriteFile(filepath.Join(directory, "nssai-native-status.json"), body, 0600); err != nil {
++			t.Fatal(err)
++		}
++		serviceBytes, err := json.Marshal(services)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err = os.WriteFile(filepath.Join(directory, "nssai-native-services.json"), serviceBytes, 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	peer.SetReadDeadline(time.Now().Add(5 * time.Millisecond))
++	if n, err := peer.Read(make([]byte, 1)); err == nil || n != 0 {
++		t.Fatal("automatic PDU/application bytes")
++	}
++}
++
++func TestNSSAIDedupAndRealNASCodecRoundTrip(t *testing.T) {
++	services := append(append([]model.ManagedService{}, allowedServices...), model.ManagedService{DNN: "other", SST: 1, SD: "010203"})
++	requested, err := RequestedManagedNSSAI(services)
++	if err != nil || len(requested) != 2 {
++		t.Fatal("slice dedup", err)
++	}
++	ie, err := encodeManagedRequestedNSSAI(requested)
++	if err != nil {
++		t.Fatal(err)
++	}
++	identity := buildUeMobileIdentity5GS("208930000000001")
++	security := buildUeSecurityCapability(0, 2)
++	encoded, err := getUeRegistrationRequest(nasMessage.RegistrationType5GSInitialRegistration, &identity, ie, &security, nil, nil, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	msg := nas.NewMessage()
++	if err = msg.PlainNasDecode(&encoded); err != nil {
++		t.Fatal(err)
++	}
++	if msg.RegistrationRequest.RequestedNSSAI == nil || !reflect.DeepEqual(ie.Buffer, msg.RegistrationRequest.RequestedNSSAI.Buffer) {
++		t.Fatal("Requested NSSAI lost in codec")
++	}
++	accept := append([]byte{0x7e, 0, 0x42, 1, 1, 0x15, 10}, []byte{4, 2, 0, 0, 2, 4, 1, 1, 2, 3}...)
++	msg = nas.NewMessage()
++	if err = msg.PlainNasDecode(&accept); err != nil {
++		t.Fatal(err)
++	}
++	allowed, err := decodeManagedAllowedNSSAI(msg.RegistrationAccept.AllowedNSSAI, requested)
++	if err != nil || !reflect.DeepEqual(allowed, requested) {
++		t.Fatal("Allowed NSSAI codec", err)
++	}
++}
++
++func TestNSSAIRealRegistrationRejectsMissingSubsetMalformedMappedRejected(t *testing.T) {
++	cases := map[string][]byte{
++		"missing":   nil,
++		"subset":    {0x15, 5, 4, 1, 1, 2, 3},
++		"duplicate": {0x15, 10, 4, 1, 1, 2, 3, 4, 1, 1, 2, 3},
++		"malformed": {0x15, 5, 5, 1, 1, 2, 3},
++		"mapped":    {0x15, 9, 8, 1, 1, 2, 3, 1, 1, 2, 3},
++		"foreign":   {0x15, 10, 4, 1, 1, 2, 3, 4, 3, 0, 0, 3},
++		"rejected":  {0x15, 10, 4, 1, 1, 2, 3, 4, 2, 0, 0, 2, 0x11, 2, 0x10, 2},
++	}
++	for name, extra := range cases {
++		t.Run(name, func(t *testing.T) {
++			m, _ := registeredWithNSSAINASPeer(t, extra, true)
++			s := m.Snapshot()
++			if s.RegistrationState == "registered" || s.SliceAuthorizationVerified || len(s.AllowedNSSAI) != 0 || s.SessionState != "absent" || m.ue.ranDataPlaneConn != nil || m.ue.ueTunnelDevice != nil {
++				t.Fatal("failure leaked ready/PDU", s)
++			}
++		})
++	}
++}
++
++func TestNSSAIRealRegisteredSnapshotAndNoStaleRegistrationEvidence(t *testing.T) {
++	m, _ := registeredWithNASPeer(t)
++	s := m.Snapshot()
++	if !s.SliceAuthorizationVerified || !reflect.DeepEqual(s.RequestedNSSAI, s.AllowedNSSAI) {
++		t.Fatal(s)
++	}
++	copy := m.Snapshot()
++	copy.AllowedNSSAI[0].SD = "ffffff"
++	copy.RequestedNSSAI[0].SD = "ffffff"
++	if !reflect.DeepEqual(m.Snapshot().AllowedNSSAI, s.AllowedNSSAI) {
++		t.Fatal("snapshot mutation")
++	}
++	_, old := m.beginNssaiRegistration()
++	_, current := m.beginNssaiRegistration()
++	if err := m.finishNssaiRegistration(old, s.AllowedNSSAI, nil); err == nil {
++		t.Fatal("stale registration accepted")
++	}
++	if m.Snapshot().SliceAuthorizationVerified || len(m.Snapshot().AllowedNSSAI) != 0 {
++		t.Fatal("old proof survived restart")
++	}
++	if err := m.finishNssaiRegistration(current, nil, fmt.Errorf("rejected")); err == nil {
++		t.Fatal("rejection lost")
++	}
++	if m.Snapshot().RegistrationState != "unknown" || m.Snapshot().SliceAuthorizationVerified {
++		t.Fatal("failed re-registration retained proof")
++	}
++	next, _ := newManagedState(s.SUPI, allowedServices)
++	if next.Snapshot().Incarnation == s.Incarnation || next.Snapshot().SliceAuthorizationVerified {
++		t.Fatal("new process inherited proof")
++	}
++}
++
++func TestNSSAIBoundsAndMalformedWireNeverTruncate(t *testing.T) {
++	services := make([]model.ManagedService, 9)
++	for i := range services {
++		services[i] = model.ManagedService{DNN: "internet", SST: int32(i), SD: "000001"}
++	}
++	if _, err := newManagedState("imsi-208930000000001", services); err == nil {
++		t.Fatal("too many requested slices")
++	}
++	requested, _ := RequestedManagedNSSAI(allowedServices)
++	for _, raw := range []string{"", "0401", "040101020304020000", "0101", "0401010203040200000200"} {
++		buffer, _ := hex.DecodeString(raw)
++		ie := &nasType.AllowedNSSAI{Len: uint8(len(buffer)), Buffer: buffer}
++		if _, err := decodeManagedAllowedNSSAI(ie, requested); err == nil {
++			t.Fatal("malformed allowed", raw)
++		}
++	}
++	m, _ := newManagedState("imsi-208930000000001", allowedServices)
++	data, _ := json.Marshal(m.Snapshot())
++	var value map[string]interface{}
++	json.Unmarshal(data, &value)
++	if value["allowedNssai"] == nil || value["sliceAuthorizationVerified"] != false {
++		t.Fatal("absence contract")
++	}
++}
+--- a/cmd/ue_managed.go
++++ b/cmd/ue_managed.go
+@@ -80,8 +80,13 @@
+ 	}
+ 	validate, _ := cmd.Flags().GetBool("validate-config")
+ 	if validate {
++		requested, err := ue.RequestedManagedNSSAI(config.Ue.AuthorizedServices)
++		if err != nil {
++			return err
++		}
+ 		return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]interface{}{
+ 			"capability": ue.ManagedCapability, "networkStarted": false, "maximumSessions": 1,
++			"sliceAuthorizationCapability": ue.ManagedNSSAIServiceCapability, "requestedNssai": requested,
+ 			"authorizedServices": config.Ue.AuthorizedServices, "startupMode": "registration-only-v1"})
+ 	}
+ 	if err = ue.ValidateManagedSocket(socket); err != nil {
+
+--- /dev/null
++++ b/ue/managed_identity_test.go
+@@ -0,0 +1,29 @@
++package ue
++
++import (
++    "testing"
++    "github.com/free-ran-ue/free-ran-ue/v2/constant"
++    "github.com/free-ran-ue/free-ran-ue/v2/model"
++)
++
++func TestNativePDUIdentityCompareBeforeSend(t *testing.T) {
++    state, err := newManagedState("imsi-208930000000001", []model.ManagedService{{DNN:"internet", SST:1, SD:"000001"}})
++    if err != nil { t.Fatal(err) }
++    state.snapshot.RegistrationState = "registered"
++    state.snapshot.SliceAuthorizationVerified = true
++    calls := 0
++    state.activate = func(ActivationRequest)(string,error) { calls++; return "10.0.0.1", nil }
++    s := state.Snapshot()
++    if s.MaximumSessions != 1 || s.NextPDUSessionID != constant.PDU_SESSION_ID { t.Fatal(s) }
++    request := ActivationRequest{SUPI:s.SUPI, Incarnation:s.Incarnation, OperationID:"exact-pdu", ExpectedRevision:s.Revision,
++        ExpectedPDUSessionID:s.NextPDUSessionID + 1, DNN:"internet", SST:1, SD:"000001", TimeoutMilliseconds:500}
++    if _, err := state.Activate(request); err == nil || calls != 0 { t.Fatal("foreign PDU ID sent NAS", calls) }
++    request.ExpectedPDUSessionID = 0 // omitted JSON integer decodes to this zero value
++    if _, err := state.Activate(request); err == nil || calls != 0 { t.Fatal("missing PDU ID sent NAS", calls) }
++    request.ExpectedPDUSessionID = s.NextPDUSessionID
++    result, err := state.Activate(request)
++    if err != nil || result.SessionState != "active" || calls != 1 { t.Fatal(result,err,calls) }
++    if _, err := state.Activate(request); err != nil || calls != 1 { t.Fatal("replay sent NAS",err,calls) }
++    request.OperationID = "another-operation"
++    if _, err := state.Activate(request); err == nil || calls != 1 { t.Fatal("second session sent NAS",calls) }
++}

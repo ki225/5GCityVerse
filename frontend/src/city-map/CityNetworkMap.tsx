@@ -4,25 +4,31 @@ import { apiBaseUrl } from '../services/runtimeConfig';
 import { CityMapCanvas } from './components/CityMapCanvas';
 import { InfraCard } from './components/InfraCard';
 import { HttpInfraSource, infraTarget } from './services/infra';
-import { Building, DataCenter, Gnb, type CityObject } from './domain/model';
-import { createCityPreset } from './data/presets';
+import { Building, DataCenter, Gnb, type CityObject, type CityMap } from './domain/model';
 import type { CityMapRenderer } from './rendering/renderer';
 import './styles/city-map.css';
 import './styles/city-network-map.css';
 import './styles/city-demand.css';
 import { useCityDemand } from './context/CityDemandContext';
-import { DemandCard } from './components/DemandCard';
+import { DemandCard } from './components/demand/DemandCard';
 import { buildingEvent, pointInCity, type CityDemand } from './domain/demand';
-import { DemandMarker, paintDemandMarker } from './rendering/demandMarkers';
+import { DemandMarker, hitDemandMarker, paintDemandMarker, syncDemandMarkers } from './rendering/demandMarkers';
 import { useCityMonitor } from './context/CityMonitorContext';
 import { CityObservationOverlay } from './components/CityObservationOverlay';
 import { CityMonitorPanel } from './components/CityMonitorPanel';
 /** The dashboard owns one stable scene; selection never rebuilds its renderer. */
 export function CityNetworkMap() {
     const city = useCityDemand();
+    if (!city?.map) return <section className="city-lab city-network-map" data-testid="city-network-map"><h2>城市網路地圖</h2><p role="status">{city?.catalogError || '等待已核准的城市公尺配置；不載入預設地圖。'}</p><button onClick={city?.refreshCatalog}>更新城市服務設定</button></section>;
+    return <ConfiguredCityNetworkMap key={city.caps!.cityAccessCatalog!.configRevision} map={city.map}/>;
+}
+function ConfiguredCityNetworkMap({ map }: { map: CityMap }) {
+    const city = useCityDemand();
     const monitor = useCityMonitor();
     const [activeRenderer, setActiveRenderer] = useState<CityMapRenderer | null>(null);
-    const [map] = useState(() => city?.map ?? createCityPreset().map);
+    const catalog = city!.caps!.cityAccessCatalog!, bounds = catalog.coordinates.bounds;
+    const siteCounts = { central: 0, distributed: 0, edge: 0 };
+    for (const site of catalog.sites) siteCounts[site.tier]++;
     const renderer = useRef<CityMapRenderer | null>(null);
     const mapRegion = useRef<HTMLElement>(null);
     const [selected, setSelected] = useState<CityObject | null>(null);
@@ -72,21 +78,7 @@ export function CityNetworkMap() {
     useEffect(() => {
         if (!city)
             return;
-        // Markers are model objects; no per-UE actors or continuous rendering.
-        map.batch(() => {
-            for (const object of map.objects)
-                if (object instanceof DemandMarker && !city.rows.some(row => row.groupId === object.demand.groupId))
-                    map.remove(object.id);
-            for (const row of city.rows) {
-                const marker = map.get(`demand-marker:${row.groupId}`);
-                if (marker instanceof DemandMarker) {
-                    marker.demand = row;
-                    map.changed('network');
-                }
-                else
-                    map.add(new DemandMarker(row));
-            }
-        });
+        syncDemandMarkers(map, city.rows.filter(row => pointInCity(row.sourceLocation.position, bounds)));
     }, [map, city?.rows]);
     useEffect(() => {
         if (!city?.focus)
@@ -99,50 +91,52 @@ export function CityNetworkMap() {
     return <section ref={mapRegion} tabIndex={-1} className="city-lab city-network-map" aria-labelledby="city-network-map-title" data-testid="city-network-map">
     <header className="city-board-header">
       <div><h2 id="city-network-map-title">{'城市網路地圖'}</h2>
-        <p>24 × 24 km · 7 gNB · 3 Distributed · 1 Central</p></div>
+        <p data-testid="city-map-bounds">{catalog.cityId} · {map.dimensions.width} × {map.dimensions.height} m · x [{bounds.xMin}, {bounds.xMax}] / y [{bounds.yMin}, {bounds.yMax}] · {catalog.gnbs.length} gNB · {siteCounts.central} Central · {siteCounts.distributed} Distributed · {siteCounts.edge} Edge</p>
+        <p role="status">城市設施宣告；此目錄不代表 native connectivity／部署健康，情境使用正式需求工作區。</p></div>
       <details className="city-map-options"><summary>地圖設定</summary><label className="city-map-label-toggle"><input type="checkbox" checked={showLabels} onChange={event => setShowLabels(event.target.checked)}/>地圖文字</label></details>
     </header>
-    {monitor && <div className="city-monitor-controls"><label><input type="checkbox" checked={monitor.showPaths} onChange={e => { monitor.setShowPaths(e.target.checked); if (e.target.checked) monitor.setMode('monitor'); }}/>流量路徑</label><label><input type="checkbox" checked={monitor.showHealth} onChange={e => monitor.setShowHealth(e.target.checked)}/>Infra 健康燈</label><button onClick={() => monitor.setMode(monitor.mode === 'monitor' ? 'demand' : 'monitor')}>{monitor.mode === 'monitor' ? '編輯需求' : '網路監看'}</button></div>}
-    <div className="city-map-controls" hidden>
+    {monitor && <div className="city-monitor-controls"><label><input type="checkbox" checked={monitor.showPaths} onChange={e => { monitor.setShowPaths(e.target.checked); if (e.target.checked) monitor.setMode('monitor'); }}/>流量路徑</label><label><input type="checkbox" checked={monitor.showHealth} onChange={e => monitor.setShowHealth(e.target.checked)}/>Infra 健康燈</label><button onClick={() => monitor.setMode(monitor.mode === 'monitor' ? 'demand' : 'monitor')}>{monitor.mode === 'monitor' ? '檢視地點' : '網路監看'}</button></div>}
+    <div className="city-map-controls">
       <div className="city-map-picker"><label htmlFor="city-infra-picker">檢視設備</label>
         <select id="city-infra-picker" value={target?.id ?? ''} onChange={event => renderer.current?.select(map.get(event.target.value) ?? null)}>
           <option value="">選擇機房或基地台</option>{sites.map(site => <option key={site.id} value={site.id}>{site.label}</option>)}
         </select>
       </div>
-      {city && <><div className="city-map-picker"><label htmlFor="city-building-picker">建築需求</label>
+      {city && <><div className="city-map-picker"><label htmlFor="city-building-picker">建築位置</label>
         <select id="city-building-picker" value={editing?.sourceLocation.buildingId ?? ''} onChange={event => { city.setPlacingEvent(false); const object = map.get(event.target.value); if (object) renderer.current?.focus(object); }}>
           <option value="" disabled>選擇建築</option>{buildings.map(building => <option key={building.id} value={building.id}>{building.label}</option>)}
         </select>
-      </div><button type="button" className="city-event-button" aria-pressed={city.placingEvent} onClick={() => { setEditing(null); setPlacementError(''); city.setPlacingEvent(!city.placingEvent); }}>{city.placingEvent ? '取消選點' : '新增臨時事件'}</button></>}
+      </div><button type="button" className="city-event-button" aria-pressed={city.placingEvent} onClick={() => { setEditing(null); setPlacementError(''); city.setPlacingEvent(!city.placingEvent); }}>{city.placingEvent ? '取消選點' : '檢視座標'}</button></>}
     </div>
-    {city?.placingEvent && <div className="city-placement-hint" role="status">{'點選城市內的位置以新增事件；拖曳仍可平移。也可輸入座標：'}
+    {city?.placingEvent && <div className="city-placement-hint" role="status">{'選取城市座標僅檢視位置，不建立 UE 或服務需求；也可輸入座標：'}
       <form onSubmit={event => {
                 event.preventDefault();
                 const data = new FormData(event.currentTarget), point = { x: Number(data.get('x')), y: Number(data.get('y')) };
-                if (pointInCity(point)) {
+                if (pointInCity(point, bounds)) {
                     city.setEventPoint(point);
                     city.setPlacingEvent(false);
                     setSelected(null);
-                    setEditing({ groupId: `event:${crypto.randomUUID()}`, label: '臨時事件', temporary: true, profileId: 'realtime_control', ueCount: 1, sourceLocation: { type: 'point', position: point } });
+                    setEditing({ groupId: `event:${crypto.randomUUID()}`, label: '選取位置', temporary: true, profileId: 'realtime_control', ueCount: 1, sourceLocation: { type: 'point', position: point } });
                 }
-            }}><label>x km<input name="x" aria-label="事件 x km" type="number" min="0" max="24" step="0.01" required defaultValue="12"/></label><label>y km<input name="y" aria-label="事件 y km" type="number" min="0" max="24" step="0.01" required defaultValue="12"/></label><button type="submit">{'設定位置'}</button></form>
+                else setPlacementError('位置不在配置的公尺邊界內；未自動裁切。');
+            }}><label>x m<input name="x" aria-label="檢視位置 x m" type="number" min={bounds.xMin} max={bounds.xMax} step="any" required defaultValue={(bounds.xMin+bounds.xMax)/2}/></label><label>y m<input name="y" aria-label="檢視位置 y m" type="number" min={bounds.yMin} max={bounds.yMax} step="any" required defaultValue={(bounds.yMin+bounds.yMax)/2}/></label><button type="submit">{'檢視位置'}</button></form>
     </div>}
     {placementError && <p role="alert" className="city-placement-hint">{placementError}</p>}
     <div className="city-map-surface" data-inspector-open={inspectorOpen}>
       <CityMapCanvas map={map} showLabels={showLabels} className="city-canvas" onSelect={select} onMapClick={(point, object) => {
             if (!city?.placingEvent)
                 return false;
-            if (!pointInCity(point) || object?.space === 'external') {
-                setPlacementError('請選擇 24 × 24 km 城市內的位置。');
+            if (!pointInCity(point, bounds) || object?.space === 'external') {
+                setPlacementError('請選擇配置公尺邊界內的位置；未自動裁切。');
                 return true;
             }
-            const position = { x: Math.round(point.x * 100) / 100, y: Math.round(point.y * 100) / 100 };
+            const position = { ...point };
             city.setPlacingEvent(false);
             setPlacementError('');
             renderer.current?.select(null);
-            setEditing({ groupId: `event:${crypto.randomUUID()}`, label: '臨時事件', temporary: true, profileId: 'realtime_control', ueCount: 1, sourceLocation: { type: 'point', position } });
+            setEditing({ groupId: `event:${crypto.randomUUID()}`, label: '選取位置', temporary: true, profileId: 'realtime_control', ueCount: 1, sourceLocation: { type: 'point', position } });
             return true;
-        }} onReady={value => { renderer.current = value; setActiveRenderer(value); value?.setLayerVisible('ue', false); value?.registerPainter('demand-marker', paintDemandMarker); }}/>
+        }} onReady={value => { renderer.current = value; setActiveRenderer(value); value?.setLayerVisible('ue', false); value?.registerPainter('demand-marker', paintDemandMarker, { hitTest: hitDemandMarker }); }}/>
       {monitor && <CityObservationOverlay map={map} renderer={activeRenderer}/>}
       <div className="city-camera" aria-label={'地圖視角'}>
         <button type="button" onClick={() => renderer.current?.zoomBy(1.2)} aria-label={'放大地圖'}>＋</button>
@@ -158,7 +152,7 @@ export function CityNetworkMap() {
     <footer className="city-legend">
       <span>{'建築・基地台・機房'}</span>
       <span>{monitor ? '流帶：服務路徑 · 光段：UL／DL 方向 · 虛線：配置／未知' : '點選設備讀取即時 Pod'}</span>
-      <span>{monitor ? '健康燈表示 NF 工作負載狀態；機房位置為圖面配置。' : 'Central 位於地圖中央。'}</span>
+      <span>虛擬設施位置不等於 node／Pod；宣告不代表已部署或 Ready。</span>
     </footer>
   </section>;
 }

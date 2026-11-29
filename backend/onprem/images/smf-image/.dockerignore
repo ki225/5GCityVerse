@@ -5,3 +5,9 @@
 !patches/session-qer-actuator.patch
 !upstream/
 !upstream/smf-2232d2992f204207e58830ac8ee55bf0cd832f92.tar
+!patches/no-operation-token.patch
+!patches/session-ambr-authorization.patch
+!patches/path-cache-concurrency.patch
+!patches/managed-qos.patch
+!managed/
+!managed/*.go

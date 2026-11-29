@@ -1,11 +1,14 @@
 import { createContext, useContext, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { BootstrapRequestError, nativeDeviceAdmissionReady, operatorZeroResidentViewAllowed, requestBootstrapStatus, type BootstrapStage, type BootstrapStatus } from '../../services/onpremBootstrap';
-const STAGES: BootstrapStage[] = ['core', 'gnb', 'ue', 'pdu'];
+import { activeBootstrapScenario, BootstrapRequestError, bootstrapFacts, readBootstrapObservation, requestBootstrapStatus, type BootstrapObservation, type BootstrapStage, type BootstrapStatus } from '../../services/city/onpremBootstrap';
+const STAGES: BootstrapStage[] = ['core', 'gnb', 'ue'];
 const POLL_INTERVAL_MS = 2000;
-const REQUEST_TIMEOUT_MS = 10000;
+// Native reconciliation can require both opening and closing observation windows.
+const REQUEST_TIMEOUT_MS = 15 * 60 * 1000;
 const STALLED_STAGE_MS = 180000;
 const NativeExecutionReady = createContext(false);
 export const useNativeExecutionReady = () => useContext(NativeExecutionReady);
+const ActiveBootstrapScenario = createContext<string | null>(null);
+export const useActiveBootstrapScenario = () => useContext(ActiveBootstrapScenario);
 export function retryableFailureStartedAt(status: BootstrapStatus, firstSeenAt: number | null, now: number): number | null {
     if (status.state !== 'failed' || !status.retryable)
         return null;
@@ -17,7 +20,7 @@ function stageLabel(stage: BootstrapStage): string {
         core: '5G 核心網路',
         gnb: 'gNB 基地台接入',
         ue: '市民 UE 註冊',
-        pdu: 'PDU 與連通性驗證',
+        bootstrap: '配置與註冊證據核對',
     };
     return labels[stage];
 }
@@ -26,27 +29,24 @@ export function CityBootstrapGate({ children }: {
 }) {
     const [status, setStatus] = useState<BootstrapStatus | null>(null);
     const [problem, setProblem] = useState('');
-    const [unreachable, setUnreachable] = useState(false);
     const [checking, setChecking] = useState(true);
     const [submitting, setSubmitting] = useState(false);
-    const [operatorCalibrationView, setOperatorCalibrationView] = useState(false);
+    const [observation, setObservation] = useState<BootstrapObservation | null>(null);
     const [attempt, setAttempt] = useState(0);
     const [draftOpen, setDraftOpen] = useState(true);
-    const [admissionNow, setAdmissionNow] = useState(Date.now());
+    const [, setAdmissionNow] = useState(Date.now());
     const lastProgress = useRef({ key: '', at: Date.now() });
-    const initialized = useRef(false);
+    // A change fence, not a trust root: server validates each commission.
+    const previousScope = useRef<string | null>(null);
+    const scopeChanged = useRef(false);
     const refresh = useCallback(() => {
-        initialized.current = false;
+        previousScope.current = null; scopeChanged.current = false; setObservation(null);
         setProblem('');
-        setUnreachable(false);
         setChecking(true);
         lastProgress.current = { key: '', at: Date.now() };
         setAttempt((current) => current + 1);
     }, []);
     useEffect(() => {
-        // Initialization runs once per mounted city to preserve the accepted UE generation.
-        if (initialized.current)
-            return;
         let stopped = false;
         let pollTimer: ReturnType<typeof setTimeout> | undefined;
         let active: AbortController | undefined;
@@ -63,78 +63,50 @@ export function CityBootstrapGate({ children }: {
             active = controller;
             const requestTimer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
             try {
-                const next = await requestBootstrapStatus('GET', controller.signal);
+                const current = await readBootstrapObservation(controller.signal);
+                const next = current.status;
                 if (stopped)
                     return;
-                const mode = typeof window === 'undefined' ? null
-                    : window.location.search === '?operator-calibration=1' ? 'calibration'
-                        : window.location.search === '?operator-ai100=1' ? 'ai100' : null;
-                let operatorViewPending = false;
-                let allowed = false;
-                if (mode) {
-                    allowed = await operatorZeroResidentViewAllowed(next, mode, controller.signal);
-                    if (stopped)
-                        return;
-                    operatorViewPending = !allowed && next.state === 'absent' && next.stage === 'ue';
+                if (!current.activeScenarioId && next.cityId && next.configRevision && next.configDigest && next.commissionDigest) {
+                    const scope = JSON.stringify([next.cityId,next.configRevision,next.configDigest,next.commissionDigest]);
+                    if (previousScope.current !== null && previousScope.current !== scope) scopeChanged.current = true;
+                    previousScope.current = scope;
                 }
-                // Publish one complete bootstrap result after all required reads.
-                // Intermediate false values would tear down the form mid-submission.
-                initialized.current = next.state === 'ready' || allowed;
-                // Keep monitoring/release controls mounted after a real start.
-                // Losing new-admission readiness only disables the next submission.
-                if (next.state === 'ready' || allowed || nativeDeviceAdmissionReady(next))
-                    setDraftOpen(true);
+                setObservation(scopeChanged.current ? null : current);
                 setStatus(next);
-                setOperatorCalibrationView(allowed);
-                setUnreachable(false);
                 setChecking(false);
-                setProblem('');
+                setProblem(scopeChanged.current ? '城市／commission 範圍已變更，舊啟動資格已撤回；請重新查詢並核對草稿。' : '');
                 if (next.state !== 'failed')
                     retryableFailureAt = null;
-                if (operatorViewPending) {
-                    // A successful bootstrap read is not a successful zero-fleet proof.
-                    // Retry reads only, within the existing three-minute recovery window.
-                    if (Date.now() - lastProgress.current.at < STALLED_STAGE_MS) {
-                        pollTimer = setTimeout(poll, POLL_INTERVAL_MS);
-                    }
-                    else {
-                        setProblem('尚未確認零 UE 與前次清理狀態，請重新查詢。');
-                    }
-                    return;
-                }
                 if (next.state === 'starting') {
                     retryableFailureAt = null;
                     const key = `${next.state}:${next.stage}`;
                     if (key !== lastProgress.current.key)
                         lastProgress.current = { key, at: Date.now() };
-                    if (Date.now() - lastProgress.current.at >= STALLED_STAGE_MS) {
-                        setProblem(`${next.stage ? stageLabel(next.stage) : '初始化'} 已超過三分鐘沒有階段進展。請檢查後端狀態，再重新查詢。`);
-                        return;
-                    }
-                    pollTimer = setTimeout(poll, POLL_INTERVAL_MS);
+                    const longRunning = Date.now() - lastProgress.current.at >= STALLED_STAGE_MS;
+                    pollTimer = setTimeout(poll, longRunning ? 5000 : POLL_INTERVAL_MS);
                 }
                 else if (next.state === 'failed') {
                     pollRetryableFailure(next);
                 }
-                else if (next.state === 'ready' || (next.state === 'absent' && next.stage === 'ue') || allowed) {
-                    // Readiness is revocable: never retain a pre-retirement ready sample.
+                else {
                     pollTimer = setTimeout(poll, POLL_INTERVAL_MS);
                 }
             }
             catch (error) {
                 if (!stopped) {
+                    setObservation(null);
                     setChecking(false);
                     setProblem(error instanceof BootstrapRequestError
                         ? error.message
                         : '無法連線至後端，或狀態查詢逾時。請確認後端運行，再重新查詢。');
-                    setUnreachable(!(error instanceof BootstrapRequestError && error.status));
                     if (error instanceof BootstrapRequestError && error.status) {
                         setStatus(error.status);
                         pollRetryableFailure(error.status);
                     }
                     else {
                         // A restart/timeout revokes execution immediately, but
-                        // bounded read retries preserve the user's draft and token.
+                        // bounded read retries preserve the user's draft and session context.
                         retryableFailureAt = retryableFailureAt ?? Date.now();
                         if (Date.now() - retryableFailureAt < STALLED_STAGE_MS)
                             pollTimer = setTimeout(poll, POLL_INTERVAL_MS);
@@ -153,15 +125,14 @@ export function CityBootstrapGate({ children }: {
         return () => clearInterval(timer);
     }, []);
     async function start() {
-        if (submitting)
+        if (submitting || !bootstrapFacts(observation).canResume || problem || checking)
             return;
         setSubmitting(true);
         setProblem('');
-        setUnreachable(false);
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
         try {
-            const next = await requestBootstrapStatus('POST', controller.signal);
+            // A progressing bootstrap may span many individually bounded native
+            // operations. The independent GET poll continues to show progress.
+            const next = await requestBootstrapStatus('POST');
             setStatus(next);
             refresh();
         }
@@ -169,32 +140,33 @@ export function CityBootstrapGate({ children }: {
             setProblem(error instanceof BootstrapRequestError
                 ? error.message
                 : '啟動請求未得到後端回應。請先重新查詢狀態，避免重複啟動。');
-            setUnreachable(!(error instanceof BootstrapRequestError && error.status));
             if (error instanceof BootstrapRequestError && error.status)
                 setStatus(error.status);
         }
         finally {
-            clearTimeout(timer);
             setSubmitting(false);
         }
     }
-    const deviceReady = !checking && nativeDeviceAdmissionReady(status, admissionNow);
-    const executionReady = Boolean(!checking && (status?.state === 'ready' || operatorCalibrationView || deviceReady) && !problem);
-    if (executionReady || draftOpen)
+    // The timer requests expiry renders; its previous tick is not the clock of
+    // an asynchronous API response (and can lag after a background tab resumes).
+    const facts = bootstrapFacts(observation);
+    const infrastructureUnavailable = status?.scenarioAdmission?.reasonCode === 'infrastructure.not_configured';
+    const executionReady = !checking && !problem && facts.canRequestScenario;
+    const activeScenarioId = observation?.activeScenarioId ?? activeBootstrapScenario(status);
+    if (executionReady || draftOpen || activeScenarioId)
         return <NativeExecutionReady.Provider value={executionReady}>
-          {deviceReady && <section data-testid="city-device-admission-ready" className="city-network-notice">
-            網路可建立新 UE 並開始實驗；目前沒有已建立的 UE／PDU。容量與服務效果尚未驗證。
-          </section>}
-          {!executionReady && <section data-testid="city-draft-only" className="city-network-notice">
-            <details><summary>{checking ? '正在確認網路狀態' : '網路尚未就緒 · 可編輯城市需求'}</summary>
-              <div className="city-network-notice-detail"><p>可以點選建築設定需求；網路就緒前不會啟動 UE 或 AI，也不代表即時網路狀態。</p>
-                {!checking && <p>{problem || status?.error?.detail || status?.message || '尚未取得網路就緒狀態。'}</p>}
+          {facts.networkReady && <section data-testid="city-registration-ready" className="city-network-notice">{facts.infraOnly ? '基礎設施已就緒；配置為零 UE，不能啟動情境流量。' : `全部 ${status?.registeredUes} 位 UE 已註冊，尚無 PDU／應用流量。情境與 AI 仍須各自通過准入。`}</section>}
+          {activeScenarioId && <section data-testid="city-active-scenario" role="status" className="city-network-notice">目前情境持有網路資源。請在情境面板查看連線、流量及 AI 決策。</section>}
+          {!executionReady && !activeScenarioId && <section data-testid="city-draft-only" className={`city-network-notice ${status?.state === 'starting' ? 'is-preparing' : ''}`}>
+            <details><summary>{checking ? '正在確認啟動條件' : infrastructureUnavailable ? '城市基礎設施尚未配置，無法啟動情境' : status?.state === 'starting' ? '裝置連線與流量狀態 · 詳見情境面板' : status?.state === 'failed' ? '接入需要處理 · 請查看情境進度' : '正在確認情境啟動條件'}</summary>
+              <div className="city-network-notice-detail"><p>需求草稿已保留，可以繼續編輯地圖。</p>
+                {!checking && <p>{infrastructureUnavailable ? '城市資源供應能力或目錄尚未配置，請由系統管理者完成設定。需求草稿仍可編輯。' : problem || status?.error?.detail || status?.message || facts.reason}</p>}
                 <button type="button" onClick={refresh}>重新查詢網路狀態</button>
                 <button type="button" onClick={() => setDraftOpen(false)}>查看網路初始化狀態</button>
               </div>
             </details>
           </section>}
-          {children}
+          <ActiveBootstrapScenario.Provider value={activeScenarioId}>{children}</ActiveBootstrapScenario.Provider>
         </NativeExecutionReady.Provider>;
     const currentIndex = status?.stage ? STAGES.indexOf(status.stage) : -1;
     const failed = status?.state === 'failed';
@@ -216,7 +188,7 @@ export function CityBootstrapGate({ children }: {
         </svg>
       </div>
 
-      <ol className="mt-7 grid gap-3 sm:grid-cols-4" aria-label={'城市初始化階段'}>
+      <ol className="mt-7 grid gap-3 sm:grid-cols-3" aria-label={'城市初始化階段'}>
         {STAGES.map((stage, index) => {
             const active = starting && index === currentIndex;
             const complete = starting && currentIndex > index;
@@ -239,9 +211,8 @@ export function CityBootstrapGate({ children }: {
       {starting && <p role="status" className="mt-5 text-sm text-primary-200">{detail || ('等待後端回報進度…')}</p>}
       <div className="mt-6 flex flex-wrap gap-3">
         <button type="button" onClick={() => setDraftOpen(true)} className="min-h-11 rounded-xl border border-slate-400 px-6 py-3 font-bold text-white hover:bg-slate-800">先編輯城市需求</button>
-        {absent && !problem && <button type="button" onClick={() => void start()} disabled={submitting || checking} className="rounded-xl bg-primary-500 px-6 py-3 font-bold text-slate-950 hover:bg-primary-400 disabled:opacity-50">{submitting ? ('送出啟動請求…') : ('啟動城市')}</button>}
+        {facts.canResume && !problem && <button type="button" onClick={() => void start()} disabled={submitting || checking} className="rounded-xl bg-primary-500 px-6 py-3 font-bold text-slate-950 hover:bg-primary-400 disabled:opacity-50">{submitting ? '送出啟動請求…' : '由伺服器核對並繼續註冊'}</button>}
         {(problem || failed) && <button type="button" onClick={refresh} className="rounded-xl border border-primary-300 px-6 py-3 font-bold text-primary-100 hover:bg-primary-900/40">{'重新查詢狀態'}</button>}
-        {failed && status?.retryable && !unreachable && <button type="button" onClick={() => void start()} disabled={submitting} className="rounded-xl bg-primary-500 px-6 py-3 font-bold text-slate-950 hover:bg-primary-400 disabled:opacity-50">{'重試啟動'}</button>}
       </div>
     </section>
   </main>;

@@ -1,8 +1,6 @@
-import config from '../data/infra-config.json'
 import { Application, DataCenter, Gnb, NetworkFunction } from '../domain/model'
 import type { CityMap, CityObject } from '../domain/model'
 
-export const infraConfig = config
 export type QuantityPair = { cpu: string | null; memory: string | null }
 export interface InfraContainer { name: string; image: string | null; requests: QuantityPair; limits: QuantityPair; ready: boolean; restarts: number }
 export interface InfraPod {

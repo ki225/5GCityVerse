@@ -1,0 +1,16 @@
+--- a/internal/sbi/api_oam.go
++++ b/internal/sbi/api_oam.go
+@@ -13,2 +13,3 @@
+ func (s *Server) getOAMRoutes() []Route {
++	startManagedQos()
+ 	return []Route{
+@@ -63,2 +64,3 @@
+ func (s *Server) HTTPActuateQER(c *gin.Context) {
++	if managedQosEnabled() { c.Status(http.StatusForbidden); return }
+ 	var request qerActuationRequest
+--- a/internal/sbi/api_session_qer.go
++++ b/internal/sbi/api_session_qer.go
+@@ -5,2 +5,3 @@
+ func (s *Server) HTTPActuateSessionQER(c *gin.Context) {
++	if managedQosEnabled() { c.Status(403); return }
+ 	s.Processor().HandleSessionQerActuation(c)

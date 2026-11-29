@@ -17,11 +17,11 @@
       "resourceBasis": "requests"
     },
     "kind": "admission",
-    "ref": "one-ue-requests-admission-v1",
+    "ref": "ue-requests-admission-v1",
     "version": "v1"
   },
   "admissionProfileDigest": "83d4995598571f125e5e809aa601b1058c1363a691f6c38ec4d773e17289ae91",
-  "admissionProfileRef": "one-ue-requests-admission-v1",
+  "admissionProfileRef": "ue-requests-admission-v1",
   "backingId": "single-ubuntu-host",
   "backingUid": "REPLACE_WITH_NODE_UID",
   "configRevision": "REPLACE_WITH_CONFIG_REVISION",

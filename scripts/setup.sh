@@ -145,7 +145,7 @@ post_start() {
   ((remaining > 0)) || die "bootstrap deadline reached"
   posts=$((posts+1)); log "bootstrap: request continuation #$posts"
   curl -sS -X POST -H 'X-CityVerse-Registration-Mode: batch' --max-time "$remaining" -o "$WORK/bootstrap-post-$posts.json" -w '%{http_code}\n' \
-    "$API/api/onprem/bootstrap/start" >>"$LOG" 2>&1 &
+    "$API/api/city/start-bootstrap" >>"$LOG" 2>&1 &
   post_pid=$!
 }
 register_batches() {
@@ -170,7 +170,7 @@ for offset in range(0, len(ids), 4):
       ((remaining > 0)) || die "registration deadline reached (receipt $receipt)"
       code=$(curl -sS --max-time "$((remaining < 90 ? remaining : 90))" -o "$receipt" -w '%{http_code}' \
         -H 'Content-Type: application/json' -H "Idempotency-Key: $key" \
-        --data-binary "$payload" "$API/api/onprem/bootstrap/start") || code=000
+        --data-binary "$payload" "$API/api/city/start-bootstrap") || code=000
       case $code in
         200)
           python3 -c '
@@ -184,7 +184,8 @@ sys.exit(0 if r["complete"] is True and sorted(i["ueId"] for i in rows) == ids
 ' "$receipt" "$payload" || die "invalid completed registration receipt: $receipt"
           log "registration: verified $payload"
           break ;;
-        202|000|502|503|504) sleep 2 ;; # Same key resumes durable readback after a lost reply.
+        503) sleep 5 ;; # Backend evidence Retry-After (seconds).
+        202|000|502|504) sleep 2 ;; # Same key resumes durable readback after a lost reply.
         *) die "registration returned HTTP $code (see $receipt)" ;;
       esac
     done
@@ -237,7 +238,7 @@ while :; do
     post_start  # Finalize adoption with a fresh full-city observation.
     continue
   fi
-  status=$(curl -fsS --max-time 180 "$API/api/onprem/bootstrap" || true)
+  status=$(curl -fsS --max-time 180 "$API/api/city/bootstrap-status" || true)
   [[ -n $status ]] || { ready_reads=0; log "bootstrap: status unavailable"; continue; }
   read -r state retry reg exp ready_t total_t gate < <(json \
     "' '.join(str(x) for x in (d.get('state'), d.get('retryable'), d.get('registeredUes'), d.get('expectedUes'),

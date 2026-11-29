@@ -60,7 +60,7 @@ export interface NetworkMetrics {
     uplinkMbps?: number;
     downlinkMbps?: number;
     timestamp: number;
-    dataSource?: 'prometheus' | 'eks+prometheus' | 'eks' | 'kubernetes' | 'free5gc' | 'free5gc-oam' | 'eks+iperf3' | 'kubernetes+iperf3' | 'free5gc-oam+iperf3' | 'eks+ueransim-logs' | 'eks+ue-tun-probe' | 'unavailable';
+    dataSource?: 'prometheus' | 'kubernetes' | 'free5gc' | 'free5gc-oam' | 'kubernetes+iperf3' | 'free5gc-oam+iperf3' | 'unavailable';
     evidenceLevel?: string;
     unavailableMetrics?: Array<'upfCpuPercent' | 'gtpPacketsPerSec' | 'latencyMs' | string>;
     scenarioTraffic?: Array<{

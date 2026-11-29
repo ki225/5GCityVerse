@@ -1,13 +1,15 @@
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { readServiceCapabilities, type ServiceCapabilities } from '../../onprem/services/serviceRequirements'
+import { readServiceCapabilities, type ServiceCapabilities } from '../../onprem/services/city/serviceRequirements'
 import type { Point } from '../domain/model'
 import { createCityPreset } from '../data/presets'
-import { compileCityDemand, type CityDemand, type ServiceSettings } from '../domain/demand'
+import type {CityDemand} from '../domain/demand'
+import { useCityPopulation } from './useCityPopulation'
+import { parseCityCatalog } from '../../onprem/services/city/cityCatalog'
+import { cityServiceAdapter } from '../services/serviceAdapter'
 
 function useDemandState() {
-  const [{ map }] = useState(createCityPreset)
-  const [rows, setRows] = useState<CityDemand[]>([])
-  const [services, setServices] = useState<ServiceSettings>({})
+  const population = useCityPopulation()
+  const rows=useMemo<CityDemand[]>(()=>[],[])
   const [caps, setCaps] = useState<ServiceCapabilities | null>(null)
   const [catalogError, setCatalogError] = useState('')
   const [retry, setRetry] = useState(0)
@@ -16,41 +18,27 @@ function useDemandState() {
   const [placingEvent, setPlacingEvent] = useState(false)
   useEffect(() => {
     const abort = new AbortController()
-    setCaps(null); setCatalogError('')
+    setCatalogError('')
     void readServiceCapabilities(abort.signal).then(value => {
-      const city = value.cityAccessCatalog
-      if (!city || city.source !== 'operator-configuration' || city.coordinateUnit !== 'km'
-        || !Number.isSafeInteger(city.topologyRevision) || city.topologyRevision < 1 || typeof city.spatialRevision !== 'string') {
-        throw new Error('城市位置配置尚未就緒 / City access catalog unavailable')
-      }
+      const city = parseCityCatalog(value.cityAccessCatalog)
       if (abort.signal.aborted) return
-      setCaps(value)
-      setServices(previous => {
-        const next = { ...previous }
-        for (const [key, traffic] of Object.entries(value.trafficDefaults)) {
-          const group = key as keyof ServiceSettings
-          next[group] ??= { traffic: { protocol: 'udp', offeredUplinkMbpsPerUe: traffic.offeredUplinkMbpsPerUe, offeredDownlinkMbpsPerUe: traffic.offeredDownlinkMbpsPerUe } }
-        }
-        return next
-      })
-    }).catch(error => { if (!abort.signal.aborted) setCatalogError(String(error.message)) })
+      setCaps({ ...value, cityAccessCatalog: city })
+    }).catch(error => { if (!abort.signal.aborted) {setCaps(null);setCatalogError(String(error.message))} })
     return () => abort.abort()
   }, [retry])
-  const compiled = useMemo(() => {
-    try {
-      if (!caps?.cityAccessCatalog) return { request: null, error: catalogError || '等待城市服務設定 / Waiting for city configuration' }
-      return { request: compileCityDemand(rows, services, caps.cityAccessCatalog.topologyRevision), error: '' }
-    } catch (error) { return { request: null, error: String((error as Error).message) } }
-  }, [rows, services, caps, catalogError])
-  return { map, rows, services, caps, catalogError, compiled, focus, eventPoint, placingEvent,
+  useEffect(() => {
+    const refresh = () => setRetry(value => value+1)
+    const timer = window.setInterval(refresh, 30000)
+    window.addEventListener('focus', refresh)
+    return () => { window.clearInterval(timer); window.removeEventListener('focus', refresh) }
+  }, [])
+  const map = useMemo(() => caps?.cityAccessCatalog ? createCityPreset(caps.cityAccessCatalog).map : null, [caps])
+  const serviceAdapter = useMemo(()=>cityServiceAdapter(caps?.cityAccessCatalog,caps),[caps])
+  return { map, rows, caps, serviceAdapter, catalogError, focus, eventPoint, placingEvent, ...population,
     refreshCatalog: () => setRetry(value => value + 1),
     focusDemand: (id: string) => setFocus(current => ({ id, serial: (current?.serial ?? 0) + 1 })),
     setEventPoint, setPlacingEvent,
-    save: (row: CityDemand, service: NonNullable<ServiceSettings[keyof ServiceSettings]>) => {
-      setRows(current => [...current.filter(item => item.groupId !== row.groupId), structuredClone(row)])
-      setServices(current => ({ ...current, [row.profileId]: structuredClone(service) }))
-    },
-    remove: (id: string) => setRows(current => current.filter(item => item.groupId !== id)),
+
   }
 }
 type CityDemandState = ReturnType<typeof useDemandState>

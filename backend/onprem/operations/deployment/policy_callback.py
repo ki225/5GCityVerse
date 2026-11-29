@@ -1,4 +1,4 @@
-"""Render the internal AF callback service. Secrets must be provisioned separately."""
+"""Render the local AF callback service without shared-secret provisioning."""
 import argparse
 import hashlib
 import ipaddress
@@ -26,10 +26,11 @@ def objects(pcf_ip, namespace="free5gc-onprem", node="cv5g-cp", resource_base=No
         return {"apiVersion": "apps/v1" if kind == "Deployment" else "v1", "kind": kind,
                 "metadata": {"name": name, "namespace": namespace, "labels": labels},
                 **({"spec": spec} if spec is not None else {}), **extra}
-    source = Path(__file__).resolve().parents[4] / "backend/onprem/storage/callbacks.py"
+    source = Path(__file__).resolve().parents[4] / "backend/onprem/storage/journals/callbacks.py"
     cm = resource("ConfigMap", "cityverse-af-callback-source", data={
-        "onprem__storage__callbacks.py": source.read_text(encoding="utf-8"),
-        "onprem__api__policy_callback_asgi.py": (source.parents[1] / "api/policy_callback_asgi.py").read_text(encoding="utf-8")})
+        "onprem__storage__journals__callbacks.py": source.read_text(encoding="utf-8"),
+        "onprem__api__network__policy_callback_asgi.py": (source.parents[2] / "api/network/policy_callback_asgi.py").read_text(encoding="utf-8"),
+        "onprem__runtime__policy__callbacks.py": (source.parents[2] / "runtime/policy/callbacks.py").read_text(encoding="utf-8")})
     source_checksum = hashlib.sha256(json.dumps(cm["data"], sort_keys=True).encode()).hexdigest()
     if recovery_fence:
         cm["metadata"]["name"] = "cityverse-af-callback-source-gen263-" + source_checksum[:12]
@@ -43,16 +44,14 @@ def objects(pcf_ip, namespace="free5gc-onprem", node="cv5g-cp", resource_base=No
     pvc = resource("PersistentVolumeClaim", "cityverse-af-callback", {
         "accessModes": ["ReadWriteOnce"], "storageClassName": "cityverse-local", "volumeName": "cityverse-af-callback",
         "resources": {"requests": {"storage": "1Gi"}}})
-    env = [{"name": key, "valueFrom": {"secretKeyRef": {"name": "cityverse-af-callback-auth", "key": key}}}
-           for key in ("CITYVERSE_AF_CALLBACK_SECRET", "CITYVERSE_AF_ADMIN_TOKEN")]
-    env += [{"name": "CITYVERSE_AF_PCF_IPS", "value": pcf_ip}, {"name": "PYTHONDONTWRITEBYTECODE", "value": "1"}]
+    env = [{"name": "CITYVERSE_AF_PCF_IPS", "value": pcf_ip}, {"name": "PYTHONDONTWRITEBYTECODE", "value": "1"}]
     if resource_base is not None:
         env.append({"name": "CITYVERSE_AF_PCF_RESOURCE_BASE", "value": resource_base})
     if recovery_fence:
         env += [{"name": "CITYVERSE_AF_RECOVERY_FENCE", "value": "1"},
                 {"name": "CITYVERSE_AF_POD_UID", "valueFrom": {"fieldRef": {"fieldPath": "metadata.uid"}}}]
     container = {"name": "callback", "image": CALLBACK_IMAGE, "imagePullPolicy": "IfNotPresent",
-        "command": ["python", "-m", "backend.onprem.api.policy_callback_asgi", "--host", "0.0.0.0", "--port", "9082", "--state", "/state/callback.sqlite"],
+        "command": ["python", "-m", "backend.onprem.api.network.policy_callback_asgi", "--host", "0.0.0.0", "--port", "9082", "--state", "/state/callback.sqlite"],
         "workingDir": "/opt/cityverse", "env": env, "ports": [{"name": "http", "containerPort": 9082}],
         "securityContext": {"runAsNonRoot": True, "runAsUser": 1337, "runAsGroup": 1337,
                             "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]}},
@@ -70,8 +69,9 @@ def objects(pcf_ip, namespace="free5gc-onprem", node="cv5g-cp", resource_base=No
             "annotations": {"checksum/callback-source": source_checksum}}, "spec": {
             "automountServiceAccountToken": False, "nodeSelector": {"kubernetes.io/hostname": node},
             "containers": [container], "volumes": [{"name": "source", "configMap": {"name": cm["metadata"]["name"], "items": [
-                {"key": "onprem__storage__callbacks.py", "path": "onprem/storage/callbacks.py"},
-                {"key": "onprem__api__policy_callback_asgi.py", "path": "onprem/api/policy_callback_asgi.py"}]}},
+                {"key": "onprem__storage__journals__callbacks.py", "path": "onprem/storage/journals/callbacks.py"},
+                {"key": "onprem__api__network__policy_callback_asgi.py", "path": "onprem/api/network/policy_callback_asgi.py"},
+                {"key": "onprem__runtime__policy__callbacks.py", "path": "onprem/runtime/policy/callbacks.py"}]}},
             {"name": "state", "persistentVolumeClaim": {"claimName": "cityverse-af-callback"}}]}}})
     svc = resource("Service", "cityverse-af-callback", {"type": "ClusterIP", "selector": labels,
         "ports": [{"name": "http", "port": 9082, "targetPort": "http"}]})

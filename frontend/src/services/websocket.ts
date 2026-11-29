@@ -1,6 +1,6 @@
 import type { WsMessage, PodEvent, AgentDecision, SliceStatus, Free5gcStatus, NetworkSnapshot, RuntimePrimeStatus } from '../types';
 import { useAppStore } from '../store/appStore';
-import { normalizeNetworkSnapshot } from './networkSnapshot';
+import { normalizeNetworkSnapshot } from './observation/networkSnapshot';
 import { browserSessionId } from './browserSession';
 import { webSocketUrl } from './runtimeConfig';
 let socket: WebSocket | null = null;
@@ -12,7 +12,7 @@ export function handleMessage(msg: WsMessage) {
     const store = useAppStore.getState();
     // Event-specific WebSocket messages are broadcast by API Gateway to every
     // connected browser. Only accept executions started by this tab. Global
-    // infrastructure telemetry remains visible because the EKS/free5GC runtime
+    // infrastructure telemetry remains visible because the Ubuntu kubeadm/free5GC runtime
     // is intentionally shared, while another tab's Agent workflow stays private.
     if (typeof window !== 'undefined' && isForeignExecutionMessage(msg, store.activeScenarios.map((item) => item.executionId)))
         return;

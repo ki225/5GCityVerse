@@ -1,0 +1,322 @@
+/** Local workspace transport. Operation identity is assigned by the server. */
+import { apiBaseUrl } from '../runtimeConfig'
+import { validateCityDemandRequest, type CityDemandRequest } from './cityDemand'
+import {parseScenarioSubmission,parseScenarioReadiness,type ScenarioSubmission} from '../../onprem/services/scenarioFlow'
+import {parseDiscussion,type DiscussionView} from './discussion'
+import type {DemandLimits} from '../../domain/scenarioLimits'
+
+export type QualityLevel = '基本' | '高品質'
+export type ContinuityRequirement = '嚴格連線保持' | '僅觀測連線狀態'
+export interface ServiceDemand {
+  demandId: string; ueId: string; serviceId: string
+  traffic: { profileId: string; loadParameters: { targetSendRateBps?: number } }
+  qualityLevel: QualityLevel; continuityRequirement: ContinuityRequirement
+}
+export interface TrafficChoice { supportsTargetSendRate: boolean; minBps?: number; maxBps?: number; defaultBps?: number; protocol: string; direction: string }
+export interface DemandCatalog {
+  schemaVersion: 'cityverse.demand-catalog/v1'
+  cityDefinitionRef: CityDemandRequest['cityDefinitionRef']
+  catalogRef: {version: string; digest: string}
+  cityDefinition: {cityId: string; ueRoster: Array<{ueId: string; serviceIds: string[]}>}
+  catalog: {version: string; digest: string; services: Record<string, {trafficProfiles: Record<string, TrafficChoice>}>}
+  actionAvailability: {create: boolean; execute: false}
+  continuityRequirements?: ContinuityRequirement[]
+  limits?: DemandLimits
+  reasonCodes: string[]
+}
+export interface DemandDraft {
+  schemaVersion: 'cityverse.scenario-demands/v1'; scenarioRunId: string; revision: string
+  cityDefinitionRef: CityDemandRequest['cityDefinitionRef']
+  scenarioDemandRef: CityDemandRequest['scenarioDemandRef']
+  catalogRef: {version: string; digest: string}
+  status: 'draft' | 'frozen'; editable: boolean; serviceDemands: ServiceDemand[]
+  reasonCodes: string[]; nativeExecution: NativeExecution
+  orchestration?: DiscussionView
+}
+export interface NativeExecution {
+  workloadRecoveryAvailable?:true
+  preRouteRecoveryAvailable?:true
+  discussionRetryAvailable?:true
+  manualEndAvailable?:true
+  resumeEndCommandKey?:string
+  status: 'not_started'|'queued'|'running'|'partial'|'failed'|'completed'|'unknown'|'cancelled'|'blocked'
+  operationRef?: {kind:'scenario_startup';operationId:string}|null
+  submission?: ScenarioSubmission|null
+  demands?: Array<{demandId:string;ueId:string;state:string;reason?:string;registrationObserved?:true;pduSessionId?:number;applicationReady?:boolean;probeRetryAvailable?:true;retryableProbeCommandId?:string;trafficRunIds?:string[];receiverTrafficObserved?:boolean;receiverMeasurementInvalid?:true;receiverMeasurement?:{nativeJobId:string;receivedBytes:number;receivedMbps:number;packets:number;lostPackets:number;seconds:number}}>
+  qualityVerified?: false
+}
+export interface CityAdmission {
+  schemaVersion: 'cityverse.intent-admission/v1'; intent_id: string; operation_id: string; revision: number
+  requestId: string; status: string; decision: string; execution: {status: string}; fulfilment: string
+  attentionRequired: boolean; reasonCodes: string[]
+  orchestration?: DiscussionView
+}
+const object = (v: unknown): v is Record<string, any> => v !== null && typeof v === 'object' && !Array.isArray(v)
+const string = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && [...v].length <= 256
+const strings = (v: unknown): v is string[] => Array.isArray(v) && v.length <= 4096 && v.every(string)
+const number = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= Number.MAX_SAFE_INTEGER
+const keys = (v: unknown, allowed: string[]) => object(v) && Object.keys(v).every(key => allowed.includes(key))
+const pin = (v: unknown): v is Record<string, any> & {version:string;digest:string} => object(v) && string(v.version) && string(v.digest)
+const samePin = (a: {version:string;digest:string}, b: {version:string;digest:string}) => a.version === b.version && a.digest === b.digest
+export const sameCityReference = (a: CityDemandRequest['cityDefinitionRef'], b: CityDemandRequest['cityDefinitionRef']) => a.cityId === b.cityId && a.revision === b.revision
+function cityRef(v: unknown): asserts v is CityDemandRequest['cityDefinitionRef'] {
+  validateCityDemandRequest({schemaVersion:'cityverse.city-demand/v1',requestId:'validation',cityDefinitionRef:v,scenarioDemandRef:{scenarioRunId:'validation',revision:'validation'}})
+}
+function invalid(reason='workspace_response_invalid'): never { throw new Error(reason) }
+
+const count=(v:unknown):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=0&&v<=Number.MAX_SAFE_INTEGER
+function parseLimits(value:unknown):DemandLimits|undefined {
+  if (value===undefined||value===null) return undefined
+  const slots=(value as any)?.applicationSlotsByProfile
+  if (!object(value)||!(slots===null||object(slots))||!(value.maxDemands===null||count(value.maxDemands))
+    ||!(value.aiManagedMaxDemands===null||count(value.aiManagedMaxDemands))
+    ||(slots!==null&&(Object.keys(slots).length>1024||!Object.entries(slots).every(([key,n])=>string(key)&&count(n))))) invalid()
+  return {applicationSlotsByProfile:slots===null?null:{...slots},maxDemands:value.maxDemands,aiManagedMaxDemands:value.aiManagedMaxDemands}
+}
+export function parseDemandCatalog(value: unknown, expected: CityDemandRequest['cityDefinitionRef']): DemandCatalog {
+  if (!object(value) || value.schemaVersion !== 'cityverse.demand-catalog/v1') invalid()
+  cityRef(value.cityDefinitionRef)
+  if (!sameCityReference(value.cityDefinitionRef,expected)) invalid('city_definition_changed')
+  const city=value.cityDefinition, catalog=value.catalog
+  if (!pin(value.catalogRef) || !pin(catalog) || !samePin(value.catalogRef,catalog)
+    || !object(city) || city.cityId !== expected.cityId || !Array.isArray(city.ueRoster) || city.ueRoster.length>4096
+    || !object(catalog.services) || Object.keys(catalog.services).length>1024
+    || JSON.stringify(value.qualityLevels)!==JSON.stringify(['基本','高品質']) || value.defaultQualityLevel!=='基本'
+    || !(JSON.stringify(value.continuityRequirements)===JSON.stringify(['嚴格連線保持'])
+      || JSON.stringify(value.continuityRequirements)===JSON.stringify(['嚴格連線保持','僅觀測連線狀態']))
+    || !object(value.actionAvailability) || typeof value.actionAvailability.create!=='boolean' || value.actionAvailability.execute!==false
+    || !strings(value.reasonCodes)) invalid()
+  const limits=parseLimits(value.limits)
+  const ids=new Set<string>()
+  for (const ue of city.ueRoster) {
+    if (!object(ue) || !string(ue.ueId) || ids.has(ue.ueId) || !strings(ue.serviceIds) || new Set(ue.serviceIds).size!==ue.serviceIds.length) invalid()
+    ids.add(ue.ueId)
+  }
+  const services: DemandCatalog['catalog']['services']=Object.create(null)
+  for (const [id,service] of Object.entries(catalog.services)) {
+    if (!string(id) || !object(service) || !object(service.trafficProfiles) || Object.keys(service.trafficProfiles).length>128) invalid()
+    const trafficProfiles: Record<string,TrafficChoice>=Object.create(null)
+    for (const [profileId,raw] of Object.entries(service.trafficProfiles)) {
+      if (!string(profileId) || !object(raw) || typeof raw.supportsTargetSendRate!=='boolean' || !string(raw.protocol) || !string(raw.direction)
+        || (raw.defaultBps!==undefined && !number(raw.defaultBps))
+        || (raw.supportsTargetSendRate && (!number(raw.minBps) || !number(raw.maxBps) || raw.minBps>raw.maxBps))
+        || (raw.supportsTargetSendRate && raw.defaultBps!==undefined && (raw.defaultBps<raw.minBps || raw.defaultBps>raw.maxBps))) invalid()
+      trafficProfiles[profileId]={supportsTargetSendRate:raw.supportsTargetSendRate,protocol:raw.protocol,direction:raw.direction,
+        ...(raw.minBps===undefined?{}:{minBps:raw.minBps}),...(raw.maxBps===undefined?{}:{maxBps:raw.maxBps}),...(raw.defaultBps===undefined?{}:{defaultBps:raw.defaultBps})}
+    }
+    services[id]={trafficProfiles}
+  }
+  return {schemaVersion:value.schemaVersion,cityDefinitionRef:{...value.cityDefinitionRef},catalogRef:{...value.catalogRef},
+    cityDefinition:{cityId:city.cityId,ueRoster:city.ueRoster.map((ue:any)=>({ueId:ue.ueId,serviceIds:[...ue.serviceIds]}))},
+    catalog:{version:catalog.version,digest:catalog.digest,services},
+    actionAvailability:{create:value.actionAvailability.create,execute:false},
+    continuityRequirements:[...value.continuityRequirements],...(limits?{limits}:{}),reasonCodes:[...value.reasonCodes]}
+}
+export function validateServiceDemands(value: unknown, catalog: DemandCatalog): asserts value is ServiceDemand[] {
+  if (!Array.isArray(value) || value.length>1024) invalid('invalid_service_demands')
+  const ids=new Set<string>()
+  for(const d of value) {
+    if (!keys(d,['demandId','ueId','serviceId','traffic','qualityLevel','continuityRequirement']) || !string(d.demandId)
+      || ids.has(d.demandId) || !string(d.ueId) || !string(d.serviceId)
+      || !['基本','高品質'].includes(d.qualityLevel)
+      || !(catalog.continuityRequirements??['嚴格連線保持']).includes(d.continuityRequirement)
+      || !keys(d.traffic,['profileId','loadParameters']) || !string(d.traffic.profileId)
+      || !keys(d.traffic.loadParameters,['targetSendRateBps'])) invalid('invalid_service_demands')
+    ids.add(d.demandId)
+    const ue=catalog.cityDefinition.ueRoster.find(row=>row.ueId===d.ueId)
+    if (!ue?.serviceIds.includes(d.serviceId)) invalid('service_not_entitled')
+    const profile=catalog.catalog.services[d.serviceId]?.trafficProfiles[d.traffic.profileId]
+    if (!profile) invalid('unknown_traffic_profile')
+    const selected=d.traffic.loadParameters.targetSendRateBps, rate=selected??profile.defaultBps
+    if (selected!==undefined && !profile.supportsTargetSendRate) invalid('traffic_rate_not_editable')
+    if (!number(rate) || (profile.supportsTargetSendRate && (rate<profile.minBps! || rate>profile.maxBps!))) invalid('traffic_rate_out_of_catalog_range')
+  }
+}
+export function parseDemandDraft(value: unknown, catalog: DemandCatalog, expectedRun?:string): DemandDraft {
+  if (!object(value) || value.schemaVersion!=='cityverse.scenario-demands/v1') invalid()
+  cityRef(value.cityDefinitionRef)
+  if (!sameCityReference(value.cityDefinitionRef,catalog.cityDefinitionRef)) invalid('city_definition_changed')
+  if (!string(value.scenarioRunId) || (expectedRun!==undefined && value.scenarioRunId!==expectedRun) || !string(value.revision)
+    || !object(value.scenarioDemandRef) || value.scenarioDemandRef.scenarioRunId!==value.scenarioRunId || value.scenarioDemandRef.revision!==value.revision
+    || !pin(value.catalogRef) || !samePin(value.catalogRef,catalog.catalogRef) || !['draft','frozen'].includes(value.status)
+    || typeof value.editable!=='boolean' || (value.status==='frozen' && value.editable) || !strings(value.reasonCodes)
+    || !object(value.nativeExecution) || !string(value.nativeExecution.status)) invalid()
+  validateServiceDemands(value.serviceDemands,catalog)
+  return {schemaVersion:value.schemaVersion,scenarioRunId:value.scenarioRunId,revision:value.revision,
+    cityDefinitionRef:{...value.cityDefinitionRef},scenarioDemandRef:{scenarioRunId:value.scenarioRunId,revision:value.revision},catalogRef:{...value.catalogRef},
+    status:value.status,editable:value.editable,serviceDemands:structuredClone(value.serviceDemands),
+    reasonCodes:[...value.reasonCodes],nativeExecution:parseNativeExecution(value.nativeExecution),
+    ...(value.orchestration===undefined?{}:{orchestration:parseDiscussion(value.orchestration)})}
+}
+function parseNativeExecution(value:Record<string,any>):NativeExecution {
+  if(!['not_started','queued','running','partial','failed','completed','unknown','cancelled','blocked'].includes(value.status))invalid()
+  const result:NativeExecution={status:value.status}
+  if(value.resumeEndCommandKey!==undefined){
+    if(typeof value.resumeEndCommandKey!=='string'||!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value.resumeEndCommandKey))invalid()
+    result.resumeEndCommandKey=value.resumeEndCommandKey
+  }
+  for(const flag of ['workloadRecoveryAvailable','preRouteRecoveryAvailable','discussionRetryAvailable','manualEndAvailable'] as const){
+    if(value[flag]===undefined)continue
+    if(value[flag]!==true)invalid()
+    result[flag]=true
+  }
+  if(value.operationRef!==undefined){
+    if(value.operationRef!==null&&(!object(value.operationRef)||value.operationRef.kind!=='scenario_startup'||!string(value.operationRef.operationId)))invalid()
+    result.operationRef=value.operationRef===null?null:{kind:'scenario_startup',operationId:value.operationRef.operationId}
+  }
+  if(value.submission!==undefined){
+    if(value.submission===null)result.submission=null
+    else{
+      const submission=parseScenarioSubmission(value.submission)
+      if(!result.operationRef||submission.requestId!==result.operationRef.operationId)invalid()
+      result.submission={schemaVersion:submission.schemaVersion,queueId:submission.queueId,requestId:submission.requestId,
+        status:submission.status,roundId:submission.roundId,errorCode:submission.errorCode}
+    }
+  }
+  if(value.demands!==undefined){
+    if(!Array.isArray(value.demands)||value.demands.length>1024)invalid()
+    result.demands=value.demands.map((row:any)=>{
+      if(!object(row)||!string(row.demandId)||!string(row.ueId)||!string(row.state)||(row.reason!==undefined&&!string(row.reason)))invalid()
+      if((row.registrationObserved!==undefined&&row.registrationObserved!==true)
+        ||(row.pduSessionId!==undefined&&(!Number.isInteger(row.pduSessionId)||row.pduSessionId<1||row.pduSessionId>15))
+        ||(row.applicationReady!==undefined&&typeof row.applicationReady!=='boolean')
+        ||(row.receiverTrafficObserved!==undefined&&typeof row.receiverTrafficObserved!=='boolean')
+        ||(row.trafficRunIds!==undefined&&(!Array.isArray(row.trafficRunIds)||!row.trafficRunIds.every(string))))invalid()
+      const sample=row.receiverMeasurement
+      if(row.probeRetryAvailable!==undefined || row.retryableProbeCommandId!==undefined){
+        if(row.probeRetryAvailable!==true || typeof row.retryableProbeCommandId!=='string'
+          || !/^probe-[a-f0-9]{64}$/.test(row.retryableProbeCommandId))invalid()
+      }
+      let receiverMeasurement: NonNullable<NativeExecution['demands']>[number]['receiverMeasurement']
+      let receiverMeasurementInvalid:true|undefined
+      if(sample!==undefined){
+        // One malformed or zero-rate row must not void the other UEs' measurements.
+        if(!object(sample)||row.receiverTrafficObserved!==true||!string(sample.nativeJobId)
+          ||!row.trafficRunIds?.includes(sample.nativeJobId)||!number(sample.receivedMbps)||sample.receivedMbps<=0
+          ||!number(sample.seconds)||sample.seconds<=0||!number(sample.receivedBytes)||!Number.isSafeInteger(sample.receivedBytes)||sample.receivedBytes<=0
+          ||!number(sample.packets)||!Number.isSafeInteger(sample.packets)||!Number.isSafeInteger(sample.lostPackets)
+          ||sample.lostPackets<0||sample.lostPackets>=sample.packets)receiverMeasurementInvalid=true
+        else receiverMeasurement={nativeJobId:sample.nativeJobId,receivedBytes:sample.receivedBytes,receivedMbps:sample.receivedMbps,
+          packets:sample.packets,lostPackets:sample.lostPackets,seconds:sample.seconds}
+      }
+      return {demandId:row.demandId,ueId:row.ueId,state:row.state,reason:row.reason,
+        probeRetryAvailable:row.probeRetryAvailable,retryableProbeCommandId:row.retryableProbeCommandId,
+        registrationObserved:row.registrationObserved,pduSessionId:row.pduSessionId,applicationReady:row.applicationReady,trafficRunIds:row.trafficRunIds,
+        receiverTrafficObserved:row.receiverTrafficObserved,receiverMeasurement,...(receiverMeasurementInvalid?{receiverMeasurementInvalid}:{})}
+    })
+  }
+  if(value.qualityVerified!==undefined){if(value.qualityVerified!==false)invalid();result.qualityVerified=false}
+  return result
+}
+export function parseCityAdmission(value: unknown, expected?: {requestId?:string;intentId?:string;operationId?:string}): CityAdmission {
+  if (!object(value) || value.schemaVersion!=='cityverse.intent-admission/v1' || !string(value.intent_id) || !value.intent_id.startsWith('cdi-')
+    || !string(value.operation_id) || !value.operation_id.startsWith('cdo-') || !Number.isSafeInteger(value.revision) || value.revision<1
+    || !string(value.requestId) || !['accepted','needs_definition','active','expired','cancelled'].includes(value.status)
+    || !['awaiting_observation','planning','reviewing','feasible','infeasible','unknown'].includes(value.decision)
+    || !object(value.execution) || !['not_started','authorized','running','partial','succeeded','failed','recovery_required'].includes(value.execution.status)
+    || !['not_evaluated','fulfilled','not_fulfilled','unknown','not_applicable'].includes(value.fulfilment)
+    || typeof value.attentionRequired!=='boolean' || !strings(value.reasonCodes)
+    || (expected?.requestId && value.requestId!==expected.requestId) || (expected?.intentId && value.intent_id!==expected.intentId)
+    || (expected?.operationId && value.operation_id!==expected.operationId)) invalid()
+  return {schemaVersion:value.schemaVersion,intent_id:value.intent_id,operation_id:value.operation_id,revision:value.revision,
+    requestId:value.requestId,status:value.status,decision:value.decision,execution:{status:value.execution.status},
+    fulfilment:value.fulfilment,attentionRequired:value.attentionRequired,reasonCodes:[...value.reasonCodes],
+    ...(value.orchestration===undefined?{}:{orchestration:parseDiscussion(value.orchestration)})}
+}
+export class WorkspaceError extends Error {
+  constructor(readonly status:number,readonly code:string){super(code)}
+}
+const publicErrorCodes=new Set([
+  'principal_owner_mismatch','scenario_revision_conflict',
+  'draft.not_found','draft.revision_not_found','draft.stored_definition_invalid','draft.catalog_version_conflict',
+  'draft.profile_version_conflict','draft.request_conflict','draft.not_frozen','draft.version_conflict','draft.frozen',
+  'draft.city_version_conflict','draft.startup_mapping_not_commissioned',
+  'draft.definition_incomplete','draft.startup_commission_not_configured','draft.startup_mapping_not_configured',
+  'draft.startup_mapping_invalid','draft.startup_city_conflict','draft.startup_source_changed','draft.startup_owner_conflict',
+  'draft.startup_scenario_invalid','draft.startup_position_missing','draft.startup_rate_not_representable',
+  'draft.startup_traffic_profile_conflict','draft.startup_traffic_unsupported','draft.startup_application_incomplete',
+  'draft.startup_definition_invalid','draft.startup_application_unsupported',
+  'draft.startup_application_sources_not_configured','draft.startup_application_configuration_invalid','draft.startup_application_binding_missing',
+  'draft.startup_application_controller_not_configured','draft.startup_application_controller_conflict',
+  'draft.invalid_probe_reference','draft.probe_retry_unavailable','draft.startup_recovery_conflict',
+  'draft.source_manifest_unavailable','draft.startup_source_conflict','draft.startup_identity_conflict','scenario.runtime_unavailable',
+])
+export async function workspaceRequest(path:string, options:RequestInit={}, timeoutMs:number|null=15000):Promise<unknown> {
+  const base=apiBaseUrl(), endpoint=base+path
+
+  const abort=new AbortController(), relay=()=>abort.abort()
+  options.signal?.addEventListener('abort',relay,{once:true})
+  if(options.signal?.aborted) abort.abort()
+  const timer=timeoutMs===null?undefined:setTimeout(relay,timeoutMs)
+  try {
+    const response=await fetch(endpoint,{...options,signal:abort.signal,cache:'no-store',credentials:'omit',redirect:'error',
+      headers:{'Content-Type':'application/json',...options.headers}})
+    const reader=response.body?.getReader()
+    if(!reader) invalid()
+    const chunks:Uint8Array[]=[]; let total=0
+    try {while(true){const {done,value}=await reader.read();if(done)break;total+=value.length;if(total>2*1024*1024){await reader.cancel();invalid('workspace_response_too_large')}chunks.push(value)}}
+    finally {reader.releaseLock()}
+    const bytes=new Uint8Array(total);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length}
+    let value:any
+    try{value=JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes))}
+    catch{if(response.ok)invalid();value=null}
+    if(!response.ok) {
+      const candidate=value?.error?.code??value?.error??value?.code
+      // Error bodies are untrusted: an identifier-shaped string could still be a credential.
+      const code=typeof candidate==='string' && publicErrorCodes.has(candidate)?candidate:'workspace_http_error'
+      throw new WorkspaceError(response.status,code)
+    }
+    return value
+  } finally {clearTimeout(timer);options.signal?.removeEventListener('abort',relay)}
+}
+const root=(cityId:string)=>'/api/cities/'+encodeURIComponent(cityId)+'/scenario-demands'
+export const readDemandCatalog=async(ref:CityDemandRequest['cityDefinitionRef'],signal?:AbortSignal)=>
+  parseDemandCatalog(await workspaceRequest('/api/cities/'+encodeURIComponent(ref.cityId)+'/demand-catalog',{signal}),ref)
+export const createDemandDraft=async(catalog:DemandCatalog,demands:ServiceDemand[],requestId:string,signal?:AbortSignal)=>{
+  validateServiceDemands(demands,catalog)
+  return parseDemandDraft(await workspaceRequest(root(catalog.cityDefinitionRef.cityId),{method:'POST',signal,
+    headers:{'Idempotency-Key':requestId},body:JSON.stringify({schemaVersion:'cityverse.scenario-demands/v1',requestId,cityDefinitionRef:catalog.cityDefinitionRef,serviceDemands:demands})}),catalog)
+}
+export const readDemandDraft=async(catalog:DemandCatalog,runId:string,signal?:AbortSignal)=>
+  parseDemandDraft(await workspaceRequest(root(catalog.cityDefinitionRef.cityId)+'/'+encodeURIComponent(runId),{signal}),catalog,runId)
+export const saveDemandDraft=async(catalog:DemandCatalog,draft:DemandDraft,demands:ServiceDemand[],signal?:AbortSignal)=>{
+  if(!draft.editable || draft.status!=='draft') invalid('scenario_demands_frozen')
+  validateServiceDemands(demands,catalog)
+  return parseDemandDraft(await workspaceRequest(root(catalog.cityDefinitionRef.cityId)+'/'+encodeURIComponent(draft.scenarioRunId),{method:'PUT',signal,
+    body:JSON.stringify({schemaVersion:'cityverse.scenario-demands/v1',expectedRevision:draft.revision,serviceDemands:demands})}),catalog,draft.scenarioRunId)
+}
+export const freezeDemandDraft=async(catalog:DemandCatalog,draft:DemandDraft,signal?:AbortSignal)=>{
+  try {
+    const result=await workspaceRequest(root(catalog.cityDefinitionRef.cityId)+'/'+encodeURIComponent(draft.scenarioRunId)+'/freeze',{
+      method:'POST',signal,body:JSON.stringify({schemaVersion:'cityverse.scenario-demands/v1',expectedRevision:draft.revision}),
+    })
+    return parseDemandDraft(result,catalog,draft.scenarioRunId)
+  } catch(error) {
+    if(signal?.aborted || (error instanceof WorkspaceError && ![502,504].includes(error.status))) throw error
+    // Recover a lost acknowledgement by reading the exact saved revision once.
+    const observed=await readDemandDraft(catalog,draft.scenarioRunId,signal)
+    if(observed.status!=='frozen' || observed.revision!==draft.revision) throw error
+    return observed
+  }
+}
+export const startDemandDraft=async(catalog:DemandCatalog,draft:DemandDraft,signal?:AbortSignal,retryCancelledQueueId?:string,retryProbe?:string)=>{
+  if(draft.status!=='frozen')invalid('frozen_demands_required')
+  const result=parseDemandDraft(await workspaceRequest(root(catalog.cityDefinitionRef.cityId)+'/'+encodeURIComponent(draft.scenarioRunId)+'/start',{method:'POST',signal,
+    body:JSON.stringify({schemaVersion:'cityverse.scenario-demands/v1',expectedRevision:draft.revision,
+      ...(retryCancelledQueueId?{retryCancelledQueueId}:{}),...(retryProbe?{retryProbe}:{})})},null),catalog,draft.scenarioRunId)
+  if(result.status!=='frozen'||result.revision!==draft.revision||!result.nativeExecution.submission)invalid()
+  return result
+}
+export const readDemandReadiness=async(submission:ScenarioSubmission,signal?:AbortSignal)=>{
+  if(!submission.roundId)invalid('scenario_round_not_started')
+  const value=parseScenarioReadiness(await workspaceRequest('/api/onprem/scenario-rounds/'+encodeURIComponent(submission.roundId)+'/readiness',{signal},190000),submission.roundId)
+  if(value.requestId!==submission.requestId||value.binding?.requestId!==submission.requestId||value.binding?.roundId!==submission.roundId)invalid()
+  return value
+}
+export const submitStructuredCityDemand=async(payload:CityDemandRequest,key:string,signal?:AbortSignal)=>{
+  validateCityDemandRequest(payload)
+  if (!/^[A-Za-z0-9:-]{1,256}$/.test(key)) invalid('invalid_idempotency_key')
+  return parseCityAdmission(await workspaceRequest('/api/intents',{method:'POST',signal,headers:{'Idempotency-Key':key},body:JSON.stringify(payload)}),{requestId:payload.requestId})
+}
+export const readCityAdmission=async(intentId:string,operationId:string,signal?:AbortSignal)=>
+  parseCityAdmission(await workspaceRequest('/api/operations/'+encodeURIComponent(operationId),{signal}),{intentId,operationId})

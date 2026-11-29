@@ -1,4 +1,8 @@
-{{- range $name, $master := .Values.networks }}
+{{- $upf := include "cityverse.bootstrapUpf" . | fromJson }}
+{{- range $name := list "n2" "n4" $upf.n3Network $upf.n6Network | uniq }}
+{{- $master := index $.Values.networks $name }}
+{{- if not (kindIs "string" $master) }}{{ fail (printf "explicit nonempty transport master mapping required: %s" $name) }}{{ end }}
+{{- if or (empty (trim $master)) (ne $master (trim $master)) }}{{ fail (printf "explicit nonempty transport master mapping required: %s" $name) }}{{ end }}
 ---
 apiVersion: k8s.cni.cncf.io/v1
 kind: NetworkAttachmentDefinition

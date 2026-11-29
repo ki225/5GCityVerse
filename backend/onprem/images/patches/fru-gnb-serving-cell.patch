@@ -1,0 +1,307 @@
+diff --git a/gnb/gnb.go b/gnb/gnb.go
+index 56bcc90..b6d14be 100644
+--- a/gnb/gnb.go
++++ b/gnb/gnb.go
+@@ -144,6 +144,11 @@ func NewGnb(config *model.GnbConfig, gnbLogger *logger.GnbLogger) *Gnb {
+ 		return nil
+ 	}
+ 
++	if len(gnbId) != 3 && len(gnbId) != 4 {
++		gnbLogger.CfgLog.Errorf("gNB ID must contain 24 or 32 bits")
++		return nil
++	}
++
+ 	plmnId, err := util.PlmnIdToNgap(models.PlmnId{
+ 		Mcc: config.Gnb.PlmnId.Mcc,
+ 		Mnc: config.Gnb.PlmnId.Mnc,
+@@ -787,7 +792,7 @@ func (g *Gnb) processUeInitialization(ranUe *RanUe) error {
+ 	g.membershipMu.Unlock()
+ 	g.NasLog.Debugf("Receive UE %s registration request from UE", ranUe.GetMobileIdentityIMSI())
+ 
+-	ueInitialMessage, err := getInitialUeMessage(ranUe.GetRanUeId(), ueRegistrationRequest, g.plmnId, g.tai)
++	ueInitialMessage, err := getInitialUeMessage(g.gnbId, ranUe.GetRanUeId(), ueRegistrationRequest, g.plmnId, g.tai)
+ 	if err != nil {
+ 		return fmt.Errorf("error get initial ue message: %v", err)
+ 	}
+@@ -810,7 +815,7 @@ func (g *Gnb) processUeInitialization(ranUe *RanUe) error {
+ 	g.NasLog.Tracef("Received %d bytes of NAS Authentication Response from UE", n)
+ 	g.NasLog.Debugln("Receive NAS Authentication Response from UE")
+ 
+-	uplinkNasTransport, err := getUplinkNasTransport(ranUe.GetAmfUeId(), ranUe.GetRanUeId(), g.plmnId, g.tai, nasAuthenticationResponse[:n])
++	uplinkNasTransport, err := getUplinkNasTransport(g.gnbId, ranUe.GetAmfUeId(), ranUe.GetRanUeId(), g.plmnId, g.tai, nasAuthenticationResponse[:n])
+ 	if err != nil {
+ 		return fmt.Errorf("error get uplink nas transport: %v", err)
+ 	}
+@@ -834,7 +839,7 @@ func (g *Gnb) processUeInitialization(ranUe *RanUe) error {
+ 	g.NasLog.Tracef("Received %d bytes of NAS Security Mode Complete from UE", n)
+ 	g.NasLog.Debugln("Receive NAS Security Mode Complete from UE")
+ 
+-	uplinkNasTransport, err = getUplinkNasTransport(ranUe.GetAmfUeId(), ranUe.GetRanUeId(), g.plmnId, g.tai, nasSecurityModeComplete[:n])
++	uplinkNasTransport, err = getUplinkNasTransport(g.gnbId, ranUe.GetAmfUeId(), ranUe.GetRanUeId(), g.plmnId, g.tai, nasSecurityModeComplete[:n])
+ 	if err != nil {
+ 		return fmt.Errorf("error get uplink nas transport: %v", err)
+ 	}
+@@ -858,7 +863,7 @@ func (g *Gnb) processUeInitialization(ranUe *RanUe) error {
+ 	g.NasLog.Tracef("Received %d bytes of NAS Registration Complete from UE", n)
+ 	g.NasLog.Debugln("Receive NAS Registration Complete from UE")
+ 
+-	uplinkNasTransport, err = getUplinkNasTransport(ranUe.GetAmfUeId(), ranUe.GetRanUeId(), g.plmnId, g.tai, nasRegistrationComplete[:n])
++	uplinkNasTransport, err = getUplinkNasTransport(g.gnbId, ranUe.GetAmfUeId(), ranUe.GetRanUeId(), g.plmnId, g.tai, nasRegistrationComplete[:n])
+ 	if err != nil {
+ 		return fmt.Errorf("error get uplink nas transport: %v", err)
+ 	}
+@@ -896,7 +901,7 @@ func (g *Gnb) processUePduSessionEstablishment(ranUe *RanUe) error {
+ 	g.NasLog.Tracef("Received %d bytes of PDU Session Establishment Request from UE", n)
+ 	g.NasLog.Debugln("Receive PDU Session Establishment Request from UE")
+ 
+-	uplinkNasTransport, err := getUplinkNasTransport(ranUe.GetAmfUeId(), ranUe.GetRanUeId(), g.plmnId, g.tai, pduSessionEstablishmentRequest[:n])
++	uplinkNasTransport, err := getUplinkNasTransport(g.gnbId, ranUe.GetAmfUeId(), ranUe.GetRanUeId(), g.plmnId, g.tai, pduSessionEstablishmentRequest[:n])
+ 	if err != nil {
+ 		return fmt.Errorf("error get uplink nas transport: %v", err)
+ 	}
+@@ -966,7 +971,7 @@ func (g *Gnb) processUeDeRegistration(ranUe *RanUe) error {
+ 	g.RanLog.Tracef("Received %d bytes of UE deregistration request from UE: %+v", n, ueDeRegistrationRequest[:n])
+ 	g.RanLog.Tracef("Received %d bytes of UE deregistration request from UE", n)
+ 
+-	uplinkNasTransport, err := getUplinkNasTransport(ranUe.GetAmfUeId(), ranUe.GetRanUeId(), g.plmnId, g.tai, ueDeRegistrationRequest[:n])
++	uplinkNasTransport, err := getUplinkNasTransport(g.gnbId, ranUe.GetAmfUeId(), ranUe.GetRanUeId(), g.plmnId, g.tai, ueDeRegistrationRequest[:n])
+ 	if err != nil {
+ 		return fmt.Errorf("error get uplink nas transport: %v", err)
+ 	}
+diff --git a/gnb/ngapBuilder.go b/gnb/ngapBuilder.go
+index 37cd8d7..1554bff 100644
+--- a/gnb/ngapBuilder.go
++++ b/gnb/ngapBuilder.go
+@@ -106,7 +106,16 @@ func getNgapSetupRequest(gnbId []byte, gnbName string, plmnId ngapType.PLMNIdent
+ 	return ngap.Encoder(buildNgapSetupRequest(gnbId, gnbName, plmnId, tai, slices...))
+ }
+ 
+-func buildInitialUeMessage(ranUeNgapId int64, ueRegistrationRequest []byte, plmnId ngapType.PLMNIdentity, tai ngapType.TAI) ngapType.NGAPPDU {
++// This gNB serves one NR cell. The high bits identify the configured gNB;
++// the low cell-local identifier is one. APER aligns the 36 bits to the left.
++func servingCellIdentity(gnbID []byte) aper.BitString {
++	value := make([]byte, 5)
++	copy(value, gnbID)
++	value[4] = 0x10
++	return aper.BitString{Bytes: value, BitLength: 36}
++}
++
++func buildInitialUeMessage(gnbID []byte, ranUeNgapId int64, ueRegistrationRequest []byte, plmnId ngapType.PLMNIdentity, tai ngapType.TAI) ngapType.NGAPPDU {
+ 	pdu := ngapType.NGAPPDU{}
+ 
+ 	pdu.Present = ngapType.NGAPPDUPresentInitiatingMessage
+@@ -159,10 +168,7 @@ func buildInitialUeMessage(ranUeNgapId int64, ueRegistrationRequest []byte, plmn
+ 
+ 	userLocationInformationNR := userLocationInformation.UserLocationInformationNR
+ 	userLocationInformationNR.NRCGI.PLMNIdentity.Value = plmnId.Value
+-	userLocationInformationNR.NRCGI.NRCellIdentity.Value = aper.BitString{
+-		Bytes:     []byte{0x00, 0x00, 0x00, 0x00, 0x10},
+-		BitLength: 36,
+-	}
++	userLocationInformationNR.NRCGI.NRCellIdentity.Value = servingCellIdentity(gnbID)
+ 	userLocationInformationNR.TAI.PLMNIdentity.Value = tai.PLMNIdentity.Value
+ 	userLocationInformationNR.TAI.TAC.Value = tai.TAC.Value
+ 
+@@ -192,12 +198,12 @@ func buildInitialUeMessage(ranUeNgapId int64, ueRegistrationRequest []byte, plmn
+ 	return pdu
+ }
+ 
+-func getInitialUeMessage(ranUeNgapId int64, ueRegistrationRequest []byte, plmnId ngapType.PLMNIdentity, tai ngapType.TAI) ([]byte, error) {
+-	initialUeMessage := buildInitialUeMessage(ranUeNgapId, ueRegistrationRequest, plmnId, tai)
++func getInitialUeMessage(gnbID []byte, ranUeNgapId int64, ueRegistrationRequest []byte, plmnId ngapType.PLMNIdentity, tai ngapType.TAI) ([]byte, error) {
++	initialUeMessage := buildInitialUeMessage(gnbID, ranUeNgapId, ueRegistrationRequest, plmnId, tai)
+ 	return ngap.Encoder(initialUeMessage)
+ }
+ 
+-func buildUplinkNasTransport(amfUeNgapId int64, ranUeNgapId int64, plmnId ngapType.PLMNIdentity, tai ngapType.TAI, nasPdu []byte) ngapType.NGAPPDU {
++func buildUplinkNasTransport(gnbID []byte, amfUeNgapId int64, ranUeNgapId int64, plmnId ngapType.PLMNIdentity, tai ngapType.TAI, nasPdu []byte) ngapType.NGAPPDU {
+ 	pdu := ngapType.NGAPPDU{}
+ 
+ 	pdu.Present = ngapType.NGAPPDUPresentInitiatingMessage
+@@ -262,10 +268,7 @@ func buildUplinkNasTransport(amfUeNgapId int64, ranUeNgapId int64, plmnId ngapTy
+ 
+ 	userLocationInformationNR := userLocationInformation.UserLocationInformationNR
+ 	userLocationInformationNR.NRCGI.PLMNIdentity.Value = plmnId.Value
+-	userLocationInformationNR.NRCGI.NRCellIdentity.Value = aper.BitString{
+-		Bytes:     []byte{0x00, 0x00, 0x00, 0x00, 0x10},
+-		BitLength: 36,
+-	}
++	userLocationInformationNR.NRCGI.NRCellIdentity.Value = servingCellIdentity(gnbID)
+ 
+ 	userLocationInformationNR.TAI.PLMNIdentity.Value = tai.PLMNIdentity.Value
+ 	userLocationInformationNR.TAI.TAC.Value = tai.TAC.Value
+@@ -275,8 +278,8 @@ func buildUplinkNasTransport(amfUeNgapId int64, ranUeNgapId int64, plmnId ngapTy
+ 	return pdu
+ }
+ 
+-func getUplinkNasTransport(amfUeNgapId int64, ranUeNgapId int64, plmnId ngapType.PLMNIdentity, tai ngapType.TAI, nasPdu []byte) ([]byte, error) {
+-	uplinkNasTransport := buildUplinkNasTransport(amfUeNgapId, ranUeNgapId, plmnId, tai, nasPdu)
++func getUplinkNasTransport(gnbID []byte, amfUeNgapId int64, ranUeNgapId int64, plmnId ngapType.PLMNIdentity, tai ngapType.TAI, nasPdu []byte) ([]byte, error) {
++	uplinkNasTransport := buildUplinkNasTransport(gnbID, amfUeNgapId, ranUeNgapId, plmnId, tai, nasPdu)
+ 	return ngap.Encoder(uplinkNasTransport)
+ }
+ 
+@@ -433,7 +436,7 @@ func getPduSessionResourceSetupResponse(amfUeNgapId, ranUeNgapId, pduSessionId i
+ 	return ngap.Encoder(pduSessionResourceSetupResponse)
+ }
+ 
+-func buildNgapUeContextReleaseCompleteMessage(amfUeNgapId, ranUeNgapId int64, pduSessionIdList []int64, plmnId ngapType.PLMNIdentity, tai ngapType.TAI) ngapType.NGAPPDU {
++func buildNgapUeContextReleaseCompleteMessage(gnbID []byte, amfUeNgapId, ranUeNgapId int64, pduSessionIdList []int64, plmnId ngapType.PLMNIdentity, tai ngapType.TAI) ngapType.NGAPPDU {
+ 	pdu := ngapType.NGAPPDU{}
+ 
+ 	pdu.Present = ngapType.NGAPPDUPresentSuccessfulOutcome
+@@ -486,10 +489,7 @@ func buildNgapUeContextReleaseCompleteMessage(amfUeNgapId, ranUeNgapId int64, pd
+ 
+ 	userLocationInformationNR := userLocationInformation.UserLocationInformationNR
+ 	userLocationInformationNR.NRCGI.PLMNIdentity.Value = plmnId.Value
+-	userLocationInformationNR.NRCGI.NRCellIdentity.Value = aper.BitString{
+-		Bytes:     []byte{0x00, 0x00, 0x00, 0x00, 0x10},
+-		BitLength: 36,
+-	}
++	userLocationInformationNR.NRCGI.NRCellIdentity.Value = servingCellIdentity(gnbID)
+ 
+ 	userLocationInformationNR.TAI.PLMNIdentity.Value = tai.PLMNIdentity.Value
+ 	userLocationInformationNR.TAI.TAC.Value = tai.TAC.Value
+@@ -518,8 +518,8 @@ func buildNgapUeContextReleaseCompleteMessage(amfUeNgapId, ranUeNgapId int64, pd
+ 	return pdu
+ }
+ 
+-func getNgapUeContextReleaseCompleteMessage(amfUeNgapId, ranUeNgapId int64, pduSessionIdList []int64, plmnId ngapType.PLMNIdentity, tai ngapType.TAI) ([]byte, error) {
+-	ngapUeContextReleaseComplete := buildNgapUeContextReleaseCompleteMessage(amfUeNgapId, ranUeNgapId, pduSessionIdList, plmnId, tai)
++func getNgapUeContextReleaseCompleteMessage(gnbID []byte, amfUeNgapId, ranUeNgapId int64, pduSessionIdList []int64, plmnId ngapType.PLMNIdentity, tai ngapType.TAI) ([]byte, error) {
++	ngapUeContextReleaseComplete := buildNgapUeContextReleaseCompleteMessage(gnbID, amfUeNgapId, ranUeNgapId, pduSessionIdList, plmnId, tai)
+ 	return ngap.Encoder(ngapUeContextReleaseComplete)
+ }
+ 
+@@ -565,7 +565,7 @@ func buildPDUSessionResourceModifyIndication(amfUeNgapId, ranUeNgapId int64, pdu
+ 	initiatingMessage := pdu.InitiatingMessage
+ 	initiatingMessage.ProcedureCode.Value = ngapType.ProcedureCodePDUSessionResourceModifyIndication
+ 	initiatingMessage.Criticality.Value = ngapType.CriticalityPresentReject
+-	
++
+ 	initiatingMessage.Value.Present = ngapType.InitiatingMessagePresentPDUSessionResourceModifyIndication
+ 	initiatingMessage.Value.PDUSessionResourceModifyIndication = new(ngapType.PDUSessionResourceModifyIndication)
+ 
+@@ -611,4 +611,4 @@ func buildPDUSessionResourceModifyIndication(amfUeNgapId, ranUeNgapId int64, pdu
+ func getPDUSessionResourceModifyIndication(amfUeNgapId, ranUeNgapId int64, pduSessionId int64, pduSessionResourceModifyIndicationTransferMessage []byte) ([]byte, error) {
+ 	pduSessionResourceModifyIndication := buildPDUSessionResourceModifyIndication(amfUeNgapId, ranUeNgapId, pduSessionId, pduSessionResourceModifyIndicationTransferMessage)
+ 	return ngap.Encoder(pduSessionResourceModifyIndication)
+-}
+\ No newline at end of file
++}
+diff --git a/gnb/ngapBuilder_test.go b/gnb/ngapBuilder_test.go
+index 7f1d59e..1c8bb81 100644
+--- a/gnb/ngapBuilder_test.go
++++ b/gnb/ngapBuilder_test.go
+@@ -91,7 +91,7 @@ var testBuildIntialUeMessageCases = []struct {
+ func TestBuildIntialUeMessage(t *testing.T) {
+ 	for _, testCase := range testBuildIntialUeMessageCases {
+ 		t.Run(testCase.name, func(t *testing.T) {
+-			pdu := buildInitialUeMessage(testCase.ranUeNgapId, testCase.ueRegistrationRequest, testCase.plmnId, testCase.tai)
++			pdu := buildInitialUeMessage([]byte{0, 3, 20}, testCase.ranUeNgapId, testCase.ueRegistrationRequest, testCase.plmnId, testCase.tai)
+ 			encodeData, err := ngap.Encoder(pdu)
+ 			if err != nil {
+ 				t.Fatalf("Failed to encode NGAP initial ue message: %v", err)
+@@ -137,7 +137,7 @@ var testBuildUplinkNasTransportCases = []struct {
+ func TestBuildUplinkNasTransport(t *testing.T) {
+ 	for _, testCase := range testBuildUplinkNasTransportCases {
+ 		t.Run(testCase.name, func(t *testing.T) {
+-			pdu := buildUplinkNasTransport(testCase.amfUeNgapId, testCase.ranUeNgapId, testCase.plmnId, testCase.tai, testCase.nasPdu)
++			pdu := buildUplinkNasTransport([]byte{0, 3, 20}, testCase.amfUeNgapId, testCase.ranUeNgapId, testCase.plmnId, testCase.tai, testCase.nasPdu)
+ 			encodeData, err := ngap.Encoder(pdu)
+ 			if err != nil {
+ 				t.Fatalf("Failed to encode NGAP uplink nas transport: %v", err)
+@@ -338,7 +338,7 @@ var testBuildNgapUeContextReleaseCompleteMessageCases = []struct {
+ func TestBuildNgapUeContextReleaseCompleteMessage(t *testing.T) {
+ 	for _, testCase := range testBuildNgapUeContextReleaseCompleteMessageCases {
+ 		t.Run(testCase.name, func(t *testing.T) {
+-			pdu := buildNgapUeContextReleaseCompleteMessage(testCase.amfUeNgapId, testCase.ranUeNgapId, testCase.pduSessionIdList, testCase.plmnId, testCase.tai)
++			pdu := buildNgapUeContextReleaseCompleteMessage([]byte{0, 3, 20}, testCase.amfUeNgapId, testCase.ranUeNgapId, testCase.pduSessionIdList, testCase.plmnId, testCase.tai)
+ 			encodeData, err := ngap.Encoder(pdu)
+ 			if err != nil {
+ 				t.Fatalf("Failed to encode NGAP ue context release command: %v", err)
+diff --git a/gnb/ngapDispatcher.go b/gnb/ngapDispatcher.go
+index ffed8cf..de5b1b1 100644
+--- a/gnb/ngapDispatcher.go
++++ b/gnb/ngapDispatcher.go
+@@ -309,7 +309,7 @@ func (d *ngapDispatcher) ueContextReleaseProcessor(g *Gnb, ngapPdu *ngapType.NGA
+ 		return
+ 	}
+ 
+-	ngapUeContextReleaseCompleteMessage, err := getNgapUeContextReleaseCompleteMessage(ranUe.GetAmfUeId(), ranUe.GetRanUeId(), []int64{constant.PDU_SESSION_ID}, g.plmnId, g.tai)
++	ngapUeContextReleaseCompleteMessage, err := getNgapUeContextReleaseCompleteMessage(g.gnbId, ranUe.GetAmfUeId(), ranUe.GetRanUeId(), []int64{constant.PDU_SESSION_ID}, g.plmnId, g.tai)
+ 	if err != nil {
+ 		g.NgapLog.Errorf("Error get ngap ue context release complete message: %v", err)
+ 		return
+diff --git a/gnb/serving_cell_identity_test.go b/gnb/serving_cell_identity_test.go
+new file mode 100644
+index 0000000..ec00148
+--- /dev/null
++++ b/gnb/serving_cell_identity_test.go
+@@ -0,0 +1,66 @@
++package gnb
++
++import (
++	"bytes"
++	"fmt"
++	"github.com/free5gc/ngap"
++	"github.com/free5gc/ngap/ngapType"
++	"testing"
++)
++
++func TestServingCellIdentityOnNGAPWire(t *testing.T) {
++	plmn := ngapType.PLMNIdentity{Value: []byte{0x02, 0xf8, 0x39}}
++	tai := ngapType.TAI{PLMNIdentity: plmn, TAC: ngapType.TAC{Value: []byte{0, 0, 1}}}
++	for _, last := range []byte{0x51, 0x52, 0x53, 0x54} {
++		id := []byte{0, 3, last}
++		t.Run(fmt.Sprintf("%x", id), func(t *testing.T) {
++			initial, err := getInitialUeMessage(id, 1, []byte{1, 2}, plmn, tai)
++			if err != nil {
++				t.Fatal(err)
++			}
++			nas, err := getUplinkNasTransport(id, 2, 1, plmn, tai, []byte{1, 2})
++			if err != nil {
++				t.Fatal(err)
++			}
++			release, err := getNgapUeContextReleaseCompleteMessage(id, 2, 1, []int64{1}, plmn, tai)
++			if err != nil {
++				t.Fatal(err)
++			}
++			for index, data := range [][]byte{initial, nas, release} {
++				p, err := ngap.Decoder(data)
++				if err != nil {
++					t.Fatal(err)
++				}
++				var location *ngapType.UserLocationInformation
++				switch index {
++				case 0:
++					for _, ie := range p.InitiatingMessage.Value.InitialUEMessage.ProtocolIEs.List {
++						if ie.Value.UserLocationInformation != nil {
++							location = ie.Value.UserLocationInformation
++						}
++					}
++				case 1:
++					for _, ie := range p.InitiatingMessage.Value.UplinkNASTransport.ProtocolIEs.List {
++						if ie.Value.UserLocationInformation != nil {
++							location = ie.Value.UserLocationInformation
++						}
++					}
++				case 2:
++					for _, ie := range p.SuccessfulOutcome.Value.UEContextReleaseComplete.ProtocolIEs.List {
++						if ie.Value.UserLocationInformation != nil {
++							location = ie.Value.UserLocationInformation
++						}
++					}
++				}
++				if location == nil || location.UserLocationInformationNR == nil {
++					t.Fatalf("message %d: missing NR location", index)
++				}
++				nr := location.UserLocationInformationNR
++				cell := nr.NRCGI.NRCellIdentity.Value
++				if cell.BitLength != 36 || !bytes.Equal(cell.Bytes, []byte{0, 3, last, 0, 0x10}) || !bytes.Equal(nr.NRCGI.PLMNIdentity.Value, plmn.Value) || !bytes.Equal(nr.TAI.TAC.Value, tai.TAC.Value) {
++					t.Fatalf("message %d: invalid NR location %+v", index, nr)
++				}
++			}
++		})
++	}
++}

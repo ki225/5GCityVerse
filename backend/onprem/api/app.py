@@ -1,18 +1,75 @@
-"""ASGI application factory and explicit route registration."""
+"""Construct the public ASGI application and register its routes."""
+from starlette.routing import Route, WebSocketRoute
+from starlette.responses import Response
+
+
+async def live(_request):
+    """Uvicorn serves requests after ASGI lifespan startup completes."""
+    return Response('ok\n', media_type='text/plain', headers={'Cache-Control': 'no-store'})
+
+
+def routes(*, network, topology, observations, city_infra, city_observability, population,
+           bootstrap, drafts, scenarios, intents):
+    return [
+        Route('/api/system/live', live, methods=['GET']),
+        Route('/api/system/health', network.health, methods=['GET']),
+        WebSocketRoute('/api/system/stream', network.websocket_endpoint),
+        Route('/api/network/metrics', network.metrics, methods=['GET']),
+        Route('/api/network/core-status', network.free5gc, methods=['GET']),
+        Route('/api/network/topology', topology.status, methods=['GET']),
+        Route('/api/network/daily-observation', observations.daily_native_observation, methods=['GET']),
+        Route('/api/network/analyze-daily-trend', observations.daily_trend, methods=['POST']),
+        Route('/api/city/infra', city_infra.status, methods=['GET']),
+        Route('/api/city/observability', city_observability.status, methods=['GET']),
+        Route('/api/city/population', population.status, methods=['GET']),
+        Route('/api/city/bootstrap-status', bootstrap.bootstrap_status, methods=['GET']),
+        Route('/api/city/start-bootstrap', bootstrap.bootstrap_start, methods=['POST']),
+        Route('/api/scenarios/demand-catalog', drafts.catalog, methods=['GET']),
+        Route('/api/scenarios/create-draft', drafts.create, methods=['POST']),
+        Route('/api/scenarios/draft', drafts.get, methods=['GET']),
+        Route('/api/scenarios/update-draft', drafts.update, methods=['POST']),
+        Route('/api/scenarios/freeze', drafts.freeze, methods=['POST']),
+        Route('/api/scenarios/start', drafts.start, methods=['POST']),
+        Route('/api/scenarios/current', scenarios.current, methods=['GET']),
+        Route('/api/scenarios/queue', scenarios.queue, methods=['GET']),
+        Route('/api/scenarios/cancel-queued', scenarios.cancel_queued, methods=['POST']),
+        Route('/api/scenarios/service-profiles', scenarios.service_capabilities, methods=['GET']),
+        Route('/api/scenarios/readiness', scenarios.readiness, methods=['GET']),
+        Route('/api/scenarios/connection-progress', scenarios.connection_progress, methods=['GET']),
+        Route('/api/scenarios/observation-view', scenarios.observation_view, methods=['GET']),
+        Route('/api/scenarios/events', scenarios.observation_events, methods=['GET']),
+        Route('/api/scenarios/action-evidence', scenarios.action_evidence, methods=['GET']),
+        Route('/api/scenarios/action-logs', scenarios.action_logs, methods=['GET']),
+        Route('/api/scenarios/end', scenarios.cancel, methods=['POST']),
+        Route('/api/scenarios/reconcile-startup', scenarios.reconcile_startup, methods=['POST']),
+        Route('/api/ai/retry-decision', scenarios.retry_iterations, methods=['POST']),
+        Route('/api/intents/submit', intents.create, methods=['POST']),
+        Route('/api/intents/list', intents.list, methods=['GET']),
+        Route('/api/intents/get', intents.get, methods=['GET']),
+        Route('/api/intents/members', intents.members, methods=['GET']),
+        Route('/api/intents/release', intents.release, methods=['POST']),
+        Route('/api/intents/operation', intents.operation, methods=['GET']),
+        Route('/api/intents/capabilities', intents.capabilities, methods=['GET']),
+    ]
+
+from backend.onprem.core.errors import AttachmentConflict
+from backend.onprem.domain.intents.contracts import AttachmentDefinitionError
+from backend.onprem.api.common.http_boundary import attachment_definition_error_handler
 import os
 from starlette.applications import Starlette
 from starlette.middleware.cors import CORSMiddleware
-from starlette.routing import Route, WebSocketRoute
 
-from backend.onprem.api.controllers import (
-    NetworkController, ObservationController, ScenarioController, UeController,
-)
-from backend.onprem.api.http import application_error_handler
-from backend.onprem.application.context import ApplicationContext
-from backend.onprem.application.errors import ApplicationError
-from backend.onprem.settings import ApiSettings
-from backend.onprem.api.topology import TopologyController
-from backend.onprem.application.topology import topology_lifespan
+from backend.onprem.api.network.controller import NetworkController
+from backend.onprem.api.scenarios.controllers import ScenarioController
+from backend.onprem.api.city.city import UeController
+from backend.onprem.api.network.controller import ObservationController
+from backend.onprem.api.common.http_boundary import application_error_handler, domain_error_handlers
+from backend.onprem.orchestration.composition.bootstrap import ApplicationContext, compose_application
+from backend.onprem.api.system.websockets import WebSocketPublisher
+from backend.onprem.core.errors import ApplicationError
+from backend.onprem.core.settings import ApiSettings
+from backend.onprem.api.network.topology import TopologyController
+from backend.onprem.api.city.city import CityProjection
 
 
 def create_app(*, settings=None, context=None):
@@ -24,69 +81,61 @@ def create_app(*, settings=None, context=None):
     if settings is not None and context is not None and settings != context.settings:
         raise ValueError("settings must match the injected application's context")
     context = context if context is not None else ApplicationContext(settings or ApiSettings.from_environment())
+    compose_application(context, publisher_factory=WebSocketPublisher)
+    from backend.onprem.orchestration.observations.city_reads import configure_city_queries
+    configure_city_queries(context, CityProjection())
     network = NetworkController(context)
     observations = ObservationController(context)
-    scenarios = ScenarioController(context)
+    from backend.onprem.api.scenarios.query_scenarios import ScenarioQueries
+    from backend.onprem.api.network.query_network import NetworkQueries
+    context.network_queries = NetworkQueries(context.ue_controller, context.service.state,
+        context.service.ai_runtime_status, context.service.daily_native_observation)
+    scenario_queries = ScenarioQueries(scenario_query_ports(context), context.scenario_service.control)
+    scenarios = ScenarioController(context, service=context.scenario_service, queries=scenario_queries)
+    from backend.onprem.api.city.city import ResidentPopulationController
+    population = ResidentPopulationController(context, service=context.population_service)
     ues = UeController(context)
     topology = TopologyController(context)
-    from backend.onprem.api.city_infra import CityInfraController
-    city_infra = CityInfraController(context)
-    from backend.onprem.api.city_observability import CityObservabilityController
-    city_observability = CityObservabilityController(context)
-    from backend.onprem.intents.api import IntentController
-    from backend.onprem.intents.service import intent_lifespan
-    if not hasattr(context, 'intent_service'):
-        from backend.onprem.intents.integration import configured_intent_service
-        context.intent_service = configured_intent_service(context)
+    from backend.onprem.api.city.city import CityInfraController
+    city_infra = CityInfraController(context, reader=context.city_infra_reader)
+    from backend.onprem.api.city.city import CityObservabilityController
+    city_observability = CityObservabilityController(context, reader=context.city_observability_reader)
+    from backend.onprem.api.intents.intents import IntentController
     intents = IntentController(context)
-    from backend.onprem.intents.placement_api import PlacementController
-    if not hasattr(context, 'placement_service'):
-        from backend.onprem.intents.placement_runtime import configured_placement_service
-        context.placement_service = configured_placement_service(context)
-    placements = PlacementController(context)
-    app = Starlette(debug=False, lifespan=intent_lifespan(context,topology_lifespan(context)), routes=[
-        Route("/api/onprem/topology", topology.status, methods=["GET"]),
-        Route("/api/onprem/city-infra", city_infra.status, methods=["GET"]),
-        Route("/api/onprem/city-observability", city_observability.status, methods=["GET"]),
-        Route("/api/onprem/bootstrap", ues.bootstrap_status, methods=["GET"]),
-        Route("/api/onprem/bootstrap/start", ues.bootstrap_start, methods=["POST"]),
-        Route("/api/onprem/scenario-rounds/current", scenarios.current, methods=["GET"]),
-        Route("/api/onprem/scenario-rounds/queue", scenarios.queue, methods=["GET"]),
-        Route("/api/onprem/scenario-rounds/queue/{queue_id:str}/cancel", scenarios.cancel_queued, methods=["POST"]),
-        Route("/api/onprem/service-profiles", scenarios.service_capabilities, methods=["GET"]),
-        Route("/api/onprem/scenario-rounds/preview", scenarios.preview, methods=["POST"]),
-        Route("/api/onprem/scenario-rounds/{round_id:str}/sla", scenarios.sla, methods=["GET"]),
-        Route("/api/onprem/scenario-rounds/{round_id:str}/resources", scenarios.resources, methods=["GET"]),
-        Route("/api/onprem/scenario-rounds/{round_id:str}/observability", scenarios.observability, methods=["GET"]),
-        Route("/api/onprem/scenario-rounds/{round_id:str}/observation-view", scenarios.observation_view, methods=["GET"]),
-        Route("/api/onprem/scenario-rounds/{round_id:str}/action-evidence", scenarios.action_evidence, methods=["GET"]),
-        Route("/api/onprem/scenario-rounds/{round_id:str}/action-logs", scenarios.action_logs, methods=["GET"]),
-        Route("/api/onprem/scenario-rounds/{round_id:str}/events", scenarios.observation_events, methods=["GET"]),
-        Route("/api/onprem/scenario-rounds/{round_id:str}/measurements", scenarios.observation_measurements, methods=["GET"]),
-        Route("/api/onprem/scenario-rounds/{round_id:str}/measurement-timings", scenarios.measurement_timings, methods=["GET"]),
-        Route("/api/onprem/scenario-rounds", scenarios.start, methods=["POST"]),
-        Route("/api/onprem/scenario-rounds/{round_id:str}/cancel", scenarios.cancel, methods=["POST"]),
-        Route("/api/onprem/ue", ues.status, methods=["GET"]),
-        Route("/api/onprem/ue/status", ues.status, methods=["GET"]),
-        Route("/api/onprem/ue", ues.desired, methods=["POST"]),
-        Route("/health", network.health, methods=["GET"]),
-        Route("/api/runtime/status", network.runtime_status, methods=["GET"]),
-        Route("/network/slices", network.slices, methods=["GET"]),
-        Route("/metrics/current", network.metrics, methods=["GET"]),
-        Route("/free5gc/status", network.free5gc, methods=["GET"]),
-        Route("/api/onprem/daily-observation", observations.daily_native_observation, methods=["GET"]),
-        Route("/api/onprem/daily-trend", observations.daily_trend, methods=["POST"]),
-        WebSocketRoute("/ws", network.websocket_endpoint),
-    ] + intents.routes() + placements.routes(), exception_handlers={ApplicationError: application_error_handler})
+    from backend.onprem.api.scenarios.controllers import CityDemandController
+    city_demands = CityDemandController(context)
+    app = Starlette(debug=False, lifespan=context.application_lifespan, routes=routes(
+        network=network, topology=topology, observations=observations, city_infra=city_infra,
+        city_observability=city_observability, population=population, bootstrap=ues, drafts=city_demands,
+        scenarios=scenarios, intents=intents),
+        exception_handlers={**domain_error_handlers(), AttachmentConflict: attachment_conflict_handler,
+            AttachmentDefinitionError: attachment_definition_error_handler,
+            ApplicationError: application_error_handler})
     app.state.context = context
     app.add_middleware(CORSMiddleware,
-        allow_origins=list(context.settings.cors_origins), allow_credentials=True,
-        allow_methods=["GET", "POST", "PUT", "PATCH", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "X-CityVerse-Session-Id", "X-Session-Id", "X-CityVerse-Request-Id", "Idempotency-Key", "If-Match"],
-        expose_headers=['X-CityVerse-Request-Id', 'Server-Timing'],
+        allow_origins=list(context.settings.cors_origins), allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type", "X-CityVerse-Session-Id", "X-Session-Id", "X-CityVerse-Request-Id", "Idempotency-Key", "If-Match"],
+        expose_headers=['X-CityVerse-Request-Id', 'Server-Timing', 'Retry-After'],
     )
     timing_path = os.environ.get('CITYVERSE_HTTP_TIMING_FILE')
     if timing_path:
-        from backend.onprem.api.timing import RequestTimingMiddleware
+        from backend.onprem.api.common.http_boundary import RequestTimingMiddleware
         app.add_middleware(RequestTimingMiddleware, path=timing_path)
     return app
+
+
+def scenario_query_ports(context):
+    from backend.onprem.api.scenarios.query_scenarios import ScenarioQueryPorts
+    return ScenarioQueryPorts(
+        context.round_ledger,
+        context.scenario_schedule,
+        lambda: context.round_coordinator, lambda: context.scenario_scheduler,
+        lambda: context.application_shutting_down, lambda: context.application_maintenance,
+        context.runtime_policy_clear, lambda: context.round_unavailable_reason,
+        lambda: getattr(context, 'topology_monitor', None), context.city_access_catalog)
+
+
+async def attachment_conflict_handler(request, error):
+    from backend.onprem.api.common.http_boundary import json_error
+    return json_error(409, error.code, error.detail)

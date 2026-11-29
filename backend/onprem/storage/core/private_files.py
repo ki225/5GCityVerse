@@ -1,11 +1,11 @@
 """Owner-only regular files: validation, JSON reads and exclusive writes."""
+from backend.onprem.core.errors import EvidenceIntegrityFault, EvidenceUnavailable
 import hashlib
 import json
 import os
 from pathlib import Path
 import stat
 
-from backend.onprem.errors import EvidenceUnavailable
 from backend.onprem.storage.core import codec
 
 
@@ -13,11 +13,11 @@ def private_regular(path):
     """Canonical absolute regular file owned by this user with no group/other access."""
     path = Path(path)
     if not path.is_absolute() or path.is_symlink() or path.resolve() != path:
-        raise EvidenceUnavailable('Host admission path is not canonical')
+        raise EvidenceIntegrityFault('Host admission path is not canonical')
     info = path.stat()
     if not stat.S_ISREG(info.st_mode) or (os.name != 'nt' and
             (info.st_uid != os.geteuid() or info.st_mode & 0o077)):
-        raise EvidenceUnavailable('Host admission file ownership is invalid')
+        raise EvidenceIntegrityFault('Host admission file ownership is invalid')
     return path, info
 
 
@@ -34,7 +34,7 @@ def private_document(path):
         result = {}
         for key, value in pairs:
             if key in result:
-                raise EvidenceUnavailable('Duplicate host admission field')
+                raise EvidenceIntegrityFault('Duplicate host admission field')
             result[key] = value
         return result
     return json.loads(raw, object_pairs_hook=unique), hashlib.sha256(raw).hexdigest()

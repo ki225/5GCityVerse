@@ -6,6 +6,11 @@ import sirv from 'sirv'
 
 const API_PATH = /^\/(?:api|free5gc|metrics|network|events|health)(?:\/|\?|$)/
 export const capabilityRequest = (method, url) => method === 'GET' && /^\/api\/capabilities(?:\?|$)/.test(url ?? '')
+const readinessRequest = (method, url) => method === 'GET' && /^\/api\/onprem\/scenario-rounds\/[^/?]+\/readiness(?:\?|$)/.test(url ?? '')
+const nativeRoundCommand = (method, url) => method === 'POST' && /^\/api\/onprem\/scenario-rounds\/[^/?]+\/(?:ai\/retry|cancel)(?:\?|$)/.test(url ?? '')
+const bootstrapRequest = (method, url) =>
+  (method === 'GET' && /^\/api\/onprem\/bootstrap(?:\?|$)/.test(url ?? ''))
+  || (method === 'POST' && url === '/api/onprem/bootstrap/start')
 /** One production server for local use and deployment; no Vite development runtime. */
 export function createFrontendServer({ directory = fileURLToPath(new URL('./dist', import.meta.url)), backend = 'http://127.0.0.1:8000' } = {}) {
   const target = new URL(backend)
@@ -27,7 +32,19 @@ export function createFrontendServer({ directory = fileURLToPath(new URL('./dist
         else response.destroy()
         upstream.destroy()
       }, 180000)
-      else upstream.setTimeout(35000, () => upstream.destroy())
+      else if (nativeRoundCommand(request.method, request.url)
+        || (request.method==='POST' && /^\/api\/cities\/[^/?]+\/scenario-demands\/[^/?]+\/start(?:\?|$)/.test(request.url ?? ''))) {
+        // The backend bounds each native observation, model and handoff stage.
+        upstream.setTimeout(0)
+      }
+      else if (request.method==='POST' && /^\/api\/onprem\/scenario-rounds\/[^/?]+\/startup\/reconcile$/.test(request.url ?? '')) {
+        upstream.setTimeout(15 * 60 * 1000, () => upstream.destroy())
+      }
+      else if (bootstrapRequest(request.method, request.url)) {
+        // POST reconciles successive native targets, each with its own deadline.
+        upstream.setTimeout(request.method === 'POST' ? 0 : 15 * 60 * 1000, () => upstream.destroy())
+      }
+      else upstream.setTimeout(readinessRequest(request.method, request.url) ? 185000 : 35000, () => upstream.destroy())
       response.on('close', () => { clearTimeout(deadline); upstream.destroy() })
       upstream.on('error', () => { if (response.writableEnded) return; if (!response.headersSent) { response.writeHead(502, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); response.end('{"error":"ONPREM_BACKEND_UNAVAILABLE"}') } else response.destroy() })
       request.on('aborted', () => upstream.destroy()); request.pipe(upstream); return

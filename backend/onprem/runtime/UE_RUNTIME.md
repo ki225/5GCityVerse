@@ -1,17 +1,10 @@
 # On-prem UE runtime implementation status
 
-The public API admits at most 100 UEs; this document also describes the internal
-1000-identity pool and historical subsystem fixtures. Those do not increase the
-public admission limit or establish completed live acceptance. Subsystem tests use
-explicit fixtures and subprocess doubles. No kubeadm cluster, subscriber DB,
-PDU session, PFCP tunnel, or user-plane packet has been verified by those tests.
+註冊、PDU 和使用者流量各自有原生讀回條件。城市啟動由委任名冊決定居民及其服務範圍。
 
 ## Implemented
 
-- `GET /api/onprem/ue` (alias `/api/onprem/ue/status`), `POST /api/onprem/ue`
-  with exactly `embb`, `urllc`, `mmtc`, `v2x` integer counts, public sum 0–100.
-  The internal controller retains its 1000-identity envelope for stored-state
-  compatibility; the application service enforces the public limit.
+- `GET /api/system/health` includes UE state. Use `POST /api/city/start-bootstrap` for commissioned resident registration.
 - Durable SQLite generations, idempotent equal targets, unique allocation,
   process fencing, restart observation invalidation, websocket `ue_status`.
 - Explicit-context Kubernetes launch driver with NGAP/subscriber gates, fixed
@@ -27,6 +20,28 @@ PDU session, PFCP tunnel, or user-plane packet has been verified by those tests.
   40 exec calls, not 3000. Target-cluster throughput remains unverified.
 - Explicit subscriber CLI, four-slice profile, read-back and uniqueness checks,
   idempotent creation and fail-closed drift detection without resetting live SQN.
+
+- `runtime/ue/`: `reattach_ue_via_gnb(*, supi, target_gnb_id, owner_id,
+  operation_id, expected_serving_gnb_id, timeout_seconds)` moves one resident UE to
+  another deployed gNB by deleting its UE Pod (SIGTERM -> NAS deregistration), creating
+  the same resident manifest with `GNB_HOST` = target gNB workload, waiting for
+  registration through that gNB, activating the PDU session and checking the UE IP.
+  The standalone move attempts to restore the original gNB on failure. Returns
+  `{supi, serving_gnb_id, state: attached|pending|failed, evidence_ref, ...}`; raises
+  `ReattachRefused` on owner conflict or serving-gNB mismatch. Ports are installed with
+  `install_reattach_ports(KubeadmReattachPorts(driver, evidence_reader, commission))`;
+  writes go through the driver's fenced `_prepare_mutation`/`_dispatch_prepared`.
+  During a managed demand, the scenario coordinator supplies `handoff` and
+  `guard`. The native port checks the durable traffic-stopped stage before
+  each write. It retains the charged claim and Pod name, observes the new Pod
+  UID and confirms the old session's release across all commissioned SMFs.
+  For a targeted UPF move it calls `before_activate` at that point. It then
+  verifies the new SMF context, serving gNB, UE IP and original DNN/S-NSSAI.
+  An ambiguous write resumes through readback of the same operation. SQLite
+  and recorded native transports exercise this path in tests. Target-cluster
+  UE movement and resulting traffic quality require a live run.
+- `RegistrationEvidenceConfig.additional_gnbs` lets the registration evidence reader
+  read several gNB sources; a UE's `serving_gnb_id` is the one gNB source that lists it.
 
 ## Native collection and deployment requirements
 
@@ -67,25 +82,7 @@ The source code and fixture tests do not demonstrate that the target deployment
 has kernel modules, compatible images, access to native APIs, or sufficient
 capacity. Deploy the sidecars and commission all sources before live UE gates.
 
-The local lab helper `python scripts/onprem/start_native_backend.py --check-only`
-verifies the dedicated kubeconfig/context, downloaded Windows kubectl checksum,
-actual service names/ports and free loopback ports. Without `--check-only`, it
-supervises eight loopback-only service forwards and a single uvicorn worker.
-It reuses `.cache/kubeadm-lab/groups.json` and `backend-venv`, writes private logs
-under the ignored lab directory, and cleans up its children on Ctrl-C. It does
-not create credentials, subscribers or UE intents. Mutations are disabled unless
-explicitly launched with `--enable-mutations` after source commissioning.
-Current lab forwards: AMF `18080`, SMF `18081`, Mongo `27018`, WebConsole `15000`,
-and four UPF exporters `19081` through `19084`, all bound to `127.0.0.1`.
-
-The actual UE launch ramp defaults to `nr-ue -t 500` (500 ms between UEs) and
-30 seconds between Pod launch units, maximum 50 UEs per unit. A 1000-UE launch
-therefore takes approximately ten minutes before the final 60-second stability
-window, plus any previous-generation retirement. For a **new** capacity test
-attempt the launcher supports `--ue-timeout-seconds 1800` (default 900). This
-does not change 15-second evidence freshness or 60-second stability. Do not
-extend or rewrite the timestamp of an existing failed generation; retain its
-failure and create an explicit new intent only after safe known-context cleanup.
+啟動命令、原生環境檢查與狀態檔見[啟停指南](../../../docs/onprem-launchers.md)。
 
 Native SMF OAM exposes SUPI, session ID, S-NSSAI, DNN, PDU address and connection
 state, but its `Tunnel` field is not populated. Merely mapping a slice to its
@@ -141,7 +138,7 @@ The driver does not create the namespace or add that label.
 
 The existing migration selector remains `legacy` until live gates pass. In
 `kubeadm` mode health, slices, metrics and free5gc status read the new evidence;
-old scenario trigger requests return 409. EKS code is unchanged.
+old scenario trigger requests return 409. The supported native target is the Ubuntu kubeadm cluster.
 
 For a host process, use a dedicated `KUBECONFIG`, explicit context, and loopback
 port-forwards for AMF/SMF SBI, MongoDB, and all four UPF evidence services. In
@@ -151,12 +148,12 @@ environment file and credential file under ignored `.cache/kubeadm-lab`, never
 commit them. Start one process from the project root:
 
 ```text
-python -m pip install -r backend/onprem/requirements.txt
-python -m uvicorn backend.onprem.api.server:app --host 127.0.0.1 --port 8000 --workers 1
+python -m pip install -r backend/onprem/operations/deployment/requirements.txt
+python -m uvicorn backend.onprem.api.system.server:app --host 127.0.0.1 --port 8000 --workers 1
 ```
 
-Useful commissioning checks are `GET /api/runtime/status` and
-`GET /api/onprem/ue`. For example, `phase=native_upf_embb` isolates the eMBB
+Useful commissioning checks are `GET /api/system/health` and
+`GET /api/city/bootstrap-status`. For example, `phase=native_upf_embb` isolates the eMBB
 kernel source; `phase=subscriber_pool` isolates Mongo profile verification.
 An unavailable phase must be repaired before claiming registration or traffic.
 
@@ -178,7 +175,7 @@ privileged access to create TUN devices and run only on RAN-labeled nodes.
 Provision explicitly from the project root after mounting the credentials:
 
 ```text
-python -m backend.onprem.operations.provisioning.subscribers --credentials-file /credentials/groups.json --apply
+python -m backend.onprem.operations.provisioning.subscribers --credentials-file /credentials/groups.json   --identity-mapping /secure/commission/identity-mapping.json --apply
 ```
 
 ## Collector contract: cityverse.evidence/v1
@@ -218,24 +215,7 @@ those targets. Every observation must be no older than 15 seconds and not predat
 the generation; a gap over 15 seconds resets the 60-second stable window.
 Public `perUe` includes only whitelisted identity/probe fields, never raw secrets.
 
-## Verification
-
-Routine regression is `python test/api_regression.py --output .tmp/api-regression-new`.
-Optional subsystem cases now live in `test/subsystems/onprem/`; historical cases
-live in `archive/legacy/tests/`. Their prior coverage includes allocation fragmentation,
-concurrent intent requests, restart/fencing, partial 997/1000 results, wrong
-identity/tunnel/interface/endpoint/generation, bool rejection, stale evidence,
-native OAM joins, subscriber drift/SQN preservation and namespace-bound probes.
-`test/subsystems/onprem/test_onprem_collector.py` additionally verifies 1000 fixture UE
-joins, bounded batching, source failures, cancellation, stale/future timestamps,
-generation/Pod UID replacement, residual kernel sessions, and empty bootstrap.
-These are local contract tests, not live capacity proof. Historical UE-only
-1/10/50-UE results are recorded in `docs/onprem-kubeadm-50ue-e2e.md`, including
-failed and assisted attempts. They are not current 50/100-UE AI/QER acceptance.
-The old inventory-v1 traversal was non-atomic and could not establish global
-zero-context absence. Current collection has a separately configured authoritative
-SMF inventory path and runtime identity checks; its live availability must be
-verified on the target runtime, not inferred from historical reports.
+## Deregistration evidence
 
 Timeout handling requests normal UE deregistration rather than deleting Pods
 immediately. A command ACK does not prove shutdown: UERANSIM may cancel a
@@ -251,18 +231,6 @@ uses the separate native release observation path without requiring disabled
 UEs to continue passing traffic probes; that path cannot establish a positive
 traffic-verification result.
 
-For a real-browser 50-UE commissioning run, start the existing native backend
-and frontend, verify old-scope release and all seven required NRF profiles, then
-run `python scripts/onprem/run_browser_ue_acceptance.py --execute --output <new-directory>`.
-The helper submits exactly 13/13/12/12 through the UI, requires HTTP 202 and a
-new generation, and checks every public per-UE proof continuously for 60 seconds
-before verifying rendered UI totals. It saves screenshots, network/console
-events, the intent and every sample. Without `--execute` it only inspects the UI.
-`--resume-generation N` observes an existing 50-UE generation without resubmitting
-or changing its backend deadline. This manual positive commissioning path does
-not claim that the SMF complete-zero baseline gate passed. Preserve separate
-raw AMF/SMF/UPF evidence for independent correlation.
-
 ## Readiness after NF maintenance
 
 Pod `Ready` is not proof of NRF registration. The lab's NRF rollout left the
@@ -277,3 +245,67 @@ recovery; any NF restart requires a known-session cleanup and impact review.
 Similarly, UERANSIM's `is-ngap-up: true` alone can remain stale after an AMF
 restart. Reconfirm the current SCTP association and a fresh NG Setup exchange;
 do not treat a historical log or cached CLI boolean as a fresh connection.
+
+## Managed placement and measurement
+
+The managed planner can propose `deploy_gnb` at a catalog gNB facility. Commissioning supplies the transport and workload identity.
+A same-plan `reattach_ue` targeting that facility waits for deployment readiness. The native deployment port reads back
+the operation-owned objects and the ready Pod, then reconciles the observed topology. A city with every catalog gNB
+already deployed has no candidate for this action.
+
+An `add_upf` placement binds the facility to an operator-supplied template and node. Native evidence must identify
+the placed Pod, its N3 address and its active session keys before those sessions can be attributed to that site.
+Managed placement reads the native controller document and target sites from `pendingSources.upf-journal`.
+The city host must have its UPF SQLite journal enrolled, the configured SMF origin must match the session
+inventory, and the template must identify the selected facility and node. Deployment creates the pinned
+ConfigMaps and Pod synchronously under the host gate, then confirms SMF registration and selection.
+Managed deployment uses the host-enrolled UPF journal and the commissioned controller template on the scenario
+host. The controller read endpoint must independently observe the same Pod UID and placement after deployment.
+The supplied SMF supports selecting a UPF for new sessions. A commissioned `assign_sessions` grant with
+`mode=reestablish` reserves a UPF between release and activation of the replacement PDU. For observe-only
+continuity scenarios, `managed_workload_interruption_seconds` sets the operator's interruption budget for new
+managed intents. The city-20ue example sets 30 seconds. Exact old job stop, native UE and UPF readback,
+the original receiver UID, and a fresh job report precede publication of a replacement session binding.
+The operation journal retains the original session and job for comparison across rounds.
+
+Round progress uses the decision's own bound probe samples to compare RTT and loss alongside receiver throughput.
+## Segmented UE-to-UPF latency (`runtime/ue/latency_model.py`, `latency_rules.py`, `latency_reconcile.py`)
+
+Equivalent model, not a physical value. Switched on by the runtime-profile field
+`latencyModel {enabled, aMsPerMetre?, bMsPerMetre?, tierMs?{edge,distributed,central},
+jitterRatio?, accessLossPerKm?}`, compiled to `city.transportDelay.latencyModel`;
+omitted numbers keep `DEFAULT_LATENCY_MODEL` (the single source of the values).
+
+- `rtt_ms = 2 * (access_m * a + backhaul_m * b + tier_ms[UPF tier])`, defaults
+  a=0.004, b=0.001 ms/m, tiers edge 1 / distributed 3 / central 6 ms, jitter +-5 %
+  per segment, access loss 0.1 %/km per direction. Validation enforces a > b,
+  edge <= distributed <= central, finite nonnegative values.
+- access_m: UE scenario position (live scenario definition, never
+  `bootstrapPosition`) to the serving gNB (Pod `spatial-access` annotation);
+  backhaul_m: gNB to the site of the session's UPF. The default route uses the compiled
+  `n3Links`. An `add_upf` grant with a fixed `facility_id` pins a template labelled
+  `cityverse.io/compute-site-id` to a site in the city catalog. Reconciliation joins the
+  native controller's SMF/kernel session keys to the pod UID, observed Multus N3 address,
+  site and node. UEs on the same gNB can use distinct backhaul and tier rules.
+- Managed rounds pin the established session key for each demand, including its epoch.
+  The bundled SMF selects a UPF for a new session through a pretraffic admission.
+  The pretraffic planner reserves its SUPI, PDU session ID and nonce, installs the
+  admission for a verified native UPF UUID, and reads the binding after establishment.
+  With a commissioned interruption budget and a `mode=reestablish` grant, the managed runner
+  verifies that the old slot is empty, installs the one-use admission, and checks the
+  replacement's epoch, service, UPF identity and native traffic evidence.
+  In-place `mode=migrate` requires separate native migration capability.
+- Rules (tc netem, one per segment, inside each Pod's network namespace):
+  UE `ueTun0` root (access uplink); gNB `eth0` HTB class per UE Pod IP + UDP
+  (access downlink); gNB `n3` class per UPF N3 IP (backhaul uplink); UPF `n3` class
+  per gNB N3 IP (backhaul + tier downlink); UPF `n6` root (tier uplink).
+- Applied by `NETWORK_LATENCY` mutations (kubectl exec, no allocation state) after
+  every PDU session activation, including reattach: the activated UE Pod plus every
+  gNB and UPF Pod are reconciled. Each Pod has its own lock. Activation reuses a
+  successful readback for the same Pod UID and plan. A new UID triggers a read.
+  After a topology change, call `reconcile_topology(driver, commission, topology_source)`
+  once the new Pod is Ready. This bypasses the cache. There is no periodic replay.
+  With `latencyModel` absent or disabled, activation only clears previously recorded rules.
+  Root handles `cafd:` and `cafe:` identify owned rules. Foreign roots appear as
+  `foreign-qdisc` in the Pod result. Explicit `enabled: false` may remain in the ConfigMap.
+- `GET /api/network/topology` exposes `latency` with the modeled RTT, path segments, desired and observed Pod rules, and application status.

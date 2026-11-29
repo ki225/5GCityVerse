@@ -1,0 +1,372 @@
+--- a/internal/context/context.go
++++ b/internal/context/context.go
+@@ -2,10 +2,12 @@
+ 
+ import (
+ 	"context"
++	"crypto/rand"
+ 	"fmt"
+ 	"math"
+ 	"net"
+ 	"reflect"
++	"sort"
+ 	"strconv"
+ 	"strings"
+ 	"sync"
+@@ -51,6 +53,10 @@
+ var _ NFContext = &AMFContext{}
+ 
+ type AMFContext struct {
++	membershipMu                 sync.Mutex
++	membershipEpoch              string
++	membershipRevision           uint64
++	membership                   map[*AmfUe]string
+ 	EventSubscriptionIDGenerator *idgenerator.IDGenerator
+ 	EventSubscriptions           sync.Map
+ 	UePool                       sync.Map                // map[supi]*AmfUe
+@@ -110,6 +116,8 @@
+ }
+ 
+ func InitAmfContext(context *AMFContext) {
++	context.membershipMu.Lock()
++	defer context.membershipMu.Unlock()
+ 	config := factory.AmfConfig
+ 	logger.UtilLog.Infof("amfconfig Info: Version[%s]", config.GetVersion())
+ 	configuration := config.Configuration
+@@ -298,16 +306,24 @@
+ }
+ 
+ func (context *AMFContext) AddAmfUeToUePool(ue *AmfUe, supi string) {
++	context.membershipMu.Lock()
++	defer context.membershipMu.Unlock()
+ 	if len(supi) == 0 {
+ 		logger.CtxLog.Errorf("Supi is nil")
+ 	}
+ 	ue.Supi = supi
+ 	context.UePool.Store(ue.Supi, ue)
++	if context.membership == nil {
++		context.membership = make(map[*AmfUe]string)
++	}
++	context.membership[ue] = supi
++	context.membershipRevision++
+ }
+ 
+ func (context *AMFContext) NewAmfUe(supi string) *AmfUe {
+ 	ue := AmfUe{}
+ 	ue.init()
++	context.SetMembershipIdentity(&ue, "")
+ 
+ 	if supi != "" {
+ 		context.AddAmfUeToUePool(&ue, supi)
+@@ -518,6 +534,11 @@
+ 
+ // Reset AMF Context
+ func (context *AMFContext) Reset() {
++	context.membershipMu.Lock()
++	defer context.membershipMu.Unlock()
++	// Reset does not prove old NAS workers/context objects have stopped. Keep
++	// their membership until owner removal, including anonymous contexts.
++	context.membershipRevision++
+ 	context.AmfRanPool.Range(func(key, value interface{}) bool {
+ 		context.UePool.Delete(key)
+ 		return true
+@@ -556,6 +577,95 @@
+ 	context.OAuth2Required.Store(false)
+ }
+ 
++// Identity publication and membership share one lock; protocol state is not projected.
++func (context *AMFContext) SetMembershipIdentity(ue *AmfUe, supi string) {
++	context.membershipMu.Lock()
++	defer context.membershipMu.Unlock()
++	if context.membership == nil {
++		context.membership = make(map[*AmfUe]string)
++	}
++	ue.Supi = supi
++	context.membership[ue] = supi
++	context.membershipRevision++
++}
++
++func (context *AMFContext) RemoveMembership(ue *AmfUe) {
++	context.membershipMu.Lock()
++	defer context.membershipMu.Unlock()
++	// Preserve the existing owner-CAS: a stale context cannot erase its replacement.
++	context.UePool.CompareAndDelete(ue.Supi, ue)
++	delete(context.membership, ue)
++	context.membershipRevision++
++}
++
++func validMembershipSupi(s string) bool {
++	if len(s) < 10 || len(s) > 20 || s[:5] != "imsi-" {
++		return false
++	}
++	for _, c := range s[5:] {
++		if c < '0' || c > '9' {
++			return false
++		}
++	}
++	return true
++}
++
++func (context *AMFContext) UeMembership() map[string]any {
++	context.membershipMu.Lock()
++	defer context.membershipMu.Unlock()
++	if context.membershipEpoch == "" {
++		var b [16]byte
++		if _, err := rand.Read(b[:]); err != nil {
++			panic(err)
++		}
++		b[6] = (b[6] & 15) | 64
++		b[8] = (b[8] & 63) | 128
++		context.membershipEpoch = fmt.Sprintf("%x-%x-%x-%x-%x", b[:4], b[4:6], b[6:8], b[8:10], b[10:])
++	}
++	members := make([]string, 0)
++	seen := make(map[string]bool)
++	inflight := 0
++	count := len(context.membership)
++	for _, s := range context.membership {
++		if !validMembershipSupi(s) {
++			inflight++
++			continue
++		}
++		if !seen[s] {
++			seen[s] = true
++			members = append(members, s)
++		}
++	}
++	// An uninstrumented writer must never produce a successful absence census.
++	context.UePool.Range(func(k, v any) bool {
++		ue, ok := v.(*AmfUe)
++		if _, tracked := context.membership[ue]; !ok || !tracked {
++			inflight++
++			count++
++		}
++		// Retain every published lookup identity until its owner removes it.
++		if s, valid := k.(string); valid && validMembershipSupi(s) {
++			if !seen[s] {
++				seen[s] = true
++				members = append(members, s)
++			}
++		} else {
++			inflight++
++		}
++		return true
++	})
++	sort.Strings(members)
++	plmn := ""
++	if len(context.ServedGuamiList) == 1 && context.ServedGuamiList[0].PlmnId != nil {
++		p := context.ServedGuamiList[0].PlmnId
++		plmn = p.Mcc + p.Mnc
++	}
++	return map[string]any{"SchemaVersion": "cityverse.amf-membership/v1", "Consistency": "atomic-membership",
++		"BootEpoch": context.membershipEpoch, "Revision": context.membershipRevision, "ObservedAt": time.Now().UTC().Format(time.RFC3339Nano),
++		"Scope": map[string]string{"AccessType": "3GPP_ACCESS", "Plmn": plmn}, "Members": members,
++		"MemberCount": len(members), "ContextCount": count, "InflightCount": inflight, "Complete": inflight == 0 && plmn != ""}
++}
++
+ // Create new AMF context
+ func GetSelf() *AMFContext {
+ 	return &amfContext
+--- a/internal/context/amf_ue.go
++++ b/internal/context/amf_ue.go
+@@ -329,9 +329,7 @@
+ 		}
+ 	}
+ 	tmsiGenerator.FreeID(int64(ue.Tmsi))
+-	if len(ue.Supi) > 0 {
+-		GetSelf().UePool.CompareAndDelete(ue.Supi, ue)
+-	}
++	GetSelf().RemoveMembership(ue)
+ 	ue.DeleteAllSmContexts()
+ 
+ 	logger.CtxLog.Infof("AmfUe[%s] is removed", ue.Supi)
+@@ -701,7 +699,7 @@
+ 
+ func (ue *AmfUe) CopyDataFromUeContextModel(ueContext *models.Amf_Comm_UeContext) {
+ 	if ueContext.Supi != "" {
+-		ue.Supi = ueContext.Supi
++		GetSelf().SetMembershipIdentity(ue, ueContext.Supi)
+ 		ue.UnauthenticatedSupi = ueContext.SupiUnauthInd
+ 	}
+ 
+--- a/internal/gmm/handler.go
++++ b/internal/gmm/handler.go
+@@ -2110,7 +2110,7 @@
+ 		case models.Ausf_UEAU_AuthResult_SUCCESS:
+ 			ue.UnauthenticatedSupi = false
+ 			ue.Kseaf = response.Kseaf
+-			ue.Supi = response.Supi
++			context.GetSelf().SetMembershipIdentity(ue, response.Supi)
+ 			ue.DerivateKamf()
+ 			ue.GmmLog.Debugln("ue.DerivateKamf()", ue.Kamf)
+ 			return GmmFSM.SendEvent(ue.State[accessType], AuthSuccessEvent, fsm.ArgsType{
+@@ -2155,7 +2155,7 @@
+ 		case models.Ausf_UEAU_AuthResult_SUCCESS:
+ 			ue.UnauthenticatedSupi = false
+ 			ue.Kseaf = response.KSeaf
+-			ue.Supi = response.Supi
++			context.GetSelf().SetMembershipIdentity(ue, response.Supi)
+ 			ue.DerivateKamf()
+ 			// TODO: select enc/int algorithm based on ue security capability & amf's policy,
+ 			// then generate KnasEnc, KnasInt
+--- a/internal/sbi/api_oam.go
++++ b/internal/sbi/api_oam.go
+@@ -1,6 +1,7 @@
+ package sbi
+ 
+ import (
++	"github.com/free5gc/amf/internal/context"
+ 	"net/http"
+ 
+ 	"github.com/gin-gonic/gin"
+@@ -8,6 +9,7 @@
+ 
+ func (s *Server) getOAMRoutes() []Route {
+ 	return []Route{
++		{Name: "UEMembership", Method: http.MethodGet, Pattern: "/ue-membership", APIFunc: func(c *gin.Context) { c.JSON(http.StatusOK, context.GetSelf().UeMembership()) }},
+ 		{
+ 			Method:  http.MethodGet,
+ 			Pattern: "/",
+--- /dev/null
++++ b/internal/context/cityverse_membership_test.go
+@@ -0,0 +1,94 @@
++package context
++
++import (
++	"github.com/free5gc/openapi/models"
++	"sync"
++	"testing"
++)
++
++func membershipContext() *AMFContext {
++	return &AMFContext{ServedGuamiList: []models.Guami{{PlmnId: &models.PlmnIdNid{Mcc: "208", Mnc: "93"}}}}
++}
++
++func TestMembershipAnonymousMalformedAndStaleOwner(t *testing.T) {
++	c := membershipContext()
++	a := &AmfUe{}
++	c.SetMembershipIdentity(a, "")
++	if c.UeMembership()["Complete"] != false {
++		t.Fatal("anonymous context became absence")
++	}
++	c.SetMembershipIdentity(a, "invalid")
++	if c.UeMembership()["InflightCount"] != 1 {
++		t.Fatal("invalid identity became absence")
++	}
++	c.AddAmfUeToUePool(a, "imsi-208930000000001")
++	b := &AmfUe{}
++	c.AddAmfUeToUePool(b, "imsi-208930000000001")
++	c.RemoveMembership(a)
++	if actual, _ := c.UePool.Load(b.Supi); actual != b {
++		t.Fatal("stale CAS erased replacement")
++	}
++	s := c.UeMembership()
++	if s["MemberCount"] != 1 || s["ContextCount"] != 1 || s["Complete"] != true {
++		t.Fatal(s)
++	}
++	c.RemoveMembership(b)
++	if c.UeMembership()["MemberCount"] != 0 {
++		t.Fatal("current owner not removed")
++	}
++}
++
++func TestMembershipUntrackedWriterFailsClosed(t *testing.T) {
++	c := membershipContext()
++	c.UePool.Store("imsi-208930000000001", &AmfUe{})
++	s := c.UeMembership()
++	if s["Complete"] != false || s["InflightCount"] != 1 {
++		t.Fatal(s)
++	}
++}
++
++func TestMembershipResetCannotEraseAnonymousLiveContext(t *testing.T) {
++	c := membershipContext()
++	ue := &AmfUe{}
++	c.SetMembershipIdentity(ue, "")
++	scope := append([]models.Guami(nil), c.ServedGuamiList...)
++	c.Reset()
++	c.ServedGuamiList = scope
++	if s := c.UeMembership(); s["Complete"] != false || s["InflightCount"] != 1 {
++		t.Fatal("reset fabricated absence", s)
++	}
++	c.RemoveMembership(ue)
++	if s := c.UeMembership(); s["Complete"] != true || s["ContextCount"] != 0 {
++		t.Fatal("owner removal not reflected", s)
++	}
++}
++
++func TestMembershipConcurrentPublicationRemovalSnapshot(t *testing.T) {
++	c := membershipContext()
++	first := c.UeMembership()
++	var wg sync.WaitGroup
++	for w := 0; w < 4; w++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for i := 0; i < 100; i++ {
++				a := &AmfUe{}
++				c.SetMembershipIdentity(a, "")
++				c.AddAmfUeToUePool(a, "imsi-208930000000001")
++				c.UeMembership()
++				c.RemoveMembership(a)
++			}
++		}()
++	}
++	for i := 0; i < 100; i++ {
++		s := c.UeMembership()
++		if s["BootEpoch"] != first["BootEpoch"] {
++			t.Fatal("epoch changed")
++		}
++	}
++	wg.Wait()
++	s := c.UeMembership()
++	if s["ContextCount"] != 0 || s["Complete"] != true || s["Revision"].(uint64) != 1200 {
++		t.Fatal(s)
++	}
++}
+--- /dev/null
++++ b/internal/sbi/cityverse_membership_test.go
+@@ -0,0 +1,44 @@
++package sbi
++
++import (
++	"encoding/json"
++	"github.com/free5gc/amf/internal/context"
++	"github.com/free5gc/openapi/models"
++	"github.com/gin-gonic/gin"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestMembershipHTTPRoute(t *testing.T) {
++	self := context.GetSelf()
++	previous := self.ServedGuamiList
++	self.ServedGuamiList = []models.Guami{{PlmnId: &models.PlmnIdNid{Mcc: "208", Mnc: "93"}}}
++	defer func() { self.ServedGuamiList = previous }()
++	router := gin.New()
++	found := false
++	for _, r := range (&Server{}).getOAMRoutes() {
++		if r.Pattern == "/ue-membership" {
++			router.GET("/namf-oam/v1"+r.Pattern, r.APIFunc)
++			found = true
++		}
++	}
++	if !found {
++		t.Fatal("membership route not registered")
++	}
++	response := httptest.NewRecorder()
++	router.ServeHTTP(response, httptest.NewRequest("GET", "/namf-oam/v1/ue-membership", nil))
++	var body map[string]any
++	if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &body) != nil || body["Consistency"] != "atomic-membership" {
++		t.Fatal(response.Body.String())
++	}
++	if len(body["BootEpoch"].(string)) != 36 || body["ObservedAt"] == "" {
++		t.Fatal(body)
++	}
++	if dir := os.Getenv("CITYVERSE_MEMBERSHIP_SAMPLE_DIR"); dir != "" {
++		if err := os.WriteFile(filepath.Join(dir, "amf-membership-http.json"), response.Body.Bytes(), 0600); err != nil {
++			t.Fatal(err)
++		}
++	}
++}

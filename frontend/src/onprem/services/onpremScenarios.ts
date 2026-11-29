@@ -1,13 +1,16 @@
 import { decodeScopedTrafficCapabilities, type ScopedTrafficCapability } from './scopedTrafficCapabilities'
 import { apiBaseUrl } from '../../services/runtimeConfig';
-import { validServiceRequirements, validServiceSla, validServiceWorkload, type ServiceRequirements, type ServiceSlaAssessment } from './serviceRequirements';
+import { validServiceRequirements, validServiceSla, validServiceWorkload, type ServiceRequirements, type ServiceSlaAssessment } from './city/serviceRequirements';
 import { sessionHeaders } from '../../services/browserSession';
-import { type SpatialDemand } from './spatialDemand';
+import { interruptedObservationMessage } from '../../services/observation/observationError';
+import { type SpatialDemand } from './city/spatialDemand';
 import { SERVICE_PROFILES, SCENARIO_SLICES, SCENARIO_EVENTS, MAX_SCENARIO_UES, type ScenarioEvent, type ScenarioGroup } from '../../domain/scenarios';
-import { nativeReceiverDirections, validatedNativeBindings, type NativeSessionBindings } from './nativeSessionBindings';
+import { nativeReceiverDirections, validatedNativeBindings, type NativeSessionBindings } from './evidence/nativeSessionBindings';
+import { populationErrorMessage, PopulationHttpError } from './city/cityPopulation';
+import {parseDiscussion,type DiscussionView} from '../../services/intent/discussion';
 export { SCENARIO_EVENTS, MAX_SCENARIO_UES, type ScenarioEvent, type ScenarioGroup } from '../../domain/scenarios';
 const MAX_HISTORICAL_UES = 500;
-export type ScenarioStrategy = 'none' | 'static' | 'ai';
+export type ScenarioStrategy = 'none';
 export type TrafficMode = 'functional' | 'qos';
 // Fixed diagnostic fields from the full/summary receipt; never render raw errors or tokens.
 const DIAGNOSTIC_CODES = new Set([
@@ -55,7 +58,9 @@ export type ScenarioRequest = Omit<ScenarioAllocation, 'total'> & {
     strategy: ScenarioStrategy;
     trafficMode?: TrafficMode;
     serviceRequirements?: ServiceRequirements;
-    topologyRevision?: number;
+    topologyRevision?: string;
+    populationRevision?: number;
+    allocationRevision?: number;
     demandGroups?: SpatialDemand[];
 };
 export type UeBinding = {
@@ -184,6 +189,7 @@ export type LegacySlaAssessment = {
 };
 export type SlaAssessment = LegacySlaAssessment | ServiceSlaAssessment;
 export type ScenarioSnapshot = {
+    orchestration?: DiscussionView;
     nativeSessionBindings?: NativeSessionBindings;
     populationRevision?: number;
     lifecycle?: ScenarioLifecycle;
@@ -219,6 +225,7 @@ export type ScenarioSnapshot = {
     stage: string;
     executionOutcome: 'passed' | 'failed' | 'cancelled' | null;
     cleanupStatus: string;
+    cleanupProgress?: unknown;
     allocation: ScenarioAllocation;
     requestedSliceUes?: Record<'embb' | 'urllc' | 'v2x' | 'mmtc', number>;
     trafficCounts?: {
@@ -252,9 +259,17 @@ export type ScenarioSnapshot = {
 };
 export type ScenarioLifecycle = {
     schemaVersion: 'cityverse.scenario-lifecycle/v1';
+    controlState?: 'idle' | 'preparing_scenario' | 'starting_traffic' | 'baseline_measuring'
+        | 'planning' | 'applying' | 'measuring' | 'optimizing' | 'settling'
+        | 'steady' | 'releasing_current' | 'recovery_required' | 'shutting_down';
+    controlRevision?: number;
+    canSubmit?: boolean;
+    userActionEligible?: boolean;
+    controlBlockReason?: string | null;
     scenarioState: string;
     revision: number;
     evaluationState: string;
+    orchestrationState?: 'pending' | 'running' | 'completed' | 'failed' | 'recovery_required' | 'unavailable';
     resourceState: string;
     maximumCycles: 5;
     cyclesAttempted: number;
@@ -327,7 +342,7 @@ export function admissionLimit(c: ScenarioSnapshot['capabilities'] | undefined):
     // independently checked through /api/capabilities, not legacy aiPolicy.
     if (c.commissioningEnabled) {
         return c.verifiedMaxUes === 0 && c.candidateMaxUes === limit && c.aiPolicy === false
-            && [5, 10, 25, 50, 100, 250, 500].includes(limit)
+            && [5, 10, 20, 25, 50, 100, 250, 500].includes(limit)
             && c.commissioningProfile === 'scenario-offered-load-v1'
             && (c.capacityStatus == null || c.capacityStatus === 'unverified_commissioning') ? limit : null;
     }
@@ -449,6 +464,18 @@ export function freshTimestamp(value: string | null | undefined, now = Date.now(
     return Number.isFinite(age) && age >= -1000 && age <= 15000;
 }
 export function acceptScenarioSnapshot(current: ScenarioSnapshot | null, incoming: ScenarioSnapshot): ScenarioSnapshot {
+    const discussion = incoming.orchestration;
+    const currentDiscussion = current?.orchestration;
+    if (current && incoming.sequence === current.sequence && incoming.roundId === current.roundId
+        && incoming.generation === current.generation && incoming.policyRevision === current.policyRevision
+        && discussion && (discussion.authorityRevision !== null
+            ? discussion.authorityRevision > (currentDiscussion?.authorityRevision ?? -1)
+            : !currentDiscussion || (discussion.decisionRoundId === currentDiscussion.decisionRoundId
+                && ((discussion.attempt ?? 0) > (currentDiscussion.attempt ?? 0)
+                    || discussion.attempt === currentDiscussion.attempt && discussion.discussionState === 'completed'
+                        && currentDiscussion.discussionState !== 'completed')))) {
+        return {...current,...(incoming.lifecycle?{lifecycle:incoming.lifecycle}:{}),orchestration:discussion};
+    }
     if (current && incoming.sequence === current.sequence && incoming.roundId === current.roundId
         && incoming.generation === current.generation && incoming.policyRevision === current.policyRevision
         && incoming.lifecycle && incoming.lifecycle.revision > (current.lifecycle?.revision ?? -1)) {
@@ -487,14 +514,15 @@ function bindingKey(binding: UeBinding): string | null {
     return ['web_browsing', ...SCENARIO_EVENTS].includes(binding.scenario)
         && BINDING_KEYS.every(key => key === 'sessionId' ? nativeSession || (typeof binding[key] === 'string' && binding[key]!.length > 0)
             : typeof binding[key] === 'string' && binding[key]!.length > 0)
-        ? JSON.stringify(BINDING_KEYS.map(key => key === 'sessionId' ? String(binding[key])
-            : key === 'upf' && ['embb', 'urllc', 'mmtc', 'v2x'].includes(binding[key]!) ? `upf-${binding[key]}` : binding[key])) : null;
+        ? JSON.stringify(BINDING_KEYS.map(key => key === 'sessionId' ? String(binding[key]) : binding[key])) : null;
 }
-function hasV2SessionPublication(snapshot: ScenarioSnapshot | null): boolean {
+export function hasV2SessionPublication(snapshot: ScenarioSnapshot | null): boolean {
     return Boolean(snapshot && ('nativeSessionBindings' in snapshot || 'perSession' in snapshot || 'devices' in snapshot
         || ('schemaVersion' in snapshot && snapshot.schemaVersion === 'cityverse.current-state/v2')));
 }
 /** Evidence coverage, not a throughput/SLA verdict. Missing rows retain the requested denominator. */
+const recordedReceiverTimestamp = (value: string | null | undefined) =>
+    typeof value === 'string' && Number.isFinite(Date.parse(value));
 export function receiverEvidenceCoverage(snapshot: ScenarioSnapshot | null, now = Date.now()) {
     const expected = snapshot?.allocation.total ?? 0;
     const empty = { expected, sessionBindings: 0, uplink: 0, downlink: 0, duplex: 0,
@@ -502,12 +530,12 @@ export function receiverEvidenceCoverage(snapshot: ScenarioSnapshot | null, now 
     // A V2 session view requires its own validated proof. Never downgrade an
     // incomplete/invalid V2 publication to legacy perUe ownership evidence.
     if (!snapshot?.roundId || !Number.isSafeInteger(expected) || expected < 1
-        || !freshTimestamp(snapshot.observedAt, now)
+        || !recordedReceiverTimestamp(snapshot.observedAt)
         || !['measuring_baseline', 'applying_policy', 'verifying_policy', 'measuring_result', 'results_ready'].includes(snapshot.stage)) return empty;
-    const native = hasV2SessionPublication(snapshot) ? validatedNativeBindings(snapshot, now) : undefined;
+    const native = hasV2SessionPublication(snapshot) ? validatedNativeBindings(snapshot, now) : null;
     if (native === null) return empty;
-    const bindings = native ?? snapshot.perUe;
-    const nativeOwners = new Map(native?.map(row => [row.supi, row]));
+    const bindings = native;
+    const nativeOwners = new Map(native.map(row => [row.supi, row]));
     const owners = new Map<string, string>(), seenOwners = new Set<string>();
     for (const binding of bindings) {
         if (seenOwners.has(binding.supi)) return empty;
@@ -522,11 +550,9 @@ export function receiverEvidenceCoverage(snapshot: ScenarioSnapshot | null, now 
     for (const row of snapshot.measurements) {
         if (occurrences.get(row.supi) !== 1 || !owners.has(row.supi) || owners.get(row.supi) !== bindingKey(row)
             || row.roundId !== snapshot.roundId || row.generation !== snapshot.generation
-            || row.policyRevision !== snapshot.policyRevision || row.source !== 'receiver' || !freshTimestamp(row.observedAt, now)) continue;
+            || row.policyRevision !== snapshot.policyRevision || row.source !== 'receiver' || !recordedReceiverTimestamp(row.observedAt)) continue;
         // Zero is a measured rate; null is missing. Coverage never claims SLA success.
-        const measured = (value: number | null) => typeof value === 'number' && Number.isFinite(value) && value >= 0;
-        const directions = native ? nativeReceiverDirections(row, nativeOwners.get(row.supi)!, now) : null;
-        const ul = directions?.ul ?? measured(row.receivedUplinkMbps), dl = directions?.dl ?? measured(row.receivedDownlinkMbps);
+        const { ul, dl } = nativeReceiverDirections(row, nativeOwners.get(row.supi)!, now);
         uplink += Number(ul); downlink += Number(dl); duplex += Number(ul && dl);
     }
     return { expected, sessionBindings: owners.size, uplink, downlink, duplex,
@@ -534,14 +560,14 @@ export function receiverEvidenceCoverage(snapshot: ScenarioSnapshot | null, now 
         status: duplex === expected && owners.size === expected ? 'complete' as const : 'unknown' as const };
 }
 export function verifiedReceiverMeasurements(snapshot: ScenarioSnapshot | null, now = Date.now()): ReceiverMeasurement[] {
-    if (!snapshot?.roundId || !freshTimestamp(snapshot.observedAt, now)
+    if (!snapshot?.roundId || !recordedReceiverTimestamp(snapshot.observedAt)
         || !['measuring_baseline', 'applying_policy', 'verifying_policy', 'measuring_result', 'results_ready'].includes(snapshot.stage))
         return [];
-    const native = hasV2SessionPublication(snapshot) ? validatedNativeBindings(snapshot, now) : undefined;
+    const native = hasV2SessionPublication(snapshot) ? validatedNativeBindings(snapshot, now) : null;
     if (native === null) return [];
-    const nativeOwners = new Map(native?.map(row => [row.supi, row]));
+    const nativeOwners = new Map(native.map(row => [row.supi, row]));
     const owners = new Map<string, UeBinding>();
-    for (const binding of native ?? snapshot.perUe) {
+    for (const binding of native) {
         const key = bindingKey(binding);
         if (!key || owners.has(binding.supi))
             return []; // ambiguous ownership is not evidence
@@ -555,12 +581,10 @@ export function verifiedReceiverMeasurements(snapshot: ScenarioSnapshot | null, 
             return [];
         seen.add(row.supi);
         if (row.roundId !== snapshot.roundId || row.generation !== snapshot.generation || row.policyRevision !== snapshot.policyRevision
-            || row.source !== 'receiver' || !freshTimestamp(row.observedAt, now))
+            || row.source !== 'receiver' || !recordedReceiverTimestamp(row.observedAt))
             continue;
-        if (native) {
-            const directions = nativeReceiverDirections(row, nativeOwners.get(row.supi)!, now);
-            if (!directions.ul || !directions.dl) continue;
-        }
+        const directions = nativeReceiverDirections(row, nativeOwners.get(row.supi)!, now);
+        if (!directions.ul || !directions.dl) continue;
         const rates = [row.receivedUplinkMbps, row.receivedDownlinkMbps];
         if (rates.some((value) => value !== null && (typeof value !== 'number' || !Number.isFinite(value) || value < 0)))
             continue;
@@ -572,6 +596,7 @@ export function verifiedReceiverMeasurements(snapshot: ScenarioSnapshot | null, 
 }
 export function parseScenarioSnapshot(value: unknown): ScenarioSnapshot {
     let s = value as ScenarioSnapshot;
+    if (s?.orchestration !== undefined) s = {...s,orchestration:parseDiscussion(s.orchestration)};
     if (s && typeof s === 'object' && Array.isArray(s.actions)) {
         // Older derived traffic aggregates omitted non-actuator classification
         // flags. Keep historical evidence immutable and never infer an ACK/effect.
@@ -595,8 +620,17 @@ export function parseScenarioSnapshot(value: unknown): ScenarioSnapshot {
     const life = s.lifecycle;
     if (life && (life.schemaVersion !== 'cityverse.scenario-lifecycle/v1' || life.maximumCycles !== 5
         || !Number.isSafeInteger(life.revision) || life.revision < 0
+        || (life.controlState !== undefined && !['idle', 'preparing_scenario', 'starting_traffic',
+            'baseline_measuring', 'planning', 'applying', 'measuring', 'optimizing', 'settling',
+            'steady', 'releasing_current', 'recovery_required', 'shutting_down'].includes(life.controlState))
+        || (life.controlRevision !== undefined && (!Number.isSafeInteger(life.controlRevision) || life.controlRevision < 0))
+        || (life.canSubmit !== undefined && typeof life.canSubmit !== 'boolean')
+        || (life.userActionEligible !== undefined && typeof life.userActionEligible !== 'boolean')
+        || (life.controlBlockReason !== undefined && life.controlBlockReason !== null && typeof life.controlBlockReason !== 'string')
+        || ([life.controlState, life.controlRevision, life.canSubmit].filter(value => value !== undefined).length % 3 !== 0)
         || !['idle', 'preparing', 'running', 'stopping', 'stopped', 'failed'].includes(life.scenarioState)
         || !['pending', 'running', 'completed', 'failed', 'cancelled'].includes(life.evaluationState)
+        || (life.orchestrationState !== undefined && !['pending','running','completed','failed','recovery_required','unavailable'].includes(life.orchestrationState))
         || !['reserved', 'held', 'releasing', 'released', 'unknown'].includes(life.resourceState)
         || ![life.cyclesAttempted, life.cyclesCompleted].every((n) => Number.isSafeInteger(n) && n >= 0 && n <= 5)
         || typeof life.canSubmitEvaluation !== 'boolean' || !['start', 'queue', 'blocked'].includes(life.submissionMode)))
@@ -665,7 +699,11 @@ export function parseScenarioSnapshot(value: unknown): ScenarioSnapshot {
         throw new Error('V2 workload summary differs');
     if (plans.some((plan) => (['scenario-qos-offered-load-v1', 'scenario-service-offered-load-v1'].includes(plan.profileId)) !== (s.trafficMode === 'qos')
         || (plan.profileId === 'scenario-service-offered-load-v1' ? plan.serviceContractRevision !== s.resolvedRequirements?.revision : s.serviceRequirements !== undefined)
-        || plan.perUe.length !== s.perUe.length || plan.perUe.some((row) => !s.perUe.some((owner) => owner.supi === row.supi && owner.scenario === row.scenario && owner.upf === `upf-${row.slice}`)))
+        // Legacy plans describe demand membership, not a published session/UPF binding.
+        // They remain readable but cannot qualify current traffic evidence above.
+        || plan.perUe.length !== s.perUe.length || new Set(s.perUe.map(row => row.supi)).size !== s.perUe.length
+        || plan.perUe.some((row) => !s.perUe.some((owner) => owner.supi === row.supi && owner.scenario === row.scenario
+            && (owner.slice === undefined || owner.slice === row.slice))))
         || plans.some((plan) => workloadCanonical(plan) !== workloadCanonical(plans[0])))
         throw new Error('Workload ownership or frozen plan differs');
     if (s.capabilities.scopedVerifiedTrafficProfiles !== undefined)
@@ -674,14 +712,16 @@ export function parseScenarioSnapshot(value: unknown): ScenarioSnapshot {
 }
 export class ScenarioHttpError extends Error {
     readonly definitive: boolean;
-    readonly code: 'ROUND_CONFLICT' | 'TRAFFIC_GENERATOR_LIMIT_EXCEEDED' | 'TRAFFIC_GENERATOR_LIMIT_UNAVAILABLE' | null;
+    readonly code: 'ROUND_CONFLICT' | 'TRAFFIC_GENERATOR_LIMIT_EXCEEDED' | 'TRAFFIC_GENERATOR_LIMIT_UNAVAILABLE' | 'POPULATION_NOT_INITIALIZED' | 'POPULATION_EXHAUSTED' | 'POPULATION_REVISION_CONFLICT' | 'POPULATION_DEVICE_UNAVAILABLE' | 'infrastructure.not_configured' | null;
     readonly baselineUnavailable: boolean;
     constructor(readonly status: number, body?: unknown) {
         super(`Scenario API unavailable: HTTP ${status}`);
         const data = body && typeof body === 'object' ? body as Record<string, unknown> : null;
         this.code = status === 409 && data?.error === 'ROUND_CONFLICT' ? 'ROUND_CONFLICT'
+            : ['POPULATION_NOT_INITIALIZED', 'POPULATION_EXHAUSTED', 'POPULATION_REVISION_CONFLICT', 'POPULATION_DEVICE_UNAVAILABLE'].includes(String(data?.error)) ? data!.error as typeof this.code
             : status === 503 && data?.error === 'TRAFFIC_GENERATOR_LIMIT_EXCEEDED' ? 'TRAFFIC_GENERATOR_LIMIT_EXCEEDED'
-                : status === 503 && data?.error === 'TRAFFIC_GENERATOR_LIMIT_UNAVAILABLE' ? 'TRAFFIC_GENERATOR_LIMIT_UNAVAILABLE' : null;
+                : status === 503 && data?.error === 'TRAFFIC_GENERATOR_LIMIT_UNAVAILABLE' ? 'TRAFFIC_GENERATOR_LIMIT_UNAVAILABLE'
+                    : status === 503 && data?.error === 'infrastructure.not_configured' ? 'infrastructure.not_configured' : null;
         this.baselineUnavailable = this.code === 'ROUND_CONFLICT' && data?.detail === 'Fresh known-scope resource baseline is unavailable';
         this.definitive = [400, 401, 403, 404, 409, 422, 503].includes(status);
     }
@@ -689,8 +729,12 @@ export class ScenarioHttpError extends Error {
 export function scenarioErrorText(cause: unknown): string {
     if (cause == null)
         return '';
+    const interrupted = interruptedObservationMessage(cause);
+    if (interrupted) return interrupted;
     if (!(cause instanceof ScenarioHttpError))
         return String(cause);
+    if (cause.code?.startsWith('POPULATION_'))
+        return populationErrorMessage(new PopulationHttpError(cause.status, { error: cause.code }));
     if (cause.code === 'TRAFFIC_GENERATOR_LIMIT_EXCEEDED')
         return 'QoS 實驗負載超過已設定的流量產生器上限；請求未接受，沒有縮減發送量。';
     if (cause.code === 'TRAFFIC_GENERATOR_LIMIT_UNAVAILABLE')
@@ -704,10 +748,10 @@ export function scenarioErrorText(cause: unknown): string {
 export async function scenarioRead<T>(path: string, signal?: AbortSignal): Promise<T> {
     return scenarioRequest(path, undefined, signal) as Promise<T>;
 }
-async function scenarioRequest(path: string, body?: unknown, signal?: AbortSignal): Promise<unknown> {
+async function scenarioRequest(path: string, body?: unknown, signal?: AbortSignal, cache?: RequestCache): Promise<unknown> {
     const response = await fetch(`${apiBaseUrl()}/api/onprem/scenario-rounds${path}`, {
         method: body ? 'POST' : 'GET', headers: { ...sessionHeaders(), ...(body ? { 'Content-Type': 'application/json' } : {}) },
-        ...(body ? { body: JSON.stringify(body) } : {}), signal,
+        ...(body ? { body: JSON.stringify(body) } : {}), signal, cache,
     });
     if (!response.ok) {
         // Store only allowlisted classifications, never arbitrary server detail.
@@ -722,7 +766,7 @@ async function scenarioRequest(path: string, body?: unknown, signal?: AbortSigna
     }
     return response.json();
 }
-async function scenarioFetch(path: string, body?: unknown, signal?: AbortSignal): Promise<ScenarioSnapshot> {
-    return parseScenarioSnapshot(await scenarioRequest(path, body, signal));
+async function scenarioFetch(path: string, body?: unknown, signal?: AbortSignal, cache?: RequestCache): Promise<ScenarioSnapshot> {
+    return parseScenarioSnapshot(await scenarioRequest(path, body, signal, cache));
 }
-export const getScenarioRound = (signal?: AbortSignal) => scenarioFetch('/current?view=summary', undefined, signal);
+export const getScenarioRound = (signal?: AbortSignal) => scenarioFetch('/current?view=summary', undefined, signal, 'no-store');

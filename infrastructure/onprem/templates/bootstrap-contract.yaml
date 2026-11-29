@@ -1,0 +1,19 @@
+{{- $gnb := include "cityverse.bootstrapGnb" . | fromJson -}}
+{{- $upf := include "cityverse.bootstrapUpf" . | fromJson -}}
+{{- $contract := dict "schemaVersion" "cityverse.bootstrap/v1" "centralSiteId" .Values.bootstrap.centralSiteId "selectedGnbId" $gnb.id "gnbWorkloadId" $gnb.workload "upfInstanceId" $upf.name "serviceCatalog" .Values.city.slices "applicationInstances" 0 "ranCapability" (dict "image" .Values.images.gnb "requiredCapability" "cityverse.free-ran-gnb.snssai-list/v1") "effectState" "declared" -}}
+{{- with .Values.bootstrap.additionalGnbIds -}}
+{{- $workloads := dict -}}
+{{- range $cell := include "cityverse.deployedGnbs" $ | fromJsonArray -}}{{- $_ := set $workloads $cell.id $cell.workload -}}{{- end -}}
+{{- $_ := set $contract "additionalGnbIds" . -}}
+{{- $_ := set $contract "deployedGnbWorkloads" $workloads -}}
+{{- end -}}
+{{- with .Values.bootstrap.nativePair -}}
+{{- $_ := set $contract "nativePair" . -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cityverse-bootstrap-contract
+  namespace: {{ .Release.Namespace }}
+data:
+  bootstrap.json: {{ $contract | toJson | quote }}

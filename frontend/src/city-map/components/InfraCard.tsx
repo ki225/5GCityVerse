@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
 import type { DataCenter, Gnb } from '../domain/model';
-import { infraConfig } from '../services/infra';
 import type { InfraPod, InfraSnapshot, InfraSource } from '../services/infra';
 const tiers: Record<string, string> = { edge: 'Edge / 區域邊緣', distributed: 'Distributed / 都會匯聚', central: 'Central Cloud / 中心雲', ran: 'gNB / 無線接入' };
 export function InfraCard({ target, source, onClose }: {
@@ -16,9 +15,7 @@ export function InfraCard({ target, source, onClose }: {
     const close = useRef<HTMLButtonElement>(null);
     const callback = useRef(onClose);
     callback.current = onClose;
-    const site = infraConfig.sites.find(s => s.id === target.id);
-    const tier = site?.tier ?? ('tier' in target ? target.tier : 'ran');
-    const configured = infraConfig.workloads.filter(w => w.siteId === target.id);
+    const tier = 'tier' in target ? target.tier : 'ran';
     const pods = snapshot?.pods.filter(p => p.siteId === target.id) ?? [];
     useEffect(() => {
         close.current?.focus({ preventScroll: true });
@@ -48,7 +45,7 @@ export function InfraCard({ target, source, onClose }: {
     }, [source, target.id, refresh, tab]);
     return <section className="city-infra-card" aria-label="Infra 資訊卡" data-testid="infra-card" data-site-id={target.id}>
     <header className="city-infra-header"><div><p className="city-eyebrow">INFRASTRUCTURE</p><h2>{target.label}</h2><p className="city-infra-tier">{tiers[tier] ?? tier}</p></div><button ref={close} onClick={onClose} aria-label="關閉 Infra 資訊卡">×</button></header>
-    <div className="city-infra-meta"><code>{target.id}</code><span>地圖 ({target.position.x.toFixed(1)}, {target.position.y.toFixed(1)}) km</span>{site?.relativeCapacity && <span>相對規模 {site.relativeCapacity}×</span>}</div>
+    <div className="city-infra-meta"><code>{target.id}</code><span>地圖 ({target.position.x.toFixed(1)}, {target.position.y.toFixed(1)}) m</span></div>
     <div className="city-infra-tabs" aria-label="資料來源"><button aria-pressed={tab === 'live'} disabled={!source} onClick={() => setTab('live')}>即時 Pod</button><button aria-pressed={tab === 'config'} onClick={() => setTab('config')}>配置定義</button>{tab === 'live' && <button className="city-infra-refresh" onClick={() => setRefresh(n => n + 1)} disabled={loading}>更新</button>}</div>
     <div className="city-infra-content" aria-live="polite" aria-busy={loading}>
       {tab === 'live' ? <>
@@ -60,7 +57,8 @@ export function InfraCard({ target, source, onClose }: {
         </>}
       </> : <>
         <p className="city-infra-note">來自 infra 配置定義，非目前執行狀態。地圖移動不會搬遷 Pod。</p>
-        {configured.length ? configured.map(w => <article className="city-infra-pod" key={w.workload}><div className="city-infra-pod-title"><strong>{w.function}</strong><span className="city-infra-badge">配置</span></div><code>{w.workload}</code><ResourceTable requests={w.resources.requests} limits={w.resources.limits}/></article>) : <p className="city-infra-empty">預留站點，尚未配置 NF Pod。</p>}
+        <p className="city-infra-empty">此處只有配置宣告；NF／Pod／容量使用與 Ready 尚未由此資料證明。</p>
+        <dl>{Object.entries(target.details).map(([key,value]) => <div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}</dl>
       </>}
     </div>
   </section>;

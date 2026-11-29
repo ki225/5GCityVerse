@@ -3,19 +3,20 @@
 # REQ-H3: Refuse live project namespaces/foreign NAD users; preserve shared CNI.
 set -euo pipefail
 usage() { echo 'Usage: sudo remove-host-network.sh --kubeconfig FILE --context NAME [--disable-autostart] [--apply]' >&2; }
-kubeconfig='' context='' apply=false
+kubeconfig='' context='' apply=false owned_links=''
 disable_autostart=false
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --kubeconfig) kubeconfig=${2:?}; shift 2 ;;
     --context) context=${2:?}; shift 2 ;;
+    --owned-links-file) owned_links=${2:?}; shift 2 ;;
     --apply) apply=true; shift ;;
     --disable-autostart) disable_autostart=true; shift ;;
     *) usage; exit 2 ;;
   esac
 done
 [[ $EUID == 0 && "$kubeconfig" == /* && -f "$kubeconfig" && -n "$context" ]] || { usage; exit 2; }
-python3 - "$kubeconfig" "$context" "$apply" "$disable_autostart" <<'PY'
+python3 - "$kubeconfig" "$context" "$apply" "$disable_autostart" "$owned_links" <<'PY'
 import json,pathlib,subprocess,sys
 k=['kubectl','--kubeconfig',sys.argv[1],'--context',sys.argv[2]]
 if sys.argv[4]=='true':
@@ -37,18 +38,35 @@ assert not names & {'free5gc-onprem','cityverse-device-canary'},'Remove project 
 parents=['cv-'+n for n in ('n2','n4','n3-embb','n3-urllc','n3-mmtc','n3-v2x','n6-embb','n6-urllc','n6-mmtc','n6-v2x')]
 links=json.loads(subprocess.check_output(['ip','-details','-json','link','show']))
 byname={n['ifname']:n for n in links}
+owned=None
+if sys.argv[5]:
+ proof=json.loads(pathlib.Path(sys.argv[5]).read_text())
+ owned=proof['links'] if pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()==proof['bootId'] else {}
+ assert isinstance(owned,dict) and all(type(i) is int and i>0 for i in owned.values()),'Invalid host link receipt'
+ assert all(name not in byname or byname[name]['ifindex']==index for name,index in owned.items()),'Host link identity changed'
+ anchor=proof.get('n6Parent') if owned else None
+ if anchor is not None:
+  parent=anchor['parent']
+  assert parent=='cv-n6-embb' and owned.get(parent)==anchor['ifindex'],'N6 parent receipt changed'
+  if parent in byname:
+   rows=json.loads(subprocess.check_output(['ip','-j','-4','addr','show','dev',parent]))
+   addresses=[(a['local']+'/'+str(a['prefixlen']),a['scope'],a.get('noprefixroute',False))
+              for row in rows for a in row['addr_info']]
+   assert addresses==[(anchor['address'],'host',True)],'N6 parent address changed'
 for nad in get('network-attachment-definitions','--all-namespaces')['items']:
  raw=json.loads(nad['spec']['config']);configs=raw.get('plugins',[raw])
  assert not any(c.get('master') in parents for c in configs),'Foreign NAD still uses a project parent'
 ordered=[]
 for s in ('embb','urllc','mmtc','v2x'):
  name='cv-gw-'+s;parent='cv-n6-'+s
+ if owned is not None and name not in owned:continue
  if name not in byname:continue
  row=byname[name]
  assert row.get('linkinfo',{}).get('info_kind')=='ipvlan','Refuse non-ipvlan gateway'
  assert parent in byname and int(pathlib.Path('/sys/class/net/'+name+'/iflink').read_text())==byname[parent]['ifindex'],'Gateway parent changed'
  ordered.append(name)
 for name in parents:
+ if owned is not None and name not in owned:continue
  if name not in byname:continue
  assert byname[name].get('linkinfo',{}).get('info_kind')=='dummy','Refuse non-dummy project parent'
  allowed=set(ordered)
@@ -60,6 +78,8 @@ for name in parents:
 print('Verified removable project links:',ordered)
 if sys.argv[3]=='true':
  for name in ordered:subprocess.run(['ip','link','delete','dev',name],check=True)
+ remaining=json.loads(subprocess.check_output(['ip','-j','link','show']))
+ assert not set(ordered).intersection(row['ifname'] for row in remaining),'Project link removal incomplete'
  print('Removed project dummy/ipvlan links; shared bridges, ip_forward and untagged iptables preserved')
 else:print('Read-only verification; add --apply to remove links')
 PY

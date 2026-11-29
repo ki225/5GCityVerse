@@ -1,0 +1,1279 @@
+diff --git a/cmd/ue_managed.go b/cmd/ue_managed.go
+new file mode 100644
+index 0000000..6a31eeb
+--- /dev/null
++++ b/cmd/ue_managed.go
+@@ -0,0 +1,133 @@
++package cmd
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	loggerUtil "github.com/Alonza0314/logger-go/v2/util"
++	"github.com/free-ran-ue/free-ran-ue/v2/logger"
++	"github.com/free-ran-ue/free-ran-ue/v2/model"
++	"github.com/free-ran-ue/free-ran-ue/v2/ue"
++	"github.com/free-ran-ue/util"
++	"github.com/spf13/cobra"
++	"gopkg.in/yaml.v2"
++	"io"
++	"os"
++	"os/signal"
++	"syscall"
++	"time"
++)
++
++func init() {
++	managed := &cobra.Command{Use: "ue-managed", Short: "Single UE registration-only; explicit fenced activation", RunE: runManagedUE}
++	for _, name := range []string{"config", "socket"} {
++		managed.Flags().String(name, "", "required private runtime path")
++		managed.MarkFlagRequired(name)
++	}
++	for _, name := range []string{"registration-timeout-ms", "control-timeout-ms", "stop-timeout-ms"} {
++		managed.Flags().Int64(name, 0, "explicit operation budget in milliseconds")
++		managed.MarkFlagRequired(name)
++	}
++	rootCmd.AddCommand(managed)
++	managed.Flags().Bool("validate-config", false, "validate explicit mode without opening a socket or registering")
++	control := &cobra.Command{Use: "ue-control status|activate", Args: cobra.ExactArgs(1), RunE: runUEControl}
++	control.Flags().String("socket", "", "private UE control socket")
++	control.MarkFlagRequired("socket")
++	control.Flags().Int64("timeout-ms", 0, "explicit transport budget")
++	control.MarkFlagRequired("timeout-ms")
++	rootCmd.AddCommand(control)
++}
++
++func requiredDuration(cmd *cobra.Command, name string) (time.Duration, error) {
++	n, err := cmd.Flags().GetInt64(name)
++	if err != nil || n <= 0 || n > int64((24*time.Hour)/time.Millisecond) {
++		return 0, fmt.Errorf("invalid explicit %s", name)
++	}
++	return time.Duration(n) * time.Millisecond, nil
++}
++
++func runManagedUE(cmd *cobra.Command, _ []string) error {
++	path, _ := cmd.Flags().GetString("config")
++	socket, _ := cmd.Flags().GetString("socket")
++	regTimeout, err := requiredDuration(cmd, "registration-timeout-ms")
++	if err != nil {
++		return err
++	}
++	ctlTimeout, err := requiredDuration(cmd, "control-timeout-ms")
++	if err != nil {
++		return err
++	}
++	stopTimeout, err := requiredDuration(cmd, "stop-timeout-ms")
++	if err != nil {
++		return err
++	}
++	raw, err := os.ReadFile(path)
++	if err != nil {
++		return err
++	}
++	var config model.UeConfig
++	if err = yaml.UnmarshalStrict(raw, &config); err != nil {
++		return err
++	}
++	if err = util.ValidateUe(&config); err != nil {
++		return err
++	}
++	if config.Ue.Nrdc.Enable || config.Ue.IgnoreSetupTunnel {
++		return fmt.Errorf("managed multi-connectivity and skipped TUN setup unsupported")
++	}
++	if err = ue.ValidateManagedServices("imsi-"+config.Ue.PlmnId.Mcc+config.Ue.PlmnId.Mnc+config.Ue.Msin, config.Ue.AuthorizedServices); err != nil {
++		return err
++	}
++	validate, _ := cmd.Flags().GetBool("validate-config")
++	if validate {
++		return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]interface{}{
++			"capability": ue.ManagedCapability, "networkStarted": false, "maximumSessions": 1,
++			"authorizedServices": config.Ue.AuthorizedServices, "startupMode": "registration-only-v1"})
++	}
++	if err = ue.ValidateManagedSocket(socket); err != nil {
++		return err
++	}
++	// Never log credentials or source configuration, even if a caller requests trace.
++	log := logger.NewUeLogger(loggerUtil.LEVEL_STRING_INFO, "", true)
++	instance := ue.NewUe(&config, &log)
++	if instance == nil {
++		return fmt.Errorf("invalid managed UE")
++	}
++	managed, err := instance.RegisterOnly(regTimeout, config.Ue.AuthorizedServices)
++	if err != nil {
++		return fmt.Errorf("native registration failed: %w", err)
++	}
++	server, listener, err := ue.ServeManaged(socket, managed.ManagedState, ctlTimeout)
++	if err != nil {
++		return err
++	} // Do not falsely report rollback/deregistration.
++	signals := make(chan os.Signal, 1)
++	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
++	defer signal.Stop(signals)
++	<-signals
++	ctx, cancel := context.WithTimeout(context.Background(), ctlTimeout)
++	defer cancel()
++	server.Shutdown(ctx)
++	listener.Close()
++	return managed.Stop(stopTimeout)
++}
++
++func runUEControl(cmd *cobra.Command, args []string) error {
++	socket, _ := cmd.Flags().GetString("socket")
++	timeout, err := requiredDuration(cmd, "timeout-ms")
++	if err != nil {
++		return err
++	}
++	var body []byte
++	if args[0] == "activate" {
++		body, err = io.ReadAll(io.LimitReader(cmd.InOrStdin(), 8193))
++		if err != nil || len(body) > 8192 {
++			return fmt.Errorf("invalid activation payload")
++		}
++	}
++	raw, err := ue.ManagedControlRequest(socket, args[0], body, timeout)
++	if len(raw) > 0 {
++		fmt.Fprint(cmd.OutOrStdout(), string(raw))
++	}
++	return err
++}
+diff --git a/gnb/deferred_pdu.go b/gnb/deferred_pdu.go
+new file mode 100644
+index 0000000..18fabca
+--- /dev/null
++++ b/gnb/deferred_pdu.go
+@@ -0,0 +1,28 @@
++package gnb
++
++import (
++	"fmt"
++	"time"
++)
++
++func (r *RanUe) beginDeferredPdu(now time.Time, timeout time.Duration) error {
++	r.pduMtx.Lock()
++	defer r.pduMtx.Unlock()
++	if timeout <= 0 || timeout > 24*time.Hour {
++		return fmt.Errorf("explicit bounded PDU timeout required")
++	}
++	if !r.pduRequestedDeadline.IsZero() || r.pduCanceled || r.pduCompleted {
++		return fmt.Errorf("PDU request already dispatched or unknown")
++	}
++	r.pduRequestedDeadline = now.Add(timeout)
++	return nil
++}
++
++func (r *RanUe) pduCompletionDeadline() time.Time {
++	r.pduMtx.Lock()
++	defer r.pduMtx.Unlock()
++	if !r.pduRequestedDeadline.IsZero() {
++		return r.pduRequestedDeadline
++	}
++	return r.n1AcceptedAt.Add(40 * time.Second) // Explicitly legacy gNB behavior only.
++}
+diff --git a/gnb/deferred_pdu_test.go b/gnb/deferred_pdu_test.go
+new file mode 100644
+index 0000000..480c9d9
+--- /dev/null
++++ b/gnb/deferred_pdu_test.go
+@@ -0,0 +1,48 @@
++package gnb
++
++import (
++	"errors"
++	"net"
++	"testing"
++	"time"
++)
++
++func TestDeferredPduDoesNotExpireWithOldRegistration(t *testing.T) {
++	server, client := net.Pipe()
++	defer server.Close()
++	defer client.Close()
++	r := NewRanUe(server, NewRanUeNgapIdGenerator())
++	r.n1AcceptedAt = time.Now().Add(-3 * time.Hour)
++	now := time.Now()
++	if err := r.beginDeferredPdu(now, time.Second); err != nil {
++		t.Fatal(err)
++	}
++	if !r.pduCompletionDeadline().Equal(now.Add(time.Second)) {
++		t.Fatal("deadline still derived from registration")
++	}
++	go client.Read(make([]byte, 1))
++	if _, err := r.writePduNas([]byte{1}); err != nil {
++		t.Fatal(err)
++	}
++	if err := waitPduCompletion(r); err != nil {
++		t.Fatal(err)
++	}
++	if err := r.beginDeferredPdu(now, time.Second); err == nil {
++		t.Fatal("duplicate PDU request")
++	}
++}
++
++func TestDeferredRegistrationDeregistrationDoesNotBecomePduReady(t *testing.T) {
++	server, client := net.Pipe()
++	defer server.Close()
++	defer client.Close()
++	r := NewRanUe(server, NewRanUeNgapIdGenerator())
++	r.beginDeferredPdu(time.Now(), time.Second)
++	r.signalUeContextReleaseComplete()
++	if err := waitPduCompletion(r); !errors.Is(err, errRegisteredUEReleased) {
++		t.Fatal(err)
++	}
++	if r.pduWasCompleted() {
++		t.Fatal("release became PDU success")
++	}
++}
+diff --git a/gnb/gnb.go b/gnb/gnb.go
+index 0237442..daa30b7 100644
+--- a/gnb/gnb.go
++++ b/gnb/gnb.go
+@@ -49,10 +49,12 @@ type api struct {
+ }
+ 
+ type Gnb struct {
+-	amfN2Ip string
+-	ranN2Ip string
+-	upfN3Ip string
+-	ranN3Ip string
++	deferredPdu          bool
++	pduCompletionTimeout time.Duration
++	amfN2Ip              string
++	ranN2Ip              string
++	upfN3Ip              string
++	ranN3Ip              string
+ 
+ 	ranControlPlaneIp string
+ 	ranDataPlaneIp    string
+@@ -105,15 +107,18 @@ type Gnb struct {
+ }
+ 
+ var errPduCompletionTimeout = errors.New("PDU session establishment completion timed out")
++var errRegisteredUEReleased = errors.New("registered UE released without a PDU session")
+ 
+ func waitPduCompletion(ranUe *RanUe) error {
+ 	// The UE's 45s startup deadline begins after its N1 connect returns.
+ 	// Budget PDU completion from that connection, not from the (possibly slow)
+ 	// registration that precedes the PDU request. This leaves time for the UE's
+ 	// failed-start deregistration to reach the RAN before the N1 read window ends.
+-	timer := time.NewTimer(time.Until(ranUe.n1AcceptedAt.Add(40 * time.Second)))
++	timer := time.NewTimer(time.Until(ranUe.pduCompletionDeadline()))
+ 	defer timer.Stop()
+ 	select {
++	case <-ranUe.GetUeContextReleaseCompleteChan():
++		return errRegisteredUEReleased
+ 	case <-ranUe.GetPduSessionEstablishmentCompleteChan():
+ 		if ranUe.pduWasCompleted() {
+ 			return nil
+@@ -165,12 +170,14 @@ func NewGnb(config *model.GnbConfig, gnbLogger *logger.GnbLogger) *Gnb {
+ 	}
+ 
+ 	return &Gnb{
+-		amfN2Ip:           config.Gnb.AmfN2Ip,
+-		ranN2Ip:           config.Gnb.RanN2Ip,
+-		upfN3Ip:           config.Gnb.UpfN3Ip,
+-		ranN3Ip:           config.Gnb.RanN3Ip,
+-		ranControlPlaneIp: config.Gnb.RanControlPlaneIp,
+-		ranDataPlaneIp:    config.Gnb.RanDataPlaneIp,
++		deferredPdu:          config.Gnb.PduLifecycleMode == "deferred",
++		pduCompletionTimeout: time.Duration(config.Gnb.PduCompletionTimeoutMilliseconds) * time.Millisecond,
++		amfN2Ip:              config.Gnb.AmfN2Ip,
++		ranN2Ip:              config.Gnb.RanN2Ip,
++		upfN3Ip:              config.Gnb.UpfN3Ip,
++		ranN3Ip:              config.Gnb.RanN3Ip,
++		ranControlPlaneIp:    config.Gnb.RanControlPlaneIp,
++		ranDataPlaneIp:       config.Gnb.RanDataPlaneIp,
+ 
+ 		amfN2Port:           config.Gnb.AmfN2Port,
+ 		ranN2Port:           config.Gnb.RanN2Port,
+@@ -639,7 +646,7 @@ func (g *Gnb) handleRanConnection(ctx context.Context, ranUe *RanUe) {
+ 
+ 	if err := g.setupN1(ranUe); err != nil {
+ 		g.RanLog.Errorf("Error setting up N1: %v", err)
+-		if errors.Is(err, errPduCompletionTimeout) {
++		if errors.Is(err, errPduCompletionTimeout) && !g.deferredPdu {
+ 			// The UE startup deadline is 45s. Its failure path sends a valid
+ 			// deregistration request after that deadline; keep N1 available
+ 			// briefly to forward it, without retaining a UE forever.
+@@ -871,6 +878,13 @@ func (g *Gnb) processUePduSessionEstablishment(ranUe *RanUe) error {
+ 	if err != nil {
+ 		return fmt.Errorf("error receive pdu session establishment request from UE: %v", err)
+ 	}
++	// Registration alone has no PDU timer. Only this explicit post-registration
++	// NAS request starts the completion budget; no session is pre-created.
++	if g.deferredPdu {
++		if err := ranUe.beginDeferredPdu(time.Now(), g.pduCompletionTimeout); err != nil {
++			return err
++		}
++	}
+ 	g.NasLog.Tracef("Received %d bytes of PDU Session Establishment Request from UE", n)
+ 	g.NasLog.Debugln("Receive PDU Session Establishment Request from UE")
+ 
+diff --git a/gnb/ranUe.go b/gnb/ranUe.go
+index 0d3773f..a19884c 100644
+--- a/gnb/ranUe.go
++++ b/gnb/ranUe.go
+@@ -57,9 +57,10 @@ type RanUe struct {
+ 	ulTeid aper.OctetString
+ 	dlTeid aper.OctetString
+ 
+-	n1Conn           net.Conn
+-	n1AcceptedAt     time.Time
+-	dataPlaneAddress *net.UDPAddr
++	n1Conn               net.Conn
++	n1AcceptedAt         time.Time
++	pduRequestedDeadline time.Time
++	dataPlaneAddress     *net.UDPAddr
+ 
+ 	pduSessionEstablishmentCompleteChan    chan struct{}
+ 	pduMtx                                 sync.Mutex
+@@ -203,7 +204,10 @@ func (r *RanUe) writePduNas(packet []byte) (int, error) {
+ 	if r.pduCanceled || r.pduCompleted {
+ 		return 0, fmt.Errorf("PDU establishment is no longer pending")
+ 	}
+-	deadline := r.n1AcceptedAt.Add(40 * time.Second)
++	deadline := r.pduRequestedDeadline
++	if deadline.IsZero() {
++		deadline = r.n1AcceptedAt.Add(40 * time.Second)
++	}
+ 	now := time.Now()
+ 	if !now.Before(deadline) {
+ 		r.pduCanceled = true
+diff --git a/gnb/service_slices.go b/gnb/service_slices.go
+index 28eb672..250caf9 100644
+--- a/gnb/service_slices.go
++++ b/gnb/service_slices.go
+@@ -1,6 +1,7 @@
+ package gnb
+ 
+ import (
++	"fmt"
+ 	"github.com/free-ran-ue/free-ran-ue/v2/model"
+ 	"github.com/free-ran-ue/util"
+ 	"github.com/free5gc/ngap/ngapType"
+@@ -13,6 +14,12 @@ import (
+ // and give that legacy checker a private compatibility projection, never mutate
+ // the service configuration or use that placeholder in NG Setup.
+ func ValidateGnbConfig(config *model.GnbConfig) error {
++	if config.Gnb.PduLifecycleMode != "" && config.Gnb.PduLifecycleMode != "legacy-immediate" && config.Gnb.PduLifecycleMode != "deferred" {
++		return fmt.Errorf("unsupported PDU lifecycle mode")
++	}
++	if config.Gnb.PduLifecycleMode == "deferred" && (config.Gnb.PduCompletionTimeoutMilliseconds <= 0 || config.Gnb.PduCompletionTimeoutMilliseconds > 86400000) {
++		return fmt.Errorf("deferred mode requires explicit PDU completion timeout")
++	}
+ 	if _, err := config.Gnb.ServiceSNSSAIs(); err != nil {
+ 		return err
+ 	}
+diff --git a/model/gnb.go b/model/gnb.go
+index 32c18cf..bfeef69 100644
+--- a/model/gnb.go
++++ b/model/gnb.go
+@@ -27,9 +27,11 @@ type GnbIE struct {
+ 
+ 	PlmnId PlmnIdIE `yaml:"plmnId" valid:"required"`
+ 
+-	Tai        TaiIE      `yaml:"tai" valid:"required"`
+-	Snssai     SnssaiIE   `yaml:"snssai"`
+-	SnssaiList []SnssaiIE `yaml:"snssaiList"`
++	Tai                              TaiIE      `yaml:"tai" valid:"required"`
++	Snssai                           SnssaiIE   `yaml:"snssai"`
++	SnssaiList                       []SnssaiIE `yaml:"snssaiList"`
++	PduLifecycleMode                 string     `yaml:"pduLifecycleMode"`
++	PduCompletionTimeoutMilliseconds int64      `yaml:"pduCompletionTimeoutMilliseconds"`
+ 
+ 	StaticNrdc bool `yaml:"staticNrdc"`
+ 
+diff --git a/model/ue.go b/model/ue.go
+index 00729f2..1591575 100644
+--- a/model/ue.go
++++ b/model/ue.go
+@@ -24,7 +24,8 @@ type UeIE struct {
+ 	CipheringAlgorithm CipheringAlgorithmIE `yaml:"cipheringAlgorithm" valid:"required"`
+ 	IntegrityAlgorithm IntegrityAlgorithmIE `yaml:"integrityAlgorithm" valid:"required"`
+ 
+-	PduSession PduSessionIE `yaml:"pduSession" valid:"required"`
++	PduSession         PduSessionIE     `yaml:"pduSession" valid:"required"`
++	AuthorizedServices []ManagedService `yaml:"authorizedServices"`
+ 
+ 	Nrdc NrdcIE `yaml:"nrdc"`
+ 
+@@ -32,6 +33,12 @@ type UeIE struct {
+ 	IgnoreSetupTunnel bool   `yaml:"ignoreSetupTunnel" valid:"required"`
+ }
+ 
++type ManagedService struct {
++	DNN string `yaml:"dnn" json:"dnn"`
++	SST int32  `yaml:"sst" json:"sst"`
++	SD  string `yaml:"sd" json:"sd"`
++}
++
+ type AuthenticationSubscriptionIE struct {
+ 	EncPermanentKey               string `yaml:"encPermanentKey" valid:"required"`
+ 	EncOpcKey                     string `yaml:"encOpcKey" valid:"required"`
+diff --git a/ue/managed_http.go b/ue/managed_http.go
+new file mode 100644
+index 0000000..835d1db
+--- /dev/null
++++ b/ue/managed_http.go
+@@ -0,0 +1,186 @@
++package ue
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"os"
++	"path/filepath"
++	"syscall"
++	"time"
++)
++
++func decodeActivation(raw []byte) (ActivationRequest, error) {
++	var request ActivationRequest
++	decoder := json.NewDecoder(bytes.NewReader(raw))
++	token, err := decoder.Token()
++	if err != nil || token != json.Delim('{') {
++		return request, fmt.Errorf("JSON object required")
++	}
++	allowed := map[string]bool{"supi": true, "incarnation": true, "operationId": true, "expectedRevision": true, "expectedPduSessionId": true, "dnn": true, "sst": true, "sd": true, "timeoutMilliseconds": true}
++	seen := map[string]bool{}
++	for decoder.More() {
++		key, err := decoder.Token()
++		if err != nil {
++			return request, err
++		}
++		name, ok := key.(string)
++		if !ok || !allowed[name] || seen[name] {
++			return request, fmt.Errorf("duplicate or unknown activation key")
++		}
++		seen[name] = true
++		var value json.RawMessage
++		if err = decoder.Decode(&value); err != nil {
++			return request, err
++		}
++		if bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
++			return request, fmt.Errorf("null activation field")
++		}
++	}
++	if _, err = decoder.Token(); err != nil {
++		return request, err
++	}
++	var extra interface{}
++	if decoder.Decode(&extra) != io.EOF || len(seen) != len(allowed) {
++		return request, fmt.Errorf("exact activation object required")
++	}
++	return request, json.Unmarshal(raw, &request)
++}
++
++func secureSocketPath(path string, existing bool) error {
++	if !filepath.IsAbs(path) || filepath.Clean(path) != path || len(path) > 100 {
++		return fmt.Errorf("absolute bounded socket path required")
++	}
++	for ancestor := filepath.Dir(path); ; ancestor = filepath.Dir(ancestor) {
++		info, err := os.Lstat(ancestor)
++		if err != nil || info.Mode()&os.ModeSymlink != 0 {
++			return fmt.Errorf("socket ancestor is missing or symlink")
++		}
++		if ancestor == filepath.Dir(ancestor) {
++			break
++		}
++	}
++	parent, err := os.Lstat(filepath.Dir(path))
++	if err != nil {
++		return err
++	}
++	stat, ok := parent.Sys().(*syscall.Stat_t)
++	if !ok || !parent.IsDir() || parent.Mode()&os.ModeSymlink != 0 || parent.Mode().Perm() != 0700 || stat.Uid != uint32(os.Geteuid()) {
++		return fmt.Errorf("socket parent must be owned private directory")
++	}
++	file, err := os.Lstat(path)
++	if !existing {
++		if os.IsNotExist(err) {
++			return nil
++		}
++		return fmt.Errorf("socket path already exists; reconcile before reuse")
++	}
++	if err != nil {
++		return err
++	}
++	stat, ok = file.Sys().(*syscall.Stat_t)
++	if !ok || file.Mode()&os.ModeSocket == 0 || file.Mode().Perm() != 0600 || stat.Uid != uint32(os.Geteuid()) {
++		return fmt.Errorf("foreign socket or unsafe permissions")
++	}
++	return nil
++}
++
++func ValidateManagedSocket(path string) error { return secureSocketPath(path, false) }
++
++func ServeManaged(path string, state *ManagedState, timeout time.Duration) (*http.Server, net.Listener, error) {
++	if timeout <= 0 || timeout > 24*time.Hour {
++		return nil, nil, fmt.Errorf("explicit control timeout required")
++	}
++	if err := secureSocketPath(path, false); err != nil {
++		return nil, nil, err
++	}
++	listener, err := net.Listen("unix", path)
++	if err != nil {
++		return nil, nil, err
++	}
++	if err = os.Chmod(path, 0600); err != nil {
++		listener.Close()
++		return nil, nil, err
++	}
++	mux := http.NewServeMux()
++	mux.HandleFunc("/v1/status", func(w http.ResponseWriter, r *http.Request) {
++		if r.Method != "GET" {
++			http.Error(w, "method", 405)
++			return
++		}
++		w.Header().Set("Content-Type", "application/json")
++		json.NewEncoder(w).Encode(state.Snapshot())
++	})
++	mux.HandleFunc("/v1/activate", func(w http.ResponseWriter, r *http.Request) {
++		if r.Method != "POST" {
++			http.Error(w, "method", 405)
++			return
++		}
++		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 8192))
++		if err != nil {
++			http.Error(w, "body", 400)
++			return
++		}
++		request, err := decodeActivation(raw)
++		if err != nil || request.TimeoutMilliseconds > timeout.Milliseconds() {
++			http.Error(w, "activation contract", 400)
++			return
++		}
++		result, err := state.Activate(request)
++		w.Header().Set("Content-Type", "application/json")
++		if err != nil {
++			w.WriteHeader(http.StatusConflict)
++		}
++		json.NewEncoder(w).Encode(result)
++	})
++	server := &http.Server{Handler: mux, ReadHeaderTimeout: timeout, ReadTimeout: timeout, WriteTimeout: timeout, IdleTimeout: timeout, MaxHeaderBytes: 8192}
++	go server.Serve(listener)
++	return server, listener, nil
++}
++
++func ManagedControlRequest(path, operation string, body []byte, timeout time.Duration) ([]byte, error) {
++	if timeout <= 0 || timeout > 24*time.Hour {
++		return nil, fmt.Errorf("explicit transport timeout required")
++	}
++	if err := secureSocketPath(path, true); err != nil {
++		return nil, err
++	}
++	method := "GET"
++	if operation == "activate" {
++		method = "POST"
++		if _, err := decodeActivation(body); err != nil {
++			return nil, err
++		}
++	} else if operation != "status" {
++		return nil, fmt.Errorf("unsupported control operation")
++	}
++	transport := &http.Transport{DialContext: (&net.Dialer{Timeout: timeout}).DialContext}
++	transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
++		return (&net.Dialer{Timeout: timeout}).DialContext(ctx, "unix", path)
++	}
++	defer transport.CloseIdleConnections()
++	request, err := http.NewRequest(method, "http://unix/v1/"+operation, bytes.NewReader(body))
++	if err != nil {
++		return nil, err
++	}
++	response, err := (&http.Client{Transport: transport, Timeout: timeout}).Do(request)
++	if err != nil {
++		return nil, err
++	}
++	defer response.Body.Close()
++	raw, err := io.ReadAll(io.LimitReader(response.Body, 131073))
++	if err != nil {
++		return nil, err
++	}
++	if len(raw) > 131072 {
++		return nil, fmt.Errorf("oversized control response")
++	}
++	if response.StatusCode != 200 {
++		return raw, fmt.Errorf("control operation rejected or unknown")
++	}
++	return raw, nil
++}
+diff --git a/ue/managed_state.go b/ue/managed_state.go
+new file mode 100644
+index 0000000..426fdb7
+--- /dev/null
++++ b/ue/managed_state.go
+@@ -0,0 +1,186 @@
++package ue
++
++import (
++	"crypto/rand"
++	"encoding/hex"
++	"github.com/free-ran-ue/free-ran-ue/v2/constant"
++	"fmt"
++	"github.com/free-ran-ue/free-ran-ue/v2/model"
++	"regexp"
++	"sync"
++	"time"
++)
++
++const ManagedCapability = "cityverse.free-ran-ue.registration-only/v1"
++
++func ValidateManagedServices(supi string, services []model.ManagedService) error {
++	_, err := newManagedState(supi, services)
++	return err
++}
++
++type ActivationRequest struct {
++	SUPI                string `json:"supi"`
++	Incarnation         string `json:"incarnation"`
++	OperationID         string `json:"operationId"`
++	ExpectedRevision    uint64 `json:"expectedRevision"`
++	ExpectedPDUSessionID int `json:"expectedPduSessionId"`
++	DNN                 string `json:"dnn"`
++	SST                 int32  `json:"sst"`
++	SD                  string `json:"sd"`
++	TimeoutMilliseconds int64  `json:"timeoutMilliseconds"`
++}
++
++type ManagedSnapshot struct {
++	SchemaVersion       string                 `json:"schemaVersion"`
++	Capability          string                 `json:"capability"`
++	SUPI                string                 `json:"supi"`
++	Incarnation         string                 `json:"incarnation"`
++	Revision            uint64                 `json:"revision"`
++	RegistrationState   string                 `json:"registrationState"`
++	SessionState        string                 `json:"sessionState"`
++	OperationID         string                 `json:"operationId"`
++	LastProtocolEventAt string                 `json:"lastProtocolEventAt"`
++	Reason              string                 `json:"reason"`
++	DNN                 string                 `json:"dnn"`
++	SST                 int32                  `json:"sst"`
++	SD                  string                 `json:"sd"`
++	UEIP                string                 `json:"ueIp"`
++	MaximumSessions     int                    `json:"maximumSessions"`
++	NextPDUSessionID    int                    `json:"nextPduSessionId"`
++	AuthorizedServices  []model.ManagedService `json:"authorizedServices"`
++}
++
++// Process-owned state. Losing this process changes its random incarnation;
++// neither a controller restart nor a repeated HTTP request can replay NAS.
++type ManagedState struct {
++	mu       sync.Mutex
++	ioMu     sync.Mutex
++	snapshot ManagedSnapshot
++	request  *ActivationRequest
++	activate func(ActivationRequest) (string, error)
++	health   func() error
++}
++
++func newManagedState(supi string, services []model.ManagedService) (*ManagedState, error) {
++	if len(services) == 0 || len(services) > 1024 {
++		return nil, fmt.Errorf("explicit bounded service allowlist required")
++	}
++	seen := map[model.ManagedService]bool{}
++	for _, s := range services {
++		if !regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{0,99}$`).MatchString(s.DNN) || s.SST < 0 || s.SST > 255 || !regexp.MustCompile(`^[0-9a-f]{6}$`).MatchString(s.SD) || seen[s] {
++			return nil, fmt.Errorf("invalid or duplicate authorized service")
++		}
++		seen[s] = true
++	}
++	token := make([]byte, 16)
++	if _, err := rand.Read(token); err != nil {
++		return nil, err
++	}
++	return &ManagedState{snapshot: ManagedSnapshot{SchemaVersion: "cityverse.ue-control/v1",
++		Capability: ManagedCapability, SUPI: supi, Incarnation: hex.EncodeToString(token), Revision: 1,
++		RegistrationState: "registering", SessionState: "absent", AuthorizedServices: append([]model.ManagedService(nil), services...),
++		MaximumSessions: 1, NextPDUSessionID: constant.PDU_SESSION_ID}}, nil
++}
++
++func validOperationTimeout(n int64) bool { return n > 0 && n <= int64((24*time.Hour)/time.Millisecond) }
++
++// Callers must never receive the backing authorization slice.
++func (m *ManagedState) copySnapshot() ManagedSnapshot {
++	s := m.snapshot
++	s.AuthorizedServices = append([]model.ManagedService(nil), s.AuthorizedServices...)
++	return s
++}
++
++func (m *ManagedState) Snapshot() ManagedSnapshot {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	if m.snapshot.RegistrationState == "registered" && m.snapshot.SessionState == "absent" && m.health != nil {
++		if err := m.health(); err != nil {
++			m.snapshot.RegistrationState = "unknown"
++			m.snapshot.Reason = "registration-transport-unavailable"
++			m.snapshot.Revision++
++		}
++	}
++	return m.copySnapshot()
++}
++
++func (m *ManagedState) Activate(request ActivationRequest) (ManagedSnapshot, error) {
++	m.mu.Lock()
++	reject := func(reason string) (ManagedSnapshot, error) {
++		s := m.copySnapshot()
++		m.mu.Unlock()
++		return s, fmt.Errorf("%s", reason)
++	}
++	if request.SUPI != m.snapshot.SUPI || request.Incarnation != m.snapshot.Incarnation {
++		return reject("foreign-ue-or-process-incarnation")
++	}
++	if !regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`).MatchString(request.OperationID) || !validOperationTimeout(request.TimeoutMilliseconds) {
++		return reject("invalid-operation-or-explicit-timeout")
++	}
++	if m.request != nil {
++		if *m.request == request {
++			s := m.copySnapshot()
++			m.mu.Unlock()
++			return s, nil
++		}
++		return reject("single-session-or-operation-conflict-reconcile-required")
++	}
++	if request.ExpectedRevision != m.snapshot.Revision {
++		return reject("revision-conflict")
++	}
++	if request.ExpectedPDUSessionID != m.snapshot.NextPDUSessionID || request.ExpectedPDUSessionID != constant.PDU_SESSION_ID {
++		return reject("pdu-session-id-conflict")
++	}
++	allowed := false
++	for _, service := range m.snapshot.AuthorizedServices {
++		if service.DNN == request.DNN && service.SST == request.SST && service.SD == request.SD {
++			allowed = true
++		}
++	}
++	if !allowed {
++		return reject("service-not-authorized")
++	}
++	if m.snapshot.RegistrationState != "registered" || m.snapshot.SessionState != "absent" {
++		return reject("registration-not-ready-or-session-unknown")
++	}
++	if m.health != nil {
++		if err := m.health(); err != nil {
++			return reject("registration-transport-unavailable")
++		}
++	}
++	saved := request
++	m.request = &saved
++	m.snapshot.OperationID = request.OperationID
++	m.snapshot.DNN = request.DNN
++	m.snapshot.SST = request.SST
++	m.snapshot.SD = request.SD
++	m.snapshot.SessionState = "pending"
++	m.snapshot.Revision++
++	m.mu.Unlock()
++	m.ioMu.Lock()
++	defer m.ioMu.Unlock()
++	m.mu.Lock()
++	if m.snapshot.RegistrationState != "registered" {
++		m.snapshot.SessionState = "unknown"
++		m.snapshot.Reason = "process-retirement-won-activation-race"
++		m.snapshot.Revision++
++		s := m.copySnapshot()
++		m.mu.Unlock()
++		return s, fmt.Errorf("registration-no-longer-ready")
++	}
++	m.mu.Unlock()
++	ip, err := m.activate(request)
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	m.snapshot.Revision++
++	m.snapshot.LastProtocolEventAt = time.Now().UTC().Format(time.RFC3339Nano)
++	if err != nil {
++		// A timeout is not absence. No subsequent operation can retransmit NAS.
++		m.snapshot.SessionState = "unknown"
++		m.snapshot.Reason = "activation-result-unknown-reconcile-required"
++		return m.copySnapshot(), err
++	}
++	m.snapshot.SessionState = "active"
++	m.snapshot.UEIP = ip
++	return m.copySnapshot(), nil
++}
+diff --git a/ue/managed_test.go b/ue/managed_test.go
+new file mode 100644
+index 0000000..5983786
+--- /dev/null
++++ b/ue/managed_test.go
+@@ -0,0 +1,300 @@
++package ue
++
++import (
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	loggerUtil "github.com/Alonza0314/logger-go/v2/util"
++	"github.com/free-ran-ue/free-ran-ue/v2/logger"
++	"github.com/free-ran-ue/free-ran-ue/v2/model"
++	"github.com/free5gc/nas"
++	"github.com/free5gc/util/milenage"
++	"gopkg.in/yaml.v2"
++	"net"
++	"os"
++	"path/filepath"
++	"sync"
++	"testing"
++	"time"
++)
++
++var allowedServices = []model.ManagedService{{DNN: "internet", SST: 1, SD: "010203"}, {DNN: "example", SST: 2, SD: "000002"}}
++
++// A controlled NAS peer, not a fake registration bool: production registration
++// builds/parses Registration, AKA challenge/response, SecurityMode and Complete.
++// Downlink messages use the upstream test-supported plain NAS encoding. This
++// is protocol/lifecycle testing, not end-to-end integrity/security acceptance.
++func registeredWithNASPeer(t *testing.T) (*ManagedUE, net.Conn) {
++	t.Helper()
++	raw, err := os.ReadFile("../config/ue.yaml")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var config model.UeConfig
++	if err = yaml.Unmarshal(raw, &config); err != nil {
++		t.Fatal(err)
++	}
++	log := logger.NewUeLogger(loggerUtil.LEVEL_STRING_ERROR, "", true)
++	u := NewUe(&config, &log)
++	if u == nil {
++		t.Fatal("NewUe")
++	}
++	client, peer := net.Pipe()
++	t.Cleanup(func() { client.Close(); peer.Close() })
++	u.ranControlPlaneConn = client
++	peerErrors := make(chan error, 1)
++	go func() {
++		read := func() error { b := make([]byte, 2048); _, e := peer.Read(b); return e }
++		write := func(b []byte) error { _, e := peer.Write(b); return e }
++		if err := read(); err != nil {
++			peerErrors <- err
++			return
++		}
++		k, _ := hex.DecodeString(u.authenticationSubscription.encPermanentKey)
++		opc, _ := hex.DecodeString(u.authenticationSubscription.encOpcKey)
++		sqn, _ := hex.DecodeString(u.authenticationSubscription.sequenceNumber)
++		amf, _ := hex.DecodeString(u.authenticationSubscription.authenticationManagementField)
++		challenge := make([]byte, 16)
++		for i := range challenge {
++			challenge[i] = byte(i + 1)
++		}
++		_, _, _, autn, err := milenage.GenerateAKAParameters(opc, k, challenge, sqn, amf)
++		if err != nil {
++			peerErrors <- err
++			return
++		}
++		auth := append([]byte{0x7e, 0, 0x56, 0, 2, 0, 0, 0x21}, challenge...)
++		auth = append(auth, 0x20, 16)
++		auth = append(auth, autn...)
++		if err = write(auth); err != nil {
++			peerErrors <- err
++			return
++		}
++		if err = read(); err != nil {
++			peerErrors <- err
++			return
++		}
++		if err = write([]byte{0x7e, 0, 0x5d, 2, 0, 2, 0x80, 0x20}); err != nil {
++			peerErrors <- err
++			return
++		}
++		if err = read(); err != nil {
++			peerErrors <- err
++			return
++		}
++		if err = write([]byte{0x7e, 0, 0x42, 1, 1}); err != nil {
++			peerErrors <- err
++			return
++		}
++		if err = read(); err != nil {
++			peerErrors <- err
++			return
++		}
++		peerErrors <- write([]byte{0x7e, 0, 0x54})
++	}()
++	managed, err := u.RegisterOnly(2*time.Second, allowedServices)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err = <-peerErrors; err != nil {
++		t.Fatal(err)
++	}
++	// net.Pipe has no OS TCP descriptor; production always retains the TCP probe.
++	managed.health = func() error { return nil }
++	return managed, peer
++}
++
++func requestFor(s ManagedSnapshot) ActivationRequest {
++	return ActivationRequest{SUPI: s.SUPI, Incarnation: s.Incarnation, OperationID: "scenario-1:session", ExpectedRevision: s.Revision, ExpectedPDUSessionID: s.NextPDUSessionID, DNN: "example", SST: 2, SD: "000002", TimeoutMilliseconds: 500}
++}
++
++func TestManagedRealNASRegistrationCreatesNoPDUAndExplicitActivation(t *testing.T) {
++	managed, peer := registeredWithNASPeer(t)
++	s := managed.Snapshot()
++	if s.RegistrationState != "registered" || s.SessionState != "absent" || s.DNN != "" || managed.ue.ranDataPlaneConn != nil || managed.ue.ueTunnelDevice != nil {
++		t.Fatal(s)
++	}
++	peer.SetReadDeadline(time.Now().Add(5 * time.Millisecond))
++	if n, err := peer.Read(make([]byte, 1)); err == nil || n != 0 {
++		t.Fatal("bootstrap sent PDU/application bytes")
++	}
++	peer.SetReadDeadline(time.Time{})
++	observed := make(chan error, 1)
++	go func() {
++		raw := make([]byte, 2048)
++		n, err := peer.Read(raw)
++		if err != nil {
++			observed <- err
++			return
++		}
++		if n < 8 {
++			observed <- fmt.Errorf("missing protected NAS")
++			return
++		}
++		payload := raw[7:n]
++		msg := nas.NewMessage()
++		if err = msg.PlainNasDecode(&payload); err != nil || msg.GmmHeader.GetMessageType() != nas.MsgTypeULNASTransport {
++			observed <- fmt.Errorf("not actual UL NAS PDU request: %v", err)
++			return
++		}
++		if msg.ULNASTransport.DNN == nil || msg.ULNASTransport.SNSSAI == nil || msg.ULNASTransport.DNN.GetDNN() != "example" || msg.ULNASTransport.SNSSAI.GetSST() != 2 || msg.ULNASTransport.SNSSAI.GetSD() != [3]uint8{0, 0, 2} {
++			observed <- fmt.Errorf("explicit selected service was not encoded in NAS")
++			return
++		}
++		// Controlled reject preserves uncertainty; it must never trigger retry.
++		_, err = peer.Write([]byte{0x7e, 0, 0x68, 1, 0, 5, 0x2e, 4, 1, 0xc3, 0x1f})
++		observed <- err
++	}()
++	request := requestFor(s)
++	result, err := managed.Activate(request)
++	if err == nil || result.SessionState != "unknown" || result.DNN != "example" {
++		t.Fatalf("%+v %v", result, err)
++	}
++	if err = <-observed; err != nil {
++		t.Fatal(err)
++	}
++	replay, err := managed.Activate(request)
++	if err != nil || replay.SessionState != "unknown" {
++		t.Fatal("idempotent unknown readback")
++	}
++	request.OperationID = "new-op"
++	request.ExpectedRevision = result.Revision
++	if _, err = managed.Activate(request); err == nil {
++		t.Fatal("unknown replayed NAS under new operation")
++	}
++}
++
++func TestManagedRegisteredStopWithoutDataPlaneUsesNASAck(t *testing.T) {
++	managed, peer := registeredWithNASPeer(t)
++	go func() { buf := make([]byte, 2048); peer.Read(buf); peer.Write([]byte{0x7e, 0, 0x46}) }()
++	if err := managed.Stop(time.Second); err != nil {
++		t.Fatal(err)
++	}
++	if s := managed.Snapshot(); s.RegistrationState != "deregistered" || s.SessionState != "absent" {
++		t.Fatal(s)
++	}
++	if err := managed.Stop(time.Second); err != nil {
++		t.Fatal("idempotent Stop", err)
++	}
++}
++
++func TestManagedStopWithoutAckDoesNotClaimDeregistration(t *testing.T) {
++	managed, peer := registeredWithNASPeer(t)
++	go func() { peer.Read(make([]byte, 2048)) }()
++	if err := managed.Stop(10 * time.Millisecond); err == nil {
++		t.Fatal("missing ACK accepted")
++	}
++	if s := managed.Snapshot(); s.RegistrationState != "unknown" {
++		t.Fatal(s)
++	}
++}
++
++func TestManagedCASConcurrentDuplicatesAndForeignRequests(t *testing.T) {
++	state, _ := newManagedState("imsi-208930000000001", allowedServices)
++	state.snapshot.RegistrationState = "registered"
++	entered, release := make(chan struct{}), make(chan struct{})
++	calls := 0
++	state.activate = func(r ActivationRequest) (string, error) { calls++; close(entered); <-release; return "10.0.0.1", nil }
++	request := requestFor(state.Snapshot())
++	var wg sync.WaitGroup
++	wg.Add(1)
++	go func() { defer wg.Done(); state.Activate(request) }()
++	<-entered
++	if s, e := state.Activate(request); e != nil || s.SessionState != "pending" {
++		t.Fatal(s, e)
++	}
++	for _, change := range []func(*ActivationRequest){func(r *ActivationRequest) { r.Incarnation = "foreign" }, func(r *ActivationRequest) { r.SUPI = "imsi-000000000000000" }, func(r *ActivationRequest) { r.OperationID = "foreign-op" }, func(r *ActivationRequest) { r.DNN = "unauthorized" }} {
++		bad := request
++		change(&bad)
++		if _, err := state.Activate(bad); err == nil {
++			t.Fatal("accepted foreign operation")
++		}
++	}
++	close(release)
++	wg.Wait()
++	if calls != 1 || state.Snapshot().SessionState != "active" {
++		t.Fatal("duplicate NAS")
++	}
++	next, _ := newManagedState(request.SUPI, allowedServices)
++	next.snapshot.RegistrationState = "registered"
++	if _, err := next.Activate(request); err == nil {
++		t.Fatal("replayed across process restart")
++	}
++}
++
++func TestManagedSocketStrictContractAndOwnership(t *testing.T) {
++	state, _ := newManagedState("imsi-208930000000001", allowedServices)
++	state.snapshot.RegistrationState = "registered"
++	state.activate = func(ActivationRequest) (string, error) { return "10.0.0.1", nil }
++	path := filepath.Join(t.TempDir(), "ue.sock")
++	if err := os.Chmod(filepath.Dir(path), 0700); err != nil {
++		t.Fatal(err)
++	}
++	server, listener, err := ServeManaged(path, state, time.Second)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer server.Close()
++	defer listener.Close()
++	raw, err := ManagedControlRequest(path, "status", nil, time.Second)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var status ManagedSnapshot
++	if err = json.Unmarshal(raw, &status); err != nil {
++		t.Fatal(err)
++	}
++	request := requestFor(status)
++	body, _ := json.Marshal(request)
++	if _, err = ManagedControlRequest(path, "activate", body, time.Second); err != nil {
++		t.Fatal(err)
++	}
++	duplicate := append([]byte(`{"supi":"foreign",`), body[1:]...)
++	if _, err = decodeActivation(duplicate); err == nil {
++		t.Fatal("duplicate JSON key accepted")
++	}
++	var nullable map[string]interface{}
++	json.Unmarshal(body, &nullable)
++	nullable["sst"] = nil
++	nullBody, _ := json.Marshal(nullable)
++	if _, err = decodeActivation(nullBody); err == nil {
++		t.Fatal("null typed field accepted")
++	}
++	if _, _, err = ServeManaged(path, state, time.Second); err == nil {
++		t.Fatal("existing socket replaced")
++	}
++	link := filepath.Join(t.TempDir(), "link.sock")
++	if err = os.Symlink(path, link); err != nil {
++		t.Fatal(err)
++	}
++	if _, err = ManagedControlRequest(link, "status", nil, time.Second); err == nil {
++		t.Fatal("symlink socket accepted")
++	}
++	os.Chmod(path, 0666)
++	if _, err = ManagedControlRequest(path, "status", nil, time.Second); err == nil {
++		t.Fatal("unsafe socket accepted")
++	}
++}
++
++func TestManagedSnapshotCannotChangeAuthorization(t *testing.T) {
++	state, _ := newManagedState("imsi-208930000000001", allowedServices)
++	state.snapshot.RegistrationState = "registered"
++	state.Snapshot().AuthorizedServices[0].DNN = "foreign"
++	r := requestFor(state.Snapshot())
++	r.DNN, r.SST, r.SD = "foreign", 1, "010203"
++	if _, err := state.Activate(r); err == nil {
++		t.Fatal("snapshot changed authorization")
++	}
++	r = requestFor(state.Snapshot())
++	r.ExpectedRevision++
++	if _, err := state.Activate(r); err == nil {
++		t.Fatal("stale revision accepted")
++	}
++	state.health = func() error { return fmt.Errorf("lost transport") }
++	if s := state.Snapshot(); s.RegistrationState != "unknown" || s.SessionState != "absent" {
++		t.Fatal(s)
++	}
++	if _, err := state.Activate(requestFor(state.Snapshot())); err == nil {
++		t.Fatal("unknown registration activated")
++	}
++}
+diff --git a/ue/managed_ue.go b/ue/managed_ue.go
+new file mode 100644
+index 0000000..eb6db78
+--- /dev/null
++++ b/ue/managed_ue.go
+@@ -0,0 +1,170 @@
++package ue
++
++import (
++	"context"
++	"fmt"
++	"github.com/free-ran-ue/free-ran-ue/v2/model"
++	"github.com/free5gc/openapi/models"
++	"io"
++	"net"
++	"sync"
++	"syscall"
++	"time"
++)
++
++type ManagedUE struct {
++	*ManagedState
++	ue       *Ue
++	cancel   context.CancelFunc
++	workers  sync.WaitGroup
++	stopOnce sync.Once
++	stopErr  error
++}
++
++// RegisterOnly completes the real upstream registration NAS exchange and
++// never invokes PDU setup, data-plane connect, or TUN creation.
++func (u *Ue) RegisterOnly(timeout time.Duration, services []model.ManagedService) (*ManagedUE, error) {
++	if u.ignoreSetupTunnel || u.isNrdcEnabled() {
++		return nil, fmt.Errorf("managed mode requires a single real UE dataplane")
++	}
++	if timeout <= 0 || timeout > 24*time.Hour {
++		return nil, fmt.Errorf("explicit registration timeout required")
++	}
++	state, err := newManagedState("imsi-"+u.supi, services)
++	if err != nil {
++		return nil, err
++	}
++	if u.ranControlPlaneConn == nil {
++		u.ranControlPlaneConn, err = net.DialTimeout("tcp", net.JoinHostPort(u.ranControlPlaneIp, fmt.Sprint(u.ranControlPlanePort)), timeout)
++		if err != nil {
++			return nil, err
++		}
++	}
++	if err = u.ranControlPlaneConn.SetDeadline(time.Now().Add(timeout)); err != nil {
++		u.ranControlPlaneConn.Close()
++		return nil, err
++	}
++	if err = u.processUeRegistration(); err != nil {
++		u.ranControlPlaneConn.Close()
++		return nil, err
++	}
++	if err = u.ranControlPlaneConn.SetDeadline(time.Time{}); err != nil {
++		u.ranControlPlaneConn.Close()
++		return nil, err
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	managed := &ManagedUE{ManagedState: state, ue: u, cancel: cancel}
++	state.snapshot.RegistrationState = "registered"
++	state.snapshot.LastProtocolEventAt = time.Now().UTC().Format(time.RFC3339Nano)
++	state.snapshot.Revision++
++	state.health = func() error { return idleTCPHealth(u.ranControlPlaneConn) }
++	state.activate = func(request ActivationRequest) (string, error) {
++		timeout := time.Duration(request.TimeoutMilliseconds) * time.Millisecond
++		u.pduSession.dnn = request.DNN
++		u.pduSession.sNssai = &models.Snssai{Sst: request.SST, Sd: request.SD}
++		if err := u.ranControlPlaneConn.SetDeadline(time.Now().Add(timeout)); err != nil {
++			return "", err
++		}
++		defer u.ranControlPlaneConn.SetDeadline(time.Time{})
++		if err := u.processPduSessionEstablishment(); err != nil {
++			return "", err
++		}
++		// NAS acceptance is necessary but not enough for a usable UE dataplane.
++		if u.pduSessionEstablishmentAccept.dnn != u.pduSession.dnn || int32(u.pduSessionEstablishmentAccept.sst) != u.pduSession.sNssai.Sst || fmt.Sprintf("%06x", u.pduSessionEstablishmentAccept.sd) != u.pduSession.sNssai.Sd {
++			return "", fmt.Errorf("accepted PDU service differs from requested service")
++		}
++		if err := u.connectToRanDataPlane(); err != nil {
++			return "", err
++		}
++		if err := u.setupTunnelDevice(); err != nil {
++			return "", err
++		}
++		// The upstream wait functions own their WaitGroup increments; a wrapper
++		// group prevents Stop racing an increment before either goroutine starts.
++		managed.workers.Add(2)
++		go func() { defer managed.workers.Done(); var local sync.WaitGroup; u.waitForRanMessage(ctx, &local) }()
++		go func() { defer managed.workers.Done(); var local sync.WaitGroup; u.handleDataPlane(ctx, &local) }()
++		return u.ueIp, nil
++	}
++	return managed, nil
++}
++
++// No read consumes NAS here. An idle socket with unsolicited bytes is unknown,
++// not permission to send a second procedure; backend AMF/RAN proof is separate.
++func idleTCPHealth(conn net.Conn) error {
++	tcp, ok := conn.(*net.TCPConn)
++	if !ok {
++		return fmt.Errorf("native TCP status unavailable")
++	}
++	raw, err := tcp.SyscallConn()
++	if err != nil {
++		return err
++	}
++	var result error
++	err = raw.Control(func(fd uintptr) {
++		data := make([]byte, 1)
++		n, _, readErr := syscall.Recvfrom(int(fd), data, syscall.MSG_PEEK|syscall.MSG_DONTWAIT)
++		if readErr == syscall.EAGAIN || readErr == syscall.EWOULDBLOCK {
++			return
++		}
++		if readErr != nil {
++			result = readErr
++		} else if n == 0 {
++			result = io.EOF
++		} else {
++			result = fmt.Errorf("unsolicited NAS requires reconciliation")
++		}
++	})
++	if err != nil {
++		return err
++	}
++	return result
++}
++
++// Shutdown is an explicit process retirement, not scenario cleanup. Success
++// records only the UE's real NAS deregistration ACK, never AMF/SMF absence.
++func (m *ManagedUE) Stop(timeout time.Duration) error {
++	if timeout <= 0 || timeout > 24*time.Hour {
++		return fmt.Errorf("explicit stop timeout required")
++	}
++	m.stopOnce.Do(func() {
++		m.ioMu.Lock()
++		defer m.ioMu.Unlock()
++		m.cancel()
++		m.workers.Wait()
++		m.mu.Lock()
++		m.snapshot.RegistrationState = "stopping"
++		m.snapshot.Revision++
++		m.mu.Unlock()
++		u := m.ue
++		if u.ranControlPlaneConn == nil {
++			m.stopErr = fmt.Errorf("no registration transport")
++		} else {
++			m.stopErr = u.ranControlPlaneConn.SetDeadline(time.Now().Add(timeout))
++			if m.stopErr == nil {
++				m.stopErr = u.processUeDeregistration()
++			}
++		}
++		if u.ueTunnelDevice != nil {
++			if err := u.cleanUpTunnelDevice(); err != nil && m.stopErr == nil {
++				m.stopErr = err
++			}
++		}
++		for _, conn := range []net.Conn{u.ranDataPlaneConn, u.dcRanDataPlaneConn, u.ranControlPlaneConn} {
++			if conn != nil {
++				conn.Close()
++			}
++		}
++		m.mu.Lock()
++		defer m.mu.Unlock()
++		m.snapshot.RegistrationState = "unknown"
++		m.snapshot.Reason = "deregistration-not-proven"
++		if m.stopErr == nil {
++			m.snapshot.RegistrationState = "deregistered"
++			m.snapshot.Reason = "ue-nas-deregistration-ack-core-absence-not-proven"
++		}
++		m.snapshot.LastProtocolEventAt = time.Now().UTC().Format(time.RFC3339Nano)
++		m.snapshot.Revision++
++	})
++	return m.stopErr
++}

@@ -1,69 +1,270 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "type": "object",
+  "definitions": {
+    "capacity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cpuMillicores",
+        "memoryBytes"
+      ],
+      "properties": {
+        "cpuMillicores": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "memoryBytes": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        }
+      }
+    },
+    "admissionBudget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cpuMillicores",
+        "memoryBytes",
+        "maxUpfInstances",
+        "maxApplicationInstances"
+      ],
+      "properties": {
+        "cpuMillicores": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "memoryBytes": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        },
+        "maxUpfInstances": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "maxApplicationInstances": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  },
   "required": [
     "free5gc",
     "city",
     "networks",
-    "images"
+    "images",
+    "bootstrap",
+    "compiledCity"
   ],
   "properties": {
+    "images": {
+      "type": "object",
+      "required": ["gnb"],
+      "properties": {
+        "gnb": {"type": "string", "pattern": "^[^@\\s]+@sha256:[0-9a-f]{64}$"}
+      }
+    },
+    "bootstrap": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "centralSiteId",
+        "selectedGnbId",
+        "upf"
+      ],
+      "properties": {
+        "gnbConfiguration": {"type": "object", "required": ["gnb", "logger"], "additionalProperties": false,
+          "properties": {"gnb": {"type": "object"}, "logger": {"type": "object"}}},
+        "additionalGnbIds": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+        "gnbConfigurations": {"type": "object", "additionalProperties": {"type": "object", "required": ["gnb", "logger"],
+          "additionalProperties": false, "properties": {"gnb": {"type": "object"}, "logger": {"type": "object"}}}},
+        "nativePair": {
+          "type": "object", "additionalProperties": false,
+          "required": ["adapterVersion", "image", "pduLifecycleMode", "pduCompletionTimeoutMilliseconds",
+            "registrationProfileDigest", "registrationTimeouts", "expectedUeCount"],
+          "properties": {
+            "adapterVersion": {"const": "cityverse.native-pair/registration-v1"},
+            "image": {"type": "string", "pattern": "^[^@\\s]+@sha256:[0-9a-f]{64}$"},
+            "pduLifecycleMode": {"const": "deferred"},
+            "pduCompletionTimeoutMilliseconds": {"type": "integer", "minimum": 1, "maximum": 86400000},
+            "registrationProfileDigest": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
+            "registrationTimeouts": {"type": ["object", "null"]},
+            "expectedUeCount": {"type": "integer", "minimum": 0}
+          }
+        },
+        "centralSiteId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "selectedGnbId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "upf": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "type": "string",
+              "pattern": "^upf-[a-z0-9-]+$"
+            },
+            "n3Network": {
+              "type": "string",
+              "minLength": 1
+            },
+            "n6Network": {
+              "type": "string",
+              "minLength": 1
+            },
+            "n3Subnet": {
+              "type": "string",
+              "pattern": "^([0-9]{1,3}\\.){2}[0-9]{1,3}$"
+            },
+            "n6Subnet": {
+              "type": "string",
+              "pattern": "^([0-9]{1,3}\\.){2}[0-9]{1,3}$"
+            },
+            "n4Address": {
+              "type": "string",
+              "format": "ipv4"
+            },
+            "resources": {
+              "type": "object"
+            },
+            "replicas": {
+              "const": 1
+            }
+          }
+        }
+      }
+    },
     "city": {
       "type": "object",
       "required": [
         "sites",
         "placement",
+        "hostEnvelope",
         "gnbs",
         "slices",
-        "core"
+        "core",
+        "coordinates",
+        "n3Links",
+        "transportDelay"
       ],
       "properties": {
+        "hostEnvelope": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "cpuMillicores",
+            "memoryBytes",
+            "allowOvercommit",
+            "systemReserve",
+            "ranReserve",
+            "ueReserve"
+          ],
+          "properties": {
+            "cpuMillicores": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "memoryBytes": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*$"
+            },
+            "allowOvercommit": {
+              "type": "boolean"
+            },
+            "systemReserve": {
+              "$ref": "#/definitions/capacity"
+            },
+            "ranReserve": {
+              "$ref": "#/definitions/capacity"
+            },
+            "ueReserve": {
+              "$ref": "#/definitions/capacity"
+            }
+          }
+        },
+        "sites": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": {
+            "type": "object",
+            "required": [
+              "tier",
+              "position",
+              "admissionBudget",
+              "allowedWorkloadKinds"
+            ],
+            "properties": {
+              "tier": {
+                "enum": [
+                  "edge",
+                  "distributed",
+                  "central"
+                ]
+              },
+              "managementMode": {
+                "enum": [
+                  "bootstrap",
+                  "dynamic",
+                  "external"
+                ]
+              },
+              "position": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 2,
+                "items": {
+                  "type": "number"
+                }
+              },
+              "admissionBudget": {
+                "$ref": "#/definitions/admissionBudget"
+              },
+              "allowedWorkloadKinds": {
+                "type": "array",
+                "minItems": 0,
+                "uniqueItems": true,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          }
+        },
         "transportDelay": {
           "type": "object",
+          "additionalProperties": false,
           "required": [
-            "enabled",
-            "fibreUsPerKm",
-            "routeStretch",
-            "processingUs"
+            "enabled"
           ],
           "properties": {
             "enabled": {
               "type": "boolean"
             },
-            "fibreUsPerKm": {
-              "type": "number",
-              "minimum": 0,
-              "maximum": 10
-            },
-            "routeStretch": {
-              "type": "number",
-              "minimum": 1,
-              "maximum": 3
-            },
-            "processingUs": {
+            "latencyModel": {
               "type": "object",
-              "required": [
-                "edge",
-                "distributed",
-                "central"
-              ],
               "additionalProperties": false,
+              "required": ["enabled"],
               "properties": {
-                "edge": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 50000
+                "enabled": {"type": "boolean"},
+                "aMsPerMetre": {"type": "number", "minimum": 0},
+                "bMsPerMetre": {"type": "number", "minimum": 0},
+                "tierMs": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "edge": {"type": "number", "minimum": 0},
+                    "distributed": {"type": "number", "minimum": 0},
+                    "central": {"type": "number", "minimum": 0}
+                  }
                 },
-                "distributed": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 50000
-                },
-                "central": {
-                  "type": "integer",
-                  "minimum": 0,
-                  "maximum": 50000
-                }
+                "jitterRatio": {"type": "number", "minimum": 0, "exclusiveMaximum": 1},
+                "accessLossPerKm": {"type": "number", "minimum": 0, "maximum": 1}
               }
             }
           }
@@ -84,34 +285,24 @@
         },
         "gnbs": {
           "type": "array",
-          "minItems": 7,
-          "maxItems": 7,
+          "minItems": 1,
           "items": {
             "type": "object",
             "required": [
               "id",
               "workload",
-              "slice",
-              "networkIndex",
-              "n3Host",
-              "position"
+              "position",
+              "serviceIds"
             ],
             "properties": {
               "id": {
                 "type": "string",
-                "pattern": "^gnb-0-[0-6]$"
+                "minLength": 1,
+                "maxLength": 63
               },
               "workload": {
                 "type": "string",
                 "pattern": "^gnb-[a-z0-9-]+$"
-              },
-              "slice": {
-                "enum": [
-                  "embb",
-                  "urllc",
-                  "mmtc",
-                  "v2x"
-                ]
               },
               "networkIndex": {
                 "type": "integer",
@@ -128,51 +319,104 @@
                 "minItems": 2,
                 "maxItems": 2,
                 "items": {
-                  "type": "number",
-                  "minimum": 0,
-                  "maximum": 24
+                  "type": "number"
                 }
               },
               "replicas": {
                 "const": 1
+              },
+              "serviceIds": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string"
+                }
               }
             }
           }
         },
         "slices": {
           "type": "object",
-          "required": [
-            "embb",
-            "urllc",
-            "mmtc",
-            "v2x"
-          ],
-          "minProperties": 4,
-          "maxProperties": 4,
+          "minProperties": 1,
+          "propertyNames": {
+            "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$",
+            "maxLength": 63
+          },
           "additionalProperties": {
             "type": "object",
+            "additionalProperties": false,
             "required": [
-              "site",
+              "dnn",
               "sst",
               "sd",
-              "uePool",
-              "n3Subnet",
-              "n4Address",
-              "n6Subnet",
-              "resources"
+              "uePool"
             ],
             "properties": {
+              "dnn": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9][a-zA-Z0-9.-]*$",
+                "maxLength": 100
+              },
+              "sst": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 255
+              },
+              "uePool": {
+                "type": "string",
+                "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}/[0-9]{1,2}$"
+              },
               "sd": {
                 "type": "string",
                 "pattern": "^[0-9a-f]{6}$"
-              },
-              "replicas": {
-                "const": 1
               }
             }
           }
+        },
+        "schemaVersion": {
+          "const": "cityverse.city-infra/v2"
+        },
+        "coordinates": {
+          "type": "object",
+          "required": [
+            "system",
+            "unit",
+            "bounds",
+            "displayBounds"
+          ],
+          "properties": {
+            "system": {
+              "const": "local-cartesian"
+            },
+            "unit": {
+              "const": "m"
+            },
+            "bounds": {
+              "type": "object",
+              "required": [
+                "xMin",
+                "xMax",
+                "yMin",
+                "yMax"
+              ]
+            },
+            "displayBounds": {
+              "const": "same-as-city-bounds"
+            }
+          }
+        },
+        "n3Links": {
+          "type": "array",
+          "minItems": 2
+        },
+        "core": {
+          "type": "object"
+        },
+        "gnbResources": {
+          "type": "object"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "nativeRuntime": {
       "type": "object",
@@ -181,7 +425,6 @@
         "networkScope",
         "smf",
         "upfEvidence",
-        "trafficManager",
         "ranEvidence"
       ],
       "additionalProperties": false,
@@ -198,29 +441,24 @@
         "smf": {
           "type": "object",
           "required": [
-            "existingTokenSecret",
-            "inventoryTokenSecret",
             "stateHostPath",
             "dynamicUpfTemplates",
             "extraUpfOrigins"
           ],
           "additionalProperties": false,
           "properties": {
-            "existingTokenSecret": {
-              "type": "string",
-              "minLength": 1,
-              "pattern": "^[a-z0-9][a-z0-9.-]*$",
-              "maxLength": 253
-            },
-            "inventoryTokenSecret": {
-              "type": "string",
-              "minLength": 1,
-              "pattern": "^[a-z0-9][a-z0-9.-]*$",
-              "maxLength": 253
-            },
             "stateHostPath": {
               "type": "string",
               "pattern": "^/var/lib/[a-zA-Z0-9/_-]+$"
+            },
+            "managedQos": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["socketDirectory", "lockFile"],
+              "properties": {
+                "socketDirectory": {"type":"string","pattern":"^/var/lib/[a-zA-Z0-9/_-]+$"},
+                "lockFile": {"type":"string","pattern":"^/var/lib/[a-zA-Z0-9/_.-]+$"}
+              }
             },
             "dynamicUpfTemplates": {
               "type": "object"
@@ -255,21 +493,6 @@
             },
             "resources": {
               "type": "object"
-            }
-          }
-        },
-        "trafficManager": {
-          "type": "object",
-          "required": [
-            "existingTokenSecret"
-          ],
-          "additionalProperties": false,
-          "properties": {
-            "existingTokenSecret": {
-              "type": "string",
-              "minLength": 1,
-              "pattern": "^[a-z0-9][a-z0-9.-]*$",
-              "maxLength": 253
             }
           }
         },
@@ -349,6 +572,35 @@
               "type": "boolean"
             }
           }
+        }
+      }
+    },
+    "compiledCity": {
+      "type": "object",
+      "required": [
+        "schemaVersion",
+        "definition",
+        "configDigest",
+        "configRevision",
+        "profilePins",
+        "runtimeProfile",
+        "derivedCityDigest",
+        "registration"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": "cityverse.compiled-city/v1"
+        },
+        "configDigest": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "derivedCityDigest": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "definition": {
+          "type": "object"
         }
       }
     }

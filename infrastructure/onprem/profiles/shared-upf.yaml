@@ -1,0 +1,12 @@
+# Pinned baseline transport/resources formerly used by upf-embb. One PFCP
+# identity serves all declared services; these addresses cannot coexist with
+# the old release on the same ipvlan parents.
+name: upf-shared
+n3Network: n3-embb
+n3Subnet: 172.22.31
+n4Address: 172.22.4.21
+n6Network: n6-embb
+n6Subnet: 172.22.61
+resources:
+  requests: {cpu: 300m, memory: 256Mi}
+  limits: {cpu: '2', memory: 1Gi}

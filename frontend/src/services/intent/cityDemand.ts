@@ -1,4 +1,4 @@
-/** T08 transport contract. Server context owns references and authenticates their use. */
+/** City demand transport contract. Server context owns references and authenticates their use. */
 export interface CityDemandRequest {
   schemaVersion: 'cityverse.city-demand/v1'
   requestId: string

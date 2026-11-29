@@ -1,5 +1,5 @@
 """Execution-state record helpers; callers retain their connection and transaction boundaries."""
-from backend.onprem.storage.sql.runtime import Query
+from backend.onprem.storage.core.sql_runtime import Query
 
 
 def prepare_path(path):
@@ -20,14 +20,3 @@ def recovery_record(db, table, generation):
     if table not in queries:
         raise ValueError('Unknown recovery journal')
     return db.execute(queries[table], (generation,))
-
-
-def resident_connection_scope(db, owner, generation):
-    """Read the selected resident plan and competing owners on the caller's scope."""
-    selected = db.execute(
-        'SELECT record FROM city_resident_native WHERE owner=? AND generation=?',
-        (owner, generation)).fetchone()
-    neighbours = db.execute(
-        "SELECT record FROM city_resident_native WHERE owner!=? AND generation=? AND phase!='released'",
-        (owner, generation)).fetchall()
-    return selected, neighbours

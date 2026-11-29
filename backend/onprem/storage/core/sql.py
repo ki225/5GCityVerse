@@ -1,4 +1,4 @@
-"""Fixed statement identities; never accept SQL from callers."""
+"""Define fixed native statements and execute their validated SQL identities."""
 from enum import Enum
 
 
@@ -11,3 +11,9 @@ def execute(connection, statement, *parameters, **options):
         raise TypeError('A storage-defined fixed statement is required')
     method, sql = statement.value
     return getattr(connection, method)(sql, *parameters, **options)
+
+class Query(Statement):
+    APPLICATIONS_675 = ('execute', 'BEGIN IMMEDIATE')
+    APPLICATIONS_908 = ('execute', 'SELECT id,value FROM service_route_flows LIMIT 129')
+    SAFETY_67 = ('execute', 'BEGIN')
+    SAFETY_31 = ('execute', 'SELECT id,record FROM policy_actions')

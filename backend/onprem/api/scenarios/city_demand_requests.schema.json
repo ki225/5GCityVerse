@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:cityverse:city-demand:requests",
+  "title": "City demand request contracts",
+  "description": "Shape validation only. Server ACL, exact catalog applicability, duplicate demand IDs, UTF-8 byte/depth/node limits and durable CAS remain runtime checks. Workspace HTTP body <= 1 MiB; city intent references <= 16 KiB after parsing. Start is currently fail-closed, not an execution contract.",
+  "oneOf": [
+    {"$ref": "#/$defs/CreateDraft"},
+    {"$ref": "#/$defs/UpdateDraft"},
+    {"$ref": "#/$defs/FreezeOrStart"},
+    {"$ref": "#/$defs/RetryStart"},
+    {"$ref": "#/$defs/CityIntentRequest"}
+  ],
+  "x-routes": {
+    "POST /api/scenarios/create-draft": "#/$defs/CreateDraft",
+    "POST /api/scenarios/update-draft": "#/$defs/UpdateDraft",
+    "POST /api/scenarios/freeze": "#/$defs/FreezeOrStart",
+    "POST /api/scenarios/start": "#/$defs/Start",
+    "POST /api/intents/submit": "#/$defs/CityIntentRequest"
+  },
+  "$defs": {
+    "Reference": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^\\S(?:[\\s\\S]*\\S)?$"},
+    "CityDefinitionRef": {
+      "type": "object", "additionalProperties": false, "required": ["cityId", "revision"],
+      "properties": {"cityId": {"$ref": "#/$defs/Reference"}, "revision": {"$ref": "#/$defs/Reference"}}
+    },
+    "ScenarioDemandRef": {
+      "type": "object", "additionalProperties": false, "required": ["scenarioRunId", "revision"],
+      "properties": {"scenarioRunId": {"$ref": "#/$defs/Reference"}, "revision": {"$ref": "#/$defs/Reference"}}
+    },
+    "Traffic": {
+      "type": "object", "additionalProperties": false, "required": ["profileId", "loadParameters"],
+      "properties": {
+        "profileId": {"$ref": "#/$defs/Reference"},
+        "loadParameters": {
+          "type": "object", "additionalProperties": false,
+          "properties": {"targetSendRateBps": {"type": "number", "exclusiveMinimum": 0, "maximum": 9007199254740991}}
+        }
+      }
+    },
+    "ServiceDemand": {
+      "type": "object", "additionalProperties": false, "required": ["demandId", "ueId", "serviceId", "traffic"],
+      "properties": {
+        "demandId": {"$ref": "#/$defs/Reference"}, "ueId": {"$ref": "#/$defs/Reference"},
+        "serviceId": {"$ref": "#/$defs/Reference"}, "traffic": {"$ref": "#/$defs/Traffic"},
+        "position": {
+          "type": "object", "additionalProperties": false, "required": ["x", "y"],
+          "properties": {"x": {"type": "number"}, "y": {"type": "number"}}
+        },
+        "qualityLevel": {"enum": ["基本", "高品質"], "default": "基本"},
+        "continuityRequirement": {"enum": ["嚴格連線保持", "僅觀測連線狀態"], "default": "嚴格連線保持"}
+      }
+    },
+    "ServiceDemands": {"type": "array", "maxItems": 1024, "items": {"$ref": "#/$defs/ServiceDemand"}},
+    "CreateDraft": {
+      "type": "object", "additionalProperties": false,
+      "required": ["cityId", "schemaVersion", "requestId", "cityDefinitionRef", "serviceDemands"],
+      "properties": {"cityId": {"$ref": "#/$defs/Reference"},
+        "schemaVersion": {"const": "cityverse.scenario-demands/v1"}, "requestId": {"$ref": "#/$defs/Reference"},
+        "cityDefinitionRef": {"$ref": "#/$defs/CityDefinitionRef"}, "serviceDemands": {"$ref": "#/$defs/ServiceDemands"}
+      }
+    },
+    "UpdateDraft": {
+      "type": "object", "additionalProperties": false, "required": ["cityId", "runId", "schemaVersion", "expectedRevision", "serviceDemands"],
+      "properties": {"cityId": {"$ref": "#/$defs/Reference"}, "runId": {"$ref": "#/$defs/Reference"},
+        "schemaVersion": {"const": "cityverse.scenario-demands/v1"}, "expectedRevision": {"$ref": "#/$defs/Reference"},
+        "serviceDemands": {"$ref": "#/$defs/ServiceDemands"}
+      }
+    },
+    "FreezeOrStart": {
+      "type": "object", "additionalProperties": false, "required": ["cityId", "runId", "schemaVersion", "expectedRevision"],
+      "properties": {"cityId": {"$ref": "#/$defs/Reference"}, "runId": {"$ref": "#/$defs/Reference"}, "schemaVersion": {"const": "cityverse.scenario-demands/v1"}, "expectedRevision": {"$ref": "#/$defs/Reference"}}
+    },
+    "Start": {"oneOf": [{"$ref": "#/$defs/FreezeOrStart"}, {"$ref": "#/$defs/RetryStart"}]},
+    "RetryStart": {
+      "type": "object", "additionalProperties": false, "required": ["cityId", "runId", "schemaVersion", "expectedRevision", "retryCancelledQueueId"],
+      "properties": {"cityId": {"$ref": "#/$defs/Reference"}, "runId": {"$ref": "#/$defs/Reference"}, "schemaVersion": {"const": "cityverse.scenario-demands/v1"}, "expectedRevision": {"$ref": "#/$defs/Reference"}, "retryCancelledQueueId": {"$ref": "#/$defs/Reference"}}
+    },
+    "CityIntentRequest": {
+      "type": "object", "additionalProperties": false, "required": ["schemaVersion", "requestId", "cityDefinitionRef", "scenarioDemandRef"],
+      "properties": {
+        "schemaVersion": {"const": "cityverse.city-demand/v1"}, "requestId": {"$ref": "#/$defs/Reference"},
+        "cityDefinitionRef": {"$ref": "#/$defs/CityDefinitionRef"}, "scenarioDemandRef": {"$ref": "#/$defs/ScenarioDemandRef"}
+      }
+    }
+  }
+}

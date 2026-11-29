@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -176,22 +175,22 @@ def start(args: argparse.Namespace, state_path: Path) -> None:
     processes = []
     try:
         write_state(state_path, state)
-        readiness_path = "/health"
+        readiness_path = "/api/system/health"
         if not args.use_existing_backend:
             backend_env = {**env, "CITYVERSE_HOST": args.backend_host, "CITYVERSE_PORT": str(args.backend_port),
                            "CITYVERSE_CORS_ORIGINS": f"http://localhost:{args.frontend_port},{frontend_url}",
                            "OPENAI_MODEL": env.get("OPENAI_MODEL") or "gpt-5.5"}
             command = args.backend_command or env.get("ONPREM_BACKEND_COMMAND")
             if not command:
-                command = f"{shlex.quote(sys.executable)} -m backend.onprem.api.server"
+                command = f"{shlex.quote(sys.executable)} -m backend.onprem.api.system.server"
                 if getattr(args, "native", False):
-                    readiness_path = "/livez"
+                    readiness_path = "/api/system/live"
             process, state["backend"] = launch(command, ROOT, backend_env, logs, "backend")
             processes.append(process)
             write_state(state_path, state)
         if args.use_existing_backend:
-            wait_ready(backend_url + "/livez", args.readiness_timeout, processes,
-                       legacy_health_url=backend_url + "/health")
+            wait_ready(backend_url + "/api/system/live", args.readiness_timeout, processes,
+                       legacy_health_url=backend_url + "/api/system/health")
         else:
             wait_ready(backend_url + readiness_path, args.readiness_timeout, processes)
 
@@ -237,10 +236,10 @@ def native_environment(env: dict, staged_file: str | None) -> dict:
     if staged is not None and transport not in environment:
         # Large city cuts need the original API server's fixed, pooled GETs
         # for fresh Pod and UPF proofs. Exec/auth plugins still use kubectl.
-        from backend.onprem.evidence.sources.kubernetes import KubernetesPodRead
-        from backend.onprem.errors import EvidenceUnavailable
-        from backend.onprem.orchestration.bootstrap_contract import load_commission
-        commission = load_commission(environment['CITYVERSE_T01_BOOTSTRAP_COMMISSION_FILE'])
+        from backend.onprem.runtime.sources.kubernetes import KubernetesPodRead
+        from backend.onprem.core.errors import EvidenceUnavailable
+        from backend.onprem.runtime.sources.bootstrap_configuration import load_commission
+        commission = load_commission(environment['CITYVERSE_BOOTSTRAP_COMMISSION_FILE'])
         try:
             KubernetesPodRead(commission.context, commission.namespace, kubeconfig=environment['KUBECONFIG'])
         except EvidenceUnavailable:
@@ -258,6 +257,7 @@ def resolve(value: str) -> Path:
 def main() -> int:
     if sys.platform != "linux":
         raise RuntimeError("Run these launchers inside Ubuntu/WSL")
+    import fcntl
     os.umask(0o077)
     def interrupted(_signum, _frame):
         raise KeyboardInterrupt

@@ -1,0 +1,36 @@
+diff --git a/gnb/gnb.go b/gnb/gnb.go
+--- a/gnb/gnb.go
++++ b/gnb/gnb.go
+@@ -700,8 +700,7 @@ func (g *Gnb) processUeInitialization(ranUe *RanUe) error {
+ 	g.RanLog.Infoln("Processing UE initialization")
+ 
+ 	// receive ue registration request from UE and send to AMF
+-	ueRegistrationRequest := make([]byte, 1024)
+-	n, err := ranUe.GetN1Conn().Read(ueRegistrationRequest)
++	ueRegistrationRequest, n, err := readInitialNAS(ranUe.GetN1Conn())
+ 	if err != nil {
+ 		return fmt.Errorf("error receive ue registration request from UE: %v", err)
+ 	}
+diff --git a/gnb/initial_nas_read.go b/gnb/initial_nas_read.go
+new file mode 100644
+--- /dev/null
++++ b/gnb/initial_nas_read.go
+@@ -0,0 +1,18 @@
++package gnb
++
++import "io"
++
++// readInitialNAS preserves the existing raw N1 transport contract and forwards
++// only bytes actually received, including legitimate zero-valued NAS octets.
++// It never fabricates padding or strips bytes based on their value.
++func readInitialNAS(reader io.Reader) ([]byte, int, error) {
++	buffer := make([]byte, 1024)
++	n, err := reader.Read(buffer)
++	if err != nil {
++		return nil, n, err
++	}
++	if n <= 0 || n > len(buffer) {
++		return nil, n, io.ErrNoProgress
++	}
++	return buffer[:n], n, nil
++}

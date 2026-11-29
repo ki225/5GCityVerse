@@ -1,0 +1,147 @@
+diff --git a/internal/context/user_plane_information.go b/internal/context/user_plane_information.go
+--- a/internal/context/user_plane_information.go
++++ b/internal/context/user_plane_information.go
+@@ -17,6 +17,7 @@
+ // UserPlaneInformation store userplane topology
+ type UserPlaneInformation struct {
+ 	Mu                        sync.RWMutex // protect UPF and topology structure
++	pathCacheMu               sync.Mutex // acquired after Mu; readers also populate caches
+ 	UPNodes                   map[string]*UPNode
+ 	UPFs                      map[string]*UPNode
+ 	AccessNetwork             map[string]*UPNode
+@@ -498,6 +499,8 @@
+ }
+ 
+ func (upi *UserPlaneInformation) UpNodeDelete(upNodeName string) {
++	upi.pathCacheMu.Lock()
++	defer upi.pathCacheMu.Unlock()
+ 	upNode, ok := upi.UPNodes[upNodeName]
+ 	if ok {
+ 		logger.InitLog.Infof("UPNode [%s] found. Deleting it.\n", upNodeName)
+@@ -575,13 +578,15 @@
+ }
+ 
+ func (upi *UserPlaneInformation) GetDefaultUserPlanePathByDNN(selection *UPFSelectionParams) (path UPPath) {
++	upi.pathCacheMu.Lock()
++	defer upi.pathCacheMu.Unlock()
+ 	path, pathExist := upi.DefaultUserPlanePath[selection.String()]
+ 	logger.CtxLog.Traceln("In GetDefaultUserPlanePathByDNN")
+ 	logger.CtxLog.Traceln("selection: ", selection.String())
+ 	if pathExist {
+ 		return
+ 	} else {
+-		pathExist = upi.GenerateDefaultPath(selection)
++		pathExist = upi.generateDefaultPathLocked(selection)
+ 		if pathExist {
+ 			return upi.DefaultUserPlanePath[selection.String()]
+ 		}
+@@ -592,6 +597,8 @@
+ func (upi *UserPlaneInformation) GetDefaultUserPlanePathByDNNAndUPF(selection *UPFSelectionParams,
+ 	upf *UPNode,
+ ) (path UPPath) {
++	upi.pathCacheMu.Lock()
++	defer upi.pathCacheMu.Unlock()
+ 	nodeID := upf.NodeID.ResolveNodeIdToIp().String()
+ 
+ 	if upi.DefaultUserPlanePathToUPF[selection.String()] != nil {
+@@ -603,13 +610,15 @@
+ 			return path
+ 		}
+ 	}
+-	if pathExist := upi.GenerateDefaultPathToUPF(selection, upf); pathExist {
++	if pathExist := upi.generateDefaultPathToUPFLocked(selection, upf); pathExist {
+ 		return upi.DefaultUserPlanePathToUPF[selection.String()][nodeID]
+ 	}
+ 	return nil
+ }
+ 
+ func (upi *UserPlaneInformation) ExistDefaultPath(dnn string) bool {
++	upi.pathCacheMu.Lock()
++	defer upi.pathCacheMu.Unlock()
+ 	_, exist := upi.DefaultUserPlanePath[dnn]
+ 	return exist
+ }
+@@ -649,6 +658,12 @@
+ }
+ 
+ func (upi *UserPlaneInformation) GenerateDefaultPath(selection *UPFSelectionParams) bool {
++	upi.pathCacheMu.Lock()
++	defer upi.pathCacheMu.Unlock()
++	return upi.generateDefaultPathLocked(selection)
++}
++
++func (upi *UserPlaneInformation) generateDefaultPathLocked(selection *UPFSelectionParams) bool {
+ 	var source *UPNode
+ 	var destinations, path []*UPNode
+ 	var pathExist bool
+@@ -710,6 +725,12 @@
+ }
+ 
+ func (upi *UserPlaneInformation) GenerateDefaultPathToUPF(selection *UPFSelectionParams, destination *UPNode) bool {
++	upi.pathCacheMu.Lock()
++	defer upi.pathCacheMu.Unlock()
++	return upi.generateDefaultPathToUPFLocked(selection, destination)
++}
++
++func (upi *UserPlaneInformation) generateDefaultPathToUPFLocked(selection *UPFSelectionParams, destination *UPNode) bool {
+ 	var source *UPNode
+ 
+ 	for _, node := range upi.AccessNetwork {
+diff --git a/internal/context/user_plane_path_concurrency_test.go b/internal/context/user_plane_path_concurrency_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/context/user_plane_path_concurrency_test.go
+@@ -0,0 +1,53 @@
++package context_test
++
++import (
++	"sync"
++	"testing"
++
++	smf_context "github.com/free5gc/smf/internal/context"
++)
++
++// The PDU create handler holds only the topology RLock. Cache misses still
++// mutate both shared path maps, so concurrent first sessions need another lock.
++func TestConcurrentDefaultPathCache(t *testing.T) {
++	upi := smf_context.NewUserPlaneInformation(configuration)
++	selection := &smf_context.UPFSelectionParams{
++		SNssai: &smf_context.SNssai{Sst: 1, Sd: "112232"}, Dnn: "internet",
++	}
++	destination := upi.UPFs["UPF1"]
++	start := make(chan struct{})
++	var wg sync.WaitGroup
++	for worker := 0; worker < 64; worker++ {
++		wg.Add(1)
++		go func(worker int) {
++			defer wg.Done()
++			<-start
++			for iteration := 0; iteration < 100; iteration++ {
++				upi.Mu.RLock()
++				switch worker % 4 {
++				case 0:
++					path := upi.GetDefaultUserPlanePathByDNNAndUPF(selection, destination)
++					if len(path) == 0 || path[len(path)-1] != destination {
++						t.Error("concurrent UPF path selection lost the destination")
++					}
++				case 1:
++					if !upi.GenerateDefaultPathToUPF(selection, destination) {
++						t.Error("concurrent UPF path generation failed")
++					}
++				case 2:
++					if !upi.GenerateDefaultPath(selection) {
++						t.Error("concurrent DNN path generation failed")
++					}
++				case 3:
++					if len(upi.GetDefaultUserPlanePathByDNN(selection)) == 0 {
++						t.Error("concurrent DNN path selection failed")
++					}
++					upi.ExistDefaultPath(selection.String())
++				}
++				upi.Mu.RUnlock()
++			}
++		}(worker)
++	}
++	close(start)
++	wg.Wait()
++}

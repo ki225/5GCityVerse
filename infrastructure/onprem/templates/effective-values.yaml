@@ -1,0 +1,9 @@
+{{- if .Values._cityverseExportEffectiveValues }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cityverse-effective-values-export
+data:
+  values.yaml: |
+{{ toYaml (omit .Values "_cityverseExportEffectiveValues") | indent 4 }}
+{{- end }}

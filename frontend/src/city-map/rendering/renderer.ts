@@ -1,4 +1,4 @@
-import { CityMap, CityObject, DataCenter } from '../domain/model'
+import { CityMap, CityObject, DataCenter, Gnb } from '../domain/model'
 import { colors } from '../../theme/colors'
 import type { MapLayer, Point } from '../domain/model'
 import { IsometricProjection } from './projection'
@@ -21,6 +21,7 @@ export class CityMapRenderer {
   private sceneContext: CanvasRenderingContext2D
   private reference = new IsometricProjection()
   private painters = builtinPainters()
+  private overlayPainters = new Map<string, { hitTest?: (object: CityObject, point: Point, context: PaintContext) => boolean }>()
   private visibility: Record<MapLayer, boolean> = { landscape: true, network: true, ue: true }
   private observer: ResizeObserver
   private unsubscribe: () => void
@@ -89,14 +90,14 @@ export class CityMapRenderer {
     if (this.destroyed || this.frame !== null || document.hidden) return
     this.frame = requestAnimationFrame(() => { this.frame = null; this.render() })
   }
-  private context(ctx = this.ctx): PaintContext { return { ctx, projection: this.projection, showLabels: this.showLabels } }
+  private context(ctx = this.ctx): PaintContext { return { ctx, projection: this.projection, showLabels: this.showLabels, map: this.map } }
   private applyTransform(ctx: CanvasRenderingContext2D) { ctx.setTransform(this.stats.pixelRatio, 0, 0, this.stats.pixelRatio, 0, 0) }
 
   private render() {
     const started = performance.now(), { width, height } = this.map.dimensions
     // Cache in a reference camera. Panning/zooming composites this bitmap instead
     // of re-running thousands of object painters on each pointer event.
-    this.projection.fit(width, height, this.width, this.height, 1, { x: 0, y: 0 })
+    this.projection.fit(width, height, this.width, this.height, 1, { x: 0, y: 0 }, this.map.dimensions.minX, this.map.dimensions.minY)
     this.reference.scale = this.projection.scale; this.reference.origin = this.projection.origin
     const key = `${this.map.landscapeVersion}:${this.width}:${this.height}:${this.visibility.landscape}:${this.painterVersion}`
     let rendered = 0
@@ -113,7 +114,7 @@ export class CityMapRenderer {
       rendered += this.drawCityContents(this.sceneContext)
       this.sceneKey = sceneKey; this.cachedObjects = rendered
     }
-    this.projection.fit(width, height, this.width, this.height, this.zoom, this.pan)
+    this.projection.fit(width, height, this.width, this.height, this.zoom, this.pan, this.map.dimensions.minX, this.map.dimensions.minY)
     if (this.refineRequested && !this.pointer) {
       this.refineRequested = false
       this.detail.capture(this.projection, this.stats.pixelRatio, this.sceneKey, ctx => {
@@ -134,9 +135,15 @@ export class CityMapRenderer {
     this.detail.composite(this.ctx, this.projection, this.width, this.height, this.sceneKey)
     if (this.showLabels) this.drawLabels()
     if (this.selected?.space === 'city' && this.visibility[this.selected.layer]) this.drawSelection(this.selected)
+    // UI annotations stay above all city geometry and use the actual camera,
+    // avoiding depth occlusion and bitmap-scaled text while zooming.
+    let overlays = 0
+    for (const object of this.map.objects) if (this.isOverlay(object)) {
+      this.painters.get(object.kind)?.(object, this.context()); overlays++
+    }
     this.frameListeners.forEach(listener => listener())
     this.stats.durationMs = performance.now() - started
-    this.stats.rendered = this.cachedObjects; this.stats.total = this.map.count; this.stats.frames++
+    this.stats.rendered = this.cachedObjects + overlays; this.stats.total = this.map.count; this.stats.frames++
     if (performance.now() - this.lastStats > 250) this.publishStats()
     else if (!this.statsTimer) this.statsTimer = setTimeout(() => { this.statsTimer = null; if (!this.destroyed) this.publishStats() }, 250)
   }
@@ -144,10 +151,11 @@ export class CityMapRenderer {
 
   private drawCityContents(ctx: CanvasRenderingContext2D) {
     if (this.visibility.network) this.drawLinks(ctx, false)
-    const objects: CityObject[] = []
+    let objects: CityObject[] = []
     if (this.visibility.landscape) for (const object of this.map.ordered('landscape')) if (!isGroundObject(object)) objects.push(object)
     if (this.visibility.network) for (const object of this.map.ordered('network')) if (object.space === 'city') objects.push(object)
     if (this.visibility.ue) objects.push(...this.map.ordered('ue'))
+    objects = objects.filter(object => !this.overlayPainters.has(object.kind))
     objects.sort((a, b) => a.position.x + a.position.y - b.position.x - b.position.y)
     let rendered = 0
     for (let i = 0; i < objects.length;) {
@@ -169,8 +177,8 @@ export class CityMapRenderer {
 
   private drawGround(ctx: CanvasRenderingContext2D) {
     ctx.fillStyle = colors.map.background; ctx.fillRect(0, 0, this.width, this.height)
-    const { width, height } = this.map.dimensions, context = this.context(ctx), p = this.projection
-    const bottom = [p.project({ x: 0, y: height }), p.project({ x: width, y: height }), p.project({ x: width, y: 0 })]
+    const { width, height, minX, minY } = this.map.dimensions, context = this.context(ctx), p = this.projection
+    const bottom = [p.project({ x: minX, y: minY+height }), p.project({ x: minX+width, y: minY+height }), p.project({ x: minX+width, y: minY })]
     const below = bottom.map(point => ({ x: point.x, y: point.y + Math.min(12, p.scale * .32) }))
     polygon(ctx, [bottom[0], bottom[1], below[1], below[0]], '#a0ab80')
     polygon(ctx, [bottom[1], bottom[2], below[2], below[1]], '#859371')
@@ -210,26 +218,29 @@ export class CityMapRenderer {
     ctx.setLineDash([])
   }
   private drawLabels() {
-    const context = this.context(), { width, height } = this.map.dimensions
+    const context = this.context(), { width, height, minX, minY } = this.map.dimensions
     for (const quadrant of this.map.quadrants) {
       const b = quadrant.bounds
       const point = this.projection.project({ x: b.x + b.width / 2, y: b.y + b.height / 2 })
-      const north = b.y === 0
+      const north = b.y === minY
       textAt(context, quadrant.label, point.x, point.y + (north ? -1 : 1) * Math.max(50, this.projection.scale * 3), '#48624b', 12)
     }
-    const origin = this.projection.project({ x: 0, y: 0 })
-    textAt(context, '(0, 0)', origin.x, origin.y - 18, '#7c8c78', 10)
-    const far = this.projection.project({ x: width, y: height })
-    textAt(context, `(${width}, ${height}) km`, far.x, far.y + 25, '#7c8c78', 10)
+    const origin = this.projection.project({ x: minX, y: minY })
+    textAt(context, `(${minX}, ${minY}) m`, origin.x, origin.y - 18, '#7c8c78', 10)
+    const far = this.projection.project({ x: minX+width, y: minY+height })
+    textAt(context, `(${minX+width}, ${minY+height}) m`, far.x, far.y + 25, '#7c8c78', 10)
     if (this.visibility.network) for (const object of this.map.ordered('network')) {
-      if (object instanceof DataCenter && object.space === 'city' && this.projection.scale >= 12 && object !== this.selected) {
+      if (object instanceof Gnb && object.space === 'city' && object !== this.selected) {
+        const point = this.projection.project(object.position)
+        textAt(context, object.label, point.x, point.y - 24, '#42686b', 9)
+      }
+      if (object instanceof DataCenter && object.space === 'city' && object !== this.selected) {
         const point = this.projection.project(object.position)
         const distributed = object.tier === 'distributed'
-        const capacity = object.tier === 'central' ? '16' : distributed ? '4' : '1'
-        textAt(context, `${object.label} · ${capacity}×`, point.x, point.y + (distributed ? 31 : 21), '#42686b', 9)
+        textAt(context, `${object.label} · 宣告`, point.x, point.y + (distributed ? 31 : 21), '#42686b', 9)
       }
     }
-    ctxScale(context.ctx, this.width, this.height, this.projection.scale)
+    ctxScale(context.ctx, this.width, this.height, this.projection.scale, Math.min(width,height)/8)
   }
   private drawSelection(object: CityObject) {
     const point = this.screenPosition(object), ctx = this.ctx
@@ -265,12 +276,15 @@ export class CityMapRenderer {
     if (object.space === 'city') this.pan = { x: this.pan.x + this.width / 2 - point.x, y: this.pan.y + this.height / 2 - point.y }
     this.select(object); this.scheduleRefinement()
   }
-  registerPainter(kind: string, painter: ObjectPainter) {
+  registerPainter(kind: string, painter: ObjectPainter, overlay?: { hitTest?: (object: CityObject, point: Point, context: PaintContext) => boolean }) {
     const previous = this.painters.get(kind)
+    const previousOverlay = this.overlayPainters.get(kind)
+    if (overlay) this.overlayPainters.set(kind, overlay); else this.overlayPainters.delete(kind)
     this.painters.set(kind, painter); this.painterVersion++; this.invalidate()
     if (this.zoom > 1 || this.pan.x || this.pan.y) this.scheduleRefinement()
-    return () => { if (previous) this.painters.set(kind, previous); else this.painters.delete(kind); this.painterVersion++; this.invalidate(); if (this.zoom > 1 || this.pan.x || this.pan.y) this.scheduleRefinement() }
+    return () => { if (previous) this.painters.set(kind, previous); else this.painters.delete(kind); if (previousOverlay) this.overlayPainters.set(kind, previousOverlay); else this.overlayPainters.delete(kind); this.painterVersion++; this.invalidate(); if (this.zoom > 1 || this.pan.x || this.pan.y) this.scheduleRefinement() }
   }
+  private isOverlay(object: CityObject) { return object.space === 'city' && this.visibility[object.layer] && this.overlayPainters.has(object.kind) }
   /** Public screen projection lets consuming UIs position overlays without copying camera math. */
   toScreen(object: CityObject) { return this.screenPosition(object) }
   /** Lightweight overlays share the current camera without rebuilding the scene. */
@@ -281,6 +295,8 @@ export class CityMapRenderer {
     if (this.zoom > 1 || this.pan.x || this.pan.y) this.scheduleRefinement()
   }
   pick(point: Point): CityObject | null {
+    for (const object of [...this.map.objects].reverse()) if (this.isOverlay(object)
+      && this.overlayPainters.get(object.kind)?.hitTest?.(object, point, this.context())) return object
     const world = this.projection.unproject(point), tolerance = 10 / this.projection.scale
     const candidates = [...this.map.nearby(world, tolerance + 4)]
     candidates.sort((a, b) => {
@@ -291,6 +307,7 @@ export class CityMapRenderer {
     // Prefer a true projected footprint before considering a nearby small target.
     // Otherwise an infra tolerance halo can steal a click on a large building.
     for (const padding of [0, tolerance]) for (const object of candidates) {
+      if (this.overlayPainters.has(object.kind)) continue
       if (object.space !== 'city' || !this.visibility[object.layer] || ['road', 'water', 'park', 'tree', 'landmark:railway'].includes(object.kind)) continue
       const b = object.bounds
       const minHeight = Math.max(0, b.x - padding - world.x, b.y - padding - world.y)
@@ -353,9 +370,9 @@ function isGroundObject(object: CityObject) {
   return ['road', 'water', 'park', 'landmark:railway', 'building:arena'].includes(object.kind)
 }
 
-function ctxScale(ctx: CanvasRenderingContext2D, width: number, height: number, scale: number) {
-  const x = 28, y = height - 28, length = scale * 3 * Math.sqrt(1.25)
+function ctxScale(ctx: CanvasRenderingContext2D, width: number, height: number, scale: number, metres: number) {
+  const x = 28, y = height - 28, length = scale * metres * Math.sqrt(1.25)
   ctx.strokeStyle = '#75826c'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x, y - 4); ctx.lineTo(x, y); ctx.lineTo(x + length, y); ctx.lineTo(x + length, y - 4); ctx.stroke()
-  ctx.font = '10px system-ui'; ctx.fillStyle = '#75826c'; ctx.textAlign = 'left'; ctx.fillText('3 km', x, y - 9)
+  ctx.font = '10px system-ui'; ctx.fillStyle = '#75826c'; ctx.textAlign = 'left'; ctx.fillText(`${metres} m`, x, y - 9)
   ctx.textAlign = 'right'; ctx.fillText('拖曳平移 · 滾輪縮放', width - 22, height - 24)
 }

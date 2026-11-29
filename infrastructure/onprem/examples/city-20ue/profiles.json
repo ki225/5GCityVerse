@@ -1,0 +1,832 @@
+[
+  {
+    "ref": "central-capacity",
+    "kind": "capacity",
+    "version": "city-20ue-example-v1",
+    "data": {
+      "cap": {
+        "cpuMillicores": 2300,
+        "memoryBytes": 2415919104
+      }
+    }
+  },
+  {
+    "ref": "distributed-capacity",
+    "kind": "capacity",
+    "version": "city-20ue-example-v1",
+    "data": {
+      "cap": {
+        "cpuMillicores": 900,
+        "memoryBytes": 939524096
+      }
+    }
+  },
+  {
+    "ref": "edge-capacity",
+    "kind": "capacity",
+    "version": "city-20ue-example-v1",
+    "data": {
+      "cap": {
+        "cpuMillicores": 400,
+        "memoryBytes": 402653184
+      }
+    }
+  },
+  {
+    "ref": "core-capabilities",
+    "kind": "nf",
+    "version": "city-20ue-example-v2",
+    "data": {
+      "limits": [
+        {
+          "nfType": "AMF",
+          "maxInstances": 1
+        },
+        {
+          "nfType": "AUSF",
+          "maxInstances": 1
+        },
+        {
+          "nfType": "UDM",
+          "maxInstances": 1
+        },
+        {
+          "nfType": "UDR",
+          "maxInstances": 1
+        },
+        {
+          "nfType": "NRF",
+          "maxInstances": 1
+        },
+        {
+          "nfType": "SMF",
+          "maxInstances": 1
+        },
+        {
+          "nfType": "UPF",
+          "maxInstances": 4
+        },
+        {
+          "nfType": "PCF",
+          "maxInstances": 1
+        },
+        {
+          "nfType": "NSSF",
+          "maxInstances": 1
+        }
+      ]
+    }
+  },
+  {
+    "ref": "upf-capabilities",
+    "kind": "nf",
+    "version": "city-20ue-example-v1",
+    "data": {
+      "limits": [
+        {
+          "nfType": "UPF",
+          "maxInstances": 2
+        }
+      ]
+    }
+  },
+  {
+    "ref": "edge-capabilities",
+    "kind": "nf",
+    "version": "city-20ue-example-v1",
+    "data": {
+      "limits": [
+        {
+          "nfType": "UPF",
+          "maxInstances": 1
+        }
+      ]
+    }
+  },
+  {
+    "ref": "operator-services",
+    "kind": "services",
+    "version": "city-20ue-example-v1",
+    "data": {
+      "services": [
+        {
+          "id": "embb",
+          "sst": 1,
+          "sd": "000001",
+          "dnn": "internet"
+        },
+        {
+          "id": "urllc",
+          "sst": 2,
+          "sd": "000002",
+          "dnn": "internet"
+        },
+        {
+          "id": "mmtc",
+          "sst": 3,
+          "sd": "000004",
+          "dnn": "internet"
+        },
+        {
+          "id": "v2x",
+          "sst": 4,
+          "sd": "000005",
+          "dnn": "internet"
+        }
+      ]
+    }
+  },
+  {
+    "ref": "city-roster",
+    "kind": "identity",
+    "version": "city-20ue-example-v1",
+    "data": {
+      "identities": [
+        {
+          "ueId": "ue-001",
+          "credentialRef": "free5gc-test-credentials/group-0",
+          "serviceIds": [
+            "embb",
+            "urllc",
+            "mmtc",
+            "v2x"
+          ],
+          "bootstrapPosition": {
+            "x": 18300,
+            "y": 12000
+          }
+        },
+        {
+          "ueId": "ue-002",
+          "credentialRef": "free5gc-test-credentials/group-0",
+          "serviceIds": [
+            "embb",
+            "urllc",
+            "mmtc",
+            "v2x"
+          ],
+          "bootstrapPosition": {
+            "x": 12300,
+            "y": 18000
+          }
+        },
+        {
+          "ueId": "ue-003",
+          "credentialRef": "free5gc-test-credentials/group-0",
+          "serviceIds": [
+            "embb",
+            "urllc",
+            "mmtc",
+            "v2x"
+          ],
+          "bootstrapPosition": {
+            "x": 6300,
+            "y": 12000
+          }
+        },
+        {
+          "ueId": "ue-004",
+          "credentialRef": "free5gc-test-credentials/group-0",
+          "serviceIds": [
+            "embb",
+            "urllc",
+            "mmtc",
+            "v2x"
+          ],
+          "bootstrapPosition": {
+            "x": 12300,
+            "y": 6000
+          }
+        },
+        {
+          "ueId": "ue-005",
+          "credentialRef": "free5gc-test-credentials/group-0",
+          "serviceIds": [
+            "embb",
+            "urllc",
+            "mmtc",
+            "v2x"
+          ],
+          "bootstrapPosition": {
+            "x": 18155,
+            "y": 12476
+          }
+        },
+        {
+          "ueId": "ue-006",
+          "credentialRef": "free5gc-test-credentials/group-0",
+          "serviceIds": [
+            "embb",
+            "urllc",
+            "mmtc",
+            "v2x"
+          ],
+          "bootstrapPosition": {
+            "x": 12155,
+            "y": 18476
+          }
+        },
+        {
+          "ueId": "ue-007",
+          "credentialRef": "free5gc-test-credentials/group-0",
+          "serviceIds": [
+            "embb",
+            "urllc",
+            "mmtc",
+            "v2x"
+          ],
+          "bootstrapPosition": {
+            "x": 6155,
+            "y": 12476
+          }
+        },
+        {
+          "ueId": "ue-008",
+          "credentialRef": "free5gc-test-credentials/group-0",
+          "serviceIds": [
+            "embb",
+            "urllc",
+            "mmtc",
+            "v2x"
+          ],
+          "bootstrapPosition": {
+            "x": 12155,
+            "y": 6476
+          }
+        },
+        {
+          "ueId": "ue-009",
+          "credentialRef": "free5gc-test-credentials/group-0",
+          "serviceIds": [
+            "embb",
+            "urllc",
+            "mmtc",
+            "v2x"
+          ],
+          "bootstrapPosition": {
+            "x": 17434,
+            "y": 12411
+          }
+        },
+        {
+          "ueId": "ue-010",
+          "credentialRef": "free5gc-test-credentials/group-0",
+          "serviceIds": [
+            "embb",
+            "urllc",
+            "mmtc",
+            "v2x"
+          ],
+          "bootstrapPosition": {
+            "x": 11434,
+            "y": 18411
+          }
+        },
+        {
+          "ueId": "ue-011",
+          "credentialRef": "free5gc-test-credentials/group-0",
+          "serviceIds": [
+            "embb",
+            "urllc",
+            "mmtc",
+            "v2x"
+          ],
+          "bootstrapPosition": {
+            "x": 5434,
+            "y": 12411
+          }
+        },
+        {
+          "ueId": "ue-012",
+          "credentialRef": "free5gc-test-credentials/group-0",
+          "serviceIds": [
+            "embb",
+            "urllc",
+            "mmtc",
+            "v2x"
+          ],
+          "bootstrapPosition": {
+            "x": 11434,
+            "y": 6411
+          }
+        },
+        {
+          "ueId": "ue-013",
+          "credentialRef": "free5gc-test-credentials/group-0",
+          "serviceIds": [
+            "embb",
+            "urllc",
+            "mmtc",
+            "v2x"
+          ],
+          "bootstrapPosition": {
+            "x": 17757,
+            "y": 11824
+          }
+        },
+        {
+          "ueId": "ue-014",
+          "credentialRef": "free5gc-test-credentials/group-0",
+          "serviceIds": [
+            "embb",
+            "urllc",
+            "mmtc",
+            "v2x"
+          ],
+          "bootstrapPosition": {
+            "x": 11757,
+            "y": 17824
+          }
+        },
+        {
+          "ueId": "ue-015",
+          "credentialRef": "free5gc-test-credentials/group-0",
+          "serviceIds": [
+            "embb",
+            "urllc",
+            "mmtc",
+            "v2x"
+          ],
+          "bootstrapPosition": {
+            "x": 5757,
+            "y": 11824
+          }
+        },
+        {
+          "ueId": "ue-016",
+          "credentialRef": "free5gc-test-credentials/group-0",
+          "serviceIds": [
+            "embb",
+            "urllc",
+            "mmtc",
+            "v2x"
+          ],
+          "bootstrapPosition": {
+            "x": 11757,
+            "y": 5824
+          }
+        },
+        {
+          "ueId": "ue-017",
+          "credentialRef": "free5gc-test-credentials/group-0",
+          "serviceIds": [
+            "embb",
+            "urllc",
+            "mmtc",
+            "v2x"
+          ],
+          "bootstrapPosition": {
+            "x": 18155,
+            "y": 11524
+          }
+        },
+        {
+          "ueId": "ue-018",
+          "credentialRef": "free5gc-test-credentials/group-0",
+          "serviceIds": [
+            "embb",
+            "urllc",
+            "mmtc",
+            "v2x"
+          ],
+          "bootstrapPosition": {
+            "x": 12155,
+            "y": 17524
+          }
+        },
+        {
+          "ueId": "ue-019",
+          "credentialRef": "free5gc-test-credentials/group-0",
+          "serviceIds": [
+            "embb",
+            "urllc",
+            "mmtc",
+            "v2x"
+          ],
+          "bootstrapPosition": {
+            "x": 6155,
+            "y": 11524
+          }
+        },
+        {
+          "ueId": "ue-020",
+          "credentialRef": "free5gc-test-credentials/group-0",
+          "serviceIds": [
+            "embb",
+            "urllc",
+            "mmtc",
+            "v2x"
+          ],
+          "bootstrapPosition": {
+            "x": 12155,
+            "y": 5524
+          }
+        }
+      ],
+      "perUeResources": {
+        "cpuMillicores": 50,
+        "memoryBytes": 67108864
+      },
+      "residentPod": {
+        "trafficManagerImage": "docker.io/cityverse/traffic-manager@sha256:96abe80109f4fadb56c188b5edb628753bfa1cfa460f65b7b77de3ec2764c8bd",
+        "ue": {
+          "requests": {
+            "cpuMillicores": 30,
+            "memoryBytes": 41943040
+          },
+          "memoryLimitBytes": 67108864
+        },
+        "traffic": {
+          "requests": {
+            "cpuMillicores": 20,
+            "memoryBytes": 25165824
+          },
+          "memoryLimitBytes": 67108864
+        },
+        "config": {
+          "requests": {
+            "cpuMillicores": 10,
+            "memoryBytes": 16777216
+          },
+          "memoryLimitBytes": 33554432
+        }
+      }
+    }
+  },
+  {
+    "ref": "operator-core",
+    "kind": "core",
+    "version": "city-20ue-example-v1",
+    "data": {
+      "approved": true,
+      "components": [
+        {
+          "name": "amf",
+          "dependsOn": [
+            "nrf"
+          ],
+          "kind": "nf",
+          "nfType": "AMF",
+          "count": 1,
+          "resources": {
+            "cpuMillicores": 160,
+            "memoryBytes": 159383552
+          }
+        },
+        {
+          "name": "ausf",
+          "dependsOn": [
+            "nrf"
+          ],
+          "kind": "nf",
+          "nfType": "AUSF",
+          "count": 1,
+          "resources": {
+            "cpuMillicores": 150,
+            "memoryBytes": 134217728
+          }
+        },
+        {
+          "name": "udm",
+          "dependsOn": [
+            "nrf"
+          ],
+          "kind": "nf",
+          "nfType": "UDM",
+          "count": 1,
+          "resources": {
+            "cpuMillicores": 150,
+            "memoryBytes": 134217728
+          }
+        },
+        {
+          "name": "udr",
+          "dependsOn": [
+            "nrf"
+          ],
+          "kind": "nf",
+          "nfType": "UDR",
+          "count": 1,
+          "resources": {
+            "cpuMillicores": 150,
+            "memoryBytes": 134217728
+          }
+        },
+        {
+          "name": "nrf",
+          "dependsOn": [
+            "mongodb"
+          ],
+          "readinessProbe": {
+            "protocol": "nrf-http",
+            "containerName": "nrf",
+            "port": 8000
+          },
+          "kind": "nf",
+          "nfType": "NRF",
+          "count": 1,
+          "resources": {
+            "cpuMillicores": 150,
+            "memoryBytes": 134217728
+          }
+        },
+        {
+          "name": "smf",
+          "dependsOn": [
+            "nrf"
+          ],
+          "kind": "nf",
+          "nfType": "SMF",
+          "count": 1,
+          "resources": {
+            "cpuMillicores": 150,
+            "memoryBytes": 134217728
+          }
+        },
+        {
+          "name": "upf",
+          "dependsOn": [
+            "nrf"
+          ],
+          "kind": "nf",
+          "nfType": "UPF",
+          "count": 1,
+          "resources": {
+            "cpuMillicores": 350,
+            "memoryBytes": 335544320
+          }
+        },
+        {
+          "name": "pcf",
+          "dependsOn": [
+            "nrf"
+          ],
+          "kind": "nf",
+          "nfType": "PCF",
+          "count": 1,
+          "resources": {
+            "cpuMillicores": 150,
+            "memoryBytes": 134217728
+          }
+        },
+        {
+          "name": "nssf",
+          "dependsOn": [
+            "nrf"
+          ],
+          "kind": "nf",
+          "nfType": "NSSF",
+          "count": 1,
+          "resources": {
+            "cpuMillicores": 150,
+            "memoryBytes": 134217728
+          }
+        },
+        {
+          "name": "webui",
+          "dependsOn": [
+            "nrf"
+          ],
+          "kind": "platform",
+          "nfType": null,
+          "count": 1,
+          "resources": {
+            "cpuMillicores": 150,
+            "memoryBytes": 134217728
+          }
+        },
+        {
+          "name": "mongodb",
+          "dependsOn": [],
+          "readinessProbe": {
+            "protocol": "mongodb-ping",
+            "containerName": "mongodb",
+            "port": 27017
+          },
+          "kind": "platform",
+          "nfType": null,
+          "count": 1,
+          "resources": {
+            "cpuMillicores": 500,
+            "memoryBytes": 536870912
+          }
+        }
+      ],
+      "supportedServiceIds": [
+        "embb",
+        "urllc",
+        "mmtc",
+        "v2x"
+      ],
+      "ranResources": {
+        "cpuMillicores": 110,
+        "memoryBytes": 159383552
+      },
+      "maxRegisteredUes": 100
+    }
+  },
+  {
+    "ref": "declared-transport",
+    "kind": "connectivity",
+    "version": "city-20ue-example-v1",
+    "data": {
+      "links": [
+        {
+          "fromId": "gnb-1",
+          "toId": "central",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 2.5
+        },
+        {
+          "fromId": "central",
+          "toId": "gnb-1",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 2.5
+        },
+        {
+          "fromId": "gnb-2",
+          "toId": "central",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 2.5
+        },
+        {
+          "fromId": "central",
+          "toId": "gnb-2",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 2.5
+        },
+        {
+          "fromId": "gnb-3",
+          "toId": "central",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 2.5
+        },
+        {
+          "fromId": "central",
+          "toId": "gnb-3",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 2.5
+        },
+        {
+          "fromId": "gnb-4",
+          "toId": "central",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 2.5
+        },
+        {
+          "fromId": "central",
+          "toId": "gnb-4",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 2.5
+        }
+      ]
+    }
+  },
+  {
+    "ref": "applications",
+    "kind": "applications",
+    "version": "city-20ue-example-v1",
+    "data": {
+      "profileIds": [
+        "ue-iperf3-central-v1"
+      ]
+    }
+  },
+  {
+    "ref": "ue-managed-execution-v1",
+    "version": "v1",
+    "kind": "application-execution",
+    "data": {
+      "probe": {
+        "maxAttempts": 1,
+        "timeoutMs": 5000
+      },
+      "startupRetry": {
+        "maxAttempts": 1,
+        "timeoutMs": 120000
+      },
+      "drain": {
+        "timeoutMs": 30000,
+        "onTimeout": "retain-and-wait-for-user"
+      },
+      "retention": {
+        "mode": "manual-removal",
+        "ttlSeconds": null,
+        "resultsStoreRef": "scenario-application-results",
+        "requireContentDigest": true
+      },
+      "requireUeUserPlaneProbe": true,
+      "requireReturnPath": true,
+      "stopScope": "scenario-owned-traffic",
+      "requireStopProof": true,
+      "requireSavedResultsBeforeCleanup": true,
+      "requireEmptyConsumerCensus": true
+    }
+  },
+  {
+    "ref": "ue-iperf3-central-v1",
+    "version": "v2",
+    "kind": "application",
+    "data": {
+      "adapter": "iperf3-traffic-manager",
+      "serverImageRef": "docker.io/cityverse/traffic-manager@sha256:96abe80109f4fadb56c188b5edb628753bfa1cfa460f65b7b77de3ec2764c8bd",
+      "clientImageRef": "docker.io/cityverse/traffic-manager@sha256:96abe80109f4fadb56c188b5edb628753bfa1cfa460f65b7b77de3ec2764c8bd",
+      "toolVersion": "iperf 3.21",
+      "serviceIds": [
+        "embb"
+      ],
+      "maxConcurrentFlowsPerInstance": 1,
+      "resources": {
+        "cpuMillicores": 14,
+        "memoryBytes": 50331648
+      },
+      "placement": "central-only",
+      "executionPolicyRef": "ue-managed-execution-v1",
+      "ports": [
+        {
+          "name": "ul-tcp",
+          "protocol": "TCP",
+          "port": 5201,
+          "purpose": "workload",
+          "direction": "uplink"
+        },
+        {
+          "name": "ul-udp",
+          "protocol": "UDP",
+          "port": 5201,
+          "purpose": "workload",
+          "direction": "uplink"
+        },
+        {
+          "name": "dl-tcp",
+          "protocol": "TCP",
+          "port": 5203,
+          "purpose": "workload",
+          "direction": "downlink"
+        },
+        {
+          "name": "dl-udp",
+          "protocol": "UDP",
+          "port": 5203,
+          "purpose": "workload",
+          "direction": "downlink"
+        }
+      ]
+    }
+  },
+  {
+    "ref": "ue-udp-ul-1200k-5s-v1",
+    "version": "v1",
+    "kind": "traffic",
+    "data": {
+      "adapter": "iperf3-traffic-manager",
+      "purpose": "workload",
+      "protocol": "UDP",
+      "direction": "uplink",
+      "offeredBps": 1200000,
+      "parallelFlows": 1,
+      "measurementWindowMs": 5000,
+      "repeatWorkload": true
+    }
+  },
+  {
+    "ref": "ue-requests-admission-v1",
+    "version": "v1",
+    "kind": "admission",
+    "data": {
+      "resourceBasis": "requests",
+      "overcommit": "forbidden",
+      "nfRules": [
+        {
+          "nfType": "UPF",
+          "requiredInterfaces": [
+            "N3",
+            "N4",
+            "N6"
+          ],
+          "requirePfcp": true,
+          "allowNearLimit": false
+        }
+      ]
+    }
+  },
+  {
+    "ref": "ue-reuse-first-startup-v1",
+    "version": "v1",
+    "kind": "startup",
+    "data": {
+      "admissionProfileRef": "ue-requests-admission-v1",
+      "maxAttemptsPerDemand": 1,
+      "attemptTimeoutMs": 120000,
+      "smfInstanceId": "smf"
+    }
+  }
+]

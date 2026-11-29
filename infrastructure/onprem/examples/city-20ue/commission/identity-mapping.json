@@ -1,0 +1,205 @@
+{
+  "version": "free5gc-test-roster-v1",
+  "entries": [
+    {
+      "ueId": "ue-001",
+      "deviceId": "device-imsi-208930100000001",
+      "supi": "imsi-208930100000001",
+      "credentialRef": "free5gc-test-credentials/group-0",
+      "networkScope": "cityverse-onprem",
+      "credentialGroup": 0,
+      "accessServiceId": "embb",
+      "nativeAccessSlice": "embb"
+    },
+    {
+      "ueId": "ue-002",
+      "deviceId": "device-imsi-208930100000002",
+      "supi": "imsi-208930100000002",
+      "credentialRef": "free5gc-test-credentials/group-0",
+      "networkScope": "cityverse-onprem",
+      "credentialGroup": 0,
+      "accessServiceId": "embb",
+      "nativeAccessSlice": "embb"
+    },
+    {
+      "ueId": "ue-003",
+      "deviceId": "device-imsi-208930100000003",
+      "supi": "imsi-208930100000003",
+      "credentialRef": "free5gc-test-credentials/group-0",
+      "networkScope": "cityverse-onprem",
+      "credentialGroup": 0,
+      "accessServiceId": "embb",
+      "nativeAccessSlice": "embb"
+    },
+    {
+      "ueId": "ue-004",
+      "deviceId": "device-imsi-208930100000004",
+      "supi": "imsi-208930100000004",
+      "credentialRef": "free5gc-test-credentials/group-0",
+      "networkScope": "cityverse-onprem",
+      "credentialGroup": 0,
+      "accessServiceId": "embb",
+      "nativeAccessSlice": "embb"
+    },
+    {
+      "ueId": "ue-005",
+      "deviceId": "device-imsi-208930100000005",
+      "supi": "imsi-208930100000005",
+      "credentialRef": "free5gc-test-credentials/group-0",
+      "networkScope": "cityverse-onprem",
+      "credentialGroup": 0,
+      "accessServiceId": "embb",
+      "nativeAccessSlice": "embb"
+    },
+    {
+      "ueId": "ue-006",
+      "deviceId": "device-imsi-208930100000006",
+      "supi": "imsi-208930100000006",
+      "credentialRef": "free5gc-test-credentials/group-0",
+      "networkScope": "cityverse-onprem",
+      "credentialGroup": 0,
+      "accessServiceId": "embb",
+      "nativeAccessSlice": "embb"
+    },
+    {
+      "ueId": "ue-007",
+      "deviceId": "device-imsi-208930100000007",
+      "supi": "imsi-208930100000007",
+      "credentialRef": "free5gc-test-credentials/group-0",
+      "networkScope": "cityverse-onprem",
+      "credentialGroup": 0,
+      "accessServiceId": "embb",
+      "nativeAccessSlice": "embb"
+    },
+    {
+      "ueId": "ue-008",
+      "deviceId": "device-imsi-208930100000008",
+      "supi": "imsi-208930100000008",
+      "credentialRef": "free5gc-test-credentials/group-0",
+      "networkScope": "cityverse-onprem",
+      "credentialGroup": 0,
+      "accessServiceId": "embb",
+      "nativeAccessSlice": "embb"
+    },
+    {
+      "ueId": "ue-009",
+      "deviceId": "device-imsi-208930100000009",
+      "supi": "imsi-208930100000009",
+      "credentialRef": "free5gc-test-credentials/group-0",
+      "networkScope": "cityverse-onprem",
+      "credentialGroup": 0,
+      "accessServiceId": "embb",
+      "nativeAccessSlice": "embb"
+    },
+    {
+      "ueId": "ue-010",
+      "deviceId": "device-imsi-208930100000010",
+      "supi": "imsi-208930100000010",
+      "credentialRef": "free5gc-test-credentials/group-0",
+      "networkScope": "cityverse-onprem",
+      "credentialGroup": 0,
+      "accessServiceId": "embb",
+      "nativeAccessSlice": "embb"
+    },
+    {
+      "ueId": "ue-011",
+      "deviceId": "device-imsi-208930100000011",
+      "supi": "imsi-208930100000011",
+      "credentialRef": "free5gc-test-credentials/group-0",
+      "networkScope": "cityverse-onprem",
+      "credentialGroup": 0,
+      "accessServiceId": "embb",
+      "nativeAccessSlice": "embb"
+    },
+    {
+      "ueId": "ue-012",
+      "deviceId": "device-imsi-208930100000012",
+      "supi": "imsi-208930100000012",
+      "credentialRef": "free5gc-test-credentials/group-0",
+      "networkScope": "cityverse-onprem",
+      "credentialGroup": 0,
+      "accessServiceId": "embb",
+      "nativeAccessSlice": "embb"
+    },
+    {
+      "ueId": "ue-013",
+      "deviceId": "device-imsi-208930100000013",
+      "supi": "imsi-208930100000013",
+      "credentialRef": "free5gc-test-credentials/group-0",
+      "networkScope": "cityverse-onprem",
+      "credentialGroup": 0,
+      "accessServiceId": "embb",
+      "nativeAccessSlice": "embb"
+    },
+    {
+      "ueId": "ue-014",
+      "deviceId": "device-imsi-208930100000014",
+      "supi": "imsi-208930100000014",
+      "credentialRef": "free5gc-test-credentials/group-0",
+      "networkScope": "cityverse-onprem",
+      "credentialGroup": 0,
+      "accessServiceId": "embb",
+      "nativeAccessSlice": "embb"
+    },
+    {
+      "ueId": "ue-015",
+      "deviceId": "device-imsi-208930100000015",
+      "supi": "imsi-208930100000015",
+      "credentialRef": "free5gc-test-credentials/group-0",
+      "networkScope": "cityverse-onprem",
+      "credentialGroup": 0,
+      "accessServiceId": "embb",
+      "nativeAccessSlice": "embb"
+    },
+    {
+      "ueId": "ue-016",
+      "deviceId": "device-imsi-208930100000016",
+      "supi": "imsi-208930100000016",
+      "credentialRef": "free5gc-test-credentials/group-0",
+      "networkScope": "cityverse-onprem",
+      "credentialGroup": 0,
+      "accessServiceId": "embb",
+      "nativeAccessSlice": "embb"
+    },
+    {
+      "ueId": "ue-017",
+      "deviceId": "device-imsi-208930100000017",
+      "supi": "imsi-208930100000017",
+      "credentialRef": "free5gc-test-credentials/group-0",
+      "networkScope": "cityverse-onprem",
+      "credentialGroup": 0,
+      "accessServiceId": "embb",
+      "nativeAccessSlice": "embb"
+    },
+    {
+      "ueId": "ue-018",
+      "deviceId": "device-imsi-208930100000018",
+      "supi": "imsi-208930100000018",
+      "credentialRef": "free5gc-test-credentials/group-0",
+      "networkScope": "cityverse-onprem",
+      "credentialGroup": 0,
+      "accessServiceId": "embb",
+      "nativeAccessSlice": "embb"
+    },
+    {
+      "ueId": "ue-019",
+      "deviceId": "device-imsi-208930100000019",
+      "supi": "imsi-208930100000019",
+      "credentialRef": "free5gc-test-credentials/group-0",
+      "networkScope": "cityverse-onprem",
+      "credentialGroup": 0,
+      "accessServiceId": "embb",
+      "nativeAccessSlice": "embb"
+    },
+    {
+      "ueId": "ue-020",
+      "deviceId": "device-imsi-208930100000020",
+      "supi": "imsi-208930100000020",
+      "credentialRef": "free5gc-test-credentials/group-0",
+      "networkScope": "cityverse-onprem",
+      "credentialGroup": 0,
+      "accessServiceId": "embb",
+      "nativeAccessSlice": "embb"
+    }
+  ]
+}

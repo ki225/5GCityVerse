@@ -1,0 +1,20 @@
+{{- if .Values.nativeRuntime.enabled }}
+{{- range $target, $template := .Values.nativeRuntime.smf.dynamicUpfTemplates }}
+{{- $name := printf "%s-evidence" $target }}
+{{- $origin := printf "http://%s.%s.svc.cluster.local:9081" $name $.Release.Namespace }}
+{{- if eq (get $.Values.nativeRuntime.smf.extraUpfOrigins $template.node.nodeID) $origin }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ $.Release.Namespace | quote }}
+spec:
+  selector:
+    app.kubernetes.io/name: {{ $target | quote }}
+    cityverse.io/component: upf
+  ports:
+    - {name: upf-evidence, port: 9081, targetPort: 9081, protocol: TCP}
+{{- end }}
+{{- end }}
+{{- end }}

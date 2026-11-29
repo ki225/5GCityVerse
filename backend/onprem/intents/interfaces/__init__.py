@@ -1,1 +1,0 @@
-"""Interfaces services for intents."""

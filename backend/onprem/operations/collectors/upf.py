@@ -1,7 +1,7 @@
 """Read-only gtp5g kernel state exporter for one UPF network namespace.
 
 Wire ABI: free5gc/go-gtp5gnl v1.6.1 attr_pdr.go/attr_far.go and
-gtp5g v0.9.14/v0.10.1/v0.10.2 src/genl/genl_{pdr,far}.c. No PFCP log inference or replay.
+gtp5g v0.9.14 and v0.10.1 through v0.10.3 src/genl/genl_{pdr,far}.c. No PFCP log inference or replay.
 FAR emission: https://github.com/free5gc/gtp5g/blob/v0.10.1/src/genl/genl_far.c
 This file intentionally uses only stdlib so it can be mounted as a sidecar.
 """
@@ -43,6 +43,9 @@ def _timing_error_type(error):
     return "UnexpectedError"
 
 SCHEMA = "cityverse.upf/v1"
+# v0.10.3 updates FAR creation and PDR input validation. The PDR/FAR/QER
+# dump emitters and their attribute IDs retain the v0.10.2 read ABI.
+SUPPORTED_GTP5G_VERSIONS = ("0.9.14", "0.10.1", "0.10.2", "0.10.3")
 CMD_GET_PDR, CMD_GET_FAR, CMD_GET_QER = 7, 8, 9
 NLM_F_REQUEST, NLM_F_DUMP, NLM_F_DUMP_INTR = 1, 0x300, 0x10
 NLMSG_ERROR, NLMSG_DONE, NLMSG_OVERRUN = 2, 3, 4
@@ -173,7 +176,7 @@ def decode_far(payload):
 
 
 def decode_qer(payload):
-    """Official gtp5g 0.9.14/0.10.1/0.10.2 QER ABI; bit rates are kilobits/sec.
+    """Official gtp5g QER ABI for the supported versions; bit rates are kilobits/sec.
 
     Readback is installation evidence, never a claim of packet enforcement.
     """
@@ -340,7 +343,7 @@ class KernelReader:
             if worker != leader:
                 raise ObservationError('Worker and process network namespaces differ')
             version = Path('/sys/module/gtp5g/version').read_text().strip().removeprefix('v')
-            if version not in {'0.9.14', '0.10.1', '0.10.2'}:
+            if version not in SUPPORTED_GTP5G_VERSIONS:
                 raise ObservationError('Unsupported gtp5g module version')
             module = Path('/sys/module/gtp5g').stat()
             boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
@@ -432,10 +435,8 @@ class KernelReader:
                 version = Path("/sys/module/gtp5g/version").read_text().strip().removeprefix("v")
         except OSError:
             raise ObservationError("gtp5g kernel module version is unavailable") from None
-        # v0.10.2 changes the add-rule error/lock paths; the generic-netlink
-        # PDR/FAR/QER dump emitters and attribute IDs are unchanged from v0.10.1.
-        if version not in {"0.9.14", "0.10.1", "0.10.2"}:
-            raise ObservationError("Unsupported gtp5g module version; expected 0.9.14, 0.10.1 or 0.10.2")
+        if version not in SUPPORTED_GTP5G_VERSIONS:
+            raise ObservationError("Unsupported gtp5g module version; expected one of " + ", ".join(SUPPORTED_GTP5G_VERSIONS))
         route = self._port(0)  # NETLINK_ROUTE
         # Keep the complete gtp5g inventory: a point query would hide a
         # second device while PDR/FAR/QER dumps omit originating link IDs.

@@ -1,0 +1,73 @@
+{
+  "schemaVersion": "cityverse.helm-adapter/v1",
+  "ref": "single-host-helm",
+  "version": "metre-example-v1",
+  "hostEnvelope": {
+    "cpuMillicores": 16000,
+    "memoryMiB": 14848,
+    "allowOvercommit": false,
+    "systemReserve": {
+      "cpuMillicores": 1500,
+      "memoryMiB": 1536
+    },
+    "ranReserve": {
+      "cpuMillicores": 1500,
+      "memoryMiB": 1536
+    }
+  },
+  "servicePools": {
+    "embb": "10.101.0.0/21",
+    "urllc": "10.102.0.0/21",
+    "mmtc": "10.103.0.0/21",
+    "v2x": "10.104.0.0/21"
+  },
+  "ranTransport": {
+    "workload": "gnb-embb",
+    "networkIndex": 1,
+    "n3Host": 31
+  },
+  "siteApplications": {
+    "central": {
+      "allowed": true,
+      "maxInstances": 2
+    },
+    "distributed": {
+      "allowed": false,
+      "maxInstances": 0
+    },
+    "distributed-north": {
+      "allowed": false,
+      "maxInstances": 0
+    },
+    "distributed-south": {
+      "allowed": false,
+      "maxInstances": 0
+    },
+    "edge-nw": {
+      "allowed": false,
+      "maxInstances": 0
+    },
+    "edge-ne": {
+      "allowed": false,
+      "maxInstances": 0
+    },
+    "edge-sw": {
+      "allowed": false,
+      "maxInstances": 0
+    },
+    "edge-se": {
+      "allowed": false,
+      "maxInstances": 0
+    }
+  },
+  "transportDelayEnabled": true,
+  "latencyModel": {
+    "enabled": true
+  },
+  "nativePair": {
+    "adapterVersion": "cityverse.native-pair/registration-v1",
+    "image": "docker.io/cityverse/free-ran-ue@sha256:adc4046d58225afc7b4915a4675b38c9bd979d85e409fdd0b373d99d2830bf83",
+    "pduLifecycleMode": "deferred",
+    "pduCompletionTimeoutMilliseconds": 30000
+  }
+}

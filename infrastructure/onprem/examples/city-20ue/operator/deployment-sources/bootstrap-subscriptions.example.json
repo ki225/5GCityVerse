@@ -1,0 +1,17 @@
+{
+  "schemaVersion": "cityverse.bootstrap-subscriptions/v2",
+  "commissionDigest": "REPLACE_WITH_COMMISSION_DIGEST",
+  "context": "REPLACE_WITH_KUBE_CONTEXT",
+  "namespace": "free5gc-onprem",
+  "clusterUid": "REPLACE_WITH_KUBE_SYSTEM_NAMESPACE_UID",
+  "namespaceUid": "REPLACE_WITH_NAMESPACE_UID",
+  "containerName": "mongodb",
+  "image": "REPLACE_WITH_MONGO_IMAGE_AT_SHA256_DIGEST",
+  "database": "free5gc",
+  "credentialsFile": {
+    "path": "REPLACE_WITH_ABSOLUTE_PATH_TO_credential-groups.json"
+  },
+  "credentialsSecretUid": "REPLACE_WITH_UE_CREDENTIALS_SECRET_UID",
+  "bindingMode": "commissioned-deployment-owners/v1",
+  "bootstrapTarget": "mongodb"
+}

@@ -1,12 +1,23 @@
 # Native session and UPF control extension
 
-The Dockerfile applies `patches/onprem-deployed-baseline.patch` and then `patches/session-qer-actuator.patch` to pinned upstream revision `2232d2992f204207e58830ac8ee55bf0cd832f92`. The baseline reproduces the deployed `ki225/smf` revision `f91c2cd4b2c78139050797b451f5e3dfc3b9047f` plus its UDM SDM GET retry and on-prem SUPI-only QER patch. It preserves the authoritative atomic inventory v2 API; the cloud QER patch alone is insufficient to reproduce that deployment. The extension implements exact-session QER actuation, current-session census, dynamic UPF registration/selection/drain, and new-session admission hooks. Existing active-session migration is unsupported.
+The Dockerfile applies `patches/onprem-deployed-baseline.patch` then `patches/session-qer-actuator.patch`, followed by `patches/no-operation-token.patch` to pinned upstream revision `2232d2992f204207e58830ac8ee55bf0cd832f92`. The baseline reproduces the deployed `ki225/smf` revision `f91c2cd4b2c78139050797b451f5e3dfc3b9047f` plus its UDM SDM GET retry and on-prem SUPI-only QER patch. It preserves the authoritative atomic inventory v2 API; the cloud QER patch alone is insufficient to reproduce that deployment. The extension implements exact-session QER actuation, current-session census, dynamic UPF registration/selection/drain, and new-session admission hooks. Existing active-session migration is unsupported.
 
-All routes below use the existing OAM authentication guard and `X-SMF-QER-Actuator-Token`. The token is read from the existing mounted token file; no new token belongs in source or request bodies.
+The final patch removes local HTTP management authentication from the routes below and the legacy QER/inventory endpoints. They require no X-SMF-QER-Actuator-Token, bearer header, token environment variable or mounted credential. Exact-session identity, owner, version, scope and request validation still apply. Standard external SBI OAuth, subscriber AKA credentials and the external OpenAI API key are separate protocols and service inputs.
 
-The preserved legacy `GET /nsmf-oam/v1/sm-contexts` uses its separate original `Authorization: Bearer` credential from `CITYVERSE_SMF_INVENTORY_TOKEN`. It returns `cityverse.smf-oam/v2` with an atomic membership-and-projection snapshot, and shares the process boot identity and pool revision fence with the new census. Neither credential grants the other API's authority. The legacy `/qer-actuation` route continues to reject context-, slice-, and DNN-wide selectors and rechecks its exact SUPI while holding the session lock. PCF compatibility remains in its existing separate PCF/backend deployment.
+The preserved legacy `GET /nsmf-oam/v1/sm-contexts` also accepts requests without a management credential. It returns `cityverse.smf-oam/v2` with an atomic membership-and-projection snapshot, and shares the process boot identity and pool revision fence with the new census. The legacy `/qer-actuation` route continues to reject context-, slice-, and DNN-wide selectors and rechecks its exact SUPI while holding the session lock. PCF compatibility remains in its existing separate PCF/backend deployment.
 
 ## Configuration
+
+The reference commissioning command creates a private socket directory at
+`$STATE/managed-qos` owned by the SMF process (UID 65532). The SMF Pod
+bind-mounts this directory and the host admission lock at
+`$STATE/journals/writers.lock`. The host backend reads the socket location from
+the generated `operator.env`. For an authorized QoS adjustment the backend
+sends the exact session request and the open, locked file descriptor over the
+Unix socket. The SMF verifies the peer, lock identity and policy version. In
+this mode HTTP QER writes return 403. Inventory and capability reads remain
+available. The [installation instructions](../../../../README.md) cover the SMF
+build, image archive, digest selection and import into the target node.
 
 * `SMF_SESSION_QER_NETWORK_SCOPE`: operator-pinned network scope.
 * `SMF_SESSION_QER_STATE_DIR`: persistent private (0700) directory. Journal failures block writes; never use an ephemeral directory for production ownership.

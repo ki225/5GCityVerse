@@ -1,0 +1,82 @@
+--- a/internal/sbi/processor/oam_session_qer.go
++++ b/internal/sbi/processor/oam_session_qer.go
+@@ -8,10 +8,12 @@
+ 	"errors"
+ 	"fmt"
+ 	"io"
++	"math/big"
+ 	"net/http"
+ 	"net/url"
+ 	"os"
+ 	"path/filepath"
++	"regexp"
+ 	"sort"
+ 	"strconv"
+ 	"strings"
+@@ -46,6 +48,8 @@
+ 	Rates  SessionQerRates `json:"mbrKbps"`
+ }
+ type SessionQerView struct {
++	AuthorizedRates *SessionQerRates `json:"authorizedRatesKbps,omitempty"`
++	SessionRuleID   string           `json:"sessionRuleId,omitempty"`
+ 	SessionQerIdentity
+ 	Version    string             `json:"version"`
+ 	Owner      string             `json:"owner_id"`
+@@ -575,6 +579,37 @@
+ 		}
+ 	}
+ 	return rows, nil
++}
++
++// Admission uses the rule selected by the SMF under the existing SM context lock.
++var sessionBitRatePattern = regexp.MustCompile(`^([0-9]+(?:\.[0-9]+)?) (bps|Kbps|Mbps|Gbps|Tbps)$`)
++
++func sessionLimitKbps(value string) (uint64, bool) {
++	fields := sessionBitRatePattern.FindStringSubmatch(value)
++	if fields == nil {
++		return 0, false
++	}
++	rate, ok := new(big.Rat).SetString(fields[1])
++	if !ok {
++		return 0, false
++	}
++	units := map[string]int64{"bps": 1, "Kbps": 1000, "Mbps": 1000000, "Gbps": 1000000000, "Tbps": 1000000000000}
++	rate.Mul(rate, big.NewRat(units[fields[2]], 1000))
++	limit := new(big.Int).Quo(rate.Num(), rate.Denom())
++	return limit.Uint64(), limit.IsUint64()
++}
++
++func effectiveSessionLimit(sm *smf_context.SMContext) *SessionQerRates {
++	rule := sm.SelectedSessionRule()
++	if rule == nil || rule.AuthSessAmbr == nil {
++		return nil
++	}
++	ul, okUL := sessionLimitKbps(rule.AuthSessAmbr.Uplink)
++	dl, okDL := sessionLimitKbps(rule.AuthSessAmbr.Downlink)
++	if !okUL || !okDL {
++		return nil
++	}
++	return &SessionQerRates{UL: ul, DL: dl}
+ }
+ 
+ func nativeUPFSessionViewWithRead(sm *smf_context.SMContext, scope string, origins map[string]string, read func(string) ([]byte, error)) (SessionQerView, error) {
+@@ -693,6 +728,8 @@
+ 	}
+ 	sort.Slice(qers, func(i, j int) bool { return qers[i].ID < qers[j].ID })
+ 	view = SessionQerView{SessionQerIdentity: SessionQerIdentity{Scope: scope, SUPI: sm.Supi, SessionID: sm.PDUSessionID, Epoch: sm.Ref, Ref: sm.Ref, SEID: seid, UPFEpoch: dump.Epoch, SST: sm.SNssai.Sst, SD: sm.SNssai.Sd, DNN: sm.Dnn}, QERs: qers, ObservedAt: float64(stamp.UnixNano()) / 1e9}
++	view.AuthorizedRates = effectiveSessionLimit(sm)
++	view.SessionRuleID = sm.SelectedSessionRuleID
+ 	view.UPFID = upf.UUID()
+ 	view.NodeIP = ip
+ 	view.SMFBoot = smf_context.IntentBootEpoch
+@@ -806,6 +843,10 @@
+ 			}
+ 	}
+ 	engine.Apply = func(sm *smf_context.SMContext, r SessionQerRates) error {
++		cap := effectiveSessionLimit(sm)
++		if cap == nil || r.UL > cap.UL || r.DL > cap.DL {
++			return errors.New("rate exceeds or lacks effective session authorization")
++		}
+ 		result := actuateSMContextQERLocked(sm, "", 0, "", r.UL, r.DL)
+ 		if result.Status != "applied" {
+ 			return errors.New("PFCP QER write unresolved")
