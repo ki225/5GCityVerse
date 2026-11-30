@@ -2,14 +2,15 @@
 # Stop and remove a deployment created by setup.sh (README "Stop and remove the deployment"):
 # check active round -> stop launcher -> decommission plan -> apply -> verify cleanup.
 #
-#   sudo ./scripts/destroy.sh --state-dir /var/lib/cityverse-20ue-XXXXXXXX [--yes]
+#   ./scripts/destroy.sh [--yes] [--state-dir /var/lib/cityverse-20ue-XXXXXXXX]
+# Without --state-dir it removes the newest deployment state under /var/lib.
 #
 # By default it refuses while a scenario round is active: end it in the UI first so its
 # traffic and application release is verified. --allow-active-round skips that check
 # (decommission then removes the round's workloads together with the namespace).
 set -euo pipefail
 umask 077
-usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
+usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
 
 STATE='' PY='' KUBECONFIG_PATH=/etc/kubernetes/admin.conf ASSUME_YES=0 ALLOW_ACTIVE=0 BACKEND_PORT=8000 FRONTEND_PORT=5173
 while [[ $# -gt 0 ]]; do
@@ -25,7 +26,13 @@ while [[ $# -gt 0 ]]; do
 done
 die() { printf '\n[destroy] FAILED: %s\n' "$*" >&2; exit 1; }
 log() { echo "$(date '+%F %T') $*"; }
-[[ $EUID -eq 0 ]] || die "run with sudo"
+if [[ $EUID -ne 0 ]]; then exec sudo -- "$0" "$@"; fi
+if [[ -z $STATE ]]; then
+  STATE=$(ls -dt /var/lib/cityverse-20ue-*/ 2>/dev/null | head -n1 || true)
+  STATE=${STATE%/}
+  [[ -n $STATE ]] || die "no deployment state found under /var/lib; pass --state-dir"
+  log "using newest state directory $STATE"
+fi
 [[ -d $STATE && -f $STATE/namespace.json ]] || die "--state-dir must be the deployment's private state directory"
 OWNER=${SUDO_USER:-}
 OWNER_HOME=$(getent passwd "${OWNER:-root}" | cut -d: -f6)

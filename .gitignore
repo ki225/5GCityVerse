@@ -70,3 +70,4 @@ tmp/
 .kube/
 .pytest_cache/
 .ruff_cache/
+local.mk

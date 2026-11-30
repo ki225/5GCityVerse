@@ -3,9 +3,10 @@
 # images -> city/render -> commission -> launcher -> bootstrap + subscribers -> ready.
 #
 # Run as root from the repository root (one sudo prompt for the whole run):
-#   sudo ./scripts/setup.sh [--onprem] \
-#     --gnb-artifact-dir DIR --traffic-manager-archive FILE \
-#     --webconsole-credentials FILE [--smf-archive FILE] [--yes]
+#   make && ./scripts/setup.sh [--yes]
+# Images default to ~/cityverse-images (written by `make`). Override with
+#   [--gnb-artifact-dir DIR] [--traffic-manager-archive FILE]
+#   [--webconsole-credentials FILE] [--smf-archive FILE]
 #
 # Standalone operations: ./scripts/setup.sh [--onprem] --check|--start [options]
 # Use --yes for unattended commissioning. The server brings up core and RAN,
@@ -13,7 +14,7 @@
 set -euo pipefail
 umask 077
 
-usage() { sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
+usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 if [[ ${1:-} == --onprem ]]; then shift; fi
@@ -27,7 +28,13 @@ case ${1:-} in
     ;;
 esac
 
-NODE_BIN='' GNB_DIR='' TM_ARCHIVE='' WEB_CREDS='' SMF_ARCHIVE='' ASSUME_YES=0
+# Re-run through sudo so the user only types ./scripts/setup.sh
+if [[ $EUID -ne 0 ]]; then exec sudo -- "$0" "$@"; fi
+_home=$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)
+IMG_DIR=${CITYVERSE_IMAGES_DIR:-$_home/cityverse-images}
+NODE_BIN='' GNB_DIR=$IMG_DIR/ue TM_ARCHIVE=$IMG_DIR/traffic-manager.oci.tar
+WEB_CREDS=${CITYVERSE_ONPREM_WEBCONSOLE_CREDENTIALS_FILE:-$IMG_DIR/webconsole-login.json}
+SMF_ARCHIVE=$IMG_DIR/managed-smf.tar ASSUME_YES=0
 KUBECONFIG_PATH=/etc/kubernetes/admin.conf PY='' TIMEOUT_MIN=240 INTERVAL=1
 FRONTEND_PORT=5173 BACKEND_PORT=8000
 while [[ $# -gt 0 ]]; do
