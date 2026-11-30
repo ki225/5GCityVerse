@@ -129,6 +129,8 @@ class ScenarioController:
         round_id = required_id(body.pop('roundId', None), 'roundId')
         if body:
             raise ApplicationError(422, 'scenario.retry_body_forbidden', 'Retry takes only roundId')
+        # A manual AI run is only offered in EDITING of a live round, and it takes the lock itself.
+        await self.context.system_state.ensure_editing(need_round=True)
         result = await self.service.retry_iterations(round_id)
         return JSONResponse(result, status_code=202, headers={'Cache-Control': 'no-store'})
 
@@ -137,6 +139,10 @@ from backend.onprem.intents.application.execution import invoke
 
 
 class CityDemandController(IntentController):
+    # Writes that must wait for the system to be in EDITING (design B.8). start with retryProbe is a read-back
+    # of the running round, not an edit, so it stays open.
+    GUARDED = {'update', 'freeze', 'start'}
+
     async def _call(self, request, method, *, body=False, status=200):
         async def action():
             payload = await command_body(request, max_bytes=1024 * 1024,
@@ -146,6 +152,8 @@ class CityDemandController(IntentController):
                     for name in identifiers]
             if body:
                 args.append(payload)
+            if method in self.GUARDED and not (method == 'start' and 'retryProbe' in payload):
+                await self.context.system_state.ensure_editing()
             return await invoke(getattr(self.context.city_demand_workspace, method), *args)
         return await self.dispatch(request, action, status=status)
 
@@ -166,3 +174,20 @@ class CityDemandController(IntentController):
 
     async def start(self, request):
         return await self._call(request, 'start', body=True, status=202)
+
+    async def submit(self, request):
+        return await self._call(request, 'submit', body=True, status=202)
+
+    async def draft_from_round(self, request):
+        async def action():
+            payload = await command_body(request)
+            city_id = required_id(payload.pop('cityId', None), 'cityId')
+            round_id = required_id(payload.pop('roundId', None), 'roundId')
+            return await self.context.city_demand_workspace.draft_from_round(city_id, round_id, payload)
+        return await self.dispatch(request, action, status=201)
+
+    async def draft_diff(self, request):
+        async def action():
+            return await invoke(self.context.city_demand_workspace.draft_diff, query_id(request, 'cityId'),
+                                query_id(request, 'runId'), query_id(request, 'baseRoundId'))
+        return await self.dispatch(request, action)

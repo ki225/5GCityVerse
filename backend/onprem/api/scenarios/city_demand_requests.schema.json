@@ -46,6 +46,7 @@
           "type": "object", "additionalProperties": false, "required": ["x", "y"],
           "properties": {"x": {"type": "number"}, "y": {"type": "number"}}
         },
+        "servingGnbId": {"$ref": "#/$defs/Reference"},
         "qualityLevel": {"enum": ["基本", "高品質"], "default": "基本"},
         "continuityRequirement": {"enum": ["嚴格連線保持", "僅觀測連線狀態"], "default": "嚴格連線保持"}
       }

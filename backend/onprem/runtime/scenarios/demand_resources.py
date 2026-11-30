@@ -27,7 +27,13 @@ class DemandResources:
         self.commission = context.bootstrap_commission
         self.topology = serving_topology(context)
         self.cells = deployed_gnb_cells(self.topology)
+        self.explicit_gnb = getattr(participant, 'serving_gnb_id', None)
         self.target = selected_gnb(self.commission.city.definition.bootstrap, self.cells, participant.position)
+        if self.explicit_gnb:
+            # An operator-chosen gNB replaces the access-mode rule; it must still be a deployed cell.
+            self.target = next((c for c in self.cells if c['id'] == self.explicit_gnb), None)
+            if self.target is None:
+                raise ValueError(f'Serving gNB {self.explicit_gnb} is not deployed')
 
     def pod(self):
         r = self.row
@@ -39,7 +45,6 @@ class DemandResources:
     async def placement(self):
         ue = self.demand.ue_id
         resident = self.context.city_bootstrap.residents.get(ue, {})
-        policy = self.commission.city.definition.bootstrap
         cell = self.target
         if self.demand.service_id not in cell['serviceIds']:
             raise RuntimeError(f"Target gNB {cell['id']} does not support {self.demand.service_id}")
@@ -58,8 +63,8 @@ class DemandResources:
             uid = resident['reattachFromUid']
             if pod and self.serving_gnb(pod) != cell['id']:
                 uid = pod['metadata']['uid']
-        if policy.access_mode == 'fixed-logical-association' and actual != cell['id']:
-            raise RuntimeError(f"{ue} is not registered on its fixed gNB {cell['id']}")
+        # A UE left on another gNB (e.g. an earlier operator choice) is not an error in either
+        # access mode: expectedGnbId != actualGnbId makes the startup reattach it to `cell`.
         city = self.topology['city']
         links = [link for link in city['n3Links'] if link['direction'] == 'uplink'
                  and link['sourceId'] == cell['workload']]

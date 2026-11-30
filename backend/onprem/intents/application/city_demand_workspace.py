@@ -40,6 +40,7 @@ class CityDemandWorkspace:
         self.repository, self.authority = repository, authority
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.scenario_commands = scenario_commands
+        self.system_state = None  # set by the composition root; guards submit and draft copies
 
     def _now(self):
         now = self.clock()
@@ -110,6 +111,43 @@ class CityDemandWorkspace:
                 pass
         return access
 
+    def _serving_catalog(self):
+        """Deployed gNBs an operator may choose for a UE, with the services each one serves."""
+        cells = self._serving_cells()
+        return {} if cells is None else {"servingGnbs": [
+            {"id": c["id"], "serviceIds": sorted(c.get("serviceIds", ()))} for c in cells.values()]}
+
+    def _serving_cells(self):
+        commission = getattr(self.authority, "commission", None)
+        if commission is None:
+            return None
+        try:
+            return {c["id"]: c for c in deployed_gnb_cells(commission.compiled)}
+        except (ValueError, KeyError):
+            return {}
+
+    def _check_serving_gnbs(self, demands):
+        """An operator-chosen gNB must be deployed and serve every service the same UE asks for."""
+        wanted = {}
+        for d in demands:
+            if "servingGnbId" in d:
+                wanted.setdefault(d["ueId"], (d["servingGnbId"], set()))
+        if not wanted:
+            return
+        cells = self._serving_cells()
+        if cells is None:
+            raise ApplicationError(422, "draft.serving_gnb_unavailable", "City deployment is unavailable for gNB selection")
+        for d in demands:
+            if d["ueId"] in wanted:
+                wanted[d["ueId"]][1].add(d["serviceId"])
+        for ue_id, (gnb, services) in wanted.items():
+            cell = cells.get(gnb)
+            if cell is None:
+                raise ApplicationError(422, "draft.serving_gnb_not_deployed", f"gNB {gnb} is not deployed")
+            if not services <= set(cell.get("serviceIds", ())):
+                raise ApplicationError(422, "draft.serving_gnb_service_unsupported",
+                                       f"gNB {gnb} does not serve every service requested by {ue_id}")
+
     def catalog(self, city_id):
         source = self.authority.read(city_id)
         return {"schemaVersion": "cityverse.demand-catalog/v1", "positionedDemands": True,
@@ -118,7 +156,7 @@ class CityDemandWorkspace:
                 "cityDefinition": deepcopy(source["cityDefinition"]), "catalog": deepcopy(source["catalog"]),
                 "qualityLevels": ["基本", "高品質"], "defaultQualityLevel": "基本",
                 "continuityRequirements": supported_continuity_requirements(source.get('continuityProfile')),
-                "limits": self.limits(), **self._access(),
+                "limits": self.limits(), **self._access(), **self._serving_catalog(),
                 "actionAvailability": {"create": True, "execute": self.authority.commission is not None and bool(self.authority.resources)},
                 "reasonCodes": [] if self.authority.resources else ["execution_pipeline_not_commissioned"]}
 
@@ -130,6 +168,7 @@ class CityDemandWorkspace:
         if request["cityDefinitionRef"]["cityId"] != city_id:
             raise ApplicationError(409, "draft.city_version_conflict", "City path and reference differ")
         demands = parse_service_demands(payload["serviceDemands"])
+        self._check_serving_gnbs(demands)
         source = self.authority.read(city_id)
         if source["cityDefinitionRef"] != request["cityDefinitionRef"]:
             raise ApplicationError(409, "draft.city_version_conflict", "Exact city definition is no longer current")
@@ -149,6 +188,7 @@ class CityDemandWorkspace:
         demands = parse_service_demands(payload["serviceDemands"])
         source = self.repository.source(city_id, run_id, revision)
         self._current_city(city_id, source["cityDefinitionRef"])
+        self._check_serving_gnbs(demands)
         def validate(changed):
             resolve_city_intent(_request(changed), source=changed)
         return self.repository.update(city_id, run_id, revision, demands, self._now(), validate)
@@ -169,6 +209,7 @@ class CityDemandWorkspace:
 
     def _startup_inputs(self, source):
         resolved = resolve_city_intent(_request(source), source=source)
+        self._check_serving_gnbs(resolved["serviceDemands"])
         if resolved["resolutionStatus"] != "ready":
             raise ApplicationError(422, "draft.definition_incomplete", "Required system quality, continuity or operation definitions are incomplete")
         if self.ai_managed_enabled():
@@ -189,6 +230,74 @@ class CityDemandWorkspace:
             raise ApplicationError(409, "draft.city_version_conflict", "Demand belongs to another city revision")
         self._current_city(city_id, request["cityDefinitionRef"])
         return source
+
+    async def submit(self, city_id, run_id, payload):
+        """Submit the whole scenario: check the system state, freeze, then start (round replacement)."""
+        _body(payload, {"schemaVersion", "expectedRevision", "expectedStateRevision", "mode"})
+        expected_state = payload["expectedStateRevision"]
+        if type(expected_state) is not int or isinstance(expected_state, bool):
+            raise ContractError("Exact integer expectedStateRevision required")
+        if payload["mode"] != "replace":
+            raise ApplicationError(422, "system.mode_unsupported", "Only whole-round replacement is supported")
+        revision = _revision(payload["expectedRevision"])
+        guard = self.system_state
+        async with guard.submit_lock:
+            state = await guard.ensure_editing(expected_revision=expected_state)
+            # Freezing resolves and validates everything with no native effect: a refusal leaves EDITING intact.
+            await asyncio.to_thread(self.freeze, city_id, run_id, {"schemaVersion": SCHEMA, "expectedRevision": revision})
+            round_id = state["scenario"]["roundId"] if state["scenario"]["roundSeq"] >= 1 else None
+            if round_id:
+                await guard.close_window(round_id)
+            try:
+                return await self.start(city_id, run_id, {"schemaVersion": SCHEMA, "expectedRevision": revision})
+            except BaseException:
+                if round_id:
+                    await guard.reopen_window(round_id)
+                raise
+
+    async def draft_from_round(self, city_id, round_id, payload):
+        """Copy a frozen draft into a new editable draft (a frozen draft never reopens).
+
+        `round_id` names any frozen draft of the city: the round that ran, or a submission whose
+        start failed after the freeze, so the operator's settings survive a failed start.
+        """
+        if payload:
+            raise ContractError("draft-from-round takes only cityId and roundId")
+        await self.system_state.ensure_editing()
+        source = await asyncio.to_thread(self.repository.source, city_id, round_id, require_frozen=True)
+        return await asyncio.to_thread(self.create, city_id, {
+            "schemaVersion": SCHEMA, "requestId": "copy-" + hashlib.sha256(
+                (round_id + ":" + str(source["scenarioDemandRef"]["revision"]) + ":" + self._now()).encode()).hexdigest()[:32],
+            "cityDefinitionRef": source["cityDefinitionRef"], "serviceDemands": deepcopy(source["serviceDemands"])})
+
+    def _target_gnb(self):
+        """Function(demand) -> the gNB the draft would use, from servingGnbId or the access mode; None if unknowable."""
+        access = self._access()
+        cells = self._serving_cells() or {}
+
+        def target(demand):
+            if demand.get("servingGnbId"):
+                return demand["servingGnbId"]
+            if access.get("accessMode") == "fixed-logical-association":
+                return access.get("fixedGnbId")
+            if access.get("accessMode") == "nearest-deployed-gnb" and demand.get("position") and cells:
+                from backend.onprem.domain.city.definitions import Position
+                bootstrap = self.authority.commission.city.definition.bootstrap
+                where = Position(demand["position"]["x"], demand["position"]["y"])
+                return selected_gnb(bootstrap, list(cells.values()), where)["id"]
+            return None
+        return target
+
+    def draft_diff(self, city_id, run_id, base_round_id):
+        """Compare an editable draft with a round: what changed and which UEs must be re-attached."""
+        from backend.onprem.domain.scenarios.draft_diff import draft_diff
+        draft = self.repository.source(city_id, run_id)
+        base = self.repository.source(city_id, base_round_id)
+        coordinator = getattr(self.scenario_commands.context, "round_coordinator", None)
+        snapshot = coordinator.direct.store.current(base_round_id) if coordinator else None
+        rows = (snapshot or {}).get("startupReceipt", {}).get("demands", [])
+        result = draft_diff(draft["serviceDemands"], base["serviceDemands"], rows, self._target_gnb())
+        return dict(result, runId=run_id, baseRoundId=base_round_id, baseKnown=snapshot is not None)
 
     async def start(self, city_id, run_id, payload):
         fields = {"schemaVersion", "expectedRevision"}

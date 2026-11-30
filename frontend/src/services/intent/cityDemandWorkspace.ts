@@ -5,12 +5,15 @@ import { apiBaseUrl } from '../runtimeConfig'
 import { validateCityDemandRequest, type CityDemandRequest } from './cityDemand'
 import {parseScenarioSubmission,parseScenarioReadiness,type ScenarioSubmission} from '../../onprem/services/scenarioFlow'
 import {parseDiscussion,type DiscussionView} from './discussion'
+import {latestStateRevision} from '../systemState'
 import type {DemandLimits} from '../../domain/scenarioLimits'
 
 export type QualityLevel = '基本' | '高品質'
 export type ContinuityRequirement = '嚴格連線保持' | '僅觀測連線狀態'
 export interface ServiceDemand {
   position?: {x:number; y:number}
+  /** Operator-chosen serving gNB; absent means the access mode decides. Chosen only while editing a draft. */
+  servingGnbId?: string
   demandId: string; ueId: string; serviceId: string
   traffic: { profileId: string; loadParameters: { targetSendRateBps?: number } }
   qualityLevel: QualityLevel; continuityRequirement: ContinuityRequirement
@@ -20,6 +23,8 @@ export interface DemandCatalog {
   positionedDemands?: boolean
   accessMode?: 'fixed-logical-association' | 'nearest-deployed-gnb'
   fixedGnbId?: string
+  /** Deployed gNBs an operator may pick for a UE, with the services each serves. */
+  servingGnbs?: Array<{id: string; serviceIds: string[]}>
   bounds?: MetreBounds
   schemaVersion: 'cityverse.demand-catalog/v1'
   cityDefinitionRef: CityDemandRequest['cityDefinitionRef']
@@ -100,6 +105,8 @@ export function parseDemandCatalog(value: unknown, expected: CityDemandRequest['
   if(value.positionedDemands!==undefined && typeof value.positionedDemands!=='boolean') invalid()
   if(value.accessMode!==undefined && value.accessMode!=='fixed-logical-association' && value.accessMode!=='nearest-deployed-gnb') invalid()
   if(value.fixedGnbId!==undefined && (value.accessMode!=='fixed-logical-association' || !string(value.fixedGnbId))) invalid()
+  if(value.servingGnbs!==undefined && (!Array.isArray(value.servingGnbs) || value.servingGnbs.length>256
+    || !value.servingGnbs.every((g:any)=>object(g) && string(g.id) && strings(g.serviceIds)))) invalid()
   const coordinates=city.coordinates
   const bounds=coordinates?.bounds
   if(coordinates!==undefined && (coordinates?.system!=='local-cartesian' || coordinates.unit!=='m' || !bounds
@@ -130,6 +137,7 @@ export function parseDemandCatalog(value: unknown, expected: CityDemandRequest['
     ...(bounds?{bounds:{...bounds}}:{}),
     ...(value.positionedDemands===undefined?{}:{positionedDemands:value.positionedDemands}),
     ...(value.accessMode===undefined?{}:{accessMode:value.accessMode}),...(value.fixedGnbId===undefined?{}:{fixedGnbId:value.fixedGnbId}),
+    ...(value.servingGnbs===undefined?{}:{servingGnbs:value.servingGnbs.map((g:any)=>({id:g.id,serviceIds:[...g.serviceIds]}))}),
     catalog:{version:catalog.version,digest:catalog.digest,services},
     actionAvailability:{create:value.actionAvailability.create,execute:false},
     continuityRequirements:[...value.continuityRequirements],...(limits?{limits}:{}),reasonCodes:[...value.reasonCodes]}
@@ -151,9 +159,10 @@ export function validateDemandPositions(rows: ServiceDemand[], bounds?: MetreBou
 }
 export function requestDemands(demands:ServiceDemand[], catalog:DemandCatalog) {
   // Project both sides of the dirty check into wire order, independent of JSON key order on readback.
-  return demands.map(({demandId,ueId,serviceId,qualityLevel,continuityRequirement,traffic,position})=>({
+  return demands.map(({demandId,ueId,serviceId,qualityLevel,continuityRequirement,traffic,position,servingGnbId})=>({
     demandId,ueId,serviceId,qualityLevel,continuityRequirement,
     traffic:{profileId:traffic.profileId,loadParameters:{...traffic.loadParameters}},
+    ...(servingGnbId ? {servingGnbId} : {}),
     ...(catalog.positionedDemands===true && position ? {position:{x:position.x,y:position.y}} : {})
   }))
 }
@@ -162,7 +171,8 @@ export function validateServiceDemands(value: unknown, catalog: DemandCatalog): 
   validateDemandPositions(value,catalog.bounds)
   const ids=new Set<string>()
   for(const d of value) {
-    if (!keys(d,['position','demandId','ueId','serviceId','traffic','qualityLevel','continuityRequirement']) || !string(d.demandId)
+    if (!keys(d,['position','servingGnbId','demandId','ueId','serviceId','traffic','qualityLevel','continuityRequirement']) || !string(d.demandId)
+      || (d.servingGnbId!==undefined && !string(d.servingGnbId))
       || ids.has(d.demandId) || !string(d.ueId) || !string(d.serviceId)
       || !['基本','高品質'].includes(d.qualityLevel)
       || !(catalog.continuityRequirements??['嚴格連線保持']).includes(d.continuityRequirement)
@@ -191,11 +201,11 @@ export function parseDemandDraft(value: unknown, catalog: DemandCatalog, expecte
   if(!Array.isArray(value.serviceDemands) || value.serviceDemands.length>1024)invalid('invalid_service_demands')
   const rows=value.serviceDemands.map(row=>{
     if(!object(row) || !object(row.traffic) || !object(row.traffic.loadParameters))invalid('invalid_service_demands')
-    const {demandId,ueId,serviceId,qualityLevel,continuityRequirement,position}=row
+    const {demandId,ueId,serviceId,qualityLevel,continuityRequirement,position,servingGnbId}=row
     const {profileId,loadParameters:{targetSendRateBps}}=row.traffic
     return {demandId,ueId,serviceId,qualityLevel,continuityRequirement,
       traffic:{profileId,loadParameters:targetSendRateBps===undefined?{}:{targetSendRateBps}},
-      ...(position===undefined?{}:{position})}
+      ...(position===undefined?{}:{position}),...(servingGnbId===undefined?{}:{servingGnbId})}
   })
   validateServiceDemands(rows,catalog)
   return {schemaVersion:value.schemaVersion,scenarioRunId:value.scenarioRunId,revision:value.revision,
@@ -297,6 +307,8 @@ const publicErrorCodes=new Set([
   'draft.startup_definition_invalid','draft.startup_application_unsupported',
   'draft.startup_application_sources_not_configured','draft.startup_application_configuration_invalid','draft.startup_application_binding_missing',
   'draft.startup_application_controller_not_configured','draft.startup_application_controller_conflict',
+  'system.locked_by_ai','system.not_editing','system.state_changed','system.mode_unsupported',
+  'draft.serving_gnb_conflict','draft.serving_gnb_not_deployed','draft.serving_gnb_service_unsupported','draft.serving_gnb_unavailable',
   'draft.invalid_probe_reference','draft.probe_retry_unavailable','draft.startup_recovery_conflict',
   'draft.source_manifest_unavailable','draft.startup_source_conflict','draft.startup_identity_conflict','scenario.runtime_unavailable',
 ])
@@ -357,11 +369,18 @@ export const freezeDemandDraft=async(catalog:DemandCatalog,draft:DemandDraft,sig
     return observed
   }
 }
+/** Which endpoint and body start a frozen draft. A fresh submission replaces the whole round and carries the state revision the operator saw. */
+export function startRequest(base:Record<string,unknown>,options:{retryCancelledQueueId?:string;retryProbe?:string;stateRevision?:number}) {
+  const {retryCancelledQueueId,retryProbe,stateRevision}=options
+  if(retryCancelledQueueId||retryProbe||stateRevision===undefined)
+    return {path:api.start,body:{...base,...(retryCancelledQueueId?{retryCancelledQueueId}:{}),...(retryProbe?{retryProbe}:{})}}
+  return {path:api.submitScenario,body:{...base,expectedStateRevision:stateRevision,mode:'replace'}}
+}
 export const startDemandDraft=async(catalog:DemandCatalog,draft:DemandDraft,signal?:AbortSignal,retryCancelledQueueId?:string,retryProbe?:string)=>{
   if(draft.status!=='frozen')invalid('frozen_demands_required')
-  const result=parseDemandDraft(await workspaceRequest(api.start,{method:'POST',signal,
-    body:JSON.stringify({cityId:catalog.cityDefinitionRef.cityId,runId:draft.scenarioRunId,schemaVersion:'cityverse.scenario-demands/v1',expectedRevision:draft.revision,
-      ...(retryCancelledQueueId?{retryCancelledQueueId}:{}),...(retryProbe?{retryProbe}:{})})},null),catalog,draft.scenarioRunId)
+  const base={cityId:catalog.cityDefinitionRef.cityId,runId:draft.scenarioRunId,schemaVersion:'cityverse.scenario-demands/v1',expectedRevision:draft.revision}
+  const request=startRequest(base,{retryCancelledQueueId,retryProbe,stateRevision:latestStateRevision()})
+  const result=parseDemandDraft(await workspaceRequest(request.path,{method:'POST',signal,body:JSON.stringify(request.body)},null),catalog,draft.scenarioRunId)
   if(result.status!=='frozen'||result.revision!==draft.revision||!result.nativeExecution.submission)invalid()
   return result
 }
@@ -378,3 +397,28 @@ export const submitStructuredCityDemand=async(payload:CityDemandRequest,key:stri
 }
 export const readCityAdmission=async(intentId:string,operationId:string,signal?:AbortSignal)=>
   parseCityAdmission(await workspaceRequest(withQuery(api.operation,{operationId}),{signal}),{intentId,operationId})
+
+/** Copy a frozen draft (a round that ran, or a failed start) into a new editable draft. Only while the system is EDITING. */
+export const draftFromRound=async(catalog:DemandCatalog,roundId:string,signal?:AbortSignal)=>
+  parseDemandDraft(await workspaceRequest(api.draftFromRound,{method:'POST',signal,
+    body:JSON.stringify({cityId:catalog.cityDefinitionRef.cityId,roundId})}),catalog)
+export type DiffKind='added'|'removed'|'modified'|'unchanged'|'reattach'|'baseline_unknown'
+export interface DraftDiffItem {kind:DiffKind;demandId?:string;ueId:string;fields?:string[];baseGnbId?:string;targetGnbId?:string|null;interrupts?:boolean}
+export interface DraftDiff {runId:string;baseRoundId:string;baseKnown:boolean;restartsAllUes:true;items:DraftDiffItem[];counts:Record<string,number>}
+const diffKinds=['added','removed','modified','unchanged','reattach','baseline_unknown']
+export function parseDraftDiff(value:unknown):DraftDiff {
+  if(!object(value)||value.schemaVersion!=='cityverse.draft-diff/v1'||value.mode!=='replace'||!Array.isArray(value.items)||value.items.length>4096
+    ||!string(value.runId)||!string(value.baseRoundId)) invalid()
+  const items=value.items.map((row:any)=>{
+    if(!object(row)||!diffKinds.includes(row.kind)||!string(row.ueId)||(row.demandId!==undefined&&!string(row.demandId))
+      ||(row.fields!==undefined&&!strings(row.fields))||(row.baseGnbId!==undefined&&!string(row.baseGnbId))
+      ||(row.targetGnbId!==undefined&&row.targetGnbId!==null&&!string(row.targetGnbId))) invalid()
+    return {kind:row.kind as DiffKind,ueId:row.ueId,...(row.demandId?{demandId:row.demandId}:{}),...(row.fields?{fields:[...row.fields]}:{}),
+      ...(row.baseGnbId?{baseGnbId:row.baseGnbId}:{}),...(row.targetGnbId===undefined?{}:{targetGnbId:row.targetGnbId}),
+      ...(row.interrupts===true?{interrupts:true as const}:{})}
+  })
+  return {runId:value.runId,baseRoundId:value.baseRoundId,baseKnown:value.baseKnown===true,restartsAllUes:true,items,
+    counts:object(value.counts)?{...value.counts}:{}}
+}
+export const readDraftDiff=async(catalog:DemandCatalog,runId:string,baseRoundId:string,signal?:AbortSignal)=>
+  parseDraftDiff(await workspaceRequest(withQuery(api.draftDiff,{cityId:catalog.cityDefinitionRef.cityId,runId,baseRoundId}),{signal}))

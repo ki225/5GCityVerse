@@ -29,6 +29,11 @@ function Choices({label,values,selected,onChange,dropdown=false}:{dropdown?:bool
   return <fieldset className="demand-choices"><legend>{label}</legend><div>{values.map(([id,name])=>
     <button type="button" key={id} aria-pressed={selected===id} onClick={()=>onChange(id)}>{name}</button>)}</div></fieldset>
 }
+/** A demand with the chosen gNB set, or without the key when the access mode decides. */
+function withServing(row:ServiceDemand,gnb?:string):ServiceDemand {
+  const {servingGnbId:_,...rest}=row
+  return gnb?{...rest,servingGnbId:gnb}:rest
+}
 export function DemandEditor({catalog,demands,initial,position,editing,editable,servingGnb,onSave,onClose,onRemove}:{
   servingGnb?:string;catalog:DemandCatalog;demands:ServiceDemand[];initial:ServiceDemand;position?:Point;editing:boolean;editable:boolean
   onSave:(row:ServiceDemand)=>void;onClose:()=>void;onRemove:()=>void
@@ -39,6 +44,9 @@ export function DemandEditor({catalog,demands,initial,position,editing,editable,
   const services=servicesFor(catalog,row.ueId)
   const profiles=catalog.catalog.services[row.serviceId].trafficProfiles, profile=profiles[row.traffic.profileId]
   const rate=row.traffic.loadParameters.targetSendRateBps??profile.defaultBps
+  // Only gNBs that serve this UE's service may be chosen; a choice the service no longer fits is dropped on save.
+  const choices=(catalog.servingGnbs??[]).filter(g=>g.serviceIds.includes(row.serviceId))
+  const chosen=row.servingGnbId&&choices.some(g=>g.id===row.servingGnbId)?row.servingGnbId:undefined
   return <section className="demand-editor" role="dialog" aria-labelledby="demand-editor-title" data-testid="demand-editor">
     <header><h3 id="demand-editor-title" ref={header} tabIndex={-1}>{editing?terms.editUe:terms.placeUe}</h3><small>{positionText(position)}</small></header>
     <fieldset className="demand-inputs" disabled={!editable}>
@@ -56,8 +64,13 @@ export function DemandEditor({catalog,demands,initial,position,editing,editable,
       <Choices label={terms.continuity} values={(catalog.continuityRequirements??['嚴格連線保持']).map(c=>[c,continuityLabels[c]])} selected={row.continuityRequirement}
         onChange={c=>setRow({...row,continuityRequirement:c as ServiceDemand['continuityRequirement']})}/>
     </fieldset>
-    <div className="demand-value" data-testid="serving-gnb"><span>{terms.servingGnb}</span><strong>{servingGnb??'—'}</strong></div>
+    {choices.length>0 && editable
+      ? <label className="demand-value" data-testid="serving-gnb-choice"><span>{terms.servingGnb}</span>
+        <select value={chosen??''} onChange={e=>setRow(withServing(row,e.target.value||undefined))}>
+          <option value="">{terms.servingGnbAuto}{servingGnb?' · '+servingGnb:''}</option>
+          {choices.map(g=><option key={g.id} value={g.id}>{g.id}</option>)}</select></label>
+      : <div className="demand-value" data-testid="serving-gnb"><span>{terms.servingGnb}</span><strong>{chosen??servingGnb??'—'}</strong></div>}
     <footer>{editing && <button disabled={!editable} className="remove" onClick={onRemove}>{terms.remove}</button>}
-      <button onClick={onClose}>{terms.cancel}</button><button disabled={!editable} className="confirm" onClick={()=>onSave(row)}>{editing?terms.apply:terms.add}</button></footer>
+      <button onClick={onClose}>{terms.cancel}</button><button disabled={!editable} className="confirm" onClick={()=>onSave(withServing(row,chosen))}>{editing?terms.apply:terms.add}</button></footer>
   </section>
 }

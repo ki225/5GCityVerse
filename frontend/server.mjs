@@ -9,7 +9,7 @@ const pathname = url => url?.split('?', 1)[0]
 const API_PATH = /^\/api\//
 export const capabilityRequest = (method, url) => method === 'GET' && pathname(url) === api.capabilities
 const readinessRequest = (method, url) => method === 'GET' && pathname(url) === api.readiness
-const nativeRoundCommand = (method, url) => method === 'POST' && [api.retryDecision, api.end, api.start].includes(pathname(url))
+const nativeRoundCommand = (method, url) => method === 'POST' && [api.retryDecision, api.end, api.start, api.submitScenario].includes(pathname(url))
 const bootstrapRequest = (method, url) =>
   (method === 'GET' && pathname(url) === api.bootstrapStatus) || (method === 'POST' && pathname(url) === api.startBootstrap)
 /** One production server for local use and deployment; no Vite development runtime. */

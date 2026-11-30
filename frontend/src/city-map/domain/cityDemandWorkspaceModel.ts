@@ -2,7 +2,7 @@ import type {CityDemandRequest} from '../../services/intent/cityDemand'
 import {resolveDemandLimit} from '../../domain/scenarioLimits'
 import {stopCityScenario,cancelScenarioSubmission,parseScenarioSubmission,retryCityDiscussion,reconcileReceiver} from '../../onprem/services/scenarioFlow'
 import {mayCancelQueuedSubmission,cancelledSubmissionMatches} from '../../onprem/services/scenarioStop'
-import {readDemandCatalog,createDemandDraft,readDemandDraft,saveDemandDraft,freezeDemandDraft,startDemandDraft,readDemandReadiness,submitStructuredCityDemand,readCityAdmission,
+import {draftFromRound,readDemandCatalog,createDemandDraft,readDemandDraft,saveDemandDraft,freezeDemandDraft,startDemandDraft,readDemandReadiness,submitStructuredCityDemand,readCityAdmission,
   requestDemands,validateDemandPositions,validateServiceDemands,WorkspaceError,type DemandCatalog,type DemandDraft,type ServiceDemand,type CityAdmission} from '../../services/intent/cityDemandWorkspace'
 
 export interface WorkspaceState {
@@ -12,6 +12,8 @@ export interface WorkspaceState {
   nativeDraft:DemandDraft|null; nativeReadiness:Awaited<ReturnType<typeof readDemandReadiness>>|null; nativeObservedAt:number
   nativeStopRequested:boolean; nativeReadinessPending:boolean
   discussionBlocker:string|null
+  /** Why editing is closed by the system state (AI lock, running round...); null when open. Set by the UI from GET system state. */
+  editLock:string|null
 }
 interface ActionOptions {
   mutation?: boolean
@@ -23,10 +25,11 @@ export interface WorkspacePort {
   catalog:typeof readDemandCatalog; create:typeof createDemandDraft; read:typeof readDemandDraft
   save:typeof saveDemandDraft; freeze:typeof freezeDemandDraft; submit:typeof submitStructuredCityDemand; operation:typeof readCityAdmission
   start:typeof startDemandDraft; readiness:typeof readDemandReadiness
+  draftFromRound?:typeof draftFromRound
   stop:typeof stopCityScenario; cancel:typeof cancelScenarioSubmission; runDiscussion:typeof retryCityDiscussion; reconcileReceiver?:typeof reconcileReceiver
 }
-const production:WorkspacePort={catalog:readDemandCatalog,create:createDemandDraft,read:readDemandDraft,save:saveDemandDraft,freeze:freezeDemandDraft,start:startDemandDraft,readiness:readDemandReadiness,stop:stopCityScenario,cancel:cancelScenarioSubmission,submit:submitStructuredCityDemand,operation:readCityAdmission,runDiscussion:retryCityDiscussion,reconcileReceiver}
-const initial=():WorkspaceState=>({catalog:null,catalogLoadFailed:false,draft:null,demands:[],pending:false,uncertain:false,error:'',admission:null,operationRef:null,nativeDraft:null,nativeReadiness:null,nativeObservedAt:0,nativeStopRequested:false,nativeReadinessPending:false,discussionBlocker:null})
+const production:WorkspacePort={catalog:readDemandCatalog,create:createDemandDraft,read:readDemandDraft,save:saveDemandDraft,freeze:freezeDemandDraft,start:startDemandDraft,readiness:readDemandReadiness,stop:stopCityScenario,cancel:cancelScenarioSubmission,submit:submitStructuredCityDemand,operation:readCityAdmission,runDiscussion:retryCityDiscussion,reconcileReceiver,draftFromRound}
+const initial=():WorkspaceState=>({catalog:null,catalogLoadFailed:false,draft:null,demands:[],pending:false,uncertain:false,error:'',admission:null,operationRef:null,nativeDraft:null,nativeReadiness:null,nativeObservedAt:0,nativeStopRequested:false,nativeReadinessPending:false,discussionBlocker:null,editLock:null})
 function isMissingDraft(error:unknown) {
   return error instanceof WorkspaceError && (error.code==='draft.not_found'||error.code==='draft.revision_not_found')
 }
@@ -164,7 +167,7 @@ export class CityDemandWorkspaceModel {
     if(!draft || !catalog)return true
     return JSON.stringify(requestDemands(demands,catalog))!==JSON.stringify(requestDemands(draft.serviceDemands,catalog))
   }
-  editable=()=>Boolean(this.value.catalog?.actionAvailability.create && !this.value.pending && !this.value.uncertain
+  editable=()=>Boolean(this.value.catalog?.actionAvailability.create && !this.value.pending && !this.value.uncertain && !this.value.editLock
     && (!this.value.draft || (this.value.draft.status==='draft'&&this.value.draft.editable)))
   /** One demand takes one receiver slot; the backend catalog states how many exist. */
   demandLimit=()=>resolveDemandLimit(this.value.catalog?.limits)
@@ -178,6 +181,17 @@ export class CityDemandWorkspaceModel {
       validateDemandPositions(demands,this.value.catalog?.bounds)
     } catch (error) {this.publish({error:error instanceof Error ? error.message : 'draft.position_invalid'});return}
     this.publish({demands:structuredClone(demands),error:''})
+  }
+  setEditLock=(reason:string|null)=>{if(this.value.editLock!==reason)this.publish({editLock:reason})}
+  /** The operator edits a copy of a frozen draft (a round that ran, or a submission whose start failed); the frozen draft stays frozen. */
+  draftFromRound=async(roundId:string)=>{
+    const {catalog,draft}=this.value,copy=this.port.draftFromRound
+    if(!catalog||!copy||this.value.pending||this.value.uncertain||this.value.editLock)return
+    if(draft?.status==='draft'&&draft.scenarioRunId!==roundId)return
+    await this.action(async signal=>{
+      const result=await copy(catalog,roundId,signal)
+      return {draft:result,demands:this.localDemands(result,catalog,[]),admission:null,operationRef:null,launchStage:undefined}
+    },{runId:roundId})
   }
   newScenario=()=>{
     if(this.value.pending||this.value.uncertain)return

@@ -27,6 +27,21 @@ class ScenarioControlReads:
         return (await self.progress(round_id))['readiness']
 
 
+async def reopen_edit_window(context):
+    """A submission that did not start returns the live round to EDITING (nothing else is queued)."""
+    coordinator = context.round_coordinator
+    if coordinator is None:
+        return
+    try:
+        if any(e['status'] in ('queued', 'dispatching') for e in await asyncio.to_thread(context.scenario_schedule.entries)):
+            return
+        current = await asyncio.to_thread(coordinator.direct.store.current)
+        if current and current['stage'] == 'running':
+            await coordinator.open_edit_window(current['roundId'])
+    except Exception:
+        logging.exception('Edit window could not be reopened')
+
+
 class ScenarioCommands:
     def __init__(self, context):
         self.context = context
@@ -80,6 +95,7 @@ class ScenarioCommands:
         store = self.context.round_coordinator.direct.store
         receipt = await asyncio.to_thread(store.cancel_queued, queue_id)
         self.context.scenario_scheduler.wake()
+        await reopen_edit_window(self.context)
         return submission_receipt(receipt)
 
     async def cancel(self, round_id, **options):
@@ -119,6 +135,8 @@ class ScenarioScheduler:
             error = str(exc) or type(exc).__name__
             logging.exception('Workspace startup failed')
         await asyncio.to_thread(self.repository.finish_workspace_start, queue_id, error)
+        if error:
+            await reopen_edit_window(self.context)
 
     async def run(self):
         while not self._stop.is_set():

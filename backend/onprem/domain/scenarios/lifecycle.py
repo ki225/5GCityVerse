@@ -64,7 +64,7 @@ def scenario_lifecycle(snapshot, record, operations=None):
             value['evaluationState'] = 'cancelled' if snapshot.get('executionOutcome') == 'cancelled' else 'failed' if snapshot.get('executionOutcome') == 'failed' else 'completed'
     elif stage == 'cleaning':
         value.update(scenarioState='stopping', resourceState='releasing', canSubmitEvaluation=False, submissionMode='blocked')
-    elif stage in {'preflight', 'allocating', 'registering', 'establishing_pdu', 'verifying_connectivity'}:
+    elif stage in {'queued', 'starting'}:
         value.update(scenarioState='preparing', resourceState='reserved', canSubmitEvaluation=False, submissionMode='blocked')
     else:
         complete = orchestration == 'completed'

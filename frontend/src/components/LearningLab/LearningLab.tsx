@@ -12,7 +12,10 @@ import {CityMonitorProvider} from '../../city-map/context/CityMonitorContext'
 import {CatalogState} from '../../city-map/components/demand/CatalogState'
 import {operationStatus,statusMeta,verdictMeta} from '../../theme/status'
 import {StatusBadge} from '../../theme/StatusBadge'
-import {terms,workspaceMessage} from '../../i18n/terms'
+import {terms,workspaceMessage,systemTerms} from '../../i18n/terms'
+import {useSystemState} from '../../city-map/context/useSystemState'
+import {effectiveAllowed,editLockReason,stepForState} from '../../services/systemState'
+import {SystemStateBanner,DraftDiffView,useDraftDiff} from '../../city-map/components/demand/SystemStatePanel'
 import {useOnpremScenario} from '../../onprem/components/OnpremRuntime/ScenarioContext'
 import {ScenarioFlowProvider,useScenarioFlow} from '../../onprem/components/OnpremRuntime/ScenarioFlowContext'
 import {CityBootstrapBadge,useBootstrapReason} from '../../onprem/components/OnpremRuntime/CityBootstrapGate'
@@ -46,7 +49,29 @@ function LearningWorkspace(){
   const {model,state}=useDemandWorkspace({cityId:lastCatalog.current?.cityId??'',revision:lastCatalog.current?.configRevision??''})
   const flow=useScenarioFlow(),adapter=useOnpremScenario()!,formal=useFormalIntent()!
   const bootstrap=useBootstrapReason()
+  const sys=useSystemState()
+  const allowed=effectiveAllowed(sys), sysState=sys.state?.scenario.state, sysRound=sys.state?.scenario.roundId
+  const roundSeq=sys.state?.scenario.roundSeq??0
+  const lockReason=editLockReason(sys,{unknown:systemTerms.unknown,notEditing:systemTerms.notEditing})
+  // The backend decides whether the operator may edit; the model and the map only read this reason.
+  useEffect(()=>model.setEditLock(lockReason),[model,lockReason])
   const [step,setStep]=useState(formal.submission?3:1)
+  // The three steps open where the system state says the operator is, also after a refresh. The tabs stay clickable.
+  const mappedStep=sysState?stepForState(sysState):undefined
+  useEffect(()=>{if(mappedStep)setStep(mappedStep)},[mappedStep])
+  const editingRound=sys.connectivity==='live'&&sysState==='EDITING'&&roundSeq>=1?sysRound:null
+  const copiedFrom=useRef<string|null>(null)
+  // Settings survive the freeze: once the system is editable again, the next draft starts from the
+  // last frozen draft (the round that ran, or a submission whose start failed), else from the round.
+  const editable=sys.connectivity==='live'&&sysState==='EDITING'
+  const copySource=state.draft?.status==='frozen'?state.draft.scenarioRunId:editingRound
+  useEffect(()=>{
+    if(!editable||!copySource||copiedFrom.current===copySource||!state.catalog||state.pending||state.uncertain)return
+    if(state.draft?.editable)return
+    copiedFrom.current=copySource
+    void model.draftFromRound(copySource)
+  },[editable,copySource,state.catalog,state.draft,state.pending,state.uncertain,model])
+  const diff=useDraftDiff(state.catalog,state.draft?.scenarioRunId,state.draft?.revision,editingRound,Boolean(state.draft&&!model.hasUnsavedChanges()))
   const [selection,setSelection]=useState<DemandSelection>(null)
   useEffect(()=>setSelection(null),[model,step])
   const [host,setHost]=useState<HTMLDivElement|null>(null)
@@ -120,8 +145,10 @@ function LearningWorkspace(){
       <CityNetworkMap planning={step===1} model={model} state={state} selection={selection} onSelectDemand={setSelection} directions={directions} introStart={intro.start} round={state.nativeStopRequested || flow.stopping || connection.progress?.status==='stopped' ? null : round ?? null} progress={fresh?connection.progress:null}/>
       <section className="city-flow-panel flex min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white" aria-label="三階段城市實驗">
         <header className="city-flow-heading"><h2>城市服務實驗</h2><CityBootstrapBadge/></header>
+        <SystemStateBanner snapshot={sys}/>
         <nav ref={stepTabs} className="city-flow-steps" aria-label="實驗步驟">{STEPS.map((label,i)=><button key={label} onAnimationEnd={e=>{if(e.animationName==='celebrate') e.currentTarget.classList.remove('celebrate')}} type="button" onClick={()=>setStep(i+1)} aria-current={step===i+1?'step':undefined}><span className="city-flow-step-number">{i+1}</span>{label}</button>)}</nav>
         <div className="city-flow-content min-h-0 flex-1 space-y-3 overflow-y-auto">
+          {step===1 && editingRound && <DraftDiffView diff={diff}/>}
           {step===1 && (catalog ? <CityDemandWorkspaceView onSelectDemand={setSelection} model={model} state={state} onStarted={()=>setStep(2)}/>:
             <CatalogState failed={Boolean(city.catalogError)} refresh={city.refreshCatalog}/>)}
           {step===2 && <>
@@ -129,7 +156,7 @@ function LearningWorkspace(){
               resumeApplication={model.hasPendingApplication()?()=>void model.resumePendingStartup():undefined}
               readReceiver={model.hasRetainedReceiver()?()=>void model.readRetainedReceiver():undefined}
               recoverWorkload={model.hasRetainedWorkload()?()=>void model.readRetainedReceiver(true):undefined}
-              retryProbe={id=>void model.resumePendingStartup(id)} runDiscussion={model.runDiscussion} canRunDiscussion={model.canRunDiscussion()}/>
+              retryProbe={id=>void model.resumePendingStartup(id)} runDiscussion={model.runDiscussion} canRunDiscussion={model.canRunDiscussion()&&allowed.retryAi}/>
               {!['completed','cancelled','blocked','interrupted'].includes(sub.status) && <ScenarioLaunchProgress connection={connection}/>}</> : <ScenarioLaunchProgress/>}
             {!sub&&!flow.reference&&!flow.queued&&!flow.pending && <p>{terms.noScenario}</p>}
             <FormalIntentProgress submission={native&&!intent?null:formal.submission} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} error={formal.error}/>
@@ -147,7 +174,7 @@ function LearningWorkspace(){
             <ExecutionTimeline activity={scope ? entries.filter(e=>e.scope===scope && e.source!==terms.failed) : []} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} disconnected={Boolean(formal.error)}/>
             <IntentWorkspace/>
             <QosTimeline adapter={scoped}/>
-            {state.draft?.status==='frozen' && <button disabled={state.pending||state.uncertain} onClick={()=>{model.newScenario();setStep(1)}}>{terms.nextDemand}</button>}
+            {state.draft?.status==='frozen' && <button disabled={state.pending||state.uncertain} onClick={()=>{void model.draftFromRound(state.draft!.scenarioRunId);setStep(1)}}>{terms.nextDemand}</button>}
           </>}
         </div>
         <EventLogDrawer entries={entries} setHost={setHost}>

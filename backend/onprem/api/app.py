@@ -9,9 +9,10 @@ async def live(_request):
 
 
 def routes(*, network, topology, observations, city_infra, city_observability, population,
-           bootstrap, drafts, scenarios, intents):
+           bootstrap, drafts, scenarios, intents, system):
     return [
         Route('/api/system/live', live, methods=['GET']),
+        Route('/api/system/state', system.state, methods=['GET']),
         Route('/api/system/health', network.health, methods=['GET']),
         WebSocketRoute('/api/system/stream', network.websocket_endpoint),
         Route('/api/network/metrics', network.metrics, methods=['GET']),
@@ -30,6 +31,9 @@ def routes(*, network, topology, observations, city_infra, city_observability, p
         Route('/api/scenarios/update-draft', drafts.update, methods=['POST']),
         Route('/api/scenarios/freeze', drafts.freeze, methods=['POST']),
         Route('/api/scenarios/start', drafts.start, methods=['POST']),
+        Route('/api/scenarios/submit', drafts.submit, methods=['POST']),
+        Route('/api/scenarios/draft-from-round', drafts.draft_from_round, methods=['POST']),
+        Route('/api/scenarios/draft-diff', drafts.draft_diff, methods=['GET']),
         Route('/api/scenarios/current', scenarios.current, methods=['GET']),
         Route('/api/scenarios/queue', scenarios.queue, methods=['GET']),
         Route('/api/scenarios/cancel-queued', scenarios.cancel_queued, methods=['POST']),
@@ -102,10 +106,12 @@ def create_app(*, settings=None, context=None):
     intents = IntentController(context)
     from backend.onprem.api.scenarios.controllers import CityDemandController
     city_demands = CityDemandController(context)
+    from backend.onprem.api.system.state import SystemStateController
+    system = SystemStateController(context)
     app = Starlette(debug=False, lifespan=context.application_lifespan, routes=routes(
         network=network, topology=topology, observations=observations, city_infra=city_infra,
         city_observability=city_observability, population=population, bootstrap=ues, drafts=city_demands,
-        scenarios=scenarios, intents=intents),
+        scenarios=scenarios, intents=intents, system=system),
         exception_handlers={**domain_error_handlers(),
             AttachmentDefinitionError: attachment_definition_error_handler,
             ApplicationError: application_error_handler})

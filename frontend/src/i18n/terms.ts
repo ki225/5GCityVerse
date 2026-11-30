@@ -12,7 +12,7 @@ export const terms = {
   mapTitle: '城市網路地圖', mapSettings: '地圖設定', mapLayers: '地圖圖層', legend: '地圖圖例',
   links: '連線', status: '狀態', labels: '標籤', gnb: 'gNB', facility: '機房', connected: '已連線',
   unbound: '觀測未綁定目前城市，站點狀態未知', zoomIn: '放大地圖', zoomOut: '縮小地圖', resetView: '重設地圖視角',
-  info:'進度',success:'完成',warning:'注意',error:'錯誤', expected:'預期', servingGnb:'服務 gNB', locked:'需求已鎖定',saved:'需求已保存',timeline:'事件時間線',noActivity:'尚無執行事件',
+  info:'進度',success:'完成',warning:'注意',error:'錯誤', expected:'預期', servingGnb:'服務 gNB', servingGnbAuto:'自動(依接入模式)', locked:'需求已鎖定',saved:'需求已保存',timeline:'事件時間線',noActivity:'尚無執行事件',
   readOperation:'重查原操作', raw:'原始回報', follow:'跟隨最新', copy:'複製紀錄', copied:'已複製', stopLog:'資源釋放',
   save: '保存', start: '啟動情境', retry: '重試', reconcile: '核對原請求', stop: '停止', stopping: '停止中', retryRelease: '重試釋放',
   freeze: '鎖定需求', submit: '送出需求', result: '情境結果', history: '歷史需求', advanced: '進階查詢',
@@ -89,6 +89,25 @@ const workspaceMessages:Record<string,string>={
   'scenario.demand_exceeds_application_slots':'需求數超過可用的流量名額。',
   'scenario.ai_receiver_demand_required':'AI 管理情境至少需要一項接收端需求。',
   'scenario.runtime_unavailable':'城市執行服務目前無法使用。',
+  'system.locked_by_ai':'AI 正在調整網路,完成後才能編輯。',
+  'system.not_editing':'目前情境不在編輯中,請等待狀態更新。',
+  'system.state_changed':'系統狀態已變更,請確認最新狀態後再送出。',
+  'system.mode_unsupported':'目前只支援整輪取代。',
+  'draft.serving_gnb_conflict':'同一 UE 的服務 gNB 不一致。',
+  'draft.serving_gnb_not_deployed':'所選 gNB 尚未部署。',
+  'draft.serving_gnb_service_unsupported':'所選 gNB 不支援此 UE 的全部服務。',
+  'draft.serving_gnb_unavailable':'目前無法選擇 gNB。',
+}
+
+/** System state wording shown by the banner and the draft diff. */
+export const systemTerms={
+  unknown:'系統狀態未知,暫時不能編輯或送出', stale:'與後端的連線已中斷,畫面不顯示舊狀態',
+  notEditing:'目前情境不在編輯中', replaceBanner:'送出會結束目前情境並重新啟動全部 UE',
+  editingFirst:'情境編輯中:可在地圖放置 UE、設定預期行為與服務 gNB,送出後才會產生流量',
+  diffTitle:'與目前情境的差異', diffNone:'與目前情境沒有差異', diffBaseUnknown:'基準未知',
+  diffAdded:'新增', diffRemoved:'移除', diffModified:'修改', diffUnchanged:'無變化',
+  diffReattach:'⚠ 重新接入', diffInterrupt:'會中斷此 UE 流量(非 handover)', diffRestartAll:'整輪重啟,所有 UE 中斷',
+  fieldNames:{serviceId:'服務',traffic:'流量',qualityLevel:'服務品質',continuityRequirement:'連線保持',position:'位置'} as Record<string,string>,
 }
 
 const slotReasons: Record<string, string> = {

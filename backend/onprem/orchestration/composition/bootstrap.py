@@ -88,6 +88,9 @@ def compose_application(context, *, publisher_factory):
         ai_managed_enabled=lambda: bool(context.intent_service.scenario_iteration_runner.policy),
         slot_reader=CommissionedSlotReader(os.environ))
     context.intent_service = configured_intent_service(context, FrozenCityDemandSource(context.city_demand_workspace))
+    from backend.onprem.orchestration.system_state.service import SystemState
+    context.system_state = SystemState(context)
+    context.city_demand_workspace.system_state = context.system_state
     context.topology_monitor = TopologyMonitor.from_context(context)
     context.event_publisher = publisher_factory()
     return context

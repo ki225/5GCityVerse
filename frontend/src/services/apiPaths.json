@@ -1,5 +1,6 @@
 {
   "live": "/api/system/live",
+  "systemState": "/api/system/state",
   "health": "/api/system/health",
   "stream": "/api/system/stream",
   "metrics": "/api/network/metrics",
@@ -18,6 +19,9 @@
   "updateDraft": "/api/scenarios/update-draft",
   "freeze": "/api/scenarios/freeze",
   "start": "/api/scenarios/start",
+  "submitScenario": "/api/scenarios/submit",
+  "draftFromRound": "/api/scenarios/draft-from-round",
+  "draftDiff": "/api/scenarios/draft-diff",
   "current": "/api/scenarios/current",
   "queue": "/api/scenarios/queue",
   "cancelQueued": "/api/scenarios/cancel-queued",

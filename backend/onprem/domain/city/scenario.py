@@ -15,6 +15,8 @@ class ScenarioUe(Value, omit_defaults=True):
     # A demand override replaces position. Retain the commissioned layout for
     # fixed access assignment, even when the operator chose the very same point.
     layout_position: Position | None = None
+    # Operator-chosen serving gNB for this UE; absent means the bootstrap access mode decides.
+    serving_gnb_id: str | None = None
 
     def public_position(self):
         return {"position": {"x": self.position.x, "y": self.position.y},

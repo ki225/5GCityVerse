@@ -10,7 +10,9 @@ import {statusMeta} from '../../../theme/status'
 import {DemandEditor} from './DemandEditor'
 
 /** The gNB the backend will register this UE on; undefined when it cannot be determined. */
-export function expectedGnb(catalog:{accessMode?:string;fixedGnbId?:string},gnbs:{cellId:string;position:Point}[],position?:Point) {
+export function expectedGnb(catalog:{accessMode?:string;fixedGnbId?:string},gnbs:{cellId:string;position:Point}[],position?:Point,servingGnbId?:string) {
+  // An operator-chosen gNB overrides the access mode, exactly as the backend does.
+  if(servingGnbId)return gnbs.find(g=>g.cellId===servingGnbId)
   if(catalog.accessMode==='fixed-logical-association')return gnbs.find(g=>g.cellId===catalog.fixedGnbId)
   if(catalog.accessMode!=='nearest-deployed-gnb'||!position)return undefined
   // Same order as backend selected_gnb: (distance, id).
@@ -54,7 +56,7 @@ export function DemandMapLayer({renderer,state,model,rows,gnbs,showPaths,labels,
   if(!catalog)return null
   return <div className="demand-map-layer">
     {showPaths && <svg className="demand-links" aria-label={terms.expected}>{rows.map(({row,position})=>{
-      const nearest=expectedGnb(catalog,gnbs,position)
+      const nearest=expectedGnb(catalog,gnbs,position,row.servingGnbId)
       if(!position || !nearest)return null
       const a=projection.project(position),b=projection.project(nearest.position)
       return <line key={row.demandId} data-demand-link={row.demandId} data-gnb={nearest.cellId} x1={a.x} y1={a.y} x2={b.x} y2={b.y}><title>{terms.expected} · {nearest.cellId}</title></line>
@@ -76,7 +78,7 @@ export function DemandMapLayer({renderer,state,model,rows,gnbs,showPaths,labels,
       aria-hidden={card.closing}>
       <DemandEditor key={card.content.row.demandId} initial={card.content.row} position={card.content.position} editing={card.content.editing}
         editable={model.editable() && (card.content.editing || !demandLimitReached(state.demands.length,model.demandLimit()))}
-        catalog={catalog} servingGnb={expectedGnb(catalog,gnbs,card.content.position)?.cellId} demands={state.demands} onClose={onClose}
+        catalog={catalog} servingGnb={expectedGnb(catalog,gnbs,card.content.position,card.content.row.servingGnbId)?.cellId} demands={state.demands} onClose={onClose}
         onRemove={()=>{if(!target?.editing)return;model.replaceDemands(state.demands.filter(row=>row.demandId!==target.row.demandId));onClose()}}
         onSave={row=>{
           if(!target)return

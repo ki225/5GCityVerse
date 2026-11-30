@@ -38,6 +38,8 @@ class IntentController:
         except IntentConflict as error:
             return json_error(409,'INTENT_CONFLICT',str(error))
         except ApplicationError as error:
+            if error.body:
+                return JSONResponse({**error.body,'error':error.code,'detail':error.detail}, status_code=error.status)
             return json_error(error.status,error.code,error.detail)
         except (ContractError,ValueError,TypeError,UnicodeDecodeError):
             return json_error(400,'INVALID_INTENT_REQUEST','Invalid intent contract, revision, pagination, or JSON')

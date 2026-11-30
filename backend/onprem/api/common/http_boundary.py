@@ -54,6 +54,8 @@ def json_error(status, error, detail):
 
 
 async def application_error_handler(_request, error):
+    if getattr(error, 'body', None):
+        return JSONResponse({**error.body, 'error': error.code, 'detail': error.detail}, status_code=error.status)
     if getattr(error, 'limits', None) is not None:
         return JSONResponse({'error': error.code, 'detail': error.detail, 'limits': error.limits}, status_code=error.status)
     return json_error(error.status, error.code, error.detail)

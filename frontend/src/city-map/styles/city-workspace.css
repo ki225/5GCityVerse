@@ -136,3 +136,13 @@
 .result-events {border-left:2px solid var(--color-slate-200);margin:12px 6px;padding-left:12px}
 .result-events li {display:flex;gap:12px;align-items:center;padding:4px 0;font-size:13px}
 .result-events time {color:var(--color-slate-500);font-variant-numeric:tabular-nums}
+.system-state-banner { margin:0; padding:8px 20px; flex-shrink:0; font-size:13px; border-bottom:1px solid var(--experiment-border); background:#f1f5f4; color:var(--experiment-ink); }
+.system-state-banner[data-kind="locked"] { background:#fff4e0; color:#7a4a00; }
+.system-state-banner[data-kind="unknown"] { background:#eceff1; color:#37474f; }
+.system-state-banner[data-kind="replace"] { background:#fdecea; color:#8a1c14; font-weight:600; }
+.draft-diff { padding:10px 12px; border:1px solid var(--experiment-border); border-radius:10px; font-size:13px; }
+.draft-diff h4 { margin:0 0 4px; font-size:14px; }
+.draft-diff ul { margin:6px 0 0; padding-left:18px; }
+.draft-diff li[data-kind="reattach"] { color:#b45309; }
+.draft-diff li[data-kind="added"] { color:#15803d; }
+.draft-diff li[data-kind="removed"] { color:#6b7280; text-decoration:line-through; }

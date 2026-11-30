@@ -202,10 +202,14 @@ def parse_service_demands(value: Any) -> list[dict[str, Any]]:
     result = []
     seen: set[str] = set()
     ue_positions = {}
+    serving_by_ue = {}
     for index, row in enumerate(value):
         path = f"$[{index}]"
-        obj = _object(row, {"demandId", "ueId", "serviceId", "traffic"}, {"qualityLevel", "continuityRequirement", "position"}, path)
+        obj = _object(row, {"demandId", "ueId", "serviceId", "traffic"}, {"qualityLevel", "continuityRequirement", "position", "servingGnbId"}, path)
         ue_id = _reference(obj["ueId"], f"{path}.ueId")
+        serving = _reference(obj["servingGnbId"], f"{path}.servingGnbId") if "servingGnbId" in obj else None
+        if serving_by_ue.setdefault(ue_id, serving) != serving:
+            raise ApplicationError(400, "draft.serving_gnb_conflict", f"Inconsistent serving gNB for UE at {path}.servingGnbId")
         point = obj.get("position")
         if ue_positions.setdefault(ue_id, point) != point:
             raise ApplicationError(400, "draft.position_conflict", f"Inconsistent positions for UE at {path}.position")
@@ -234,6 +238,7 @@ def parse_service_demands(value: Any) -> list[dict[str, Any]]:
             "demandId": demand_id,
             "ueId": ue_id,
             **({"position": dict(point)} if point is not None else {}),
+            **({"servingGnbId": serving} if serving is not None else {}),
             "serviceId": _reference(obj["serviceId"], f"{path}.serviceId"),
             "traffic": {"profileId": _reference(traffic["profileId"], f"{path}.traffic.profileId"), "loadParameters": load},
             "qualityLevel": quality,

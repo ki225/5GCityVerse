@@ -18,6 +18,7 @@ import type {Point} from './domain/model'
 import type {WorkspaceState,CityDemandWorkspaceModel} from './domain/cityDemandWorkspaceModel'
 import {availableUes,newDemand,type DemandSelection} from './components/demand/DemandEditor'
 import {DemandMapLayer} from './components/demand/DemandMapLayer'
+import {placementBlock,isPlacing} from './domain/placement'
 import {residentForDemand} from '../onprem/services/city/cityPopulation'
 import {observationMatchesCity,observationFresh} from './services/observability'
 import './styles/city-map.css'
@@ -36,8 +37,8 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
   const claimed=useMemo(()=>new Set(planning ? state.demands.map(row=>residentForDemand(population,row.ueId)?.deviceId) : []),[planning,state.demands,population])
   const atLimit=demandLimitReached(state.demands.length,model.demandLimit())
   const choices=state.catalog ? availableUes(state.catalog,state.demands) : []
-  const disabledReason=atLimit?terms.limitReached:!choices.length?terms.noUnusedUe:!model.editable()?terms.locked:undefined
-  const placing=planning && selection?.kind==='place' && !disabledReason
+  const disabledReason=placementBlock({editLock:state.editLock,atLimit,noUnusedUe:!choices.length,editable:model.editable(),text:terms})
+  const placing=isPlacing(planning,selection,disabledReason)
   const [preview,setPreview]=useState<Point|null>(null)
   const rows=state.demands.map(row=>({row,position:row.position??residentForDemand(population,row.ueId)?.position??undefined}))
   const edited=selection?.kind==='edit' ? rows.find(r=>r.row.demandId===selection.id) : undefined
