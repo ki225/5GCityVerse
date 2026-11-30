@@ -3,30 +3,6 @@ export const factRecord = (v: unknown): Record<string, unknown> => v !== null &&
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0
 export const truthLabel = (v: unknown, yes = '已確認', no = '未通過') => v === true ? yes : v === false ? no : '未確認'
 export const rateLabel = (v: unknown) => finite(v) ? `${(v / 1_000_000).toLocaleString('zh-TW', { maximumFractionDigits: 6 })} Mbps` : '未確認'
-export function perUeLimitMbps(caps: unknown): number | undefined {
-  const c = factRecord(caps), g = factRecord(c.generatorLimits)
-  const limits = [g.perUePerDirectionBps, g.senderPerUePerDirectionBps].filter(finite)
-  if (limits.length) return Math.min(...limits) / 1_000_000
-  return finite(c.maxOfferedKbpsPerUePerDirection) ? c.maxOfferedKbpsPerUePerDirection / 1000 : undefined
-}
-const scopes: Record<string, string> = { 'per-ue': '每 UE', 'scenario-total': '情境合計', 'slice-total': '切片合計', 'system-total': '系統合計', sender: '發送器每 UE' }
-export function scopedLimitMessages(value: unknown): string[] {
-  const limits = factRecord(value)
-  if (!Array.isArray(limits.scopedViolations)) return []
-  return limits.scopedViolations.slice(0, 32).flatMap(v => {
-    const r = factRecord(v)
-    if (!finite(r.requested) || !finite(r.limit) || !['bps', 'UE'].includes(String(r.unit)) || !['min', 'max'].includes(String(r.comparison))) return []
-    const direction = /uplink|(?:^|_)ul(?:_|$)/.test(String(r.resource)) ? '上行' : /downlink|(?:^|_)dl(?:_|$)/.test(String(r.resource)) ? '下行' : /combined/.test(String(r.resource)) ? 'UL + DL' : r.unit === 'UE' ? 'UE 人數' : '速率'
-    const scope = scopes[String(r.scope)] ?? '範圍未確認'
-    const format = (v: number) => r.unit === 'bps' ? rateLabel(v) : `${v} UE`
-    return [`${scope} ${direction} ${format(r.requested)}，${r.comparison === 'min' ? '低於下限' : '超過上限'} ${format(r.limit)}`]
-  })
-}
-export function generatorLimitFacts(value: unknown): Array<[string, string]> {
-  const g = factRecord(value)
-  return [ ['每 UE 每方向', rateLabel(g.perUePerDirectionBps)], ['發送器每 UE 每方向', rateLabel(g.senderPerUePerDirectionBps)],
-    ['情境每方向合計', rateLabel(g.perScenarioPerDirectionBps)], ['系統每方向合計', rateLabel(g.systemPerDirectionBps)], ['系統 UL + DL 合計', rateLabel(g.systemCombinedBps)] ]
-}
 export type RejectionRow = { scope: string; direction: string; current: string; proposed: string; allowed: string; actual: string; required: string; ttl: string }
 export function rejectionFacts(value: unknown, nowSeconds: number): { reason: string; retry: string; rows: RejectionRow[] }[] {
   if (!Array.isArray(value)) return []

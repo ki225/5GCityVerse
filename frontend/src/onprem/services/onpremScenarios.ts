@@ -1,18 +1,14 @@
 import { api, withQuery } from '../../services/apiPaths'
-import { decodeScopedTrafficCapabilities, type ScopedTrafficCapability } from './scopedTrafficCapabilities'
 import { apiBaseUrl } from '../../services/runtimeConfig';
-import { validServiceRequirements, validServiceSla, validServiceWorkload, type ServiceRequirements, type ServiceSlaAssessment } from './city/serviceRequirements';
 import { sessionHeaders } from '../../services/browserSession';
 import { interruptedObservationMessage } from '../../services/observation/observationError';
 import { type SpatialDemand } from './city/spatialDemand';
-import { SERVICE_PROFILES, SCENARIO_SLICES, SCENARIO_EVENTS, MAX_SCENARIO_UES, type ScenarioEvent, type ScenarioGroup } from '../../domain/scenarios';
+import { SCENARIO_SLICES, SCENARIO_EVENTS, type ScenarioEvent, type ScenarioGroup } from '../../domain/scenarios';
 import { nativeReceiverDirections, validatedNativeBindings, type NativeSessionBindings } from './evidence/nativeSessionBindings';
 import { populationErrorMessage, PopulationHttpError } from './city/cityPopulation';
 import {parseDiscussion,type DiscussionView} from '../../services/intent/discussion';
-export { SCENARIO_EVENTS, MAX_SCENARIO_UES, type ScenarioEvent, type ScenarioGroup } from '../../domain/scenarios';
-const MAX_HISTORICAL_UES = 500;
+export { SCENARIO_EVENTS, type ScenarioEvent, type ScenarioGroup } from '../../domain/scenarios';
 export type ScenarioStrategy = 'none';
-export type TrafficMode = 'functional' | 'qos';
 // Fixed diagnostic fields from the full/summary receipt; never render raw errors or tokens.
 const DIAGNOSTIC_CODES = new Set([
     'ue.registration_rejected', 'runtime.guard_rejected', 'runtime.unexpected_failure', 'policy.blocked',
@@ -30,7 +26,6 @@ const DIAGNOSTIC_STAGES = new Set(['preflight', 'allocating', 'registering', 'es
 export type ScenarioAction = {
     id: string;
     kind?: string;
-    workload?: RoundWorkload | SessionWorkloadSummary;
     requested: boolean;
     accepted: boolean;
     installed: boolean;
@@ -57,8 +52,6 @@ export type ScenarioAllocation = {
 export type ScenarioRequest = Omit<ScenarioAllocation, 'total'> & {
     requestId: string;
     strategy: ScenarioStrategy;
-    trafficMode?: TrafficMode;
-    serviceRequirements?: ServiceRequirements;
     topologyRevision?: string;
     populationRevision?: number;
     allocationRevision?: number;
@@ -85,125 +78,12 @@ export type ReceiverMeasurement = UeBinding & {
     receivedDownlinkMbps: number | null;
     rttMs: number | null;
 };
-export type CommissioningCapabilities = {
-    scopedVerifiedTrafficProfiles?: ScopedTrafficCapability[];
-    applicationMaxUes?: number;
-    verifiedMaxUes?: number;
-    verifiedMaxUesScope?: 'scenario-offered-load-v1';
-    candidateMaxUes?: number | null;
-    admissionMaxUes?: number;
-    commissioningEnabled?: boolean;
-    commissioningProfile?: string | null;
-    capacityStatus?: string;
-};
-export type CapacityPerformance = {
-    status: 'passed' | 'failed' | 'unavailable';
-    criteriaId: 'capacity-delivery-v1';
-    scope: 'historical-bounded-offered-load-delivery';
-    reason: string;
-    flowCount: number;
-    failedFlowCount: number;
-    failedFlows: Array<{
-        stage: string;
-        supi: string;
-        direction: 'ul' | 'dl';
-        appliedKbps: number;
-        offeredAppliedRatio: number;
-        receivedAppliedRatio: number;
-        conservativeUniqueAppliedRatio: number;
-        receiverLossPercent: number;
-    }>;
-    provenance: {
-        roundId: string | null;
-        generation: number | null;
-        sequence: number;
-        observedAt: string | null;
-        source: 'raw-native-iperf3-reports';
-        historical: true;
-        currentNetworkStateClaimed: false;
-    };
-    promotionEligible: false;
-    qosEffectClaimed: false;
-};
-export type RoundWorkload = {
-    schemaVersion: string;
-    profileId: string;
-    budgetKbpsPerDirection: number;
-    serviceContractRevision?: string;
-    workloadKind?: 'diagnostic_probe';
-    probeKbpsPerDirection?: number;
-    trafficMode?: 'qos';
-    perUe: Array<{
-        supi: string;
-        scenario: ScenarioGroup;
-        slice: string;
-        requestedKbps?: number;
-        appliedKbps?: number;
-        requestedUplinkKbps?: number;
-        requestedDownlinkKbps?: number;
-        appliedUplinkKbps?: number;
-        appliedDownlinkKbps?: number;
-    }>;
-    requestedUplinkKbps: number;
-    requestedDownlinkKbps: number;
-    requestedCombinedKbps: number;
-    appliedUplinkKbps: number;
-    appliedDownlinkKbps: number;
-    appliedCombinedKbps: number;
-    capReason: string | null;
-    comparisonFingerprint: string;
-    qosEffectClaimed: false;
-};
-/** V2 summary intentionally contains no fabricated per-UE/session allocation. */
-export type SessionWorkloadSummary = Omit<RoundWorkload, 'perUe' | 'schemaVersion' | 'profileId'> & {
-    schemaVersion: 'cityverse.session-workload/v2';
-    profileId: 'session-service-offered-load-v2';
-    perUe?: never;
-};
-export function validSessionWorkloadSummary(value: unknown): value is SessionWorkloadSummary {
-    const w = value as SessionWorkloadSummary;
-    const fields = ['schemaVersion', 'profileId', 'budgetKbpsPerDirection', 'requestedUplinkKbps',
-        'requestedDownlinkKbps', 'requestedCombinedKbps', 'appliedUplinkKbps', 'appliedDownlinkKbps',
-        'appliedCombinedKbps', 'capReason', 'comparisonFingerprint', 'qosEffectClaimed', 'trafficMode'];
-    return Boolean(w && Object.keys(w).sort().join(',') === fields.sort().join(',')
-        && w.schemaVersion === 'cityverse.session-workload/v2' && w.profileId === 'session-service-offered-load-v2'
-        && w.trafficMode === 'qos' && w.qosEffectClaimed === false && w.budgetKbpsPerDirection === 400000
-        && [w.requestedUplinkKbps, w.requestedDownlinkKbps, w.appliedUplinkKbps, w.appliedDownlinkKbps]
-            .every(n => Number.isSafeInteger(n) && n >= 0 && n <= w.budgetKbpsPerDirection)
-        && w.requestedCombinedKbps === w.requestedUplinkKbps + w.requestedDownlinkKbps
-        && w.appliedCombinedKbps === w.appliedUplinkKbps + w.appliedDownlinkKbps
-        && w.appliedUplinkKbps <= w.requestedUplinkKbps && w.appliedDownlinkKbps <= w.requestedDownlinkKbps
-        && /^[a-f0-9]{64}$/.test(w.comparisonFingerprint) && (w.capReason === null || typeof w.capReason === 'string'));
-}
-export type LegacySlaAssessment = {
-    status: 'met' | 'not_met' | 'unknown';
-    reason: string;
-    scope: 'last-result-window';
-    historical: true;
-    windowId: string | null;
-    scenarios: Array<{
-        scenario: ScenarioGroup;
-        sampleId: string | null;
-        status: 'met' | 'not_met' | 'unknown';
-        reason: string;
-    }>;
-};
-export type SlaAssessment = LegacySlaAssessment | ServiceSlaAssessment;
 export type ScenarioSnapshot = {
     releaseProof?: {networkContinuity?: 'proven' | 'unproven'};
     orchestration?: DiscussionView;
     nativeSessionBindings?: NativeSessionBindings;
     populationRevision?: number;
     lifecycle?: ScenarioLifecycle;
-    serviceRequirements?: ServiceRequirements;
-    resolvedRequirements?: {
-        revision: string;
-        source: string;
-        services: Record<string, unknown>;
-        slices: Record<string, unknown>;
-    };
-    trafficMode?: TrafficMode;
-    sla?: SlaAssessment;
     agentRuntime?: {
         roundId: string;
         generation: number;
@@ -229,7 +109,6 @@ export type ScenarioSnapshot = {
     cleanupStatus: string;
     cleanupProgress?: unknown;
     allocation: ScenarioAllocation;
-    requestedSliceUes?: Record<'embb' | 'urllc' | 'v2x' | 'mmtc', number>;
     trafficCounts?: {
         scope: 'selected-round-ues';
         requested: number;
@@ -247,14 +126,13 @@ export type ScenarioSnapshot = {
         pduEstablished: number | null;
         trafficVerified: number | null;
     };
-    capabilities: CommissioningCapabilities & {
+    capabilities: {
         start?: boolean;
         staticPolicy?: boolean;
         aiPolicy?: boolean;
         reason?: string;
     };
     actions: ScenarioAction[];
-    performance?: CapacityPerformance;
     perUe: UeBinding[];
     measurements: ReceiverMeasurement[];
     errors: string[];
@@ -280,184 +158,11 @@ export type ScenarioLifecycle = {
     canSubmitEvaluation: boolean;
     submissionMode: 'start' | 'queue' | 'blocked';
 };
-export function validSlaAssessment(value: unknown): value is SlaAssessment {
-    if (value && typeof value === 'object' && 'schemaVersion' in value)
-        return validServiceSla(value);
-    const a = value as LegacySlaAssessment;
-    const status = (v: unknown) => v === 'met' || v === 'not_met' || v === 'unknown';
-    if (!a || !status(a.status) || a.scope !== 'last-result-window' || a.historical !== true
-        || typeof a.reason !== 'string' || a.reason.length > 128
-        || !(a.windowId === null || typeof a.windowId === 'string') || !Array.isArray(a.scenarios)
-        || a.scenarios.length > 6 || new Set(a.scenarios.map((r) => r?.scenario)).size !== a.scenarios.length)
-        return false;
-    if (!a.scenarios.every((r) => r && ['web_browsing', ...SCENARIO_EVENTS].includes(r.scenario) && status(r.status)
-        && typeof r.reason === 'string' && r.reason.length <= 128
-        && (r.sampleId === null || r.sampleId === `${a.windowId}:${r.scenario}`)))
-        return false;
-    const states = a.scenarios.map((r) => r.status);
-    return a.status === 'met' ? a.windowId !== null && states.length > 0 && states.every((s) => s === 'met')
-        : a.status === 'not_met' ? a.windowId !== null && states.includes('not_met')
-            : !states.includes('not_met') && (!states.length || states.includes('unknown'));
-}
-export function validCapacityPerformance(s: ScenarioSnapshot): boolean {
-    const p = s.performance;
-    if (!p || !['passed', 'failed', 'unavailable'].includes(p.status)
-        || p.criteriaId !== 'capacity-delivery-v1' || p.scope !== 'historical-bounded-offered-load-delivery'
-        || !['round_not_completed', 'measurements_not_ready', 'strategy_not_supported', 'evidence_invalid_or_incomplete', 'delivery_criteria_met', 'delivery_criteria_not_met'].includes(p.reason)
-        || p.promotionEligible !== false || p.qosEffectClaimed !== false
-        || ![p.flowCount, p.failedFlowCount].every((v) => Number.isSafeInteger(v) && v >= 0 && v <= 400)
-        || !Array.isArray(p.failedFlows) || p.failedFlows.length !== p.failedFlowCount || p.failedFlowCount > p.flowCount
-        || !p.provenance || p.provenance.source !== 'raw-native-iperf3-reports' || p.provenance.historical !== true
-        || p.provenance.currentNetworkStateClaimed !== false
-        || p.provenance.roundId !== s.roundId || p.provenance.generation !== s.generation
-        || p.provenance.sequence !== s.sequence || p.provenance.observedAt !== s.observedAt)
-        return false;
-    if (p.status !== 'unavailable' && (!['results_ready', 'cleaning', 'completed'].includes(s.stage) || p.flowCount !== s.allocation.total * 4 || !p.flowCount))
-        return false;
-    if (p.status === 'passed' && (p.failedFlowCount !== 0 || p.reason !== 'delivery_criteria_met'))
-        return false;
-    if (p.status === 'failed' && (!p.failedFlowCount || p.reason !== 'delivery_criteria_not_met'))
-        return false;
-    if (p.status === 'unavailable' && (p.flowCount !== 0 || p.failedFlowCount !== 0
-        || !['round_not_completed', 'measurements_not_ready', 'strategy_not_supported', 'evidence_invalid_or_incomplete'].includes(p.reason)))
-        return false;
-    const identities = new Set(p.failedFlows.map((r) => `${r?.stage}:${r?.supi}:${r?.direction}`));
-    if (identities.size !== p.failedFlows.length)
-        return false;
-    return p.failedFlows.every((r) => r && ['measuring_baseline', 'measuring_result'].includes(r.stage)
-        && /^imsi-[0-9]{15}$/.test(r.supi) && ['ul', 'dl'].includes(r.direction)
-        && s.perUe.some((owner) => owner.supi === r.supi)
-        && Number.isSafeInteger(r.appliedKbps) && r.appliedKbps > 0
-        && [r.offeredAppliedRatio, r.receivedAppliedRatio, r.conservativeUniqueAppliedRatio, r.receiverLossPercent]
-            .every((v) => typeof v === 'number' && Number.isFinite(v) && v >= 0)
-        && r.receiverLossPercent <= 100);
-}
-export function admissionLimit(c: ScenarioSnapshot['capabilities'] | undefined): number | null {
-    if (!c || (c.applicationMaxUes !== undefined && c.applicationMaxUes !== MAX_SCENARIO_UES)
-        || (c.verifiedMaxUesScope !== undefined && c.verifiedMaxUesScope !== 'scenario-offered-load-v1')
-        || typeof c.commissioningEnabled !== 'boolean' || c.staticPolicy !== false
-        || !Number.isSafeInteger(c.admissionMaxUes) || !Number.isSafeInteger(c.verifiedMaxUes)
-        || c.admissionMaxUes! < 1 || c.admissionMaxUes! > MAX_HISTORICAL_UES
-        || c.verifiedMaxUes! < 0 || c.verifiedMaxUes! > MAX_HISTORICAL_UES) return null;
-    const limit = c.admissionMaxUes!;
-    // Traffic admission describes population capacity. Formal AI authority is
-    // independently checked through the capabilities endpoint, not legacy aiPolicy.
-    if (c.commissioningEnabled) {
-        return c.verifiedMaxUes === 0 && c.candidateMaxUes === limit && c.aiPolicy === false
-            && [5, 10, 20, 25, 50, 100, 250, 500].includes(limit)
-            && c.commissioningProfile === 'scenario-offered-load-v1'
-            && (c.capacityStatus == null || c.capacityStatus === 'unverified_commissioning') ? limit : null;
-    }
-    if (c.commissioningProfile !== null) return null;
-    if (c.candidateMaxUes === null) {
-        return c.verifiedMaxUes! >= limit
-            && (c.capacityStatus == null || ['receipt_verified', 'within_verified_limit'].includes(c.capacityStatus)) ? limit : null;
-    }
-    return c.verifiedMaxUes === 0 && c.candidateMaxUes === limit
-        && c.capacityStatus === 'unverified_ai_trial' ? limit : null;
-  }
-export function allocationAdmitted(c: ScenarioSnapshot['capabilities'] | undefined, allocation: ScenarioAllocation | null): boolean {
-    const limit = admissionLimit(c);
-    if (!allocation || limit === null)
-        return false;
-    const parsed = parseScenarioAllocation(String(allocation.baselineUes), Object.fromEntries(SCENARIO_EVENTS.map((key) => [key, String(allocation.events[key])])) as Record<ScenarioEvent, string>);
-    return Boolean(parsed && parsed.total === allocation.total && parsed.total >= 1 && parsed.total <= Math.min(limit, MAX_SCENARIO_UES));
-}
 export function selectedActiveScenario(current: ScenarioGroup, allocation?: ScenarioAllocation): ScenarioGroup {
     if (!allocation)
         return current;
     const count = (group: ScenarioGroup) => group === 'web_browsing' ? allocation.baselineUes : allocation.events[group];
     return count(current) > 0 ? current : (['web_browsing', ...SCENARIO_EVENTS] as ScenarioGroup[]).find((group) => count(group) > 0) ?? current;
-}
-export function validWorkload(value: unknown): value is RoundWorkload {
-    const w = value as RoundWorkload & {
-        perUe: Array<{
-            supi: string;
-            scenario: ScenarioGroup;
-            slice: string;
-            requestedKbps: number;
-            appliedKbps: number;
-        }>;
-    };
-    const integer = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
-    const profiles = SERVICE_PROFILES.reduce((result, profile) => {
-        result[profile.id] = [profile.slice,
-            Math.round(Math.max(profile.offeredUplinkMbpsPerUe, profile.offeredDownlinkMbpsPerUe) * 1000)];
-        return result;
-    }, {} as Record<ScenarioGroup, readonly [string, number]>);
-    if (!w || typeof w !== 'object')
-        return false;
-    if (w.profileId === 'scenario-service-offered-load-v1')
-        return validServiceWorkload(w, profiles);
-    const probe = w.profileId === 'controlled_qer_probe_v1';
-    const qos = w.profileId === 'scenario-qos-offered-load-v1';
-    const budget = qos ? 400000 : 10000;
-    if (qos && (w.trafficMode !== 'qos' || !Array.isArray(w.perUe) || w.perUe.length < 1 || w.perUe.length > MAX_SCENARIO_UES))
-        return false;
-    if (!qos && 'trafficMode' in w)
-        return false;
-    if (probe) {
-        const fields = ['schemaVersion', 'profileId', 'budgetKbpsPerDirection', 'perUe', 'requestedUplinkKbps',
-            'requestedDownlinkKbps', 'requestedCombinedKbps', 'appliedUplinkKbps', 'appliedDownlinkKbps',
-            'appliedCombinedKbps', 'capReason', 'comparisonFingerprint', 'qosEffectClaimed', 'workloadKind', 'probeKbpsPerDirection'];
-        if (Object.keys(w).sort().join(',') !== fields.sort().join(',')
-            || w.workloadKind !== 'diagnostic_probe' || !integer(w.probeKbpsPerDirection)
-            || w.probeKbpsPerDirection < 1 || w.probeKbpsPerDirection > 100 || w.capReason !== null
-            || !Array.isArray(w.perUe) || w.perUe.length < 1 || w.perUe.length > MAX_SCENARIO_UES)
-            return false;
-    }
-    else if ((!qos && w.profileId !== 'scenario-offered-load-v1') || 'workloadKind' in w || 'probeKbpsPerDirection' in w)
-        return false;
-    if (w.schemaVersion !== 'cityverse.round-workload/v1'
-        || w.budgetKbpsPerDirection !== budget || w.qosEffectClaimed !== false
-        || !/^[a-f0-9]{64}$/.test(w.comparisonFingerprint) || !(w.capReason === null || typeof w.capReason === 'string')
-        || !Array.isArray(w.perUe) || w.perUe.length > MAX_HISTORICAL_UES || new Set(w.perUe.map((r) => r?.supi)).size !== w.perUe.length
-        || w.perUe.some((r) => !r || typeof r.supi !== 'string' || !/^imsi-[0-9]{15}$/.test(r.supi) || !['web_browsing', ...SCENARIO_EVENTS].includes(r.scenario)
-            || (probe && Object.keys(r).sort().join(',') !== 'appliedKbps,requestedKbps,scenario,slice,supi')
-            || r.slice !== profiles[r.scenario][0] || r.requestedKbps !== (probe ? w.probeKbpsPerDirection : profiles[r.scenario][1]) || !integer(r.requestedKbps) || !integer(r.appliedKbps)
-            || (probe && r.appliedKbps !== w.probeKbpsPerDirection)
-            || r.appliedKbps > r.requestedKbps || r.appliedKbps < 1))
-        return false;
-    const requested = w.perUe.reduce((sum, r) => sum + r.requestedKbps!, 0);
-    const applied = w.perUe.reduce((sum, r) => sum + r.appliedKbps!, 0);
-    const ordered = [...w.perUe].sort((a, b) => a.supi.localeCompare(b.supi)) as Array<{
-        supi: string;
-        requestedKbps: number;
-        appliedKbps: number;
-    }>;
-    const shares = ordered.map((r) => qos || requested <= budget ? r.requestedKbps : Math.floor(r.requestedKbps * budget / requested));
-    if (!qos && requested > budget) {
-        const remainder = budget - shares.reduce((sum, n) => sum + n, 0);
-        const priority = ordered.map((r, i) => ({ i, fraction: r.requestedKbps * budget % requested }))
-            .sort((a, b) => b.fraction - a.fraction || a.i - b.i);
-        priority.slice(0, remainder).forEach(({ i }) => { shares[i] += 1; });
-    }
-    if (ordered.some((r, i) => r.appliedKbps !== shares[i]))
-        return false;
-    return w.requestedUplinkKbps === requested && w.requestedDownlinkKbps === requested && w.requestedCombinedKbps === requested * 2
-        && w.appliedUplinkKbps === applied && w.appliedDownlinkKbps === applied && w.appliedCombinedKbps === applied * 2
-        && applied <= budget && ((applied < requested && w.capReason === 'requested_per_direction_load_exceeds_budget') || (applied === requested && w.capReason === null));
-}
-function workloadCanonical(w: RoundWorkload): string {
-    return JSON.stringify([w.schemaVersion, w.profileId, w.budgetKbpsPerDirection,
-        [...w.perUe].sort((a, b) => a.supi.localeCompare(b.supi)).map((r) => [r.supi, r.scenario, r.slice, r.requestedKbps, r.appliedKbps,
-            r.requestedUplinkKbps, r.requestedDownlinkKbps, r.appliedUplinkKbps, r.appliedDownlinkKbps]),
-        w.requestedUplinkKbps, w.requestedDownlinkKbps, w.requestedCombinedKbps,
-        w.appliedUplinkKbps, w.appliedDownlinkKbps, w.appliedCombinedKbps, w.capReason, w.comparisonFingerprint, w.qosEffectClaimed,
-        ...(w.profileId === 'controlled_qer_probe_v1' ? [w.workloadKind, w.probeKbpsPerDirection] : []),
-        ...(['scenario-qos-offered-load-v1', 'scenario-service-offered-load-v1'].includes(w.profileId) ? [w.trafficMode, w.serviceContractRevision] : [])]);
-}
-export function parseScenarioAllocation(baseline: string, events: Record<ScenarioEvent, string>): ScenarioAllocation | null {
-    const values = [baseline, ...SCENARIO_EVENTS.map((key) => events[key])];
-    if (values.some((value) => !/^\d+$/.test(value)))
-        return null;
-    const counts = values.map(Number);
-    if (counts.some((value) => !Number.isSafeInteger(value) || value > MAX_SCENARIO_UES))
-        return null;
-    const total = counts.reduce((sum, value) => sum + value, 0);
-    if (total > MAX_SCENARIO_UES)
-        return null;
-    return { baselineUes: counts[0], events: Object.fromEntries(SCENARIO_EVENTS.map((key, index) => [key, counts[index + 1]])) as EventCounts, total };
 }
 export function freshTimestamp(value: string | null | undefined, now = Date.now()): boolean {
     if (!value)
@@ -638,25 +343,15 @@ export function parseScenarioSnapshot(value: unknown): ScenarioSnapshot {
         || typeof life.canSubmitEvaluation !== 'boolean' || !['start', 'queue', 'blocked'].includes(life.submissionMode)))
         throw new Error('Invalid scenario lifecycle');
     const rawCounts = [s.allocation.baselineUes, ...SCENARIO_EVENTS.map((key) => s.allocation.events[key])];
-    if (!rawCounts.every((n) => Number.isSafeInteger(n) && n >= 0 && n <= MAX_HISTORICAL_UES)
-        || rawCounts.reduce((sum, n) => sum + n, 0) !== s.allocation.total || s.allocation.total > MAX_HISTORICAL_UES
+    if (!rawCounts.every((n) => Number.isSafeInteger(n) && n >= 0)
+        || rawCounts.reduce((sum, n) => sum + n, 0) !== s.allocation.total
         || ['allocated', 'registered', 'pduEstablished', 'trafficVerified'].some((key) => {
             const n = s.counts[key as keyof typeof s.counts];
-            return n !== null && (!Number.isSafeInteger(n) || n < 0 || n > MAX_HISTORICAL_UES);
+            return n !== null && (!Number.isSafeInteger(n) || n < 0);
         }) || (s.generation === null && (s.perUe.length > 0 || s.measurements.length > 0))
         || s.perUe.some((row) => !row || (!bindingKey(row) && !deviceBinding(row, s.generation)))
         || s.measurements.some((row) => !row || !bindingKey(row)))
         throw new Error('Invalid scenario identities or counts');
-    if (Object.keys(s.capabilities).some((k) => ['applicationMaxUes', 'verifiedMaxUes', 'verifiedMaxUesScope', 'candidateMaxUes', 'admissionMaxUes', 'commissioningEnabled', 'commissioningProfile'].includes(k))
-        && admissionLimit(s.capabilities) === null)
-        throw new Error('Invalid commissioning admission capability');
-    if (s.requestedSliceUes !== undefined) {
-        const expected = { embb: s.allocation.baselineUes + s.allocation.events.video_streaming,
-            urllc: s.allocation.events.realtime_control, v2x: s.allocation.events.connected_traffic, mmtc: s.allocation.events.factory_iot };
-        if (Object.keys(s.requestedSliceUes).sort().join(',') !== Object.keys(expected).sort().join(',')
-            || Object.entries(expected).some(([key, n]) => s.requestedSliceUes![key as keyof typeof expected] !== n))
-            throw new Error('Invalid requested slice counts');
-    }
     if (s.trafficCounts !== undefined) {
         const t = s.trafficCounts;
         if (!t || t.scope !== 'selected-round-ues' || t.requested !== s.allocation.total || t.selected !== s.perUe.length
@@ -666,9 +361,6 @@ export function parseScenarioSnapshot(value: unknown): ScenarioSnapshot {
             || (t.measurementScope === 'last-receiver-window' && (t.observedTransmitting === null || !t.observedAt || !Number.isFinite(Date.parse(t.observedAt)))))
             throw new Error('Invalid traffic participation counts');
     }
-    if (s.actions.some((a) => a.workload !== undefined && (a.kind !== 'traffic_window'
-        || (!validWorkload(a.workload) && !validSessionWorkloadSummary(a.workload)))))
-        throw new Error('Invalid fixed workload metadata');
     if (s.agentRuntime !== undefined) {
         const p = s.agentRuntime;
         if (!p || p.roundId !== s.roundId || p.generation !== s.generation
@@ -681,49 +373,18 @@ export function parseScenarioSnapshot(value: unknown): ScenarioSnapshot {
             || Object.keys(p).some((k) => !['roundId', 'generation', 'phase', 'status', 'updatedAt', 'role', 'tool', 'model', 'response_id', 'cycle', 'code'].includes(k)))
             throw new Error('Invalid AI progress');
     }
-    if (s.trafficMode !== undefined && !['functional', 'qos'].includes(s.trafficMode))
-        throw new Error('Invalid traffic mode');
-    if (s.serviceRequirements !== undefined && (s.trafficMode !== 'qos' || !validServiceRequirements(s.serviceRequirements, s.allocation)
-        || !s.resolvedRequirements || !/^[a-f0-9]{64}$/.test(s.resolvedRequirements.revision) || s.resolvedRequirements.source !== 'user-request'))
-        throw new Error('Invalid frozen service requirements');
-    if (s.resolvedRequirements !== undefined && s.serviceRequirements === undefined)
-        throw new Error('Missing raw service requirements');
-    if (s.sla !== undefined && !validSlaAssessment(s.sla))
-        throw new Error('Invalid SLA assessment');
-    if (s.sla && 'revision' in s.sla && s.sla.revision !== s.resolvedRequirements?.revision)
-        throw new Error('SLA revision differs from frozen requirements');
-    if (s.performance !== undefined && !validCapacityPerformance(s))
-        throw new Error('Invalid capacity performance verdict');
-    const plans = s.actions.flatMap((a) => validWorkload(a.workload) ? [a.workload] : []);
-    const summaries = s.actions.flatMap(a => validSessionWorkloadSummary(a.workload) ? [a.workload] : []);
-    if (summaries.length && (plans.length || s.trafficMode !== 'qos'
-        || summaries.some(w => w.comparisonFingerprint !== summaries[0].comparisonFingerprint)))
-        throw new Error('V2 workload summary differs');
-    if (plans.some((plan) => (['scenario-qos-offered-load-v1', 'scenario-service-offered-load-v1'].includes(plan.profileId)) !== (s.trafficMode === 'qos')
-        || (plan.profileId === 'scenario-service-offered-load-v1' ? plan.serviceContractRevision !== s.resolvedRequirements?.revision : s.serviceRequirements !== undefined)
-        // Legacy plans describe demand membership, not a published session/UPF binding.
-        // They remain readable but cannot qualify current traffic evidence above.
-        || plan.perUe.length !== s.perUe.length || new Set(s.perUe.map(row => row.supi)).size !== s.perUe.length
-        || plan.perUe.some((row) => !s.perUe.some((owner) => owner.supi === row.supi && owner.scenario === row.scenario
-            && (owner.slice === undefined || owner.slice === row.slice))))
-        || plans.some((plan) => workloadCanonical(plan) !== workloadCanonical(plans[0])))
-        throw new Error('Workload ownership or frozen plan differs');
-    if (s.capabilities.scopedVerifiedTrafficProfiles !== undefined)
-        s.capabilities.scopedVerifiedTrafficProfiles = decodeScopedTrafficCapabilities(s.capabilities.scopedVerifiedTrafficProfiles);
     return s;
 }
 export class ScenarioHttpError extends Error {
     readonly definitive: boolean;
-    readonly code: 'ROUND_CONFLICT' | 'TRAFFIC_GENERATOR_LIMIT_EXCEEDED' | 'TRAFFIC_GENERATOR_LIMIT_UNAVAILABLE' | 'POPULATION_NOT_INITIALIZED' | 'POPULATION_EXHAUSTED' | 'POPULATION_REVISION_CONFLICT' | 'POPULATION_DEVICE_UNAVAILABLE' | 'infrastructure.not_configured' | null;
+    readonly code: 'ROUND_CONFLICT' | 'POPULATION_NOT_INITIALIZED' | 'POPULATION_EXHAUSTED' | 'POPULATION_REVISION_CONFLICT' | 'POPULATION_DEVICE_UNAVAILABLE' | 'infrastructure.not_configured' | null;
     readonly baselineUnavailable: boolean;
     constructor(readonly status: number, body?: unknown) {
         super(`Scenario API unavailable: HTTP ${status}`);
         const data = body && typeof body === 'object' ? body as Record<string, unknown> : null;
         this.code = status === 409 && data?.error === 'ROUND_CONFLICT' ? 'ROUND_CONFLICT'
             : ['POPULATION_NOT_INITIALIZED', 'POPULATION_EXHAUSTED', 'POPULATION_REVISION_CONFLICT', 'POPULATION_DEVICE_UNAVAILABLE'].includes(String(data?.error)) ? data!.error as typeof this.code
-            : status === 503 && data?.error === 'TRAFFIC_GENERATOR_LIMIT_EXCEEDED' ? 'TRAFFIC_GENERATOR_LIMIT_EXCEEDED'
-                : status === 503 && data?.error === 'TRAFFIC_GENERATOR_LIMIT_UNAVAILABLE' ? 'TRAFFIC_GENERATOR_LIMIT_UNAVAILABLE'
-                    : status === 503 && data?.error === 'infrastructure.not_configured' ? 'infrastructure.not_configured' : null;
+            : status === 503 && data?.error === 'infrastructure.not_configured' ? 'infrastructure.not_configured' : null;
         this.baselineUnavailable = this.code === 'ROUND_CONFLICT' && data?.detail === 'Fresh known-scope resource baseline is unavailable';
         this.definitive = [400, 401, 403, 404, 409, 422, 503].includes(status);
     }
@@ -737,10 +398,6 @@ export function scenarioErrorText(cause: unknown): string {
         return String(cause);
     if (cause.code?.startsWith('POPULATION_'))
         return populationErrorMessage(new PopulationHttpError(cause.status, { error: cause.code }));
-    if (cause.code === 'TRAFFIC_GENERATOR_LIMIT_EXCEEDED')
-        return 'QoS 實驗負載超過已設定的流量產生器上限；請求未接受，沒有縮減發送量。';
-    if (cause.code === 'TRAFFIC_GENERATOR_LIMIT_UNAVAILABLE')
-        return 'QoS 流量產生器上限設定不可用；請求未接受。';
     if (cause.baselineUnavailable)
         return '目前無法取得新的已知範圍資源基準，請求未被接受（HTTP 409）。';
     if (cause.code === 'ROUND_CONFLICT')

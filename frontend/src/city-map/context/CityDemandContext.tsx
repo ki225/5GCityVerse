@@ -4,7 +4,6 @@ import { readServiceCapabilities, type ServiceCapabilities } from '../../onprem/
 import { createCityPreset } from '../data/presets'
 import { useCityPopulation } from './useCityPopulation'
 import { parseCityCatalog } from '../../onprem/services/city/cityCatalog'
-import { cityServiceAdapter } from '../services/serviceAdapter'
 
 function useDemandState() {
   const population = useCityPopulation()
@@ -33,8 +32,7 @@ function useDemandState() {
     return () => { window.clearInterval(timer); window.removeEventListener('focus', refresh) }
   }, [])
   const map = useMemo(() => caps?.cityAccessCatalog ? createCityPreset(caps.cityAccessCatalog).map : null, [caps?.cityAccessCatalog])
-  const serviceAdapter = useMemo(()=>cityServiceAdapter(caps?.cityAccessCatalog,caps),[caps])
-  return { map, caps, serviceAdapter, catalogError, ...population,
+  return { map, caps, catalogError, ...population,
     refreshCatalog: () => setRetry(value => value + 1),
 
   }

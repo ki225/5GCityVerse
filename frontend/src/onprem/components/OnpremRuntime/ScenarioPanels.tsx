@@ -1,8 +1,6 @@
 import { terms } from '../../../i18n/terms'
-import { admissionLimit, diagnosticFields, receiverEvidenceCoverage, roundIsReleased, validWorkload, validSessionWorkloadSummary, validCapacityPerformance, validSlaAssessment, verifiedReceiverMeasurements, type ScenarioSnapshot } from '../../services/onpremScenarios';
+import { diagnosticFields, receiverEvidenceCoverage, roundIsReleased, verifiedReceiverMeasurements, type ScenarioSnapshot } from '../../services/onpremScenarios';
 import { type ScenarioAdapter } from './ScenarioContext';
-import { ServiceSlaResults } from './results/ServiceSlaResults';
-import { serviceVerdict } from '../../../theme/status';
 import { hasV2SessionPublication } from '../../services/onpremScenarios';
 export function onpremJourneyStep(stage?: string): 1 | 2 | 3 | 4 {
     if (['results_ready', 'cleaning', 'completed'].includes(stage || ''))
@@ -13,12 +11,9 @@ export function onpremJourneyStep(stage?: string): 1 | 2 | 3 | 4 {
         return 3;
     return 1;
 }
-export function OnpremRoundOutcome({ snapshot: s, compact = false }: {
+export function OnpremRoundOutcome({ snapshot: s }: {
     snapshot: ScenarioSnapshot | null;
-    compact?: boolean;
 }) {
-    const performance = s && validCapacityPerformance(s) ? s.performance : undefined;
-    const sla = s?.sla && validSlaAssessment(s.sla) ? s.sla : undefined;
     const aborted = s?.executionOutcome === 'failed' || s?.executionOutcome === 'cancelled';
     const outcome = s?.executionOutcome === 'failed' ? '失敗'
         : s?.executionOutcome === 'cancelled' ? '已取消'
@@ -31,22 +26,12 @@ export function OnpremRoundOutcome({ snapshot: s, compact = false }: {
     {s?.stage==='completed' && s.releaseProof?.networkContinuity==='unproven' && <p>網路連續性未證明</p>}
     {s?.stage==='completed' && s.releaseProof?.networkContinuity==='proven' && <p>網路連續性已驗證</p>}
     {s && !hasV2SessionPublication(s) && <p data-testid="legacy-session-read-only" className="mt-1 text-xs">{terms.legacySession}</p>}
-    <p data-testid="onprem-capacity-verdict" data-performance-status={performance?.status ?? 'unavailable'} className={`mt-1 text-xs ${performance?.status === 'failed' ? 'text-red-800' : 'text-slate-700'}`}>
-      {'流量品質（本輪歷史量測）'}: {serviceVerdict(performance?.status).label}
-      {performance?.status === 'failed' && ` · ${performance.failedFlowCount} / ${performance.flowCount} ${'資料流未達標'}`}
-    </p>
-    <p data-testid="onprem-sla-verdict" data-sla-status={sla?.status ?? 'unknown'} className="mt-1 text-xs">
-      {sla && 'schemaVersion' in sla ? '服務目標（最近完整評估視窗）' : '應用服務目標（最後結果視窗）'}: {serviceVerdict(sla?.status).label}
-    </p>
-    {!compact && sla && 'schemaVersion' in sla && <ServiceSlaResults assessment={sla}/>}
   </div>;
 }
 export function OnpremRoundEvidence({ adapter }: {
     adapter: ScenarioAdapter;
 }) {
     const s = adapter.snapshot;
-    const cap = s?.capabilities;
-    const limit = admissionLimit(cap);
     const visibleMeasurements = adapter.fresh ? verifiedReceiverMeasurements(s, adapter.now) : [];
     const coverage = receiverEvidenceCoverage(s, adapter.fresh ? adapter.now : Number.POSITIVE_INFINITY);
     const trafficVisible = visibleMeasurements.some((row) => (row.receivedUplinkMbps ?? 0) > 0 || (row.receivedDownlinkMbps ?? 0) > 0);
@@ -63,15 +48,6 @@ export function OnpremRoundEvidence({ adapter }: {
       {s.agentRuntime.cycle !== undefined && ` · ${'第'} ${s.agentRuntime.cycle + 1} ${'輪'}`}
     </p>}
     <p className="break-all text-xs text-slate-600">{s?.roundId ?? '—'} · generation {s?.generation ?? '—'} · policy {s?.policyRevision ?? '—'} · snapshot {s?.sequence ?? '—'}</p>
-    <div data-testid="onprem-calibration-admission" data-verified-max-ues={cap?.verifiedMaxUes ?? ''} data-candidate-max-ues={cap?.candidateMaxUes ?? ''} data-admission-max-ues={limit ?? ''} data-commissioning-enabled={String(cap?.commissioningEnabled === true)} data-profile-id={cap?.commissioningProfile ?? ''} className="rounded bg-amber-50 p-2 text-xs">
-      <b>{cap?.capacityStatus === 'unverified_ai_trial' ? `${limit ?? '—'} UE AI 實驗：容量未驗證` : cap?.commissioningEnabled === true ? '未驗證校準' : '校準未啟用'}</b>
-      <p>{'已驗證情境流量上限'}: {cap?.verifiedMaxUes ?? '—'} · {'候選上限'}: {cap?.candidateMaxUes ?? '—'} · {'准入上限'}: {limit ?? '—'}</p>
-    </div>
-    {cap?.scopedVerifiedTrafficProfiles?.filter(profile => profile.validUntil === null || profile.validUntil > Date.now() / 1000).map(profile => <p key={profile.profileId} data-testid="onprem-scoped-capacity" className="text-xs">
-      限定 web_browsing：已驗證 {profile.verifiedDevices} UE · 每 UE 1 PDU · UL/DL 各 100 kbps
-      {profile.validUntil !== null && ` · 有效至 ${new Date(profile.validUntil * 1000).toISOString()}`}
-      {' · 僅限已驗證地理與資源配置；不是目前 UE 連線或政策寫入授權。'}
-    </p>)}
     {!adapter.fresh && <p className="text-sm text-amber-900">{terms.noFresh}</p>}
     {adapter.error && <p role="alert" className="break-words text-sm text-red-800">{adapter.error}</p>}
     {adapter.uncertain && <p role="alert" className="text-sm text-amber-900">{'提交結果未知，禁止重複送出；需後端核對原請求。'}</p>}
@@ -97,9 +73,6 @@ export function OnpremPolicyPanel({adapter}: {adapter:ScenarioAdapter}) {
     const actions = adapter.snapshot?.actions ?? [];
     const policies = actions.filter((action) => action.kind === 'application_policy');
     const audits = actions.filter((action) => action.kind !== 'application_policy');
-    const workload = audits.find((action) => action.kind === 'traffic_window'
-        && (validWorkload(action.workload) || validSessionWorkloadSummary(action.workload)))?.workload;
-    const diagnosticProbe = workload?.profileId === 'controlled_qer_probe_v1';
     const names: Record<string, string> = {
         ue_allocation: 'UE 配置',
         ue_stop: 'UE 停止／清理',
@@ -130,15 +103,6 @@ export function OnpremPolicyPanel({adapter}: {adapter:ScenarioAdapter}) {
     <h3 className="font-bold text-primary-950">{'本輪操作與量測紀錄'}</h3>
     <OnpremRoundOutcome snapshot={adapter.snapshot}/>
     {adapter.snapshot?.capabilities.reason && <p className="text-sm text-amber-900">{adapter.snapshot.capabilities.reason}</p>}
-    {workload && <section data-testid="onprem-round-workload" data-profile-id={workload.profileId} data-workload-kind={workload.workloadKind} data-probe-kbps-per-direction={workload.probeKbpsPerDirection} data-comparison-fingerprint={workload.comparisonFingerprint} data-budget-kbps-per-direction={workload.budgetKbpsPerDirection} data-requested-uplink-kbps={workload.requestedUplinkKbps} data-requested-downlink-kbps={workload.requestedDownlinkKbps} data-requested-combined-kbps={workload.requestedCombinedKbps} data-applied-uplink-kbps={workload.appliedUplinkKbps} data-applied-downlink-kbps={workload.appliedDownlinkKbps} data-applied-combined-kbps={workload.appliedCombinedKbps} data-cap-reason={workload.capReason ?? ''} data-qos-effect-claimed="false" className="rounded border border-amber-200 p-3 text-xs">
-      <h4 className="font-bold">{diagnosticProbe ? '受控 QER 診斷流量' : '固定送出負載（非 QoS 效果）'}</h4>
-      <p>{workload.profileId}</p>
-      <p>{'請求 UL / DL / 合計'}: {workload.requestedUplinkKbps} / {workload.requestedDownlinkKbps} / {workload.requestedCombinedKbps} kbps</p>
-      <p>{'套用 UL / DL / 合計'}: {workload.appliedUplinkKbps} / {workload.appliedDownlinkKbps} / {workload.appliedCombinedKbps} kbps</p>
-      <p>{workload.workloadKind === 'diagnostic_probe' ? '診斷探測：每方向預算' : workload.trafficMode === 'qos' ? 'QoS 實驗：未縮減負載；協定負載上界' : '功能測試：每方向流量預算'}: {workload.budgetKbpsPerDirection} kbps · {workload.capReason ?? '未封頂'}</p>
-      {validSessionWorkloadSummary(workload) ? <p>{terms.noSessionBreakdown}</p>
-        : <table><thead><tr><th>SUPI</th><th>{'情境'}</th><th>{'請求 / 套用 kbps'}</th></tr></thead><tbody>{workload.perUe!.map((row) => <tr key={row.supi}><td>{row.supi}</td><td>{row.scenario}</td><td>{workload.serviceContractRevision ? `UL ${row.requestedUplinkKbps} / ${row.appliedUplinkKbps} · DL ${row.requestedDownlinkKbps} / ${row.appliedDownlinkKbps}` : `${row.requestedKbps} / ${row.appliedKbps}`}</td></tr>)}</tbody></table>}
-    </section>}
     {policies.length > 0 ? <section aria-label="Official policy evidence"><h4 className="font-bold text-primary-950">{'官方 PCF → SMF → PFCP → UPF'}</h4>{policies.map((action) => <article key={action.id} data-testid="application-policy-audit" className="mt-2 rounded-lg border border-primary-200 bg-white p-3"><b className="text-xs">{'應用政策'} · {action.id}</b>{evidence(action, true)}</article>)}</section> : <p className="text-sm text-slate-600">{terms.noPolicy}</p>}
     {audits.length > 0 && <section aria-label="Resource and measurement audit"><h4 className="text-sm font-bold">{'資源與量測稽核（非政策確認）'}</h4>{audits.map(audit)}</section>}
     <OnpremRoundEvidence adapter={adapter}/>

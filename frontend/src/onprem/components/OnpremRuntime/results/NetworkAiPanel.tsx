@@ -67,7 +67,7 @@ export function SliceQosSummary({ adapter, title, simple = false }: {
             return <div key={key} className="rounded-lg border border-slate-100 bg-slate-50 p-2" data-testid={`qos-metric-${key}`} data-verdict={status} data-measurement-state={measurementState}>
         <small className="text-[10px] text-slate-500">{label}</small><b className="mt-1 block text-sm text-primary-800">{value(measured, ` ${unit}`)}</b>
         {measured == null && <small className="mt-1 block text-[9px] text-slate-500">{measurementState === 'stale' ? '量測已過期' : measurementState === 'not_measured' ? '此窗口未量測' : '此情境尚無量測窗口'}</small>}
-        <small className="mt-1 block text-[9px] text-slate-500">{'目標'}: {adapter.snapshot?.serviceRequirements ? '見服務目標（獨立範圍與視窗）' : target === null ? '未設定' : `${key.startsWith('received') ? '≥' : '≤'} ${value(target, ` ${unit}`)}`}</small>
+        <small className="mt-1 block text-[9px] text-slate-500">{'目標'}: {target === null ? '未設定' : `${key.startsWith('received') ? '≥' : '≤'} ${value(target, ` ${unit}`)}`}</small>
         <span className="mt-1 block text-[10px]" style={{color:serviceVerdict(status).color}}>{serviceVerdict(status).label}</span>
         {key === 'rttMs' && sample?.rtt?.sameTrafficWindow === false && <small className="mt-1 block text-[9px] text-slate-500">{'獨立探測（相鄰窗口）'} · {sample.rtt.validUeCount ?? '—'} / {sample.rtt.expectedUeCount ?? '—'} UE<br />{sample.rtt.finishedAt ?? '—'}</small>}
       </div>;
@@ -82,7 +82,7 @@ function RoundStatus({ adapter, simple = false }: {
     const s = adapter.snapshot;
     const coverage = receiverEvidenceCoverage(s, adapter.fresh ? adapter.now : Number.POSITIVE_INFINITY);
     const trafficCount = coverage.status === 'complete' && freshTimestamp(s?.trafficCounts?.observedAt, adapter.now) ? s?.trafficCounts?.observedTransmitting : null;
-    return <section className={card} data-testid="network-ai-round-status"><div className="mb-2 flex justify-between gap-2"><h2 className="text-sm font-bold">{'UE 網路連線'}</h2><span className="text-xs text-slate-600">{'需求人數'} {s?.allocation.total ?? '尚未取得'}</span></div>{!simple && <OnpremRoundOutcome snapshot={s} compact/>}
+    return <section className={card} data-testid="network-ai-round-status"><div className="mb-2 flex justify-between gap-2"><h2 className="text-sm font-bold">{'UE 網路連線'}</h2><span className="text-xs text-slate-600">{'需求人數'} {s?.allocation.total ?? '尚未取得'}</span></div>{!simple && <OnpremRoundOutcome snapshot={s}/>}
     <dl className="mt-3 grid grid-cols-3 gap-2 text-xs">{[['已註冊', s?.counts.registered], ['已建立資料連線', s?.counts.pduEstablished], ['最近量測有流量 UE', trafficCount]].map(([label, n]) => <div key={String(label)}><dt className="text-[10px] text-slate-500">{label}</dt><dd className="mt-1 font-bold">{adapter.fresh ? n ?? '—' : '—'} / {s?.allocation.total ?? '—'}</dd></div>)}</dl>
     {coverage.expected > 0 && <p data-testid="network-ai-receiver-coverage" data-status={coverage.status} data-expected={coverage.expected} className="mt-2 text-xs">
       接收端量測：上傳 {coverage.uplink} / {coverage.expected} · 下載 {coverage.downlink} / {coverage.expected} · 雙向 {coverage.duplex} / {coverage.expected}
@@ -262,6 +262,6 @@ function Records({ adapter }: {
 export function NetworkDiagnostics({adapter}: {adapter:ScenarioAdapter}) {
   return <div className="space-y-2"><ActionDetails adapter={adapter}/><DecisionSummary adapter={adapter}/>
     <Records adapter={adapter}/><RoundStatus adapter={adapter} simple/>
-    <SliceQosSummary adapter={adapter} title="接收端服務量測" simple/><OnpremRoundOutcome snapshot={adapter.snapshot} compact/>
+    <SliceQosSummary adapter={adapter} title="接收端服務量測" simple/><OnpremRoundOutcome snapshot={adapter.snapshot}/>
   </div>
 }

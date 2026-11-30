@@ -1,6 +1,8 @@
 /** Demand-count limit. The backend catalog is the authority; the constant is only a
- * conservative fallback for a server that does not publish `limits`. */
-export const MAX_SCENARIO_UES = 100
+ * fallback for a server that does not publish `limits`.
+ * TODO(temporary): unknown-capacity behaviour is still being decided; replace this
+ * placeholder (and drop the fallback) once that decision is made. */
+export const TEMP_FALLBACK_DEMAND_LIMIT = 100
 export interface DemandLimits {
   /** Null when the backend cannot read the commissioned slots. */
   applicationSlotsByProfile: Record<string, number> | null
@@ -13,7 +15,7 @@ export interface DemandLimit { max: number; source: 'backend' | 'fallback' }
 export function resolveDemandLimit(limits?: DemandLimits | null): DemandLimit {
   const value = limits ? limits.aiManagedMaxDemands ?? limits.maxDemands : undefined
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
-    ? { max: value, source: 'backend' } : { max: MAX_SCENARIO_UES, source: 'fallback' }
+    ? { max: value, source: 'backend' } : { max: TEMP_FALLBACK_DEMAND_LIMIT, source: 'fallback' }
 }
 export function demandLimitMessage(count: number, limit: DemandLimit): string | null {
   if (count <= limit.max) return null
