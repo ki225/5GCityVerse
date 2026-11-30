@@ -26,7 +26,7 @@ free5gc:
         cpu: '2'
         memory: 768Mi
     # Copy the upstream Tini static binary from an immutable amd64 donor.
-    # No package repository or runtime installation; see profiles/tini-donor.md.
+    # No package repository or runtime installation.
     initContainers:
       - name: install-tini
         image: krallin/ubuntu-tini@sha256:fe681211bc1e1c55caa631a379189d728b0239a2bb580ed1c59f513dd2c28f05

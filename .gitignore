@@ -49,25 +49,24 @@ tmp/
 .codex-work/
 **/test/
 **/tests/
-# Offline acceptance gates for the on-prem dependency migration.
 !/tests/
 /tests/*
-!/tests/onprem/
 
-# Include the reviewed design record without exposing other local docs.
 !/docs/
 /docs/*
 !/docs/onprem-launchers.md
 !/docs/onprem-walkthrough.md
-!/docs/deleted-network-recovery.md
-!/docs/operator-local.md
-!/docs/superpowers/
-/docs/superpowers/*
-!/docs/superpowers/specs/
-/docs/superpowers/specs/*
-!/docs/superpowers/specs/2026-11-08-onprem-dependency-migration-design.md
-!/docs/superpowers/specs/2026-11-09-city-experiment-feedback-design.md
 .kube/
 .pytest_cache/
 .ruff_cache/
 local.mk
+
+# Local design notes, patch reports and vendored upstream archives
+backend/onprem/images/patches/*.md
+!backend/onprem/images/patches/README.md
+backend/onprem/images/smf-image/SESSION_INTENT_NATIVE.md
+backend/onprem/images/smf-image/upstream/
+backend/onprem/domain/scenarios/TRAFFIC_CONTRACT.md
+backend/onprem/runtime/UE_RUNTIME.md
+infrastructure/onprem/profiles/memory-contract.md
+infrastructure/onprem/profiles/tini-donor.md
