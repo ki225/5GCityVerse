@@ -1,10 +1,8 @@
-# Pinned gNB service-slice capability
+# 多切片 gNB 映像
 
-Builds FreeRAN commit `f5f7848585d69dabe2e2023de388833bb80e6581` with a real
-multi-slice NG Setup list. This is a gNB-only artifact: do not select it for UE
-Pods. The separately commissioned UE image remains unchanged.
+以 free-ran-ue commit `f5f7848585d69dabe2e2023de388833bb80e6581` 建置,NG Setup 帶有真實的多切片清單。這是僅限 gNB 的產物,不可用於 UE Pod。參考部署改用 [fru-registration-image-v1](../fru-registration-image-v1/README.md) 的配對,本配方供單獨驗證與 `images.yaml` 的 `gnb` 角色使用。
 
-## Configuration and scope
+## 設定
 
 ```yaml
 gnb:
@@ -14,71 +12,44 @@ gnb:
     - {sst: "3", sd: "000003"}
 ```
 
-The list has 1–1024 unique entries; SST is a decimal string in 0–255 and SD is
-exactly six hexadecimal digits. SD-absent S-NSSAI is **unsupported by this
-adapter**, not forbidden by 3GPP. Canonicalization removes SST leading zeros
-and lowercases SD before duplicate detection. Empty/null lists and simultaneous
-singular/list keys are rejected. The CLI uses strict YAML loading to reject
-duplicate/unknown keys, then retains upstream non-slice validation.
+| 規則 | 說明 |
+|---|---|
+| 數量 | 1–1024 個不重複項目 |
+| SST | 0–255 的十進位字串 |
+| SD | 剛好六位十六進位;不支援無 SD(是此 adapter 的限制,不是 3GPP 的禁止) |
+| 正規化 | 先去除 SST 前導零並將 SD 轉小寫,再檢查重複 |
+| 拒絕 | 空清單、null、同時出現單數與清單的鍵、重複或未知的 YAML 鍵 |
+| 舊設定 | `gnb.snssai` 會明確遷移為單一項目清單並記錄棄用警告 |
 
-Legacy `gnb.snssai` migrates explicitly to a one-entry list and logs a deprecation
-warning when starting; validation-only output marks `legacySingular: true`.
-Console results always expose `snssaiList`; the singular response field is
-present only when the list has one entry. Multi-slice does not mean multiple
-PLMNs, tracking areas, UE sessions, or live successful slice admission.
+多切片不代表多個 PLMN、追蹤區、UE session,也不代表實際的切片准入成功。
 
-## Reproducible offline build
+## 建置
 
-Requires Linux amd64, Python 3, Git, exact Go 1.25.5, its module cache, a local
-source repository containing the pinned commit, and the already cached base OCI
-manifest `sha256:be15100a4ce6fa74161ee982657d3f61ff4438b11378160992a7b09a32682228`.
+需要 Linux amd64、Python 3、Git、Go 1.25.5 與其模組快取、含固定 commit 的原始碼,以及已快取的基底 OCI(manifest digest 釘選於 `build.py`)。輸出目錄不可已存在。
 
 ```bash
 python3 backend/onprem/images/fru-gnb-image/build.py \
-  --source-repo /absolute/path/to/free-ran-ue \
-  --base-oci /absolute/path/to/gnb-base.oci.tar \
+  --source-repo /path/to/free-ran-ue --base-oci /path/to/gnb-base.oci.tar \
   --base-sha256 <approved-archive-checksum> \
-  --go /absolute/path/to/go1.25.5/bin/go \
-  --module-cache /absolute/path/to/go/pkg/mod \
-  --output /absolute/path/to/new-output-directory
+  --go /path/to/go1.25.5/bin/go --module-cache /path/to/go/pkg/mod \
+  --output /path/to/new-output-directory
 ```
 
-No import, push, rollout, restart, or cluster mutation is performed. Output must
-not exist. The recipe sets GOROOT for the selected toolchain (ignoring a stale
-shell GOROOT), extracts exactly the pinned Git commit, and applies the ordered,
-SHA-256-pinned patches: NGAP identity guard, initial NAS read length, bounded
-PDU completion, ordered uplink, then service slices. Existing transport fixes
-are not silently lost when replacing the binary. The base layers and config are
-verified and retained; replacing its binary does not inherit unlisted historical
-binary-only fixes.
+建置依序套用固定雜湊的補丁:NGAP ID 防護、初始 NAS 讀取長度、PDU 完成期限、上行順序、服務切片。基底的層與設定會驗證並保留,取代執行檔不會繼承未列出的歷史修正。
 
-Validation includes module verification, the Go gNB/model/cmd suite, YAML through
-the upstream non-slice validator and constructor to NGAP encode/decode at 1, 3
-and 1024 slices, invalid/duplicate configuration cases, and the built executable's
-real CLI. The CLI is explicitly offline:
+驗證含模組檢查、Go 的 gNB 與模型測試、YAML 經上游驗證到 NGAP 編解碼(1、3、1024 個切片)、錯誤設定案例,以及實際執行檔的離線 CLI:
 
 ```bash
 /path/to/free-ran-ue gnb --validate-config --config /path/to/gnb.yaml
 ```
 
-`--validate-config` reports canonical slices and
-`cityverse.free-ran-gnb.snssai-list/v1` only after validation; it opens no network
-sockets. This validates configuration handling, **not** a live NG Setup exchange.
+CLI 不開網路 socket,只驗證設定處理,不代表實際的 NG Setup。
 
-Outputs: `free-ran-ue-service-slices.oci.tar`, `build-receipt.json`, verbose Go
-test logs, module/build logs, and executable positive/negative fixtures. The
-receipt pins manifest, binary, source, patch chain and recipe checksums; includes
-`capabilities`, `testsPassed`, `capabilityProof`, `imported: false`, and
-`deployed: false`. `patchSha256` is a `sha256:`-prefixed checksum. Use the actual
-receipt manifest digest; never alias an unrelated image to that digest. A Helm
-capability receipt verifies a configuration claim, not running image identity
-or protocol readiness; runtime observations remain necessary.
+## 產出
 
-## Remaining registration-only dependency
+`free-ran-ue-service-slices.oci.tar`、`build-receipt.json`(固定 manifest、執行檔、原始碼、補丁鏈與配方雜湊,並含 `capabilities`、`testsPassed`、`imported: false`、`deployed: false`)、測試與建置日誌。請使用收據中的實際 manifest digest,不要把無關映像別名成該 digest。
 
-The pinned UE `Ue.Start` still unconditionally establishes PDU after registration.
-Moreover, the retained gNB bounded-PDU patch expects completion within 40 seconds
-of N1 acceptance. Bootstrap registration-only needs a separate, coordinated UE
-and gNB lifecycle change before live A04/A05 can pass. This multi-slice
-artifact does not claim to implement that change, session-preserving HA, or live
-UE registration/PDU/traffic validation.
+## 未涵蓋
+
+- 上游 UE 的 `Ue.Start` 註冊後仍會無條件建立 PDU,且 gNB 的 PDU 完成補丁預期在 N1 接受後 40 秒內完成;僅註冊需要 UE 與 gNB 協調修改,見註冊映像。
+- 不涵蓋 session-preserving HA 與實機註冊、PDU、流量驗證。

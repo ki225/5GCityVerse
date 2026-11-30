@@ -1,47 +1,28 @@
-# Internal AF callback dependency image
+# AF 回呼依賴映像
 
-The callback listens directly with Hypercorn, accepting HTTP/1 health/admin
-requests and official PCF HTTP/2 prior-knowledge callbacks on port 9082. There
-is no forwarding proxy: the application validates the real TCP peer against
-the trusted PCF Pod IP. Source files remain in the audited ConfigMap; secrets
-and the SQLite journal are never copied into this image.
+PCF 回呼服務的執行環境。以 Hypercorn 直接監聽 TCP 9082,同時接受 HTTP/1 的健康與管理請求,以及官方 PCF 的 HTTP/2 prior-knowledge 回呼。沒有轉送代理,應用會驗證實際的 TCP 來源是否為受信任的 PCF Pod IP。應用原始碼留在受稽核的 ConfigMap,密鑰與 SQLite journal 不會進入映像。
 
-Build from this directory:
+| 項目 | 說明 |
+|---|---|
+| 基底 | Python 3.11,以 digest 釘選 |
+| 依賴 | 7 個 Python 套件,版本與 wheel SHA256 鎖在 `requirements.lock`,以 `--require-hashes` 安裝 |
+| 執行 | 多階段建置,不含 wheel 快取,UID/GID 1337,以 exec 健康檢查探測 `/health` |
+| 建置內容 | 以允許清單排除所有應用資料與密鑰 |
+| 目前釘選 | `policy_callback.py` 的 `CALLBACK_IMAGE`(以 digest 釘選) |
 
-```text
+## 建置與匯入
+
+1. **建置**:在本目錄執行。
+
+```bash
 docker build --platform linux/amd64 -t cityverse/af-callback-deps:hypercorn-0.18.0 .
 ```
 
-Import the image into the dedicated core node's `k8s.io` containerd namespace,
-verify its OCI manifest digest, and update `policy_callback.CALLBACK_IMAGE` only
-after h2c tests pass. The current renderer pin is the tested local manifest;
-it is not a claim that this image is published to Docker Hub. Preloading is
-required. Fresh builds may produce a different manifest digest; never substitute
-a tag-only deployment or assume a newly built digest matches the recorded pin.
+2. **匯入**:匯入專用核心節點的 `k8s.io` containerd 命名空間並驗證 OCI manifest digest,h2c 測試通過後才更新 `CALLBACK_IMAGE`。
+3. **推出**:先在實體 UE 清理後停止受管的 helper,只更新 callback 的 ConfigMap 與 Deployment,保留 Secret、PV/PVC 與 journal,核對來源雜湊與健康狀態後再重啟 helper。
 
-The Python 3.11 base is digest-pinned. All seven Python dependencies are exact
-versions with wheel SHA256 hashes, installed with `--require-hashes`. The
-multi-stage image excludes the wheel cache, uses UID/GID 1337, and has an exec
-health check. A build-context allowlist excludes all application data/secrets.
+## 注意
 
-Validation on 2026-09-28:
-
-| Iteration | Check | Result |
-| --- | --- | --- |
-| 1 | Skill validator | CRLF execution failure; normalized stream retry timed out installing Checkov |
-| 2 | Pinned hadolint 2.14.0 container | Exit 0, no findings |
-| 2 | Actual Docker build and hash-checked pip install | Passed |
-| 2 | Rendered resources, strict 1.34 schema and server dry-run | 5/5 passed each |
-
-Scanner coverage is **partial**: Checkov and image-CVE scanning did not finish
-and no vulnerability-free claim is made. Manual checks found no secret, root
-runtime, tag-only base, shell-form entrypoint, or missing health check. Final
-image size was 127,018,420 bytes; dependency layer caching is enabled. There is
-no before/after size-reduction claim. Complete vulnerability scanning before
-production promotion; this artifact is scoped to the dedicated test lab.
-
-When rolling out, first stop the owned helper after physical UE cleanup, then
-update only callback ConfigMap/Deployment. Preserve Secret/PV/PVC identities and
-journal records, verify both source checksums and live health, then restart the
-owned helper. A successful h2c health check does not prove an official callback
-or resolve an unknown policy ownership record.
+- 映像沒有發布到 Docker Hub,必須預先載入;重新建置可能產生不同的 digest,不要使用只有標籤的部署,也不要假設新 digest 等於目前的釘選。
+- 掃描未完成:Checkov 與映像 CVE 掃描沒有跑完,不宣稱無漏洞,升級到正式環境前需補掃。此產物僅限專用測試環境。
+- h2c 健康檢查成功不證明收到官方回呼,也不解決未知的政策擁有權紀錄。

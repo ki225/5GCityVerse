@@ -1,198 +1,128 @@
-# Persistent traffic manager
+# 流量管理器
+
+每個 UE 與 N6 Pod 的 `traffic` 容器內以 PID 1 執行一個 Go manager,管理 iperf3 流量與應用回聲探測。由根目錄 `make image-traffic` 建置參考映像。
+
+```text
+Python transport → 持久 HTTP 連線 → Go manager → 固定的 Bash worker → iperf3
+```
+
+- 身分、detached 狀態與全域 iperf3 缺席檢查直接讀 procfs 與狀態檔,不啟動子行程。
+- 1–49 個 UE 的批次與較大的 detached 路徑都經由 manager;其他動作沿用既有 worker 腳本、持久保留、期限、共同的放行 epoch、封存結果與精確的程序與 socket 清理。
+- 每個 Pod 以 downward API 取得身分。本機 HTTP 端點不需管理憑證,但保留每個指令的擁有權、界限與 token 鎖,端點只供受信任的本機網路使用。
+- 後端對每個 Pod 容器 epoch 重用三條連線:讀取、短寫入與長批次 worker,長 worker 有獨立的准入名額。失敗的指令會丟棄連線,不自動重送,也不改走 exec。
 
 ## Pod 內 HTTP API
 
-下表的 4 個路由分屬兩種啟動模式。預設 manager 監聽 TCP 9084。以 `--application-echo :PORT` 啟動的接收端在指定埠同時提供 TCP cohort API 與 UDP echo。兩者都由 Pod 內的二進位程式提供。
+預設 manager 監聽 TCP 9084。以 `--application-echo :PORT` 啟動的接收端在指定埠同時提供 TCP cohort API 與 UDP echo。
 
 | 服務 | Method / route | 參數 | 作用 |
-| --- | --- | --- | --- |
-| manager | `GET /healthz` | 無 | 回傳純文字 `ok`，確認 HTTP 程序可回應。 |
-| manager | `POST /v1/control` | JSON，依下表選擇 `mode` 與 `action`。共同欄位為 `podUid`、`timeout`（秒）、`encoded` 與 `epoch`（省略為 0）。 | 驗證工作請求與 Pod 身分，依工作模式讀取狀態或執行流量控制，回傳文字結果。 |
-| application echo | `POST /v1/cohort/open` | JSON，`cohortId`（32 位十六進位字串）、`expectedPackets`（2–1000）。 | 建立有效期 15 秒的接收批次，綁定呼叫來源 IP，回傳批次資料。 |
-| application echo | `POST /v1/cohort/close` | JSON，同一 `cohortId`、`expectedPackets`，來源 IP 須與 open 相同。 | 關閉批次並回傳接收序號、接收時間與重複數，供傳送端對帳。 |
+|---|---|---|---|
+| manager | `GET /healthz` | 無 | 回傳純文字 `ok` |
+| manager | `POST /v1/control` | JSON:`mode`、`action`、`podUid`、`timeout`(秒)、`encoded`、`epoch`(省略為 0) | 驗證工作請求與 Pod 身分,讀取狀態或執行流量控制 |
+| application echo | `POST /v1/cohort/open` | `cohortId`(32 位十六進位)、`expectedPackets`(2–1000) | 建立 15 秒有效的接收批次,綁定呼叫來源 IP |
+| application echo | `POST /v1/cohort/close` | 同一 `cohortId` 與 `expectedPackets`,來源 IP 須相同 | 關閉批次並回傳接收序號、時間與重複數 |
 
-| control 模式 | 支援的 action | 模式專屬參數與功能 |
-| --- | --- | --- |
-| 預設（省略 `mode`） | `identity`、`absence`、`census` | 指定內嵌 worker 的 `scriptSha256`，`encoded="-"`、`epoch=0`，timeout 上限 10 秒。依序查詢 boot/netns、iperf3 是否存在、原生程序與工作清冊。 |
-| 預設 | `capability`、`start`、`status`、`release`、`collect`、`cancel` | 同樣指定 `scriptSha256`。傳入 base64 detached reservation（v1/v2、token、角色、身分），供工作能力檢查、啟動、查詢、同步放行、收集與取消。僅 release 使用正數 epoch。 |
-| `batch` | `server`、`client`、`ready`、`client_ready`、`release`、`cancel`、`status` | `scriptSha256` 選擇 batch worker，另傳 `token`（32 位小寫十六進位）、base64 工作內容、非負 epoch，timeout 上限 52 秒。管理整批流量兩端的啟動與同步狀態。 |
-| `continuous` | `start`、`status`、`read`、`stop`、`probe` | `encoded` 為 base64 的 `cityverse.continuous/v1` reservation，含 roundId、generation、intervalSeconds、身分及單一 job 綁定。read 的 epoch 為讀取游標，其他操作為 0。probe 另帶 `probe` 物件（port、count、intervalMs、responseTimeoutMs、lateGraceMs）與 `probeBinding`（64 位十六進位的本輪識別，必填），結果原樣帶回 `probeBinding`；非 probe 操作帶這兩欄即拒絕。不傳外層 token 或 scriptSha256，timeout 上限 10 秒。 |
+| control 模式 | action | 說明 |
+|---|---|---|
+| 預設(省略 `mode`) | `identity`、`absence`、`census` | 帶內嵌 worker 的 `scriptSha256`,`encoded="-"`、`epoch=0`,timeout 上限 10 秒;查詢 boot/netns、iperf3 是否存在、原生程序與工作清冊 |
+| 預設 | `capability`、`start`、`status`、`release`、`collect`、`cancel` | 同帶 `scriptSha256`,`encoded` 為 base64 的 detached reservation(v1/v2);只有 `release` 使用正數 epoch |
+| `batch` | `server`、`client`、`ready`、`client_ready`、`release`、`cancel`、`status` | `scriptSha256` 選批次 worker,另帶 `token`(32 位小寫十六進位)與 base64 工作內容,timeout 上限 52 秒 |
+| `continuous` | `start`、`status`、`read`、`stop`、`probe` | `encoded` 為 base64 的 `cityverse.continuous/v1` reservation;`read` 的 epoch 是讀取游標,其餘為 0;不帶 token 與 `scriptSha256`,timeout 上限 10 秒 |
 
-## 檔案與功能
+`probe` 另帶 `probe` 物件(`port`、`count`、`intervalMs`、`responseTimeoutMs`、`lateGraceMs`)與必填的 `probeBinding`(64 位十六進位的本輪識別),結果原樣帶回;非 probe 操作帶這兩欄會被拒絕。
 
-manager 啟動時對內嵌的 `legacy.sh` 與 `tuned.sh` 計算 SHA-256，分別對應 detached reservation v1 與 v2。控制請求、程序清冊及關機清理共用此對照。既有 caller 照常傳入 `scriptSha256`。
+manager 啟動時對內嵌的 `legacy.sh` 與 `tuned.sh` 計算 SHA-256,分別對應 detached reservation v1 與 v2。
 
-| 檔案（相對於本目錄） | 職責 |
-| --- | --- |
-| `main.go` | manager HTTP 與 PID 1 入口、請求驗證、worker 調度、連續流量生命週期、程序清冊及控制狀態追蹤。 |
-| `closed_gc.go` | 檢查已關閉工作的保留條件並清理舊資料。 |
-| `detached_schema_test.go` | 驗證 schema 對應到指定 worker 的摘要，涵蓋腳本文字變動、未知版本及不相容的 worker。 |
-| `application_probe.go`、`application_echo_cohort.go` | 前者執行 UDP 探測、統計與 echo 服務，後者維護接收批次及 TCP 開關批次協定。 |
-| `build.py`、`Dockerfile`、`go.mod`、`.gitignore`、`README.md` | 建置與 worker 匯出、映像組裝、Go 模組、產物排除及本模組說明。 |
-| `patches/iperf3-3.21-accounting-clock.patch`、`patches/iperf3-3.21-single-udp-listener.patch` | 分別為 iperf3 加入計量起始時鐘與單向 UDP listener 最佳化。 |
-| `application_probe_test.go`、`census_test.go` | 驗證 UDP 回應、cohort 收包與時間語意，以及程序清冊完整性。 |
-| `continuous_test.go`、`continuous_independent_test.go` | 驗證連續工作的生命週期、游標、精確程序身分及不確定啟動狀態。 |
-| `continuous_http_test.go`、`continuous_receiver_scope_test.go` | 提供離線 HTTP/程序測試環境與模擬 iperf，驗證批次切換後的 receiver stream 選取。 |
-| `control_fence_test.go`、`readonly_fence_independent_test.go`、`process_revision_independent_test.go` | 驗證唯讀觀測、待執行控制及程序版本辨識。 |
-| `scripts/{legacy,tuned,tuned-capability}.sh` | build.py 自 Python worker 匯出的 detached 腳本與能力檢查。 |
-| `scripts/{batch,batch-free-ran,batch-shard,batch-shard-free-ran}.sh` | 建置時匯出的批次、分片與 free-ran 變體，供 Go embed。 |
-| `cityverse-traffic-manager`、`iperf3`、`__pycache__/build.*.pyc` | 本機建置產物與 Python 快取。 |
+## 檔案
 
-One manager runs as PID 1 in each UE/N6 Pod's existing `traffic` container:
+| 檔案 | 職責 |
+|---|---|
+| `main.go` | manager 入口、請求驗證、worker 調度、連續流量生命週期、程序清冊與控制狀態 |
+| `closed_gc.go` | 已關閉工作的保留條件與舊資料清理 |
+| `application_probe.go`、`application_echo_cohort.go` | UDP 探測、統計與 echo 服務;接收批次與 TCP 開關批次協定 |
+| `build.py`、`iperf_build.py`、`worker_scripts.py` | 匯出 worker 腳本供 Go embed、iperf3 建置與雜湊 |
+| `Dockerfile`、`go.mod` | 映像組裝(預設 target 使用 stock iperf3)與 Go 模組 |
+| `patches/` | iperf3 3.21 的計量時鐘與單一 UDP listener 補丁 |
+| `scripts/` | `build.py` 匯出的 detached、批次、分片與 free-ran 變體腳本 |
+| `*_test.go` | 單元測試:探測、清冊、連續工作、控制 fence、唯讀觀測與程序版本 |
 
-```text
-Python transport → persistent HTTP connections → Go manager → fixed Bash workers → iperf3
-```
+## 建置
 
-Identity, detached status and global iperf3 absence read procfs/state directly,
-without subprocesses. Both the 1–49 UE batch and larger detached paths use the
-manager. Other
-actions retain the existing worker scripts, durable reservation, deadlines,
-common release epoch, sealed results and exact process/socket cleanup.
-Each Pod uses downward-API identity. The local HTTP endpoint requires no
-management credential; per-command ownership, bounds and token locks remain.
-The endpoint is for the trusted local network.
+一般用根目錄的 `make image-traffic`。需要 Linux amd64、Go、gcc、make、autotools、靜態 libc 開發檔、Docker BuildKit,以及 ESnet 3.21 原始碼封存(`https://codeload.github.com/esnet/iperf/tar.gz/refs/tags/3.21`,SHA256 已釘選在 builder)。
 
-## Build
-
-From the repository root, with Go installed:
-
-```sh
-python backend/onprem/traffic_manager/build.py
-docker build --network=none -t cityverse/traffic-manager:local backend/onprem/traffic_manager
-```
-
-The builder exports the exact Python worker strings into Go embed assets, then
-builds a static Linux amd64 executable. No Go dependencies are downloaded. The
-Dockerfile retains the original digest-pinned iperf3 base image.
-
-### Single UDP listener build
-
-The optional `udp-single-listener` Docker target patches ESnet iperf 3.21.
-After accepting the final peer of a single, unidirectional UDP stream, upstream
-binds a replacement listener that its server loop immediately closes. The patch
-duplicates the existing connected descriptor for that close. It preserves the
-stream socket, peer, cookie, buffers and accounting; multiple streams and
-`--bidir` retain the upstream listener path. This reduces calls intercepted by
-WSL mirrored networking without changing measurement duration or acceptance.
-
-Build on Linux/WSL with gcc, make, autotools and static libc development files:
-
-```sh
-# Download the ESnet 3.21 tag archive separately. The builder checks its SHA256.
-python backend/onprem/traffic_manager/build.py --iperf3-source /private/path/iperf-3.21.tar.gz
-docker build --network=none --target udp-single-listener -t cityverse/traffic-manager:udp-single-listener backend/onprem/traffic_manager
-```
-
-Source: `https://codeload.github.com/esnet/iperf/tar.gz/refs/tags/3.21`.
-The source SHA256 is pinned in the builder. Build receipts, including patch and
-binary hashes, are in `.tmp/traffic-manager-build/iperf3-build.json`. Generated
-binaries are local build artifacts. The default Docker target keeps stock iperf3.
-This optimization alone does not establish live AI E2E acceptance.
-
-Import the image into the target K8s container runtime. Use its **manifest
-digest**, not the Docker configuration/image ID, for deployment.
-
-### Package the reference image
-
-The 20-UE install uses the `udp-single-listener` target for the UE manager
-and scenario receiver. Both need the patched iperf3 accounting clock. On
-Linux amd64, start in the repository root with the project's Python environment,
-Go, gcc, make, autotools, static libc development files and Docker BuildKit.
-Provide the ESnet 3.21 archive described above as `IPERF3_SOURCE`.
+1. **匯出 worker 並編譯**:靜態 Linux amd64 執行檔,不下載 Go 依賴。
 
 ```bash
-set -e
-IMAGE_WORK=$(mktemp -d -p "$HOME" cityverse-manager.XXXXXXXX)
-python backend/onprem/traffic_manager/build.py --iperf3-source "$IPERF3_SOURCE"
-docker build --network=none --platform linux/amd64 --target udp-single-listener \
-  -t cityverse/traffic-manager:reference backend/onprem/traffic_manager
-docker run --rm --user 1000:1000 --read-only --entrypoint sh \
-  cityverse/traffic-manager:reference -ec \
-  'test -x /usr/local/bin/cityverse-traffic-manager && test "$(command -v iperf3)" = /usr/local/bin/iperf3 && iperf3 --version'
-python backend/onprem/images/amf-upstream-image/export_oci.py \
-  --image cityverse/traffic-manager:reference --output "$IMAGE_WORK/layout"
-export CITYVERSE_TRAFFIC_MANAGER_ARCHIVE="$IMAGE_WORK/traffic-manager.oci.tar"
-tar -C "$IMAGE_WORK/layout" -cf "$CITYVERSE_TRAFFIC_MANAGER_ARCHIVE" oci-layout index.json blobs
+python backend/onprem/traffic_manager/build.py --iperf3-source /path/to/iperf-3.21.tar.gz
 ```
 
-Pass the archive to the root README's `build-images.py values` command. It
-reads the actual OCI manifest digest and prints the matching import commands.
-Materialization binds the UE sidecar and application client/server profiles
-to that same digest. A new installation can use a locally rebuilt archive
-with a different digest.
+2. **建映像**:`udp-single-listener` target 套用兩個 iperf3 補丁,UE 與接收端都需要。
 
-For the current default artifact digests, OCI import commands and source rebuild
-steps, see the [local native image guide](../../../infrastructure/onprem/README.md#local-native-images). Images use `IfNotPresent` and are not assumed to be published remotely.
+```bash
+docker build --network=none --platform linux/amd64 --target udp-single-listener \
+  -t cityverse/traffic-manager:reference backend/onprem/traffic_manager
+```
 
-## Enable
+3. **確認內容**
 
-The formal city uses the manager image from the commissioned resident and
-application profiles. Its native census and continuous workloads use that
-binding directly. The separate WSL detached batch mode reads
-`CITYVERSE_ONPREM_TRAFFIC_MANAGER_IMAGE` when scenario, batch and detached
-traffic have been enabled together.
+```bash
+docker run --rm --user 1000:1000 --read-only --entrypoint sh cityverse/traffic-manager:reference -ec \
+  'test -x /usr/local/bin/cityverse-traffic-manager && test "$(command -v iperf3)" = /usr/local/bin/iperf3 && iperf3 --version'
+```
 
-The retired receiver commissioning command has been removed. Building the manager produces a local artifact; existing N6 receivers require a separate deployment.
+4. **匯出 OCI 封存**:部署以 OCI **manifest digest** 為準,不是 Docker 的 image ID。
 
-The backend reuses three connection lanes per exact Pod/container epoch: reads,
-short writes and long batch workers. Long workers have separate admission slots.
-Failed commands discard the connection and are not
-automatically replayed or sent through exec as a fallback.
+```bash
+python backend/onprem/images/amf-upstream-image/export_oci.py --image cityverse/traffic-manager:reference --output /path/to/layout
+tar -C /path/to/layout -cf traffic-manager.oci.tar oci-layout index.json blobs
+```
 
-## Go verification
+- 建置收據(含補丁與執行檔雜湊)在 `.tmp/traffic-manager-build/iperf3-build.json`。
+- `build-images.py values` 會讀封存的實際 digest 並印出匯入指令,UE sidecar 與應用的 client/server profile 都綁定同一個 digest;在新節點用本機重建的封存即可,digest 可以不同。
+- 映像用 `IfNotPresent`,不假設已發布到遠端。
+- 預設 Docker target 保留 stock iperf3。
 
-Export the worker scripts with the build recipe above, then run `go test ./...` in this directory on Linux. The in-module Go cases exercise the manager and application echo handlers.
+測試:匯出 worker 後在本目錄執行 `go test ./...`(Linux)。
 
-## Optional application echo observations
+## iperf 計量時鐘
 
-The same manager binary supports `--application-echo :PORT` as an optional
-application Pod sidecar. `controlled_receiver_template(application_probe=...,
-probe_image=...)` renders its bounded resources, non-root security context,
-native echo readiness check and TCP/UDP Service ports. `probe_image` must be an
-explicit manifest digest built from the current source using the build steps
-above; existing image digests do not acquire this capability automatically.
-There is no additional management credential.
+兩個 iperf3 補丁:
 
-`application_probe` contains explicit `port`, `count` (2–1000), `intervalMs`
-(5–200), `responseTimeoutMs` (10–1000) and `lateGraceMs` (0–1000). The caller
-must select the demand for measurement and the listener must be commissioned.
-The existing UE workload lease supplies the application address and the exact
-UE source IP/TUN. Both UDP probes and TCP cohort readback bind to that source
-and interface. No workload is restarted to obtain a measurement.
+| 補丁 | 作用 |
+|---|---|
+| `iperf3-3.21-single-udp-listener.patch` | 單一單向 UDP 串流接受最後一個對端後,上游會綁定一個隨即被關閉的替換 listener;補丁改為複製既有的已連線描述符來關閉,串流 socket、對端、cookie、緩衝與計量不變,多串流與 `--bidir` 維持上游路徑,以減少 WSL mirrored networking 攔截的呼叫 |
+| `iperf3-3.21-accounting-clock.patch` | 單一單向、無 omit 的 UDP 串流,JSON 的 `start.accounting_timestamp` 加入 `CLOCK_BOOTTIME` 微秒讀數,不改 socket、計時器或計數 |
 
-`udp-application-echo-roundtrip-v1` measures request/echo RTT and loss by each
-request's response deadline. Late unique replies remain lost, and duplicate
-replies never reduce loss. `udp-application-echo-forward-closed-cohort-v1`
-compares the actual sent sequence cohort against unique packets observed by
-the receiver until explicit close. Receiver timestamps have their own process
-clock domain; no sender/receiver clock subtraction is performed. Both are
-active application endpoint probe measurements, not iperf workload packet loss.
+後端用這個起點、本機計量時長與收集器的開機時鐘,在同一次 Linux 開機內核對共同區間與新鮮度,不受牆上時鐘調整影響;UTC 只用於顯示,連線建立與程序收尾不算計量起點。沒有此欄位的舊執行檔採保守估計,格式錯誤的欄位不會退回舊路徑。
 
-After the first selected measurement, the existing managed workload reader
-continues sampling between decision rounds. Its per-lease memory buffer holds
-at most 12000 sent sequences (`12000 // count` closed cohorts, capped at 128).
-Each probe request carries the caller's current round binding (`probeBinding`),
-which the result echoes and the caller verifies. Retained receipts keep the
-validated summary plus a sequence-indexed timeline (sentAt, receiver receivedAt);
-snapshots carry that timeline only for demands under active continuity, other
-probe windows are stored as summaries with their evidenceRef. Receipts include actual windows,
-sampler incarnation, attempt sequence and retention floor;
-failed attempts remain visible. Grace, control/read time and unsent gaps between
-cohorts are not manufactured into continuous offered traffic. Stopping the
-existing workload lease stops this sampler. Buffer loss, a process restart,
-insufficient resolution or an unconfigured listener cannot prove continuity.
+## 應用回聲探測
 
-Missing configuration is reported as `application-echo-not-configured`,
-`application-route-not-configured` or `managed-probe-not-configured`; an actual
-native transport/listener failure is `application-probe-unavailable`.
-Loopback tests validate the producer protocol and adapters; production N6/TUN
-reachability, image installation and QoS/continuity effects need live validation.
+同一個 manager 以 `--application-echo :PORT` 作為應用 Pod 的 sidecar,就緒檢查為 `--application-echo-check 127.0.0.1:PORT`。接收端範本由 `runtime/resources/applications.py` 驗證其 `application_probe`:
 
-# iperf accounting time
+| 欄位 | 範圍 |
+|---|---|
+| `port` | 探測埠 |
+| `count` | 2–1000 |
+| `intervalMs` | 5–200 |
+| `responseTimeoutMs` | 10–1000 |
+| `lateGraceMs` | 0–1000 |
 
-The optional build pinned to ESnet 3.21 also applies `patches/iperf3-3.21-accounting-clock.patch`.
-For a single, unidirectional UDP stream without omit time, JSON includes a `CLOCK_BOOTTIME` microsecond reading in `start.accounting_timestamp` around the native monotonic accounting start. The patch does not change sockets, timers, or counters.
-The backend compares this start, local accounting duration, and collector boot clock within the same Linux boot to check a common interval and freshness. Wall-clock adjustments cannot change the validation result.
-UTC is derived from the observation time for display only. Connection setup and process teardown are not treated as accounting start times.
-Older binaries without this field use conservative estimation; malformed fields do not fall back to the old path and masquerade as valid. Build receipts also record the accounting patch SHA256.
+探測映像必須是由目前原始碼建置、以 manifest digest 指定的映像,既有映像不會自動具備此能力。
+
+| 量測 | 說明 |
+|---|---|
+| `udp-application-echo-roundtrip-v1` | 依每個請求的回應期限計算 RTT 與遺失;逾期的唯一回覆仍算遺失,重複回覆不降低遺失 |
+| `udp-application-echo-forward-closed-cohort-v1` | 比對實際送出的序號批次與接收端到明確關閉前觀察到的唯一封包;接收端時間戳有自己的時鐘域,不做收發兩端時間相減 |
+
+- 兩者都是應用端點的主動探測,不是 iperf 工作負載的封包遺失。
+- 探測綁定 UE 工作負載租約提供的應用位址與精確的 UE 來源 IP/TUN(UDP 與 TCP cohort 都是),不重啟任何工作負載。
+- 第一次選定量測後,既有的受管工作負載讀取器會在決策輪之間持續取樣,每個租約的記憶體緩衝最多 12000 個已送序號(`12000 // count` 個已關閉批次,上限 128)。
+- 每個探測請求帶呼叫端目前的輪次綁定 `probeBinding`,結果回傳並由呼叫端核對。保留的收據包含驗證過的摘要與序號時間線(`sentAt`、接收端 `receivedAt`),時間線只保留給持續性連線的需求,其他探測視窗存摘要與 `evidenceRef`;收據也記錄實際視窗、取樣器世代、嘗試序號與保留下限,失敗的嘗試仍可見。
+- 寬限、控制與讀取時間以及批次之間未送出的空檔,不會被當成連續送出的流量。停止工作負載租約即停止取樣。緩衝遺失、程序重啟、解析度不足或未設定 listener 都不能證明連線連續。
+
+| 狀態碼 | 意義 |
+|---|---|
+| `application-echo-not-configured`、`application-route-not-configured`、`managed-probe-not-configured` | 缺少設定 |
+| `application-probe-unavailable` | 原生傳輸或 listener 實際失敗 |
+
+迴路測試只驗證生產端協定與轉接,正式的 N6/TUN 可達性、映像安裝與 QoS 或連線連續性效果需實機驗證。

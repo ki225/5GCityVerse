@@ -1,21 +1,21 @@
-# Metre migration shape — non-live example
+# 公尺制範例(零 UE)
 
-This explicitly selected example uses the approved first-city geometry:
-24,000 × 24,000 m and central (12,000, 12,000) m, with the approved 2300m cap.
-It is **count=0 infrastructure-only**, not the user's final UE roster and not
-proof of all-UE registration. Nothing selects this file automatically.
+明確選用的非實際部署範例,沒有任何東西會自動選到它。`city.json` 是唯一入口,可重用的 profile 檔提供容量、核心與服務宣告、傳輸與應用政策,不含內嵌憑證。
 
-`city.json` is the single entrypoint; versioned reusable profile files carry
-capacities, core/service declarations, adapter transport and application policy.
-No inline credentials are present. The identity roster is empty deliberately;
-do not use generated or guessed SUPIs/credentials for the actual migration.
+| 項目 | 值 |
+|---|---|
+| 城市範圍 | 24,000 × 24,000 m |
+| Central | (12,000, 12,000) m |
+| CPU 上限 | 2300m |
+| UE 名冊 | 空(`count=0`),只含基礎設施,不代表所有 UE 註冊成功 |
+| gNB / UE 配對 | 以 digest 釘選,延後 PDU 模式,gNB 完成逾時 30 秒 |
+| N3 延遲 | 單向宣告,選定 gNB 為 4.748 ms;移動 Central 不會重算,延遲不是實測 QoS |
 
-The explicit directional N3 delays preserve the preceding chart's declarations
-(selected gNB: 4.748 ms each way); moving central has **not** recalculated delay.
-Other facilities remain declarations only. These delays are not measured QoS.
-All counts, facility coordinates and bounds are input, not compiler constants.
+所有數量、座標與邊界都來自輸入,不是編譯器常數。名冊刻意留空,請勿用產生或猜測的 SUPI 與憑證。
 
-From repo root in Ubuntu with an explicitly configured project Python:
+## 渲染
+
+1. **渲染**:在 Ubuntu、repo 根目錄,指定專案的 Python。
 
 ```bash
 CITYVERSE_PYTHON=/absolute/path/to/project-venv/bin/python \
@@ -24,19 +24,7 @@ CITYVERSE_PYTHON=/absolute/path/to/project-venv/bin/python \
   --hostname example-node --output /new/output/directory
 ```
 
-The runtime profile selects the digest-pinned gNB/UE registration pair in
-deferred PDU mode with a 30-second gNB completion timeout. The empty UE roster
-needs no subscriber profile or credentials.
-
-To exercise the install post-renderer offline, set
-`CITYVERSE_GNB_ARTIFACT_DIR` to the matching registration build directory
-containing the OCI archive, build receipt, source and test evidence from
-`scripts/build-images.py build ue`. Export the same `CITYVERSE_PYTHON` used
-for the render and set
-`CITYVERSE_CITY_INPUTS_FILE` to the [city input-path manifest](../../city_compiler/reference/INPUTS.md)
-using this `city.json` and the same operational overlay as the render. For the
-command above, the overlay is `../../value.yaml` with
-`CITYVERSE_LOCAL_HOSTNAME` replaced by `example-node`.
+2. **離線驗證後處理器**:設定 `CITYVERSE_GNB_ARTIFACT_DIR`(`build-images.py build ue` 的建置目錄)與 `CITYVERSE_CITY_INPUTS_FILE`([輸入清單](../../city_compiler/reference/INPUTS.md),指向此 `city.json` 與渲染使用的 overlay,即 `value.yaml` 並把 `CITYVERSE_LOCAL_HOSTNAME` 換成 `example-node`),`CITYVERSE_PYTHON` 與渲染相同。
 
 ```bash
 env -u CITYVERSE_OFFLINE_PREVIEW helm template cityverse \
@@ -45,13 +33,11 @@ env -u CITYVERSE_OFFLINE_PREVIEW helm template cityverse \
   --post-renderer infrastructure/onprem/scripts/post-render.sh
 ```
 
-Helm exits successfully after admission. To see the verifier's JSON status
-(`offline_pair_capability_verified`), run the same gate on the rendered
-workloads:
+3. **看驗證狀態**:輸出 JSON 狀態 `offline_pair_capability_verified`。
 
 ```bash
 python3 infrastructure/onprem/scripts/validate-virtual-sites.py \
   /new/output/directory/runtime.yaml --require-deployable
 ```
 
-These commands do not contact Kubernetes or exercise UE registration.
+以上指令不連線 Kubernetes,也不執行 UE 註冊。

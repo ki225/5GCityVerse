@@ -1,61 +1,46 @@
-# Explicit registration-only native runtime v1
+# 常駐 UE 註冊映像
 
-This recipe builds pinned upstream `f5f7848585d69dabe2e2023de388833bb80e6581` with the gNB transport and service slice patches, resident UE registration, membership, slice authorization and serving-cell identity. It produces the paired binary, native test results, CLI checks and an OCI archive.
+以固定的 free-ran-ue commit `f5f7848585d69dabe2e2023de388833bb80e6581` 建置 gNB 與 UE 配對,加入 gNB 傳輸與服務切片補丁、常駐 UE 註冊、成員盤點、切片授權與服務小區識別。產出配對執行檔、測試結果、CLI 檢查與 OCI 封存。這是參考部署使用的配對,由根目錄 `make image-ue` 建置。
 
-Each gNB serves one NR cell. Initial UE Message, Uplink NAS Transport and UE Context Release Complete encode the configured gNB ID in the high bits of the 36-bit NR Cell Identity and assign local cell number 1. The four-city fixtures round-trip IDs `000351` through `000354` through the NGAP encoder and decoder for all three messages.
+## 原生契約
 
-## Implemented native contract
+| 項目 | 規則 |
+|---|---|
+| `ue-managed` | 一個常駐 UE,只完成 NAS 註冊,不建立 PDU、不建 TUN、不送流量。舊的 `ue` 指令是立即建立 PDU 的舊模式,不可當作僅註冊的退路 |
+| 必填旗標 | `--config`、`--socket`、`--registration-timeout-ms`、`--control-timeout-ms`、`--stop-timeout-ms`,沒有預設逾時;`--validate-config` 只做離線驗證 |
+| 授權服務 | UE YAML 需有 `ue.authorizedServices: [{dnn, sst, sd}, ...]`,SST 為 0–255,SD 為六位小寫十六進位;不支援無 SD、NR-DC、跳過 TUN、多個 PDU session |
+| 註冊 NSSAI | 註冊請求帶全部授權服務的 S-NSSAI(1–8 個、去重排序),RegistrationAccept 必須剛好回傳同一組 Allowed NSSAI,缺漏、重複、格式錯誤或映射編碼一律失敗 |
+| 切片授權狀態 | `cityverse.ue-nssai-authorization/v1`,狀態含 `requestedNssai`、`allowedNssai`、`sliceAuthorizationVerified`;只有目前註冊成功才會設為已驗證,重新註冊、拒絕、傳輸失敗或停止都會清除 |
+| gNB 設定 | 必須明確設 `gnb.pduLifecycleMode: deferred` 與 `gnb.pduCompletionTimeoutMilliseconds`;已註冊的閒置 UE 沒有 PDU 期限,計時從註冊後第一則 NAS 開始 |
+| 服務小區識別 | 每個 gNB 一個 NR cell,gNB ID 放在 36-bit NR Cell Identity 高位,本地 cell 號為 1;測試涵蓋 `000351`–`000354` |
+| 控制介面 | 私有 Unix socket 上的 HTTP(目錄 0700、socket 0600,不重用既有 socket、不接受符號連結或他人擁有者),不是 TCP API |
+| `/v1/activate` | 嚴格 JSON,欄位剛好是 `supi`、`incarnation`、`operationId`、`expectedRevision`、`dnn`、`sst`、`sd`、`timeoutMilliseconds`;重複、缺少、null 與未知欄位都失敗 |
+| 重放與並行 | 隨機程序世代防重啟重放;相同操作重放回傳目前狀態而不重送 NAS,第一次之後的不同操作被拒;revision 為 compare-and-swap;逾時不視為不存在,也不會自動重新註冊 |
+| 停止 | 明確的程序退役,含 NAS 取消註冊 ACK;沒有 ACK 為 `unknown`,不宣稱成功,也不證明 AMF/SMF/PFCP 已無紀錄 |
 
-- `ue-managed` is one resident UE, completing real NAS registration without invoking PDU establishment, dataplane connection, TUN creation, or application traffic. The old `ue` command remains the explicit **legacy immediate-PDU** mode; never use it as a registration-only fallback.
-- Required flags: `--config`, `--socket`, `--registration-timeout-ms`, `--control-timeout-ms`, `--stop-timeout-ms`. No timeout policy defaults. `--validate-config` runs strict YAML/upstream validation and service authorization checks without network operations.
-- UE YAML requires `ue.authorizedServices: [{dnn: internet, sst: 1, sd: "000001"}, ...]`. The first activation may choose any explicitly authorized tuple. SST is 0–255; SD must be six lowercase hex digits. SD absence, NR-DC, skipped TUN setup and more than one PDU session are unsupported. An existing active/unknown session cannot be changed into another service by this adapter.
-- Registration requests the sorted, deduplicated S-NSSAI set from **all** authorized services (1–8 distinct slices; multiple DNNs on a slice count once), both initially and inside SecurityModeComplete. A technical access-service default cannot reduce this set. RegistrationAccept must contain exactly that full Allowed NSSAI set: missing, partial, duplicate, malformed, rejected or mapped/roaming encodings fail closed. Only the non-roaming SST+three-byte-SD encoding is supported.
-- `cityverse.ue-nssai-authorization/v1` is a mandatory additional image capability. Control status includes `requestedNssai`, `allowedNssai`, and `sliceAuthorizationVerified`, bound to the native incarnation and revision. Only successful current registration sets verification; starting another registration, rejection, transport failure or stop clears it. An earlier procedure cannot publish over a newer revision. Older membership-only artifacts are rejected before executable admission.
-- The existing `ue.pduSession` stanza is still required by the upstream validator but does not create a session or restrict the authorized first choice. Activation sets its parameters only after identity, authorization and revision checks.
-- gNB YAML must explicitly set `gnb.pduLifecycleMode: deferred` and `gnb.pduCompletionTimeoutMilliseconds`. A registered idle UE has no PDU deadline; the completion timer begins when its first post-registration NAS message arrives. Empty mode is legacy compatibility, not deferred capability. A registration-only deregistration can release context without becoming PDU-ready.
-- Control is HTTP over an owned private Unix socket, not a TCP API: parent directory0700, socket0600, no existing socket reuse, no symlink path/ancestor or foreign-owner acceptance. `/v1/status` is read-only. `/v1/activate` is strict JSON with exactly `supi`, `incarnation`, `operationId`, `expectedRevision`, `dnn`, `sst`, `sd`, `timeoutMilliseconds`; duplicate, missing, null and unknown fields fail.
-- `ue-control status|activate --socket PATH --timeout-ms N` uses that socket; activation JSON is stdin. A random process incarnation fences restart replay. Exact operation replay returns current state, including unknown, without retransmitting NAS. Different operations after the first are rejected. Revision is compare-and-swap. Loss/timeout does not become absence and never triggers automatic re-registration or session reconstruction.
-- Native `Stop` is explicit process retirement, with real NAS deregistration ACK and nil-safe inactive dataplane cleanup. Missing ACK is `unknown`, never a claimed successful detach. It does not prove AMF/SMF/PFCP absence.
+## 後端邊界
 
-## Backend boundary
+- `GET /api/gnb/ue-membership` 提供 `cityverse.ran-membership/v1` 成員快照(RAN 與 Xn 兩個 pool),格式同 AMF 的 `atomic-membership`。
+- `domain/evidence/registration.py` 定義不可變的 profile、編譯文件解碼器與獨立的就緒契約,`runtime/ue/registration-profile.schema.json` 是它的外部格式。
+- `runtime/ue/registration_driver.py` 的 `ResidentFreeRanKubeadmDriver` 與舊的 round-owned driver 明確分開,需要受信任的映像准入、版本化的身分對照、各 SUPI 允許清單與四項預算,沒有部署預設值。
+- 常駐 Pod 不能被一般情境清理刪除、取代或取消註冊。
+- 本機註冊狀態不等於就緒,仍需獨立的 AMF、RAN 與完整 SMF 普查;原生 `active` 也不等於 PDU 就緒。
 
-`GET /api/gnb/ue-membership` provides `cityverse.ran-membership/v1` evidence for
-both RAN and Xn UE pools, including anonymous/malformed identities as in-flight.
-The `atomic-membership` envelope includes UUID boot epoch, monotonic revision,
-UTC observation time, access/PLMN/gNB scope, sorted unique SUPIs, member/context
-counts and in-flight count. It does not claim atomic protocol/session projection.
-Pool membership and identity publication share a lock; stale owner removal uses
-CAS. SUCI parsing handles two- and three-digit MNC and fails closed without a panic.
-Recipe gates run real HTTP-route, anonymous/malformed identity, stale replacement,
-concurrent RAN/Xn publication/removal and snapshot tests under Go's race detector.
-Old gNB binaries do not acquire this capability merely through configuration.
+## 離線建置
 
-`domain/evidence/registration.py` defines the immutable profile, strict compiler-document decoder, and independent readiness contract. `registration-profile.schema.json` is its canonical external shape. `registration_transport.py` fences Pod UID/container/restart/image/native incarnation around status/activation and uses typed final-guarded mutation. `registration_driver.py` provides `ResidentFreeRanKubeadmDriver`, explicitly separate from legacy round-owned driver.
-
-The new driver requires trusted artifact admission, final mutation guard, a versioned external identity mapping, per-SUPI allowlists and all four budgets. There are no deployed policy defaults. A profile is not image proof: admission must independently bind the exact OCI bytes/build receipt. The schema does not resolve city UE IDs or credentials; the compiler must provide that explicit external mapping and retain its version.
-
-Resident Pods cannot be deleted, replaced, signalled or deregistered through normal scenario cleanup, including prepared-mutation paths. Population retirement requires a separate commissioned adapter and currently blocks. Local registered state alone is not readiness: fresh independent AMF/RAN proof is required; bootstrap additionally needs a complete zero-session SMF census. Native `active` is not full PDU-ready; independently correlated SMF/PFCP/data-path proof is still required.
-
-## Reproduce offline
-
-Use an existing exact source repository, existing Go1.25.5 linux/amd64 toolchain/module cache, and the checked base archive. The recipe sets `GOPROXY=off`, `GOSUMDB=off`, `GOTOOLCHAIN=local`, and readonly modules; missing dependencies fail rather than fetch.
+一般用 `make image-ue`。單獨執行時需要已有的原始碼、Go 1.25.5 linux/amd64 工具鏈與模組快取、已核可的基底 OCI 封存。建置固定 `GOPROXY=off`、`GOSUMDB=off`、`GOTOOLCHAIN=local`,缺少依賴會失敗而不會下載。
 
 ```bash
 python3 backend/onprem/images/fru-registration-image-v1/build.py \
-  --source-repo .tmp/t01-implementation/free-ran-multislice-source \
-  --base-oci .tmp/t01-implementation/gnb-base-reexport.oci.tar \
-  --base-sha256 6f503ed6a10b0e86de5e04e190d0f5570dca71ee84d3547ddfdef96ade019b6d \
-  --go /home/kiki/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.25.5.linux-amd64/bin/go \
-  --module-cache /home/kiki/go/pkg/mod --output /absolute/new-output
+  --source-repo /path/to/free-ran-ue \
+  --base-oci /path/to/base.oci.tar --base-sha256 <base archive sha256> \
+  --go /path/to/go1.25.5/bin/go --module-cache /path/to/go/pkg/mod \
+  --output /path/to/new-output
 ```
 
-Source evidence uses a controlled NAS peer through the production registration function: AKA challenge/response, SecurityMode, RegistrationComplete/configuration update, zero unsolicited PDU bytes, explicit selected DNN/S-NSSAI encoded in UL NAS, rejection/unknown, duplicate suppression, and actual deregistration ACK/non-ACK. Downlink test NAS is plain encoding; this is not end-to-end integrity/security validation. The old-registration deadline test uses a three-hour-old acceptance timestamp, not a three-hour live run. Successful activation state/concurrency is unit-tested with a callback; full successful PDU/TUN/traffic requires live acceptance.
+原始碼測試以受控的 NAS 對端走正式註冊函式,涵蓋 AKA、SecurityMode、RegistrationComplete、零個非預期 PDU 位元組、選定 DNN 與 S-NSSAI 的編碼、拒絕與未知、重複抑制,以及取消註冊的 ACK 與無 ACK。成功啟用後的完整 PDU、TUN 與流量需要實機驗證。
 
-## Not completed / commissioning dependencies
+## 未涵蓋
 
-1. Formal bootstrap composition supplies the compiler profile and verified artifact; missing mode/profile/mapping/budgets blocks without falling back to `ue`. This offline recipe does not execute that deployment.
-2. Scenario end/handoff may stop apps, not the resident UE process. Native per-UE mode uses the commissioned exact identity mapping; this recipe does not independently prove live subscription adoption.
-3. For a submitted city demand whose service authorizes PDU creation, the scenario coordinator journals the SMF admission and the exact `UE_SESSION_ACTIVATE` request. Dispatch checks the current Pod UID, serving gNB, UE incarnation, revision and submitted service, then reads back the installed PDU. The native image tests cover the UE side of that sequence. The deployment walkthrough exercises the full route.
-4. Independent AMF/RAN/complete SMF census remains necessary. Local native status alone is not full registration or session evidence; offline peer tests are not a live census.
-5. gNB deferred values/new-image admission and paired UE/gNB rollout remain unperformed. Offline OCI packaging is not container runtime or live protocol testing.
-6. Multi-session, active session migration/reconstruction, live HA and application throughput remain unverified/unsupported by this patch. No full A04/A05 claim.
+- 多 session、使用中 session 的遷移或重建、實機 HA、應用吞吐量。
+- 離線 OCI 封裝不等於容器執行期或實際協定測試。

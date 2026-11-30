@@ -1,35 +1,22 @@
-# PCF pre-listener boot receipt candidate
+# PCF 啟動憑據候選映像
 
-This package replays the pinned free5GC PCF source commit and the complete
-CityVerse candidate patch. It is an offline build recipe, not a deployment
-instruction or a proof that the previous PCF, SMF, or UPF epoch was empty.
+重播固定的 free5GC PCF 原始碼 commit 與完整的 CityVerse 候選補丁。這是離線建置配方,不是部署指示,也不證明先前的 PCF、SMF 或 UPF 世代是空的。
 
-From WSL Ubuntu with Git, Python 3, Docker, and a running Buildx
-`docker-container` builder:
+## 重播
 
-```sh
+需要 WSL Ubuntu、Git、Python 3、Docker,以及執行中的 Buildx `docker-container` builder。輸出目錄不可已存在。
+
+```bash
 python3 backend/onprem/images/pcf-boot-receipt-image/replay.py \
-  --output .tmp/pcf-boot-replay-new \
-  --builder cv5g-boot-receipt
+  --output /path/to/new-output --builder cv5g-boot-receipt
 ```
 
-The output directory must not exist. The script clones the exact source commit
-from the official Git repository (or a supplied independent `--source-repo`),
-verifies the tracked patch SHA, applies it, runs Go race tests, rebuilds the
-binary, exports an OCI archive, and checks the binary, manifest, and config
-against `source.lock.json`. It neither loads the image into a node nor changes
-Kubernetes. Build-only host networking permits Go module download inside WSL;
-there are no runtime network tests.
+腳本從官方 Git 取得精確 commit(或以 `--source-repo` 指定獨立來源),驗證補丁 SHA 後套用,執行 Go race 測試、重建執行檔、匯出 OCI 封存,並對照 `source.lock.json` 檢查執行檔、manifest 與 config。不載入映像到節點、不改 Kubernetes。建置期使用主機網路讓 Go 在 WSL 內下載模組,沒有執行期網路測試。
 
-The reference v3 candidate was built from a Windows Git checkout. Unmodified
-upstream files had CRLF endings and the seven edited files had LF endings.
-Those source bytes affect Go's BuildID even when the executable code is
-otherwise identical. The replay locks that line-ending layout explicitly.
-The OCI manifest and config match v3 exactly; the outer OCI tar archive may
-have a different SHA because its packaging metadata is generated anew.
+## 換行鎖定
 
-The receipt emitted by this PCF is bound to the new Pod UID, process boot
-epoch, and binary SHA256. It asserts only that this new process's UE, AF, and
-BDT pools were empty before its SBI listener started. Replacing a PCF process
-loses the preceding process epoch. Operators must independently fence and
-verify the rest of the 5GC before any exceptional reset conclusion.
+參考 v3 候選是在 Windows Git checkout 建置:上游未修改的檔案為 CRLF,七個修改過的檔案為 LF。這些位元組會影響 Go 的 BuildID,所以重播明確鎖定換行配置。OCI manifest 與 config 與 v3 完全一致,外層 tar 的雜湊可能不同,因為封裝中繼資料是重新產生的。
+
+## 憑據含義
+
+此 PCF 產生的憑據綁定新的 Pod UID、程序開機世代與執行檔 SHA256,只主張「這個新程序的 UE、AF、BDT pools 在 SBI listener 啟動前為空」。更換 PCF 程序會失去前一個世代,任何例外重置的結論都必須另行隔離並驗證其餘 5GC。

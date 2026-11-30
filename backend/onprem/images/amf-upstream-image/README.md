@@ -1,86 +1,56 @@
-# Pinned upstream AMF image
+# AMF 映像
 
-Builds official `free5gc/amf` commit
-`d2020abc0a0853907ffe635ae4d1749400f07b0f` (upstream main snapshot), which
-contains PR #242's NRF heartbeat / stable instance-ID fix. This is a project
-snapshot image, **not an official free5GC release**.
+建置官方 `free5gc/amf` commit `d2020abc0a0853907ffe635ae4d1749400f07b0f`(含 PR #242 的 NRF 心跳與穩定實例 ID 修正),這是專案快照,不是官方版本。
 
-The existing `amf-stale-context-map.patch` is retained (SHA-256
-`34ccdeebf197727bd7246de084836a8cf149c088ae950e13f94598c718cc45e4`).
-Production source
-retains the SUPI-owner `CompareAndDelete` fix and adds the pinned
-`amf-membership-v1.patch`, followed by `amf-oam-empty-array.patch`. The last patch
-includes the behavior proposed in [AMF PR #323](https://github.com/free5gc/amf/pull/323)
-and a local regression test for the registered UE list. Test enum names are
-adapted to upstream OpenAPI names.
+| 補丁(依序套用) | 作用 |
+|---|---|
+| `amf-stale-context-map.patch` | SUPI 擁有者以 `CompareAndDelete` 移除 |
+| `amf-membership-v1.patch` | UE 成員同步、程序世代、修訂與 OAM 成員清單 |
+| `amf-oam-empty-array.patch` | 空的已註冊 UE 清單序列化為 `[]`([PR #323](https://github.com/free5gc/amf/pull/323)) |
 
-`GET /namf-oam/v1/ue-membership` is a read-only complete membership census,
-not a registered-only list. It includes anonymous contexts allocated before
-SUPI publication and nonregistered contexts. Identity publication, membership
-replacement/removal and census use the same lock; snapshot does not acquire UE
-protocol locks or claim atomic mutable registration/session state. Missing or
-malformed identities and uninstrumented pool writers produce incomplete evidence.
-The envelope uses `cityverse.amf-membership/v1`, `atomic-membership`, UUID boot
-epoch, monotonic revision, UTC observation time, commissioned access/PLMN scope,
-sorted unique canonical SUPIs, member/context counts, and in-flight count.
-Consumers must bracket independent positive OAM reads with an unchanged census;
-an empty registered-only OAM response alone is never absence evidence.
+`GET /namf-oam/v1/ue-membership` 是唯讀的完整成員普查,不只是已註冊清單,也包含 SUPI 發布前的匿名 context 與未註冊 context。快照格式為 `cityverse.amf-membership/v1`,內容有 UUID 開機世代、單調修訂、UTC 觀測時間、存取與 PLMN 範圍、排序後的唯一 SUPI、成員與 context 數量、進行中數量。使用者必須以前後兩次未變的普查夾住獨立的 OAM 讀取,只靠空的已註冊清單不能證明不存在。
 
-## Build on Ubuntu
+## 前置條件
 
-Requires Git, Python 3, Docker Buildx with the `default` builder, and the existing
-local runtime image `cityverse/amf:02675d94-cas-34ccdeeb` with Docker image ID
-`sha256:bde181663d8226ca3a97445b6a03ce28da946b929da45242ce299c81386f0cce`.
-This local base has no registry RepoDigest; the build refuses a different ID.
+| 項目 | 需求 |
+|---|---|
+| 工具 | Git、Python 3、Docker Buildx(`default` builder) |
+| 本機基底映像 | `cityverse/amf:02675d94-cas-34ccdeeb`,`build.py` 內釘選其 image ID,不符會拒絕建置 |
+
+## 建置
+
+一般用根目錄的 `make image-amf`。單獨執行如下。
+
+1. **取得原始碼**
 
 ```bash
 git clone https://github.com/free5gc/amf.git /tmp/cityverse-amf-source
-python3 backend/onprem/images/amf-upstream-image/prepare.py \
-  --source-repo /tmp/cityverse-amf-source \
-  --output /tmp/cityverse-amf-context
-python3 backend/onprem/images/amf-upstream-image/build.py \
-  --context /tmp/cityverse-amf-context
 ```
 
-The output directory must not already exist. The recipe archives the exact
-commit, verifies PR #242 ancestry and all three patch checksums, and excludes Git
-history and operator configuration from the context. Go 1.26.2 and Go module
-versions are pinned; `go mod verify` checks downloaded modules.
-For a slow connection, `prepare.py --module-cache /path/to/go/pkg/mod/cache/download`
-can seed only the exact public dependency versions listed in upstream `go.mod`.
-The prepared source, recipe and optional cache files are hashed and checked by
-`build.py` before building.
+2. **準備建置內容**:匯出固定 commit 並套用補丁。輸出目錄不可已存在。網路慢時可加 `--module-cache` 預填依賴。
 
-Output tag: `cityverse/amf:d2020abc-cas-membership-v1-oam-array`.
-`build-receipt.json` records its Docker image ID separately from RepoDigests.
-The image embeds source provenance, Go build information and a module inventory
-under `/usr/share/cityverse-amf/`.
+```bash
+python3 backend/onprem/images/amf-upstream-image/prepare.py \
+  --source-repo /tmp/cityverse-amf-source --output /tmp/cityverse-amf-context
+```
 
-To produce a portable OCI layout without a registry push:
+3. **建置映像**:標籤為 `cityverse/amf:d2020abc-cas-membership-v1-oam-array`。
+
+```bash
+python3 backend/onprem/images/amf-upstream-image/build.py --context /tmp/cityverse-amf-context
+```
+
+4. **匯出 OCI**:會印出 OCI manifest digest,和 Docker image ID 不同。
 
 ```bash
 python3 backend/onprem/images/amf-upstream-image/export_oci.py \
-  --image cityverse/amf:d2020abc-cas-membership-v1-oam-array \
-  --output /tmp/cityverse-amf-oci
+  --image cityverse/amf:d2020abc-cas-membership-v1-oam-array --output /tmp/cityverse-amf-oci
 ```
 
-The exporter verifies uncompressed layer digests against the Docker rootfs,
-then prints the OCI manifest digest. This differs from the Docker image ID.
+## 驗證
 
-## Verification and deployment boundary
-
-Build gates run the consumer, context, common GMM, configuration and NGAP tests,
-including retained CAS tests and an isolated HTTP/2 regression: repeated NRF
-201 / 200 replies followed by an actual UDM registration request must preserve
-the AMF ID. Membership/anonymous identity/owner replacement/concurrent census and HTTP
-route tests additionally run with Go's race detector. The OAM regression checks
-that an empty registered UE list returns `[]` and a populated list remains an
-array. Tests do not contact the running network.
-
-The runtime inherits the existing image's command, UID, certificates/config
-directories and health behavior. This intentionally does not change runtime
-hardening or replace Kubernetes readiness with a synthetic HTTP check.
-
-Building does not import into Kubernetes, modify deployment values, restart
-AMF, retry UE registration or push an image to a registry. A local build and
-isolated client tests do not prove live interoperability with the deployed NFs.
+- 建置時執行 consumer、context、GMM、設定與 NGAP 測試,包含 NRF 重複回覆後 AMF ID 必須保持的 HTTP/2 回歸測試。
+- 成員、匿名身分、擁有者替換、並行普查與 HTTP 路由測試另以 Go race detector 執行。
+- Go 與模組版本已固定,`go mod verify` 檢查下載的模組。
+- 執行期沿用既有映像的指令、UID、憑證與健康檢查,不改變硬化設定。
+- 建置不會匯入 Kubernetes、不改部署值,也不證明與已部署 NF 的實際互通。

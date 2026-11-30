@@ -1,33 +1,18 @@
-# Matching UERANSIM device/RAN image
+# UERANSIM 裝置映像
 
-The Dockerfile builds `nr-gnb`, `nr-ue` and `nr-cli` from one source tree and
-packages the native SCTP, IP/TUN inspection and ping tools required by the
-observer. It uses the existing immutable Python runtime base in both stages.
-Build context must be the audited UERANSIM checkout, not the CityVerse repository.
+Dockerfile 從同一份原始碼建置 `nr-gnb`、`nr-ue`、`nr-cli`,並封裝觀測所需的 SCTP、IP/TUN 檢查與 ping 工具。兩個階段都使用既有的、不可變的 Python runtime 基底。此映像不在參考部署內。
 
-Prepared source: `.cache/ueransim-v327-provenance`, commit
-`1d1e154f869260b5e98f6905827b1bd9b8663afc`. Verify a clean tracked checkout and
-record the source file manifest/tree SHA before building. Pass the actual commit
-and tree hash as `SOURCE_REVISION` and `SOURCE_TREE_SHA256` build arguments.
-After a successful build, record image digest plus SHA-256 of all three binaries
-extracted from the image; use that digest in `DeviceDriverProfile` and the
-isolated RAN spec. An unbuilt source profile is not commissioning evidence.
+| 項目 | 說明 |
+|---|---|
+| 建置 context | 必須是稽核過的 UERANSIM checkout(commit `1d1e154f869260b5e98f6905827b1bd9b8663afc`),不是 CityVerse repo |
+| 補丁 | `cityverse-rls-monotonic.patch` 加入單調時鐘,讓相對 RLS 協定期限不受系統時間調整影響 |
+| 建置參數 | `SOURCE_REVISION`(commit)與 `SOURCE_TREE_SHA256`(原始碼樹雜湊) |
 
-The matching source image was built on 2026-10-28 using one CPU, nice 10 and
-`--parallel 1`, then imported into the WSL containerd `k8s.io` namespace:
+## 建置
 
-`docker.io/cityverse/ueransim-device@sha256:df3a8a33dfdf770b48b8780409b7f1264494e4093a89bf09fefa790949885b5b`
+1. **確認來源**:checkout 必須乾淨且只含已追蹤檔案,並記錄原始碼檔案清單與樹雜湊。
+2. **建置**:以該 checkout 為 context,傳入 `SOURCE_REVISION` 與 `SOURCE_TREE_SHA256`。
+3. **記錄**:取得映像 digest,並從映像取出三個執行檔記錄 SHA-256。
+4. **使用**:把該 digest 填入 `DeviceDriverProfile` 與隔離的 RAN 規格。尚未建置的來源 profile 不是佈建證據。
 
-The source checkout's 4,267 tracked file hashes match the exact archived build
-context byte-for-byte. Actual runtime ELF SHA-256 values:
-
-- `nr-ue`: `a2d92664a930178d038dad0abb87ebc131dc59b5d4f9b04735de7d2e8dcca807`
-- `nr-gnb`: `898e30964c69573b002b3baaaa0320ec25f4143a2072fb449ee2e4994b2fd695`
-- `nr-cli`: `ce96733a8610a22d24a7a25b4e5f87e4247811f328fed89e8fb4a15c773dfa43`
-
-An inspection container with networking disabled verified the `python` alias,
-all binary hashes and dynamic libraries. Neither UE nor gNB main was executed.
-The imported OCI manifest's configuration digest matches the built Docker image.
-Full provenance, package versions, source manifest and build logs are under
-`.tmp/ueransim-device-build/`. Native radio/PDU/traffic commissioning remains
-pending its separate calibration window; image import does not establish readiness.
+`nr-ue`、`nr-gnb`、`nr-cli` 的執行檔與動態函式庫以停用網路的檢查容器核對,未執行 UE 或 gNB 的 main。實際的無線、PDU 與流量佈建需另行校準,映像匯入不代表就緒。
