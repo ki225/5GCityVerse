@@ -2,6 +2,7 @@ import {useEffect,useRef,useState} from 'react'
 import {terms,continuityLabels,positionText,serviceName,trafficName} from '../../../i18n/terms'
 import type {DemandCatalog,ServiceDemand} from '../../../services/intent/cityDemandWorkspace'
 import type {Point} from '../../domain/model'
+import {formatRate,RATE_GRANULARITY_BPS,RATE_STEP_BPS} from '../../domain/rateFormat'
 
 export type DemandSelection = {kind:'place'} | {kind:'new';row:ServiceDemand} | {kind:'edit';id:string;focus?:boolean} | null
 
@@ -47,9 +48,9 @@ export function DemandEditor({catalog,demands,initial,position,editing,editable,
         onChange={id=>setRow({...row,...chooseProfile(catalog,row.ueId,id)})}/>
       <Choices label={terms.trafficType} values={Object.entries(profiles).map(([id,p],i)=>[id,trafficName(p.protocol,p.direction,i)])}
         selected={row.traffic.profileId} onChange={id=>setRow({...row,...chooseProfile(catalog,row.ueId,row.serviceId,id)})}/>
-      <label className="demand-rate"><span>{terms.sendRate}</span><output>{rate?.toLocaleString()} bps</output>
-        {profile.supportsTargetSendRate && <input aria-label={terms.sendRate} type="range" min={profile.minBps} max={profile.maxBps} step="any"
-          value={rate??profile.minBps} onChange={e=>setRow({...row,traffic:{...row.traffic,loadParameters:{targetSendRateBps:Number(e.target.value)}}})}/>}</label>
+      <label className="demand-rate"><span>{terms.sendRate}</span><output>{formatRate(rate)}</output>
+        {profile.supportsTargetSendRate && <input aria-label={terms.sendRate} type="range" min={profile.minBps} max={profile.maxBps} step={RATE_STEP_BPS}
+          value={rate??profile.minBps} onChange={e=>setRow({...row,traffic:{...row.traffic,loadParameters:{targetSendRateBps:Math.round(Number(e.target.value)/RATE_GRANULARITY_BPS)*RATE_GRANULARITY_BPS}}})}/>}</label>
       <Choices label={terms.serviceQuality} values={([terms.basic,terms.highQuality] as const).map(q=>[q,q])} selected={row.qualityLevel}
         onChange={q=>setRow({...row,qualityLevel:q as ServiceDemand['qualityLevel']})}/>
       <Choices label={terms.continuity} values={(catalog.continuityRequirements??['嚴格連線保持']).map(c=>[c,continuityLabels[c]])} selected={row.continuityRequirement}

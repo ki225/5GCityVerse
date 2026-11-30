@@ -312,10 +312,19 @@ class ProfileCatalog:
 DIRECTIONAL_RECEIVER_INTERVAL_SECONDS = 5
 
 
+MIN_TARGET_SEND_BPS = 100_000
+MAX_TARGET_SEND_BPS = 20_000_000
+TARGET_SEND_STEP_BPS = 1000
+
+
 def validate_workload_profile(traffic, offered_bps):
+    """The profile is the workload definition; offered_bps is the demand's own send rate (any in-range multiple of 1000)."""
+    if (type(offered_bps) is not int or offered_bps % TARGET_SEND_STEP_BPS
+            or not MIN_TARGET_SEND_BPS <= offered_bps <= MAX_TARGET_SEND_BPS):
+        raise ValueError("Demand send rate must be a multiple of 1000 bps within the supported range")
     if (traffic.purpose != "workload" or traffic.parallel_flows != 1 or traffic.protocol != "UDP"
             or traffic.direction not in {"uplink", "downlink"} or not traffic.repeat_workload
-            or traffic.offered_bps != offered_bps or traffic.offered_bps % 1000
+            or traffic.offered_bps % 1000
             or not 1000 <= traffic.offered_bps <= 20_000_000 or traffic.measurement_window_ms % 1000
             or not 1000 <= traffic.measurement_window_ms <= 29000):
         raise ValueError("Explicit supported single-direction continuous workload profile required")

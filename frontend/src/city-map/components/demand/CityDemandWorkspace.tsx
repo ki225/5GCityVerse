@@ -1,4 +1,5 @@
 import {useEffect,useMemo,useRef,useSyncExternalStore} from 'react'
+import {formatRate} from '../../domain/rateFormat'
 import type {CityDemandRequest} from '../../../services/intent/cityDemand'
 import {availableUes,type DemandSelection} from './DemandEditor'
 import {CityDemandWorkspaceModel,type WorkspaceState} from '../../domain/cityDemandWorkspaceModel'
@@ -71,7 +72,7 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand}:{
         return <button type="button" key={d.demandId} data-testid="structured-service-demand" className="row-pulse"
           onClick={()=>onSelectDemand?.({kind:'edit',id:d.demandId,focus:true})}>
           <strong>{d.ueId}</strong><span>{serviceName(d.serviceId,ue?.serviceIds.indexOf(d.serviceId)??0)}</span>
-          <span>{rate?.toLocaleString()} bps</span><small>{positionText(position??undefined,source)}</small>
+          <span>{formatRate(rate)}</span><small>{positionText(position??undefined,source)}</small>
         </button>
       })}</div>
       <div className="flex flex-wrap gap-2 text-xs">

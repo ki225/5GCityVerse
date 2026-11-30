@@ -6,6 +6,7 @@ from typing import Any
 
 from backend.onprem.core.errors import ApplicationError
 from backend.onprem.domain.city.definitions import bounds, finite_point, position
+from backend.onprem.domain.intents.quality_targets import scale_rate_targets
 
 
 CITY_DEMAND_SCHEMA_VERSION = "cityverse.city-demand/v1"
@@ -225,6 +226,9 @@ def parse_service_demands(value: Any) -> list[dict[str, Any]]:
             rate = parameters["targetSendRateBps"]
             if type(rate) not in (int, float) or rate <= 0:
                 _fail("positive_rate_required", f"{path}.traffic.loadParameters.targetSendRateBps")
+            if rate % 1000:
+                raise ApplicationError(422, "traffic_rate_not_multiple_of_1000",
+                                       "Target send rate must be a multiple of 1000 bps")
             load["targetSendRateBps"] = rate
         result.append({
             "demandId": demand_id,
@@ -459,6 +463,15 @@ def _quality_complete(profile: Any) -> bool:
     return all(_target_complete(t) for t in targets) and len({t["targetId"] for t in targets}) == len(targets)
 
 
+def _quality_at_rate(quality: dict, rate: Any, traffic: dict) -> dict:
+    """Pinned quality profile with the rate target made relative to this demand's send rate."""
+    reference = traffic.get("defaultBps")
+    scaled = deepcopy(quality)
+    if _number(reference, positive=True) and _number(rate, positive=True):
+        scaled["targets"] = scale_rate_targets(scaled["targets"], rate, reference)
+    return scaled
+
+
 def _quality_order(basic: dict, high: dict) -> bool:
     # Different target definitions cannot establish ordering by numeric comparison.
     low = {t["targetId"]: t for t in basic["targets"]}
@@ -598,7 +611,8 @@ def resolve_city_intent(request: Any, *, source: Any) -> dict[str, Any]:
             if not _number(lower, positive=True) or not _number(upper, positive=True) or lower > upper:
                 traffic_ready = False
             elif _number(rate, positive=True) and not lower <= rate <= upper:
-                _error("traffic_rate_out_of_catalog_range", "$.serviceDemands")
+                raise ApplicationError(422, "traffic_rate_out_of_catalog_range",
+                                       "Target send rate is outside the catalog range")
         if not traffic_ready:
             missing.append(f"traffic_definition_missing:{demand['demandId']}")
         quality_profiles = service.get("qualityProfiles")
@@ -615,7 +629,7 @@ def resolve_city_intent(request: Any, *, source: Any) -> dict[str, Any]:
             "serviceMapping": {"slice": deepcopy(service.get("slice")), "dnn": service.get("dnn")},
             "catalogRef": {"version": catalog["version"], "digest": catalog["digest"]},
             "resolvedTraffic": deepcopy({**traffic, "targetSendRateBps": rate}) if traffic_ready else None,
-            "resolvedQualityProfile": deepcopy(quality) if quality_ready else None,
+            "resolvedQualityProfile": _quality_at_rate(quality, rate, traffic) if quality_ready else None,
             "resolvedContinuityProfile": deepcopy(continuity) if _continuity_complete(
                 continuity, demand['continuityRequirement']) else None,
         })

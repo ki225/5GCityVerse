@@ -136,7 +136,7 @@ class CityScenarioExecution:
                     step = 'traffic-profile'
                     traffic, _, _ = self.coordinator.city_workload_policy(definition, demand, body)
                     await save(direction='ul' if traffic.direction == 'uplink' else 'dl',
-                               offeredBps=traffic.offered_bps, expectedGnbId=target)
+                               offeredBps=demand.traffic_bps, expectedGnbId=target)
                     await native('placement', ops.placement)
                     if row['expectedGnbId'] != row.get('actualGnbId'):
                         step = 'reattach'

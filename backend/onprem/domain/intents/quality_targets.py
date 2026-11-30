@@ -12,17 +12,45 @@ RTT_METRIC, LOSS_METRIC, RATE_METRIC = 'app_rtt_ms', 'app_probe_loss_ratio', 'ap
 RTT_TARGET_ID, LOSS_TARGET_ID, RATE_TARGET_ID = 'receiver-p95-rtt-ms', 'receiver-probe-loss-ratio', 'receiver-mean-ul-bps'
 
 # Tune here only (P2c will derive RTT from the virtual-distance delay model).
+# rate_ratio = (numerator, denominator): received rate must reach send rate * ratio.
+# 5/6 and 11/12 equal the former absolute 1.0 / 1.1 Mbps at the 1.2 Mbps default send rate.
 QUALITY_THRESHOLDS = {
-    '基本': dict(rate_bps=1_000_000, rtt_p95_ms=50, loss_ratio=0.03),
-    '高品質': dict(rate_bps=1_100_000, rtt_p95_ms=20, loss_ratio=0.01),
+    '基本': dict(rate_ratio=(5, 6), rtt_p95_ms=50, loss_ratio=0.03),
+    '高品質': dict(rate_ratio=(11, 12), rtt_p95_ms=20, loss_ratio=0.01),
 }
 
 
-def quality_targets(thresholds, window_ms):
-    """The three targets of one quality level; targetId set is identical across levels."""
+def rate_threshold(ratio, send_bps):
+    """Rate target for a send rate: ceil(send_bps * num / den) in exact integer arithmetic.
+
+    Rounded up, so the target is never looser than the exact ratio.
+    """
+    num, den = ratio
+    return -(-send_bps * num // den)
+
+
+def scale_rate_targets(targets, send_bps, reference_bps):
+    """Copy of targets whose rate target is rescaled from the reference send rate to send_bps.
+
+    The catalog pins the rate threshold at its default (reference) send rate; the threshold
+    stays proportional: ceil(threshold * send_bps / reference_bps), exact via Fraction.
+    """
+    from fractions import Fraction
+    from math import ceil
+    scaled = []
+    for target in targets:
+        target = dict(target)
+        if is_rate_target(target):
+            target['threshold'] = ceil(Fraction(target['threshold']) * send_bps / reference_bps)
+        scaled.append(target)
+    return scaled
+
+
+def quality_targets(thresholds, window_ms, reference_bps):
+    """The three targets of one quality level at the reference send rate; targetId set is identical across levels."""
     return [
         dict(targetId=RATE_TARGET_ID, comparator='gte', direction='UL', measurementDefinitionRef=RATE_DEFINITION,
-             metric=RATE_METRIC, statistic='mean', threshold=thresholds['rate_bps'], unit='bps', windowMs=window_ms),
+             metric=RATE_METRIC, statistic='mean', threshold=rate_threshold(thresholds['rate_ratio'], reference_bps), unit='bps', windowMs=window_ms),
         dict(targetId=RTT_TARGET_ID, comparator='lte', direction='round-trip', measurementDefinitionRef=ECHO_DEFINITION,
              metric=RTT_METRIC, statistic='p95', threshold=thresholds['rtt_p95_ms'], unit='ms', windowMs=window_ms),
         dict(targetId=LOSS_TARGET_ID, comparator='lte', direction='round-trip', measurementDefinitionRef=ECHO_DEFINITION,

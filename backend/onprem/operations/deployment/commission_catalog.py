@@ -4,7 +4,9 @@ import json
 import os
 from tempfile import NamedTemporaryFile
 
-from backend.onprem.domain.city.profiles import ProfileCatalog
+from backend.onprem.domain.city.profiles import (
+    MAX_TARGET_SEND_BPS, MIN_TARGET_SEND_BPS, ProfileCatalog, validate_workload_profile,
+)
 from backend.onprem.domain.city.validation import position_issues
 from backend.onprem.domain.intents.quality_targets import QUALITY_THRESHOLDS, quality_targets
 from backend.onprem.intents.planning.discussion_contracts import DiscussionBudget
@@ -58,22 +60,18 @@ def catalog_document(commission, directory):
     (traffic,) = [r for r in commission.source_profiles if r.kind == 'traffic']
     _, app_config = profiles.resolve(app.ref, 'application')
     _, producer = profiles.resolve(traffic.ref, 'traffic')
-    if (producer.protocol, producer.direction, producer.offered_bps, producer.measurement_window_ms) != (
-        'UDP',
-        'uplink',
-        1_200_000,
-        5000,
-    ):
-        raise ValueError('The managed receiver targets require the commissioned 1.2 Mbps uplink UDP workload')
+    if (producer.protocol, producer.direction, producer.measurement_window_ms) != ('UDP', 'uplink', 5000):
+        raise ValueError('The managed receiver targets require the commissioned uplink UDP workload with a 5 s window')
+    validate_workload_profile(producer, producer.offered_bps)
     qualities = {}
     for name, thresholds in QUALITY_THRESHOLDS.items():
-        targets = quality_targets(thresholds, producer.measurement_window_ms)
-        version = f"receiver-{thresholds['rate_bps']}bps-rtt{thresholds['rtt_p95_ms']}ms-loss{thresholds['loss_ratio']}-v3"
+        targets = quality_targets(thresholds, producer.measurement_window_ms, producer.offered_bps)
+        version = f"receiver-rate{thresholds['rate_ratio'][0]}of{thresholds['rate_ratio'][1]}-rtt{thresholds['rtt_p95_ms']}ms-loss{thresholds['loss_ratio']}-v4"
         qualities[name] = pinned(dict(version=version, targets=targets))
     workload = dict(
         defaultBps=producer.offered_bps,
-        minBps=producer.offered_bps,
-        maxBps=producer.offered_bps,
+        minBps=MIN_TARGET_SEND_BPS,
+        maxBps=MAX_TARGET_SEND_BPS,
         supportsTargetSendRate=True,
         protocol='udp',
         direction='UL',

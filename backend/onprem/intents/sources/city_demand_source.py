@@ -197,7 +197,7 @@ from backend.onprem.domain.city.definitions import Position, Value
 from backend.onprem.domain.city.applications import profile_issues
 from backend.onprem.domain.city.profiles import ProfileCatalog
 from backend.onprem.core.struct_digest import digest
-from backend.onprem.domain.city.profiles import validate_workload_profile
+from backend.onprem.domain.city.profiles import MAX_TARGET_SEND_BPS, MIN_TARGET_SEND_BPS, validate_workload_profile
 from backend.onprem.domain.city.validation import position_issues
 from backend.onprem.domain.city.scenario import (
     ScenarioDefinition, ScenarioUe, ServiceDemand, QosDemand, validate_scenario_references,
@@ -256,7 +256,7 @@ def validate_catalog_workloads(catalog, mapping, profiles, city):
                     or TRAFFIC_DIRECTIONS.get(choice.get("direction")) != traffic.direction
                     or type(choice.get("supportsTargetSendRate")) is not bool
                     or choice.get("supportsTargetSendRate") is True
-                    and (choice.get("minBps") != traffic.offered_bps or choice.get("maxBps") != traffic.offered_bps)):
+                    and (choice.get("minBps") != MIN_TARGET_SEND_BPS or choice.get("maxBps") != MAX_TARGET_SEND_BPS)):
                 raise ValueError("Public workload options must match the exact pinned native traffic profile")
 
 
@@ -342,11 +342,15 @@ def compile_startup(source, commission, mapping, template, resources):
         if type(rate) not in (int, float) or not float(rate).is_integer():
             invalid("draft.startup_rate_not_representable", 422)
         selected = demand["resolvedTraffic"]
-        if (traffic.offered_bps != rate or traffic.protocol.lower() != selected["protocol"].lower()
+        if rate % 1000:
+            invalid("draft.startup_rate_not_multiple_of_1000", 422)
+        if not MIN_TARGET_SEND_BPS <= rate <= MAX_TARGET_SEND_BPS:
+            invalid("draft.startup_rate_out_of_range", 422)
+        if (traffic.protocol.lower() != selected["protocol"].lower()
                 or traffic.direction != TRAFFIC_DIRECTIONS.get(selected["direction"])):
             invalid("draft.startup_traffic_profile_conflict", 422)
         try:
-            validate_workload_profile(traffic, rate)
+            validate_workload_profile(traffic, int(rate))
         except ValueError:
             invalid("draft.startup_traffic_unsupported", 422)
         _, application = profiles.resolve(service.application_profile_ref, "application")
