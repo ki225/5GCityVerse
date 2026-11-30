@@ -168,12 +168,12 @@ export class CityDemandWorkspaceModel {
     && (!this.value.draft || (this.value.draft.status==='draft'&&this.value.draft.editable)))
   /** One demand takes one receiver slot; the backend catalog states how many exist. */
   demandLimit=()=>resolveDemandLimit(this.value.catalog?.limits)
-  overDemandLimit=()=>this.value.demands.length>this.demandLimit().max
+  overDemandLimit=()=>{const {max}=this.demandLimit();return max!==null&&this.value.demands.length>max}
   replaceDemands=(demands:ServiceDemand[])=>{
     if(!this.editable()){this.publish({error:'scenario_demands_not_editable'});return}
     if(demands.length>1024){this.publish({error:'service_demands_limit'});return}
     // Removing demands stays possible while a restored draft is over the limit.
-    if(demands.length>this.value.demands.length&&demands.length>this.demandLimit().max){this.publish({error:'service_demands_over_limit'});return}
+    if(demands.length>this.value.demands.length&&(this.demandLimit().max??Infinity)<demands.length){this.publish({error:'service_demands_over_limit'});return}
     try {
       validateDemandPositions(demands,this.value.catalog?.bounds)
     } catch (error) {this.publish({error:error instanceof Error ? error.message : 'draft.position_invalid'});return}

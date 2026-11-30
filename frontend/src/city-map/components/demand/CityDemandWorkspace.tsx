@@ -3,11 +3,11 @@ import type {CityDemandRequest} from '../../../services/intent/cityDemand'
 import {availableUes,type DemandSelection} from './DemandEditor'
 import {CityDemandWorkspaceModel,type WorkspaceState} from '../../domain/cityDemandWorkspaceModel'
 import {useActiveBootstrapScenario} from '../../../onprem/components/OnpremRuntime/CityBootstrapGate'
-import {resolveDemandLimit,demandLimitMessage} from '../../../domain/scenarioLimits'
+import {resolveDemandLimit,demandLimitMessage,demandLimitReached} from '../../../domain/scenarioLimits'
 import {summarizeReceivers,receiverSummaryText} from '../../domain/startupDisplay'
 import { residentForDemand } from '../../../onprem/services/city/cityPopulation'
 import { useCityDemand } from '../../context/CityDemandContext'
-import { terms, workspaceMessage, serviceName, positionText } from '../../../i18n/terms'
+import { terms, workspaceMessage, slotReasonMessage, serviceName, positionText } from '../../../i18n/terms'
 import { StatusBadge } from '../../../theme/StatusBadge'
 import { operationStatus } from '../../../theme/status'
 import { PulseValue } from '../CityMotion'
@@ -49,7 +49,7 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand}:{
     else void model.refresh()
   }
   const catalog=state.catalog,editable=model.editable()
-  const limit=resolveDemandLimit(catalog?.limits),limitText=demandLimitMessage(state.demands.length,limit),atLimit=state.demands.length>=limit.max
+  const limit=resolveDemandLimit(catalog?.limits),limitText=demandLimitMessage(state.demands.length,limit),atLimit=demandLimitReached(state.demands.length,limit)
   const addHint=atLimit?terms.limitReached:catalog&&!availableUes(catalog,state.demands).length?terms.noUnusedUe:undefined
   return <section data-testid="structured-city-demand-workspace" className="space-y-3 rounded-xl border border-emerald-200 bg-white p-3">
     {!catalog && <CatalogState failed={Boolean(state.error)} refresh={refresh} message={state.catalogLoadFailed ? terms.loadFailed : workspaceMessage(state.error)}/>}
@@ -57,6 +57,7 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand}:{
     {catalog&&<>
       <div className="flex items-center justify-between gap-3 text-xs">
         <span className="rounded-full bg-slate-100 px-2 py-1">{state.demands.length} {terms.demandCount}</span>
+        {limit.max===null&&<span data-testid="city-demand-limit-unknown" className="text-slate-600">{terms.limitUnknown}{limit.reason?' · '+slotReasonMessage(limit.reason):''}</span>}
       </div>
       {limitText&&<p role="alert" data-testid="city-demand-over-limit" className="text-xs text-red-700">{limitText}</p>}
       {state.demands.length===0&&<p role="status" className="text-sm">{terms.emptyDemand}</p>}

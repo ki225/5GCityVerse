@@ -1,6 +1,7 @@
 import {useEffect, useMemo, useRef, useState} from 'react'
 import { usePresence } from './components/CityMotion'
 import { MapLayers, MapLegend } from './components/MapLayers'
+import {demandLimitReached} from '../domain/scenarioLimits'
 import { colors } from '../theme/colors'
 import { CityMapCanvas } from './components/CityMapCanvas'
 import { CityObservationOverlay } from './components/CityObservationOverlay'
@@ -33,7 +34,7 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
   const mapRegion=useRef<HTMLElement>(null)
   const population=city.population
   const claimed=useMemo(()=>new Set(planning ? state.demands.map(row=>residentForDemand(population,row.ueId)?.deviceId) : []),[planning,state.demands,population])
-  const atLimit=state.demands.length>=model.demandLimit().max
+  const atLimit=demandLimitReached(state.demands.length,model.demandLimit())
   const choices=state.catalog ? availableUes(state.catalog,state.demands) : []
   const disabledReason=atLimit?terms.limitReached:!choices.length?terms.noUnusedUe:!model.editable()?terms.locked:undefined
   const placing=planning && selection?.kind==='place' && !disabledReason

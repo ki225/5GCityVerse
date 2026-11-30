@@ -55,21 +55,43 @@ class CityDemandWorkspace:
     def limits(self):
         """Submission limits the UI may read.
 
-        maxDemands: total commissioned application slots (one receiver slot per demand).
-        aiManagedMaxDemands: the most demands an AI managed scenario accepts; the AI path
-        has no limit of its own, so it equals maxDemands (None when AI managed is off or
-        the slots are unreadable).
+        maxDemands: total application slots (one receiver slot per demand), or None when unknowable.
+        slotSource: "commissioned" (deployment file) or "city-definition" (UE count of the current city).
+        slotReasonCode: why the commissioned slots were not used, or why maxDemands is None.
+        aiManagedMaxDemands: equals maxDemands when AI managed is on, else None.
         """
-        from backend.onprem.domain.scenarios.spatial import application_slot_counts
-        slots = None
-        if self.slot_reader is not None:
-            try:
-                slots = application_slot_counts(self.slot_reader())
-            except Exception:
-                slots = None
+        slots, source, reason = self._slots()
         total = sum(slots.values()) if slots is not None else None
         return {"applicationSlotsByProfile": slots, "maxDemands": total,
-                "aiManagedMaxDemands": total if self.ai_managed_enabled() else None}
+                "aiManagedMaxDemands": total if self.ai_managed_enabled() else None,
+                "slotSource": source, "slotReasonCode": reason}
+
+    def _city_slots(self):
+        """One slot per city UE on the commissioned application profile (the commission_sources rule)."""
+        commission = getattr(self.authority, "commission", None)
+        count = getattr(commission, "count", None)
+        if not count:
+            return None
+        profiles = [r.ref for r in getattr(commission, "source_profiles", ()) if r.kind == "application"]
+        return {profiles[0]: count} if len(profiles) == 1 else None
+
+    def _slots(self):
+        from backend.onprem.domain.scenarios.spatial import application_slot_counts
+        from backend.onprem.runtime.sources.bootstrap_configuration import SlotSourcesError
+        derived = self._city_slots()
+        if derived is None:
+            return None, None, "no_city"
+        try:
+            if self.slot_reader is None:
+                raise SlotSourcesError("observation_sources_unconfigured")
+            commissioned = application_slot_counts(self.slot_reader())
+        except SlotSourcesError as error:
+            if error.code == "observation_sources_invalid":
+                return None, None, error.code
+            return derived, "city-definition", error.code
+        if commissioned != derived:
+            return None, None, "slots_mismatch_city_definition"
+        return commissioned, "commissioned", None
 
     def _access(self):
         """Bootstrap access mode and, for the fixed mode, the gNB every UE registers on.

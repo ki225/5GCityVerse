@@ -24,7 +24,7 @@ export const terms = {
   ue: 'UE', trafficType: '流量類型', sendRate: '發送速率', serviceQuality: '服務品質',
   continuity: '連線保持', lockDemand: '鎖定需求', emptyDemand: '尚未建立需求',
   placeUe:'新增 UE', editUe:'編輯 UE', add:'加入', cancel:'取消', remove:'移除', service:'服務',
-  limitReached:'已達需求上限', noUnusedUe:'沒有可用 UE', localPosition:'位置未被採用', demandCount:'項需求',
+  limitReached:'已達需求上限', limitUnknown:'上限未知', noUnusedUe:'沒有可用 UE', localPosition:'位置未被採用', demandCount:'項需求',
   basic:'基本', highQuality:'高品質', apply:'套用',
   addDemand: '新增服務需求', refresh: '重新整理', loading: '載入中', loadFailed: '無法載入城市設定',
   failed: '操作失敗', demandHistory: '需求紀錄', receiverRate: '接收速率',
@@ -86,9 +86,18 @@ const workspaceMessages:Record<string,string>={
   'draft.source_manifest_unavailable':'此歷史鎖定需求沒有完整啟動來源；可建立新情境需求。',
   service_demands_over_limit:'需求數超過上限；請先移除多餘需求。',
   service_demands_limit:'需求數超過畫面可處理的上限。',
+  'scenario.demand_exceeds_application_slots':'需求數超過可用的流量名額。',
+  'scenario.ai_receiver_demand_required':'AI 管理情境至少需要一項接收端需求。',
   'scenario.runtime_unavailable':'城市執行服務目前無法使用。',
 }
 
+const slotReasons: Record<string, string> = {
+  not_commissioned: '尚未部署', observation_sources_unconfigured: '未設定部署檔', observation_sources_invalid: '部署檔無法讀取',
+  slots_mismatch_city_definition: '部署與城市定義不一致', no_city: '尚無城市',
+}
+export function slotReasonMessage(code: string) {
+  return Object.prototype.hasOwnProperty.call(slotReasons, code) ? slotReasons[code] : '原因不明'
+}
 export function workspaceMessage(code: string) {
   return Object.prototype.hasOwnProperty.call(workspaceMessages, code) ? workspaceMessages[code] : terms.failed
 }

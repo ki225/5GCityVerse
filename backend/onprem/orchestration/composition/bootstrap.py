@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from backend.onprem.core.resource_locks import ResourceLocks
 from backend.onprem.runtime.resources.kube_cache import KubeCache, Kubectl
 from backend.onprem.runtime.sources.bootstrap_configuration import (
-    configured_commission, configured_deployment_sources, configured_observation_sources,
+    CommissionedSlotReader, configured_commission, configured_deployment_sources, configured_observation_sources,
 )
 from backend.onprem.runtime.ue.registration_driver import ResidentPodRenderer
 from backend.onprem.storage.core.connection import RoundDatabase
@@ -86,7 +86,7 @@ def compose_application(context, *, publisher_factory):
             if context.city_observation_configuration else {}),
         scenario_commands=context.scenario_service,
         ai_managed_enabled=lambda: bool(context.intent_service.scenario_iteration_runner.policy),
-        slot_reader=lambda: context.city_observation_configuration.scenario_resources()['applications']['profileBindings'])
+        slot_reader=CommissionedSlotReader(os.environ))
     context.intent_service = configured_intent_service(context, FrozenCityDemandSource(context.city_demand_workspace))
     context.topology_monitor = TopologyMonitor.from_context(context)
     context.event_publisher = publisher_factory()

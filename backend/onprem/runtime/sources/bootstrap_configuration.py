@@ -166,6 +166,52 @@ def configured_observation_sources(environ):
     return ScenarioResources(observation_document(root['applications']), observation_document(root['sessions']))
 
 
+class SlotSourcesError(Exception):
+    """The commissioned application slots cannot be read; `code` is the reason shown to the UI."""
+    def __init__(self, code, detail=''):
+        super().__init__(f'{code}: {detail}' if detail else code)
+        self.code = code
+
+
+class CommissionedSlotReader:
+    """Reads the commissioned application profile bindings on demand.
+
+    The deployment file may appear after the backend started, so nothing is read at construction.
+    A successful read is cached and re-read when the file's identity or mtime changes; a failed
+    read is never cached, so the next call tries again.
+    """
+    def __init__(self, environ):
+        self.environ = environ
+        self._stamp = self._bindings = None
+
+    def __call__(self):
+        path = self.environ.get('CITYVERSE_OBSERVATION_SOURCES_FILE')
+        if not path:
+            raise SlotSourcesError('observation_sources_unconfigured')
+        root = Path(path)
+        try:
+            stat = root.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            self._stamp = self._bindings = None
+            raise SlotSourcesError('not_commissioned', path) from None
+        except OSError as error:
+            raise SlotSourcesError('observation_sources_invalid', str(error)) from error
+        stamp = (str(root), stat.st_ino, stat.st_size, stat.st_mtime_ns)
+        if stamp == self._stamp:
+            return self._bindings
+        try:
+            document = observation_document({'path': path})
+            bindings = observation_document(document['applications'])['profileBindings']
+            if type(bindings) is not dict or any(type(pin) is not dict or type(pin.get('ref')) is not str
+                                                 for pin in bindings.values()):
+                raise ValueError('profileBindings must map slots to pinned profile refs')
+        except Exception as error:
+            self._stamp = self._bindings = None
+            raise SlotSourcesError('observation_sources_invalid', str(error)) from error
+        self._stamp, self._bindings = stamp, bindings
+        return bindings
+
+
 @dataclass(frozen=True)
 class DeploymentSourcesConfiguration:
     """The rendered workloads and their bootstrap wave assignments."""

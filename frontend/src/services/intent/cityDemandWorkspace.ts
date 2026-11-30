@@ -78,7 +78,11 @@ function parseLimits(value:unknown):DemandLimits|undefined {
   if (!object(value)||!(slots===null||object(slots))||!(value.maxDemands===null||count(value.maxDemands))
     ||!(value.aiManagedMaxDemands===null||count(value.aiManagedMaxDemands))
     ||(slots!==null&&(Object.keys(slots).length>1024||!Object.entries(slots).every(([key,n])=>string(key)&&count(n))))) invalid()
-  return {applicationSlotsByProfile:slots===null?null:{...slots},maxDemands:value.maxDemands,aiManagedMaxDemands:value.aiManagedMaxDemands}
+  const source=value.slotSource, reason=value.slotReasonCode
+  if(!(source===undefined||source===null||source==='commissioned'||source==='city-definition')
+    ||!(reason===undefined||reason===null||(typeof reason==='string'&&/^[a-z_]{1,64}$/.test(reason)))) invalid()
+  return {applicationSlotsByProfile:slots===null?null:{...slots},maxDemands:value.maxDemands,aiManagedMaxDemands:value.aiManagedMaxDemands,
+    ...(source?{slotSource:source}:{}),...(reason?{slotReasonCode:reason}:{})}
 }
 export function parseDemandCatalog(value: unknown, expected: CityDemandRequest['cityDefinitionRef']): DemandCatalog {
   if (!object(value) || value.schemaVersion !== 'cityverse.demand-catalog/v1') invalid()
@@ -285,7 +289,7 @@ const publicErrorCodes=new Set([
   'draft.position_invalid','draft.position_out_of_bounds','draft.position_conflict','principal_owner_mismatch','scenario_revision_conflict',
   'draft.not_found','draft.revision_not_found','draft.stored_definition_invalid','draft.catalog_version_conflict',
   'draft.profile_version_conflict','draft.request_conflict','draft.not_frozen','draft.version_conflict','draft.frozen',
-  'draft.city_version_conflict','draft.startup_mapping_not_commissioned',
+  'draft.city_version_conflict','draft.startup_mapping_not_commissioned','scenario.demand_exceeds_application_slots','scenario.ai_receiver_demand_required',
   'draft.definition_incomplete','draft.startup_commission_not_configured','draft.startup_mapping_not_configured',
   'draft.startup_mapping_invalid','draft.startup_city_conflict','draft.startup_source_changed','draft.startup_owner_conflict',
   'draft.startup_scenario_invalid','draft.startup_position_missing','draft.startup_rate_not_representable',

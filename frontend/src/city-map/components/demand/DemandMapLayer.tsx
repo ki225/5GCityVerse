@@ -5,6 +5,7 @@ import type {ServiceDemand} from '../../../services/intent/cityDemandWorkspace'
 import type {CityDemandWorkspaceModel,WorkspaceState} from '../../domain/cityDemandWorkspaceModel'
 import {usePresence} from '../CityMotion'
 import {terms} from '../../../i18n/terms'
+import {demandLimitReached} from '../../../domain/scenarioLimits'
 import {statusMeta} from '../../../theme/status'
 import {DemandEditor} from './DemandEditor'
 
@@ -74,7 +75,7 @@ export function DemandMapLayer({renderer,state,model,rows,gnbs,showPaths,labels,
     {card.content && <div className="demand-card-anchor" ref={node=>{frame.current=node;node?.toggleAttribute('inert',card.closing)}} data-closing={card.closing} style={cardStyle}
       aria-hidden={card.closing}>
       <DemandEditor key={card.content.row.demandId} initial={card.content.row} position={card.content.position} editing={card.content.editing}
-        editable={model.editable() && (card.content.editing || state.demands.length<model.demandLimit().max)}
+        editable={model.editable() && (card.content.editing || !demandLimitReached(state.demands.length,model.demandLimit()))}
         catalog={catalog} servingGnb={expectedGnb(catalog,gnbs,card.content.position)?.cellId} demands={state.demands} onClose={onClose}
         onRemove={()=>{if(!target?.editing)return;model.replaceDemands(state.demands.filter(row=>row.demandId!==target.row.demandId));onClose()}}
         onSave={row=>{
