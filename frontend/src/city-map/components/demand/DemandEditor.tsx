@@ -28,8 +28,8 @@ function Choices({label,values,selected,onChange,dropdown=false}:{dropdown?:bool
   return <fieldset className="demand-choices"><legend>{label}</legend><div>{values.map(([id,name])=>
     <button type="button" key={id} aria-pressed={selected===id} onClick={()=>onChange(id)}>{name}</button>)}</div></fieldset>
 }
-export function DemandEditor({catalog,demands,initial,position,editing,editable,onSave,onClose,onRemove}:{
-  catalog:DemandCatalog;demands:ServiceDemand[];initial:ServiceDemand;position?:Point;editing:boolean;editable:boolean
+export function DemandEditor({catalog,demands,initial,position,editing,editable,servingGnb,onSave,onClose,onRemove}:{
+  servingGnb?:string;catalog:DemandCatalog;demands:ServiceDemand[];initial:ServiceDemand;position?:Point;editing:boolean;editable:boolean
   onSave:(row:ServiceDemand)=>void;onClose:()=>void;onRemove:()=>void
 }) {
   const [row,setRow]=useState(initial)
@@ -55,6 +55,7 @@ export function DemandEditor({catalog,demands,initial,position,editing,editable,
       <Choices label={terms.continuity} values={(catalog.continuityRequirements??['嚴格連線保持']).map(c=>[c,continuityLabels[c]])} selected={row.continuityRequirement}
         onChange={c=>setRow({...row,continuityRequirement:c as ServiceDemand['continuityRequirement']})}/>
     </fieldset>
+    <div className="demand-value" data-testid="serving-gnb"><span>{terms.servingGnb}</span><strong>{servingGnb??'—'}</strong></div>
     <footer>{editing && <button disabled={!editable} className="remove" onClick={onRemove}>{terms.remove}</button>}
       <button onClick={onClose}>{terms.cancel}</button><button disabled={!editable} className="confirm" onClick={()=>onSave(row)}>{editing?terms.apply:terms.add}</button></footer>
   </section>

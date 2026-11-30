@@ -18,6 +18,8 @@ export interface ServiceDemand {
 export interface TrafficChoice { supportsTargetSendRate: boolean; minBps?: number; maxBps?: number; defaultBps?: number; protocol: string; direction: string }
 export interface DemandCatalog {
   positionedDemands?: boolean
+  accessMode?: 'fixed-logical-association' | 'nearest-deployed-gnb'
+  fixedGnbId?: string
   bounds?: MetreBounds
   schemaVersion: 'cityverse.demand-catalog/v1'
   cityDefinitionRef: CityDemandRequest['cityDefinitionRef']
@@ -92,6 +94,8 @@ export function parseDemandCatalog(value: unknown, expected: CityDemandRequest['
     || !object(value.actionAvailability) || typeof value.actionAvailability.create!=='boolean' || value.actionAvailability.execute!==false
     || !strings(value.reasonCodes)) invalid()
   if(value.positionedDemands!==undefined && typeof value.positionedDemands!=='boolean') invalid()
+  if(value.accessMode!==undefined && value.accessMode!=='fixed-logical-association' && value.accessMode!=='nearest-deployed-gnb') invalid()
+  if(value.fixedGnbId!==undefined && (value.accessMode!=='fixed-logical-association' || !string(value.fixedGnbId))) invalid()
   const coordinates=city.coordinates
   const bounds=coordinates?.bounds
   if(coordinates!==undefined && (coordinates?.system!=='local-cartesian' || coordinates.unit!=='m' || !bounds
@@ -121,6 +125,7 @@ export function parseDemandCatalog(value: unknown, expected: CityDemandRequest['
     cityDefinition:{cityId:city.cityId,ueRoster:city.ueRoster.map((ue:any)=>({ueId:ue.ueId,serviceIds:[...ue.serviceIds]}))},
     ...(bounds?{bounds:{...bounds}}:{}),
     ...(value.positionedDemands===undefined?{}:{positionedDemands:value.positionedDemands}),
+    ...(value.accessMode===undefined?{}:{accessMode:value.accessMode}),...(value.fixedGnbId===undefined?{}:{fixedGnbId:value.fixedGnbId}),
     catalog:{version:catalog.version,digest:catalog.digest,services},
     actionAvailability:{create:value.actionAvailability.create,execute:false},
     continuityRequirements:[...value.continuityRequirements],...(limits?{limits}:{}),reasonCodes:[...value.reasonCodes]}

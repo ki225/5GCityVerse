@@ -9,6 +9,7 @@ import re
 from backend.onprem.domain.intents.contracts import CITY_START_REQUEST_PREFIX
 from backend.onprem.core.errors import ApplicationError, ContractError
 from backend.onprem.domain.intents.city_resolution import parse_city_demand_request, parse_service_demands
+from backend.onprem.domain.city.startup import deployed_gnb_cells, selected_gnb
 from backend.onprem.domain.intents.city_resolution import resolve_city_intent, supported_continuity_requirements
 
 
@@ -70,6 +71,23 @@ class CityDemandWorkspace:
         return {"applicationSlotsByProfile": slots, "maxDemands": total,
                 "aiManagedMaxDemands": total if self.ai_managed_enabled() else None}
 
+    def _access(self):
+        """Bootstrap access mode and, for the fixed mode, the gNB every UE registers on.
+
+        Reuses domain.city.startup.selected_gnb so the answer is the one startup applies.
+        """
+        commission = getattr(self.authority, "commission", None)
+        if commission is None:
+            return {}
+        bootstrap = commission.city.definition.bootstrap
+        access = {"accessMode": bootstrap.access_mode}
+        if bootstrap.access_mode == "fixed-logical-association":
+            try:
+                access["fixedGnbId"] = selected_gnb(bootstrap, deployed_gnb_cells(commission.compiled), None)["id"]
+            except (ValueError, KeyError, StopIteration):
+                pass
+        return access
+
     def catalog(self, city_id):
         source = self.authority.read(city_id)
         return {"schemaVersion": "cityverse.demand-catalog/v1", "positionedDemands": True,
@@ -78,7 +96,7 @@ class CityDemandWorkspace:
                 "cityDefinition": deepcopy(source["cityDefinition"]), "catalog": deepcopy(source["catalog"]),
                 "qualityLevels": ["基本", "高品質"], "defaultQualityLevel": "基本",
                 "continuityRequirements": supported_continuity_requirements(source.get('continuityProfile')),
-                "limits": self.limits(),
+                "limits": self.limits(), **self._access(),
                 "actionAvailability": {"create": True, "execute": self.authority.commission is not None and bool(self.authority.resources)},
                 "reasonCodes": [] if self.authority.resources else ["execution_pipeline_not_commissioned"]}
 
