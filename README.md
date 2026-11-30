@@ -2,7 +2,7 @@
 
 A 5G network experimentation platform that combines smart city scenarios, an AI orchestrator and free5GC. A city scenario allocates existing simulated residents and starts their traffic, so operators can observe network behavior under different service requirements and experiment with AI-driven resource changes.
 
-![](./src/img/image.png)
+![](./src/img/demo.png)
 
 ## Features
 
@@ -12,6 +12,10 @@ A 5G network experimentation platform that combines smart city scenarios, an AI 
 - **Open source base**: the core network is [free5GC](https://github.com/free5gc/free5gc), gNBs and UEs are [free-ran-ue](https://github.com/free-ran-ue/free-ran-ue), all on Kubernetes.
 
 See also: [backend modules](backend/onprem/README.md), [API routes](backend/onprem/api/README.md), [infrastructure](infrastructure/onprem/README.md).
+
+## Architecture
+
+![](./src/img/architecture.png)
 
 ## Requirements
 
