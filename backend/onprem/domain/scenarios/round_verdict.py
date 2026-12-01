@@ -6,7 +6,7 @@ the receiver window, RTT p95 and loss ratio from the echo probe. A demand with n
 never judged from an estimate.
 """
 
-from backend.onprem.domain.intents.quality_targets import is_rate_target, is_rtt_target, target_met
+from backend.onprem.domain.intents.quality_targets import is_loss_target, is_rate_target, is_rtt_target, target_met
 from backend.onprem.domain.scenarios.decision_results import metric
 
 # A demand whose newest receiver window is older than this, relative to the newest window of the round, stopped measuring.
@@ -62,6 +62,14 @@ def window_samples(rows):
     return rate_rows, probe_rows
 
 
+def _loss_samples(rows):
+    """Probe rows for the loss window: every probe that sent echoes, however few came back. Requiring MIN_ECHOES here (as
+    RTT p95 must) would drop exactly the heavily lossy probes and understate the window's loss."""
+    last = rows[-1]
+    return [r for r in rows if (_probe_usable(r) or ((r.get("applicationProbe") or {}).get("sent") or 0) > 0)
+            and last["sampledAt"] - r["sampledAt"] <= PROBE_SECONDS][-WINDOW_SAMPLES:]
+
+
 def window_metrics(rows, targets):
     """Windowed value of each target for one demand: the single implementation shared by the verdict, the AI input and
     the decision effect check.
@@ -71,12 +79,13 @@ def window_metrics(rows, targets):
     sample carries the metric. Staleness is not judged here (see is_stale).
     """
     if not rows:
-        rate_rows = probe_rows = []
+        rate_rows = probe_rows = loss_rows = []
     else:
         rate_rows, probe_rows = window_samples(rows)
+        loss_rows = _loss_samples(rows)
     results = []
     for target in targets:
-        window = rate_rows if is_rate_target(target) else probe_rows
+        window = rate_rows if is_rate_target(target) else loss_rows if is_loss_target(target) else probe_rows
         value = _aggregate(target, window)
         results.append(dict(metric=target["metric"], key=METRIC_KEYS.get(target["metric"]), target=target["threshold"],
                             value=value, met=None if value is None else target_met(target, value),
