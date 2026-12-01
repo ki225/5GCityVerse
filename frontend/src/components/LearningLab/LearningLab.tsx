@@ -13,8 +13,9 @@ import {CatalogState} from '../../city-map/components/demand/CatalogState'
 import {operationStatus,statusMeta,verdictMeta} from '../../theme/status'
 import {StatusBadge} from '../../theme/StatusBadge'
 import {terms,workspaceMessage,systemTerms} from '../../i18n/terms'
+import {draftCopySource} from '../../city-map/domain/draftCopyPolicy'
 import {useSystemState} from '../../city-map/context/useSystemState'
-import {effectiveAllowed,editLockReason,stepForState} from '../../services/systemState'
+import {effectiveAllowed,editLockReason,stepForState,recoveryRound} from '../../services/systemState'
 import {SystemStateBanner,DraftDiffView,useDraftDiff} from '../../city-map/components/demand/SystemStatePanel'
 import {useOnpremScenario} from '../../onprem/components/OnpremRuntime/ScenarioContext'
 import {ScenarioFlowProvider,useScenarioFlow} from '../../onprem/components/OnpremRuntime/ScenarioFlowContext'
@@ -68,17 +69,34 @@ function LearningWorkspace(){
     const runId=namedDraft.runId
     void model.loadDraft(runId).then(ran=>{if(ran)attempted.current=runId})
   },[mustLoad,namedDraft?.runId,state.pending,state.uncertain,model])
+  // After a refresh the backend names the round (system state `scenario.roundId`); steps 2 and 3 read it back from there.
+  const recovery=recoveryRound(sys)
+  const restoreTarget=sys.connectivity==='live'&&sysState!=='NO_CITY'?sysRound??null:null
+  const restored=useRef<string|null>(null)
+  const restoredModel=useRef(model)
+  if(restoredModel.current!==model){restoredModel.current=model;restored.current=null}
+  useEffect(()=>{
+    if(!restoreTarget||restored.current===restoreTarget||state.pending||model.getSnapshot().pending||state.uncertain||state.nativeDraft?.scenarioRunId===restoreTarget||!model.cityRef.cityId)return
+    restored.current=restoreTarget
+    void model.restoreRound(restoreTarget)
+  },[restoreTarget,state.pending,state.uncertain,state.nativeDraft?.scenarioRunId,model])
   const copiedFrom=useRef<string|null>(null)
   // Settings survive the freeze: once the system is editable again, the next draft starts from the
   // last frozen draft (the round that ran, or a submission whose start failed), else from the round.
+  // While the submit flow is still running, or its start was just accepted, the frozen draft is the one being sent: no copy.
   const editable=sys.connectivity==='live'&&sysState==='EDITING'
   const copySource=state.draft?.status==='frozen'?state.draft.scenarioRunId:editingRound
+  const startPending=useRef<{started:string|undefined;waiting:string|null}>({started:undefined,waiting:null})
+  if(state.startedRunId!==startPending.current.started)startPending.current={started:state.startedRunId,waiting:state.startedRunId??null}
+  if(sysState&&sysState!=='EDITING'&&startPending.current.waiting)startPending.current={...startPending.current,waiting:null}
+  const startPendingFor=startPending.current.waiting
+  const nextSource=draftCopySource({editable,source:copySource,copiedFrom:copiedFrom.current,catalogReady:Boolean(state.catalog),pending:state.pending,
+    uncertain:state.uncertain,launching:state.launching,startPendingFor,hasEditableDraft:Boolean(state.draft?.editable),mustLoad})
   useEffect(()=>{
-    if(!editable||!copySource||copiedFrom.current===copySource||!state.catalog||state.pending||state.uncertain)return
-    if(state.draft?.editable||mustLoad)return
-    copiedFrom.current=copySource
-    void model.draftFromRound(copySource)
-  },[editable,copySource,mustLoad,state.catalog,state.draft,state.pending,state.uncertain,model])
+    if(!nextSource)return
+    copiedFrom.current=nextSource
+    void model.draftFromRound(nextSource,{keepError:true})
+  },[nextSource,model])
   const diff=useDraftDiff(state.catalog,state.draft?.scenarioRunId,state.draft?.revision,editingRound,Boolean(state.draft&&!model.hasUnsavedChanges()))
   const [selection,setSelection]=useState<DemandSelection>(null)
   useEffect(()=>setSelection(null),[model,step])
@@ -168,9 +186,11 @@ function LearningWorkspace(){
               recoverWorkload={model.hasRetainedWorkload()?()=>void model.readRetainedReceiver(true):undefined}
               retryProbe={id=>void model.resumePendingStartup(id)} runDiscussion={model.runDiscussion} canRunDiscussion={model.canRunDiscussion()&&allowed.retryAi}/>
               {!['completed','cancelled','blocked','interrupted'].includes(sub.status) && <ScenarioLaunchProgress connection={connection}/>}</> : <ScenarioLaunchProgress/>}
-            {!sub&&!flow.reference&&!flow.queued&&!flow.pending && <p>{terms.noScenario}</p>}
+            {!sub&&!flow.reference&&!flow.queued&&!flow.pending&&!recovery && <p>{terms.noScenario}</p>}
             <FormalIntentProgress submission={native&&!intent?null:formal.submission} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} error={formal.error}/>
-            {(sub?stopNative:flow.queued||flow.reference) && <button className="stop-control" data-testid="scenario-stop"
+            {recovery ? <button className="stop-control" data-testid="scenario-stop" data-recovery={recovery.state} disabled={state.pending}
+              onClick={()=>void model.endRound(recovery.roundId)}>{state.pending?terms.stopping:recovery.state==='CLEANUP_BLOCKED'?terms.retryRelease:terms.stop}</button>
+            : (sub?stopNative:flow.queued||flow.reference) && <button className="stop-control" data-testid="scenario-stop"
               disabled={stopNative?state.pending || !(model.canStopNative()||state.nativeStopRequested&&state.uncertain):!oldStop||flow.submitting||flow.stopping||flow.uncertain||(flow.cleanupFailed&&!flow.cleanupRetryable)}
               onClick={()=>void (stopNative ? state.uncertain?model.retry():model.stopNative() : flow.stop())}>
               {retryRelease?terms.retryRelease:stopBusy?terms.stopping:terms.stop}</button>}

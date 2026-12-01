@@ -52,6 +52,17 @@ export function stepForState(state:ScenarioStateName|undefined,fallback=1):numbe
   return 2
 }
 
+/**
+ * The round the screen may end when the backend reports a blocked cleanup or a recoverable failure (design T26/T28).
+ * Ending is the route the backend accepts there; withdrawing a queued submission answers 409 once the start began.
+ */
+export function recoveryRound(snapshot:SystemSnapshot):{roundId:string;state:'CLEANUP_BLOCKED'|'FAILED_RECOVERABLE'}|null {
+  const {state}=snapshot
+  if(!state||snapshot.connectivity!=='live'||!state.allowed.stop||!state.scenario.roundId)return null
+  const kind=state.scenario.state
+  return kind==='CLEANUP_BLOCKED'||kind==='FAILED_RECOVERABLE'?{roundId:state.scenario.roundId,state:kind}:null
+}
+
 /** Stale or unreachable state never allows a write and never shows an old value as current. */
 export function effectiveAllowed(snapshot:SystemSnapshot):Allowed {
   const none={editMap:false,submit:false,stop:false,retryAi:false,view:false}

@@ -5,6 +5,10 @@ import math
 import time
 from datetime import datetime
 
+from backend.onprem.runtime.resources.kube_cache import KubectlTimeout
+
+STOP_TIMEOUTS = (6, 15, 30)
+
 # Store the latest complete line atomically. An unlimited test must not fill the UE emptyDir.
 LAUNCH = r'''
 set -eu
@@ -131,10 +135,10 @@ class ScenarioJob:
     def __init__(self, cache, row):
         self.cache, self.client, self.row = cache, cache.client, row
 
-    def client_exec(self, script, *args):
+    def client_exec(self, script, *args, timeout=6):
         r = self.row
         return self.client.run('exec', r['podName'], '-c', 'traffic', '--', 'sh', '-c',
-                               script, 'scenario-job', r['jobId'], *args, timeout=6)
+                               script, 'scenario-job', r['jobId'], *args, timeout=timeout)
 
     async def start(self):
         r = self.row
@@ -249,4 +253,12 @@ class ScenarioJob:
         pod = json.loads(await self.client.run('get', 'pod', r['podName'], '--ignore-not-found',
                                                '-o', 'json') or 'null')
         if pod and pod['metadata']['uid'] == r['podUid'] and pod.get('status', {}).get('phase') == 'Running':
-            await self.client_exec(STOP)
+            # Releasing the job is idempotent. A busy node can exceed the 6s sampling limit, so only this release
+            # retries a timeout, with a longer limit each time; any other failure still surfaces at once.
+            for attempt, limit in enumerate(STOP_TIMEOUTS):
+                try:
+                    await self.client_exec(STOP, timeout=limit)
+                    break
+                except KubectlTimeout:
+                    if attempt == len(STOP_TIMEOUTS) - 1:
+                        raise

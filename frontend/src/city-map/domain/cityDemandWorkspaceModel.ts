@@ -14,6 +14,10 @@ export interface WorkspaceState {
   discussionBlocker:string|null
   /** Why editing is closed by the system state (AI lock, running round...); null when open. Set by the UI from GET system state. */
   editLock:string|null
+  /** True for the whole submit flow (freeze, submit, start): a frozen draft is then in flight, never a finished one. */
+  launching:boolean
+  /** The draft whose start was accepted; it is not a copy source until the backend reports the round (or its end). */
+  startedRunId?:string
 }
 interface ActionOptions {
   mutation?: boolean
@@ -29,7 +33,7 @@ export interface WorkspacePort {
   stop:typeof stopCityScenario; cancel:typeof cancelScenarioSubmission; runDiscussion:typeof retryCityDiscussion; reconcileReceiver?:typeof reconcileReceiver
 }
 const production:WorkspacePort={catalog:readDemandCatalog,create:createDemandDraft,read:readDemandDraft,save:saveDemandDraft,freeze:freezeDemandDraft,start:startDemandDraft,readiness:readDemandReadiness,stop:stopCityScenario,cancel:cancelScenarioSubmission,submit:submitStructuredCityDemand,operation:readCityAdmission,runDiscussion:retryCityDiscussion,reconcileReceiver,draftFromRound}
-const initial=():WorkspaceState=>({catalog:null,catalogLoadFailed:false,draft:null,demands:[],pending:false,uncertain:false,error:'',admission:null,operationRef:null,nativeDraft:null,nativeReadiness:null,nativeObservedAt:0,nativeStopRequested:false,nativeReadinessPending:false,discussionBlocker:null,editLock:null})
+const initial=():WorkspaceState=>({catalog:null,catalogLoadFailed:false,draft:null,demands:[],pending:false,uncertain:false,error:'',admission:null,operationRef:null,nativeDraft:null,nativeReadiness:null,nativeObservedAt:0,nativeStopRequested:false,nativeReadinessPending:false,discussionBlocker:null,editLock:null,launching:false})
 function isMissingDraft(error:unknown) {
   return error instanceof WorkspaceError && (error.code==='draft.not_found'||error.code==='draft.revision_not_found')
 }
@@ -187,13 +191,36 @@ export class CityDemandWorkspaceModel {
   }
   setEditLock=(reason:string|null)=>{if(this.value.editLock!==reason)this.publish({editLock:reason})}
   /** The operator edits a copy of a frozen draft (a round that ran, or a submission whose start failed); the frozen draft stays frozen. */
-  draftFromRound=async(roundId:string)=>{
-    const {catalog,draft}=this.value,copy=this.port.draftFromRound
-    if(!catalog||!copy||this.value.pending||this.value.uncertain||this.value.editLock)return
+  draftFromRound=async(roundId:string,options:{keepError?:boolean}={})=>{
+    const {catalog,draft,error}=this.value,copy=this.port.draftFromRound
+    if(!catalog||!copy||this.value.pending||this.value.uncertain||this.value.editLock||this.value.launching)return
     if(draft?.status==='draft'&&draft.scenarioRunId!==roundId)return
     await this.action(async signal=>{
       const result=await copy(catalog,roundId,signal)
-      return {draft:result,demands:this.localDemands(result,catalog,[]),admission:null,operationRef:null,launchStage:undefined}
+      // The automatic copy after a failed launch must not hide why the launch failed.
+      return {draft:result,demands:this.localDemands(result,catalog,[]),admission:null,operationRef:null,launchStage:undefined,
+        ...(options.keepError&&error?{error}:{})}
+    },{runId:roundId})
+  }
+  /** End a round by its backend id (design T26/T28). Never the queued-withdrawal route: that answers 409 once the start began. */
+  endRound=async(roundId:string)=>{
+    if(this.value.pending||this.value.uncertain)return
+    // A fresh key per click: a retry of a blocked cleanup must run again, not replay the stored failure.
+    await this.action(async()=>{await this.port.stop(roundId,crypto.randomUUID());return {}},{runId:roundId})
+  }
+  /** Attach the round the backend names (system state `scenario.roundId`) for the progress and result steps after a refresh. */
+  restoreRound=async(roundId:string)=>{
+    const {pending,uncertain,nativeDraft}=this.value
+    if(pending||uncertain||nativeDraft?.scenarioRunId===roundId)return
+    await this.action(async signal=>{
+      const catalog=this.value.catalog??await this.loadCatalog(signal)
+      let round:DemandDraft
+      try{round=await this.port.read(catalog,roundId,signal)}
+      catch(error){signal.throwIfAborted();if(isMissingDraft(error))return {};throw error}
+      this.startupCatalog=catalog
+      const draft=this.value.draft
+      // An editable draft of the operator is never replaced by the round it was copied from.
+      return {catalog,nativeDraft:round,discussionBlocker:null,...(!draft||draft.scenarioRunId===roundId?{draft:round,demands:this.localDemands(round,catalog,draft?this.value.demands:[])}:{})}
     },{runId:roundId})
   }
   newScenario=()=>{
@@ -296,6 +323,7 @@ export class CityDemandWorkspaceModel {
   launch=async():Promise<boolean>=>{
     if(this.launching||this.value.pending||!this.value.draft)return false
     this.launching=true
+    this.publish({launching:true,startedRunId:undefined})
     try {
       if(this.value.uncertain){
         const stage=this.value.launchStage
@@ -331,10 +359,10 @@ export class CityDemandWorkspaceModel {
       }
       const completed = !this.value.error && !this.value.uncertain &&
         ['queued','active','dispatching','completed'].includes(this.currentExecution()?.submission?.status??'')
-      if(completed)this.publish({launchStage:undefined})
+      if(completed)this.publish({launchStage:undefined,startedRunId:this.value.draft?.scenarioRunId})
       else if(!this.value.error)this.publish({error:'startup_not_confirmed'})
       return completed
-    } finally { this.launching=false }
+    } finally { this.launching=false;this.publish({launching:false}) }
   }
   canStart=()=>Boolean(this.value.catalog&&this.value.draft?.status==='frozen'&&!this.value.pending&&!this.value.uncertain&&!this.overDemandLimit()
     && !this.currentExecution()?.operationRef&&!this.currentExecution()?.submission)

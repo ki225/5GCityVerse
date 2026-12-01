@@ -11,6 +11,9 @@ export function SystemStateBanner({snapshot}:{snapshot:SystemSnapshot}){
   const {scenario,lock,error}=state
   if(lock.held)
     return <p role="status" data-testid="system-state-banner" data-kind="locked" className="system-state-banner">{lock.reason??t.notEditing}</p>
+  if(scenario.state==='CLEANUP_BLOCKED'||scenario.state==='FAILED_RECOVERABLE')
+    return <p role="alert" data-testid="system-state-banner" data-kind="recovery" className="system-state-banner">
+      {scenario.state==='CLEANUP_BLOCKED'?t.cleanupBlocked:t.failedRecoverable}{error?' · '+error.code:''}</p>
   if(scenario.state==='EDITING')
     return <p role="status" data-testid="system-state-banner" data-kind={scenario.roundSeq>=1?'replace':'editing'} className="system-state-banner">
       {scenario.roundSeq>=1?t.replaceBanner:t.editingFirst}{error?' · '+error.code:''}</p>
@@ -25,7 +28,7 @@ export function DraftDiffView({diff}:{diff:DraftDiff|null}){
   const changed=diff.items.filter(i=>i.kind!=='unchanged')
   return <section data-testid="draft-diff" className="draft-diff" aria-label={t.diffTitle}>
     <h4>{t.diffTitle}</h4><p data-testid="draft-diff-restart">{t.diffRestartAll}</p>
-    {!changed.length&&<p>{t.diffNone}</p>}
+    {!changed.length&&<p data-testid="draft-diff-none">{t.diffNone}</p>}
     <ul>{changed.map((i,n)=><li key={n} data-kind={i.kind} data-ue={i.ueId}>
       <strong>{kindLabel[i.kind]}</strong> {i.ueId}
       {i.kind==='modified'&&i.fields&&<small> · {i.fields.map(f=>t.fieldNames[f]??f).join('、')}</small>}

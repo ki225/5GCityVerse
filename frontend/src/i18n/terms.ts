@@ -104,7 +104,7 @@ export const systemTerms={
   unknown:'系統狀態未知,暫時不能編輯或送出', stale:'與後端的連線已中斷,畫面不顯示舊狀態',
   notEditing:'目前情境不在編輯中', replaceBanner:'送出會結束目前情境並重新啟動全部 UE',
   editingFirst:'情境編輯中:可在地圖放置 UE、設定預期行為與服務 gNB,送出後才會產生流量',
-  diffTitle:'與目前情境的差異', diffNone:'與目前情境沒有差異', diffBaseUnknown:'基準未知',
+  diffTitle:'與目前情境的差異', diffNone:'內容與上一輪相同,但送出仍會整輪重啟',cleanupBlocked:'資源清理受阻,可按「重試釋放」再試一次',failedRecoverable:'情境啟動失敗,可按「停止」結束並回到編輯', diffBaseUnknown:'基準未知',
   diffAdded:'新增', diffRemoved:'移除', diffModified:'修改', diffUnchanged:'無變化',
   diffReattach:'⚠ 重新接入', diffInterrupt:'會中斷此 UE 流量(非 handover)', diffRestartAll:'整輪重啟,所有 UE 中斷',
   fieldNames:{serviceId:'服務',traffic:'流量',qualityLevel:'服務品質',continuityRequirement:'連線保持',position:'位置'} as Record<string,string>,

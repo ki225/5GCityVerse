@@ -96,7 +96,7 @@
 .local-position { position:absolute; left:-9px; top:-10px; font-size:12px; background:var(--color-surface-panel); border-radius:50%; line-height:13px }
 .city-network-map .demand-ghost { opacity:.58; pointer-events:none }
 .demand-ghost .pin-dot { box-shadow:0 0 0 6px color-mix(in srgb,var(--color-primary-500) 20%,transparent) }
-.demand-card-anchor { position:absolute; z-index:4; max-height:70%; pointer-events:auto; display:flex }
+.demand-card-anchor { position:absolute; z-index:4; max-height:calc(100% - 16px); pointer-events:auto; display:flex }
 .demand-card-anchor[data-closing=true] { pointer-events:none }
 .demand-editor { width:100%; overflow:auto; overscroll-behavior:contain; padding:16px; border-radius:20px; background:var(--color-surface-panel); box-shadow:var(--float-shadow); border:1px solid var(--color-primary-200); color:var(--ink); font-size:12px }
 .demand-value { display:flex; justify-content:space-between; align-items:center; gap:8px }
@@ -113,7 +113,7 @@
 .city-lab .demand-editor button[aria-pressed=true] { color:var(--color-primary-800); background:var(--color-primary-100); border-color:var(--color-primary-500) }
 .demand-rate { flex-wrap:wrap; justify-content:space-between; gap:2px }
 .demand-rate input { width:100%; accent-color:var(--color-primary-700) }
-.demand-editor footer { justify-content:flex-end; margin-top:14px }
+.demand-editor footer { justify-content:flex-end; margin-top:14px; position:sticky; bottom:-16px; padding:8px 0 16px; margin-bottom:-16px; background:var(--color-surface-panel) }
 .demand-editor footer .remove { margin-right:auto }
 .city-lab .demand-editor .confirm { background:var(--color-primary-700); color:var(--color-surface-panel) }
 .demand-list { display:grid; gap:4px }

@@ -19,6 +19,10 @@ class KubectlError(RuntimeError):
     pass
 
 
+class KubectlTimeout(KubectlError):
+    """The command did not finish in time; the cluster may only be busy, so callers may retry."""
+
+
 class ResourceExpired(KubectlError):
     pass
 
@@ -57,7 +61,7 @@ class Kubectl:
             try:
                 stdout, stderr = await asyncio.wait_for(proc.communicate(data), timeout)
             except TimeoutError:
-                raise KubectlError(f'kubectl {args[0]} timed out after {timeout:g}s') from None
+                raise KubectlTimeout(f'kubectl {args[0]} timed out after {timeout:g}s') from None
             if proc.returncode and document is not None and 'kind' in document:
                 # Kubernetes validation errors can quote the submitted Secret or container environment.
                 kind, name = document['kind'], document['metadata']['name']

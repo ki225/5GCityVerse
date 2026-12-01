@@ -17,6 +17,11 @@ export function UeConnectionProgressPanel({roundId, startedAt = 0}: {roundId:str
  },[roundId])
  return <UeConnectionProgressView state={state.progress && state.progress.roundId !== roundId ? {progress:null,logs:[],receivedAt:0,fetching:true,error:false,more:false} : state} now={now} startedAt={startedAt}/>
 }
+/** The "received traffic" title is only true once every UE is verified; until then it shows the real count. */
+export function readyTitle(data: {requestedUes:number; counts: {receiverVerified:number|null}}) {
+ const verified = data.counts.receiverVerified
+ return verified !== null && verified < data.requestedUes ? `UE 已連線，已確認接收 ${verified} / ${data.requestedUes}` : 'UE 已連線並收到流量'
+}
 export function UeConnectionProgressView({state,now,startedAt = 0,cleanupInLog = false}: {state:ConnectionPollState;now:number;startedAt?:number;cleanupInLog?:boolean}) {
  const data = state.progress
  const age = state.receivedAt ? Math.max(0,Math.floor((now-state.receivedAt)/1000)) : null
@@ -43,7 +48,7 @@ export function UeConnectionProgressView({state,now,startedAt = 0,cleanupInLog =
   : explicitProgress && operation?.status === 'retrying' ? '正在重新建立情境連線'
   : explicitProgress && operation?.status === 'accepted' ? '已送出情境，正在準備連線'
   : explicitProgress && operation?.status === 'succeeded' && data.status !== 'ready' && data.status !== 'stopped' ? '正在確認連線與流量'
-  : waitingForObservation && data.status === 'blocked' ? '等待實際連線狀態' : data.status === 'blocked' ? 'UE 連線異常' : data.status === 'retrying' ? '正在重新建立情境連線' : data.status === 'stopped' ? '情境已結束執行，請查看資源清理狀態' : data.status === 'ready' ? 'UE 已連線並收到流量' : '正在建立情境連線'
+  : waitingForObservation && data.status === 'blocked' ? '等待實際連線狀態' : data.status === 'blocked' ? 'UE 連線異常' : data.status === 'retrying' ? '正在重新建立情境連線' : data.status === 'stopped' ? '情境已結束執行，請查看資源清理狀態' : data.status === 'ready' ? readyTitle(data) : '正在建立情境連線'
  const steps = [
   {label:'分配 UE', key:'allocated'}, {label:'註冊連線', key:'registered'},
   {label:'建立通道', key:'pduEstablished'}, {label:'啟動流量', key:'trafficStarted'}, {label:'確認接收', key:'receiverVerified'},
