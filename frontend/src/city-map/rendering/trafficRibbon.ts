@@ -30,3 +30,20 @@ export function roundedRibbon(points: Point[], radius = 9): string {
 export function accessRibbon(from: Point, to: Point, camera: IsometricProjection) {
   return roundedRibbon(ribbonWaypoints(from, to).map(point => camera.project(point)))
 }
+
+/** The wired backhaul: gNB, then the sites behind it (UPF, application), routed along the schematic grid. The UE is not part of it. */
+export function wiredRoute(sites: Point[]): Point[] {
+  const out: Point[] = []
+  for (let i = 1; i < sites.length; i++) out.push(...ribbonWaypoints(sites[i - 1], sites[i]).slice(i === 1 ? 0 : 1))
+  return out
+}
+
+/**
+ * The radio link through the air: exactly two end points and one control point, whatever roads lie between them.
+ * The control point sits above the midpoint (screen y grows downwards), so the arc is raised like a signal over the rooftops.
+ * Works on any coordinate space; pass projected screen points to draw it.
+ */
+export function airArc(from: Point, to: Point, lift = .22): { from: Point; control: Point; to: Point } {
+  const span = Math.hypot(to.x - from.x, to.y - from.y)
+  return { from, control: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 - Math.max(14, span * lift) }, to }
+}

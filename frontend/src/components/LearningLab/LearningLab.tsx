@@ -130,8 +130,21 @@ function LearningWorkspace(){
   const connection=currentConnection(round && observed.progress?.roundId===round ? observed : emptyConnection,adapter.now,sysLive)
   const fresh=connection.progress!==null
   const scope=native?.scenarioRunId??flow.reference?.roundId
-  const currentRound=!!adapter.snapshot && (sub ? sub.roundId===adapter.snapshot.roundId && sub.requestId===adapter.snapshot.requestId : flow.sameRound || Boolean(formal.submission && formal.submission.traffic_request_id===adapter.snapshot.requestId))
-  const scoped=currentRound?adapter:{...adapter,snapshot:null,observation:undefined,fresh:false}
+  // The round the screen belongs to: the submission's own round, else the one the system state names (the backend is the authority
+  // once the AI loop ended and the screen is editable again). The round id is unique, so no second key is needed.
+  const ownRound=sub?.roundId??(native?sysRound:undefined)
+  const currentRound=!!adapter.snapshot && (native ? Boolean(ownRound) && ownRound===adapter.snapshot.roundId
+    : flow.sameRound || Boolean(formal.submission && formal.submission.traffic_request_id===adapter.snapshot.requestId))
+  const live=currentRound?adapter:{...adapter,snapshot:null,observation:undefined,fresh:false}
+  // The last good observation of a round outlives the moments the live feed is empty (AI loop end, stop, release), so the results
+  // never fall back to "no verdict" until a reload. It is dropped only when another round takes over.
+  const keptObservation=useRef<{round:string;value:NonNullable<typeof adapter.observation>}|null>(null)
+  const observedRound=adapter.snapshot?.roundId
+  if(currentRound&&observedRound&&live.observation?.data)keptObservation.current={round:observedRound,value:live.observation}
+  else if(keptObservation.current&&keptObservation.current.round!==(ownRound??scope))keptObservation.current=null
+  const kept=!live.observation?.data&&keptObservation.current&&keptObservation.current.round===(ownRound??scope)?keptObservation.current.value:undefined
+  const scoped=kept?{...live,observation:kept}:live
+  const observedVerdict=scoped.observation?.data?.verdict
   const observedSamples=scoped.observation?.samples,observedEvents=scoped.observation?.events
   const twin=useMemo<TwinInput>(()=>{
     const ueOf=(id:string)=>chartDemands.find(d=>d.demandId===id)?.ueId
@@ -142,8 +155,13 @@ function LearningWorkspace(){
       :aiState==='AI_DECIDING'||ai.thinking?'AI 決策中'+round:aiState==='AI_MEASURING'?'AI 量測調整效果'+round:null
     const demandIds=new Map<string,string[]>()
     for(const d of chartDemands)demandIds.set(d.ueId,[...(demandIds.get(d.ueId)??[]),d.demandId])
-    return {rates:liveRates(perUeSeries((observedSamples??[]) as UeSample[]),adapter.now),demandIds,ai,banner}
-  },[observedSamples,observedEvents,adapter.now,chartDemands,sys.state])
+    const verdicts=new Map<string,'met'|'not_met'|'undecided'>()
+    for(const p of observedVerdict?.perUe??[]){
+      const before=verdicts.get(p.ueId)
+      verdicts.set(p.ueId,before==='not_met'||p.verdict==='not_met'?'not_met':before==='undecided'||p.verdict==='undecided'?'undecided':'met')
+    }
+    return {rates:liveRates(perUeSeries((observedSamples??[]) as UeSample[]),adapter.now),demandIds,ai,banner,verdicts}
+  },[observedSamples,observedEvents,observedVerdict,adapter.now,chartDemands,sys.state])
   const intent=native && formal.active?.scenario_binding?.roundId!==scope ? null:formal.active
   const sameDraft=state.draft?.scenarioRunId===native?.scenarioRunId
   const discussion=native?.orchestration??(sameDraft?state.admission?.orchestration:undefined)??scoped.snapshot?.orchestration??intent?.latest_operation?.orchestration
@@ -157,6 +175,21 @@ function LearningWorkspace(){
   const retryRelease=stopNative?Boolean(native?.nativeExecution.resumeEndCommandKey || state.nativeStopRequested && state.uncertain || state.stopFailed):flow.cleanupRetryable
   const oldStop=mayStopCurrentRound(flow.reference,adapter.snapshot,adapter.fresh&&!adapter.error&&!adapter.blockingError&&!adapter.uncertain) ||
     !flow.reference && mayCancelQueuedSubmission(flow.queued)
+  // The one stop action. It is offered on the progress step and, while a round is active, in the bar above every step.
+  const stopControl=(testId:string)=>{
+    if(recovery)return <button className="stop-control" data-testid={testId} data-recovery={recovery.state} disabled={state.pending}
+      onClick={()=>void model.endRound(recovery.roundId)}>{state.pending?terms.stopping:recovery.state==='CLEANUP_BLOCKED'?terms.retryRelease:terms.stop}</button>
+    if(sub?stopNative:flow.queued||flow.reference)return <button className="stop-control" data-testid={testId}
+      disabled={stopNative?state.pending || !(model.canStopNative()||state.nativeStopRequested&&state.uncertain):!oldStop||flow.submitting||flow.stopping||flow.uncertain||(flow.cleanupFailed&&!flow.cleanupRetryable)}
+      onClick={()=>void (stopNative ? state.uncertain?model.retry():model.stopNative() : flow.stop())}>
+      {retryRelease?terms.retryRelease:stopBusy?terms.stopping:terms.stop}</button>
+    // The submission is gone from the screen (AI loop ended, editable draft shown) but the backend still names a stoppable round.
+    if(allowed.stop&&sysRound)return <button className="stop-control" data-testid={testId} disabled={state.pending}
+      onClick={()=>void model.endRound(sysRound)}>{state.pending?terms.stopping:terms.stop}</button>
+    return null
+  }
+  const roundActive=allowed.stop&&Boolean(sysRound)&&sys.connectivity==='live'
+  const activeNote=sysState==='EDITING'?'情境進行中(AI 已結束,流量持續)':sysState&&['OBSERVING','AI_DECIDING','AI_APPLYING','AI_MEASURING'].includes(sysState)?'情境進行中(AI 運作中)':'情境進行中'
   useEffect(()=>{if(formal.editDemandRevision)setStep(1)},[formal.editDemandRevision])
   const draft=state.draft
   const completed = [Boolean(draft?.status==='frozen'), Boolean(sub?.status==='completed' || (fresh && connection.progress?.status==='ready')), Boolean(met || failed)]
@@ -192,6 +225,7 @@ function LearningWorkspace(){
       <section className="city-flow-panel flex min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white" aria-label="三階段城市實驗">
         <header className="city-flow-heading"><h2>城市服務實驗</h2><CityBootstrapBadge/></header>
         <SystemStateBanner snapshot={sys}/>
+        {roundActive && step!==2 && <div className="round-active-bar" data-testid="round-active-bar" role="status"><span><i aria-hidden="true"/>{activeNote}</span>{stopControl('scenario-stop-bar')}</div>}
         <nav ref={stepTabs} className="city-flow-steps" aria-label="實驗步驟">{STEPS.map((label,i)=><button key={label} onAnimationEnd={e=>{if(e.animationName==='celebrate') e.currentTarget.classList.remove('celebrate')}} type="button" onClick={()=>setStep(i+1)} aria-current={step===i+1?'step':undefined}><span className="city-flow-step-number">{i+1}</span>{label}</button>)}</nav>
         <div className="city-flow-content min-h-0 flex-1 space-y-3 overflow-y-auto">
           {step===1 && editingRound && <DraftDiffView diff={diff}/>}
@@ -207,12 +241,7 @@ function LearningWorkspace(){
             {!sub&&!flow.reference&&!flow.queued&&!flow.pending&&!recovery && <p>{terms.noScenario}</p>}
             <ExecutionTimeline activity={scope ? [...entries.filter(e=>e.scope===scope && e.source!==terms.failed),...aiTimelineEntries(observedEvents??[],a=>actionLabels[a??'']??a??'調整')].sort((a,b)=>a.at-b.at) : []} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} disconnected={Boolean(formal.error)}/>
             <FormalIntentProgress submission={native&&!intent?null:formal.submission} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} error={formal.error}/>
-            {recovery ? <button className="stop-control" data-testid="scenario-stop" data-recovery={recovery.state} disabled={state.pending}
-              onClick={()=>void model.endRound(recovery.roundId)}>{state.pending?terms.stopping:recovery.state==='CLEANUP_BLOCKED'?terms.retryRelease:terms.stop}</button>
-            : (sub?stopNative:flow.queued||flow.reference) && <button className="stop-control" data-testid="scenario-stop"
-              disabled={stopNative?state.pending || !(model.canStopNative()||state.nativeStopRequested&&state.uncertain):!oldStop||flow.submitting||flow.stopping||flow.uncertain||(flow.cleanupFailed&&!flow.cleanupRetryable)}
-              onClick={()=>void (stopNative ? state.uncertain?model.retry():model.stopNative() : flow.stop())}>
-              {retryRelease?terms.retryRelease:stopBusy?terms.stopping:terms.stop}</button>}
+            {stopControl('scenario-stop')}
             {state.error && <p role="alert">{workspaceMessage(state.error)}</p>}
           </>}
           {step===3 && <>

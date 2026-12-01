@@ -158,6 +158,15 @@
 .result-chart-legend i { display:inline-block; width:10px; height:10px; margin-right:5px; border-radius:2px; }
 .result-achievement-line { margin:6px 0 10px; font-size:15px; }
 .result-achievement-line b { font-size:24px; font-variant-numeric:tabular-nums; }
+.result-achievement-pending { margin:8px 0 0; padding:0; list-style:none; font-size:13px; color:#64748b; }
+.result-achievement-pending li { cursor:help; }
+.result-pending-mark { padding:1px 8px; border:1px dashed #94a3b8; border-radius:999px; font-size:12px; }
+.round-active-bar { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-shrink:0; padding:6px 20px; border-bottom:1px solid var(--experiment-border); background:#eef6ff; color:#0b3a66; font-size:13px; font-weight:600; }
+.round-active-bar > span { display:flex; align-items:center; gap:8px; }
+.round-active-bar > span > i { width:8px; height:8px; border-radius:50%; background:#16a34a; animation:round-active-pulse 1.6s ease-in-out infinite; }
+.round-active-bar .stop-control { padding:4px 14px; background:#fff; }
+@keyframes round-active-pulse { 50% { opacity:.3; } }
+@media (prefers-reduced-motion:reduce) { .round-active-bar > span > i { animation:none; } }
 .result-achievement-bar { display:flex; height:22px; overflow:hidden; border-radius:6px; gap:2px; }
 .result-achievement-bar span { display:grid; place-items:center; min-width:22px; color:#fff; font-size:12px; font-weight:700; }
 .next-demand-action { width:100%; display:flex; align-items:center; justify-content:center; gap:8px; min-height:48px; border-radius:10px; background:var(--color-primary-700); color:#fff; font-size:15px; font-weight:700; box-shadow:0 2px 6px #172b2633; }

@@ -27,7 +27,7 @@ import './styles/city-map.css'
 import './styles/city-network-map.css'
 import './styles/city-demand.css'
 
-export interface TwinInput {rates:ReadonlyMap<string,number>;demandIds:ReadonlyMap<string,string[]>;ai:AiActivity;banner:string|null}
+export interface TwinInput {rates:ReadonlyMap<string,number>;demandIds:ReadonlyMap<string,string[]>;ai:AiActivity;banner:string|null;verdicts?:ReadonlyMap<string,'met'|'not_met'|'undecided'>}
 export function CityNetworkMap({progress=null,round=null,introStart,directions,planning,selection,onSelectDemand,state,model,twin}:{
   twin?:TwinInput;
   planning:boolean;selection:DemandSelection;onSelectDemand:(s:DemandSelection)=>void;state:WorkspaceState;model:CityDemandWorkspaceModel
@@ -83,7 +83,7 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
       if(!map?.get(id))continue
       const mbps=twin.rates.get(citizen),ai=twin.ai.ueIds.has(citizen)
       if(gnb&&(row.trafficStarted||row.receiverVerified))
-        flows.push({id,ue:id,gnb,after:routeAfterGnb(monitor.snapshot?.paths,gnb,twin.demandIds.get(citizen)),mbps:mbps??0,dir:directions?.get(id)})
+        flows.push({id,ue:id,gnb,after:routeAfterGnb(monitor.snapshot?.paths,gnb,twin.demandIds.get(citizen)),mbps:mbps??0,dir:directions?.get(id),verdict:twin.verdicts?.get(citizen)})
       if(mbps!==undefined||ai)badges.push({id,kind:'ue' as const,text:mbps!==undefined?formatRate(mbps)+' Mbps':'—',ai,aiText})
     }
     const counts=gnbCounts(progress.ues)

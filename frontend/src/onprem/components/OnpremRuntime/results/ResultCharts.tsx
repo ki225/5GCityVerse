@@ -76,9 +76,13 @@ function BarPairs({ title, testId, rounds, value, label, unit, whole }: {
   </article>
 }
 
+export const pendingHint = '最近一次量測與目前判定不同,需連續兩次量測一致才會更新判定;計數仍以已確認的判定為準。'
+export const pendingLabel = (pending: 'met' | 'not_met') => pending === 'met' ? '變化中 → 達標?' : '變化中 → 未達標?'
+
 /** Counts come from the backend verdict only; an undecided UE is never turned into met or not met. */
 export function AchievementSummary({ verdict, ueName }: { verdict: RoundVerdict | null | undefined; ueName?: (ueId: string) => string }) {
   const failing = (verdict?.perUe ?? []).filter(p => p.verdict === 'not_met' && p.failedMetrics?.length)
+  const changing = (verdict?.perUe ?? []).filter(p => p.pending === 'met' || p.pending === 'not_met')
   const summary = achievementFromVerdict(verdict), parts = achievementParts(summary)
   return <article className="result-chart result-achievement" data-testid="result-achievement" data-met={summary.met} data-not-met={summary.notMet} data-undecided={summary.unjudged}>
     <h4>達標摘要<small>後端判定</small></h4>
@@ -87,7 +91,10 @@ export function AchievementSummary({ verdict, ueName }: { verdict: RoundVerdict 
       <div className="result-achievement-bar" role="img" aria-label={parts.map(p => `${p.label} ${p.n}`).join(' / ') + ` / 共 ${summary.total}`}>
         {parts.map(p => <span key={p.key} style={{ flex: p.n, background: verdictMeta[p.key].color }}>{p.n}</span>)}</div>
       {failing.length > 0 && <ul className="result-achievement-failed" data-testid="result-achievement-failed">
-        {failing.map(p => <li key={p.demandId}>{ueName?.(p.ueId) ?? p.ueId}：{p.failedMetrics!.map(k => failedMetricLabels[k] ?? k).join('、')}</li>)}</ul>}</>}
+        {failing.map(p => <li key={p.demandId}>{ueName?.(p.ueId) ?? p.ueId}：{p.failedMetrics!.map(k => failedMetricLabels[k] ?? k).join('、')}</li>)}</ul>}
+      {changing.length > 0 && <ul className="result-achievement-pending" data-testid="result-achievement-pending">
+        {changing.map(p => <li key={p.demandId} data-pending={p.pending} title={pendingHint}>
+          {ueName?.(p.ueId) ?? p.ueId}：<span className="result-pending-mark">{pendingLabel(p.pending!)}</span></li>)}</ul>}</>}
   </article>
 }
 

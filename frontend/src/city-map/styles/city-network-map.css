@@ -32,6 +32,8 @@
 .map-legend-status [data-status=unknown] { background:transparent; border-style:dashed; }
 .map-link-sample { width:20px; border-top:2px solid var(--color-primary-600); }
 .map-link-sample.expected { border-top-style:dashed; }
+.map-link-sample.air { border-top:3px dotted var(--color-primary-600); }
+.map-link-sample.wired { border-top:4px solid var(--color-primary-700); }
 @media(prefers-reduced-motion:reduce) {
   .city-network-map .city-canvas, .city-map-inspector { transition:none; }
 }

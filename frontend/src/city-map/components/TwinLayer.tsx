@@ -1,26 +1,35 @@
 import { useEffect, useRef } from 'react'
 import { colors } from '../../theme/colors'
+import { verdictMeta } from '../../theme/status'
 import type { CityMap, Point } from '../domain/model'
 import type { CityMapRenderer } from '../rendering/renderer'
-import { ribbonWaypoints, roundedRibbon } from '../rendering/trafficRibbon'
+import { airArc, roundedRibbon, wiredRoute } from '../rendering/trafficRibbon'
 import { flowSpeed, flowWidth } from '../../onprem/services/evidence/twinData'
 
-/** One UE's live path: UE → serving gNB → the sites after it (UPF, application). Width and speed follow the receive rate. */
-export interface FlowSpec { id: string; ue: string; gnb: string; after: string[]; mbps: number; dir?: string }
+/** One UE's live path: UE → serving gNB (radio, through the air) → the sites after it (UPF, application; wired). Width and speed follow the receive rate. */
+export interface FlowSpec { id: string; ue: string; gnb: string; after: string[]; mbps: number; dir?: string; verdict?: 'met' | 'not_met' | 'undecided' }
 
-function waypoints(map: CityMap, spec: FlowSpec, external: Point): Point[] | null {
-  const ids = [spec.ue, spec.gnb, ...spec.after]
-  const points: Point[] = []
-  for (const id of ids) {
-    const o = map.get(id)
-    if (!o) { if (id === spec.ue || id === spec.gnb) return null; continue }
-    points.push(o.space === 'external' ? external : o.position)
-  }
-  if (points.length < 2) return null
-  const out: Point[] = []
-  for (let i = 1; i < points.length; i++) out.push(...ribbonWaypoints(points[i - 1], points[i]).slice(i === 1 ? 0 : 1))
-  return out
+const sitePoint = (map: CityMap, id: string, external: Point): Point | null => {
+  const o = map.get(id)
+  return o ? (o.space === 'external' ? external : o.position) : null
 }
+/** Radio end points (UE, gNB antenna); null when either is not on the map. */
+export function radioEnds(map: CityMap, spec: FlowSpec, external: Point): [Point, Point] | null {
+  const ue = sitePoint(map, spec.ue, external), gnb = sitePoint(map, spec.gnb, external)
+  return ue && gnb ? [ue, gnb] : null
+}
+/** Wired backhaul waypoints from the gNB onwards (N3/N6); null when nothing lies behind the gNB. */
+export function wiredWaypoints(map: CityMap, spec: FlowSpec, external: Point): Point[] | null {
+  const sites = [spec.gnb, ...spec.after].map(id => sitePoint(map, id, external)).filter((p): p is Point => p !== null)
+  if (sites.length < 2 || !sitePoint(map, spec.gnb, external)) return null
+  return wiredRoute(sites)
+}
+const AIR_COLOR = { met: verdictMeta.met.color, not_met: verdictMeta.notMet.color, undecided: colors.primary[600] } as const
+const UE_HEIGHT = .5, ANTENNA_HEIGHT = 8
+
+type Drawn =
+  | { kind: 'wire'; path: Path2D; spec: FlowSpec; width: number; sign: number }
+  | { kind: 'air'; path: Path2D; spec: FlowSpec; width: number; sign: number; origin: Point }
 
 /** Animated flow along every active UE's path; only this transparent canvas is repainted between camera frames. */
 export function TwinFlow({ renderer, map, flows }: { renderer: CityMapRenderer | null; map: CityMap; flows: FlowSpec[] }) {
@@ -32,17 +41,37 @@ export function TwinFlow({ renderer, map, flows }: { renderer: CityMapRenderer |
     if (!renderer || !surface || !flows.length) return
     const ctx = surface.getContext('2d')!
     const reduced = matchMedia('(prefers-reduced-motion: reduce)')
-    let frame = 0, paths: Array<{ path: Path2D; spec: FlowSpec; width: number; sign: number }> = []
+    let frame = 0, paths: Drawn[] = []
     function paint(time: number) {
       ctx.clearRect(0, 0, surface!.width, surface!.height)
       ctx.lineCap = 'round'
-      for (const { path, spec, width, sign } of paths) {
-        ctx.setLineDash([]); ctx.lineWidth = width + 5; ctx.strokeStyle = colors.primary[400]; ctx.globalAlpha = .22; ctx.stroke(path)
-        ctx.globalAlpha = 1; ctx.lineWidth = width; ctx.strokeStyle = colors.primary[700]
-        ctx.setLineDash([width * 2 + 3, width * 2 + 11])
-        ctx.lineDashOffset = reduced.matches ? 0 : -(time / 1000) * flowSpeed(Math.max(spec.mbps, .3)) * sign
-        ctx.stroke(path)
+      const seconds = time / 1000
+      for (const item of paths) {
+        const { path, spec, width, sign } = item
+        const speed = reduced.matches ? 0 : seconds * flowSpeed(Math.max(spec.mbps, .3)) * sign
+        if (item.kind === 'wire') {
+          // Wired backhaul: a solid ribbon with a steady stream of packets.
+          ctx.setLineDash([]); ctx.lineWidth = width + 5; ctx.strokeStyle = colors.primary[400]; ctx.globalAlpha = .22; ctx.stroke(path)
+          ctx.globalAlpha = .85; ctx.lineWidth = width; ctx.strokeStyle = colors.primary[700]; ctx.stroke(path)
+          ctx.globalAlpha = 1; ctx.strokeStyle = colors.white; ctx.lineWidth = Math.max(1, width * .45)
+          ctx.setLineDash([width * 2 + 3, width * 2 + 11]); ctx.lineDashOffset = -speed; ctx.stroke(path)
+          continue
+        }
+        // Radio: a faint dotted arc through the air with short pulses running along it, tinted by the confirmed verdict.
+        const tint = AIR_COLOR[spec.verdict ?? 'undecided']
+        ctx.strokeStyle = tint; ctx.lineWidth = Math.max(1.4, width * .6)
+        ctx.globalAlpha = .4; ctx.setLineDash([1.5, 6]); ctx.lineDashOffset = 0; ctx.stroke(path)
+        ctx.globalAlpha = .95; ctx.lineWidth = Math.max(2, width * .9)
+        ctx.setLineDash([5, 22]); ctx.lineDashOffset = -speed * 1.3; ctx.stroke(path)
+        if (!reduced.matches && spec.mbps > 0 && sign > 0) {
+          // A ripple leaves the UE while it sends.
+          const phase = (seconds * .7 + (spec.id.length % 7) / 7) % 1
+          ctx.setLineDash([]); ctx.lineWidth = 1.5; ctx.globalAlpha = .55 * (1 - phase); ctx.strokeStyle = tint
+          ctx.beginPath(); ctx.ellipse(item.origin.x, item.origin.y, 4 + phase * 14, (4 + phase * 14) / 2, 0, 0, Math.PI * 2); ctx.stroke()
+        }
+        ctx.globalAlpha = 1
       }
+      ctx.globalAlpha = 1
       if (!reduced.matches) frame = requestAnimationFrame(paint)
     }
     const sync = () => {
@@ -56,13 +85,19 @@ export function TwinFlow({ renderer, map, flows }: { renderer: CityMapRenderer |
       if (document.hidden) return
       const bounds = renderer.canvas.getBoundingClientRect()
       const external = renderer.projection.unproject({ x: bounds.width - 88, y: 84 })
+      const downlink = (d?: string) => d === 'dl' || d === 'downlink' || d === 'bidirectional'
+      const uplink = (d?: string) => d !== 'dl' && d !== 'downlink'
       for (const spec of flows) {
-        const points = waypoints(map, spec, external)
-        if (!points) continue
-        const path = new Path2D(roundedRibbon(points.map(p => renderer.projection.project(p, .04))))
         const width = Math.max(2.2, flowWidth(spec.mbps))
-        if (spec.dir === 'dl' || spec.dir === 'downlink' || spec.dir === 'bidirectional') paths.push({ path, spec, width, sign: -1 })
-        if (spec.dir !== 'dl' && spec.dir !== 'downlink') paths.push({ path, spec, width, sign: 1 })
+        const ends = radioEnds(map, spec, external)
+        if (!ends) continue
+        const arc = airArc(renderer.projection.project(ends[0], UE_HEIGHT), renderer.projection.project(ends[1], ANTENNA_HEIGHT))
+        if ([arc.from, arc.control, arc.to].some(p => !Number.isFinite(p.x) || !Number.isFinite(p.y))) continue
+        const air = new Path2D(`M${arc.from.x},${arc.from.y}Q${arc.control.x},${arc.control.y} ${arc.to.x},${arc.to.y}`)
+        const wired = wiredWaypoints(map, spec, external)
+        const wire = wired ? new Path2D(roundedRibbon(wired.map(p => renderer.projection.project(p, .04)))) : null
+        if (downlink(spec.dir)) { paths.push({ kind: 'air', path: air, spec, width, sign: -1, origin: arc.from }); if (wire) paths.push({ kind: 'wire', path: wire, spec, width, sign: -1 }) }
+        if (uplink(spec.dir)) { paths.push({ kind: 'air', path: air, spec, width, sign: 1, origin: arc.from }); if (wire) paths.push({ kind: 'wire', path: wire, spec, width, sign: 1 }) }
       }
       frame = requestAnimationFrame(paint)
     }

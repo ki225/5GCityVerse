@@ -53,6 +53,7 @@ export function MapLegend({ total, unlocated }: { total?: number; unlocated?: nu
       <div>{(['ue', 'gnb', 'facility'] as const).map(name =>
         <span key={name}><Icon name={name}/>{terms[name]}</span>)}</div>
       <div><span><i className="map-link-sample"/>{terms.connected}</span><span><i className="map-link-sample expected"/>{terms.expected}</span></div>
+      <div><span><i className="map-link-sample air"/>無線(空中)</span><span><i className="map-link-sample wired"/>有線回程</span></div>
     </div>
   </FloatingDetails>
 }

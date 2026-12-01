@@ -57,6 +57,8 @@ export type RoundVerdict = {
   schemaVersion: 'cityverse.round-verdict/v1'; overall: VerdictState; counts: Record<VerdictState, number>
   perUe: Array<{ demandId: string; ueId: string; verdict: VerdictState; reason: string | null; observedAt: string | null
     failedMetrics?: Array<'rate' | 'rtt_p95' | 'loss'>
+    /** The newest window disagrees with `verdict`, but the change is not confirmed yet (two consecutive evaluations are needed). */
+    pending?: 'met' | 'not_met' | null
     /** value is the aggregate over the last sampleCount samples (RTT p95 median, loss total lost / total sent, rate median). */
     metrics?: Array<{ metric: string; key?: string | null; target: number; value: number | null; met: boolean | null
       sampleCount?: number; windowFrom?: string | null; windowTo?: string | null }> }>
