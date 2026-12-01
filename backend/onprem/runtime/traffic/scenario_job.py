@@ -185,8 +185,18 @@ class ScenarioJob:
         if r['direction'] == 'dl':
             argv.append('-R')
         started = time.time()
-        status = await self.client_exec(LAUNCH, *argv)
-        if status.strip() == 'running':
+        attempts = 0
+
+        def launch(limit):
+            nonlocal attempts
+            attempts += 1
+            return self.client_exec(LAUNCH, *argv, timeout=limit)
+
+        # LAUNCH is idempotent (mkdir lock, then "running" while the job's process is alive), so a timeout is retried
+        # with a longer limit. A retry that finds the job running means the timed-out attempt did launch it: keep
+        # this call's start time, not a previous run's jobStartedAt.
+        status = await retry_timeouts(launch, READ_TIMEOUTS, 'exec-start')
+        if status.strip() == 'running' and attempts == 1:
             started = r.get('jobStartedAt') or started
         return dict(trafficStarted=True, trafficLaunchPending=False, jobStartedAt=started, trafficRunIds=[r['jobId']])
 

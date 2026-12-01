@@ -19,11 +19,18 @@ MIN_ECHOES = 20
 # A demand is judged on its last this-many samples of each source (receiver windows for rate, usable echo probes for
 # RTT / loss), all within the round snapshot and within PROBE_SECONDS of the newest one.
 WINDOW_SAMPLES = 5
-# Hysteresis: a demand's met / not_met verdict changes only after this many consecutive evaluations (one per sample) agree
-# on the new value, so a metric hovering around its target does not flip the verdict on every sample.
+# Confirmation, on top of the dead band: a demand's met / not_met verdict changes only after this many consecutive
+# evaluations (one per sample) agree on the new value, so a single crossing of the band does not flip the verdict.
 CONFIRM_EVALUATIONS = 2
 # The stateless walk looks at the last this-many sample positions of a demand (bounds the cost of a long round).
-HYSTERESIS_POSITIONS = 20
+# The walk's first evaluation has no previous state and uses the plain threshold, so a longer walk keeps that seed far from
+# the newest sample; older history than this can still re-seed (a sample hovering exactly at the threshold then).
+HYSTERESIS_POSITIONS = 120
+# Dead band: a metric's met / not_met state (see _banded_met) changes only once the windowed value is past its threshold
+# by this fraction: lte above threshold * 1.1 / below threshold * 0.9, gte below threshold * 0.9 / above threshold * 1.1.
+# One ratio for all metrics: the rate threshold is a fraction of the send rate and rates observed in a run (1.185-1.196 Mbps
+# against a 1.0 Mbps target) sit well above the band, so 10 % is wide enough for RTT / loss noise and narrow enough for rate.
+DEADBAND_RATIO = 0.10
 METRIC_KEYS = {"app_received_bps": "rate", "app_rtt_ms": "rtt_p95", "app_probe_loss_ratio": "loss"}
 
 
@@ -101,31 +108,64 @@ def window_metrics(rows, targets):
     return results
 
 
-def _raw_verdict(rows, targets):
-    """(verdict, reason, results, failed keys) of the window ending at rows[-1], without staleness or hysteresis."""
+def _banded_met(target, value, previous):
+    """Met (True) / not met (False) of one windowed value, with a dead band around the threshold.
+
+    With no previous state the plain threshold decides. A met metric turns not met only when the value is worse than the
+    threshold by more than DEADBAND_RATIO (lte: above threshold * (1 + m); gte: below threshold * (1 - m)); a not-met one
+    turns met only when it is better by more than the margin. Inside the band the previous state is kept."""
+    if previous is None or type(value) not in (int, float) or value != value or value in (float('inf'), float('-inf')):
+        return target_met(target, value)
+    threshold = target["threshold"]
+    if target["comparator"] == "gte":
+        return value >= threshold * (1 - DEADBAND_RATIO) if previous else value > threshold * (1 + DEADBAND_RATIO)
+    return value <= threshold * (1 + DEADBAND_RATIO) if previous else value < threshold * (1 - DEADBAND_RATIO)
+
+
+def _raw_verdict(rows, targets, previous=None):
+    """(verdict, reason, results, failed keys, banded states) of the window ending at rows[-1], without staleness or
+    confirmation. previous maps a metric key to its banded state at the earlier evaluation (None: plain threshold)."""
+    previous = previous or {}
     results = window_metrics(rows, targets)
-    failed = [r["key"] for r in results if r["met"] is False]
+    states = {}
+    for target, r in zip(targets, results):
+        if r["value"] is not None:
+            states[r["key"]] = _banded_met(target, r["value"], previous.get(r["key"]))
+    failed = [r["key"] for r in results if states.get(r["key"]) is False]
     if failed:
-        return "not_met", "targets_missed", results, failed
-    if any(r["met"] is None for r in results):
+        return "not_met", "targets_missed", results, failed, states
+    if any(r["value"] is None for r in results):
         missing = any(r["value"] is None and r["metric"] != "app_received_bps" for r in results)
-        return "undecided", "no_echo_probe" if missing else "no_rate", results, []
-    return "met", None, results, []
+        return "undecided", "no_echo_probe" if missing else "no_rate", results, [], states
+    return "met", None, results, [], states
+
+
+def _window_rows(rows, end):
+    """rows[:end] cut to what the window of its newest sample can use (PROBE_SECONDS back, at least WINDOW_SAMPLES rows),
+    so a long walk does not rescan the whole history at every position."""
+    start = end - 1
+    while start > 0 and (end - start <= WINDOW_SAMPLES or rows[end - 1]["sampledAt"] - rows[start - 1]["sampledAt"] <= PROBE_SECONDS):
+        start -= 1
+    return rows[start:end]
 
 
 def _stable_verdict(rows, targets):
-    """(stable verdict, failed keys of the evaluation that last agreed with it, pending raw verdict or None).
+    """(stable verdict, failed keys of the evaluation that last agreed with it, pending raw verdict or None, banded
+    metric states of the newest evaluation).
 
-    Walks the last HYSTERESIS_POSITIONS sample positions oldest first and evaluates the raw window ending at each. Only
-    decisive evaluations (met / not_met) take part. The stable verdict starts at the first decisive one and flips only
-    when CONFIRM_EVALUATIONS consecutive decisive evaluations all differ from it. While it holds, failed keys follow the
+    Walks the last HYSTERESIS_POSITIONS sample positions oldest first and evaluates the raw window ending at each. Each
+    metric carries its banded state from one position to the next (see _banded_met). Only decisive evaluations (met /
+    not_met) take part in the confirmation: the stable verdict starts at the first decisive one and flips only when
+    CONFIRM_EVALUATIONS consecutive decisive evaluations all differ from it. While it holds, failed keys follow the
     newest evaluation that agreed with it (so a stable not_met keeps naming the missed targets, a stable met has none).
     pending is the newest raw verdict when it differs from the stable one but is not yet confirmed.
     """
     stable = failed = pending = None
     differing = 0
+    states = {}
     for end in range(max(1, len(rows) - HYSTERESIS_POSITIONS + 1), len(rows) + 1):
-        verdict, _, _, raw_failed = _raw_verdict(rows[:end], targets)
+        verdict, _, _, raw_failed, new_states = _raw_verdict(_window_rows(rows, end), targets, states)
+        states = {**states, **new_states}
         if verdict == "undecided":
             continue
         if stable is None or verdict == stable:
@@ -135,7 +175,7 @@ def _stable_verdict(rows, targets):
             if differing >= CONFIRM_EVALUATIONS:
                 stable, failed, differing = verdict, raw_failed, 0
         pending = verdict if verdict != stable else None
-    return stable, failed, pending
+    return stable, failed, pending, states
 
 
 def demand_verdict(rows, targets, newest):
@@ -143,10 +183,10 @@ def demand_verdict(rows, targets, newest):
 
     Judged on the last WINDOW_SAMPLES samples of each source, not the newest one. No usable sample of a metric keeps the
     existing undecided reasons (no_rate / no_echo_probe); a single usable sample is still judged, as a window of one.
-    Staleness and an undecided newest window are reported at once. Otherwise met / not_met has hysteresis (see
-    _stable_verdict): metrics are always those of the newest window; failed keys come from the evaluation behind the
-    stable verdict, so while a flip is pending they can disagree with the metrics' own met flags. pending is the raw
-    verdict awaiting confirmation, else None.
+    Staleness and an undecided newest window are reported at once. Otherwise met / not_met has a dead band per metric and
+    confirmation (see _stable_verdict): metrics are always those of the newest window, each with its plain-threshold
+    met flag and its banded state; failed keys come from the evaluation behind the stable verdict, so while a flip is
+    pending they can disagree with the metrics' own flags. pending is the raw verdict awaiting confirmation, else None.
     """
     if not targets:
         return "undecided", "no_targets", None, [], [], None
@@ -155,10 +195,11 @@ def demand_verdict(rows, targets, newest):
     last = rows[-1]
     if is_stale(rows, newest):
         return "undecided", "stale_measurement", last["observedAt"], [], [], None
-    raw, reason, results, raw_failed = _raw_verdict(rows, targets)
+    raw, reason, results, _, _ = _raw_verdict(rows, targets)
     if raw == "undecided":
         return raw, reason, last["observedAt"], results, [], None
-    stable, failed, pending = _stable_verdict(rows, targets)
+    stable, failed, pending, states = _stable_verdict(rows, targets)
+    results = [dict(r, state=states.get(r["key"])) for r in results]
     return (stable, "targets_missed" if stable == "not_met" else None, last["observedAt"], results,
             failed if stable == "not_met" else [], pending)
 
