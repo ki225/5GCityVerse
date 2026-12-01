@@ -27,9 +27,15 @@ class ResourceExpired(KubectlError):
     pass
 
 
+# Concurrent non-watch kubectl processes. Each one is a separate binary with its own TLS handshake and API discovery, so
+# a burst (several UEs sampling plus an AI action) stalls the VM and times out every member of the burst.
+MAX_CONCURRENT_KUBECTL = 6
+
+
 class Kubectl:
     def __init__(self, context, namespace):
         self.namespace = namespace
+        self._limit = None
         self.argv = ('kubectl', '--context', context, '--namespace', namespace)
 
     @asynccontextmanager
@@ -55,7 +61,25 @@ class Kubectl:
                 raise ResourceExpired('Kubernetes resourceVersion expired')
             raise KubectlError(message[:400] or f'kubectl exited with status {proc.returncode}')
 
-    async def run(self, *args, document=None, timeout=20):
+    def _shared_limit(self):
+        # Created lazily inside the running loop (this object may be built outside one); rebuilt if the loop changed.
+        loop = asyncio.get_running_loop()
+        if self._limit is None or self._limit[0] is not loop:
+            self._limit = loop, asyncio.Semaphore(MAX_CONCURRENT_KUBECTL)
+        return self._limit[1]
+
+    async def run(self, *args, document=None, timeout=20, priority=False):
+        """Run one kubectl command. timeout covers the command only, never the wait for a free slot.
+
+        priority=True (stop, delete, cleanup) skips the shared limit so a teardown is never queued behind measurement
+        reads; those calls are rare, so they cannot cause the burst the limit exists to prevent.
+        """
+        if priority:
+            return await self._run(args, document, timeout)
+        async with self._shared_limit():
+            return await self._run(args, document, timeout)
+
+    async def _run(self, args, document, timeout):
         data = json.dumps(document).encode() if document is not None else None
         async with self.process(*args, stdin=asyncio.subprocess.PIPE if data else None) as proc:
             try:

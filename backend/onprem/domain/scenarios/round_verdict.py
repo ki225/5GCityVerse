@@ -11,8 +11,9 @@ from backend.onprem.domain.scenarios.decision_results import metric
 
 # A demand whose newest receiver window is older than this, relative to the newest window of the round, stopped measuring.
 STALE_SECONDS = 30
-# The echo probe runs on some receiver windows only; one this close to the newest window still describes it.
-PROBE_SECONDS = 60
+# Each UE probes about every 12 s, on its own timer, and a probe rides on the next receiver sample, so the newest sample
+# often carries none. Five probes span about 48 s, plus up to one probe interval and one sample of lag to the newest sample.
+PROBE_SECONDS = 90
 # Same rule as the RTT p95 of a sample: fewer echoes than this have no percentile.
 MIN_ECHOES = 20
 # A demand is judged on its last this-many samples of each source (receiver windows for rate, usable echo probes for

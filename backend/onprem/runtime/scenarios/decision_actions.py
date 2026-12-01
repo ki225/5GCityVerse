@@ -13,10 +13,14 @@ import msgspec
 from backend.onprem.core.operation_step import operation_step
 from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.domain.city.startup import deployed_gnb_cells
+from backend.onprem.runtime.resources.kube_cache import KubectlError, KubectlTimeout
 from backend.onprem.runtime.scenarios.demand_resources import DemandResources, labels
 from backend.onprem.runtime.traffic.scenario_job import ScenarioJob
 from backend.onprem.runtime.ue.direct_gnb import candidates, deploy, serving_topology
 from backend.onprem.runtime.ue.scenario_latency import ScenarioLatency
+
+# Seconds a delete may wait for the object to disappear; a loaded node needs well over the default 20.
+DELETE_WAIT = 40
 
 
 def action_catalog(context, config):
@@ -288,17 +292,26 @@ class DecisionActions:
     async def remove_application(self, run, row):
         selector = ",".join(k + "=" + v for k, v in labels(run, row["demandId"]).items())
         for kind in ("Service", "Pod"):
-            await self.cache.client.run(
-                "delete",
-                kind,
-                "-l",
-                selector,
-                "--ignore-not-found",
-                "--wait=true",
-                "--timeout=20s",
-                "--grace-period=0",
-                timeout=23,
-            )
+            try:
+                await self.cache.client.run(
+                    "delete",
+                    kind,
+                    "-l",
+                    selector,
+                    "--ignore-not-found",
+                    "--wait=true",
+                    f"--timeout={DELETE_WAIT}s",
+                    "--grace-period=0",
+                    timeout=DELETE_WAIT + 5,
+                    priority=True,
+                )
+            except KubectlTimeout:
+                # The delete is issued before the wait, so a timeout on a busy node may only mean the wait was slow.
+                if (await self.cache.client.run("get", kind, "-l", selector, "-o", "name", priority=True)).strip():
+                    raise
+            except KubectlError as error:
+                if "not found" not in str(error).lower():
+                    raise
             await self.cache.wait_for(
                 lambda c: kind in c.synced and not c.list(kind, labels(run, row["demandId"])), 20
             )

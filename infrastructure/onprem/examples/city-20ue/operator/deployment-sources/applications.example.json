@@ -3,7 +3,7 @@
     "ue-iperf3-central-v1": {
       "application_probe": {
         "container": "application-echo",
-        "count": 1000,
+        "count": 200,
         "intervalMs": 5,
         "lateGraceMs": 100,
         "measurementDefinitionRef": "udp-application-echo-roundtrip-v1",

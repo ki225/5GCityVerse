@@ -8,6 +8,11 @@ from datetime import datetime
 from backend.onprem.runtime.resources.kube_cache import KubectlTimeout
 
 STOP_TIMEOUTS = (6, 15, 30)
+# A sampling read that misses its 6 s limit is tried once more with a longer one before the sample is skipped.
+READ_TIMEOUTS = (6, 12)
+# Each UE probes the application echo on its own timer, not on every receiver sample. Start times are spread over one
+# interval so the UEs do not probe together.
+ECHO_INTERVAL = 12
 
 # Store the latest complete line atomically. An unlimited test must not fill the UE emptyDir.
 LAUNCH = r'''
@@ -81,6 +86,27 @@ exit 1
 '''
 
 
+class SampleSkipped(KubectlTimeout):
+    """A sampling read timed out after its retries; the sample is dropped, which is not yet a measurement error."""
+
+
+async def retry_timeouts(call, limits):
+    """await call(limit) for each limit in turn; only a KubectlTimeout moves on to the next, longer limit.
+
+    The last timeout is raised. Any other failure surfaces at once."""
+    for attempt, limit in enumerate(limits):
+        try:
+            return await call(limit)
+        except KubectlTimeout:
+            if attempt == len(limits) - 1:
+                raise
+
+
+def echo_offset(index):
+    """Start delay of the index-th UE's echo timer: a golden-ratio sequence spreads any number of UEs over the interval."""
+    return (index * 0.6180339887 % 1) * ECHO_INTERVAL
+
+
 class IperfEnded(RuntimeError):
     def __init__(self, message, *, client_ended=True):
         super().__init__(message)
@@ -134,11 +160,12 @@ def echo_profile(template):
 class ScenarioJob:
     def __init__(self, cache, row):
         self.cache, self.client, self.row = cache, cache.client, row
+        self._probe = None  # newest completed echo result not yet attached to a sample
 
-    def client_exec(self, script, *args, timeout=6):
+    def client_exec(self, script, *args, timeout=6, **options):
         r = self.row
         return self.client.run('exec', r['podName'], '-c', 'traffic', '--', 'sh', '-c',
-                               script, 'scenario-job', r['jobId'], *args, timeout=timeout)
+                               script, 'scenario-job', r['jobId'], *args, timeout=timeout, **options)
 
     async def start(self):
         r = self.row
@@ -168,6 +195,19 @@ class ScenarioJob:
         except (RuntimeError, ValueError, TimeoutError) as error:
             return {'error': str(error)[:300]}
 
+    async def probe_loop(self, offset=0):
+        """Probe on its own timer, keeping only the newest result for the next sample to carry."""
+        await asyncio.sleep(offset)
+        while True:
+            started = time.monotonic()
+            self._probe = await self.echo()
+            await asyncio.sleep(max(0, ECHO_INTERVAL - (time.monotonic() - started)))
+
+    def take_probe(self):
+        """The newest probe result, once: a probe is attached to one sample so it is never counted twice in a window."""
+        probe, self._probe = self._probe, None
+        return probe
+
     async def sample(self, *, probe=False):
         started = time.time()
         r = self.row
@@ -175,13 +215,19 @@ class ScenarioJob:
             raise RuntimeError('UE Pod disappeared')
         if not self.cache.get('Pod', r['applicationInstanceId'], uid=r['applicationPodUid']):
             raise RuntimeError('Application Pod disappeared')
-        client, server, echo = await asyncio.gather(
-            self.client_exec('d=/tmp/cityverse-job-$1; '
-                             'if [ -f "$d/done" ]; then echo "iperf process exited"; fi; '
-                             'if [ -f "$d/error" ]; then cat "$d/error"; fi; '
-                             'if [ -f "$d/last" ]; then cat "$d/last"; fi'),
-            self.client.run('logs', r['applicationInstanceId'], '-c', r['listener'], '--tail=12', '--timestamps=true', timeout=6),
-            self.echo() if probe else asyncio.sleep(0))
+        read = 'd=/tmp/cityverse-job-$1; if [ -f "$d/done" ]; then echo "iperf process exited"; fi; '                'if [ -f "$d/error" ]; then cat "$d/error"; fi; if [ -f "$d/last" ]; then cat "$d/last"; fi'
+        results = await asyncio.gather(
+            retry_timeouts(lambda limit: self.client_exec(read, timeout=limit), READ_TIMEOUTS),
+            retry_timeouts(lambda limit: self.client.run('logs', r['applicationInstanceId'], '-c', r['listener'],
+                                                         '--tail=12', '--timestamps=true', timeout=limit), READ_TIMEOUTS),
+            return_exceptions=True)
+        failures = [x for x in results if isinstance(x, BaseException)]
+        if failures:
+            hard = next((x for x in failures if not isinstance(x, KubectlTimeout)), None)
+            if hard is not None:
+                raise hard
+            raise SampleSkipped(str(failures[0]))
+        (client, server), echo = results, self.take_probe() if probe else None
         uplink = r['direction'] == 'ul'
         errors = []
         try:
@@ -231,6 +277,9 @@ class ScenarioJob:
                         restart_error = ''
                     try:
                         sample = await self.sample()
+                    except SampleSkipped as error:
+                        last_error = str(error)
+                        continue
                     except IperfEnded as error:
                         last_error = str(error)
                         # Older receiver Pods can still emit probe-only end events.
@@ -251,14 +300,8 @@ class ScenarioJob:
     async def stop(self):
         r = self.row
         pod = json.loads(await self.client.run('get', 'pod', r['podName'], '--ignore-not-found',
-                                               '-o', 'json') or 'null')
+                                               '-o', 'json', priority=True) or 'null')
         if pod and pod['metadata']['uid'] == r['podUid'] and pod.get('status', {}).get('phase') == 'Running':
-            # Releasing the job is idempotent. A busy node can exceed the 6s sampling limit, so only this release
-            # retries a timeout, with a longer limit each time; any other failure still surfaces at once.
-            for attempt, limit in enumerate(STOP_TIMEOUTS):
-                try:
-                    await self.client_exec(STOP, timeout=limit)
-                    break
-                except KubectlTimeout:
-                    if attempt == len(STOP_TIMEOUTS) - 1:
-                        raise
+            # Releasing the job is idempotent. A busy node can exceed the 6s limit, so a timeout is retried with a
+            # longer limit each time; any other failure still surfaces at once.
+            await retry_timeouts(lambda limit: self.client_exec(STOP, timeout=limit, priority=True), STOP_TIMEOUTS)

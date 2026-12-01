@@ -11,11 +11,13 @@ from backend.onprem.domain.scenarios.lifecycle import round_released
 from backend.onprem.storage.core.connection import OperationalError, SQLITE_BUSY, SQLITE_LOCKED
 from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.runtime.scenarios.demand_resources import DemandResources, labels
-from backend.onprem.runtime.traffic.scenario_job import ScenarioJob, echo_profile
+from backend.onprem.runtime.traffic.scenario_job import SampleSkipped, ScenarioJob, echo_offset, echo_profile
 from backend.onprem.runtime.ue.scenario_latency import ScenarioLatency
 from backend.onprem.storage.scenario.direct_rounds import DirectRounds
 
 
+# Consecutive sampling reads that time out after their retry before the demand reports a measurement error.
+MAX_SKIPPED_SAMPLES = 3
 LOG = logging.getLogger(__name__)
 
 
@@ -193,6 +195,8 @@ class CityScenarioExecution:
         key = run, row['demandId']
         if key in self.monitors and not self.monitors[key].done():
             return
+        # Spread the UEs' echo timers over one interval; the index is the UE's place among this round's monitors.
+        offset = echo_offset(sum(1 for k in self.monitors if k[0] == run))
         async def sample():
             # P2 running snapshots predate persistence of the echo profile.
             if 'echoProfile' not in row:
@@ -206,27 +210,43 @@ class CityScenarioExecution:
                     LOG.warning('Round %s demand %s echo profile: %s', run, row['demandId'], error)
             job = ScenarioJob(self.context.kube_cache, row)
             previous = (row.get('receiverMeasurement') or {}).get('receiverInterval', {}).get('end')
-            missed = 0
-            while True:
-                await asyncio.sleep(5)
-                try:
-                    result = await job.sample(probe=True)
-                    if result is None or result['receiverInterval']['end'] == previous:
-                        if missed == 1:
-                            await self.save(run, row['demandId'], measurementError='No new receiver interval')
-                        missed += 1
-                        continue
-                    await self.save(run, row['demandId'], receiverMeasurement=result,
-                                    workloadReports=[result], measurementError=None)
-                    missed = 0
-                    previous = result['receiverInterval']['end']
-                except Exception as error:
-                    LOG.warning('Receiver monitor %s/%s: %s', run, row['demandId'], error)
+            missed = skipped = 0
+            probes = asyncio.create_task(job.probe_loop(offset))
+            try:
+                while True:
+                    await asyncio.sleep(5)
                     try:
-                        await self.save(run, row['demandId'], measurementError=str(error) or type(error).__name__)
-                    except Exception as write_error:
-                        LOG.warning('Could not save monitor error for %s/%s: %s', run, row['demandId'], write_error)
+                        result = await job.sample(probe=True)
+                        skipped = 0
+                        if result is None or result['receiverInterval']['end'] == previous:
+                            if missed == 1:
+                                await self.save(run, row['demandId'], measurementError='No new receiver interval')
+                            missed += 1
+                            continue
+                        await self.save(run, row['demandId'], receiverMeasurement=result,
+                                        workloadReports=[result], measurementError=None)
+                        missed = 0
+                        previous = result['receiverInterval']['end']
+                    except SampleSkipped as error:
+                        # Reads that timed out even after the retry: a busy cluster, not a measurement failure. Keep the
+                        # last sample and only report an error once the misses persist.
+                        skipped += 1
+                        LOG.warning('Receiver monitor %s/%s skipped sample %d: %s', run, row['demandId'], skipped, error)
+                        if skipped >= MAX_SKIPPED_SAMPLES:
+                            await self._save_monitor_error(run, row, str(error))
+                    except Exception as error:
+                        LOG.warning('Receiver monitor %s/%s: %s', run, row['demandId'], error)
+                        await self._save_monitor_error(run, row, str(error) or type(error).__name__)
+            finally:
+                probes.cancel()
+                await asyncio.gather(probes, return_exceptions=True)
         self.monitors[key] = asyncio.create_task(sample())
+
+    async def _save_monitor_error(self, run, row, message):
+        try:
+            await self.save(run, row['demandId'], measurementError=message)
+        except Exception as write_error:
+            LOG.warning('Could not save monitor error for %s/%s: %s', run, row['demandId'], write_error)
 
     async def stop_monitor(self, run, demand):
         task = self.monitors.pop((run, demand), None)
@@ -282,11 +302,11 @@ class CityScenarioExecution:
                     selector = ','.join(k + '=' + v for k, v in labels(run, demand).items())
                     async def remove(kind):
                         import json
-                        raw = await cache.client.run('get', kind, '-l', selector, '-o', 'json')
+                        raw = await cache.client.run('get', kind, '-l', selector, '-o', 'json', priority=True)
                         items = json.loads(raw)['items']
                         if items:
                             await cache.client.run('delete', kind, '-l', selector, '--wait=false',
-                                                   '--ignore-not-found', '--grace-period=0')
+                                                   '--ignore-not-found', '--grace-period=0', priority=True)
                             uids = {o['metadata']['uid'] for o in items}
                             try:
                                 async with asyncio.timeout(20):
@@ -294,7 +314,7 @@ class CityScenarioExecution:
                                         o['metadata']['name'], uid=o['metadata']['uid']) for o in items), 20)
                                     # A newly created object can be absent from a lagging watch.
                                     while True:
-                                        remaining = json.loads(await cache.client.run('get', kind, '-l', selector, '-o', 'json'))
+                                        remaining = json.loads(await cache.client.run('get', kind, '-l', selector, '-o', 'json', priority=True))
                                         if not any(o['metadata']['uid'] in uids for o in remaining['items']):
                                             break
                                         await asyncio.sleep(.2)
