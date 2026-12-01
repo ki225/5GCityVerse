@@ -20,7 +20,8 @@ export function UeConnectionProgressPanel({roundId, startedAt = 0}: {roundId:str
 export function UeConnectionProgressView({state,now,startedAt = 0,cleanupInLog = false}: {state:ConnectionPollState;now:number;startedAt?:number;cleanupInLog?:boolean}) {
  const data = state.progress
  const age = state.receivedAt ? Math.max(0,Math.floor((now-state.receivedAt)/1000)) : null
- const stale = state.error || (age !== null && age > 20)
+ const staleAfter = data?.staleAfterSeconds
+ const stale = state.error || (age !== null && !(typeof staleAfter === 'number' && age <= staleAfter))
  const operation = data ? connectionProgressState(data) : null
  const explicitProgress = data ? parseOperationProgress(data.operationProgress) : null
  // Cleanup has its own lifecycle: execution failure remains historical truth,

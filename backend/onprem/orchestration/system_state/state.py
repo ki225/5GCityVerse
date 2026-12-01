@@ -11,6 +11,10 @@ from datetime import datetime, timezone
 
 SCHEMA = 'cityverse.system-state/v1'
 STALE_AFTER_SECONDS = 10
+# The city definition's scenarioLifecycle.userActionGate: operators may edit or submit only once the AI iteration has
+# stopped. That gate IS the AI lock derived below (`lock.held`), and emergencyAbort 'manual-before-gate-allowed' is
+# `allowed.stop` staying true while the lock is held. definitions.py accepts only this value, so the two cannot drift.
+USER_ACTION_GATE = 'ai-iteration-stopped'
 ACTIVE_PHASES = ('deciding', 'discussed', 'applying')
 AI_STATES = ('OBSERVING', 'AI_DECIDING', 'AI_APPLYING', 'AI_MEASURING')
 CITY_STATES = {'ready': 'CITY_READY', 'absent': 'CITY_ABSENT', 'starting': 'CITY_STARTING',
@@ -53,11 +57,12 @@ def lock_reason(state, cycle, maximum):
     return f'AI 迴圈進行中{where},完成後可編輯'
 
 
-def derive(city, snapshot, entries, *, ai_alive=False, max_cycles=None, now=None, orphan_after=495):
+def derive(city, snapshot, entries, *, ai_alive=False, max_cycles=None, now=None, orphan_after=495, editable_draft=None):
     """Return the scenario/lock/ai/allowed/error members of the system state.
 
     city: bootstrap snapshot dict (needs `state`).  snapshot: current round snapshot or None.
     entries: queued / dispatching / blocked submissions.  ai_alive: an AI decision or schedule task exists.
+    editable_draft: {runId, revision, editable} of the draft to continue, shown only while the system is EDITING.
     """
     now = now if now is not None else datetime.now(timezone.utc).timestamp()
     snapshot = snapshot or {}
@@ -113,9 +118,16 @@ def derive(city, snapshot, entries, *, ai_alive=False, max_cycles=None, now=None
                 sinceAt=(last or {}).get('at') if held and last else None,
                 decisionId=(last or {}).get('id') if held and last else None,
                 phase=phase if held else None)
+    # EDITING: the newest editable draft is what the operator continues (so a refresh or another browser gets it back);
+    # otherwise the draft of the current round, frozen. Not editing: the round's frozen draft only.
+    if state == 'EDITING' and editable_draft:
+        draft = dict(runId=editable_draft['runId'], revision=editable_draft['revision'], editable=editable_draft['editable'])
+    elif has_round and snapshot.get('roundId'):
+        draft = dict(runId=snapshot.get('roundId'), revision=None, editable=False)
+    else:
+        draft = None
     scenario = dict(state=state, roundSeq=round_seq, roundId=snapshot.get('roundId') if has_round else None,
-                    stage=stage if has_round else None,
-                    draft=dict(runId=snapshot.get('roundId'), editable=False) if has_round and snapshot.get('roundId') else None,
+                    stage=stage if has_round else None, draft=draft,
                     submission=dict(queueId=pending['queueId'], status=pending['status']) if pending else None)
     ai = dict(cycle=cycle, maxCycles=max_cycles, nextAt=None, phase=phase if has_round else None)
     # Whether the operator may edit the next scenario now (design B.8); the stored round flag alone

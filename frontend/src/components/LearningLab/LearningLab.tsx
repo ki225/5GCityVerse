@@ -24,7 +24,7 @@ import {NetworkDiagnostics,ResourceChangeSummary} from '../../onprem/components/
 import {ExecutionTimeline} from '../../onprem/components/OnpremRuntime/results/ExecutionTimeline'
 import {QosTimeline} from '../../onprem/components/OnpremRuntime/results/QosTimeline'
 import {IntentWorkspace} from '../../onprem/components/IntentWorkspace/IntentWorkspace'
-import {watchConnectionProgress,type ConnectionPollState} from '../../onprem/services/progress/ueConnectionProgress'
+import {watchConnectionProgress,currentConnection,type ConnectionPollState} from '../../onprem/services/progress/ueConnectionProgress'
 import {summarizeReceivers} from '../../city-map/domain/startupDisplay'
 import {mayCancelQueuedSubmission,mayStopCurrentRound} from '../../onprem/services/scenarioStop'
 import {intentEvidence} from '../../onprem/components/IntentWorkspace/intentPresentation'
@@ -33,10 +33,6 @@ import '../../city-map/styles/city-observability.css'
 import { PulseValue, useCityIntro } from '../../city-map/components/CityMotion'
 import '../../city-map/styles/city-motion.css'
 const STEPS = ['全城需求', '情境進度', '結果'] as const;
-export function formalJourneyStep(_stage: string | undefined, operationStatus?: string, submitting = false): number {
-  if (operationStatus === 'needs_definition') return 2;
-  return operationStatus ? 3 : submitting ? 2 : 1;
-}
 export function LearningLab() {
   return <CityMonitorProvider><ScenarioFlowProvider><LearningWorkspace/></ScenarioFlowProvider></CityMonitorProvider>;
 }
@@ -60,6 +56,18 @@ function LearningWorkspace(){
   const mappedStep=sysState?stepForState(sysState):undefined
   useEffect(()=>{if(mappedStep)setStep(mappedStep)},[mappedStep])
   const editingRound=sys.connectivity==='live'&&sysState==='EDITING'&&roundSeq>=1?sysRound:null
+  // After a refresh (or in another browser) the backend names the draft to continue; the editor reads it back.
+  // A local editable draft is never replaced. The attempt is remembered per run so a failed read does not loop.
+  const namedDraft=sys.connectivity==='live'&&sysState==='EDITING'?sys.state?.scenario.draft??null:null
+  const attempted=useRef<string|null>(null)
+  const attemptedModel=useRef(model)
+  if(attemptedModel.current!==model){attemptedModel.current=model;attempted.current=null}
+  const mustLoad=Boolean(namedDraft?.runId&&state.draft?.scenarioRunId!==namedDraft.runId&&(!state.draft||(!state.draft.editable&&namedDraft.editable)))
+  useEffect(()=>{
+    if(!mustLoad||!namedDraft?.runId||!model.cityRef.cityId||state.pending||state.uncertain||attempted.current===namedDraft.runId)return
+    const runId=namedDraft.runId
+    void model.loadDraft(runId).then(ran=>{if(ran)attempted.current=runId})
+  },[mustLoad,namedDraft?.runId,state.pending,state.uncertain,model])
   const copiedFrom=useRef<string|null>(null)
   // Settings survive the freeze: once the system is editable again, the next draft starts from the
   // last frozen draft (the round that ran, or a submission whose start failed), else from the round.
@@ -67,10 +75,10 @@ function LearningWorkspace(){
   const copySource=state.draft?.status==='frozen'?state.draft.scenarioRunId:editingRound
   useEffect(()=>{
     if(!editable||!copySource||copiedFrom.current===copySource||!state.catalog||state.pending||state.uncertain)return
-    if(state.draft?.editable)return
+    if(state.draft?.editable||mustLoad)return
     copiedFrom.current=copySource
     void model.draftFromRound(copySource)
-  },[editable,copySource,state.catalog,state.draft,state.pending,state.uncertain,model])
+  },[editable,copySource,mustLoad,state.catalog,state.draft,state.pending,state.uncertain,model])
   const diff=useDraftDiff(state.catalog,state.draft?.scenarioRunId,state.draft?.revision,editingRound,Boolean(state.draft&&!model.hasUnsavedChanges()))
   const [selection,setSelection]=useState<DemandSelection>(null)
   useEffect(()=>setSelection(null),[model,step])
@@ -95,8 +103,10 @@ function LearningWorkspace(){
   },[roundId,flow.reference?.roundId])
   const round=sub?roundId:flow.reference?.roundId
   const observed=roundId && roundId!==flow.reference?.roundId?nativeConnection:flow.connection
-  const connection=round && observed.progress?.roundId===round ? observed : emptyConnection
-  const fresh=!connection.error && adapter.now-connection.receivedAt<=20000
+  // Only an answer inside the backend's own freshness window, while the system state itself is live, counts as current.
+  const sysLive=sys.connectivity==='live'
+  const connection=currentConnection(round && observed.progress?.roundId===round ? observed : emptyConnection,adapter.now,sysLive)
+  const fresh=connection.progress!==null
   const scope=native?.scenarioRunId??flow.reference?.roundId
   const currentRound=!!adapter.snapshot && (sub ? sub.roundId===adapter.snapshot.roundId && sub.requestId===adapter.snapshot.requestId : flow.sameRound || Boolean(formal.submission && formal.submission.traffic_request_id===adapter.snapshot.requestId))
   const scoped=currentRound?adapter:{...adapter,snapshot:null,observation:undefined,fresh:false}

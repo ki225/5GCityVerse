@@ -14,7 +14,7 @@ export interface SystemState {
   staleAfterSeconds:number
   city:{state:string;stage:string|null;reason:string|null}
   scenario:{state:ScenarioStateName;roundSeq:number;roundId:string|null;stage:string|null
-    draft:{runId:string|null;editable:boolean}|null;submission:{queueId:string;status:string}|null}
+    draft:{runId:string|null;revision:string|null;editable:boolean}|null;submission:{queueId:string;status:string}|null}
   lock:{held:boolean;holder:'ai'|null;reason:string|null;sinceAt:string|null;decisionId:string|null;phase:string|null}
   ai:{cycle:number;maxCycles:number|null;nextAt:string|null;phase:string|null}
   allowed:Allowed
@@ -38,7 +38,7 @@ export function parseSystemState(value:unknown):SystemState {
   return {schemaVersion:value.schemaVersion,stateRevision:value.stateRevision,observedAt:value.observedAt,staleAfterSeconds:value.staleAfterSeconds,
     city:{state:city.state,stage:city.stage??null,reason:city.reason??null},
     scenario:{state:scenario.state,roundSeq:scenario.roundSeq,roundId:scenario.roundId,stage:scenario.stage??null,
-      draft:object(scenario.draft)?{runId:scenario.draft.runId??null,editable:scenario.draft.editable===true}:null,
+      draft:object(scenario.draft)?{runId:scenario.draft.runId??null,revision:scenario.draft.revision??null,editable:scenario.draft.editable===true}:null,
       submission:object(scenario.submission)?{queueId:String(scenario.submission.queueId),status:String(scenario.submission.status)}:null},
     lock:{held:lock.held,holder:lock.holder==='ai'?'ai':null,reason:lock.reason,sinceAt:lock.sinceAt??null,decisionId:lock.decisionId??null,phase:lock.phase??null},
     ai:{cycle:Number(ai.cycle)||0,maxCycles:Number.isFinite(ai.maxCycles)?ai.maxCycles:null,nextAt:ai.nextAt??null,phase:ai.phase??null},

@@ -15,7 +15,6 @@ export interface PersistedSessionState {
   roundReportReady: boolean
   agentLog: string[]
   runtimePrime: RuntimePrimeStatus | null
-  orchestrationStage: string
 }
 
 const SESSION_STATE_KEY = '5gcityverse.sessionState'
@@ -45,7 +44,6 @@ export function loadSessionState(): PersistedSessionState | null {
       roundReportReady: parsed.roundReportReady === true,
       agentLog: Array.isArray(parsed.agentLog) ? parsed.agentLog.filter((item): item is string => typeof item === 'string').slice(-100) : [],
       runtimePrime: parsed.runtimePrime ?? null,
-      orchestrationStage: typeof parsed.orchestrationStage === 'string' ? parsed.orchestrationStage : 'idle',
     }
   } catch {
     clearSessionState()

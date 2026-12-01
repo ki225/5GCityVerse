@@ -4,6 +4,9 @@ import json
 
 from backend.onprem.domain.scenarios.lifecycle import operation_progress, round_released
 
+# The UE progress page is polled every 10 s; an answer older than this is stale and must not be shown as current.
+STALE_AFTER_SECONDS = 20
+
 
 def project_connections(value, residents, cache, after, limit, *, cells=()):
     cell_ids = {c['workload']: c['id'] for c in cells}
@@ -74,6 +77,7 @@ def project_connections(value, residents, cache, after, limit, *, cells=()):
     return dict(schemaVersion='cityverse.ue-connection-progress/v1', roundId=value['roundId'],
                 generation=value['generation'], sequence=value['sequence'], stage=value['stage'], status=status,
                 requestedUes=total, updatedAt=value['observedAt'], observedAt=value['observedAt'], refreshAfterSeconds=2,
+                staleAfterSeconds=STALE_AFTER_SECONDS,
                 counts=counts, error=next(iter(errors), None), readiness=readiness, ues=rows, historical=ended,
                 operationProgress=state, logRetention='round', logSourceError=None, logs=dict(items=page, after=after,
                 nextAfter=cursor, hasMore=bool(logs and logs[-1]['sequence'] > cursor), total=len(logs)))

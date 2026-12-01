@@ -187,6 +187,27 @@ class CityDemandRepository(Journal):
         with self.read() as db:
             return self._view(db, self._run(db, city_id, run_id), revision)
 
+    def latest_editable(self, city_id):
+        """The draft the operator continues after a refresh, or None.
+
+        The newest draft that can still be edited (not frozen, never started) wins; when several coexist the most
+        recently updated one is chosen, ties going to the later run id. A newer frozen draft that never produced a
+        round (a freeze whose start failed or was interrupted) is returned with editable=False so the UI copies it.
+        """
+        with self.read() as db:
+            rows = db.execute("SELECT run_id, head_revision, state FROM city_demand_runs WHERE city_id=? "
+                              "ORDER BY updated_at DESC, run_id DESC", (city_id,)).fetchall()
+            for row in rows:
+                run = row["run_id"]
+                if row["state"] == "draft" and not self._native_started(db, run):
+                    return dict(runId=run, revision=str(row["head_revision"]), editable=True)
+                if row["state"] == "frozen" and db.execute("SELECT 1 FROM rounds WHERE round_id=?", (run,)).fetchone() is None:
+                    return dict(runId=run, revision=str(row["head_revision"]), editable=False)
+                if row["state"] == "draft":
+                    continue
+                break  # a frozen draft that ran: older drafts are history, not work in progress
+        return None
+
     def source(self, city_id, run_id, revision=None, *, require_frozen=False):
         with self.read() as db:
             row = self._run(db, city_id, run_id)

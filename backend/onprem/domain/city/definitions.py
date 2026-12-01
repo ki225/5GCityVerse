@@ -86,6 +86,7 @@ class ScenarioStartup(Value):
 
 class ScenarioLifecycle(Value):
     end_triggers: tuple[Literal["manual-end", "manual-submit-next-scenario"], ...]
+    # Enforced by orchestration/system_state (the AI lock); keep in step with state.USER_ACTION_GATE.
     user_action_gate: Literal["ai-iteration-stopped"]
     automatic_end: bool
     emergency_abort: Literal["manual-before-gate-allowed"]

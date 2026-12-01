@@ -15,7 +15,7 @@ export interface ConnectionProgress {
  cleanupProgress?: unknown;
  schemaVersion: 'cityverse.ue-connection-progress/v1'; roundId: string; generation: number | null; sequence: number;
  stage: string; status: 'preparing' | 'retrying' | 'blocked' | 'failed' | 'ready' | 'stopped';
- observedAt: ConnectionTimestamp; updatedAt: ConnectionTimestamp; refreshAfterSeconds: number; requestedUes: number;
+ observedAt: ConnectionTimestamp; updatedAt: ConnectionTimestamp; refreshAfterSeconds: number; staleAfterSeconds?: number; requestedUes: number;
  counts: Record<'allocated' | 'registered' | 'pduEstablished' | 'approvedGnb' | 'trafficStarted' | 'receiverVerified', number | null>;
  error: {code: string; detail: string} | null; ues: UeConnectionRow[]; logSourceError?: string | null; logRetention?: string;
  logs: {items: ConnectionLog[]; after: number; nextAfter: number; hasMore: boolean; total: number}
@@ -65,7 +65,17 @@ export async function getConnectionProgress(roundId: string, after: number, sign
  if (!response.ok) throw Error('connection_progress_http')
  return parseConnectionProgress(await response.json(), roundId)
 }
+/** The progress answer is current only while it is inside the window the backend stated; no stated window means not current. */
+export function connectionFresh(state: ConnectionPollState, now: number): boolean {
+ const window = state.progress?.staleAfterSeconds
+ return !state.error && typeof window === 'number' && Number.isFinite(window) && window > 0 && state.receivedAt > 0
+  && now >= state.receivedAt - 1000 && now - state.receivedAt <= window * 1000
+}
 export interface ConnectionPollState { progress: ConnectionProgress | null; logs: ConnectionLog[]; receivedAt: number; fetching: boolean; error: boolean; more: boolean }
+const noConnection: ConnectionPollState = {progress:null,logs:[],receivedAt:0,fetching:false,error:false,more:false}
+/** What the screen may show: the answer while it is current, otherwise nothing (never the last old value). */
+export const currentConnection = (state: ConnectionPollState, now: number, systemLive = true): ConnectionPollState =>
+ systemLive && connectionFresh(state, now) ? state : noConnection
 /** One in-flight request. Rescan the bounded native tail so rotation cannot hide new events. */
 export function watchConnectionProgress(roundId: string, publish: (state: ConnectionPollState) => void, fetcher = getConnectionProgress) {
  const abort = new AbortController()

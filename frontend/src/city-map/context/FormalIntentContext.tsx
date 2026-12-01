@@ -1,30 +1,19 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react'
 import { getIntentCapabilities, getServiceIntent,
   type IntentCapabilities, type IntentSubmission, type ServiceIntentView } from '../../services/intent/intents'
-import { ACTIVE_CITY_INTENT, PENDING_CITY_INTENT, parseIntentSubmission } from '../../services/intent/cityIntent'
 
 function useFormalIntentState() {
   const [caps, setCaps] = useState<IntentCapabilities | null>(null)
   const [capError, setCapError] = useState('')
   const [capLoading, setCapLoading] = useState(true)
   const [capRevision, setCapRevision] = useState(0)
-  const [submission, setSubmission] = useState<IntentSubmission | null>(null)
+  const [submission] = useState<IntentSubmission | null>(null)
   const [active, setActive] = useState<ServiceIntentView | null>(null)
   const [activeObservedAt, setActiveObservedAt] = useState(0)
   const [error, setError] = useState('')
   const pending = false
-  const [uncertain, setUncertain] = useState(false)
+  const uncertain = false
   const [editDemandRevision, setEditDemandRevision] = useState(0)
-  useEffect(() => {
-    try {
-      // Preserve old pending evidence, but never retry an obsolete mutation contract.
-      if (sessionStorage.getItem(PENDING_CITY_INTENT) || sessionStorage.getItem('cityverse:formal-intent:pending:v1')) {
-        setUncertain(true); setError('legacy_intent_requires_review')
-      }
-      const accepted = sessionStorage.getItem(ACTIVE_CITY_INTENT)
-      if (accepted) setSubmission(parseIntentSubmission(JSON.parse(accepted)))
-    } catch { setError('saved_intent_requires_review'); setUncertain(true) }
-  }, [])
   useEffect(() => {
     const abort = new AbortController(); setCaps(null); setCapError(''); setCapLoading(true)
     void getIntentCapabilities(abort.signal).then(value => {

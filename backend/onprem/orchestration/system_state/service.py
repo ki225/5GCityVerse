@@ -40,20 +40,29 @@ class SystemState:
             entries = self.context.scenario_schedule.entries()
         return snapshot, entries or []
 
+    def _editable_draft(self, city):
+        workspace = getattr(self.context, 'city_demand_workspace', None)
+        if workspace is None or not city.get('cityId'):
+            return None
+        return workspace.repository.latest_editable(city['cityId'])
+
     async def read(self):
         city = await self.context.city_bootstrap.status()
         snapshot, entries = await asyncio.to_thread(self._collect)
+        draft = await asyncio.to_thread(self._editable_draft, city)
         coordinator = self.coordinator
         run = (snapshot or {}).get('roundId')
         runner = self._runner()
         value = derive(city, snapshot, entries, ai_alive=bool(coordinator and run and coordinator.ai_alive(run)),
-                       max_cycles=getattr(runner, 'max_rounds', None), orphan_after=self._timeouts() * 1.5)
+                       max_cycles=getattr(runner, 'max_rounds', None), orphan_after=self._timeouts() * 1.5,
+                       editable_draft=draft)
         if value.pop('orphaned') and coordinator is not None:
             # The AI task is gone but the decision still says it is working: record it as cancelled, then re-derive.
             await coordinator.release_orphaned_lock(run)
             snapshot, entries = await asyncio.to_thread(self._collect)
             value = derive(city, snapshot, entries, ai_alive=False,
-                           max_cycles=getattr(runner, 'max_rounds', None), orphan_after=self._timeouts() * 1.5)
+                           max_cycles=getattr(runner, 'max_rounds', None), orphan_after=self._timeouts() * 1.5,
+                           editable_draft=draft)
             value.pop('orphaned')
             value['error'] = dict(code='ai_lock_orphaned', scope='ai', retryable=True, at=time.time())
         key = fingerprint(city, value)

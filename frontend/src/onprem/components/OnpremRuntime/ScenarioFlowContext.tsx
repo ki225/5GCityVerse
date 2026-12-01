@@ -7,7 +7,6 @@ import { scenarioAiAdmission } from '../../services/scenarioAiAdmission'
 import { parseOperationProgress } from '../../services/progress/progressState'
 import { cancelledSubmissionMatches, cancelledSubmissionSettled, mayCancelQueuedSubmission, mayStopCurrentRound } from '../../services/scenarioStop'
 import { getScenarioReadiness, getScenarioSubmission, parseScenarioSubmission, cancelScenarioSubmission, stopCityScenario, provedScenarioReady, scenarioFlowProgress, type ScenarioBinding, type ScenarioReference, type ScenarioReadiness, type ScenarioSubmission } from '../../services/scenarioFlow'
-const JOURNAL = 'cityverse:scenario-flow:pending:v1', ACTIVE = 'cityverse:scenario-flow:active:v1'
 type Frozen = { request: ScenarioRequest; submission?: ScenarioSubmission; startedAt?: number; stoppedAt?: number; cancelReceiptAt?: number }
 function useFlow() {
  const adapter = useOnpremScenario()!
@@ -27,16 +26,8 @@ function useFlow() {
  }, [reference?.roundId])
  const busy = useRef(false), frozen = useRef<Frozen | null>(null)
  const stopKeys = useRef(new Map<string,string>())
- const currentActive = useRef({reference, request, startedAt, stopping})
- currentActive.current = {reference, request, startedAt, stopping}
- useEffect(() => {
-  try { const active = sessionStorage.getItem(ACTIVE); if (active) { const saved = JSON.parse(active); if (!saved.binding?.roundId || !saved.request?.requestId || saved.binding.requestId !== saved.request.requestId) throw Error(); setRequest(saved.request); setBinding(saved.binding); setStopping(saved.stopping === true); setStartedAt(saved.startedAt || 0) }
-   const raw = sessionStorage.getItem(JOURNAL); if (raw) { const saved = JSON.parse(raw); if (!saved.request?.requestId) throw Error(); frozen.current = saved; setStartedAt(saved.startedAt || Date.now()); if (saved.submission) { const submission = parseScenarioSubmission(saved.submission); if (submission.requestId !== saved.request.requestId) throw Error(); setQueued(submission) } else setUncertain(true) }
-  } catch { setError('已保存情境需人工核對'); setUncertain(true) }
- }, [])
  function activate(record: Frozen, roundId: string, generation: number | null) {
   const identity = {roundId, generation, requestId: record.request.requestId, scenarioId: roundId}
-  sessionStorage.setItem(ACTIVE, JSON.stringify({request: record.request, binding: identity, startedAt: record.startedAt})); sessionStorage.removeItem(JOURNAL)
   frozen.current = null; setRequest(record.request); setBinding(identity); setUncertain(false); setQueued(null); setStopping(false); setError('')
  }
  useEffect(() => {
@@ -61,7 +52,7 @@ function useFlow() {
   const saved = frozen.current
   const stoppedAt = saved?.stoppedAt && Number.isFinite(saved.stoppedAt) ? saved.stoppedAt : Date.now()
   setSubmissionStoppedAt(stoppedAt)
-  if (saved) { const record = {...saved, submission: queued, stoppedAt}; frozen.current = record; sessionStorage.setItem(JOURNAL, JSON.stringify(record)) }
+  if (saved) { const record = {...saved, submission: queued, stoppedAt}; frozen.current = record }
  }, [queued])
  useEffect(() => {
   if (reference || queued?.status !== 'cancelled') return
@@ -84,7 +75,7 @@ function useFlow() {
     if (cancelledSubmissionSettled(current, startedAt, receiptAt)) {
      settled = true
      setQueued(null); setRequest(null); setError(''); setStartedAt(0)
-     frozen.current = null; sessionStorage.removeItem(JOURNAL)
+     frozen.current = null
     }
    } catch { /* Preserve the cancelled journal and retry the authority read. */ }
    finally {
@@ -96,7 +87,7 @@ function useFlow() {
  }, [queued?.status, queued?.queueId, queued?.requestId, reference])
  useEffect(() => {
   if (reference && !adapter.blockingError && adapter.snapshot?.roundId === reference.roundId && adapter.snapshot.requestId === reference.requestId && (reference.generation === null || adapter.snapshot.generation === reference.generation) && adapter.snapshot.stage === 'completed' && adapter.snapshot.cleanupStatus === 'verified') {
-   setBinding(null); setRequest(null); setStopping(false); sessionStorage.removeItem(ACTIVE)
+   setBinding(null); setRequest(null); setStopping(false)
    if (!frozen.current) setStartedAt(0)
   }
  }, [stopping, reference, adapter.snapshot, adapter.fresh, adapter.blockingError])
@@ -108,17 +99,16 @@ function useFlow() {
  const cleanupRetryable = cleanupFailed && parseOperationProgress(adapter.snapshot?.cleanupProgress)?.reasonCode === 'cleanup.intent_restoration_required'
  useEffect(() => {
   if (!cleanupFailed || !stopping) return
-  setStopping(false)
-  sessionStorage.setItem(ACTIVE, JSON.stringify({request, binding: reference, startedAt, stopping: false}))
- }, [cleanupFailed, stopping, request, reference, startedAt])
+ setStopping(false)
+ }, [cleanupFailed, stopping])
  useEffect(() => {
   setReadiness(null); setObservedAt(0)
   if (!reference) return
   const abort = new AbortController(); let timer: ReturnType<typeof setTimeout>
   const poll = async () => { try { const value = await getScenarioReadiness(reference.roundId, abort.signal); if (!abort.signal.aborted) {
     if (reference.generation === null && value.roundId === reference.roundId && value.requestId === reference.requestId && value.scenarioId === reference.scenarioId && value.generation !== null && Number.isSafeInteger(value.generation) && value.generation >= 0) {
-      const identity = {...reference, generation: value.generation}; const active = currentActive.current
-      sessionStorage.setItem(ACTIVE, JSON.stringify({request: active.request, binding: identity, startedAt: active.startedAt, stopping: active.stopping})); setBinding(identity)
+      const identity = {...reference, generation: value.generation}
+      setBinding(identity)
     }
     setReadiness(value); setObservedAt(Date.now())
   } }
@@ -148,16 +138,14 @@ function useFlow() {
      stopLog.accepted(key, !reference)
      if (queuedOnly) {
       const saved = frozen.current
-      if (saved) { const record = {...saved, submission: cancelled, cancelReceiptAt: Date.now()}; frozen.current = record; sessionStorage.setItem(JOURNAL, JSON.stringify(record)) }
+      if (saved) { const record = {...saved, submission: cancelled, cancelReceiptAt: Date.now()}; frozen.current = record }
       setQueued(cancelled)
-     } else { setQueued(null); frozen.current = null; sessionStorage.removeItem(JOURNAL) }
+     } else { setQueued(null); frozen.current = null }
     }
     if (canStopRound && reference) {
      const commandKey=stopKeys.current.get(reference.roundId)??crypto.randomUUID()
      stopKeys.current.set(reference.roundId,commandKey)
      await stopCityScenario(reference.roundId,commandKey); stopLog.accepted(key)
-     const active = currentActive.current
-     if (active.reference?.roundId === reference.roundId) sessionStorage.setItem(ACTIVE, JSON.stringify({request: active.request, binding: active.reference, startedAt: active.startedAt, stopping: true}))
     }
    } catch { stopLog.failed(key); setStopping(false); setError('停止請求未能確認：請查看停止紀錄並核對資源狀態；可能仍有 AI 需求持有資源。') } finally { busy.current = false; setPending(false) } }
  }

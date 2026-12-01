@@ -46,18 +46,9 @@ export class CityDemandWorkspaceModel {
   constructor(readonly cityRef:CityDemandRequest['cityDefinitionRef'],private port:WorkspacePort=production,
     private spatialCatalog:()=>Pick<DemandCatalog,'bounds'>=()=>({})){
   }
-  private get storageKey(){return JSON.stringify(['city-demand-start',this.cityRef.cityId,this.cityRef.revision])}
-  private rememberRun(runId:string|null){
-    try{
-      const state={...history.state}
-      if(runId)state[this.storageKey]=runId
-      else delete state[this.storageKey]
-      history.replaceState(state,'')
-    }catch{/* Browser storage can be disabled. The in-memory operation still polls. */}
-  }
+  /** Re-attach the active round's draft (and its startup view). The run id comes from the backend, never from the browser. */
   restoreStart=async(activeScenarioId?:string)=>{
-    let runId=activeScenarioId??null
-    if(!runId){try{runId=history.state?.[this.storageKey]??null}catch{/* History may be unavailable. */}}
+    const runId=activeScenarioId??null
     if(typeof runId!=='string'||!runId){
       if(!this.value.catalog)await this.refresh()
       return
@@ -71,13 +62,26 @@ export class CityDemandWorkspaceModel {
       catch(error){
         signal.throwIfAborted()
         if(isMissingDraft(error))return this.forgetDraft(saved,catalog)
-        if(error instanceof WorkspaceError&&[403,404,410].includes(error.status))this.rememberRun(null)
         throw error
       }
       this.startupCatalog=catalog
-      this.rememberRun(saved)
       return {catalog,draft,nativeDraft:draft,discussionBlocker:null,demands:this.localDemands(draft,catalog,this.value.draft?.scenarioRunId===saved?this.value.demands:[])}
     })
+  }
+  /**
+   * Read the draft the backend names (system state `scenario.draft`) into the editor, e.g. after a refresh or in another
+   * browser. A local draft with unsaved edits is never replaced, and a draft that is already shown is left alone.
+   */
+  loadDraft=async(runId:string):Promise<boolean>=>{
+    const {draft,pending,uncertain}=this.value
+    if(pending||uncertain)return false      // not attempted: the caller tries again when the model is idle
+    if(draft?.scenarioRunId===runId||(draft?.editable&&this.hasUnsavedChanges()))return true
+    await this.action(async signal=>{
+      const catalog=this.value.catalog??await this.loadCatalog(signal)
+      const result=await this.port.read(catalog,runId,signal)
+      return {catalog,draft:result,demands:this.localDemands(result,catalog,[]),admission:null,operationRef:null,launchStage:undefined}
+    },{runId})
+    return true
   }
   getSnapshot=()=>this.value
   subscribe=(listener:()=>void)=>{this.listeners.add(listener);return()=>{this.listeners.delete(listener)}}
@@ -108,7 +112,6 @@ export class CityDemandWorkspaceModel {
       Object.assign(patch,{nativeDraft:null,nativeReadiness:null,nativeObservedAt:0,
         nativeReadinessPending:false,nativeStopRequested:false,discussionBlocker:null})
     }
-    try{if(history.state?.[this.storageKey]===runId)this.rememberRun(null)}catch{/* No browser history. */}
     return patch
   }
   private async action(run:(signal:AbortSignal)=>Promise<Partial<WorkspaceState>>, options:ActionOptions={}){
@@ -195,7 +198,6 @@ export class CityDemandWorkspaceModel {
   }
   newScenario=()=>{
     if(this.value.pending||this.value.uncertain)return
-    this.rememberRun(null)
     this.retryAction=null;this.publish({draft:null,demands:[],admission:null,operationRef:null,launchStage:undefined,error:''})
   }
   save=async()=>{
@@ -218,8 +220,7 @@ export class CityDemandWorkspaceModel {
       this.publish({error:'save_demands_before_freeze'});return
     }
     if(this.overDemandLimit()){this.publish({error:'service_demands_over_limit'});return}
-    // A navigation can interrupt the response after the server has frozen this draft.
-    this.rememberRun(draft.scenarioRunId)
+    // A navigation can interrupt the response after the server has frozen this draft; the backend still names it.
     const reconcile=async()=>this.action(async signal=>{
       const result=await this.port.read(catalog,draft.scenarioRunId,signal)
       return {draft:result,demands:this.localDemands(result,catalog,demands)}
@@ -341,7 +342,6 @@ export class CityDemandWorkspaceModel {
     const {catalog,draft}=this.value
     if(!catalog||!draft||!(retry?this.canRetryStart():this.canStart()))return
     const previousQueue=retry?this.currentExecution()?.submission?.queueId:undefined
-    this.rememberRun(draft.scenarioRunId)
     this.startupCatalog=catalog
     this.stopReadiness()
     this.publish({stopFailed:false,nativeDraft:draft,nativeReadiness:null,nativeObservedAt:0,nativeStopRequested:false,nativeReadinessPending:false,discussionBlocker:null})

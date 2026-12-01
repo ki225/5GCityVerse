@@ -62,8 +62,6 @@ export function handleMessage(msg: WsMessage) {
                 : status === 'AGENT_RUNNING'
                     ? ('流量環境啟動中')
                     : `Signal ${status}`;
-            if (status === 'AGENT_RUNNING')
-                store.setOrchestrationStage('runtime_priming');
             store.appendAgentLog(`[Event Engine] ${label}: ${p.profileId || 'unknown'} (${shortExecutionId(p.executionId)})`);
             break;
         }
@@ -105,7 +103,6 @@ export function handleMessage(msg: WsMessage) {
                 error: p.error ?? p.runtimePrime?.error,
                 detail: p.detail ?? p.runtimePrime?.detail,
             });
-            store.setOrchestrationStage('blocked');
             store.appendAgentLog(`[Event Engine] ${p.error || 'Event blocked'}${p.detail ? `: ${p.detail}` : ''}`);
             store.setActiveEvent(null);
             store.setSimulating(false);
@@ -118,7 +115,6 @@ export function handleMessage(msg: WsMessage) {
                 status?: string;
                 reason?: string;
             };
-            store.setOrchestrationStage('idle');
             store.appendAgentLog(`[Event Engine] Scenario cancelled: ${p.profileId || 'unknown'}${p.reason ? ` (${p.reason})` : ''} (${shortExecutionId(p.executionId)})`);
             store.setActiveEvent(null);
             store.setSimulating(false);

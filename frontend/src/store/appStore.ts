@@ -41,7 +41,6 @@ interface AppState {
   roundReportReady: boolean
   agentLog: string[]
   runtimePrime: RuntimePrimeStatus | null
-  orchestrationStage: string
   isReportGenerating: boolean
   reportRequestId: number
 
@@ -84,7 +83,6 @@ interface AppState {
   clearAgentDecisionHistory: () => void
   setRoundReportReady: (ready: boolean) => void
   setRuntimePrime: (status: RuntimePrimeStatus | null) => void
-  setOrchestrationStage: (stage: string) => void
   setReportGenerating: (v: boolean) => void
   requestReport: () => void
   updateAgentAction: (agentName: string, actionIndex: number, status: AgentDecision['actions'][0]['status'], httpStatus?: number) => void
@@ -254,7 +252,6 @@ export const useAppStore = create<AppState>((set) => ({
   roundReportReady: restoredSessionState?.roundReportReady ?? false,
   agentLog: restoredSessionState?.agentLog ?? [],
   runtimePrime: restoredSessionState?.runtimePrime ?? null,
-  orchestrationStage: restoredSessionState?.orchestrationStage ?? 'idle',
   isReportGenerating: false,
   reportRequestId: 0,
   packetFlows: [],
@@ -363,14 +360,13 @@ export const useAppStore = create<AppState>((set) => ({
       packetFlows: packetFlowsFromSnapshot(snapshot),
     })),
 
-  setAgentDecision: (d) => set({ agentDecision: d, orchestrationStage: d ? 'planning' : 'idle' }),
+  setAgentDecision: (d) => set({ agentDecision: d }),
   beginAgentRound: (strategy) => set((state) => ({
     agentDecision: null,
     agentDecisionHistory: [],
     roundReportReady: false,
     agentLog: [],
     runtimePrime: null,
-    orchestrationStage: 'queued',
     isReportGenerating: false,
     sliceStrategy: strategy ?? state.sliceStrategy,
     submittedSliceStrategy: strategy ?? state.sliceStrategy,
@@ -385,17 +381,7 @@ export const useAppStore = create<AppState>((set) => ({
   clearAgentDecisionHistory: () => set({ agentDecisionHistory: [], roundReportReady: false }),
   setRoundReportReady: (ready) => set({ roundReportReady: ready }),
   setRuntimePrime: (status) =>
-    set({
-      runtimePrime: status,
-      orchestrationStage: !status
-        ? 'idle'
-        : status.status === 'success'
-        ? 'traffic_observed'
-        : status.status === 'running'
-          ? 'runtime_priming'
-          : status.status,
-    }),
-  setOrchestrationStage: (stage) => set({ orchestrationStage: stage }),
+    set({ runtimePrime: status }),
   setReportGenerating: (v) => set({ isReportGenerating: v }),
   requestReport: () => set((state) => ({ reportRequestId: state.reportRequestId + 1 })),
 
@@ -469,16 +455,13 @@ export const useAppStore = create<AppState>((set) => ({
   setRuntimeBusy: (v) => set({ runtimeBusy: v }),
   setRestoredRoundPending: (v) => set({ restoredRoundPending: v }),
   setSliceStrategy: (sliceStrategy) => set((state) => {
-    const roundStageActive = !['idle', 'complete', 'blocked'].includes(state.orchestrationStage)
-    const roundActive = roundStageActive
-      || state.isSimulating
+    const roundActive = state.isSimulating
       || state.activeScenarios.length > 0
       || state.isReportGenerating
     if (roundActive) return state
     return {
       sliceStrategy,
       submittedSliceStrategy: null,
-      orchestrationStage: 'idle',
     }
   }),
 
@@ -496,7 +479,6 @@ export const useAppStore = create<AppState>((set) => ({
       roundReportReady: false,
       agentLog: [],
       runtimePrime: null,
-      orchestrationStage: 'idle',
       isReportGenerating: false,
       reportRequestId: 0,
       packetFlows: [],
@@ -520,7 +502,6 @@ if (typeof window !== 'undefined') {
       || Boolean(state.agentDecision)
       || state.agentDecisionHistory.length > 0
       || state.roundReportReady
-      || state.orchestrationStage !== 'idle'
     if (!hasRoundState) {
       clearSessionState()
       return
@@ -536,7 +517,6 @@ if (typeof window !== 'undefined') {
       roundReportReady: state.roundReportReady,
       agentLog: state.agentLog,
       runtimePrime: state.runtimePrime,
-      orchestrationStage: state.orchestrationStage,
     })
   })
 }
