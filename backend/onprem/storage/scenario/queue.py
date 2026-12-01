@@ -1,6 +1,8 @@
 """Durable scenario submissions and lifecycle records."""
 import json
 
+from backend.onprem.storage.scenario import round_events
+
 
 class ScenarioScheduleRepository:
     def __init__(self, database, *, initialize=True):
@@ -27,6 +29,7 @@ class ScenarioScheduleRepository:
                        'round_id TEXT NOT NULL, sequence INTEGER NOT NULL, demand_id TEXT NOT NULL, '
                        'sample TEXT NOT NULL, PRIMARY KEY(round_id,sequence))')
             db.execute('CREATE TABLE IF NOT EXISTS rtt_observations (round_id TEXT NOT NULL, observation TEXT NOT NULL)')
+            round_events.ensure(db)
             db.execute('CREATE INDEX IF NOT EXISTS scenario_submission_state_ordinal '
                        'ON scenario_submissions(state,ordinal)')
     @staticmethod

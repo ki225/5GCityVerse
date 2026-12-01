@@ -2,6 +2,7 @@ import {terms} from '../../../../i18n/terms'
 import type { ServiceIntentView } from '../../../../services/intent/intents'
 import { actionLabel, executionProgress, executionStateLabel, phaseLabel, roleLabel, type ExecutionEvent } from '../../../services/progress/executionProgress'
 import { intentOperationProgress } from '../../../services/evidence/operationPresentation'
+import type { Milestone } from '../../../services/evidence/roundEvents'
 import { progressStatusLabel, progressWaitingLabel, progressRetryLabel } from '../../../services/progress/progressState'
 
 const purposes: Record<string, string> = {
@@ -15,8 +16,8 @@ const purposes: Record<string, string> = {
 const eventName = (event: ExecutionEvent) => event.kind === 'model' ? '模型推論'
   : event.kind === 'agent' ? phaseLabel(event.phase) : purposes[event.tool ?? ''] ?? '工具呼叫'
 
-export function ExecutionTimeline({ intent, observedAt, now, disconnected = false, activity = [] }: {
-  intent: ServiceIntentView | null; observedAt: number; now: number; disconnected?: boolean; activity?:Array<{id:number;at:number;source:string;message?:string}>;
+export function ExecutionTimeline({ intent, observedAt, now, disconnected = false, milestones = [], onOpenAll }: {
+  intent: ServiceIntentView | null; observedAt: number; now: number; disconnected?: boolean; milestones?: Milestone[]; onOpenAll?: () => void;
 }) {
   const operation = intent?.latest_operation
   const progress = operation && operation.intent_id === intent?.intent_id ? executionProgress(operation.execution, operation.operation_id) : null
@@ -31,8 +32,9 @@ export function ExecutionTimeline({ intent, observedAt, now, disconnected = fals
     {operationProgress?.status === 'waiting_evidence' && !operationStopped && !stale && <p role="status" className="mt-2 text-xs text-slate-600">目前階段：{phaseLabel(operationProgress.phase)}；等待{progressWaitingLabel(operationProgress)}。</p>}
     {operationProgress && !operationStopped && !stale && progressRetryLabel(operationProgress) && <p className="text-xs text-slate-600">{progressRetryLabel(operationProgress)}</p>}
     {stale && <p role="status" className="mb-3 text-xs text-amber-800">{terms.staleRecord}</p>}
-    {activity.length>0 && <ol className="result-events">{activity.slice(-12).map(e=><li key={e.id}><time>{new Date(e.at).toLocaleTimeString('zh-TW')}</time>{e.message??e.source}</li>)}</ol>}
-    {!progress?.events.length ? !activity.length && <p className="rounded-lg bg-slate-50 p-3 text-sm text-slate-600">{terms.noActivity}</p>
+    {milestones.length>0 && <ol className="result-events" data-testid="milestone-timeline">{milestones.map(e=><li key={e.id} data-level={e.level}><time>{new Date(e.at).toLocaleTimeString('zh-TW')}</time><span>{e.text}{e.count>1 && <b className="milestone-count"> ×{e.count}</b>}</span></li>)}</ol>}
+    {onOpenAll && <button type="button" className="milestone-all" data-testid="milestone-open-all" onClick={onOpenAll}>查看全部事件 →</button>}
+    {!progress?.events.length ? !milestones.length && <p className="rounded-lg bg-slate-50 p-3 text-sm text-slate-600">{terms.noActivity}</p>
       : <ol className="max-h-[28rem] space-y-2 overflow-y-auto border-l border-slate-200 pl-3">{progress.events.slice(-20).map(event => <li key={event.sequence} className="rounded-lg border border-slate-100 bg-slate-50/60 p-3">
         <div className="flex flex-wrap items-center justify-between gap-2"><b className="text-xs">{eventName(event)}</b><span className="text-xs text-slate-600">{executionStateLabel(event.status)}{event.durationMs !== null ? ` · ${(event.durationMs / 1000).toFixed(1)} 秒` : ''}</span></div>
         <p className="mt-1 text-[11px] text-slate-500">{roleLabel(event.role)} · {new Date(event.at * 1000).toLocaleTimeString('zh-TW')}</p>

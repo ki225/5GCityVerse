@@ -3,7 +3,7 @@ import {useEffect,useMemo,useRef,useState} from 'react'
 import {FormalIntentProgress} from './FormalIntentProgress'
 import type {DemandSelection} from '../../city-map/components/demand/DemandEditor'
 import {CityNetworkMap,type TwinInput} from '../../city-map/CityNetworkMap'
-import {aiActivity,aiTimelineEntries,liveRates,perUeSeries,type UeSample} from '../../onprem/services/evidence/twinData'
+import {aiActivity,liveRates,perUeSeries,type UeSample} from '../../onprem/services/evidence/twinData'
 import {actionLabels} from '../../i18n/terms'
 import {CityDemandWorkspaceView,CityStartupView,useDemandWorkspace} from '../../city-map/components/demand/CityDemandWorkspace'
 import {ScenarioLaunchProgress} from '../../city-map/components/scenario/ScenarioLaunchProgress'
@@ -24,6 +24,8 @@ import {ScenarioFlowProvider,useScenarioFlow} from '../../onprem/components/Onpr
 import {CityBootstrapBadge,useBootstrapReason} from '../../onprem/components/OnpremRuntime/CityBootstrapGate'
 import {IntentVerificationSummary} from '../../onprem/components/OnpremRuntime/results/IntentVerificationSummary'
 import {NetworkDiagnostics,ResourceChangeSummary} from '../../onprem/components/OnpremRuntime/results/NetworkAiPanel'
+import {useRoundEvents} from '../../onprem/components/OnpremRuntime/results/useRoundEvents'
+import {milestones,type RoundEvent} from '../../onprem/services/evidence/roundEvents'
 import {ExecutionTimeline} from '../../onprem/components/OnpremRuntime/results/ExecutionTimeline'
 import {ResultCharts,type ChartDemand} from '../../onprem/components/OnpremRuntime/results/ResultCharts'
 import {watchConnectionProgress,currentConnection,type ConnectionPollState} from '../../onprem/services/progress/ueConnectionProgress'
@@ -35,6 +37,11 @@ import '../../city-map/styles/city-observability.css'
 import { PulseValue, useCityIntro } from '../../city-map/components/CityMotion'
 import '../../city-map/styles/city-motion.css'
 const STEPS = ['全城需求', '情境進度', '結果'] as const;
+const eventSources:Record<RoundEvent['source'],string>={scenario:'情境',ue:'UE',gnb:'gNB',ai:'AI',system:'系統'}
+const eventLevels:Record<RoundEvent['level'],'info'|'success'|'warning'|'error'>={ok:'success',info:'info',warn:'warning',error:'error'}
+/** A backend journal event as a 紀錄 drawer row. */
+const backendEntry=(e:RoundEvent)=>({id:2e9+e.seq,at:e.at,source:eventSources[e.source]??e.source,level:eventLevels[e.level],message:e.text,
+  scope:e.ueId??null,detail:JSON.stringify({kind:e.kind,...e.params})})
 export function LearningLab() {
   return <CityMonitorProvider><ScenarioFlowProvider><LearningWorkspace/></ScenarioFlowProvider></CityMonitorProvider>;
 }
@@ -206,7 +213,11 @@ function LearningWorkspace(){
     })
     completedBefore.current = completed
   })
-  const entries=useEventEntries([
+  // The backend event journal: the timeline shows its milestones, the 紀錄 drawer lists all of it.
+  const roundEvents=useRoundEvents(scope??sysRound??null)
+  const timeline=useMemo(()=>milestones(roundEvents),[roundEvents])
+  const [drawerOpen,setDrawerOpen]=useState(false)
+  const rawEntries=useEventEntries([
     {source:terms.save,level:'success',scope:draft?.scenarioRunId,message:draft?.status==='frozen'?terms.locked:terms.saved,
       detail:draft && {revision:draft.revision,status:draft.status}},
 
@@ -218,6 +229,7 @@ function LearningWorkspace(){
     {source:terms.formal,scope:intent?.intent_id,detail:intent?.latest_operation},
     {source:terms.stopLog,scope:sub?scope:flow.stopLog?.roundId,detail:sub?(state.nativeStopRequested?{requested:true}:null):flow.stopLog},
   ])
+  const entries=useMemo(()=>[...rawEntries,...roundEvents.map(backendEntry)].sort((a,b)=>a.at-b.at),[rawEntries,roundEvents])
   return <DrawerProvider value={host}><div className="city-lab-shell bg-slate-50 text-slate-900"><main className="city-layout-main">
     <div data-testid="learning-workspace" className="city-experiment-workspace" data-intro={intro.phase}>
       {intro.phase!=='done' && <div className="city-intro-loader" aria-hidden="true"><i/></div>}
@@ -239,7 +251,7 @@ function LearningWorkspace(){
               retryProbe={id=>void model.resumePendingStartup(id)} runDiscussion={model.runDiscussion} canRunDiscussion={model.canRunDiscussion()&&allowed.retryAi}/>
               {!['completed','cancelled','blocked','interrupted'].includes(sub.status) && <ScenarioLaunchProgress connection={connection}/>}</> : <ScenarioLaunchProgress/>}
             {!sub&&!flow.reference&&!flow.queued&&!flow.pending&&!recovery && <p>{terms.noScenario}</p>}
-            <ExecutionTimeline activity={scope ? [...entries.filter(e=>e.scope===scope && e.source!==terms.failed),...aiTimelineEntries(observedEvents??[],a=>actionLabels[a??'']??a??'調整')].sort((a,b)=>a.at-b.at) : []} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} disconnected={Boolean(formal.error)}/>
+            <ExecutionTimeline milestones={timeline} onOpenAll={()=>setDrawerOpen(true)} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} disconnected={Boolean(formal.error)}/>
             <FormalIntentProgress submission={native&&!intent?null:formal.submission} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} error={formal.error}/>
             {stopControl('scenario-stop')}
             {state.error && <p role="alert">{workspaceMessage(state.error)}</p>}
@@ -257,7 +269,7 @@ function LearningWorkspace(){
                 setStep(1)}}>{terms.nextDemand}</button>
           </>}
         </div>
-        <EventLogDrawer entries={entries} setHost={setHost}>
+        <EventLogDrawer entries={entries} setHost={setHost} open={drawerOpen} onOpenChange={setDrawerOpen}>
           <details><summary>{terms.technical}</summary>
             <CityDiscussionView view={discussion}/>
             <pre>{JSON.stringify({readiness:state.nativeReadiness,blocker:state.discussionBlocker},null,2)}</pre>

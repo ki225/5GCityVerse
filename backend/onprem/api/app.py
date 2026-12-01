@@ -42,6 +42,7 @@ def routes(*, network, topology, observations, city_infra, city_observability, p
         Route('/api/scenarios/connection-progress', scenarios.connection_progress, methods=['GET']),
         Route('/api/scenarios/observation-view', scenarios.observation_view, methods=['GET']),
         Route('/api/scenarios/events', scenarios.observation_events, methods=['GET']),
+        Route('/api/scenarios/round-events', scenarios.round_events, methods=['GET']),
         Route('/api/scenarios/action-evidence', scenarios.action_evidence, methods=['GET']),
         Route('/api/scenarios/action-logs', scenarios.action_logs, methods=['GET']),
         Route('/api/scenarios/end', scenarios.cancel, methods=['POST']),

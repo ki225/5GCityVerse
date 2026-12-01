@@ -343,6 +343,11 @@ class DirectDecisionRunner:
                     step = step or (kind if phase == "execution" else phase)
                 detail = " ".join(filter(None, (step, detail, *getattr(error, "__notes__", ()),
                                                 *getattr(cause, "__notes__", ()))))
+                from backend.onprem.runtime.resources.kube_cache import KubectlTimeout
+
+                if isinstance(error, KubectlTimeout) or isinstance(cause, KubectlTimeout):
+                    await direct.journal(run, "kubectl.failed", f"AI 動作 {kind or ''} 的 kubectl 最後一次嘗試仍失敗",
+                                         level="error", source="ai", params=dict(action=kind, step=step))
                 await event(
                     "failed",
                     outcome="failed",

@@ -1,6 +1,5 @@
 import { useEffect, useRef } from 'react'
 import { colors } from '../../theme/colors'
-import { verdictMeta } from '../../theme/status'
 import type { CityMap, Point } from '../domain/model'
 import type { CityMapRenderer } from '../rendering/renderer'
 import { airArc, roundedRibbon, wiredRoute } from '../rendering/trafficRibbon'
@@ -24,7 +23,9 @@ export function wiredWaypoints(map: CityMap, spec: FlowSpec, external: Point): P
   if (sites.length < 2 || !sitePoint(map, spec.gnb, external)) return null
   return wiredRoute(sites)
 }
-const AIR_COLOR = { met: verdictMeta.met.color, not_met: verdictMeta.notMet.color, undecided: colors.primary[600] } as const
+// The radio link has its own hue family (the wired ribbon stays green): met cyan/blue, not met red, undecided grey.
+export const AIR_COLOR = { met: '#0891b2', not_met: '#dc2626', undecided: '#64748b' } as const
+const AIR_GLOW = { met: '#a5f3fc', not_met: '#fecaca', undecided: '#e2e8f0' } as const
 const UE_HEIGHT = .5, ANTENNA_HEIGHT = 8
 
 type Drawn =
@@ -57,17 +58,22 @@ export function TwinFlow({ renderer, map, flows }: { renderer: CityMapRenderer |
           ctx.setLineDash([width * 2 + 3, width * 2 + 11]); ctx.lineDashOffset = -speed; ctx.stroke(path)
           continue
         }
-        // Radio: a faint dotted arc through the air with short pulses running along it, tinted by the confirmed verdict.
-        const tint = AIR_COLOR[spec.verdict ?? 'undecided']
-        ctx.strokeStyle = tint; ctx.lineWidth = Math.max(1.4, width * .6)
-        ctx.globalAlpha = .4; ctx.setLineDash([1.5, 6]); ctx.lineDashOffset = 0; ctx.stroke(path)
-        ctx.globalAlpha = .95; ctx.lineWidth = Math.max(2, width * .9)
-        ctx.setLineDash([5, 22]); ctx.lineDashOffset = -speed * 1.3; ctx.stroke(path)
+        // Radio: round dots spaced wide (never a dash, so it differs from the dashed 預期 line), with bright pulses running along
+        // it and a ripple at the UE, all tinted by the confirmed verdict.
+        const key = spec.verdict ?? 'undecided', tint = AIR_COLOR[key]
+        const dot = Math.max(3.4, width * .9)
+        ctx.strokeStyle = tint; ctx.lineWidth = dot
+        ctx.globalAlpha = .75; ctx.setLineDash([.01, dot * 3.4]); ctx.lineDashOffset = 0; ctx.stroke(path)
+        const pulse = Math.max(6, width * 1.6)
+        ctx.globalAlpha = 1; ctx.lineWidth = pulse; ctx.setLineDash([.01, 46]); ctx.lineDashOffset = -speed * 1.6; ctx.stroke(path)
+        ctx.strokeStyle = AIR_GLOW[key]; ctx.lineWidth = pulse * .45; ctx.stroke(path)
         if (!reduced.matches && spec.mbps > 0 && sign > 0) {
-          // A ripple leaves the UE while it sends.
-          const phase = (seconds * .7 + (spec.id.length % 7) / 7) % 1
-          ctx.setLineDash([]); ctx.lineWidth = 1.5; ctx.globalAlpha = .55 * (1 - phase); ctx.strokeStyle = tint
-          ctx.beginPath(); ctx.ellipse(item.origin.x, item.origin.y, 4 + phase * 14, (4 + phase * 14) / 2, 0, 0, Math.PI * 2); ctx.stroke()
+          // Two ripples leave the UE while it sends.
+          ctx.setLineDash([]); ctx.strokeStyle = tint; ctx.lineWidth = 2.6
+          for (const shift of [0, .5]) {
+            const phase = (seconds * .8 + shift + (spec.id.length % 7) / 7) % 1, r = 8 + phase * 34
+            ctx.globalAlpha = .95 * (1 - phase); ctx.beginPath(); ctx.ellipse(item.origin.x, item.origin.y, r, r / 2, 0, 0, Math.PI * 2); ctx.stroke()
+          }
         }
         ctx.globalAlpha = 1
       }

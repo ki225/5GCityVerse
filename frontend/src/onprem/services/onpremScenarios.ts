@@ -170,6 +170,11 @@ export function freshTimestamp(value: string | null | undefined, now = Date.now(
     const age = now - Date.parse(value);
     return Number.isFinite(age) && age >= -1000 && age <= 15000;
 }
+/** A snapshot of another round replaces the held one when the backend observed it no earlier than the held one. */
+export function newerRound(current: ScenarioSnapshot, incoming: ScenarioSnapshot): boolean {
+    const held = Date.parse(current.observedAt ?? ''), seen = Date.parse(incoming.observedAt ?? '');
+    return !Number.isFinite(held) || (Number.isFinite(seen) && seen >= held);
+}
 export function acceptScenarioSnapshot(current: ScenarioSnapshot | null, incoming: ScenarioSnapshot): ScenarioSnapshot {
     const discussion = incoming.orchestration;
     const currentDiscussion = current?.orchestration;
@@ -196,6 +201,10 @@ export function acceptScenarioSnapshot(current: ScenarioSnapshot | null, incomin
         // Agent progress has its own clock; it cannot renew native evidence or its sequence.
         return { ...current, agentRuntime: incoming.agentRuntime };
     }
+    // `sequence` counts from 1 inside each round, so it orders snapshots of one round only. A tab opened before a submission holds
+    // the previous round (completed, a high sequence); the new round must replace it by time, not wait to out-count it.
+    if (current?.roundId && incoming.roundId && incoming.roundId !== current.roundId)
+        return newerRound(current, incoming) ? incoming : current;
     if (current && incoming.sequence <= current.sequence)
         return current;
     if (current?.roundId === incoming.roundId && current.generation !== null && (incoming.generation === null || incoming.generation < current.generation))

@@ -1,0 +1,195 @@
+"""Structured event journal of a round: written when a real state transition happens, never derived from polled data.
+
+One row per event in `round_events` (the round journal, journals/rounds.sqlite3). `seq` is the round's own order; `id` is
+stable (`<round>:e<seq>`); a `dedupe` key makes a transition emit exactly once, however often it is recomputed.
+Event shape: id, seq, at (backend epoch ms), level ok|info|warn|error, source scenario|ue|gnb|ai|system,
+ueId?, demandId?, kind (machine key), text (zh-TW), params.
+"""
+import json
+import re
+import time
+
+from backend.onprem.domain.scenarios.round_verdict import demand_verdict
+
+SCHEMA = ('CREATE TABLE IF NOT EXISTS round_events (round_id TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, '
+          'level TEXT NOT NULL, source TEXT NOT NULL, ue_id TEXT, demand_id TEXT, kind TEXT NOT NULL, '
+          'text TEXT NOT NULL, params TEXT NOT NULL, dedupe TEXT, PRIMARY KEY(round_id,seq))',
+          'CREATE UNIQUE INDEX IF NOT EXISTS round_events_dedupe ON round_events(round_id,dedupe)')
+LEVELS = ('ok', 'info', 'warn', 'error')
+SOURCES = ('scenario', 'ue', 'gnb', 'ai', 'system')
+ACTION_NAMES = dict(hold='維持現狀', place_application='調整應用位置', update_qos='調整 QoS 速率', scale_nf='擴縮核心網元',
+                    reattach_ue='UE 重新附著', reestablish_sessions='重建連線 Session', remove_application='移除應用',
+                    stop_service_flows='停止服務流量')
+VERDICT_NAMES = dict(met='達標', not_met='未達標', undecided='未判定')
+METRIC_NAMES = dict(rtt_p95='RTT p95', loss='封包遺失', rate='速率')
+OUTCOME_NAMES = {'improved': '有改善', 'no-improvement': '無改善', 'incomparable': '無法比較', 'not_measured': '未量測'}
+
+
+def ensure(db):
+    for statement in SCHEMA:
+        db.execute(statement)
+
+
+def add(db, run, kind, text, *, level='info', source='system', ue=None, demand=None, params=None, dedupe=None, at=None):
+    """Append one event inside the caller's transaction; returns it, or None when its dedupe key already exists."""
+    assert level in LEVELS and source in SOURCES
+    stamp = int(time.time() * 1000) if at is None else at
+    cursor = db.execute('INSERT OR IGNORE INTO round_events SELECT ?,COALESCE(MAX(seq),0)+1,?,?,?,?,?,?,?,?,? '
+                        'FROM round_events WHERE round_id=?',
+                        (run, stamp, level, source, ue, demand, kind, text, json.dumps(params or {}, ensure_ascii=False),
+                         dedupe, run))
+    if not cursor.rowcount:
+        return None
+    return dict(zip(COLUMNS, db.execute('SELECT * FROM round_events WHERE rowid=?', (cursor.lastrowid,)).fetchone()))
+
+
+COLUMNS = ('round_id', 'seq', 'at', 'level', 'source', 'ue_id', 'demand_id', 'kind', 'text', 'params', 'dedupe')
+
+
+def read(db, run, after=0, limit=1000):
+    rows = db.execute('SELECT seq,at,level,source,ue_id,demand_id,kind,text,params FROM round_events '
+                      'WHERE round_id=? AND seq>? ORDER BY seq LIMIT ?', (run, after, limit + 1)).fetchall()
+    events = [dict(id=f'{run}:e{r[0]}', seq=r[0], at=r[1], level=r[2], source=r[3],
+                   **({'ueId': r[4]} if r[4] else {}), **({'demandId': r[5]} if r[5] else {}),
+                   kind=r[6], text=r[7], params=json.loads(r[8])) for r in rows[:limit]]
+    return dict(schemaVersion='cityverse.round-events/v1', roundId=run, events=events,
+                nextSeq=events[-1]['seq'] if events else after, hasMore=len(rows) > limit)
+
+
+def _first_at(db, run, kind):
+    row = db.execute('SELECT at FROM round_events WHERE round_id=? AND kind=? ORDER BY seq LIMIT 1', (run, kind)).fetchone()
+    return row[0] if row else None
+
+
+def _elapsed(db, run, kind, now):
+    start = _first_at(db, run, kind)
+    return None if start is None else round(max(0, now - start) / 1000, 1)
+
+
+def _format_value(key, value):
+    if value is None:
+        return '—'
+    if key == 'rate':
+        return f'{value / 1e6:.2f} Mbps'
+    if key == 'loss':
+        return f'{value * 100:.2f} %'
+    return f'{value:.1f} ms'
+
+
+def verdict_events(db, run, value, demand_id, ue, targets):
+    """Emit the confirmed verdict change of one demand: compared with the last verdict emitted for it (idempotent)."""
+    intervals = value.get('recentIntervals') or []
+    rows = sorted((i for i in intervals if i['demandId'] == demand_id), key=lambda i: i['sequence'])
+    if not rows:
+        return
+    newest = max(i['sampledAt'] for i in intervals)
+    verdict, _, _, results, failed, _ = demand_verdict(rows, targets.get(demand_id, []), newest)
+    if verdict == 'undecided':
+        return
+    last = db.execute("SELECT params FROM round_events WHERE round_id=? AND demand_id=? AND kind IN "
+                      "('verdict.initial','verdict.changed') ORDER BY seq DESC LIMIT 1", (run, demand_id)).fetchone()
+    previous = json.loads(last[0])['to'] if last else None
+    if previous == verdict:
+        return
+    detail = [dict(key=r['key'], value=r['value']) for r in results if r['key'] in failed]
+    note = ''.join(f"({METRIC_NAMES.get(d['key'], d['key'])} {_format_value(d['key'], d['value'])})" for d in detail[:2])
+    text = (f'{ue} 判定:{VERDICT_NAMES[verdict]}{note}' if previous is None else
+            f'{ue} 判定 {VERDICT_NAMES[previous]} → {VERDICT_NAMES[verdict]}{note}')
+    add(db, run, 'verdict.initial' if previous is None else 'verdict.changed', text,
+        level='ok' if verdict == 'met' else 'warn', source='ue', ue=ue, demand=demand_id,
+        params=dict(**{'from': previous}, to=verdict, failedMetrics=failed, values=detail),
+        dedupe=f"verdict:{demand_id}:{rows[-1]['sequence']}")
+
+
+def _before_after(comparisons):
+    """The key metric of the effect: one that still misses its target after the action, else the first comparable one."""
+    found = []
+    for result in (comparisons or {}).values():
+        for m in result.get('metrics', []):
+            if m.get('before') is not None and m.get('after') is not None:
+                key = {'app_rtt_ms': 'rtt_p95', 'app_probe_loss_ratio': 'loss', 'app_received_bps': 'rate'}.get(m['metric'])
+                found.append((m.get('metAfter') is not False, dict(metric=key, before=m['before'], after=m['after'], ueId=result.get('ue'))))
+    return min(found, key=lambda f: f[0])[1] if found else None
+
+
+def _short_reason(reason, limit=60):
+    """The model's reason on one short line: demand ids (uuids) dropped, cut at the first sentence break or limit."""
+    text = re.sub(r'[（(]?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[）)]?', '', reason or '')
+    text = re.sub(r'\s+', ' ', text).strip()
+    text = re.split(r'[;；。]', text)[0]
+    return text if len(text) <= limit else text[:limit] + '…'
+
+
+def ai_events(db, run, value, ue_of):
+    """One event per AI decision phase that matters (applied / hold / measured / failed / cancelled), once each."""
+    for d in value.get('aiDecisions', [])[-3:]:
+        phase, number, key = d['phase'], d['cycle'] + 1, d['id']
+        action = d.get('action')
+        name = ACTION_NAMES.get(action, action)
+        choice = d.get('choice') or {}
+        ue = ue_of.get(choice.get('demandId'))
+        reason = (d.get('reason') or '').strip()
+        base = dict(cycle=d['cycle'], action=action, decisionId=key)
+        if phase in ('applied', 'completed', 'measured') and d.get('action') and d.get('applied') is not False:
+            target = f'(目標 {ue})' if ue else ''
+            add(db, run, 'ai.action', f'AI 第 {number} 輪:{name}{target}' + (f',原因:{_short_reason(reason)}' if reason else ''),
+                source='ai', ue=ue, demand=choice.get('demandId'), params=dict(base, ueId=ue, reason=reason[:300]),
+                dedupe=f'ai:{key}:action')
+        if phase == 'measured' or (phase == 'applied' and d.get('measurementState') == 'round_ended'):
+            outcome = d.get('outcome') if phase == 'measured' else 'not_measured'
+            change = _before_after(d.get('comparisons')) if phase == 'measured' else None
+            note = (f"({METRIC_NAMES.get(change['metric'], change['metric'])} {_format_value(change['metric'], change['before'])}"
+                    f" → {_format_value(change['metric'], change['after'])})") if change else ''
+            add(db, run, 'ai.outcome', f'AI 第 {number} 輪成效:{OUTCOME_NAMES.get(outcome, outcome)}{note}',
+                level='ok' if outcome == 'improved' else 'info', source='ai', params=dict(base, outcome=outcome, change=change),
+                dedupe=f'ai:{key}:outcome')
+        elif phase == 'failed':
+            add(db, run, 'ai.failed', f"AI 第 {number} 輪失敗:{(d.get('error') or '')[:120]}", level='error', source='ai',
+                params=dict(base, errorCode=d.get('errorCode'), failedPhase=d.get('failedPhase')), dedupe=f'ai:{key}:failed')
+        elif phase == 'cancelled':
+            add(db, run, 'ai.cancelled', f'AI 第 {number} 輪已取消', level='warn', source='ai', params=base,
+                dedupe=f'ai:{key}:cancelled')
+
+
+def demand_events(db, run, value, target, was, fields, targets, sample_added):
+    """Events of one demand's update: failure, connected, traffic started, first measurement, verdict change."""
+    ue, demand = target['ueId'], target['demandId']
+    stamp = int(time.time() * 1000)
+    if fields.get('state') == 'failed' and was['state'] != 'failed':
+        add(db, run, 'ue.failed', f"{ue} 連線失敗:{(fields.get('reason') or '')[:160]}", level='error', source='ue', ue=ue,
+            demand=demand, params=dict(reason=(fields.get('reason') or '')[:500], step=fields.get('step')),
+            dedupe=f"ue-failed:{demand}:{value['sequence']}")
+    if fields.get('pduEstablished') and not was['pduEstablished']:
+        gnb = target.get('actualGnbId')
+        add(db, run, 'ue.connected', f'{ue} 已連線' + (f',服務 gNB:{gnb}' if gnb else ''), level='ok', source='ue', ue=ue,
+            demand=demand, params=dict(gnbId=gnb), dedupe=f'ue-connected:{demand}')
+        demands = value['startupReceipt']['demands']
+        if all(d.get('pduEstablished') for d in demands):
+            seconds = _elapsed(db, run, 'scenario.submitted', stamp)
+            add(db, run, 'scenario.all_connected', f'全部 {len(demands)} 台 UE 已連線' +
+                (f'(耗時 {seconds:.0f} 秒)' if seconds is not None else ''), level='ok', source='scenario',
+                params=dict(ueCount=len(demands), elapsedSeconds=seconds), dedupe='all-connected')
+    if fields.get('state') == 'traffic-active' and was['state'] != 'traffic-active':
+        bps = target.get('offeredBps')
+        add(db, run, 'ue.traffic_started', f'{ue} 開始傳輸流量' + (f',速率 {bps / 1e6:.2f} Mbps' if bps else ''), source='ue',
+            ue=ue, demand=demand, params=dict(offeredBps=bps), dedupe=f'traffic-started:{demand}')
+    if sample_added:
+        add(db, run, 'measurement.first', f'收到第一筆量測({ue})', source='system', ue=ue, demand=demand,
+            params={}, dedupe='first-measurement')
+        verdict_events(db, run, value, demand, ue, targets)
+
+
+def round_events(db, run, value, stage, patch):
+    """Round-level transitions: failed / cleaning / completed / blocked cleanup."""
+    stamp = int(time.time() * 1000)
+    if stage == 'failed' and value.get('errors'):
+        add(db, run, 'scenario.failed', f"情境啟動失敗:{str(value['errors'][0])[:160]}", level='error', source='scenario',
+            params=dict(errors=[str(e)[:300] for e in value['errors'][:5]]), dedupe='stage-failed')
+    if stage == 'completed':
+        seconds = _elapsed(db, run, 'scenario.stop_requested', stamp)
+        add(db, run, 'scenario.cleanup_done', '清理完成,情境已停止' + (f'(耗時 {seconds:.0f} 秒)' if seconds is not None else ''),
+            level='ok', source='scenario', params=dict(elapsedSeconds=seconds), dedupe='cleanup-done')
+    if patch.get('cleanupStatus') == 'blocked':
+        errors = [str(e)[:300] for e in (patch.get('errors') or [])[:5]]
+        add(db, run, 'scenario.cleanup_blocked', '清理受阻' + (f":{errors[0][:120]}" if errors else ''), level='error',
+            source='scenario', params=dict(errors=errors), dedupe=f"cleanup-blocked:{value['sequence']}")

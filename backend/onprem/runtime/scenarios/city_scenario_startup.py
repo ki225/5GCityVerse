@@ -233,9 +233,15 @@ class CityScenarioExecution:
                         skipped += 1
                         LOG.warning('Receiver monitor %s/%s (%s) skipped sample, %d consecutive: %s',
                                     run, row['demandId'], row.get('ueId'), skipped, error)
+                        await self.journal(run, 'measurement.paused',
+                                           f"{row.get('ueId')} 量測暫停(連續略過 {skipped} 次)", level='warn',
+                                           ue=row.get('ueId'), demand=row['demandId'], params=dict(consecutive=skipped))
                         if skipped >= MAX_SKIPPED_SAMPLES:
                             LOG.warning('Receiver monitor %s/%s (%s): %d consecutive skipped samples, reporting measurementError',
                                         run, row['demandId'], row.get('ueId'), skipped)
+                            await self.journal(run, 'measurement.escalated',
+                                               f"{row.get('ueId')} 量測持續失敗,回報量測錯誤", level='error',
+                                               ue=row.get('ueId'), demand=row['demandId'], params=dict(consecutive=skipped))
                             await self._save_monitor_error(run, row, str(error))
                     except Exception as error:
                         LOG.warning('Receiver monitor %s/%s: %s', run, row['demandId'], error)
@@ -263,9 +269,19 @@ class CityScenarioExecution:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
+    async def journal(self, run, kind, text, **fields):
+        """Append a round event; a journal write never breaks the operation it describes."""
+        try:
+            await asyncio.to_thread(self.store.emit, run, kind, text, **fields)
+        except Exception as error:
+            LOG.warning('Round %s event %s not journaled: %s', run, kind, error)
+
     async def end(self, run, *, failed_startup=False):
         self.stopping.add(run)
         try:
+            if not failed_startup:
+                await self.journal(run, 'scenario.stop_requested', '已要求停止情境', source='scenario',
+                                   dedupe='stop-requested')
             await self.coordinator.stop_decisions(run)
             return await self._clean(run, failed_startup=failed_startup)
         finally:

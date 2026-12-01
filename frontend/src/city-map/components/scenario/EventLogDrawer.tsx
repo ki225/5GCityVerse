@@ -10,6 +10,7 @@ export function DrawerContent({children}:{children:ReactNode}){
   return host?createPortal(children,host):null
 }
 
+export type {Entry as EventEntry}
 export type EventSample={source:string;level?:'info'|'success'|'warning'|'error';message?:string;scope?:string|null;detail:unknown}
 type Entry=EventSample & {id:number;at:number;detail:string}
 export function useEventEntries(samples:EventSample[]){
@@ -31,8 +32,10 @@ export function useEventEntries(samples:EventSample[]){
   },[samples])
   return entries
 }
-export function EventLogDrawer({entries,children,setHost}:{entries:Entry[];children:ReactNode;setHost:(node:HTMLDivElement|null)=>void}){
-  const [open,setOpen]=useState(false),[raw,setRaw]=useState(false)
+export function EventLogDrawer({entries,children,setHost,open:openRequest,onOpenChange}:{entries:Entry[];children:ReactNode;setHost:(node:HTMLDivElement|null)=>void;open?:boolean;onOpenChange?:(open:boolean)=>void}){
+  const [openLocal,setOpenLocal]=useState(false),[raw,setRaw]=useState(false)
+  const open=openRequest??openLocal
+  const setOpen=(value:boolean)=>{setOpenLocal(value);onOpenChange?.(value)}
   const [following,setFollowing]=useState(true),[copied,setCopied]=useState(false)
   const viewport=useRef<HTMLDivElement>(null)
   useEffect(()=>{
@@ -40,7 +43,9 @@ export function EventLogDrawer({entries,children,setHost}:{entries:Entry[];child
   },[open,following,entries])
   const presence=usePresence(open ? true : null)
   const latest=entries[entries.length-1]
-  return <section className="experiment-stop-log event-drawer" data-testid="event-log-drawer">
+  const section=useRef<HTMLElement>(null)
+  useEffect(()=>{if(openRequest)section.current?.scrollIntoView?.({block:'nearest'})},[openRequest])
+  return <section ref={section} className="experiment-stop-log event-drawer" data-testid="event-log-drawer">
     <button type="button" className="experiment-log-toggle" aria-expanded={open} onClick={()=>setOpen(!open)}>
       <strong>{open?'▾':'▸'} {terms.events}</strong><span>{latest?.message??latest?.source??terms.noEvents}</span><small>{entries.length}</small>
     </button>

@@ -172,3 +172,9 @@
 .next-demand-action { width:100%; display:flex; align-items:center; justify-content:center; gap:8px; min-height:48px; border-radius:10px; background:var(--color-primary-700); color:#fff; font-size:15px; font-weight:700; box-shadow:0 2px 6px #172b2633; }
 .next-demand-action:disabled { background:#e2e8f0; color:#64748b; box-shadow:none; cursor:not-allowed; }
 @media(hover:hover) and (pointer:fine) { .next-demand-action:not(:disabled):hover { background:var(--color-primary-800); } }
+.result-events li[data-level="warn"] {color:var(--color-amber-800,#92400e)}
+.result-events li[data-level="error"] {color:var(--color-red-700,#b91c1c)}
+.result-events li[data-level="ok"] span {color:var(--color-slate-900,#0f172a)}
+.milestone-count {font-variant-numeric:tabular-nums}
+.milestone-all {margin:0 6px 8px;padding:2px 0;border:0;background:none;color:var(--color-primary-700,#1d4ed8);font-size:12px;cursor:pointer}
+.milestone-all:hover {text-decoration:underline}

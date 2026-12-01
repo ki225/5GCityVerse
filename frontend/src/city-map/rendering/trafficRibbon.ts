@@ -40,10 +40,12 @@ export function wiredRoute(sites: Point[]): Point[] {
 
 /**
  * The radio link through the air: exactly two end points and one control point, whatever roads lie between them.
- * The control point sits above the midpoint (screen y grows downwards), so the arc is raised like a signal over the rooftops.
+ * The control point sits above the midpoint (screen y grows downwards), so the arc is raised like a signal over the rooftops;
+ * a short link still gets a minimum lift, so it never lies on the ground. (The curve peaks at half the control offset.)
  * Works on any coordinate space; pass projected screen points to draw it.
  */
-export function airArc(from: Point, to: Point, lift = .22): { from: Point; control: Point; to: Point } {
+export const AIR_LIFT = .33, AIR_MIN_LIFT = 38
+export function airArc(from: Point, to: Point, lift = AIR_LIFT, minLift = AIR_MIN_LIFT): { from: Point; control: Point; to: Point } {
   const span = Math.hypot(to.x - from.x, to.y - from.y)
-  return { from, control: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 - Math.max(14, span * lift) }, to }
+  return { from, control: { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 - Math.max(minLift, span * lift) }, to }
 }

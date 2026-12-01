@@ -30,6 +30,7 @@
   "connectionProgress": "/api/scenarios/connection-progress",
   "observationView": "/api/scenarios/observation-view",
   "events": "/api/scenarios/events",
+  "roundEvents": "/api/scenarios/round-events",
   "actionEvidence": "/api/scenarios/action-evidence",
   "actionLogs": "/api/scenarios/action-logs",
   "end": "/api/scenarios/end",

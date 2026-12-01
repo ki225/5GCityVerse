@@ -6,6 +6,7 @@ from uuid import uuid4
 
 from backend.onprem.domain.scenarios.demand import idle_snapshot
 from backend.onprem.domain.scenarios.lifecycle import round_released
+from backend.onprem.storage.scenario import round_events
 
 
 def now():
@@ -147,7 +148,27 @@ class DirectRounds:
             db.execute('INSERT INTO rounds(round_id,network_json,snapshot) VALUES(?,?,?)',
                        (run, self.network_json(value), json.dumps(value)))
             db.execute("UPDATE scenario_submissions SET state='active' WHERE queue_id=?", (queue,))
+            count = len(definition['participants'])
+            round_events.add(db, run, 'scenario.submitted', f'情境已送出,共 {count} 台 UE', source='scenario',
+                             params=dict(ueCount=count), dedupe='submitted')
             return value
+
+    def emit(self, run, kind, text, **fields):
+        """Append one event outside a state update (stop requested, paused measurement, kubectl failure)."""
+        with self.database.connection() as db:
+            return round_events.add(db, run, kind, text, **fields)
+
+    def events(self, run=None, after=0, limit=1000):
+        with self.database.readonly_connection() as db:
+            if run is None:
+                row = db.execute('SELECT round_id FROM rounds ORDER BY ordinal DESC LIMIT 1').fetchone()
+                run = row[0] if row else None
+            return round_events.read(db, run, after, limit) if run else dict(
+                schemaVersion='cityverse.round-events/v1', roundId=None, events=[], nextSeq=after, hasMore=False)
+
+    def _targets(self, db, value):
+        row = db.execute('SELECT body FROM scenario_submissions WHERE queue_id=?', (value.get('queueId'),)).fetchone()
+        return json.loads(row[0]).get('qualityTargets', {}) if row else {}
 
     def update(self, run, *, demand=None, stage=None, deferred_failures=None, **patch):
         with self.database.connection() as db:
@@ -160,6 +181,7 @@ class DirectRounds:
             stamp = now()
             receipt = value['startupReceipt']
             updates = {demand: patch} if demand is not None else (deferred_failures or {})
+            targets = None
             for demand_id, fields in updates.items():
                 target = next(d for d in receipt['demands'] if d['demandId'] == demand_id)
                 sequence = value['sequence'] + 1
@@ -183,6 +205,7 @@ class DirectRounds:
                             'demandId': demand_id, 'observedAt': stamp, **sample['applicationProbe']})))
                     if len(history) > 200:
                         value['intervalsDiscardedThrough'] = history.pop(0)['sequence']
+                was = dict(state=target.get('state'), pduEstablished=target.get('pduEstablished'))
                 target.update(fields, observedAt=stamp)
                 if fields.get('pduEstablished') and target.get('podUid') and target.get('pduSessionId'):
                     db.execute('INSERT INTO city_session_bindings VALUES(?,?,?,?) ON CONFLICT(ue_id) '
@@ -192,9 +215,12 @@ class DirectRounds:
                 elif fields.get('pduEstablished') is False:
                     db.execute('DELETE FROM city_session_bindings WHERE ue_id=?', (target['ueId'],))
                 value['sequence'] = sequence
-                if sample and sample.get('sequence') == sequence:
+                added = bool(sample and sample.get('sequence') == sequence)
+                if added:
                     from backend.onprem.domain.scenarios.decision_results import measure
                     measure(value, sample, stamp)
+                    targets = targets if targets is not None else self._targets(db, value)
+                round_events.demand_events(db, run, value, target, was, fields, targets or {}, added)
             if demand is None:
                 value['sequence'] += 1
                 event = patch.pop('decisionEvent', None)
@@ -212,6 +238,9 @@ class DirectRounds:
                     if decision.get('measurementState') == 'awaiting_interval':
                         value['sequence'] += 1
                         record_event(value, (decision['id'], 'applied', dict(measurementState='round_ended')), stamp)
+            if demand is None:
+                round_events.round_events(db, run, value, stage, patch)
+            round_events.ai_events(db, run, value, {d['demandId']: d['ueId'] for d in receipt['demands']})
             if stage:
                 value.update(stage=stage, status='ended' if stage == 'completed' else stage)
                 receipt['status'] = {'running': 'complete' if all(d['state'] == 'traffic-active' for d in receipt['demands'])

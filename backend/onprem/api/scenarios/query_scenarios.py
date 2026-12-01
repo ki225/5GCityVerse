@@ -50,6 +50,17 @@ class ScenarioQueries:
             return observation_view(value, context, after, limit, scenario, archived, targets)
         raise ApplicationError(404, 'ROUND_NOT_FOUND', 'Scenario round was not found')
 
+    async def round_events(self, round_id, *, after=0, limit=1000):
+        try:
+            after, limit = int(after), int(limit)
+            if after < 0 or not 1 <= limit <= 5000:
+                raise ValueError
+        except (TypeError, ValueError) as exc:
+            raise ApplicationError(400, 'INVALID_OBSERVABILITY_QUERY', 'afterSeq and limit must be non-negative integers') from exc
+        if round_id is not None and re.fullmatch(r'[A-Za-z0-9_.:-]{1,256}', round_id) is None:
+            raise ApplicationError(400, 'INVALID_OBSERVABILITY_QUERY', 'Invalid round id')
+        return await asyncio.to_thread(self.control.store.events, round_id, after, limit)
+
     @staticmethod
     def _action_query(cycle=None, action_id=None, call_id=None):
         from backend.onprem.api.network.query_observations import page_arguments
