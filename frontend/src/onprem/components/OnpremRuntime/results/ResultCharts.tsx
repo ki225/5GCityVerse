@@ -2,7 +2,7 @@ import { useMemo } from 'react'
 import { colors } from '../../../../theme/colors'
 import { verdictMeta } from '../../../../theme/status'
 import { actionLabels } from '../../../../i18n/terms'
-import type { AgentEvent, QosSample, RoundDecision, RoundVerdict } from '../../../services/evidence/roundObservability'
+import { failedMetricLabels, type AgentEvent, type QosSample, type RoundDecision, type RoundVerdict } from '../../../services/evidence/roundObservability'
 import { achievementFromVerdict, achievementParts, aiMarks, perUeSeries, qualityTarget, roundComparison, type AiMark, type QualityTarget, type UeSample, type UeSeries } from '../../../services/evidence/twinData'
 
 export interface ChartDemand { demandId: string; ueId: string; level: string; sendBps?: number | null }
@@ -77,14 +77,17 @@ function BarPairs({ title, testId, rounds, value, label, unit, whole }: {
 }
 
 /** Counts come from the backend verdict only; an undecided UE is never turned into met or not met. */
-export function AchievementSummary({ verdict }: { verdict: RoundVerdict | null | undefined }) {
+export function AchievementSummary({ verdict, ueName }: { verdict: RoundVerdict | null | undefined; ueName?: (ueId: string) => string }) {
+  const failing = (verdict?.perUe ?? []).filter(p => p.verdict === 'not_met' && p.failedMetrics?.length)
   const summary = achievementFromVerdict(verdict), parts = achievementParts(summary)
   return <article className="result-chart result-achievement" data-testid="result-achievement" data-met={summary.met} data-not-met={summary.notMet} data-undecided={summary.unjudged}>
     <h4>達標摘要<small>後端判定</small></h4>
     {summary.total === 0 ? <p className="result-chart-empty">尚無判定</p> : <>
       <p className="result-achievement-line">{parts.map((p, i) => <span key={p.key}>{i > 0 && ' · '}<b style={{ color: verdictMeta[p.key].color }}>{p.n}</b> {p.label}</span>)}</p>
       <div className="result-achievement-bar" role="img" aria-label={parts.map(p => `${p.label} ${p.n}`).join(' / ') + ` / 共 ${summary.total}`}>
-        {parts.map(p => <span key={p.key} style={{ flex: p.n, background: verdictMeta[p.key].color }}>{p.n}</span>)}</div></>}
+        {parts.map(p => <span key={p.key} style={{ flex: p.n, background: verdictMeta[p.key].color }}>{p.n}</span>)}</div>
+      {failing.length > 0 && <ul className="result-achievement-failed" data-testid="result-achievement-failed">
+        {failing.map(p => <li key={p.demandId}>{ueName?.(p.ueId) ?? p.ueId}：{p.failedMetrics!.map(k => failedMetricLabels[k] ?? k).join('、')}</li>)}</ul>}</>}
   </article>
 }
 
@@ -108,7 +111,7 @@ export function ResultCharts({ samples, decisions, events, demands, ueName, verd
   const common = { marks: model.marks, start: model.start, end: model.end, colorOf, labelOf }
   const mean = (side: { rate: number | null }) => side.rate
   return <section className="result-charts" data-testid="result-charts" aria-label="情境結果圖表">
-    <AchievementSummary verdict={verdict}/>
+    <AchievementSummary verdict={verdict} ueName={ueName}/>
     <LineChart {...common} testId="chart-rate" title="每 UE 接收速率" unit="Mbps" series={lines(p => p.rateMbps)}/>
     <BarPairs whole testId="chart-before-after" title="AI 調整前後：達標 UE 數（估算）" unit="個，依接收端平均值推估" rounds={model.rounds}
       value={s => s.judged ? s.met : null} label={s => `${s.met}/${s.judged}`}/>

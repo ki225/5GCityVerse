@@ -55,8 +55,13 @@ export type VerdictState = 'met' | 'not_met' | 'undecided'
 /** The backend's own judgement (echo-probe p95 and loss ratio, receiver rate): the only source of any met / not-met count. */
 export type RoundVerdict = {
   schemaVersion: 'cityverse.round-verdict/v1'; overall: VerdictState; counts: Record<VerdictState, number>
-  perUe: Array<{ demandId: string; ueId: string; verdict: VerdictState; reason: string | null; observedAt: string | null }>
+  perUe: Array<{ demandId: string; ueId: string; verdict: VerdictState; reason: string | null; observedAt: string | null
+    failedMetrics?: Array<'rate' | 'rtt_p95' | 'loss'>
+    /** value is the aggregate over the last sampleCount samples (RTT p95 median, loss total lost / total sent, rate median). */
+    metrics?: Array<{ metric: string; key?: string | null; target: number; value: number | null; met: boolean | null
+      sampleCount?: number; windowFrom?: string | null; windowTo?: string | null }> }>
 }
+export const failedMetricLabels = { rtt_p95: 'RTT 超標', loss: '遺失率超標', rate: '速率不足' } as const
 export type RoundObservability = {
   orchestration?:DiscussionView
   verdict?: RoundVerdict
