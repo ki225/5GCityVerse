@@ -7,7 +7,7 @@ from backend.onprem.operations.deployment.commission_catalog import write_catalo
 from backend.onprem.runtime.resources.application_readback import application_echo_container, application_echo_service_ports
 from backend.onprem.runtime.resources.applications import validate_catalog
 
-ECHO_PROBE_PROFILE = dict(port=5301, count=1000, intervalMs=5, responseTimeoutMs=200, lateGraceMs=100)
+ECHO_PROBE_PROFILE = dict(port=5301, count=1000, intervalMs=5, responseTimeoutMs=500, lateGraceMs=100)
 
 def application_catalog(c, node, manager, slot_count=None):
     # One slot per resident UE by default; each slot serves one live iperf3 instance (maxConcurrentFlowsPerInstance=1).

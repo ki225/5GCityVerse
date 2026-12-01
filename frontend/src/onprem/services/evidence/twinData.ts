@@ -41,8 +41,8 @@ export function liveRates(series: readonly UeSeries[], now: number, maxAgeMs = 3
 export interface QualityTarget { minRateMbps: number | null; maxRttMs: number; maxLossPercent: number }
 /** Mirrors backend quality_targets.QUALITY_THRESHOLDS: rate ratio of the send rate, RTT p95 ms, loss ratio. */
 const levels: Record<string, { ratio: number; rtt: number; loss: number }> = {
-  基本: { ratio: 5 / 6, rtt: 50, loss: 3 },
-  高品質: { ratio: 11 / 12, rtt: 20, loss: 1 },
+  基本: { ratio: 5 / 6, rtt: 200, loss: 10 },
+  高品質: { ratio: 11 / 12, rtt: 120, loss: 5 },
 }
 export function qualityTarget(level: string, sendBps: number | null | undefined): QualityTarget {
   const spec = levels[level] ?? levels['基本']

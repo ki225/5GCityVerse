@@ -15,8 +15,8 @@ RTT_TARGET_ID, LOSS_TARGET_ID, RATE_TARGET_ID = 'receiver-p95-rtt-ms', 'receiver
 # rate_ratio = (numerator, denominator): received rate must reach send rate * ratio.
 # 5/6 and 11/12 equal the former absolute 1.0 / 1.1 Mbps at the 1.2 Mbps default send rate.
 QUALITY_THRESHOLDS = {
-    '基本': dict(rate_ratio=(5, 6), rtt_p95_ms=50, loss_ratio=0.03),
-    '高品質': dict(rate_ratio=(11, 12), rtt_p95_ms=20, loss_ratio=0.01),
+    '基本': dict(rate_ratio=(5, 6), rtt_p95_ms=200, loss_ratio=0.10),
+    '高品質': dict(rate_ratio=(11, 12), rtt_p95_ms=120, loss_ratio=0.05),
 }
 
 

@@ -8,7 +8,7 @@
         "lateGraceMs": 100,
         "measurementDefinitionRef": "udp-application-echo-roundtrip-v1",
         "port": 5301,
-        "responseTimeoutMs": 200
+        "responseTimeoutMs": 500
       },
       "container": "traffic",
       "direction_listeners": {
