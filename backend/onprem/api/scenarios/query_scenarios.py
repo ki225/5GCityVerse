@@ -42,7 +42,12 @@ class ScenarioQueries:
                            scenario_for(d['serviceId'], context.city_bootstrap.bindings.get(d['ueId'])) == scenario]
                 archived = await asyncio.to_thread(self.control.store.archived_intervals, value['roundId'],
                                                    after, value['sequence'], limit + 1, demands)
-            return observation_view(value, context, after, limit, scenario, archived)
+            try:
+                body, _ = await asyncio.to_thread(self.control.store.decision_inputs, value['roundId'])
+                targets = body.get('qualityTargets', {})
+            except KeyError:
+                targets = {}
+            return observation_view(value, context, after, limit, scenario, archived, targets)
         raise ApplicationError(404, 'ROUND_NOT_FOUND', 'Scenario round was not found')
 
     @staticmethod

@@ -70,7 +70,7 @@ def page(rows, key, after, limit):
             'hasMore': len(pending) > limit, 'gap': False}
 
 
-def observation_view(value, context, after, limit, scenario, archived=None):
+def observation_view(value, context, after, limit, scenario, archived=None, quality_targets=None):
     scope = {k: value[k] for k in ('roundId', 'generation')}
     def sample(row):
         binding = context.city_bootstrap.bindings.get(row['ueId'])
@@ -94,6 +94,7 @@ def observation_view(value, context, after, limit, scenario, archived=None):
         s for s in samples if scenario is None or s['scenario'] == scenario]
     measurements = page(selected, 'samples', after, limit)
     from backend.onprem.domain.scenarios.decision_results import discussion
+    from backend.onprem.domain.scenarios.round_verdict import round_verdict
     decisions, changes = [], []
     for d in value.get('aiDecisions', []):
         refs = {k:d.get(k, [])[:6] for k in ('beforeSampleIds','afterSampleIds')}
@@ -111,7 +112,7 @@ def observation_view(value, context, after, limit, scenario, archived=None):
     catalog = runner.catalog if runner else {}
     view = discussion(value)
     observation = dict(schemaVersion='cityverse.round-observability/v1', **scope, observedAt=value['observedAt'],
-                       latestQos=list(latest.values()), decisions=decisions, changes=changes, actions=[], agent=None,
+                       verdict=round_verdict(value, quality_targets or {}), latestQos=list(latest.values()), decisions=decisions, changes=changes, actions=[], agent=None,
                        orchestration=view,
                        capabilities=dict(podScaling='scale_nf' in catalog, qerPolicy='update_qos' in catalog),
                        nodeStates=project_topology({'items': context.kube_cache.list('Pod') if context.kube_cache else []}, observed_at=time.time()))

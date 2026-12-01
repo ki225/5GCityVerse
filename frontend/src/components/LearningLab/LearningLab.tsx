@@ -148,8 +148,10 @@ function LearningWorkspace(){
   const sameDraft=state.draft?.scenarioRunId===native?.scenarioRunId
   const discussion=native?.orchestration??(sameDraft?state.admission?.orchestration:undefined)??scoped.snapshot?.orchestration??intent?.latest_operation?.orchestration
   const summary=summarizeReceivers(native?.nativeExecution.demands)
-  const met=discussion?.observedFulfilment==='met'||(!native && intent && intentEvidence(intent,adapter.now/1000).satisfied)
-  const failed=discussion?.observedFulfilment==='not_met'
+  // One verdict source for a native round: the backend verdict of the observation view, the same one the achievement summary counts.
+  const verdict=scoped.observation?.data?.verdict
+  const met=native?verdict?.overall==='met':(discussion?.observedFulfilment==='met'||(intent && intentEvidence(intent,adapter.now/1000).satisfied))
+  const failed=native?verdict?.overall==='not_met':discussion?.observedFulfilment==='not_met'
   const stopNative=Boolean(sub && !['completed','cancelled'].includes(sub.status))
   const stopBusy=stopNative?state.nativeStopRequested:flow.stopping
   const retryRelease=stopNative?Boolean(native?.nativeExecution.resumeEndCommandKey || state.nativeStopRequested && state.uncertain || state.stopFailed):flow.cleanupRetryable
@@ -219,7 +221,7 @@ function LearningWorkspace(){
               <dl><div><dt>{terms.measured}</dt><dd>{native?summary.measured+' / '+summary.total:'—'}</dd></div>
                 <div><dt>{terms.rate}</dt><dd><PulseValue value={summary.measured?summary.mbps:undefined}>{summary.measured?summary.mbps.toFixed(2):'—'} <small>Mbps</small></PulseValue></dd></div></dl></section>
             <ResultCharts samples={scoped.observation?.samples??[]} decisions={scoped.observation?.data?.decisions??[]} events={scoped.observation?.events??[]}
-              demands={chartDemands} ueName={ueName}/>
+              demands={chartDemands} ueName={ueName} verdict={verdict}/>
             <button type="button" className="next-demand-action" data-testid="next-demand" disabled={state.pending||state.uncertain||!editable}
               title={editable?undefined:terms.nextDemandWait} onClick={()=>{
                 if(state.draft?.status==='frozen')void model.draftFromRound(state.draft.scenarioRunId)

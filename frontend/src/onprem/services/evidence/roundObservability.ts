@@ -51,8 +51,15 @@ export type QerEvidenceSummary = {
   profileId: string | null; uplinkKbps: { min: number; max: number } | null; downlinkKbps: { min: number; max: number } | null
   ueCount: number | null; source: 'native-qer-before' | 'installed-policy-receipt'; state: 'observed' | 'installed'
 }
+export type VerdictState = 'met' | 'not_met' | 'undecided'
+/** The backend's own judgement (echo-probe p95 and loss ratio, receiver rate): the only source of any met / not-met count. */
+export type RoundVerdict = {
+  schemaVersion: 'cityverse.round-verdict/v1'; overall: VerdictState; counts: Record<VerdictState, number>
+  perUe: Array<{ demandId: string; ueId: string; verdict: VerdictState; reason: string | null; observedAt: string | null }>
+}
 export type RoundObservability = {
   orchestration?:DiscussionView
+  verdict?: RoundVerdict
   schemaVersion: 'cityverse.round-observability/v1'; roundId: string; generation: number; observedAt: string | null
   agent: { role?: string | null; phase?: string | null; tool?: string | null; status?: string | null; cycle?: number | null
     callId?: string | null; startedAt?: string | number | null; updatedAt?: string | number | null; targetRefs?: TargetRef[] } | null
@@ -123,6 +130,8 @@ export function parseObservation(value: unknown, roundId: string, generation: nu
     || (v.agent !== null && (!v.agent || (v.agent.phase != null && typeof v.agent.phase !== 'string') || (v.agent.status != null && typeof v.agent.status !== 'string')))
     || (v.agent?.targetRefs !== undefined && !validTargetRefs(v.agent.targetRefs))
     || (v.nodeStates !== undefined && (!Array.isArray(v.nodeStates) || v.nodeStates.length > 256))
+    || (v.verdict !== undefined && (!v.verdict || v.verdict.schemaVersion !== 'cityverse.round-verdict/v1' || !Array.isArray(v.verdict.perUe)
+      || !['met', 'not_met', 'undecided'].includes(v.verdict.overall)))
     || v.decisions.some((d) => !d || typeof d.id !== 'string' || (d.reason !== null && typeof d.reason !== 'string') || !integer(d.cycle) || (d.action !== null && typeof d.action !== 'string')
       || !validSampleRefs(d.beforeSampleIds) || !validSampleRefs(d.afterSampleIds))
     || v.changes.some((c) => !c || typeof c.id !== 'string' || typeof c.kind !== 'string'

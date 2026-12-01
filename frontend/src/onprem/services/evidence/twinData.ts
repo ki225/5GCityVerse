@@ -1,4 +1,4 @@
-import type { AgentEvent, QosSample, RoundDecision } from './roundObservability'
+import type { AgentEvent, QosSample, RoundDecision, RoundVerdict } from './roundObservability'
 
 /**
  * Pure read models behind the result charts and the map's digital twin.
@@ -54,14 +54,23 @@ export function average(points: readonly UePoint[]): Averaged {
   const mean = (values: Array<number | null>) => { const v = values.filter((n): n is number => n !== null); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null }
   return { rate: mean(points.map(p => p.rateMbps)), rtt: mean(points.map(p => p.rttMs)), loss: mean(points.map(p => p.lossPercent)), count: points.length }
 }
-/** A UE meets its target when every metric that was measured is inside the target; no rate means not judged. */
+/** ESTIMATE. A UE meets its target when every metric that was measured is inside the target; no rate means not judged. */
 export function meetsTarget(value: Averaged, target: QualityTarget | undefined): boolean | null {
   if (!target || value.rate === null || target.minRateMbps === null) return null
   return value.rate >= target.minRateMbps && (value.rtt === null || value.rtt <= target.maxRttMs) && (value.loss === null || value.loss <= target.maxLossPercent)
 }
 
 export interface Achievement { met: number; notMet: number; unjudged: number; total: number }
-/** Achievement from each demand's last `windowMs` of samples. */
+/** The backend verdict as summary counts. Nothing is estimated: a missing verdict is an empty summary, an undecided demand stays undecided. */
+export function achievementFromVerdict(verdict: RoundVerdict | null | undefined): Achievement {
+  const c = verdict?.counts
+  return { met: c?.met ?? 0, notMet: c?.not_met ?? 0, unjudged: c?.undecided ?? 0, total: verdict?.perUe.length ?? 0 }
+}
+/** Summary line parts, only the non-zero ones: "n 達標 · m 未達標 · k 未判定". */
+export function achievementParts(a: Achievement): Array<{ key: 'met' | 'notMet' | 'undecided'; n: number; label: string }> {
+  return ([{ key: 'met', n: a.met, label: '達標' }, { key: 'notMet', n: a.notMet, label: '未達標' }, { key: 'undecided', n: a.unjudged, label: '未判定' }] as const).filter(p => p.n > 0)
+}
+/** ESTIMATE from the receiver samples (mean RTT, receiver loss). Only for chart annotations, never for a verdict count. */
 export function achievement(series: readonly UeSeries[], targets: ReadonlyMap<string, QualityTarget>, windowMs = 15000): Achievement {
   const result: Achievement = { met: 0, notMet: 0, unjudged: 0, total: series.length }
   for (const s of series) {
