@@ -12,7 +12,6 @@ import { intentEvidence, rows } from '../../IntentWorkspace/intentPresentation';
 import { verifiedOperationWindow } from '../../../services/evidence/operationPresentation';
 import type { ServiceIntentView } from '../../../../services/intent/intents';
 import { PublicActionSummary } from '../../IntentWorkspace/PublicActionSummary';
-export { measurementSegments, observationTime } from './QosTimeline';
 const card = 'rounded-xl border border-slate-200 bg-white p-3';
 const value = (n: number | null | undefined, unit = '') => n == null ? '—' : `${n.toFixed(1)}${unit}`;
 export function EvidenceDisclosure({ title, children, onOpen }: {

@@ -1,7 +1,6 @@
 import { useCityDemand } from '../context/CityDemandContext'
 import { residentStatus, statusMeta } from '../../theme/status'
-import { AccessFlow } from './AccessFlow'
-import type { ConnectionProgress } from '../../onprem/services/progress/ueConnectionProgress'
+import { TwinBadges, TwinFlow, type Badge, type FlowSpec } from './TwinLayer'
 import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
 import type { CityMap, Point } from '../domain/model'
 import type { CityMapRenderer } from '../rendering/renderer'
@@ -11,7 +10,8 @@ import { observationFresh, healthStatus, segmentState, siteState } from '../serv
 import { ribbonWaypoints, roundedRibbon } from '../rendering/trafficRibbon'
 
 /** A small projection layer; camera updates move overlays, never recreate city objects. */
-export function CityObservationOverlay({ map, renderer, labels, progress, round, directions, onChoose }: { onChoose?:()=>void; map: CityMap; renderer: CityMapRenderer | null; labels:boolean; progress:ConnectionProgress|null; round:string|null; directions?:ReadonlyMap<string,string> }) {
+export interface TwinView { flows: FlowSpec[]; badges: Badge[]; banner: string | null }
+export function CityObservationOverlay({ map, renderer, labels, round, twin, onChoose }: { onChoose?:()=>void; map: CityMap; renderer: CityMapRenderer | null; labels:boolean; round:string|null; twin?: TwinView }) {
   const monitor = useCityMonitor()
   const city = useCityDemand()!
   const revision = useSyncExternalStore(map.subscribe,map.getRevision,map.getRevision)
@@ -63,10 +63,12 @@ export function CityObservationOverlay({ map, renderer, labels, progress, round,
     return renderer.subscribeFrame(update)
   }, [map, renderer, paths, revision, labels, round, monitor?.showHealth])
   if (!monitor) return null
-  const residents = new Map(city.population?.residents.map(row=>[row.deviceId,row]))
+  const residents = new Map(city.population?.residents.flatMap(row=>[[row.deviceId,row],[row.citizenId,row]] as const))
   const choose = (id: string) => { onChoose?.(); monitor.setSelectedId(id); monitor.setPathId(null) }
   return <div ref={root} className="city-observation-overlay" aria-label="城市網路觀測">
-    {monitor.showPaths && <AccessFlow directions={directions} renderer={renderer} progress={round ? progress : null}/>}
+    {monitor.showPaths && <TwinFlow renderer={renderer} map={map} flows={twin?.flows ?? []}/>}
+    <TwinBadges renderer={renderer} badges={twin?.badges ?? []}/>
+    {twin?.banner && <div className="twin-banner" role="status" data-testid="twin-ai-banner"><i/>{twin.banner}</div>}
     <svg className="city-route-layer" aria-label="所選服務路徑">
       {paths.flatMap((p, n) => p.segments.map((s, i) => observationFresh(s, monitor.now) && <g key={`${p.id}-${i}`} data-route-index={`${n}-${i}`}
         className="city-ribbon-group" data-state={segmentState(s, monitor.now, Boolean(monitor.error))}

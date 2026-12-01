@@ -21,11 +21,15 @@ import {DemandMapLayer} from './components/demand/DemandMapLayer'
 import {placementBlock,isPlacing} from './domain/placement'
 import {residentForDemand} from '../onprem/services/city/cityPopulation'
 import {observationMatchesCity,observationFresh} from './services/observability'
+import {formatRate,gnbCounts,routeAfterGnb,type AiActivity} from '../onprem/services/evidence/twinData'
+import type {TwinView} from './components/CityObservationOverlay'
 import './styles/city-map.css'
 import './styles/city-network-map.css'
 import './styles/city-demand.css'
 
-export function CityNetworkMap({progress=null,round=null,introStart,directions,planning,selection,onSelectDemand,state,model}:{
+export interface TwinInput {rates:ReadonlyMap<string,number>;demandIds:ReadonlyMap<string,string[]>;ai:AiActivity;banner:string|null}
+export function CityNetworkMap({progress=null,round=null,introStart,directions,planning,selection,onSelectDemand,state,model,twin}:{
+  twin?:TwinInput;
   planning:boolean;selection:DemandSelection;onSelectDemand:(s:DemandSelection)=>void;state:WorkspaceState;model:CityDemandWorkspaceModel
   progress?:ConnectionProgress|null;round?:string|null;introStart?:number;directions?:ReadonlyMap<string,string>}) {
   const city = useCityDemand()!, monitor = useCityMonitor()!
@@ -41,6 +45,14 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
   const placing=isPlacing(planning,selection,disabledReason)
   const [preview,setPreview]=useState<Point|null>(null)
   const rows=state.demands.map(row=>({row,position:row.position??residentForDemand(population,row.ueId)?.position??undefined}))
+  const shownDevices=useMemo(()=>{
+    if(planning)return new Set<string>()
+    // A progress row is keyed by the demand's UE id (citizen id); the map node by the resident's device id.
+    const ids=new Set<string>()
+    for(const row of progress?.ues??[]){const resident=residentForDemand(population,row.deviceId);if(resident)ids.add(resident.deviceId)}
+    for(const row of state.demands){const resident=residentForDemand(population,row.ueId);if(resident)ids.add(resident.deviceId)}
+    return ids
+  },[planning,progress,state.demands,population])
   const edited=selection?.kind==='edit' ? rows.find(r=>r.row.demandId===selection.id) : undefined
   const target=edited ? {...edited,editing:true} : selection?.kind==='new' ? {row:selection.row,position:selection.row.position,editing:false} : null
   useEffect(()=>{
@@ -60,24 +72,44 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
   },[disabledReason,selection,onSelectDemand])
   const deployed=new Set(!monitor.error && observationMatchesCity(monitor.snapshot,catalog,monitor.now)
     ? monitor.snapshot?.infra.filter(site=>observationFresh(site,monitor.now) && (site.readyReplicas??0)>0 && !['inactive','reserved'].includes(site.health)).map(s=>s.id) : [])
+  const twinView=useMemo<TwinView|undefined>(()=>{
+    if(planning||!twin||!round||!progress||['failed','blocked','stopped'].includes(progress.status))return undefined
+    const flows=[],badges:TwinView['badges']=[]
+    const aiText='AI 調整中'
+    for(const row of progress.ues){
+      const resident=residentForDemand(population,row.deviceId)
+      if(!resident)continue
+      const id='resident/'+resident.deviceId,citizen=resident.citizenId,gnb=row.actualGnbId??undefined
+      if(!map?.get(id))continue
+      const mbps=twin.rates.get(citizen),ai=twin.ai.ueIds.has(citizen)
+      if(gnb&&(row.trafficStarted||row.receiverVerified))
+        flows.push({id,ue:id,gnb,after:routeAfterGnb(monitor.snapshot?.paths,gnb,twin.demandIds.get(citizen)),mbps:mbps??0,dir:directions?.get(id)})
+      if(mbps!==undefined||ai)badges.push({id,kind:'ue' as const,text:mbps!==undefined?formatRate(mbps)+' Mbps':'—',ai,aiText})
+    }
+    const counts=gnbCounts(progress.ues)
+    for(const [gnb,count] of counts)badges.push({id:gnb,kind:'gnb',text:count+' UE',ai:twin.ai.gnbIds.has(gnb),aiText})
+    for(const node of twin.ai.gnbIds)if(!counts.has(node)&&map?.get(node))badges.push({id:node,kind:'site',text:'',ai:true,aiText})
+    return {flows,badges,banner:twin.banner}
+  },[planning,twin,round,progress,population,map,monitor.snapshot?.paths,directions])
   const closeEditor=()=>{onSelectDemand(null);mapRegion.current?.focus({preventScroll:true})}
   useEffect(()=>{
     if(!map||!catalog)return
     map.batch(()=>{
       const old=new Set(map.ordered('ue').map(node=>node.id))
       const links=new Map(map.links.filter(link=>map.get(link.from)?.layer==='ue').map(link=>[link.from,link]))
-      const connections=new Map(progress?.ues.map(row=>[row.deviceId,row]))
+      const connections=new Map(progress?.ues.map(row=>[residentForDemand(population,row.deviceId)?.deviceId??row.deviceId,row]))
       for(const ue of population?.residents??[]){
-        if(claimed.has(ue.deviceId)||!ue.position||!pointWithinBounds(ue.position,catalog.coordinates.bounds))continue
+        // Only the draft's or the round's UEs are drawn: while editing the draft layer draws them, afterwards the round's UEs.
+        if(claimed.has(ue.deviceId)||!shownDevices.has(ue.deviceId)||!ue.position||!pointWithinBounds(ue.position,catalog.coordinates.bounds))continue
         const id='resident/'+ue.deviceId
         const color=statusMeta[city.populationError?'unknown':residentStatus[ue.status]].color
         old.delete(id)
         let node=map.get(id)
         if(!node || node.color!==color){
           if(node){map.remove(id);links.delete(id)}
-          node=map.add(new CityObject('resident','ue',{id,label:ue.deviceId,...ue.position,color}))
+          node=map.add(new CityObject('resident','ue',{id,label:ue.citizenId,...ue.position,color}))
         }else node.setPosition(ue.position.x,ue.position.y)
-        const row=ue.scenarioId===progress?.roundId ? connections.get(ue.deviceId) : undefined
+        const row=connections.get(ue.deviceId)
         const dest=city.populationError ? null : row?.actualGnbId??row?.expectedGnbId, expected=!row?.actualGnbId
         const link=links.get(id)
         if(link && (link.to!==dest||link.expected!==expected))map.removeLink(link.id)
@@ -86,7 +118,7 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
       }
       for(const id of old)map.remove(id)
     })
-  },[map,catalog,population,progress,city.populationError,claimed])
+  },[map,catalog,population,progress,city.populationError,claimed,shownDevices])
   useEffect(()=>renderer?.registerPainter('resident',(node,{ctx,projection})=>{
     const p=projection.project(node.position)
     ctx.beginPath(); ctx.arc(p.x,p.y,5,0,Math.PI*2); ctx.fillStyle=monitor.showHealth ? node.color : colors.slate[500]; ctx.fill()
@@ -97,7 +129,6 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
   if(!map||!catalog)return <section className="city-lab city-network-map"><header className="city-board-header"><h2>{terms.mapTitle}</h2></header></section>
   const inspectorOpen=Boolean(selected)
   const close=()=>{monitor.setSelectedId(null);renderer?.select(null);mapRegion.current?.focus({preventScroll:true})}
-  const unlocated=population?.residents.filter(ue=>!ue.position||!pointWithinBounds(ue.position,catalog.coordinates.bounds)).length
   return <section ref={mapRegion} tabIndex={-1} className="city-lab city-network-map" aria-labelledby="city-network-map-title" data-testid="city-network-map">
     <header className="city-board-header">
       <h2 id="city-network-map-title">{terms.mapTitle}</h2>
@@ -121,7 +152,7 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
           return true
         }}
         onSelect={node=>{if(node && target)onSelectDemand(null);monitor.setSelectedId(node instanceof Gnb||node instanceof DataCenter||node?.layer==='ue'?node.id:null);monitor.setPathId(null)}}/>
-      <CityObservationOverlay onChoose={()=>{if(target)onSelectDemand(null)}} map={map} renderer={renderer} labels={showLabels} progress={progress} round={round} directions={directions}/>
+      <CityObservationOverlay onChoose={()=>{if(target)onSelectDemand(null)}} map={map} renderer={renderer} labels={showLabels} round={round} twin={twinView}/>
       {planning && renderer && <DemandMapLayer renderer={renderer} state={state} model={model} rows={rows}
         gnbs={catalog.gnbs.filter(g=>deployed.has(g.cellId))} showPaths={monitor.showPaths} labels={showLabels}
         preview={placing?preview:null} target={target} onEdit={id=>onSelectDemand({kind:'edit',id})} onClose={closeEditor}/>}
@@ -132,7 +163,7 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
         {planning && <span data-tip={disabledReason??terms.placeUe}><button type="button" className="place-toggle" title={disabledReason??terms.placeUe}
           disabled={Boolean(disabledReason)} aria-pressed={placing} onClick={()=>onSelectDemand(placing?null:{kind:'place'})}>{terms.placeUe}</button></span>}
       </MapLayers>
-      <MapLegend total={population?.total} unlocated={planning ? (population?.residents.filter(r=>!claimed.has(r.deviceId) && (!r.position || !pointWithinBounds(r.position,catalog.coordinates.bounds))).length??0)+rows.filter(r=>!r.position).length : unlocated}/>
+      <MapLegend total={planning?state.demands.length:shownDevices.size} unlocated={rows.filter(r=>!r.position||!pointWithinBounds(r.position,catalog.coordinates.bounds)).length}/>
       <aside className="city-map-inspector" aria-hidden={!inspectorOpen} data-closing={detail.closing}>
         {detail.content && <NodeDetailPanel key={detail.content.id} node={detail.content} progress={progress} onClose={close}/>}
       </aside>

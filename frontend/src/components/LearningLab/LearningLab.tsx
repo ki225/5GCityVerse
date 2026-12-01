@@ -2,7 +2,9 @@ import {CityDiscussionView} from '../../city-map/components/scenario/CityDiscuss
 import {useEffect,useMemo,useRef,useState} from 'react'
 import {FormalIntentProgress} from './FormalIntentProgress'
 import type {DemandSelection} from '../../city-map/components/demand/DemandEditor'
-import {CityNetworkMap} from '../../city-map/CityNetworkMap'
+import {CityNetworkMap,type TwinInput} from '../../city-map/CityNetworkMap'
+import {aiActivity,aiTimelineEntries,liveRates,perUeSeries,type UeSample} from '../../onprem/services/evidence/twinData'
+import {actionLabels} from '../../i18n/terms'
 import {CityDemandWorkspaceView,CityStartupView,useDemandWorkspace} from '../../city-map/components/demand/CityDemandWorkspace'
 import {ScenarioLaunchProgress} from '../../city-map/components/scenario/ScenarioLaunchProgress'
 import {EventLogDrawer,DrawerProvider,useEventEntries} from '../../city-map/components/scenario/EventLogDrawer'
@@ -23,8 +25,7 @@ import {CityBootstrapBadge,useBootstrapReason} from '../../onprem/components/Onp
 import {IntentVerificationSummary} from '../../onprem/components/OnpremRuntime/results/IntentVerificationSummary'
 import {NetworkDiagnostics,ResourceChangeSummary} from '../../onprem/components/OnpremRuntime/results/NetworkAiPanel'
 import {ExecutionTimeline} from '../../onprem/components/OnpremRuntime/results/ExecutionTimeline'
-import {QosTimeline} from '../../onprem/components/OnpremRuntime/results/QosTimeline'
-import {IntentWorkspace} from '../../onprem/components/IntentWorkspace/IntentWorkspace'
+import {ResultCharts,type ChartDemand} from '../../onprem/components/OnpremRuntime/results/ResultCharts'
 import {watchConnectionProgress,currentConnection,type ConnectionPollState} from '../../onprem/services/progress/ueConnectionProgress'
 import {summarizeReceivers} from '../../city-map/domain/startupDisplay'
 import {mayCancelQueuedSubmission,mayStopCurrentRound} from '../../onprem/services/scenarioStop'
@@ -113,6 +114,9 @@ function LearningWorkspace(){
     }
     return byResident
   }, [native?.serviceDemands,state.catalog])
+  const chartDemands=useMemo<ChartDemand[]>(()=>(native?.serviceDemands??[]).map(d=>({demandId:d.demandId,ueId:d.ueId,level:d.qualityLevel,
+    sendBps:d.traffic.loadParameters.targetSendRateBps??state.catalog?.catalog.services[d.serviceId]?.trafficProfiles[d.traffic.profileId]?.defaultBps})),[native?.serviceDemands,state.catalog])
+  const ueName=(ueId:string)=>ueId
   const roundId=sub?.status==='active'?sub.roundId:null
   const [nativeConnection,setConnection]=useState(emptyConnection)
   useEffect(()=>{
@@ -128,6 +132,18 @@ function LearningWorkspace(){
   const scope=native?.scenarioRunId??flow.reference?.roundId
   const currentRound=!!adapter.snapshot && (sub ? sub.roundId===adapter.snapshot.roundId && sub.requestId===adapter.snapshot.requestId : flow.sameRound || Boolean(formal.submission && formal.submission.traffic_request_id===adapter.snapshot.requestId))
   const scoped=currentRound?adapter:{...adapter,snapshot:null,observation:undefined,fresh:false}
+  const observedSamples=scoped.observation?.samples,observedEvents=scoped.observation?.events
+  const twin=useMemo<TwinInput>(()=>{
+    const ueOf=(id:string)=>chartDemands.find(d=>d.demandId===id)?.ueId
+    const ai=aiActivity(observedEvents??[],adapter.now,ueOf,a=>actionLabels[a??'']??a??'調整')
+    const cycle=sys.state?.ai,aiState=sys.state?.scenario.state
+    const round=cycle?.maxCycles?` · 第 ${cycle.cycle}/${cycle.maxCycles} 輪`:''
+    const banner=aiState==='AI_APPLYING'||ai.applying?'AI 調整中'+(ai.label?' · '+ai.label:'')+round
+      :aiState==='AI_DECIDING'||ai.thinking?'AI 決策中'+round:aiState==='AI_MEASURING'?'AI 量測調整效果'+round:null
+    const demandIds=new Map<string,string[]>()
+    for(const d of chartDemands)demandIds.set(d.ueId,[...(demandIds.get(d.ueId)??[]),d.demandId])
+    return {rates:liveRates(perUeSeries((observedSamples??[]) as UeSample[]),adapter.now),demandIds,ai,banner}
+  },[observedSamples,observedEvents,adapter.now,chartDemands,sys.state])
   const intent=native && formal.active?.scenario_binding?.roundId!==scope ? null:formal.active
   const sameDraft=state.draft?.scenarioRunId===native?.scenarioRunId
   const discussion=native?.orchestration??(sameDraft?state.admission?.orchestration:undefined)??scoped.snapshot?.orchestration??intent?.latest_operation?.orchestration
@@ -170,7 +186,7 @@ function LearningWorkspace(){
   return <DrawerProvider value={host}><div className="city-lab-shell bg-slate-50 text-slate-900"><main className="city-layout-main">
     <div data-testid="learning-workspace" className="city-experiment-workspace" data-intro={intro.phase}>
       {intro.phase!=='done' && <div className="city-intro-loader" aria-hidden="true"><i/></div>}
-      <CityNetworkMap planning={step===1} model={model} state={state} selection={selection} onSelectDemand={setSelection} directions={directions} introStart={intro.start} round={state.nativeStopRequested || flow.stopping || connection.progress?.status==='stopped' ? null : round ?? null} progress={fresh?connection.progress:null}/>
+      <CityNetworkMap twin={twin} planning={step===1} model={model} state={state} selection={selection} onSelectDemand={setSelection} directions={directions} introStart={intro.start} round={state.nativeStopRequested || flow.stopping || connection.progress?.status==='stopped' ? null : round ?? null} progress={fresh?connection.progress:null}/>
       <section className="city-flow-panel flex min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white" aria-label="三階段城市實驗">
         <header className="city-flow-heading"><h2>城市服務實驗</h2><CityBootstrapBadge/></header>
         <SystemStateBanner snapshot={sys}/>
@@ -187,6 +203,7 @@ function LearningWorkspace(){
               retryProbe={id=>void model.resumePendingStartup(id)} runDiscussion={model.runDiscussion} canRunDiscussion={model.canRunDiscussion()&&allowed.retryAi}/>
               {!['completed','cancelled','blocked','interrupted'].includes(sub.status) && <ScenarioLaunchProgress connection={connection}/>}</> : <ScenarioLaunchProgress/>}
             {!sub&&!flow.reference&&!flow.queued&&!flow.pending&&!recovery && <p>{terms.noScenario}</p>}
+            <ExecutionTimeline activity={scope ? [...entries.filter(e=>e.scope===scope && e.source!==terms.failed),...aiTimelineEntries(observedEvents??[],a=>actionLabels[a??'']??a??'調整')].sort((a,b)=>a.at-b.at) : []} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} disconnected={Boolean(formal.error)}/>
             <FormalIntentProgress submission={native&&!intent?null:formal.submission} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} error={formal.error}/>
             {recovery ? <button className="stop-control" data-testid="scenario-stop" data-recovery={recovery.state} disabled={state.pending}
               onClick={()=>void model.endRound(recovery.roundId)}>{state.pending?terms.stopping:recovery.state==='CLEANUP_BLOCKED'?terms.retryRelease:terms.stop}</button>
@@ -201,10 +218,12 @@ function LearningWorkspace(){
               <StatusBadge status={met?'running':failed?'error':'unknown'} label={verdictMeta[met?'met':failed?'notMet':'undecided'].label}/></header>
               <dl><div><dt>{terms.measured}</dt><dd>{native?summary.measured+' / '+summary.total:'—'}</dd></div>
                 <div><dt>{terms.rate}</dt><dd><PulseValue value={summary.measured?summary.mbps:undefined}>{summary.measured?summary.mbps.toFixed(2):'—'} <small>Mbps</small></PulseValue></dd></div></dl></section>
-            <ExecutionTimeline activity={scope ? entries.filter(e=>e.scope===scope && e.source!==terms.failed) : []} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} disconnected={Boolean(formal.error)}/>
-            <IntentWorkspace/>
-            <QosTimeline adapter={scoped}/>
-            {state.draft?.status==='frozen' && <button disabled={state.pending||state.uncertain} onClick={()=>{void model.draftFromRound(state.draft!.scenarioRunId);setStep(1)}}>{terms.nextDemand}</button>}
+            <ResultCharts samples={scoped.observation?.samples??[]} decisions={scoped.observation?.data?.decisions??[]} events={scoped.observation?.events??[]}
+              demands={chartDemands} ueName={ueName}/>
+            <button type="button" className="next-demand-action" data-testid="next-demand" disabled={state.pending||state.uncertain||!editable}
+              title={editable?undefined:terms.nextDemandWait} onClick={()=>{
+                if(state.draft?.status==='frozen')void model.draftFromRound(state.draft.scenarioRunId)
+                setStep(1)}}>{terms.nextDemand}</button>
           </>}
         </div>
         <EventLogDrawer entries={entries} setHost={setHost}>

@@ -31,7 +31,7 @@ export function ExecutionTimeline({ intent, observedAt, now, disconnected = fals
     {operationProgress?.status === 'waiting_evidence' && !operationStopped && !stale && <p role="status" className="mt-2 text-xs text-slate-600">目前階段：{phaseLabel(operationProgress.phase)}；等待{progressWaitingLabel(operationProgress)}。</p>}
     {operationProgress && !operationStopped && !stale && progressRetryLabel(operationProgress) && <p className="text-xs text-slate-600">{progressRetryLabel(operationProgress)}</p>}
     {stale && <p role="status" className="mb-3 text-xs text-amber-800">{terms.staleRecord}</p>}
-    {activity.length>0 && <ol className="result-events">{activity.slice(-6).map(e=><li key={e.id}><time>{new Date(e.at).toLocaleTimeString('zh-TW')}</time>{e.message??e.source}</li>)}</ol>}
+    {activity.length>0 && <ol className="result-events">{activity.slice(-12).map(e=><li key={e.id}><time>{new Date(e.at).toLocaleTimeString('zh-TW')}</time>{e.message??e.source}</li>)}</ol>}
     {!progress?.events.length ? !activity.length && <p className="rounded-lg bg-slate-50 p-3 text-sm text-slate-600">{terms.noActivity}</p>
       : <ol className="max-h-[28rem] space-y-2 overflow-y-auto border-l border-slate-200 pl-3">{progress.events.slice(-20).map(event => <li key={event.sequence} className="rounded-lg border border-slate-100 bg-slate-50/60 p-3">
         <div className="flex flex-wrap items-center justify-between gap-2"><b className="text-xs">{eventName(event)}</b><span className="text-xs text-slate-600">{executionStateLabel(event.status)}{event.durationMs !== null ? ` · ${(event.durationMs / 1000).toFixed(1)} 秒` : ''}</span></div>

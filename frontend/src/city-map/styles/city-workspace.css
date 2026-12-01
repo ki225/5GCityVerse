@@ -146,3 +146,20 @@
 .draft-diff li[data-kind="reattach"] { color:#b45309; }
 .draft-diff li[data-kind="added"] { color:#15803d; }
 .draft-diff li[data-kind="removed"] { color:#6b7280; text-decoration:line-through; }
+
+/* Step 3: charts only. */
+.result-charts { display:grid; gap:12px; }
+.result-chart { padding:12px 14px; border:1px solid var(--color-slate-200); border-radius:12px; background:#fff; }
+.result-chart h4 { display:flex; align-items:baseline; justify-content:space-between; margin:0 0 4px; font-size:14px; font-weight:700; }
+.result-chart h4 small { font-size:12px; font-weight:400; color:var(--color-slate-500); }
+.result-chart svg { width:100%; height:auto; display:block; }
+.result-chart-empty { padding:18px 0; text-align:center; font-size:13px; color:var(--color-slate-500); }
+.result-chart-legend { display:flex; flex-wrap:wrap; gap:4px 12px; margin:4px 0 0; padding:0; list-style:none; font-size:12px; color:var(--color-slate-600); }
+.result-chart-legend i { display:inline-block; width:10px; height:10px; margin-right:5px; border-radius:2px; }
+.result-achievement-line { margin:6px 0 10px; font-size:15px; }
+.result-achievement-line b { font-size:24px; font-variant-numeric:tabular-nums; }
+.result-achievement-bar { display:flex; height:22px; overflow:hidden; border-radius:6px; gap:2px; }
+.result-achievement-bar span { display:grid; place-items:center; min-width:22px; color:#fff; font-size:12px; font-weight:700; }
+.next-demand-action { width:100%; display:flex; align-items:center; justify-content:center; gap:8px; min-height:48px; border-radius:10px; background:var(--color-primary-700); color:#fff; font-size:15px; font-weight:700; box-shadow:0 2px 6px #172b2633; }
+.next-demand-action:disabled { background:#e2e8f0; color:#64748b; box-shadow:none; cursor:not-allowed; }
+@media(hover:hover) and (pointer:fine) { .next-demand-action:not(:disabled):hover { background:var(--color-primary-800); } }
