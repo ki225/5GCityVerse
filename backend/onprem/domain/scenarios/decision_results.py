@@ -13,6 +13,12 @@ from backend.onprem.domain.intents.quality_targets import (
 )
 
 
+# Post-action samples needed before the effect is judged: receiver windows for rate, usable echo probes for RTT / loss
+# (the probe runs on some windows only). Fewer keeps the decision unmeasured; it never judges from a guess.
+MIN_AFTER_RATE_SAMPLES = 3
+MIN_AFTER_PROBES = 2
+
+
 def metric(target, report):
     echo = report.get("applicationProbe") or {}
     if is_rate_target(target) and report.get("direction") == "ul":
@@ -96,7 +102,28 @@ def record_event(snapshot, item, stamp):
     snapshot.setdefault("aiEvents", []).append(event)
 
 
+def _after_rows(snapshot, decision, demand, sample):
+    """The demand's samples taken after the action completed, oldest first (the new sample included).
+
+    A receiver window that opened before appliedAt is dropped; an echo probe that started before it is stripped from
+    its window, so nothing from before or during the action reaches the "after" value.
+    """
+    rows = {r["sequence"]: r for r in snapshot.get("recentIntervals", ()) if r["demandId"] == demand}
+    rows[sample["sequence"]] = sample
+    applied = decision["appliedAt"]
+    result = []
+    for _, row in sorted(rows.items()):
+        if row.get("windowOpenedAt", 0) < applied:
+            continue
+        if (row.get("applicationProbe") or {}).get("windowStart", 0) < applied:
+            row = dict(row, applicationProbe=None)
+        result.append(row)
+    return result
+
+
 def measure(snapshot, sample, stamp):
+    from backend.onprem.domain.scenarios.round_verdict import WINDOW_SAMPLES, window_metrics  # round_verdict imports this module
+
     demand = sample["demandId"]
     for d in reversed(snapshot.get("aiDecisions", ())):
         if d.get("action") == "hold" or demand not in d.get("targets", {}):
@@ -112,12 +139,23 @@ def measure(snapshot, sample, stamp):
             break
         targets = d["targets"][demand]
         before = d["baseline"].get(demand, {})
+        # Before: the window ending at the decision (baseline.windowQos); a baseline without it is its single sample.
+        before_window = {m["metric"]: m["value"] for m in before.get("windowQos", ())}
+        after_rows = _after_rows(snapshot, d, demand, sample)
+        after_window = {m["metric"]: m for m in window_metrics(after_rows, targets)} if after_rows else {}
+        probes = [r["applicationProbe"] for r in after_rows[-WINDOW_SAMPLES:] if r.get("applicationProbe")]
+        lost_all = (
+            len(probes) >= MIN_AFTER_PROBES
+            and all(p.get("sent", 0) > 0 and p.get("received") == 0 and p.get("lossRatio") == 1 for p in probes)
+        )
         comparison = []
         for target in targets:
-            old, new = metric(target, before), metric(target, sample)
-            if is_rtt_target(target) or is_loss_target(target):
-                if (sample.get("applicationProbe") or {}).get("windowStart", 0) < d["appliedAt"]:
-                    new = None
+            old = before_window.get(target["metric"]) if "windowQos" in before else metric(target, before)
+            found = after_window.get(target["metric"], {})
+            need = MIN_AFTER_RATE_SAMPLES if is_rate_target(target) else MIN_AFTER_PROBES
+            new = found.get("value") if found.get("sampleCount", 0) >= need else None
+            if new is None and lost_all and is_loss_target(target):
+                new = 1.0
 
             def deficit(value):
                 return max(0, (target["threshold"] - value) * (1 if target["comparator"] == "gte" else -1))
@@ -133,20 +171,24 @@ def measure(snapshot, sample, stamp):
                     deltaDeficit=deficit(old) - deficit(new) if old is not None and new is not None else None,
                 )
             )
-        probe = sample.get("applicationProbe") or {}
-        lost_all = probe.get("sent", 0) > 0 and probe.get("received") == 0 and probe.get("lossRatio") == 1
+        # Too few post-action samples: leave it open (awaiting_interval), and not_measured if the round ends first.
         if any(m["after"] is None and not (m["metric"] == "app_rtt_ms" and lost_all) for m in comparison):
             break
+        used = {r["sequence"] for r in after_rows[-WINDOW_SAMPLES:]}
         d.setdefault("comparisons", {})[demand] = dict(
             ue=sample["ueId"],
             metrics=comparison,
+            afterSampleCount={k: v["sampleCount"] for k, v in after_window.items()},
+            beforeSampleCount={m["metric"]: m["sampleCount"] for m in before.get("windowQos", ())},
             sameJob=bool(
                 before.get("nativeJobId")
                 and before["nativeJobId"] == sample.get("nativeJobId")
                 and before.get("jobStartedAt") == sample.get("jobStartedAt")
             ),
         )
-        d["afterSampleIds"].append(f"{snapshot['roundId']}:{sample['sequence']}")
+        d["afterSampleIds"].extend(
+            f"{snapshot['roundId']}:{n}" for n in sorted(used) if f"{snapshot['roundId']}:{n}" not in d["afterSampleIds"]
+        )
         if set(d["comparisons"]) == set(d["targets"]):
             metrics = [m for r in d["comparisons"].values() for m in r["metrics"]]
             changes = [m["deltaDeficit"] for m in metrics]

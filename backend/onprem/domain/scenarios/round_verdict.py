@@ -49,6 +49,43 @@ def _aggregate(target, rows):
     return sum(values) / len(values) if values else None
 
 
+def is_stale(rows, newest):
+    """True when the demand's newest sample is older than STALE_SECONDS relative to the round's newest sample."""
+    return newest - rows[-1]["sampledAt"] > STALE_SECONDS
+
+
+def window_samples(rows):
+    """(rate rows, probe rows) of one demand's window; rows are the demand's samples, oldest first, non-empty."""
+    last = rows[-1]
+    rate_rows = [r for r in rows[-WINDOW_SAMPLES:] if r.get("direction") == "ul"]
+    probe_rows = [r for r in rows if _probe_usable(r) and last["sampledAt"] - r["sampledAt"] <= PROBE_SECONDS][-WINDOW_SAMPLES:]
+    return rate_rows, probe_rows
+
+
+def window_metrics(rows, targets):
+    """Windowed value of each target for one demand: the single implementation shared by the verdict, the AI input and
+    the decision effect check.
+
+    rows are the demand's samples, oldest first (the caller bounds them, e.g. up to the decision time). Each result is
+    dict(metric, key, target, value, met, sampleCount, windowFrom, windowTo); value is None (sampleCount 0) when no
+    sample carries the metric. Staleness is not judged here (see is_stale).
+    """
+    if not rows:
+        rate_rows = probe_rows = []
+    else:
+        rate_rows, probe_rows = window_samples(rows)
+    results = []
+    for target in targets:
+        window = rate_rows if is_rate_target(target) else probe_rows
+        value = _aggregate(target, window)
+        results.append(dict(metric=target["metric"], key=METRIC_KEYS.get(target["metric"]), target=target["threshold"],
+                            value=value, met=None if value is None else target_met(target, value),
+                            sampleCount=len(window) if value is not None else 0,
+                            windowFrom=window[0]["observedAt"] if window else None,
+                            windowTo=window[-1]["observedAt"] if window else None))
+    return results
+
+
 def demand_verdict(rows, targets, newest):
     """(verdict, reason, observedAt, metric results, failed metric keys) of one demand from its windows (oldest first).
 
@@ -60,19 +97,9 @@ def demand_verdict(rows, targets, newest):
     if not rows:
         return "undecided", "no_measurement", None, [], []
     last = rows[-1]
-    if newest - last["sampledAt"] > STALE_SECONDS:
+    if is_stale(rows, newest):
         return "undecided", "stale_measurement", last["observedAt"], [], []
-    rate_rows = [r for r in rows[-WINDOW_SAMPLES:] if r.get("direction") == "ul"]
-    probe_rows = [r for r in rows if _probe_usable(r) and last["sampledAt"] - r["sampledAt"] <= PROBE_SECONDS][-WINDOW_SAMPLES:]
-    results = []
-    for target in targets:
-        window = rate_rows if is_rate_target(target) else probe_rows
-        value = _aggregate(target, window)
-        results.append(dict(metric=target["metric"], key=METRIC_KEYS.get(target["metric"]), target=target["threshold"],
-                            value=value, met=None if value is None else target_met(target, value),
-                            sampleCount=len(window) if value is not None else 0,
-                            windowFrom=window[0]["observedAt"] if window else None,
-                            windowTo=window[-1]["observedAt"] if window else None))
+    results = window_metrics(rows, targets)
     failed = [r["key"] for r in results if r["met"] is False]
     if failed:
         return "not_met", "targets_missed", last["observedAt"], results, failed

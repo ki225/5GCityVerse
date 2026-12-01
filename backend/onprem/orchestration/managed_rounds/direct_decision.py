@@ -12,6 +12,7 @@ import httpx
 from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.domain.intents.contracts import closed
 from backend.onprem.domain.intents.proposal_schema import validate
+from backend.onprem.domain.scenarios.round_verdict import WINDOW_SAMPLES, is_stale, window_metrics, window_samples
 from backend.onprem.runtime.scenarios.decision_actions import DecisionActions, action_catalog
 from backend.onprem.runtime.ue.direct_gnb import candidates, serving_topology
 
@@ -50,6 +51,28 @@ def decision_schema(catalog, demands, city, scale, facilities):
                 fields.update(uplinkKbps=rate, downlinkKbps=rate)
         branches.append(closed({kind: closed(fields)}))
     return closed({"reason": TEXT, "choice": {"anyOf": branches}})
+
+
+QOS_NOTE = (
+    f"demands[].windowQos is the QoS of each demand over its last {WINDOW_SAMPLES} samples, the same window the round "
+    "verdict uses, not a single sample. metrics[].value: rate and rtt_p95 are medians over the window, loss is total "
+    "lost over total sent; sampleCount, windowFrom and windowTo bound it; met is against the target. A single spike "
+    "does not move these values. stale=true means the demand stopped reporting (metrics empty); value null means no "
+    "usable sample."
+)
+
+
+def demand_samples(snapshot):
+    """{demandId: samples oldest first} from the round snapshot's recent intervals."""
+    result = {}
+    for row in sorted(snapshot.get("recentIntervals") or [], key=lambda i: i["sequence"]):
+        result.setdefault(row["demandId"], []).append(row)
+    return result
+
+
+def window_qos(rows, targets, newest):
+    stale = bool(rows) and is_stale(rows, newest)
+    return dict(windowSamples=WINDOW_SAMPLES, stale=stale, metrics=[] if stale else window_metrics(rows, targets))
 
 
 def workload_view(cache):
@@ -154,19 +177,19 @@ class DirectDecisionRunner:
             phase = "input"
             try:
                 await event("deciding", trigger=trigger)
-                body, latest_rtt = await asyncio.to_thread(direct.store.decision_inputs, run)
+                body, _ = await asyncio.to_thread(direct.store.decision_inputs, run)
                 definition = body["cityScenarioDefinition"]
                 rows = current["startupReceipt"]["demands"]
                 targets = body.get("qualityTargets", {})
-                latest = {m["demandId"]: m for m in current.get("recentIntervals", [])}
+                samples = demand_samples(current)
+                newest = max((i["sampledAt"] for i in current.get("recentIntervals", [])), default=0)
                 demands = {}
                 for d in definition["demands"]:
                     row = next(r for r in rows if r["demandId"] == d["demandId"])
-                    sample = latest.get(d["demandId"]) or row.get("receiverMeasurement")
                     demands[d["demandId"]] = dict(
                         d,
                         qualityTargets=targets.get(d["demandId"], []),
-                        latestInterval=sample,
+                        windowQos=window_qos(samples.get(d["demandId"], []), targets.get(d["demandId"], []), newest),
                         **{
                             k: row.get(k)
                             for k in (
@@ -189,7 +212,7 @@ class DirectDecisionRunner:
                 data = dict(
                     demands=demands,
                     workloads=workload_view(self.context.kube_cache),
-                    latestRttObservation=latest_rtt,
+                    qosNote=QOS_NOTE,
                     previousDecisions=[
                         {k: d.get(k) for k in ("choice", "applied", "improved", "error", "comparisons")}
                         for d in current.get("aiDecisions", [])[-5:]
@@ -224,6 +247,8 @@ class DirectDecisionRunner:
                         "discussion",
                         data,
                         "Assess capacity, QoS and session continuity from these measurements and targets. "
+                        "Per-demand QoS is windowQos (median / aggregate over the last samples, see qosNote); "
+                        "do not treat it as one instantaneous sample. "
                         "State concrete observations or missing metrics for each perspective.",
                         roles,
                         "qos_policy",
@@ -237,7 +262,8 @@ class DirectDecisionRunner:
                         "Select one enumerated change for the running demands, or hold if appropriate. "
                         "When a target is missed and a change can address it, select that change. "
                         "Maintain requested service and traffic. Stop or remove only an unwanted workload. "
-                        "Consider offered rate, receiver rate, loss, RTT, past effects and disruption. "
+                        "Consider offered rate, receiver rate, loss, RTT (the windowQos values), past effects and "
+                        "disruption. Act on a sustained miss in windowQos, not on a single outlier. "
                         "Explain your choice in Traditional Chinese.",
                         schema,
                         "capacity_deployment",
@@ -263,11 +289,14 @@ class DirectDecisionRunner:
                         and (kind != "update_qos" or other["pduSessionId"] == member["pduSessionId"])
                     ]
                 at_dispatch = await asyncio.to_thread(direct.store.current, run)
-                baseline = {
-                    s["demandId"]: s
-                    for s in at_dispatch.get("recentIntervals", [])
-                    if s["demandId"] in selected
-                }
+                # Before = the window ending at the decision; the newest sample stays for job identity and timestamps.
+                baseline, before_ids = {}, []
+                for demand_id, rows_ in demand_samples(at_dispatch).items():
+                    if demand_id in selected:
+                        baseline[demand_id] = dict(rows_[-1], windowQos=window_metrics(rows_, targets.get(demand_id, [])))
+                        rate_rows, probe_rows = window_samples(rows_)
+                        before_ids += [f"{run}:{s['sequence']}" for s in rate_rows + probe_rows
+                                       if f"{run}:{s['sequence']}" not in before_ids]
                 await event(
                     "applying",
                     **plan,
@@ -275,7 +304,7 @@ class DirectDecisionRunner:
                     provenance=provenance,
                     baseline=baseline,
                     targets={k: targets.get(k, []) for k in selected},
-                    beforeSampleIds=[f"{run}:{s['sequence']}" for s in baseline.values()],
+                    beforeSampleIds=before_ids,
                 )
                 phase = "execution"
                 with timed(phase):
