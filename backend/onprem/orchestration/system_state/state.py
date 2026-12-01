@@ -118,7 +118,11 @@ def derive(city, snapshot, entries, *, ai_alive=False, max_cycles=None, now=None
                     draft=dict(runId=snapshot.get('roundId'), editable=False) if has_round and snapshot.get('roundId') else None,
                     submission=dict(queueId=pending['queueId'], status=pending['status']) if pending else None)
     ai = dict(cycle=cycle, maxCycles=max_cycles, nextAt=None, phase=phase if has_round else None)
-    return dict(scenario=scenario, lock=lock, ai=ai, allowed=allowed, error=error, orphaned=orphaned)
+    # Whether the operator may edit the next scenario now (design B.8); the stored round flag alone
+    # is not enough, because a first round has no snapshot and a live AI task keeps the window shut.
+    edit_window = 'open' if state == 'EDITING' else 'closed'
+    return dict(scenario=scenario, lock=lock, ai=ai, allowed=allowed, error=error, editWindow=edit_window,
+                orphaned=orphaned)
 
 
 def fingerprint(city, value):

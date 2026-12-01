@@ -141,7 +141,7 @@ from backend.onprem.intents.application.execution import invoke
 class CityDemandController(IntentController):
     # Writes that must wait for the system to be in EDITING (design B.8). start with retryProbe is a read-back
     # of the running round, not an edit, so it stays open.
-    GUARDED = {'update', 'freeze', 'start'}
+    GUARDED = {'create', 'update', 'freeze', 'start'}
 
     async def _call(self, request, method, *, body=False, status=200):
         async def action():

@@ -31,7 +31,7 @@ export interface DemandCatalog {
   catalogRef: {version: string; digest: string}
   cityDefinition: {cityId: string; ueRoster: Array<{ueId: string; serviceIds: string[]}>}
   catalog: {version: string; digest: string; services: Record<string, {trafficProfiles: Record<string, TrafficChoice>}>}
-  actionAvailability: {create: boolean; execute: false}
+  actionAvailability: {create: boolean; execute: boolean}
   continuityRequirements?: ContinuityRequirement[]
   limits?: DemandLimits
   reasonCodes: string[]
@@ -89,6 +89,8 @@ function parseLimits(value:unknown):DemandLimits|undefined {
   return {applicationSlotsByProfile:slots===null?null:{...slots},maxDemands:value.maxDemands,aiManagedMaxDemands:value.aiManagedMaxDemands,
     ...(source?{slotSource:source}:{}),...(reason?{slotReasonCode:reason}:{})}
 }
+/** The deployment advertises only the continuity requirements it can honour, in this order. */
+const continuityChoices=[['嚴格連線保持'],['僅觀測連線狀態'],['嚴格連線保持','僅觀測連線狀態']]
 export function parseDemandCatalog(value: unknown, expected: CityDemandRequest['cityDefinitionRef']): DemandCatalog {
   if (!object(value) || value.schemaVersion !== 'cityverse.demand-catalog/v1') invalid()
   cityRef(value.cityDefinitionRef)
@@ -98,9 +100,8 @@ export function parseDemandCatalog(value: unknown, expected: CityDemandRequest['
     || !object(city) || city.cityId !== expected.cityId || !Array.isArray(city.ueRoster) || city.ueRoster.length>4096
     || !object(catalog.services) || Object.keys(catalog.services).length>1024
     || JSON.stringify(value.qualityLevels)!==JSON.stringify(['基本','高品質']) || value.defaultQualityLevel!=='基本'
-    || !(JSON.stringify(value.continuityRequirements)===JSON.stringify(['嚴格連線保持'])
-      || JSON.stringify(value.continuityRequirements)===JSON.stringify(['嚴格連線保持','僅觀測連線狀態']))
-    || !object(value.actionAvailability) || typeof value.actionAvailability.create!=='boolean' || value.actionAvailability.execute!==false
+    || !continuityChoices.some(c=>JSON.stringify(value.continuityRequirements)===JSON.stringify(c))
+    || !object(value.actionAvailability) || typeof value.actionAvailability.create!=='boolean' || typeof value.actionAvailability.execute!=='boolean'
     || !strings(value.reasonCodes)) invalid()
   if(value.positionedDemands!==undefined && typeof value.positionedDemands!=='boolean') invalid()
   if(value.accessMode!==undefined && value.accessMode!=='fixed-logical-association' && value.accessMode!=='nearest-deployed-gnb') invalid()
@@ -139,7 +140,7 @@ export function parseDemandCatalog(value: unknown, expected: CityDemandRequest['
     ...(value.accessMode===undefined?{}:{accessMode:value.accessMode}),...(value.fixedGnbId===undefined?{}:{fixedGnbId:value.fixedGnbId}),
     ...(value.servingGnbs===undefined?{}:{servingGnbs:value.servingGnbs.map((g:any)=>({id:g.id,serviceIds:[...g.serviceIds]}))}),
     catalog:{version:catalog.version,digest:catalog.digest,services},
-    actionAvailability:{create:value.actionAvailability.create,execute:false},
+    actionAvailability:{create:value.actionAvailability.create,execute:value.actionAvailability.execute},
     continuityRequirements:[...value.continuityRequirements],...(limits?{limits}:{}),reasonCodes:[...value.reasonCodes]}
 }
 export function validatePosition(point:unknown, bounds?:MetreBounds) {

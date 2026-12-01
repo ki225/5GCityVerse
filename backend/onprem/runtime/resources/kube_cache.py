@@ -141,6 +141,7 @@ class KubeCache:
             for old in tuple(self._objects):
                 if old[:3] == key[:3] and old != key:
                     del self._objects[old]
+            obj.setdefault('kind', kind)
             self._objects[key] = obj
         else:
             raise ValueError(f'Unknown Kubernetes watch event {action}')
@@ -156,6 +157,10 @@ class KubeCache:
             try:
                 if rv is None:
                     listing = json.loads(await self.client.run('get', '--raw', route))
+                    # A list response omits each item's kind (watch events carry it); restore it so
+                    # cached objects look the same whichever way they arrived.
+                    for obj in listing['items']:
+                        obj.setdefault('kind', kind)
                     fresh = {self._key(kind, obj): obj for obj in listing['items']}
                     rv = listing['metadata']['resourceVersion']
                     self._objects = {k: v for k, v in self._objects.items() if k[0] != kind}

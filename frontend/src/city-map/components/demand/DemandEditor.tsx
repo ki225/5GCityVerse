@@ -20,7 +20,7 @@ function chooseProfile(catalog:DemandCatalog, ueId:string, serviceId=servicesFor
   return {ueId,serviceId,traffic:{profileId:id,loadParameters:profile.supportsTargetSendRate?{targetSendRateBps:profile.defaultBps??profile.minBps}:{}}}
 }
 export function newDemand(catalog:DemandCatalog,ueId:string,position:Point):ServiceDemand {
-  return {demandId:crypto.randomUUID(),...chooseProfile(catalog,ueId),position,qualityLevel:terms.basic,continuityRequirement:'嚴格連線保持'}
+  return {demandId:crypto.randomUUID(),...chooseProfile(catalog,ueId),position,qualityLevel:terms.basic,continuityRequirement:catalog.continuityRequirements?.[0]??'嚴格連線保持'}
 }
 function Choices({label,values,selected,onChange,dropdown=false}:{dropdown?:boolean;label:string;values:[string,string][];selected:string;onChange:(id:string)=>void}) {
   if(values.length===1)return <div className="demand-value"><span>{label}</span><strong>{values[0][1]}</strong></div>

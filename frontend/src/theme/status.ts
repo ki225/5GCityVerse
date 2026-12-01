@@ -2,6 +2,8 @@ import { colors } from './colors'
 
 export const statusMeta = {
   idle:      { label: '未部署', icon: '○', color: colors.zinc[600], background: colors.zinc[100] },
+  // A registered UE not yet used by a scenario: ready, not missing.
+  standby:   { label: '待命',   icon: '◌', color: colors.teal[700], background: colors.teal[50] },
   deploying: { label: '部署中', icon: '◐', color: colors.amber[800], background: colors.amber[50] },
   running:   { label: '運行',   icon: '●', color: colors.emerald[700], background: colors.emerald[50] },
   error:     { label: '異常',   icon: '×', color: colors.red[700], background: colors.red[50] },
@@ -37,4 +39,4 @@ export function operationStatus(value: string): NetworkStatus {
   return Object.prototype.hasOwnProperty.call(operationStates,value) ? operationStates[value] : 'unknown'
 }
 
-export const residentStatus = {available:'idle', allocated:'running', unavailable:'error'} as const
+export const residentStatus = {available:'standby', allocated:'running', unavailable:'error'} as const

@@ -518,9 +518,13 @@ def _operation_complete(profile: Any) -> bool:
 
 
 def supported_continuity_requirements(profile: Any) -> list[str]:
-    """Strict stays the default; observation is advertised only by a valid opt-in."""
-    return [STRICT_CONTINUITY] + ([OBSERVE_CONTINUITY]
-        if _continuity_complete(profile, OBSERVE_CONTINUITY) else [])
+    """Advertise only what the deployment's continuity profile can honour; the first is the default.
+
+    With no complete profile, strict is still listed so the editor has a value, and freeze reports
+    the missing definition as before.
+    """
+    supported = [r for r in (STRICT_CONTINUITY, OBSERVE_CONTINUITY) if _continuity_complete(profile, r)]
+    return supported or [STRICT_CONTINUITY]
 
 
 def _city_roster(city: Any, city_id: str) -> dict[str, set[str]]:
