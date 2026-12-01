@@ -31,6 +31,7 @@
   "observationView": "/api/scenarios/observation-view",
   "events": "/api/scenarios/events",
   "roundEvents": "/api/scenarios/round-events",
+  "roundEventRounds": "/api/scenarios/round-events/rounds",
   "actionEvidence": "/api/scenarios/action-evidence",
   "actionLogs": "/api/scenarios/action-logs",
   "end": "/api/scenarios/end",

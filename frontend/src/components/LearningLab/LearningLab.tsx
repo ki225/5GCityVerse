@@ -25,7 +25,7 @@ import {CityBootstrapBadge,useBootstrapReason} from '../../onprem/components/Onp
 import {IntentVerificationSummary} from '../../onprem/components/OnpremRuntime/results/IntentVerificationSummary'
 import {NetworkDiagnostics,ResourceChangeSummary} from '../../onprem/components/OnpremRuntime/results/NetworkAiPanel'
 import {useRoundEvents} from '../../onprem/components/OnpremRuntime/results/useRoundEvents'
-import {milestones,type RoundEvent} from '../../onprem/services/evidence/roundEvents'
+import {milestones} from '../../onprem/services/evidence/roundEvents'
 import {ExecutionTimeline} from '../../onprem/components/OnpremRuntime/results/ExecutionTimeline'
 import {ResultCharts,type ChartDemand} from '../../onprem/components/OnpremRuntime/results/ResultCharts'
 import {watchConnectionProgress,currentConnection,type ConnectionPollState} from '../../onprem/services/progress/ueConnectionProgress'
@@ -37,11 +37,6 @@ import '../../city-map/styles/city-observability.css'
 import { PulseValue, useCityIntro } from '../../city-map/components/CityMotion'
 import '../../city-map/styles/city-motion.css'
 const STEPS = ['全城需求', '情境進度', '結果'] as const;
-const eventSources:Record<RoundEvent['source'],string>={scenario:'情境',ue:'UE',gnb:'gNB',ai:'AI',system:'系統'}
-const eventLevels:Record<RoundEvent['level'],'info'|'success'|'warning'|'error'>={ok:'success',info:'info',warn:'warning',error:'error'}
-/** A backend journal event as a 紀錄 drawer row. */
-const backendEntry=(e:RoundEvent)=>({id:2e9+e.seq,at:e.at,source:eventSources[e.source]??e.source,level:eventLevels[e.level],message:e.text,
-  scope:e.ueId??null,detail:JSON.stringify({kind:e.kind,...e.params})})
 export function LearningLab() {
   return <CityMonitorProvider><ScenarioFlowProvider><LearningWorkspace/></ScenarioFlowProvider></CityMonitorProvider>;
 }
@@ -214,8 +209,9 @@ function LearningWorkspace(){
     completedBefore.current = completed
   })
   // The backend event journal: the timeline shows its milestones, the 紀錄 drawer lists all of it.
-  const roundEvents=useRoundEvents(scope??sysRound??null)
-  const timeline=useMemo(()=>milestones(roundEvents),[roundEvents])
+  // With no round named (after a stop and a reload) the latest round's events are read, so the timeline is not blank.
+  const eventState=useRoundEvents(scope??sysRound??null)
+  const timeline=useMemo(()=>milestones(eventState.events),[eventState.events])
   const [drawerOpen,setDrawerOpen]=useState(false)
   const rawEntries=useEventEntries([
     {source:terms.save,level:'success',scope:draft?.scenarioRunId,message:draft?.status==='frozen'?terms.locked:terms.saved,
@@ -229,7 +225,6 @@ function LearningWorkspace(){
     {source:terms.formal,scope:intent?.intent_id,detail:intent?.latest_operation},
     {source:terms.stopLog,scope:sub?scope:flow.stopLog?.roundId,detail:sub?(state.nativeStopRequested?{requested:true}:null):flow.stopLog},
   ])
-  const entries=useMemo(()=>[...rawEntries,...roundEvents.map(backendEntry)].sort((a,b)=>a.at-b.at),[rawEntries,roundEvents])
   return <DrawerProvider value={host}><div className="city-lab-shell bg-slate-50 text-slate-900"><main className="city-layout-main">
     <div data-testid="learning-workspace" className="city-experiment-workspace" data-intro={intro.phase}>
       {intro.phase!=='done' && <div className="city-intro-loader" aria-hidden="true"><i/></div>}
@@ -269,7 +264,7 @@ function LearningWorkspace(){
                 setStep(1)}}>{terms.nextDemand}</button>
           </>}
         </div>
-        <EventLogDrawer entries={entries} setHost={setHost} open={drawerOpen} onOpenChange={setDrawerOpen}>
+        <EventLogDrawer current={eventState} active={roundActive} rawEntries={rawEntries} setHost={setHost} open={drawerOpen} onOpenChange={setDrawerOpen}>
           <details><summary>{terms.technical}</summary>
             <CityDiscussionView view={discussion}/>
             <pre>{JSON.stringify({readiness:state.nativeReadiness,blocker:state.discussionBlocker},null,2)}</pre>

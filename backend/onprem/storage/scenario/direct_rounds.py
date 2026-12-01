@@ -166,6 +166,21 @@ class DirectRounds:
             return round_events.read(db, run, after, limit) if run else dict(
                 schemaVersion='cityverse.round-events/v1', roundId=None, events=[], nextSeq=after, hasMore=False)
 
+    def event_rounds(self, limit=30):
+        """Recent rounds (newest first) for the events page: id, start time, UE count, final stage, event count."""
+        with self.database.readonly_connection() as db:
+            rows = db.execute("SELECT round_id, json_extract(snapshot,'$.stage') FROM rounds ORDER BY ordinal DESC LIMIT ?",
+                              (limit,)).fetchall()
+            result = []
+            for run, stage in rows:
+                first = db.execute("SELECT at, params FROM round_events WHERE round_id=? AND kind='scenario.submitted' "
+                                   'ORDER BY seq LIMIT 1', (run,)).fetchone()
+                count = db.execute('SELECT COUNT(*) FROM round_events WHERE round_id=?', (run,)).fetchone()[0]
+                result.append(dict(roundId=run, startedAt=first[0] if first else None,
+                                   ueCount=json.loads(first[1]).get('ueCount') if first else None,
+                                   state=stage, eventCount=count))
+            return dict(schemaVersion='cityverse.round-event-rounds/v1', rounds=result)
+
     def _targets(self, db, value):
         row = db.execute('SELECT body FROM scenario_submissions WHERE queue_id=?', (value.get('queueId'),)).fetchone()
         return json.loads(row[0]).get('qualityTargets', {}) if row else {}

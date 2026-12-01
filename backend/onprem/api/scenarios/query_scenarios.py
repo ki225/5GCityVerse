@@ -61,6 +61,15 @@ class ScenarioQueries:
             raise ApplicationError(400, 'INVALID_OBSERVABILITY_QUERY', 'Invalid round id')
         return await asyncio.to_thread(self.control.store.events, round_id, after, limit)
 
+    async def round_event_rounds(self, *, limit=30):
+        try:
+            limit = int(limit)
+            if not 1 <= limit <= 200:
+                raise ValueError
+        except (TypeError, ValueError) as exc:
+            raise ApplicationError(400, 'INVALID_OBSERVABILITY_QUERY', 'limit must be an integer between 1 and 200') from exc
+        return await asyncio.to_thread(self.control.store.event_rounds, limit)
+
     @staticmethod
     def _action_query(cycle=None, action_id=None, call_id=None):
         from backend.onprem.api.network.query_observations import page_arguments

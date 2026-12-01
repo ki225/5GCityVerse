@@ -2,6 +2,8 @@ import {createContext,useContext,useEffect,useRef,useState,type ReactNode} from 
 import {usePresence} from '../CityMotion'
 import {createPortal} from 'react-dom'
 import {terms} from '../../../i18n/terms'
+import {latestEvent,type RoundEventsState} from '../../../onprem/services/evidence/roundEvents'
+import {EventsPanel} from './EventsPanel'
 
 const Target=createContext<HTMLDivElement|null>(null)
 export const DrawerProvider=Target.Provider
@@ -32,31 +34,33 @@ export function useEventEntries(samples:EventSample[]){
   },[samples])
   return entries
 }
-export function EventLogDrawer({entries,children,setHost,open:openRequest,onOpenChange}:{entries:Entry[];children:ReactNode;setHost:(node:HTMLDivElement|null)=>void;open?:boolean;onOpenChange?:(open:boolean)=>void}){
-  const [openLocal,setOpenLocal]=useState(false),[raw,setRaw]=useState(false)
+/** The 紀錄 entry: a toggle in the flow panel (showing the latest backend event) that opens a wide sheet with the events table.
+ *  The polling-diff snapshots are kept only in the collapsed 「原始狀態(除錯)」 section. */
+export function EventLogDrawer({current,active,rawEntries,children,setHost,open:openRequest,onOpenChange}:{current:RoundEventsState;active:boolean;rawEntries:Entry[];children:ReactNode;setHost:(node:HTMLDivElement|null)=>void;open?:boolean;onOpenChange?:(open:boolean)=>void}){
+  const [openLocal,setOpenLocal]=useState(false)
   const open=openRequest??openLocal
   const setOpen=(value:boolean)=>{setOpenLocal(value);onOpenChange?.(value)}
-  const [following,setFollowing]=useState(true),[copied,setCopied]=useState(false)
-  const viewport=useRef<HTMLDivElement>(null)
-  useEffect(()=>{
-    if(open && following && viewport.current)viewport.current.scrollTop=viewport.current.scrollHeight
-  },[open,following,entries])
   const presence=usePresence(open ? true : null)
-  const latest=entries[entries.length-1]
+  const latest=latestEvent(current.events)
   const section=useRef<HTMLElement>(null)
   useEffect(()=>{if(openRequest)section.current?.scrollIntoView?.({block:'nearest'})},[openRequest])
+  useEffect(()=>{
+    if(!open)return
+    const onKey=(e:KeyboardEvent)=>{if(e.key==='Escape')setOpen(false)}
+    window.addEventListener('keydown',onKey);return()=>window.removeEventListener('keydown',onKey)
+  })
   return <section ref={section} className="experiment-stop-log event-drawer" data-testid="event-log-drawer">
     <button type="button" className="experiment-log-toggle" aria-expanded={open} onClick={()=>setOpen(!open)}>
-      <strong>{open?'▾':'▸'} {terms.events}</strong><span>{latest?.message??latest?.source??terms.noEvents}</span><small>{entries.length}</small>
+      <strong>{open?'▾':'▸'} {terms.events}</strong><span>{latest?.text??terms.noEvents}</span><small>{current.events.length}</small>
     </button>
-    {presence.content && <div className="drawer-body" data-closing={presence.closing} aria-hidden={presence.closing}>
-      <div className="experiment-log-toolbar"><button onClick={()=>setRaw(!raw)} aria-pressed={raw}>{terms.raw}</button>
-        <button onClick={()=>setFollowing(!following)} aria-pressed={following}>{terms.follow}</button>
-        <button onClick={async()=>{try{await navigator.clipboard.writeText(entries.map(e=>new Date(e.at).toISOString()+' '+e.source+' '+e.detail).join('\n'));setCopied(true)}catch{setCopied(false)}}}>{copied?terms.copied:terms.copy}</button></div>
-      <div ref={viewport} className="experiment-log-viewport"><ol>{entries.map(e=><li key={e.id} data-level={e.level??'info'}>
-        <time>{new Date(e.at).toLocaleTimeString('zh-TW')}</time><span className="experiment-log-level">{terms[e.level??'info']}</span><div>{e.message??e.source}{raw&&<pre>{e.scope} {e.detail}</pre>}</div>
-      </li>)}</ol></div>
+    {presence.content && createPortal(<div className="events-sheet" role="dialog" aria-label="事件" data-testid="events-sheet" data-closing={presence.closing} aria-hidden={presence.closing}>
+      <header><h2>事件</h2><button type="button" data-testid="events-close" onClick={()=>setOpen(false)}>關閉 ✕</button></header>
+      <EventsPanel current={current} active={active}/>
+      <details className="events-raw" data-testid="events-raw"><summary>原始狀態(除錯)</summary>
+        {rawEntries.length?<ol>{rawEntries.slice().reverse().map(e=><li key={e.id} data-level={e.level??'info'}>
+          <time>{new Date(e.at).toLocaleTimeString('zh-TW',{hour12:false})}</time> <b>{e.source}</b> {e.message}<pre>{e.scope} {e.detail}</pre></li>)}</ol>:<p>尚無原始狀態</p>}
+      </details>
       {children}<div ref={setHost}/>
-    </div>}
+    </div>,document.body)}
   </section>
 }

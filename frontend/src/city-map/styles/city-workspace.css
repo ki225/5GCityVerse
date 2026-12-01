@@ -178,3 +178,47 @@
 .milestone-count {font-variant-numeric:tabular-nums}
 .milestone-all {margin:0 6px 8px;padding:2px 0;border:0;background:none;color:var(--color-primary-700,#1d4ed8);font-size:12px;cursor:pointer}
 .milestone-all:hover {text-decoration:underline}
+
+/* Events sheet: the full backend event table, a wide bottom sheet above the map and the flow panel. */
+.events-sheet { position:fixed; z-index:60; left:50%; bottom:12px; transform:translateX(-50%); width:min(1100px,calc(100vw - 24px)); height:min(72dvh,760px);
+  display:flex; flex-direction:column; gap:8px; padding:12px 16px; overflow:auto; background:#fff; border:1px solid #cfdad5; border-radius:16px; box-shadow:0 12px 40px #172b2633; font-size:13px; color:#172b26 }
+.events-sheet > header { display:flex; align-items:center; justify-content:space-between }
+.events-sheet h2 { font-size:15px; font-weight:700 }
+.events-sheet button, .events-sheet select, .events-sheet input { font:inherit }
+.events-panel { display:flex; flex-direction:column; gap:8px; min-height:0; flex:1 }
+.events-toolbar { display:flex; flex-wrap:wrap; align-items:center; gap:8px }
+.events-toolbar > button, .events-chips button, .events-seg button { min-height:32px; padding:4px 10px; border-radius:6px; border:1px solid #dce5e1; background:#fff; color:#52645d; font-size:12px }
+.events-seg { display:flex; padding:3px; gap:3px; border-radius:8px; background:#f0f4f2 }
+.events-seg button { border-color:transparent; background:transparent }
+.events-seg button[aria-pressed="true"], .events-chips button[aria-pressed="true"] { background:#0f766e; color:#fff; border-color:#0f766e; font-weight:600 }
+.events-chips { display:flex; flex-wrap:wrap; gap:6px }
+.events-toolbar > button:disabled { opacity:.45 }
+.events-round { display:flex; align-items:center; gap:6px; font-size:12px; color:#52645d }
+.events-round select { min-height:32px; max-width:min(420px,60vw); border:1px solid #dce5e1; border-radius:6px; padding:0 6px; background:#fff }
+.events-search { flex:1; min-width:180px; min-height:32px; border:1px solid #dce5e1; border-radius:6px; padding:0 10px }
+.events-count { margin-left:auto; font-size:12px; color:#52645d }
+.events-notice { margin:0; padding:6px 10px; border-radius:6px; background:#fef3c7; color:#92400e; font-size:12px }
+.events-scroll { min-height:120px; flex:1; overflow:auto; border:1px solid #e4ebe7; border-radius:8px }
+.events-table { width:100%; border-collapse:collapse; font-size:12.5px }
+.events-table th { position:sticky; top:0; z-index:1; background:#f0f4f2; text-align:left; padding:6px 10px; font-weight:600; color:#52645d }
+.events-table td { padding:6px 10px; border-top:1px solid #eef2f0; vertical-align:top }
+.events-table th:nth-child(1) { width:86px } .events-table th:nth-child(2) { width:84px } .events-table th:nth-child(3) { width:150px }
+.events-time { font-variant-numeric:tabular-nums; color:#52645d; white-space:nowrap }
+.events-level { display:inline-flex; align-items:center; gap:6px; white-space:nowrap }
+.events-level i { width:9px; height:9px; border-radius:50%; background:#94a3b8 }
+tr[data-level="ok"] .events-level i { background:#16a34a } tr[data-level="warn"] .events-level i { background:#d97706 } tr[data-level="error"] .events-level i { background:#dc2626 }
+tr[data-level="error"] .events-text { color:#991b1b }
+.events-source { white-space:nowrap }
+.events-link { padding:0 4px; border-radius:4px; color:#0f766e; text-decoration:underline dotted; background:transparent }
+.events-ue { margin-left:4px; font-family:ui-monospace,Consolas,monospace }
+.events-text { overflow-wrap:anywhere }
+.events-expand { width:20px; margin-right:4px; color:#52645d; background:transparent }
+.events-text mark, .events-sheet mark { background:#fde68a; color:inherit; border-radius:2px }
+.events-detail td { background:#f7f9f8 }
+.events-detail dl { display:grid; grid-template-columns:max-content 1fr; gap:2px 12px; margin:0; font-family:ui-monospace,Consolas,monospace; font-size:12px }
+.events-detail dt { color:#52645d } .events-detail dd { margin:0; overflow-wrap:anywhere }
+.events-empty { padding:16px; text-align:center; color:#52645d }
+.events-raw { font-size:12px } .events-raw summary { cursor:pointer; color:#52645d }
+.events-raw ol { list-style:none; padding:0; max-height:200px; overflow:auto }
+.events-raw pre { white-space:pre-wrap; overflow-wrap:anywhere; font-size:11px; max-height:80px; overflow:auto }
+@media(max-width:599px) { .events-sheet { bottom:0; width:100vw; height:80dvh; border-radius:16px 16px 0 0 } .events-table th:nth-child(3) { width:90px } }

@@ -60,6 +60,11 @@ class ScenarioController:
                                                 limit=request.query_params.get('limit', '1000'))
         return JSONResponse(value, headers={'Cache-Control': 'no-store'})
 
+    async def round_event_rounds(self, request):
+        """Recent rounds that have an event journal, newest first."""
+        value = await self.queries.round_event_rounds(limit=request.query_params.get('limit', '30'))
+        return JSONResponse(value, headers={'Cache-Control': 'no-store'})
+
     async def observation_events(self, request):
         round_id = query_id(request, 'roundId')
         view = await self._discussion(request, dict(roundId=round_id), round_id)

@@ -1,18 +1,33 @@
 import { useEffect, useState } from 'react'
 import { startScenarioPolling } from '../../../services/scenarioPolling'
-import { mergeRoundEvents, readRoundEvents, type RoundEvent } from '../../../services/evidence/roundEvents'
+import { applyRoundEventPage, emptyRoundEvents, readRoundEvents, readRoundList, type RoundEventsState, type RoundListItem } from '../../../services/evidence/roundEvents'
 
-/** The round's backend event journal. A new mount (page reload) reads from seq 0, so the full list is restored. */
-export function useRoundEvents(roundId: string | null): RoundEvent[] {
-  const [state, setState] = useState<{ owner: string | null; events: RoundEvent[] }>({ owner: null, events: [] })
+/** The backend event journal of one round, polled incrementally (afterSeq) and merged by event id.
+ *  `roundId` a string: that round. null: the latest round with a journal (the fallback when no round is active, so a reload
+ *  after a stop still has its events; a newer round replaces it). undefined: idle, nothing is read.
+ *  A new mount (page reload) reads from seq 0, so the full list is restored. */
+export function useRoundEvents(roundId: string | null | undefined, options: { intervalMs?: number } = {}): RoundEventsState {
+  const [state, setState] = useState<{ key: string | null | undefined; value: RoundEventsState }>({ key: undefined, value: emptyRoundEvents })
+  const interval = options.intervalMs ?? (roundId === null ? 5000 : 2000)
   useEffect(() => {
-    setState({ owner: roundId, events: [] })
-    if (!roundId) return
-    let cursor = 0
-    return startScenarioPolling(signal => readRoundEvents(roundId, cursor, signal), page => {
-      cursor = page.nextSeq
-      if (page.events.length) setState(current => current.owner === roundId ? { owner: roundId, events: mergeRoundEvents(current.events, page.events) } : current)
-    }, () => undefined, { intervalMs: page => page.hasMore ? 0 : 2000 })
-  }, [roundId])
-  return state.owner === roundId ? state.events : []
+    let held: RoundEventsState = { ...emptyRoundEvents, roundId: roundId ?? null }
+    setState({ key: roundId, value: held })
+    if (roundId === undefined) return
+    const follow = roundId === null
+    return startScenarioPolling(signal => readRoundEvents(roundId, held.cursor, signal), page => {
+      held = applyRoundEventPage(held, page, follow).state
+      setState(current => current.key === roundId ? { key: roundId, value: held } : current)
+    }, () => undefined, { intervalMs: page => page.hasMore || applyRoundEventPage(held, page, follow).refetch ? 0 : interval })
+  }, [roundId, interval])
+  return state.key === roundId ? state.value : { ...emptyRoundEvents, roundId: roundId ?? null }
+}
+
+/** Recent rounds for the selector; read while `enabled` (the panel is open), refreshed every 10 s. */
+export function useRoundList(enabled: boolean): RoundListItem[] {
+  const [rounds, setRounds] = useState<RoundListItem[]>([])
+  useEffect(() => {
+    if (!enabled) return
+    return startScenarioPolling(signal => readRoundList(signal), setRounds, () => undefined, { intervalMs: 10000 })
+  }, [enabled])
+  return rounds
 }
