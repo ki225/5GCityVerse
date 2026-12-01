@@ -19,6 +19,11 @@ MIN_ECHOES = 20
 # A demand is judged on its last this-many samples of each source (receiver windows for rate, usable echo probes for
 # RTT / loss), all within the round snapshot and within PROBE_SECONDS of the newest one.
 WINDOW_SAMPLES = 5
+# Hysteresis: a demand's met / not_met verdict changes only after this many consecutive evaluations (one per sample) agree
+# on the new value, so a metric hovering around its target does not flip the verdict on every sample.
+CONFIRM_EVALUATIONS = 2
+# The stateless walk looks at the last this-many sample positions of a demand (bounds the cost of a long round).
+HYSTERESIS_POSITIONS = 20
 METRIC_KEYS = {"app_received_bps": "rate", "app_rtt_ms": "rtt_p95", "app_probe_loss_ratio": "loss"}
 
 
@@ -96,27 +101,66 @@ def window_metrics(rows, targets):
     return results
 
 
-def demand_verdict(rows, targets, newest):
-    """(verdict, reason, observedAt, metric results, failed metric keys) of one demand from its windows (oldest first).
-
-    Judged on the last WINDOW_SAMPLES samples of each source, not the newest one. No usable sample of a metric keeps the
-    existing undecided reasons (no_rate / no_echo_probe); a single usable sample is still judged, as a window of one.
-    """
-    if not targets:
-        return "undecided", "no_targets", None, [], []
-    if not rows:
-        return "undecided", "no_measurement", None, [], []
-    last = rows[-1]
-    if is_stale(rows, newest):
-        return "undecided", "stale_measurement", last["observedAt"], [], []
+def _raw_verdict(rows, targets):
+    """(verdict, reason, results, failed keys) of the window ending at rows[-1], without staleness or hysteresis."""
     results = window_metrics(rows, targets)
     failed = [r["key"] for r in results if r["met"] is False]
     if failed:
-        return "not_met", "targets_missed", last["observedAt"], results, failed
+        return "not_met", "targets_missed", results, failed
     if any(r["met"] is None for r in results):
         missing = any(r["value"] is None and r["metric"] != "app_received_bps" for r in results)
-        return "undecided", "no_echo_probe" if missing else "no_rate", last["observedAt"], results, []
-    return "met", None, last["observedAt"], results, []
+        return "undecided", "no_echo_probe" if missing else "no_rate", results, []
+    return "met", None, results, []
+
+
+def _stable_verdict(rows, targets):
+    """(stable verdict, failed keys of the evaluation that last agreed with it, pending raw verdict or None).
+
+    Walks the last HYSTERESIS_POSITIONS sample positions oldest first and evaluates the raw window ending at each. Only
+    decisive evaluations (met / not_met) take part. The stable verdict starts at the first decisive one and flips only
+    when CONFIRM_EVALUATIONS consecutive decisive evaluations all differ from it. While it holds, failed keys follow the
+    newest evaluation that agreed with it (so a stable not_met keeps naming the missed targets, a stable met has none).
+    pending is the newest raw verdict when it differs from the stable one but is not yet confirmed.
+    """
+    stable = failed = pending = None
+    differing = 0
+    for end in range(max(1, len(rows) - HYSTERESIS_POSITIONS + 1), len(rows) + 1):
+        verdict, _, _, raw_failed = _raw_verdict(rows[:end], targets)
+        if verdict == "undecided":
+            continue
+        if stable is None or verdict == stable:
+            stable, failed, differing = verdict, raw_failed, 0
+        else:
+            differing += 1
+            if differing >= CONFIRM_EVALUATIONS:
+                stable, failed, differing = verdict, raw_failed, 0
+        pending = verdict if verdict != stable else None
+    return stable, failed, pending
+
+
+def demand_verdict(rows, targets, newest):
+    """(verdict, reason, observedAt, metric results, failed metric keys, pending) of one demand (rows oldest first).
+
+    Judged on the last WINDOW_SAMPLES samples of each source, not the newest one. No usable sample of a metric keeps the
+    existing undecided reasons (no_rate / no_echo_probe); a single usable sample is still judged, as a window of one.
+    Staleness and an undecided newest window are reported at once. Otherwise met / not_met has hysteresis (see
+    _stable_verdict): metrics are always those of the newest window; failed keys come from the evaluation behind the
+    stable verdict, so while a flip is pending they can disagree with the metrics' own met flags. pending is the raw
+    verdict awaiting confirmation, else None.
+    """
+    if not targets:
+        return "undecided", "no_targets", None, [], [], None
+    if not rows:
+        return "undecided", "no_measurement", None, [], [], None
+    last = rows[-1]
+    if is_stale(rows, newest):
+        return "undecided", "stale_measurement", last["observedAt"], [], [], None
+    raw, reason, results, raw_failed = _raw_verdict(rows, targets)
+    if raw == "undecided":
+        return raw, reason, last["observedAt"], results, [], None
+    stable, failed, pending = _stable_verdict(rows, targets)
+    return (stable, "targets_missed" if stable == "not_met" else None, last["observedAt"], results,
+            failed if stable == "not_met" else [], pending)
 
 
 def round_verdict(snapshot, quality_targets):
@@ -128,10 +172,10 @@ def round_verdict(snapshot, quality_targets):
         by_demand.setdefault(row["demandId"], []).append(row)
     per_ue = []
     for demand in (snapshot.get("startupReceipt") or {}).get("demands", []):
-        verdict, reason, observed_at, results, failed = demand_verdict(
+        verdict, reason, observed_at, results, failed, pending = demand_verdict(
             by_demand.get(demand["demandId"], []), quality_targets.get(demand["demandId"], []), newest)
         per_ue.append(dict(demandId=demand["demandId"], ueId=demand["ueId"], verdict=verdict, reason=reason,
-                           observedAt=observed_at, failedMetrics=failed, metrics=results))
+                           observedAt=observed_at, failedMetrics=failed, metrics=results, pending=pending))
     counts = {k: sum(1 for p in per_ue if p["verdict"] == k) for k in ("met", "not_met", "undecided")}
     overall = ("not_met" if counts["not_met"] else "undecided" if counts["undecided"] or not per_ue else "met")
     return dict(schemaVersion="cityverse.round-verdict/v1", overall=overall, counts=counts, perUe=per_ue)

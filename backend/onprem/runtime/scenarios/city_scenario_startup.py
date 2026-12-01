@@ -231,8 +231,11 @@ class CityScenarioExecution:
                         # Reads that timed out even after the retry: a busy cluster, not a measurement failure. Keep the
                         # last sample and only report an error once the misses persist.
                         skipped += 1
-                        LOG.warning('Receiver monitor %s/%s skipped sample %d: %s', run, row['demandId'], skipped, error)
+                        LOG.warning('Receiver monitor %s/%s (%s) skipped sample, %d consecutive: %s',
+                                    run, row['demandId'], row.get('ueId'), skipped, error)
                         if skipped >= MAX_SKIPPED_SAMPLES:
+                            LOG.warning('Receiver monitor %s/%s (%s): %d consecutive skipped samples, reporting measurementError',
+                                        run, row['demandId'], row.get('ueId'), skipped)
                             await self._save_monitor_error(run, row, str(error))
                     except Exception as error:
                         LOG.warning('Receiver monitor %s/%s: %s', run, row['demandId'], error)

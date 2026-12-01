@@ -1,12 +1,14 @@
 """A run/demand scoped iperf client and its two native interval streams."""
 import asyncio
 import json
+import logging
 import math
 import time
 from datetime import datetime
 
 from backend.onprem.runtime.resources.kube_cache import KubectlTimeout
 
+LOG = logging.getLogger(__name__)
 STOP_TIMEOUTS = (6, 15, 30)
 # A sampling read that misses its 6 s limit is tried once more with a longer one before the sample is skipped.
 READ_TIMEOUTS = (6, 12)
@@ -90,16 +92,24 @@ class SampleSkipped(KubectlTimeout):
     """A sampling read timed out after its retries; the sample is dropped, which is not yet a measurement error."""
 
 
-async def retry_timeouts(call, limits):
+async def retry_timeouts(call, limits, label='kubectl'):
     """await call(limit) for each limit in turn; only a KubectlTimeout moves on to the next, longer limit.
 
-    The last timeout is raised. Any other failure surfaces at once."""
-    for attempt, limit in enumerate(limits):
+    The last timeout is raised. Any other failure surfaces at once. label (the command type, e.g. exec / logs) names
+    the retries in the log: each timeout, and whether the retry that followed succeeded."""
+    retried = False
+    for attempt, limit in enumerate(limits, 1):
         try:
-            return await call(limit)
+            result = await call(limit)
         except KubectlTimeout:
-            if attempt == len(limits) - 1:
+            LOG.info('kubectl %s timed out on attempt %d/%d (limit %ss)', label, attempt, len(limits), limit)
+            if attempt == len(limits):
                 raise
+            retried = True
+        else:
+            if retried:
+                LOG.info('kubectl %s retry succeeded on attempt %d/%d (limit %ss)', label, attempt, len(limits), limit)
+            return result
 
 
 def echo_offset(index):
@@ -217,9 +227,9 @@ class ScenarioJob:
             raise RuntimeError('Application Pod disappeared')
         read = 'd=/tmp/cityverse-job-$1; if [ -f "$d/done" ]; then echo "iperf process exited"; fi; '                'if [ -f "$d/error" ]; then cat "$d/error"; fi; if [ -f "$d/last" ]; then cat "$d/last"; fi'
         results = await asyncio.gather(
-            retry_timeouts(lambda limit: self.client_exec(read, timeout=limit), READ_TIMEOUTS),
+            retry_timeouts(lambda limit: self.client_exec(read, timeout=limit), READ_TIMEOUTS, 'exec'),
             retry_timeouts(lambda limit: self.client.run('logs', r['applicationInstanceId'], '-c', r['listener'],
-                                                         '--tail=12', '--timestamps=true', timeout=limit), READ_TIMEOUTS),
+                                                         '--tail=12', '--timestamps=true', timeout=limit), READ_TIMEOUTS, 'logs'),
             return_exceptions=True)
         failures = [x for x in results if isinstance(x, BaseException)]
         if failures:
@@ -304,4 +314,4 @@ class ScenarioJob:
         if pod and pod['metadata']['uid'] == r['podUid'] and pod.get('status', {}).get('phase') == 'Running':
             # Releasing the job is idempotent. A busy node can exceed the 6s limit, so a timeout is retried with a
             # longer limit each time; any other failure still surfaces at once.
-            await retry_timeouts(lambda limit: self.client_exec(STOP, timeout=limit, priority=True), STOP_TIMEOUTS)
+            await retry_timeouts(lambda limit: self.client_exec(STOP, timeout=limit, priority=True), STOP_TIMEOUTS, 'exec-stop')
