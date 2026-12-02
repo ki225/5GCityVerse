@@ -70,9 +70,81 @@ def group_alive(pgid: int) -> bool:
     return False
 
 
-def stop_record(record: dict | None, *, grace_seconds: int = 10) -> None:
+# What a launcher-started service looks like on the command line; used only when the recorded pid no longer matches.
+SERVICE_MARKERS = {"backend": ("backend.onprem.api.system.server",), "frontend": ("server.mjs",)}
+
+
+def listening_pids(port: int) -> set[int]:
+    """Pids holding a TCP listener on `port` (IPv4 or IPv6), found through /proc only."""
+    inodes = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            rows = Path(table).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            cols = row.split()
+            if len(cols) > 9 and cols[3] == "0A" and int(cols[1].rsplit(":", 1)[1], 16) == port:
+                inodes.add(f"socket:[{cols[9]}]")
+    pids = set()
+    for fd_dir in Path("/proc").glob("[0-9]*/fd"):
+        try:
+            if any(os.readlink(fd) in inodes for fd in fd_dir.iterdir()):
+                pids.add(int(fd_dir.parent.name))
+        except OSError:
+            pass
+    return pids
+
+
+def cmdline(pid: int) -> str:
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def stop_listener(name: str, port: int, markers: tuple, *, grace_seconds: int = 10) -> None:
+    """Fallback when the recorded pid is stale: stop what really listens on the port, but only when its
+    command line carries this service's marker. Anything else on the port is never touched; raise instead."""
+    pids = listening_pids(port)
+    if not pids:
+        return  # nothing listens: the service is already gone
+    foreign = [pid for pid in pids if not any(marker in cmdline(pid) for marker in markers)]
+    if foreign:
+        raise RuntimeError(f"{name}: port {port} is held by pid {sorted(foreign)} whose command line does not look like "
+                           f"the launcher's {name}; not stopping it. Stop it manually; runtime state kept")
+    for sig, wait in ((signal.SIGTERM, grace_seconds), (signal.SIGKILL, 5)):
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                pass
+        deadline = time.monotonic() + wait
+        while any(pid_alive(pid) for pid in pids) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if not any(pid_alive(pid) for pid in pids):
+            break
+        print(f"{name} pid {sorted(pids)} still running after {wait}s; escalating", file=sys.stderr)
+    if listening_pids(port):
+        raise RuntimeError(f"{name}: port {port} is still in use after stopping pid {sorted(pids)}; runtime state kept")
+    print(f"Recorded {name} pid was stale; stopped the {name} listening on port {port} (pid {sorted(pids)})")
+
+
+def stop_record(record: dict | None, *, grace_seconds: int = 10, name: str | None = None,
+                port: int | None = None) -> None:
+    """Stop a launcher-owned process group. With `name` and `port`, a record whose pid no longer matches
+    (restart, reuse, lost pgrp) falls back to stop_listener; failures raise so the caller keeps runtime.json."""
     if not owned(record):
-        return  # PID reuse, reboot or an external service never grants ownership.
+        if record and name and port:
+            stop_listener(name, port, SERVICE_MARKERS.get(name, ()), grace_seconds=grace_seconds)
+        return  # an external service never grants ownership.
     pgid = record["pid"]
     try:
         os.killpg(pgid, signal.SIGTERM)
@@ -283,8 +355,20 @@ def main() -> int:
             start(args, state_path)
         elif state_path.exists():
             state = json.loads(state_path.read_text())
+            errors = []
             for name in ("frontend", "backend"):
-                stop_record(state.get(name), grace_seconds=args.shutdown_timeout if name == "backend" else 10)
+                url = state.get(f"{name}_url") or ""
+                try:
+                    port = int(url.rsplit(":", 1)[1].split("/")[0])
+                except (IndexError, ValueError):
+                    port = None
+                try:
+                    stop_record(state.get(name), grace_seconds=args.shutdown_timeout if name == "backend" else 10,
+                                name=name, port=port)
+                except RuntimeError as exc:
+                    errors.append(str(exc))
+            if errors:
+                raise RuntimeError("Stop incomplete, runtime state kept: " + "; ".join(errors))
             state_path.unlink()
             print("Stopped launcher-owned services; infra and external backend unchanged")
         else:

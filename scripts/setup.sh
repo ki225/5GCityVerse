@@ -89,14 +89,24 @@ json() { python3 -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.arg
 
 # ---------------------------------------------------------------- preflight
 stage preflight
-[[ -d $GNB_DIR ]] || die "--gnb-artifact-dir is required and must exist"
-[[ -f $TM_ARCHIVE ]] || die "--traffic-manager-archive is required and must exist"
-[[ -f $WEB_CREDS ]] || die "--webconsole-credentials is required (JSON with username/password)"
+# Report every missing input at once, with the option that supplies it.
+missing=()
+[[ -d $GNB_DIR ]] || missing+=("  --gnb-artifact-dir DIR           directory with the free-ran-ue artifacts      (looked in: $GNB_DIR)")
+[[ -f $TM_ARCHIVE ]] || missing+=("  --traffic-manager-archive FILE   traffic-manager OCI archive                   (looked in: $TM_ARCHIVE)")
+[[ -f $WEB_CREDS ]] || missing+=("  --webconsole-credentials FILE    JSON {\"username\": ..., \"password\": ...}       (looked in: $WEB_CREDS)")
+[[ -z $SMF_ARCHIVE || -f $SMF_ARCHIVE ]] || missing+=("  --smf-archive FILE               managed SMF image archive (or pass --smf-archive '' to build it with docker) (looked in: $SMF_ARCHIVE)")
+if (( ${#missing[@]} )); then
+  [[ -d $IMG_DIR ]] || img_note="
+The default image directory $IMG_DIR does not exist (run 'make' first, or set CITYVERSE_IMAGES_DIR)."
+  die "required image files are missing. Pass each of these options with an existing path:
+$(printf '%s
+' "${missing[@]}")${img_note:-}
+Example: sudo ./scripts/setup.sh --gnb-artifact-dir DIR --traffic-manager-archive FILE --smf-archive FILE --webconsole-credentials FILE --yes"
+fi
 python3 - "$WEB_CREDS" <<'PY' || die "WebConsole credentials file must hold nonempty username and password"
 import json,sys; d=json.load(open(sys.argv[1]))
 assert isinstance(d,dict) and all(isinstance(d.get(k),str) and d[k] for k in ('username','password'))
 PY
-[[ -n $SMF_ARCHIVE ]] && { [[ -f $SMF_ARCHIVE ]] || die "--smf-archive not found"; }
 [[ -n $SMF_ARCHIVE ]] || command -v docker >/dev/null || die "docker is needed to build the managed SMF (or pass --smf-archive)"
 [[ -x $NODE_BIN/node && -x $NODE_BIN/npm ]] || die "Linux node/npm not found (use --node-bin-dir; Windows executables are unsupported)"
 "$NODE_BIN/node" -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=12)?0:1)' \
