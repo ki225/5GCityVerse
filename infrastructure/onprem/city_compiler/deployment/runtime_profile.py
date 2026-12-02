@@ -46,6 +46,9 @@ class LatencyModelProfile(Value):
     tier_ms: LatencyTierMs | None = None
     jitter_ratio: float | None = None
     access_loss_per_km: float | None = None
+    app_ms_per_metre: float | None = None
+    cell_capacity_mbps: float | None = None
+    cell_queue_ms: float | None = None
 
 
 class SiteApplications(Value):

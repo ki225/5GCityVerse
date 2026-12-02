@@ -125,7 +125,7 @@ python3 infrastructure/onprem/scripts/validate-virtual-sites.py /path/to/render/
 
 N3 的 `delayUs` 只描述連線,渲染 ConfigMap 不會套用 netem。
 
-執行期設定檔可加 `latencyModel {enabled, aMsPerMetre?, bMsPerMetre?, tierMs?, jitterRatio?, accessLossPerKm?}`,編譯進 `city.transportDelay.latencyModel`。啟用時後端在 Pod 內以 tc netem 整形:
+執行期設定檔可加 `latencyModel {enabled, aMsPerMetre?, bMsPerMetre?, tierMs?, jitterRatio?, accessLossPerKm?, appMsPerMetre?, cellCapacityMbps?, cellQueueMs?}`(cellCapacityMbps 預設 50,每個 gNB 的 N3 每方向共享容量,0/null 關閉;cellQueueMs 預設 60,容量瓶頸前的佇列上限),編譯進 `city.transportDelay.latencyModel`。啟用時後端在 Pod 內以 tc netem 整形:
 
 | 區段 | 介面 |
 |---|---|

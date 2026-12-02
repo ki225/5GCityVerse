@@ -263,6 +263,9 @@
                     "central": {"type": "number", "minimum": 0}
                   }
                 },
+                "appMsPerMetre": {"type": "number", "minimum": 0},
+                "cellCapacityMbps": {"type": ["number", "null"], "minimum": 0},
+                "cellQueueMs": {"type": "number", "minimum": 1, "maximum": 1000},
                 "jitterRatio": {"type": "number", "minimum": 0, "exclusiveMaximum": 1},
                 "accessLossPerKm": {"type": "number", "minimum": 0, "maximum": 1}
               }

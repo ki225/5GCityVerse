@@ -18,8 +18,11 @@ def original_interface(dev, raw):
         return rules.InterfacePlan(dev)
     if root[0] == 'netem':
         return rules.InterfacePlan(dev, rules.Netem(round(root[2]), round(root[3]), root[4]))
-    classes = []
+    classes, default = [], None
     for minor, parameters in observed['classes'].items():
+        if minor == rules.DEFAULT_MINOR and not observed['filters'].get(minor):
+            default = rules.Netem(round(parameters[0]), round(parameters[1]), parameters[2])
+            continue
         matches = observed['filters'].get(minor, set())
         dst = next((m.split('/')[0] for m in matches if m.endswith('/ffffffff at 16')), None)
         protocol = next((m.split('/')[0] for m in matches if m.endswith('/00ff0000 at 8')), None)
@@ -31,7 +34,7 @@ def original_interface(dev, raw):
         if matches != rules.expected_matches(rule):
             raise RuntimeError(f'tc {dev}: unsupported existing filter on class {minor:x}')
         classes.append(rule)
-    return rules.InterfacePlan(dev, classes=tuple(classes))
+    return rules.InterfacePlan(dev, classes=tuple(classes), default=default)
 
 
 class ScenarioLatency:
@@ -48,8 +51,15 @@ class ScenarioLatency:
         ues = tuple(replace(u, serving_upf_id=selected[u.ue_id]['upfId']) for u in topo.ues if u.ue_id in selected)
         cells = {u.serving_gnb_id for u in ues}
         upfs = {u.serving_upf_id for u in ues}
+        sites = self.context.bootstrap_commission.compiled['city'].get('sites') or {}
+        central = self.context.bootstrap_commission.compiled['bootstrap']['centralSiteId']
+        apps = []
+        for r in rows:
+            site = r.get('applicationSite') or central
+            apps.append(rules.AppNode(r['demandId'], r['ueId'], r.get('address') if r.get('applicationReady') else None,
+                                      site, tuple(sites[site]['position']) if 'position' in (sites.get(site) or {}) else None))
         scoped = rules.Topology(ues, tuple(g for g in topo.gnbs if g.gnb_id in cells),
-                                tuple(u for u in topo.upfs if u.upf_id in upfs))
+                                tuple(u for u in topo.upfs if u.upf_id in upfs), tuple(apps))
         return rules.desired_state(self.model, scoped)
 
     def targets(self, row):

@@ -212,6 +212,14 @@ class DecisionActions:
                     if ready["applicationSite"] != site or ready["applicationNode"] != node:
                         raise RuntimeError("Application Pod readback differs from requested site or node")
                     await save(row, **ready, state="application-ready")
+                    if row.get("latencyApplied") and not row.get("latencyReleased"):
+                        # The UPF-to-application delay follows the application: re-plan n6 for the new Pod IP/site.
+                        latency = ScenarioLatency(self.context, direct.store, run)
+                        if latency.enabled:
+                            with operation_step("latency-app-segment"):
+                                targets = latency.targets(row)
+                                await save(row, latencyTargets=targets)
+                                await latency.reconcile(targets)
                     if restart:
                         await start(row)
             elif kind in ("reattach_ue", "reestablish_sessions"):

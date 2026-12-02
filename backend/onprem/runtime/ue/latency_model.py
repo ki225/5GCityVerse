@@ -4,7 +4,7 @@ EQUIVALENT MODEL, NOT A PHYSICAL VALUE. Virtual city metres are mapped onto an
 amplified delay so that topology changes (a nearer gNB, a nearer UPF) are
 measurable by the UE echo probe:
 
-    one_way_ms = access_m * a + backhaul_m * b + tier_ms[upf tier]
+    one_way_ms = access_m * a + backhaul_m * b + tier_ms[upf tier] + app_m * c
     rtt_ms     = 2 * one_way_ms            (each segment jitters by +-jitter_ratio)
     access loss per direction = access_km * access_loss_per_km (backhaul/tier: 0)
 
@@ -12,6 +12,16 @@ access_m is the 2D distance from the UE's scenario position (positionSource
 "scenario", never bootstrapPosition) to its serving gNB; backhaul_m is the
 distance from that gNB to its UPF's facility. a > b is mandatory: otherwise a
 gNB deployed nearer to the UE could not lower the delay.
+
+app_m is the distance from the serving UPF's site to the site the demand's application Pod is placed on
+(place_application); c = app_ms_per_m (config appMsPerMetre). An application at the UPF's own site adds 0, so a
+demand without a placement (default site = the central site, where the shared UPF lives) keeps its previous RTT.
+The segment is applied once on the UPF n6 uplink (round-trip share 2 * app_m * c), because application Pods run
+without NET_ADMIN and cannot shape their own return path.
+
+Not a delay but a shared bottleneck: each gNB's N3 has a fixed capacity (cellCapacityMbps, default 50, 0 = off) per
+direction that all UEs under that gNB share, with a bounded queue (cellQueueMs). Delay and RTT numbers above are the
+unloaded values; load adds queueing delay up to the queue bound and loss beyond it.
 
 DEFAULT_LATENCY_MODEL holds the values decided by the project owner for P2c
 (2026-11, "a=0.004 ms/m, b=0.001 ms/m, edge 1 / distributed 3 / central 6 ms,
@@ -25,7 +35,8 @@ from types import MappingProxyType
 
 MODEL_NOTE = 'equivalent model, not a physical value'
 TIERS = ('edge', 'distributed', 'central')
-CONFIG_KEYS = frozenset({'enabled', 'aMsPerMetre', 'bMsPerMetre', 'tierMs', 'jitterRatio', 'accessLossPerKm'})
+CONFIG_KEYS = frozenset({'enabled', 'aMsPerMetre', 'bMsPerMetre', 'tierMs', 'appMsPerMetre', 'jitterRatio', 'accessLossPerKm',
+                         'cellCapacityMbps', 'cellQueueMs'})
 
 
 def _number(value, name):
@@ -42,6 +53,15 @@ class LatencyModel:
     jitter_ratio: float = 0.05
     access_loss_per_km: float = 0.001  # fraction per km per direction (0.001 == 0.1 %/km)
     note: str = MODEL_NOTE
+    # Default 0.003 ms/m: with the shared UPF at the central site (12000, 12000) every non-central site is
+    # >= 7000 m away (distributed 7000 m, edge 8485 m), i.e. >= 2 * 7000 * 0.003 = 42 ms RTT more than central.
+    app_ms_per_m: float = 0.003
+    # Shared cell capacity: every gNB's N3 carries at most this many Mbit/s per direction, shared by all UEs under
+    # it (a UPF's downlink class per gNB gets the same figure). 0 turns the shared bottleneck off. cell_queue_ms
+    # bounds the queue in front of the bottleneck (about that many ms of line-rate bytes), so overload shows up as
+    # queueing delay up to that bound plus loss beyond it, never as unbounded delay.
+    cell_capacity_mbps: float = 50.0
+    cell_queue_ms: float = 60.0
 
     def __post_init__(self):
         a = _number(self.a_ms_per_m, 'a_ms_per_m')
@@ -53,6 +73,11 @@ class LatencyModel:
         tiers = {tier: _number(self.tier_ms[tier], 'tier_ms.' + tier) for tier in TIERS}
         if not tiers['edge'] <= tiers['distributed'] <= tiers['central']:
             raise ValueError('tier_ms must be monotonic: edge <= distributed <= central')
+        _number(self.app_ms_per_m, 'app_ms_per_m')
+        _number(self.cell_capacity_mbps, 'cell_capacity_mbps')
+        queue = _number(self.cell_queue_ms, 'cell_queue_ms')
+        if self.cell_capacity_mbps and not 1 <= queue <= 1000:
+            raise ValueError('cell_queue_ms must be between 1 and 1000 ms')
         jitter = _number(self.jitter_ratio, 'jitter_ratio')
         if jitter >= 1:
             raise ValueError('jitter_ratio must be below 1')
@@ -63,7 +88,8 @@ class LatencyModel:
 
     def as_config(self):
         return {'aMsPerMetre': self.a_ms_per_m, 'bMsPerMetre': self.b_ms_per_m, 'tierMs': dict(self.tier_ms),
-                'jitterRatio': self.jitter_ratio, 'accessLossPerKm': self.access_loss_per_km, 'note': self.note}
+                'appMsPerMetre': self.app_ms_per_m, 'cellCapacityMbps': self.cell_capacity_mbps,
+                'cellQueueMs': self.cell_queue_ms, 'jitterRatio': self.jitter_ratio, 'accessLossPerKm': self.access_loss_per_km, 'note': self.note}
 
 
 DEFAULT_LATENCY_MODEL = LatencyModel()
@@ -83,13 +109,23 @@ def backhaul_ms(model, backhaul_m):
     return _number(backhaul_m, 'backhaul_m') * model.b_ms_per_m
 
 
-def one_way_ms(model, access_m, backhaul_m, tier):
-    return access_ms(model, access_m) + backhaul_ms(model, backhaul_m) + tier_ms(model, tier)
+def app_ms(model, app_m):
+    """One-way delay of the UPF-to-application segment."""
+    return _number(app_m, 'app_m') * model.app_ms_per_m
 
 
-def rtt_ms(model, access_m, backhaul_m, tier):
+def cell_capacity_bps(model):
+    """Per-gNB N3 capacity in bit/s per direction; None when the shared bottleneck is off."""
+    return round(model.cell_capacity_mbps * 1_000_000) if model.cell_capacity_mbps > 0 else None
+
+
+def one_way_ms(model, access_m, backhaul_m, tier, app_m=0.0):
+    return access_ms(model, access_m) + backhaul_ms(model, backhaul_m) + tier_ms(model, tier) + app_ms(model, app_m)
+
+
+def rtt_ms(model, access_m, backhaul_m, tier, app_m=0.0):
     """Nominal echo RTT (jitter is zero-mean, so it does not shift the nominal value)."""
-    return 2 * one_way_ms(model, access_m, backhaul_m, tier)
+    return 2 * one_way_ms(model, access_m, backhaul_m, tier, app_m)
 
 
 def access_loss(model, access_m):
@@ -118,6 +154,10 @@ def model_from_config(raw):
     model = LatencyModel(a_ms_per_m=raw.get('aMsPerMetre', base.a_ms_per_m),
                          b_ms_per_m=raw.get('bMsPerMetre', base.b_ms_per_m),
                          tier_ms={**base.tier_ms, **(tiers or {})},
+                         app_ms_per_m=raw.get('appMsPerMetre', base.app_ms_per_m),
+                         cell_capacity_mbps=0 if raw.get('cellCapacityMbps', base.cell_capacity_mbps) is None
+                         else raw.get('cellCapacityMbps', base.cell_capacity_mbps),
+                         cell_queue_ms=raw.get('cellQueueMs', base.cell_queue_ms),
                          jitter_ratio=raw.get('jitterRatio', base.jitter_ratio),
                          access_loss_per_km=raw.get('accessLossPerKm', base.access_loss_per_km))
     return model, enabled
