@@ -19,18 +19,52 @@ MIN_AFTER_RATE_SAMPLES = 3
 MIN_AFTER_PROBES = 2
 
 
-# A change counts only when it exceeds this fraction of the before value and the before window's own scatter
-# (half its per-sample range, the "noise" of window_metrics). A before window without per-sample values (older stored
-# baselines) is judged on the relative threshold alone.
+# A change counts only when it exceeds this fraction of the before value and the before window's own scatter (the "noise"
+# of window_metrics: MAD for RTT, trimmed half-range for loss, half-range for rate; none with fewer than 3 samples). A before
+# window without per-sample values (older stored baselines) is judged on the relative threshold alone. A metric that crosses
+# its target line (met before != met after) is significant whatever the noise.
 CHANGE_RATIO = 0.10
 
 
-def significant(before, after, noise=0):
-    """True when |after - before| exceeds both before * CHANGE_RATIO and the noise estimate."""
+def significant(before, after, noise=0, met_before=None, met_after=None):
+    """True when the metric crossed its target line, or |after - before| exceeds both before * CHANGE_RATIO and the noise."""
     if before is None or after is None:
         return False
+    if met_before is not None and met_after is not None and met_before != met_after:
+        return True
     delta = abs(after - before)
     return delta > abs(before) * CHANGE_RATIO and delta > (noise or 0)
+
+
+def direction(m):
+    """'better' / 'worse' / None for one comparison row: which way the metric moved relative to its target.
+
+    Better needs a significant gain. Worse is a significant loss, or a metric that still misses its target after the action
+    and moved the wrong way by at least half the change ratio (such a drift is not proof of harm, but an action that
+    leaves a failing metric visibly further from its target must not be reported as a plain improvement).
+    """
+    delta = m.get("deltaDeficit")
+    if delta is None:
+        return None
+    if delta > 0 and m.get("significant"):
+        return "better"
+    if delta < 0:
+        if m.get("significant"):
+            return "worse"
+        before, after = m.get("before"), m.get("after")
+        if m.get("metAfter") is False and before is not None and after is not None                 and abs(after - before) >= abs(before) * CHANGE_RATIO / 2:
+            return "worse"
+    return None
+
+
+def judge(metrics):
+    """(improved, outcome) of one decision: improved / mixed (some better, some worse) / no-improvement / incomparable."""
+    kinds = [direction(m) for m in metrics]
+    if "worse" in kinds:
+        return False, "mixed" if "better" in kinds else "no-improvement"
+    if not metrics or any(m.get("deltaDeficit") is None for m in metrics):
+        return None, "incomparable"
+    return ("better" in kinds), ("improved" if "better" in kinds else "no-improvement")
 
 
 def metric(target, report):
@@ -177,16 +211,18 @@ def measure(snapshot, sample, stamp):
 
             delta_deficit = deficit(old) - deficit(new) if old is not None and new is not None else None
             noise = before_noise.get(target["metric"], 0) if "windowQos" in before else 0
+            met_before = target_met(target, old) if old is not None else None
+            met_after = target_met(target, new) if new is not None else None
             comparison.append(
                 dict(
                     metric=target["metric"],
                     noise=noise,
-                    significant=significant(old, new, noise),
+                    significant=significant(old, new, noise, met_before, met_after),
                     target=target["threshold"],
                     before=old,
                     after=new,
-                    metBefore=target_met(target, old) if old is not None else None,
-                    metAfter=target_met(target, new) if new is not None else None,
+                    metBefore=met_before,
+                    metAfter=met_after,
                     deltaDeficit=delta_deficit,
                 )
             )
@@ -210,15 +246,7 @@ def measure(snapshot, sample, stamp):
         )
         if set(d["comparisons"]) == set(d["targets"]):
             metrics = [m for r in d["comparisons"].values() for m in r["metrics"]]
-            changes = [m["deltaDeficit"] for m in metrics]
-            # Only a change beyond the noise counts (see significant); no significant gain means no improvement.
-            worse = [m for m in metrics if m["deltaDeficit"] is not None and m["deltaDeficit"] < 0 and m["significant"]]
-            better = [m for m in metrics if m["deltaDeficit"] is not None and m["deltaDeficit"] > 0 and m["significant"]]
-            improved = None
-            if worse:
-                improved = False
-            elif changes and None not in changes:
-                improved = bool(better)
+            improved, outcome = judge(metrics)
             met = [m["metAfter"] for m in metrics]
             snapshot["sequence"] += 1
             record_event(
@@ -230,11 +258,7 @@ def measure(snapshot, sample, stamp):
                         improved=improved,
                         measurementState="measured",
                         fulfilment="not_met" if False in met else "met" if met and all(met) else "unknown",
-                        outcome="improved"
-                        if improved
-                        else "no-improvement"
-                        if improved is False
-                        else "incomparable",
+                        outcome=outcome,
                         measuredAt=stamp,
                         comparisons=d["comparisons"],
                     ),
@@ -350,7 +374,7 @@ def discussion(snapshot):
                     status="incomparable"
                     if delta is None
                     else "unchanged"
-                    if not significant(m["before"], m["after"], m.get("noise"))
+                    if not significant(m["before"], m["after"], m.get("noise"), m["metBefore"], m["metAfter"])
                     else "improved"
                     if delta > 0
                     else "worse",

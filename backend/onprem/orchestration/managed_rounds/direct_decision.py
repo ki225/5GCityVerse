@@ -57,8 +57,10 @@ def decision_schema(catalog, demands, city, scale, facilities):
 QOS_NOTE = (
     f"demands[].windowQos is the QoS of each demand over its last {WINDOW_SAMPLES} samples, the same window the round "
     "verdict uses, not a single sample. metrics[].value: rate and rtt_p95 are medians over the window, loss is total "
-    "lost over total sent after leaving out the single worst probe when the window has 4 or more probes; noise is half the "
-    "per-sample range of the window; sampleCount, windowFrom and windowTo bound it; met is against the target. A single spike "
+    "lost over total sent after leaving out the single worst probe when the window has 4 or more probes; noise is the window's own "
+    "scatter (RTT: median absolute deviation of the per-sample p95; loss: half the range after leaving out the worst probe; "
+    "0 with fewer than 3 samples), and a change counts as real only when it is larger than 10% of the before value and the "
+    "noise, or when the metric crossed its target line; sampleCount, windowFrom and windowTo bound it; met is against the target. A single spike "
     "does not move these values. stale=true means the demand stopped reporting (metrics empty); value null means no "
     "usable sample."
 )

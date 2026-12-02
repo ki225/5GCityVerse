@@ -67,10 +67,27 @@ def _aggregate(target, rows):
     return sum(values) / len(values) if values else None
 
 
+# Fewer per-sample values than this say nothing about scatter: noise is 0 and only the relative threshold applies.
+NOISE_MIN_SAMPLES = 3
+
+
 def _noise(target, rows):
-    """Half the range ((max - min) / 2) of the per-sample values of the window; 0 with fewer than two values.
-    Used by decision_results to tell a real change from the window's own scatter."""
+    """The window's own scatter, used by decision_results to tell a real change from it (0 = no scatter estimate).
+
+    RTT p95: median absolute deviation (MAD) of the per-sample values, so one outlier sample cannot raise it the way a
+    half-range would. Loss: half the range of the per-probe ratios after leaving out the worst probe, the same exclusion
+    _aggregate applies to the loss value. Rate: half the range. Fewer than NOISE_MIN_SAMPLES values: 0 (rate: 2)."""
     values = [v for v in (metric(target, r) for r in rows) if v is not None]
+    if is_rtt_target(target):
+        if len(values) < NOISE_MIN_SAMPLES:
+            return 0.0
+        center = _median(values)
+        return _median([abs(v - center) for v in values])
+    if is_loss_target(target):
+        if len(values) >= LOSS_TRIM_MIN_PROBES:
+            values = sorted(values)[:-1]
+        if len(values) < NOISE_MIN_SAMPLES:
+            return 0.0
     return (max(values) - min(values)) / 2 if len(values) >= 2 else 0.0
 
 

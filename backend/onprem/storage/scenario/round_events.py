@@ -22,7 +22,7 @@ ACTION_NAMES = dict(hold='維持現狀', place_application='調整應用位置',
                     stop_service_flows='停止服務流量')
 VERDICT_NAMES = dict(met='達標', not_met='未達標', undecided='未判定')
 METRIC_NAMES = dict(rtt_p95='RTT p95', loss='封包遺失', rate='速率')
-OUTCOME_NAMES = {'improved': '有改善', 'no-improvement': '無改善', 'incomparable': '無法比較', 'not_measured': '未量測'}
+OUTCOME_NAMES = {'improved': '有改善', 'no-improvement': '無改善', 'mixed': '有升有降', 'incomparable': '無法比較', 'not_measured': '未量測'}
 
 
 def ensure(db):
@@ -101,15 +101,23 @@ def verdict_events(db, run, value, demand_id, ue, targets):
         dedupe=f"verdict:{demand_id}:{rows[-1]['sequence']}")
 
 
-def _before_after(comparisons):
-    """The key metric of the effect: one that still misses its target after the action, else the first comparable one."""
+def _changes(comparisons, outcome):
+    """The metrics that decided the outcome: the better ones (improved), better and worse (mixed), the worse or the first
+    comparable one still missing its target (no-improvement)."""
+    from backend.onprem.domain.scenarios.decision_results import direction
     found = []
     for result in (comparisons or {}).values():
         for m in result.get('metrics', []):
-            if m.get('before') is not None and m.get('after') is not None:
-                key = {'app_rtt_ms': 'rtt_p95', 'app_probe_loss_ratio': 'loss', 'app_received_bps': 'rate'}.get(m['metric'])
-                found.append((m.get('metAfter') is not False, dict(metric=key, before=m['before'], after=m['after'], ueId=result.get('ue'))))
-    return min(found, key=lambda f: f[0])[1] if found else None
+            if m.get('before') is None or m.get('after') is None:
+                continue
+            key = {'app_rtt_ms': 'rtt_p95', 'app_probe_loss_ratio': 'loss', 'app_received_bps': 'rate'}.get(m['metric'])
+            found.append((direction(m), m.get('metAfter') is not False,
+                          dict(metric=key, before=m['before'], after=m['after'], ueId=result.get('ue'))))
+    wanted = {'improved': ('better',), 'mixed': ('better', 'worse'), 'no-improvement': ('worse',)}.get(outcome, ())
+    chosen = [f for f in found if f[0] in wanted]
+    if not chosen and found:
+        chosen = [min(found, key=lambda f: f[1])]
+    return [dict(f[2], direction=f[0]) for f in sorted(chosen, key=lambda f: f[0] != 'better')]
 
 
 def _short_reason(reason, limit=60):
@@ -137,11 +145,12 @@ def ai_events(db, run, value, ue_of):
                 dedupe=f'ai:{key}:action')
         if phase == 'measured' or (phase == 'applied' and d.get('measurementState') == 'round_ended'):
             outcome = d.get('outcome') if phase == 'measured' else 'not_measured'
-            change = _before_after(d.get('comparisons')) if phase == 'measured' else None
-            note = (f"({METRIC_NAMES.get(change['metric'], change['metric'])} {_format_value(change['metric'], change['before'])}"
-                    f" → {_format_value(change['metric'], change['after'])})") if change else ''
+            changes = _changes(d.get('comparisons'), outcome) if phase == 'measured' else []
+            change = changes[0] if changes else None
+            note = ('(' + ';'.join(f"{METRIC_NAMES.get(c['metric'], c['metric'])} {_format_value(c['metric'], c['before'])}"
+                                   f" → {_format_value(c['metric'], c['after'])}" for c in changes) + ')') if changes else ''
             add(db, run, 'ai.outcome', f'AI 第 {number} 輪成效:{OUTCOME_NAMES.get(outcome, outcome)}{note}',
-                level='ok' if outcome == 'improved' else 'info', source='ai', params=dict(base, outcome=outcome, change=change),
+                level='ok' if outcome == 'improved' else 'info', source='ai', params=dict(base, outcome=outcome, change=change, changes=changes),
                 dedupe=f'ai:{key}:outcome')
         elif phase == 'failed':
             add(db, run, 'ai.failed', f"AI 第 {number} 輪失敗:{(d.get('error') or '')[:120]}", level='error', source='ai',
