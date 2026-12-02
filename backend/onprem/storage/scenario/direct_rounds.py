@@ -158,6 +158,17 @@ class DirectRounds:
         with self.database.connection() as db:
             return round_events.add(db, run, kind, text, **fields)
 
+    def emit_many(self, run, events):
+        """Append parsed network log events in one transaction; the dedupe key makes a repeated line a no-op."""
+        with self.database.connection() as db:
+            for event in events:
+                round_events.add(db, run, event.pop('kind'), event.pop('text'), **event)
+
+    def round_started(self, run):
+        """Epoch milliseconds of the round's submission event (where log collection starts), or None."""
+        with self.database.readonly_connection() as db:
+            return round_events._first_at(db, run, 'scenario.submitted')
+
     def events(self, run=None, after=0, limit=1000):
         with self.database.readonly_connection() as db:
             if run is None:

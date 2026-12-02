@@ -225,6 +225,7 @@ class NativeRoundCoordinator:
                             await self.direct.save(run, decisionEvent=(d['id'], 'cancelled',
                                 dict(errorCode='scenario.ai_process_restarted', outcome='interrupted')))
                     self._schedule_startup_ai(run)
+                    await self.direct.network_logs.start(run)
                     for row in current['startupReceipt']['demands']:
                         if row['state'] == 'traffic-active':
                             self.direct.monitor(current['roundId'], row)
@@ -234,3 +235,4 @@ class NativeRoundCoordinator:
         for run in set(self._decision_tasks) | set(self._decision_schedules):
             await self.stop_decisions(run)
         await self.direct.close_monitors()
+        await self.direct.network_logs.close()

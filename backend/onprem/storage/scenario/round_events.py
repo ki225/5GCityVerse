@@ -2,7 +2,7 @@
 
 One row per event in `round_events` (the round journal, journals/rounds.sqlite3). `seq` is the round's own order; `id` is
 stable (`<round>:e<seq>`); a `dedupe` key makes a transition emit exactly once, however often it is recomputed.
-Event shape: id, seq, at (backend epoch ms), level ok|info|warn|error, source scenario|ue|gnb|ai|system,
+Event shape: id, seq, at (backend epoch ms), level ok|info|warn|error, source scenario|ue|gnb|ai|system|net (net = a parsed network log line, kind `net.*`),
 ueId?, demandId?, kind (machine key), text (zh-TW), params.
 """
 import json
@@ -16,7 +16,7 @@ SCHEMA = ('CREATE TABLE IF NOT EXISTS round_events (round_id TEXT NOT NULL, seq 
           'text TEXT NOT NULL, params TEXT NOT NULL, dedupe TEXT, PRIMARY KEY(round_id,seq))',
           'CREATE UNIQUE INDEX IF NOT EXISTS round_events_dedupe ON round_events(round_id,dedupe)')
 LEVELS = ('ok', 'info', 'warn', 'error')
-SOURCES = ('scenario', 'ue', 'gnb', 'ai', 'system')
+SOURCES = ('scenario', 'ue', 'gnb', 'ai', 'system', 'net')
 ACTION_NAMES = dict(hold='維持現狀', place_application='調整應用位置', update_qos='調整 QoS 速率', scale_nf='擴縮核心網元',
                     reattach_ue='UE 重新附著', reestablish_sessions='重建連線 Session', remove_application='移除應用',
                     stop_service_flows='停止服務流量')

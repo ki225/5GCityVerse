@@ -10,6 +10,7 @@ from backend.onprem.core.struct_digest import digest
 from backend.onprem.domain.scenarios.lifecycle import round_released
 from backend.onprem.storage.core.connection import OperationalError, SQLITE_BUSY, SQLITE_LOCKED
 from backend.onprem.domain.city.scenario import ScenarioDefinition
+from backend.onprem.runtime.network_logs.collector import NetworkLogs
 from backend.onprem.runtime.scenarios.demand_resources import DemandResources, labels
 from backend.onprem.runtime.traffic.scenario_job import SampleSkipped, ScenarioJob, echo_offset, echo_profile
 from backend.onprem.runtime.ue.scenario_latency import ScenarioLatency
@@ -28,6 +29,7 @@ class CityScenarioExecution:
         self.store = DirectRounds(coordinator.schedule)
         self.monitors = {}
         self.stopping = set()
+        self.network_logs = NetworkLogs(self.context, self.store)
 
     async def save(self, run, demand=None, **patch):
         task = asyncio.create_task(asyncio.to_thread(self.store.update, run, demand=demand, **patch))
@@ -62,6 +64,7 @@ class CityScenarioExecution:
         current = await asyncio.to_thread(self.store.begin, body, queue, initial)
         if not current or round_released(current) or current['stage'] == 'cleaning':
             return current
+        await self.network_logs.start(run)
         rows = current['startupReceipt']['demands']
         by_id = {r['demandId']: r for r in rows}
         latency = ScenarioLatency(self.context, self.store, run)
@@ -286,6 +289,7 @@ class CityScenarioExecution:
             return await self._clean(run, failed_startup=failed_startup)
         finally:
             self.stopping.discard(run)
+            await self.network_logs.stop(run)
 
     async def _clean(self, run, *, failed_startup):
         current = await asyncio.to_thread(self.store.current, run)
