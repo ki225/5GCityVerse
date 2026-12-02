@@ -1,8 +1,8 @@
 import {Fragment,useEffect,useMemo,useState} from 'react'
 import {useRoundEvents,useRoundList} from '../../../onprem/components/OnpremRuntime/results/useRoundEvents'
-import {filterEvents,highlightParts,isFiltered,noFilter,roundLabel,ROW_CAP,sortEvents,type EventFilter,type LevelFilter,type RoundEvent,type RoundEventsState} from '../../../onprem/services/evidence/roundEvents'
+import {filterEvents,highlightParts,isFiltered,isNetEvent,noFilter,roundLabel,ROW_CAP,sortEvents,type EventFilter,type LevelFilter,type RoundEvent,type RoundEventsState} from '../../../onprem/services/evidence/roundEvents'
 
-export const SOURCE_NAMES:Record<RoundEvent['source'],string>={scenario:'情境',ue:'UE',gnb:'gNB',ai:'AI',system:'系統'}
+export const SOURCE_NAMES:Record<RoundEvent['source'],string>={scenario:'情境',ue:'UE',gnb:'gNB',net:'網路',ai:'AI',system:'系統'}
 export const LEVEL_NAMES:Record<RoundEvent['level'],string>={ok:'成功',info:'資訊',warn:'警告',error:'錯誤'}
 const SOURCES=Object.keys(SOURCE_NAMES) as RoundEvent['source'][]
 const LEVELS:Array<[LevelFilter,string]>=[['all','全部'],['warn','警告以上'],['error','錯誤']]
@@ -55,10 +55,10 @@ export function EventsPanel({current,active}:{current:RoundEventsState;active:bo
         <thead><tr><th>時間</th><th>等級</th><th>來源</th><th>事件</th></tr></thead>
         <tbody>
           {rows.map(e=>{const expanded=open.has(e.id);return <Fragment key={e.id}>
-            <tr data-level={e.level} data-testid="events-row" data-expanded={expanded}>
+            <tr data-level={e.level} data-testid="events-row" data-expanded={expanded} data-net={isNetEvent(e)||undefined}>
               <td className="events-time"><time dateTime={new Date(e.at).toISOString()}>{clock(e.at)}</time></td>
               <td><span className="events-level"><i aria-hidden="true"/>{LEVEL_NAMES[e.level]}</span></td>
-              <td className="events-source"><button type="button" className="events-link" title="只看此來源" onClick={()=>toggleSource(e.source)}>{SOURCE_NAMES[e.source]}</button>
+              <td className="events-source">{isNetEvent(e)&&<span className="events-net" data-testid="events-net" title="來自網路日誌(AMF / gNB / UE)" aria-hidden="true">5G</span>}<button type="button" className="events-link" title="只看此來源" onClick={()=>toggleSource(e.source)}>{SOURCE_NAMES[e.source]}</button>
                 {e.ueId&&<button type="button" className="events-link events-ue" title="只看此 UE" data-testid="events-ue" onClick={()=>patch({ueId:e.ueId})}><Mark text={e.ueId} query={filter.query}/></button>}</td>
               <td className="events-text"><button type="button" className="events-expand" aria-expanded={expanded} aria-label="展開詳細資料" onClick={()=>toggleRow(e.id)}>{expanded?'▾':'▸'}</button><Mark text={e.text} query={filter.query}/></td>
             </tr>

@@ -3,7 +3,7 @@ import { scenarioRead } from '../onpremScenarios'
 
 /** One entry of the backend's per-round event journal (written at real state transitions, ordered by seq). */
 export type RoundEvent = {
-  id: string; seq: number; at: number; level: 'ok' | 'info' | 'warn' | 'error'; source: 'scenario' | 'ue' | 'gnb' | 'ai' | 'system'
+  id: string; seq: number; at: number; level: 'ok' | 'info' | 'warn' | 'error'; source: 'scenario' | 'ue' | 'gnb' | 'ai' | 'system' | 'net'
   ueId?: string; demandId?: string; kind: string; text: string; params: Record<string, unknown>
 }
 export type RoundEventPage = { schemaVersion: 'cityverse.round-events/v1'; roundId: string | null; events: RoundEvent[]; nextSeq: number; hasMore: boolean }
@@ -89,6 +89,10 @@ export type Milestone = { id: string; at: number; level: RoundEvent['level']; te
 /** The few events worth a line in the progress step; everything else lives in the full list. */
 const MILESTONE_KINDS = new Set(['scenario.submitted', 'scenario.all_connected', 'scenario.stop_requested', 'scenario.cleanup_done',
   'scenario.failed', 'scenario.cleanup_blocked', 'ue.failed', 'verdict.changed'])
+/** Network log events (kind `net.*`): only the failure-type ones are milestones; registration, PDU and release lines stay out. */
+const NET_MILESTONE_KINDS = new Set(['net.ue.reg_rejected', 'net.ue.auth_failed', 'net.ue.pdu_rejected', 'net.ue.release_requested',
+  'net.gnb.ng_setup_failed', 'net.gnb.ue_setup_failed', 'net.error'])
+export const isNetEvent = (e: Pick<RoundEvent, 'kind'>) => e.kind.startsWith('net.')
 const RANK = { info: 0, ok: 1, warn: 2, error: 3 }
 const stripCycle = (text: string) => text.replace(/^AI 第 \d+ 輪/, '')
 
@@ -110,6 +114,8 @@ export function milestones(events: readonly RoundEvent[], limit = 8): Milestone[
         lines[at] = { ...line, level: RANK[e.level] > RANK[line.level] ? e.level : line.level,
           text: `${line.text} → ${e.kind === 'ai.outcome' ? stripCycle(e.text).replace(/^成效:/, '成效 ') : stripCycle(e.text)}` }
       }
+    } else if (isNetEvent(e)) {
+      if (NET_MILESTONE_KINDS.has(e.kind)) lines.push({ id: e.id, at: e.at, level: e.level, text: e.text, kind: e.kind, ueId: e.ueId })
     } else if (e.kind === 'verdict.initial') {
       continue // the first verdict of a UE is routine; only confirmed changes are milestones
     } else if (MILESTONE_KINDS.has(e.kind) || e.level === 'warn' || e.level === 'error') {

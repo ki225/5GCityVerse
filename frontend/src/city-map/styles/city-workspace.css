@@ -209,6 +209,8 @@
 tr[data-level="ok"] .events-level i { background:#16a34a } tr[data-level="warn"] .events-level i { background:#d97706 } tr[data-level="error"] .events-level i { background:#dc2626 }
 tr[data-level="error"] .events-text { color:#991b1b }
 .events-source { white-space:nowrap }
+.events-net { display:inline-block; margin-right:6px; padding:0 5px; border-radius:4px; font-size:10px; font-weight:700; line-height:16px; letter-spacing:.04em; color:#0e7490; background:rgba(8,145,178,.14); border:1px solid rgba(8,145,178,.4) }
+tr[data-net] > td:first-child { box-shadow:inset 3px 0 0 #0891b2 }
 .events-link { padding:0 4px; border-radius:4px; color:#0f766e; text-decoration:underline dotted; background:transparent }
 .events-ue { margin-left:4px; font-family:ui-monospace,Consolas,monospace }
 .events-text { overflow-wrap:anywhere }
