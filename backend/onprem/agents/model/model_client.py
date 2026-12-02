@@ -183,7 +183,9 @@ class OpenAIClient:
                             detail += ' ' + str(failure.get('message') or '')[:220]
                     except (TypeError, ValueError, AttributeError):
                         detail = ''
-                    raise OpenAIError(f'Responses API HTTP {response.status_code} {detail}'.rstrip())
+                    failure = OpenAIError(f'Responses API HTTP {response.status_code} {detail}'.rstrip())
+                    failure.http_status = response.status_code
+                    raise failure
                 raw = bytearray()
                 async for chunk in response.aiter_bytes():
                     raw.extend(chunk)

@@ -153,8 +153,10 @@ def ai_events(db, run, value, ue_of):
                 level='ok' if outcome == 'improved' else 'info', source='ai', params=dict(base, outcome=outcome, change=change, changes=changes),
                 dedupe=f'ai:{key}:outcome')
         elif phase == 'failed':
-            add(db, run, 'ai.failed', f"AI 第 {number} 輪失敗:{(d.get('error') or '')[:120]}", level='error', source='ai',
-                params=dict(base, errorCode=d.get('errorCode'), failedPhase=d.get('failedPhase')), dedupe=f'ai:{key}:failed')
+            add(db, run, 'ai.failed', f"AI 第 {number} 輪失敗:{(d.get('error') or '')[:120]}"
+            + (f"(已嘗試 {d['modelAttempts']} 次)" if (d.get('modelAttempts') or 0) > 1 else ''), level='error', source='ai',
+                params=dict(base, errorCode=d.get('errorCode'), failedPhase=d.get('failedPhase'),
+                            attempts=d.get('modelAttempts')), dedupe=f'ai:{key}:failed')
         elif phase == 'cancelled':
             add(db, run, 'ai.cancelled', f'AI 第 {number} 輪已取消', level='warn', source='ai', params=base,
                 dedupe=f'ai:{key}:cancelled')

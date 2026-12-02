@@ -18,6 +18,18 @@ from backend.onprem.runtime.ue.access_options import access_note, access_options
 from backend.onprem.runtime.ue.direct_gnb import candidates, serving_topology
 
 LOG = logging.getLogger("uvicorn.error.scenario_ai")
+
+# A model request that fails to connect (or times out reading, or gets HTTP 429/5xx) is retried this many times after the first
+# attempt, with these pauses, as long as the pause still fits the decision's model budget. 4xx (not 429) and
+# schema / parse failures are the model's or our answer, not the transport's: they fail at once.
+MODEL_RETRY_BACKOFF_SECONDS = (2, 4, 8)
+
+
+def retryable_model_error(error):
+    if isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout)):
+        return True
+    status = getattr(error, "http_status", None)
+    return isinstance(status, int) and (status == 429 or 500 <= status <= 599)
 ROLES = ("capacity_deployment", "qos_policy", "session_continuity")
 TEXT = {"type": "string", "minLength": 1, "maxLength": 1500}
 
@@ -104,6 +116,26 @@ def workload_view(cache):
     return result
 
 
+async def request_with_retry(call, deadline, attempts, label):
+    """Run `call` (one model request); retry a transport failure with MODEL_RETRY_BACKOFF_SECONDS pauses while the pause still
+    fits `deadline` (an asyncio Timeout of the decision's model budget, or None). `attempts["count"]` ends as the tries made."""
+    attempts["count"] = 0
+    while True:
+        attempts["count"] += 1
+        try:
+            return await call()
+        except Exception as error:
+            retry = attempts["count"] - 1
+            if not retryable_model_error(error) or retry >= len(MODEL_RETRY_BACKOFF_SECONDS):
+                raise
+            pause = MODEL_RETRY_BACKOFF_SECONDS[retry]
+            if deadline is not None and asyncio.get_running_loop().time() + pause >= deadline.when():
+                raise  # the pause would outlive the model budget
+            LOG.warning("scenario_model_retry %s attempt=%s error=%s status=%s wait=%ss", label, attempts["count"],
+                        type(error).__name__, getattr(error, "http_status", None), pause)
+            await asyncio.sleep(pause)
+
+
 class DirectDecisionRunner:
     def __init__(self, context, config):
         self.context = context
@@ -151,17 +183,22 @@ class DirectDecisionRunner:
             return await direct.save(run, decisionEvent=(key, phase, dict(fields, phaseTimings=timings.copy(),
                                                                          timingSettings=settings.copy())))
 
+        model_attempts = dict(count=0)
+
         async def ask(client, name, prompt, instructions, schema, role):
             LOG.info("scenario_model_request round=%s phase=%s model=%s", run, name, client.model)
             with timed(name):
                 settings["modelPhaseTimeoutSeconds"] = getattr(client, "timeout", 45)
-                async with asyncio.timeout(settings["modelPhaseTimeoutSeconds"]):
-                    data, meta = await client.structured(
-                        json.dumps(prompt, ensure_ascii=False, allow_nan=False),
-                        instructions,
-                        name=name,
-                        schema=schema,
-                    )
+                async def call():
+                    async with asyncio.timeout(settings["modelPhaseTimeoutSeconds"]):
+                        return await client.structured(
+                            json.dumps(prompt, ensure_ascii=False, allow_nan=False),
+                            instructions,
+                            name=name,
+                            schema=schema,
+                        )
+
+                data, meta = await request_with_retry(call, deadline, model_attempts, f"round={run} phase={name}")
                 validate(data, schema)
             provenance.append(
                 dict(
@@ -374,6 +411,7 @@ class DirectDecisionRunner:
                     timeoutSource=source,
                     provenance=provenance,
                     diagnostic=getattr(error, "safe_evidence", {}),
+                    modelAttempts=model_attempts["count"] if phase in ("discussion", "decision") else None,
                 )
                 LOG.warning(
                     "scenario_decision_failed round=%s phase=%s code=%s detail=%s",
