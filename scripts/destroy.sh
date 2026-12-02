@@ -11,6 +11,8 @@
 set -euo pipefail
 umask 077
 usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
+# Re-run through sudo before parsing, so the loop below does not shift the arguments away first
+if [[ $EUID -ne 0 ]]; then exec sudo -- "$0" "$@"; fi
 
 STATE='' PY='' KUBECONFIG_PATH=/etc/kubernetes/admin.conf ASSUME_YES=0 ALLOW_ACTIVE=0 BACKEND_PORT=8000 FRONTEND_PORT=5173
 while [[ $# -gt 0 ]]; do
@@ -26,7 +28,6 @@ while [[ $# -gt 0 ]]; do
 done
 die() { printf '\n[destroy] FAILED: %s\n' "$*" >&2; exit 1; }
 log() { echo "$(date '+%F %T') $*"; }
-if [[ $EUID -ne 0 ]]; then exec sudo -- "$0" "$@"; fi
 if [[ -z $STATE ]]; then
   STATE=$(ls -dt /var/lib/cityverse-20ue-*/ 2>/dev/null | head -n1 || true)
   STATE=${STATE%/}
