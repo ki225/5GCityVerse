@@ -2,7 +2,7 @@ import {useEffect,useRef,useState} from 'react'
 import {terms,continuityLabels,positionText,serviceName,trafficName} from '../../../i18n/terms'
 import type {DemandCatalog,ServiceDemand} from '../../../services/intent/cityDemandWorkspace'
 import type {Point} from '../../domain/model'
-import {formatRate,RATE_GRANULARITY_BPS,RATE_STEP_BPS} from '../../domain/rateFormat'
+import {formatRate,clampRate,parseMbps,mbpsText,RATE_STEP_BPS} from '../../domain/rateFormat'
 
 export type DemandSelection = {kind:'place'} | {kind:'new';row:ServiceDemand} | {kind:'edit';id:string;focus?:boolean} | null
 
@@ -29,6 +29,21 @@ function Choices({label,values,selected,onChange,dropdown=false}:{dropdown?:bool
   return <fieldset className="demand-choices"><legend>{label}</legend><div>{values.map(([id,name])=>
     <button type="button" key={id} aria-pressed={selected===id} onClick={()=>onChange(id)}>{name}</button>)}</div></fieldset>
 }
+/** The number box beside the slider: Mbps, same limits, kept in step with the slider. Typing is free; a valid value applies at once,
+ *  and leaving the box (or Enter) pulls an out-of-range value back to the nearest limit. */
+export function RateBox({bps,min,max,onChange}:{bps:number;min:number;max:number;onChange:(bps:number)=>void}) {
+  const [text,setText]=useState(mbpsText(bps))
+  const editing=useRef(false)
+  useEffect(()=>{if(!editing.current)setText(mbpsText(bps))},[bps])
+  const commit=()=>{
+    editing.current=false
+    const parsed=parseMbps(text),next=clampRate(parsed??bps,min,max)
+    setText(mbpsText(next));if(next!==bps)onChange(next)
+  }
+  return <span className="demand-rate-box"><input data-testid="demand-rate-number" aria-label={terms.sendRate+' (Mbps)'} type="number" inputMode="decimal" min={min/1e6} max={max/1e6} step="any" value={text}
+    onFocus={()=>{editing.current=true}} onBlur={commit} onKeyDown={e=>{if(e.key==='Enter'){e.preventDefault();commit()}}}
+    onChange={e=>{setText(e.target.value);const parsed=parseMbps(e.target.value);if(parsed!==null&&parsed>=min&&parsed<=max)onChange(clampRate(parsed,min,max))}}/> <small>Mbps</small></span>
+}
 /** A demand with the chosen gNB set, or without the key when the access mode decides. */
 function withServing(row:ServiceDemand,gnb?:string):ServiceDemand {
   const {servingGnbId:_,...rest}=row
@@ -46,6 +61,8 @@ export function DemandEditor({catalog,demands,initial,position,editing,editable,
   const rate=row.traffic.loadParameters.targetSendRateBps??profile.defaultBps
   // Only gNBs that serve this UE's service may be chosen; a choice the service no longer fits is dropped on save.
   const choices=(catalog.servingGnbs??[]).filter(g=>g.serviceIds.includes(row.serviceId))
+  const lo=profile.minBps??0, hi=profile.maxBps??Number.MAX_SAFE_INTEGER
+  const setRate=(bps:number)=>setRow(current=>({...current,traffic:{...current.traffic,loadParameters:{targetSendRateBps:bps}}}))
   const chosen=row.servingGnbId&&choices.some(g=>g.id===row.servingGnbId)?row.servingGnbId:undefined
   return <section className="demand-editor" role="dialog" aria-labelledby="demand-editor-title" data-testid="demand-editor">
     <header><h3 id="demand-editor-title" ref={header} tabIndex={-1}>{editing?terms.editUe:terms.placeUe}</h3><small>{positionText(position)}</small></header>
@@ -56,9 +73,11 @@ export function DemandEditor({catalog,demands,initial,position,editing,editable,
         onChange={id=>setRow({...row,...chooseProfile(catalog,row.ueId,id)})}/>
       <Choices label={terms.trafficType} values={Object.entries(profiles).map(([id,p],i)=>[id,trafficName(p.protocol,p.direction,i)])}
         selected={row.traffic.profileId} onChange={id=>setRow({...row,...chooseProfile(catalog,row.ueId,row.serviceId,id)})}/>
-      <label className="demand-rate"><span>{terms.sendRate}</span><output>{formatRate(rate)}</output>
-        {profile.supportsTargetSendRate && <input aria-label={terms.sendRate} type="range" min={profile.minBps} max={profile.maxBps} step={RATE_STEP_BPS}
-          value={rate??profile.minBps} onChange={e=>setRow({...row,traffic:{...row.traffic,loadParameters:{targetSendRateBps:Math.round(Number(e.target.value)/RATE_GRANULARITY_BPS)*RATE_GRANULARITY_BPS}}})}/>}</label>
+      <div className="demand-rate"><label htmlFor="demand-rate-range"><span>{terms.sendRate}</span></label><output>{formatRate(rate)}</output>
+        {profile.supportsTargetSendRate && <>
+          <input id="demand-rate-range" aria-label={terms.sendRate} type="range" min={profile.minBps} max={profile.maxBps} step={RATE_STEP_BPS}
+            value={rate??profile.minBps} onChange={e=>setRate(clampRate(Number(e.target.value),lo,hi))}/>
+          <RateBox bps={rate??lo} min={lo} max={hi} onChange={setRate}/></>}</div>
       <Choices label={terms.serviceQuality} values={([terms.basic,terms.highQuality] as const).map(q=>[q,q])} selected={row.qualityLevel}
         onChange={q=>setRow({...row,qualityLevel:q as ServiceDemand['qualityLevel']})}/>
       <Choices label={terms.continuity} values={(catalog.continuityRequirements??['嚴格連線保持']).map(c=>[c,continuityLabels[c]])} selected={row.continuityRequirement}

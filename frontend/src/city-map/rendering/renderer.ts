@@ -1,5 +1,5 @@
 import { accessRibbon } from './trafficRibbon'
-import { skyline, streets } from '../data/scenery'
+import { skyline, streets, waterAt } from '../data/scenery'
 import { layoutCallouts, type Pin } from './calloutLayout'
 import { CityMap, CityObject } from '../domain/model'
 import { colors } from '../../theme/colors'
@@ -309,6 +309,8 @@ export class CityMapRenderer {
   zoomBy(factor: number) { this.setZoom(this.zoom * factor) }
   resetView() { this.zoom = 1; this.pan = { x: 0, y: 0 }; if (this.refineTimer) clearTimeout(this.refineTimer); this.refineTimer = null; this.refineRequested = false; this.invalidate() }
   select(object: CityObject | null) { this.selected = object; this.options.onSelect?.(object); this.invalidate() }
+  /** Water is drawn as ground, so it is not in the scenery mask; UEs are still not allowed on it. */
+  waterAt(world:Point) { return waterAt(world, this.map.dimensions) }
   sceneryAt(world:Point) {
     if (!this.visibility.landscape) return false
     // Paint only when placement first needs a hit test at this camera. Artists'

@@ -25,7 +25,7 @@ export const terms = {
   continuity: '連線保持', lockDemand: '鎖定需求', emptyDemand: '尚未建立需求',
   placeUe:'新增 UE', editUe:'編輯 UE', add:'加入', cancel:'取消', remove:'移除', service:'服務',
   limitReached:'已達需求上限', limitUnknown:'上限未知', noUnusedUe:'沒有可用 UE', localPosition:'位置未被採用', demandCount:'項需求',
-  basic:'基本', highQuality:'高品質', apply:'套用',
+  aiAutoNote:(max:number|null,cycle?:number)=>'送出後 AI 會自動開始,不需要手動啟動;每輪先量測再調整網路,'+(max?'最多跑 '+max+' 輪':'會連續跑數輪')+(cycle?'(目前第 '+cycle+' 輪)':'')+',結束後流量仍持續。',resultEnded:'已結束',resultEndedHint:'情境已停止,以下是最後一輪的結果與圖表',startDisabledPrefix:'無法啟動:',startNeedSave:'需先按「保存」,才能啟動情境',startPending:'處理中,請稍候',startOverLimit:'需求數量超過上限,請先刪除部分需求',startUncertain:'上一次操作結果未確認,請先按「核對」',startAlreadySubmitted:'這份需求已送出;要再跑一次,請先修改需求並按「保存」', placeWater:'這裡是水面,不能放置 UE',placeOutside:'超出地圖範圍,不能放置 UE', basic:'基本', highQuality:'高品質', apply:'套用',
   addDemand: '新增服務需求', refresh: '重新整理', loading: '載入中', loadFailed: '無法載入城市設定',
   failed: '操作失敗', demandHistory: '需求紀錄', receiverRate: '接收速率',
 } as const

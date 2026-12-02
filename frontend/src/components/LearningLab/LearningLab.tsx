@@ -1,5 +1,6 @@
 import {CityDiscussionView} from '../../city-map/components/scenario/CityDiscussionView'
 import {useEffect,useMemo,useRef,useState} from 'react'
+import {resultEnded} from './resultEnded'
 import {FormalIntentProgress} from './FormalIntentProgress'
 import type {DemandSelection} from '../../city-map/components/demand/DemandEditor'
 import {CityNetworkMap,type TwinInput} from '../../city-map/CityNetworkMap'
@@ -172,6 +173,16 @@ function LearningWorkspace(){
   const verdict=scoped.observation?.data?.verdict
   const met=native?verdict?.overall==='met':(discussion?.observedFulfilment==='met'||(intent && intentEvidence(intent,adapter.now/1000).satisfied))
   const failed=native?verdict?.overall==='not_met':discussion?.observedFulfilment==='not_met'
+  // B5: the last round's result outlives the round. After a stop the live feed and the draft are replaced, but the result and charts
+  // stay (marked 已結束) until another round produces its own observation.
+  const lastRound=useRef<{round:string;observation:NonNullable<typeof adapter.observation>;demands:ChartDemand[];summary:ReturnType<typeof summarizeReceivers>}|null>(null)
+  if(currentRound&&observedRound&&scoped.observation?.data)lastRound.current={round:observedRound,observation:scoped.observation,demands:chartDemands,summary}
+  const ended=resultEnded({retained:lastRound.current!==null,systemLive:sys.connectivity==='live',systemRoundId:sysRound,hasObservation:Boolean(scoped.observation?.data)})
+  const shownObs=ended?lastRound.current!.observation:scoped.observation
+  const shownVerdict=ended?lastRound.current!.observation.data?.verdict:verdict
+  const shownMet=ended?shownVerdict?.overall==='met':met, shownFailed=ended?shownVerdict?.overall==='not_met':failed
+  const shownSummary=ended?lastRound.current!.summary:summary
+  const shownDemands=ended?lastRound.current!.demands:chartDemands
   const stopNative=Boolean(sub && !['completed','cancelled'].includes(sub.status))
   const stopBusy=stopNative?state.nativeStopRequested:flow.stopping
   const retryRelease=stopNative?Boolean(native?.nativeExecution.resumeEndCommandKey || state.nativeStopRequested && state.uncertain || state.stopFailed):flow.cleanupRetryable
@@ -248,16 +259,17 @@ function LearningWorkspace(){
             {!sub&&!flow.reference&&!flow.queued&&!flow.pending&&!recovery && <p>{terms.noScenario}</p>}
             <ExecutionTimeline milestones={timeline} onOpenAll={()=>setDrawerOpen(true)} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} disconnected={Boolean(formal.error)}/>
             <FormalIntentProgress submission={native&&!intent?null:formal.submission} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} error={formal.error}/>
+            {sysState&&sysState!=='EDITING'&&sysState!=='NO_CITY'&&<p data-testid="ai-auto-progress" className="text-xs text-slate-600">{terms.aiAutoNote(sys.state?.ai.maxCycles??null,sys.state?.ai.cycle||undefined)}</p>}
             {stopControl('scenario-stop')}
             {state.error && <p role="alert">{workspaceMessage(state.error)}</p>}
           </>}
           {step===3 && <>
-            <section className="result-card" data-testid="result-card"><header><h3>{terms.result}</h3>
-              <StatusBadge status={met?'running':failed?'error':'unknown'} label={verdictMeta[met?'met':failed?'notMet':'undecided'].label}/></header>
-              <dl><div><dt>{terms.measured}</dt><dd>{native?summary.measured+' / '+summary.total:'—'}</dd></div>
-                <div><dt>{terms.rate}</dt><dd><PulseValue value={summary.measured?summary.mbps:undefined}>{summary.measured?summary.mbps.toFixed(2):'—'} <small>Mbps</small></PulseValue></dd></div></dl></section>
-            <ResultCharts samples={scoped.observation?.samples??[]} decisions={scoped.observation?.data?.decisions??[]} events={scoped.observation?.events??[]}
-              demands={chartDemands} ueName={ueName} verdict={verdict}/>
+            <section className="result-card" data-testid="result-card"><header><h3>{terms.result}</h3>{ended&&<span className="result-ended" data-testid="result-ended" title={terms.resultEndedHint}>{terms.resultEnded}</span>}
+              <StatusBadge status={shownMet?'running':shownFailed?'error':'unknown'} label={verdictMeta[shownMet?'met':shownFailed?'notMet':'undecided'].label}/></header>
+              <dl><div><dt>{terms.measured}</dt><dd>{native||ended?shownSummary.measured+' / '+shownSummary.total:'—'}</dd></div>
+                <div><dt>{terms.rate}</dt><dd><PulseValue value={shownSummary.measured?shownSummary.mbps:undefined}>{shownSummary.measured?shownSummary.mbps.toFixed(2):'—'} <small>Mbps</small></PulseValue></dd></div></dl></section>
+            <ResultCharts samples={shownObs?.samples??[]} decisions={shownObs?.data?.decisions??[]} events={shownObs?.events??[]}
+              demands={shownDemands} ueName={ueName} verdict={shownVerdict}/>
             <button type="button" className="next-demand-action" data-testid="next-demand" disabled={state.pending||state.uncertain||!editable}
               title={editable?undefined:terms.nextDemandWait} onClick={()=>{
                 if(state.draft?.status==='frozen')void model.draftFromRound(state.draft.scenarioRunId)

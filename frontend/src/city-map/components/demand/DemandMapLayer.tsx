@@ -8,6 +8,7 @@ import {terms} from '../../../i18n/terms'
 import {demandLimitReached} from '../../../domain/scenarioLimits'
 import {statusMeta} from '../../../theme/status'
 import {DemandEditor} from './DemandEditor'
+import {placePills} from '../../rendering/labelAvoid'
 
 /** The gNB the backend will register this UE on; undefined when it cannot be determined. */
 export function expectedGnb(catalog:{accessMode?:string;fixedGnbId?:string},gnbs:{cellId:string;position:Point}[],position?:Point,servingGnbId?:string) {
@@ -54,6 +55,13 @@ export function DemandMapLayer({renderer,state,model,rows,gnbs,showPaths,labels,
   const ghost=target && !target.editing ? target.position : preview
   const catalog=state.catalog
   if(!catalog)return null
+  // Draft-UE labels avoid the gNB/edge labels drawn on the canvas and each other; with no free spot a label is hidden (tooltip stays).
+  const obstacles=[...renderer.pins.values()].flatMap(pin=>pin.label?[pin.label]:[])
+  const pills=placePills(rows.flatMap(({row,position})=>{
+    if(!position||!labels)return []
+    const p=projection.project(position)
+    return [{id:row.demandId,x:p.x,y:p.y,width:Math.min(160,row.ueId.length*7+16)}]
+  }),obstacles)
   return <div className="demand-map-layer">
     {showPaths && <svg className="demand-links" aria-label={terms.expected}>{rows.map(({row,position})=>{
       const nearest=expectedGnb(catalog,gnbs,position,row.servingGnbId)
@@ -68,7 +76,7 @@ export function DemandMapLayer({renderer,state,model,rows,gnbs,showPaths,labels,
       return <button key={row.demandId} type="button" className="city-pin demand-pin" data-status="idle" data-demand-pin={row.demandId}
         data-x={position.x} data-y={position.y} title={title} aria-label={title} onClick={()=>onEdit(row.demandId)}
         style={{...screen(position),color:statusMeta.idle.color}}>
-        <i className="pin-dot"/>{labels && <span className="pin-pill">{row.ueId}</span>}
+        <i className="pin-dot"/>{labels && <span className="pin-pill" data-testid="demand-pin-label" hidden={!pills.get(row.demandId)} style={pills.get(row.demandId)??undefined}>{row.ueId}</span>}
         {local && <span className="local-position" title={terms.localPosition} aria-label={terms.localPosition}>ⓘ</span>}
       </button>
     })}

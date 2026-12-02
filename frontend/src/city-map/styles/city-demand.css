@@ -9,3 +9,7 @@
 .city-placement-hint form { display:flex; flex-wrap:wrap; align-items:end; gap:8px; margin-top:8px; }
 .city-placement-hint label { display:flex; flex-direction:column; gap:4px; }
 .city-placement-hint input { width:70px; min-height:32px; border:1px solid var(--color-primary-200); border-radius:5px; padding:4px; }
+
+.place-note{position:absolute;left:50%;bottom:76px;transform:translateX(-50%);z-index:6;margin:0;padding:6px 12px;border-radius:999px;background:#fbeaea;color:#8a1f1f;border:1px solid #e3b4b4;font-size:12px;box-shadow:0 2px 8px rgba(0,0,0,.12);pointer-events:none}
+
+.demand-list .demand-tag{padding:1px 8px;border-radius:999px;background:var(--color-primary-100,#e3f1ec);color:var(--color-primary-800,#0f5a49);font-size:11px;white-space:nowrap}

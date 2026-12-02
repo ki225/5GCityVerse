@@ -40,3 +40,14 @@ const objects = createScenery()
 const ground = (object: CityObject) => ['road', 'water', 'landmark:railway'].includes(object.kind)
 export const streets = objects.filter(ground)
 export const skyline = objects.filter(object => !ground(object))
+
+/** True when a world point (metres) lies on the drawn water (the harbour). The illustration covers the city in a 24x24 grid;
+ *  this inverts that mapping, so a UE is never placed where the map shows water. */
+export function waterAt(world: { x: number; y: number }, dimensions: { width: number; height: number; minX: number; minY: number }) {
+  const unit = Math.min(dimensions.width, dimensions.height) / 24
+  if (!(unit > 0)) return false
+  const x = (world.x - (dimensions.minX + (dimensions.width - unit * 24) / 2)) / unit
+  const y = (world.y - (dimensions.minY + (dimensions.height - unit * 24) / 2)) / unit
+  return objects.some(object => object.kind === 'water' && x >= object.bounds.x && x <= object.bounds.x + object.bounds.width
+    && y >= object.bounds.y && y <= object.bounds.y + object.bounds.height)
+}

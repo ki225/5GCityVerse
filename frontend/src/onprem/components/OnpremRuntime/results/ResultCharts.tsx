@@ -76,8 +76,8 @@ function BarPairs({ title, testId, rounds, value, label, unit, whole }: {
   </article>
 }
 
-export const pendingHint = '最近一次量測與目前判定不同,需連續兩次量測一致才會更新判定;計數仍以已確認的判定為準。'
-export const pendingLabel = (pending: 'met' | 'not_met') => pending === 'met' ? '變化中 → 達標?' : '變化中 → 未達標?'
+export const pendingHint = '最近一次量測與目前判定不同(判定中);需連續兩次量測一致才會更新,計數仍以已確認的判定為準。'
+export const pendingLabel = (pending: 'met' | 'not_met') => pending === 'met' ? '判定中:可能轉為達標' : '判定中:可能轉為未達標'
 
 /** Counts come from the backend verdict only; an undecided UE is never turned into met or not met. */
 export function AchievementSummary({ verdict, ueName }: { verdict: RoundVerdict | null | undefined; ueName?: (ueId: string) => string }) {
@@ -119,11 +119,12 @@ export function ResultCharts({ samples, decisions, events, demands, ueName, verd
   const mean = (side: { rate: number | null }) => side.rate
   return <section className="result-charts" data-testid="result-charts" aria-label="情境結果圖表">
     <AchievementSummary verdict={verdict} ueName={ueName}/>
-    <LineChart {...common} testId="chart-rate" title="每 UE 接收速率" unit="Mbps" series={lines(p => p.rateMbps)}/>
+    {/* The AI before/after comparison is the headline of the result, so it sits right under the summary, above the per-UE lines. */}
     <BarPairs whole testId="chart-before-after" title="AI 調整前後：達標 UE 數（估算）" unit="個，依接收端平均值推估" rounds={model.rounds}
       value={s => s.judged ? s.met : null} label={s => `${s.met}/${s.judged}`}/>
     <BarPairs testId="chart-before-after-rate" title="AI 調整前後：平均接收速率" unit="Mbps" rounds={model.rounds}
       value={mean} label={s => s.rate === null ? '—' : fmt(s.rate)}/>
+    <LineChart {...common} testId="chart-rate" title="每 UE 接收速率" unit="Mbps" series={lines(p => p.rateMbps)}/>
     <LineChart {...common} floor={10} testId="chart-rtt" title="每 UE RTT" unit="ms" series={lines(p => p.rttMs)}/>
     <LineChart {...common} floor={1} testId="chart-loss" title="每 UE 遺失率" unit="%" series={lines(p => p.lossPercent)}/>
   </section>

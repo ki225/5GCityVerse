@@ -44,6 +44,10 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
   const disabledReason=placementBlock({editLock:state.editLock,atLimit,noUnusedUe:!choices.length,editable:model.editable(),text:terms})
   const placing=isPlacing(planning,selection,disabledReason)
   const [preview,setPreview]=useState<Point|null>(null)
+  const [placeNote,setPlaceNote]=useState('')
+  const noteTimer=useRef<ReturnType<typeof setTimeout>>()
+  const flashPlaceNote=(text:string)=>{setPlaceNote(text);clearTimeout(noteTimer.current);noteTimer.current=setTimeout(()=>setPlaceNote(''),3000)}
+  useEffect(()=>()=>clearTimeout(noteTimer.current),[])
   const rows=state.demands.map(row=>({row,position:row.position??residentForDemand(population,row.ueId)?.position??undefined}))
   const shownDevices=useMemo(()=>{
     if(planning)return new Set<string>()
@@ -138,12 +142,14 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
         if(!placing || !renderer || e.target!==renderer.canvas || e.buttons){if(preview)setPreview(null);return}
         const rect=renderer.canvas.getBoundingClientRect(),pixel={x:e.clientX-rect.left,y:e.clientY-rect.top}
         const world=renderer.projection.unproject(pixel)
-        setPreview(pointWithinBounds(world,catalog.coordinates.bounds) && !renderer.pick(pixel) && !renderer.sceneryAt(world)?world:null)
+        setPreview(pointWithinBounds(world,catalog.coordinates.bounds) && !renderer.pick(pixel) && !renderer.sceneryAt(world) && !renderer.waterAt(world)?world:null)
       }}>
       <CityMapCanvas map={map} introStart={introStart} showLabels={showLabels} className="city-canvas" onReady={setRenderer}
         onMapClick={(point,object)=>{
           if(!placing || object || !renderer || !state.catalog)return false
-          if(!pointWithinBounds(point,catalog.coordinates.bounds)){
+          const outside=!pointWithinBounds(point,catalog.coordinates.bounds), water=!outside&&renderer.waterAt(point)
+          if(outside||water){
+            flashPlaceNote(outside?terms.placeOutside:terms.placeWater)
             const control=mapRegion.current?.querySelector('.place-toggle')
             if(!matchMedia('(prefers-reduced-motion: reduce)').matches)control?.animate([{translate:'-3px'},{translate:'3px'},{translate:'0px'}],180)
             return true
@@ -163,6 +169,7 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
         {planning && <span data-tip={disabledReason??terms.placeUe}><button type="button" className="place-toggle" title={disabledReason??terms.placeUe}
           disabled={Boolean(disabledReason)} aria-pressed={placing} onClick={()=>onSelectDemand(placing?null:{kind:'place'})}>{terms.placeUe}</button></span>}
       </MapLayers>
+      {placeNote && <p className="place-note" role="status" data-testid="place-note">{placeNote}</p>}
       <MapLegend total={planning?state.demands.length:shownDevices.size} unlocated={rows.filter(r=>!r.position||!pointWithinBounds(r.position,catalog.coordinates.bounds)).length}/>
       <aside className="city-map-inspector" aria-hidden={!inspectorOpen} data-closing={detail.closing}>
         {detail.content && <NodeDetailPanel key={detail.content.id} node={detail.content} progress={progress} onClose={close}/>}

@@ -143,3 +143,5 @@
 @keyframes twin-ai-dot { 0%,100% { opacity:1 } 50% { opacity:.25 } }
 .twin-badge[data-kind=ue] .twin-badge-text { left:auto; right:11px; top:-9px }
 .twin-badge[data-kind=ue] .twin-ai-chip { left:auto; right:11px; top:-34px }
+.demand-rate-box { display:flex; align-items:center; gap:4px; margin-top:4px }
+.demand-rate-box input { width:96px; padding:3px 6px; border:1px solid var(--color-primary-200); border-radius:6px; background:var(--color-surface-panel) }

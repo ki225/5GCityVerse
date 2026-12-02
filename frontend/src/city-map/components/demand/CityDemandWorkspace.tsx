@@ -1,3 +1,4 @@
+import {adaptivePoll} from '../../../services/pollingPolicy'
 import {useEffect,useMemo,useRef,useSyncExternalStore} from 'react'
 import {formatRate} from '../../domain/rateFormat'
 import type {CityDemandRequest} from '../../../services/intent/cityDemand'
@@ -13,6 +14,8 @@ import { StatusBadge } from '../../../theme/StatusBadge'
 import { operationStatus } from '../../../theme/status'
 import { PulseValue } from '../CityMotion'
 import { CatalogState } from './CatalogState'
+import { useSystemState } from '../../context/useSystemState'
+import { expectedGnb } from './DemandMapLayer'
 export function CityStartupView({state,refresh,resumeApplication,retryProbe,readReceiver,recoverWorkload,runDiscussion,canRunDiscussion=false}: {
   state:WorkspaceState;refresh:()=>void;resumeApplication?:()=>void;retryProbe?:(id:string)=>void;readReceiver?:()=>void;recoverWorkload?:()=>void;runDiscussion?:()=>void;canRunDiscussion?:boolean
 }){
@@ -43,6 +46,7 @@ export function CityStartupView({state,refresh,resumeApplication,retryProbe,read
 }
 export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand}:{onSelectDemand?:(s:DemandSelection)=>void;state:WorkspaceState;model:CityDemandWorkspaceModel;onStarted?:()=>void}){
   const city=useCityDemand()
+  const system=useSystemState()
   const activeScenarioId=useActiveBootstrapScenario()
   function refresh(){
     city?.refreshCatalog()
@@ -51,6 +55,14 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand}:{
   }
   const catalog=state.catalog,editable=model.editable()
   const limit=resolveDemandLimit(catalog?.limits),limitText=demandLimitMessage(state.demands.length,limit),atLimit=demandLimitReached(state.demands.length,limit)
+  // Why 啟動情境 is greyed out, in the order the operator can fix it; undefined when it can start.
+  const startBlock=!state.draft?terms.startNeedSave
+    :state.pending?terms.startPending
+    :limitText?terms.startOverLimit
+    :(state.uncertain&&!state.launchStage)?terms.startUncertain
+    :(!state.launchStage&&Boolean(state.draft.nativeExecution.submission)&&!model.canRetryStart())?terms.startAlreadySubmitted
+    :(state.draft.status==='draft'&&model.hasUnsavedChanges())?terms.startNeedSave
+    :undefined
   const addHint=atLimit?terms.limitReached:catalog&&!availableUes(catalog,state.demands).length?terms.noUnusedUe:undefined
   return <section data-testid="structured-city-demand-workspace" className="space-y-3 rounded-xl border border-emerald-200 bg-white p-3">
     {!catalog && <CatalogState failed={Boolean(state.error)} refresh={refresh} message={state.catalogLoadFailed ? terms.loadFailed : workspaceMessage(state.error)}/>}
@@ -69,22 +81,27 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand}:{
         const position=d.position??resident?.position
         const source=d.position ? (catalog.positionedDemands ? 'demand' : undefined) : resident?.positionSource
         const ue=catalog.cityDefinition.ueRoster.find(row=>row.ueId===d.ueId)
+        // The gNB this demand will register on: the operator's choice, else what the access mode decides (nearest / fixed).
+        const gnb=expectedGnb(catalog,city?.caps?.cityAccessCatalog?.gnbs??[],position??undefined,d.servingGnbId)?.cellId??d.servingGnbId
         return <button type="button" key={d.demandId} data-testid="structured-service-demand" className="row-pulse"
           onClick={()=>onSelectDemand?.({kind:'edit',id:d.demandId,focus:true})}>
           <strong>{d.ueId}</strong><span>{serviceName(d.serviceId,ue?.serviceIds.indexOf(d.serviceId)??0)}</span>
-          <span>{formatRate(rate)}</span><small>{positionText(position??undefined,source)}</small>
+          <span>{formatRate(rate)}</span>
+          <span className="demand-tag" data-testid="demand-quality">{d.qualityLevel}</span>
+          <span className="demand-tag" data-testid="demand-gnb">{terms.servingGnb} {gnb??'—'}</span>
+          <small>{positionText(position??undefined,source)}</small>
         </button>
       })}</div>
       <div className="flex flex-wrap gap-2 text-xs">
         <button type="button" title={addHint} disabled={!editable||Boolean(addHint)} onClick={()=>onSelectDemand?.({kind:'place'})} className="min-h-9 rounded border px-3">{terms.addDemand}</button>
         <button type="button" disabled={state.pending || Boolean(limitText) || (!editable && !(state.uncertain && !state.launchStage && (!state.draft || state.draft.editable)))}
           onClick={()=>void (state.uncertain ? model.retry() : model.save())} className="min-h-9 rounded border px-3">{state.uncertain && !state.launchStage ? terms.reconcile : terms.save}</button>
-        <button type="button" data-testid="scenario-start" disabled={state.pending || !state.draft || Boolean(limitText) ||
-          (state.uncertain && !state.launchStage) || (!state.launchStage && Boolean(state.draft.nativeExecution.submission) && !model.canRetryStart()) ||
-          (state.draft.status==='draft' && model.hasUnsavedChanges())}
+        <button type="button" data-testid="scenario-start" disabled={Boolean(startBlock)} title={startBlock}
           onClick={async()=>{if(await model.launch())onStarted?.()}} className="min-h-9 rounded bg-emerald-700 px-4 font-semibold text-white disabled:opacity-40">
           {state.operationRef && !state.admission ? terms.readOperation : state.launchStage && state.error ? (state.uncertain ? terms.reconcile : terms.retry) : terms.start}</button>
       </div>
+      <p data-testid="ai-auto-note" className="text-xs text-slate-600">{terms.aiAutoNote(system.state?.ai.maxCycles??null)}</p>
+      {startBlock && state.demands.length>0 && <p role="status" data-testid="scenario-start-hint" className="text-xs text-slate-600">{terms.startDisabledPrefix}{startBlock}</p>}
     </>}
   </section>
 }
@@ -115,8 +132,8 @@ export function useDemandWorkspace(cityRef:CityDemandRequest['cityDefinitionRef'
   useEffect(()=>{
     if(!state.nativeDraft||!(['queued','running','partial','unknown'].includes(nativeStatus??'')
       ||discussionState==='running'||['prepared','authorized','applying','verifying'].includes(executionState??'')))return
-    const timer=setInterval(()=>{if(!model.getSnapshot().pending && !model.getSnapshot().launchStage)void model.pollNative()},3000)
-    return()=>clearInterval(timer)
+    const stopPolling=adaptivePoll(()=>{if(!model.getSnapshot().pending && !model.getSnapshot().launchStage)return model.pollNative()},3000)
+    return stopPolling
   },[model,state.nativeDraft?.scenarioRunId,nativeStatus,discussionState,executionState])
   return {state,model}
 }

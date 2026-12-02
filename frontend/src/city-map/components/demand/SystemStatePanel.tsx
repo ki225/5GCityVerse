@@ -14,9 +14,12 @@ export function SystemStateBanner({snapshot}:{snapshot:SystemSnapshot}){
   if(scenario.state==='CLEANUP_BLOCKED'||scenario.state==='FAILED_RECOVERABLE')
     return <p role="alert" data-testid="system-state-banner" data-kind="recovery" className="system-state-banner">
       {scenario.state==='CLEANUP_BLOCKED'?t.cleanupBlocked:t.failedRecoverable}{error?' · '+error.code:''}</p>
-  if(scenario.state==='EDITING')
-    return <p role="status" data-testid="system-state-banner" data-kind={scenario.roundSeq>=1?'replace':'editing'} className="system-state-banner">
-      {scenario.roundSeq>=1?t.replaceBanner:t.editingFirst}{error?' · '+error.code:''}</p>
+  if(scenario.state==='EDITING'){
+    // The red warning is true only while a round is really running; after a stop the next submit replaces nothing.
+    const replacing=scenario.roundSeq>=1&&Boolean(scenario.roundId)
+    return <p role="status" data-testid="system-state-banner" data-kind={replacing?'replace':'editing'} className="system-state-banner">
+      {replacing?t.replaceBanner:t.editingFirst}{error?' · '+error.code:''}</p>
+  }
   return null
 }
 

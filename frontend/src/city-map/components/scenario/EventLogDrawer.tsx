@@ -38,6 +38,8 @@ export function useEventEntries(samples:EventSample[]){
  *  The polling-diff snapshots are kept only in the collapsed 「原始狀態(除錯)」 section. */
 export function EventLogDrawer({current,active,rawEntries,children,setHost,open:openRequest,onOpenChange}:{current:RoundEventsState;active:boolean;rawEntries:Entry[];children:ReactNode;setHost:(node:HTMLDivElement|null)=>void;open?:boolean;onOpenChange?:(open:boolean)=>void}){
   const [openLocal,setOpenLocal]=useState(false)
+  // The sheet opens short so the map stays visible; it can shrink to its title bar or grow to most of the screen.
+  const [size,setSize]=useState<'min'|'compact'|'large'>('compact')
   const open=openRequest??openLocal
   const setOpen=(value:boolean)=>{setOpenLocal(value);onOpenChange?.(value)}
   const presence=usePresence(open ? true : null)
@@ -53,14 +55,17 @@ export function EventLogDrawer({current,active,rawEntries,children,setHost,open:
     <button type="button" className="experiment-log-toggle" aria-expanded={open} onClick={()=>setOpen(!open)}>
       <strong>{open?'▾':'▸'} {terms.events}</strong><span>{latest?.text??terms.noEvents}</span><small>{current.events.length}</small>
     </button>
-    {presence.content && createPortal(<div className="events-sheet" role="dialog" aria-label="事件" data-testid="events-sheet" data-closing={presence.closing} aria-hidden={presence.closing}>
-      <header><h2>事件</h2><button type="button" data-testid="events-close" onClick={()=>setOpen(false)}>關閉 ✕</button></header>
-      <EventsPanel current={current} active={active}/>
-      <details className="events-raw" data-testid="events-raw"><summary>原始狀態(除錯)</summary>
+    {presence.content && createPortal(<div className="events-sheet" role="dialog" aria-label="事件" data-testid="events-sheet" data-size={size} data-closing={presence.closing} aria-hidden={presence.closing}>
+      <header><h2>事件</h2><span className="events-sheet-actions">
+        <button type="button" data-testid="events-collapse" aria-pressed={size==='min'} onClick={()=>setSize(size==='min'?'compact':'min')}>{size==='min'?'展開':'收合'}</button>
+        <button type="button" data-testid="events-enlarge" aria-pressed={size==='large'} onClick={()=>setSize(size==='large'?'compact':'large')}>{size==='large'?'縮小':'放大'}</button>
+        <button type="button" data-testid="events-close" onClick={()=>setOpen(false)}>關閉 ✕</button></span></header>
+      {size!=='min'&&<EventsPanel current={current} active={active}/>}
+      {size!=='min'&&<details className="events-raw" data-testid="events-raw"><summary>原始狀態(除錯)</summary>
         {rawEntries.length?<ol>{rawEntries.slice().reverse().map(e=><li key={e.id} data-level={e.level??'info'}>
           <time>{new Date(e.at).toLocaleTimeString('zh-TW',{hour12:false})}</time> <b>{e.source}</b> {e.message}<pre>{e.scope} {e.detail}</pre></li>)}</ol>:<p>尚無原始狀態</p>}
-      </details>
-      {children}<div ref={setHost}/>
+      </details>}
+      {size!=='min'&&children}<div ref={setHost}/>
     </div>,document.body)}
   </section>
 }
