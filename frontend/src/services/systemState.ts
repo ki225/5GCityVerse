@@ -1,5 +1,6 @@
 import {api} from './apiPaths'
 import {workspaceRequest} from './intent/cityDemandWorkspace'
+import {scenarioStateIsActive,scheduleAfter,setScenarioActive} from './pollingPolicy'
 
 /** The backend's single system state (design B.8). The UI never derives editability from anything else. */
 export type ScenarioStateName='NO_CITY'|'EDITING'|'SUBMITTING'|'STARTING'|'OBSERVING'|'AI_DECIDING'|'AI_APPLYING'|'AI_MEASURING'
@@ -82,7 +83,9 @@ const readFromBackend:StateReader=signal=>workspaceRequest(api.systemState,{sign
 export class SystemStateStore {
   private value:SystemSnapshot={state:null,connectivity:'unreachable',receivedAt:0}
   private listeners=new Set<()=>void>()
-  private timer:ReturnType<typeof setInterval>|null=null
+  private cancelNext:(()=>void)|null=null
+  private running=false
+  private loop=0
   private abort:AbortController|null=null
   constructor(private reader:StateReader=readFromBackend,private clock:()=>number=Date.now,readonly intervalMs=2000){}
   getSnapshot=()=>this.value
@@ -92,11 +95,21 @@ export class SystemStateStore {
     return ()=>{this.listeners.delete(listener);if(!this.listeners.size)this.stop()}
   }
   private publish(next:SystemSnapshot){this.value=next;for(const listener of this.listeners)listener()}
+  /** One serial loop. Idle (no scenario in progress) waits longer but stays well inside staleAfterSeconds; a hidden tab pauses. */
   private start(){
-    void this.refresh()
-    this.timer=setInterval(()=>{void this.refresh();this.expire()},this.intervalMs)
+    const loop=++this.loop
+    this.running=true
+    const alive=()=>this.running&&loop===this.loop
+    const tick=async()=>{
+      if(!alive())return
+      const from=Date.now()
+      await this.refresh();this.expire()
+      if(alive())this.cancelNext=scheduleAfter(()=>void tick(),this.intervalMs,Math.round(this.intervalMs*1.5),from)
+    }
+    if(typeof document!=='undefined'&&document.hidden)this.cancelNext=scheduleAfter(()=>void tick(),0)
+    else void tick()
   }
-  private stop(){if(this.timer)clearInterval(this.timer);this.timer=null;this.abort?.abort();this.abort=null}
+  private stop(){this.running=false;this.cancelNext?.();this.cancelNext=null;this.abort?.abort();this.abort=null}
   /** Mark an answer stale once the backend's own freshness window has passed. */
   expire=()=>{
     const {state,receivedAt,connectivity}=this.value
@@ -109,6 +122,7 @@ export class SystemStateStore {
       const state=parseSystemState(await this.reader(abort.signal))
       if(abort.signal.aborted)return
       currentRevision=state.stateRevision
+      setScenarioActive(scenarioStateIsActive(state.scenario.state))
       this.publish({state,connectivity:'live',receivedAt:this.clock()})
     }catch{
       if(abort.signal.aborted)return

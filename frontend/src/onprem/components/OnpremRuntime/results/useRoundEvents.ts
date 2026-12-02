@@ -8,7 +8,7 @@ import { applyRoundEventPage, emptyRoundEvents, readRoundEvents, readRoundList, 
  *  A new mount (page reload) reads from seq 0, so the full list is restored. */
 export function useRoundEvents(roundId: string | null | undefined, options: { intervalMs?: number } = {}): RoundEventsState {
   const [state, setState] = useState<{ key: string | null | undefined; value: RoundEventsState }>({ key: undefined, value: emptyRoundEvents })
-  const interval = options.intervalMs ?? (roundId === null ? 5000 : 2000)
+  const interval = options.intervalMs ?? (roundId === null ? 5000 : 3000)
   useEffect(() => {
     let held: RoundEventsState = { ...emptyRoundEvents, roundId: roundId ?? null }
     setState({ key: roundId, value: held })
@@ -17,7 +17,7 @@ export function useRoundEvents(roundId: string | null | undefined, options: { in
     return startScenarioPolling(signal => readRoundEvents(roundId, held.cursor, signal), page => {
       held = applyRoundEventPage(held, page, follow).state
       setState(current => current.key === roundId ? { key: roundId, value: held } : current)
-    }, () => undefined, { intervalMs: page => page.hasMore || applyRoundEventPage(held, page, follow).refetch ? 0 : interval })
+    }, () => undefined, { intervalMs: page => page.hasMore || applyRoundEventPage(held, page, follow).refetch ? 0 : interval, idleMs: 15000 })
   }, [roundId, interval])
   return state.key === roundId ? state.value : { ...emptyRoundEvents, roundId: roundId ?? null }
 }

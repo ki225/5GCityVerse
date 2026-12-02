@@ -43,7 +43,7 @@ export function OnpremScenarioProvider({ children }: {
     useEffect(() => { selectSample(null); selectDecision(null); selectAction(null); selectAgentRole(null); }, [snapshot?.roundId, snapshot?.generation]);
     useEffect(() => { selectScenario(current => selectedActiveScenario(current, snapshot?.allocation)); }, [snapshot?.allocation]);
     useEffect(() => {
-        const stop = startScenarioPolling(getScenarioRound, incoming => { setSnapshot(current => acceptScenarioSnapshot(current, incoming)); setCause(null); }, setCause, { intervalMs: scenarioPollInterval });
+        const stop = startScenarioPolling(getScenarioRound, incoming => { setSnapshot(current => acceptScenarioSnapshot(current, incoming)); setCause(null); }, setCause, { intervalMs: scenarioPollInterval, idleMs: 10000 });
         const clock = setInterval(() => setNow(Date.now()), 1000);
         return () => { stop(); clearInterval(clock); };
     }, []);

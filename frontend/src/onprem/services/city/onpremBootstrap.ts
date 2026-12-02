@@ -52,9 +52,13 @@ export async function requestBootstrapStatus(method: 'GET' | 'POST' = 'GET', sig
   if (!response.ok) throw new BootstrapRequestError(status.error?.detail || status.message || 'HTTP ' + response.status,status)
   return status
 }
-export async function readBootstrapObservation(signal?: AbortSignal): Promise<BootstrapObservation> {
+let cachedCatalog: { at: number; value: ReturnType<typeof parseCityCatalog> } | null = null
+/** `catalogMaxAgeMs` lets the gate's slow keep-alive poll reuse the catalog instead of asking for it on every status read. */
+export async function readBootstrapObservation(signal?: AbortSignal, catalogMaxAgeMs = 0): Promise<BootstrapObservation> {
   const requestStartedAt = Date.now()
-  const catalog = parseCityCatalog((await readServiceCapabilities(signal)).cityAccessCatalog)
+  const reuse = catalogMaxAgeMs > 0 && cachedCatalog && requestStartedAt - cachedCatalog.at < catalogMaxAgeMs
+  const catalog = reuse ? cachedCatalog!.value : parseCityCatalog((await readServiceCapabilities(signal)).cityAccessCatalog)
+  if (!reuse) cachedCatalog = { at: requestStartedAt, value: catalog }
   const status = await requestBootstrapStatus('GET',signal)
   const activeScenarioId = activeBootstrapScenario(status) ?? await readRetainedScenario(status,signal)
   signal?.throwIfAborted()

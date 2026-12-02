@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { adaptivePoll } from '../../../services/pollingPolicy';
 import { useAppStore } from '../../../store/appStore';
 import { getDailyNativeObservation, getRuntimeStatus, requestDailyTrend, type DailyNativeObservation, type DailyTrend, } from '../../../services/api';
 export function currentDailyTrend(observation: DailyNativeObservation, trend: DailyTrend | null): DailyTrend | null {
@@ -49,9 +50,8 @@ export function DailyNativeObservationPanel({ placement = 'floating' }: {
                 inFlight = false;
             }
         };
-        void refresh();
-        const timer = window.setInterval(refresh, 15000);
-        return () => { stopped = true; window.clearInterval(timer); };
+        const stopPolling = adaptivePoll(refresh, 15000, 30000);
+        return () => { stopped = true; stopPolling(); };
     }, []);
     const analyze = async () => {
         setPlanning(true);

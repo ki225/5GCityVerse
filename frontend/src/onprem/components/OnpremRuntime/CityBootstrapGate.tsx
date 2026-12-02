@@ -1,4 +1,5 @@
 import { createContext, useContext, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { scheduleAfter } from '../../../services/pollingPolicy'
 import { activeBootstrapScenario, BootstrapRequestError, bootstrapFacts, readBootstrapObservation, requestBootstrapStatus, type BootstrapObservation, type BootstrapStage, type BootstrapStatus } from '../../services/city/onpremBootstrap';
 import { FloatingDetails } from '../../../city-map/components/CityMotion'
 import { statusMeta, type NetworkStatus } from '../../../theme/status'
@@ -60,7 +61,8 @@ export function CityBootstrapGate({ children }: {
     }, []);
     useEffect(() => {
         let stopped = false;
-        let pollTimer: ReturnType<typeof setTimeout> | undefined;
+        let cancelPoll: (() => void) | undefined;
+        const later = (ms: number, idleMs = ms) => { cancelPoll?.(); cancelPoll = scheduleAfter(() => void poll(), ms, idleMs); };
         let active: AbortController | undefined;
         let retryableFailureAt: number | null = null;
         function pollRetryableFailure(next: BootstrapStatus) {
@@ -68,14 +70,14 @@ export function CityBootstrapGate({ children }: {
             if (startedAt === null)
                 return;
             retryableFailureAt = startedAt;
-            pollTimer = setTimeout(poll, POLL_INTERVAL_MS);
+            later(POLL_INTERVAL_MS);
         }
         async function poll() {
             const controller = new AbortController();
             active = controller;
             const requestTimer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
             try {
-                const current = await readBootstrapObservation(controller.signal);
+                const current = await readBootstrapObservation(controller.signal, 30000);
                 const next = current.status;
                 if (stopped)
                     return;
@@ -96,13 +98,15 @@ export function CityBootstrapGate({ children }: {
                     if (key !== lastProgress.current.key)
                         lastProgress.current = { key, at: Date.now() };
                     const longRunning = Date.now() - lastProgress.current.at >= STALLED_STAGE_MS;
-                    pollTimer = setTimeout(poll, longRunning ? 5000 : POLL_INTERVAL_MS);
+                    later(longRunning ? 5000 : POLL_INTERVAL_MS);
                 }
                 else if (next.state === 'failed') {
                     pollRetryableFailure(next);
                 }
                 else {
-                    pollTimer = setTimeout(poll, POLL_INTERVAL_MS);
+                    // A ready city only needs a slow keep-alive check; every other state still polls quickly.
+                    if (next.state === 'ready') later(5000, 15000);
+                    else later(POLL_INTERVAL_MS);
                 }
             }
             catch (error) {
@@ -120,7 +124,7 @@ export function CityBootstrapGate({ children }: {
                         // bounded read retries preserve the user's draft and session context.
                         retryableFailureAt = retryableFailureAt ?? Date.now();
                         if (Date.now() - retryableFailureAt < STALLED_STAGE_MS)
-                            pollTimer = setTimeout(poll, POLL_INTERVAL_MS);
+                            later(POLL_INTERVAL_MS);
                     }
                 }
             }
@@ -129,7 +133,7 @@ export function CityBootstrapGate({ children }: {
             }
         }
         void poll();
-        return () => { stopped = true; active?.abort(); clearTimeout(pollTimer); };
+        return () => { stopped = true; active?.abort(); cancelPoll?.(); };
     }, [attempt]);
     useEffect(() => {
         const timer = setInterval(() => setAdmissionNow(Date.now()), 1000);

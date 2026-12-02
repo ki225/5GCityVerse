@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { adaptivePoll } from './services/pollingPolicy';
 import { getFree5gcStatus, getMetrics, getRuntimeStatus } from './services/api';
 import { connectWebSocket } from './services/websocket';
 import { useAppStore } from './store/appStore';
@@ -52,11 +53,11 @@ export default function App() {
                 }
             }
         }
-        syncFree5gcStatus();
-        const timer = window.setInterval(syncFree5gcStatus, wsConnected ? 60000 : 15000);
+        // Runs now, then every 15 s (60 s while the websocket is up); a hidden tab pauses it.
+        const stopPolling = adaptivePoll(syncFree5gcStatus, wsConnected ? 60000 : 15000, 60000);
         return () => {
             stopped = true;
-            window.clearInterval(timer);
+            stopPolling();
         };
     }, [wsConnected]);
     return <CityDemandProvider><FormalIntentProvider><div className="city-app-shell">

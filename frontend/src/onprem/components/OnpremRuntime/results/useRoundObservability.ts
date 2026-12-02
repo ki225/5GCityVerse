@@ -26,7 +26,7 @@ export function useRoundObservability(roundId: string | null, generation: number
         truncated: current.truncated || current.events.length + events.events.length > 300 || current.samples.length + samples.samples.length > 1200,
       }))
     }, (cause) => setState((current) => ({ ...current, error: String(cause) })), {
-      intervalMs: (page) => page.events.hasMore || page.samples.hasMore ? 0 : 1000,
+      intervalMs: (page) => page.events.hasMore || page.samples.hasMore ? 0 : 1500, idleMs: 15000,
     })
   }, [roundId, generation, owner])
   return state.owner === owner ? state : empty

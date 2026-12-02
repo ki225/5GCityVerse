@@ -1,3 +1,4 @@
+import { adaptivePoll } from '../../services/pollingPolicy'
 import { api } from '../../services/apiPaths'
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react'
 import { apiBaseUrl } from '../../services/runtimeConfig'
@@ -29,12 +30,11 @@ function useMonitorState() {
         if (!stopped && !document.hidden) setError(interruptedObservationMessage(e) ?? (e instanceof Error ? e.message : '城市監看暫不可用'))
       } finally { clearTimeout(timeout); pending = false }
     }
-    const visibility = () => { setNow(Date.now()); if (document.hidden) request?.abort(); else void poll() }
-    const timer = setInterval(() => { if (!document.hidden) { setNow(Date.now()); void poll() } }, 5000)
+    const visibility = () => { setNow(Date.now()); if (document.hidden) request?.abort() }
+    const stopPolling = adaptivePoll(() => { setNow(Date.now()); return poll() }, 5000, 15000)
     const expiry = setInterval(() => { if (!document.hidden) setNow(Date.now()) }, 1000)
     document.addEventListener('visibilitychange', visibility)
-    void poll()
-    return () => { stopped = true; request?.abort(); clearInterval(timer); clearInterval(expiry); document.removeEventListener('visibilitychange', visibility) }
+    return () => { stopped = true; request?.abort(); stopPolling(); clearInterval(expiry); document.removeEventListener('visibilitychange', visibility) }
   }, [])
   return { selectedId, setSelectedId, pathId, setPathId, showHealth, setShowHealth, showPaths, setShowPaths, snapshot, error, now }
 }

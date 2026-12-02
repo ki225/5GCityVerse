@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { adaptivePoll } from '../../services/pollingPolicy'
 import { populationErrorMessage, readCityPopulation, type CityPopulation } from '../../onprem/services/city/cityPopulation'
 
 function newer(current: CityPopulation | null, incoming: CityPopulation) {
@@ -24,11 +25,8 @@ export function useCityPopulation() {
       } catch (error) { if (!disposed) setPopulationError(populationErrorMessage(error)) }
       finally { clearTimeout(timer); pending = false; if (!disposed) setPopulationLoading(false) }
     }
-    void poll()
-    const timer = setInterval(() => void poll(), 5000)
-    const visible = () => { if (!document.hidden) void poll() }
-    document.addEventListener('visibilitychange', visible)
-    return () => { disposed = true; current?.abort(); clearInterval(timer); document.removeEventListener('visibilitychange', visible) }
+    const stopPolling = adaptivePoll(poll, 5000, 15000)
+    return () => { disposed = true; current?.abort(); stopPolling() }
   }, [revision])
   return { population, populationError, populationLoading,
     refreshPopulation: () => refresh(value => value + 1),

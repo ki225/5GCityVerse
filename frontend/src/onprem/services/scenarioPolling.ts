@@ -1,11 +1,12 @@
+import { pageHidden, scheduleAfter } from '../../services/pollingPolicy'
 /** One effect lifetime owns one serial polling loop. StrictMode cleanup cannot
  * be revived by a different lifetime's shared mounted ref. GET timeouts are
  * errors (and retried); intentional disposal is never a visible failure. */
 export function startScenarioPolling<T>(read: (signal: AbortSignal) => Promise<T>,
   receive: (value: T) => void, failure: (error: unknown) => void,
-  options: { intervalMs?: number | ((value: T) => number); timeoutMs?: number } = {}) {
+  options: { intervalMs?: number | ((value: T) => number); timeoutMs?: number; idleMs?: number } = {}) {
   let stopped = false
-  let timer: ReturnType<typeof setTimeout> | undefined
+  let cancelNext: (() => void) | undefined
   let activeDeadline: ReturnType<typeof setTimeout> | undefined
   let active: AbortController | undefined
   let interval = typeof options.intervalMs === 'number' ? options.intervalMs : 3000
@@ -34,11 +35,13 @@ export function startScenarioPolling<T>(read: (signal: AbortSignal) => Promise<T
       active = undefined
       // Target request-start cadence, not response duration plus cadence.
       // Slow GETs remain serial; they never create overlapping requests.
-      if (!stopped) timer = setTimeout(poll, Math.max(0, interval - (Date.now() - started)))
+      // A hidden tab waits for visibility; with no scenario in progress idleMs stretches the wait.
+      if (!stopped) cancelNext = scheduleAfter(() => void poll(), interval, options.idleMs ?? interval, started)
     }
   }
-  void poll()
-  return () => { stopped = true; clearTimeout(timer); clearTimeout(activeDeadline); active?.abort() }
+  if (pageHidden()) cancelNext = scheduleAfter(() => void poll(), 0)
+  else void poll()
+  return () => { stopped = true; cancelNext?.(); clearTimeout(activeDeadline); active?.abort() }
 }
 
 export function scenarioPollInterval(value: { stage: string }) {
