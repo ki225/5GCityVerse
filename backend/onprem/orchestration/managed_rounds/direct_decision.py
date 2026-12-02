@@ -14,6 +14,7 @@ from backend.onprem.domain.intents.contracts import closed
 from backend.onprem.domain.intents.proposal_schema import validate
 from backend.onprem.domain.scenarios.round_verdict import WINDOW_SAMPLES, is_stale, window_metrics, window_samples
 from backend.onprem.runtime.scenarios.decision_actions import DecisionActions, action_catalog
+from backend.onprem.runtime.ue.access_options import access_options
 from backend.onprem.runtime.ue.direct_gnb import candidates, serving_topology
 
 LOG = logging.getLogger("uvicorn.error.scenario_ai")
@@ -56,9 +57,19 @@ def decision_schema(catalog, demands, city, scale, facilities):
 QOS_NOTE = (
     f"demands[].windowQos is the QoS of each demand over its last {WINDOW_SAMPLES} samples, the same window the round "
     "verdict uses, not a single sample. metrics[].value: rate and rtt_p95 are medians over the window, loss is total "
-    "lost over total sent; sampleCount, windowFrom and windowTo bound it; met is against the target. A single spike "
+    "lost over total sent after leaving out the single worst probe when the window has 4 or more probes; noise is half the "
+    "per-sample range of the window; sampleCount, windowFrom and windowTo bound it; met is against the target. A single spike "
     "does not move these values. stale=true means the demand stopped reporting (metrics empty); value null means no "
     "usable sample."
+)
+
+ACCESS_NOTE = (
+    "Simulated latency depends only on UE-to-gNB distance, gNB-to-UPF distance and the UPF tier "
+    "(RTT = 2 * (accessM*0.004 + backhaulM*0.001 + tierMs) ms; tier edge 1 / distributed 3 / central 6 ms). "
+    "demands[].accessOptions lists each deployed gNB with the model RTT (modelRttMs) the UE would get there. "
+    "place_application does NOT change RTT or loss (use it only for capacity or other reasons). A measured rtt_p95 "
+    "far above currentModelRttMs is host jitter that no gNB change can fix. reattach_ue only makes sense when the "
+    "RTT target is missed and an eligible gNB has a clearly lower modelRttMs than the current one; otherwise hold."
 )
 
 
@@ -209,10 +220,17 @@ class DirectDecisionRunner:
                             )
                         },
                     )
+                compiled = self.context.bootstrap_commission.compiled
+                access = access_options(compiled, getattr(self.context.bootstrap_commission, "bindings", ()),
+                                         demands)
+                for demand_id, value in access.items():
+                    demands[demand_id]["accessOptions"] = value
+                LOG.info("scenario_access_options round=%s %s", run, json.dumps(access, ensure_ascii=False))
                 data = dict(
                     demands=demands,
                     workloads=workload_view(self.context.kube_cache),
                     qosNote=QOS_NOTE,
+                    accessNote=ACCESS_NOTE,
                     previousDecisions=[
                         {k: d.get(k) for k in ("choice", "applied", "improved", "error", "comparisons")}
                         for d in current.get("aiDecisions", [])[-5:]
@@ -263,7 +281,8 @@ class DirectDecisionRunner:
                         "When a target is missed and a change can address it, select that change. "
                         "Maintain requested service and traffic. Stop or remove only an unwanted workload. "
                         "Consider offered rate, receiver rate, loss, RTT (the windowQos values), past effects and "
-                        "disruption. Act on a sustained miss in windowQos, not on a single outlier. "
+                        "disruption. For RTT misses compare demands[].accessOptions (accessNote): "
+                        "place_application does not change latency. Act on a sustained miss in windowQos, not on a single outlier. "
                         "Explain your choice in Traditional Chinese.",
                         schema,
                         "capacity_deployment",
