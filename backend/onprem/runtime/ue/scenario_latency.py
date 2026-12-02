@@ -3,6 +3,7 @@ import asyncio
 import ipaddress
 from types import SimpleNamespace
 
+from backend.onprem.runtime.traffic.scenario_job import ACTION_TIMEOUTS, retry_timeouts
 from backend.onprem.runtime.ue.direct_gnb import serving_topology
 from dataclasses import replace
 
@@ -90,7 +91,12 @@ class ScenarioLatency:
                 plan = plans.get(pod) or rules.clear_plan(pod, target['container'], target['role'])
                 part = replace(plan, interfaces=tuple(i for i in plan.interfaces if i.dev == dev))
                 argv = ('exec', pod, '-c', part.container, '--', 'sh', '-c')
-                raw = await cache.client.run(*argv, rules.read_script(part), timeout=5)
+                async def read():
+                    return await retry_timeouts(
+                        lambda limit: cache.client.run(*argv, rules.read_script(part), timeout=limit),
+                        ACTION_TIMEOUTS, 'tc-read')
+
+                raw = await read()
                 key = target['uid'] + '/' + dev
                 baseline = value.get('initialInterfaces', {}).get(key)
                 used = any(any(t['uid'] == target['uid'] and t['dev'] == dev for t in r['latencyTargets'])
@@ -112,7 +118,19 @@ class ScenarioLatency:
                     desired = replace(desired, classes=tuple(merged.values()))
                 part = replace(part, interfaces=(desired,))
                 if not rules.compare(part, rules.parse_readback(raw))[0]:
-                    raw = await cache.client.run(*argv, rules.apply_script(part), timeout=10)
+                    attempts = []
+
+                    async def apply(limit):
+                        # The script converges on the plan, so a rerun is safe; after a timeout the first run may have
+                        # finished remotely, so look again before applying.
+                        if attempts:
+                            seen = await cache.client.run(*argv, rules.read_script(part), timeout=limit)
+                            if rules.compare(part, rules.parse_readback(seen))[0]:
+                                return seen
+                        attempts.append(limit)
+                        return await cache.client.run(*argv, rules.apply_script(part), timeout=limit * 2)
+
+                    raw = await retry_timeouts(apply, ACTION_TIMEOUTS, 'tc-apply')
                     synced, reason = rules.compare(part, rules.parse_readback(raw))
                     if not synced:
                         raise RuntimeError(f'tc {pod}/{dev}: {reason}')

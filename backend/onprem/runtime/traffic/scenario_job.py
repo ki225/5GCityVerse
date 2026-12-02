@@ -12,6 +12,8 @@ LOG = logging.getLogger(__name__)
 STOP_TIMEOUTS = (6, 15, 30)
 # A sampling read that misses its 6 s limit is tried once more with a longer one before the sample is skipped.
 READ_TIMEOUTS = (6, 12)
+# Round actions (tc reconcile, scale, application create / readback): a loaded host needs well over 5 s per exec.
+ACTION_TIMEOUTS = (6, 15, 30)
 # Each UE probes the application echo on its own timer, not on every receiver sample. Start times are spread over one
 # interval so the UEs do not probe together.
 ECHO_INTERVAL = 12

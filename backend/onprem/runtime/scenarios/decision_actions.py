@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import os
 import socket
 import stat
@@ -15,12 +16,16 @@ from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.runtime.resources.kube_cache import KubectlError, KubectlTimeout
 from backend.onprem.runtime.scenarios.demand_resources import DemandResources, labels
-from backend.onprem.runtime.traffic.scenario_job import ScenarioJob
+from backend.onprem.runtime.traffic.scenario_job import ScenarioJob, retry_timeouts
 from backend.onprem.runtime.ue.direct_gnb import candidates, deploy, serving_topology
 from backend.onprem.runtime.ue.scenario_latency import ScenarioLatency
 
+LOG = logging.getLogger(__name__)
+
 # Seconds a delete may wait for the object to disappear; a loaded node needs well over the default 20.
 DELETE_WAIT = 40
+# kubectl scale sets an absolute replica count, so repeating it after a timeout is harmless.
+SCALE_TIMEOUTS = (20, 30, 45)
 
 
 def action_catalog(context, config):
@@ -90,7 +95,11 @@ class DecisionActions:
         ):
             raise ValueError("Invalid Deployment or replica count")
         async with self.context.resource_locks.hold("deployment:" + name):
-            await self.cache.client.run("scale", "deployment", name, "--replicas=" + str(count))
+            await retry_timeouts(
+                lambda limit: self.cache.client.run("scale", "deployment", name, "--replicas=" + str(count), timeout=limit),
+                SCALE_TIMEOUTS,
+                "scale",
+            )
 
             def converged(cache):
                 obj = cache.get("Deployment", name)
@@ -234,39 +243,51 @@ class DecisionActions:
                     for r in rows.values()
                     if r.get("resumeTraffic") or (r.get("trafficStarted") and not r.get("trafficStopped"))
                 ]
-                latency = ScenarioLatency(self.context, direct.store, run)
-                for r in active:
-                    await save(r, resumeTraffic=True)
-                    await stop(r)
-                for r in rows.values():
-                    await save(r, latencyReleased=True)
-                for r in rows.values():
-                    with operation_step("latency-release"):
-                        await latency.reconcile(r.get("latencyTargets", []))
                 try:
-                    with operation_step("reattach"):
-                        replacement = await ops.reattach()
-                except (Exception, asyncio.CancelledError):
-                    resident = ops.resident_readback()
+                    latency = ScenarioLatency(self.context, direct.store, run)
+                    for r in active:
+                        await save(r, resumeTraffic=True)
+                        await stop(r)
                     for r in rows.values():
-                        await save(r, **resident, pduEstablished=bool(r.get("pduEstablished")
-                                   and r.get("podUid") == resident["podUid"] and resident["registered"]))
+                        await save(r, latencyReleased=True)
+                    for r in rows.values():
+                        with operation_step("latency-release"):
+                            await latency.reconcile(r.get("latencyTargets", []))
+                    try:
+                        with operation_step("reattach"):
+                            replacement = await ops.reattach()
+                    except (Exception, asyncio.CancelledError):
+                        resident = ops.resident_readback()
+                        for r in rows.values():
+                            await save(r, **resident, pduEstablished=bool(r.get("pduEstablished")
+                                       and r.get("podUid") == resident["podUid"] and resident["registered"]))
+                        raise
+                    nonce = "pdu-" + uuid4().hex
+                    for r in rows.values():
+                        await save(r, **replacement, pduEstablished=False, expectedGnbId=destination,
+                                   sessionOperationId=nonce)
+                    for r in rows.values():
+                        member = resources(r)
+                        member.target = ops.target
+                        with operation_step("placement"):
+                            await save(r, **await member.placement())
+                        with operation_step("pdu-selection"):
+                            await save(r, **await member.select_upf())
+                        with operation_step("session-active"):
+                            await save(r, **await member.session())
+                        if r in active:
+                            await start(r)
+                except Exception as error:
+                    # The UE's traffic was stopped for the move; if its PDU session is still up (the failure came
+                    # before the replacement Pod or in a latency step), put the traffic back instead of leaving the
+                    # UE silent. A failure inside the new registration cannot be resumed here and is only recorded.
+                    for r in active:
+                        if r.get("pduEstablished") and r.get("trafficStopped") and run not in direct.stopping:
+                            try:
+                                await start(r)
+                            except Exception as resume_error:
+                                LOG.warning("traffic resume after failed %s of %s: %s", kind, r["demandId"], resume_error)
                     raise
-                nonce = "pdu-" + uuid4().hex
-                for r in rows.values():
-                    await save(r, **replacement, pduEstablished=False, expectedGnbId=destination,
-                               sessionOperationId=nonce)
-                for r in rows.values():
-                    member = resources(r)
-                    member.target = ops.target
-                    with operation_step("placement"):
-                        await save(r, **await member.placement())
-                    with operation_step("pdu-selection"):
-                        await save(r, **await member.select_upf())
-                    with operation_step("session-active"):
-                        await save(r, **await member.session())
-                    if r in active:
-                        await start(r)
             else:
                 raise ValueError("Unknown round action " + kind)
             return dict(

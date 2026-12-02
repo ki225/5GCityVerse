@@ -11,7 +11,10 @@ from backend.onprem.runtime.resources.application_readback import application_ma
 from backend.onprem.runtime.resources.bootstrap_workloads import ready_pod
 from backend.onprem.runtime.resources.kube_cache import KubectlError
 from backend.onprem.runtime.ue.direct_gnb import serving_topology
-from backend.onprem.runtime.traffic.scenario_job import echo_profile
+from backend.onprem.runtime.traffic.scenario_job import ACTION_TIMEOUTS, echo_profile, retry_timeouts
+
+# Escalating limits for idempotent kubectl calls (create tolerates AlreadyExists, get / exec reads change nothing).
+WRITE_TIMEOUTS = (20, 30, 45)
 
 
 def labels(run, demand):
@@ -159,8 +162,9 @@ class DemandResources:
                    (service.dnn, service.sst, (service.sd or '').upper())):
             raise RuntimeError(f"PDU for {service.id}: {native['sessionState']} {native.get('reason') or native['dnn']}")
         address = str(ipaddress.IPv4Address(native['ueIp']))
-        interfaces = json.loads(await self.client.run('exec', self.row['podName'], '-c', 'ue',
-                                                      '--', 'ip', '-j', 'address', 'show'))
+        interfaces = json.loads(await retry_timeouts(
+            lambda limit: self.client.run('exec', self.row['podName'], '-c', 'ue', '--', 'ip', '-j', 'address', 'show',
+                                          timeout=limit), WRITE_TIMEOUTS, 'exec-address'))
         tun = next((i['ifname'] for i in interfaces if any(a.get('local') == address for a in i['addr_info'])), None)
         if not tun:
             raise RuntimeError(f'No UE interface for PDU address {address}')
@@ -196,11 +200,15 @@ class DemandResources:
         site = self.row.get('applicationSite') or self.commission.compiled['bootstrap']['centralSiteId']
         doc['metadata']['labels']['cityverse.io/site'] = site
         try:
-            obj = json.loads(await self.client.run('create', '-f', '-', '-o', 'json', document=doc))
+            # A timed-out create may still have gone through; the retry then meets AlreadyExists and reads the object.
+            obj = json.loads(await retry_timeouts(
+                lambda limit: self.client.run('create', '-f', '-', '-o', 'json', document=doc, timeout=limit),
+                WRITE_TIMEOUTS, 'create'))
         except KubectlError as error:
             if 'AlreadyExists' not in str(error):
                 raise
-            obj = json.loads(await self.client.run('get', kind, name, '-o', 'json'))
+            obj = json.loads(await retry_timeouts(
+                lambda limit: self.client.run('get', kind, name, '-o', 'json', timeout=limit), WRITE_TIMEOUTS, 'get'))
         return {'application' + kind + 'Uid': obj['metadata']['uid']}
 
     async def ready(self):
@@ -230,6 +238,8 @@ class DemandResources:
                     echoProfile=echo_profile(template))
 
     async def probe(self):
-        await self.client.run('exec', self.row['podName'], '-c', 'ue', '--', 'ping', '-n', '-c', '1',
-                              '-W', '3', '-I', self.row['tun'], self.row['probeAddress'], timeout=5)
+        await retry_timeouts(
+            lambda limit: self.client.run('exec', self.row['podName'], '-c', 'ue', '--', 'ping', '-n', '-c', '1',
+                                          '-W', '3', '-I', self.row['tun'], self.row['probeAddress'], timeout=limit),
+            ACTION_TIMEOUTS, 'exec-probe')
         return dict(probeVerified=True)
