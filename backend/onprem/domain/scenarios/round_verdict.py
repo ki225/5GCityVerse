@@ -31,6 +31,8 @@ HYSTERESIS_POSITIONS = 120
 # One ratio for all metrics: the rate threshold is a fraction of the send rate and rates observed in a run (1.185-1.196 Mbps
 # against a 1.0 Mbps target) sit well above the band, so 10 % is wide enough for RTT / loss noise and narrow enough for rate.
 DEADBAND_RATIO = 0.10
+# With at least this many probes in the loss window, the probe with the highest loss ratio is excluded (see _aggregate).
+LOSS_TRIM_MIN_PROBES = 4
 METRIC_KEYS = {"app_received_bps": "rate", "app_rtt_ms": "rtt_p95", "app_probe_loss_ratio": "loss"}
 
 
@@ -49,17 +51,27 @@ def _aggregate(target, rows):
     """One value for a target from the window's samples, or None when no sample carries the metric.
 
     Chosen per meaning: RTT p95 is the median of the per-sample p95 (a single spike cannot move it, a sustained rise does);
-    loss is total lost over total sent when the probes expose the counts (the true ratio of the window), else the mean of
-    the ratios; rate is the median of the windows' received rate.
+    loss is total lost over total sent when the probes expose the counts, but with LOSS_TRIM_MIN_PROBES or more probes
+    the single probe with the highest loss ratio is left out first (one burst cannot flip the window, sustained loss in
+    several probes still shows), else the mean of the ratios; rate is the median of the windows' received rate.
     """
     if is_rtt_target(target) or is_rate_target(target):
         values = [v for v in (metric(target, r) for r in rows) if v is not None]
         return _median(values) if values else None
     probes = [r["applicationProbe"] for r in rows]
     if probes and all(type(p.get("sent")) is int and type(p.get("lost")) is int and p["sent"] > 0 for p in probes):
+        if len(probes) >= LOSS_TRIM_MIN_PROBES:
+            probes = sorted(probes, key=lambda p: p["lost"] / p["sent"])[:-1]
         return sum(p["lost"] for p in probes) / sum(p["sent"] for p in probes)
     values = [v for v in (metric(target, r) for r in rows) if v is not None]
     return sum(values) / len(values) if values else None
+
+
+def _noise(target, rows):
+    """Half the range ((max - min) / 2) of the per-sample values of the window; 0 with fewer than two values.
+    Used by decision_results to tell a real change from the window's own scatter."""
+    values = [v for v in (metric(target, r) for r in rows) if v is not None]
+    return (max(values) - min(values)) / 2 if len(values) >= 2 else 0.0
 
 
 def is_stale(rows, newest):
@@ -88,7 +100,7 @@ def window_metrics(rows, targets):
     the decision effect check.
 
     rows are the demand's samples, oldest first (the caller bounds them, e.g. up to the decision time). Each result is
-    dict(metric, key, target, value, met, sampleCount, windowFrom, windowTo); value is None (sampleCount 0) when no
+    dict(metric, key, target, value, noise, met, sampleCount, windowFrom, windowTo); value is None (sampleCount 0) when no
     sample carries the metric. Staleness is not judged here (see is_stale).
     """
     if not rows:
@@ -101,7 +113,7 @@ def window_metrics(rows, targets):
         window = rate_rows if is_rate_target(target) else loss_rows if is_loss_target(target) else probe_rows
         value = _aggregate(target, window)
         results.append(dict(metric=target["metric"], key=METRIC_KEYS.get(target["metric"]), target=target["threshold"],
-                            value=value, met=None if value is None else target_met(target, value),
+                            value=value, noise=_noise(target, window), met=None if value is None else target_met(target, value),
                             sampleCount=len(window) if value is not None else 0,
                             windowFrom=window[0]["observedAt"] if window else None,
                             windowTo=window[-1]["observedAt"] if window else None))
