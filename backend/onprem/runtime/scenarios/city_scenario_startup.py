@@ -22,6 +22,8 @@ from backend.onprem.storage.scenario.direct_rounds import DirectRounds
 
 # Consecutive sampling reads that time out after their retry before the demand reports a measurement error.
 MAX_SKIPPED_SAMPLES = 3
+# Pause between two receiver samples of one demand (a skipped sample is retried without it).
+SAMPLE_INTERVAL_SECONDS = 5
 LOG = logging.getLogger(__name__)
 
 
@@ -221,7 +223,9 @@ class CityScenarioExecution:
             job.open_tail()
             try:
                 while True:
-                    await asyncio.sleep(5)
+                    # A skipped sample already spent its 6 s + 12 s read limits: read again at once instead of idling 5 s more.
+                    if not skipped:
+                        await asyncio.sleep(SAMPLE_INTERVAL_SECONDS)
                     try:
                         result = await job.sample(probe=True)
                         skipped = 0

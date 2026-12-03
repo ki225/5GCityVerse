@@ -13,10 +13,15 @@ from backend.onprem.domain.intents.quality_targets import (
 )
 
 
-# Post-action samples needed before the effect is judged: receiver windows for rate, usable echo probes for RTT / loss
-# (the probe runs on some windows only). Fewer keeps the decision unmeasured; it never judges from a guess.
-MIN_AFTER_RATE_SAMPLES = 3
-MIN_AFTER_PROBES = 2
+# Samples each side of a before / after comparison needs per metric: receiver windows for rate, usable echo probes for
+# RTT / loss (the probe runs on some windows only). Three is the smallest count with a scatter estimate at all (see
+# round_verdict.NOISE_MIN_SAMPLES: fewer than 3 values give noise 0, so any wobble would pass the "real change" test).
+# Fewer post-action samples keep the decision unmeasured (it waits); fewer pre-action samples make the metric incomparable.
+# It never judges improved / worse from a guess.
+MIN_SIDE_SAMPLES = 3
+MIN_AFTER_RATE_SAMPLES = MIN_SIDE_SAMPLES
+MIN_AFTER_PROBES = MIN_SIDE_SAMPLES
+MIN_BEFORE_SAMPLES = MIN_SIDE_SAMPLES
 
 
 # A change counts only when it exceeds this fraction of the before value and the before window's own scatter (the "noise"
@@ -190,6 +195,7 @@ def measure(snapshot, sample, stamp):
         # Before: the window ending at the decision (baseline.windowQos); a baseline without it is its single sample.
         before_window = {m["metric"]: m["value"] for m in before.get("windowQos", ())}
         before_noise = {m["metric"]: m.get("noise") or 0 for m in before.get("windowQos", ())}
+        before_count = {m["metric"]: m.get("sampleCount") or 0 for m in before.get("windowQos", ())}
         after_rows = _after_rows(snapshot, d, demand, sample)
         after_window = {m["metric"]: m for m in window_metrics(after_rows, targets)} if after_rows else {}
         probes = [r["applicationProbe"] for r in after_rows[-WINDOW_SAMPLES:] if r.get("applicationProbe")]
@@ -200,6 +206,8 @@ def measure(snapshot, sample, stamp):
         comparison = []
         for target in targets:
             old = before_window.get(target["metric"]) if "windowQos" in before else metric(target, before)
+            if "windowQos" in before and before_count.get(target["metric"], 0) < MIN_BEFORE_SAMPLES:
+                old = None  # too thin a before window: this metric is incomparable, not improved / worse
             found = after_window.get(target["metric"], {})
             need = MIN_AFTER_RATE_SAMPLES if is_rate_target(target) else MIN_AFTER_PROBES
             new = found.get("value") if found.get("sampleCount", 0) >= need else None

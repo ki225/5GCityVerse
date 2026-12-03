@@ -7,7 +7,7 @@ never judged from an estimate.
 """
 
 from backend.onprem.domain.intents.quality_targets import is_loss_target, is_rate_target, is_rtt_target, target_met
-from backend.onprem.domain.scenarios.decision_results import metric
+from backend.onprem.domain.scenarios.decision_results import MIN_SIDE_SAMPLES, metric
 
 # A demand whose newest receiver window is older than this, relative to the newest window of the round, stopped measuring.
 STALE_SECONDS = 30
@@ -33,6 +33,14 @@ HYSTERESIS_POSITIONS = 120
 DEADBAND_RATIO = 0.10
 # With at least this many probes in the loss window, the probe with the highest loss ratio is excluded (see _aggregate).
 LOSS_TRIM_MIN_PROBES = 4
+# Before the AI is asked to decide, every UE whose traffic runs needs this many throughput samples in the observation window
+# (since the last action that touched it): 6 at the ~5 s cadence (5 s sleep plus the read, 6-9 s in practice) is about 30-50 s of
+# traffic, longer than the 5-sample window the model is shown (WINDOW_SAMPLES), so the window is full and the first
+# sample's ramp-up does not dominate. The same UE also needs MIN_DECISION_PROBES echo results; each UE probes every
+# ECHO_INTERVAL (12 s), so that takes about 36 s, and it is the count the before side of the comparison needs
+# (decision_results.MIN_BEFORE_SAMPLES), so a decision is never made on a window that would be incomparable afterwards.
+MIN_DECISION_RATE_SAMPLES = 6
+MIN_DECISION_PROBES = MIN_SIDE_SAMPLES
 METRIC_KEYS = {"app_received_bps": "rate", "app_rtt_ms": "rtt_p95", "app_probe_loss_ratio": "loss"}
 
 
@@ -249,3 +257,26 @@ def round_verdict(snapshot, quality_targets):
     counts = {k: sum(1 for p in per_ue if p["verdict"] == k) for k in ("met", "not_met", "undecided")}
     overall = ("not_met" if counts["not_met"] else "undecided" if counts["undecided"] or not per_ue else "met")
     return dict(schemaVersion="cityverse.round-verdict/v1", overall=overall, counts=counts, perUe=per_ue)
+
+
+def sample_shortfalls(snapshot, demand_ids):
+    """{demandId: {rate, probes, since}} of the demands whose observation window is too thin to decide on; {} when none is.
+
+    The window of a demand starts at the appliedAt of the newest applied decision that targeted it (samples before that
+    describe the old placement), else at the round's start. A throughput sample is a receiver interval; an echo result
+    counts when it sent echoes (as the loss window does), and only if its probe started inside the window."""
+    by_demand = {}
+    for row in snapshot.get("recentIntervals") or []:
+        by_demand.setdefault(row["demandId"], []).append(row)
+    short = {}
+    for demand in demand_ids:
+        since = max((d.get("appliedAt") or 0 for d in snapshot.get("aiDecisions") or ()
+                     if d.get("applied") and demand in (d.get("targets") or {})), default=0)
+        rows = by_demand.get(demand, [])
+        rate = sum(1 for r in rows if r.get("windowOpenedAt", 0) >= since
+                   and (r.get("receiverInterval") or {}).get("bits_per_second") is not None)
+        probes = sum(1 for r in rows if (r.get("applicationProbe") or {}).get("windowStart", 0) >= since
+                     and ((r.get("applicationProbe") or {}).get("sent") or 0) > 0)
+        if rate < MIN_DECISION_RATE_SAMPLES or probes < MIN_DECISION_PROBES:
+            short[demand] = dict(rate=rate, probes=probes, since=since)
+    return short

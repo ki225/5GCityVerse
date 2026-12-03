@@ -161,7 +161,7 @@ class DecisionActions:
                     measurementError=None,
                 )
 
-            async def start(r):
+            async def apply_latency(r):
                 if not r.get("latencyApplied") or r.get("latencyReleased"):
                     latency = ScenarioLatency(self.context, direct.store, run)
                     if latency.enabled:
@@ -170,19 +170,32 @@ class DecisionActions:
                             await save(r, latencyTargets=targets, latencyReleased=False, latencyApplied=False)
                             await latency.reconcile(targets)
                             await save(r, latencyApplied=True)
-                job = ScenarioJob(self.cache, r, run)
-                await save(r, trafficLaunchPending=True)
-                with operation_step("traffic-started"):
-                    await save(r, **await job.start(), trafficStopped=False)
-                with operation_step("traffic-active"):
-                    try:
-                        verified = await job.first_interval()
-                    except Exception as error:
-                        await save(r, state="failed", step="traffic-active", receiverVerified=False,
-                                   reason=f"traffic-active: {error}")
-                        raise
-                    await save(r, state="traffic-active", reason=None, resumeTraffic=False, **verified)
-                direct.monitor(run, r)
+
+            async def start(r):
+                # The tc re-apply takes a minute on a loaded host (tc-read / tc-apply retries on several Pods) and used to
+                # run first, so a re-attached UE sent and measured nothing until it was done. It now runs beside the
+                # traffic start; the action still ends only when both have, so appliedAt (which fences the "after" window)
+                # is after the shaping and samples taken before it never count as post-action evidence.
+                shaping = asyncio.create_task(apply_latency(r))
+                try:
+                    job = ScenarioJob(self.cache, r, run)
+                    await save(r, trafficLaunchPending=True)
+                    with operation_step("traffic-started"):
+                        await save(r, **await job.start(), trafficStopped=False)
+                    with operation_step("traffic-active"):
+                        try:
+                            verified = await job.first_interval()
+                        except Exception as error:
+                            await save(r, state="failed", step="traffic-active", receiverVerified=False,
+                                       reason=f"traffic-active: {error}")
+                            raise
+                        await save(r, state="traffic-active", reason=None, resumeTraffic=False, **verified)
+                    direct.monitor(run, r)
+                except BaseException:
+                    shaping.cancel()
+                    await asyncio.gather(shaping, return_exceptions=True)
+                    raise
+                await shaping
 
             ops = resources(row)
             if kind == "update_qos":

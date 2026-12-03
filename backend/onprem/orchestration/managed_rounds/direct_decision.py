@@ -12,7 +12,8 @@ import httpx
 from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.domain.intents.contracts import closed
 from backend.onprem.domain.intents.proposal_schema import validate
-from backend.onprem.domain.scenarios.round_verdict import WINDOW_SAMPLES, is_stale, window_metrics, window_samples
+from backend.onprem.domain.scenarios.round_verdict import (MIN_DECISION_PROBES, MIN_DECISION_RATE_SAMPLES, WINDOW_SAMPLES, is_stale,
+                                                           sample_shortfalls, window_metrics, window_samples)
 from backend.onprem.runtime.scenarios.decision_actions import DecisionActions, action_catalog
 from backend.onprem.runtime.ue.access_options import access_note, access_options, gnb_loads
 from backend.onprem.runtime.ue.direct_gnb import candidates, serving_topology
@@ -30,6 +31,8 @@ def retryable_model_error(error):
         return True
     status = getattr(error, "http_status", None)
     return isinstance(status, int) and (status == 429 or 500 <= status <= 599)
+# While waiting for enough samples (round_verdict.sample_shortfalls) the round snapshot is re-read this often.
+SAMPLE_POLL_SECONDS = 2
 ROLES = ("capacity_deployment", "qos_policy", "session_continuity")
 TEXT = {"type": "string", "minLength": 1, "maxLength": 1500}
 
@@ -218,6 +221,27 @@ class DirectDecisionRunner:
             phase = "input"
             try:
                 await event("deciding", trigger=trigger)
+                # No model call on a thin window: wait (within the model budget) for every running UE to have enough samples,
+                # else record the round as "insufficient data" and hold.
+                waited = time.monotonic()
+                while True:
+                    active = [d["demandId"] for d in current["startupReceipt"]["demands"] if d.get("trafficStarted")]
+                    short = sample_shortfalls(current, active)
+                    if not short or time.monotonic() - waited >= model_budget:
+                        break
+                    await asyncio.sleep(SAMPLE_POLL_SECONDS)
+                    current = await asyncio.to_thread(direct.store.current, run)
+                    if not current or current["stage"] != "running" or run in direct.stopping:
+                        return
+                if short:
+                    detail = ", ".join(f"{k}: 吞吐量 {v['rate']}/{MIN_DECISION_RATE_SAMPLES} 筆、回應 {v['probes']}/{MIN_DECISION_PROBES} 筆"
+                                       for k, v in sorted(short.items()))
+                    LOG.warning("scenario_decision_insufficient_samples round=%s waited=%.0fs %s", run,
+                                time.monotonic() - waited, detail)
+                    await event("completed", reason="資料不足,維持現狀(未呼叫模型):" + detail, choice=dict(kind="hold"),
+                                action="hold", outcome="hold", skipReason="insufficient_samples", insufficientSamples=short,
+                                provenance=provenance)
+                    return
                 body, _ = await asyncio.to_thread(direct.store.decision_inputs, run)
                 definition = body["cityScenarioDefinition"]
                 rows = current["startupReceipt"]["demands"]

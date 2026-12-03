@@ -11,6 +11,20 @@ from backend.onprem.runtime.ue import latency_rules as rules
 from backend.onprem.runtime.ue.latency_model import load_latency_model
 from backend.onprem.runtime.ue.latency_reconcile import build_topology
 
+# At most this many tc kubectl commands (read or apply) run at once. A reconcile touches the gNB, UPF and UE Pods' interfaces
+# together; at full width it held 5 of the 6 shared kubectl slots for about a minute and the UEs' sampling reads queued
+# behind it (and the burst of execs slowed the host so they timed out).
+TC_LANE_WIDTH = 2
+_lane = None
+
+
+def tc_lane():
+    global _lane
+    loop = asyncio.get_running_loop()
+    if _lane is None or _lane[0] is not loop:
+        _lane = loop, asyncio.Semaphore(TC_LANE_WIDTH)
+    return _lane[1]
+
 
 def original_interface(dev, raw):
     observed = rules.parse_readback(raw).get(dev) or {}
@@ -92,9 +106,10 @@ class ScenarioLatency:
                 part = replace(plan, interfaces=tuple(i for i in plan.interfaces if i.dev == dev))
                 argv = ('exec', pod, '-c', part.container, '--', 'sh', '-c')
                 async def read():
-                    return await retry_timeouts(
-                        lambda limit: cache.client.run(*argv, rules.read_script(part), timeout=limit),
-                        ACTION_TIMEOUTS, 'tc-read', f'round={self.run} pod={pod} dev={dev}')
+                    async with tc_lane():
+                        return await retry_timeouts(
+                            lambda limit: cache.client.run(*argv, rules.read_script(part), timeout=limit),
+                            ACTION_TIMEOUTS, 'tc-read', f'round={self.run} pod={pod} dev={dev}')
 
                 raw = await read()
                 key = target['uid'] + '/' + dev
@@ -130,7 +145,8 @@ class ScenarioLatency:
                         attempts.append(limit)
                         return await cache.client.run(*argv, rules.apply_script(part), timeout=limit * 2)
 
-                    raw = await retry_timeouts(apply, ACTION_TIMEOUTS, 'tc-apply', f'round={self.run} pod={pod} dev={dev}')
+                    async with tc_lane():
+                        raw = await retry_timeouts(apply, ACTION_TIMEOUTS, 'tc-apply', f'round={self.run} pod={pod} dev={dev}')
                     synced, reason = rules.compare(part, rules.parse_readback(raw))
                     if not synced:
                         raise RuntimeError(f'tc {pod}/{dev}: {reason}')
