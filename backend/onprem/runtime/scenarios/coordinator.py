@@ -3,6 +3,11 @@ import asyncio
 import logging
 from backend.onprem.domain.scenarios.lifecycle import round_released
 
+LOG = logging.getLogger(__name__)
+# Pauses before the automatic cleanup retries of a blocked round: the first two, then the last one repeated until the
+# cleanup succeeds or the operator ends the round. A retry is a handful of kubectl calls, so there is no attempt cap.
+CLEANUP_RETRY_DELAYS = (30, 60, 120)
+
 
 class NativeRoundCoordinator:
     def __init__(self, context):
@@ -11,6 +16,7 @@ class NativeRoundCoordinator:
         self._lock = asyncio.Lock()
         self._decision_tasks = {}
         self._decision_schedules = {}
+        self._cleanup_retries = {}
 
     def city_workload_policy(self, definition, demand, request):
         from backend.onprem.domain.city.profiles import ProfileCatalog
@@ -87,9 +93,70 @@ class NativeRoundCoordinator:
         self.direct.stopping.add(round_id)
         try:
             async with self._lock:
-                return await self.direct.end(round_id)
+                result = await self.direct.end(round_id)
+            if result and round_released(result):
+                self._cancel_cleanup_retry(round_id)
+            return result
         finally:
             self.direct.stopping.discard(round_id)
+
+    def schedule_cleanup_retry(self, run, *, failed_startup=False):
+        """Retry a blocked cleanup in the background until it succeeds or the operator ends the round."""
+        task = self._cleanup_retries.get(run)
+        if task and not task.done():
+            return
+        self._cleanup_retries[run] = asyncio.create_task(self._retry_cleanup(run, failed_startup))
+
+    def _cancel_cleanup_retry(self, run):
+        task = self._cleanup_retries.get(run)
+        if task and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    async def _retry_cleanup(self, run, failed_startup):
+        attempt = 0
+        try:
+            while True:
+                delay = CLEANUP_RETRY_DELAYS[min(attempt, len(CLEANUP_RETRY_DELAYS) - 1)]
+                await asyncio.sleep(delay)
+                attempt += 1
+                # The coordinator lock serialises this with a manual end and with startup: whoever comes second
+                # finds the round already released (or blocked again) and acts on that.
+                async with self._lock:
+                    current = await asyncio.to_thread(self.direct.store.current, run)
+                    if not current or round_released(current):
+                        LOG.info('Round %s cleanup retry %d not needed: round already released', run, attempt)
+                        return
+                    if current.get('cleanupStatus') not in ('blocked', 'verification_unavailable'):
+                        LOG.info('Round %s cleanup retry %d stopped: cleanupStatus=%s',
+                                 run, attempt, current.get('cleanupStatus'))
+                        return
+                    LOG.info('Round %s automatic cleanup retry %d (after %ss)', run, attempt, delay)
+                    await self.direct.journal(run, 'scenario.cleanup_retrying', f'自動重試清理(第 {attempt} 次)',
+                                              level='warn', source='scenario', dedupe=f'cleanup-retry:{attempt}')
+                    self.direct.stopping.add(run)
+                    try:
+                        result = await self.direct.end(run, failed_startup=failed_startup)
+                    except Exception as error:
+                        LOG.warning('Round %s automatic cleanup retry %d failed: %s', run, attempt,
+                                    str(error) or type(error).__name__)
+                        continue
+                    finally:
+                        self.direct.stopping.discard(run)
+                    if result and round_released(result):
+                        LOG.info('Round %s cleanup succeeded on automatic retry %d', run, attempt)
+                        await self.direct.journal(run, 'scenario.cleanup_retry_succeeded',
+                                                  f'自動重試清理成功(第 {attempt} 次)', level='ok', source='scenario',
+                                                  dedupe=f'cleanup-retry-ok:{attempt}')
+                        return
+                    LOG.warning('Round %s automatic cleanup retry %d still blocked: %s', run, attempt,
+                                '; '.join(map(str, (result or {}).get('errors') or [])))
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            LOG.warning('Round %s cleanup retry loop stopped: %s', run, str(error) or type(error).__name__)
+        finally:
+            if self._cleanup_retries.get(run) is asyncio.current_task():
+                self._cleanup_retries.pop(run, None)
 
     def _start_decision(self, run, runner, trigger):
         task = self._decision_tasks.get(run)
@@ -219,6 +286,8 @@ class NativeRoundCoordinator:
                 if (current['stage'] in ('failed', 'cleaning') and current.get('executionOutcome') == 'failed'
                         and current.get('cleanupStatus') != 'verified'):
                     return await self.direct.end(run, failed_startup=True)
+                if current.get('cleanupStatus') == 'blocked' and not round_released(current):
+                    self.schedule_cleanup_retry(run)
                 if current['stage'] == 'running':
                     for d in current.get('aiDecisions', []):
                         if d['phase'] in ('deciding', 'discussed', 'applying'):
@@ -232,6 +301,9 @@ class NativeRoundCoordinator:
                 return current
 
     async def close(self):
+        for task in list(self._cleanup_retries.values()):
+            task.cancel()
+        await asyncio.gather(*self._cleanup_retries.values(), return_exceptions=True)
         for run in set(self._decision_tasks) | set(self._decision_schedules):
             await self.stop_decisions(run)
         await self.direct.close_monitors()

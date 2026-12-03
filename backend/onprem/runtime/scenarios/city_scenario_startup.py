@@ -1,5 +1,6 @@
 """Run one task per demand and persist each native step before advancing."""
 import asyncio
+import json
 import logging
 from collections import defaultdict
 from functools import partial
@@ -12,7 +13,8 @@ from backend.onprem.storage.core.connection import OperationalError, SQLITE_BUSY
 from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.runtime.network_logs.collector import NetworkLogs
 from backend.onprem.runtime.scenarios.demand_resources import DemandResources, labels
-from backend.onprem.runtime.traffic.scenario_job import SampleSkipped, ScenarioJob, echo_offset, echo_profile
+from backend.onprem.runtime.traffic.scenario_job import (ACTION_TIMEOUTS, SampleSkipped, ScenarioJob, echo_offset, echo_profile,
+                                                              retry_timeouts)
 from backend.onprem.runtime.ue.scenario_latency import ScenarioLatency
 from backend.onprem.storage.scenario.direct_rounds import DirectRounds
 
@@ -286,7 +288,11 @@ class CityScenarioExecution:
                 await self.journal(run, 'scenario.stop_requested', '已要求停止情境', source='scenario',
                                    dedupe='stop-requested')
             await self.coordinator.stop_decisions(run)
-            return await self._clean(run, failed_startup=failed_startup)
+            result = await self._clean(run, failed_startup=failed_startup)
+            if result and result.get('cleanupStatus') == 'blocked' and not round_released(result):
+                LOG.warning('Round %s entered CLEANUP_BLOCKED: %s', run, '; '.join(map(str, result.get('errors') or [])))
+                self.coordinator.schedule_cleanup_retry(run, failed_startup=failed_startup)
+            return result
         finally:
             self.stopping.discard(run)
             await self.network_logs.stop(run)
@@ -305,58 +311,99 @@ class CityScenarioExecution:
         rows = current['startupReceipt']['demands']
         cache = self.context.kube_cache
         latency = ScenarioLatency(self.context, self.store, run)
-        async def clean(row):
-            demand = row['demandId']
-            if row.get('cleanupStatus') == 'verified':
-                return
+        pending = [row for row in rows if row.get('cleanupStatus') != 'verified']
+
+        def describe(row, step, error):
+            text = str(error) or type(error).__name__
+            return f"{row.get('ueId')}/{row['demandId']} {step}: {text}"
+
+        async def stop_traffic(row):
+            """First cleanup step for every UE, in parallel: end iperf and the in-Pod echo loop. Returns an error text."""
+            if not (row.get('podName') and row.get('podUid')):
+                return None
+            job = ScenarioJob(cache, row)
             try:
                 async with self.context.resource_locks.hold('ue:' + row['ueId'], timeout=None):
-                    if row.get('podName') and row.get('podUid'):
-                        job = ScenarioJob(cache, row)
-                        if row.get('trafficLaunchPending') or (row.get('trafficStarted') and not row.get('trafficStopped')):
-                            try:
-                                last = await job.sample()
-                                if last:
-                                    await self.save(run, demand, receiverMeasurement=last, workloadReports=[last])
-                            except (RuntimeError, TimeoutError, ValueError):
-                                pass  # Retain the most recent persisted interval.
-                        await job.stop()
-                        await self.save(run, demand, trafficStopped=True)
-                    selector = ','.join(k + '=' + v for k, v in labels(run, demand).items())
-                    async def remove(kind):
-                        import json
-                        raw = await cache.client.run('get', kind, '-l', selector, '-o', 'json', priority=True)
-                        items = json.loads(raw)['items']
-                        if items:
-                            await cache.client.run('delete', kind, '-l', selector, '--wait=false',
-                                                   '--ignore-not-found', '--grace-period=0', priority=True)
-                            uids = {o['metadata']['uid'] for o in items}
-                            try:
-                                async with asyncio.timeout(20):
-                                    await cache.wait_for(lambda c: kind in c.synced and all(not c.get(kind,
-                                        o['metadata']['name'], uid=o['metadata']['uid']) for o in items), 20)
-                                    # A newly created object can be absent from a lagging watch.
-                                    while True:
-                                        remaining = json.loads(await cache.client.run('get', kind, '-l', selector, '-o', 'json', priority=True))
-                                        if not any(o['metadata']['uid'] in uids for o in remaining['items']):
-                                            break
-                                        await asyncio.sleep(.2)
-                            except TimeoutError:
-                                raise TimeoutError(f'{kind} deletion timed out for {sorted(uids)}') from None
-                    result = await asyncio.gather(remove('Pod'), remove('Service'), return_exceptions=True)
-                    for error in result:
-                        if isinstance(error, BaseException):
-                            raise error
-                    await self.save(run, demand, latencyReleased=True)
-                    await latency.reconcile(row.get('latencyTargets', []))
-                    await self.save(run, demand, cleanupStatus='verified', slotReleased=True, cleanupError=None)
+                    if row.get('trafficLaunchPending') or (row.get('trafficStarted') and not row.get('trafficStopped')):
+                        try:
+                            last = await job.sample()
+                            if last:
+                                await self.save(run, row['demandId'], receiverMeasurement=last, workloadReports=[last])
+                        except Exception:
+                            pass  # Retain the most recent persisted interval.
+                    await job.stop()
+                    await self.save(run, row['demandId'], trafficStopped=True)
             except Exception as error:
-                await self.save(run, demand, cleanupStatus='blocked', cleanupError=str(error) or type(error).__name__)
-                return str(error) or type(error).__name__
+                message = describe(row, 'stop-traffic', error)
+                LOG.warning('Round %s cleanup step failed: %s', run, message)
+                return message
+            return None
 
-        errors = [e for e in await asyncio.gather(*(clean(row) for row in rows)) if e]
+        async def clean(row, stop_error):
+            demand = row['demandId']
+            step = 'cleanup'
+            failures = [stop_error] if stop_error else []
+            try:
+                async with self.context.resource_locks.hold('ue:' + row['ueId'], timeout=None):
+                    selector = ','.join(k + '=' + v for k, v in labels(run, demand).items())
+                    async def read(kind):
+                        return json.loads(await retry_timeouts(lambda limit: cache.client.run(
+                            'get', kind, '-l', selector, '-o', 'json', timeout=limit, priority=True),
+                            ACTION_TIMEOUTS, f'cleanup-get-{kind.lower()}'))
+                    async def remove(kind):
+                        try:
+                            items = (await read(kind))['items']
+                            if items:
+                                await retry_timeouts(lambda limit: cache.client.run(
+                                    'delete', kind, '-l', selector, '--wait=false', '--ignore-not-found',
+                                    '--grace-period=0', timeout=limit, priority=True),
+                                    ACTION_TIMEOUTS, f'cleanup-delete-{kind.lower()}')
+                                uids = {o['metadata']['uid'] for o in items}
+                                try:
+                                    async with asyncio.timeout(20):
+                                        await cache.wait_for(lambda c: kind in c.synced and all(not c.get(kind,
+                                            o['metadata']['name'], uid=o['metadata']['uid']) for o in items), 20)
+                                        # A newly created object can be absent from a lagging watch.
+                                        while True:
+                                            if not any(o['metadata']['uid'] in uids for o in (await read(kind))['items']):
+                                                break
+                                            await asyncio.sleep(.2)
+                                except TimeoutError:
+                                    raise TimeoutError(f'{kind} deletion timed out for {sorted(uids)}') from None
+                        except Exception as error:
+                            message = describe(row, 'remove-' + kind.lower(), error)
+                            LOG.warning('Round %s cleanup step failed: %s', run, message)
+                            failures.append(message)
+                    await asyncio.gather(remove('Pod'), remove('Service'))
+                    try:
+                        await self.save(run, demand, latencyReleased=True)
+                        await latency.reconcile(row.get('latencyTargets', []))
+                    except Exception as error:
+                        message = describe(row, 'latency-release', error)
+                        LOG.warning('Round %s cleanup step failed: %s', run, message)
+                        failures.append(message)
+                    if not failures:
+                        await self.save(run, demand, cleanupStatus='verified', slotReleased=True, cleanupError=None)
+            except Exception as error:
+                message = describe(row, step, error)
+                LOG.warning('Round %s cleanup step failed: %s', run, message)
+                failures.append(message)
+            if failures:
+                detail = '; '.join(failures)
+                try:
+                    await self.save(run, demand, cleanupStatus='blocked', cleanupError=detail)
+                except Exception as error:
+                    LOG.warning('Round %s demand %s: could not record blocked cleanup: %s', run, demand, error)
+                return detail
+
+        stop_errors = await asyncio.gather(*(stop_traffic(row) for row in pending))
+        stopped = {row['demandId']: error for row, error in zip(pending, stop_errors)}
+        results = await asyncio.gather(*(clean(row, stopped.get(row['demandId'])) for row in pending))
+        errors = [e for e in results if e]
         if errors:
+            LOG.warning('Round %s cleanup blocked (%d of %d demands): %s', run, len(errors), len(rows), '; '.join(errors))
             return await self.save(run, cleanupStatus='blocked', errors=errors)
+        LOG.info('Round %s cleanup verified for %d demands', run, len(rows))
         return await self.save(run, stage='failed' if failed_startup else 'completed', cleanupStatus='verified',
                                releaseProof=dict(networkContinuity='unproven'),
                                errors=current.get('errors', []) if failed_startup else [],

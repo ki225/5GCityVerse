@@ -447,8 +447,10 @@ class ScenarioJob:
 
     async def stop(self):
         r = self.row
-        pod = json.loads(await self.client.run('get', 'pod', r['podName'], '--ignore-not-found',
-                                               '-o', 'json', priority=True) or 'null')
+        raw = await retry_timeouts(lambda limit: self.client.run('get', 'pod', r['podName'], '--ignore-not-found',
+                                                                 '-o', 'json', timeout=limit, priority=True),
+                                   STOP_TIMEOUTS, 'get-stop-pod')
+        pod = json.loads(raw or 'null')
         if pod and pod['metadata']['uid'] == r['podUid'] and pod.get('status', {}).get('phase') == 'Running':
             # Releasing the job is idempotent. A busy node can exceed the 6s limit, so a timeout is retried with a
             # longer limit each time; any other failure still surfaces at once.
