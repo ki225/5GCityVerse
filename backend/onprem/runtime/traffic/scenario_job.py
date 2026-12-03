@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import time
+from collections import deque
 from datetime import datetime
 
 from backend.onprem.runtime.resources.kube_cache import KubectlTimeout
@@ -63,6 +64,11 @@ STOP = r'''
 set -eu
 dir=/tmp/cityverse-job-$1
 [ -d "$dir" ] || exit 0
+epid=$(cat "$dir/echo.pid" 2>/dev/null || true)
+if [ -n "$epid" ] && tr '\000' '\n' < "/proc/$epid/environ" 2>/dev/null | grep -Fxq "CITYVERSE_ECHO=$dir"; then
+    kill -KILL "$epid" 2>/dev/null || true
+fi
+rm -f "$dir/echo.pid" "$dir/echo" "$dir/echo.next"
 for n in 1 2 3 4 5 6 7 8 9 10; do
     [ -s "$dir/pid" ] && break
     sleep .1
@@ -79,7 +85,7 @@ fi
 for n in 1 2 3 4 5 6 7 8 9 10; do
     if ! owned; then
         for i in 1 2 3 4 5 6 7 8 9 10; do [ -f "$dir/done" ] && break; sleep .1; done
-        rm -f "$dir/stream" "$dir/pid" "$dir/next" "$dir/last" "$dir/done" "$dir/error"
+        rm -f "$dir/stream" "$dir/pid" "$dir/next" "$dir/last" "$dir/done" "$dir/error" "$dir/echo.pid" "$dir/echo" "$dir/echo.next"
         rmdir "$dir"
         exit 0
     fi
@@ -88,6 +94,44 @@ done
 echo 'iperf still running' >&2
 exit 1
 '''
+
+# One exec per sample reads the iperf client's newest interval and, when an echo profile is given, the newest application
+# echo result. Arguments: job id, ECHO_LOOP text, first delay, interval, tun, UE IP, address, profile JSON. Without
+# arguments after the job id it reads the iperf state only.
+READ = r'''
+d=/tmp/cityverse-job-$1
+if [ -f "$d/done" ]; then echo "iperf process exited"; fi
+if [ -f "$d/error" ]; then cat "$d/error"; fi
+if [ -f "$d/last" ]; then cat "$d/last"; fi
+if [ -n "$2" ]; then
+    echo '@@echo@@'
+    pid=$(cat "$d/echo.pid" 2>/dev/null || true)
+    if [ -d "$d" ] && [ ! -f "$d/done" ] && ! { [ -n "$pid" ] && tr '\000' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -Fxq "CITYVERSE_ECHO=$d"; }; then
+        CITYVERSE_ECHO="$d" sh -c "$2" echo-loop "$d" "$3" "$4" "$5" "$6" "$7" "$8" </dev/null >/dev/null 2>&1 &
+        echo $! > "$d/echo.pid"
+    fi
+    if [ -f "$d/echo" ]; then cat "$d/echo"; fi
+fi
+exit 0
+'''
+
+# Runs inside the UE pod for the life of the job: the same probe the backend used to start with one exec every
+# ECHO_INTERVAL seconds, now a loop of the pod's own. The newest result is one line: <epoch> ok|err <json or message>.
+ECHO_LOOP = r'''
+d=$1
+sleep "$2"
+while [ -d "$d" ] && [ ! -f "$d/done" ]; do
+    t=$(date +%s)
+    if out=$(/usr/local/bin/cityverse-traffic-manager --round-probe "$4" "$5" "$6" "$7" 2>&1); then kind=ok; else kind=err; fi
+    out=$(printf '%s' "$out" | tr '\n' ' ')
+    if [ -d "$d" ]; then
+        printf '%s %s %s\n' "$(date +%s)" "$kind" "$out" > "$d/echo.next" && mv "$d/echo.next" "$d/echo"
+    fi
+    w=$(( $3 - ($(date +%s) - t) ))
+    if [ "$w" -gt 0 ]; then sleep "$w"; fi
+done
+'''
+ECHO_MARK = '@@echo@@'
 
 
 class SampleSkipped(KubectlTimeout):
@@ -169,10 +213,62 @@ def echo_profile(template):
             if key in profile}
 
 
+class ListenerTail:
+    """The last LINES lines of one pod's log, kept current by a single `kubectl logs -f` process.
+
+    text() is None until the stream has delivered a line (and again whenever it is down), so the caller falls back to a
+    one-shot `kubectl logs --tail` and keeps its retry and error behaviour."""
+    LINES = 12
+
+    def __init__(self, client, pod, container):
+        self.client, self.pod, self.container = client, pod, container
+        self.lines, self.ready, self.task = deque(maxlen=self.LINES), False, None
+
+    def start(self):
+        if self.task is None:
+            self.task = asyncio.create_task(self._run())
+
+    def text(self):
+        return ''.join(line + '\n' for line in self.lines) if self.ready else None
+
+    async def close(self):
+        task, self.task = self.task, None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _run(self):
+        delay = 1
+        while True:
+            began = time.monotonic()
+            try:
+                async with self.client.process('logs', '-f', f'--tail={self.LINES}', '--timestamps=true',
+                                               '-c', self.container, self.pod) as proc:
+                    stderr = asyncio.create_task(proc.stderr.read())
+                    try:
+                        async for raw in proc.stdout:
+                            self.lines.append(raw.decode(errors='replace').rstrip('\r\n'))
+                            self.ready = True
+                    finally:
+                        stderr.cancel()
+                        await asyncio.gather(stderr, return_exceptions=True)
+            except (OSError, ValueError) as error:
+                LOG.warning('Listener log stream %s: %s', self.pod, error)
+            finally:
+                self.ready = False
+                self.lines.clear()
+            if time.monotonic() - began > 20:
+                delay = 1
+            await asyncio.sleep(delay)
+            delay = min(30, delay * 2)
+
+
 class ScenarioJob:
     def __init__(self, cache, row):
         self.cache, self.client, self.row = cache, cache.client, row
-        self._probe = None  # newest completed echo result not yet attached to a sample
+        self._probe_seen = None  # stamp of the newest echo result already attached to a sample
+        self.echo_delay = 0  # start delay of this UE's in-pod echo loop, spreading the UEs over one interval
+        self.tail = None
 
     def client_exec(self, script, *args, timeout=6, **options):
         r = self.row
@@ -217,18 +313,35 @@ class ScenarioJob:
         except (RuntimeError, ValueError, TimeoutError) as error:
             return {'error': str(error)[:300]}
 
-    async def probe_loop(self, offset=0):
-        """Probe on its own timer, keeping only the newest result for the next sample to carry."""
-        await asyncio.sleep(offset)
-        while True:
-            started = time.monotonic()
-            self._probe = await self.echo()
-            await asyncio.sleep(max(0, ECHO_INTERVAL - (time.monotonic() - started)))
+    def open_tail(self):
+        """Follow the application listener's log with one long-lived `kubectl logs -f` instead of a `logs --tail` per sample."""
+        r = self.row
+        if self.tail is None:
+            self.tail = ListenerTail(self.client, r['applicationInstanceId'], r['listener'])
+            self.tail.start()
 
-    def take_probe(self):
-        """The newest probe result, once: a probe is attached to one sample so it is never counted twice in a window."""
-        probe, self._probe = self._probe, None
-        return probe
+    async def close(self):
+        tail, self.tail = self.tail, None
+        if tail is not None:
+            await tail.close()
+
+    def take_probe(self, text):
+        """The echo result in the read's echo section, once: a result is attached to one sample so it is never counted
+        twice in a window. None when the section holds nothing new (or nothing at all)."""
+        fields = (text or '').strip().split(' ', 2)
+        if len(fields) < 2 or not fields[0].isdecimal() or fields[1] not in ('ok', 'err') or fields[0] == self._probe_seen:
+            return None
+        self._probe_seen = fields[0]
+        body = fields[2] if len(fields) > 2 else ''
+        try:
+            if fields[1] == 'err':
+                raise ValueError(body or 'application echo failed')
+            probe = json.loads(body)
+            if not isinstance(probe, dict) or not isinstance(probe.get('lossRatio'), (int, float)):
+                raise ValueError('Invalid application echo result')
+            return probe
+        except ValueError as error:
+            return {'error': str(error)[:300]}
 
     async def sample(self, *, probe=False):
         started = time.time()
@@ -237,19 +350,32 @@ class ScenarioJob:
             raise RuntimeError('UE Pod disappeared')
         if not self.cache.get('Pod', r['applicationInstanceId'], uid=r['applicationPodUid']):
             raise RuntimeError('Application Pod disappeared')
-        read = 'd=/tmp/cityverse-job-$1; if [ -f "$d/done" ]; then echo "iperf process exited"; fi; '                'if [ -f "$d/error" ]; then cat "$d/error"; fi; if [ -f "$d/last" ]; then cat "$d/last"; fi'
+        echo_args = ()
+        if probe and r.get('echoProfile'):
+            echo_args = (ECHO_LOOP, f'{self.echo_delay:g}', str(ECHO_INTERVAL), r['tun'], r['ueIp'], r['address'],
+                         json.dumps(r['echoProfile']))
+
+        async def listener():
+            followed = self.tail.text() if self.tail else None
+            if followed is not None:
+                return followed
+            return await retry_timeouts(lambda limit: self.client.run(
+                'logs', r['applicationInstanceId'], '-c', r['listener'], '--tail=12', '--timestamps=true',
+                timeout=limit), READ_TIMEOUTS, 'logs')
+
         results = await asyncio.gather(
-            retry_timeouts(lambda limit: self.client_exec(read, timeout=limit), READ_TIMEOUTS, 'exec'),
-            retry_timeouts(lambda limit: self.client.run('logs', r['applicationInstanceId'], '-c', r['listener'],
-                                                         '--tail=12', '--timestamps=true', timeout=limit), READ_TIMEOUTS, 'logs'),
-            return_exceptions=True)
+            retry_timeouts(lambda limit: self.client_exec(READ, *echo_args, timeout=limit), READ_TIMEOUTS, 'exec'),
+            listener(), return_exceptions=True)
         failures = [x for x in results if isinstance(x, BaseException)]
         if failures:
             hard = next((x for x in failures if not isinstance(x, KubectlTimeout)), None)
             if hard is not None:
                 raise hard
             raise SampleSkipped(str(failures[0]))
-        (client, server), echo = results, self.take_probe() if probe else None
+        (client, server), echo = results, None
+        client, _, section = client.partition(ECHO_MARK + '\n')
+        if probe:
+            echo = self.take_probe(section)
         uplink = r['direction'] == 'ul'
         errors = []
         try:

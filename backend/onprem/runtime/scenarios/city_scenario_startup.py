@@ -214,7 +214,8 @@ class CityScenarioExecution:
             job = ScenarioJob(self.context.kube_cache, row)
             previous = (row.get('receiverMeasurement') or {}).get('receiverInterval', {}).get('end')
             missed = skipped = 0
-            probes = asyncio.create_task(job.probe_loop(offset))
+            job.echo_delay = offset
+            job.open_tail()
             try:
                 while True:
                     await asyncio.sleep(5)
@@ -250,8 +251,7 @@ class CityScenarioExecution:
                         LOG.warning('Receiver monitor %s/%s: %s', run, row['demandId'], error)
                         await self._save_monitor_error(run, row, str(error) or type(error).__name__)
             finally:
-                probes.cancel()
-                await asyncio.gather(probes, return_exceptions=True)
+                await job.close()
         self.monitors[key] = asyncio.create_task(sample())
 
     async def _save_monitor_error(self, run, row, message):
