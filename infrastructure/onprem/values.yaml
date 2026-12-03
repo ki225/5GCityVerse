@@ -12,6 +12,23 @@ free5gc:
     extraDeploy: []
     nodeSelector:
       cityverse.io/site: central
+    # TCP connect to mongod instead of the chart's mongosh exec probes (Node.js start per probe).
+    livenessProbe:
+      enabled: false
+    readinessProbe:
+      enabled: false
+    customLivenessProbe:
+      tcpSocket: {port: 27017}
+      initialDelaySeconds: 30
+      periodSeconds: 20
+      timeoutSeconds: 5
+      failureThreshold: 6
+    customReadinessProbe:
+      tcpSocket: {port: 27017}
+      initialDelaySeconds: 5
+      periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 6
     persistence:
       enabled: true
       size: 10Gi

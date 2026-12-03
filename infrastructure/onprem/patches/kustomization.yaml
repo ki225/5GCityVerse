@@ -33,3 +33,53 @@ patches:
       - op: add
         path: /spec/template/spec/containers/0/env/-
         value: {name: PCF_NF_INSTANCE_ID, value: "23e12894-5c6a-4fb4-8bd0-010000000007"}
+  # Replace the upstream exec probes (readiness every 1 s, liveness every 10 s; each a
+  # runc exec + shell) with kubelet-side TCP connects to the SBI port (8080).
+  - target: {kind: Deployment, labelSelector: "app.kubernetes.io/name=free5gc-amf,nf=amf"}
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/readinessProbe
+        value: {tcpSocket: {port: 8080}, initialDelaySeconds: 10, periodSeconds: 5, timeoutSeconds: 2, failureThreshold: 40}
+      - op: replace
+        path: /spec/template/spec/containers/0/livenessProbe
+        value: {tcpSocket: {port: 8080}, initialDelaySeconds: 50, periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 3}
+  # Replace the upstream exec probes (readiness every 1 s, liveness every 10 s; each a
+  # runc exec + shell) with kubelet-side TCP connects to the SBI port (8080).
+  - target: {kind: Deployment, labelSelector: "app.kubernetes.io/name=free5gc-ausf,nf=ausf"}
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/readinessProbe
+        value: {tcpSocket: {port: 8080}, initialDelaySeconds: 10, periodSeconds: 5, timeoutSeconds: 2, failureThreshold: 40}
+      - op: replace
+        path: /spec/template/spec/containers/0/livenessProbe
+        value: {tcpSocket: {port: 8080}, initialDelaySeconds: 50, periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 3}
+  # Replace the upstream exec probes (readiness every 1 s, liveness every 10 s; each a
+  # runc exec + shell) with kubelet-side TCP connects to the SBI port (8080).
+  - target: {kind: Deployment, labelSelector: "app.kubernetes.io/name=free5gc-udm,nf=udm"}
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/readinessProbe
+        value: {tcpSocket: {port: 8080}, initialDelaySeconds: 10, periodSeconds: 5, timeoutSeconds: 2, failureThreshold: 40}
+      - op: replace
+        path: /spec/template/spec/containers/0/livenessProbe
+        value: {tcpSocket: {port: 8080}, initialDelaySeconds: 50, periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 3}
+  # Replace the upstream exec probes (readiness every 1 s, liveness every 10 s; each a
+  # runc exec + shell) with kubelet-side TCP connects to the SBI port (8080).
+  - target: {kind: Deployment, labelSelector: "app.kubernetes.io/name=free5gc-udr,nf=udr"}
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/readinessProbe
+        value: {tcpSocket: {port: 8080}, initialDelaySeconds: 10, periodSeconds: 5, timeoutSeconds: 2, failureThreshold: 40}
+      - op: replace
+        path: /spec/template/spec/containers/0/livenessProbe
+        value: {tcpSocket: {port: 8080}, initialDelaySeconds: 50, periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 3}
+  # Replace the upstream exec probes (readiness every 1 s, liveness every 10 s; each a
+  # runc exec + shell) with kubelet-side TCP connects to the SBI port (8080).
+  - target: {kind: Deployment, labelSelector: "app.kubernetes.io/name=free5gc-pcf,nf=pcf"}
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/readinessProbe
+        value: {tcpSocket: {port: 8080}, initialDelaySeconds: 10, periodSeconds: 5, timeoutSeconds: 2, failureThreshold: 40}
+      - op: replace
+        path: /spec/template/spec/containers/0/livenessProbe
+        value: {tcpSocket: {port: 8080}, initialDelaySeconds: 50, periodSeconds: 10, timeoutSeconds: 5, failureThreshold: 3}
