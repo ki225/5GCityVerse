@@ -94,7 +94,7 @@ class ScenarioLatency:
                 async def read():
                     return await retry_timeouts(
                         lambda limit: cache.client.run(*argv, rules.read_script(part), timeout=limit),
-                        ACTION_TIMEOUTS, 'tc-read')
+                        ACTION_TIMEOUTS, 'tc-read', f'round={self.run} pod={pod} dev={dev}')
 
                 raw = await read()
                 key = target['uid'] + '/' + dev
@@ -130,7 +130,7 @@ class ScenarioLatency:
                         attempts.append(limit)
                         return await cache.client.run(*argv, rules.apply_script(part), timeout=limit * 2)
 
-                    raw = await retry_timeouts(apply, ACTION_TIMEOUTS, 'tc-apply')
+                    raw = await retry_timeouts(apply, ACTION_TIMEOUTS, 'tc-apply', f'round={self.run} pod={pod} dev={dev}')
                     synced, reason = rules.compare(part, rules.parse_readback(raw))
                     if not synced:
                         raise RuntimeError(f'tc {pod}/{dev}: {reason}')

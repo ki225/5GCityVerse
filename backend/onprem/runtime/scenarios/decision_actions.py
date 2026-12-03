@@ -99,6 +99,7 @@ class DecisionActions:
                 lambda limit: self.cache.client.run("scale", "deployment", name, "--replicas=" + str(count), timeout=limit),
                 SCALE_TIMEOUTS,
                 "scale",
+                f"deployment={name} replicas={count}",
             )
 
             def converged(cache):
@@ -149,7 +150,7 @@ class DecisionActions:
             async def stop(r):
                 await direct.stop_monitor(run, r["demandId"])
                 with operation_step("traffic-stop"):
-                    await ScenarioJob(self.cache, r).stop()
+                    await ScenarioJob(self.cache, r, run).stop()
                 await save(
                     r,
                     state="traffic-stopped",
@@ -169,7 +170,7 @@ class DecisionActions:
                             await save(r, latencyTargets=targets, latencyReleased=False, latencyApplied=False)
                             await latency.reconcile(targets)
                             await save(r, latencyApplied=True)
-                job = ScenarioJob(self.cache, r)
+                job = ScenarioJob(self.cache, r, run)
                 await save(r, trafficLaunchPending=True)
                 with operation_step("traffic-started"):
                     await save(r, **await job.start(), trafficStopped=False)

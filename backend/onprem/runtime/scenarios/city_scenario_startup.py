@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import time
 from collections import defaultdict
 from functools import partial
 
@@ -14,7 +15,7 @@ from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.runtime.network_logs.collector import NetworkLogs
 from backend.onprem.runtime.scenarios.demand_resources import DemandResources, labels
 from backend.onprem.runtime.traffic.scenario_job import (ACTION_TIMEOUTS, SampleSkipped, ScenarioJob, echo_offset, echo_profile,
-                                                              retry_timeouts)
+                                                              retry_timeouts, context_text)
 from backend.onprem.runtime.ue.scenario_latency import ScenarioLatency
 from backend.onprem.storage.scenario.direct_rounds import DirectRounds
 
@@ -114,7 +115,7 @@ class CityScenarioExecution:
                         step = 'configuration'
                         raise RuntimeError(setup_error)
                     ops = DemandResources(self.context, run, demand, participants[demand.ue_id], row, config)
-                    job = ScenarioJob(self.context.kube_cache, row)
+                    job = ScenarioJob(self.context.kube_cache, row, run)
                     target = ops.target['id']
                     completed = row.get('completedSteps', ())
                     if (reconcile and 'placement' in completed and
@@ -213,7 +214,7 @@ class CityScenarioExecution:
                     await self.save(run, row['demandId'], echoProfile=row['echoProfile'])
                 except (OSError, ValueError, KeyError, RuntimeError) as error:
                     LOG.warning('Round %s demand %s echo profile: %s', run, row['demandId'], error)
-            job = ScenarioJob(self.context.kube_cache, row)
+            job = ScenarioJob(self.context.kube_cache, row, run)
             previous = (row.get('receiverMeasurement') or {}).get('receiverInterval', {}).get('end')
             missed = skipped = 0
             job.echo_delay = offset
@@ -321,7 +322,8 @@ class CityScenarioExecution:
             """First cleanup step for every UE, in parallel: end iperf and the in-Pod echo loop. Returns an error text."""
             if not (row.get('podName') and row.get('podUid')):
                 return None
-            job = ScenarioJob(cache, row)
+            began = time.monotonic()
+            job = ScenarioJob(cache, row, run)
             try:
                 async with self.context.resource_locks.hold('ue:' + row['ueId'], timeout=None):
                     if row.get('trafficLaunchPending') or (row.get('trafficStarted') and not row.get('trafficStopped')):
@@ -333,6 +335,8 @@ class CityScenarioExecution:
                             pass  # Retain the most recent persisted interval.
                     await job.stop()
                     await self.save(run, row['demandId'], trafficStopped=True)
+                    LOG.info('Round %s cleanup: traffic stopped for %s/%s in %.1fs', run, row.get('ueId'),
+                             row['demandId'], time.monotonic() - began)
             except Exception as error:
                 message = describe(row, 'stop-traffic', error)
                 LOG.warning('Round %s cleanup step failed: %s', run, message)
@@ -342,6 +346,7 @@ class CityScenarioExecution:
         async def clean(row, stop_error):
             demand = row['demandId']
             step = 'cleanup'
+            began = time.monotonic()
             failures = [stop_error] if stop_error else []
             try:
                 async with self.context.resource_locks.hold('ue:' + row['ueId'], timeout=None):
@@ -349,15 +354,16 @@ class CityScenarioExecution:
                     async def read(kind):
                         return json.loads(await retry_timeouts(lambda limit: cache.client.run(
                             'get', kind, '-l', selector, '-o', 'json', timeout=limit, priority=True),
-                            ACTION_TIMEOUTS, f'cleanup-get-{kind.lower()}'))
+                            ACTION_TIMEOUTS, f'cleanup-get-{kind.lower()}', context_text(run, row, kind=kind)))
                     async def remove(kind):
+                        removed = time.monotonic()
                         try:
                             items = (await read(kind))['items']
                             if items:
                                 await retry_timeouts(lambda limit: cache.client.run(
                                     'delete', kind, '-l', selector, '--wait=false', '--ignore-not-found',
                                     '--grace-period=0', timeout=limit, priority=True),
-                                    ACTION_TIMEOUTS, f'cleanup-delete-{kind.lower()}')
+                                    ACTION_TIMEOUTS, f'cleanup-delete-{kind.lower()}', context_text(run, row, kind=kind))
                                 uids = {o['metadata']['uid'] for o in items}
                                 try:
                                     async with asyncio.timeout(20):
@@ -370,6 +376,8 @@ class CityScenarioExecution:
                                             await asyncio.sleep(.2)
                                 except TimeoutError:
                                     raise TimeoutError(f'{kind} deletion timed out for {sorted(uids)}') from None
+                            LOG.info('Round %s cleanup: %s deleted and verified absent for %s/%s in %.1fs (%d object(s))',
+                                     run, kind, row.get('ueId'), demand, time.monotonic() - removed, len(items))
                         except Exception as error:
                             message = describe(row, 'remove-' + kind.lower(), error)
                             LOG.warning('Round %s cleanup step failed: %s', run, message)
@@ -384,6 +392,8 @@ class CityScenarioExecution:
                         failures.append(message)
                     if not failures:
                         await self.save(run, demand, cleanupStatus='verified', slotReleased=True, cleanupError=None)
+                        LOG.info('Round %s cleanup: demand %s/%s verified in %.1fs', run, row.get('ueId'), demand,
+                                 time.monotonic() - began)
             except Exception as error:
                 message = describe(row, step, error)
                 LOG.warning('Round %s cleanup step failed: %s', run, message)
@@ -396,14 +406,18 @@ class CityScenarioExecution:
                     LOG.warning('Round %s demand %s: could not record blocked cleanup: %s', run, demand, error)
                 return detail
 
+        cleaning = time.monotonic()
         stop_errors = await asyncio.gather(*(stop_traffic(row) for row in pending))
+        LOG.info('Round %s cleanup: traffic stopped for %d UE(s) in %.1fs', run, len(pending), time.monotonic() - cleaning)
+        removing = time.monotonic()
         stopped = {row['demandId']: error for row, error in zip(pending, stop_errors)}
         results = await asyncio.gather(*(clean(row, stopped.get(row['demandId'])) for row in pending))
         errors = [e for e in results if e]
         if errors:
             LOG.warning('Round %s cleanup blocked (%d of %d demands): %s', run, len(errors), len(rows), '; '.join(errors))
             return await self.save(run, cleanupStatus='blocked', errors=errors)
-        LOG.info('Round %s cleanup verified for %d demands', run, len(rows))
+        LOG.info('Round %s cleanup verified for %d demands (stop %.1fs, delete+verify %.1fs, total %.1fs)', run, len(rows),
+                 removing - cleaning, time.monotonic() - removing, time.monotonic() - cleaning)
         return await self.save(run, stage='failed' if failed_startup else 'completed', cleanupStatus='verified',
                                releaseProof=dict(networkContinuity='unproven'),
                                errors=current.get('errors', []) if failed_startup else [],

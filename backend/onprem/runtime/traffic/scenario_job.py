@@ -138,23 +138,35 @@ class SampleSkipped(KubectlTimeout):
     """A sampling read timed out after its retries; the sample is dropped, which is not yet a measurement error."""
 
 
-async def retry_timeouts(call, limits, label='kubectl'):
+def context_text(run=None, row=None, **extra):
+    """Who a log line is about: round id plus the UE and Pod of a demand row (and any extra name=value)."""
+    parts = [] if run is None else [f'round={run}']
+    for key, name in (('ueId', 'ue'), ('podName', 'pod')):
+        if row and row.get(key):
+            parts.append(f'{name}={row[key]}')
+    parts.extend(f'{key}={value}' for key, value in extra.items() if value)
+    return ' '.join(parts)
+
+
+async def retry_timeouts(call, limits, label='kubectl', context=''):
     """await call(limit) for each limit in turn; only a KubectlTimeout moves on to the next, longer limit.
 
     The last timeout is raised. Any other failure surfaces at once. label (the command type, e.g. exec / logs) names
-    the retries in the log: each timeout, and whether the retry that followed succeeded."""
+    the retries in the log: each timeout, and whether the retry that followed succeeded. context (see context_text)
+    is appended so concurrent timeouts can be told apart."""
+    suffix = f' [{context}]' if context else ''
     retried = False
     for attempt, limit in enumerate(limits, 1):
         try:
             result = await call(limit)
         except KubectlTimeout:
-            LOG.info('kubectl %s timed out on attempt %d/%d (limit %ss)', label, attempt, len(limits), limit)
+            LOG.info('kubectl %s timed out on attempt %d/%d (limit %ss)%s', label, attempt, len(limits), limit, suffix)
             if attempt == len(limits):
                 raise
             retried = True
         else:
             if retried:
-                LOG.info('kubectl %s retry succeeded on attempt %d/%d (limit %ss)', label, attempt, len(limits), limit)
+                LOG.info('kubectl %s retry succeeded on attempt %d/%d (limit %ss)%s', label, attempt, len(limits), limit, suffix)
             return result
 
 
@@ -264,11 +276,16 @@ class ListenerTail:
 
 
 class ScenarioJob:
-    def __init__(self, cache, row):
+    def __init__(self, cache, row, run=None):
         self.cache, self.client, self.row = cache, cache.client, row
+        self.run = run  # round id, only for log context
         self._probe_seen = None  # stamp of the newest echo result already attached to a sample
         self.echo_delay = 0  # start delay of this UE's in-pod echo loop, spreading the UEs over one interval
         self.tail = None
+
+    @property
+    def tag(self):
+        return context_text(self.run, self.row)
 
     def client_exec(self, script, *args, timeout=6, **options):
         r = self.row
@@ -293,7 +310,7 @@ class ScenarioJob:
         # LAUNCH is idempotent (mkdir lock, then "running" while the job's process is alive), so a timeout is retried
         # with a longer limit. A retry that finds the job running means the timed-out attempt did launch it: keep
         # this call's start time, not a previous run's jobStartedAt.
-        status = await retry_timeouts(launch, READ_TIMEOUTS, 'exec-start')
+        status = await retry_timeouts(launch, READ_TIMEOUTS, 'exec-start', self.tag)
         if status.strip() == 'running' and attempts == 1:
             started = r.get('jobStartedAt') or started
         return dict(trafficStarted=True, trafficLaunchPending=False, jobStartedAt=started, trafficRunIds=[r['jobId']])
@@ -361,10 +378,11 @@ class ScenarioJob:
                 return followed
             return await retry_timeouts(lambda limit: self.client.run(
                 'logs', r['applicationInstanceId'], '-c', r['listener'], '--tail=12', '--timestamps=true',
-                timeout=limit), READ_TIMEOUTS, 'logs')
+                timeout=limit), READ_TIMEOUTS, 'logs',
+                f'{self.tag} listener={r["applicationInstanceId"]}')
 
         results = await asyncio.gather(
-            retry_timeouts(lambda limit: self.client_exec(READ, *echo_args, timeout=limit), READ_TIMEOUTS, 'exec'),
+            retry_timeouts(lambda limit: self.client_exec(READ, *echo_args, timeout=limit), READ_TIMEOUTS, 'exec', self.tag),
             listener(), return_exceptions=True)
         failures = [x for x in results if isinstance(x, BaseException)]
         if failures:
@@ -449,9 +467,9 @@ class ScenarioJob:
         r = self.row
         raw = await retry_timeouts(lambda limit: self.client.run('get', 'pod', r['podName'], '--ignore-not-found',
                                                                  '-o', 'json', timeout=limit, priority=True),
-                                   STOP_TIMEOUTS, 'get-stop-pod')
+                                   STOP_TIMEOUTS, 'get-stop-pod', self.tag)
         pod = json.loads(raw or 'null')
         if pod and pod['metadata']['uid'] == r['podUid'] and pod.get('status', {}).get('phase') == 'Running':
             # Releasing the job is idempotent. A busy node can exceed the 6s limit, so a timeout is retried with a
             # longer limit each time; any other failure still surfaces at once.
-            await retry_timeouts(lambda limit: self.client_exec(STOP, timeout=limit, priority=True), STOP_TIMEOUTS, 'exec-stop')
+            await retry_timeouts(lambda limit: self.client_exec(STOP, timeout=limit, priority=True), STOP_TIMEOUTS, 'exec-stop', self.tag)
