@@ -47,7 +47,7 @@ validate_audit_manifest() {
       audit_schema=AUDITSHARDv1
       [[ $key =~ ^u([0-4][0-9])-(ul|dl)$ && $direction == "${key##*-}" &&
          $endpoint =~ ^172\.22\.6[1-4]\.20$ && $port =~ ^[0-9]+$ && $port -ge 5200 && $port -le 6199 &&
-         $ip =~ ^10\.10[1-4]\.[0-7]\.[0-9]{1,3}$ && $tun =~ ^(uesimtun|ueTun)[0-9]+$ &&
+         $ip =~ ^10\.10[1-4]\.[0-7]\.[0-9]{1,3}$ && $tun =~ ^ueTun[0-9]+$ &&
          $rate =~ ^[1-9][0-9]*$ && ! ${audit_flow_ports[$port]+yes} ]] || return 4
       index=${key:1:2}; audit_ue_directions[$index]+=$direction
     else
@@ -437,7 +437,7 @@ durations=()
 while IFS=$'\t' read -r key endpoint port ip tun direction rate profile extra; do
   [[ $key =~ ^u[0-4][0-9]-(ul|dl)$ && $endpoint =~ ^172\.22\.6[1-4]\.20$ ]] || exit 7
   [[ $port =~ ^52[0-9][0-9]$ && $ip =~ ^10\.10[1-4]\.[0-7]\.[0-9]{1,3}$ ]] || exit 7
-  [[ $tun =~ ^uesimtun[0-9]+$ && $direction =~ ^(ul|dl)$ && $rate =~ ^[0-9]+$ ]] || exit 7
+  [[ $tun =~ ^ueTun[0-9]+$ && $direction =~ ^(ul|dl)$ && $rate =~ ^[0-9]+$ ]] || exit 7
   (( rate >= 1 && rate <= 10000 )) || exit 7
   duration=5
   [[ -z $extra ]] || exit 7
@@ -562,9 +562,6 @@ done
 '''
 
 
-_LEGACY_TUN_CHECK = '^uesimtun[0-9]+$'
-
-
 _PINNED_PORT_GUARD = r'[[ $port =~ ^52[0-9][0-9]$ && $ip =~ ^10\.10[1-4]\.[0-7]\.[0-9]{1,3}$ ]] || exit 7'
 
 
@@ -652,7 +649,7 @@ def _fixed_worker_variant(*replacements):
     return script
 
 
-FREE_RAN_WORKER_SCRIPT = _fixed_worker_variant((_LEGACY_TUN_CHECK, '^ueTun[0-9]+$'))
+FREE_RAN_WORKER_SCRIPT = WORKER_SCRIPT
 
 
 SHARD_WORKER_SCRIPT = _fixed_worker_variant((_PINNED_PORT_GUARD, _SHARD_PORT_GUARD),
@@ -667,7 +664,7 @@ SHARD_WORKER_SCRIPT = _fixed_worker_variant((_PINNED_PORT_GUARD, _SHARD_PORT_GUA
 
 
 FREE_RAN_SHARD_WORKER_SCRIPT = _fixed_worker_variant((_PINNED_PORT_GUARD, _SHARD_PORT_GUARD),
-    (_PINNED_PROFILE_GUARD, _SHARD_PROFILE_GUARD), (_LEGACY_TUN_CHECK, '^ueTun[0-9]+$'),
+    (_PINNED_PROFILE_GUARD, _SHARD_PROFILE_GUARD),
     (_PINNED_SHARD_AUDIT_PROFILE, _SHARD_AUDIT_PROFILE),
     (_PINNED_AUDIT_MARKER, _SHARD_AUDIT_MARKER),
     (_PINNED_SERVER_READINESS, _SHARD_SERVER_READINESS),

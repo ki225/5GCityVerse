@@ -293,7 +293,7 @@ func (m *manager) continuousReservation(q request) (continuousReservation, []byt
 		}
 	}
 	j := r.Jobs[0]
-	if n != 1 || j.Key == "" || len(j.Key) > 128 || net.ParseIP(j.Endpoint) == nil || net.ParseIP(j.UEIP) == nil || j.Port < 1 || j.Port > 65535 || j.OfferedKbps < 1 || j.OfferedKbps > 20000 || !regexp.MustCompile(`^(uesimtun|ueTun)[0-9]+$`).MatchString(j.Tun) || (j.Direction != "ul" && j.Direction != "dl") || j.UEUID != m.uid || j.UEPod != m.pod || j.ReceiverUID == "" || j.ReceiverPod == "" {
+	if n != 1 || j.Key == "" || len(j.Key) > 128 || net.ParseIP(j.Endpoint) == nil || net.ParseIP(j.UEIP) == nil || j.Port < 1 || j.Port > 65535 || j.OfferedKbps < 1 || j.OfferedKbps > 20000 || !regexp.MustCompile(`^ueTun[0-9]+$`).MatchString(j.Tun) || (j.Direction != "ul" && j.Direction != "dl") || j.UEUID != m.uid || j.UEPod != m.pod || j.ReceiverUID == "" || j.ReceiverPod == "" {
 		return r, nil, errors.New("invalid continuous binding")
 	}
 	return r, b, nil

@@ -15,7 +15,6 @@
 | [callback-image](callback-image/README.md) | `cityverse/af-callback-deps` | PCF 回呼的依賴映像 | 否 |
 | [pcf-oam-image](pcf-oam-image/README.md) | `cityverse/pcf` | 含 OAM 修正的 PCF 候選映像 | 否 |
 | [pcf-boot-receipt-image](pcf-boot-receipt-image/README.md) | PCF | PCF 啟動憑據的重播配方 | 否 |
-| [ueransim-device-image](ueransim-device-image/README.md) | `cityverse/ueransim-device` | UERANSIM 裝置映像 | 否 |
 
 `smf-image/upstream/` 的 SMF 原始碼封存(`smf-<commit>.tar`)不納入版控,建置前需自行放入,Dockerfile 會以內建的 SHA-256 驗證。
 

@@ -19,7 +19,7 @@ func independentContinuous(t *testing.T) (*manager, continuousReservation, reque
 	m := &manager{uid: "independent-uid", pod: "independent-pod", namespace: "offline", boot: "boot-1", netns: "net:[1]", locks: map[string]*tokenLock{}, children: map[int]bool{}}
 	r := continuousReservation{reservation: reservation{Token: strings.Repeat("a", 32), Schema: "cityverse.continuous/v1", SelectedRole: "client", SelectedUID: m.uid, SelectedBoot: m.boot, SelectedNetns: m.netns,
 		Roles: []role{{Role: "client", Pod: m.pod, Namespace: m.namespace, UID: m.uid, Boot: m.boot, Netns: m.netns}}}, RoundID: "independent-run", Generation: 1, Interval: 1,
-		Jobs: []continuousBinding{{Key: "key-1", Endpoint: "192.0.2.2", Port: 5201, UEIP: "192.0.2.1", Tun: "uesimtun0", Direction: "ul", OfferedKbps: 10, UEPod: m.pod, UEUID: m.uid, ReceiverPod: "app-pod", ReceiverUID: "app-uid"}}}
+		Jobs: []continuousBinding{{Key: "key-1", Endpoint: "192.0.2.2", Port: 5201, UEIP: "192.0.2.1", Tun: "ueTun0", Direction: "ul", OfferedKbps: 10, UEPod: m.pod, UEUID: m.uid, ReceiverPod: "app-pod", ReceiverUID: "app-uid"}}}
 	return m, r, request{Mode: "continuous", Action: "status", PodUID: m.uid, Timeout: 1}
 }
 

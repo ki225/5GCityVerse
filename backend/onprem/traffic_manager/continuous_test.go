@@ -69,7 +69,7 @@ func continuousFixture(t *testing.T) (*manager, request, string) {
 		t.Fatal(e)
 	}
 	m := &manager{uid: "ue-uid", pod: "ue-pod", namespace: "city", boot: strings.TrimSpace(string(boot)), netns: netns, locks: map[string]*tokenLock{}}
-	r := continuousReservation{reservation: reservation{Token: strings.Repeat("a", 32), Schema: "cityverse.continuous/v1", SelectedRole: "client", SelectedUID: m.uid, SelectedBoot: m.boot, SelectedNetns: m.netns, Roles: []role{{Role: "client", Pod: m.pod, Namespace: m.namespace, UID: m.uid, Boot: m.boot, Netns: m.netns}}}, RoundID: "run-a", Generation: 1, Interval: 1, Jobs: []continuousBinding{{Key: "flow-a", Endpoint: "127.0.0.1", Port: 5201, UEIP: "127.0.0.1", Tun: "uesimtun0", Direction: "ul", OfferedKbps: 100, UEPod: m.pod, UEUID: m.uid, ReceiverPod: "app", ReceiverUID: "app-uid"}}}
+	r := continuousReservation{reservation: reservation{Token: strings.Repeat("a", 32), Schema: "cityverse.continuous/v1", SelectedRole: "client", SelectedUID: m.uid, SelectedBoot: m.boot, SelectedNetns: m.netns, Roles: []role{{Role: "client", Pod: m.pod, Namespace: m.namespace, UID: m.uid, Boot: m.boot, Netns: m.netns}}}, RoundID: "run-a", Generation: 1, Interval: 1, Jobs: []continuousBinding{{Key: "flow-a", Endpoint: "127.0.0.1", Port: 5201, UEIP: "127.0.0.1", Tun: "ueTun0", Direction: "ul", OfferedKbps: 100, UEPod: m.pod, UEUID: m.uid, ReceiverPod: "app", ReceiverUID: "app-uid"}}}
 	raw, _ := json.Marshal(r)
 	return m, request{Mode: "continuous", Action: "start", Encoded: base64.StdEncoding.EncodeToString(raw), PodUID: m.uid, Timeout: 2}, root
 }

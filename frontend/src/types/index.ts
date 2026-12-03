@@ -31,7 +31,7 @@ export interface PodEvent {
     event: 'ADDED' | 'MODIFIED' | 'DELETED';
     pod: string;
     phase: PodPhase;
-    component: 'UPF' | 'AMF' | 'SMF' | 'NEF' | 'PCF' | 'NSSF' | 'NRF' | 'UDR' | 'AUSF' | 'UERANSIM' | 'IPERF3' | 'UNKNOWN';
+    component: 'UPF' | 'AMF' | 'SMF' | 'NEF' | 'PCF' | 'NSSF' | 'NRF' | 'UDR' | 'AUSF' | 'IPERF3' | 'UNKNOWN';
     namespace: string;
     timestamp: string;
 }
@@ -51,7 +51,6 @@ export interface NetworkMetrics {
     amfPodCount: number;
     amfCpuPercent?: number;
     registeredUeCount?: number;
-    ueransimActivePods?: number;
     staleRegistrations?: number;
     gtpPacketsPerSec: number;
     pduSessionCount: number;
@@ -173,7 +172,7 @@ export interface RuntimeStatus {
 export type RiskLevel = 'low' | 'medium' | 'high' | 'critical';
 export type AgentStatus = 'idle' | 'analyzing' | 'executing' | 'done' | 'error';
 export interface AgentAction {
-    type: 'nef_pfd' | 'nef_traffic_influence' | 'nef_qos' | 'k8s_hpa' | 'ueransim' | 'iperf3' | 'prometheus' | 'free5gc_subscriber' | 'free5gc_qer';
+    type: 'nef_pfd' | 'nef_traffic_influence' | 'nef_qos' | 'k8s_hpa' | 'iperf3' | 'prometheus' | 'free5gc_subscriber' | 'free5gc_qer';
     tool?: string;
     description: string;
     api?: string;
