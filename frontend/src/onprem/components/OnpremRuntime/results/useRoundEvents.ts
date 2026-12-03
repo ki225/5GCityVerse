@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { startScenarioPolling } from '../../../services/scenarioPolling'
+import { ROUND_ENDED_POLL_MS } from '../../../../services/pollingPolicy'
 import { applyRoundEventPage, emptyRoundEvents, readRoundEvents, readRoundList, type RoundEventsState, type RoundListItem } from '../../../services/evidence/roundEvents'
 
 /** The backend event journal of one round, polled incrementally (afterSeq) and merged by event id.
@@ -17,7 +18,7 @@ export function useRoundEvents(roundId: string | null | undefined, options: { in
     return startScenarioPolling(signal => readRoundEvents(roundId, held.cursor, signal), page => {
       held = applyRoundEventPage(held, page, follow).state
       setState(current => current.key === roundId ? { key: roundId, value: held } : current)
-    }, () => undefined, { intervalMs: page => page.hasMore || applyRoundEventPage(held, page, follow).refetch ? 0 : interval, idleMs: 15000 })
+    }, () => undefined, { intervalMs: page => page.hasMore || applyRoundEventPage(held, page, follow).refetch ? 0 : interval, idleMs: 15000, endedMs: ROUND_ENDED_POLL_MS })
   }, [roundId, interval])
   return state.key === roundId ? state.value : { ...emptyRoundEvents, roundId: roundId ?? null }
 }

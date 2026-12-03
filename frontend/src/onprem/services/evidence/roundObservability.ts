@@ -38,6 +38,8 @@ export type RoundDecision = {
   id: string; cycle: number; action: string | null; reason: string | null; outcome: string | null; improvementPercent: number | null
   beforeRef: string | null; afterRef: string | null; actionRef: string | null
   at?: string | null; beforeSampleIds?: string[]; afterSampleIds?: string[]; scenario?: string | null
+  /** 'insufficient_samples': the AI held without calling the model because a UE had too few samples; insufficientSamples gives each demand's counts. */
+  skipReason?: string | null; insufficientSamples?: Record<string, { rate: number; probes: number }>
 }
 export type RoundChange = {
   id: string; kind: string; requested: boolean | null; accepted: boolean | null; installed: boolean | null; effectVerified: boolean | null

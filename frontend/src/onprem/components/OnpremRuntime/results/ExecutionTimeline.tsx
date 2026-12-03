@@ -2,7 +2,7 @@ import {terms} from '../../../../i18n/terms'
 import type { ServiceIntentView } from '../../../../services/intent/intents'
 import { actionLabel, executionProgress, executionStateLabel, phaseLabel, roleLabel, type ExecutionEvent } from '../../../services/progress/executionProgress'
 import { intentOperationProgress } from '../../../services/evidence/operationPresentation'
-import type { Milestone } from '../../../services/evidence/roundEvents'
+import { EVENT_TAG_NAMES, type Milestone } from '../../../services/evidence/roundEvents'
 import { progressStatusLabel, progressWaitingLabel, progressRetryLabel } from '../../../services/progress/progressState'
 
 const purposes: Record<string, string> = {
@@ -16,8 +16,8 @@ const purposes: Record<string, string> = {
 const eventName = (event: ExecutionEvent) => event.kind === 'model' ? '模型推論'
   : event.kind === 'agent' ? phaseLabel(event.phase) : purposes[event.tool ?? ''] ?? '工具呼叫'
 
-export function ExecutionTimeline({ intent, observedAt, now, disconnected = false, milestones = [], onOpenAll }: {
-  intent: ServiceIntentView | null; observedAt: number; now: number; disconnected?: boolean; milestones?: Milestone[]; onOpenAll?: () => void;
+export function ExecutionTimeline({ intent, observedAt, now, disconnected = false, milestones = [], onOpenAll, ueOfDemand }: {
+  intent: ServiceIntentView | null; observedAt: number; now: number; disconnected?: boolean; milestones?: Milestone[]; onOpenAll?: () => void; ueOfDemand?: (demandId: string) => string | undefined;
 }) {
   const operation = intent?.latest_operation
   const progress = operation && operation.intent_id === intent?.intent_id ? executionProgress(operation.execution, operation.operation_id) : null
@@ -32,7 +32,8 @@ export function ExecutionTimeline({ intent, observedAt, now, disconnected = fals
     {operationProgress?.status === 'waiting_evidence' && !operationStopped && !stale && <p role="status" className="mt-2 text-xs text-slate-600">目前階段：{phaseLabel(operationProgress.phase)}；等待{progressWaitingLabel(operationProgress)}。</p>}
     {operationProgress && !operationStopped && !stale && progressRetryLabel(operationProgress) && <p className="text-xs text-slate-600">{progressRetryLabel(operationProgress)}</p>}
     {stale && <p role="status" className="mb-3 text-xs text-amber-800">{terms.staleRecord}</p>}
-    {milestones.length>0 && <ol className="result-events" data-testid="milestone-timeline">{milestones.map(e=><li key={e.id} data-level={e.level}><time>{new Date(e.at).toLocaleTimeString('zh-TW')}</time><span>{e.text}{e.count>1 && <b className="milestone-count"> ×{e.count}</b>}</span></li>)}</ol>}
+    {milestones.length>0 && <ol className="result-events" data-testid="milestone-timeline">{milestones.map(e=><li key={e.id} data-level={e.level} data-tag={e.tag}><time>{new Date(e.at).toLocaleTimeString('zh-TW')}</time><span>{e.tag && <b className="event-tag" data-tag={e.tag}>{EVENT_TAG_NAMES[e.tag]}</b>}{e.text}{e.count>1 && <b className="milestone-count"> ×{e.count}</b>}
+      {e.samples && Object.keys(e.samples).length>0 && <details className="milestone-samples" data-testid="insufficient-samples"><summary>{terms.insufficientData}</summary><ul>{Object.entries(e.samples).map(([demand,s])=><li key={demand}>{ueOfDemand?.(demand) ?? demand}：{terms.insufficientDetail(s.rate,s.probes)}</li>)}</ul></details>}</span></li>)}</ol>}
     {onOpenAll && <button type="button" className="milestone-all" data-testid="milestone-open-all" onClick={onOpenAll}>查看全部事件 →</button>}
     {!progress?.events.length ? !milestones.length && <p className="rounded-lg bg-slate-50 p-3 text-sm text-slate-600">{terms.noActivity}</p>
       : <ol className="max-h-[28rem] space-y-2 overflow-y-auto border-l border-slate-200 pl-3">{progress.events.slice(-20).map(event => <li key={event.sequence} className="rounded-lg border border-slate-100 bg-slate-50/60 p-3">

@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
 import { scenarioErrorText, acceptScenarioSnapshot, freshTimestamp, getScenarioRound, selectedActiveScenario, type ScenarioSnapshot, type ScenarioGroup } from '../../services/onpremScenarios';
 import { scenarioPollInterval, startScenarioPolling } from '../../services/scenarioPolling';
+import { ROUND_ENDED_POLL_MS } from '../../../services/pollingPolicy';
 import type { AgentRole, ObservationState } from '../../services/evidence/roundObservability';
 import { useRoundObservability } from './results/useRoundObservability';
 /** Read-only telemetry. All service mutations are owned by the formal intent API. */
@@ -43,7 +44,7 @@ export function OnpremScenarioProvider({ children }: {
     useEffect(() => { selectSample(null); selectDecision(null); selectAction(null); selectAgentRole(null); }, [snapshot?.roundId, snapshot?.generation]);
     useEffect(() => { selectScenario(current => selectedActiveScenario(current, snapshot?.allocation)); }, [snapshot?.allocation]);
     useEffect(() => {
-        const stop = startScenarioPolling(getScenarioRound, incoming => { setSnapshot(current => acceptScenarioSnapshot(current, incoming)); setCause(null); }, setCause, { intervalMs: scenarioPollInterval, idleMs: 10000 });
+        const stop = startScenarioPolling(getScenarioRound, incoming => { setSnapshot(current => acceptScenarioSnapshot(current, incoming)); setCause(null); }, setCause, { intervalMs: scenarioPollInterval, idleMs: 10000, endedMs: ROUND_ENDED_POLL_MS });
         const clock = setInterval(() => setNow(Date.now()), 1000);
         return () => { stop(); clearInterval(clock); };
     }, []);

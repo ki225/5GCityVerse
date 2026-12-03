@@ -4,7 +4,7 @@ import { pageHidden, scheduleAfter } from '../../services/pollingPolicy'
  * errors (and retried); intentional disposal is never a visible failure. */
 export function startScenarioPolling<T>(read: (signal: AbortSignal) => Promise<T>,
   receive: (value: T) => void, failure: (error: unknown) => void,
-  options: { intervalMs?: number | ((value: T) => number); timeoutMs?: number; idleMs?: number } = {}) {
+  options: { intervalMs?: number | ((value: T) => number); timeoutMs?: number; idleMs?: number; endedMs?: number } = {}) {
   let stopped = false
   let cancelNext: (() => void) | undefined
   let activeDeadline: ReturnType<typeof setTimeout> | undefined
@@ -36,7 +36,7 @@ export function startScenarioPolling<T>(read: (signal: AbortSignal) => Promise<T
       // Target request-start cadence, not response duration plus cadence.
       // Slow GETs remain serial; they never create overlapping requests.
       // A hidden tab waits for visibility; with no scenario in progress idleMs stretches the wait.
-      if (!stopped) cancelNext = scheduleAfter(() => void poll(), interval, options.idleMs ?? interval, started)
+      if (!stopped) cancelNext = scheduleAfter(() => void poll(), interval, options.idleMs ?? interval, started, options.endedMs ?? 0)
     }
   }
   if (pageHidden()) cancelNext = scheduleAfter(() => void poll(), 0)

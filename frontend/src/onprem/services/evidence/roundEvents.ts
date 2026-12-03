@@ -85,10 +85,43 @@ export function highlightParts(text: string, query: string): Array<{ text: strin
 export const latestEvent = (events: readonly RoundEvent[]): RoundEvent | undefined =>
   events.reduce<RoundEvent | undefined>((best, e) => !best || e.at > best.at || (e.at === best.at && e.seq > best.seq) ? e : best, undefined)
 
-export type Milestone = { id: string; at: number; level: RoundEvent['level']; text: string; kind: string; count: number; ueId?: string }
+/** Machine kinds the screen names itself (zh-TW), beyond the backend's own text: the cleanup retry and the "not enough data" hold. */
+export const EVENT_KIND_NAMES: Record<string, string> = {
+  'scenario.cleanup_retrying': '清理重試中', 'scenario.cleanup_retry_succeeded': '清理重試成功',
+  'scenario.cleanup_blocked': '清理受阻', 'scenario.cleanup_done': '清理完成', 'scenario.stop_requested': '要求停止',
+}
+export type EventTag = 'cleanup_retry' | 'cleanup_retry_ok' | 'insufficient'
+export type InsufficientSamples = Record<string, { rate: number; probes: number }>
+/** The AI held because a UE had too few samples (skipReason insufficient_samples). Returns the per-demand counts ({} when the event carries none). */
+export function insufficientSamples(e: Pick<RoundEvent, 'params'>): InsufficientSamples | null {
+  const p = e.params ?? {}
+  if (p.skipReason !== 'insufficient_samples') return null
+  const raw = p.insufficientSamples
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  return Object.fromEntries(Object.entries(raw as Record<string, any>).filter(([, v]) => v && typeof v === 'object')
+    .map(([k, v]) => [k, { rate: Number(v.rate) || 0, probes: Number(v.probes) || 0 }]))
+}
+export function eventTag(e: Pick<RoundEvent, 'kind' | 'params'>): EventTag | null {
+  if (e.kind === 'scenario.cleanup_retrying') return 'cleanup_retry'
+  if (e.kind === 'scenario.cleanup_retry_succeeded') return 'cleanup_retry_ok'
+  return insufficientSamples(e) ? 'insufficient' : null
+}
+export const EVENT_TAG_NAMES: Record<EventTag, string> = { cleanup_retry: '清理重試中', cleanup_retry_ok: '清理重試成功', insufficient: '資料不足' }
+/** Whether the backend is retrying a blocked cleanup right now: the latest retry event decides, a later release or success ends it. */
+export function cleanupRetryState(events: readonly Pick<RoundEvent, 'kind' | 'text' | 'seq'>[]): { retrying: boolean; attempt: number } | null {
+  let state = null as { retrying: boolean; attempt: number } | null
+  for (const e of [...events].sort((a, b) => a.seq - b.seq)) {
+    if (e.kind === 'scenario.cleanup_retrying') state = { retrying: true, attempt: Number(/第\s*(\d+)\s*次/.exec(e.text)?.[1]) || (state?.attempt ?? 0) + 1 }
+    else if (state && (e.kind === 'scenario.cleanup_retry_succeeded' || e.kind === 'scenario.cleanup_done')) state = { retrying: false, attempt: state.attempt }
+  }
+  return state
+}
+
+export type Milestone = { id: string; at: number; level: RoundEvent['level']; text: string; kind: string; count: number; ueId?: string
+  tag?: EventTag; samples?: InsufficientSamples }
 /** The few events worth a line in the progress step; everything else lives in the full list. */
 const MILESTONE_KINDS = new Set(['scenario.submitted', 'scenario.all_connected', 'scenario.stop_requested', 'scenario.cleanup_done',
-  'scenario.failed', 'scenario.cleanup_blocked', 'ue.failed', 'verdict.changed'])
+  'scenario.failed', 'scenario.cleanup_blocked', 'scenario.cleanup_retrying', 'scenario.cleanup_retry_succeeded', 'ue.failed', 'verdict.changed'])
 /** Network log events (kind `net.*`): only the failure-type ones are milestones; registration, PDU and release lines stay out. */
 const NET_MILESTONE_KINDS = new Set(['net.ue.reg_rejected', 'net.ue.auth_failed', 'net.ue.pdu_rejected', 'net.ue.release_requested',
   'net.gnb.ng_setup_failed', 'net.gnb.ue_setup_failed', 'net.error'])
@@ -101,6 +134,7 @@ const stripCycle = (text: string) => text.replace(/^AI 第 \d+ 輪/, '')
 export function milestones(events: readonly RoundEvent[], limit = 8): Milestone[] {
   const ordered = [...events].sort((a, b) => a.seq - b.seq)
   const lines: Array<Omit<Milestone, 'count'>> = []
+  const tagged = (e: RoundEvent) => { const tag = eventTag(e); return tag ? { tag, ...(tag === 'insufficient' ? { samples: insufficientSamples(e)! } : {}) } : {} }
   const cycles = new Map<string, number>()
   for (const e of ordered) {
     if (e.kind.startsWith('ai.')) {
@@ -108,10 +142,10 @@ export function milestones(events: readonly RoundEvent[], limit = 8): Milestone[
       const at = cycles.get(key)
       if (at === undefined) {
         cycles.set(key, lines.length)
-        lines.push({ id: e.id, at: e.at, level: e.level, text: e.text, kind: 'ai.cycle' })
+        lines.push({ id: e.id, at: e.at, level: e.level, text: e.text, kind: 'ai.cycle', ...tagged(e) })
       } else {
         const line = lines[at]
-        lines[at] = { ...line, level: RANK[e.level] > RANK[line.level] ? e.level : line.level,
+        lines[at] = { ...line, ...tagged(e), level: RANK[e.level] > RANK[line.level] ? e.level : line.level,
           text: `${line.text} → ${e.kind === 'ai.outcome' ? stripCycle(e.text).replace(/^成效:/, '成效 ') : stripCycle(e.text)}` }
       }
     } else if (isNetEvent(e)) {
@@ -119,7 +153,7 @@ export function milestones(events: readonly RoundEvent[], limit = 8): Milestone[
     } else if (e.kind === 'verdict.initial') {
       continue // the first verdict of a UE is routine; only confirmed changes are milestones
     } else if (MILESTONE_KINDS.has(e.kind) || e.level === 'warn' || e.level === 'error') {
-      lines.push({ id: e.id, at: e.at, level: e.level, text: e.text, kind: e.kind, ueId: e.ueId })
+      lines.push({ id: e.id, at: e.at, level: e.level, text: e.text, kind: e.kind, ueId: e.ueId, ...tagged(e) })
     }
   }
   const merged: Milestone[] = []

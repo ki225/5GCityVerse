@@ -76,10 +76,10 @@ export class CityDemandWorkspaceModel {
    * Read the draft the backend names (system state `scenario.draft`) into the editor, e.g. after a refresh or in another
    * browser. A local draft with unsaved edits is never replaced, and a draft that is already shown is left alone.
    */
-  loadDraft=async(runId:string):Promise<boolean>=>{
+  loadDraft=async(runId:string,revision?:string):Promise<boolean>=>{
     const {draft,pending,uncertain}=this.value
     if(pending||uncertain)return false      // not attempted: the caller tries again when the model is idle
-    if(draft?.scenarioRunId===runId||(draft?.editable&&this.hasUnsavedChanges()))return true
+    if((draft?.scenarioRunId===runId&&(!revision||draft.revision===revision))||(draft?.editable&&this.hasUnsavedChanges()))return true
     await this.action(async signal=>{
       const catalog=this.value.catalog??await this.loadCatalog(signal)
       const result=await this.port.read(catalog,runId,signal)

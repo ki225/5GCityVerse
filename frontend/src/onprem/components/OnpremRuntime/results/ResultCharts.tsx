@@ -32,8 +32,8 @@ export function LineChart({ title, unit, series, marks, start, end, testId, colo
       {[0, .5, 1].map(r => <g key={r}><path d={`M${L} ${y(max * r)}H${W - R}`} stroke={colors.slate[200]} strokeDasharray="3 3"/>
         <text x={L - 6} y={y(max * r) + 4} textAnchor="end" fontSize="11" fill={colors.slate[500]}>{fmt(max * r)}</text></g>)}
       {[0, .5, 1].map(r => <text key={r} x={L + r * (W - L - R)} y={H - 6} fontSize="11" fill={colors.slate[500]} textAnchor={r === 0 ? 'start' : r === 1 ? 'end' : 'middle'}>{Math.round(r * span / 1000)}s</text>)}
-      {marks.map((m, i) => m.at >= start && m.at <= end && <g key={m.id} data-testid="ai-mark"><path d={`M${x(m.at)} ${T - 4}V${H - B}`} stroke={colors.primary[600]} strokeWidth="1.5" strokeDasharray="4 3"/>
-        <circle cx={x(m.at)} cy={T - 10} r="8" fill={colors.primary[600]}/><text x={x(m.at)} y={T - 6} textAnchor="middle" fontSize="10" fill={colors.white}>{i + 1}</text>
+      {marks.map((m, i) => m.at >= start && m.at <= end && <g key={m.id} data-testid="ai-mark" data-insufficient={m.insufficient || undefined}><path d={`M${x(m.at)} ${T - 4}V${H - B}`} stroke={m.insufficient ? colors.slate[400] : colors.primary[600]} strokeWidth="1.5" strokeDasharray="4 3"/>
+        <circle cx={x(m.at)} cy={T - 10} r="8" fill={m.insufficient ? colors.slate[500] : colors.primary[600]}/><text x={x(m.at)} y={T - 6} textAnchor="middle" fontSize="10" fill={colors.white}>{i + 1}</text>
         <title>{`AI 第 ${i + 1} 輪 · ${m.label}`}</title></g>)}
       {drawn.map(s => <g key={s.key} data-testid="chart-line" data-ue={s.ueId}>
         <polyline fill="none" stroke={colorOf(s.ueId)} strokeWidth="2" points={s.points.map(p => `${x(p.t)},${y(p.v)}`).join(' ')}/>

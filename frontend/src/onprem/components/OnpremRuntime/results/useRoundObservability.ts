@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { startScenarioPolling } from '../../../services/scenarioPolling'
+import { ROUND_ENDED_POLL_MS } from '../../../../services/pollingPolicy'
 import { mergeObservationRows, readAgentEvents, readObservationView, type ObservationState } from '../../../services/evidence/roundObservability'
 
 const empty: ObservationState = { data: null, events: [], samples: [], error: '', gap: false, truncated: false }
@@ -26,7 +27,7 @@ export function useRoundObservability(roundId: string | null, generation: number
         truncated: current.truncated || current.events.length + events.events.length > 300 || current.samples.length + samples.samples.length > 1200,
       }))
     }, (cause) => setState((current) => ({ ...current, error: String(cause) })), {
-      intervalMs: (page) => page.events.hasMore || page.samples.hasMore ? 0 : 1500, idleMs: 15000,
+      intervalMs: (page) => page.events.hasMore || page.samples.hasMore ? 0 : 1500, idleMs: 15000, endedMs: ROUND_ENDED_POLL_MS,
     })
   }, [roundId, generation, owner])
   return state.owner === owner ? state : empty

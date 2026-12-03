@@ -17,8 +17,9 @@ import {operationStatus,statusMeta,verdictMeta} from '../../theme/status'
 import {StatusBadge} from '../../theme/StatusBadge'
 import {terms,workspaceMessage,systemTerms} from '../../i18n/terms'
 import {draftCopySource} from '../../city-map/domain/draftCopyPolicy'
+import {mustLoadNamedDraft,namedDraftKey} from '../../city-map/domain/namedDraftPolicy'
 import {useSystemState} from '../../city-map/context/useSystemState'
-import {effectiveAllowed,editLockReason,stepForState,recoveryRound} from '../../services/systemState'
+import {effectiveAllowed,editLockReason,stepAfterState,stepForState,recoveryRound} from '../../services/systemState'
 import {SystemStateBanner,DraftDiffView,useDraftDiff} from '../../city-map/components/demand/SystemStatePanel'
 import {useOnpremScenario} from '../../onprem/components/OnpremRuntime/ScenarioContext'
 import {ScenarioFlowProvider,useScenarioFlow} from '../../onprem/components/OnpremRuntime/ScenarioFlowContext'
@@ -26,7 +27,7 @@ import {CityBootstrapBadge,useBootstrapReason} from '../../onprem/components/Onp
 import {IntentVerificationSummary} from '../../onprem/components/OnpremRuntime/results/IntentVerificationSummary'
 import {NetworkDiagnostics,ResourceChangeSummary} from '../../onprem/components/OnpremRuntime/results/NetworkAiPanel'
 import {useRoundEvents} from '../../onprem/components/OnpremRuntime/results/useRoundEvents'
-import {milestones} from '../../onprem/services/evidence/roundEvents'
+import {milestones,cleanupRetryState} from '../../onprem/services/evidence/roundEvents'
 import {ExecutionTimeline} from '../../onprem/components/OnpremRuntime/results/ExecutionTimeline'
 import {ResultCharts,type ChartDemand} from '../../onprem/components/OnpremRuntime/results/ResultCharts'
 import {watchConnectionProgress,currentConnection,type ConnectionPollState} from '../../onprem/services/progress/ueConnectionProgress'
@@ -58,21 +59,30 @@ function LearningWorkspace(){
   useEffect(()=>model.setEditLock(lockReason),[model,lockReason])
   const [step,setStep]=useState(formal.submission?3:1)
   // The three steps open where the system state says the operator is, also after a refresh. The tabs stay clickable.
-  const mappedStep=sysState?stepForState(sysState):undefined
-  useEffect(()=>{if(mappedStep)setStep(mappedStep)},[mappedStep])
+  // A stop (EDITING with no round named) keeps the screen on the progress/result step so the 已結束 result stays visible.
+  const stepSeen=useRef<{state:typeof sysState}>({state:undefined})
+  useEffect(()=>{
+    if(!sysState)return
+    const previous=stepSeen.current.state
+    stepSeen.current={state:sysState}
+    if(previous===sysState||(previous&&stepForState(previous)===stepForState(sysState)))return
+    setStep(current=>stepAfterState(current,previous,{state:sysState,roundId:sysRound??null}))
+  },[sysState,sysRound])
   const editingRound=sys.connectivity==='live'&&sysState==='EDITING'&&roundSeq>=1?sysRound:null
   // After a refresh (or in another browser) the backend names the draft to continue; the editor reads it back.
   // A local editable draft is never replaced. The attempt is remembered per run so a failed read does not loop.
-  const namedDraft=sys.connectivity==='live'&&sysState==='EDITING'?sys.state?.scenario.draft??null:null
+  // A scenario started straight through the API names its draft too: the editor follows the named run and its revision in any state.
+  const namedDraft=sys.connectivity==='live'?sys.state?.scenario.draft??null:null
+  const namedKey=namedDraftKey(namedDraft)
   const attempted=useRef<string|null>(null)
   const attemptedModel=useRef(model)
   if(attemptedModel.current!==model){attemptedModel.current=model;attempted.current=null}
-  const mustLoad=Boolean(namedDraft?.runId&&state.draft?.scenarioRunId!==namedDraft.runId&&(!state.draft||(!state.draft.editable&&namedDraft.editable)))
+  const mustLoad=mustLoadNamedDraft({systemState:sysState,named:namedDraft,local:state.draft})
   useEffect(()=>{
-    if(!mustLoad||!namedDraft?.runId||!model.cityRef.cityId||state.pending||state.uncertain||attempted.current===namedDraft.runId)return
-    const runId=namedDraft.runId
-    void model.loadDraft(runId).then(ran=>{if(ran)attempted.current=runId})
-  },[mustLoad,namedDraft?.runId,state.pending,state.uncertain,model])
+    if(!mustLoad||!namedDraft?.runId||!namedKey||!model.cityRef.cityId||state.pending||state.uncertain||attempted.current===namedKey)return
+    const runId=namedDraft.runId,key=namedKey
+    void model.loadDraft(runId,namedDraft.revision??undefined).then(ran=>{if(ran)attempted.current=key})
+  },[mustLoad,namedKey,state.pending,state.uncertain,model])
   // After a refresh the backend names the round (system state `scenario.roundId`); steps 2 and 3 read it back from there.
   const recovery=recoveryRound(sys)
   const restoreTarget=sys.connectivity==='live'&&sysState!=='NO_CITY'?sysRound??null:null
@@ -223,6 +233,8 @@ function LearningWorkspace(){
   // With no round named (after a stop and a reload) the latest round's events are read, so the timeline is not blank.
   const eventState=useRoundEvents(scope??sysRound??null)
   const timeline=useMemo(()=>milestones(eventState.events),[eventState.events])
+  const cleanupRetry=useMemo(()=>cleanupRetryState(eventState.events),[eventState.events])
+  const ueOfDemand=(id:string)=>chartDemands.find(d=>d.demandId===id)?.ueId
   const [drawerOpen,setDrawerOpen]=useState(false)
   const rawEntries=useEventEntries([
     {source:terms.save,level:'success',scope:draft?.scenarioRunId,message:draft?.status==='frozen'?terms.locked:terms.saved,
@@ -257,7 +269,8 @@ function LearningWorkspace(){
               retryProbe={id=>void model.resumePendingStartup(id)} runDiscussion={model.runDiscussion} canRunDiscussion={model.canRunDiscussion()&&allowed.retryAi}/>
               {!['completed','cancelled','blocked','interrupted'].includes(sub.status) && <ScenarioLaunchProgress connection={connection}/>}</> : <ScenarioLaunchProgress/>}
             {!sub&&!flow.reference&&!flow.queued&&!flow.pending&&!recovery && <p>{terms.noScenario}</p>}
-            <ExecutionTimeline milestones={timeline} onOpenAll={()=>setDrawerOpen(true)} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} disconnected={Boolean(formal.error)}/>
+            {cleanupRetry?.retrying && <p className="cleanup-retrying" data-testid="cleanup-retrying" role="status">{terms.cleanupRetrying(cleanupRetry.attempt)}</p>}
+            <ExecutionTimeline milestones={timeline} ueOfDemand={ueOfDemand} onOpenAll={()=>setDrawerOpen(true)} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} disconnected={Boolean(formal.error)}/>
             <FormalIntentProgress submission={native&&!intent?null:formal.submission} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} error={formal.error}/>
             {sysState&&sysState!=='EDITING'&&sysState!=='NO_CITY'&&<p data-testid="ai-auto-progress" className="text-xs text-slate-600">{terms.aiAutoNote(sys.state?.ai.maxCycles??null,sys.state?.ai.cycle||undefined)}</p>}
             {stopControl('scenario-stop')}

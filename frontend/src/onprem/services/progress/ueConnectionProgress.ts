@@ -1,4 +1,4 @@
-import { adaptivePoll } from '../../../services/pollingPolicy'
+import { adaptivePoll, ROUND_ENDED_POLL_MS } from '../../../services/pollingPolicy'
 import { api, withQuery } from '../../../services/apiPaths'
 import { apiBaseUrl } from '../../../services/runtimeConfig'
 import { sessionHeaders } from '../../../services/browserSession'
@@ -108,6 +108,6 @@ export function watchConnectionProgress(roundId: string, publish: (state: Connec
   } catch { emit({error:true}) }
   finally { busy = false; emit({fetching:false}) }
  }
- const stopPolling = adaptivePoll(poll, 10000)
+ const stopPolling = adaptivePoll(poll, 10000, 10000, ROUND_ENDED_POLL_MS)
  return () => { abort.abort(); stopPolling() }
 }

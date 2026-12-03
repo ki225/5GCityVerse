@@ -1,4 +1,4 @@
-import {adaptivePoll} from '../../../services/pollingPolicy'
+import {adaptivePoll,ROUND_ENDED_POLL_MS} from '../../../services/pollingPolicy'
 import {useEffect,useMemo,useRef,useSyncExternalStore} from 'react'
 import {formatRate} from '../../domain/rateFormat'
 import type {CityDemandRequest} from '../../../services/intent/cityDemand'
@@ -132,7 +132,7 @@ export function useDemandWorkspace(cityRef:CityDemandRequest['cityDefinitionRef'
   useEffect(()=>{
     if(!state.nativeDraft||!(['queued','running','partial','unknown'].includes(nativeStatus??'')
       ||discussionState==='running'||['prepared','authorized','applying','verifying'].includes(executionState??'')))return
-    const stopPolling=adaptivePoll(()=>{if(!model.getSnapshot().pending && !model.getSnapshot().launchStage)return model.pollNative()},3000)
+    const stopPolling=adaptivePoll(()=>{if(!model.getSnapshot().pending && !model.getSnapshot().launchStage)return model.pollNative()},3000,15000,ROUND_ENDED_POLL_MS)
     return stopPolling
   },[model,state.nativeDraft?.scenarioRunId,nativeStatus,discussionState,executionState])
   return {state,model}

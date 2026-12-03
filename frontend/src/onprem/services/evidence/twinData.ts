@@ -82,7 +82,7 @@ export function achievement(series: readonly UeSeries[], targets: ReadonlyMap<st
 }
 
 export interface AiChoice { kind?: string; demandId?: string; gnb?: string; facility?: string; site?: string; deployment?: string }
-export interface AiMark { id: string; at: number; action: string | null; ueIds: string[]; gnbIds: string[]; label: string }
+export interface AiMark { id: string; at: number; action: string | null; ueIds: string[]; gnbIds: string[]; label: string; insufficient?: boolean }
 const choiceOf = (event: AgentEvent): AiChoice | null => {
   const v = event.inputSummary
   return v && typeof v === 'object' && !Array.isArray(v) ? v as AiChoice : null
@@ -98,7 +98,8 @@ export function aiMarks(decisions: readonly RoundDecision[], events: readonly Ag
   return decisions.map(d => {
     const choice = choices.get(d.id), ue = choice?.demandId ? ueOfDemand(choice.demandId) : undefined
     return { id: d.id, at: toMs(d.at), action: d.action, ueIds: ue ? [ue] : [], gnbIds: choice?.gnb ? [choice.gnb] : [],
-      label: d.action === 'hold' || !d.action ? '維持現況' : actionName(d.action) }
+      label: d.skipReason === 'insufficient_samples' ? '資料不足' : d.action === 'hold' || !d.action ? '維持現況' : actionName(d.action),
+      ...(d.skipReason === 'insufficient_samples' ? { insufficient: true } : {}) }
   }).filter(m => Number.isFinite(m.at)).sort((a, b) => a.at - b.at)
 }
 

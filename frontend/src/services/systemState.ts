@@ -1,6 +1,6 @@
 import {api} from './apiPaths'
 import {workspaceRequest} from './intent/cityDemandWorkspace'
-import {scenarioStateIsActive,scheduleAfter,setScenarioActive} from './pollingPolicy'
+import {scenarioStateIsActive,scheduleAfter,setScenarioActive,setRoundEnded} from './pollingPolicy'
 
 /** The backend's single system state (design B.8). The UI never derives editability from anything else. */
 export type ScenarioStateName='NO_CITY'|'EDITING'|'SUBMITTING'|'STARTING'|'OBSERVING'|'AI_DECIDING'|'AI_APPLYING'|'AI_MEASURING'
@@ -51,6 +51,20 @@ export function parseSystemState(value:unknown):SystemState {
 export function stepForState(state:ScenarioStateName|undefined,fallback=1):number {
   if(!state||state==='NO_CITY'||state==='EDITING')return state?1:fallback
   return 2
+}
+
+/**
+ * Where the step view goes when the system state changes. Entering a running state opens the progress step; leaving a round
+ * (a stop: EDITING with no round named) keeps the operator where they are, so the 已結束 result stays visible until they pick step 1
+ * themselves. The first state after a load, and an AI loop that ended while its round still runs, keep the old default (step 1).
+ */
+export function stepAfterState(current:number,previous:ScenarioStateName|undefined,next:{state:ScenarioStateName;roundId:string|null}|undefined):number {
+  if(!next)return current
+  const mapped=stepForState(next.state)
+  if(mapped!==1)return mapped
+  const left=previous==='STOPPING'||previous==='CLEANUP_BLOCKED'||previous==='FAILED_RECOVERABLE'
+  const roundEnded=previous!==undefined&&stepForState(previous)===2&&(next.roundId===null||left)
+  return roundEnded?current:1
 }
 
 /**
@@ -123,6 +137,7 @@ export class SystemStateStore {
       if(abort.signal.aborted)return
       currentRevision=state.stateRevision
       setScenarioActive(scenarioStateIsActive(state.scenario.state))
+      setRoundEnded(state.scenario.roundId===null&&!scenarioStateIsActive(state.scenario.state))
       this.publish({state,connectivity:'live',receivedAt:this.clock()})
     }catch{
       if(abort.signal.aborted)return
