@@ -128,8 +128,13 @@
 .twin-badges { position:absolute; inset:0; pointer-events:none }
 .twin-badge { position:absolute; width:0; height:0 }
 .twin-badge[hidden] { display:none }
-.twin-badge-text { position:absolute; left:10px; top:-30px; padding:1px 6px; border-radius:999px; background:var(--color-surface-panel); border:1px solid var(--color-primary-300); color:var(--color-primary-900); font-size:11px; font-weight:700; font-variant-numeric:tabular-nums; white-space:nowrap; box-shadow:0 1px 3px #172b2633 }
+.twin-badge-text { position:absolute; z-index:2; left:10px; top:-30px; padding:1px 6px; border-radius:999px; background:var(--color-surface-panel); border:1px solid var(--color-primary-300); color:var(--color-primary-900); font-size:11px; font-weight:700; font-variant-numeric:tabular-nums; white-space:nowrap; box-shadow:0 1px 3px #172b2633 }
+.twin-badge-text[data-fold]::after { content:attr(data-fold); margin-left:6px; padding:0 4px; border-radius:999px; background:var(--color-amber-500); color:var(--color-slate-900); font-size:10px }
+.twin-badge-text[data-open=true] { z-index:4; box-shadow:0 0 0 2px var(--color-amber-500),0 1px 3px #172b2633 }
+.twin-badge[data-kind=site] .twin-badge-text { background:var(--color-primary-100); border-color:var(--color-primary-500) }
 .twin-badge[data-kind=gnb] .twin-badge-text { background:var(--color-primary-700); border-color:var(--color-primary-700); color:var(--color-white) }
+.twin-leader { position:absolute; left:0; top:0; height:0; border-top:2px solid var(--color-primary-700); transform-origin:0 0; opacity:.8; pointer-events:none }
+.twin-leader[hidden] { display:none }
 .twin-ai-ring { position:absolute; left:-17px; top:-17px; width:34px; height:34px; border:3px solid var(--color-amber-500); border-radius:50%; box-sizing:border-box }
 .twin-badge[data-kind=site] .twin-ai-ring { left:-20px; top:-26px; border-radius:50% }
 .twin-ai-chip { position:absolute; left:10px; top:-52px; padding:2px 8px; border-radius:6px; background:var(--color-amber-500); color:var(--color-slate-900); font-size:11px; font-weight:800; white-space:nowrap; box-shadow:0 2px 6px #0003 }
@@ -137,11 +142,10 @@
 .twin-banner i { width:9px; height:9px; border-radius:50%; background:var(--color-amber-500) }
 @media (prefers-reduced-motion:no-preference) {
   .twin-ai-ring { animation:twin-ai 1.1s ease-in-out infinite }
+  .twin-badge-text,.twin-ai-chip { transition:left .2s var(--city-enter),top .2s var(--city-enter) }
   .twin-banner i { animation:twin-ai-dot 1.1s ease-in-out infinite }
 }
 @keyframes twin-ai { 0%,100% { transform:scale(.85); opacity:1 } 50% { transform:scale(1.35); opacity:.35 } }
 @keyframes twin-ai-dot { 0%,100% { opacity:1 } 50% { opacity:.25 } }
-.twin-badge[data-kind=ue] .twin-badge-text { left:auto; right:11px; top:-9px }
-.twin-badge[data-kind=ue] .twin-ai-chip { left:auto; right:11px; top:-34px }
 .demand-rate-box { display:flex; align-items:center; gap:4px; margin-top:4px }
 .demand-rate-box input { width:96px; padding:3px 6px; border:1px solid var(--color-primary-200); border-radius:6px; background:var(--color-surface-panel) }

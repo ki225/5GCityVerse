@@ -67,7 +67,7 @@ export function CityObservationOverlay({ map, renderer, labels, round, twin, onC
   const choose = (id: string) => { onChoose?.(); monitor.setSelectedId(id); monitor.setPathId(null) }
   return <div ref={root} className="city-observation-overlay" aria-label="城市網路觀測">
     {monitor.showPaths && <TwinFlow renderer={renderer} map={map} flows={twin?.flows ?? []}/>}
-    <TwinBadges renderer={renderer} badges={twin?.badges ?? []}/>
+    <TwinBadges renderer={renderer} badges={twin?.badges ?? []} expandedId={monitor.selectedId}/>
     {twin?.banner && <div className="twin-banner" role="status" data-testid="twin-ai-banner"><i/>{twin.banner}</div>}
     <svg className="city-route-layer" aria-label="所選服務路徑">
       {paths.flatMap((p, n) => p.segments.map((s, i) => observationFresh(s, monitor.now) && <g key={`${p.id}-${i}`} data-route-index={`${n}-${i}`}

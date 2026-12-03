@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react'
 import { colors } from '../../theme/colors'
 import type { CityMap, Point } from '../domain/model'
 import type { CityMapRenderer } from '../rendering/renderer'
+import { nearSpots, placeBadges, type BadgeInput, type BadgeSpot, type LabelRect } from '../rendering/labelAvoid'
 import { airArc, roundedRibbon, wiredRoute } from '../rendering/trafficRibbon'
 import { flowSpeed, flowWidth } from '../../onprem/services/evidence/twinData'
 
@@ -121,28 +122,118 @@ export function TwinFlow({ renderer, map, flows }: { renderer: CityMapRenderer |
   return <canvas className="access-flow" ref={canvas} aria-hidden="true" data-flow-count={flows.length}/>
 }
 
-export interface Badge { id: string; kind: 'ue' | 'gnb' | 'site'; text: string; ai: boolean; aiText?: string }
+export interface Badge { id: string; kind: 'ue' | 'gnb' | 'site'; text: string; ai: boolean; aiText?: string; /** UE badges: the gNB the UE is on (its badge folds into that gNB's total when there is no room). */ group?: string }
 
-/** Live numbers beside nodes (UE receive rate, gNB attached UEs) and the "AI adjusting" mark on the node the AI touches. */
-export function TwinBadges({ renderer, badges }: { renderer: CityMapRenderer | null; badges: Badge[] }) {
-  const root = useRef<HTMLDivElement>(null), signature = JSON.stringify(badges)
+/** Largest distance between a node and its badge: a gNB / site number sits right against its node; UE rates may sit a little further, or fold. */
+export const BADGE_GAP = { gnb: [8, 60], site: [8, 60], ue: [8, 34] } as const
+const BADGE_H = 18, CHIP_H = 22
+/** Node icon box in pin-anchor coordinates (gNB / site art is taller than a UE dot). */
+export const ICON_BOX = { x: -14, y: -26, width: 28, height: 34 }
+
+/** Live numbers beside nodes (UE receive rate, gNB UE count and total rate, UPF/application throughput) and the "AI adjusting" mark on the node the AI touches.
+ *  Obstacles are measured from the DOM: every visible node-name pill and every node dot, plus the icon box of gNB / site art. */
+export function TwinBadges({ renderer, badges, expandedId }: { renderer: CityMapRenderer | null; badges: Badge[]; expandedId?: string | null }) {
+  const root = useRef<HTMLDivElement>(null), signature = JSON.stringify(badges), hover = useRef<string | null>(null), refresh = useRef<() => void>(() => {})
+  const expanded = useRef<string | null>(expandedId ?? null)
+  expanded.current = expandedId ?? null
   useEffect(() => {
     if (!renderer || !root.current) return
-    const update = () => {
-      for (const node of root.current!.querySelectorAll<HTMLElement>('[data-twin-id]')) {
+    const widths = new Map<string, number>()
+    const spotsOf = (kind: Badge['kind'], w: number, h: number): BadgeSpot[] => nearSpots(w, h, BADGE_GAP[kind][0], BADGE_GAP[kind][1], 4)
+    const rank = { gnb: 0, site: 1, ue: 2 }
+    const update = (depth = 0) => {
+      const base = root.current!.getBoundingClientRect()
+      const nodes = [...root.current!.querySelectorAll<HTMLElement>('[data-twin-id]')]
+      const items: Array<BadgeInput & { node: HTMLElement; kind: Badge['kind']; group?: string }> = []
+      const members = new Map<string, string[]>()
+      for (const node of nodes) if (node.dataset.group) members.set(node.dataset.group, [...members.get(node.dataset.group) ?? [], node.dataset.twinId!])
+      const open = new Set<string>()
+      for (const id of [hover.current, expanded.current]) {
+        if (!id) continue
+        open.add(id)
+        for (const [g, ids] of members) if (g === id || ids.includes(id)) { open.add(g); ids.forEach(i => open.add(i)) }
+      }
+      for (const node of nodes) {
         const object = renderer.map.get(node.dataset.twinId!)
         if (!object || object.space === 'external') { node.hidden = true; continue }
         const anchor = renderer.pins.get(object.id)?.anchor ?? renderer.projection.project(object.position, .1)
         node.hidden = false
         node.style.left = anchor.x + 'px'
         node.style.top = anchor.y + 'px'
+        const text = node.querySelector<HTMLElement>('.twin-badge-text')
+        if (!text) {
+          // AI mark without a number: the chip itself is the badge.
+          const only = node.querySelector<HTMLElement>('.twin-ai-chip')
+          if (only) { only.hidden = false; items.push({ id: object.id, x: anchor.x, y: anchor.y, width: only.offsetWidth, height: CHIP_H, spots: spotsOf(node.dataset.kind as Badge['kind'], only.offsetWidth, CHIP_H), node, kind: node.dataset.kind as Badge['kind'], group: node.dataset.group }) }
+          continue
+        }
+        text.hidden = false
+        const key = node.dataset.twinId + '|' + text.textContent + '|' + (text.dataset.fold ?? '')
+        let width = widths.get(key + '|' + (node.querySelector('.twin-ai-chip') ? 1 : 0))
+        const chipEl = node.querySelector<HTMLElement>('.twin-ai-chip')
+        if (width === undefined || width === 0) { width = Math.max(text.offsetWidth, chipEl?.offsetWidth ?? 0); widths.set(key + '|' + (chipEl ? 1 : 0), width) }
+        const kind = node.dataset.kind as Badge['kind']
+        items.push({ id: object.id, x: anchor.x, y: anchor.y, width, height: BADGE_H + (chipEl ? CHIP_H : 0), spots: spotsOf(kind, width, BADGE_H + (chipEl ? CHIP_H : 0)), node, kind, group: node.dataset.group,
+          collapsible: kind === 'ue' && !open.has(object.id) })
       }
+      // Obstacles, all in the badge layer's own coordinates: node-name pills and node dots as measured in the DOM, icon boxes for gNB / site art.
+      const obstacles: LabelRect[] = [...renderer.districtRects]
+      const rel = (el: Element): LabelRect => { const r = el.getBoundingClientRect(); return { x: r.left - base.left, y: r.top - base.top, width: r.width, height: r.height } }
+      const overlay = root.current!.parentElement
+      const pills = new Set<string>()
+      overlay?.querySelectorAll<HTMLElement>('[data-pin-id]').forEach(pin => {
+        if (pin.hidden) return
+        const pill = pin.querySelector<HTMLElement>('.pin-pill:not([hidden])')
+        if (pill) { obstacles.push(rel(pill)); pills.add(pin.dataset.pinId!) }
+      })
+      for (const [id, pin] of renderer.pins) {
+        if (pin.label && !pills.has(id)) obstacles.push(pin.label)
+        const layer = renderer.map.get(id)?.layer
+        obstacles.push(layer === 'ue' ? { x: pin.anchor.x - 8, y: pin.anchor.y - 8, width: 16, height: 16 }
+          : { x: pin.anchor.x + ICON_BOX.x, y: pin.anchor.y + ICON_BOX.y, width: ICON_BOX.width, height: ICON_BOX.height })
+      }
+      const spots = placeBadges(items.sort((a, b) => rank[a.kind] - rank[b.kind]), obstacles)
+      const folded = new Map<string, number>()
+      for (const it of items) {
+        const spot = spots.get(it.id) ?? null
+        const text = it.node.querySelector<HTMLElement>('.twin-badge-text'), chip = it.node.querySelector<HTMLElement>('.twin-ai-chip')
+        if (text) {
+          text.hidden = !spot; text.dataset.open = open.has(it.id) ? 'true' : 'false'
+          if (spot) { text.style.left = spot.dx + 'px'; text.style.top = spot.dy + (chip ? CHIP_H : 0) + 'px' }
+          else if (it.group) folded.set(it.group, (folded.get(it.group) ?? 0) + 1)
+        }
+        const leader = it.node.querySelector<HTMLElement>('.twin-leader')
+        if (leader) {
+          // A short leader from the node to its badge when the badge had to sit a little away.
+          const nx = spot ? Math.max(spot.dx, Math.min(0, spot.dx + it.width)) : 0, ny = spot ? Math.max(spot.dy, Math.min(0, spot.dy + it.height)) : 0, len = Math.hypot(nx, ny)
+          leader.hidden = !spot || len < 14
+          if (spot && len >= 14) { leader.style.width = len + 'px'; leader.style.transform = 'rotate(' + Math.atan2(ny, nx) + 'rad)' }
+        }
+        if (chip) {
+          chip.hidden = !spot
+          if (spot) { chip.style.left = spot.dx + 'px'; chip.style.top = spot.dy + 'px' }
+        }
+      }
+      let changed = false
+      for (const it of items) {
+        const text = it.node.querySelector<HTMLElement>('.twin-badge-text'), n = folded.get(it.id), next = n ? '+' + n : undefined
+        if (text && text.dataset.fold !== next) { changed = true; if (next) text.dataset.fold = next; else delete text.dataset.fold }
+      }
+      // The fold mark is part of the badge's width: lay out once more with the final widths.
+      if (changed && depth < 2) update(depth + 1)
     }
+    refresh.current = () => update()
     update()
-    return renderer.subscribeFrame(update)
+    const parent = root.current.parentElement
+    const over = (e: Event) => { const id = (e.target as HTMLElement).closest?.('[data-pin-id]')?.getAttribute('data-pin-id') ?? null; if (id !== hover.current) { hover.current = id; update() } }
+    parent?.addEventListener('pointerover', over); parent?.addEventListener('pointerleave', over)
+    const unsubscribe = renderer.subscribeFrame(() => update())
+    return () => { unsubscribe(); parent?.removeEventListener('pointerover', over); parent?.removeEventListener('pointerleave', over); refresh.current = () => {} }
   }, [renderer, signature])
+  useEffect(() => { refresh.current() }, [expandedId])
   return <div ref={root} className="twin-badges" aria-hidden="true">
-    {badges.map(b => <div key={b.id} className="twin-badge" data-twin-id={b.id} data-kind={b.kind} data-ai={b.ai} hidden>
+    {badges.map(b => <div key={b.id} className="twin-badge" data-twin-id={b.id} data-kind={b.kind} data-group={b.group} data-ai={b.ai} hidden>
+      <i className="twin-leader" hidden/>
       {b.ai && <i className="twin-ai-ring"/>}
       {b.text && <span className="twin-badge-text">{b.text}</span>}
       {b.ai && <span className="twin-ai-chip">{b.aiText ?? 'AI 調整中'}</span>}

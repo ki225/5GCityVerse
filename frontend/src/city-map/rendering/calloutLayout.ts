@@ -39,7 +39,7 @@ export function layoutCallouts(nodes: readonly CityObject[], camera: IsometricPr
     pin.label = free.find(r=>fits(r,buildings)) ?? free[0] ?? null
     if (pin.label) occupied.push(pin.label)
   }
-  const districts: {label:string; point:Point}[] = []
+  const districts: {label:string; point:Point; rect:Rect}[] = []
   for (const [i,label] of districtNames.entries()) {
     const cx = i%2 ? 18 : 6, cy = i>=2 ? 18 : 6
     const w = ctx.measureText(label).width+8
@@ -47,7 +47,7 @@ export function layoutCallouts(nodes: readonly CityObject[], camera: IsometricPr
       const p = art.project({x:cx+dx,y:cy+dy})
       const rect = {x:p.x-w/2,y:p.y-8,width:w,height:16}
       if (!fits(rect,occupied) || !fits(rect,buildings)) continue
-      districts.push({label,point:p}); occupied.push(rect); break
+      districts.push({label,point:p,rect}); occupied.push(rect); break
     }
   }
   return {pins,districts}

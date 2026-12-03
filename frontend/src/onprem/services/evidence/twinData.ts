@@ -157,7 +157,22 @@ export function gnbCounts(rows: ReadonlyArray<{ actualGnbId?: string | null; reg
   return counts
 }
 
-type RoutePath = { segments: ReadonlyArray<{ fromId: string | null; toId: string | null; interface: string }> }
+/**
+ * Live receive rate summed per serving gNB and per site behind it (UPF, application), from the same per-UE samples
+ * (and so the same time window) as the UE labels. A UE without a fresh sample (mbps undefined) adds nothing and a
+ * node with no contributing UE gets no entry, so the map shows no number there. A UE counts for the gNB it is on now.
+ */
+export function attributeRates(items: ReadonlyArray<{ gnb?: string | null; after?: readonly string[]; mbps?: number }>): { gnb: Map<string, number>; site: Map<string, number> } {
+  const gnb = new Map<string, number>(), site = new Map<string, number>()
+  for (const it of items) {
+    if (it.mbps === undefined || !Number.isFinite(it.mbps)) continue
+    if (it.gnb) gnb.set(it.gnb, (gnb.get(it.gnb) ?? 0) + it.mbps)
+    for (const id of new Set(it.after ?? [])) site.set(id, (site.get(id) ?? 0) + it.mbps)
+  }
+  return { gnb, site }
+}
+
+type RoutePath ={ segments: ReadonlyArray<{ fromId: string | null; toId: string | null; interface: string }> }
 /**
  * Site ids a gNB's traffic crosses after the gNB: the N3 target (UPF site), then the N6 target (application site).
  * Taken from the observed service paths; a gNB with no observed path has no route beyond itself.

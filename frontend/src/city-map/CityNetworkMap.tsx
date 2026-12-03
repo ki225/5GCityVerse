@@ -21,7 +21,7 @@ import {DemandMapLayer} from './components/demand/DemandMapLayer'
 import {placementBlock,isPlacing} from './domain/placement'
 import {residentForDemand} from '../onprem/services/city/cityPopulation'
 import {observationMatchesCity,observationFresh} from './services/observability'
-import {formatRate,gnbCounts,routeAfterGnb,type AiActivity} from '../onprem/services/evidence/twinData'
+import {attributeRates,formatRate,gnbCounts,routeAfterGnb,type AiActivity} from '../onprem/services/evidence/twinData'
 import type {TwinView} from './components/CityObservationOverlay'
 import './styles/city-map.css'
 import './styles/city-network-map.css'
@@ -78,7 +78,7 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
     ? monitor.snapshot?.infra.filter(site=>observationFresh(site,monitor.now) && (site.readyReplicas??0)>0 && !['inactive','reserved'].includes(site.health)).map(s=>s.id) : [])
   const twinView=useMemo<TwinView|undefined>(()=>{
     if(planning||!twin||!round||!progress||['failed','blocked','stopped'].includes(progress.status))return undefined
-    const flows=[],badges:TwinView['badges']=[]
+    const flows=[],badges:TwinView['badges']=[],ues:Array<{gnb?:string;after:string[];mbps?:number}>=[]
     const aiText='AI 調整中'
     for(const row of progress.ues){
       const resident=residentForDemand(population,row.deviceId)
@@ -86,13 +86,18 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
       const id='resident/'+resident.deviceId,citizen=resident.citizenId,gnb=row.actualGnbId??undefined
       if(!map?.get(id))continue
       const mbps=twin.rates.get(citizen),ai=twin.ai.ueIds.has(citizen)
+      const after=gnb?routeAfterGnb(monitor.snapshot?.paths,gnb,twin.demandIds.get(citizen)):[]
+      ues.push({gnb,after,mbps})
       if(gnb&&(row.trafficStarted||row.receiverVerified))
-        flows.push({id,ue:id,gnb,after:routeAfterGnb(monitor.snapshot?.paths,gnb,twin.demandIds.get(citizen)),mbps:mbps??0,dir:directions?.get(id),verdict:twin.verdicts?.get(citizen)})
-      if(mbps!==undefined||ai)badges.push({id,kind:'ue' as const,text:mbps!==undefined?formatRate(mbps)+' Mbps':'—',ai,aiText})
+        flows.push({id,ue:id,gnb,after,mbps:mbps??0,dir:directions?.get(id),verdict:twin.verdicts?.get(citizen)})
+      if(mbps!==undefined||ai)badges.push({id,kind:'ue' as const,text:mbps!==undefined?formatRate(mbps)+' Mbps':'',ai,aiText,group:gnb})
     }
-    const counts=gnbCounts(progress.ues)
-    for(const [gnb,count] of counts)badges.push({id:gnb,kind:'gnb',text:count+' UE',ai:twin.ai.gnbIds.has(gnb),aiText})
-    for(const node of twin.ai.gnbIds)if(!counts.has(node)&&map?.get(node))badges.push({id:node,kind:'site',text:'',ai:true,aiText})
+    // gNB: UE count and the summed live rate of the UEs on it now; UPF / application: the rate passing through (same 30 s window as the UEs).
+    const counts=gnbCounts(progress.ues),sums=attributeRates(ues)
+    const rate=(m:Map<string,number>,id:string)=>m.has(id)?formatRate(m.get(id)!)+' Mbps':''
+    for(const [gnb,count] of counts)badges.push({id:gnb,kind:'gnb',text:[count+' UE',rate(sums.gnb,gnb)].filter(Boolean).join(' · '),ai:twin.ai.gnbIds.has(gnb),aiText})
+    for(const id of new Set([...sums.site.keys(),...twin.ai.gnbIds]))
+      if(!counts.has(id)&&map?.get(id))badges.push({id,kind:'site',text:rate(sums.site,id),ai:twin.ai.gnbIds.has(id),aiText})
     return {flows,badges,banner:twin.banner}
   },[planning,twin,round,progress,population,map,monitor.snapshot?.paths,directions])
   const closeEditor=()=>{onSelectDemand(null);mapRegion.current?.focus({preventScroll:true})}

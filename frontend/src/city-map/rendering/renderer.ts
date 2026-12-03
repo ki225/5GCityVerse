@@ -35,7 +35,9 @@ export class CityMapRenderer {
   private height = 1
   private illustration = new IsometricProjection()
   pins = new Map<string, Pin>()
-  private districts: {label:string;point:Point}[] = []
+  private districts: {label:string;point:Point;rect:{x:number;y:number;width:number;height:number}}[] = []
+  /** Boxes of the district names painted on the canvas (obstacles for DOM badges). */
+  get districtRects() { return this.showLabels ? this.districts.map(d => d.rect) : [] }
   private layoutKey = ''
   private reduced = matchMedia('(prefers-reduced-motion: reduce)')
   private zoom = 1
