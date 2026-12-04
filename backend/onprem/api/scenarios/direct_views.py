@@ -98,7 +98,7 @@ def observation_view(value, context, after, limit, scenario, archived=None, qual
         decisions.append(dict(id=d['id'], cycle=d['cycle'], action=d['action'], reason=d.get('error') or d['reason'],
                               outcome=d.get('outcome', d['phase']), at=d['at'], improvementPercent=None,
                               beforeRef=None, afterRef=None, actionRef=d['id'], **refs,
-                              **{k: d[k] for k in ('skipReason', 'insufficientSamples', 'accessOptions', 'gnbLoad') if k in d}))
+                              **{k: d[k] for k in ('skipReason', 'insufficientSamples', 'accessOptions', 'gnbLoad', 'decisionPolicy') if k in d}))
         if d.get('choice') and d['action'] != 'hold':
             demand = d['choice'].get('demandId')
             sample = latest.get(demand) or {}

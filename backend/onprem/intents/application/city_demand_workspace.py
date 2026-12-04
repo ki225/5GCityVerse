@@ -21,6 +21,20 @@ def _body(value, fields):
         raise ContractError("Exact versioned scenario demand fields are required")
 
 
+def _optional(payload, name):
+    """{name} when the request carries that optional field (so the exact-field check accepts it), else empty."""
+    return {name} if isinstance(payload, dict) and name in payload else set()
+
+
+def _decision_policy(payload):
+    """The optional decisionPolicy of a submit/start request (ai | rule | hold); None when absent (the round then uses ai)."""
+    from backend.onprem.orchestration.managed_rounds.rule_decision import DECISION_POLICIES
+    value = payload.get("decisionPolicy")
+    if value is not None and value not in DECISION_POLICIES:
+        raise ContractError("decisionPolicy must be one of " + ", ".join(DECISION_POLICIES))
+    return value
+
+
 def _revision(value):
     if type(value) is not str or not value or len(value) > 256 or value != value.strip():
         raise ContractError("Exact nonempty revision string required")
@@ -233,7 +247,8 @@ class CityDemandWorkspace:
 
     async def submit(self, city_id, run_id, payload):
         """Submit the whole scenario: check the system state, freeze, then start (round replacement)."""
-        _body(payload, {"schemaVersion", "expectedRevision", "expectedStateRevision", "mode"})
+        _body(payload, {"schemaVersion", "expectedRevision", "expectedStateRevision", "mode"} | _optional(payload, "decisionPolicy"))
+        policy = _decision_policy(payload)
         expected_state = payload["expectedStateRevision"]
         if type(expected_state) is not int or isinstance(expected_state, bool):
             raise ContractError("Exact integer expectedStateRevision required")
@@ -249,7 +264,8 @@ class CityDemandWorkspace:
             if round_id:
                 await guard.close_window(round_id)
             try:
-                return await self.start(city_id, run_id, {"schemaVersion": SCHEMA, "expectedRevision": revision})
+                return await self.start(city_id, run_id, dict({"schemaVersion": SCHEMA, "expectedRevision": revision},
+                                                              **({"decisionPolicy": policy} if policy else {})))
             except BaseException:
                 if round_id:
                     await guard.reopen_window(round_id)
@@ -300,7 +316,7 @@ class CityDemandWorkspace:
         return dict(result, runId=run_id, baseRoundId=base_round_id, baseKnown=snapshot is not None)
 
     async def start(self, city_id, run_id, payload):
-        fields = {"schemaVersion", "expectedRevision"}
+        fields = {"schemaVersion", "expectedRevision"} | _optional(payload, "decisionPolicy")
         retry = isinstance(payload, dict) and "retryCancelledQueueId" in payload
         probe_requested = isinstance(payload, dict) and "retryProbe" in payload
         if retry:
@@ -308,6 +324,7 @@ class CityDemandWorkspace:
         elif probe_requested:
             fields.add("retryProbe")
         _body(payload, fields)
+        policy = _decision_policy(payload)
         retry_probe = payload.get("retryProbe")
         if probe_requested and (not isinstance(retry_probe, str) or not re.fullmatch(r"probe-[0-9a-f]{64}", retry_probe)):
             raise ApplicationError(422, "draft.invalid_probe_reference", "Expected the original probe command ID")
@@ -329,7 +346,10 @@ class CityDemandWorkspace:
             return draft
         if self.scenario_commands is None:
             raise ApplicationError(503, "scenario.runtime_unavailable", "Scenario runtime is unavailable")
-        await self.scenario_commands.start(deepcopy(bundle["payload"]), defer_workspace_start=True)
+        started = deepcopy(bundle["payload"])
+        if policy:
+            started["decisionPolicy"] = policy
+        await self.scenario_commands.start(started, defer_workspace_start=True)
         return await asyncio.to_thread(self.get, city_id, run_id, revision)
 
 from typing import Protocol

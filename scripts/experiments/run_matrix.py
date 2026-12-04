@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+"""Run the decision-policy experiment matrix against a running backend (standard library only).
+
+Per run: wait until the host is quiet (PSI cpu some avg10 below a threshold) and the system is EDITING with no round,
+create the draft (fixed UE positions and rates), submit it with decisionPolicy, wait for the automatic AI rounds to finish,
+observe a final window, end the round exactly once, wait for the cleanup, idle. Raw data of each run goes to
+<out>/runs/<runKey>/. A finished run (done.json) is skipped when the script is started again with the same --out.
+
+    python3 scripts/experiments/run_matrix.py --config scripts/experiments/matrix.example.json
+    python3 scripts/experiments/run_matrix.py --config ... --out docs/experiments/20261205-2100   # resume
+    python3 scripts/experiments/run_matrix.py --config ... --only L3-rule-r1 --dry-run              # print the plan
+"""
+import argparse
+import json
+import random
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+SCHEMA = "cityverse.scenario-demands/v1"
+
+
+def log(*parts):
+    print(time.strftime("%H:%M:%S"), *parts, flush=True)
+
+
+class Api:
+    def __init__(self, base):
+        self.base = base.rstrip("/")
+
+    def call(self, path, body=None, headers=None, timeout=60):
+        data = json.dumps(body).encode() if body is not None else None
+        request = urllib.request.Request(self.base + path, data=data, headers={"Content-Type": "application/json", **(headers or {})},
+                                         method="POST" if body is not None else "GET")
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return json.loads(response.read().decode("utf8"))
+        except urllib.error.HTTPError as error:
+            return {"_http": error.code, "_body": error.read().decode("utf8", "replace")[:2000]}
+
+    def state(self):
+        return self.call("/api/system/state", timeout=20)
+
+
+# ---------------------------------------------------------------------------------------------------- host metrics
+def read_proc(path):
+    try:
+        return Path(path).read_text()
+    except OSError:
+        pass
+    try:  # started from Windows: read through WSL
+        return subprocess.run(["wsl", "-d", "Ubuntu", "--", "cat", path], capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def psi_avg10():
+    for line in read_proc("/proc/pressure/cpu").splitlines():
+        if line.startswith("some"):
+            return float(dict(f.split("=") for f in line.split()[1:])["avg10"])
+    return None
+
+
+class HostMonitor(threading.Thread):
+    """Samples PSI and load average every `period` seconds into <dir>/host.jsonl until stopped."""
+
+    def __init__(self, path, period=10):
+        super().__init__(daemon=True)
+        self.path, self.period, self.halt = path, period, threading.Event()
+
+    def run(self):
+        with open(self.path, "a", buffering=1) as out:
+            while not self.halt.is_set():
+                load = read_proc("/proc/loadavg").split()
+                out.write(json.dumps({"t": time.time(), "psiAvg10": psi_avg10(), "load1": float(load[0]) if load else None}) + "\n")
+                self.halt.wait(self.period)
+
+
+# ---------------------------------------------------------------------------------------------------- one run
+def build_demands(load):
+    demands = []
+    for index, ue in enumerate(load["ues"], start=1):
+        x, y = ue["x"], ue["y"]
+        demands.append({"demandId": f"demand-{index}", "ueId": ue["ueId"], "serviceId": "embb", "qualityLevel": ue["quality"],
+                        "continuityRequirement": "僅觀測連線狀態",
+                        "traffic": {"profileId": "ue-udp-ul-1200k-5s-v1", "loadParameters": {"targetSendRateBps": ue["rateBps"]}},
+                        "position": {"x": x, "y": y}})
+    return demands
+
+
+def wait_ready(api, config, run_dir):
+    """Quiet host and EDITING / roundId=null; returns what was waited for (also recorded in meta)."""
+    wait = config["wait"]
+    started, info = time.time(), {"psiWaitTimedOut": False, "stateWaitTimedOut": False}
+    while True:
+        psi = psi_avg10()
+        if psi is not None and psi < wait["psiBelow"]:
+            break
+        if time.time() - started > wait["psiTimeoutS"]:
+            info["psiWaitTimedOut"] = True
+            break
+        time.sleep(5)
+    info["psiWaitS"], info["psiAtStart"] = round(time.time() - started, 1), psi
+    while True:
+        scenario = api.state().get("scenario", {})
+        if scenario.get("state") == "EDITING" and not scenario.get("roundId"):
+            return info
+        if time.time() - started > wait["stateTimeoutS"]:
+            info["stateWaitTimedOut"] = True
+            raise RuntimeError(f"system not EDITING/roundId=null: {scenario}")
+        time.sleep(5)
+
+
+def create_and_submit(api, config, load, policy, meta):
+    city = config["cityId"]
+    catalog = api.call(f"/api/scenarios/demand-catalog?cityId={city}")
+    ref = catalog["cityDefinitionRef"]
+    request_id = str(uuid.uuid4())
+    demands = build_demands(load)
+    created = api.call("/api/scenarios/create-draft", {"cityId": city, "schemaVersion": SCHEMA, "requestId": request_id,
+                                                       "cityDefinitionRef": ref, "serviceDemands": demands},
+                       {"Idempotency-Key": request_id})
+    if "scenarioRunId" not in created:
+        raise RuntimeError(f"create-draft failed: {created}")
+    run, revision = created["scenarioRunId"], created["revision"]
+    base = {"cityId": city, "runId": run, "schemaVersion": SCHEMA, "expectedRevision": revision}
+    frozen = api.call("/api/scenarios/freeze", base)
+    if "scenarioDemandRef" not in frozen:
+        raise RuntimeError(f"freeze failed: {frozen}")
+    intent = {"schemaVersion": "cityverse.city-demand/v1", "requestId": "cd-" + run[:20], "cityDefinitionRef": frozen["cityDefinitionRef"],
+              "scenarioDemandRef": frozen["scenarioDemandRef"]}
+    admitted = api.call("/api/intents/submit", intent, {"Idempotency-Key": "cd-" + run[:20]})
+    if admitted.get("_http"):
+        raise RuntimeError(f"intent admission failed: {admitted}")
+    meta["draft"] = api.call(f"/api/scenarios/draft?cityId={city}&runId={run}")
+    state = api.state()
+    submitted_at = time.time()
+    started = api.call("/api/scenarios/submit", dict(base, expectedStateRevision=state["stateRevision"], mode="replace", decisionPolicy=policy),
+                       timeout=300)
+    if started.get("_http"):
+        raise RuntimeError(f"submit failed: {started}")
+    meta.update(roundId=run, submittedAt=submitted_at, submitResponseS=round(time.time() - submitted_at, 1), demands=demands)
+    return run
+
+
+class Collector:
+    """Merges the raw receiver samples of the current round (the snapshot keeps only the newest 200) by sequence."""
+
+    def __init__(self, api):
+        self.api, self.samples, self.last = api, {}, None
+
+    def poll(self):
+        snapshot = self.api.call("/api/scenarios/current", timeout=60)
+        if snapshot.get("_http"):
+            return None
+        for row in snapshot.get("recentIntervals") or []:
+            self.samples[row["sequence"]] = row
+        self.last = snapshot
+        return snapshot
+
+
+def wait_ai_done(api, collector, run, config, state_log):
+    """Until the AI loop is over (edit window open with the round running) or the timeout; returns (ended, seconds)."""
+    started = time.time()
+    while time.time() - started < config["wait"]["aiTimeoutS"]:
+        state = api.state()
+        scenario = state.get("scenario", {})
+        state_log.write(json.dumps({"t": time.time(), "scenario": scenario, "ai": state.get("ai"), "editWindow": state.get("editWindow")}) + "\n")
+        collector.poll()
+        if scenario.get("roundId") == run and scenario.get("stage") == "running"                 and state.get("editWindow") == "open":
+            return True, round(time.time() - started, 1)
+        if scenario.get("state") in ("FAILED", "ERROR") or (scenario.get("roundId") not in (run, None)):
+            return False, round(time.time() - started, 1)
+        time.sleep(config["wait"]["pollS"])
+    return False, round(time.time() - started, 1)
+
+
+def paged(api, path, key, cursor_param, cursor_key, limit):
+    items, cursor = [], 0
+    for _ in range(200):
+        page = api.call(f"{path}&{cursor_param}={cursor}&limit={limit}", timeout=60)
+        items += page.get(key, [])
+        if not page.get("hasMore"):
+            break
+        cursor = page.get(cursor_key, cursor)
+    return items
+
+
+def save_round_data(api, collector, run, run_dir):
+    collector.poll()
+    (run_dir / "samples.jsonl").write_text("".join(json.dumps(row) + "\n" for _, row in sorted(collector.samples.items())))
+    events = api.call(f"/api/scenarios/round-events?roundId={run}&afterSeq=0&limit=5000")
+    (run_dir / "round_events.json").write_text(json.dumps(events, ensure_ascii=False))
+    ai_events = paged(api, f"/api/scenarios/events?roundId={run}", "events", "after", "nextCursor", 100)
+    (run_dir / "ai_events.json").write_text(json.dumps(ai_events, ensure_ascii=False))
+    view = api.call(f"/api/scenarios/observation-view?roundId={run}&after=0&limit=1&view=current")
+    (run_dir / "decisions.json").write_text(json.dumps({"decisions": (view.get("observability") or {}).get("decisions"),
+                                                        "changes": (view.get("observability") or {}).get("changes"),
+                                                        "verdict": (view.get("observability") or {}).get("verdict")}, ensure_ascii=False))
+    if collector.last:
+        snapshot = {k: v for k, v in collector.last.items() if k not in ("recentIntervals", "perUe", "progressEvents")}
+        (run_dir / "snapshot.json").write_text(json.dumps(snapshot, ensure_ascii=False))
+        (run_dir / "progress_events.json").write_text(json.dumps(collector.last.get("progressEvents") or [], ensure_ascii=False))
+
+
+def end_once(api, run, config):
+    """Send the end request one time (never retried), then wait for EDITING / roundId=null. Returns timings."""
+    sent = time.time()
+    result = {"endSentAt": sent, "endResponse": None}
+    try:
+        reply = api.call("/api/scenarios/end", {"roundId": run}, {"Idempotency-Key": str(uuid.uuid4())}, timeout=config["wait"]["endTimeoutS"])
+        result["endResponse"] = {k: reply.get(k) for k in ("stage", "cleanupStatus", "_http", "_body")}
+    except Exception as error:  # a client-side timeout does not cancel the round's cleanup; keep waiting for the state
+        result["endResponse"] = {"clientError": type(error).__name__}
+    result["endResponseS"] = round(time.time() - sent, 1)
+    while time.time() - sent < config["wait"]["endTimeoutS"]:
+        scenario = api.state().get("scenario", {})
+        if scenario.get("state") == "EDITING" and not scenario.get("roundId"):
+            result["cleanedS"] = round(time.time() - sent, 1)
+            return result
+        time.sleep(3)
+    result["cleanedS"] = None
+    return result
+
+
+def execute_run(api, config, key, load_name, policy, rep, out):
+    run_dir = out / "runs" / key
+    run_dir.mkdir(parents=True, exist_ok=True)
+    monitor = HostMonitor(run_dir / "host.jsonl")
+    meta = {"key": key, "load": load_name, "policy": policy, "rep": rep, "startedAt": time.time(), "ok": False}
+    monitor.start()
+    try:
+        meta.update(wait_ready(api, config, run_dir))
+        run = create_and_submit(api, config, config["loads"][load_name], policy, meta)
+        log(key, "submitted", run)
+        collector = Collector(api)
+        with open(run_dir / "state.jsonl", "a", buffering=1) as state_log:
+            ended, seconds = wait_ai_done(api, collector, run, config, state_log)
+            meta.update(aiFinished=ended, aiWaitS=seconds, aiDoneAt=time.time())
+            log(key, "AI loop", "finished" if ended else "NOT finished", f"after {seconds}s; final window {config['finalWindowS']}s")
+            deadline = time.time() + config["finalWindowS"]
+            while time.time() < deadline:
+                collector.poll()
+                time.sleep(config["wait"]["pollS"])
+            meta["finalWindow"] = {"start": deadline - config["finalWindowS"], "end": time.time()}
+        save_round_data(api, collector, run, run_dir)
+        meta.update(end_once(api, run, config))
+        meta["ok"] = bool(ended) and meta.get("cleanedS") is not None
+    except Exception as error:  # keep the partial data, mark the run, let the matrix go on only if the system is usable
+        meta["error"] = f"{type(error).__name__}: {error}"
+        log(key, "ERROR", meta["error"])
+    finally:
+        monitor.halt.set()
+        monitor.join(timeout=15)
+    log(key, "idle", config["wait"]["idleS"], "s")
+    time.sleep(config["wait"]["idleS"])
+    meta["finishedAt"] = time.time()
+    meta["durationS"] = round(meta["finishedAt"] - meta["startedAt"], 1)
+    (run_dir / "done.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1))
+    return meta
+
+
+def plan(config):
+    """Randomised order, fixed by the seed: [(key, load, policy, rep)]."""
+    runs = [(f"{load}-{policy}-r{rep}", load, policy, rep)
+            for cell in config["cells"] for load in [cell["load"]] for policy in cell["policies"]
+            for rep in range(1, cell.get("repeats", config["repeats"]) + 1)]
+    random.Random(config["seed"]).shuffle(runs)
+    return runs
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--out", help="output directory (default docs/experiments/<date-time>); an existing one is resumed")
+    parser.add_argument("--only", nargs="*", help="run only these keys, e.g. L3-rule-r1 (the order of the plan is kept)")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    config = json.loads(Path(args.config).read_text())
+    out = Path(args.out) if args.out else REPO / "docs" / "experiments" / datetime.now().strftime("%Y%m%d-%H%M")
+    runs = [r for r in plan(config) if not args.only or r[0] in args.only]
+    log("plan", f"{len(runs)} runs ->", out)
+    for item in runs:
+        print("  ", item[0])
+    if args.dry_run:
+        return
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "matrix.json").write_text(json.dumps(config, ensure_ascii=False, indent=1))
+    (out / "order.json").write_text(json.dumps([r[0] for r in runs]))
+    api = Api(config["backend"])
+    for index, (key, load, policy, rep) in enumerate(runs, start=1):
+        if (out / "runs" / key / "done.json").exists():
+            log(key, "already done, skipped")
+            continue
+        log(f"[{index}/{len(runs)}]", key)
+        meta = execute_run(api, config, key, load, policy, rep, out)
+        log(key, "done", f"ok={meta['ok']} duration={meta['durationS']}s")
+        if not meta["ok"] and meta.get("stateWaitTimedOut"):
+            log("system is not usable, stopping the matrix")
+            sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

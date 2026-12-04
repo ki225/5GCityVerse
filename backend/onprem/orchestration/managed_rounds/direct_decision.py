@@ -12,6 +12,7 @@ import httpx
 from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.domain.intents.contracts import closed
 from backend.onprem.domain.intents.proposal_schema import validate
+from backend.onprem.orchestration.managed_rounds.rule_decision import DEFAULT_DECISION_POLICY, normalize_policy, rule_decision
 from backend.onprem.domain.scenarios.round_verdict import (MIN_DECISION_PROBES, MIN_DECISION_RATE_SAMPLES, WINDOW_SAMPLES, is_stale,
                                                            sample_shortfalls, window_metrics, window_samples)
 from backend.onprem.runtime.scenarios.decision_actions import DecisionActions, action_catalog
@@ -172,6 +173,7 @@ class DirectDecisionRunner:
                         actionTimeoutSeconds=action_budget)
         deadline = None
         kind = None
+        policy = DEFAULT_DECISION_POLICY  # replaced by the round's decisionPolicy once the snapshot is read
 
         @contextmanager
         def timed(name):
@@ -183,7 +185,8 @@ class DirectDecisionRunner:
                 timings[name].update(endedAt=time.time(), seconds=round(time.monotonic() - opened, 3))
 
         async def event(phase, **fields):
-            return await direct.save(run, decisionEvent=(key, phase, dict(fields, phaseTimings=timings.copy(),
+            return await direct.save(run, decisionEvent=(key, phase, dict(fields, decisionPolicy=policy,
+                                                                         phaseTimings=timings.copy(),
                                                                          timingSettings=settings.copy())))
 
         model_attempts = dict(count=0)
@@ -218,6 +221,7 @@ class DirectDecisionRunner:
             current = await asyncio.to_thread(direct.store.current, run)
             if not current or current["stage"] != "running" or run in direct.stopping:
                 return
+            policy = normalize_policy(current.get("decisionPolicy"))
             phase = "input"
             try:
                 await event("deciding", trigger=trigger)
@@ -292,59 +296,72 @@ class DirectDecisionRunner:
                         for d in current.get("aiDecisions", [])[-5:]
                     ],
                 )
-                from backend.onprem.agents.model.model_client import OpenAIClient
+                if policy == "ai":
+                    from backend.onprem.agents.model.model_client import OpenAIClient
 
-                client = (
-                    getattr(getattr(self.context, "intent_discussion_model", None), "client", None)
-                    or OpenAIClient.from_env()
-                )
-                phase = "discussion"
-                roles = closed(
-                    {
-                        role: closed(
-                            {"assessment": options(["feasible", "infeasible", "unknown"]), "reason": TEXT}
+                    client = (
+                        getattr(getattr(self.context, "intent_discussion_model", None), "client", None)
+                        or OpenAIClient.from_env()
+                    )
+                    phase = "discussion"
+                    roles = closed(
+                        {
+                            role: closed(
+                                {"assessment": options(["feasible", "infeasible", "unknown"]), "reason": TEXT}
+                            )
+                            for role in ROLES
+                        }
+                    )
+                    catalog = self.catalog
+                    schema = decision_schema(
+                        catalog,
+                        demands,
+                        serving_topology(self.context),
+                        self.providers.get("kubernetes_scale", {}),
+                        candidates(self.context),
+                    )
+                    async with asyncio.timeout(model_budget) as deadline:
+                        notes = await ask(
+                            client,
+                            "discussion",
+                            data,
+                            "Assess capacity, QoS and session continuity from these measurements and targets. "
+                            "Per-demand QoS is windowQos (median / aggregate over the last samples, see qosNote); "
+                            "do not treat it as one instantaneous sample. "
+                            "State concrete observations or missing metrics for each perspective.",
+                            roles,
+                            "qos_policy",
                         )
-                        for role in ROLES
-                    }
-                )
-                catalog = self.catalog
-                schema = decision_schema(
-                    catalog,
-                    demands,
-                    serving_topology(self.context),
-                    self.providers.get("kubernetes_scale", {}),
-                    candidates(self.context),
-                )
-                async with asyncio.timeout(model_budget) as deadline:
-                    notes = await ask(
-                        client,
-                        "discussion",
-                        data,
-                        "Assess capacity, QoS and session continuity from these measurements and targets. "
-                        "Per-demand QoS is windowQos (median / aggregate over the last samples, see qosNote); "
-                        "do not treat it as one instantaneous sample. "
-                        "State concrete observations or missing metrics for each perspective.",
-                        roles,
-                        "qos_policy",
-                    )
-                    await event("discussed", discussion=notes, provenance=list(provenance),
-                                accessOptions=access, gnbLoad=data["gnbLoad"])
-                    phase = "decision"
-                    plan = await ask(
-                        client,
-                        "decision",
-                        dict(data, discussion=notes),
-                        "Select one enumerated change for the running demands, or hold if appropriate. "
-                        "When a target is missed and a change can address it, select that change. "
-                        "Maintain requested service and traffic. Stop or remove only an unwanted workload. "
-                        "Consider offered rate, receiver rate, loss, RTT (the windowQos values), past effects and "
-                        "disruption. For RTT misses compare demands[].accessOptions (accessNote): "
-                        "both reattach_ue (gNB) and place_application (application site) change latency; when gnbLoad shows a cell "
-                        "near or above its capacity, RTT and loss there come from sharing it (see accessNote). Act on a sustained miss in windowQos, not on a single outlier. "
-                        "Explain your choice in Traditional Chinese.",
-                        schema,
-                        "capacity_deployment",
-                    )
+                        await event("discussed", discussion=notes, provenance=list(provenance),
+                                    accessOptions=access, gnbLoad=data["gnbLoad"])
+                        phase = "decision"
+                        plan = await ask(
+                            client,
+                            "decision",
+                            dict(data, discussion=notes),
+                            "Select one enumerated change for the running demands, or hold if appropriate. "
+                            "When a target is missed and a change can address it, select that change. "
+                            "Maintain requested service and traffic. Stop or remove only an unwanted workload. "
+                            "Consider offered rate, receiver rate, loss, RTT (the windowQos values), past effects and "
+                            "disruption. For RTT misses compare demands[].accessOptions (accessNote): "
+                            "both reattach_ue (gNB) and place_application (application site) change latency; when gnbLoad shows a cell "
+                            "near or above its capacity, RTT and loss there come from sharing it (see accessNote). Act on a sustained miss in windowQos, not on a single outlier. "
+                            "Explain your choice in Traditional Chinese.",
+                            schema,
+                            "capacity_deployment",
+                        )
+                else:
+                    await event("discussed", accessOptions=access, gnbLoad=data["gnbLoad"])
+                    if policy == "hold":
+                        await event("completed", reason="策略為 hold:照常等樣本並記錄 accessOptions/gnbLoad,不呼叫模型、不動作。",
+                                    choice=dict(kind="hold"), action="hold", outcome="hold", skipReason="policy_hold", provenance=provenance)
+                        return
+                    plan, matched = rule_decision(demands, access, data["gnbLoad"])
+                    LOG.info("scenario_rule_decision round=%s result=%s %s", run, matched, json.dumps(plan, ensure_ascii=False))
+                    if matched != "reattach":
+                        await event("completed", **dict(plan, choice=dict(kind="hold")), action="hold", outcome="hold",
+                                    skipReason="rule_no_match", provenance=provenance)
+                        return
                 kind, parameters = next(iter(plan["choice"].items()))
                 choice = dict(kind=kind, **parameters)
                 plan["choice"] = choice

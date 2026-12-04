@@ -1,0 +1,28 @@
+{
+  "backend": "http://127.0.0.1:8000",
+  "cityId": "city-20ue-4gnb-example",
+  "seed": 20261204,
+  "repeats": 5,
+  "finalWindowS": 120,
+  "wait": {"psiBelow": 5.0, "psiTimeoutS": 1200, "stateTimeoutS": 900, "aiTimeoutS": 1500, "endTimeoutS": 900, "idleS": 60, "pollS": 10},
+  "loads": {
+    "L1": {"ues": [
+      {"ueId": "ue-001", "x": 12000, "y": 5800, "rateBps": 10000000, "quality": "基本"},
+      {"ueId": "ue-002", "x": 12000, "y": 5900, "rateBps": 10000000, "quality": "基本"},
+      {"ueId": "ue-003", "x": 11800, "y": 5700, "rateBps": 10000000, "quality": "基本"}]},
+    "L2": {"ues": [
+      {"ueId": "ue-001", "x": 12000, "y": 5800, "rateBps": 20000000, "quality": "基本"},
+      {"ueId": "ue-002", "x": 12000, "y": 5900, "rateBps": 20000000, "quality": "基本"},
+      {"ueId": "ue-003", "x": 11800, "y": 5700, "rateBps": 20000000, "quality": "基本"}]},
+    "L3": {"ues": [
+      {"ueId": "ue-001", "x": 12000, "y": 5800, "rateBps": 20000000, "quality": "基本"},
+      {"ueId": "ue-002", "x": 12000, "y": 5900, "rateBps": 20000000, "quality": "基本"},
+      {"ueId": "ue-003", "x": 11800, "y": 5700, "rateBps": 20000000, "quality": "基本"},
+      {"ueId": "ue-004", "x": 11900, "y": 5600, "rateBps": 1000000, "quality": "高品質"}]}
+  },
+  "cells": [
+    {"load": "L1", "policies": ["hold", "rule", "ai"], "repeats": 3},
+    {"load": "L2", "policies": ["hold", "rule", "ai"]},
+    {"load": "L3", "policies": ["hold", "rule", "ai"]}
+  ]
+}

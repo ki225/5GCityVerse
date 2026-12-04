@@ -90,6 +90,7 @@ class DirectRounds:
         value = dict(idle_snapshot(), schemaVersion='cityverse.city-scenario-runtime/v1', roundId=run,
                      requestId=body['requestId'], stage=stage, generation=1, sequence=1,
                      observedAt=stamp, directExecution=True, status=stage, queueId=queue,
+                     decisionPolicy=body.get('decisionPolicy') or 'ai',
                      cityScenarioDefinitionDigest=body['cityScenarioDefinitionDigest'],
                      startupReceipt=dict(scenarioRunId=run, configRevision=definition['configRevision'],
                                          scenarioRevision=definition['scenarioRevision'], status=stage, demands=rows))

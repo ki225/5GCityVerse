@@ -138,7 +138,7 @@ def ai_events(db, run, value, ue_of):
         ue = ue_of.get(choice.get('demandId'))
         reason = (d.get('reason') or '').strip()
         base = dict(cycle=d['cycle'], action=action, decisionId=key,
-                    **{k: d[k] for k in ('skipReason', 'insufficientSamples') if k in d})
+                    **{k: d[k] for k in ('skipReason', 'insufficientSamples', 'decisionPolicy') if k in d})
         if phase in ('applied', 'completed', 'measured') and d.get('action') and d.get('applied') is not False:
             target = f'(目標 {ue})' if ue else ''
             add(db, run, 'ai.action', f'AI 第 {number} 輪:{name}{target}' + (f',原因:{_short_reason(reason)}' if reason else ''),
