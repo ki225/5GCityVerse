@@ -66,6 +66,7 @@ free5gc:
           cpu: '2'
           memory: 256Mi
       configuration:
+        metrics: {enable: true}
         configuration: |
           amfName: AMF
           servedGuamiList:
@@ -175,6 +176,8 @@ free5gc:
         limits:
           cpu: '2'
           memory: 256Mi
+      configuration:
+        metrics: {enable: true}
       podAnnotations:
         cityverse.io/site: central
     initcontainers:
@@ -197,6 +200,8 @@ free5gc:
           memory: 256Mi
       readinessProbe:
         enabled: false
+      configuration:
+        metrics: {enable: true}
       podAnnotations:
         cityverse.io/site: central
     initcontainers:
@@ -219,6 +224,8 @@ free5gc:
         limits:
           cpu: '2'
           memory: 256Mi
+      configuration:
+        metrics: {enable: true}
       podAnnotations:
         cityverse.io/site: central
     initcontainers:
@@ -239,6 +246,8 @@ free5gc:
         limits:
           cpu: '2'
           memory: 256Mi
+      configuration:
+        metrics: {enable: true}
       podAnnotations:
         cityverse.io/site: central
     initcontainers:
@@ -259,6 +268,8 @@ free5gc:
         limits:
           cpu: '2'
           memory: 256Mi
+      configuration:
+        metrics: {enable: true}
       podAnnotations:
         cityverse.io/site: central
     initcontainers:

@@ -135,6 +135,25 @@ N3 的 `delayUs` 只描述連線,渲染 ConfigMap 不會套用 netem。
 
 RTT = 2 × (接入公尺 × a + 回程公尺 × b + 層級 ms)。未設定或 `enabled` 為 false 時,啟用流程只清除先前記錄的規則。預設值與驗證在 `backend/onprem/runtime/ue/latency_model.py`。
 
+## 可觀測性
+
+AMF、AUSF、NRF、PCF、UDM、UDR(`values.yaml` 的 `configuration.metrics.enable`)與 SMF、NSSF(各自範本)開啟 free5GC 內建 metrics,在 port 9091 提供 `/metrics`,並帶 `prometheus.io/scrape` annotation。SMF 另外輸出 PFCP 用量回報(URR)的每個 session 流量,見 [SMF 說明](../../backend/onprem/images/smf-image/SESSION_INTENT_NATIVE.md#usage-report-metrics)。
+
+Prometheus 不屬於城市佈建,放在獨立的 `cityverse-observability` 命名空間,destroy 不會移除:
+
+```bash
+kubectl apply -f infrastructure/onprem/observability/prometheus.yaml
+kubectl -n cityverse-observability port-forward svc/prometheus 9090:9090
+```
+
+| 抓取工作 | 內容 | 間隔 |
+|---|---|---|
+| `free5gc-nf` | 有 annotation 的 NF pod(SBI 計數與延遲、SMF 用量回報) | 5 s |
+| `kubelet-cadvisor` | 經 API server 代理的容器 CPU、記憶體、網路(只保留 `free5gc-onprem` 與本命名空間) | 10 s |
+| `node-exporter` | 主機 CPU、記憶體、壓力(PSI)、網卡 | 10 s |
+
+資料存在 emptyDir,保留 12 小時,Prometheus 重啟即清空。
+
 ## 目錄
 
 | 路徑 | 內容 |

@@ -13,6 +13,7 @@ data:
       supportedPlmnList: [{mcc: "208", mnc: "93"}]
       serviceNameList: [nnssf-nsselection, nnssf-nssaiavailability]
       sbi: {scheme: http, registerIPv4: nssf, bindingIPv4: 0.0.0.0, port: 8000}
+      metrics: {enable: true, scheme: http, bindingIPv4: 0.0.0.0, port: 9091, namespace: free5gc}
       nrfUri: http://nrf-nnrf:8000
       supportedNssaiInPlmnList:
         - plmnId: {mcc: "208", mnc: "93"}
@@ -53,6 +54,9 @@ spec:
       labels: {app.kubernetes.io/name: nssf, cityverse.io/runtime: kubeadm, cityverse.io/role: core, cityverse.io/site: {{ .Values.city.core.nssf.site }}, cityverse.io/compute-site-id: {{ .Values.city.core.nssf.site }}}
       annotations:
         checksum/config: {{ $slices | toJson | sha256sum }}
+        prometheus.io/scrape: "true"
+        prometheus.io/path: /metrics
+        prometheus.io/port: "9091"
     spec:
       automountServiceAccountToken: false
       nodeSelector: {{ include "cityverse.selector" (list . .Values.city.core.nssf.site) | nindent 8 }}
