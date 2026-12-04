@@ -25,7 +25,7 @@ its previous delay. An application on the UPF's own site (the default) adds 0 an
 Shared cell capacity (model.cell_capacity_mbps, 0 = off): the gNB n3 uplink HTB is root cafe: -> one parent class
 cafe:2 (rate = ceil = capacity) -> the per-UPF classes (rate floor 1 Mbit, ceil = capacity, so they borrow from the
 parent) -> netem; the UPF n3 downlink has one class per gNB with rate = ceil = capacity (each gNB its own share). The
-netem under a capacity-limited class gets limit = ceil(rate/8/MTU * (queue_ms + delay + jitter)/1000) packets: queue_ms
+netem under a capacity-limited class gets limit = burst + ceil(rate/8/NETEM_PACKET_BYTES * (queue_ms + delay + jitter)/1000) packets (at least NETEM_MIN_LIMIT): queue_ms
 of line-rate bytes waiting plus the packets held in the netem delay line, so overload gives queueing delay up to about
 queue_ms and tail drop beyond it, not an unbounded queue. Without capacity the classes keep rate 10gbit, limit 10000.
 
@@ -62,6 +62,11 @@ UDP = 17
 CELL_PARENT_MINOR = 2   # shared parent class of a capacity-limited gNB n3 uplink (below FIRST_MINOR, never a peer)
 CHILD_FLOOR_BPS = 1_000_000
 MTU_BYTES = 1500
+# Real UDP traffic is mostly smaller than the MTU and arrives in bursts, so a limit sized in MTU packets filled up (tail
+# drop) at about 0.7 utilisation. The limit counts packets of this size plus a burst allowance, with a floor.
+NETEM_PACKET_BYTES = 700
+NETEM_BURST_PACKETS = 32
+NETEM_MIN_LIMIT = 100
 
 
 @dataclass(frozen=True)
@@ -297,8 +302,9 @@ def netem_limit(capacity, netem):
     """Packet limit of a capacity-limited class: queue_ms of line-rate packets plus those in the delay line."""
     if capacity is None:
         return NETEM_LIMIT
-    per_ms = capacity.rate_bps / 8 / MTU_BYTES / 1000
-    return max(10, math.ceil(per_ms * (capacity.queue_ms + (netem.delay_us + netem.jitter_us) / 1000)))
+    per_ms = capacity.rate_bps / 8 / NETEM_PACKET_BYTES / 1000
+    return max(NETEM_MIN_LIMIT, NETEM_BURST_PACKETS
+               + math.ceil(per_ms * (capacity.queue_ms + (netem.delay_us + netem.jitter_us) / 1000)))
 
 
 def _netem_args(netem, limit=NETEM_LIMIT):

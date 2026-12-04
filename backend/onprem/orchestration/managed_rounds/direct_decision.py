@@ -327,7 +327,8 @@ class DirectDecisionRunner:
                         roles,
                         "qos_policy",
                     )
-                    await event("discussed", discussion=notes, provenance=list(provenance))
+                    await event("discussed", discussion=notes, provenance=list(provenance),
+                                accessOptions=access, gnbLoad=data["gnbLoad"])
                     phase = "decision"
                     plan = await ask(
                         client,

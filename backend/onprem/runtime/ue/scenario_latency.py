@@ -1,6 +1,8 @@
 """Recompute each shared interface from the run's persisted participating UEs."""
 import asyncio
 import ipaddress
+import logging
+import time
 from types import SimpleNamespace
 
 from backend.onprem.runtime.traffic.scenario_job import ACTION_TIMEOUTS, retry_timeouts
@@ -15,6 +17,7 @@ from backend.onprem.runtime.ue.latency_reconcile import build_topology
 # together; at full width it held 5 of the 6 shared kubectl slots for about a minute and the UEs' sampling reads queued
 # behind it (and the burst of execs slowed the host so they timed out).
 TC_LANE_WIDTH = 2
+LOG = logging.getLogger(__name__)
 _lane = None
 
 
@@ -90,7 +93,10 @@ class ScenarioLatency:
     async def reconcile(self, targets):
         async def interface(target):
             pod, dev = target['pod'], target['dev']
+            asked = time.monotonic()
             async with self.context.resource_locks.hold(f'iface:{pod}:{dev}'):
+                if time.monotonic() - asked >= 2:
+                    LOG.info('tc interface lock waited %.1fs [round=%s pod=%s dev=%s]', time.monotonic() - asked, self.run, pod, dev)
                 value = await asyncio.to_thread(self.store.current, self.run)
                 rows = [r for r in value['startupReceipt']['demands'] if r.get('latencyTargets') and
                         not r.get('latencyReleased')]
@@ -106,7 +112,10 @@ class ScenarioLatency:
                 part = replace(plan, interfaces=tuple(i for i in plan.interfaces if i.dev == dev))
                 argv = ('exec', pod, '-c', part.container, '--', 'sh', '-c')
                 async def read():
+                    waited = time.monotonic()
                     async with tc_lane():
+                        if time.monotonic() - waited >= 2:
+                            LOG.info('tc lane waited %.1fs [round=%s pod=%s dev=%s]', time.monotonic() - waited, self.run, pod, dev)
                         return await retry_timeouts(
                             lambda limit: cache.client.run(*argv, rules.read_script(part), timeout=limit),
                             ACTION_TIMEOUTS, 'tc-read', f'round={self.run} pod={pod} dev={dev}')

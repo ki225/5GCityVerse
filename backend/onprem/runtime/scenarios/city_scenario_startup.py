@@ -97,6 +97,7 @@ class CityScenarioExecution:
                 if label == 'traffic-started':
                     await save(trafficLaunchPending=True)
                 attempts = 1 if label in ('traffic-active', 'reattach') else 3
+                began = time.monotonic()
                 for attempt in range(attempts):
                     if run in self.stopping:
                         raise RuntimeError('Round is ending')
@@ -106,10 +107,13 @@ class CityScenarioExecution:
                     except Exception as exc:
                         if attempt + 1 == attempts:
                             raise
+                        LOG.warning('startup step %s attempt %d/%d failed after %.1fs: %s [%s]', label, attempt + 1, attempts,
+                                    time.monotonic() - began, str(exc) or type(exc).__name__, context_text(run, row))
                         await save(step=label, state='retrying', reason=f'{label}: {str(exc) or type(exc).__name__}')
                         await asyncio.sleep(2)
                 await save(step=label, state=label, reason=None, completedSteps=list(dict.fromkeys([*completed, label])),
                            **(result or {}))
+                LOG.info('startup step %s done in %.1fs [%s]', label, time.monotonic() - began, context_text(run, row))
 
             try:
                 async with self.context.resource_locks.hold('ue:' + demand.ue_id, timeout=None):

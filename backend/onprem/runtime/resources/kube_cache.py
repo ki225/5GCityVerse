@@ -204,10 +204,9 @@ class KubeCache:
                         self.errors.pop(kind, None)
                         delay = 0.25
             except ResourceExpired:
-                self.synced.discard(kind)
+                # Keep the last known objects until the relist below replaces them in one step; clearing them here
+                # made every Pod look missing for the length of a kubectl list (system state flashed NO_CITY).
                 rv = None
-                self._objects = {key: obj for key, obj in self._objects.items() if key[0] != kind}
-                self._notify()
             except (OSError, RuntimeError, ValueError, KeyError) as error:
                 self.errors[kind] = str(error)
                 LOG.warning('Kubernetes %s watch reconnecting: %s', kind, error)

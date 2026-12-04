@@ -11,12 +11,12 @@ from uuid import uuid4
 
 import msgspec
 
-from backend.onprem.core.operation_step import operation_step
+from backend.onprem.core.operation_step import logged_step, operation_step
 from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.runtime.resources.kube_cache import KubectlError, KubectlTimeout
 from backend.onprem.runtime.scenarios.demand_resources import DemandResources, labels
-from backend.onprem.runtime.traffic.scenario_job import ScenarioJob, retry_timeouts
+from backend.onprem.runtime.traffic.scenario_job import ScenarioJob, context_text, retry_timeouts
 from backend.onprem.runtime.ue.direct_gnb import candidates, deploy, serving_topology
 from backend.onprem.runtime.ue.scenario_latency import ScenarioLatency
 
@@ -87,7 +87,7 @@ class DecisionActions:
         self.config = config
         self.cache = context.kube_cache
 
-    async def scale(self, action):
+    async def scale(self, action, run=None):
         spec = self.config["kubernetes_scale"]
         name, count = action["deployment"], action["replicas"]
         if name not in spec["deployments"] or not spec.get("min_replicas", 1) <= count <= spec.get(
@@ -99,7 +99,7 @@ class DecisionActions:
                 lambda limit: self.cache.client.run("scale", "deployment", name, "--replicas=" + str(count), timeout=limit),
                 SCALE_TIMEOUTS,
                 "scale",
-                f"deployment={name} replicas={count}",
+                context_text(run, deployment=name, replicas=count),
             )
 
             def converged(cache):
@@ -125,7 +125,7 @@ class DecisionActions:
         if kind == "deploy_gnb":
             return await deploy(self.context, run, action["facility"])
         if kind == "scale_nf":
-            return await self.scale(action)
+            return await self.scale(action, run)
         direct = self.context.round_coordinator.direct
         definition = msgspec.convert(body["cityScenarioDefinition"], type=ScenarioDefinition)
         demands = {d.demand_id: d for d in definition.demands}
@@ -257,25 +257,44 @@ class DecisionActions:
                     for r in rows.values()
                     if r.get("resumeTraffic") or (r.get("trafficStarted") and not r.get("trafficStopped"))
                 ]
+                moved_at = time.monotonic()
+                release = None
                 try:
                     latency = ScenarioLatency(self.context, direct.store, run)
-                    for r in active:
+
+                    async def stop_active(r):
                         await save(r, resumeTraffic=True)
-                        await stop(r)
-                    for r in rows.values():
-                        await save(r, latencyReleased=True)
-                    for r in rows.values():
-                        with operation_step("latency-release"):
-                            await latency.reconcile(r.get("latencyTargets", []))
+                        with logged_step("traffic-stop", context_text(run, r)):
+                            await stop(r)
+
+                    async def release_latency():
+                        # The old tc shaping (gNB/UPF classes for the UE's old address) is released beside the traffic
+                        # stop and the deregistration instead of before them; the new shaping is applied only after both
+                        # (start() -> apply_latency), so nothing is shaped from stale state. Samples taken inside the
+                        # action window never count as before/after evidence, so the brief unshaped stretch is not judged.
+                        for r in rows.values():
+                            await save(r, latencyReleased=True)
+                        for r in rows.values():
+                            with logged_step("latency-release", context_text(run, r)):
+                                await latency.reconcile(r.get("latencyTargets", []))
+
+                    release = asyncio.create_task(release_latency())
+                    await asyncio.gather(*(stop_active(r) for r in active))
+                    LOG.info("reattach %s: traffic stopped %.1fs after the action began [%s]", ue,
+                             time.monotonic() - moved_at, context_text(run, row))
                     try:
-                        with operation_step("reattach"):
+                        with logged_step("reattach", context_text(run, row)):
                             replacement = await ops.reattach()
                     except (Exception, asyncio.CancelledError):
+                        await asyncio.gather(release, return_exceptions=True)
                         resident = ops.resident_readback()
                         for r in rows.values():
                             await save(r, **resident, pduEstablished=bool(r.get("pduEstablished")
                                        and r.get("podUid") == resident["podUid"] and resident["registered"]))
                         raise
+                    await release
+                    LOG.info("reattach %s: traffic stopped, tc released and re-registered %.1fs after the action began [%s]",
+                             ue, time.monotonic() - moved_at, context_text(run, row))
                     nonce = "pdu-" + uuid4().hex
                     for r in rows.values():
                         await save(r, **replacement, pduEstablished=False, expectedGnbId=destination,
@@ -283,15 +302,20 @@ class DecisionActions:
                     for r in rows.values():
                         member = resources(r)
                         member.target = ops.target
-                        with operation_step("placement"):
+                        with logged_step("placement", context_text(run, r)):
                             await save(r, **await member.placement())
-                        with operation_step("pdu-selection"):
+                        with logged_step("pdu-selection", context_text(run, r)):
                             await save(r, **await member.select_upf())
-                        with operation_step("session-active"):
+                        with logged_step("session-active", context_text(run, r)):
                             await save(r, **await member.session())
                         if r in active:
                             await start(r)
-                except Exception as error:
+                except BaseException as error:
+                    if release is not None and not release.done():
+                        release.cancel()
+                        await asyncio.gather(release, return_exceptions=True)
+                    if not isinstance(error, Exception):
+                        raise
                     # The UE's traffic was stopped for the move; if its PDU session is still up (the failure came
                     # before the replacement Pod or in a latency step), put the traffic back instead of leaving the
                     # UE silent. A failure inside the new registration cannot be resumed here and is only recorded.
