@@ -1,0 +1,18 @@
+from backend.onprem.agents.roles.base import MAX_PROPOSALS, Role, proposal_schema
+
+_PROPOSE = (f"Read the service agent's brief. Propose at most {MAX_PROPOSALS} of your own candidates (by id, best first) "
+            "that address its issues, or none when none helps.")
+_REVISE = (_PROPOSE + " The service agent objected to all of your previous proposals (objections). Propose different "
+           "candidates that avoid those objections, or none.")
+
+RAN = Role(
+    name="ran",
+    goal=("You are the RAN agent. You own the radio side: which gNB serves each UE and whether a new gNB is deployed. "
+          "Your goal is to relieve saturated cells (cell load, access options) with as few UE moves as possible. You may "
+          "only propose your own candidates."),
+    tools=("get_round_overview", "get_ue_qos", "get_cell_load", "get_access_options", "get_host_pressure",
+           "get_recent_decisions", "list_my_candidates", "explain_candidate", "get_notes"),
+    proposal_kinds=("reattach_ue", "deploy_gnb"),
+    phases=dict(propose=_PROPOSE, revise=_REVISE),
+    schemas=dict(propose=proposal_schema, revise=proposal_schema),
+)

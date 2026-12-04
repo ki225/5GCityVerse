@@ -1,0 +1,245 @@
+"""Multi-agent negotiation of one decision round (decisionPolicy "negotiate").
+
+Three model agents with different goals, tools and levers read the same RoundView through read tools (agents/tools/round_tools.py):
+- service: owns the UEs' requirements. It writes the round's brief (which UEs miss which targets, how badly) and reviews
+  every proposal; it cannot propose a change itself.
+- ran: proposes from the radio candidates (reattach_ue, deploy_gnb).
+- core: proposes from the core candidates (update_qos, place_application, reestablish_sessions, start_service_flows and,
+  later, the UPF actions).
+
+Protocol (brief-propose-review-revise-arbitrate/v1), bounded: brief -> proposals (ran and core at once, up to
+MAX_PROPOSALS each) -> review -> one revision by an agent whose proposals were all objected to -> review of the revised
+proposals -> deterministic arbitration. Agents only name candidate ids built by action_candidates and cannot execute
+anything; the arbiter, not a model, picks the one change: the accepted proposal that addresses the most severe issue in the
+brief, then the least disruptive kind, then the proposing agent's own ranking, then agent order and id. A proposal the
+reviewer leaves out counts as objected to. No accepted proposal means hold.
+
+negotiate() fills the round record (the verbatim transcript) as it goes, so a timeout or a failure still leaves what was done.
+"""
+import asyncio
+import json
+import logging
+import time
+
+from backend.onprem.agents.roles import DOMAIN_OF, PROPOSERS, ROLES
+from backend.onprem.agents.roles.base import MAX_PROPOSALS
+from backend.onprem.agents.tools import round_tools
+from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_ID
+
+LOG = logging.getLogger("uvicorn.error.scenario_ai")
+
+PROTOCOL = "brief-propose-review-revise-arbitrate/v1"
+SEVERITY = {"critical": 3, "major": 2, "minor": 1}
+# Lower is less disruptive: no traffic pause first, then one demand's pause, then a UE re-attach, then new workloads.
+DISRUPTION = {"update_qos": 0, "start_service_flows": 0, "place_application": 1, "reestablish_sessions": 1,
+              "steer_session": 2, "reattach_ue": 2, "deploy_gnb": 3, "deploy_upf": 3, "drain_upf": 3}
+
+
+class NegotiationFailed(Exception):
+    """The negotiation cannot go on (the brief failed); the round holds."""
+
+    def __init__(self, phase, code):
+        super().__init__(f"negotiation failed at {phase}: {code}")
+        self.phase, self.code = phase, code
+
+
+def domain_candidates(pool, domain):
+    return [c for c in pool if DOMAIN_OF.get(c["kind"]) == domain]
+
+
+def clean_proposals(answer, allowed, exclude=()):
+    """The answer's proposals restricted to `allowed` ids, without duplicates, `exclude`d ids or hold, at most MAX_PROPOSALS."""
+    seen, result = set(exclude), []
+    for p in (answer or {}).get("proposals") or []:
+        cid = p.get("candidateId")
+        if cid in allowed and cid not in seen and cid != HOLD_ID:
+            seen.add(cid)
+            result.append(dict(p))
+    return result[:MAX_PROPOSALS]
+
+
+def arbitrate(brief, proposals, reviews, by_id):
+    """(candidateId, reason, ranking): the deterministic choice among the accepted proposals; H when none is accepted.
+
+    proposals = {agent: [proposal]} in the agent's own order; reviews = {candidateId: review}. A proposal without an
+    accept review does not compete. ranking lists the accepted ones, the chosen first, with their sort keys."""
+    severity = {}
+    for issue in (brief or {}).get("issues") or []:
+        ue = issue.get("ueId")
+        severity[ue] = max(severity.get(ue, 0), SEVERITY.get(issue.get("severity"), 0))
+    ranked, count = [], 0
+    for agent in PROPOSERS:
+        for rank, p in enumerate(proposals.get(agent) or []):
+            count += 1
+            cid = p["candidateId"]
+            if (reviews.get(cid) or {}).get("verdict") != "accept" or cid not in by_id:
+                continue
+            c = by_id[cid]
+            relief = severity.get(c.get("ueId"), 0) if c.get("ueId") else max(severity.values(), default=0)
+            ranked.append(dict(candidateId=cid, agent=agent, kind=c["kind"], ueId=c.get("ueId"), severity=relief,
+                               disruption=DISRUPTION.get(c["kind"], 9), rank=rank))
+    if not ranked:
+        why = "沒有任何提案" if not count else "沒有被服務代理接受的提案"
+        return HOLD_ID, f"仲裁:{why},維持現狀。", []
+    ranked.sort(key=lambda r: (-r["severity"], r["disruption"], r["rank"], PROPOSERS.index(r["agent"]), r["candidateId"]))
+    best = ranked[0]
+    reason = (f"仲裁:採用 {best['agent']} 代理的提案 {best['candidateId']}({best['kind']},對象 {best['ueId'] or '全域'});"
+              f"它處理的問題嚴重度為 {best['severity']}(排序:嚴重度高者先,其次干擾小,其次代理自己的排序)"
+              + (f",共 {len(ranked)} 個被接受的提案。" if len(ranked) > 1 else "。"))
+    return best["candidateId"], reason, ranked
+
+
+def new_record(view):
+    own = {agent: [c["id"] for c in domain_candidates(view.candidates, agent)] for agent in PROPOSERS}
+    return dict(protocol=PROTOCOL, startedAt=time.time(), candidatesByAgent=own, messages=[], proposals={a: [] for a in PROPOSERS},
+                reviews={}, revisions={}, abstained={}, arbitration=None, totals=None)
+
+
+def finalize(record):
+    """Fill totals from the messages; safe to call again and on a partial record."""
+    messages = record["messages"]
+    record["totals"] = dict(
+        # Every attempt counts, failed and retried ones too (a message's usage / requests are the sum over its attempts).
+        modelCalls=sum(m.get("requests") or 0 for m in messages),
+        attemptsWithoutUsage=sum(1 for m in messages for a in m.get("attempts") or [] if a.get("usage") is None),
+        toolCalls=sum(len(m.get("toolCalls") or []) for m in messages),
+        inputTokens=sum((m.get("usage") or {}).get("input_tokens", 0) for m in messages),
+        outputTokens=sum((m.get("usage") or {}).get("output_tokens", 0) for m in messages),
+        seconds=round(time.time() - record["startedAt"], 3))
+    return record
+
+
+def _code(error):
+    return str(getattr(error, "code", None) or type(error).__name__)[:80]
+
+
+def _attempt_usage(usage):
+    return None if usage is None else dict(input_tokens=(usage or {}).get("input_tokens", 0),
+                                           output_tokens=(usage or {}).get("output_tokens", 0))
+
+
+def _settle(message, attempts):
+    """Put `attempts` on the message and make its usage / requests the sum over all of them (a null usage adds nothing)."""
+    message["attempts"] = attempts
+    message["requests"] = sum(a.get("requests") or 0 for a in attempts)
+    message["usage"] = dict(input_tokens=sum((a.get("usage") or {}).get("input_tokens", 0) for a in attempts),
+                            output_tokens=sum((a.get("usage") or {}).get("output_tokens", 0) for a in attempts))
+
+
+async def negotiate(view, ask, record):
+    """The chosen plan dict(reason, candidateId); `record` (new_record) is filled with the transcript as it happens.
+
+    ask(agent, phase, prompt, instructions, name, schema, tools, call_tool) -> (answer, meta) is one model call with tool use
+    (OpenAIClient.structured_with_tools); meta carries model / response_id / reported_model, toolCalls, usage, requests."""
+    by_id = {c["id"]: c for c in view.candidates}
+    ue_ids = view.ue_ids()
+    own = {agent: domain_candidates(view.candidates, agent) for agent in PROPOSERS}
+    header = dict(roundId=view.round_id, ues=ue_ids)
+
+    async def call(agent, phase, body, schema, ctx=None):
+        """(answer or None, message); the message is appended to the transcript before the call so a cut-off keeps it."""
+        role = ROLES[agent]
+        names = [n for n in role.tools if not (phase == "brief" and n == "list_proposed")]
+        message = dict(agent=agent, phase=phase, startedAt=time.time(), seconds=0, toolCalls=[], answer=None, model=None,
+                       responseId=None, usage=dict(input_tokens=0, output_tokens=0), requests=0, error=None, attempts=[])
+        record["messages"].append(message)
+        opened = time.monotonic()
+        prompt = json.dumps(dict(header, tools=names, **body), ensure_ascii=False, default=str)
+        answer = None
+        try:
+            answer, meta = await ask(agent, phase, prompt, role.instructions(phase),
+                                     f"negotiation_{agent}_{phase}", schema, round_tools.tool_specs(role, names),
+                                     lambda name, args: round_tools.call_tool(view, role, name, args, ctx))
+            message.update(answer=answer, model=meta.get("model") or meta.get("reported_model"),
+                           responseId=meta.get("response_id"), toolCalls=list(meta.get("toolCalls") or []))
+            # ask() lists each try in meta["attempts"]; one that does not is taken as a single successful try.
+            _settle(message, list(meta.get("attempts") or [dict(
+                attempt=1, error=None, usage=_attempt_usage(meta.get("usage")), requests=meta.get("requests") or 0,
+                seconds=round(time.monotonic() - opened, 3))]))
+        except asyncio.CancelledError as error:
+            message["error"] = "cancelled"
+            _settle(message, list(getattr(error, "attempts", None) or []))
+            raise
+        except Exception as error:
+            message["error"] = _code(error)
+            # The tries ask() made before giving up; else one failed try with whatever usage the error carried.
+            _settle(message, list(getattr(error, "attempts", None) or [dict(
+                attempt=1, error=_code(error), usage=_attempt_usage(getattr(error, "usage", None)),
+                requests=getattr(error, "requests", None) or 0, seconds=round(time.monotonic() - opened, 3))]))
+            answer = None
+        finally:
+            message["seconds"] = round(time.monotonic() - opened, 3)
+            LOG.info("scenario_negotiation round=%s agent=%s phase=%s tools=%s tokens=%s seconds=%s result=%s", view.round_id,
+                     agent, phase, len(message["toolCalls"]),
+                     message["usage"].get("input_tokens", 0) + message["usage"].get("output_tokens", 0), message["seconds"],
+                     message["error"] or "ok")
+        return answer, message
+
+    answer, message = await call("service", "brief", {}, ROLES["service"].output_schema("brief", ue_ids=ue_ids))
+    if answer is None:
+        raise NegotiationFailed("brief", message["error"] or "no_answer")
+    brief = answer
+
+    async def propose(agent, phase, extra=None):
+        ids = [c["id"] for c in own[agent]]
+        if not ids:
+            record["abstained"][agent] = "no candidates"
+            return None
+        answer, message = await call(agent, phase, dict(brief=brief, **(extra or {})),
+                                     ROLES[agent].output_schema(phase, ids=ids))
+        if answer is None:
+            record["abstained"][agent] = message["error"] or "no_answer"
+        return answer
+
+    answers = await asyncio.gather(*(propose(agent, "propose") for agent in PROPOSERS))
+    proposals = {agent: clean_proposals(a, {c["id"] for c in own[agent]}) for agent, a in zip(PROPOSERS, answers)}
+    record["proposals"] = {agent: list(proposals[agent]) for agent in PROPOSERS}
+
+    async def review(current, phase):
+        """({candidateId: review}, ok). A proposal the reviewer left out is objected to; a failed review accepts nothing."""
+        proposed = [p["candidateId"] for agent in PROPOSERS for p in current.get(agent, [])]
+        if not proposed:
+            return {}, True
+        listing = [dict(agent=a, candidateId=p["candidateId"], rationale=p.get("rationale"))
+                   for a in PROPOSERS for p in current.get(a, [])]
+        answer, message = await call("service", phase, dict(brief=brief, proposals=listing),
+                                     ROLES["service"].output_schema(phase, ids=proposed, ue_ids=ue_ids,
+                                                                    proposers=len(PROPOSERS)),
+                                     ctx=dict(proposals=current))
+        verdicts = {}
+        for r in (answer or {}).get("reviews") or []:
+            if r.get("candidateId") in proposed and r["candidateId"] not in verdicts:
+                verdicts[r["candidateId"]] = {k: v for k, v in r.items() if k != "candidateId"}
+        for cid in proposed:
+            verdicts.setdefault(cid, dict(verdict="object", affectedUe="none", metric="none", reviewed=False,
+                                          reason="審查沒有涵蓋此提案,視為反對。" if answer is not None
+                                          else f"審查失敗({message['error']}),不接受任何提案。"))
+        return verdicts, answer is not None
+
+    reviews, ok = await review(proposals, "review")
+    record["reviews"] = dict(reviews)
+    rejected = [a for a in PROPOSERS if ok and proposals[a] and all(reviews[p["candidateId"]]["verdict"] == "object"
+                                                                    for p in proposals[a])]
+    effective = {a: list(proposals[a]) for a in PROPOSERS}
+    if rejected:
+        objections = {a: [dict(candidateId=p["candidateId"], **reviews[p["candidateId"]]) for p in proposals[a]]
+                      for a in rejected}
+        revised_answers = await asyncio.gather(*(
+            propose(a, "revise", dict(previousProposals=proposals[a], objections=objections[a])) for a in rejected))
+        fresh = {}
+        for agent, answer in zip(rejected, revised_answers):
+            tried = {p["candidateId"] for p in proposals[agent]}
+            fresh[agent] = clean_proposals(answer, {c["id"] for c in own[agent]}, exclude=tried)
+            record["revisions"][agent] = dict(objections=objections[agent], proposals=fresh[agent])
+            effective[agent] += fresh[agent]
+        if any(fresh.values()):
+            second, _ = await review(fresh, "review_revision")
+            reviews.update(second)
+            record["reviews"] = dict(reviews)
+    cid, reason, ranking = arbitrate(brief, effective, reviews, by_id)
+    record["arbitration"] = dict(candidateId=cid, reason=reason, ranking=ranking)
+    finalize(record)
+    accepted = sum(1 for r in reviews.values() if r["verdict"] == "accept")
+    LOG.info("scenario_negotiation_arbitration round=%s chosen=%s accepted=%s objected=%s", view.round_id, cid, accepted,
+             len(reviews) - accepted)
+    return dict(reason=reason, candidateId=cid)

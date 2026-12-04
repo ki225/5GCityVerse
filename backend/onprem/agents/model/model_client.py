@@ -131,6 +131,7 @@ class OpenAIClient:
         self.max_retries = max_retries
         self.retry_backoff_seconds = retry_backoff_seconds
         self.reasoning_effort = reasoning_effort
+        self._transport = None  # an httpx transport for tests; None means the network
 
     @classmethod
     def from_env(cls):
@@ -192,6 +193,99 @@ class OpenAIClient:
                     if len(raw) > 2 * 1024 * 1024:
                         raise OpenAIError('Responses API exceeded size limit')
         return self._structured_result(raw, schema, digest)
+
+    async def structured_with_tools(self, prompt, instructions, *, name, schema, tools, call_tool,
+                                    max_tool_rounds=4, max_tool_calls=8):
+        """The tool loop below (_structured_with_tools: (answer, meta)); a failure carries what the call had used by then:
+        `usage` (None while no response had arrived, e.g. a transport error) and `requests`."""
+        state = {}
+        try:
+            return await self._structured_with_tools(prompt, instructions, name=name, schema=schema, tools=tools,
+                                                     call_tool=call_tool, max_tool_rounds=max_tool_rounds,
+                                                     max_tool_calls=max_tool_calls, state=state)
+        except Exception as failure:
+            failure.requests = state.get('requests', 0)
+            failure.usage = dict(state['usage']) if state.get('requests') else None
+            raise
+
+    async def _structured_with_tools(self, prompt, instructions, *, name, schema, tools, call_tool,
+                                     max_tool_rounds, max_tool_calls, state):
+        """Responses API function calling, then a strict json_schema final answer: (answer, meta).
+
+        tools: [{"type":"function","name":..,"description":..,"parameters":{..},"strict":True}]. call_tool(name, args) -> dict
+        runs synchronously and cheaply (a pure read). meta is the usual structured() metadata plus toolCalls=[{name,
+        arguments, ms, resultBytes, error}], usage={input_tokens, output_tokens} summed over the requests, and requests=n.
+        After max_tool_rounds tool rounds or max_tool_calls calls the next request carries tool_choice "none". With
+        store=false every request carries the whole history: the prompt, all earlier output items (reasoning included)
+        and the function_call_output items."""
+        import httpx
+        from backend.onprem.domain.intents.proposal_schema import strict_schema
+        from backend.onprem.domain.intents.contracts import compact_json_digest as schema_hash
+        strict_schema(schema);digest=schema_hash(schema)
+        if not isinstance(prompt,str) or not prompt.strip() or not re.fullmatch('[A-Za-z0-9_-]{1,64}',name):
+            raise OpenAIError('Invalid structured request')
+        calls,usage,history,requests,rounds=[],dict(input_tokens=0,output_tokens=0),[],0,0
+        state['usage']=usage
+        headers={'Authorization':'Bearer '+self._api_key,'Content-Type':'application/json'}
+        async with httpx.AsyncClient(timeout=self.timeout,transport=self._transport) as client:
+            while True:
+                forced=rounds>=max_tool_rounds or len(calls)>=max_tool_calls
+                payload={'model':self.model,'store':False,'input':[dict(role='user',content=prompt)]+history if history else prompt,
+                    'instructions':instructions,'max_output_tokens':self.max_output_tokens,
+                    'reasoning':{'effort':self.reasoning_effort},'include':['reasoning.encrypted_content'],
+                    'text':{'format':{'type':'json_schema','name':name,'strict':True,'schema':schema}}}
+                if tools:
+                    payload.update(tools=tools,tool_choice='none' if forced else 'auto',parallel_tool_calls=True)
+                response=await client.post(self.API_URL,headers=headers,
+                    content=json.dumps(payload,allow_nan=False).encode())
+                if not response.is_success:
+                    try:
+                        failure=response.json().get('error',{})
+                        detail=str(failure.get('code') or failure.get('type') or '')[:90]
+                        if response.status_code==400:detail+=' '+str(failure.get('message') or '')[:220]
+                    except (TypeError,ValueError,AttributeError):detail=''
+                    failure=OpenAIError(f'Responses API HTTP {response.status_code} {detail}'.rstrip())
+                    failure.http_status=response.status_code
+                    raise failure
+                raw=response.content
+                if len(raw)>2*1024*1024:raise OpenAIError('Responses API exceeded size limit')
+                requests+=1
+                state['requests']=requests
+                try:
+                    body=json.loads(raw)
+                    items=[i for i in body.get('output',[]) if isinstance(i,dict)]
+                    reported=body.get('usage') if isinstance(body.get('usage'),dict) else {}
+                    for key in usage:
+                        if type(reported.get(key)) is int:usage[key]+=reported[key]
+                except (ValueError,AttributeError):
+                    items=[]
+                pending=[i for i in items if i.get('type')=='function_call']
+                if not pending:
+                    answer,meta=self._structured_result(raw,schema,digest)
+                    return answer,dict(meta,toolCalls=calls,usage=usage,requests=requests)
+                if forced:  # the model ignored tool_choice none: no final answer to validate
+                    raise StructuredOutputError('schema',response_id=body.get('id') if isinstance(body.get('id'),str) else None,
+                        schema_sha256=digest)
+                rounds+=1
+                history+=items
+                for item in pending:
+                    tool,error,result,arguments,ms=item.get('name'),None,None,{},0
+                    try:
+                        arguments=json.loads(item.get('arguments') or '{}')
+                        if not isinstance(arguments,dict):raise ValueError
+                    except ValueError:
+                        arguments,result,error={},dict(error='arguments are not a JSON object'),'invalid_arguments'
+                    if result is None and len(calls)>=max_tool_calls:
+                        result,error=dict(error='tool call limit reached; give the final answer'),'call_limit'
+                    if result is None:
+                        started=time.monotonic()
+                        try:result=call_tool(tool,arguments)
+                        except Exception as failure:result=dict(error=f'tool failed: {type(failure).__name__}')
+                        ms=round((time.monotonic()-started)*1000,1)
+                        error=result.get('error') if isinstance(result,dict) else None
+                    text=json.dumps(result,ensure_ascii=False,default=str)
+                    calls.append(dict(name=tool,arguments=arguments,ms=ms,resultBytes=len(text.encode()),error=error))
+                    history.append(dict(type='function_call_output',call_id=item.get('call_id'),output=text))
 
     def _structured_request(self, prompt, system_instruction, name, schema):
         from backend.onprem.domain.intents.proposal_schema import strict_schema

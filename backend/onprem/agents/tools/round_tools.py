@@ -1,0 +1,250 @@
+"""Read tools of the negotiation agents over one immutable round snapshot (RoundView).
+
+Every tool only reads the snapshot built once at the start of the decision: no kubectl, Prometheus or database access, so a
+call takes milliseconds, the same snapshot and the same calls give the same results, and every agent sees one point in time.
+The tools cannot change anything; proposals, reviews and the brief are the agents' structured final answers.
+Which tools a role may call is Role.tools (agents/roles); this module has no permission table. A refused or malformed call
+returns {"error": ...} to the model instead of raising.
+"""
+import json
+from dataclasses import dataclass, field
+
+from backend.onprem.domain.intents.contracts import closed
+
+MAX_RESULT_BYTES = 8 * 1024
+MAX_VIEW_BYTES = 64 * 1024
+NOTE_KEYS = dict(qos="qosNote", access="accessNote", core="coreNote", candidates="candidateNote")
+
+
+@dataclass(frozen=True)
+class RoundView:
+    round_id: str
+    demands: dict = field(default_factory=dict)
+    gnb_load: dict = field(default_factory=dict)
+    core: dict = field(default_factory=dict)
+    workloads: list = field(default_factory=list)
+    history: list = field(default_factory=list)
+    candidates: list = field(default_factory=list)
+    excluded: list = field(default_factory=list)
+    notes: dict = field(default_factory=dict)
+
+    def ue_ids(self):
+        return sorted({d.get("ueId") for d in self.demands.values() if d.get("ueId")})
+
+    def compact(self):
+        """The part of the snapshot worth keeping in the round record (replay, blog figures); a summary when over 64 KB."""
+        value = dict(
+            roundId=self.round_id,
+            demands={k: dict(ueId=d.get("ueId"), windowQos=d.get("windowQos"), roundVerdict=d.get("roundVerdict"),
+                             upfUsage=d.get("upfUsage"), actualGnbId=d.get("actualGnbId"), upfId=d.get("upfId"))
+                     for k, d in self.demands.items()},
+            gnbLoad=self.gnb_load, core=self.core, candidates=_candidate_view(self.candidates), excluded=self.excluded)
+        size = len(json.dumps(value, ensure_ascii=False, default=str))
+        if size <= MAX_VIEW_BYTES:
+            return value
+        return dict(roundId=self.round_id, truncated=True, bytes=size, demandIds=sorted(self.demands),
+                    candidateIds=[c["id"] for c in self.candidates], excludedCount=len(self.excluded))
+
+
+def _candidate_view(candidates):
+    return [{k: c[k] for k in ("id", "kind", "params", "ueId", "expected", "cost") if k in c} for c in candidates]
+
+
+def _error(message):
+    return dict(error=message)
+
+
+def _demands_of(view, ue_id):
+    if ue_id == "all":
+        return dict(view.demands)
+    rows = {k: d for k, d in view.demands.items() if d.get("ueId") == ue_id}
+    return rows or None
+
+
+def _unknown_ue(view, ue_id):
+    return _error(f"unknown ueId {ue_id!r}; known: {', '.join(view.ue_ids())}")
+
+
+# tools -------------------------------------------------------------------------------------------------------------
+def get_round_overview(view, args, ctx):
+    ues = {}
+    for demand_id, d in sorted(view.demands.items()):
+        row = ues.setdefault(d.get("ueId"), dict(demandCount=0, states=[], failedMetrics=[], gnbId=d.get("actualGnbId"),
+                                                 upfId=d.get("upfId")))
+        verdict = d.get("roundVerdict") or {}
+        row["demandCount"] += 1
+        row["states"].append(verdict.get("state"))
+        row["failedMetrics"] += [m for m in verdict.get("failedMetrics") or [] if m not in row["failedMetrics"]]
+    overloaded = sorted(g for g, load in view.gnb_load.items() if (load.get("utilization") or 0) > 1.0)
+    return dict(roundId=view.round_id, ues=ues, overloadedCells=overloaded, coreAvailable=bool(view.core.get("available")))
+
+
+def get_ue_qos(view, args, ctx):
+    demands = _demands_of(view, args.get("ueId"))
+    if not demands or args.get("ueId") == "all":
+        return _unknown_ue(view, args.get("ueId"))
+    keys = ("key", "value", "target", "met", "noise", "sampleCount")
+    return dict(ueId=args["ueId"], demands={
+        k: dict(windowQos=dict(stale=(d.get("windowQos") or {}).get("stale"),
+                               metrics=[{key: m.get(key) for key in keys} for m in (d.get("windowQos") or {}).get("metrics") or []]),
+                roundVerdict=d.get("roundVerdict"), qualityTargets=d.get("qualityTargets"))
+        for k, d in sorted(demands.items())})
+
+
+def get_cell_load(view, args, ctx):
+    gnb = args.get("gnbId")
+    if gnb == "all":
+        return dict(cells=view.gnb_load)
+    if gnb not in view.gnb_load:
+        return _error(f"unknown gnbId {gnb!r}; known: {', '.join(sorted(view.gnb_load))}")
+    return dict(cells={gnb: view.gnb_load[gnb]})
+
+
+def get_access_options(view, args, ctx):
+    demands = _demands_of(view, args.get("ueId"))
+    if not demands or args.get("ueId") == "all":
+        return _unknown_ue(view, args.get("ueId"))
+    result = {}
+    for k, d in sorted(demands.items()):
+        access = d.get("accessOptions") or {}
+        result[k] = dict(siteOptions=access.get("siteOptions")) if ctx["role"].name == "core" else access
+    return dict(ueId=args["ueId"], demands=result)
+
+
+def get_upf_usage(view, args, ctx):
+    demands = _demands_of(view, args.get("ueId"))
+    if not demands:
+        return _unknown_ue(view, args.get("ueId"))
+    return dict(demands={k: d.get("upfUsage") for k, d in sorted(demands.items())})
+
+
+def get_core_load(view, args, ctx):
+    return {k: view.core[k] for k in ("available", "error", "upfs", "sites", "partialErrors") if k in view.core}
+
+
+def get_host_pressure(view, args, ctx):
+    return dict(available=bool(view.core.get("available")), host=view.core.get("host"))
+
+
+def get_recent_decisions(view, args, ctx):
+    limit = args.get("limit")
+    if type(limit) is not int or not 1 <= limit <= 5:
+        return _error("limit must be an integer from 1 to 5")
+    return dict(decisions=view.history[-limit:])
+
+
+def get_my_candidates(view, args, ctx):
+    kinds = ctx["role"].proposal_kinds
+    return dict(candidates=_candidate_view([c for c in view.candidates if c["kind"] in kinds]),
+                excluded=[e for e in view.excluded if e.get("kind") in kinds])
+
+
+def explain_candidate(view, args, ctx):
+    candidate = next((c for c in view.candidates if c["id"] == args.get("candidateId")), None)
+    if candidate is None:
+        return _error(f"unknown candidateId {args.get('candidateId')!r}")
+    kinds = ctx["role"].proposal_kinds
+    if kinds and candidate["kind"] not in kinds:
+        return _error(f"candidate {candidate['id']} is not in the {ctx['role'].name} domain")
+    scopes = {"all", candidate.get("ueId"), (candidate.get("params") or {}).get("demandId")}
+    return dict(candidate=_candidate_view([candidate])[0],
+                excluded=[e for e in view.excluded if e.get("kind") == candidate["kind"] and e.get("scope") in scopes])
+
+
+def list_proposed(view, args, ctx):
+    by_id = {c["id"]: c for c in view.candidates}
+    rows = []
+    for agent, proposals in (ctx.get("proposals") or {}).items():
+        for p in proposals:
+            rows.append(dict(agent=agent, candidateId=p["candidateId"], rationale=p.get("rationale"),
+                             expectedEffect=p.get("expectedEffect"),
+                             candidate=_candidate_view([by_id[p["candidateId"]]])[0] if p["candidateId"] in by_id else None))
+    return dict(proposals=rows)
+
+
+def get_notes(view, args, ctx):
+    key = NOTE_KEYS.get(args.get("topic"))
+    if key is None:
+        return _error("topic must be one of " + ", ".join(NOTE_KEYS))
+    return dict(topic=args["topic"], note=view.notes.get(key, ""))
+
+
+def _params(**properties):
+    return closed(properties)
+
+
+UE = {"type": "string"}
+UE_OR_ALL = {"type": "string"}
+
+# name -> (description, parameters, function)
+TOOLS = {
+    "get_round_overview": ("Per-UE summary of the round: demand count, roundVerdict state, failed metrics, gNB and UPF, overloaded "
+                           "cells and whether core readings exist; use it first.",
+                           _params(), get_round_overview),
+    "get_ue_qos": ("Windowed QoS metrics (value, target, met, noise, sampleCount), roundVerdict and quality targets of each "
+                   "demand of one UE; use it to judge how far a UE is from its targets.",
+                   _params(ueId=UE), get_ue_qos),
+    "get_cell_load": ("Capacity, offered/measured load and utilization of one gNB cell or of all cells; use it to see which "
+                      "cell is saturated.",
+                      _params(gnbId={"type": "string"}), get_cell_load),
+    "get_access_options": ("Per-gNB utilization, utilizationIfMoved and model RTT, site options and the best combination for "
+                           "one UE (core sees site options only); use it to compare re-attach and placement targets.",
+                           _params(ueId=UE), get_access_options),
+    "get_upf_usage": ("The UPF's own offered/delivered rates, policed percent and report age of the demands of one UE or "
+                      'of "all"; use it to tell whether the session QER drops traffic.',
+                      _params(ueId=UE_OR_ALL), get_upf_usage),
+    "get_core_load": ("Per-UPF session counts and rates, per-site CPU and memory, and whether the core readings are "
+                      "available; use it for core and site load.",
+                      _params(), get_core_load),
+    "get_host_pressure": ("Host CPU busy and pressure percent and available memory of the shared host; use it to tell whether a "
+                          "latency spike can come from the host.",
+                          _params(), get_host_pressure),
+    "get_recent_decisions": ("The last decisions with their choice, applied, improved and before/after comparisons; use it to "
+                             "avoid repeating a change that did not help.",
+                             _params(limit={"type": "integer", "minimum": 1, "maximum": 5}), get_recent_decisions),
+    "list_my_candidates": ("Your own domain's candidates (id, kind, params, expected effect, cost) and what was excluded in "
+                           "your domain and why; use it before proposing.",
+                           _params(), get_my_candidates),
+    "explain_candidate": ("One candidate in full plus the exclusion reasons for the same kind and scope; use it to check "
+                          "a candidate before proposing or reviewing it.",
+                          _params(candidateId={"type": "string"}), explain_candidate),
+    "list_proposed": ("Every proposal made in this negotiation with its agent, rationale and candidate content; use it "
+                      "when reviewing.",
+                      _params(), list_proposed),
+    "get_notes": ("The explanatory note of a data topic (qos, access, core or candidates); use it to learn how to read "
+                  "that data.",
+                  _params(topic={"type": "string", "enum": list(NOTE_KEYS)}), get_notes),
+}
+
+
+def tool_specs(role, names=None):
+    """Responses API function tool definitions the role may use (optionally restricted to `names`)."""
+    return [dict(type="function", name=name, description=TOOLS[name][0], parameters=TOOLS[name][1], strict=True)
+            for name in role.tools if names is None or name in names]
+
+
+def _limit(result):
+    text = json.dumps(result, ensure_ascii=False, default=str)
+    if len(text.encode()) <= MAX_RESULT_BYTES:
+        return result
+    keep = MAX_RESULT_BYTES - 200
+    while True:  # JSON escaping can grow the cut text, so shrink until the wrapped result fits
+        result = dict(truncated=True, data=text.encode()[:keep].decode(errors="ignore"))
+        if len(json.dumps(result, ensure_ascii=False).encode()) <= MAX_RESULT_BYTES:
+            return result
+        keep = int(keep * 0.9)
+
+
+def call_tool(view, role, name, args, ctx=None):
+    """The result of one tool call as a dict; never raises. ctx may carry {"proposals": {agent: [proposal]}}."""
+    entry = TOOLS.get(name)
+    if entry is None:
+        return _error(f"unknown tool {name!r}")
+    if name not in role.tools:
+        return _error(f"tool not available to {role.name}")
+    if not isinstance(args, dict):
+        return _error("arguments must be a JSON object")
+    try:
+        return _limit(entry[2](view, args, dict(ctx or {}, role=role)))
+    except Exception as error:  # a tool bug must not end the agent's turn
+        return _error(f"tool failed: {type(error).__name__}")

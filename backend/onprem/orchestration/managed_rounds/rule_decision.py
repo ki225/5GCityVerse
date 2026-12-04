@@ -7,7 +7,7 @@ with the largest shortfall first; no match means hold.
 """
 from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_ID, OVERLOAD
 
-DECISION_POLICIES = ("ai", "rule", "hold")
+DECISION_POLICIES = ("ai", "rule", "hold", "negotiate")
 DEFAULT_DECISION_POLICY = "ai"
 
 
