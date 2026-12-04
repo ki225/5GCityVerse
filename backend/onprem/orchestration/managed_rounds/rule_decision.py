@@ -1,13 +1,14 @@
-"""Rule baseline of the decision loop (decisionPolicy "rule"): same inputs and output shape as the model, no model call.
+"""Rule baseline of the decision loop (decisionPolicy "rule"): the same candidates as the model, no model call.
 
-For a demand that misses a target in its current window while its gNB is over capacity (utilization > 1.0), pick the other
-eligible gNB with the lowest utilizationIfMoved (and a model RTT within the demand's RTT target, when it has one) and
-reattach the UE there. One action per round, the demand with the largest shortfall first; no match means hold.
+For a UE with a demand that misses a target in its current window while its gNB is over capacity (utilization > 1.0),
+pick the reattach_ue candidate with the lowest utilizationIfMoved (then the lowest model RTT). The candidates already
+exclude destinations that would be overloaded, not lighter, or over the UE's RTT target. One action per round, the UE
+with the largest shortfall first; no match means hold.
 """
+from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_ID, OVERLOAD
 
 DECISION_POLICIES = ("ai", "rule", "hold")
 DEFAULT_DECISION_POLICY = "ai"
-OVERLOAD = 1.0
 
 
 def normalize_policy(value):
@@ -25,50 +26,25 @@ def shortfall(metrics):
     return worst
 
 
-def rtt_target(metrics):
-    return next((m["target"] for m in metrics or [] if m.get("key") == "rtt_p95" and m.get("target") is not None), None)
-
-
-def _destination(options, current_util, limit):
-    """(option, utilizationIfMoved) of the best other gNB, or None."""
-    found = []
-    for o in options:
-        moved = o.get("utilizationIfMoved")
-        if o.get("current") or not o.get("eligible") or moved is None or (current_util is not None and moved >= current_util):
-            continue
-        rtt = o.get("modelRttMs")
-        if limit is not None and rtt is not None and rtt > limit:
-            continue
-        found.append((moved, rtt if rtt is not None else float("inf"), o["gnbId"], o))
-    return min(found, key=lambda f: f[:3])[3] if found else None
-
-
-def rule_decision(demands, access, gnb_load):
-    """(plan, detail): plan = dict(reason, choice={kind: ...}) in the model's output shape; detail says why for the log."""
-    ranked = []
-    for demand_id, d in demands.items():
+def rule_decision(demands, candidates, gnb_load):
+    """(plan, detail): plan = dict(reason, candidateId) like the model's answer; detail says why for the log."""
+    gaps = {}
+    for d in demands.values():
         qos = d.get("windowQos") or {}
         if d.get("trafficStarted") is False or qos.get("stale"):
             continue
-        gap = shortfall(qos.get("metrics"))
-        if gap > 0:
-            ranked.append((-gap, demand_id))
-    for _, demand_id in sorted(ranked):
-        info = access.get(demand_id) or {}
-        current = info.get("currentGnbId")
-        options = info.get("options") or []
-        util = next((o.get("utilization") for o in options if o.get("current")), None)
-        if util is None:
-            util = (gnb_load.get(current) or {}).get("utilization")
-        if util is None or util <= OVERLOAD:
-            continue
-        target = _destination(options, util, rtt_target((demands[demand_id].get("windowQos") or {}).get("metrics")))
-        if target is None:
-            continue
-        reason = (f"規則:{demand_id} 未達標且所在 {current} 使用率 {util:g} 超過 1.0;"
-                  f"{target['gnbId']} 搬入後使用率 {target['utilizationIfMoved']:g}"
-                  + (f"、模型 RTT {target['modelRttMs']:g} ms" if target.get("modelRttMs") is not None else "")
-                  + ",改連該 gNB。")
-        return dict(reason=reason, choice=dict(reattach_ue=dict(demandId=demand_id, gnb=target["gnbId"]))), "reattach"
-    return dict(reason="規則:沒有「未達標且所在 gNB 使用率 > 1.0」並有較空且 RTT 合格的 gNB 可搬,維持現狀。",
-                choice=dict(hold={})), "no_match"
+        gaps[d.get("ueId")] = max(gaps.get(d.get("ueId"), 0.0), shortfall(qos.get("metrics")))
+    moves = [c for c in candidates if c["kind"] == "reattach_ue" and gaps.get(c.get("ueId"), 0) > 0
+             and (c["expected"].get("utilizationNow") or 0) > OVERLOAD]
+    if moves:
+        best = min(moves, key=lambda c: (-gaps[c["ueId"]], c["expected"]["utilizationIfMoved"],
+                                         c["expected"].get("modelRttMs") if c["expected"].get("modelRttMs") is not None
+                                         else float("inf"), c["params"]["gnb"]))
+        e = best["expected"]
+        reason = (f"規則:{best['ueId']} 未達標且所在 {e['gnbNow']} 使用率 {e['utilizationNow']:g} 超過 1.0;"
+                  f"{best['params']['gnb']} 搬入後使用率 {e['utilizationIfMoved']:g}"
+                  + (f"、模型 RTT {e['modelRttMs']:g} ms" if e.get("modelRttMs") is not None else "")
+                  + f",改連該 gNB(候選 {best['id']})。")
+        return dict(reason=reason, candidateId=best["id"]), "reattach"
+    return dict(reason="規則:沒有「未達標且所在 gNB 使用率 > 1.0」並有可搬入的 reattach_ue 候選,維持現狀。",
+                candidateId=HOLD_ID), "no_match"

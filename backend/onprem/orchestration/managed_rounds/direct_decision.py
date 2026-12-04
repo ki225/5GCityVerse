@@ -12,10 +12,13 @@ import httpx
 from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.domain.intents.contracts import closed
 from backend.onprem.domain.intents.proposal_schema import validate
+from backend.onprem.orchestration.managed_rounds.action_candidates import (build_candidates, candidate_view,
+                                                                           choice_of, validate as validate_candidate)
 from backend.onprem.orchestration.managed_rounds.rule_decision import DEFAULT_DECISION_POLICY, normalize_policy, rule_decision
 from backend.onprem.domain.scenarios.round_verdict import (MIN_DECISION_PROBES, MIN_DECISION_RATE_SAMPLES, WINDOW_SAMPLES, is_stale,
                                                            round_verdict, sample_shortfalls, window_metrics, window_samples)
 from backend.onprem.storage.scenario.round_events import METRIC_NAMES, _format_value
+from backend.onprem.runtime.observability.core_reads import CORE_NOTE, core_observations
 from backend.onprem.runtime.scenarios.decision_actions import (AMBR_CEILING_KBPS, ActionRejected, DecisionActions, action_catalog,
                                                                   minimum_ambr)
 from backend.onprem.runtime.ue.access_options import access_note, access_options, gnb_loads
@@ -44,38 +47,14 @@ def options(values):
     return {"type": "string", "enum": list(values)}
 
 
-def decision_schema(catalog, demands, city, scale, facilities):
-    branches = [closed({"hold": closed({})})]
-    for kind in catalog:
-        fields = {}
-        if kind == "deploy_gnb":
-            fields["facility"] = options(sorted(facilities))
-        elif kind == "scale_nf":
-            fields.update(
-                deployment=options(sorted(scale["deployments"])),
-                replicas={
-                    "type": "integer",
-                    "minimum": scale.get("min_replicas", 1),
-                    "maximum": scale.get("max_replicas", 3),
-                },
-            )
-        else:
-            fields["demandId"] = options(demands)
-            if kind == "reattach_ue":
-                fields["gnb"] = options(c["id"] for c in deployed_gnb_cells(city))
-            if kind == "place_application":
-                fields["site"] = options(sorted(city["city"]["sites"]))
-            if kind == "update_qos":
-                # Per demand: a session carrying a heavy demand must not be set below what it offers. The schema's minimum is the
-                # smallest floor of the selectable demands; execute() re-checks the floor of the demand actually chosen.
-                floors = {k: d["minimumAmbrKbps"] for k, d in demands.items()
-                          if d.get("pduEstablished") and d.get("minimumAmbrKbps", 1) <= AMBR_CEILING_KBPS}
-                if not floors:
-                    continue
-                rate = {"type": "integer", "minimum": min(floors.values()), "maximum": AMBR_CEILING_KBPS}
-                fields.update(demandId=options(floors), uplinkKbps=rate, downlinkKbps=rate)
-        branches.append(closed({kind: closed(fields)}))
-    return closed({"reason": TEXT, "choice": {"anyOf": branches}})
+CANDIDATE_NOTE = (
+    "candidates lists every change allowed this round; choose one by its id (H holds). Each carries its parameters, "
+    "the expected effect from the latency / cell-capacity model and the core observations, and its cost. Deterministic "
+    "rules built the list: destinations that would be overloaded, not lighter, or over a UE's RTT target are left out, a "
+    "UE moved by a recent decision is not moved again, and changes that stop requested service are never offered. "
+    "excludedCandidates says what was ruled out and why. The chosen candidate is re-checked against the newest round "
+    "state before it runs; if it no longer holds, the round holds instead."
+)
 
 
 QOS_NOTE = (
@@ -337,18 +316,37 @@ class DirectDecisionRunner:
                 for demand_id, value in access.items():
                     demands[demand_id]["accessOptions"] = value
                 LOG.info("scenario_access_options round=%s %s", run, json.dumps(access, ensure_ascii=False))
+                core, upf_usage = await core_observations(self.context, demands)
+                for demand_id, value in upf_usage.items():
+                    demands[demand_id]["upfUsage"] = value
+                LOG.info("scenario_core_observations round=%s available=%s %s", run, core.get("available"),
+                         json.dumps(dict(core, upfUsage=upf_usage), ensure_ascii=False)[:2000])
                 catalog_kinds = list(self.catalog)
                 data = dict(
                     demands=demands,
                     workloads=workload_view(self.context.kube_cache),
                     qosNote=QOS_NOTE,
+                    coreObservations=core,
+                    coreNote=CORE_NOTE,
                     accessNote=access_note(compiled, catalog_kinds),
                     gnbLoad=gnb_loads(compiled, demands),
+                    candidateNote=CANDIDATE_NOTE,
                     previousDecisions=[
                         {k: d.get(k) for k in ("choice", "applied", "improved", "error", "comparisons")}
                         for d in current.get("aiDecisions", [])[-5:]
                     ],
                 )
+                serving = serving_topology(self.context)
+                deployed = {c["id"] for c in deployed_gnb_cells(serving)}
+                deployable = [f for f, cell in candidates(self.context).items() if cell.get("id", f) not in deployed]
+                history = current.get("aiDecisions", [])
+                pool, excluded = build_candidates(demands, catalog_kinds, history, data["gnbLoad"], deployable,
+                                                  AMBR_CEILING_KBPS)
+                by_id = {c["id"]: c for c in pool}
+                data.update(candidates=candidate_view(pool), excludedCandidates=excluded)
+                LOG.info("scenario_candidates round=%s %s excluded=%s", run,
+                         json.dumps(candidate_view(pool), ensure_ascii=False)[:3000],
+                         json.dumps(excluded, ensure_ascii=False)[:1500])
                 if policy == "ai":
                     from backend.onprem.agents.model.model_client import OpenAIClient
 
@@ -365,14 +363,7 @@ class DirectDecisionRunner:
                             for role in ROLES
                         }
                     )
-                    catalog = self.catalog
-                    schema = decision_schema(
-                        catalog,
-                        demands,
-                        serving_topology(self.context),
-                        self.providers.get("kubernetes_scale", {}),
-                        candidates(self.context),
-                    )
+                    schema = closed({"reason": TEXT, "candidateId": options(by_id)})
                     async with asyncio.timeout(model_budget) as deadline:
                         notes = await ask(
                             client,
@@ -380,26 +371,29 @@ class DirectDecisionRunner:
                             data,
                             "Assess capacity, QoS and session continuity from these measurements and targets. "
                             "Per-demand QoS is windowQos (median / aggregate over the last samples, see qosNote); "
+                            "the UPF's own view of each session and the host load are coreObservations and demands[].upfUsage (coreNote); "
                             "do not treat it as one instantaneous sample. "
                             "State concrete observations or missing metrics for each perspective.",
                             roles,
                             "qos_policy",
                         )
                         await event("discussed", discussion=notes, provenance=list(provenance),
-                                    accessOptions=access, gnbLoad=data["gnbLoad"])
+                                    accessOptions=access, gnbLoad=data["gnbLoad"], coreObservations=core,
+                                    upfUsage=upf_usage, candidates=data["candidates"], excludedCandidates=excluded)
                         phase = "decision"
                         plan = await ask(
                             client,
                             "decision",
                             dict(data, discussion=notes),
-                            "Select one enumerated change for the running demands, or hold if appropriate. "
-                            "When a target is missed and a change can address it, select that change. "
-                            "update_qos rates must not be below the chosen demand's minimumAmbrKbps (the session's offered traffic). "
-                            "Maintain requested service and traffic. Stop or remove only an unwanted workload. "
+                            "Choose exactly one candidates[].id (candidateNote), or H to hold. "
+                            "When a target is missed and a candidate can address it, choose that candidate. "
                             "Consider offered rate, receiver rate, loss, RTT (the windowQos values), past effects and "
                             "disruption. For RTT misses compare demands[].accessOptions (accessNote): "
                             "both reattach_ue (gNB) and place_application (application site) change latency; when gnbLoad shows a cell "
                             "near or above its capacity, RTT and loss there come from sharing it (see accessNote). Act on a sustained miss in windowQos, not on a single outlier. "
+                            "Use coreObservations (coreNote) as the core's own view: demands[].upfUsage tells whether the UPF "
+                            "carried what the UE offered and whether the session QER is policing it; host pressure tells whether "
+                            "a spike may come from the shared host. "
                             "Explain your choice in Traditional Chinese. When you hold, the reason must name the UEs whose roundVerdict.state is "
                             "not_met (and the missed metrics) or say that every UE is met, and state why no listed change helps "
                             "(for example no cell with capacity, already the best option, change just applied); never use a bare "
@@ -408,24 +402,35 @@ class DirectDecisionRunner:
                             "capacity_deployment",
                         )
                 else:
-                    await event("discussed", accessOptions=access, gnbLoad=data["gnbLoad"])
+                    await event("discussed", accessOptions=access, gnbLoad=data["gnbLoad"], coreObservations=core,
+                                upfUsage=upf_usage, candidates=data["candidates"], excludedCandidates=excluded)
                     if policy == "hold":
                         await event("completed", reason="策略為 hold:照常等樣本並記錄 accessOptions/gnbLoad,不呼叫模型、不動作。",
                                     choice=dict(kind="hold"), action="hold", outcome="hold", skipReason="policy_hold", provenance=provenance)
                         return
-                    plan, matched = rule_decision(demands, access, data["gnbLoad"])
+                    plan, matched = rule_decision(demands, pool, data["gnbLoad"])
                     LOG.info("scenario_rule_decision round=%s result=%s %s", run, matched, json.dumps(plan, ensure_ascii=False))
                     if matched != "reattach":
                         await event("completed", **dict(plan, choice=dict(kind="hold")), action="hold", outcome="hold",
                                     skipReason="rule_no_match", provenance=provenance)
                         return
-                kind, parameters = next(iter(plan["choice"].items()))
-                choice = dict(kind=kind, **parameters)
+                chosen = by_id[plan["candidateId"]]
+                choice = choice_of(chosen)
+                kind = choice["kind"]
                 plan["choice"] = choice
                 if kind == "hold":
                     plan["reason"] = hold_reason(plan.get("reason"))
                     plan["verdictNote"] = hold_note(verdict)
                     await event("completed", **plan, action=kind, outcome="hold", provenance=provenance)
+                    return
+                at_dispatch = await asyncio.to_thread(direct.store.current, run)
+                rejected = validate_candidate(chosen, at_dispatch["startupReceipt"]["demands"],
+                                              at_dispatch.get("aiDecisions", []), self.catalog, minimum_ambr)
+                if rejected:
+                    LOG.warning("scenario_candidate_rejected round=%s candidate=%s %s", run, chosen["id"], rejected)
+                    await event("completed", **dict(plan, choice=dict(kind="hold")), action="hold", outcome="hold",
+                                skipReason="validation_rejected", rejectedCandidate=dict(chosen, choice=choice),
+                                validationError=rejected, verdictNote=hold_note(verdict), provenance=provenance)
                     return
                 selected = (
                     [choice["demandId"]]
@@ -441,7 +446,6 @@ class DirectDecisionRunner:
                         and (key == choice["demandId"] or other["trafficStarted"])
                         and (kind != "update_qos" or other["pduSessionId"] == member["pduSessionId"])
                     ]
-                at_dispatch = await asyncio.to_thread(direct.store.current, run)
                 # Before = the window ending at the decision; the newest sample stays for job identity and timestamps.
                 baseline, before_ids = {}, []
                 for demand_id, rows_ in demand_samples(at_dispatch).items():
