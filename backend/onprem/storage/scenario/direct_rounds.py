@@ -252,7 +252,9 @@ class DirectRounds:
                 value['sequence'] += 1
                 event = patch.pop('decisionEvent', None)
                 if event:
-                    from backend.onprem.domain.scenarios.decision_results import record_event
+                    from backend.onprem.domain.scenarios.decision_results import close_timed_out, record_event
+                    if event[1] == 'deciding':
+                        close_timed_out(value, stamp)
                     record_event(value, event, stamp)
                 baseline = patch.pop('interfaceBaseline', None)
                 if baseline is not None:

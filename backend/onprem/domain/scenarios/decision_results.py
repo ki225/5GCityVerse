@@ -174,10 +174,53 @@ def _after_rows(snapshot, decision, demand, sample):
     return result
 
 
+# An applied decision waits for enough post-action samples (MIN_AFTER_*); a UE that reports nothing, or probes that never
+# complete, would otherwise leave it at awaiting_interval until the round ends. The wait ends this long after appliedAt:
+# 180 s covers three 30 s decision windows plus the re-registration / traffic restart that follows a reattach (appliedAt is
+# only set once the action finished, but the first full post-action receiver window and 3 probe windows still take ~100 s);
+# a policy with a longer interval waits three of its windows instead.
+MEASURE_DEADLINE_SECONDS = 180
+
+
+def measure_deadline(decision):
+    interval = (decision.get("timingSettings") or {}).get("intervalSeconds") or 0
+    return max(MEASURE_DEADLINE_SECONDS, 3 * interval)
+
+
+def close_timed_out(snapshot, stamp):
+    """Settle every applied decision still awaiting post-action samples past its deadline as incomparable."""
+    now = datetime.fromisoformat(stamp).timestamp()
+    for d in snapshot.get("aiDecisions", ()):
+        if d.get("phase") != "applied" or d.get("measurementState") != "awaiting_interval":
+            continue
+        if now - d.get("appliedAt", now) < measure_deadline(d):
+            continue
+        snapshot["sequence"] += 1
+        record_event(
+            snapshot,
+            (
+                d["id"],
+                "measured",
+                dict(
+                    improved=None,
+                    measurementState="measured",
+                    fulfilment="unknown",
+                    outcome="incomparable",
+                    measurementTimedOut=True,
+                    incomparableReason="measurement-timeout",
+                    measuredAt=stamp,
+                    comparisons=d.get("comparisons", {}),
+                ),
+            ),
+            stamp,
+        )
+
+
 def measure(snapshot, sample, stamp):
     from backend.onprem.domain.scenarios.round_verdict import WINDOW_SAMPLES, window_metrics  # round_verdict imports this module
 
     demand = sample["demandId"]
+    close_timed_out(snapshot, stamp)
     for d in reversed(snapshot.get("aiDecisions", ())):
         if d.get("action") == "hold" or demand not in d.get("targets", {}):
             continue

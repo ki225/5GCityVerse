@@ -16,7 +16,8 @@ from backend.onprem.orchestration.managed_rounds.rule_decision import DEFAULT_DE
 from backend.onprem.domain.scenarios.round_verdict import (MIN_DECISION_PROBES, MIN_DECISION_RATE_SAMPLES, WINDOW_SAMPLES, is_stale,
                                                            round_verdict, sample_shortfalls, window_metrics, window_samples)
 from backend.onprem.storage.scenario.round_events import METRIC_NAMES, _format_value
-from backend.onprem.runtime.scenarios.decision_actions import DecisionActions, action_catalog
+from backend.onprem.runtime.scenarios.decision_actions import (AMBR_CEILING_KBPS, ActionRejected, DecisionActions, action_catalog,
+                                                                  minimum_ambr)
 from backend.onprem.runtime.ue.access_options import access_note, access_options, gnb_loads
 from backend.onprem.runtime.ue.direct_gnb import candidates, serving_topology
 
@@ -65,8 +66,14 @@ def decision_schema(catalog, demands, city, scale, facilities):
             if kind == "place_application":
                 fields["site"] = options(sorted(city["city"]["sites"]))
             if kind == "update_qos":
-                rate = {"type": "integer", "minimum": 1, "maximum": 500000}
-                fields.update(uplinkKbps=rate, downlinkKbps=rate)
+                # Per demand: a session carrying a heavy demand must not be set below what it offers. The schema's minimum is the
+                # smallest floor of the selectable demands; execute() re-checks the floor of the demand actually chosen.
+                floors = {k: d["minimumAmbrKbps"] for k, d in demands.items()
+                          if d.get("pduEstablished") and d.get("minimumAmbrKbps", 1) <= AMBR_CEILING_KBPS}
+                if not floors:
+                    continue
+                rate = {"type": "integer", "minimum": min(floors.values()), "maximum": AMBR_CEILING_KBPS}
+                fields.update(demandId=options(floors), uplinkKbps=rate, downlinkKbps=rate)
         branches.append(closed({kind: closed(fields)}))
     return closed({"reason": TEXT, "choice": {"anyOf": branches}})
 
@@ -304,6 +311,7 @@ class DirectDecisionRunner:
                         qualityTargets=targets.get(d["demandId"], []),
                         windowQos=window_qos(samples.get(d["demandId"], []), targets.get(d["demandId"], []), newest),
                         roundVerdict=seen_verdict.get(d["demandId"]),
+                        minimumAmbrKbps=minimum_ambr(row, rows),
                         **{
                             k: row.get(k)
                             for k in (
@@ -386,6 +394,7 @@ class DirectDecisionRunner:
                             dict(data, discussion=notes),
                             "Select one enumerated change for the running demands, or hold if appropriate. "
                             "When a target is missed and a change can address it, select that change. "
+                            "update_qos rates must not be below the chosen demand's minimumAmbrKbps (the session's offered traffic). "
                             "Maintain requested service and traffic. Stop or remove only an unwanted workload. "
                             "Consider offered rate, receiver rate, loss, RTT (the windowQos values), past effects and "
                             "disruption. For RTT misses compare demands[].accessOptions (accessNote): "
@@ -503,7 +512,9 @@ class DirectDecisionRunner:
                 await event(
                     "failed",
                     outcome="failed",
-                    applied=False if phase == "execution" else None,
+                    # A rejected request (ValueError: validation before any write) changed nothing; any other failure or a
+                    # timeout of a write can leave partial effects, so whether it applied is unknown (None).
+                    applied=False if phase == "execution" and isinstance(error, ActionRejected) else None,
                     errorCode=code,
                     error=detail[:600],
                     failedPhase=phase,

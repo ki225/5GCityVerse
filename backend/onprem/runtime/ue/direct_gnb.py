@@ -29,6 +29,11 @@ async def deploy(context, run, facility):
     work = cell["workload"]
     cache = context.kube_cache
     async with context.resource_locks.hold("gnb:" + facility):
+        def pods(c):
+            return [dict(uid=p["metadata"]["uid"], name=p["metadata"]["name"], node=p["spec"].get("nodeName"))
+                    for p in c.list("Pod", {FACILITY: facility, "app.kubernetes.io/name": work})]
+
+        before = pods(cache)
         templates = context.direct_gnb_templates
         docs = manifests(context.bootstrap_commission, cell, templates)
         for doc in docs:
@@ -69,4 +74,5 @@ async def deploy(context, run, facility):
             )
 
         pod = await cache.wait_for(serving, 120)
-        return dict(facilityId=facility, workload=work, podUid=pod["metadata"]["uid"], ready=True)
+        return dict(facilityId=facility, workload=work, podUid=pod["metadata"]["uid"], ready=True,
+                    nodeName=pod["spec"].get("nodeName"), before=before, after=pods(cache))

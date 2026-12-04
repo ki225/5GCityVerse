@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+from math import ceil
 import os
 import socket
 import stat
@@ -26,6 +27,10 @@ LOG = logging.getLogger(__name__)
 DELETE_WAIT = 40
 # kubectl scale sets an absolute replica count, so repeating it after a timeout is harmless.
 SCALE_TIMEOUTS = (20, 30, 45)
+
+
+class ActionRejected(ValueError):
+    """The action was refused by validation before anything was written, so it changed nothing (applied=False)."""
 
 
 def action_catalog(context, config):
@@ -54,6 +59,32 @@ def action_catalog(context, config):
     return catalog
 
 
+# Bytes on the wire per iperf datagram: scenario traffic sends -l 1200 UDP payloads, plus the 28-byte IP+UDP header.
+UDP_PAYLOAD, UDP_HEADER = 1200, 28
+# One echo probe packet (payload 28 + IP/UDP 28 bytes) per intervalMs, in each direction.
+ECHO_PACKET_BYTES = 56
+AMBR_HEADROOM = 1.25
+AMBR_CEILING_KBPS = 500000
+
+
+def minimum_ambr(row, rows):
+    """Lowest session AMBR (decimal kbps) that does not throttle the demands sharing this UE's PDU session: the larger of the
+    offered uplink / downlink with headers, plus the echo probe traffic, with 25% burst headroom."""
+    offered = {"ul": 0, "dl": 0}
+    echo = 0
+    for peer in rows:
+        if peer["ueId"] != row["ueId"] or peer.get("pduSessionId") != row.get("pduSessionId"):
+            continue
+        rate = peer.get("offeredBps")
+        if not rate or peer.get("direction") not in offered:
+            continue
+        offered[peer["direction"]] += rate * (UDP_PAYLOAD + UDP_HEADER) / UDP_PAYLOAD
+        spacing = (peer.get("echoProfile") or {}).get("intervalMs")
+        if spacing:
+            echo += ECHO_PACKET_BYTES * 8 * 1000 / spacing
+    return max(1, ceil((max(offered.values()) + echo) * AMBR_HEADROOM / 1000))
+
+
 async def session_rates(row, supi, action):
     payload = dict(
         phase="direct",
@@ -72,6 +103,9 @@ async def session_rates(row, supi, action):
         response = json.loads(raw)
         if response.get("error") or response.get("afterAmbrKbps") != payload["ratesKbps"]:
             raise RuntimeError(response.get("error") or "AMBR readback differs")
+        before = response.get("beforeAmbrKbps") or {}
+        if any(type(before.get(k)) is not int for k in ("ul", "dl")):
+            raise RuntimeError("SMF did not return both pre-change AMBR rates")
         return dict(response, pduSessionId=row["pduSessionId"], readbackAt=time.time())
 
     task = asyncio.create_task(asyncio.to_thread(write))
@@ -93,8 +127,13 @@ class DecisionActions:
         if name not in spec["deployments"] or not spec.get("min_replicas", 1) <= count <= spec.get(
             "max_replicas", 3
         ):
-            raise ValueError("Invalid Deployment or replica count")
+            raise ActionRejected("Invalid Deployment or replica count")
         async with self.context.resource_locks.hold("deployment:" + name):
+            previous = self.cache.get("Deployment", name) or {}
+            before = dict(
+                replicas=(previous.get("spec") or {}).get("replicas"),
+                readyReplicas=(previous.get("status") or {}).get("readyReplicas") or 0,
+            )
             await retry_timeouts(
                 lambda limit: self.cache.client.run("scale", "deployment", name, "--replicas=" + str(count), timeout=limit),
                 SCALE_TIMEOUTS,
@@ -118,7 +157,28 @@ class DecisionActions:
 
             with operation_step(f"deployment-ready {name}"):
                 await self.cache.wait_for(converged, spec.get("ready_timeout_seconds", 120))
-            return dict(deployment=name, readyReplicas=count)
+            # Read back what the Deployment reports, not the requested count.
+            status = (self.cache.get("Deployment", name) or {}).get("status") or {}
+            after = dict(replicas=status.get("replicas"), readyReplicas=status.get("readyReplicas") or 0)
+            return dict(deployment=name, readyReplicas=after["readyReplicas"], before=before, after=after)
+
+    def pod_state(self, uid):
+        """{uid, name, node} of the Pod with this uid from the watch; node/name None when it is gone, None without a uid."""
+        if not uid:
+            return None
+        pod = next((p for p in self.cache.list("Pod") if p["metadata"].get("uid") == uid), None)
+        return dict(uid=uid, name=pod["metadata"]["name"] if pod else None,
+                    node=(pod["spec"].get("nodeName") if pod else None))
+
+    def readback(self, row):
+        return dict(
+            uePod=self.pod_state(row.get("podUid")),
+            applicationPod=self.pod_state(row.get("applicationPodUid")),
+            applicationSite=row.get("applicationSite"),
+            actualGnbId=row.get("actualGnbId"),
+            pduSessionId=row.get("pduSessionId"),
+            trafficStarted=row.get("trafficStarted"),
+        )
 
     async def execute(self, run, body, action):
         kind = action["kind"]
@@ -200,9 +260,17 @@ class DecisionActions:
                 await shaping
 
             ops = resources(row)
+            before = self.readback(row)
             if kind == "update_qos":
                 binding = self.context.city_bootstrap.bindings[ue][1]
-                return await session_rates(row, binding.supi, action)
+                # Re-validated against the live rows: the model's schema only knew the floors at decision time.
+                floor = minimum_ambr(row, rows.values())
+                if floor > AMBR_CEILING_KBPS or any(
+                    type(action[k]) is not int or not floor <= action[k] <= AMBR_CEILING_KBPS
+                    for k in ("uplinkKbps", "downlinkKbps")
+                ):
+                    raise ActionRejected(f"Session AMBR must be between {floor} and {AMBR_CEILING_KBPS} kbps")
+                return dict(await session_rates(row, binding.supi, action), minimumAmbrKbps=floor)
             if kind == "start_service_flows":
                 await start(row)
             elif kind == "stop_service_flows":
@@ -227,6 +295,13 @@ class DecisionActions:
                     applicationReady=False,
                     state="application-removed",
                 )
+                if kind == "remove_application" and row.get("latencyApplied") and not row.get("latencyReleased"):
+                    # The application's tc class on the UPF n6 interface outlives its Pod: reconcile now that the row no longer
+                    # lists a ready application, which removes the class.
+                    latency = ScenarioLatency(self.context, direct.store, run)
+                    if latency.enabled:
+                        with operation_step("latency-app-release"):
+                            await latency.reconcile(row.get("latencyTargets", []))
                 if kind == "place_application":
                     await save(row, applicationSite=site, applicationNode=node)
                     for resource in ("Pod", "Service"):
@@ -251,9 +326,9 @@ class DecisionActions:
                 destination = action.get("gnb") or row.get("actualGnbId") or row["expectedGnbId"]
                 ops.target = next(c for c in ops.cells if c["id"] == destination)
                 if any(demands[k].service_id not in ops.target["serviceIds"] for k in rows):
-                    raise ValueError("Target gNB cannot serve every demand for " + ue)
+                    raise ActionRejected("Target gNB cannot serve every demand for " + ue)
                 if kind == "reattach_ue" and row.get("actualGnbId") == destination:
-                    raise ValueError("UE already uses the requested gNB")
+                    raise ActionRejected("UE already uses the requested gNB")
                 active = [
                     r
                     for r in rows.values()
@@ -347,6 +422,8 @@ class DecisionActions:
                 actualGnbId=row.get("actualGnbId"),
                 pduSessionId=row.get("pduSessionId"),
                 trafficStarted=row.get("trafficStarted"),
+                before=before,
+                after=self.readback(row),
             )
 
     def site_node(self, ops, site):

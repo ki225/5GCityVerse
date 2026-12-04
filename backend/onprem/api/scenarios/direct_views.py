@@ -13,6 +13,16 @@ def scenario_for(slice_name, fallback=None):
     return next((name for name, value in SCENARIO_SLICES.items() if value == slice_name), 'embb')
 
 
+def cycle_counts(snapshot, context, default_maximum):
+    """Lifecycle cycle fields from the real round: the runner's maxRounds and the decisions actually made / finished."""
+    decisions = snapshot.get('aiDecisions', [])
+    runner = getattr(getattr(context, 'intent_service', None), 'scenario_iteration_runner', None)
+    attempted = snapshot.get('decisionCount', len(decisions))
+    return dict(maximumCycles=max(getattr(runner, 'max_rounds', None) or default_maximum, attempted), cyclesAttempted=attempted,
+                cyclesCompleted=sum(d.get('phase') in ('measured', 'completed') or d.get('measurementState') == 'no_active_demand'
+                                    for d in decisions))
+
+
 def current_view(snapshot, context, summary):
     stage = snapshot['stage']
     life = scenario_lifecycle(snapshot, {})
@@ -25,6 +35,8 @@ def current_view(snapshot, context, summary):
         life.update(scenarioState='preparing', resourceState='reserved')
     if stage == 'failed':
         life.update(scenarioState='failed', evaluationState='failed')
+    if snapshot.get('roundId'):
+        life.update(cycle_counts(snapshot, context, life['maximumCycles']))
     result = dict(snapshot, lifecycle=life, capabilities=dict(snapshot['capabilities'], start=can_start, reason=None))
     for key in ('initialInterfaces', 'aiDecisions', 'aiEvents'):
         result.pop(key, None)
