@@ -1,0 +1,41 @@
+diff --git a/internal/context/pfcp_reports.go b/internal/context/pfcp_reports.go
+index 3c8f943..493d0b6 100644
+--- a/internal/context/pfcp_reports.go
++++ b/internal/context/pfcp_reports.go
+@@ -41,6 +41,7 @@ func (smContext *SMContext) HandleReports(
+ 			usageReport.UrrId, usageReport.UpfId, usageReport.ReportTpye, usageReport.TotalVolume,
+ 			usageReport.UplinkVolume, usageReport.DownlinkVolume)
+ 		smContext.UrrReports = append(smContext.UrrReports, usageReport)
++		recordUsageReport(smContext, nodeId, usageReport, report.UsageReportTrigger)
+ 	}
+ 	for _, report := range usageReportModification {
+ 		usageReport.UrrId = report.URRID.UrrIdValue
+@@ -66,6 +67,7 @@ func (smContext *SMContext) HandleReports(
+ 			usageReport.UrrId, usageReport.UpfId, usageReport.ReportTpye, usageReport.TotalVolume,
+ 			usageReport.UplinkVolume, usageReport.DownlinkVolume)
+ 		smContext.UrrReports = append(smContext.UrrReports, usageReport)
++		recordUsageReport(smContext, nodeId, usageReport, report.UsageReportTrigger)
+ 	}
+ 	for _, report := range usageReportDeletion {
+ 		usageReport.UrrId = report.URRID.UrrIdValue
+@@ -91,6 +93,7 @@ func (smContext *SMContext) HandleReports(
+ 			usageReport.UrrId, usageReport.UpfId, usageReport.ReportTpye, usageReport.TotalVolume,
+ 			usageReport.UplinkVolume, usageReport.DownlinkVolume)
+ 		smContext.UrrReports = append(smContext.UrrReports, usageReport)
++		recordUsageReport(smContext, nodeId, usageReport, report.UsageReportTrigger)
+ 	}
+ }
+ 
+diff --git a/pkg/service/init.go b/pkg/service/init.go
+index a0b1fa4..d362cb1 100644
+--- a/pkg/service/init.go
++++ b/pkg/service/init.go
+@@ -93,6 +93,8 @@ func NewApp(
+ 
+ 	features := map[utils.MetricTypeEnabled]bool{utils.SBI: true}
+ 	customMetrics := make(map[utils.MetricTypeEnabled][]prometheus.Collector)
++	// PFCP usage report totals per PDU session (internal/context/usage_metrics.go).
++	customMetrics[utils.SBI] = []prometheus.Collector{smf_context.UsageCollector()}
+ 	if cfg.AreMetricsEnabled() {
+ 		if smf.metricsServer, err = metrics.NewServer(
+ 			getInitMetrics(cfg, features, customMetrics), tlsKeyLogPath, logger.InitLog); err != nil {
