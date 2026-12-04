@@ -13,8 +13,8 @@ def submission_receipt(record):
     if record is None:
         return None
     result = dict(record)
-    native = result.pop('_round_state', None)
-    if native and native[1] and json.loads(native[0]).get('stage') == 'completed':
+    round_state = result.pop('_round_state', None)
+    if round_state and round_state[1] and json.loads(round_state[0]).get('stage') == 'completed':
         result['status'] = 'completed'
     return result
 
@@ -40,7 +40,7 @@ def scenario_orchestration(operations):
 
 
 def scenario_lifecycle(snapshot, record, operations=None):
-    """Derive display lifecycle from persisted metadata and native state."""
+    """Derive display lifecycle from persisted metadata and state."""
     stage, rid = snapshot.get('stage'), snapshot.get('roundId')
     value = {'schemaVersion': 'cityverse.scenario-lifecycle/v1', 'scenarioState': 'idle',
              'evaluationState': 'pending', 'resourceState': 'released', 'maximumCycles': 5,
@@ -51,7 +51,7 @@ def scenario_lifecycle(snapshot, record, operations=None):
     value.update(record)
     orchestration = scenario_orchestration(operations)
     value['orchestrationState'] = orchestration
-    # Formal operation updates can change without a native snapshot sequence.
+    # Formal operation updates can change without a snapshot sequence.
     value['revision'] = max(value['revision'], max(
         (int(op.get('updated_at', 0) * 1_000_000) for op in operations or ()), default=0))
     released = round_released(snapshot)
@@ -91,10 +91,10 @@ def operation_progress(status, phase, *, waiting_for=None, retry_after=None, rea
     A successful fresh read returns retrying to running. needs_input pauses for
     an explicit caller correction. succeeded requires the actual result/proof;
     installed/registering alone never implies success. A total deadline or an
-    explicit native rejection/ownership conflict ends the operation as failed.
+    explicit rejection/ownership conflict ends the operation as failed.
     Failed work may still own quarantined resources: cleanup is a separate
     operation and must obtain its own proof, never inherit execution success.
-    Legacy native stage remains a second axis, not a synonym for this status.
+    Legacy stage remains a second axis, not a synonym for this status.
     """
     if status not in {'accepted', 'running', 'waiting_evidence', 'retrying',
                       'needs_input', 'succeeded', 'failed'}:

@@ -42,10 +42,10 @@ export interface DemandDraft {
   scenarioDemandRef: CityDemandRequest['scenarioDemandRef']
   catalogRef: {version: string; digest: string}
   status: 'draft' | 'frozen'; editable: boolean; serviceDemands: ServiceDemand[]
-  reasonCodes: string[]; nativeExecution: NativeExecution
+  reasonCodes: string[]; nativeExecution: RoundExecution
   orchestration?: DiscussionView
 }
-export interface NativeExecution {
+export interface RoundExecution {
   workloadRecoveryAvailable?:true
   preRouteRecoveryAvailable?:true
   discussionRetryAvailable?:true
@@ -212,12 +212,12 @@ export function parseDemandDraft(value: unknown, catalog: DemandCatalog, expecte
   return {schemaVersion:value.schemaVersion,scenarioRunId:value.scenarioRunId,revision:value.revision,
     cityDefinitionRef:{...value.cityDefinitionRef},scenarioDemandRef:{scenarioRunId:value.scenarioRunId,revision:value.revision},catalogRef:{...value.catalogRef},
     status:value.status,editable:value.editable,serviceDemands:structuredClone(rows),
-    reasonCodes:[...value.reasonCodes],nativeExecution:parseNativeExecution(value.nativeExecution,catalog.bounds),
+    reasonCodes:[...value.reasonCodes],nativeExecution:parseRoundExecution(value.nativeExecution,catalog.bounds),
     ...(value.orchestration===undefined?{}:{orchestration:parseDiscussion(value.orchestration)})}
 }
-function parseNativeExecution(value:Record<string,any>, bounds?:MetreBounds):NativeExecution {
+function parseRoundExecution(value:Record<string,any>, bounds?:MetreBounds):RoundExecution {
   if(!['not_started','queued','running','partial','failed','completed','unknown','cancelled','blocked'].includes(value.status))invalid()
-  const result:NativeExecution={status:value.status}
+  const result:RoundExecution={status:value.status}
   if(value.resumeEndCommandKey!==undefined){
     if(typeof value.resumeEndCommandKey!=='string'||!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value.resumeEndCommandKey))invalid()
     result.resumeEndCommandKey=value.resumeEndCommandKey
@@ -254,7 +254,7 @@ function parseNativeExecution(value:Record<string,any>, bounds?:MetreBounds):Nat
         if(row.probeRetryAvailable!==true || typeof row.retryableProbeCommandId!=='string'
           || !/^probe-[a-f0-9]{64}$/.test(row.retryableProbeCommandId))invalid()
       }
-      let receiverMeasurement: NonNullable<NativeExecution['demands']>[number]['receiverMeasurement']
+      let receiverMeasurement: NonNullable<RoundExecution['demands']>[number]['receiverMeasurement']
       let receiverMeasurementInvalid:true|undefined
       if(sample!==undefined){
         // One malformed or zero-rate row must not void the other UEs' measurements.

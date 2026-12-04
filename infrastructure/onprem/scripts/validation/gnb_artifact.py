@@ -1,4 +1,4 @@
-"""Verify actual local image integrity and native capabilities, without hash approval."""
+"""Verify actual local image integrity and capabilities, without hash approval."""
 
 import hashlib
 import json
@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 from oci_artifact import inspect_oci, require, sha
-from native_artifact_profiles import HISTORICAL_GNB, REGISTRATION_PAIR
+from artifact_profiles import HISTORICAL_GNB, REGISTRATION_PAIR
 
 CAPABILITY = "cityverse.free-ran-gnb.snssai-list/v1"
 SOURCE = "f5f7848585d69dabe2e2023de388833bb80e6581"
@@ -103,6 +103,6 @@ def verify_from_environment(image, gnb_configuration, *, profile=HISTORICAL_GNB,
                                 timeout=15, env={"PATH": "/usr/bin:/bin", "LANG": "C"})
         require(result.returncode != 0, "verified binary accepts empty service list")
         if profile == REGISTRATION_PAIR:
-            from native_pair_checks import check_pair_cli
+            from pair_checks import check_pair_cli
             check_pair_cli(executable, work, gnb_configuration, source, registration_profile)
     return True

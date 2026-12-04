@@ -1,4 +1,4 @@
-"""Read and verify native application Pods against their manifests."""
+"""Read and verify application Pods against their manifests."""
 import json
 from backend.onprem.domain.intents.contracts import compact_json_digest as digest
 from copy import deepcopy

@@ -83,7 +83,7 @@ class ScenarioController:
                     roundId=round_id, status='not_collected',
                     reason='execution_native_logs_not_collected', lines=[], orchestration=view['orchestration']))
             return JSONResponse(dict(error='discussion.native_action_logs_not_applicable',
-                detail='B4 has read-only evidence tools, not native action logs',
+                detail='B4 has read-only evidence tools, not action logs',
                 orchestration=view['orchestration']), status_code=410)
         value = await self.queries.action_logs(round_id,
             cycle=request.query_params.get("cycle"), action_id=request.query_params.get("actionId"),
@@ -102,7 +102,7 @@ class ScenarioController:
                     operationApplied=view['orchestration'].get('operationApplied'),
                     observedFulfilment=view['orchestration']['observedFulfilment'], orchestration=view['orchestration']))
             return JSONResponse(dict(error='discussion.native_action_evidence_not_applicable',
-                detail='B4 has no executed native action; see the discussion guards and tool trace',
+                detail='B4 has no executed action; see the discussion guards and tool trace',
                 orchestration=view['orchestration']), status_code=410)
         value = await self.queries.action_evidence(round_id,
             cycle=request.query_params.get("cycle"), action_id=request.query_params.get("actionId"), call_id=request.query_params.get("callId"))

@@ -1,4 +1,4 @@
-# Native UPF kernel collector
+# UPF kernel collector
 
 `operations/collectors/upf.py` is an executable, standard-library-only HTTP sidecar. It reads
 the real Linux `gtp5g` generic-netlink family. It does not consume backend desired
@@ -56,7 +56,7 @@ This proves **installed kernel forwarding rules**, not reception of a particular
 PFCP response packet. AMF/SMF OAM and a successful UE TUN-to-N6 probe provide the
 other independent parts of the acceptance evidence chain. SUPI, PDU session ID
 and generation are deliberately absent from kernel records; the coordinator
-must join native SMF identity/IP and actual UE workload attribution, rejecting
+must join SMF identity/IP and actual UE workload attribution, rejecting
 ambiguous mappings rather than assigning identities from counts.
 
 ## HTTP contract
@@ -68,7 +68,7 @@ HTTP 503. Every response sends `Cache-Control: no-store`.
 schemaVersion: cityverse.upf/v1
 available: true | false
 source: gtp5g-netlink
-upf: upf-embb | upf-urllc | upf-mmtc | upf-v2x
+upf: upf-embb
 observedAt: timezone-aware ISO timestamp, null on unavailable
 epoch: boot-ID + netns inode + interface index + collector instance UUID
 interfaceIndex: actual Linux interface index

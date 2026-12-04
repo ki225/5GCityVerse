@@ -18,7 +18,7 @@ file checksum, expiry, or expected revision is accepted.
 All five fields are required. Paths must resolve to regular absolute files.
 Overlays are applied in the stated order and cannot override the city's model,
 bootstrap definition, or generated compiled contract. The compiler still checks
-the city/profile schemas, geometry, native operation profile, capacity and
+the city/profile schemas, geometry, operation profile, capacity and
 rendered configuration. Content digests remain identifiers, not approvals.
 
 `recompile(path)` returns `(compiled_values, manifest)`; `from_environment()`

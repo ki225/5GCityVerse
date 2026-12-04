@@ -20,7 +20,7 @@ class ScenarioRequestError(ValueError):
 
 
 class RoundUnavailable(RoundConflict):
-    """Valid input cannot currently run against the native environment."""
+    """Valid input cannot currently run against the environment."""
 
 
 def idle_snapshot():
@@ -31,4 +31,4 @@ def idle_snapshot():
             "counts": dict.fromkeys(("allocated", "registered", "pduEstablished", "trafficVerified")),
             "perUe": [], "fleetLease": None, "actions": [], "measurements": [], "errors": [],
             "capabilities": {"start": False, "staticPolicy": False, "aiPolicy": False,
-                             "reason": "Native scenario capability verification is incomplete"}}
+                             "reason": "Scenario capability verification is incomplete"}}

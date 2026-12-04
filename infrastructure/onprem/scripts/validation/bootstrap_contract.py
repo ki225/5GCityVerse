@@ -5,8 +5,8 @@ import json
 
 import yaml
 from gnb_artifact import verify_from_environment
-from native_artifact_profiles import HISTORICAL_GNB, REGISTRATION_PAIR
-from native_pair_contract import validate_pair
+from artifact_profiles import HISTORICAL_GNB, REGISTRATION_PAIR
+from pair_contract import validate_pair
 
 
 def require(condition, message):

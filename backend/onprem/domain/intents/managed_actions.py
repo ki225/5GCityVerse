@@ -4,7 +4,7 @@
 # Kinds with a managed scenario-AI executor (see domain/intents/managed_actions.py).
 
 
-# Native identity bound at prepare time rather than read from the frozen observation.
+# Identity bound at prepare time rather than read from the frozen observation.
 
 
 # Placement and UE handoff can affect every service on the city's shared RAN/core host.
@@ -14,9 +14,9 @@
 # (scenario_ai_iteration.allowedActions, budget.allowed_actions and one
 # TargetPolicy per target) still has to name a kind before it is usable.
 
-# Native identity read at validation/prepare time instead of from the frozen
+# Identity read at validation/prepare time instead of from the frozen
 # observation. Only absolute desired-state actions use this; providers still
-# compare-and-swap on the native resourceVersion they read.
+# compare-and-swap on the resourceVersion they read.
 
 # No calibrated service-effect predictor exists for these kinds. Their
 # effect is established only by the post-action verification window, so an

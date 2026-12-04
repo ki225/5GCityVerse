@@ -23,7 +23,7 @@ function initial(key: string, roundId: string | null): ScenarioStopRecord {
  return {key, roundId, status: 'waiting', startedAt: Date.now(), updatedAt: Date.now(), entries: [], lastSignature: '', omitted: 0}
 }
 
-/** A bounded history of observed cleanup transitions, never fabricated native log lines. */
+/** A bounded history of observed cleanup transitions, never fabricated log lines. */
 export function useScenarioStopLog(reference: ScenarioReference | null, connection: ConnectionPollState, adapter: ScenarioAdapter, stopping: boolean) {
  const [record, setRecord] = useState<ScenarioStopRecord | null>(null)
  const progress = connection.progress?.roundId === reference?.roundId

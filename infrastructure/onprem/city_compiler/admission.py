@@ -247,7 +247,7 @@ def validate_rendered(path, values):
             and bootstrap["selectedGnbId"] == values["bootstrap"]["selectedGnbId"],
             "bootstrap selection differs from external operator authority")
     require(bootstrap.get("nativePair") == values["bootstrap"].get("nativePair"),
-            "native pair differs from external operator authority")
+            "pair differs from external operator authority")
     selected = values["bootstrap"]["selectedGnbId"]
     configs = {selected: values["bootstrap"]["gnbConfiguration"], **values["bootstrap"].get("gnbConfigurations", {})}
     workloads = {cell["id"]: cell["workload"] for cell in values["city"]["gnbs"] if cell["id"] in configs}
@@ -257,17 +257,17 @@ def validate_rendered(path, values):
     for cell_id, expected_config in configs.items():
         name = workloads[cell_id]
         configuration = json.loads(names[("ConfigMap", name + "-config")]["data"]["gnb.json"])
-        require(configuration == expected_config, "native RAN configuration differs from external operator authority")
+        require(configuration == expected_config, "RAN configuration differs from external operator authority")
         pod = names[("Deployment", name)]["spec"]["template"]
         annotations = pod["metadata"]["annotations"]
         require(annotations.get("cityverse.io/config-revision") == values["compiledCity"]["configRevision"]
                 and annotations.get("cityverse.io/runtime-profile-digest") == values["compiledCity"]["runtimeProfile"]["digest"]
                 and pod["spec"]["containers"][0]["image"] == bootstrap["ranCapability"]["image"],
-                "native RAN revision or image differs from external operator authority")
+                "RAN revision or image differs from external operator authority")
     if values["bootstrap"].get("nativePair") is not None:
         pair = values["bootstrap"]["nativePair"]
         require(bootstrap["ranCapability"]["image"] == pair["image"],
-                "native pair image differs from external operator authority")
+                "pair image differs from external operator authority")
 
 
 def main():

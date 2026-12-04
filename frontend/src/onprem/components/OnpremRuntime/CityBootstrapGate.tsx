@@ -16,11 +16,11 @@ const bootstrapStates: Record<BootstrapStatus['state'], NetworkStatus> = {
 }
 const STAGES: BootstrapStage[] = ['core', 'gnb', 'ue'];
 const POLL_INTERVAL_MS = 2000;
-// Native reconciliation can require both opening and closing observation windows.
+// Reconciliation can require both opening and closing observation windows.
 const REQUEST_TIMEOUT_MS = 15 * 60 * 1000;
 const STALLED_STAGE_MS = 180000;
-const NativeExecutionReady = createContext(false);
-export const useNativeExecutionReady = () => useContext(NativeExecutionReady);
+const ExecutionReady = createContext(false);
+export const useExecutionReady = () => useContext(ExecutionReady);
 const ActiveBootstrapScenario = createContext<string | null>(null);
 export const useActiveBootstrapScenario = () => useContext(ActiveBootstrapScenario);
 export function retryableFailureStartedAt(status: BootstrapStatus, firstSeenAt: number | null, now: number): number | null {
@@ -145,7 +145,7 @@ export function CityBootstrapGate({ children }: {
         setSubmitting(true);
         setProblem('');
         try {
-            // A progressing bootstrap may span many individually bounded native
+            // A progressing bootstrap may span many individually bounded
             // operations. The independent GET poll continues to show progress.
             const next = await requestBootstrapStatus('POST');
             setStatus(next);
@@ -202,9 +202,9 @@ export function CityBootstrapGate({ children }: {
         </div>
       </div>
     </FloatingDetails>;
-    return <NativeExecutionReady.Provider value={executionReady}>
+    return <ExecutionReady.Provider value={executionReady}>
       <ActiveBootstrapScenario.Provider value={activeScenarioId}>
         <BootstrapControl.Provider value={control}><BootstrapReason.Provider value={facts.reason}>{children}</BootstrapReason.Provider></BootstrapControl.Provider>
       </ActiveBootstrapScenario.Provider>
-    </NativeExecutionReady.Provider>;
+    </ExecutionReady.Provider>;
 }

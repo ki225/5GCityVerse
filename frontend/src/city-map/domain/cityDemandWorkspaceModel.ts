@@ -9,8 +9,8 @@ export interface WorkspaceState {
   catalog: DemandCatalog|null; catalogLoadFailed: boolean; draft: DemandDraft|null; demands:ServiceDemand[]
   stopFailed?:boolean; launchStage?: 'freeze'|'submit'|'start'; pending: boolean; uncertain: boolean; error:string; admission:CityAdmission|null
   operationRef:{intentId:string;operationId:string}|null
-  nativeDraft:DemandDraft|null; nativeReadiness:Awaited<ReturnType<typeof readDemandReadiness>>|null; nativeObservedAt:number
-  nativeStopRequested:boolean; nativeReadinessPending:boolean
+  roundDraft:DemandDraft|null; executionReadiness:Awaited<ReturnType<typeof readDemandReadiness>>|null; readinessObservedAt:number
+  stopRequested:boolean; readinessPending:boolean
   discussionBlocker:string|null
   /** Why editing is closed by the system state (AI lock, running round...); null when open. Set by the UI from GET system state. */
   editLock:string|null
@@ -33,7 +33,7 @@ export interface WorkspacePort {
   stop:typeof stopCityScenario; cancel:typeof cancelScenarioSubmission; runDiscussion:typeof retryCityDiscussion; reconcileReceiver?:typeof reconcileReceiver
 }
 const production:WorkspacePort={catalog:readDemandCatalog,create:createDemandDraft,read:readDemandDraft,save:saveDemandDraft,freeze:freezeDemandDraft,start:startDemandDraft,readiness:readDemandReadiness,stop:stopCityScenario,cancel:cancelScenarioSubmission,submit:submitStructuredCityDemand,operation:readCityAdmission,runDiscussion:retryCityDiscussion,reconcileReceiver,draftFromRound}
-const initial=():WorkspaceState=>({catalog:null,catalogLoadFailed:false,draft:null,demands:[],pending:false,uncertain:false,error:'',admission:null,operationRef:null,nativeDraft:null,nativeReadiness:null,nativeObservedAt:0,nativeStopRequested:false,nativeReadinessPending:false,discussionBlocker:null,editLock:null,launching:false})
+const initial=():WorkspaceState=>({catalog:null,catalogLoadFailed:false,draft:null,demands:[],pending:false,uncertain:false,error:'',admission:null,operationRef:null,roundDraft:null,executionReadiness:null,readinessObservedAt:0,stopRequested:false,readinessPending:false,discussionBlocker:null,editLock:null,launching:false})
 function isMissingDraft(error:unknown) {
   return error instanceof WorkspaceError && (error.code==='draft.not_found'||error.code==='draft.revision_not_found')
 }
@@ -57,7 +57,7 @@ export class CityDemandWorkspaceModel {
       if(!this.value.catalog)await this.refresh()
       return
     }
-    if(this.value.nativeDraft?.scenarioRunId===runId)return
+    if(this.value.roundDraft?.scenarioRunId===runId)return
     const saved=runId
     await this.action(async signal=>{
       const catalog=await this.loadCatalog(signal)
@@ -69,7 +69,7 @@ export class CityDemandWorkspaceModel {
         throw error
       }
       this.startupCatalog=catalog
-      return {catalog,draft,nativeDraft:draft,discussionBlocker:null,demands:this.localDemands(draft,catalog,this.value.draft?.scenarioRunId===saved?this.value.demands:[])}
+      return {catalog,draft,roundDraft:draft,discussionBlocker:null,demands:this.localDemands(draft,catalog,this.value.draft?.scenarioRunId===saved?this.value.demands:[])}
     })
   }
   /**
@@ -90,7 +90,7 @@ export class CityDemandWorkspaceModel {
   getSnapshot=()=>this.value
   subscribe=(listener:()=>void)=>{this.listeners.add(listener);return()=>{this.listeners.delete(listener)}}
   private publish(patch:Partial<WorkspaceState>){this.value={...this.value,...patch};for(const listener of this.listeners)listener()}
-  dispose(){this.epoch++;this.abort?.abort();this.abort=null;this.stopReadiness();this.value={...this.value,pending:false,nativeReadinessPending:false};this.listeners.clear()}
+  dispose(){this.epoch++;this.abort?.abort();this.abort=null;this.stopReadiness();this.value={...this.value,pending:false,readinessPending:false};this.listeners.clear()}
   private stopReadiness(){
     this.readinessAbort?.abort()
     this.readinessAbort=null
@@ -110,11 +110,11 @@ export class CityDemandWorkspaceModel {
     if(this.value.draft?.scenarioRunId===runId){
       Object.assign(patch,{draft:null,demands:[],admission:null,operationRef:null})
     }
-    if(this.value.nativeDraft?.scenarioRunId===runId){
+    if(this.value.roundDraft?.scenarioRunId===runId){
       this.stopReadiness()
       this.startupCatalog=null
-      Object.assign(patch,{nativeDraft:null,nativeReadiness:null,nativeObservedAt:0,
-        nativeReadinessPending:false,nativeStopRequested:false,discussionBlocker:null})
+      Object.assign(patch,{roundDraft:null,executionReadiness:null,readinessObservedAt:0,
+        readinessPending:false,stopRequested:false,discussionBlocker:null})
     }
     return patch
   }
@@ -210,8 +210,8 @@ export class CityDemandWorkspaceModel {
   }
   /** Attach the round the backend names (system state `scenario.roundId`) for the progress and result steps after a refresh. */
   restoreRound=async(roundId:string)=>{
-    const {pending,uncertain,nativeDraft}=this.value
-    if(pending||uncertain||nativeDraft?.scenarioRunId===roundId)return
+    const {pending,uncertain,roundDraft}=this.value
+    if(pending||uncertain||roundDraft?.scenarioRunId===roundId)return
     await this.action(async signal=>{
       const catalog=this.value.catalog??await this.loadCatalog(signal)
       let round:DemandDraft
@@ -220,7 +220,7 @@ export class CityDemandWorkspaceModel {
       this.startupCatalog=catalog
       const draft=this.value.draft
       // An editable draft of the operator is never replaced by the round it was copied from.
-      return {catalog,nativeDraft:round,discussionBlocker:null,...(!draft||draft.scenarioRunId===roundId?{draft:round,demands:this.localDemands(round,catalog,draft?this.value.demands:[])}:{})}
+      return {catalog,roundDraft:round,discussionBlocker:null,...(!draft||draft.scenarioRunId===roundId?{draft:round,demands:this.localDemands(round,catalog,draft?this.value.demands:[])}:{})}
     },{runId:roundId})
   }
   newScenario=()=>{
@@ -271,43 +271,43 @@ export class CityDemandWorkspaceModel {
     await commit()
   }
   private currentExecution(){
-    const {draft,nativeDraft}=this.value
-    return nativeDraft&&nativeDraft.scenarioRunId===draft?.scenarioRunId&&nativeDraft.revision===draft.revision
-      ?nativeDraft.nativeExecution:draft?.nativeExecution
+    const {draft,roundDraft}=this.value
+    return roundDraft&&roundDraft.scenarioRunId===draft?.scenarioRunId&&roundDraft.revision===draft.revision
+      ?roundDraft.nativeExecution:draft?.nativeExecution
   }
   hasRetainedReceiver=()=>{
-    const draft=this.value.nativeDraft, sub=draft?.nativeExecution.submission, rows=draft?.nativeExecution.demands
+    const draft=this.value.roundDraft, sub=draft?.nativeExecution.submission, rows=draft?.nativeExecution.demands
     return Boolean(this.port.reconcileReceiver && sub?.status==='active' && sub.roundId===draft?.scenarioRunId
       && rows?.length && rows.every(row=>(row.reason==='application-or-workload-readback-required'||row.state==='traffic-active')
         && row.pduSessionId && row.trafficRunIds?.length && !row.receiverMeasurement))
   }
   hasRetainedWorkload=()=>{
-    const draft=this.value.nativeDraft, sub=draft?.nativeExecution.submission
+    const draft=this.value.roundDraft, sub=draft?.nativeExecution.submission
     return Boolean(this.port.reconcileReceiver && sub?.status==='active' && sub.roundId===draft?.scenarioRunId
       && draft.nativeExecution.workloadRecoveryAvailable===true)
   }
   readRetainedReceiver=async(recoverWorkload=false)=>{
-    const draft=this.value.nativeDraft, reconcile=this.port.reconcileReceiver
-    if(!draft||!reconcile||this.value.pending||this.value.uncertain||this.value.nativeStopRequested)return
+    const draft=this.value.roundDraft, reconcile=this.port.reconcileReceiver
+    if(!draft||!reconcile||this.value.pending||this.value.uncertain||this.value.stopRequested)return
     if(!(recoverWorkload?this.hasRetainedWorkload():this.hasRetainedReceiver()))return
     const key=crypto.randomUUID()
     await this.action(async signal=>{
       await reconcile(draft.scenarioRunId,key,signal,recoverWorkload)
       return {}
-    },{mutation:true,retry:this.readNativeProgress,runId:draft.scenarioRunId})
-    if(!this.value.error)await this.readNativeProgress()
+    },{mutation:true,retry:this.readRoundProgress,runId:draft.scenarioRunId})
+    if(!this.value.error)await this.readRoundProgress()
   }
   canRetryStart=()=>Boolean(this.value.catalog&&this.value.draft?.status==='frozen'&&!this.value.pending&&!this.value.uncertain
     && this.currentExecution()?.submission?.status==='cancelled')
   hasPendingApplication=()=>{
-    const draft=this.value.nativeDraft, sub=draft?.nativeExecution.submission
+    const draft=this.value.roundDraft, sub=draft?.nativeExecution.submission
     return Boolean(draft?.status==='frozen' && sub?.status==='active' && sub.roundId===draft.scenarioRunId
       && (draft.nativeExecution.preRouteRecoveryAvailable||draft.nativeExecution.demands?.some(row=>row.state==='unknown'
         && row.reason==='prepare-requires-readback'&& row.pduSessionId && row.applicationReady!==true && !row.trafficRunIds?.length)))
   }
   resumePendingStartup=async(retryProbe?:string)=>{
-    const draft=this.value.nativeDraft, catalog=this.startupCatalog, sub=draft?.nativeExecution.submission
-    if(!draft||!catalog||sub?.status!=='active'||sub.roundId!==draft.scenarioRunId||this.value.pending||this.value.uncertain||this.value.nativeStopRequested)return
+    const draft=this.value.roundDraft, catalog=this.startupCatalog, sub=draft?.nativeExecution.submission
+    if(!draft||!catalog||sub?.status!=='active'||sub.roundId!==draft.scenarioRunId||this.value.pending||this.value.uncertain||this.value.stopRequested)return
     const allowed=retryProbe===undefined?this.hasPendingApplication():draft.nativeExecution.demands?.some(row=>
       row.probeRetryAvailable===true && row.retryableProbeCommandId===retryProbe)
     if(!allowed)return
@@ -316,8 +316,8 @@ export class CityDemandWorkspaceModel {
       const current=result.nativeExecution.submission
       if(!current || current.queueId!==sub.queueId || current.requestId!==sub.requestId || current.roundId!==sub.roundId)
         throw Error('startup_recovery_identity_changed')
-      return {nativeDraft:result,...(this.value.draft?.scenarioRunId===result.scenarioRunId?{draft:result}:{})}
-    },{mutation:true,retry:this.readNativeProgress,runId:draft.scenarioRunId})
+      return {roundDraft:result,...(this.value.draft?.scenarioRunId===result.scenarioRunId?{draft:result}:{})}
+    },{mutation:true,retry:this.readRoundProgress,runId:draft.scenarioRunId})
   }
   private launching = false
   launch=async():Promise<boolean>=>{
@@ -372,62 +372,62 @@ export class CityDemandWorkspaceModel {
     const previousQueue=retry?this.currentExecution()?.submission?.queueId:undefined
     this.startupCatalog=catalog
     this.stopReadiness()
-    this.publish({stopFailed:false,nativeDraft:draft,nativeReadiness:null,nativeObservedAt:0,nativeStopRequested:false,nativeReadinessPending:false,discussionBlocker:null})
+    this.publish({stopFailed:false,roundDraft:draft,executionReadiness:null,readinessObservedAt:0,stopRequested:false,readinessPending:false,discussionBlocker:null})
     await this.action(async signal=>{
       const result=await this.port.start(catalog,draft,signal,previousQueue)
-      return {draft:result,nativeDraft:result}
-    },{mutation:true,retry:this.readNativeProgress})
+      return {draft:result,roundDraft:result}
+    },{mutation:true,retry:this.readRoundProgress})
   }
-  private readNativeProgress=async()=>{
-    const previous=this.value.nativeDraft,catalog=this.startupCatalog
+  private readRoundProgress=async()=>{
+    const previous=this.value.roundDraft,catalog=this.startupCatalog
     if(!previous||!catalog)return
     await this.action(async signal=>{
-      const nativeDraft=await this.port.read(catalog,previous.scenarioRunId,signal)
+      const roundDraft=await this.port.read(catalog,previous.scenarioRunId,signal)
       signal.throwIfAborted()
-      if(nativeDraft.revision!==previous.revision)throw Error('frozen_revision_changed')
-      const submission=nativeDraft.nativeExecution.submission
+      if(roundDraft.revision!==previous.revision)throw Error('frozen_revision_changed')
+      const submission=roundDraft.nativeExecution.submission
       const sameActiveAttempt=submission?.status==='active'&&submission.queueId===previous.nativeExecution.submission?.queueId
       if(!sameActiveAttempt)this.stopReadiness()
-      return {nativeDraft,...(sameActiveAttempt?{}:{nativeReadiness:null,nativeObservedAt:0,nativeReadinessPending:false}),
-        ...(['cancelled','completed'].includes(submission?.status??'')?{nativeStopRequested:false,stopFailed:false}:{}),
-        ...(this.value.draft?.scenarioRunId===nativeDraft.scenarioRunId?{draft:nativeDraft}:{})}
+      return {roundDraft,...(sameActiveAttempt?{}:{executionReadiness:null,readinessObservedAt:0,readinessPending:false}),
+        ...(['cancelled','completed'].includes(submission?.status??'')?{stopRequested:false,stopFailed:false}:{}),
+        ...(this.value.draft?.scenarioRunId===roundDraft.scenarioRunId?{draft:roundDraft}:{})}
     },{runId:previous.scenarioRunId})
   }
-  pollNative=async()=>{
-    if(!this.value.uncertain)await this.readNativeProgress()
+  pollRound=async()=>{
+    if(!this.value.uncertain)await this.readRoundProgress()
   }
-  refreshNative=async()=>{
+  refreshRound=async()=>{
     if(this.value.pending||this.value.uncertain)return
     const progressEpoch=this.epoch+1
-    await this.readNativeProgress()
-    const draft=this.value.nativeDraft,submission=draft?.nativeExecution.submission
-    if(progressEpoch!==this.epoch||this.value.error||this.value.nativeStopRequested||this.readinessAbort
+    await this.readRoundProgress()
+    const draft=this.value.roundDraft,submission=draft?.nativeExecution.submission
+    if(progressEpoch!==this.epoch||this.value.error||this.value.stopRequested||this.readinessAbort
       ||!submission?.roundId||submission.status!=='active')return
     const abort=new AbortController()
     this.readinessAbort=abort
-    this.publish({nativeReadinessPending:true})
+    this.publish({readinessPending:true})
     try{
-      const nativeReadiness=await this.port.readiness(submission,abort.signal)
-      if(this.readinessAbort===abort)this.publish({nativeReadiness,nativeObservedAt:Date.now()})
+      const executionReadiness=await this.port.readiness(submission,abort.signal)
+      if(this.readinessAbort===abort)this.publish({executionReadiness,readinessObservedAt:Date.now()})
     }catch(error){
-      if(this.readinessAbort===abort)this.publish({nativeReadiness:null,nativeObservedAt:0,
+      if(this.readinessAbort===abort)this.publish({executionReadiness:null,readinessObservedAt:0,
         ...(error instanceof WorkspaceError&&[401,403].includes(error.status)?{error:error.code}:{})})
     }finally{
       if(this.readinessAbort===abort){
         this.readinessAbort=null
-        this.publish({nativeReadinessPending:false})
+        this.publish({readinessPending:false})
       }
     }
   }
   canRunDiscussion=()=>{
-    const {nativeDraft,pending,uncertain,nativeStopRequested}=this.value
-    if(!nativeDraft)return false
-    const submission=nativeDraft.nativeExecution.submission
-    const discussion=nativeDraft.orchestration
-    return Boolean(!pending&&!uncertain&&!nativeStopRequested&&submission?.status==='active'
-      &&submission.roundId===nativeDraft.scenarioRunId&&discussion?.scenarioRunId===submission.roundId
-      &&nativeDraft.nativeExecution.demands?.some(row=>row.receiverTrafficObserved&&row.receiverMeasurement)
-      &&(discussion.discussionState==='not_started'||(nativeDraft.nativeExecution.discussionRetryAvailable
+    const {roundDraft,pending,uncertain,stopRequested}=this.value
+    if(!roundDraft)return false
+    const submission=roundDraft.nativeExecution.submission
+    const discussion=roundDraft.orchestration
+    return Boolean(!pending&&!uncertain&&!stopRequested&&submission?.status==='active'
+      &&submission.roundId===roundDraft.scenarioRunId&&discussion?.scenarioRunId===submission.roundId
+      &&roundDraft.nativeExecution.demands?.some(row=>row.receiverTrafficObserved&&row.receiverMeasurement)
+      &&(discussion.discussionState==='not_started'||(roundDraft.nativeExecution.discussionRetryAvailable
         &&discussion.discussionState==='completed'&&discussion.decisionState==='unknown'&&discussion.decisionRoundId))
       &&discussion.executionState==='not_started')
   }
@@ -445,7 +445,7 @@ export class CityDemandWorkspaceModel {
     return key
   }
   runDiscussion=async()=>{
-    const draft=this.value.nativeDraft
+    const draft=this.value.roundDraft
     if(!draft||!this.canRunDiscussion())return
     const runId=draft.scenarioRunId
     const commandScope=draft.nativeExecution.discussionRetryAvailable
@@ -458,32 +458,32 @@ export class CityDemandWorkspaceModel {
         const {orchestration}=result
         if(orchestration.scenarioRunId!==runId)throw Error('discussion_operation_invalid')
         acknowledged=true
-        const nativeDraft={...draft,orchestration,nativeExecution:{...draft.nativeExecution}}
-        delete nativeDraft.nativeExecution.discussionRetryAvailable
-        return {nativeDraft,discussionBlocker:result.status==='blocked'?result.reason:null,
-          ...(this.value.draft?.scenarioRunId===runId?{draft:nativeDraft}:{})}
+        const roundDraft={...draft,orchestration,nativeExecution:{...draft.nativeExecution}}
+        delete roundDraft.nativeExecution.discussionRetryAvailable
+        return {roundDraft,discussionBlocker:result.status==='blocked'?result.reason:null,
+          ...(this.value.draft?.scenarioRunId===runId?{draft:roundDraft}:{})}
       },{mutation:true,retry:send,preserveCatalogOnConflict:true,runId})
-      if(acknowledged&&!this.value.error&&!this.value.uncertain)await this.readNativeProgress()
+      if(acknowledged&&!this.value.error&&!this.value.uncertain)await this.readRoundProgress()
     }
     await send()
   }
-  canStopNative=()=>{
-    const draft=this.value.nativeDraft
+  canStopRound=()=>{
+    const draft=this.value.roundDraft
     const submission=draft?.nativeExecution.submission
     const discussion=draft?.orchestration
     const resumeKey=draft?.nativeExecution.resumeEndCommandKey
     if(discussion?.phase==='decision-paused'&&discussion.discussionState==='completed'&&discussion.decisionState==='unknown'
       &&discussion.executionState==='not_started'&&!draft?.nativeExecution.manualEndAvailable&&!resumeKey)return false
-    return Boolean(submission&&!this.value.pending&&!this.value.uncertain&&(!this.value.nativeStopRequested||resumeKey)
+    return Boolean(submission&&!this.value.pending&&!this.value.uncertain&&(!this.value.stopRequested||resumeKey)
       && (mayCancelQueuedSubmission(submission)||submission.roundId&&submission.status==='active'))
   }
-  stopNative=async()=>{
-    const submission=this.value.nativeDraft?.nativeExecution.submission
-    if(!submission||!this.canStopNative())return
-    const commandKey=this.value.nativeDraft?.nativeExecution.resumeEndCommandKey
+  stopRound=async()=>{
+    const submission=this.value.roundDraft?.nativeExecution.submission
+    if(!submission||!this.canStopRound())return
+    const commandKey=this.value.roundDraft?.nativeExecution.resumeEndCommandKey
       ??this.roundCommandKey(submission.roundId??submission.queueId,'city-demand-stop-command')
     this.stopReadiness()
-    this.publish({stopFailed:false,nativeStopRequested:true,nativeReadiness:null,nativeObservedAt:0,nativeReadinessPending:false})
+    this.publish({stopFailed:false,stopRequested:true,executionReadiness:null,readinessObservedAt:0,readinessPending:false})
     await this.action(async()=>{
       // A reserved round ID is not an active round: withdrawal owns queued work.
       if(mayCancelQueuedSubmission(submission)){
@@ -491,11 +491,11 @@ export class CityDemandWorkspaceModel {
         if(!cancelledSubmissionMatches(submission,receipt))throw Error('submission_cancellation_unconfirmed')
       }
       else await this.port.stop(submission.roundId!,commandKey)
-      return {nativeStopRequested:true}
-    },{mutation:true,retry:this.readNativeProgress,runId:this.value.nativeDraft?.scenarioRunId})
+      return {stopRequested:true}
+    },{mutation:true,retry:this.readRoundProgress,runId:this.value.roundDraft?.scenarioRunId})
     // A definitive rejection has no effect to reconcile; an unknown outcome must never be re-dispatched.
-    if(this.value.error&&!this.value.uncertain)this.publish({nativeStopRequested:false,stopFailed:true})
-    if(!this.value.error)await this.readNativeProgress()
+    if(this.value.error&&!this.value.uncertain)this.publish({stopRequested:false,stopFailed:true})
+    if(!this.value.error)await this.readRoundProgress()
   }
   refreshOperation=async()=>{
     const result=this.value.operationRef

@@ -217,7 +217,7 @@ class CityDemandWorkspace:
             self.repository.startup(city_id, run_id, revision)
             return current
         # Resolve all static inputs before the single CAS transaction freezes
-        # both demand revision and exact startup inputs. No native I/O occurs.
+        # both demand revision and exact startup inputs. No I/O occurs.
         bundle = self._startup_inputs(source)
         return self.repository.freeze(city_id, run_id, revision, self._now(), bundle)
 
@@ -258,7 +258,7 @@ class CityDemandWorkspace:
         guard = self.system_state
         async with guard.submit_lock:
             state = await guard.ensure_editing(expected_revision=expected_state)
-            # Freezing resolves and validates everything with no native effect: a refusal leaves EDITING intact.
+            # Freezing resolves and validates everything with no effect: a refusal leaves EDITING intact.
             await asyncio.to_thread(self.freeze, city_id, run_id, {"schemaVersion": SCHEMA, "expectedRevision": revision})
             round_id = state["scenario"]["roundId"] if state["scenario"]["roundSeq"] >= 1 else None
             if round_id:

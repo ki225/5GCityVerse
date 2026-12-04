@@ -20,9 +20,9 @@ import { gnbChange } from '../../domain/actualGnb'
 export function CityStartupView({state,refresh,resumeApplication,retryProbe,readReceiver,recoverWorkload,runDiscussion,canRunDiscussion=false}: {
   state:WorkspaceState;refresh:()=>void;resumeApplication?:()=>void;retryProbe?:(id:string)=>void;readReceiver?:()=>void;recoverWorkload?:()=>void;runDiscussion?:()=>void;canRunDiscussion?:boolean
 }){
-  const draft=state.nativeDraft
+  const draft=state.roundDraft
   if(!draft)return null
-  const execution=draft.nativeExecution,readiness=state.nativeReadiness
+  const execution=draft.nativeExecution,readiness=state.executionReadiness
   const submission=execution.submission
   const receiverSummary=summarizeReceivers(execution.demands)
   return <section data-testid="city-startup-result" className="space-y-2 rounded border p-3 text-xs" aria-label="城市情境啟動與實際連線">
@@ -37,12 +37,12 @@ export function CityStartupView({state,refresh,resumeApplication,retryProbe,read
     {runDiscussion&&submission?.status==='active'&&(draft.orchestration?.discussionState==='not_started'||execution.discussionRetryAvailable)&&<div className="space-y-1">
       <button type="button" data-testid={execution.discussionRetryAvailable?'city-ai-retry':'city-ai-run'} disabled={!canRunDiscussion} onClick={runDiscussion} className="min-h-9 rounded border px-3">{execution.discussionRetryAvailable?'重新執行本輪 AI 決策':'執行本輪 AI 決策'}</button>
     </div>}
-    <button type="button" disabled={state.pending||state.nativeReadinessPending||state.uncertain} onClick={refresh} className="min-h-9 rounded border px-3">查詢原情境啟動結果</button>
-    {resumeApplication&&<button type="button" data-testid="city-resume-application" disabled={state.pending||state.uncertain||state.nativeStopRequested} onClick={resumeApplication} className="ml-2 min-h-9 rounded border px-3">核對現有應用並繼續啟動</button>}
-    {readReceiver&&<button type="button" data-testid="city-reconcile-receiver" disabled={state.pending||state.uncertain||state.nativeStopRequested} onClick={readReceiver} className="ml-2 min-h-9 rounded border px-3">核對此接收端量測</button>}
-    {recoverWorkload&&<button type="button" data-testid="city-recover-workload" disabled={state.pending||state.uncertain||state.nativeStopRequested} onClick={recoverWorkload} className="ml-2 min-h-9 rounded border px-3">接回執行中的流量</button>}
+    <button type="button" disabled={state.pending||state.readinessPending||state.uncertain} onClick={refresh} className="min-h-9 rounded border px-3">查詢原情境啟動結果</button>
+    {resumeApplication&&<button type="button" data-testid="city-resume-application" disabled={state.pending||state.uncertain||state.stopRequested} onClick={resumeApplication} className="ml-2 min-h-9 rounded border px-3">核對現有應用並繼續啟動</button>}
+    {readReceiver&&<button type="button" data-testid="city-reconcile-receiver" disabled={state.pending||state.uncertain||state.stopRequested} onClick={readReceiver} className="ml-2 min-h-9 rounded border px-3">核對此接收端量測</button>}
+    {recoverWorkload&&<button type="button" data-testid="city-recover-workload" disabled={state.pending||state.uncertain||state.stopRequested} onClick={recoverWorkload} className="ml-2 min-h-9 rounded border px-3">接回執行中的流量</button>}
     {retryProbe&&submission?.status==='active'&&execution.demands?.map(row=>row.probeRetryAvailable&&row.retryableProbeCommandId
-      ? <button key={row.demandId} type="button" data-testid="city-retry-probe" disabled={state.pending||state.uncertain||state.nativeStopRequested} onClick={()=>retryProbe(row.retryableProbeCommandId!)} className="ml-2 min-h-9 rounded border px-3">重新檢查 {row.ueId} 到接收端的連線</button> : null)}
+      ? <button key={row.demandId} type="button" data-testid="city-retry-probe" disabled={state.pending||state.uncertain||state.stopRequested} onClick={()=>retryProbe(row.retryableProbeCommandId!)} className="ml-2 min-h-9 rounded border px-3">重新檢查 {row.ueId} 到接收端的連線</button> : null)}
   </section>
 }
 export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,actualGnb}:{actualGnb?:ReadonlyMap<string,string>;onSelectDemand?:(s:DemandSelection)=>void;state:WorkspaceState;model:CityDemandWorkspaceModel;onStarted?:()=>void}){
@@ -51,7 +51,7 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,ac
   const activeScenarioId=useActiveBootstrapScenario()
   function refresh(){
     city?.refreshCatalog()
-    if(!state.catalog && !state.draft && !state.nativeDraft)void model.restoreStart(activeScenarioId??undefined)
+    if(!state.catalog && !state.draft && !state.roundDraft)void model.restoreStart(activeScenarioId??undefined)
     else void model.refresh()
   }
   const catalog=state.catalog,editable=model.editable()
@@ -129,14 +129,14 @@ export function useDemandWorkspace(cityRef:CityDemandRequest['cityDefinitionRef'
     restore()
     return unsubscribe
   },[model,activeScenarioId])
-  const nativeStatus=state.nativeDraft?.nativeExecution.status
-  const discussionState=state.nativeDraft?.orchestration?.discussionState
-  const executionState=state.nativeDraft?.orchestration?.executionState
+  const executionStatus=state.roundDraft?.nativeExecution.status
+  const discussionState=state.roundDraft?.orchestration?.discussionState
+  const executionState=state.roundDraft?.orchestration?.executionState
   useEffect(()=>{
-    if(!state.nativeDraft||!(['queued','running','partial','unknown'].includes(nativeStatus??'')
+    if(!state.roundDraft||!(['queued','running','partial','unknown'].includes(executionStatus??'')
       ||discussionState==='running'||['prepared','authorized','applying','verifying'].includes(executionState??'')))return
-    const stopPolling=adaptivePoll(()=>{if(!model.getSnapshot().pending && !model.getSnapshot().launchStage)return model.pollNative()},3000,15000,ROUND_ENDED_POLL_MS)
+    const stopPolling=adaptivePoll(()=>{if(!model.getSnapshot().pending && !model.getSnapshot().launchStage)return model.pollRound()},3000,15000,ROUND_ENDED_POLL_MS)
     return stopPolling
-  },[model,state.nativeDraft?.scenarioRunId,nativeStatus,discussionState,executionState])
+  },[model,state.roundDraft?.scenarioRunId,executionStatus,discussionState,executionState])
   return {state,model}
 }

@@ -6,7 +6,7 @@ import re
 
 
 CAPABILITY = 'cityverse.free-ran-ue.registration-only/v1'
-# Bound supported by the commissioned native RequestedManagedNSSAI encoder.
+# Bound supported by the commissioned RequestedManagedNSSAI encoder.
 MAX_REQUESTED_SLICES = 8
 SOCKET = '/run/fru-control/ue.sock'
 BINARY = '/free-ran-ue/free-ran-ue'
@@ -38,9 +38,9 @@ class RegistrationOnlyProfile:
 
     def __post_init__(self):
         if not isinstance(self.identity_mapping_version, str) or not 1 <= len(self.identity_mapping_version) <= 128:
-            raise ValueError('Explicit native identity mapping version required')
+            raise ValueError('Explicit identity mapping version required')
         if not isinstance(self.image, str) or not re.fullmatch(r'[^@\s]+@sha256:[0-9a-f]{64}', self.image):
-            raise ValueError('Immutable admitted native image required')
+            raise ValueError('Immutable admitted image required')
         if any(type(n) is not int or not 0 < n <= 86400000 for n in (
                 self.registration_timeout_ms, self.activation_timeout_ms, self.control_timeout_ms, self.stop_timeout_ms)):
             raise ValueError('All protocol budgets must be explicitly configured')
@@ -58,7 +58,7 @@ class RegistrationOnlyProfile:
                     or any(type(s) is not AuthorizedService for s in services) or len(set(services)) != len(services)):
                 raise ValueError('Invalid per-UE service authorization')
             if len({(service.sst, service.sd) for service in services}) > MAX_REQUESTED_SLICES:
-                raise ValueError('Native registration supports at most eight distinct requested slices')
+                raise ValueError('Registration supports at most eight distinct requested slices')
             seen.add(supi)
 
     @classmethod
@@ -70,7 +70,7 @@ class RegistrationOnlyProfile:
                     or document['schemaVersion'] != 'cityverse.native-registration-profile/v1'
                     or document['startupMode'] != 'registration-only-v1'
                     or type(document['authorizations']) is not list):
-                raise ValueError('Invalid native profile envelope')
+                raise ValueError('Invalid profile envelope')
             budgets = document['timeouts']
             if type(budgets) is not dict or set(budgets) != {'registrationMilliseconds', 'activationMilliseconds', 'controlMilliseconds', 'stopMilliseconds'}:
                 raise ValueError('Explicit protocol budgets required')
@@ -88,7 +88,7 @@ class RegistrationOnlyProfile:
                        budgets['activationMilliseconds'], budgets['controlMilliseconds'], budgets['stopMilliseconds'],
                        document['identityMappingVersion'])
         except (KeyError, TypeError):
-            raise ValueError('Malformed native registration profile') from None
+            raise ValueError('Malformed registration profile') from None
 
     def services(self, supi):
         for candidate, services in self.authorizations:
@@ -107,23 +107,23 @@ class RegistrationOnlyProfile:
 
 
 def _nssai_authorization(snapshot, services):
-    """Validate native negotiated slices, never infer Allowed from config.
+    """Validate negotiated slices, never infer Allowed from config.
 
     One slice may authorize several DNNs. NAS Requested NSSAI contains that
     slice once; the actual Registration Accept must authorize the whole set.
     The control incarnation/revision and surrounding read fences bind these
-    fields to the current native process, not to a saved subscriber record.
+    fields to the current process, not to a saved subscriber record.
     """
     if (type(services) is not tuple or not services
             or any(type(service) is not AuthorizedService for service in services)
             or type(snapshot) is not dict
             or type(snapshot.get('sliceAuthorizationVerified')) is not bool):
-        raise ValueError('Native NSSAI authorization contract unavailable')
+        raise ValueError('NSSAI authorization contract unavailable')
     authorizations = snapshot.get('authorizedServices')
     if (type(authorizations) is not list
             or any(type(row) is not dict or set(row) != {'dnn', 'sst', 'sd'} for row in authorizations)
             or tuple(AuthorizedService(**row) for row in authorizations) != services):
-        raise ValueError('Native service scope differs from commissioned services')
+        raise ValueError('Service scope differs from commissioned services')
     expected = sorted({(service.sst, service.sd) for service in services})
     if len(expected) > MAX_REQUESTED_SLICES:
         raise ValueError('Unsupported commissioned Requested NSSAI cardinality')
@@ -131,22 +131,22 @@ def _nssai_authorization(snapshot, services):
     for field in ('requestedNssai', 'allowedNssai'):
         rows = snapshot.get(field)
         if type(rows) is not list or len(rows) > MAX_REQUESTED_SLICES:
-            raise ValueError('Native NSSAI list invalid')
+            raise ValueError('NSSAI list invalid')
         values = []
         for row in rows:
             if (type(row) is not dict or set(row) != {'sst', 'sd'}
                     or type(row['sst']) is not int or not 0 <= row['sst'] <= 255
                     or type(row['sd']) is not str or not re.fullmatch(r'[0-9a-f]{6}', row['sd'])):
-                raise ValueError('Native S-NSSAI invalid')
+                raise ValueError('S-NSSAI invalid')
             values.append((row['sst'], row['sd']))
         if values != sorted(set(values)):
-            raise ValueError('Native NSSAI must be canonical and unique')
+            raise ValueError('NSSAI must be canonical and unique')
         parsed[field] = values
     if parsed['requestedNssai'] != expected:
         raise ValueError('Requested NSSAI differs from commissioned slices')
     verified = snapshot['sliceAuthorizationVerified']
     if verified and (snapshot.get('registrationState') != 'registered' or parsed['allowedNssai'] != expected):
-        raise ValueError('Contradictory native slice authorization')
+        raise ValueError('Contradictory slice authorization')
     if snapshot.get('registrationState') == 'registered' and not verified:
         raise ValueError('Registered UE has no negotiated slice authorization')
     return verified

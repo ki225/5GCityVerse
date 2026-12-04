@@ -1,4 +1,4 @@
-"""Native operations for one commissioned UE and one run-scoped receiver."""
+"""Operations for one commissioned UE and one run-scoped receiver."""
 import asyncio
 import ipaddress
 import json
@@ -115,27 +115,27 @@ class DemandResources:
 
     async def select_upf(self):
         # A single commissioned UPF is the SMF's only candidate. For a choice of
-        # UPFs, install the native selector for this upcoming PDU before NAS.
+        # UPFs, install the selector for this upcoming PDU before NAS.
         if len(self.smf['targets']) == 1 and self.row['upfId'] in self.smf['targets']:
             return {}
         if self.row['upfId'] not in self.smf['targets']:
             raise ValueError(f"No configured SMF target for {self.row['upfId']}")
         return await self._session_target(await self.control('status'))
 
-    async def _session_target(self, native):
-        from backend.onprem.runtime.resources.upf_control import NativeSmfUpfClient
-        client = NativeSmfUpfClient(self.smf['smfOrigin'], timeout=self.smf['requestTimeoutSeconds'])
-        request = dict(supi=native['supi'], pduSessionId=native['nextPduSessionId'])
-        if native['sessionState'] == 'absent':
+    async def _session_target(self, reported):
+        from backend.onprem.runtime.resources.upf_control import SmfUpfClient
+        client = SmfUpfClient(self.smf['smfOrigin'], timeout=self.smf['requestTimeoutSeconds'])
+        request = dict(supi=reported['supi'], pduSessionId=reported['nextPduSessionId'])
+        if reported['sessionState'] == 'absent':
             planned = self.row['upfId']
             request['target'] = self.smf['targets'][planned].get('native_upf_id') or planned
-        elif native['sessionState'] != 'active':
+        elif reported['sessionState'] != 'active':
             return {}
         result = await asyncio.to_thread(client.select_session, request)
         for name, spec in self.smf['targets'].items():
             if name == result['name'] or spec.get('native_upf_id') == result['upfId']:
                 return dict(upfId=name)
-        raise ValueError(f"Unconfigured serving UPF {result['name']} for {native['supi']}")
+        raise ValueError(f"Unconfigured serving UPF {result['name']} for {reported['supi']}")
 
     async def session(self):
         profile = self.commission.registration
@@ -143,35 +143,35 @@ class DemandResources:
         city = self.commission.city
         service = next(s for s in city.profile(city.definition.service_catalog_ref, 'services').services
                        if s.id == self.demand.service_id)
-        native = await self.control('status')
-        if native['supi'] != identity.supi or native['registrationState'] != 'registered':
-            raise RuntimeError(f"{self.demand.ue_id} registration is {native['registrationState']}")
-        reused = native['sessionState'] == 'active'
-        if native['sessionState'] == 'absent':
-            await self.control('activate', dict(supi=identity.supi, incarnation=native['incarnation'],
-                operationId=self.row.get('sessionOperationId') or 'pdu-' + self.row['jobId'], expectedRevision=native['revision'],
-                expectedPduSessionId=native['nextPduSessionId'], timeoutMilliseconds=profile.activation_timeout_ms,
+        reported = await self.control('status')
+        if reported['supi'] != identity.supi or reported['registrationState'] != 'registered':
+            raise RuntimeError(f"{self.demand.ue_id} registration is {reported['registrationState']}")
+        reused = reported['sessionState'] == 'active'
+        if reported['sessionState'] == 'absent':
+            await self.control('activate', dict(supi=identity.supi, incarnation=reported['incarnation'],
+                operationId=self.row.get('sessionOperationId') or 'pdu-' + self.row['jobId'], expectedRevision=reported['revision'],
+                expectedPduSessionId=reported['nextPduSessionId'], timeoutMilliseconds=profile.activation_timeout_ms,
                 dnn=service.dnn, sst=service.sst, sd=service.sd or ''))
-            native = await self.control('status')
+            reported = await self.control('status')
         async with asyncio.timeout(profile.activation_timeout_ms / 1000):
-            while native['sessionState'] == 'pending':
+            while reported['sessionState'] == 'pending':
                 await asyncio.sleep(.25)
-                native = await self.control('status')
-        if (native['sessionState'] != 'active' or native['supi'] != identity.supi
-                or (native['dnn'], native['sst'], native['sd'].upper()) !=
+                reported = await self.control('status')
+        if (reported['sessionState'] != 'active' or reported['supi'] != identity.supi
+                or (reported['dnn'], reported['sst'], reported['sd'].upper()) !=
                    (service.dnn, service.sst, (service.sd or '').upper())):
-            raise RuntimeError(f"PDU for {service.id}: {native['sessionState']} {native.get('reason') or native['dnn']}")
-        address = str(ipaddress.IPv4Address(native['ueIp']))
+            raise RuntimeError(f"PDU for {service.id}: {reported['sessionState']} {reported.get('reason') or reported['dnn']}")
+        address = str(ipaddress.IPv4Address(reported['ueIp']))
         interfaces = json.loads(await retry_timeouts(
             lambda limit: self.client.run('exec', self.row['podName'], '-c', 'ue', '--', 'ip', '-j', 'address', 'show',
                                           timeout=limit), WRITE_TIMEOUTS, 'exec-address', self.tag()))
         tun = next((i['ifname'] for i in interfaces if any(a.get('local') == address for a in i['addr_info'])), None)
         if not tun:
             raise RuntimeError(f'No UE interface for PDU address {address}')
-        serving = await self._session_target(native) if len(self.smf['targets']) > 1 else {}
+        serving = await self._session_target(reported) if len(self.smf['targets']) > 1 else {}
         return dict(**serving, pduEstablished=True, reusedPdu=reused, ueIp=address, tun=tun,
-                    pduSessionId=native['nextPduSessionId'], sessionKey=dict(ueId=self.demand.ue_id,
-                    pduSessionId=native['nextPduSessionId'], generation=native['incarnation']))
+                    pduSessionId=reported['nextPduSessionId'], sessionKey=dict(ueId=self.demand.ue_id,
+                    pduSessionId=reported['nextPduSessionId'], generation=reported['incarnation']))
 
     def tag(self, **extra):
         return context_text(self.run, self.row, app=self.row.get('applicationInstanceId'), **extra)

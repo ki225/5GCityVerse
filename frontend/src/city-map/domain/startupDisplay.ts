@@ -1,7 +1,7 @@
 import { terms } from '../../i18n/terms'
-import type { NativeExecution } from '../../services/intent/cityDemandWorkspace'
+import type { RoundExecution } from '../../services/intent/cityDemandWorkspace'
 
-type Row = NonNullable<NativeExecution['demands']>[number]
+type Row = NonNullable<RoundExecution['demands']>[number]
 export interface ReceiverSummary {
   measured: number; total: number; mbps: number; packets: number; lostPackets: number
   missing: Array<{ demandId: string; ueId: string; reason: string }>

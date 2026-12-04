@@ -2,7 +2,7 @@
 
 Every tc change is one typed NETWORK_LATENCY mutation (kubectl exec into the Pod's own network
 namespace, since the N3/N6 ipvlan slaves cannot be shaped from the host
-master) that owns no allocation state. Reads use the NATIVE_PROBE read port.
+master) that owns no allocation state. Reads use the PROBE read port.
 
 reconcile(): live Pods + topology source (default: compiled city) + scenario
 positions -> latency_rules.desired_state -> per Pod (one lock per Pod, Pods in

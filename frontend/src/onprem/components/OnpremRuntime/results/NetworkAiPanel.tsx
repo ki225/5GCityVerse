@@ -7,7 +7,7 @@ import { type ScenarioAdapter } from '../ScenarioContext';
 import { OnpremPolicyPanel, OnpremRoundEvidence, OnpremRoundOutcome } from '../ScenarioPanels';
 import { actionRelatedPanels, roundActions, scopedActions, selectedActivityAction, type ActionSummary, type ActionResource } from '../../../services/evidence/actionEvidence';
 import { useActionEvidence, useActionLogs } from './useActionEvidence';
-import { DailyNativeObservationPanel } from '../DailyNativeObservationPanel';
+import { DailyObservationPanel } from '../DailyObservationPanel';
 import { intentEvidence, rows } from '../../IntentWorkspace/intentPresentation';
 import { verifiedOperationWindow } from '../../../services/evidence/operationPresentation';
 import type { ServiceIntentView } from '../../../../services/intent/intents';
@@ -251,7 +251,7 @@ function SelectedActionDetails({ adapter, action }: {
 function Records({ adapter }: {
     adapter: ScenarioAdapter;
 }) {
-    return <div className="space-y-2"><EvidenceDisclosure title={'操作稽核與原始資料'}><OnpremPolicyPanel adapter={adapter}/><pre className="whitespace-pre-wrap break-all text-[10px]">{JSON.stringify(adapter.observation?.samples ?? [], null, 2)}</pre></EvidenceDisclosure><EvidenceDisclosure title={'執行限制、資料品質與日常觀測'}><OnpremRoundEvidence adapter={adapter}/><DailyNativeObservationPanel placement="inline"/></EvidenceDisclosure></div>;
+    return <div className="space-y-2"><EvidenceDisclosure title={'操作稽核與原始資料'}><OnpremPolicyPanel adapter={adapter}/><pre className="whitespace-pre-wrap break-all text-[10px]">{JSON.stringify(adapter.observation?.samples ?? [], null, 2)}</pre></EvidenceDisclosure><EvidenceDisclosure title={'執行限制、資料品質與日常觀測'}><OnpremRoundEvidence adapter={adapter}/><DailyObservationPanel placement="inline"/></EvidenceDisclosure></div>;
 }
 export function NetworkDiagnostics({adapter}: {adapter:ScenarioAdapter}) {
   return <div className="space-y-2"><ActionDetails adapter={adapter}/><DecisionSummary adapter={adapter}/>

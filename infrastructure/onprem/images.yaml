@@ -50,8 +50,8 @@ images:
       repository: https://github.com/free-ran-ue/free-ran-ue
       commit: f5f7848585d69dabe2e2023de388833bb80e6581
     description: >-
-      Native gNB/UE pair for deferred PDU registration and NSSAI authorization.
-      Use values --native-pair-dir with this build for native commissioning.
+      GNB/UE pair for deferred PDU registration and NSSAI authorization.
+      Use values --pair-dir with this build for commissioning.
     builder:
       script: backend/onprem/images/fru-registration-image-v1/build.py
       args:

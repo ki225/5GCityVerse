@@ -18,7 +18,7 @@ class NetworkQueries:
                     (r.get('sessionState') == 'active' or
                      (r.get('podUid') and bindings.get(r['ueId']) == r['podUid']))}
         traffic = set(current.get('traffic', ())) if active else set()
-        rows = [dict(row, deviceId=row['ueId'], slice=bootstrap.bindings[row['ueId']][1].native_access_slice,
+        rows = [dict(row, deviceId=row['ueId'], slice=bootstrap.bindings[row['ueId']][1].access_slice,
                      registered=row['state'] == 'registered', pduEstablished=row['ueId'] in sessions,
                      trafficVerified=row['ueId'] in traffic) for row in report['perUe']]
         slices = {s: dict(registered=sum(r['slice'] == s and r['registered'] for r in rows),
@@ -53,5 +53,5 @@ class NetworkQueries:
             source=ue['evidenceSources'], error='; '.join(ue['errors']), ranHealth=None, ue=ue)
         if include_daily:
             core['dailyNativeObservation'] = public_daily_observation(
-                await self.context.service.daily_native_observation(ue))
+                await self.context.service.daily_observation(ue))
         return dict(free5gc=core, metrics=metrics, slices=slices)

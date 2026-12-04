@@ -15,7 +15,7 @@ import uuid
 
 import yaml
 
-from backend.onprem.operations.deployment import source_staging, native_runtime
+from backend.onprem.operations.deployment import source_staging, cluster_runtime
 from backend.onprem.operations.deployment.commission_sources import source_documents
 from backend.onprem.core.config_files import require
 
@@ -62,9 +62,9 @@ class Cluster:
         return self.call(['create', '-f', '-', '-o', 'json'], doc)
 
 
-def verify_local_images(documents, native_images):
+def verify_local_images(documents, pinned_images):
     """Check locally distributed image aliases through the same CRI as kubelet."""
-    required = set(native_images)
+    required = set(pinned_images)
     for doc in documents:
         if doc['kind'] not in WORKLOADS:
             continue
@@ -96,7 +96,7 @@ def verify_local_images(documents, native_images):
                 'Rendered AMF lacks the membership API. Regenerate values, city inputs and render with the current AMF.')
         require((name, digest) != ('docker.io/cityverse/traffic-manager',
                 'sha256:53f8f3f0a050c7513be271678e4e84495957f5505e2d132a0fab0624d21e6ff4'),
-                'Selected traffic manager lacks native census. Regenerate values, city profiles and render.')
+                'Selected traffic manager lacks census. Regenerate values, city profiles and render.')
         aliases.add(name + '@' + digest)
     missing = sorted(aliases - available)
     require(not missing, 'Import these exact image manifests and repository aliases into containerd k8s.io: ' +
@@ -212,22 +212,22 @@ def commission(args, scratch):
     smf = state / 'smf'
     socket_dir = state / 'managed-qos'
     require(len(os.fsencode(socket_dir / 'smf.sock')) < 108, 'Managed QoS socket path exceeds the Linux Unix socket limit')
-    native = ROOT / 'backend/onprem'
+    backend_root = ROOT / 'backend/onprem'
     overlay = {'localStorage': {'mongodb': {'enabled': True, 'path': str(storage),
                                             'nodeName': args.node, 'createStorageClass': False}},
                'nativeRuntime': {'enabled': True, 'smf': {'stateHostPath': str(smf),
                    'managedQos': {'socketDirectory': str(socket_dir)}}}}
     for role, file in [('ranEvidence', 'api/network/evidence_endpoint.py'), ('upfEvidence', 'operations/collectors/upf.py')]:
         overlay['nativeRuntime'][role] = {'sourceRevision': hashlib.sha256(
-            (native / file).read_text(encoding='utf-8').encode()).hexdigest()}
-    layer = scratch / 'native-values.json'
+            (backend_root / file).read_text(encoding='utf-8').encode()).hexdigest()}
+    layer = scratch / 'runtime-values.json'
     write(layer, overlay)
     sources['overlays'] = [*sources['overlays'], str(layer)]
     inputs = scratch / 'city-inputs.json'
     write(inputs, sources)
     creds = scratch / 'credential-groups.json'
     write(creds, json.loads(args.credentials.read_bytes()))
-    native_runtime.commission_ue_credentials(creds, 'free5gc-onprem', lambda _: '', lambda _: None)
+    cluster_runtime.commission_ue_credentials(creds, 'free5gc-onprem', lambda _: '', lambda _: None)
     def generate(c, manifest, mapping, save):
         from backend.onprem.operations.deployment.host_n6 import n6_plan, configure as configure_n6, verify_cluster_use
         docs = list(yaml.safe_load_all(Path(manifest['path']).read_bytes()))
@@ -304,7 +304,7 @@ def commission(args, scratch):
             kube.create(dict(apiVersion='storage.k8s.io/v1',kind='StorageClass',
                 metadata=dict(name='cityverse-local',labels={OWNER:owner['id']}),
                 provisioner='kubernetes.io/no-provisioner',volumeBindingMode='WaitForFirstConsumer',reclaimPolicy='Retain'))
-        native_runtime.main(['--apply', '--context', c.context, '--namespace', c.namespace,
+        cluster_runtime.main(['--apply', '--context', c.context, '--namespace', c.namespace,
              '--node', args.node, '--kubeconfig', str(args.kubeconfig), '--state-directory', str(state),
              '--mongo-data-directory', str(storage), '--smf-state-directory', str(smf),
              '--unbound-pv-owner',owner['id'],
@@ -334,7 +334,7 @@ def commission(args, scratch):
     shutil.copyfile(operator_settings, pending_settings)
     os.replace(pending_settings, state/'operator.env')
     write(state/'environment.json', environment)
-    print(f'Commission ready for native startup: {state / "environment.json"}')
+    print(f'Commission ready for startup: {state / "environment.json"}')
 
 
 def main():

@@ -17,7 +17,7 @@ function Configuration({value,kind}:{value:unknown;kind:string}){
   return <span>此動作尚無可公開確認的配置數值。</span>
 }
 
-/** Fixed labels and bounded numbers; no native selector or arbitrary payload rendering. */
+/** Fixed labels and bounded numbers; no selector or arbitrary payload rendering. */
 export function PublicActionSummary({intent}:{intent:ServiceIntentView|null|undefined}){
   const operation=intent?.latest_operation
   const dto=factRecord(operation?.public_actions)

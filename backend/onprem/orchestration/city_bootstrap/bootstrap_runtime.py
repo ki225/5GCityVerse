@@ -224,7 +224,7 @@ class CityBootstrap:
         driver = self.context.resident_renderer
         if driver is None:
             raise RuntimeError('Resident UE driver is not configured')
-        manifest = driver.pod_manifest(1, index, dict(slice=binding.native_access_slice,
+        manifest = driver.pod_manifest(1, index, dict(slice=binding.access_slice,
             credentialGroup=binding.credential_group, supis=[binding.supi],
             spatialAccess={'endpoint': cell['workload']}))
         if cell['id'] in self.documents:

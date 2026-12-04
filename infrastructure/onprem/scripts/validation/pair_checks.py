@@ -6,7 +6,7 @@ import subprocess
 
 import yaml
 from oci_artifact import require
-from native_artifact_profiles import REGISTRATION, NSSAI_AUTHORIZATION
+from artifact_profiles import REGISTRATION, NSSAI_AUTHORIZATION
 
 
 def check_pair_cli(executable, work, gnb_configuration, source, registration_profile):
@@ -15,7 +15,7 @@ def check_pair_cli(executable, work, gnb_configuration, source, registration_pro
         if type(registration_profile) is dict:
             registration_profile = RegistrationOnlyProfile.from_document(registration_profile)
         require(type(registration_profile) is RegistrationOnlyProfile,
-                "exact validated native registration profile required")
+                "exact validated registration profile required")
     def run(arguments):
         return subprocess.run([str(executable), *arguments], cwd=work, capture_output=True,
                               text=True, timeout=15, env={"PATH": "/usr/bin:/bin", "LANG": "C"})

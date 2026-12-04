@@ -18,7 +18,7 @@ def routes(*, network, topology, observations, city_infra, city_observability, p
         Route('/api/network/metrics', network.metrics, methods=['GET']),
         Route('/api/network/core-status', network.free5gc, methods=['GET']),
         Route('/api/network/topology', topology.status, methods=['GET']),
-        Route('/api/network/daily-observation', observations.daily_native_observation, methods=['GET']),
+        Route('/api/network/daily-observation', observations.daily_observation, methods=['GET']),
         Route('/api/network/analyze-daily-trend', observations.daily_trend, methods=['POST']),
         Route('/api/city/infra', city_infra.status, methods=['GET']),
         Route('/api/city/observability', city_observability.status, methods=['GET']),
@@ -80,7 +80,7 @@ from backend.onprem.api.city.city import CityProjection
 def create_app(*, settings=None, context=None):
     """Build an isolated app; injected context replaces external adapters in API tests.
 
-    Native controllers start only in the ASGI lifespan. Importing this factory
+    Controllers start only in the ASGI lifespan. Importing this factory
     alone never creates databases or acquires a process fence.
     """
     if settings is not None and context is not None and settings != context.settings:

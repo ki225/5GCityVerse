@@ -4,7 +4,7 @@ import { sessionHeaders } from '../../services/browserSession';
 import { interruptedObservationMessage } from '../../services/observation/observationError';
 import { type SpatialDemand } from './city/spatialDemand';
 import { SCENARIO_SLICES, type ServiceProfileId } from '../../domain/scenarios';
-import { nativeReceiverDirections, validatedNativeBindings, type NativeSessionBindings } from './evidence/nativeSessionBindings';
+import { receiverDirections, validatedSessionBindings, type SessionBindings } from './evidence/sessionBindings';
 import { populationErrorMessage, PopulationHttpError } from './city/cityPopulation';
 import {parseDiscussion,type DiscussionView} from '../../services/intent/discussion';
 export type ScenarioStrategy = 'none';
@@ -78,7 +78,7 @@ export type ReceiverMeasurement = UeBinding & {
 export type ScenarioSnapshot = {
     releaseProof?: {networkContinuity?: 'proven' | 'unproven'};
     orchestration?: DiscussionView;
-    nativeSessionBindings?: NativeSessionBindings;
+    nativeSessionBindings?: SessionBindings;
     populationRevision?: number;
     lifecycle?: ScenarioLifecycle;
     agentRuntime?: {
@@ -189,7 +189,7 @@ export function acceptScenarioSnapshot(current: ScenarioSnapshot | null, incomin
     if (current && incoming.sequence === current.sequence && current.roundId === incoming.roundId
         && current.generation === incoming.generation && current.policyRevision === incoming.policyRevision
         && incoming.agentRuntime && incoming.agentRuntime.updatedAt > (current.agentRuntime?.updatedAt ?? 0)) {
-        // Agent progress has its own clock; it cannot renew native evidence or its sequence.
+        // Agent progress has its own clock; it cannot renew evidence or its sequence.
         return { ...current, agentRuntime: incoming.agentRuntime };
     }
     // `sequence` counts from 1 inside each round, so it orders snapshots of one round only. A tab opened before a submission holds
@@ -217,9 +217,9 @@ function deviceBinding(binding: UeBinding, generation: number | null): boolean {
         && ['sessionId', 'ueIp', 'tun', 'upf'].every(key => !(key in binding)));
 }
 function bindingKey(binding: UeBinding): string | null {
-    const nativeSession = Number.isSafeInteger(binding.sessionId) && Number(binding.sessionId) >= 1 && Number(binding.sessionId) <= 255;
+    const validSessionId = Number.isSafeInteger(binding.sessionId) && Number(binding.sessionId) >= 1 && Number(binding.sessionId) <= 255;
     return binding.scenario in SCENARIO_SLICE
-        && BINDING_KEYS.every(key => key === 'sessionId' ? nativeSession || (typeof binding[key] === 'string' && binding[key]!.length > 0)
+        && BINDING_KEYS.every(key => key === 'sessionId' ? validSessionId || (typeof binding[key] === 'string' && binding[key]!.length > 0)
             : typeof binding[key] === 'string' && binding[key]!.length > 0)
         ? JSON.stringify(BINDING_KEYS.map(key => key === 'sessionId' ? String(binding[key]) : binding[key])) : null;
 }
@@ -239,10 +239,10 @@ export function receiverEvidenceCoverage(snapshot: ScenarioSnapshot | null, now 
     if (!snapshot?.roundId || !Number.isSafeInteger(expected) || expected < 1
         || !recordedReceiverTimestamp(snapshot.observedAt)
         || !['measuring_baseline', 'applying_policy', 'verifying_policy', 'measuring_result', 'results_ready'].includes(snapshot.stage)) return empty;
-    const native = hasV2SessionPublication(snapshot) ? validatedNativeBindings(snapshot, now) : null;
-    if (native === null) return empty;
-    const bindings = native;
-    const nativeOwners = new Map(native.map(row => [row.supi, row]));
+    const validated = hasV2SessionPublication(snapshot) ? validatedSessionBindings(snapshot, now) : null;
+    if (validated === null) return empty;
+    const bindings = validated;
+    const bindingOwners = new Map(validated.map(row => [row.supi, row]));
     const owners = new Map<string, string>(), seenOwners = new Set<string>();
     for (const binding of bindings) {
         if (seenOwners.has(binding.supi)) return empty;
@@ -259,7 +259,7 @@ export function receiverEvidenceCoverage(snapshot: ScenarioSnapshot | null, now 
             || row.roundId !== snapshot.roundId || row.generation !== snapshot.generation
             || row.policyRevision !== snapshot.policyRevision || row.source !== 'receiver' || !recordedReceiverTimestamp(row.observedAt)) continue;
         // Zero is a measured rate; null is missing. Coverage never claims SLA success.
-        const { ul, dl } = nativeReceiverDirections(row, nativeOwners.get(row.supi)!, now);
+        const { ul, dl } = receiverDirections(row, bindingOwners.get(row.supi)!, now);
         uplink += Number(ul); downlink += Number(dl); duplex += Number(ul && dl);
     }
     return { expected, sessionBindings: owners.size, uplink, downlink, duplex,
@@ -270,11 +270,11 @@ export function verifiedReceiverMeasurements(snapshot: ScenarioSnapshot | null, 
     if (!snapshot?.roundId || !recordedReceiverTimestamp(snapshot.observedAt)
         || !['measuring_baseline', 'applying_policy', 'verifying_policy', 'measuring_result', 'results_ready'].includes(snapshot.stage))
         return [];
-    const native = hasV2SessionPublication(snapshot) ? validatedNativeBindings(snapshot, now) : null;
-    if (native === null) return [];
-    const nativeOwners = new Map(native.map(row => [row.supi, row]));
+    const validated = hasV2SessionPublication(snapshot) ? validatedSessionBindings(snapshot, now) : null;
+    if (validated === null) return [];
+    const bindingOwners = new Map(validated.map(row => [row.supi, row]));
     const owners = new Map<string, UeBinding>();
-    for (const binding of native) {
+    for (const binding of validated) {
         const key = bindingKey(binding);
         if (!key || owners.has(binding.supi))
             return []; // ambiguous ownership is not evidence
@@ -290,7 +290,7 @@ export function verifiedReceiverMeasurements(snapshot: ScenarioSnapshot | null, 
         if (row.roundId !== snapshot.roundId || row.generation !== snapshot.generation || row.policyRevision !== snapshot.policyRevision
             || row.source !== 'receiver' || !recordedReceiverTimestamp(row.observedAt))
             continue;
-        const directions = nativeReceiverDirections(row, nativeOwners.get(row.supi)!, now);
+        const directions = receiverDirections(row, bindingOwners.get(row.supi)!, now);
         if (!directions.ul || !directions.dl) continue;
         const rates = [row.receivedUplinkMbps, row.receivedDownlinkMbps];
         if (rates.some((value) => value !== null && (typeof value !== 'number' || !Number.isFinite(value) || value < 0)))

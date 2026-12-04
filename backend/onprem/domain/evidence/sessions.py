@@ -1,4 +1,4 @@
-"""Pure native session identities, vendor joins and complete cohort fences."""
+"""Pure session identities, vendor joins and complete cohort fences."""
 from __future__ import annotations
 
 import ipaddress

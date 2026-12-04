@@ -218,8 +218,8 @@ def start(args: argparse.Namespace, state_path: Path) -> None:
     if state_path.exists():
         raise RuntimeError("Runtime state exists; run scripts/stop.sh with the same --state-file first")
     env = {**dotenv(resolve(args.env_file)), **os.environ}
-    if getattr(args, "native", False):
-        env = native_environment(env, getattr(args, "native_environment", None))
+    if getattr(args, "cluster", False):
+        env = cluster_environment(env, getattr(args, "cluster_environment", None))
     if not args.use_existing_backend and not env.get("OPENAI_API_KEY", "").strip():
         raise RuntimeError("Missing OPENAI_API_KEY (environment or --env-file)")
     for tool in ("node", "npm"):
@@ -255,7 +255,7 @@ def start(args: argparse.Namespace, state_path: Path) -> None:
             command = args.backend_command or env.get("ONPREM_BACKEND_COMMAND")
             if not command:
                 command = f"{shlex.quote(sys.executable)} -m backend.onprem.api.system.server"
-                if getattr(args, "native", False):
+                if getattr(args, "cluster", False):
                     readiness_path = "/api/system/live"
             process, state["backend"] = launch(command, ROOT, backend_env, logs, "backend")
             processes.append(process)
@@ -295,15 +295,15 @@ def start(args: argparse.Namespace, state_path: Path) -> None:
         raise
 
 
-def native_environment(env: dict, staged_file: str | None) -> dict:
-    """Native profile: fixed switches plus checked operator files (native_env.py)."""
-    from . import native_env
-    staged = native_env.read_staged(resolve(staged_file)) if staged_file else None
-    environment, problems = native_env.build_native_environment(env, staged)
+def cluster_environment(env: dict, staged_file: str | None) -> dict:
+    """Profile: fixed switches plus checked operator files (cluster_env.py)."""
+    from . import cluster_env
+    staged = cluster_env.read_staged(resolve(staged_file)) if staged_file else None
+    environment, problems = cluster_env.build_cluster_environment(env, staged)
     if not problems:
-        problems = native_env.deep_problems(environment)
+        problems = cluster_env.deep_problems(environment)
     if problems:
-        raise RuntimeError(native_env.format_problems(problems))
+        raise RuntimeError(cluster_env.format_problems(problems))
     return environment
 
 
@@ -334,17 +334,17 @@ def main() -> int:
     parser.add_argument("--frontend-command")
     parser.add_argument("--use-existing-backend", action="store_true")
     parser.add_argument("--preflight-only", action="store_true")
-    parser.add_argument("--native", action="store_true",
-                        help="Start the backend with the native runtime profile (see native_env.py)")
-    parser.add_argument("--native-environment",
-                        help="environment.json from commission_city (implies --native)")
+    parser.add_argument("--cluster", "--native", dest="cluster", action="store_true",
+                        help="Start the backend against the commissioned cluster (see cluster_env.py); --native is a legacy alias")
+    parser.add_argument("--cluster-environment", "--native-environment", dest="cluster_environment",
+                        help="environment.json from commission_city (implies --cluster); --native-environment is a legacy alias")
     parser.add_argument("--readiness-timeout", type=float, default=120)
     args = parser.parse_args()
-    args.native = args.native or bool(args.native_environment)
+    args.cluster = args.cluster or bool(args.cluster_environment)
     if args.shutdown_timeout < 1:
         parser.error("--shutdown-timeout must be positive")
-    if args.native and args.use_existing_backend:
-        parser.error("--native configures the launched backend; it cannot be combined with --use-existing-backend")
+    if args.cluster and args.use_existing_backend:
+        parser.error("--cluster configures the launched backend; it cannot be combined with --use-existing-backend")
     if not (1 <= args.backend_port <= 65535 and 1 <= args.frontend_port <= 65535 and args.readiness_timeout > 0):
         parser.error("Ports must be 1..65535; readiness timeout must be positive")
     state_path = resolve(args.state_file)

@@ -1,4 +1,4 @@
-"""One canonical native configuration for both Helm and read-only evidence."""
+"""One canonical configuration for both Helm and read-only evidence."""
 
 
 def deployed_gnbs(values):

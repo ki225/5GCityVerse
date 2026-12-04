@@ -1,4 +1,4 @@
-"""A run/demand scoped iperf client and its two native interval streams."""
+"""A run/demand scoped iperf client and its two interval streams."""
 import asyncio
 import json
 import logging

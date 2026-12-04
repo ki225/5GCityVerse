@@ -1,4 +1,4 @@
-"""Actuate a single model-selected change against the running round's native resources."""
+"""Actuate a single model-selected change against the running round's resources."""
 
 import asyncio
 import json

@@ -57,7 +57,7 @@ def validate_compiled_city(names, inventory, pod_requests):
     require(compiled["configRevision"] == "sha256:" + compiled["configDigest"], "invalid compiled revision")
     require(compiled["registration"]["expectedCount"] == definition["ues"]["count"]
             and compiled["registration"]["position"] is None and not compiled["nativeBootstrapExecuted"],
-            "declaration cannot assert native registration or UE position")
+            "declaration cannot assert registration or UE position")
     for site in inventory["sites"]:
         budget = site["admissionBudget"]
         state = "blocked-zero-capacity" if not budget["cpuMillicores"] or not int(budget["memoryBytes"]) else "requires-runtime-admission"

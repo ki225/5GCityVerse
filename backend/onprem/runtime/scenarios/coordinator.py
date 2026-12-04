@@ -9,7 +9,7 @@ LOG = logging.getLogger(__name__)
 CLEANUP_RETRY_DELAYS = (30, 60, 120)
 
 
-class NativeRoundCoordinator:
+class RoundCoordinator:
     def __init__(self, context):
         self.context = context
         self.schedule = context.scenario_schedule
@@ -267,7 +267,7 @@ class NativeRoundCoordinator:
         await asyncio.gather(*tasks, return_exceptions=True)
 
     async def recover(self):
-        """Invoke once after native controller acquires its process fence."""
+        """Invoke once after controller acquires its process fence."""
         async with self._lock:
             current = await asyncio.to_thread(self.direct.store.current) or {}
             if current.get('directExecution'):

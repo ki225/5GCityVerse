@@ -6,7 +6,7 @@ from backend.onprem.domain.city.profiles import DIRECTIONAL_RECEIVER_INTERVAL_SE
 
 
 def validate_catalog(templates, slots):
-    """Pure native template validation shared by commissioning and freeze."""
+    """Pure template validation shared by commissioning and freeze."""
     if not templates or not slots:
         raise ValueError('Fixed application templates and slots required')
     for key, template in templates.items():
@@ -70,7 +70,7 @@ def validate_catalog(templates, slots):
                         or container.get('args')
                         or any(not any(p.get('port') == listener['port'] and p.get('targetPort') == listener['port']
                             and p.get('protocol') == protocol for p in template['service']['spec']['ports']) for protocol in ('TCP', 'UDP'))):
-                    raise ValueError('Fixed native directional listener and Service ports required')
+                    raise ValueError('Fixed directional listener and Service ports required')
     for target, slot in slots.items():
         _name(target)
         extra = {'n6_ip_cidr'} if 'n6_ip_cidr' in slot else set()
@@ -88,8 +88,8 @@ def validate_catalog(templates, slots):
             _name(node)
     for field in ('pod_name', 'service_name', 'endpoint_id'):
         if len({s[field] for s in slots.values()}) != len(slots):
-            raise ValueError('Application slot native identities must be unique')
-    native_addresses = set()
+            raise ValueError('Application slot identities must be unique')
+    claimed_addresses = set()
     for slot in slots.values():
         template = templates[slot['template_id']]
         if template.get('endpoint_interface'):
@@ -100,6 +100,6 @@ def validate_catalog(templates, slots):
                 raise ValueError('Exact N6 template attachment address required')
             address = str(ipaddress.IPv4Interface(slot.get('n6_ip_cidr', matches[0]['ips'][0])).ip)
             key = (template['network_attachment'], address)
-            if key in native_addresses:
+            if key in claimed_addresses:
                 raise ValueError('Application slots cannot share a static N6 address')
-            native_addresses.add(key)
+            claimed_addresses.add(key)

@@ -146,8 +146,8 @@ def import_command(archive, ref):
 
 
 def cmd_values(args):
-    if args.require_serving_cell_identity and not args.native_pair_dir:
-        fail('--require-serving-cell-identity requires --native-pair-dir', 2)
+    if args.require_serving_cell_identity and not args.pair_dir:
+        fail('--require-serving-cell-identity requires --pair-dir', 2)
     overlay, commands, seen = {}, [], 0
     if args.traffic_manager_archive:
         archive = Path(args.traffic_manager_archive).resolve(strict=True)
@@ -184,9 +184,9 @@ def cmd_values(args):
     for name, entry in load().items():
         if entry['kind'] != 'built' or not entry.get('receipt'):
             continue
-        if args.native_pair_dir and name != 'ue':
+        if args.pair_dir and name != 'ue':
             continue
-        directory = Path(args.native_pair_dir) if args.native_pair_dir else Path(args.build_root) / name
+        directory = Path(args.pair_dir) if args.pair_dir else Path(args.build_root) / name
         receipt_path = directory / entry['receipt']
         if not receipt_path.is_file():
             continue
@@ -198,8 +198,8 @@ def cmd_values(args):
         commit = entry.get('upstream', {}).get('commit')
         if commit and receipt.get('sourceCommit') not in (None, commit):
             fail('%s receipt was built from %s, manifest pins %s' % (name, receipt.get('sourceCommit'), commit), 2)
-        if args.native_pair_dir:
-            # Full OCI/source/config verification runs in the native post-renderer.
+        if args.pair_dir:
+            # Full OCI/source/config verification runs in the post-renderer.
             if (receipt.get('mode') != 'registration' or
                     'cityverse.ue-nssai-authorization/v1' not in receipt.get('capabilities', ()) or
                     ref.rsplit('@', 1)[1] != receipt.get('manifestDigest')):
@@ -210,14 +210,14 @@ def cmd_values(args):
         if entry.get('chartValue'):
             merge(overlay, nest(entry['chartValue'], ref))
         archive = receipt.get('archive')
-        if args.native_pair_dir:
+        if args.pair_dir:
             archive = directory.resolve() / entry['artifact']
             if not archive.is_file():
                 fail('registration pair archive missing: %s' % archive, 2)
         if archive and entry.get('tag'):
             commands.append(import_command(archive, ref))
     if not seen:
-        fail('no build receipt found under %s' % (args.native_pair_dir or args.build_root), 1)
+        fail('no build receipt found under %s' % (args.pair_dir or args.build_root), 1)
     if args.hostname:
         # render.sh --values REPLACES the default Ubuntu overlay (value.yaml),
         # so start from it with this node's hostname and add the built digests.
@@ -251,7 +251,7 @@ def main():
     p = sub.add_parser('values')
     receipt_source = p.add_mutually_exclusive_group(required=True)
     receipt_source.add_argument('--build-root')
-    receipt_source.add_argument('--native-pair-dir', help='Directory produced by build ue; select the registration pair for gNB and UE')
+    receipt_source.add_argument('--pair-dir', '--native-pair-dir', dest='pair_dir', help='Directory produced by build ue; select the registration pair for gNB and UE')
     p.add_argument('--require-serving-cell-identity',action='store_true',
                    help='Require the reviewed gNB cell identity fix for multi-gNB deployment')
     p.add_argument('--output')

@@ -4,11 +4,11 @@
 {{- range $name, $slice := .Values.city.slices -}}
 {{- $_ := set $topology $name (dict "sst" $slice.sst "sd" $slice.sd "dnn" (default "internet" $slice.dnn) "uePool" $slice.uePool) -}}
 {{- end -}}
-{{- $native := .Values.nativeRuntime -}}
+{{- $runtimeValues := .Values.nativeRuntime -}}
 {{- $origins := dict -}}
-{{- if $native.enabled -}}
+{{- if $runtimeValues.enabled -}}
 {{- $_ := set $origins $upf.n4Address (printf "http://%s-evidence.%s.svc.cluster.local:9081" $upf.name .Release.Namespace) -}}
-{{- $origins = mergeOverwrite $origins (deepCopy $native.smf.extraUpfOrigins) -}}
+{{- $origins = mergeOverwrite $origins (deepCopy $runtimeValues.smf.extraUpfOrigins) -}}
 {{- end -}}
 apiVersion: v1
 kind: ConfigMap
@@ -92,8 +92,8 @@ spec:
       labels: {app.kubernetes.io/name: smf, cityverse.io/runtime: kubeadm, cityverse.io/role: core, cityverse.io/site: {{ .Values.city.core.smf.site }}, cityverse.io/compute-site-id: {{ .Values.city.core.smf.site }}}
       annotations:
         checksum/config: {{ dict "services" $topology "transport" $upf | toJson | sha256sum }}
-        {{- if $native.enabled }}
-        checksum/native-config: {{ $native.smf | toJson | sha256sum }}
+        {{- if $runtimeValues.enabled }}
+        checksum/native-config: {{ $runtimeValues.smf | toJson | sha256sum }}
         {{- end }}
         k8s.v1.cni.cncf.io/networks: '[{"name":"n4","interface":"n4","ips":["172.22.4.10/24"]}]'
     spec:
@@ -106,37 +106,37 @@ spec:
           command: [/free5gc/smf, -c, /etc/cityverse/smfcfg.yaml, -u, /etc/cityverse/uerouting.yaml]
           env:
             - {name: SMF_NF_INSTANCE_ID, value: "23e12894-5c6a-4fb4-8bd0-010000000005"}
-            {{- if $native.enabled }}
-            - {name: SMF_SESSION_QER_NETWORK_SCOPE, value: {{ $native.networkScope | quote }}}
+            {{- if $runtimeValues.enabled }}
+            - {name: SMF_SESSION_QER_NETWORK_SCOPE, value: {{ $runtimeValues.networkScope | quote }}}
             - {name: SMF_SESSION_QER_STATE_DIR, value: /var/lib/cityverse/smf-intent-state}
-            {{- with $native.smf.managedQos }}
+            {{- with $runtimeValues.smf.managedQos }}
             - {name: CITYVERSE_MANAGED_QOS_SOCKET, value: /run/cityverse-qos/smf.sock}
             {{- end }}
             - {name: SMF_QER_ACTUATOR_SUPI_ONLY, value: "true"}
             - name: SMF_SESSION_QER_UPF_ORIGINS
               value: {{ $origins | toJson | quote }}
             - name: SMF_DYNAMIC_UPF_TEMPLATES
-              value: {{ $native.smf.dynamicUpfTemplates | toJson | quote }}
+              value: {{ $runtimeValues.smf.dynamicUpfTemplates | toJson | quote }}
             {{- end }}
           securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
           resources: {{ .Values.city.core.smf.resources | toYaml | nindent 12 }}
           readinessProbe: {tcpSocket: {port: 8000}, periodSeconds: 5}
           volumeMounts:
             - {name: config, mountPath: /etc/cityverse, readOnly: true}
-            {{- if $native.enabled }}
+            {{- if $runtimeValues.enabled }}
             - {name: native-session-intent-state, mountPath: /var/lib/cityverse/smf-intent-state}
-            {{- with $native.smf.managedQos }}
+            {{- with $runtimeValues.smf.managedQos }}
             - {name: managed-qos, mountPath: /run/cityverse-qos}
             {{- end }}
             {{- end }}
       volumes:
         - {name: config, configMap: {name: smf-config}}
-        {{- if $native.enabled }}
+        {{- if $runtimeValues.enabled }}
         - name: native-session-intent-state
           hostPath:
-            path: {{ required "nativeRuntime.smf.stateHostPath is required" $native.smf.stateHostPath | quote }}
+            path: {{ required "nativeRuntime.smf.stateHostPath is required" $runtimeValues.smf.stateHostPath | quote }}
             type: Directory
-        {{- with $native.smf.managedQos }}
+        {{- with $runtimeValues.smf.managedQos }}
         - name: managed-qos
           hostPath: {path: {{ .socketDirectory | quote }}, type: Directory}
         {{- end }}

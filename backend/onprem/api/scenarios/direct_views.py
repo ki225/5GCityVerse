@@ -9,7 +9,7 @@ from backend.onprem.domain.scenarios.lifecycle import scenario_lifecycle, round_
 
 def scenario_for(slice_name, fallback=None):
     if slice_name not in SCENARIO_SLICES.values() and fallback:
-        slice_name = fallback[1].native_access_slice
+        slice_name = fallback[1].access_slice
     return next((name for name, value in SCENARIO_SLICES.items() if value == slice_name), 'embb')
 
 

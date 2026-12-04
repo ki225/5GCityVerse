@@ -4,7 +4,7 @@
 {{- mergeOverwrite $profile (deepCopy (default (dict) .Values.bootstrap.upf)) | toJson -}}
 {{- end -}}
 
-{{/* Multiple DNNs may share one S-NSSAI. Native SMF expects one entry per
+{{/* Multiple DNNs may share one S-NSSAI. SMF expects one entry per
      S-NSSAI with a DNN list, not duplicate S-NSSAI objects. */}}
 {{- define "cityverse.serviceGroups" -}}
 {{- $groups := dict -}}

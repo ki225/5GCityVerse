@@ -49,8 +49,8 @@ class ObservationController:
     def __init__(self, context):
         self.context = context
 
-    async def daily_native_observation(self, _request: Request) -> JSONResponse:
-        observation = await self.context.service.daily_native_observation()
+    async def daily_observation(self, _request: Request) -> JSONResponse:
+        observation = await self.context.service.daily_observation()
         return JSONResponse(public_daily_observation(observation))
 
     async def daily_trend(self, _request: Request) -> JSONResponse:

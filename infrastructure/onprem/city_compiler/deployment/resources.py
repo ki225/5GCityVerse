@@ -47,7 +47,7 @@ def compile_resources(core, base, central):
     if any(c.count != 1 for c in core.components):
         raise ValueError("this bootstrap adapter supports one instance per core component")
     if values["nativeRuntime"]["enabled"] is not True:
-        raise ValueError("current core profile requires native evidence sidecars")
+        raise ValueError("current core profile requires evidence sidecars")
     evidence = values["nativeRuntime"]
     for kind in sorted(NF_TYPES - {"SMF", "NSSF", "UPF"}):
         target = values["free5gc"]["free5gc-" + kind.lower()][kind.lower()]

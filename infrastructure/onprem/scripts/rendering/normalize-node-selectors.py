@@ -96,7 +96,7 @@ def prepare(documents):
     if not configs:
         return add_upstream_site_labels(documents)
     if len(configs) != 1 or configs[0].get('data', {}).get('schema') != 'cityverse.ran-evidence-config/v1':
-        raise ValueError('Exact native RAN evidence configuration required')
+        raise ValueError('Exact RAN evidence configuration required')
     config = configs[0]
     amfs = [doc for doc in documents if doc.get('kind') == 'Deployment'
         and doc.get('metadata', {}).get('namespace') == config['metadata']['namespace']
@@ -109,7 +109,7 @@ def prepare(documents):
         rows = pod['spec'].setdefault(field, [])
         previous = [row for row in rows if row.get('name') == item['name']]
         if previous and previous != [item]:
-            raise ValueError('Native AMF evidence declaration conflicts')
+            raise ValueError('AMF evidence declaration conflicts')
         if not previous:
             rows.append(item)
     pod.setdefault('metadata', {}).setdefault('annotations', {})['checksum/ran-evidence'] = config['data']['source-revision']

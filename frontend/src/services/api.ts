@@ -15,7 +15,7 @@ export async function getFree5gcStatus(options?: { includeDaily?: boolean }): Pr
   return res.json() as Promise<Free5gcStatus>
 }
 
-export interface DailyNativeObservation {
+export interface DailyObservation {
   schemaVersion: 'cityverse.daily-native-observation/v1'
   snapshotId: string
   available: boolean
@@ -42,10 +42,10 @@ export interface DailyTrend {
   ai: { provider: 'openai'; model: string; status: 'success'; generatedAt: string }
 }
 
-export async function getDailyNativeObservation(): Promise<DailyNativeObservation> {
+export async function getDailyObservation(): Promise<DailyObservation> {
   const res = await fetch(apiBaseUrl() + api.dailyObservation, { headers: sessionHeaders() })
   if (!res.ok) throw new Error(await errorMessage(res))
-  return res.json() as Promise<DailyNativeObservation>
+  return res.json() as Promise<DailyObservation>
 }
 
 export async function requestDailyTrend(): Promise<DailyTrend> {

@@ -262,7 +262,7 @@ def _number(value: Any, *, positive: bool = False) -> bool:
     return type(value) in (int, float) and abs(value) <= MAX_SAFE_NUMBER and math.isfinite(value) and (value > 0 if positive else value >= 0)
 
 
-# This is a publication schema, not the native city record schema. New metadata
+# This is a publication schema, not the city record schema. New metadata
 # requires an explicit reviewed DTO extension; it must never silently pass through.
 _LIMIT_FIELDS = {
     "decisionDeadlineMs", "modelTimeoutMs", "maxDiscussionRounds", "maxCandidates",

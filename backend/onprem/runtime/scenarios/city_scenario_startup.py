@@ -1,4 +1,4 @@
-"""Run one task per demand and persist each native step before advancing."""
+"""Run one task per demand and persist each step before advancing."""
 import asyncio
 import json
 import logging
@@ -87,7 +87,7 @@ class CityScenarioExecution:
                 await self.save(run, demand.demand_id, **patch)
                 row.update(patch)
 
-            async def native(label, operation):
+            async def run_step(label, operation):
                 nonlocal step
                 step = label
                 completed = row.get('completedSteps', [])
@@ -140,8 +140,8 @@ class CityScenarioExecution:
                                 raise RuntimeError(f'Saved {kind} incarnation {uid} is missing')
                     if row.get('receiverVerified') and row['state'] == 'traffic-active':
                         if reconcile:
-                            await native('traffic-started', job.start)
-                            await native('traffic-active', job.first_interval)
+                            await run_step('traffic-started', job.start)
+                            await run_step('traffic-active', job.first_interval)
                         self.monitor(run, row)
                         return
                     if not row.get('slotId'):
@@ -151,20 +151,20 @@ class CityScenarioExecution:
                     traffic, _, _ = self.coordinator.city_workload_policy(definition, demand, body)
                     await save(direction='ul' if traffic.direction == 'uplink' else 'dl',
                                offeredBps=demand.traffic_bps, expectedGnbId=target)
-                    await native('placement', ops.placement)
+                    await run_step('placement', ops.placement)
                     if row['expectedGnbId'] != row.get('actualGnbId'):
                         step = 'reattach'
                         await save(step=step, state=step, reason=None, actualGnbId=None, registered=False)
                         try:
-                            await native(step, ops.reattach)
+                            await run_step(step, ops.reattach)
                         except (Exception, asyncio.CancelledError):
                             await save(**ops.resident_readback())
                             raise
-                    await native('pdu-selection', ops.select_upf)
-                    await native('session-active', ops.session)
+                    await run_step('pdu-selection', ops.select_upf)
+                    await run_step('session-active', ops.session)
                     for kind in ('Pod', 'Service'):
-                        await native('application-' + kind.lower(), partial(ops.create, kind))
-                    await native('application-ready', ops.ready)
+                        await run_step('application-' + kind.lower(), partial(ops.create, kind))
+                    await run_step('application-ready', ops.ready)
                     if latency.enabled:
                         async def shape():
                             targets = latency.targets(row)
@@ -172,10 +172,10 @@ class CityScenarioExecution:
                             await latency.reconcile(targets)
                             from datetime import datetime, timezone
                             return dict(latencyApplied=True, latencyAppliedAt=datetime.now(timezone.utc).isoformat())
-                        await native('latency-applied', shape)
-                    await native('probe-verified', ops.probe)
-                    await native('traffic-started', job.start)
-                    await native('traffic-active', job.first_interval)
+                        await run_step('latency-applied', shape)
+                    await run_step('probe-verified', ops.probe)
+                    await run_step('traffic-started', job.start)
+                    await run_step('traffic-active', job.first_interval)
                     self.monitor(run, row)
             except Exception as error:
                 detail = ' '.join([getattr(error, 'operation_step', ''), str(error) or type(error).__name__,

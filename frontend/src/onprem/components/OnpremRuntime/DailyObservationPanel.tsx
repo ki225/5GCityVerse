@@ -1,16 +1,16 @@
 import { useEffect, useState } from 'react';
 import { adaptivePoll } from '../../../services/pollingPolicy';
 import { useAppStore } from '../../../store/appStore';
-import { getDailyNativeObservation, getRuntimeStatus, requestDailyTrend, type DailyNativeObservation, type DailyTrend, } from '../../../services/api';
-export function currentDailyTrend(observation: DailyNativeObservation, trend: DailyTrend | null): DailyTrend | null {
+import { getDailyObservation, getRuntimeStatus, requestDailyTrend, type DailyObservation, type DailyTrend, } from '../../../services/api';
+export function currentDailyTrend(observation: DailyObservation, trend: DailyTrend | null): DailyTrend | null {
     return observation.available && observation.snapshotId === trend?.snapshotId ? trend : null;
 }
 const DAILY_SLICES = ['embb'] as const;
-export function dailySliceCount(observation: DailyNativeObservation | null, slice: typeof DAILY_SLICES[number]): number {
+export function dailySliceCount(observation: DailyObservation | null, slice: typeof DAILY_SLICES[number]): number {
     const value = observation?.slices?.[slice]?.ueCount;
     return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
 }
-export function compactObservationSource(observation: DailyNativeObservation | null): string {
+export function compactObservationSource(observation: DailyObservation | null): string {
     return JSON.stringify(observation?.source ?? null);
 }
 export function failedDailyTrend(cause: unknown): {
@@ -19,11 +19,11 @@ export function failedDailyTrend(cause: unknown): {
 } {
     return { trend: null, error: String(cause) };
 }
-export function DailyNativeObservationPanel({ placement = 'floating' }: {
+export function DailyObservationPanel({ placement = 'floating' }: {
     placement?: 'floating' | 'inline';
 }) {
     const setRuntimeStatus = useAppStore((state) => state.setRuntimeStatus);
-    const [observation, setObservation] = useState<DailyNativeObservation | null>(null);
+    const [observation, setObservation] = useState<DailyObservation | null>(null);
     const [trend, setTrend] = useState<DailyTrend | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [planning, setPlanning] = useState(false);
@@ -35,11 +35,11 @@ export function DailyNativeObservationPanel({ placement = 'floating' }: {
                 return;
             inFlight = true;
             try {
-                const value = await getDailyNativeObservation();
+                const value = await getDailyObservation();
                 if (!stopped) {
                     setObservation(value);
                     setTrend((current) => currentDailyTrend(value, current));
-                    setError(value.available ? null : (value.reason || 'Daily native evidence unavailable'));
+                    setError(value.available ? null : (value.reason || 'Daily evidence unavailable'));
                 }
             }
             catch (cause) {
@@ -66,7 +66,7 @@ export function DailyNativeObservationPanel({ placement = 'floating' }: {
                 setRuntimeStatus(await getRuntimeStatus());
             }
             catch { /* next runtime poll may recover */ }
-            const latest = await getDailyNativeObservation();
+            const latest = await getDailyObservation();
             setObservation(latest);
             setTrend((current) => currentDailyTrend(latest, current));
         }
@@ -80,12 +80,12 @@ export function DailyNativeObservationPanel({ placement = 'floating' }: {
         }
     };
     const available = observation?.available === true;
-    return (<aside aria-label={'城市日常原生觀測'} data-testid="daily-native-observation" data-snapshot-id={observation?.snapshotId ?? ''} data-observed-at={observation?.observedAt ?? ''} data-source={compactObservationSource(observation)} data-available={String(available)} data-reason={observation?.reason ?? ''} className={`${placement === 'floating' ? 'fixed bottom-4 right-4 z-40 w-[min(24rem,calc(100vw-2rem))]' : 'w-full'} rounded-xl border border-slate-600 bg-slate-950/95 p-4 text-sm text-slate-100 shadow-xl`}>
+    return (<aside aria-label={'城市日常觀測'} data-testid="daily-observation" data-snapshot-id={observation?.snapshotId ?? ''} data-observed-at={observation?.observedAt ?? ''} data-source={compactObservationSource(observation)} data-available={String(available)} data-reason={observation?.reason ?? ''} className={`${placement === 'floating' ? 'fixed bottom-4 right-4 z-40 w-[min(24rem,calc(100vw-2rem))]' : 'w-full'} rounded-xl border border-slate-600 bg-slate-950/95 p-4 text-sm text-slate-100 shadow-xl`}>
       <div className="flex items-start justify-between gap-3">
         <div>
           <h2 className="font-bold">{'城市日常觀測'}</h2>
-          <p data-testid="daily-native-availability" className={available ? 'text-emerald-300' : 'text-amber-300'}>
-            {available ? ('原生證據可用') : ('原生證據不可用')}
+          <p data-testid="daily-observation-availability" className={available ? 'text-emerald-300' : 'text-amber-300'}>
+            {available ? ('證據可用') : ('證據不可用')}
           </p>
         </div>
         <button type="button" disabled={!available || planning} onClick={() => void analyze()} className="rounded-md bg-primary-600 px-3 py-2 font-semibold disabled:cursor-not-allowed disabled:bg-slate-700">
@@ -96,13 +96,13 @@ export function DailyNativeObservationPanel({ placement = 'floating' }: {
       <div className="mt-2 grid grid-cols-4 gap-1" aria-label={'各網路切片 UE 數量'}>
         {DAILY_SLICES.map((slice) => {
             const count = dailySliceCount(observation, slice);
-            return <span key={slice} data-testid={`daily-native-slice-${slice}`} data-count={String(count)} className="rounded bg-slate-800 px-1 py-1 text-center text-xs">
+            return <span key={slice} data-testid={`daily-observation-slice-${slice}`} data-count={String(count)} className="rounded bg-slate-800 px-1 py-1 text-center text-xs">
             <span className="block uppercase text-slate-400">{slice}</span>{count} UE
           </span>;
         })}
       </div>
-      {!available && observation?.reason && <p data-testid="daily-native-reason" className="mt-2 text-xs text-amber-300">{observation.reason}</p>}
-      {trend && <p data-testid="daily-native-trend" data-snapshot-id={trend.snapshotId} data-observed-at={trend.observedAt} className="mt-3 rounded-md bg-slate-800 p-3">{trend.trend}</p>}
+      {!available && observation?.reason && <p data-testid="daily-observation-reason" className="mt-2 text-xs text-amber-300">{observation.reason}</p>}
+      {trend && <p data-testid="daily-observation-trend" data-snapshot-id={trend.snapshotId} data-observed-at={trend.observedAt} className="mt-3 rounded-md bg-slate-800 p-3">{trend.trend}</p>}
       {error && <p role="alert" className="mt-2 text-xs text-rose-300">{error}</p>}
     </aside>);
 }

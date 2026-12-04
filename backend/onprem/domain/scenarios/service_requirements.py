@@ -8,4 +8,4 @@ class ServiceRequirementCompiler:
     def capabilities():
         return {"schemaVersion": SCHEMA, "protocols": ["udp"],
                 "rtt": {"statistic": "mean", "sameTrafficWindowAvailable": False,
-                        "reason": "Current native probe is adjacent to the traffic window"}}
+                        "reason": "Current probe is adjacent to the traffic window"}}

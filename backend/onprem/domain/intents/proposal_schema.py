@@ -1,6 +1,6 @@
 """Strict model wire schemas derived from the existing canonical domain types.
 
-Schema is a shape boundary, never native evidence or policy authority. Dynamic
+Schema is a shape boundary, never evidence or policy authority. Dynamic
 action objects are closed against the same commissioned TargetPolicy settings
 used by CapacityPolicyValidator. Domain validators remain mandatory afterward.
 """

@@ -19,7 +19,7 @@ usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 if [[ ${1:-} == --onprem ]]; then shift; fi
 case ${1:-} in
-  --check) shift; exec bash "$script_dir/onprem/check-native-env.sh" "$@" ;;
+  --check) shift; exec bash "$script_dir/onprem/check-cluster-env.sh" "$@" ;;
   --start)
     shift
     python_bin=${ONPREM_PYTHON:-python3}
@@ -146,8 +146,8 @@ stage launcher
 env -u CITYVERSE_CITY_INPUTS_FILE ONPREM_PYTHON="$PY" PATH="$NODE_BIN:$VENV_BIN:$PATH" bash -c '
   set -e
   source "$1/operator.env"
-  bash scripts/setup.sh --check --env-file .env --native-environment "$1/environment.json" --deep
-  bash scripts/setup.sh --start --native-environment "$1/environment.json" \
+  bash scripts/setup.sh --check --env-file .env --cluster-environment "$1/environment.json" --deep
+  bash scripts/setup.sh --start --cluster-environment "$1/environment.json" \
     --state-file "$1/runtime.json" --readiness-timeout 420
 ' bash "$STATE" >>"$LOG" 2>&1 || die "launcher failed (see $LOG and $STATE/logs/)"
 

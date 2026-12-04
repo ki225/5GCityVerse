@@ -13,7 +13,7 @@ from backend.onprem.storage.core.connection import RoundDatabase
 from backend.onprem.storage.scenario.queue import ScenarioScheduleRepository
 from backend.onprem.storage.city.residents import ResidentPopulationRepository
 from backend.onprem.storage.city.demands import CityDemandRepository
-from backend.onprem.runtime.scenarios.coordinator import NativeRoundCoordinator
+from backend.onprem.runtime.scenarios.coordinator import RoundCoordinator
 from backend.onprem.orchestration.city_bootstrap.bootstrap_runtime import CityBootstrap
 from backend.onprem.orchestration.city_bootstrap.city import CityService
 from backend.onprem.orchestration.city_bootstrap.city_deployment import configured_city_deployment
@@ -40,7 +40,7 @@ class ApplicationContext:
         self.city_bootstrap = CityBootstrap(self)
         if self.city_deployment_configuration:
             configured_city_deployment(self)
-        self.round_coordinator = (NativeRoundCoordinator(self) if commission and
+        self.round_coordinator = (RoundCoordinator(self) if commission and
             os.environ.get('CITYVERSE_ONPREM_SCENARIO_ROUNDS_ENABLED', '').lower() == 'true' else None)
         self.service = CityService(self)
 

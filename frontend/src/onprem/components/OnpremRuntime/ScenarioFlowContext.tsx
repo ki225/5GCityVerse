@@ -92,7 +92,7 @@ function useFlow() {
   }
  }, [stopping, reference, adapter.snapshot, adapter.fresh, adapter.blockingError])
  // Cleanup failure is durable command state. A failed UE registration may
- // never produce a native observedAt timestamp; that must not hide the failure.
+ // never produce a observedAt timestamp; that must not hide the failure.
  const cleanupFailed = !!reference && adapter.snapshot?.roundId === reference.roundId
   && adapter.snapshot.requestId === reference.requestId
   && adapter.snapshot.cleanupStatus === 'blocked'

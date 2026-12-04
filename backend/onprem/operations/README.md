@@ -4,10 +4,10 @@
 
 | 路徑 | 職責 |
 |---|---|
-| `deployment/commission_city.py` | 渲染工作負載計畫、設定本機儲存、建立主機網路並寫出原生環境 `environment.json` |
+| `deployment/commission_city.py` | 渲染工作負載計畫、設定本機儲存、建立主機網路並寫出環境 `environment.json` |
 | `deployment/decommission_city.py` | 移除記錄的命名空間、volume 與網路連結 |
 | `deployment/service_launcher.py` | 管理 API 與前端行程,見[啟動器](../../../docs/onprem-launchers.md) |
-| `deployment/native_env.py`、`native_runtime.py` | 原生環境檢查與執行期準備 |
+| `deployment/cluster_env.py`、`cluster_runtime.py` | 環境檢查與執行期準備 |
 | `deployment/host_n6.py`、`policy_callback.py` | N6 主機路由與 PCF 回呼 |
 | `provisioning/subscribers.py` | 透過 WebConsole 佈建 UE 用戶 |
 | `provisioning/commissioned_subscribers.py` | 依佈建結果的身分對照決定用戶名冊 |

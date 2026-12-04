@@ -82,7 +82,7 @@ def create_app(store):
         except (ValueError, KeyError, TypeError, UnicodeDecodeError):
             return await reply(400)
         except Exception:
-            # Do not log request data or private native resource identifiers.
+            # Do not log request data or private resource identifiers.
             return await reply(503)
 
     return app

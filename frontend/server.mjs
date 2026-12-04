@@ -9,7 +9,7 @@ const pathname = url => url?.split('?', 1)[0]
 const API_PATH = /^\/api\//
 export const capabilityRequest = (method, url) => method === 'GET' && pathname(url) === api.capabilities
 const readinessRequest = (method, url) => method === 'GET' && pathname(url) === api.readiness
-const nativeRoundCommand = (method, url) => method === 'POST' && [api.retryDecision, api.end, api.start, api.submitScenario].includes(pathname(url))
+const roundCommand = (method, url) => method === 'POST' && [api.retryDecision, api.end, api.start, api.submitScenario].includes(pathname(url))
 const bootstrapRequest = (method, url) =>
   (method === 'GET' && pathname(url) === api.bootstrapStatus) || (method === 'POST' && pathname(url) === api.startBootstrap)
 /** One production server for local use and deployment; no Vite development runtime. */
@@ -33,15 +33,15 @@ export function createFrontendServer({ directory = fileURLToPath(new URL('./dist
         else response.destroy()
         upstream.destroy()
       }, 180000)
-      else if (nativeRoundCommand(request.method, request.url)) {
-        // The backend bounds each native observation, model and handoff stage.
+      else if (roundCommand(request.method, request.url)) {
+        // The backend bounds each observation, model and handoff stage.
         upstream.setTimeout(0)
       }
       else if (request.method === 'POST' && pathname(request.url) === api.reconcileStartup) {
         upstream.setTimeout(15 * 60 * 1000, () => upstream.destroy())
       }
       else if (bootstrapRequest(request.method, request.url)) {
-        // POST reconciles successive native targets, each with its own deadline.
+        // POST reconciles successive targets, each with its own deadline.
         upstream.setTimeout(request.method === 'POST' ? 0 : 15 * 60 * 1000, () => upstream.destroy())
       }
       else upstream.setTimeout(readinessRequest(request.method, request.url) ? 185000 : 35000, () => upstream.destroy())

@@ -46,7 +46,7 @@ export function parseConnectionProgress(value: ConnectionProgress, roundId: stri
  return {...value, ...(value.operationProgress === undefined ? {} : {operationProgress: parseOperationProgress(value.operationProgress)}),
   ...(value.cleanupProgress === undefined ? {} : {cleanupProgress: parseOperationProgress(value.cleanupProgress)})}
 }
-/** Connection state machine: a missing first/native sample is waiting, not a NAS
+/** Connection state machine: a missing first/sample is waiting, not a NAS
  * rejection. Terminal server outcomes and confirmed UE errors remain authoritative.
  * Poll failures retain history; only the independent readiness API unlocks Part 2.
  */
@@ -77,7 +77,7 @@ const noConnection: ConnectionPollState = {progress:null,logs:[],receivedAt:0,fe
 /** What the screen may show: the answer while it is current, otherwise nothing (never the last old value). */
 export const currentConnection = (state: ConnectionPollState, now: number, systemLive = true): ConnectionPollState =>
  systemLive && connectionFresh(state, now) ? state : noConnection
-/** One in-flight request. Rescan the bounded native tail so rotation cannot hide new events. */
+/** One in-flight request. Rescan the bounded tail so rotation cannot hide new events. */
 export function watchConnectionProgress(roundId: string, publish: (state: ConnectionPollState) => void, fetcher = getConnectionProgress) {
  const abort = new AbortController()
  let busy = false, nextCursor = 0

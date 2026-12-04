@@ -1,4 +1,4 @@
-/** Public compiler catalog: declaration geometry, never Pod/native readiness. */
+/** Public compiler catalog: declaration geometry, never Pod/readiness. */
 export type MetreBounds = { xMin: number; xMax: number; yMin: number; yMax: number }
 type CityProfilePin = { ref: string; version: string; digest: string; kind: string }
 export type CityAccessCatalog = { schemaVersion: 'cityverse.city-catalog/v2'; source: 'operator-pinned-city-compiler';

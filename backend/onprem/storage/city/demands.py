@@ -50,7 +50,7 @@ class CityDemandRepository(Journal):
         return source
 
     @staticmethod
-    def _native_started(db, run_id):
+    def _execution_started(db, run_id):
         return db.execute("SELECT 1 FROM scenario_submissions WHERE round_id=? "
                           "UNION ALL SELECT 1 FROM rounds WHERE round_id=? LIMIT 1",
                           (run_id, run_id)).fetchone() is not None
@@ -58,8 +58,8 @@ class CityDemandRepository(Journal):
     def _view(self, db, row, revision=None):
         revision = revision or str(row["head_revision"])
         source = self._source(db, row, revision)
-        native = self._native_started(db, row["run_id"])
-        frozen = row["state"] == "frozen" or native
+        started = self._execution_started(db, row["run_id"])
+        frozen = row["state"] == "frozen" or started
         historical = revision != str(row["head_revision"])
         reasons = (["scenario_demands_frozen"] if frozen else []) + (["historical_revision"] if historical else [])
         result = {
@@ -71,7 +71,7 @@ class CityDemandRepository(Journal):
             "createdAt": row["created_at"], "updatedAt": row["updated_at"], "frozenAt": row["frozen_at"],
             "frozenRevision": str(row["head_revision"]) if frozen else None,
             "reasonCodes": reasons,
-            "nativeExecution": self._native_execution(db, row, revision),
+            "nativeExecution": self._execution_view(db, row, revision),
         }
         result['orchestration'] = self._discussion_view(db, row, source['scenarioDemandRef']['revision'])
         return result
@@ -128,14 +128,14 @@ class CityDemandRepository(Journal):
                 fail(409, "draft.source_manifest_unavailable", "Frozen scenario has no startup inputs")
             return bundle
 
-    def _native_execution(self, db, row, revision):
+    def _execution_view(self, db, row, revision):
         result = {"status": "not_started", "operationRef": None, "submission": None,
                   "demands": [], "qualityVerified": False}
         if revision != str(row["head_revision"]):
             return result
         bundle = self._startup(db, row["run_id"], revision)
         if bundle is None:
-            if self._native_started(db, row["run_id"]):
+            if self._execution_started(db, row["run_id"]):
                 result["status"] = "unknown"
             return result
         request_id = bundle["payload"]["requestId"]
@@ -199,7 +199,7 @@ class CityDemandRepository(Journal):
                               "ORDER BY updated_at DESC, run_id DESC", (city_id,)).fetchall()
             for row in rows:
                 run = row["run_id"]
-                if row["state"] == "draft" and not self._native_started(db, run):
+                if row["state"] == "draft" and not self._execution_started(db, run):
                     return dict(runId=run, revision=str(row["head_revision"]), editable=True)
                 if row["state"] == "frozen" and db.execute("SELECT 1 FROM rounds WHERE round_id=?", (run,)).fetchone() is None:
                     return dict(runId=run, revision=str(row["head_revision"]), editable=False)
@@ -223,7 +223,7 @@ class CityDemandRepository(Journal):
     def update(self, city_id, run_id, expected_revision, demands, now, validate):
         with self.write() as db:
             row = self._run(db, city_id, run_id)
-            if row["state"] != "draft" or self._native_started(db, run_id):
+            if row["state"] != "draft" or self._execution_started(db, run_id):
                 fail(409, "draft.frozen", "Started or frozen scenario demands cannot be edited")
             if expected_revision != str(row["head_revision"]):
                 fail(409, "draft.version_conflict", "Scenario demand revision changed")

@@ -91,10 +91,10 @@ function LearningWorkspace(){
   const restoredModel=useRef(model)
   if(restoredModel.current!==model){restoredModel.current=model;restored.current=null}
   useEffect(()=>{
-    if(!restoreTarget||restored.current===restoreTarget||state.pending||model.getSnapshot().pending||state.uncertain||state.nativeDraft?.scenarioRunId===restoreTarget||!model.cityRef.cityId)return
+    if(!restoreTarget||restored.current===restoreTarget||state.pending||model.getSnapshot().pending||state.uncertain||state.roundDraft?.scenarioRunId===restoreTarget||!model.cityRef.cityId)return
     restored.current=restoreTarget
     void model.restoreRound(restoreTarget)
-  },[restoreTarget,state.pending,state.uncertain,state.nativeDraft?.scenarioRunId,model])
+  },[restoreTarget,state.pending,state.uncertain,state.roundDraft?.scenarioRunId,model])
   const copiedFrom=useRef<string|null>(null)
   // Settings survive the freeze: once the system is editable again, the next draft starts from the
   // last frozen draft (the round that ran, or a submission whose start failed), else from the round.
@@ -116,10 +116,10 @@ function LearningWorkspace(){
   const [selection,setSelection]=useState<DemandSelection>(null)
   useEffect(()=>setSelection(null),[model,step])
   const [host,setHost]=useState<HTMLDivElement|null>(null)
-  const native=state.nativeDraft, sub=native?.nativeExecution.submission
+  const liveDraft=state.roundDraft, sub=liveDraft?.nativeExecution.submission
   const directions = useMemo(() => {
     const byResident = new Map<string,string>()
-    for (const demand of native?.serviceDemands ?? []) {
+    for (const demand of liveDraft?.serviceDemands ?? []) {
       const profile = state.catalog?.catalog.services[demand.serviceId]?.trafficProfiles[demand.traffic.profileId]
       if (!profile) continue
       const direction = profile.direction.toLowerCase()
@@ -127,29 +127,29 @@ function LearningWorkspace(){
       byResident.set(id, previous && previous!==direction ? 'bidirectional' : direction)
     }
     return byResident
-  }, [native?.serviceDemands,state.catalog])
-  const chartDemands=useMemo<ChartDemand[]>(()=>(native?.serviceDemands??[]).map(d=>({demandId:d.demandId,ueId:d.ueId,level:d.qualityLevel,
-    sendBps:d.traffic.loadParameters.targetSendRateBps??state.catalog?.catalog.services[d.serviceId]?.trafficProfiles[d.traffic.profileId]?.defaultBps})),[native?.serviceDemands,state.catalog])
+  }, [liveDraft?.serviceDemands,state.catalog])
+  const chartDemands=useMemo<ChartDemand[]>(()=>(liveDraft?.serviceDemands??[]).map(d=>({demandId:d.demandId,ueId:d.ueId,level:d.qualityLevel,
+    sendBps:d.traffic.loadParameters.targetSendRateBps??state.catalog?.catalog.services[d.serviceId]?.trafficProfiles[d.traffic.profileId]?.defaultBps})),[liveDraft?.serviceDemands,state.catalog])
   const ueName=(ueId:string)=>ueId
   const roundId=sub?.status==='active'?sub.roundId:null
-  const [nativeConnection,setConnection]=useState(emptyConnection)
+  const [draftConnection,setConnection]=useState(emptyConnection)
   useEffect(()=>{
     setConnection(emptyConnection)
     if(roundId && roundId!==flow.reference?.roundId)return watchConnectionProgress(roundId,setConnection)
   },[roundId,flow.reference?.roundId])
   const round=sub?roundId:flow.reference?.roundId
-  const observed=roundId && roundId!==flow.reference?.roundId?nativeConnection:flow.connection
+  const observed=roundId && roundId!==flow.reference?.roundId?draftConnection:flow.connection
   // Only an answer inside the backend's own freshness window, while the system state itself is live, counts as current.
   const sysLive=sys.connectivity==='live'
   const connection=currentConnection(round && observed.progress?.roundId===round ? observed : emptyConnection,adapter.now,sysLive)
   const fresh=connection.progress!==null
   const roundLive=allowed.stop&&Boolean(sysRound)&&sys.connectivity==='live'
   const actualGnb=useMemo(()=>roundLive?actualGnbByUe(city.population,connection.progress?.ues):new Map<string,string>(),[roundLive,city.population,connection.progress])
-  const scope=native?.scenarioRunId??flow.reference?.roundId
+  const scope=liveDraft?.scenarioRunId??flow.reference?.roundId
   // The round the screen belongs to: the submission's own round, else the one the system state names (the backend is the authority
   // once the AI loop ended and the screen is editable again). The round id is unique, so no second key is needed.
-  const ownRound=sub?.roundId??(native?sysRound:undefined)
-  const currentRound=!!adapter.snapshot && (native ? Boolean(ownRound) && ownRound===adapter.snapshot.roundId
+  const ownRound=sub?.roundId??(liveDraft?sysRound:undefined)
+  const currentRound=!!adapter.snapshot && (liveDraft ? Boolean(ownRound) && ownRound===adapter.snapshot.roundId
     : flow.sameRound || Boolean(formal.submission && formal.submission.traffic_request_id===adapter.snapshot.requestId))
   const live=currentRound?adapter:{...adapter,snapshot:null,observation:undefined,fresh:false}
   // The last good observation of a round outlives the moments the live feed is empty (AI loop end, stop, release), so the results
@@ -178,14 +178,14 @@ function LearningWorkspace(){
     }
     return {rates:liveRates(perUeSeries((observedSamples??[]) as UeSample[]),adapter.now),demandIds,ai,banner,verdicts}
   },[observedSamples,observedEvents,observedVerdict,adapter.now,chartDemands,sys.state])
-  const intent=native && formal.active?.scenario_binding?.roundId!==scope ? null:formal.active
-  const sameDraft=state.draft?.scenarioRunId===native?.scenarioRunId
-  const discussion=native?.orchestration??(sameDraft?state.admission?.orchestration:undefined)??scoped.snapshot?.orchestration??intent?.latest_operation?.orchestration
-  const summary=summarizeReceivers(native?.nativeExecution.demands)
-  // One verdict source for a native round: the backend verdict of the observation view, the same one the achievement summary counts.
+  const intent=liveDraft && formal.active?.scenario_binding?.roundId!==scope ? null:formal.active
+  const sameDraft=state.draft?.scenarioRunId===liveDraft?.scenarioRunId
+  const discussion=liveDraft?.orchestration??(sameDraft?state.admission?.orchestration:undefined)??scoped.snapshot?.orchestration??intent?.latest_operation?.orchestration
+  const summary=summarizeReceivers(liveDraft?.nativeExecution.demands)
+  // One verdict source for a round: the backend verdict of the observation view, the same one the achievement summary counts.
   const verdict=scoped.observation?.data?.verdict
-  const met=native?verdict?.overall==='met':(discussion?.observedFulfilment==='met'||(intent && intentEvidence(intent,adapter.now/1000).satisfied))
-  const failed=native?verdict?.overall==='not_met':discussion?.observedFulfilment==='not_met'
+  const met=liveDraft?verdict?.overall==='met':(discussion?.observedFulfilment==='met'||(intent && intentEvidence(intent,adapter.now/1000).satisfied))
+  const failed=liveDraft?verdict?.overall==='not_met':discussion?.observedFulfilment==='not_met'
   // B5: the last round's result outlives the round. After a stop the live feed and the draft are replaced, but the result and charts
   // stay (marked 已結束) until another round produces its own observation.
   const lastRound=useRef<{round:string;observation:NonNullable<typeof adapter.observation>;demands:ChartDemand[];summary:ReturnType<typeof summarizeReceivers>}|null>(null)
@@ -196,18 +196,18 @@ function LearningWorkspace(){
   const shownMet=ended?shownVerdict?.overall==='met':met, shownFailed=ended?shownVerdict?.overall==='not_met':failed
   const shownSummary=ended?lastRound.current!.summary:summary
   const shownDemands=ended?lastRound.current!.demands:chartDemands
-  const stopNative=Boolean(sub && !['completed','cancelled'].includes(sub.status))
-  const stopBusy=stopNative?state.nativeStopRequested:flow.stopping
-  const retryRelease=stopNative?Boolean(native?.nativeExecution.resumeEndCommandKey || state.nativeStopRequested && state.uncertain || state.stopFailed):flow.cleanupRetryable
+  const stopRound=Boolean(sub && !['completed','cancelled'].includes(sub.status))
+  const stopBusy=stopRound?state.stopRequested:flow.stopping
+  const retryRelease=stopRound?Boolean(liveDraft?.nativeExecution.resumeEndCommandKey || state.stopRequested && state.uncertain || state.stopFailed):flow.cleanupRetryable
   const oldStop=mayStopCurrentRound(flow.reference,adapter.snapshot,adapter.fresh&&!adapter.error&&!adapter.blockingError&&!adapter.uncertain) ||
     !flow.reference && mayCancelQueuedSubmission(flow.queued)
   // The one stop action. It is offered on the progress step and, while a round is active, in the bar above every step.
   const stopControl=(testId:string)=>{
     if(recovery)return <button className="stop-control" data-testid={testId} data-recovery={recovery.state} disabled={state.pending}
       onClick={()=>void model.endRound(recovery.roundId)}>{state.pending?terms.stopping:recovery.state==='CLEANUP_BLOCKED'?terms.retryRelease:terms.stop}</button>
-    if(sub?stopNative:flow.queued||flow.reference)return <button className="stop-control" data-testid={testId}
-      disabled={stopNative?state.pending || !(model.canStopNative()||state.nativeStopRequested&&state.uncertain):!oldStop||flow.submitting||flow.stopping||flow.uncertain||(flow.cleanupFailed&&!flow.cleanupRetryable)}
-      onClick={()=>void (stopNative ? state.uncertain?model.retry():model.stopNative() : flow.stop())}>
+    if(sub?stopRound:flow.queued||flow.reference)return <button className="stop-control" data-testid={testId}
+      disabled={stopRound?state.pending || !(model.canStopRound()||state.stopRequested&&state.uncertain):!oldStop||flow.submitting||flow.stopping||flow.uncertain||(flow.cleanupFailed&&!flow.cleanupRetryable)}
+      onClick={()=>void (stopRound ? state.uncertain?model.retry():model.stopRound() : flow.stop())}>
       {retryRelease?terms.retryRelease:stopBusy?terms.stopping:terms.stop}</button>
     // The submission is gone from the screen (AI loop ended, editable draft shown) but the backend still names a stoppable round.
     if(allowed.stop&&sysRound)return <button className="stop-control" data-testid={testId} disabled={state.pending}
@@ -249,15 +249,15 @@ function LearningWorkspace(){
     {source:terms.bootstrap,detail:bootstrap},
     {source:terms.failed,level:'error',scope,detail:state.error||formal.error||flow.error},
     {source:terms.admission,message:state.admission?terms.admission+" · "+statusMeta[operationStatus(state.admission.status)].label:undefined,scope:state.draft?.scenarioRunId,detail:state.admission},
-    {source:terms.startup,scope,message:native?terms.startup+' · '+statusMeta[native.nativeExecution.status==='running'?'running':operationStatus(native.nativeExecution.status)].label:undefined,detail:native?.nativeExecution??flow.queued},
+    {source:terms.startup,scope,message:liveDraft?terms.startup+' · '+statusMeta[liveDraft.nativeExecution.status==='running'?'running':operationStatus(liveDraft.nativeExecution.status)].label:undefined,detail:liveDraft?.nativeExecution??flow.queued},
     {source:terms.connection,scope:round,detail:connection.progress && {progress:connection.progress,logs:connection.logs}},
     {source:terms.formal,scope:intent?.intent_id,detail:intent?.latest_operation},
-    {source:terms.stopLog,scope:sub?scope:flow.stopLog?.roundId,detail:sub?(state.nativeStopRequested?{requested:true}:null):flow.stopLog},
+    {source:terms.stopLog,scope:sub?scope:flow.stopLog?.roundId,detail:sub?(state.stopRequested?{requested:true}:null):flow.stopLog},
   ])
   return <DrawerProvider value={host}><div className="city-lab-shell bg-slate-50 text-slate-900"><main className="city-layout-main">
     <div data-testid="learning-workspace" className="city-experiment-workspace" data-intro={intro.phase}>
       {intro.phase!=='done' && <div className="city-intro-loader" aria-hidden="true"><i/></div>}
-      <CityNetworkMap twin={twin} planning={step===1} model={model} state={state} selection={selection} onSelectDemand={setSelection} directions={directions} introStart={intro.start} round={state.nativeStopRequested || flow.stopping || connection.progress?.status==='stopped' ? null : round ?? null} progress={fresh?connection.progress:null}/>
+      <CityNetworkMap twin={twin} planning={step===1} model={model} state={state} selection={selection} onSelectDemand={setSelection} directions={directions} introStart={intro.start} round={state.stopRequested || flow.stopping || connection.progress?.status==='stopped' ? null : round ?? null} progress={fresh?connection.progress:null}/>
       <section className="city-flow-panel flex min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white" aria-label="三階段城市實驗">
         <header className="city-flow-heading"><h2>城市服務實驗</h2><CityBootstrapBadge/></header>
         <SystemStateBanner snapshot={sys}/>
@@ -268,7 +268,7 @@ function LearningWorkspace(){
           {step===1 && (catalog ? <CityDemandWorkspaceView actualGnb={actualGnb} onSelectDemand={setSelection} model={model} state={state} onStarted={()=>setStep(2)}/>:
             <CatalogState failed={Boolean(city.catalogError)} refresh={city.refreshCatalog}/>)}
           {step===2 && <>
-            {sub ? <><CityStartupView state={state} refresh={model.refreshNative}
+            {sub ? <><CityStartupView state={state} refresh={model.refreshRound}
               resumeApplication={model.hasPendingApplication()?()=>void model.resumePendingStartup():undefined}
               readReceiver={model.hasRetainedReceiver()?()=>void model.readRetainedReceiver():undefined}
               recoverWorkload={model.hasRetainedWorkload()?()=>void model.readRetainedReceiver(true):undefined}
@@ -277,7 +277,7 @@ function LearningWorkspace(){
             {!sub&&!flow.reference&&!flow.queued&&!flow.pending&&!recovery && <p>{terms.noScenario}</p>}
             {cleanupRetry?.retrying && <p className="cleanup-retrying" data-testid="cleanup-retrying" role="status">{terms.cleanupRetrying(cleanupRetry.attempt)}</p>}
             <ExecutionTimeline milestones={timeline} ueOfDemand={ueOfDemand} onOpenAll={()=>setDrawerOpen(true)} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} disconnected={Boolean(formal.error)}/>
-            <FormalIntentProgress submission={native&&!intent?null:formal.submission} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} error={formal.error}/>
+            <FormalIntentProgress submission={liveDraft&&!intent?null:formal.submission} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} error={formal.error}/>
             {sysState&&sysState!=='EDITING'&&sysState!=='NO_CITY'&&<p data-testid="ai-auto-progress" className="text-xs text-slate-600">{terms.aiAutoNote(sys.state?.ai.maxCycles??null,sys.state?.ai.cycle||undefined)}</p>}
             {stopControl('scenario-stop')}
             {state.error && <p role="alert">{workspaceMessage(state.error)}</p>}
@@ -285,7 +285,7 @@ function LearningWorkspace(){
           {step===3 && <>
             <section className="result-card" data-testid="result-card"><header><h3>{terms.result}</h3>{ended&&<span className="result-ended" data-testid="result-ended" title={terms.resultEndedHint}>{terms.resultEnded}</span>}
               <StatusBadge status={shownMet?'running':shownFailed?'error':'unknown'} label={verdictMeta[shownMet?'met':shownFailed?'notMet':'undecided'].label}/></header>
-              <dl><div><dt>{terms.measured}</dt><dd>{native||ended?shownSummary.measured+' / '+shownSummary.total:'—'}</dd></div>
+              <dl><div><dt>{terms.measured}</dt><dd>{liveDraft||ended?shownSummary.measured+' / '+shownSummary.total:'—'}</dd></div>
                 <div><dt>{terms.rate}</dt><dd><PulseValue value={shownSummary.measured?shownSummary.mbps:undefined}>{shownSummary.measured?shownSummary.mbps.toFixed(2):'—'} <small>Mbps</small></PulseValue></dd></div></dl></section>
             <ResultCharts samples={shownObs?.samples??[]} decisions={shownObs?.data?.decisions??[]} events={shownObs?.events??[]}
               demands={shownDemands} ueName={ueName} verdict={shownVerdict}/>
@@ -298,11 +298,11 @@ function LearningWorkspace(){
         <EventLogDrawer current={eventState} active={roundActive} rawEntries={rawEntries} setHost={setHost} stop={stopControl('scenario-stop-sheet')} open={drawerOpen} onOpenChange={setDrawerOpen}>
           <details><summary>{terms.technical}</summary>
             <CityDiscussionView view={discussion}/>
-            <pre>{JSON.stringify({readiness:state.nativeReadiness,blocker:state.discussionBlocker},null,2)}</pre>
+            <pre>{JSON.stringify({readiness:state.executionReadiness,blocker:state.discussionBlocker},null,2)}</pre>
             {intent && <><IntentVerificationSummary intent={intent} now={adapter.now}/><ResourceChangeSummary intent={intent} now={adapter.now}/></>}
             <NetworkDiagnostics adapter={scoped}/>
           </details>
-          {state.uncertain && !state.launchStage && !state.nativeStopRequested && state.draft?.status==='frozen' && <button disabled={state.pending} onClick={model.retry}>{terms.reconcile}</button>}
+          {state.uncertain && !state.launchStage && !state.stopRequested && state.draft?.status==='frozen' && <button disabled={state.pending} onClick={model.retry}>{terms.reconcile}</button>}
           {flow.uncertain && <button disabled={flow.pending} onClick={()=>void flow.retry()}>{terms.reconcile}</button>}
         </EventLogDrawer>
       </section>

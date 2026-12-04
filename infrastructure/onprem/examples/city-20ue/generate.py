@@ -3,14 +3,14 @@
 The checked-in files in this directory are produced by ``generate.py write``
 with the defaults (20 UEs, 4 gNBs). ``generate.py check`` fails when they drift
 from the generator. ``generate.py materialize`` writes the two host documents
-that the native tooling only accepts with absolute paths (city input-path
+that the tooling only accepts with absolute paths (city input-path
 manifest and commission template).
 
 Identity values are the free5GC public test credentials (PLMN 208/93,
 K=8baf473f2f8fd09487cccbd7097c6862, OPc=8e27b6af0e692e750f32667a3b14605d,
 AMF=8000). They are published test values, not secrets.
 
-SUPIs start at the backend's current native credential adapter base
+SUPIs start at the backend's current credential adapter base
 (``backend.onprem.core.settings.BASE_IMSI`` = 208930100000001). The adapter maps
 ``(supi - BASE_IMSI) // 250`` to the credential group and rejects any SUPI
 below the base, so the free5GC WebConsole default range 208930000000001.. is
@@ -133,7 +133,7 @@ def ue_positions(ue_count, gnbs):
 
 def build(ue_count=20, gnb_count=4):
     if type(ue_count) is not int or not 1 <= ue_count <= 1000:
-        raise ValueError("ue_count must be an integer between 1 and 1000 (native adapter pool)")
+        raise ValueError("ue_count must be an integer between 1 and 1000 (adapter pool)")
     gnbs = gnb_layout(gnb_count)
     metre = _load_json(METRE / "city.json")
     definition = json.loads(json.dumps(metre["definition"]))
@@ -229,7 +229,7 @@ def build(ue_count=20, gnb_count=4):
         "pduCompletionTimeoutMilliseconds": REGISTRATION_TIMEOUTS["activationMilliseconds"],
         "registrationProfile": registration,
     }
-    # Four groups because the native adapter indexes groups[(supi-BASE_IMSI)//250].
+    # Four groups because the adapter indexes groups[(supi-BASE_IMSI)//250].
     groups = [{"key": FREE5GC_TEST_KEY, "opc": FREE5GC_TEST_OPC} for _ in range(4)]
     commission_template = {
         "registrationProfile": {"path": "registration-profile.json"},

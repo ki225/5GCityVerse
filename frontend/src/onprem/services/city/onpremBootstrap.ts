@@ -6,7 +6,7 @@ import { readServiceCapabilities } from './serviceRequirements'
 
 export type BootstrapStage = 'core' | 'gnb' | 'ue' | 'bootstrap'
 export type BootstrapState = 'absent' | 'starting' | 'ready' | 'failed' | 'partial' | 'unknown' | 'pending' | 'blocked'
-/** Actual CityBootstrap.summary/status wire. No invented native clocks. */
+/** Actual CityBootstrap.summary/status wire. No invented clocks. */
 export interface BootstrapStatus {
   state: BootstrapState; stage: BootstrapStage | null; message?: string; retryable: boolean
   error?: { code: string; detail: string; retryable: boolean }

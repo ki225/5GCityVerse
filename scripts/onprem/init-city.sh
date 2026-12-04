@@ -15,7 +15,7 @@ init_city_infrastructure() {
     chown "$OWNER" "$WORK/managed-smf.tar"
   fi
   as_owner "$PY" infrastructure/onprem/scripts/build-images.py values \
-    --native-pair-dir "$GNB_DIR" --require-serving-cell-identity \
+    --pair-dir "$GNB_DIR" --require-serving-cell-identity \
     --managed-smf-archive "$WORK/managed-smf.tar" \
     --traffic-manager-archive "$TM_ARCHIVE" \
     --hostname "$NODE" --output "$WORK/values.yaml" >"$WORK/build-images.out" 2>&1 \

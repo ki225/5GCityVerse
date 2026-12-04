@@ -6,7 +6,7 @@ import msgspec
 
 from backend.onprem.domain.city.definitions import Value
 from backend.onprem.core.struct_digest import digest
-from .native_profile import NativePair
+from .pair_profile import RegistrationPair
 
 
 class Amount(Value):
@@ -65,7 +65,7 @@ class RuntimeProfile(Value):
     ran_transport: RanTransport
     site_applications: dict[str, SiteApplications]
     transport_delay_enabled: bool
-    native_pair: NativePair | None = None
+    native_pair: RegistrationPair | None = None
     # Optional extra deployed gNBs (gNB facility id -> transport). The selected
     # bootstrap gNB always uses ran_transport; omitted ids stay declarations.
     gnb_transports: dict[str, RanTransport] = msgspec.field(default_factory=dict)

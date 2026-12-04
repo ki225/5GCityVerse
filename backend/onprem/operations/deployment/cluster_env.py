@@ -1,4 +1,4 @@
-"""Load the native launcher environment and validate its configuration files."""
+"""Load the launcher environment and validate its configuration files."""
 from __future__ import annotations
 
 import argparse
@@ -110,7 +110,7 @@ def _openai_model(value):
 # (name, validator, how to produce it)
 REQUIRED = (
     ("KUBECONFIG", _absolute_file,
-     "export KUBECONFIG=<absolute kubeconfig shared with the native driver>, e.g. /etc/kubernetes/admin.conf"),
+     "export KUBECONFIG=<absolute kubeconfig shared with the driver>, e.g. /etc/kubernetes/admin.conf"),
     ("CITYVERSE_BOOTSTRAP_COMMISSION_FILE", _schema("schemaVersion", "cityverse.bootstrap-commission/v1"), STAGED),
     ("CITYVERSE_DEPLOYMENT_SOURCES_FILE", _schema("schemaVersion", "cityverse.deployment-sources/v2"), STAGED),
     ("CITYVERSE_OBSERVATION_SOURCES_FILE", _schema("schemaVersion", "cityverse.observation-sources/v2"), STAGED),
@@ -125,23 +125,23 @@ REQUIRED = (
 )
 
 
-def build_native_environment(env, staged=None):
+def build_cluster_environment(env, staged=None):
     """Return (environment, problems). ``env`` is never mutated."""
     result = dict(env)
     problems = []
     result.setdefault("OPENAI_MODEL", "gpt-5.5")
     for key, value in (staged or {}).items():
         if key not in STAGED_KEYS or not isinstance(value, str) or not Path(value).is_absolute():
-            problems.append(f"--native-environment: unexpected or non-absolute entry {key}")
+            problems.append(f"--cluster-environment: unexpected or non-absolute entry {key}")
             continue
         if key in result and result[key] != value:
-            problems.append(f"{key}: set both in the environment and --native-environment with different values;"
+            problems.append(f"{key}: set both in the environment and --cluster-environment with different values;"
                             " remove one")
             continue
         result[key] = value
     for key, value in FIXED.items():
         if key in result and result[key] != value:
-            problems.append(f"{key}: native mode requires {value!r}; unset it or set it to {value!r}")
+            problems.append(f"{key}: mode requires {value!r}; unset it or set it to {value!r}")
         result[key] = value
     for key, check, fix in REQUIRED:
         value = result.get(key)
@@ -167,7 +167,7 @@ def deep_problems(environment):
     problems = []
     identity = commission.city.profile(commission.city.definition.ues.identity_profile_ref, "identity")
     if commission.count and identity.resident_pod is None:
-        problems.append("commission identity profile lacks residentPod; configured_driver refuses the native driver")
+        problems.append("commission identity profile lacks residentPod; configured_driver refuses the driver")
     return problems
 
 
@@ -176,22 +176,22 @@ def read_staged(path):
         return None
     document, problem = _json_file(str(Path(path).resolve()))
     if problem:
-        raise ValueError(f"--native-environment: {problem}")
+        raise ValueError(f"--cluster-environment: {problem}")
     if not isinstance(document, dict):
-        raise ValueError("--native-environment: JSON object required")
+        raise ValueError("--cluster-environment: JSON object required")
     return document
 
 
 def format_problems(problems):
-    lines = ["Native backend is not configured; fix the following before starting:"]
+    lines = ["Backend is not configured; fix the following before starting:"]
     lines += [f"  - {line}" for line in problems]
     return "\n".join(lines)
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Check (dry-run) the native backend environment")
+    parser = argparse.ArgumentParser(description="Check (dry-run) the backend environment")
     parser.add_argument("--env-file", type=Path, help="dotenv file; values are read, never printed")
-    parser.add_argument("--native-environment", type=Path,
+    parser.add_argument("--cluster-environment", "--native-environment", dest="cluster_environment", type=Path,
                         help="environment.json produced by commission_city")
     parser.add_argument("--deep", action="store_true", help="also load the commission with the backend loader")
     args = parser.parse_args(argv)
@@ -202,7 +202,7 @@ def main(argv=None):
         base.update(dotenv(args.env_file))
     base.update(os.environ)
     try:
-        environment, problems = build_native_environment(base, read_staged(args.native_environment))
+        environment, problems = build_cluster_environment(base, read_staged(args.cluster_environment))
     except ValueError as error:
         print(str(error), file=sys.stderr)
         return 2
@@ -211,7 +211,7 @@ def main(argv=None):
     if problems:
         print(format_problems(problems), file=sys.stderr)
         return 2
-    print("Native environment complete: " + ", ".join(sorted(FIXED)) + " set; all required files present")
+    print("Environment complete: " + ", ".join(sorted(FIXED)) + " set; all required files present")
     return 0
 
 

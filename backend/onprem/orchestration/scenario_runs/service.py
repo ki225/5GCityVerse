@@ -73,7 +73,7 @@ class ScenarioCommands:
         self._validate_spatial(payload)
         coordinator = self.context.round_coordinator
         if coordinator is None:
-            raise ApplicationError(503, 'scenario.runtime_unavailable', 'Native runtime unavailable')
+            raise ApplicationError(503, 'scenario.runtime_unavailable', 'Runtime unavailable')
         if defer_workspace_start:
             queue = await asyncio.to_thread(coordinator.direct.store.enqueue, payload)
             self.context.scenario_scheduler.wake()

@@ -1,4 +1,4 @@
-"""Provision native-runtime inputs outside the Helm chart; never launch UEs.
+"""Provision cluster runtime inputs outside the Helm chart; never launch UEs.
 
 The chart owns NF workloads. This operator command owns private credentials,
 the existing stdlib UPF exporter source, retained local storage prerequisites
@@ -19,17 +19,17 @@ import stat
 from pathlib import Path
 
 def ue_credentials_source(explicit, state_directory):
-    """Use the exact native backend credential source, never generate new keys."""
+    """Use the exact backend credential source, never generate new keys."""
     if explicit is not None:
         return explicit
     arguments=state_directory/'backend-arguments.json'
     if arguments.exists():
         values=json.loads(arguments.read_text())
         if not isinstance(values,list) or values.count('--credentials')!=1:
-            raise RuntimeError('Native backend arguments must name one credential source')
+            raise RuntimeError('Backend arguments must name one credential source')
         index=values.index('--credentials')
         if index+1>=len(values) or not isinstance(values[index+1],str):
-            raise RuntimeError('Native backend credential source is incomplete')
+            raise RuntimeError('Backend credential source is incomplete')
         return Path(values[index+1])
     return Path(__file__).resolve().parents[4]/'.cache/kubeadm-lab/groups.json'
 
@@ -77,7 +77,7 @@ def main(argv=None):
     p.add_argument('--namespace',default='free5gc-onprem',choices=['free5gc-onprem'])
     p.add_argument('--node',default=socket.gethostname())
     p.add_argument('--state-directory',default=Path('/var/lib/cityverse/operator-native'),type=Path)
-    p.add_argument('--ue-credentials-source',type=Path,help='Same private groups.json used by the native backend; defaults to backend-arguments.json --credentials')
+    p.add_argument('--ue-credentials-source',type=Path,help='Same private groups.json used by the backend; defaults to backend-arguments.json --credentials')
     p.add_argument('--callback-pcf-ip')
     p.add_argument('--callback-pcf-port',type=int,default=8080)
     p.add_argument('--provision-mongo-pv',action='store_true',help='Only when Helm localStorage.mongodb.enabled is false')
@@ -96,7 +96,7 @@ def main(argv=None):
     k=['kubectl','--kubeconfig',str(a.kubeconfig),'--context',a.context]
     def call(args,value=None):
         r=subprocess.run(k+args,input=None if value is None else json.dumps(value),text=True,capture_output=True,timeout=30)
-        if r.returncode:raise RuntimeError('Native prerequisite Kubernetes command failed: '+r.stderr[-800:])
+        if r.returncode:raise RuntimeError('Prerequisite Kubernetes command failed: '+r.stderr[-800:])
         return r.stdout
     def apply(obj):
         if a.apply:call(['apply','-f','-'],obj)
@@ -157,11 +157,11 @@ def main(argv=None):
         if not directory.exists() and a.apply:directory.mkdir(mode=0o770);os.chown(directory,1337,1337)
         if not 1 <= a.callback_pcf_port <= 65535:p.error('Invalid PCF service port')
         for obj in objects(a.callback_pcf_ip,a.namespace,a.node,'http://'+a.callback_pcf_ip+':'+str(a.callback_pcf_port)+'/npcf-policyauthorization/v1'):apply(obj)
-    report={'namespace':a.namespace,'node':a.node,'applied':a.apply,'upf_source_sha256':revision,'ran_source_sha256':ran_revision,'native_values':{'nativeRuntime':{'enabled':True,'upfEvidence':{'sourceRevision':revision},'ranEvidence':{'sourceRevision':ran_revision}}},'private_state_directory':str(a.state_directory),'retained_mongo_path':str(data),'callback_configured':bool(a.callback_pcf_ip),'no_ue_or_traffic':True}
+    report={'namespace':a.namespace,'node':a.node,'applied':a.apply,'upf_source_sha256':revision,'ran_source_sha256':ran_revision,'runtime_values':{'nativeRuntime':{'enabled':True,'upfEvidence':{'sourceRevision':revision},'ranEvidence':{'sourceRevision':ran_revision}}},'private_state_directory':str(a.state_directory),'retained_mongo_path':str(data),'callback_configured':bool(a.callback_pcf_ip),'no_ue_or_traffic':True}
     report['ue_credentials']=ue_credentials
     output=a.state_directory/'bootstrap-values.json'
     if a.apply:
-        output.write_text(json.dumps(report['native_values'],indent=2)+'\n');output.chmod(0o600)
+        output.write_text(json.dumps(report['runtime_values'],indent=2)+'\n');output.chmod(0o600)
         proof=a.state_directory/'bootstrap-report.json';proof.write_text(json.dumps(report,indent=2));proof.chmod(0o600)
     print(json.dumps(report))
 

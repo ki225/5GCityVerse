@@ -28,7 +28,7 @@ def public_spatial_record(value):
     return result
 
 def strategy_capabilities():
-    """Public service routes are presentation metadata, not native authority."""
+    """Public service routes are presentation metadata, not authority."""
     return {"formalAiEndpoint": "/api/intents/submit", "formalAiRequiresContract": True}
 
 def project_submission(value):

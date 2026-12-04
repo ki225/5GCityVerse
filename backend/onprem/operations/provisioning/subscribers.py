@@ -98,7 +98,7 @@ def roster_indices(mapping):
     """Subscriber pool indices of exactly the commissioned roster (identity mapping).
 
     The roster is the ``cityverse identity mapping`` document used by
-    ``compile_commission``. Each SUPI must be representable by the native
+    ``compile_commission``. Each SUPI must be representable by the
     credential adapter: index = SUPI - BASE_IMSI in [0, 1000) and
     credentialGroup = index // 250.
     """
@@ -111,7 +111,7 @@ def roster_indices(mapping):
             raise ValueError("Roster entry requires an imsi-<15 digits> SUPI")
         index = int(supi[5:]) - BASE_IMSI
         if not 0 <= index < 1000 or row.get("credentialGroup") != index // 250:
-            raise ValueError("Roster SUPI is outside the native credential adapter pool")
+            raise ValueError("Roster SUPI is outside the credential adapter pool")
         indices.append(index)
     if len(set(indices)) != len(indices):
         raise ValueError("Roster contains duplicate SUPIs")
@@ -162,7 +162,7 @@ def main():
                            help="Commission identity mapping (roster); provisions exactly its SUPIs")
     selection.add_argument("--subscriber-index", type=int, help="Provision only this zero-based installation pool index")
     selection.add_argument("--commissioned-environment", type=Path,
-        help="Provision the exact roster through the WebConsole Service for this native environment")
+        help="Provision the exact roster through the WebConsole Service for this environment")
     parser.add_argument("--apply", action="store_true", help="Explicitly provision the roster subscribers")
     args = parser.parse_args()
     if not args.apply:

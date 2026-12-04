@@ -1,4 +1,4 @@
-# Native registration pair admission (offline scope)
+# Registration pair admission (offline scope)
 
 The metre-city infrastructure-only example selects a deferred nativePair and
 has a count of zero. A positive UE population requires an explicitly configured
@@ -21,14 +21,14 @@ nativePair:
 
 For positive UE count, the private profile is mandatory: image must match,
 authorization count must equal the declared population, each authorized service
-must belong to the city catalog, and the existing strict native decoder checks
+must belong to the city catalog, and the existing strict decoder checks
 all four budgets, identity mapping version, SUPI/service uniqueness and types.
 This does **not** establish an actual UE-ID/SUPI/credential mapping: bootstrap
 commissioning must independently bind and adopt that exact private mapping.
-Zero count omits the native registration profile and never asserts UE success.
+Zero count omits the registration profile and never asserts UE success.
 
 The compiler publishes only a profile digest, budgets and count, not the SUPI
-roster. `bootstrap.gnbConfiguration` is the single full native RAN configuration
+roster. `bootstrap.gnbConfiguration` is the single full RAN configuration
 used by Helm and read-only evidence. Configuration and runtime-profile revisions
 are attached to the RAN Pod and compared with the selected city configuration.
 Changes are validated without manual source-code or configuration hash approval.
@@ -71,7 +71,7 @@ preview result as deployable. This batch does not implement that live actuator.
 ## Activation, rollback and evidence
 
 UE `ue-managed` registers without creating a PDU session. A later explicitly
-authorized activation selects one service, at most one PDU per resident native
+authorized activation selects one service, at most one PDU per resident UE
 process. gNB `deferred` starts its PDU-completion deadline only on post-registration
 NAS, not while a registered UE is idle. The four UE budgets and gNB timeout are
 independent explicit inputs; this document does not approve numerical values.
@@ -92,7 +92,7 @@ unowned data are unavailable, not success. The single-slice compatibility API
 field is accepted only when it agrees with the complete one-element list.
 
 Process binding is a running container with the expected command plus responding
-native API, not PID memory attestation. NGAP association is not UE registration,
+API, not PID memory attestation. NGAP association is not UE registration,
 zero-PDU core census or successful traffic. The AMF/SMF/UE commissioning proofs
 remain mandatory. No-authority shared-RAN legacy fallback has been removed.
 

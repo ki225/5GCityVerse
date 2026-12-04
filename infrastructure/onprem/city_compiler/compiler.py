@@ -10,7 +10,7 @@ from backend.onprem.core.struct_digest import digest
 from backend.onprem.domain.city.profiles import ProfileCatalog, profile_record
 from backend.onprem.domain.city.validation import validate_definition
 
-from .deployment.native_profile import compile_pair
+from .deployment.pair_profile import compile_pair
 from .deployment.ran_configuration import configuration
 from .deployment.resources import MIB, compile_resources
 from .deployment.runtime_profile import compiled_latency_model, parse_runtime
@@ -99,7 +99,7 @@ def compile_city(definition, records, runtime, base):
     compiled_services = {}
     for service in services:
         label(service.id, "serviceCatalog.id")
-        require(service.sd is not None, "current native adapter needs explicit SD; absent SD is unsupported, not silently replaced")
+        require(service.sd is not None, "current adapter needs explicit SD; absent SD is unsupported, not silently replaced")
         compiled_services[service.id] = {"sst": service.sst, "sd": service.sd.lower(), "dnn": service.dnn,
                                           "uePool": adapter.service_pools[service.id]}
     links = []

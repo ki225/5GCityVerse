@@ -13,10 +13,10 @@ Helm 與 Kustomize 宣告、城市編譯器、渲染與驗證腳本。部署入�
 | 映像值 | `scripts/build-images.py values` | `values.yaml`,並印出映像匯入指令 |
 | 城市 | `examples/city-20ue/generate.py materialize` | `city.json`、`city-inputs.json`、`commission-template.json` |
 | 渲染 | `scripts/render.sh` | chart 套件、`runtime.yaml`、`values-01.yaml` 等 |
-| 佈建 | `backend.onprem.operations.deployment.commission_city` | 命名空間、原生工作負載、主機網路、`environment.json` |
+| 佈建 | `backend.onprem.operations.deployment.commission_city` | 命名空間、工作負載、主機網路、`environment.json` |
 | 移除 | `backend.onprem.operations.deployment.decommission_city` | 移除命名空間、PV 與主機網路 |
 
-原生後端建立 15 個基線工作負載並記錄 Kubernetes UID。不要另外執行完整 Helm 安裝,會造成工作負載擁有權衝突。
+後端建立 15 個基線工作負載並記錄 Kubernetes UID。不要另外執行完整 Helm 安裝,會造成工作負載擁有權衝突。
 
 ## 主機需求
 
@@ -81,7 +81,7 @@ Helm 與 Kustomize 宣告、城市編譯器、渲染與驗證腳本。部署入�
 - 本機映像用 `scripts/import-local-image.py` 匯入。它同時建立完整標籤與 digest 別名,並標為 CRI 管理;已有指向其他 digest 的別名時會中止。
 - 這些映像不推送到遠端 registry,缺少匯入時無法靠 pull 補上。
 - 渲染會拒絕未釘選的映像,並把實際引用寫入輸出目錄的 `selected-images.json`。
-- 原生 gNB/UE 配對與驗證規則見 [NATIVE_PAIR.md](reference/NATIVE_PAIR.md)。
+- gNB/UE 配對與驗證規則見 [REGISTRATION_PAIR.md](reference/REGISTRATION_PAIR.md)。
 
 ## 渲染
 
@@ -149,4 +149,4 @@ RTT = 2 × (接入公尺 × a + 回程公尺 × b + 層級 ms)。未設定或 `e
 | `scripts/render.sh`、`post-render.sh` | 渲染與後處理 |
 | `scripts/build-images.py`、`import-local-image.py` | 映像建置計畫與本機匯入 |
 | `scripts/create-host-network.sh`、`remove-host-network.sh` | 主機網路,由佈建與移除流程呼叫 |
-| `scripts/validate-virtual-sites.py`、`validation/` | 容量與原生配對驗證 |
+| `scripts/validate-virtual-sites.py`、`validation/` | 容量與配對驗證 |

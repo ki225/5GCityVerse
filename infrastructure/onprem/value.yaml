@@ -68,7 +68,7 @@ free5gc:
         kubernetes.io/hostname: CITYVERSE_LOCAL_HOSTNAME
 
 # Custom city workload images. All references must include an immutable digest.
-# UE's commissioned device image is configured separately in the native profile;
+# UE's commissioned device image is configured separately in the profile;
 # images.gnb selects the gNB workload, not the UE device image.
 images:
   smf: docker.io/cityverse/smf@sha256:8a65851859e8020d666271ee50f206be03adb243527cdb042a08683ee0db4073

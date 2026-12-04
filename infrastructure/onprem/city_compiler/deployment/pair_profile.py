@@ -1,4 +1,4 @@
-"""Explicit private native commissioning profile; no guessed identity or budget."""
+"""Explicit private commissioning profile; no guessed identity or budget."""
 import re
 from typing import Literal
 
@@ -8,7 +8,7 @@ from backend.onprem.core.struct_digest import digest
 from backend.onprem.domain.evidence.registration import RegistrationOnlyProfile
 
 
-class NativePair(Value):
+class RegistrationPair(Value):
     adapter_version: Literal["cityverse.native-pair/registration-v1"]
     image: str
     pdu_lifecycle_mode: Literal["deferred"]
@@ -30,7 +30,7 @@ def compile_pair(pair, *, count, services):
         allowed = {(s.dnn, s.sst, s.sd.lower()) for s in services}
         if (len(parsed.authorizations) != count
                 or any((s.dnn, s.sst, s.sd) not in allowed for _, rows in parsed.authorizations for s in rows)):
-            raise ValueError("native population or service authorization differs")
+            raise ValueError("population or service authorization differs")
     # Do not publish a private SUPI roster in the Helm ConfigMap.
     result = msgspec.to_builtins(pair)
     result.pop("registrationProfile")

@@ -1,17 +1,17 @@
 import type { ReceiverMeasurement, ScenarioSnapshot, UeBinding } from '../onpremScenarios'
 
-export const NATIVE_SESSION_FIELDS = ['sessionKey', 'deviceId', 'supi', 'pduSessionId', 'sessionId',
+export const SESSION_FIELDS = ['sessionKey', 'deviceId', 'supi', 'pduSessionId', 'sessionId',
   'establishedEpoch', 'smContextRef', 'podUid', 'generation', 'snssai', 'dnn', 'upf', 'nativeUpfId',
   'upfEpoch', 'ueIp', 'tun', 'slice', 'containerId', 'processEpoch'] as const
-type NativeBinding = UeBinding & Record<Exclude<typeof NATIVE_SESSION_FIELDS[number], 'generation' | 'pduSessionId' | 'sessionId'>, string> & {
+type SessionBinding = UeBinding & Record<Exclude<typeof SESSION_FIELDS[number], 'generation' | 'pduSessionId' | 'sessionId'>, string> & {
   generation: number; pduSessionId: number; sessionId: number; pfcpSeid: string; nonceDigest: string; proof: Record<string, unknown>
 }
-export type NativeSessionBindings = { schemaVersion: 'cityverse.native-session-bindings/v1'; available: boolean;
+export type SessionBindings = { schemaVersion: 'cityverse.native-session-bindings/v1'; available: boolean;
   source?: string; roundId?: string; generation?: number; populationRevision?: number;
   observedAt?: string; validUntil?: string; openedAt?: number; closedAt?: number;
   openingCensusDigest?: string; closingCensusDigest?: string; deviceCount?: number; sessionCount?: number;
   cohortDigest?: string; allocationDigest?: string; heldAllocationRef?: string; bindingsDigest?: string;
-  bindings?: NativeBinding[]; reason?: string }
+  bindings?: SessionBinding[]; reason?: string }
 const object = (v: unknown): v is Record<string, any> => Boolean(v && typeof v === 'object' && !Array.isArray(v))
 const text = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0 && v.length <= 2048
   && !['unknown', 'none', 'null'].includes(v.toLowerCase())
@@ -22,7 +22,7 @@ const source = 'native-free-ran-ue-single-session/v2'
 
 /** The server validates the producer's SHA and held-nonce join; the client
  * independently checks display scope/incarnation/source clocks. This grants no writes. */
-export function validatedNativeBindings(snapshot: ScenarioSnapshot, now: number): NativeBinding[] | null {
+export function validatedSessionBindings(snapshot: ScenarioSnapshot, now: number): SessionBinding[] | null {
   const v: unknown = snapshot.nativeSessionBindings
   if (!object(v) || v.schemaVersion !== 'cityverse.native-session-bindings/v1' || v.available !== true
     || v.source !== 'native-free-ran-ue-typed-cohort/v1' || v.roundId !== snapshot.roundId
@@ -40,7 +40,7 @@ export function validatedNativeBindings(snapshot: ScenarioSnapshot, now: number)
   const original = new Map(snapshot.perUe.map(r => [r.supi, r]))
   if (original.size !== snapshot.allocation.total) return null
   for (const row of v.bindings) {
-    if (!object(row) || !NATIVE_SESSION_FIELDS.every(k => k === 'generation' || k === 'pduSessionId' || k === 'sessionId' ? Number.isSafeInteger(row[k]) : text(row[k]))
+    if (!object(row) || !SESSION_FIELDS.every(k => k === 'generation' || k === 'pduSessionId' || k === 'sessionId' ? Number.isSafeInteger(row[k]) : text(row[k]))
       || !hash(row.nonceDigest) || !text(row.pfcpSeid) || row.generation !== snapshot.generation || row.sessionId !== row.pduSessionId
       || row.pduSessionId < 1 || row.pduSessionId > 15 || !original.has(row.supi)
       || original.get(row.supi)!.podUid !== row.podUid || original.get(row.supi)!.scenario !== row.scenario
@@ -62,13 +62,13 @@ export function validatedNativeBindings(snapshot: ScenarioSnapshot, now: number)
         'gnbAssociationId','amfAssociationId','sctpEstablished'].includes(key))) return null
     supis.add(row.supi); keys.add(row.sessionKey); devices.add(row.deviceId); pods.add(row.podUid)
   }
-  return v.bindings as NativeBinding[]
+  return v.bindings as SessionBinding[]
 }
 
-/** Each direction needs its original native receiver window, not just a fresh fence. */
-export function nativeReceiverDirections(row: ReceiverMeasurement, owner: NativeBinding, now: number) {
+/** Each direction needs its original receiver window, not just a fresh fence. */
+export function receiverDirections(row: ReceiverMeasurement, owner: SessionBinding, now: number) {
   const r = row as ReceiverMeasurement & Record<string, any>
-  const fields = [...NATIVE_SESSION_FIELDS, 'pfcpSeid'] as const
+  const fields = [...SESSION_FIELDS, 'pfcpSeid'] as const
   if (!fields.every(k => r[k] === owner[k]) || !Array.isArray(r.windows)) return { ul: false, dl: false }
   const measured = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0
   const valid = (direction: 'ul' | 'dl') => {
