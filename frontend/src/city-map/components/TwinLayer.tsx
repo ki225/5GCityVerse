@@ -4,6 +4,7 @@ import type { CityMap, Point } from '../domain/model'
 import type { CityMapRenderer } from '../rendering/renderer'
 import { nearSpots, placeBadges, type BadgeInput, type BadgeSpot, type LabelRect } from '../rendering/labelAvoid'
 import { airArc, roundedRibbon, wiredRoute } from '../rendering/trafficRibbon'
+import { LAMP } from '../rendering/calloutLayout'
 import { flowSpeed, flowWidth } from '../../onprem/services/evidence/twinData'
 
 /** One UE's live path: UE → serving gNB (radio, through the air) → the sites after it (UPF, application; wired). Width and speed follow the receive rate. */
@@ -27,7 +28,10 @@ export function wiredWaypoints(map: CityMap, spec: FlowSpec, external: Point): P
 // The radio link has its own hue family (the wired ribbon stays green): met cyan/blue, not met red, undecided grey.
 export const AIR_COLOR = { met: '#0891b2', not_met: '#dc2626', undecided: '#64748b' } as const
 const AIR_GLOW = { met: '#a5f3fc', not_met: '#fecaca', undecided: '#e2e8f0' } as const
-const UE_HEIGHT = .5, ANTENNA_HEIGHT = 8
+const UE_HEIGHT = .5
+
+/** The radio link ends near the top of the gNB mast (the mast is drawn in screen pixels, see gnbPixels). */
+const antennaHeight = (map: CityMap, id: string) => { const o = map.get(id); return o ? o.size.height * .8 : 0 }
 
 type Drawn =
   | { kind: 'wire'; path: Path2D; spec: FlowSpec; width: number; sign: number }
@@ -98,7 +102,7 @@ export function TwinFlow({ renderer, map, flows }: { renderer: CityMapRenderer |
         const width = Math.max(2.2, flowWidth(spec.mbps))
         const ends = radioEnds(map, spec, external)
         if (!ends) continue
-        const arc = airArc(renderer.projection.project(ends[0], UE_HEIGHT), renderer.projection.project(ends[1], ANTENNA_HEIGHT))
+        const arc = airArc(renderer.projection.project(ends[0], UE_HEIGHT), renderer.projection.project(ends[1], antennaHeight(map, spec.gnb)))
         if ([arc.from, arc.control, arc.to].some(p => !Number.isFinite(p.x) || !Number.isFinite(p.y))) continue
         const air = new Path2D(`M${arc.from.x},${arc.from.y}Q${arc.control.x},${arc.control.y} ${arc.to.x},${arc.to.y}`)
         const wired = wiredWaypoints(map, spec, external)
@@ -127,8 +131,6 @@ export interface Badge { id: string; kind: 'ue' | 'gnb' | 'site'; text: string; 
 /** Largest distance between a node and its badge: a gNB / site number sits right against its node; UE rates may sit a little further, or fold. */
 export const BADGE_GAP = { gnb: [8, 60], site: [8, 60], ue: [8, 34] } as const
 const BADGE_H = 18, CHIP_H = 22
-/** Node icon box in pin-anchor coordinates (gNB / site art is taller than a UE dot). */
-export const ICON_BOX = { x: -14, y: -26, width: 28, height: 34 }
 
 /** Live numbers beside nodes (UE receive rate, gNB UE count and total rate, UPF/application throughput) and the "AI adjusting" mark on the node the AI touches.
  *  Obstacles are measured from the DOM: every visible node-name pill and every node dot, plus the icon box of gNB / site art. */
@@ -177,7 +179,7 @@ export function TwinBadges({ renderer, badges, expandedId }: { renderer: CityMap
           collapsible: kind === 'ue' && !open.has(object.id) })
       }
       // Obstacles, all in the badge layer's own coordinates: node-name pills and node dots as measured in the DOM, icon boxes for gNB / site art.
-      const obstacles: LabelRect[] = [...renderer.districtRects]
+      const obstacles: LabelRect[] = []
       const rel = (el: Element): LabelRect => { const r = el.getBoundingClientRect(); return { x: r.left - base.left, y: r.top - base.top, width: r.width, height: r.height } }
       const overlay = root.current!.parentElement
       const pills = new Set<string>()
@@ -189,8 +191,9 @@ export function TwinBadges({ renderer, badges, expandedId }: { renderer: CityMap
       for (const [id, pin] of renderer.pins) {
         if (pin.label && !pills.has(id)) obstacles.push(pin.label)
         const layer = renderer.map.get(id)?.layer
-        obstacles.push(layer === 'ue' ? { x: pin.anchor.x - 8, y: pin.anchor.y - 8, width: 16, height: 16 }
-          : { x: pin.anchor.x + ICON_BOX.x, y: pin.anchor.y + ICON_BOX.y, width: ICON_BOX.width, height: ICON_BOX.height })
+        // The symbol's own pixel box (pad, body, roof art, lamp) for infrastructure; the dot for a UE.
+        if (pin.icon) obstacles.push(pin.icon, { x: pin.anchor.x - LAMP / 2, y: pin.anchor.y - LAMP / 2, width: LAMP, height: LAMP })
+        else obstacles.push(layer === 'ue' ? { x: pin.anchor.x - 8, y: pin.anchor.y - 8, width: 16, height: 16 } : { x: pin.anchor.x - 14, y: pin.anchor.y - 26, width: 28, height: 34 })
       }
       const spots = placeBadges(items.sort((a, b) => rank[a.kind] - rank[b.kind]), obstacles)
       const folded = new Map<string, number>()

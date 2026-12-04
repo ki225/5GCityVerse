@@ -149,19 +149,19 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
         if(!placing || !renderer || e.target!==renderer.canvas || e.buttons){if(preview)setPreview(null);return}
         const rect=renderer.canvas.getBoundingClientRect(),pixel={x:e.clientX-rect.left,y:e.clientY-rect.top}
         const world=renderer.projection.unproject(pixel)
-        setPreview(pointWithinBounds(world,catalog.coordinates.bounds) && !renderer.pick(pixel) && !renderer.sceneryAt(world) && !renderer.waterAt(world)?world:null)
+        setPreview(pointWithinBounds(world,catalog.coordinates.bounds) && !renderer.pick(pixel) && !renderer.onInfra(world)?world:null)
       }}>
       <CityMapCanvas map={map} introStart={introStart} showLabels={showLabels} className="city-canvas" onReady={setRenderer}
         onMapClick={(point,object)=>{
           if(!placing || object || !renderer || !state.catalog)return false
-          const outside=!pointWithinBounds(point,catalog.coordinates.bounds), water=!outside&&renderer.waterAt(point)
-          if(outside||water){
-            flashPlaceNote(outside?terms.placeOutside:terms.placeWater)
+          const outside=!pointWithinBounds(point,catalog.coordinates.bounds), onInfra=!outside&&renderer.onInfra(point)
+          if(outside||onInfra){
+            flashPlaceNote(outside?terms.placeOutside:terms.placeOnInfra)
             const control=mapRegion.current?.querySelector('.place-toggle')
             if(!matchMedia('(prefers-reduced-motion: reduce)').matches)control?.animate([{translate:'-3px'},{translate:'3px'},{translate:'0px'}],180)
             return true
           }
-          if(!renderer.sceneryAt(point))onSelectDemand({kind:'new',row:newDemand(state.catalog,choices[0].ueId,point)})
+          onSelectDemand({kind:'new',row:newDemand(state.catalog,choices[0].ueId,point)})
           return true
         }}
         onSelect={node=>{if(node && target)onSelectDemand(null);monitor.setSelectedId(node instanceof Gnb||node instanceof DataCenter||node?.layer==='ue'?node.id:null);monitor.setPathId(null)}}/>

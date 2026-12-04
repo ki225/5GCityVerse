@@ -1,7 +1,7 @@
 import type { CityMapRenderer } from '../rendering/renderer'
 import { FloatingDetails, PulseValue } from './CityMotion'
 import type { ReactNode } from 'react'
-import { terms } from '../../i18n/terms'
+import { siteNames, terms } from '../../i18n/terms'
 import { statusMeta } from '../../theme/status'
 
 const symbols = {
@@ -14,7 +14,10 @@ const symbols = {
   unbound: <path d="m8 13-2 2a2.8 2.8 0 0 1-4-4l3-3m7-1 2-2a2.8 2.8 0 0 1 4 4l-3 3M7 2v3M2 6h3m8 12v-3m5-1h-3"/>,
   ue: <><rect x="5.5" y="2" width="9" height="16" rx="2"/><path d="M9 15h2"/></>,
   gnb: <><path d="m7 18 3-10 3 10m-5-3h4M5 4a7 7 0 0 0 0 9m10-9a7 7 0 0 1 0 9"/><circle cx="10" cy="7" r="1.5"/></>,
-  facility: <><rect x="3" y="3" width="14" height="14" rx="2"/><path d="M3 10h14M6 6.5h2M6 13.5h2"/></>,
+  central: <><path d="M6 9a3.5 3.5 0 0 1 6.6-1.4A2.8 2.8 0 0 1 14 13H6.5A2.3 2.3 0 0 1 6 9z"/><rect x="3" y="14" width="14" height="4" rx="1"/></>,
+  distributed: <><rect x="4" y="10" width="12" height="7" rx="1"/><rect x="6.5" y="4" width="7" height="6" rx="1"/></>,
+  edge: <><rect x="5" y="9" width="10" height="8" rx="1"/><path d="M10 9V5m-3 0a4 4 0 0 1 6 0"/></>,
+
   legend: <><path d="M7 5h10M7 10h10M7 15h10M3 5h.1M3 10h.1M3 15h.1"/></>,
 } satisfies Record<string, ReactNode>
 
@@ -50,8 +53,10 @@ export function MapLegend({ total, unlocated }: { total?: number; unlocated?: nu
     <div className="map-legend-key">
       <div className="map-legend-status">{Object.entries(statusMeta).map(([key, meta]) =>
         <span key={key}><i data-status={key} style={{ color: meta.color }}/>{meta.label}</span>)}</div>
-      <div>{(['ue', 'gnb', 'facility'] as const).map(name =>
+      <div>{(['ue', 'gnb'] as const).map(name =>
         <span key={name}><Icon name={name}/>{terms[name]}</span>)}</div>
+      <div className="map-legend-tiers">{(['central', 'distributed', 'edge'] as const).map(tier =>
+        <span key={tier} data-tier={tier}><Icon name={tier}/>{siteNames[tier]}</span>)}</div>
       <div><span><i className="map-link-sample"/>{terms.connected}</span><span><i className="map-link-sample expected"/>{terms.expected}</span></div>
       <div><span><i className="map-link-sample air"/>無線(空中)</span><span><i className="map-link-sample wired"/>有線回程</span></div>
     </div>

@@ -2,7 +2,8 @@ import { useCityDemand } from '../context/CityDemandContext'
 import { residentStatus, statusMeta } from '../../theme/status'
 import { TwinBadges, TwinFlow, type Badge, type FlowSpec } from './TwinLayer'
 import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
-import type { CityMap, Point } from '../domain/model'
+import { DataCenter, Gnb, type CityMap, type Point } from '../domain/model'
+import { LAMP } from '../rendering/calloutLayout'
 import type { CityMapRenderer } from '../rendering/renderer'
 import { useCityMonitor } from '../context/CityMonitorContext'
 import { observationMatchesCity } from '../services/observability'
@@ -45,8 +46,9 @@ export function CityObservationOverlay({ map, renderer, labels, round, twin, onC
         if (!pill) continue
         pill.hidden = !pin.label
         if (pin.label) {
-          pill.style.left = pin.label.x-pin.anchor.x+8+'px'
-          pill.style.top = pin.label.y-pin.anchor.y+8+'px'
+          const half = pin.icon ? LAMP/2 : 8
+          pill.style.left = pin.label.x-pin.anchor.x+half+'px'
+          pill.style.top = pin.label.y-pin.anchor.y+half+'px'
           pill.style.width = pin.label.width+'px'
         }
       }
@@ -88,7 +90,7 @@ export function CityObservationOverlay({ map, renderer, labels, round, twin, onC
       const resident = site.layer==='ue' ? residents.get(site.label) : undefined
       const status = resident ? city.populationError ? 'unknown' : residentStatus[resident.status] : healthStatus[state]
       const description = site.label+' · '+statusMeta[status].label
-      return <button key={site.id} type="button" className="city-pin" data-pin-id={site.id}
+      return <button key={site.id} type="button" className="city-pin" data-pin-id={site.id} data-tier={site instanceof DataCenter ? site.tier : site instanceof Gnb ? 'gnb' : undefined}
         data-lamp-id={monitor.showHealth ? site.id : undefined} data-health={state} data-status={monitor.showHealth ? status : undefined}
         style={{color:monitor.showHealth ? statusMeta[status].color : undefined}}
         onClick={() => choose(site.id)} title={description} aria-label={description}>

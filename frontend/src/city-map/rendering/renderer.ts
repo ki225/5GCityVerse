@@ -1,13 +1,12 @@
 import { accessRibbon } from './trafficRibbon'
-import { skyline, streets, waterAt } from '../data/scenery'
-import { layoutCallouts, type Pin } from './calloutLayout'
+import { streets } from '../data/scenery'
+import { layoutCallouts, onInfraPixel, type Pin } from './calloutLayout'
 import { CityMap, CityObject } from '../domain/model'
 import { colors } from '../../theme/colors'
 import type { MapLayer, Point } from '../domain/model'
 import { IsometricProjection } from './projection'
 import { box, builtinPainters, polygon, tile } from './painters/painters'
 import type { ObjectPainter, PaintContext } from './painters/painters'
-import { getActorBatchPainter } from './painters/actor-painters'
 import { canvasPixelRatio, ViewportDetailCache } from './resolution'
 
 export interface RenderStats { durationMs: number; rendered: number; total: number; frames: number; baseBuilds: number; detailBuilds: number; pixelRatio: number }
@@ -19,9 +18,6 @@ export class CityMapRenderer {
   readonly stats: RenderStats = { durationMs: 0, rendered: 0, total: 0, frames: 0, baseBuilds: 0, detailBuilds: 0, pixelRatio: 1 }
   private ctx: CanvasRenderingContext2D
   private base: HTMLCanvasElement
-  private maskCamera = ''
-  private sceneryMask = document.createElement('canvas')
-  private mask = this.sceneryMask.getContext('2d', {willReadFrequently:true})!
   private baseContext: CanvasRenderingContext2D
   private sceneSurface: HTMLCanvasElement
   private sceneContext: CanvasRenderingContext2D
@@ -35,9 +31,6 @@ export class CityMapRenderer {
   private height = 1
   private illustration = new IsometricProjection()
   pins = new Map<string, Pin>()
-  private districts: {label:string;point:Point;rect:{x:number;y:number;width:number;height:number}}[] = []
-  /** Boxes of the district names painted on the canvas (obstacles for DOM badges). */
-  get districtRects() { return this.showLabels ? this.districts.map(d => d.rect) : [] }
   private layoutKey = ''
   private reduced = matchMedia('(prefers-reduced-motion: reduce)')
   private zoom = 1
@@ -164,20 +157,9 @@ export class CityMapRenderer {
     const camera = this.projection
     const layoutKey = [sceneKey, camera.scale, camera.origin.x, camera.origin.y, this.showLabels].join(':')
     if (layoutKey !== this.layoutKey) {
-      const layout = layoutCallouts(this.map.objects, camera, this.artCamera(), this.ctx, this.width, this.height, this.showLabels)
+      const layout = layoutCallouts(this.map.objects, camera, this.ctx, this.width, this.height, this.showLabels)
       this.pins = layout.pins
-      this.districts = layout.districts
       this.layoutKey = layoutKey
-    }
-    if (this.showLabels && elapsed > 550) {
-      this.ctx.save()
-      this.ctx.font = '600 11px system-ui, sans-serif'
-      this.ctx.fillStyle = colors.primary[800]
-      this.ctx.globalAlpha = .65
-      this.ctx.textAlign = 'center'
-      this.ctx.textBaseline = 'middle'
-      for (const {label, point} of this.districts) this.ctx.fillText(label, point.x, point.y)
-      this.ctx.restore()
     }
     ctxScale(this.ctx, this.width, this.height, this.projection.scale, Math.min(width, height) / 8)
     if (this.selected?.space === 'city' && this.visibility[this.selected.layer]) this.drawSelection(this.selected)
@@ -204,15 +186,7 @@ export class CityMapRenderer {
     objects = objects.filter(object => !this.overlayPainters.has(object.kind))
     objects.sort((a, b) => a.position.x + a.position.y - b.position.x - b.position.y)
     let rendered = 0
-    for (let i = 0; i < objects.length;) {
-      const painter = this.painters.get(objects[i].kind), batchPainter = getActorBatchPainter(painter)
-      if (batchPainter) {
-        let end = i + 1
-        while (end < objects.length && this.painters.get(objects[end].kind) === painter) end++
-        if (end - i >= 16) { batchPainter(objects.slice(i, end), this.context(ctx)); rendered += end - i; i = end; continue }
-      }
-      rendered += this.drawObject(objects[i], ctx); i++
-    }
+    for (const object of objects) rendered += this.drawObject(object, ctx)
     return rendered
   }
   private scheduleRefinement() {
@@ -226,9 +200,10 @@ export class CityMapRenderer {
     const { width, height, minX, minY } = this.map.dimensions, context = this.context(ctx), p = this.projection
     const bottom = [p.project({ x: minX, y: minY+height }), p.project({ x: minX+width, y: minY+height }), p.project({ x: minX+width, y: minY })]
     const below = bottom.map(point => ({ x: point.x, y: point.y + Math.min(12, Math.min(width,height)*p.scale/75) }))
-    polygon(ctx, [bottom[0], bottom[1], below[1], below[0]], '#a0ab80')
-    polygon(ctx, [bottom[1], bottom[2], below[2], below[1]], '#859371')
-    for (const {bounds:b,color} of this.map.quadrants) tile(context, b.x, b.y, b.width, b.height, color)
+    polygon(ctx, [bottom[0], bottom[1], below[1], below[0]], '#cdd4bd')
+    polygon(ctx, [bottom[1], bottom[2], below[2], below[1]], '#bcc5ad')
+    // The ground is only a quiet reference: quadrant tints are washed out so the network stands apart.
+    for (const {bounds:b,color} of this.map.quadrants) tile(context, b.x, b.y, b.width, b.height, soften(color))
 
   }
   private screenPosition(object: CityObject): Point {
@@ -264,22 +239,13 @@ export class CityMapRenderer {
     this.illustration.scale = this.projection.scale * unit
     return this.illustration
   }
+  /** Only the faint street grid; it fades in with the intro and carries no objects. */
   private drawScenery(ctx: CanvasRenderingContext2D, elapsed: number) {
     if (!this.visibility.landscape) return
     const context = { ...this.context(ctx), projection: this.artCamera() }
-    const reveal = (start: number, duration: number) => 1 - (1-Math.min(1,Math.max(0,(elapsed-start)/duration)))**3
     ctx.save()
-    ctx.globalAlpha = reveal(100, 260)
+    ctx.globalAlpha = 1 - (1 - Math.min(1, Math.max(0, (elapsed - 100) / 260))) ** 3
     for (const road of streets) this.painters.get(road.kind)?.(road, context)
-    for (const object of skyline) {
-      const fraction = reveal(210+(object.position.x+object.position.y)*5, 310)
-      if (!fraction) continue
-      ctx.save()
-      ctx.globalAlpha = fraction
-      ctx.translate(0, (1-fraction)*12)
-      this.painters.get(object.kind)?.(object, context)
-      ctx.restore()
-    }
     ctx.restore()
   }
   private drawSelection(object: CityObject) {
@@ -311,24 +277,8 @@ export class CityMapRenderer {
   zoomBy(factor: number) { this.setZoom(this.zoom * factor) }
   resetView() { this.zoom = 1; this.pan = { x: 0, y: 0 }; if (this.refineTimer) clearTimeout(this.refineTimer); this.refineTimer = null; this.refineRequested = false; this.invalidate() }
   select(object: CityObject | null) { this.selected = object; this.options.onSelect?.(object); this.invalidate() }
-  /** Water is drawn as ground, so it is not in the scenery mask; UEs are still not allowed on it. */
-  waterAt(world:Point) { return waterAt(world, this.map.dimensions) }
-  sceneryAt(world:Point) {
-    if (!this.visibility.landscape) return false
-    // Paint only when placement first needs a hit test at this camera. Artists'
-    // silhouettes include roof details and do not become selectable map objects.
-    const camera = [this.width,this.height,this.projection.scale,this.projection.origin.x,this.projection.origin.y].join('/')
-    if (camera !== this.maskCamera) {
-      this.sceneryMask.width = Math.ceil(this.width)
-      this.sceneryMask.height = Math.ceil(this.height)
-      const art = {...this.context(this.mask),projection:this.artCamera()}
-      for (const item of skyline) this.painters.get(item.kind)?.(item,art)
-      this.maskCamera = camera
-    }
-    const p=this.projection.project(world)
-    if(p.x<0 || p.y<0 || p.x>=this.sceneryMask.width || p.y>=this.sceneryMask.height)return false
-    return this.mask.getImageData(Math.floor(p.x),Math.floor(p.y),1,1).data[3]>0
-  }
+  /** True when a world point lies on an infrastructure icon or its name pill (a UE dropped there would hide the name). */
+  onInfra(world: Point) { return onInfraPixel(this.pins, id => this.map.get(id)?.layer === 'ue', this.projection.project(world)) }
   focusPoint(world:Point) {
     const point=this.projection.project(world)
     this.pan = { x: this.pan.x + this.width / 2 - point.x, y: this.pan.y + this.height / 2 - point.y }
@@ -428,8 +378,14 @@ export class CityMapRenderer {
   }
 }
 
+/** Mix a #rrggbb colour 62% toward white. */
+function soften(hex: string) {
+  const n = parseInt(hex.slice(1), 16), mix = (c: number) => Math.round(c + (255 - c) * .62)
+  return '#' + [n >> 16 & 255, n >> 8 & 255, n & 255].map(c => mix(c).toString(16).padStart(2, '0')).join('')
+}
+
 function isGroundObject(object: CityObject) {
-  return ['road', 'water', 'park', 'landmark:railway', 'building:arena'].includes(object.kind)
+  return ['road', 'park'].includes(object.kind)
 }
 
 function ctxScale(ctx: CanvasRenderingContext2D, width: number, height: number, scale: number, metres: number) {

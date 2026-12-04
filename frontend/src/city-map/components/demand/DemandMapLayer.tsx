@@ -58,7 +58,7 @@ export function DemandMapLayer({renderer,state,model,rows,gnbs,showPaths,labels,
   const catalog=state.catalog
   if(!catalog)return null
   // Draft-UE labels avoid the gNB/edge labels drawn on the canvas and each other; with no free spot a label is hidden (tooltip stays).
-  const obstacles=[...renderer.pins.values()].flatMap(pin=>pin.label?[pin.label]:[])
+  const obstacles=[...renderer.pins.values()].flatMap(pin=>[...(pin.label?[pin.label]:[]),...(pin.icon?[pin.icon]:[])])
   const pills=placePills(rows.flatMap(({row,position})=>{
     if(!position||!labels)return []
     const p=projection.project(position)

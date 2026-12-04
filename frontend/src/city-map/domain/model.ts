@@ -88,12 +88,8 @@ export class CityObject {
   }
 }
 
-export type BuildingType = 'house' | 'school' | 'hospital' | 'shop' | 'arena' | 'factory' | 'warehouse' | 'station'
-export class Building extends CityObject {
-  constructor(readonly buildingType: BuildingType, config: ObjectConfig) { super(`building:${buildingType}`, 'landscape', config) }
-}
 export class Landscape extends CityObject {
-  constructor(type: 'road' | 'water' | 'tree' | 'park', config: ObjectConfig) { super(type, 'landscape', config) }
+  constructor(type: 'road' | 'park', config: ObjectConfig) { super(type, 'landscape', config) }
 }
 export class Gnb extends CityObject {
   constructor(config: ObjectConfig) { super('gnb', 'network', { width: 0.16, depth: 0.16, height: 0.65, ...config }) }
