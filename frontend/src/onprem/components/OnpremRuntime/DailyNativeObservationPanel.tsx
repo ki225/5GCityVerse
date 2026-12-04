@@ -5,7 +5,7 @@ import { getDailyNativeObservation, getRuntimeStatus, requestDailyTrend, type Da
 export function currentDailyTrend(observation: DailyNativeObservation, trend: DailyTrend | null): DailyTrend | null {
     return observation.available && observation.snapshotId === trend?.snapshotId ? trend : null;
 }
-const DAILY_SLICES = ['embb', 'urllc', 'mmtc', 'v2x'] as const;
+const DAILY_SLICES = ['embb'] as const;
 export function dailySliceCount(observation: DailyNativeObservation | null, slice: typeof DAILY_SLICES[number]): number {
     const value = observation?.slices?.[slice]?.ueCount;
     return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;

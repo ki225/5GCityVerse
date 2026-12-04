@@ -1,5 +1,6 @@
 import { api, withQuery } from '../../../services/apiPaths'
-import { SCENARIO_EVENTS, scenarioRead, freshTimestamp, type ScenarioGroup } from '../onpremScenarios'
+import { SCENARIO_SLICES } from '../../../domain/scenarios'
+import { scenarioRead, freshTimestamp, type ScenarioGroup } from '../onpremScenarios'
 import { parseActionSummary, type ActionSummary } from './actionEvidence'
 import {parseDiscussion,type DiscussionView,type DomainRole} from '../../../services/intent/discussion'
 
@@ -109,7 +110,7 @@ function validQerSummary(summary: QerEvidenceSummary | null | undefined): boolea
 export function parseQosSample(value: unknown, roundId: string, generation: number): QosSample {
   const s = value as QosSample
   if (!s || typeof s.id !== 'string' || !s.id || !integer(s.sequence) || s.roundId !== roundId || s.generation !== generation
-    || !(['web_browsing', ...SCENARIO_EVENTS] as string[]).includes(s.scenario) || typeof s.slice !== 'string'
+    || !(s.scenario in SCENARIO_SLICES) || typeof s.slice !== 'string'
     || (s.stage !== null && typeof s.stage !== 'string') || typeof s.source !== 'string' || !['observed', 'missing'].includes(s.quality)
     || ![s.startedAt, s.finishedAt, s.observedAt].every(timestamp)
     || ![s.receivedUplinkMbps, s.receivedDownlinkMbps, s.rttMs, s.rttP95Ms, s.lossPercent, s.packets, s.lostPackets].every(numberOrNull)

@@ -10,7 +10,7 @@ from backend.onprem.domain.scenarios.lifecycle import scenario_lifecycle, round_
 def scenario_for(slice_name, fallback=None):
     if slice_name not in SCENARIO_SLICES.values() and fallback:
         slice_name = fallback[1].native_access_slice
-    return next((name for name, value in SCENARIO_SLICES.items() if value == slice_name), 'web_browsing')
+    return next((name for name, value in SCENARIO_SLICES.items() if value == slice_name), 'embb')
 
 
 def current_view(snapshot, context, summary):
@@ -40,19 +40,16 @@ def current_view(snapshot, context, summary):
     cells = commission.compiled['city']['gnbs'] if commission else ()
     progress = project_connections(snapshot, bootstrap.residents, context.kube_cache, 0, 1, cells=cells)
     rows = []
-    allocation = dict.fromkeys(snapshot['allocation']['events'], 0)
     for row in progress['ues']:
         binding = bootstrap.bindings.get(row['deviceId'])
         scenario = scenario_for(row['profileId'], binding)
-        if scenario in allocation:
-            allocation[scenario] += 1
         if row['podUid'] and binding:
             rows.append(dict(row, scenario=scenario, slice=SCENARIO_SLICES[scenario], supi=binding[1].supi,
                              generation=snapshot['generation']))
     counts = progress['counts']
     total = progress['requestedUes']
     stamp = next((s['observedAt'] for s in reversed(snapshot.get('recentIntervals', []))), None)
-    result.update(perUe=rows, allocation=dict(total=total, baselineUes=total-sum(allocation.values()), events=allocation),
+    result.update(perUe=rows, allocation=dict(total=total, baselineUes=total, events={}),
                   counts=dict(allocated=counts['allocated'], registered=counts['registered'],
                               pduEstablished=counts['pduEstablished'], trafficVerified=counts['receiverVerified']),
                   trafficCounts=dict(scope='selected-round-ues', selected=len(rows), requested=total,

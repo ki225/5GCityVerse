@@ -269,19 +269,12 @@
     "input": "#fffefa"
   },
   "slice": {
-    "embb": "#3b82f6",
-    "urllc": "#ef4444",
-    "mmtc": "#22c55e",
-    "v2x": "#f97316"
+    "embb": "#3b82f6"
   },
   "map": {
     "background": "#f6f7ef",
     "ue": {
-      "web_browsing": "#3e8f9e",
-      "video_streaming": "#d68b43",
-      "realtime_control": "#d45466",
-      "factory_iot": "#718a45",
-      "connected_traffic": "#7a78b6"
+      "embb": "#3e8f9e"
     },
     "ivory": {
       "top": "#f2f0e1",

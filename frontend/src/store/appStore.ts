@@ -100,9 +100,6 @@ const restoredSessionState = loadSessionState()
 
 const DEFAULT_SLICES: SliceStatus[] = [
   { sst: 1, type: 'eMBB',  sd: '000001', load: 0, sessions: 0, trend: 'stable' },
-  { sst: 2, type: 'URLLC', sd: '000002', load: 0, sessions: 0, trend: 'stable' },
-  { sst: 3, type: 'mMTC',  sd: '000004', load: 0, sessions: 0, trend: 'stable' },
-  { sst: 4, type: 'V2X',   sd: '000005', load: 0, sessions: 0, trend: 'stable' },
 ]
 
 const DEFAULT_PODS: ComponentPods[] = [
@@ -152,7 +149,7 @@ function normalizeMetrics(metrics: Partial<NetworkMetrics> | undefined): Network
 function withResidentProbe(metrics: NetworkMetrics): NetworkMetrics {
   if (metrics.ueTunProbe) return metrics
   const sample = [...(metrics.scenarioTraffic ?? [])].reverse().find((item) =>
-    (item.scenario === 'web_browsing' || item.scenario === 'residential')
+    item.scenario === 'embb'
       && item.bearerReady === true
       && typeof item.throughputMbps === 'number'
       && Number.isFinite(item.throughputMbps)

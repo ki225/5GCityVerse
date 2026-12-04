@@ -2,14 +2,14 @@
 # Single-node host links for the rendered chart's Multus ipvlan NADs.
 # Counterpart of remove-host-network.sh: it only creates names that script
 # removes (cv-n2, cv-n4, cv-n3-<slice>, cv-n6-<slice> dummy parents and
-# cv-gw-<slice> ipvlan gateways, slice in embb|urllc|mmtc|v2x).
+# cv-gw-<slice> ipvlan gateways, slice is embb).
 # Default is a read-only plan; --apply is required to change the host.
 # Physical deployments provision real VLANs and must not use this script.
 set -euo pipefail
 
 usage() {
   cat >&2 <<'EOF'
-Usage: sudo create-host-network.sh [--slices embb[,urllc,mmtc,v2x]] [--enable-ip-forward] [--apply]
+Usage: sudo create-host-network.sh [--slices embb] [--enable-ip-forward] [--apply]
 
   --slices             Slices whose N3/N6 parents and N6 gateway are created.
                        Default: embb (the shared-UPF profile). cv-n2 and cv-n4
@@ -31,7 +31,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-declare -A octet=([embb]=61 [urllc]=62 [mmtc]=63 [v2x]=64)
+declare -A octet=([embb]=61)
 IFS=, read -r -a slice_list <<<"$slices"
 [[ ${#slice_list[@]} -gt 0 ]] || { usage; exit 2; }
 for s in "${slice_list[@]}"; do

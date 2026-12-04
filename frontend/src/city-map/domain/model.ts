@@ -99,7 +99,7 @@ export class Gnb extends CityObject {
   constructor(config: ObjectConfig) { super('gnb', 'network', { width: 0.16, depth: 0.16, height: 0.65, ...config }) }
 }
 export class Ue extends CityObject {
-  constructor(readonly demand: 'web_browsing' | 'video_streaming' | 'realtime_control' | 'factory_iot' | 'connected_traffic', config: ObjectConfig) {
+  constructor(readonly demand: 'embb', config: ObjectConfig) {
     super(`ue:${demand}`, 'ue', { width: 0.14, depth: 0.14, height: 0.1, ...config })
   }
 }

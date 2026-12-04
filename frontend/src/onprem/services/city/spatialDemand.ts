@@ -1,17 +1,17 @@
-import { SCENARIO_EVENTS, type ScenarioGroup } from '../../../domain/scenarios'
+import { SCENARIO_SLICES, type ScenarioGroup } from '../../../domain/scenarios'
 import { pointWithinBounds, type MetreBounds } from './cityCatalog'
 export type DemandEvent = ScenarioGroup
 export type SpatialDemand = {
   groupId: string; profileId: DemandEvent; ueCount: number; serviceId?: string; deviceIds?: string[]
   sourceLocation: { type: 'point'; buildingId?: string; position: { x: number; y: number } }
 }
-const groups: DemandEvent[] = ['web_browsing', ...SCENARIO_EVENTS]
+const groups = Object.keys(SCENARIO_SLICES) as DemandEvent[]
 const id = (value: unknown) => typeof value === 'string' && /^[A-Za-z0-9_.:-]{1,100}$/.test(value)
 const exact = (value: object, keys: string[]) => Object.keys(value).every(key => keys.includes(key))
 
 /** Local declaration geometry only; this does not authorize scenario execution. */
 export function validSpatialDemand(request: {
-  demandGroups?: SpatialDemand[]; baselineUes: number; events: Record<string, number>
+  demandGroups?: SpatialDemand[]; baselineUes: number
 }, bounds?: MetreBounds): boolean {
   if (!Array.isArray(request.demandGroups) || !request.demandGroups.length || request.demandGroups.length > 100) return false
   const seen = new Set<string>(), counts = Object.fromEntries(groups.map(group => [group, 0]))
@@ -29,5 +29,5 @@ export function validSpatialDemand(request: {
     seen.add(row.groupId); counts[row.profileId] += row.ueCount
   }
   const selected = request.demandGroups.flatMap(row => row.deviceIds ?? [])
-  return new Set(selected).size === selected.length && groups.every(group => counts[group] === (group === 'web_browsing' ? request.baselineUes : request.events[group]))
+  return new Set(selected).size === selected.length && groups.every(group => counts[group] === request.baselineUes)
 }

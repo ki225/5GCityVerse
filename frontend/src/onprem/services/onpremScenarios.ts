@@ -3,11 +3,11 @@ import { apiBaseUrl } from '../../services/runtimeConfig';
 import { sessionHeaders } from '../../services/browserSession';
 import { interruptedObservationMessage } from '../../services/observation/observationError';
 import { type SpatialDemand } from './city/spatialDemand';
-import { SCENARIO_SLICES, SCENARIO_EVENTS, type ScenarioEvent, type ScenarioGroup } from '../../domain/scenarios';
+import { SCENARIO_SLICES, type ScenarioGroup } from '../../domain/scenarios';
 import { nativeReceiverDirections, validatedNativeBindings, type NativeSessionBindings } from './evidence/nativeSessionBindings';
 import { populationErrorMessage, PopulationHttpError } from './city/cityPopulation';
 import {parseDiscussion,type DiscussionView} from '../../services/intent/discussion';
-export { SCENARIO_EVENTS, type ScenarioEvent, type ScenarioGroup } from '../../domain/scenarios';
+export { type ScenarioGroup } from '../../domain/scenarios';
 export type ScenarioStrategy = 'none';
 // Fixed diagnostic fields from the full/summary receipt; never render raw errors or tokens.
 const DIAGNOSTIC_CODES = new Set([
@@ -43,10 +43,8 @@ export function diagnosticFields(action: ScenarioAction) {
         stage: typeof stage === 'string' && DIAGNOSTIC_STAGES.has(stage) ? stage : 'unknown',
         observedAt: typeof at === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/.test(at) && Number.isFinite(Date.parse(at)) ? at : null };
 }
-export type EventCounts = Record<ScenarioEvent, number>;
 export type ScenarioAllocation = {
     baselineUes: number;
-    events: EventCounts;
     total: number;
 };
 export type ScenarioRequest = Omit<ScenarioAllocation, 'total'> & {
@@ -158,11 +156,8 @@ export type ScenarioLifecycle = {
     canSubmitEvaluation: boolean;
     submissionMode: 'start' | 'queue' | 'blocked';
 };
-export function selectedActiveScenario(current: ScenarioGroup, allocation?: ScenarioAllocation): ScenarioGroup {
-    if (!allocation)
-        return current;
-    const count = (group: ScenarioGroup) => group === 'web_browsing' ? allocation.baselineUes : allocation.events[group];
-    return count(current) > 0 ? current : (['web_browsing', ...SCENARIO_EVENTS] as ScenarioGroup[]).find((group) => count(group) > 0) ?? current;
+export function selectedActiveScenario(current: ScenarioGroup, _allocation?: ScenarioAllocation): ScenarioGroup {
+    return current;
 }
 export function freshTimestamp(value: string | null | undefined, now = Date.now()): boolean {
     if (!value)
@@ -219,7 +214,7 @@ export function roundIsReleased(snapshot: ScenarioSnapshot | null): boolean {
 const BINDING_KEYS = ['scenario', 'supi', 'sessionId', 'podUid', 'ueIp', 'tun', 'upf'] as const;
 const SCENARIO_SLICE = SCENARIO_SLICES;
 function deviceBinding(binding: UeBinding, generation: number | null): boolean {
-    return Boolean(binding && ['web_browsing', ...SCENARIO_EVENTS].includes(binding.scenario)
+    return Boolean(binding && binding.scenario in SCENARIO_SLICE
         && /^imsi-[0-9]{15}$/.test(binding.supi) && typeof binding.podUid === 'string' && binding.podUid.length > 0
         && Number.isSafeInteger(binding.generation) && binding.generation === generation
         && binding.slice === SCENARIO_SLICE[binding.scenario]
@@ -227,7 +222,7 @@ function deviceBinding(binding: UeBinding, generation: number | null): boolean {
 }
 function bindingKey(binding: UeBinding): string | null {
     const nativeSession = Number.isSafeInteger(binding.sessionId) && Number(binding.sessionId) >= 1 && Number(binding.sessionId) <= 255;
-    return ['web_browsing', ...SCENARIO_EVENTS].includes(binding.scenario)
+    return binding.scenario in SCENARIO_SLICE
         && BINDING_KEYS.every(key => key === 'sessionId' ? nativeSession || (typeof binding[key] === 'string' && binding[key]!.length > 0)
             : typeof binding[key] === 'string' && binding[key]!.length > 0)
         ? JSON.stringify(BINDING_KEYS.map(key => key === 'sessionId' ? String(binding[key]) : binding[key])) : null;
@@ -327,7 +322,7 @@ export function parseScenarioSnapshot(value: unknown): ScenarioSnapshot {
         || !(s.generation === null ? ['idle', 'preflight', 'allocating', 'cleaning', 'completed', 'verification_unavailable'].includes(s.stage) : Number.isSafeInteger(s.generation) && s.generation >= 0)
         || typeof s.stage !== 'string' || typeof s.cleanupStatus !== 'string'
         || !(s.observedAt === null || (typeof s.observedAt === 'string' && Number.isFinite(Date.parse(s.observedAt))))
-        || !s.allocation || !s.allocation.events || !s.counts || !s.capabilities
+        || !s.allocation || !s.counts || !s.capabilities
         || ![null, 'passed', 'failed', 'cancelled'].includes(s.executionOutcome)
         || !Array.isArray(s.perUe) || !Array.isArray(s.measurements) || !Array.isArray(s.actions)
         || s.actions.some((action) => !action || typeof action.id !== 'string' || (action.kind !== undefined && typeof action.kind !== 'string') || ['requested', 'accepted', 'installed', 'effectVerified'].some((key) => typeof action[key as keyof typeof action] !== 'boolean'))
@@ -351,7 +346,7 @@ export function parseScenarioSnapshot(value: unknown): ScenarioSnapshot {
         || ![life.cyclesAttempted, life.cyclesCompleted].every((n) => Number.isSafeInteger(n) && n >= 0 && n <= 5)
         || typeof life.canSubmitEvaluation !== 'boolean' || !['start', 'queue', 'blocked'].includes(life.submissionMode)))
         throw new Error('Invalid scenario lifecycle');
-    const rawCounts = [s.allocation.baselineUes, ...SCENARIO_EVENTS.map((key) => s.allocation.events[key])];
+    const rawCounts = [s.allocation.baselineUes];
     if (!rawCounts.every((n) => Number.isSafeInteger(n) && n >= 0)
         || rawCounts.reduce((sum, n) => sum + n, 0) !== s.allocation.total
         || ['allocated', 'registered', 'pduEstablished', 'trafficVerified'].some((key) => {

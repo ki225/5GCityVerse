@@ -35,7 +35,7 @@ if sys.argv[4]=='true':
 def get(*args):return json.loads(subprocess.check_output(k+['get',*args,'-o','json']))
 names={n['metadata']['name'] for n in get('namespaces')['items']}
 assert not names & {'free5gc-onprem','cityverse-device-canary'},'Remove project namespaces before host links'
-parents=['cv-'+n for n in ('n2','n4','n3-embb','n3-urllc','n3-mmtc','n3-v2x','n6-embb','n6-urllc','n6-mmtc','n6-v2x')]
+parents=['cv-'+n for n in ('n2','n4','n3-embb','n6-embb')]
 links=json.loads(subprocess.check_output(['ip','-details','-json','link','show']))
 byname={n['ifname']:n for n in links}
 owned=None
@@ -57,7 +57,7 @@ for nad in get('network-attachment-definitions','--all-namespaces')['items']:
  raw=json.loads(nad['spec']['config']);configs=raw.get('plugins',[raw])
  assert not any(c.get('master') in parents for c in configs),'Foreign NAD still uses a project parent'
 ordered=[]
-for s in ('embb','urllc','mmtc','v2x'):
+for s in ('embb',):
  name='cv-gw-'+s;parent='cv-n6-'+s
  if owned is not None and name not in owned:continue
  if name not in byname:continue

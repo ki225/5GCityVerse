@@ -537,7 +537,7 @@ def join_rules(snapshot, upf, interface_index, observed_at):
 class UpfCollector:
     def __init__(self, upf, reader=None, max_snapshot_seconds=5, *, policy_evidence=False, pod_uid=None,
                  commissioned_upfs=()):
-        legacy_upfs = {"upf-embb", "upf-urllc", "upf-mmtc", "upf-v2x"}
+        legacy_upfs = {"upf-embb"}
         commissioned_upfs = tuple(commissioned_upfs)
         if (len(commissioned_upfs) > 64 or len(set(commissioned_upfs)) != len(commissioned_upfs)
                 or any(not isinstance(name, str) or not re.fullmatch(r'upf-[a-z0-9][a-z0-9.-]{0,58}', name)

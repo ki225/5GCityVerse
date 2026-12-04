@@ -16,10 +16,7 @@
     }
   },
   "servicePools": {
-    "embb": "10.101.0.0/21",
-    "urllc": "10.102.0.0/21",
-    "mmtc": "10.103.0.0/21",
-    "v2x": "10.104.0.0/21"
+    "embb": "10.101.0.0/21"
   },
   "ranTransport": {
     "workload": "gnb-embb",
@@ -95,21 +92,6 @@
               "dnn": "internet",
               "sst": 1,
               "sd": "000001"
-            },
-            {
-              "dnn": "internet",
-              "sst": 2,
-              "sd": "000002"
-            },
-            {
-              "dnn": "internet",
-              "sst": 3,
-              "sd": "000004"
-            },
-            {
-              "dnn": "internet",
-              "sst": 4,
-              "sd": "000005"
             }
           ]
         },
@@ -120,21 +102,6 @@
               "dnn": "internet",
               "sst": 1,
               "sd": "000001"
-            },
-            {
-              "dnn": "internet",
-              "sst": 2,
-              "sd": "000002"
-            },
-            {
-              "dnn": "internet",
-              "sst": 3,
-              "sd": "000004"
-            },
-            {
-              "dnn": "internet",
-              "sst": 4,
-              "sd": "000005"
             }
           ]
         },
@@ -145,21 +112,6 @@
               "dnn": "internet",
               "sst": 1,
               "sd": "000001"
-            },
-            {
-              "dnn": "internet",
-              "sst": 2,
-              "sd": "000002"
-            },
-            {
-              "dnn": "internet",
-              "sst": 3,
-              "sd": "000004"
-            },
-            {
-              "dnn": "internet",
-              "sst": 4,
-              "sd": "000005"
             }
           ]
         },
@@ -170,21 +122,6 @@
               "dnn": "internet",
               "sst": 1,
               "sd": "000001"
-            },
-            {
-              "dnn": "internet",
-              "sst": 2,
-              "sd": "000002"
-            },
-            {
-              "dnn": "internet",
-              "sst": 3,
-              "sd": "000004"
-            },
-            {
-              "dnn": "internet",
-              "sst": 4,
-              "sd": "000005"
             }
           ]
         },
@@ -195,21 +132,6 @@
               "dnn": "internet",
               "sst": 1,
               "sd": "000001"
-            },
-            {
-              "dnn": "internet",
-              "sst": 2,
-              "sd": "000002"
-            },
-            {
-              "dnn": "internet",
-              "sst": 3,
-              "sd": "000004"
-            },
-            {
-              "dnn": "internet",
-              "sst": 4,
-              "sd": "000005"
             }
           ]
         },
@@ -220,21 +142,6 @@
               "dnn": "internet",
               "sst": 1,
               "sd": "000001"
-            },
-            {
-              "dnn": "internet",
-              "sst": 2,
-              "sd": "000002"
-            },
-            {
-              "dnn": "internet",
-              "sst": 3,
-              "sd": "000004"
-            },
-            {
-              "dnn": "internet",
-              "sst": 4,
-              "sd": "000005"
             }
           ]
         },
@@ -245,21 +152,6 @@
               "dnn": "internet",
               "sst": 1,
               "sd": "000001"
-            },
-            {
-              "dnn": "internet",
-              "sst": 2,
-              "sd": "000002"
-            },
-            {
-              "dnn": "internet",
-              "sst": 3,
-              "sd": "000004"
-            },
-            {
-              "dnn": "internet",
-              "sst": 4,
-              "sd": "000005"
             }
           ]
         },
@@ -270,21 +162,6 @@
               "dnn": "internet",
               "sst": 1,
               "sd": "000001"
-            },
-            {
-              "dnn": "internet",
-              "sst": 2,
-              "sd": "000002"
-            },
-            {
-              "dnn": "internet",
-              "sst": 3,
-              "sd": "000004"
-            },
-            {
-              "dnn": "internet",
-              "sst": 4,
-              "sd": "000005"
             }
           ]
         },
@@ -295,21 +172,6 @@
               "dnn": "internet",
               "sst": 1,
               "sd": "000001"
-            },
-            {
-              "dnn": "internet",
-              "sst": 2,
-              "sd": "000002"
-            },
-            {
-              "dnn": "internet",
-              "sst": 3,
-              "sd": "000004"
-            },
-            {
-              "dnn": "internet",
-              "sst": 4,
-              "sd": "000005"
             }
           ]
         },
@@ -320,21 +182,6 @@
               "dnn": "internet",
               "sst": 1,
               "sd": "000001"
-            },
-            {
-              "dnn": "internet",
-              "sst": 2,
-              "sd": "000002"
-            },
-            {
-              "dnn": "internet",
-              "sst": 3,
-              "sd": "000004"
-            },
-            {
-              "dnn": "internet",
-              "sst": 4,
-              "sd": "000005"
             }
           ]
         },
@@ -345,21 +192,6 @@
               "dnn": "internet",
               "sst": 1,
               "sd": "000001"
-            },
-            {
-              "dnn": "internet",
-              "sst": 2,
-              "sd": "000002"
-            },
-            {
-              "dnn": "internet",
-              "sst": 3,
-              "sd": "000004"
-            },
-            {
-              "dnn": "internet",
-              "sst": 4,
-              "sd": "000005"
             }
           ]
         },
@@ -370,21 +202,6 @@
               "dnn": "internet",
               "sst": 1,
               "sd": "000001"
-            },
-            {
-              "dnn": "internet",
-              "sst": 2,
-              "sd": "000002"
-            },
-            {
-              "dnn": "internet",
-              "sst": 3,
-              "sd": "000004"
-            },
-            {
-              "dnn": "internet",
-              "sst": 4,
-              "sd": "000005"
             }
           ]
         },
@@ -395,21 +212,6 @@
               "dnn": "internet",
               "sst": 1,
               "sd": "000001"
-            },
-            {
-              "dnn": "internet",
-              "sst": 2,
-              "sd": "000002"
-            },
-            {
-              "dnn": "internet",
-              "sst": 3,
-              "sd": "000004"
-            },
-            {
-              "dnn": "internet",
-              "sst": 4,
-              "sd": "000005"
             }
           ]
         },
@@ -420,21 +222,6 @@
               "dnn": "internet",
               "sst": 1,
               "sd": "000001"
-            },
-            {
-              "dnn": "internet",
-              "sst": 2,
-              "sd": "000002"
-            },
-            {
-              "dnn": "internet",
-              "sst": 3,
-              "sd": "000004"
-            },
-            {
-              "dnn": "internet",
-              "sst": 4,
-              "sd": "000005"
             }
           ]
         },
@@ -445,21 +232,6 @@
               "dnn": "internet",
               "sst": 1,
               "sd": "000001"
-            },
-            {
-              "dnn": "internet",
-              "sst": 2,
-              "sd": "000002"
-            },
-            {
-              "dnn": "internet",
-              "sst": 3,
-              "sd": "000004"
-            },
-            {
-              "dnn": "internet",
-              "sst": 4,
-              "sd": "000005"
             }
           ]
         },
@@ -470,21 +242,6 @@
               "dnn": "internet",
               "sst": 1,
               "sd": "000001"
-            },
-            {
-              "dnn": "internet",
-              "sst": 2,
-              "sd": "000002"
-            },
-            {
-              "dnn": "internet",
-              "sst": 3,
-              "sd": "000004"
-            },
-            {
-              "dnn": "internet",
-              "sst": 4,
-              "sd": "000005"
             }
           ]
         },
@@ -495,21 +252,6 @@
               "dnn": "internet",
               "sst": 1,
               "sd": "000001"
-            },
-            {
-              "dnn": "internet",
-              "sst": 2,
-              "sd": "000002"
-            },
-            {
-              "dnn": "internet",
-              "sst": 3,
-              "sd": "000004"
-            },
-            {
-              "dnn": "internet",
-              "sst": 4,
-              "sd": "000005"
             }
           ]
         },
@@ -520,21 +262,6 @@
               "dnn": "internet",
               "sst": 1,
               "sd": "000001"
-            },
-            {
-              "dnn": "internet",
-              "sst": 2,
-              "sd": "000002"
-            },
-            {
-              "dnn": "internet",
-              "sst": 3,
-              "sd": "000004"
-            },
-            {
-              "dnn": "internet",
-              "sst": 4,
-              "sd": "000005"
             }
           ]
         },
@@ -545,21 +272,6 @@
               "dnn": "internet",
               "sst": 1,
               "sd": "000001"
-            },
-            {
-              "dnn": "internet",
-              "sst": 2,
-              "sd": "000002"
-            },
-            {
-              "dnn": "internet",
-              "sst": 3,
-              "sd": "000004"
-            },
-            {
-              "dnn": "internet",
-              "sst": 4,
-              "sd": "000005"
             }
           ]
         },
@@ -570,21 +282,6 @@
               "dnn": "internet",
               "sst": 1,
               "sd": "000001"
-            },
-            {
-              "dnn": "internet",
-              "sst": 2,
-              "sd": "000002"
-            },
-            {
-              "dnn": "internet",
-              "sst": 3,
-              "sd": "000004"
-            },
-            {
-              "dnn": "internet",
-              "sst": 4,
-              "sd": "000005"
             }
           ]
         }

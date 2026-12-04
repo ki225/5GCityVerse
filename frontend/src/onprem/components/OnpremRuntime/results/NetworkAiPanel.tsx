@@ -22,7 +22,7 @@ export function EvidenceDisclosure({ title, children, onOpen }: {
     return <details onToggle={(event) => onOpen?.(event.currentTarget.open)} className="rounded-lg border border-slate-200 bg-white text-xs"><summary className="cursor-pointer px-3 py-2 font-semibold text-slate-700">{title}</summary><div className="max-h-96 space-y-2 overflow-auto border-t border-slate-100 p-3">{children}</div></details>;
 }
 export function selectedQosSample(adapter: ScenarioAdapter): QosSample | null {
-    const scenario = adapter.selectedScenario ?? 'web_browsing';
+    const scenario = adapter.selectedScenario ?? 'embb';
     if (adapter.selectedSampleId)
         return adapter.observation?.samples.find((s) => s.id === adapter.selectedSampleId && s.scenario === scenario) ?? null;
     return adapter.observation?.data?.latestQos.find((s) => s.scenario === scenario) ?? null;
@@ -121,7 +121,7 @@ function DecisionSummary({ adapter }: {
     return <section data-testid="network-ai-decision"><EvidenceDisclosure title={'決策依據與量測參照'}>{decision ? <><p className="text-xs font-semibold text-primary-800">{decision.action === 'hold' ? '維持現況 · 無寫入' : decision.action} · {'處理輪次'} {decision.cycle + 1} · {decision.outcome ?? '—'}</p><p className="mt-2 whitespace-pre-wrap text-xs leading-relaxed text-slate-700">{decision.reason || '—'}</p><div className="mt-2 flex flex-wrap gap-2">{[...(decision.beforeSampleIds ?? []), ...(decision.afterSampleIds ?? [])].map((ref) => <button key={ref} type="button" onClick={() => selectEvidence(ref)} className="max-w-full truncate rounded border border-primary-100 bg-primary-50 px-2 py-1 text-[10px] text-primary-800" title={ref}>{'證據'}: {ref}</button>)}</div></> : <p className="text-xs text-slate-500">{'等待可查證的決策依據。'}</p>}</EvidenceDisclosure></section>;
 }
 export function selectedRoundChanges(adapter: ScenarioAdapter): RoundChange[] {
-    const scenario = adapter.selectedScenario ?? 'web_browsing';
+    const scenario = adapter.selectedScenario ?? 'embb';
     const changes = adapter.observation?.data?.changes ?? [];
     return changes.filter((change) => {
         if (!/policy|qer/i.test(change.kind) || change.scenario !== scenario)
@@ -166,7 +166,7 @@ export function ActionDetails({ adapter }: {
 }) {
     const data = adapter.observation?.data;
     const all = roundActions(data, adapter.observation?.events ?? []);
-    const actions = scopedActions(all, data, adapter.selectedScenario ?? 'web_browsing', adapter.selectedSampleId, adapter.selectedDecisionId, adapter.selectedAgentRole);
+    const actions = scopedActions(all, data, adapter.selectedScenario ?? 'embb', adapter.selectedSampleId, adapter.selectedDecisionId, adapter.selectedAgentRole);
     const selected = selectedActivityAction(actions, adapter.selectedActionId, data?.agent?.callId);
     return <section className={card} data-testid="action-details"><div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-sm font-bold">歷史操作紀錄（非當前領域討論）</h3></div>
     <select data-testid="action-selector" aria-label={'選擇動作'} value={selected?.id ?? ''} className="mt-2 min-h-10 w-full rounded border border-slate-200 bg-white px-2 text-xs" onChange={(event) => {

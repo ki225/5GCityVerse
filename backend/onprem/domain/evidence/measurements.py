@@ -11,7 +11,7 @@ def daily_observation_summary(observation: dict[str, Any]) -> dict[str, Any]:
     observed_at = observation.get("observedAt")
     generation = observation.get("generation")
     bounded_slices = {}
-    for name in ("embb", "urllc", "mmtc", "v2x"):
+    for name in ("embb",):
         value = slices.get(name)
         if not isinstance(value, dict):
             raise LocalKubernetesError("Daily native slice summary is incomplete")

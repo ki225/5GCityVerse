@@ -13,7 +13,7 @@ def unknown_nodes(reason):
             for node in NODE_IDS]
 
 NODE_IDS = ('gnb','amf','smf','pcf','nssf','udm-ausf','nrf','upf','dn')
-SLICES=('embb','urllc','mmtc','v2x')
+SLICES=('embb',)
 def project_topology(inventory, *, observed_at):
     if not isinstance(inventory, dict) or not isinstance(inventory.get('items'), list):
         raise ValueError('Invalid topology Pod inventory')

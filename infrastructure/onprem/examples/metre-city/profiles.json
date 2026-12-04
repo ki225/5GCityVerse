@@ -114,24 +114,6 @@
           "sst": 1,
           "sd": "000001",
           "dnn": "internet"
-        },
-        {
-          "id": "urllc",
-          "sst": 2,
-          "sd": "000002",
-          "dnn": "internet"
-        },
-        {
-          "id": "mmtc",
-          "sst": 3,
-          "sd": "000004",
-          "dnn": "internet"
-        },
-        {
-          "id": "v2x",
-          "sst": 4,
-          "sd": "000005",
-          "dnn": "internet"
         }
       ]
     }
@@ -280,10 +262,7 @@
         }
       ],
       "supportedServiceIds": [
-        "embb",
-        "urllc",
-        "mmtc",
-        "v2x"
+        "embb"
       ],
       "ranResources": {
         "cpuMillicores": 110,

@@ -43,7 +43,7 @@ FREE5GC_TEST_AMF = "8000"
 PLMN = {"mcc": "208", "mnc": "93"}
 NETWORK_SCOPE = "cityverse-onprem"
 MAPPING_VERSION = "free5gc-test-roster-v1"
-SERVICES = ("embb", "urllc", "mmtc", "v2x")
+SERVICES = ("embb",)
 PAIR_IMAGE = "docker.io/cityverse/free-ran-ue@sha256:c673574edba1328ef3664d13aae5224ba6518522d991fac59ac15c7c93a8f3de"
 CENTER = (12000, 12000)
 GNB_RADIUS_M = 6000
@@ -185,11 +185,17 @@ def build(ue_count=20, gnb_count=4):
         elif record["kind"] == "applications":
             record["data"]["profileIds"] = [p["ref"] for p in managed_profiles if p["kind"] == "application"]
         profiles.append(record)
+    for record in managed_profiles:
+        if record["kind"] == "application":
+            # Pod requests: traffic 2m/16Mi + traffic-dl 2m/16Mi + application-echo 10m/16Mi.
+            record["version"] = "v2"
+            record["data"]["resources"] = {"cpuMillicores": 14, "memoryBytes": 48 * MIB}
     profiles.extend(managed_profiles)
 
     runtime = _load_json(METRE / "runtime.json")
     runtime.pop("nativePair", None)
     runtime["version"] = "city-20ue-example-v1"
+    runtime["latencyModel"] = {**runtime["latencyModel"], "cellCapacityMbps": 50}
     runtime["siteApplications"] = {k: v for k, v in runtime["siteApplications"].items()
                                    if k in site_ids}
     base = runtime["ranTransport"]

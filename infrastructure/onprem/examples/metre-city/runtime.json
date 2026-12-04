@@ -16,10 +16,7 @@
     }
   },
   "servicePools": {
-    "embb": "10.101.0.0/21",
-    "urllc": "10.102.0.0/21",
-    "mmtc": "10.103.0.0/21",
-    "v2x": "10.104.0.0/21"
+    "embb": "10.101.0.0/21"
   },
   "ranTransport": {
     "workload": "gnb-embb",

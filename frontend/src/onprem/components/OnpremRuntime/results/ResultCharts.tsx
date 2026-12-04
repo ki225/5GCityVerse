@@ -8,8 +8,7 @@ import { achievementFromVerdict, achievementParts, aiMarks, perUeSeries, quality
 export interface ChartDemand { demandId: string; ueId: string; level: string; sendBps?: number | null }
 
 /** One identity colour per UE, from the shared palette. */
-export const ueColors = [colors.map.ue.web_browsing, colors.map.ue.video_streaming, colors.map.ue.realtime_control, colors.map.ue.factory_iot,
-  colors.map.ue.connected_traffic, colors.teal[600], colors.amber[600], colors.blue[600], colors.rose[600], colors.indigo[600]]
+export const ueColors = [colors.map.ue.embb, colors.teal[600], colors.amber[600], colors.blue[600], colors.rose[600], colors.indigo[600]]
 export const ueColor = (index: number) => ueColors[index % ueColors.length]
 
 const W = 600, H = 190, L = 46, R = 14, T = 26, B = 24

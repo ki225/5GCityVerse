@@ -159,7 +159,6 @@ class ScenarioQueries:
 
     async def service_capabilities(self):
         from backend.onprem.domain.scenarios.service_requirements import ServiceRequirementCompiler
-        from backend.onprem.domain.scenarios.demand import DEFAULT_TRAFFIC, public_catalog
         from backend.onprem.api.projections.scenarios import strategy_capabilities
         city = self.context.city_access_catalog
         if city is None:
@@ -167,13 +166,13 @@ class ScenarioQueries:
                     'reason': 'trusted_metre_city_or_spatial_authority_unavailable',
                     'nativeConnectivityVerified': False}
         return {**ServiceRequirementCompiler.capabilities(), **strategy_capabilities(),
-                "cityAccessCatalog": city, "profileCatalog": public_catalog(),
+                "cityAccessCatalog": city,
                 "spatialDemand": {"supported": self.context.round_coordinator is not None,
                     "locationTypes": ["point"], "optionalFields": ["sourceLocation.buildingId", "serviceId"],
                     "selection": "nearest_commissioned_eligible_native_gnb",
                     "coordinateUnit": "m",
                     "requiresSpatialContext": True, "topologyRevisionFormat": "canonical-decimal-string",
-                    "configuredDoesNotProveConnectivity": True}, "trafficDefaults": {name:dict(row) for name,row in DEFAULT_TRAFFIC.items()}}
+                    "configuredDoesNotProveConnectivity": True}}
 
     async def queue(self, request_id=None):
         if request_id is not None:

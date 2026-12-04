@@ -11,9 +11,9 @@ export interface ActiveScenario {
     executionId?: string;
 }
 // Network Slices
-export type SliceType = 'eMBB' | 'URLLC' | 'mMTC' | 'V2X';
+export type SliceType = 'eMBB';
 export interface SliceStatus {
-    sst: 1 | 2 | 3 | 4;
+    sst: 1;
     type: SliceType;
     sd: string;
     load: number; // 0–100 %

@@ -36,7 +36,7 @@ export function OnpremScenarioProvider({ children }: {
     const error = scenarioErrorText(cause);
     const [now, setNow] = useState(Date.now());
     const observation = useRoundObservability(snapshot?.roundId ?? null, snapshot?.generation ?? null);
-    const [selectedScenario, selectScenario] = useState<ScenarioGroup>('web_browsing');
+    const [selectedScenario, selectScenario] = useState<ScenarioGroup>('embb');
     const [selectedSampleId, selectSample] = useState<string | null>(null);
     const [selectedDecisionId, selectDecision] = useState<string | null>(null);
     const [selectedActionId, selectAction] = useState<string | null>(null);

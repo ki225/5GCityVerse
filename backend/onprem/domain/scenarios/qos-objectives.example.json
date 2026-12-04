@@ -4,7 +4,7 @@
   "source": "operator-defined-example-not-enabled",
   "objectives": [
     {
-      "scenario": "video_streaming",
+      "scenario": "embb",
       "slice": "embb",
       "scope": "scenario-total",
       "throughputStatistic": "sum",

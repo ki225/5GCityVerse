@@ -114,24 +114,6 @@
           "sst": 1,
           "sd": "000001",
           "dnn": "internet"
-        },
-        {
-          "id": "urllc",
-          "sst": 2,
-          "sd": "000002",
-          "dnn": "internet"
-        },
-        {
-          "id": "mmtc",
-          "sst": 3,
-          "sd": "000004",
-          "dnn": "internet"
-        },
-        {
-          "id": "v2x",
-          "sst": 4,
-          "sd": "000005",
-          "dnn": "internet"
         }
       ]
     }
@@ -146,10 +128,7 @@
           "ueId": "ue-001",
           "credentialRef": "free5gc-test-credentials/group-0",
           "serviceIds": [
-            "embb",
-            "urllc",
-            "mmtc",
-            "v2x"
+            "embb"
           ],
           "bootstrapPosition": {
             "x": 18300,
@@ -160,10 +139,7 @@
           "ueId": "ue-002",
           "credentialRef": "free5gc-test-credentials/group-0",
           "serviceIds": [
-            "embb",
-            "urllc",
-            "mmtc",
-            "v2x"
+            "embb"
           ],
           "bootstrapPosition": {
             "x": 12300,
@@ -174,10 +150,7 @@
           "ueId": "ue-003",
           "credentialRef": "free5gc-test-credentials/group-0",
           "serviceIds": [
-            "embb",
-            "urllc",
-            "mmtc",
-            "v2x"
+            "embb"
           ],
           "bootstrapPosition": {
             "x": 6300,
@@ -188,10 +161,7 @@
           "ueId": "ue-004",
           "credentialRef": "free5gc-test-credentials/group-0",
           "serviceIds": [
-            "embb",
-            "urllc",
-            "mmtc",
-            "v2x"
+            "embb"
           ],
           "bootstrapPosition": {
             "x": 12300,
@@ -202,10 +172,7 @@
           "ueId": "ue-005",
           "credentialRef": "free5gc-test-credentials/group-0",
           "serviceIds": [
-            "embb",
-            "urllc",
-            "mmtc",
-            "v2x"
+            "embb"
           ],
           "bootstrapPosition": {
             "x": 18155,
@@ -216,10 +183,7 @@
           "ueId": "ue-006",
           "credentialRef": "free5gc-test-credentials/group-0",
           "serviceIds": [
-            "embb",
-            "urllc",
-            "mmtc",
-            "v2x"
+            "embb"
           ],
           "bootstrapPosition": {
             "x": 12155,
@@ -230,10 +194,7 @@
           "ueId": "ue-007",
           "credentialRef": "free5gc-test-credentials/group-0",
           "serviceIds": [
-            "embb",
-            "urllc",
-            "mmtc",
-            "v2x"
+            "embb"
           ],
           "bootstrapPosition": {
             "x": 6155,
@@ -244,10 +205,7 @@
           "ueId": "ue-008",
           "credentialRef": "free5gc-test-credentials/group-0",
           "serviceIds": [
-            "embb",
-            "urllc",
-            "mmtc",
-            "v2x"
+            "embb"
           ],
           "bootstrapPosition": {
             "x": 12155,
@@ -258,10 +216,7 @@
           "ueId": "ue-009",
           "credentialRef": "free5gc-test-credentials/group-0",
           "serviceIds": [
-            "embb",
-            "urllc",
-            "mmtc",
-            "v2x"
+            "embb"
           ],
           "bootstrapPosition": {
             "x": 17434,
@@ -272,10 +227,7 @@
           "ueId": "ue-010",
           "credentialRef": "free5gc-test-credentials/group-0",
           "serviceIds": [
-            "embb",
-            "urllc",
-            "mmtc",
-            "v2x"
+            "embb"
           ],
           "bootstrapPosition": {
             "x": 11434,
@@ -286,10 +238,7 @@
           "ueId": "ue-011",
           "credentialRef": "free5gc-test-credentials/group-0",
           "serviceIds": [
-            "embb",
-            "urllc",
-            "mmtc",
-            "v2x"
+            "embb"
           ],
           "bootstrapPosition": {
             "x": 5434,
@@ -300,10 +249,7 @@
           "ueId": "ue-012",
           "credentialRef": "free5gc-test-credentials/group-0",
           "serviceIds": [
-            "embb",
-            "urllc",
-            "mmtc",
-            "v2x"
+            "embb"
           ],
           "bootstrapPosition": {
             "x": 11434,
@@ -314,10 +260,7 @@
           "ueId": "ue-013",
           "credentialRef": "free5gc-test-credentials/group-0",
           "serviceIds": [
-            "embb",
-            "urllc",
-            "mmtc",
-            "v2x"
+            "embb"
           ],
           "bootstrapPosition": {
             "x": 17757,
@@ -328,10 +271,7 @@
           "ueId": "ue-014",
           "credentialRef": "free5gc-test-credentials/group-0",
           "serviceIds": [
-            "embb",
-            "urllc",
-            "mmtc",
-            "v2x"
+            "embb"
           ],
           "bootstrapPosition": {
             "x": 11757,
@@ -342,10 +282,7 @@
           "ueId": "ue-015",
           "credentialRef": "free5gc-test-credentials/group-0",
           "serviceIds": [
-            "embb",
-            "urllc",
-            "mmtc",
-            "v2x"
+            "embb"
           ],
           "bootstrapPosition": {
             "x": 5757,
@@ -356,10 +293,7 @@
           "ueId": "ue-016",
           "credentialRef": "free5gc-test-credentials/group-0",
           "serviceIds": [
-            "embb",
-            "urllc",
-            "mmtc",
-            "v2x"
+            "embb"
           ],
           "bootstrapPosition": {
             "x": 11757,
@@ -370,10 +304,7 @@
           "ueId": "ue-017",
           "credentialRef": "free5gc-test-credentials/group-0",
           "serviceIds": [
-            "embb",
-            "urllc",
-            "mmtc",
-            "v2x"
+            "embb"
           ],
           "bootstrapPosition": {
             "x": 18155,
@@ -384,10 +315,7 @@
           "ueId": "ue-018",
           "credentialRef": "free5gc-test-credentials/group-0",
           "serviceIds": [
-            "embb",
-            "urllc",
-            "mmtc",
-            "v2x"
+            "embb"
           ],
           "bootstrapPosition": {
             "x": 12155,
@@ -398,10 +326,7 @@
           "ueId": "ue-019",
           "credentialRef": "free5gc-test-credentials/group-0",
           "serviceIds": [
-            "embb",
-            "urllc",
-            "mmtc",
-            "v2x"
+            "embb"
           ],
           "bootstrapPosition": {
             "x": 6155,
@@ -412,10 +337,7 @@
           "ueId": "ue-020",
           "credentialRef": "free5gc-test-credentials/group-0",
           "serviceIds": [
-            "embb",
-            "urllc",
-            "mmtc",
-            "v2x"
+            "embb"
           ],
           "bootstrapPosition": {
             "x": 12155,
@@ -613,10 +535,7 @@
         }
       ],
       "supportedServiceIds": [
-        "embb",
-        "urllc",
-        "mmtc",
-        "v2x"
+        "embb"
       ],
       "ranResources": {
         "cpuMillicores": 110,
