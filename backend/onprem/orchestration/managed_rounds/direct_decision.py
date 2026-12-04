@@ -14,7 +14,8 @@ from backend.onprem.domain.intents.contracts import closed
 from backend.onprem.domain.intents.proposal_schema import validate
 from backend.onprem.orchestration.managed_rounds.rule_decision import DEFAULT_DECISION_POLICY, normalize_policy, rule_decision
 from backend.onprem.domain.scenarios.round_verdict import (MIN_DECISION_PROBES, MIN_DECISION_RATE_SAMPLES, WINDOW_SAMPLES, is_stale,
-                                                           sample_shortfalls, window_metrics, window_samples)
+                                                           round_verdict, sample_shortfalls, window_metrics, window_samples)
+from backend.onprem.storage.scenario.round_events import METRIC_NAMES, _format_value
 from backend.onprem.runtime.scenarios.decision_actions import DecisionActions, action_catalog
 from backend.onprem.runtime.ue.access_options import access_note, access_options, gnb_loads
 from backend.onprem.runtime.ue.direct_gnb import candidates, serving_topology
@@ -78,8 +79,45 @@ QOS_NOTE = (
     "0 with fewer than 3 samples), and a change counts as real only when it is larger than 10% of the before value and the "
     "noise, or when the metric crossed its target line; sampleCount, windowFrom and windowTo bound it; met is against the target. A single spike "
     "does not move these values. stale=true means the demand stopped reporting (metrics empty); value null means no "
-    "usable sample."
+    "usable sample. demands[].roundVerdict is the round verdict of that demand, computed from the same samples at the same "
+    "instant as windowQos (confirmed over consecutive evaluations with a 10% dead band): state met / not_met / undecided and "
+    "failedMetrics. It is the authority on whether a demand meets its targets (windowQos[].met is the plain threshold of "
+    "the window alone). Never say all targets are met while any roundVerdict.state is not_met."
 )
+
+
+def verdict_view(verdict):
+    """{demandId: {state, failedMetrics, pending}} of a round verdict, the part the model needs."""
+    return {p["demandId"]: dict(state=p["verdict"], failedMetrics=p["failedMetrics"], pending=p["pending"])
+            for p in verdict["perUe"]}
+
+
+def unmet_summary(verdict):
+    """One line naming the UEs that miss their targets in this verdict, with the missed metrics and values; '' when none."""
+    parts = []
+    for p in verdict["perUe"]:
+        if p["verdict"] != "not_met":
+            continue
+        values = {m["key"]: m["value"] for m in p["metrics"]}
+        missed = "、".join(f"{METRIC_NAMES.get(k, k)} {_format_value(k, values.get(k))}" for k in p["failedMetrics"])
+        parts.append(p["ueId"] + (f"({missed})" if missed else ""))
+    return "、".join(parts)
+
+
+def hold_note(verdict):
+    """What the round verdict said at decision time, recorded beside a hold's reason so the stated reason can never read as
+    'all met' next to a UE that was judged not met."""
+    unmet = unmet_summary(verdict)
+    if unmet:
+        return f"決策當下判定未達標:{unmet}"
+    undecided = [p["ueId"] for p in verdict["perUe"] if p["verdict"] == "undecided"]
+    return "決策當下判定:全部達標" if not undecided else f"決策當下尚未判定:{'、'.join(undecided)}"
+
+
+def hold_reason(reason):
+    """The model's hold reason; an empty or placeholder one ('選擇暫不變更') is replaced by an explicit statement."""
+    text = (reason or "").strip()
+    return "目前沒有可改善的調整動作,維持現狀" if not text or len(text) < 8 or text in ("選擇暫不變更", "暫不變更") else text
 
 
 def demand_samples(snapshot):
@@ -229,7 +267,10 @@ class DirectDecisionRunner:
                 # else record the round as "insufficient data" and hold.
                 waited = time.monotonic()
                 while True:
-                    active = [d["demandId"] for d in current["startupReceipt"]["demands"] if d.get("trafficStarted")]
+                    # A demand that failed (no receiver interval at start, UE gone) never produces samples: waiting for it would only burn
+                    # the whole budget every round, so it is left out of the sample wait (the verdict still names it).
+                    active = [d["demandId"] for d in current["startupReceipt"]["demands"]
+                              if d.get("trafficStarted") and d.get("state") != "failed"]
                     short = sample_shortfalls(current, active)
                     if not short or time.monotonic() - waited >= model_budget:
                         break
@@ -238,11 +279,12 @@ class DirectDecisionRunner:
                     if not current or current["stage"] != "running" or run in direct.stopping:
                         return
                 if short:
-                    detail = ", ".join(f"{k}: 吞吐量 {v['rate']}/{MIN_DECISION_RATE_SAMPLES} 筆、回應 {v['probes']}/{MIN_DECISION_PROBES} 筆"
+                    ue_of = {d["demandId"]: d["ueId"] for d in current["startupReceipt"]["demands"]}
+                    detail = "、".join(f"{ue_of.get(k, k)} 吞吐量 {v['rate']}/{MIN_DECISION_RATE_SAMPLES} 筆、回應 {v['probes']}/{MIN_DECISION_PROBES} 筆"
                                        for k, v in sorted(short.items()))
                     LOG.warning("scenario_decision_insufficient_samples round=%s waited=%.0fs %s", run,
                                 time.monotonic() - waited, detail)
-                    await event("completed", reason="資料不足,維持現狀(未呼叫模型):" + detail, choice=dict(kind="hold"),
+                    await event("completed", reason="資料不足,維持現狀(未呼叫模型),等待樣本累積:" + detail, choice=dict(kind="hold"),
                                 action="hold", outcome="hold", skipReason="insufficient_samples", insufficientSamples=short,
                                 provenance=provenance)
                     return
@@ -252,6 +294,8 @@ class DirectDecisionRunner:
                 targets = body.get("qualityTargets", {})
                 samples = demand_samples(current)
                 newest = max((i["sampledAt"] for i in current.get("recentIntervals", [])), default=0)
+                verdict = round_verdict(current, targets)
+                seen_verdict = verdict_view(verdict)
                 demands = {}
                 for d in definition["demands"]:
                     row = next(r for r in rows if r["demandId"] == d["demandId"])
@@ -259,6 +303,7 @@ class DirectDecisionRunner:
                         d,
                         qualityTargets=targets.get(d["demandId"], []),
                         windowQos=window_qos(samples.get(d["demandId"], []), targets.get(d["demandId"], []), newest),
+                        roundVerdict=seen_verdict.get(d["demandId"]),
                         **{
                             k: row.get(k)
                             for k in (
@@ -346,7 +391,10 @@ class DirectDecisionRunner:
                             "disruption. For RTT misses compare demands[].accessOptions (accessNote): "
                             "both reattach_ue (gNB) and place_application (application site) change latency; when gnbLoad shows a cell "
                             "near or above its capacity, RTT and loss there come from sharing it (see accessNote). Act on a sustained miss in windowQos, not on a single outlier. "
-                            "Explain your choice in Traditional Chinese.",
+                            "Explain your choice in Traditional Chinese. When you hold, the reason must name the UEs whose roundVerdict.state is "
+                            "not_met (and the missed metrics) or say that every UE is met, and state why no listed change helps "
+                            "(for example no cell with capacity, already the best option, change just applied); never use a bare "
+                            "'no change'.",
                             schema,
                             "capacity_deployment",
                         )
@@ -366,6 +414,8 @@ class DirectDecisionRunner:
                 choice = dict(kind=kind, **parameters)
                 plan["choice"] = choice
                 if kind == "hold":
+                    plan["reason"] = hold_reason(plan.get("reason"))
+                    plan["verdictNote"] = hold_note(verdict)
                     await event("completed", **plan, action=kind, outcome="hold", provenance=provenance)
                     return
                 selected = (
@@ -422,6 +472,14 @@ class DirectDecisionRunner:
                             diagnostic={"notes": getattr(error, "__notes__", [])})
                 raise
             except Exception as error:
+                if run in direct.stopping:
+                    # The operator stopped the round while this decision ran; whatever broke (a UE Pod removed under the action,
+                    # a model call cut off) is the stop, not an AI failure. Recorded as an interrupted (cancelled) decision.
+                    await event("cancelled", outcome="cancelled", errorCode="scenario.ai_stopped", cancelledPhase=phase,
+                                operationStep=getattr(error, "operation_step", None),
+                                diagnostic={"stoppedAfter": str(error)[:300] or type(error).__name__})
+                    LOG.info("scenario_decision_interrupted_by_stop round=%s phase=%s detail=%s", run, phase, str(error)[:200])
+                    return
                 code = getattr(error, "code", None) or f"scenario.ai_{phase}_{type(error).__name__}"
                 detail = str(error) or type(error).__name__
                 cause = error.__cause__

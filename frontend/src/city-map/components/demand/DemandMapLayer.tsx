@@ -1,3 +1,4 @@
+import {gnbChange} from '../../domain/actualGnb'
 import {useLayoutEffect,useRef,useState,useSyncExternalStore} from 'react'
 import type {CityMapRenderer} from '../../rendering/renderer'
 import type {Point} from '../../domain/model'
@@ -21,7 +22,8 @@ export function expectedGnb(catalog:{accessMode?:string;fixedGnbId?:string},gnbs
   return gnbs.reduce<typeof gnbs[number]|undefined>((a,b)=>!a||d(b)<d(a)||(d(b)===d(a)&&b.cellId<a.cellId)?b:a,undefined)
 }
 export interface EditorTarget {row:ServiceDemand; position?:Point; editing:boolean}
-export function DemandMapLayer({renderer,state,model,rows,gnbs,showPaths,labels,target,preview,onEdit,onClose}:{
+export function DemandMapLayer({renderer,state,model,rows,gnbs,showPaths,labels,target,preview,onEdit,onClose,actualGnb}:{actualGnb?:ReadonlyMap<string,string>
+  
   renderer:CityMapRenderer;state:WorkspaceState;model:CityDemandWorkspaceModel
   rows:{row:ServiceDemand;position?:Point}[];gnbs:{cellId:string;position:Point}[]
   showPaths:boolean;labels:boolean;target:EditorTarget|null;preview:Point|null
@@ -64,10 +66,12 @@ export function DemandMapLayer({renderer,state,model,rows,gnbs,showPaths,labels,
   }),obstacles)
   return <div className="demand-map-layer">
     {showPaths && <svg className="demand-links" aria-label={terms.expected}>{rows.map(({row,position})=>{
-      const nearest=expectedGnb(catalog,gnbs,position,row.servingGnbId)
+      const draft=expectedGnb(catalog,gnbs,position,row.servingGnbId)
+      // While a round runs the line follows the real connection; an AI re-attach shows as "draft → actual".
+      const moved=gnbChange(draft?.cellId,actualGnb?.get(row.ueId)),nearest=(moved&&gnbs.find(g=>g.cellId===moved.actual))||draft
       if(!position || !nearest)return null
       const a=projection.project(position),b=projection.project(nearest.position)
-      return <line key={row.demandId} data-demand-link={row.demandId} data-gnb={nearest.cellId} x1={a.x} y1={a.y} x2={b.x} y2={b.y}><title>{terms.expected} · {nearest.cellId}</title></line>
+      return <line key={row.demandId} data-demand-link={row.demandId} data-gnb={nearest.cellId} data-moved={moved?'true':undefined} x1={a.x} y1={a.y} x2={b.x} y2={b.y}><title>{moved?`原設定 ${moved.draft} → AI 改到 ${moved.actual}`:`${terms.expected} · ${nearest.cellId}`}</title></line>
     })}</svg>}
     {rows.map(({row,position})=>{
       if(!position)return null

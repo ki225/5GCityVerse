@@ -31,6 +31,7 @@ import {milestones,cleanupRetryState} from '../../onprem/services/evidence/round
 import {ExecutionTimeline} from '../../onprem/components/OnpremRuntime/results/ExecutionTimeline'
 import {ResultCharts,type ChartDemand} from '../../onprem/components/OnpremRuntime/results/ResultCharts'
 import {watchConnectionProgress,currentConnection,type ConnectionPollState} from '../../onprem/services/progress/ueConnectionProgress'
+import {actualGnbByUe} from '../../city-map/domain/actualGnb'
 import {summarizeReceivers} from '../../city-map/domain/startupDisplay'
 import {mayCancelQueuedSubmission,mayStopCurrentRound} from '../../onprem/services/scenarioStop'
 import {intentEvidence} from '../../onprem/components/IntentWorkspace/intentPresentation'
@@ -142,6 +143,8 @@ function LearningWorkspace(){
   const sysLive=sys.connectivity==='live'
   const connection=currentConnection(round && observed.progress?.roundId===round ? observed : emptyConnection,adapter.now,sysLive)
   const fresh=connection.progress!==null
+  const roundLive=allowed.stop&&Boolean(sysRound)&&sys.connectivity==='live'
+  const actualGnb=useMemo(()=>roundLive?actualGnbByUe(city.population,connection.progress?.ues):new Map<string,string>(),[roundLive,city.population,connection.progress])
   const scope=native?.scenarioRunId??flow.reference?.roundId
   // The round the screen belongs to: the submission's own round, else the one the system state names (the backend is the authority
   // once the AI loop ended and the screen is editable again). The round id is unique, so no second key is needed.
@@ -219,6 +222,9 @@ function LearningWorkspace(){
   const completedBefore = useRef(completed)
   const celebrated = useRef(new Set<string>())
   const stepTabs = useRef<HTMLElement>(null)
+  // One scroll container serves all three steps: each step opens at its top, not where the previous one was scrolled to.
+  const content = useRef<HTMLDivElement>(null)
+  useEffect(()=>{content.current?.scrollTo?.({top:0})},[step])
   useEffect(() => {
     completed.forEach((done,i) => {
       const key = (scope ?? draft?.scenarioRunId ?? '')+'/'+i
@@ -257,9 +263,9 @@ function LearningWorkspace(){
         <SystemStateBanner snapshot={sys}/>
         {roundActive && step!==2 && <div className="round-active-bar" data-testid="round-active-bar" role="status"><span><i aria-hidden="true"/>{activeNote}</span>{stopControl('scenario-stop-bar')}</div>}
         <nav ref={stepTabs} className="city-flow-steps" aria-label="實驗步驟">{STEPS.map((label,i)=><button key={label} onAnimationEnd={e=>{if(e.animationName==='celebrate') e.currentTarget.classList.remove('celebrate')}} type="button" onClick={()=>setStep(i+1)} aria-current={step===i+1?'step':undefined}><span className="city-flow-step-number">{i+1}</span>{label}</button>)}</nav>
-        <div className="city-flow-content min-h-0 flex-1 space-y-3 overflow-y-auto">
+        <div ref={content} className="city-flow-content min-h-0 flex-1 space-y-3 overflow-y-auto">
           {step===1 && editingRound && <DraftDiffView diff={diff}/>}
-          {step===1 && (catalog ? <CityDemandWorkspaceView onSelectDemand={setSelection} model={model} state={state} onStarted={()=>setStep(2)}/>:
+          {step===1 && (catalog ? <CityDemandWorkspaceView actualGnb={actualGnb} onSelectDemand={setSelection} model={model} state={state} onStarted={()=>setStep(2)}/>:
             <CatalogState failed={Boolean(city.catalogError)} refresh={city.refreshCatalog}/>)}
           {step===2 && <>
             {sub ? <><CityStartupView state={state} refresh={model.refreshNative}
@@ -289,7 +295,7 @@ function LearningWorkspace(){
                 setStep(1)}}>{terms.nextDemand}</button>
           </>}
         </div>
-        <EventLogDrawer current={eventState} active={roundActive} rawEntries={rawEntries} setHost={setHost} open={drawerOpen} onOpenChange={setDrawerOpen}>
+        <EventLogDrawer current={eventState} active={roundActive} rawEntries={rawEntries} setHost={setHost} stop={stopControl('scenario-stop-sheet')} open={drawerOpen} onOpenChange={setDrawerOpen}>
           <details><summary>{terms.technical}</summary>
             <CityDiscussionView view={discussion}/>
             <pre>{JSON.stringify({readiness:state.nativeReadiness,blocker:state.discussionBlocker},null,2)}</pre>

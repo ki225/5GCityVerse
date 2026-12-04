@@ -16,6 +16,7 @@ import { PulseValue } from '../CityMotion'
 import { CatalogState } from './CatalogState'
 import { useSystemState } from '../../context/useSystemState'
 import { expectedGnb } from './DemandMapLayer'
+import { gnbChange } from '../../domain/actualGnb'
 export function CityStartupView({state,refresh,resumeApplication,retryProbe,readReceiver,recoverWorkload,runDiscussion,canRunDiscussion=false}: {
   state:WorkspaceState;refresh:()=>void;resumeApplication?:()=>void;retryProbe?:(id:string)=>void;readReceiver?:()=>void;recoverWorkload?:()=>void;runDiscussion?:()=>void;canRunDiscussion?:boolean
 }){
@@ -44,7 +45,7 @@ export function CityStartupView({state,refresh,resumeApplication,retryProbe,read
       ? <button key={row.demandId} type="button" data-testid="city-retry-probe" disabled={state.pending||state.uncertain||state.nativeStopRequested} onClick={()=>retryProbe(row.retryableProbeCommandId!)} className="ml-2 min-h-9 rounded border px-3">重新檢查 {row.ueId} 到接收端的連線</button> : null)}
   </section>
 }
-export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand}:{onSelectDemand?:(s:DemandSelection)=>void;state:WorkspaceState;model:CityDemandWorkspaceModel;onStarted?:()=>void}){
+export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,actualGnb}:{actualGnb?:ReadonlyMap<string,string>;onSelectDemand?:(s:DemandSelection)=>void;state:WorkspaceState;model:CityDemandWorkspaceModel;onStarted?:()=>void}){
   const city=useCityDemand()
   const system=useSystemState()
   const activeScenarioId=useActiveBootstrapScenario()
@@ -88,7 +89,9 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand}:{
           <strong>{d.ueId}</strong><span>{serviceName(d.serviceId,ue?.serviceIds.indexOf(d.serviceId)??0)}</span>
           <span>{formatRate(rate)}</span>
           <span className="demand-tag" data-testid="demand-quality">{d.qualityLevel}</span>
-          <span className="demand-tag" data-testid="demand-gnb">{terms.servingGnb} {gnb??'—'}</span>
+          {(()=>{const moved=gnbChange(gnb,actualGnb?.get(d.ueId));return moved
+            ? <span className="demand-tag" data-testid="demand-gnb" data-moved="true" title={`草稿設定 ${moved.draft};目前實際連線在 ${moved.actual}(AI 已調整)`}>{terms.servingGnb} {moved.draft} → {moved.actual}(AI 已調整)</span>
+            : <span className="demand-tag" data-testid="demand-gnb">{terms.servingGnb} {gnb??'—'}</span>})()}
           <small>{positionText(position??undefined,source)}</small>
         </button>
       })}</div>

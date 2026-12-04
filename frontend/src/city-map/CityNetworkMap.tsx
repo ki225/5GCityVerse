@@ -1,3 +1,4 @@
+import {actualGnbByUe} from './domain/actualGnb'
 import {useEffect, useMemo, useRef, useState} from 'react'
 import { usePresence } from './components/CityMotion'
 import { MapLayers, MapLegend } from './components/MapLayers'
@@ -48,6 +49,7 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
   const noteTimer=useRef<ReturnType<typeof setTimeout>>()
   const flashPlaceNote=(text:string)=>{setPlaceNote(text);clearTimeout(noteTimer.current);noteTimer.current=setTimeout(()=>setPlaceNote(''),3000)}
   useEffect(()=>()=>clearTimeout(noteTimer.current),[])
+  const actualGnb=useMemo(()=>round?actualGnbByUe(population,progress?.ues):undefined,[round,population,progress])
   const rows=state.demands.map(row=>({row,position:row.position??residentForDemand(population,row.ueId)?.position??undefined}))
   const shownDevices=useMemo(()=>{
     if(planning)return new Set<string>()
@@ -164,7 +166,7 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
         }}
         onSelect={node=>{if(node && target)onSelectDemand(null);monitor.setSelectedId(node instanceof Gnb||node instanceof DataCenter||node?.layer==='ue'?node.id:null);monitor.setPathId(null)}}/>
       <CityObservationOverlay onChoose={()=>{if(target)onSelectDemand(null)}} map={map} renderer={renderer} labels={showLabels} round={round} twin={twinView}/>
-      {planning && renderer && <DemandMapLayer renderer={renderer} state={state} model={model} rows={rows}
+      {planning && renderer && <DemandMapLayer actualGnb={actualGnb} renderer={renderer} state={state} model={model} rows={rows}
         gnbs={catalog.gnbs.filter(g=>deployed.has(g.cellId))} showPaths={monitor.showPaths} labels={showLabels}
         preview={placing?preview:null} target={target} onEdit={id=>onSelectDemand({kind:'edit',id})} onClose={closeEditor}/>}
       <MapLayers renderer={renderer} links={{ visible: monitor.showPaths, setVisible: monitor.setShowPaths }}

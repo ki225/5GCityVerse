@@ -186,8 +186,10 @@ class DecisionActions:
                         try:
                             verified = await job.first_interval()
                         except Exception as error:
-                            await save(r, state="failed", step="traffic-active", receiverVerified=False,
-                                       reason=f"traffic-active: {error}")
+                            # A stop request tears the UE Pods down under this wait: that is the stop, not a UE failure.
+                            if run not in direct.stopping:
+                                await save(r, state="failed", step="traffic-active", receiverVerified=False,
+                                           reason=f"traffic-active: {error}")
                             raise
                         await save(r, state="traffic-active", reason=None, resumeTraffic=False, **verified)
                     direct.monitor(run, r)
@@ -275,8 +277,15 @@ class DecisionActions:
                         for r in rows.values():
                             await save(r, latencyReleased=True)
                         for r in rows.values():
-                            with logged_step("latency-release", context_text(run, r)):
-                                await latency.reconcile(r.get("latencyTargets", []))
+                            try:
+                                with logged_step("latency-release", context_text(run, r)):
+                                    await latency.reconcile(r.get("latencyTargets", []))
+                            except KubectlError as error:
+                                # The re-attach replaces the UE Pod beside this release: shaping inside a Pod that is already
+                                # gone needs no release, so a NotFound / container-not-found answer is the expected outcome.
+                                if not any(k in str(error).lower() for k in ("notfound", "not found")):
+                                    raise
+                                LOG.info("latency-release of %s skipped, its Pod is already gone: %s", r["demandId"], str(error)[:200])
 
                     release = asyncio.create_task(release_latency())
                     await asyncio.gather(*(stop_active(r) for r in active))

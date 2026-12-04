@@ -72,6 +72,10 @@ RULES = (
     rule('gnb', 'net.gnb.ue_setup_failed', 'warn', r'^Error setting up N1: (?P<reason>.*)$',
          'gNB {node} 接入 UE 失敗:{reasonText}', False, ('reason',)),  # sample (level token EROR)
     # ---- UE (free-ran-ue) ----
+    # Expected when the UE Pod is torn down (AI re-attach, stop): the tun device closes under the reader. Must stay above the
+    # generic error rule, so it is routine (info) and not an error line in the timeline.
+    rule('ue', 'net.ue.tunnel_closed', 'info', r'(?i)^Error read from ue tunnel device: .*(?:bad state|closed|file already closed)',
+         '{node} 的隧道介面已關閉(UE 重新附著或停止時的正常拆除)'),
     rule('ue', 'net.ue.ip_assigned', 'ok', r'^PDU session UE IP: (?P<ip>\S+)$', '{ue} 取得 IP {ip}', True, ('ip',)),  # sample
     rule('ue', 'net.ue.tunnel_up', 'info', r'^UE tunnel device setup as (?P<tun>\S+)$', '{ue} 建立隧道介面 {tun}', True, ('tun',)),  # sample
 )

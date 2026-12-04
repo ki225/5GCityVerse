@@ -95,7 +95,8 @@ export function aiMarks(decisions: readonly RoundDecision[], events: readonly Ag
   actionName: (action: string | null) => string): AiMark[] {
   const choices = new Map<string, AiChoice>()
   for (const e of aiEvents(events)) { const c = choiceOf(e); if (c && e.callId) choices.set(e.callId, c) }
-  return decisions.map(d => {
+  // A round the stop request cut short (outcome cancelled / interrupted) never took effect: no mark, so no before/after bar.
+  return decisions.filter(d => d.outcome !== 'cancelled' && d.outcome !== 'interrupted').map(d => {
     const choice = choices.get(d.id), ue = choice?.demandId ? ueOfDemand(choice.demandId) : undefined
     return { id: d.id, at: toMs(d.at), action: d.action, ueIds: ue ? [ue] : [], gnbIds: choice?.gnb ? [choice.gnb] : [],
       label: d.skipReason === 'insufficient_samples' ? '資料不足' : d.action === 'hold' || !d.action ? '維持現況' : actionName(d.action),

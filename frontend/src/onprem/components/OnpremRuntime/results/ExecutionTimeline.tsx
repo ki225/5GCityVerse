@@ -33,6 +33,7 @@ export function ExecutionTimeline({ intent, observedAt, now, disconnected = fals
     {operationProgress && !operationStopped && !stale && progressRetryLabel(operationProgress) && <p className="text-xs text-slate-600">{progressRetryLabel(operationProgress)}</p>}
     {stale && <p role="status" className="mb-3 text-xs text-amber-800">{terms.staleRecord}</p>}
     {milestones.length>0 && <ol className="result-events" data-testid="milestone-timeline">{milestones.map(e=><li key={e.id} data-level={e.level} data-tag={e.tag}><time>{new Date(e.at).toLocaleTimeString('zh-TW')}</time><span>{e.tag && <b className="event-tag" data-tag={e.tag}>{EVENT_TAG_NAMES[e.tag]}</b>}{e.text}{e.count>1 && <b className="milestone-count"> ×{e.count}</b>}
+      {e.detail && <details className="milestone-detail" data-testid="milestone-detail"><summary>完整理由</summary><p>{e.detail}</p></details>}
       {e.samples && Object.keys(e.samples).length>0 && <details className="milestone-samples" data-testid="insufficient-samples"><summary>{terms.insufficientData}</summary><ul>{Object.entries(e.samples).map(([demand,s])=><li key={demand}>{ueOfDemand?.(demand) ?? demand}：{terms.insufficientDetail(s.rate,s.probes)}</li>)}</ul></details>}</span></li>)}</ol>}
     {onOpenAll && <button type="button" className="milestone-all" data-testid="milestone-open-all" onClick={onOpenAll}>查看全部事件 →</button>}
     {!progress?.events.length ? !milestones.length && <p className="rounded-lg bg-slate-50 p-3 text-sm text-slate-600">{terms.noActivity}</p>

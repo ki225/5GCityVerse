@@ -118,7 +118,9 @@ export function cleanupRetryState(events: readonly Pick<RoundEvent, 'kind' | 'te
 }
 
 export type Milestone = { id: string; at: number; level: RoundEvent['level']; text: string; kind: string; count: number; ueId?: string
-  tag?: EventTag; samples?: InsufficientSamples }
+  tag?: EventTag; samples?: InsufficientSamples
+  /** The AI's full reason (and the verdict it saw) of a cycle line, whose one-line text is cut short. */
+  detail?: string }
 /** The few events worth a line in the progress step; everything else lives in the full list. */
 const MILESTONE_KINDS = new Set(['scenario.submitted', 'scenario.all_connected', 'scenario.stop_requested', 'scenario.cleanup_done',
   'scenario.failed', 'scenario.cleanup_blocked', 'scenario.cleanup_retrying', 'scenario.cleanup_retry_succeeded', 'ue.failed', 'verdict.changed'])
@@ -127,6 +129,12 @@ const NET_MILESTONE_KINDS = new Set(['net.ue.reg_rejected', 'net.ue.auth_failed'
   'net.gnb.ng_setup_failed', 'net.gnb.ue_setup_failed', 'net.error'])
 export const isNetEvent = (e: Pick<RoundEvent, 'kind'>) => e.kind.startsWith('net.')
 const RANK = { info: 0, ok: 1, warn: 2, error: 3 }
+/** Full reason of an AI action event: the model's text, then the verdict note the backend recorded beside it. */
+const aiDetail = (e: RoundEvent): string | undefined => {
+  if (e.kind !== 'ai.action') return undefined
+  const text = [e.params.reason, e.params.verdictNote].filter(v => typeof v === 'string' && v).join('。')
+  return text || undefined
+}
 const stripCycle = (text: string) => text.replace(/^AI 第 \d+ 輪/, '')
 
 /** Milestones, oldest first, at most `limit`: routine events dropped, one line per AI cycle, consecutive equal kinds of the same UE
@@ -142,10 +150,10 @@ export function milestones(events: readonly RoundEvent[], limit = 8): Milestone[
       const at = cycles.get(key)
       if (at === undefined) {
         cycles.set(key, lines.length)
-        lines.push({ id: e.id, at: e.at, level: e.level, text: e.text, kind: 'ai.cycle', ...tagged(e) })
+        lines.push({ id: e.id, at: e.at, level: e.level, text: e.text, kind: 'ai.cycle', ...tagged(e), detail: aiDetail(e) })
       } else {
         const line = lines[at]
-        lines[at] = { ...line, ...tagged(e), level: RANK[e.level] > RANK[line.level] ? e.level : line.level,
+        lines[at] = { ...line, ...tagged(e), detail: aiDetail(e) ?? line.detail, level: RANK[e.level] > RANK[line.level] ? e.level : line.level,
           text: `${line.text} → ${e.kind === 'ai.outcome' ? stripCycle(e.text).replace(/^成效:/, '成效 ') : stripCycle(e.text)}` }
       }
     } else if (isNetEvent(e)) {

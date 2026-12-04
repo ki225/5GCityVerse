@@ -54,17 +54,15 @@ export function stepForState(state:ScenarioStateName|undefined,fallback=1):numbe
 }
 
 /**
- * Where the step view goes when the system state changes. Entering a running state opens the progress step; leaving a round
- * (a stop: EDITING with no round named) keeps the operator where they are, so the 已結束 result stays visible until they pick step 1
- * themselves. The first state after a load, and an AI loop that ended while its round still runs, keep the old default (step 1).
+ * Where the step view goes when the system state changes. Entering a running state opens the progress step; leaving one (the AI
+ * loop ended, a stop: EDITING again) keeps the operator where they are, so the step they are reading is never taken away and the
+ * 已結束 result stays visible until they pick step 1 themselves. Only the first state after a load (no previous state) opens step 1.
  */
 export function stepAfterState(current:number,previous:ScenarioStateName|undefined,next:{state:ScenarioStateName;roundId:string|null}|undefined):number {
   if(!next)return current
   const mapped=stepForState(next.state)
   if(mapped!==1)return mapped
-  const left=previous==='STOPPING'||previous==='CLEANUP_BLOCKED'||previous==='FAILED_RECOVERABLE'
-  const roundEnded=previous!==undefined&&stepForState(previous)===2&&(next.roundId===null||left)
-  return roundEnded?current:1
+  return previous!==undefined&&stepForState(previous)===2?current:1
 }
 
 /**

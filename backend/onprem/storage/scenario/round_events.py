@@ -61,6 +61,19 @@ def _first_at(db, run, kind):
     return row[0] if row else None
 
 
+def _stop_requested(db, run):
+    """Whether the operator already asked to stop this round: what breaks after that is the stop, not a failure."""
+    return _first_at(db, run, 'scenario.stop_requested') is not None
+
+
+def _failure_text(raw, step=None):
+    """User-visible short text of a raw (English) exception; the raw text stays in the event params."""
+    detail = (raw or '').strip()
+    if re.search(r'[一-鿿]', detail):
+        return detail[:120]
+    return '操作執行失敗' + (f'(步驟 {step})' if step else '') + ',原始錯誤見事件詳細資訊'
+
+
 def _elapsed(db, run, kind, now):
     start = _first_at(db, run, kind)
     return None if start is None else round(max(0, now - start) / 1000, 1)
@@ -120,7 +133,7 @@ def _changes(comparisons, outcome):
     return [dict(f[2], direction=f[0]) for f in sorted(chosen, key=lambda f: f[0] != 'better')]
 
 
-def _short_reason(reason, limit=60):
+def _short_reason(reason, limit=80):
     """The model's reason on one short line: demand ids (uuids) dropped, cut at the first sentence break or limit."""
     text = re.sub(r'[（(]?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[）)]?', '', reason or '')
     text = re.sub(r'\s+', ' ', text).strip()
@@ -140,9 +153,11 @@ def ai_events(db, run, value, ue_of):
         base = dict(cycle=d['cycle'], action=action, decisionId=key,
                     **{k: d[k] for k in ('skipReason', 'insufficientSamples', 'decisionPolicy') if k in d})
         if phase in ('applied', 'completed', 'measured') and d.get('action') and d.get('applied') is not False:
-            target = f'(目標 {ue})' if ue else ''
-            add(db, run, 'ai.action', f'AI 第 {number} 輪:{name}{target}' + (f',原因:{_short_reason(reason)}' if reason else ''),
-                source='ai', ue=ue, demand=choice.get('demandId'), params=dict(base, ueId=ue, reason=reason[:300]),
+            destination = choice.get('gnb') or choice.get('site') or choice.get('facility')
+            target = (f'({ue} → {destination})' if ue and destination else f'(目標 {ue})' if ue else
+                      f'({destination})' if destination else '')
+            add(db, run, 'ai.action', f'AI 第 {number} 輪:{name}{target}' + (f',原因:{_short_reason(reason)}' if reason else '') + (f"({d['verdictNote']})" if d.get('verdictNote') else ''),
+                source='ai', ue=ue, demand=choice.get('demandId'), params=dict(base, ueId=ue, gnb=choice.get('gnb'), reason=reason[:600], verdictNote=d.get('verdictNote')),
                 dedupe=f'ai:{key}:action')
         if phase == 'measured' or (phase == 'applied' and d.get('measurementState') == 'round_ended'):
             outcome = d.get('outcome') if phase == 'measured' else 'not_measured'
@@ -153,13 +168,18 @@ def ai_events(db, run, value, ue_of):
             add(db, run, 'ai.outcome', f'AI 第 {number} 輪成效:{OUTCOME_NAMES.get(outcome, outcome)}{note}',
                 level='ok' if outcome == 'improved' else 'info', source='ai', params=dict(base, outcome=outcome, change=change, changes=changes),
                 dedupe=f'ai:{key}:outcome')
+        elif phase == 'failed' and _stop_requested(db, run):
+            add(db, run, 'ai.cancelled', f'AI 第 {number} 輪已因停止中斷', level='info', source='ai',
+                params=dict(base, interrupted=True, rawError=(d.get('error') or '')[:500]), dedupe=f'ai:{key}:cancelled')
         elif phase == 'failed':
-            add(db, run, 'ai.failed', f"AI 第 {number} 輪失敗:{(d.get('error') or '')[:120]}"
+            add(db, run, 'ai.failed', f"AI 第 {number} 輪失敗:{_failure_text(d.get('error'), d.get('operationStep'))}"
             + (f"(已嘗試 {d['modelAttempts']} 次)" if (d.get('modelAttempts') or 0) > 1 else ''), level='error', source='ai',
                 params=dict(base, errorCode=d.get('errorCode'), failedPhase=d.get('failedPhase'),
-                            attempts=d.get('modelAttempts')), dedupe=f'ai:{key}:failed')
+                            attempts=d.get('modelAttempts'), rawError=(d.get('error') or '')[:500]), dedupe=f'ai:{key}:failed')
         elif phase == 'cancelled':
-            add(db, run, 'ai.cancelled', f'AI 第 {number} 輪已取消', level='warn', source='ai', params=base,
+            stopped = _stop_requested(db, run)
+            add(db, run, 'ai.cancelled', f'AI 第 {number} 輪已因停止中斷' if stopped else f'AI 第 {number} 輪已取消',
+                level='info' if stopped else 'warn', source='ai', params=dict(base, interrupted=stopped),
                 dedupe=f'ai:{key}:cancelled')
 
 
@@ -168,9 +188,14 @@ def demand_events(db, run, value, target, was, fields, targets, sample_added):
     ue, demand = target['ueId'], target['demandId']
     stamp = int(time.time() * 1000)
     if fields.get('state') == 'failed' and was['state'] != 'failed':
-        add(db, run, 'ue.failed', f"{ue} 連線失敗:{(fields.get('reason') or '')[:160]}", level='error', source='ue', ue=ue,
-            demand=demand, params=dict(reason=(fields.get('reason') or '')[:500], step=fields.get('step')),
-            dedupe=f"ue-failed:{demand}:{value['sequence']}")
+        raw = (fields.get('reason') or '')[:500]
+        if _stop_requested(db, run):
+            add(db, run, 'ue.interrupted', f'{ue} 已因停止中斷', level='info', source='ue', ue=ue, demand=demand,
+                params=dict(reason=raw, step=fields.get('step')), dedupe=f"ue-failed:{demand}:{value['sequence']}")
+        else:
+            add(db, run, 'ue.failed', f"{ue} 連線失敗:{_failure_text(raw, fields.get('step'))}", level='error', source='ue', ue=ue,
+                demand=demand, params=dict(reason=raw, step=fields.get('step')),
+                dedupe=f"ue-failed:{demand}:{value['sequence']}")
     if fields.get('pduEstablished') and not was['pduEstablished']:
         gnb = target.get('actualGnbId')
         add(db, run, 'ue.connected', f'{ue} 已連線' + (f',服務 gNB:{gnb}' if gnb else ''), level='ok', source='ue', ue=ue,
