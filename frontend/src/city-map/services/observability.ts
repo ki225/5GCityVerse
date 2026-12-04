@@ -80,5 +80,5 @@ export const healthLabel = (health: Health) => statusMeta[healthStatus[health]].
 export const reasonLabels: Record<string, string> = {
   replicas_not_ready: '部分副本未就緒', rollout_pending: '更新／啟動中', required_replicas_ready: '必要副本已就緒',
   required_replicas_unavailable: '必要副本尚未就緒', container_restarted: '容器曾異常重啟', configured_workload_missing: '缺少配置的工作負載',
-  observation_unavailable: '無法取得觀測資料', not_deployed: '尚未部署', scaled_to_zero: '已縮減為零副本', unsupported_selector: '無法確認 Pod 關聯',
+  observation_unavailable: '無法取得觀測資料', not_deployed: '尚未部署', no_workloads: '此站點未部署任何工作負載', scaled_to_zero: '已縮減為零副本', unsupported_selector: '無法確認 Pod 關聯',
 }

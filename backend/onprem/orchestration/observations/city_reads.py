@@ -24,8 +24,11 @@ class CityReads:
     def observability(self):
         now = time.time()
         revision = self.config['configRevision']
-        infra, _, _ = self.projection.health(self.inventory('Pod', 'Deployment', 'StatefulSet'),
-            self.inventory('Node'), self.config, self.namespace, now)
+        cache, kinds = self.context.kube_cache, ('Pod', 'Deployment', 'StatefulSet')
+        # An empty site is only "not deployed" when every workload watch is synced and error-free.
+        listed = set(kinds) <= set(cache.synced) and not any(k in cache.errors for k in kinds)
+        infra, _, _ = self.projection.health(self.inventory(*kinds),
+            self.inventory('Node'), self.config, self.namespace, now, listed=listed)
         current = self.context.scenario_service.control.store.current() or {}
         paths, scope, reason = self.projection.paths(current, self.config,
                                                       topology_revision=revision)

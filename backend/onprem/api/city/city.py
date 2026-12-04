@@ -20,7 +20,8 @@ def inventory_items(value, namespace=None):
     return value['items']
 
 
-def project_health(inventory, nodes, config, namespace, observed):
+def project_health(inventory, nodes, config, namespace, observed, *, listed=False):
+    # listed: the caller confirms every workload kind was read successfully and is current.
     items = inventory_items(inventory, namespace)
     site_ids = {s['id'] for s in config['sites']}
     node_sites = {n['metadata']['name']: n['metadata'].get('labels', {}).get('cityverse.io/site')
@@ -91,11 +92,12 @@ def project_health(inventory, nodes, config, namespace, observed):
         health = next((s for s in ('error', 'unknown', 'degraded', 'healthy', 'inactive')
                        if any(r['health'] == s for r in required)), 'reserved')
         if site.get('managementMode') in {'dynamic', 'declared'} and not rows:
-            # Catalog presence does not prove native absence or runtime readiness.
-            health = 'unknown'
+            # Catalog presence does not prove absence; only a confirmed, current listing does.
+            health = 'inactive' if listed else 'unknown'
         infra.append(dict(id=site['id'], kind=site['tier'], health=health,
             reason=next((r['reason'] for r in required if r['health'] == health),
-                        'native_status_not_verified' if health == 'unknown' else 'not_deployed'),
+                        'native_status_not_verified' if health == 'unknown'
+                        else 'no_workloads' if listed and not rows else 'not_deployed'),
             desiredReplicas=(sum(r['desiredReplicas'] for r in required)
                 if all(r['desiredReplicas'] is not None for r in required) else None),
             readyReplicas=sum(r['readyReplicas'] for r in required), workloads=rows,
