@@ -1,7 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import { serviceVerdict } from '../../../../theme/status';
 import {terms,  actionLabels as names } from '../../../../i18n/terms';
-import { freshTimestamp, receiverEvidenceCoverage, verifiedReceiverMeasurements, type ScenarioGroup } from '../../../services/onpremScenarios';
+import { freshTimestamp, receiverEvidenceCoverage, verifiedReceiverMeasurements } from '../../../services/onpremScenarios';
 import { qosSampleFresh, qosMetricTarget, qosMetricVerdict, type QosMetric, type QosSample, type RoundChange, type QerEvidenceSummary } from '../../../services/evidence/roundObservability';
 import { type ScenarioAdapter } from '../ScenarioContext';
 import { OnpremPolicyPanel, OnpremRoundEvidence, OnpremRoundOutcome } from '../ScenarioPanels';
@@ -22,10 +22,9 @@ export function EvidenceDisclosure({ title, children, onOpen }: {
     return <details onToggle={(event) => onOpen?.(event.currentTarget.open)} className="rounded-lg border border-slate-200 bg-white text-xs"><summary className="cursor-pointer px-3 py-2 font-semibold text-slate-700">{title}</summary><div className="max-h-96 space-y-2 overflow-auto border-t border-slate-100 p-3">{children}</div></details>;
 }
 export function selectedQosSample(adapter: ScenarioAdapter): QosSample | null {
-    const scenario = adapter.selectedScenario ?? 'embb';
     if (adapter.selectedSampleId)
-        return adapter.observation?.samples.find((s) => s.id === adapter.selectedSampleId && s.scenario === scenario) ?? null;
-    return adapter.observation?.data?.latestQos.find((s) => s.scenario === scenario) ?? null;
+        return adapter.observation?.samples.find((s) => s.id === adapter.selectedSampleId) ?? null;
+    return adapter.observation?.data?.latestQos[0] ?? null;
 }
 export function SliceQosSummary({ adapter, title, simple = false }: {
     adapter: ScenarioAdapter;
@@ -37,7 +36,7 @@ export function SliceQosSummary({ adapter, title, simple = false }: {
         && sample.roundId === adapter.snapshot.roundId && sample.generation === adapter.snapshot.generation);
     const historical = Boolean(adapter.selectedSampleId) || savedFinal;
     const fresh = !adapter.observation?.error && qosSampleFresh(sample, adapter.now);
-    const rows = adapter.fresh ? verifiedReceiverMeasurements(adapter.snapshot, adapter.now).filter((r) => r.scenario === adapter.selectedScenario) : [];
+    const rows = adapter.fresh ? verifiedReceiverMeasurements(adapter.snapshot, adapter.now) : [];
     const visible = historical || fresh;
     const expired = Boolean(sample?.observedAt && !freshTimestamp(sample.observedAt, adapter.now));
     const rttVisible = visible && (!sample?.rtt || historical || freshTimestamp(sample.rtt.finishedAt, adapter.now));
@@ -114,17 +113,15 @@ function DecisionSummary({ adapter }: {
     const decisions = adapter.observation?.data?.decisions ?? [];
     const decision = decisions.find((d) => d.id === adapter.selectedDecisionId) ?? decisions.slice(-1)[0];
     const selectEvidence = (ref: string) => { const sample = adapter.observation?.samples.find((s) => s.id === ref); if (sample) {
-        adapter.selectScenario?.(sample.scenario);
         adapter.selectSample?.(sample.id);
         adapter.selectDecision?.(decision?.id ?? null);
     } };
     return <section data-testid="network-ai-decision"><EvidenceDisclosure title={'決策依據與量測參照'}>{decision ? <><p className="text-xs font-semibold text-primary-800">{decision.action === 'hold' ? '維持現況 · 無寫入' : decision.action} · {'處理輪次'} {decision.cycle + 1} · {decision.outcome ?? '—'}</p><p className="mt-2 whitespace-pre-wrap text-xs leading-relaxed text-slate-700">{decision.reason || '—'}</p><div className="mt-2 flex flex-wrap gap-2">{[...(decision.beforeSampleIds ?? []), ...(decision.afterSampleIds ?? [])].map((ref) => <button key={ref} type="button" onClick={() => selectEvidence(ref)} className="max-w-full truncate rounded border border-primary-100 bg-primary-50 px-2 py-1 text-[10px] text-primary-800" title={ref}>{'證據'}: {ref}</button>)}</div></> : <p className="text-xs text-slate-500">{'等待可查證的決策依據。'}</p>}</EvidenceDisclosure></section>;
 }
 export function selectedRoundChanges(adapter: ScenarioAdapter): RoundChange[] {
-    const scenario = adapter.selectedScenario ?? 'embb';
     const changes = adapter.observation?.data?.changes ?? [];
     return changes.filter((change) => {
-        if (!/policy|qer/i.test(change.kind) || change.scenario !== scenario)
+        if (!/policy|qer/i.test(change.kind))
             return false;
         if (adapter.selectedDecisionId)
             return change.decisionId === adapter.selectedDecisionId;
@@ -166,17 +163,15 @@ export function ActionDetails({ adapter }: {
 }) {
     const data = adapter.observation?.data;
     const all = roundActions(data, adapter.observation?.events ?? []);
-    const actions = scopedActions(all, data, adapter.selectedScenario ?? 'embb', adapter.selectedSampleId, adapter.selectedDecisionId, adapter.selectedAgentRole);
+    const actions = scopedActions(all, data, adapter.selectedSampleId, adapter.selectedDecisionId, adapter.selectedAgentRole);
     const selected = selectedActivityAction(actions, adapter.selectedActionId, data?.agent?.callId);
     return <section className={card} data-testid="action-details"><div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-sm font-bold">歷史操作紀錄（非當前領域討論）</h3></div>
     <select data-testid="action-selector" aria-label={'選擇動作'} value={selected?.id ?? ''} className="mt-2 min-h-10 w-full rounded border border-slate-200 bg-white px-2 text-xs" onChange={(event) => {
             const action = actions.find((a) => a.id === event.target.value);
             if (!action)
                 return;
-            if (action.scenario && action.scenario !== adapter.selectedScenario)
-                adapter.selectScenario?.(action.scenario as ScenarioGroup);
             const decision = data?.decisions.find((d) => d.id === action.decisionId);
-            const sample = adapter.observation?.samples.find((s) => decision?.afterSampleIds?.includes(s.id) && s.scenario === (action.scenario ?? adapter.selectedScenario));
+            const sample = adapter.observation?.samples.find((s) => decision?.afterSampleIds?.includes(s.id));
             if (sample)
                 adapter.selectSample?.(sample.id);
             if (decision)
@@ -228,7 +223,7 @@ function SelectedActionDetails({ adapter, action }: {
     {panels.qer && <div data-testid="action-qer-details"><EvidenceDisclosure title={'流量限制設定與還原'} onOpen={(open) => toggle('qer', open)}>
       <p>{'請求設定'}: {qer?.requested?.profileId ?? change?.profileId ?? '—'} · UL {value(qer?.requested?.uplinkKbps)} / DL {value(qer?.requested?.downlinkKbps)} kbps</p>
       <div className="flex gap-3" data-testid="qer-before-after"><QerEvidence evidence={qer?.before ?? change?.before}/><span>→</span><QerEvidence evidence={qer?.readback ?? null} label={'實際流量限制'}/></div>
-      <p data-testid="qer-readback-status" data-consistency={qer?.consistency ?? 'unknown'} data-status={qer?.status ?? 'missing'}>{'原生驗證'}: {qer?.consistency ?? 'unknown'} · {qer?.status ?? '待確認'} · {qer?.observedAt ?? '—'}</p>
+      <p data-testid="qer-readback-status" data-consistency={qer?.consistency ?? 'unknown'} data-status={qer?.status ?? 'missing'}>{'驗證'}: {qer?.consistency ?? 'unknown'} · {qer?.status ?? '待確認'} · {qer?.observedAt ?? '—'}</p>
       {qer?.reason && <p className="text-amber-800">{qer.reason}</p>}
       <p>{'安裝憑證'}: {change?.installed === true ? '已證實' : '待確認'} · {'效果驗證'}: {change?.effectVerified === true ? '已證實' : '待確認'}</p>
       {change?.restorationVerified === true && <p className="text-emerald-700">{'清理證據：已還原'} · {change.restoredAt ?? '—'}</p>}

@@ -3,11 +3,10 @@ import { apiBaseUrl } from '../../services/runtimeConfig';
 import { sessionHeaders } from '../../services/browserSession';
 import { interruptedObservationMessage } from '../../services/observation/observationError';
 import { type SpatialDemand } from './city/spatialDemand';
-import { SCENARIO_SLICES, type ScenarioGroup } from '../../domain/scenarios';
+import { SCENARIO_SLICES, type ServiceProfileId } from '../../domain/scenarios';
 import { nativeReceiverDirections, validatedNativeBindings, type NativeSessionBindings } from './evidence/nativeSessionBindings';
 import { populationErrorMessage, PopulationHttpError } from './city/cityPopulation';
 import {parseDiscussion,type DiscussionView} from '../../services/intent/discussion';
-export { type ScenarioGroup } from '../../domain/scenarios';
 export type ScenarioStrategy = 'none';
 // Fixed diagnostic fields from the full/summary receipt; never render raw errors or tokens.
 const DIAGNOSTIC_CODES = new Set([
@@ -56,7 +55,7 @@ export type ScenarioRequest = Omit<ScenarioAllocation, 'total'> & {
     demandGroups?: SpatialDemand[];
 };
 export type UeBinding = {
-    scenario: ScenarioGroup;
+    scenario: ServiceProfileId;
     supi: string;
     sessionId?: string | number;
     podUid: string;
@@ -156,9 +155,6 @@ export type ScenarioLifecycle = {
     canSubmitEvaluation: boolean;
     submissionMode: 'start' | 'queue' | 'blocked';
 };
-export function selectedActiveScenario(current: ScenarioGroup, _allocation?: ScenarioAllocation): ScenarioGroup {
-    return current;
-}
 export function freshTimestamp(value: string | null | undefined, now = Date.now()): boolean {
     if (!value)
         return false;

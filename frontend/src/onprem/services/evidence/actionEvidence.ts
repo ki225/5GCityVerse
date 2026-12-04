@@ -1,5 +1,5 @@
 import { api, withQuery } from '../../../services/apiPaths'
-import { scenarioRead, type ScenarioGroup } from '../onpremScenarios'
+import { scenarioRead } from '../onpremScenarios'
 import { validTargetRefs, type AgentEvent, type AgentRole, type RoundObservability, type TargetRef } from './roundObservability'
 
 // Retained journal labels only. Current production roles are DomainRole;
@@ -60,11 +60,10 @@ export function roundActions(data: RoundObservability | null | undefined, events
   return recorded ? [...recorded, ...calls.filter((a) => !known.has(a.callId))].slice(-200) : [...decisions, ...calls].slice(-200)
 }
 
-export function scopedActions(actions: ActionSummary[], data: RoundObservability | null | undefined, scenario: ScenarioGroup,
+export function scopedActions(actions: ActionSummary[], data: RoundObservability | null | undefined,
   sampleId?: string | null, decisionId?: string | null, role?: AgentRole | null): ActionSummary[] {
   return actions.filter((a) => {
     if (role && a.role !== role) return false
-    if (a.scenario !== null && a.scenario !== scenario) return false
     const d = data?.decisions.find((d) => d.id === a.decisionId || d.cycle === a.cycle)
     if (decisionId) return a.decisionId === decisionId || d?.id === decisionId
     return !sampleId || Boolean(d?.beforeSampleIds?.includes(sampleId) || d?.afterSampleIds?.includes(sampleId))

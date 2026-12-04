@@ -1,6 +1,6 @@
-import { SCENARIO_SLICES, type ScenarioGroup } from '../../../domain/scenarios'
+import { SCENARIO_SLICES, type ServiceProfileId } from '../../../domain/scenarios'
 import { pointWithinBounds, type MetreBounds } from './cityCatalog'
-export type DemandEvent = ScenarioGroup
+export type DemandEvent = ServiceProfileId
 export type SpatialDemand = {
   groupId: string; profileId: DemandEvent; ueCount: number; serviceId?: string; deviceIds?: string[]
   sourceLocation: { type: 'point'; buildingId?: string; position: { x: number; y: number } }

@@ -1,11 +1,11 @@
 import { api, withQuery } from '../../../services/apiPaths'
-import { SCENARIO_SLICES } from '../../../domain/scenarios'
-import { scenarioRead, freshTimestamp, type ScenarioGroup } from '../onpremScenarios'
+import { SCENARIO_SLICES, type ServiceProfileId } from '../../../domain/scenarios'
+import { scenarioRead, freshTimestamp } from '../onpremScenarios'
 import { parseActionSummary, type ActionSummary } from './actionEvidence'
 import {parseDiscussion,type DiscussionView,type DomainRole} from '../../../services/intent/discussion'
 
 export type QosSample = {
-  id: string; sequence: number; roundId: string; generation: number; scenario: ScenarioGroup; slice: string; stage: string | null
+  id: string; sequence: number; roundId: string; generation: number; scenario: ServiceProfileId; slice: string; stage: string | null
   startedAt: string | null; finishedAt: string | null; observedAt: string | null
   receivedUplinkMbps: number | null; receivedDownlinkMbps: number | null; rttMs: number | null; rttP95Ms: number | null
   lossPercent: number | null; packets: number | null; lostPackets: number | null; sampleCount: number
@@ -130,6 +130,12 @@ export function parseQosSample(value: unknown, roundId: string, generation: numb
   return s
 }
 
+/** One malformed decision is dropped on its own; it must not fail the whole view. */
+function validDecision(d: RoundDecision): boolean {
+  return Boolean(d && typeof d.id === 'string' && (d.reason === null || typeof d.reason === 'string') && integer(d.cycle)
+    && (d.action === null || typeof d.action === 'string') && validSampleRefs(d.beforeSampleIds) && validSampleRefs(d.afterSampleIds))
+}
+
 export function parseObservation(value: unknown, roundId: string, generation: number): RoundObservability {
   const v = value as RoundObservability
   if (!v || v.schemaVersion !== 'cityverse.round-observability/v1' || v.roundId !== roundId || v.generation !== generation
@@ -142,8 +148,6 @@ export function parseObservation(value: unknown, roundId: string, generation: nu
     || (v.nodeStates !== undefined && (!Array.isArray(v.nodeStates) || v.nodeStates.length > 256))
     || (v.verdict !== undefined && (!v.verdict || v.verdict.schemaVersion !== 'cityverse.round-verdict/v1' || !Array.isArray(v.verdict.perUe)
       || !['met', 'not_met', 'undecided'].includes(v.verdict.overall)))
-    || v.decisions.some((d) => !d || typeof d.id !== 'string' || (d.reason !== null && typeof d.reason !== 'string') || !integer(d.cycle) || (d.action !== null && typeof d.action !== 'string')
-      || !validSampleRefs(d.beforeSampleIds) || !validSampleRefs(d.afterSampleIds))
     || v.changes.some((c) => !c || typeof c.id !== 'string' || typeof c.kind !== 'string'
       || ![c.requested, c.accepted, c.installed, c.effectVerified].every((n) => n === null || typeof n === 'boolean')
       || !validQerSummary(c.before) || !validQerSummary(c.after) || !validSampleRefs(c.beforeSampleIds) || !validSampleRefs(c.afterSampleIds)
@@ -151,6 +155,7 @@ export function parseObservation(value: unknown, roundId: string, generation: nu
       || (c.state !== undefined && !['installed', 'restored', 'unknown'].includes(c.state))
       || (c.restorationVerified != null && typeof c.restorationVerified !== 'boolean')
       || (c.restoredAt !== undefined && !timestamp(c.restoredAt)))) throw new Error('Invalid round observability')
+  v.decisions = v.decisions.filter(validDecision)
   v.latestQos.forEach((s) => parseQosSample(s, roundId, generation))
   v.actions?.forEach(parseActionSummary)
   return v
