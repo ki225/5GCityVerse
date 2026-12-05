@@ -1,5 +1,6 @@
 """Versioned adapter-only inputs absent from the domain's portable definitions."""
 import ipaddress
+import math
 import re
 from typing import Literal
 
@@ -50,6 +51,7 @@ class LatencyModelProfile(Value):
     app_ms_per_metre: float | None = None
     cell_capacity_mbps: float | None = None
     cell_queue_ms: float | None = None
+    upf_capacity_mbps: float | None = None   # per-direction UPF capacity (shared UPF and slot default); absent/0 = off
 
 
 class SiteApplications(Value):
@@ -61,6 +63,7 @@ class UpfSlot(Value):
     """A pre-declared UPF slot; addresses and pool are derived by the compiler."""
     id: str
     site: str
+    capacity_mbps: float | None = None   # per-direction capacity of this slot; absent = latencyModel.upfCapacityMbps
 
 
 UPF_SLOT_ID = re.compile(r"^upf-[a-z0-9-]+$")
@@ -113,9 +116,18 @@ def parse_runtime(raw):
         raise ValueError("upfSlots ids must be unique and match ^upf-[a-z0-9-]+$")
     if len(ids) > 9:  # n3/n6 hosts .11-.19; .20 is the application endpoint (see upf_slots.py)
         raise ValueError("too many upfSlots for the current IPv4 adapter range")
+    for slot in result.upf_slots:
+        value = slot.capacity_mbps
+        if value is not None and not (math.isfinite(value) and 1 <= value <= 10000):
+            raise ValueError(f"upfSlots {slot.id}: capacityMbps must be between 1 and 10000")
     raw = msgspec.to_builtins(result)
     if not raw["upfSlots"]:
         raw.pop("upfSlots")  # profiles without slots keep their historical digest
+    for slot in raw.get("upfSlots", ()):
+        if slot.get("capacityMbps") is None:
+            slot.pop("capacityMbps", None)  # slots without an override keep their historical digest
+    if raw.get("latencyModel") is not None and raw["latencyModel"].get("upfCapacityMbps") is None:
+        raw["latencyModel"].pop("upfCapacityMbps", None)  # profiles without it keep their historical digest
     if not raw["gnbTransports"]:
         raw.pop("gnbTransports")  # single-gNB profiles keep their historical digest
     if raw.get("latencyModel") is None:

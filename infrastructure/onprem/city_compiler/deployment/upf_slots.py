@@ -25,7 +25,7 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def compile_upf_slots(slots, *, sites, service_pools, shared, gnb_n3_hosts, central):
+def compile_upf_slots(slots, *, sites, service_pools, shared, gnb_n3_hosts, central, default_capacity_mbps=None):
     """Return the ordered ``city.upfSlots`` list; ValueError on any violated rule.
 
     sites: compiled city.sites; service_pools: iterable of CIDR strings; shared: the compiled
@@ -60,6 +60,9 @@ def compile_upf_slots(slots, *, sites, service_pools, shared, gnb_n3_hosts, cent
                "n3Ip": f"{shared['n3Subnet']}.{n3_host}", "n4Ip": f"{n4_prefix}.{n4_host}",
                "n6Ip": f"{shared['n6Subnet']}.{n6_host}", "uePool": f"{POOL_PREFIX}.{1 + index}.0/24",
                "resources": deepcopy(shared["resources"])}
+        capacity = slot.capacity_mbps if slot.capacity_mbps is not None else default_capacity_mbps
+        if capacity:
+            row["capacityMbps"] = capacity
         for key in ("n3Ip", "n4Ip", "n6Ip"):
             require(row[key] not in taken, f"upfSlots {slot.id}: address {row[key]} collides with a reserved or earlier address")
             taken.add(row[key])

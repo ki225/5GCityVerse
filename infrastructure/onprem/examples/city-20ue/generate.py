@@ -195,7 +195,8 @@ def build(ue_count=20, gnb_count=4):
     runtime = _load_json(METRE / "runtime.json")
     runtime.pop("nativePair", None)
     runtime["version"] = "city-20ue-example-v1"
-    runtime["latencyModel"] = {**runtime["latencyModel"], "cellCapacityMbps": 50}
+    runtime["latencyModel"] = {**runtime["latencyModel"], "cellCapacityMbps": 50,
+                               "upfCapacityMbps": 60}
     runtime["siteApplications"] = {k: v for k, v in runtime["siteApplications"].items()
                                    if k in site_ids}
     base = runtime["ranTransport"]

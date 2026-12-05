@@ -50,6 +50,10 @@ def validate_upf_slots(city, inventory):
         require(_cpu(requests["cpu"]) <= budget["cpuMillicores"] and _memory(requests["memory"]) <= int(budget["memoryBytes"]),
                 "UPF slot requests exceed the site admission budget: " + slot["id"])
     require(len({s["id"] for s in slots}) == len(slots), "duplicate UPF slot id")
+    for slot in slots:
+        capacity = slot.get("capacityMbps")
+        require(capacity is None or (type(capacity) in (int, float) and math.isfinite(capacity) and 1 <= capacity <= 10000),
+                "UPF slot capacityMbps must be a finite number between 1 and 10000: " + slot["id"])
     for site, count in per_site.items():
         require(count <= budgets[site]["maxUpfInstances"], "UPF slots exceed maxUpfInstances at " + site)
 

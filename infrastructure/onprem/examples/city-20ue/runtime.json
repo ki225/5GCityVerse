@@ -82,7 +82,8 @@
   "transportDelayEnabled": true,
   "latencyModel": {
     "enabled": true,
-    "cellCapacityMbps": 50
+    "cellCapacityMbps": 50,
+    "upfCapacityMbps": 60
   },
   "gnbTransports": {
     "gnb-2": {

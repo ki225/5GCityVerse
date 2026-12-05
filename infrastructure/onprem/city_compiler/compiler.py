@@ -126,7 +126,8 @@ def compile_city(definition, records, runtime, base):
                 "delayUs": int(delay), "computeSiteId": central, "tier": "central", "cellId": gnb_id,
                 "model": "declared-connectivity/v1"})
     upf_slots = compile_upf_slots(adapter.upf_slots, sites=compiled_sites, service_pools=adapter.service_pools.values(),
-        shared=transport, gnb_n3_hosts=[t.n3_host for t in transports.values()], central=central)
+        shared=transport, gnb_n3_hosts=[t.n3_host for t in transports.values()], central=central,
+        default_capacity_mbps=adapter.latency_model.upf_capacity_mbps if adapter.latency_model is not None else None)
     envelope = msgspec.to_builtins(adapter.host_envelope)
     # Decimal strings survive Helm's JSON float decoding even beyond 2**53.
     # The v1 runtime profile remains MiB; this conversion is exact, never rounded.

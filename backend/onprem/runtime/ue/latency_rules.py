@@ -29,6 +29,13 @@ netem under a capacity-limited class gets limit = burst + ceil(rate/8/NETEM_PACK
 of line-rate bytes waiting plus the packets held in the netem delay line, so overload gives queueing delay up to about
 queue_ms and tail drop beyond it, not an unbounded queue. Without capacity the classes keep rate 10gbit, limit 10000.
 
+UPF capacity (model.upf_capacity_mbps or the slot's own value, 0 = off; UpfNode.capacity_bps): a served UPF
+gets the same shape on both directions. Uplink on n6 is always classful: root cafe: -> parent cafe:2 (rate = ceil =
+capacity) -> the default class and the application classes (rate floor 1 Mbit, ceil = capacity). Downlink on n3 gets
+the parent cafe:2 (rate = ceil = capacity) above the per-gNB classes, whose ceil stays the cell capacity (capacity
+itself when the cell limit is off), so the backends reading a gNB's downlink ceiling still see the cell figure. With
+the UPF capacity off the commands are exactly the ones without this feature.
+
 Delay, jitter and loss share one netem qdisc per segment. Own handles: root
 netem cafd:, HTB root cafe: (unclassified traffic is sent directly), u32 filters
 at prio 7. Class minor N (stable hash of the peer id, never of its address)
@@ -38,7 +45,7 @@ A root qdisc outside this namespace (not a kernel default) is foreign: never
 replaced or deleted, reported as foreign-qdisc.
 """
 from backend.onprem.domain.city.definitions import distance_m
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import ipaddress
 import math
@@ -61,6 +68,7 @@ DEFAULT_MINOR = 1   # catch-all class (htb default) of a classful interface; bel
 UDP = 17
 CELL_PARENT_MINOR = 2   # shared parent class of a capacity-limited gNB n3 uplink (below FIRST_MINOR, never a peer)
 CHILD_FLOOR_BPS = 1_000_000
+MIN_CHILD_BPS = 1000   # smallest class rate used when many classes share a small parent
 MTU_BYTES = 1500
 # Real UDP traffic is mostly smaller than the MTU and arrives in bursts, so a limit sized in MTU packets filled up (tail
 # drop) at about 0.7 utilisation. The limit counts packets of this size plus a burst allowance, with a floor.
@@ -98,6 +106,7 @@ class UpfNode:
     tier: str
     position: tuple
     n3_ip: str
+    capacity_bps: int | None = None   # UPF throughput limit per direction; None = no limit
 
 
 @dataclass(frozen=True)
@@ -139,6 +148,16 @@ class Capacity:
     rate_bps: int
     queue_ms: float
     parent: bool = False   # classes hang under one shared parent class (gNB n3) instead of each being capped alone
+    parent_bps: int | None = None   # rate of that parent class when it differs from rate_bps (UPF n3 downlink)
+    children: int = 0               # classes under the parent (UPF only): their rate floors never sum above its rate
+
+    @property
+    def parent_rate(self):
+        return self.parent_bps or self.rate_bps
+
+    @property
+    def effective_bps(self):
+        return min(self.rate_bps, self.parent_rate) if self.parent else self.rate_bps
 
 
 @dataclass(frozen=True)
@@ -153,7 +172,9 @@ class InterfacePlan:
 
     @property
     def mode(self):
-        return 'root' if self.root is not None else 'classful' if self.classes else 'clear'
+        if self.root is not None:
+            return 'root'
+        return 'classful' if self.classes or (self.default is not None and self.capacity is not None) else 'clear'
 
 
 @dataclass(frozen=True)
@@ -257,15 +278,23 @@ def desired_state(model, topology):
         down = _classes(((gnb.n3_ip, None, netem_for(model, lm.backhaul_ms(model, distance_m(gnb.position, upf.position))
                           + lm.tier_ms(model, upf.tier)), gnb.gnb_id) for gnb, _ in served), 'backhaul-tier-downlink')
         tier = netem_for(model, lm.tier_ms(model, upf.tier)) if served else None
+        limit = upf.capacity_bps if served and upf.capacity_bps else None
+        down_cap = cap_down if limit is None else Capacity(cap_bps or limit, model.cell_queue_ms, parent=True, parent_bps=limit)
+        up_cap = None if limit is None else Capacity(limit, model.cell_queue_ms, parent=True)
         apps = ue_apps.get(upf.upf_id, []) if served else []
         if any(delay > 0 for _, delay in apps):
             tier_ms = lm.tier_ms(model, upf.tier)
             n6 = InterfacePlan('n6', default=tier, classes=_classes(
                 ((app.ip, None, netem_for(model, tier_ms + 2 * delay), app.app_id) for app, delay in apps),
-                'tier-app-uplink'))
+                'tier-app-uplink'), capacity=up_cap)
+        elif limit is not None:
+            n6 = InterfacePlan('n6', default=tier, capacity=up_cap)
         else:
             n6 = InterfacePlan('n6', tier, segment='tier-uplink' if tier else None)
-        plans[upf.pod] = PodPlan(upf.pod, upf.container or upf.upf_id, 'upf', (InterfacePlan('n3', classes=down, capacity=cap_down), n6))
+        if limit is not None:  # rate floors of the children must fit in the parent (n6 also has the default class)
+            down_cap = replace(down_cap, children=len(down))
+            n6 = replace(n6, capacity=replace(up_cap, children=len(n6.classes) + 1))
+        plans[upf.pod] = PodPlan(upf.pod, upf.container or upf.upf_id, 'upf', (InterfacePlan('n3', classes=down, capacity=down_cap), n6))
     return plans, records
 
 
@@ -302,7 +331,7 @@ def netem_limit(capacity, netem):
     """Packet limit of a capacity-limited class: queue_ms of line-rate packets plus those in the delay line."""
     if capacity is None:
         return NETEM_LIMIT
-    per_ms = capacity.rate_bps / 8 / NETEM_PACKET_BYTES / 1000
+    per_ms = capacity.effective_bps / 8 / NETEM_PACKET_BYTES / 1000
     return max(NETEM_MIN_LIMIT, NETEM_BURST_PACKETS
                + math.ceil(per_ms * (capacity.queue_ms + (netem.delay_us + netem.jitter_us) / 1000)))
 
@@ -340,13 +369,16 @@ def class_rates(capacity):
     if capacity is None:
         return None, HTB_BPS, HTB_BPS
     if capacity.parent:
-        return CELL_PARENT_MINOR, min(CHILD_FLOOR_BPS, capacity.rate_bps), capacity.rate_bps
+        floor = CHILD_FLOOR_BPS
+        if capacity.children:
+            floor = max(MIN_CHILD_BPS, min(floor, capacity.parent_rate // capacity.children))
+        return CELL_PARENT_MINOR, min(floor, capacity.parent_rate), capacity.rate_bps
     return None, capacity.rate_bps, capacity.rate_bps
 
 
 def parent_command(dev, capacity):
     return ['tc', 'class', 'replace', 'dev', dev, 'parent', HTB_HANDLE, 'classid', f'{HTB_HANDLE}{CELL_PARENT_MINOR:x}',
-            'htb', 'rate', _bit(capacity.rate_bps), 'ceil', _bit(capacity.rate_bps)]
+            'htb', 'rate', _bit(capacity.parent_rate), 'ceil', _bit(capacity.parent_rate)]
 
 
 def class_commands(dev, rule, capacity=None):
@@ -366,12 +398,19 @@ def class_commands(dev, rule, capacity=None):
         ['tc', 'filter', 'add', *_filter_ref(dev, rule.minor), *match, 'flowid', HTB_HANDLE + minor]]
 
 
-def default_commands(dev, netem):
+def default_commands(dev, netem, capacity=None):
     minor = f'{DEFAULT_MINOR:x}'
+    if capacity is None:
+        return [
+            ['tc', 'class', 'replace', 'dev', dev, 'parent', HTB_HANDLE, 'classid', HTB_HANDLE + minor, 'htb',
+             'rate', HTB_RATE, 'ceil', HTB_RATE, 'quantum', '60000'],
+            ['tc', 'qdisc', 'replace', 'dev', dev, 'parent', HTB_HANDLE + minor, 'handle', minor + ':', *_netem_args(netem)]]
+    parent, rate, ceil = class_rates(capacity)
     return [
-        ['tc', 'class', 'replace', 'dev', dev, 'parent', HTB_HANDLE, 'classid', HTB_HANDLE + minor, 'htb',
-         'rate', HTB_RATE, 'ceil', HTB_RATE, 'quantum', '60000'],
-        ['tc', 'qdisc', 'replace', 'dev', dev, 'parent', HTB_HANDLE + minor, 'handle', minor + ':', *_netem_args(netem)]]
+        ['tc', 'class', 'replace', 'dev', dev, 'parent', HTB_HANDLE if parent is None else f'{HTB_HANDLE}{parent:x}',
+         'classid', HTB_HANDLE + minor, 'htb', 'rate', _bit(rate), 'ceil', _bit(ceil), 'quantum', '60000'],
+        ['tc', 'qdisc', 'replace', 'dev', dev, 'parent', HTB_HANDLE + minor, 'handle', minor + ':',
+         *_netem_args(netem, netem_limit(capacity, netem))]]
 
 
 def _quote(word):
@@ -427,7 +466,7 @@ def apply_script(plan):
             else:
                 body.append('  ' + root)
             if iface.mode == 'classful' and iface.default is not None:
-                for argv in default_commands(dev, iface.default):
+                for argv in default_commands(dev, iface.default, iface.capacity):
                     body.append('  ' + _line(argv) + ' || fail=1')
             for rule in iface.classes:
                 for argv in class_commands(dev, rule, iface.capacity):
@@ -581,8 +620,15 @@ def _capacity_in_sync(iface, observed):
     rates, parents = observed.get('rates', {}), observed.get('parents', {})
     if (CELL_PARENT_MINOR in rates) != parented:
         return False
-    if parented and not all(_rate_near(v, capacity.rate_bps) for v in rates[CELL_PARENT_MINOR]):
+    if parented and not all(_rate_near(v, capacity.parent_rate) for v in rates[CELL_PARENT_MINOR]):
         return False
+    if capacity is not None and iface.default is not None:  # the default class of a capacity-limited interface
+        got = rates.get(DEFAULT_MINOR)
+        if observed.get('limits', {}).get(DEFAULT_MINOR) != netem_limit(capacity, iface.default):
+            return False
+        if rates and (got is None or not _rate_near(got[0], rate) or not _rate_near(got[1], ceil)
+                      or parents.get(DEFAULT_MINOR) != (parent if parent is not None else 'root')):
+            return False
     for rule in iface.classes:
         got = rates.get(rule.minor)
         if observed.get('limits', {}).get(rule.minor) != netem_limit(capacity, rule.netem):

@@ -36,7 +36,7 @@ from types import MappingProxyType
 MODEL_NOTE = 'equivalent model, not a physical value'
 TIERS = ('edge', 'distributed', 'central')
 CONFIG_KEYS = frozenset({'enabled', 'aMsPerMetre', 'bMsPerMetre', 'tierMs', 'appMsPerMetre', 'jitterRatio', 'accessLossPerKm',
-                         'cellCapacityMbps', 'cellQueueMs'})
+                         'cellCapacityMbps', 'cellQueueMs', 'upfCapacityMbps'})
 
 
 def _number(value, name):
@@ -62,6 +62,9 @@ class LatencyModel:
     # queueing delay up to that bound plus loss beyond it, never as unbounded delay.
     cell_capacity_mbps: float = 50.0
     cell_queue_ms: float = 60.0
+    # UPF capacity per direction (shared UPF and the default of every slot; a slot may override it in the compiled
+    # city). 0 = no UPF limit. Enforced by the same tc plan: HTB parent class on UPF n6 (uplink) and n3 (downlink).
+    upf_capacity_mbps: float = 0.0
 
     def __post_init__(self):
         a = _number(self.a_ms_per_m, 'a_ms_per_m')
@@ -76,7 +79,10 @@ class LatencyModel:
         _number(self.app_ms_per_m, 'app_ms_per_m')
         _number(self.cell_capacity_mbps, 'cell_capacity_mbps')
         queue = _number(self.cell_queue_ms, 'cell_queue_ms')
-        if self.cell_capacity_mbps and not 1 <= queue <= 1000:
+        upf = _number(self.upf_capacity_mbps, 'upf_capacity_mbps')
+        if upf and not 1 <= upf <= 10000:
+            raise ValueError('upf_capacity_mbps must be 0 (off) or between 1 and 10000')
+        if (self.cell_capacity_mbps or upf) and not 1 <= queue <= 1000:
             raise ValueError('cell_queue_ms must be between 1 and 1000 ms')
         jitter = _number(self.jitter_ratio, 'jitter_ratio')
         if jitter >= 1:
@@ -89,7 +95,7 @@ class LatencyModel:
     def as_config(self):
         return {'aMsPerMetre': self.a_ms_per_m, 'bMsPerMetre': self.b_ms_per_m, 'tierMs': dict(self.tier_ms),
                 'appMsPerMetre': self.app_ms_per_m, 'cellCapacityMbps': self.cell_capacity_mbps,
-                'cellQueueMs': self.cell_queue_ms, 'jitterRatio': self.jitter_ratio, 'accessLossPerKm': self.access_loss_per_km, 'note': self.note}
+                'cellQueueMs': self.cell_queue_ms, 'upfCapacityMbps': self.upf_capacity_mbps, 'jitterRatio': self.jitter_ratio, 'accessLossPerKm': self.access_loss_per_km, 'note': self.note}
 
 
 DEFAULT_LATENCY_MODEL = LatencyModel()
@@ -117,6 +123,29 @@ def app_ms(model, app_m):
 def cell_capacity_bps(model):
     """Per-gNB N3 capacity in bit/s per direction; None when the shared bottleneck is off."""
     return round(model.cell_capacity_mbps * 1_000_000) if model.cell_capacity_mbps > 0 else None
+
+
+def slot_capacity_mbps(slot, model):
+    """Capacity (Mbit/s per direction) of a compiled upfSlots row: its own value or the model default; 0 = off."""
+    value = slot.get('capacityMbps') if isinstance(slot, dict) else None
+    if value is None:
+        return model.upf_capacity_mbps
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 1 <= value <= 10000:
+        raise ValueError('upfSlots capacityMbps must be between 1 and 10000')
+    return float(value)
+
+
+def upf_capacity_bps(model, compiled, upf_id):
+    """Per-direction capacity of one UPF in bit/s (shared UPF: latencyModel; slot: its row, else the model default);
+    None = no limit, also for an unknown id."""
+    shared = (((compiled or {}).get('bootstrap') or {}).get('upf') or {}).get('name')
+    if upf_id is not None and upf_id == shared:
+        mbps = model.upf_capacity_mbps
+    else:
+        rows = ((compiled or {}).get('city') or {}).get('upfSlots') or ()
+        slot = next((s for s in rows if s.get('id') == upf_id), None)
+        mbps = slot_capacity_mbps(slot, model) if slot is not None else 0
+    return round(mbps * 1_000_000) if mbps and mbps > 0 else None
 
 
 def one_way_ms(model, access_m, backhaul_m, tier, app_m=0.0):
@@ -158,6 +187,7 @@ def model_from_config(raw):
                          cell_capacity_mbps=0 if raw.get('cellCapacityMbps', base.cell_capacity_mbps) is None
                          else raw.get('cellCapacityMbps', base.cell_capacity_mbps),
                          cell_queue_ms=raw.get('cellQueueMs', base.cell_queue_ms),
+                         upf_capacity_mbps=0 if raw.get('upfCapacityMbps') is None else raw['upfCapacityMbps'],
                          jitter_ratio=raw.get('jitterRatio', base.jitter_ratio),
                          access_loss_per_km=raw.get('accessLossPerKm', base.access_loss_per_km))
     return model, enabled
