@@ -105,11 +105,14 @@ def observation_view(value, context, after, limit, scenario, archived=None, qual
     from backend.onprem.domain.scenarios.decision_results import discussion
     from backend.onprem.domain.scenarios.round_verdict import round_verdict
     decisions, changes = [], []
-    for d in value.get('aiDecisions', []):
+    from backend.onprem.storage.scenario.direct_rounds import DETAIL_DECISIONS, decision_detail
+    all_decisions = value.get('aiDecisions', [])
+    for position, d in enumerate(all_decisions):
         refs = {k:d.get(k, [])[:6] for k in ('beforeSampleIds','afterSampleIds')}
         decisions.append(dict(id=d['id'], cycle=d['cycle'], action=d['action'], reason=d.get('error') or d['reason'],
                               outcome=d.get('outcome', d['phase']), at=d['at'], improvementPercent=None,
                               beforeRef=None, afterRef=None, actionRef=d['id'], **refs,
+                              evidence=decision_detail(d, light=True) if position >= len(all_decisions) - DETAIL_DECISIONS else None,
                               **{k: d[k] for k in ('skipReason', 'insufficientSamples', 'accessOptions', 'gnbLoad', 'decisionPolicy') if k in d}))
         if d.get('choice') and d['action'] != 'hold':
             demand = d['choice'].get('demandId')
@@ -142,6 +145,8 @@ def decision_evidence(snapshot, answer):
     result = decision.get('readback') or {}
     answer['toolEvidence'] = [{k: decision.get(k) for k in (
         'id', 'action', 'phase', 'reason', 'applied', 'improved', 'readback', 'error', 'comparisons')}]
+    from backend.onprem.storage.scenario.direct_rounds import decision_detail
+    answer['toolEvidence'][0]['evidence'] = decision_detail(decision)
     answer['toolEvidence'][0].update({k: decision[k] for k in (
         'at', 'endedAt', 'phaseTimings', 'timingSettings', 'failedPhase', 'cancelledPhase',
         'operationStep', 'timeoutSource') if k in decision})

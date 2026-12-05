@@ -13,6 +13,197 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+# Size limits of the evidence a decision carries in the API (docs/decision-projection-design-2026-12-05.md).
+LIST_LIMIT = 40            # candidates, excluded candidates, core upfs, core sites
+USAGE_LIMIT = 50           # per-demand upfUsage / steer applications entries
+TEXT_LIMIT = 300           # one reason / error string
+NEGOTIATION_BYTES = 64 * 1024   # the same ceiling RoundView.compact uses for the negotiation snapshot
+DETAIL_DECISIONS = 5       # only the newest decisions of a round carry the full detail in the round view
+
+
+def _cut(value):
+    return value[:TEXT_LIMIT] if isinstance(value, str) else value
+
+
+def _capped(rows, limit=LIST_LIMIT):
+    """(first `limit` rows, {total, truncated}); None rows (the event never had the field) stay None."""
+    if not isinstance(rows, list):
+        return None, None
+    return rows[:limit], dict(total=len(rows), truncated=len(rows) > limit)
+
+
+def _capped_map(rows, limit=LIST_LIMIT):
+    """Like _capped for a dict: the first `limit` keys."""
+    if not isinstance(rows, dict):
+        return None, None
+    return dict(list(rows.items())[:limit]), dict(total=len(rows), truncated=len(rows) > limit)
+
+
+def _proposal_ids(rows):
+    """Candidate ids of one agent's proposals (negotiation.clean_proposals keeps dict(candidateId=..., ...) rows)."""
+    return [p.get('candidateId') if isinstance(p, dict) else p for p in rows][:10]
+
+
+AGENT_LIMIT = 10           # agents kept per negotiation map in the summary
+APPLICATIONS_LIGHT = 10    # steer.applications entries in the light view
+SHORT_TEXT = 60
+LIGHT_BYTES = 16 * 1024    # one decision's evidence in the polled round view
+LIGHT_DROP_ORDER = ('coreObservations', 'upfUsage', 'excludedCandidates')
+# Light candidates keep these top-level keys (params and cost text are left out) ...
+LIGHT_CANDIDATE_KEYS = ('id', 'kind', 'ueId')
+# ... and these scalars of `expected` (action_candidates.py:240-244 deploy_upf, :286-290 steer_session, :315-318 drain_upf) ...
+LIGHT_EXPECTED_KEYS = ('slot', 'site', 'tier', 'upfNow', 'upf', 'toSlot', 'modelRttMsNow', 'modelRttMs', 'modelRttMsWithApp',
+                       'applicationsMoveTo', 'applicationSiteNow', 'targetSessions', 'leavesDrainingSlot',
+                       'requestsCpuMillicores', 'siteBudgetUtilization', 'sessions', 'decisionsSinceDeploy', 'idleSessions',
+                       'releasedCpuMillicores')
+# ... and the length of these lists, under the given name.
+LIGHT_EXPECTED_COUNTS = dict(beneficiaries='beneficiaryCount', moveBack='moveBackCount', idleUes='idleUeCount')
+
+
+def _short(value, limit=SHORT_TEXT):
+    return value[:limit] if isinstance(value, str) else value
+
+
+def light_candidate(row):
+    """Identification and summary of one candidate (whitelist above); every value a short scalar."""
+    if not isinstance(row, dict):
+        return None
+    result = {k: _short(row[k]) for k in LIGHT_CANDIDATE_KEYS if k in row and not isinstance(row[k], (dict, list))}
+    expected = row.get('expected')
+    if isinstance(expected, dict):
+        summary = {k: _short(expected[k]) for k in LIGHT_EXPECTED_KEYS
+                   if k in expected and not isinstance(expected[k], (dict, list))}
+        summary.update({name: len(expected[k]) for k, name in LIGHT_EXPECTED_COUNTS.items() if isinstance(expected.get(k), list)})
+        result['expected'] = summary
+    elif isinstance(expected, str):
+        result['expected'] = _short(expected)
+    return result
+
+
+def _agent_lists(mapping, convert, limit):
+    if not isinstance(mapping, dict):
+        return None
+    return {str(a)[:SHORT_TEXT]: [convert(x) for x in rows[:limit]]
+            for a, rows in list(mapping.items())[:AGENT_LIMIT] if isinstance(rows, list)}
+
+
+def _negotiation_summary(record):
+    """Summary built without serialising the record: no messages, every collection capped."""
+    arbitration = record.get('arbitration')
+    if isinstance(arbitration, dict):
+        arbitration = dict(candidateId=_short(arbitration.get('candidateId')), reason=_cut(arbitration.get('reason')))
+    totals = record.get('totals')
+    if isinstance(totals, dict):
+        totals = {str(k)[:SHORT_TEXT]: v for k, v in list(totals.items())[:20] if not isinstance(v, (dict, list))}
+    return dict(protocol=_short(record.get('protocol')),
+                candidatesByAgent=_agent_lists(record.get('candidatesByAgent'), _short, LIST_LIMIT),
+                arbitration=arbitration, totals=totals, messageCount=len(record.get('messages') or []),
+                proposals=_agent_lists(record.get('proposals'),
+                                       lambda p: _short(p.get('candidateId') if isinstance(p, dict) else p), 10))
+
+
+def _negotiation(record, light=False):
+    """The negotiation record as stored, or a summary. Full view: summary only over the 64 KB ceiling (truncated = bytes
+    over it). Light view (polled): always the summary, without serialising the record; truncated = the messages are left out."""
+    if not isinstance(record, dict):
+        return None, None
+    if light:
+        summary = _negotiation_summary(record)
+        omitted = summary['messageCount'] > 0
+        return dict(summary, truncated=omitted), dict(truncated=omitted, messages=summary['messageCount'])
+    size = len(json.dumps(record, ensure_ascii=False, default=str).encode())
+    if size <= NEGOTIATION_BYTES:
+        return record, dict(bytes=size, truncated=False)
+    summary = _negotiation_summary(record)
+    return dict(summary, truncated=True), dict(bytes=size, truncated=True)
+
+
+def _size(value):
+    return len(json.dumps(value, ensure_ascii=False, default=str).encode())
+
+
+def _fit(detail):
+    """Make `detail` (light view) serialise to at most LIGHT_BYTES whatever the input; what is dropped is recorded."""
+    limits = detail['projectionLimits']
+    dropped = []
+
+    def fits():
+        return _size(detail) <= LIGHT_BYTES
+
+    for key in LIGHT_DROP_ORDER:
+        if fits():
+            break
+        if detail[key] is not None:
+            detail[key] = None
+            dropped.append(key)
+    while not fits() and detail['candidates']:
+        detail['candidates'] = detail['candidates'][:len(detail['candidates']) // 2]
+        limits['candidates'] = dict(limits.get('candidates') or {}, kept=len(detail['candidates']), truncated=True)
+    for key in ('negotiation', 'rejectedCandidate', 'steer', 'validationError', 'negotiationOutcome'):
+        if fits():
+            break
+        if key == 'steer' and detail['steer'] and detail['steer'].get('applications'):
+            detail['steer'] = dict(detail['steer'], applications=None)
+            dropped.append('steer.applications')
+            continue
+        if detail[key] is not None:
+            detail[key] = None
+            dropped.append(key)
+    if dropped:
+        limits['dropped'] = dropped
+    return detail
+
+
+def decision_detail(d, light=False):
+    """Evidence fields of one stored decision for the API. Every key is always present; null = the event never had that
+    data (an older round, another policy, or a phase not reached). `projectionLimits` says what was cut.
+
+    light=True is the polled round view: negotiation without messages, candidates and rejectedCandidate reduced to the
+    LIGHT_* whitelists, steer.applications and the agent maps capped, and the result guaranteed to serialise to at most
+    LIGHT_BYTES (dropping coreObservations, upfUsage, excludedCandidates, then halving candidates, then negotiation,
+    rejectedCandidate, steer.applications, steer; listed in projectionLimits.dropped)."""
+    limits = {}
+    candidates, limits['candidates'] = _capped(d.get('candidates'))
+    if light and candidates is not None:
+        candidates = [light_candidate(row) for row in candidates]
+    excluded, limits['excludedCandidates'] = _capped(d.get('excludedCandidates'))
+    if excluded is not None:
+        excluded = [dict(row, reason=_cut(row.get('reason'))) if isinstance(row, dict) else row for row in excluded]
+    negotiation, limits['negotiation'] = _negotiation(d.get('negotiation'), light)
+    core = d.get('coreObservations')
+    if isinstance(core, dict):
+        core = dict(core)
+        if isinstance(core.get('upfs'), list):
+            core['upfs'], limits['coreUpfs'] = _capped(core['upfs'])
+        if isinstance(core.get('sites'), dict):
+            core['sites'], limits['coreSites'] = _capped_map(core['sites'])
+        if 'error' in core:
+            core['error'] = _cut(core['error'])
+    usage = d.get('upfUsage')
+    if isinstance(usage, dict):
+        limits['upfUsage'] = dict(total=len(usage), truncated=len(usage) > USAGE_LIMIT)
+        usage = dict(list(usage.items())[:USAGE_LIMIT])
+    else:
+        usage = None
+    result = d.get('readback') if isinstance(d.get('readback'), dict) else {}
+    steer = None
+    if d.get('action') == 'steer_session' and isinstance(result.get('upf'), dict):
+        applications = result.get('applications')
+        keep = APPLICATIONS_LIGHT if light else USAGE_LIMIT
+        if isinstance(applications, dict):
+            limits['steerApplications'] = dict(total=len(applications), truncated=len(applications) > keep)
+            applications = dict(list(applications.items())[:keep])
+        steer = dict(upf=result['upf'], applicationSiteChange=result.get('applicationSiteChange'), applications=applications)
+    rejected = d.get('rejectedCandidate')
+    rejected = (light_candidate(rejected) if light else rejected) if isinstance(rejected, dict) else None
+    detail = dict(candidates=candidates, excludedCandidates=excluded, negotiation=negotiation,
+                  negotiationOutcome=_short(d.get('negotiationOutcome')) if light else d.get('negotiationOutcome'),
+                  coreObservations=core, upfUsage=usage, steer=steer, rejectedCandidate=rejected,
+                  validationError=_cut(d.get('validationError')))
+    detail['projectionLimits'] = {k: v for k, v in limits.items() if v is not None}
+    return _fit(detail) if light else detail
+
+
 class DirectRounds:
     def __init__(self, schedule):
         self.schedule = schedule
@@ -132,6 +323,7 @@ class DirectRounds:
         return dict(operation_id=key, kind=d['action'], status=d['phase'], scenarioRunId=run,
                     applied=d['applied'], improved=d['improved'], error=d.get('error'),
                     plan=dict(actions=[d['choice']] if d.get('choice') else []), readback=d.get('readback'),
+                    evidence=decision_detail(d),
                     orchestration=discussion(dict(roundId=run, aiDecisions=[d])))
 
     def begin(self, body, queue, rows):
