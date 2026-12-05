@@ -7,6 +7,10 @@ are listed with the reason so the round record shows why an option was missing. 
 candidate against the round state at dispatch, just before anything is executed.
 """
 
+from math import ceil
+
+from backend.onprem.domain.city.priority import PRIORITY_RANK, rank
+
 HOLD_ID = "H"
 # Never offered to a decider: they stop service the scenario asked for, or have no observation that says when they help.
 NEVER_OFFERED = {
@@ -25,6 +29,36 @@ UPF_KINDS = ("deploy_upf", "steer_session", "drain_upf")
 DRAINABLE_SLOT_STATES = ("accepting", "draining")
 POLICED_PERCENT = 2.0  # update_qos is offered when the UPF shows the session QER dropping at least this share
 QOS_LEVELS = (1, 2)  # AMBR levels as multiples of the session's floor (its offered traffic with headroom)
+AMBR_HEADROOM = 1.25  # burst headroom of a session's floor over its offered traffic (decision_actions.minimum_ambr)
+# update_qos in restrict mode: lower the AMBR of a lower-priority session so a higher-priority UE that misses its target gets room.
+RESTRICT_FRACTIONS = (0.75, 0.5)  # restricted AMBR = this share of the session's offered traffic
+MIN_RESTRICT_KBPS = 1000  # a session is never restricted below this
+DEFAULT_SESSION_AMBR_KBPS = 100000  # the session AMBR when no applied update_qos says otherwise (subscribers.py: 100 Mbps)
+QOS_RESTRICT_COOLDOWN = 2  # a session set by one of the last N applied update_qos decisions is not restricted again
+
+
+def priority_name(value):
+    """The priority string of a demand: a missing or invalid value counts as normal."""
+    return next(k for k, v in PRIORITY_RANK.items() if v == rank(value))
+
+
+def session_of(demand):
+    return (demand.get("ueId"), demand.get("pduSessionId"))
+
+
+def session_rank(demands, session):
+    """Priority rank of a PDU session: the highest rank of the running demands that share it."""
+    return max((rank(d.get("priority")) for d in demands.values() if running(d) and session_of(d) == session),
+               default=rank(None))
+
+
+def unmet(demand):
+    """A running demand whose round verdict says not_met (the authority; a missing verdict is not a miss)."""
+    return running(demand) and (demand.get("roundVerdict") or {}).get("state") == "not_met"
+
+
+def gnb_of(demand):
+    return demand.get("actualGnbId") or demand.get("expectedGnbId")
 
 
 def rtt_target(demand):
@@ -84,6 +118,91 @@ def decisions_since(history, kind, slot):
         if d.get("applied") and choice.get("kind") == kind and choice.get("slot") == slot:
             return len(history) - 1 - index
     return None
+
+
+def may_have_run(decision):
+    """A decision that changed something or may have: a real choice whose applied is not False (None = a timeout or a failure
+    after the write began, unknown). Holds and decisions that did not run are not."""
+    return (decision.get("choice") or {}).get("kind") not in (None, "hold") and decision.get("applied") is not False
+
+
+def session_choices(history, demands, session, count=None):
+    """update_qos choices of one session that may have run, newest first; with `count`, only those among the last `count`
+    decisions that may have run (of any kind)."""
+    ran = [d for d in history if may_have_run(d)]
+    return [d["choice"] for d in reversed(ran[-count:] if count is not None else ran)
+            if d["choice"].get("kind") == "update_qos" and d["choice"].get("demandId") in demands
+            and session_of(demands[d["choice"]["demandId"]]) == session]
+
+
+def current_ambr_kbps(history, demands, session):
+    """The session's AMBR from the history: the latest applied update_qos of the session, else the 100 Mbps default."""
+    latest = session_choices(history, demands, session)
+    return latest[0].get("uplinkKbps", DEFAULT_SESSION_AMBR_KBPS) if latest else DEFAULT_SESSION_AMBR_KBPS
+
+
+def restrict_hold(history, demands, session):
+    """The reason a relaxing update_qos of this session is held back, None when it is not: the session's latest applied
+    update_qos restricted it and a protected demand still outranks it and misses its target."""
+    latest = session_choices(history, demands, session)
+    if not latest or not latest[0].get("restrict"):
+        return None
+    mine = session_rank(demands, session)
+    for demand_id in latest[0].get("protects") or []:
+        h = demands.get(demand_id)
+        if h is not None and unmet(h) and rank(h.get("priority")) > mine:
+            return f"restricted to protect {h.get('ueId')}, which still misses its target"
+    return None
+
+
+def restrict_candidates(demands, history, gnb_load, session, demand_id, floor):
+    """(candidates as dict(params, expected), exclusion reasons) of the restrict mode of update_qos for one session."""
+    d = demands[demand_id]
+    mine = session_rank(demands, session)
+    higher = sorted(k for k, h in demands.items() if unmet(h) and rank(h.get("priority")) > mine and h.get("ueId") != d.get("ueId"))
+    if not higher:
+        return [], []
+    scope = d.get("ueId")
+    gnb = gnb_of(d)
+    load = gnb_load.get(gnb) or {}
+    capacity = (load.get("capacityMbps") or 0) * 1e6
+    if not gnb or load.get("utilization") is None or not capacity:
+        return [], [f"cell load of {gnb} is unknown"]
+    shared = [k for k in higher if gnb_of(demands[k]) == gnb]
+    if not shared or load["utilization"] <= OVERLOAD:
+        return [], [f"{scope} and the unmet higher-priority {demands[higher[0]].get('ueId')} do not share an overloaded cell"]
+    if session_choices(history, demands, session, QOS_RESTRICT_COOLDOWN):
+        return [], [f"restricted by one of the last {QOS_RESTRICT_COOLDOWN} decisions"]
+    current = current_ambr_kbps(history, demands, session)
+    offered_kbps = ceil(floor / AMBR_HEADROOM)
+    # What the session offers into the cell per direction (the rule of access_options.gnb_loads).
+    members = [m for m in demands.values() if running(m) and session_of(m) == session and gnb_of(m) == gnb]
+    offered = {"Uplink": 0, "Downlink": 0}
+    for m in members:
+        direction = m.get("direction")
+        for name in (("Uplink",) if direction in ("ul", "uplink") else ("Downlink",) if direction in ("dl", "downlink")
+                     else ("Uplink", "Downlink")):
+            offered[name] += m.get("offeredBps") or 0
+    protects = [dict(ueId=demands[k].get("ueId"), demandId=k, priority=priority_name(demands[k].get("priority")),
+                     failedMetrics=list((demands[k].get("roundVerdict") or {}).get("failedMetrics") or []))
+                for k in shared]
+    result = []
+    for level in sorted({max(MIN_RESTRICT_KBPS, ceil(offered_kbps * f)) for f in RESTRICT_FRACTIONS}):
+        if level >= floor or level >= current:
+            continue
+        after = max(load.get("offered" + name + "Bps", 0) - max(0, bps - level * 1000) for name, bps in offered.items())
+        if round(after / capacity, 3) >= load["utilization"]:
+            continue
+        result.append(dict(
+            params=dict(demandId=demand_id, uplinkKbps=level, downlinkKbps=level, restrict=True, protects=list(shared)),
+            expected=dict(sessionAmbrKbps=level, previousAmbrKbps=current, offeredFloorKbps=floor, restrict=True,
+                          restricts=dict(ueId=scope, priority=priority_name(max(
+                              (m.get("priority") for m in demands.values() if running(m) and session_of(m) == session),
+                              key=rank))),
+                          protects=protects, gnbId=gnb, utilizationNow=load["utilization"],
+                          utilizationIfRestricted=round(after / capacity, 3),
+                          restrictedUeAlsoUnmet=any(unmet(m) for m in demands.values() if session_of(m) == session))))
+    return result, []
 
 
 def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_facilities=(), ambr_ceiling_kbps=500000,
@@ -171,15 +290,28 @@ def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_fac
             usage = d.get("upfUsage")
             if not floor or floor > ambr_ceiling_kbps:
                 continue
-            if usage is not None and (usage.get("policedPercent") or 0) < POLICED_PERCENT:
+            held = restrict_hold(history, demands, session)
+            if held:
+                excluded.append(dict(kind="update_qos", scope=demand_id, reason=held))
+            elif usage is not None and (usage.get("policedPercent") or 0) < POLICED_PERCENT:
                 excluded.append(dict(kind="update_qos", scope=demand_id,
                                      reason=f"the UPF shows no QER policing ({usage.get('policedPercent', 0):g}% dropped)"))
-                continue
-            for level in sorted({min(floor * n, ambr_ceiling_kbps) for n in QOS_LEVELS}):
-                add("update_qos", dict(demandId=demand_id, uplinkKbps=level, downlinkKbps=level), d.get("ueId"),
-                    dict(sessionAmbrKbps=level, offeredFloorKbps=floor,
-                         policedPercentNow=None if usage is None else usage.get("policedPercent")),
-                    "PFCP session modification on the UPF; no traffic pause")
+            else:
+                for level in sorted({min(floor * n, ambr_ceiling_kbps) for n in QOS_LEVELS}):
+                    add("update_qos", dict(demandId=demand_id, uplinkKbps=level, downlinkKbps=level), d.get("ueId"),
+                        dict(sessionAmbrKbps=level, offeredFloorKbps=floor,
+                             policedPercentNow=None if usage is None else usage.get("policedPercent")),
+                        "PFCP session modification on the UPF; no traffic pause")
+            options, reasons = restrict_candidates(demands, history, gnb_load, session, demand_id, floor)
+            for option in options:
+                add("update_qos", option["params"], d.get("ueId"), option["expected"],
+                    "PFCP session modification on the UPF; no traffic pause, but the restricted UE's throughput is capped "
+                    "below its offered rate")
+            excluded += [dict(kind="update_qos", scope=d.get("ueId"), reason=r) for r in reasons]
+        if len({rank(d.get("priority")) for d in demands.values()}) > 1 and not any(
+                unmet(h) and rank(h.get("priority")) > session_rank(demands, session_of(d)) and h.get("ueId") != d.get("ueId")
+                for h in demands.values() for d in demands.values() if running(d)):
+            excluded.append(dict(kind="update_qos", scope="all", reason="no higher-priority UE misses its target"))
 
     slots = upf.get("slots") or {}
     shared = upf.get("shared")
@@ -353,13 +485,47 @@ def choice_of(candidate):
     return dict(kind=candidate["kind"], **candidate["params"])
 
 
+def validate_restrict(params, row, rows, floor, priority_of, cell_utilization):
+    """The reason a restrict-mode update_qos may not run now, None when it may.
+
+    priority_of = {demandId: priority} and cell_utilization = {gnbId: utilization} at dispatch; without them it is refused (fail
+    closed). That a protected demand still misses its target cannot be re-checked here: the rows carry no verdict (reattach and
+    the other candidates do not re-check the miss either)."""
+    if priority_of is None:
+        return "priority information is unavailable"
+    if cell_utilization is None:
+        return "cell load information is unavailable"
+    protects = params.get("protects")
+    if not isinstance(protects, list) or not protects:
+        return "a restriction names no protected demand"
+    session = [r for r in rows if r["ueId"] == row["ueId"] and r.get("pduSessionId") == row.get("pduSessionId")
+               and r.get("trafficStarted") is not False and r.get("state") != "failed"]
+    mine = max((rank(priority_of.get(r["demandId"])) for r in session), default=rank(None))
+    for demand_id in protects:
+        h = next((r for r in rows if r["demandId"] == demand_id), None)
+        if h is None or h.get("state") == "failed" or h.get("trafficStarted") is False:
+            return f"the higher-priority demand {demand_id} is no longer in the round"
+        if h["ueId"] == row["ueId"] or rank(priority_of.get(demand_id)) <= mine:
+            return f"the higher-priority demand {demand_id} no longer outranks the restricted session"
+        gnb = row.get("actualGnbId")
+        if not gnb or h.get("actualGnbId") != gnb:
+            return f"the higher-priority demand {demand_id} no longer shares the restricted session's cell"
+        if (cell_utilization.get(gnb) or 0) <= OVERLOAD:
+            return "the cell is no longer overloaded"
+    levels = [params.get("uplinkKbps"), params.get("downlinkKbps")]
+    if any(type(v) is not int for v in levels) or levels[0] != levels[1] or not MIN_RESTRICT_KBPS <= levels[0] < floor:
+        return f"a restricted AMBR must be one value from {MIN_RESTRICT_KBPS} up to below {floor} kbps"
+    return None
+
+
 def validate(candidate, rows, history, catalog, minimum_ambr, upf_slots=None, default_upf=None, app_sites=None,
-             home_site=None):
+             home_site=None, priority_of=None, cell_utilization=None):
     """None when the candidate may still be executed on the dispatch-time rows, else the reason it may not.
 
     upf_slots = the slot registry's view {slotId: dict(state, accepting)} at dispatch; default_upf = the shared UPF id;
     app_sites = {site: admissionBudget.maxApplicationInstances} of every site and home_site = the default application site, which
-    steer_session (the applications follow the UPF) and drain_upf (they go back) need."""
+    steer_session (the applications follow the UPF) and drain_upf (they go back) need. priority_of = {demandId: priority} and
+    cell_utilization = {gnbId: utilization} at dispatch are needed by the restrict mode of update_qos only."""
     kind, params = candidate["kind"], candidate["params"]
     if kind == "hold":
         return None
@@ -426,6 +592,8 @@ def validate(candidate, rows, history, catalog, minimum_ambr, upf_slots=None, de
         return f"the application already runs at {params['site']}"
     if kind == "update_qos":
         floor = minimum_ambr(row, rows)
+        if params.get("restrict"):
+            return validate_restrict(params, row, rows, floor, priority_of, cell_utilization)
         if params["uplinkKbps"] < floor or params["downlinkKbps"] < floor:
             return f"the session's offered traffic now needs at least {floor} kbps"
     return None

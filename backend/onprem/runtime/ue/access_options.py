@@ -234,7 +234,8 @@ def access_note(compiled, kinds=None):
             f"{model.cell_queue_ms:g} ms extra) and packets are dropped, which the modelRttMs numbers do not include. "
             "accessOptions.options[].utilization and utilizationIfMoved give a gNB's load now and with this UE's demands "
             "added. reattach_ue to a gNB with low utilizationIfMoved spreads the load"
-            + ("; update_qos lowers the rate of an eMBB demand so the shared cell is no longer saturated" if kinds is not None and 'update_qos' in kinds else "")
+            + ("; update_qos with restrict lowers the AMBR of a lower-priority session so a higher-priority UE that misses its target "
+            "has room on the shared cell, and without restrict raises a session AMBR that the QER is policing" if kinds is not None and 'update_qos' in kinds else "")
             + ". Do not move a UE to a gNB whose utilizationIfMoved is not clearly lower than its current one.")
     upf = ''
     if kinds is not None and {'deploy_upf', 'steer_session', 'drain_upf'} & set(kinds):

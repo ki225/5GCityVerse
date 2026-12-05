@@ -80,6 +80,15 @@ CANDIDATE_NOTE = (
 )
 
 
+PRIORITY_NOTE = (
+    " demands[].priority (high / normal / low, normal when absent) says whose miss matters more; a session ranks as its "
+    "highest-priority demand. update_qos has two modes: without params.restrict it raises the session AMBR so the QER stops "
+    "dropping offered traffic; with params.restrict it LOWERS the AMBR of a lower-priority session, and is listed only when "
+    "a higher-priority UE (expected.protects) misses its target while sharing an overloaded gNB with it. A restrict "
+    "candidate costs the restricted UE throughput: choose it only for a protected UE that really misses."
+)
+
+
 QOS_NOTE = (
     f"demands[].windowQos is the QoS of each demand over its last {WINDOW_SAMPLES} samples, the same window the round "
     "verdict uses, not a single sample. metrics[].value: rate and rtt_p95 are medians over the window, loss is total "
@@ -93,6 +102,35 @@ QOS_NOTE = (
     "failedMetrics. It is the authority on whether a demand meets its targets (windowQos[].met is the plain threshold of "
     "the window alone). Never say all targets are met while any roundVerdict.state is not_met."
 )
+
+
+def selected_demands(choice, demands):
+    """The demands whose before / after the decision is compared: the ones the choice acts on.
+
+    A restrict update_qos acts on a lower-priority session but its effect is meant for the demands it protects, so those are
+    compared too; otherwise comparisons and improved would never see the effect."""
+    kind = choice["kind"]
+    selected = ([choice["demandId"]] if "demandId" in choice
+                else [k for k, d in demands.items() if d["trafficStarted"]])
+    if kind == "deploy_upf":
+        # Starting a UPF changes no UE's data path: nothing to compare before and after.
+        selected = []
+    elif kind == "drain_upf":
+        # Only the demands that really move (traffic on the slot) have a before and after.
+        selected = [k for k, d in demands.items() if d.get("upfId") == choice["slot"] and d["trafficStarted"]]
+    if kind in ("update_qos", "reattach_ue", "reestablish_sessions", "steer_session"):
+        member = demands[choice["demandId"]]
+        selected = [
+            key
+            for key, other in demands.items()
+            if other["ueId"] == member["ueId"]
+            and (key == choice["demandId"] or other["trafficStarted"])
+            and (kind != "update_qos" or other["pduSessionId"] == member["pduSessionId"])
+        ]
+        if kind == "update_qos" and choice.get("restrict"):
+            selected += [k for k in choice.get("protects") or []
+                         if k in demands and k not in selected and demands[k]["trafficStarted"]]
+    return selected
 
 
 def verdict_view(verdict):
@@ -333,6 +371,10 @@ class DirectDecisionRunner:
                             )
                         },
                     )
+                # A start payload from before priorities has no key: normal (the rows carry no priority; validate needs it at dispatch).
+                priority_of = {d["demandId"]: d.get("priority") or "normal" for d in definition["demands"]}
+                for demand_id, value in priority_of.items():
+                    demands[demand_id]["priority"] = value
                 compiled = self.context.bootstrap_commission.compiled
                 registry = registry_for(self.context)
                 if registry is not None:
@@ -358,7 +400,7 @@ class DirectDecisionRunner:
                     coreNote=CORE_NOTE,
                     accessNote=access_note(compiled, catalog_kinds),
                     gnbLoad=gnb_loads(compiled, demands),
-                    candidateNote=CANDIDATE_NOTE,
+                    candidateNote=CANDIDATE_NOTE + PRIORITY_NOTE,
                     previousDecisions=[
                         {k: d.get(k) for k in ("choice", "applied", "improved", "error", "comparisons")}
                         for d in current.get("aiDecisions", [])[-5:]
@@ -425,7 +467,8 @@ class DirectDecisionRunner:
                             "Choose exactly one candidates[].id (candidateNote), or H to hold. "
                             "When a target is missed and a candidate can address it, choose that candidate. "
                             "Consider offered rate, receiver rate, loss, RTT (the windowQos values), past effects and "
-                            "disruption. For RTT misses compare demands[].accessOptions (accessNote): "
+                            "disruption. A restrict candidate lowers another UE's rate: choose it only when a UE in its protects misses its target. "
+                            "For RTT misses compare demands[].accessOptions (accessNote): "
                             "both reattach_ue (gNB) and place_application (application site) change latency; when gnbLoad shows a cell "
                             "near or above its capacity, RTT and loss there come from sharing it (see accessNote). Act on a sustained miss in windowQos, not on a single outlier. "
                             "Use coreObservations (coreNote) as the core's own view: demands[].upfUsage tells whether the UPF "
@@ -552,37 +595,25 @@ class DirectDecisionRunner:
                     await event("completed", **plan, action=kind, outcome="hold", provenance=provenance)
                     return
                 at_dispatch = await asyncio.to_thread(direct.store.current, run)
+                # Only a restrict update_qos needs the priorities and the cell load at dispatch.
+                extra = {}
+                if chosen["params"].get("restrict"):
+                    extra = dict(priority_of=priority_of, cell_utilization={
+                        g: load.get("utilization") for g, load in gnb_loads(
+                            compiled, {r["demandId"]: r for r in at_dispatch["startupReceipt"]["demands"]}).items()})
                 rejected = validate_candidate(chosen, at_dispatch["startupReceipt"]["demands"],
                                               at_dispatch.get("aiDecisions", []), self.catalog, minimum_ambr,
                                               registry.view() if registry is not None else {}, shared_upf,
                                               app_site_limits(compiled),
-                                              (compiled.get("bootstrap") or {}).get("centralSiteId"))
+                                              (compiled.get("bootstrap") or {}).get("centralSiteId"),
+                                              **extra)
                 if rejected:
                     LOG.warning("scenario_candidate_rejected round=%s candidate=%s %s", run, chosen["id"], rejected)
                     await event("completed", **dict(plan, choice=dict(kind="hold")), action="hold", outcome="hold",
                                 skipReason="validation_rejected", rejectedCandidate=dict(chosen, choice=choice),
                                 validationError=rejected, verdictNote=hold_note(verdict), provenance=provenance)
                     return
-                selected = (
-                    [choice["demandId"]]
-                    if "demandId" in choice
-                    else [k for k, d in demands.items() if d["trafficStarted"]]
-                )
-                if kind == "deploy_upf":
-                    # Starting a UPF changes no UE's data path: nothing to compare before and after.
-                    selected = []
-                elif kind == "drain_upf":
-                    # Only the demands that really move (traffic on the slot) have a before and after.
-                    selected = [k for k, d in demands.items() if d.get("upfId") == choice["slot"] and d["trafficStarted"]]
-                if kind in ("update_qos", "reattach_ue", "reestablish_sessions", "steer_session"):
-                    member = demands[choice["demandId"]]
-                    selected = [
-                        key
-                        for key, other in demands.items()
-                        if other["ueId"] == member["ueId"]
-                        and (key == choice["demandId"] or other["trafficStarted"])
-                        and (kind != "update_qos" or other["pduSessionId"] == member["pduSessionId"])
-                    ]
+                selected = selected_demands(choice, demands)
                 # Before = the window ending at the decision; the newest sample stays for job identity and timestamps.
                 baseline, before_ids = {}, []
                 for demand_id, rows_ in demand_samples(at_dispatch).items():

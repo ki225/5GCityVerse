@@ -9,6 +9,7 @@ returns {"error": ...} to the model instead of raising.
 import json
 from dataclasses import dataclass, field
 
+from backend.onprem.domain.city.priority import PRIORITY_RANK, rank
 from backend.onprem.domain.intents.contracts import closed
 
 MAX_RESULT_BYTES = 8 * 1024
@@ -37,7 +38,7 @@ class RoundView:
         """The part of the snapshot worth keeping in the round record (replay, blog figures); a summary when over 64 KB."""
         value = dict(
             roundId=self.round_id,
-            demands={k: dict(ueId=d.get("ueId"), windowQos=d.get("windowQos"), roundVerdict=d.get("roundVerdict"),
+            demands={k: dict(ueId=d.get("ueId"), **priority_of(d), windowQos=d.get("windowQos"), roundVerdict=d.get("roundVerdict"),
                              upfUsage=d.get("upfUsage"), actualGnbId=d.get("actualGnbId"), upfId=d.get("upfId"))
                      for k, d in self.demands.items()},
             gnbLoad=self.gnb_load, core=self.core, candidates=_candidate_view(self.candidates), excluded=self.excluded,
@@ -47,6 +48,15 @@ class RoundView:
             return value
         return dict(roundId=self.round_id, truncated=True, bytes=size, demandIds=sorted(self.demands),
                     candidateIds=[c["id"] for c in self.candidates], excludedCount=len(self.excluded))
+
+
+def priority_of(demand):
+    """{"priority": ...} of a demand (normal when invalid), empty when the snapshot has no priority for it (a round built before
+    priorities existed), so such a snapshot reads exactly as it did."""
+    if "priority" not in demand:
+        return {}
+    value = demand["priority"]
+    return dict(priority=value if value in PRIORITY_RANK else "normal")
 
 
 def _candidate_view(candidates):
@@ -74,6 +84,8 @@ def get_round_overview(view, args, ctx):
     for demand_id, d in sorted(view.demands.items()):
         row = ues.setdefault(d.get("ueId"), dict(demandCount=0, states=[], failedMetrics=[], gnbId=d.get("actualGnbId"),
                                                  upfId=d.get("upfId")))
+        if "priority" in d and rank(d["priority"]) >= rank(row.get("priority", "low")):
+            row.update(priority_of(d))
         verdict = d.get("roundVerdict") or {}
         row["demandCount"] += 1
         row["states"].append(verdict.get("state"))
@@ -88,7 +100,7 @@ def get_ue_qos(view, args, ctx):
         return _unknown_ue(view, args.get("ueId"))
     keys = ("key", "value", "target", "met", "noise", "sampleCount")
     return dict(ueId=args["ueId"], demands={
-        k: dict(windowQos=dict(stale=(d.get("windowQos") or {}).get("stale"),
+        k: dict(**priority_of(d), windowQos=dict(stale=(d.get("windowQos") or {}).get("stale"),
                                metrics=[{key: m.get(key) for key in keys} for m in (d.get("windowQos") or {}).get("metrics") or []]),
                 roundVerdict=d.get("roundVerdict"), qualityTargets=d.get("qualityTargets"))
         for k, d in sorted(demands.items())})

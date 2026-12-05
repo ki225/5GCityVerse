@@ -35,6 +35,24 @@ DISRUPTION = {"update_qos": 0, "start_service_flows": 0, "place_application": 1,
               "steer_session": 2, "reattach_ue": 2, "deploy_gnb": 3, "deploy_upf": 3, "drain_upf": 3}
 
 
+def disruption(candidate):
+    """Sort key of how disruptive a candidate is. A restrict update_qos caps another UE's rate (no pause): between no change
+    and a re-attach."""
+    if (candidate.get("params") or {}).get("restrict"):
+        return 1
+    return DISRUPTION.get(candidate["kind"], 9)
+
+
+def relief_of(candidate, severity):
+    """Severity of the issue a candidate addresses. A restrict candidate names the restricted UE, but what it fixes belongs to
+    the UEs it protects: the largest severity among them."""
+    if (candidate.get("params") or {}).get("restrict"):
+        expected = candidate.get("expected") if isinstance(candidate.get("expected"), dict) else {}
+        return max((severity.get(p.get("ueId"), 0) for p in expected.get("protects") or [] if isinstance(p, dict)), default=0)
+    ue = candidate.get("ueId")
+    return severity.get(ue, 0) if ue else max(severity.values(), default=0)
+
+
 class NegotiationFailed(Exception):
     """The negotiation cannot go on (the brief failed); the round holds."""
 
@@ -75,9 +93,9 @@ def arbitrate(brief, proposals, reviews, by_id):
             if (reviews.get(cid) or {}).get("verdict") != "accept" or cid not in by_id:
                 continue
             c = by_id[cid]
-            relief = severity.get(c.get("ueId"), 0) if c.get("ueId") else max(severity.values(), default=0)
+            relief = relief_of(c, severity)
             ranked.append(dict(candidateId=cid, agent=agent, kind=c["kind"], ueId=c.get("ueId"), severity=relief,
-                               disruption=DISRUPTION.get(c["kind"], 9), rank=rank))
+                               disruption=disruption(c), rank=rank))
     if not ranked:
         why = "沒有任何提案" if not count else "沒有被服務代理接受的提案"
         return HOLD_ID, f"仲裁:{why},維持現狀。", []

@@ -10,6 +10,7 @@ already deployed UPF slot (at least 10% lower model RTT), deploy_upf of a slot f
 when no slot is deployed and accepting to steer to), drain_upf of a deployed slot that holds no session and was deployed
 at least MIN_SLOT_DECISIONS decisions ago.
 """
+from backend.onprem.domain.city.priority import rank
 from backend.onprem.orchestration.managed_rounds.action_candidates import (HOLD_ID, MIN_RTT_GAIN, MIN_SLOT_DECISIONS,
                                                                            OVERLOAD, rtt_missed)
 
@@ -40,10 +41,14 @@ def rule_decision(demands, candidates, gnb_load):
         if d.get("trafficStarted") is False or qos.get("stale"):
             continue
         gaps[d.get("ueId")] = max(gaps.get(d.get("ueId"), 0.0), shortfall(qos.get("metrics")))
+    # Equal shortfalls: the UE of the higher priority is moved first (a tie-break only; the rule never restricts a session).
+    priority = {}
+    for d in demands.values():
+        priority[d.get("ueId")] = max(priority.get(d.get("ueId"), 0), rank(d.get("priority")))
     moves = [c for c in candidates if c["kind"] == "reattach_ue" and gaps.get(c.get("ueId"), 0) > 0
              and (c["expected"].get("utilizationNow") or 0) > OVERLOAD]
     if moves:
-        best = min(moves, key=lambda c: (-gaps[c["ueId"]], c["expected"]["utilizationIfMoved"],
+        best = min(moves, key=lambda c: (-gaps[c["ueId"]], -priority.get(c["ueId"], 0), c["expected"]["utilizationIfMoved"],
                                          c["expected"].get("modelRttMs") if c["expected"].get("modelRttMs") is not None
                                          else float("inf"), c["params"]["gnb"]))
         e = best["expected"]

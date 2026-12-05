@@ -15,6 +15,8 @@ import msgspec
 from backend.onprem.core.operation_step import logged_step, operation_step
 from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.domain.city.startup import deployed_gnb_cells
+from backend.onprem.orchestration.managed_rounds.action_candidates import AMBR_HEADROOM, MIN_RESTRICT_KBPS
+from backend.onprem.runtime.resources.ambr_overrides import overrides_for
 from backend.onprem.runtime.resources.kube_cache import KubectlError, KubectlTimeout
 from backend.onprem.runtime.resources.upf_slots import DRAIN_POLL_SECONDS, UpfSlotRejected, registry_for
 from backend.onprem.runtime.scenarios.demand_resources import DemandResources, labels
@@ -70,7 +72,6 @@ def action_catalog(context, config):
 UDP_PAYLOAD, UDP_HEADER = 1200, 28
 # One echo probe packet (payload 28 + IP/UDP 28 bytes) per intervalMs, in each direction.
 ECHO_PACKET_BYTES = 56
-AMBR_HEADROOM = 1.25
 AMBR_CEILING_KBPS = 500000
 
 
@@ -428,11 +429,19 @@ class DecisionActions:
                 binding = self.context.city_bootstrap.bindings[ue][1]
                 # Re-validated against the live rows: the model's schema only knew the floors at decision time.
                 floor = minimum_ambr(row, rows.values())
+                if action.get("restrict"):
+                    # Restrict mode lowers the session below its floor on purpose; which session may be restricted (priority,
+                    # shared overloaded cell) is checked when the candidate is built and again by validate(), not here.
+                    low, high = MIN_RESTRICT_KBPS, floor - 1
+                else:
+                    low, high = floor, AMBR_CEILING_KBPS
                 if floor > AMBR_CEILING_KBPS or any(
-                    type(action[k]) is not int or not floor <= action[k] <= AMBR_CEILING_KBPS
+                    type(action[k]) is not int or not low <= action[k] <= high
                     for k in ("uplinkKbps", "downlinkKbps")
                 ):
-                    raise ActionRejected(f"Session AMBR must be between {floor} and {AMBR_CEILING_KBPS} kbps")
+                    raise ActionRejected(f"Session AMBR must be between {low} and {high} kbps")
+                # Noted before it is sent: the session keeps this QER after the round, and the note is how it is put back.
+                overrides_for(self.context).note(ue, row["pduSessionId"], action["uplinkKbps"])
                 return dict(await session_rates(row, binding.supi, action), minimumAmbrKbps=floor)
             if kind == "start_service_flows":
                 await start(row)

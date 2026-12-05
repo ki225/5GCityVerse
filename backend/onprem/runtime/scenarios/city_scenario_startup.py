@@ -290,6 +290,20 @@ class CityScenarioExecution:
         except Exception as error:
             LOG.warning('Round %s event %s not journaled: %s', run, kind, error)
 
+    async def restore_ambr(self, run):
+        """Put the sessions an update_qos changed back to the default AMBR; a failure is journaled and the note kept. Never raises."""
+        try:
+            from backend.onprem.runtime.resources.ambr_overrides import overrides_for
+            failures = await overrides_for(self.context).restore(
+                lambda ue: self.context.city_bootstrap.bindings[ue][1].supi)
+        except Exception as error:
+            failures = [dict(ueId=None, pduSessionId=None, error=str(error) or type(error).__name__)]
+        for failure in failures:
+            LOG.warning('Round %s AMBR restore failed: %s', run, failure)
+            await self.journal(run, 'scenario.ambr_restore_failed',
+                               f"{failure['ueId']} 的 session AMBR 還原失敗,下次沿用 session 時重試:{failure['error']}",
+                               level='warn', source='scenario', params=failure)
+
     async def end(self, run, *, failed_startup=False):
         self.stopping.add(run)
         try:
@@ -317,6 +331,7 @@ class CityScenarioExecution:
             return current
         await self.close_monitors(run)
         await self.save(run, stage='cleaning', cleanupStatus='pending')
+        await self.restore_ambr(run)  # while the sessions still exist: the UE Pods are removed below
         rows = current['startupReceipt']['demands']
         cache = self.context.kube_cache
         latency = ScenarioLatency(self.context, self.store, run)

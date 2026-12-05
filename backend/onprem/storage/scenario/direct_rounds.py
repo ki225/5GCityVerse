@@ -55,9 +55,10 @@ LIGHT_CANDIDATE_KEYS = ('id', 'kind', 'ueId')
 LIGHT_EXPECTED_KEYS = ('slot', 'site', 'tier', 'upfNow', 'upf', 'toSlot', 'modelRttMsNow', 'modelRttMs', 'modelRttMsWithApp',
                        'applicationsMoveTo', 'applicationSiteNow', 'targetSessions', 'leavesDrainingSlot',
                        'requestsCpuMillicores', 'siteBudgetUtilization', 'sessions', 'decisionsSinceDeploy', 'idleSessions',
-                       'releasedCpuMillicores')
+                       'releasedCpuMillicores', 'restrict', 'sessionAmbrKbps', 'previousAmbrKbps', 'gnbId',
+                       'utilizationNow', 'utilizationIfRestricted', 'restrictedUeAlsoUnmet')
 # ... and the length of these lists, under the given name.
-LIGHT_EXPECTED_COUNTS = dict(beneficiaries='beneficiaryCount', moveBack='moveBackCount', idleUes='idleUeCount')
+LIGHT_EXPECTED_COUNTS = dict(beneficiaries='beneficiaryCount', moveBack='moveBackCount', idleUes='idleUeCount', protects='protectCount')
 
 
 def _short(value, limit=SHORT_TEXT):

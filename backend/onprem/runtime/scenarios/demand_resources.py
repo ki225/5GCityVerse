@@ -2,6 +2,7 @@
 import asyncio
 import ipaddress
 import json
+import logging
 
 from backend.onprem.core.struct_digest import digest
 from backend.onprem.domain.city.definitions import Position
@@ -13,6 +14,8 @@ from backend.onprem.runtime.resources.kube_cache import KubectlError
 from backend.onprem.runtime.resources.upf_slots import UpfSlots
 from backend.onprem.runtime.ue.direct_gnb import serving_topology
 from backend.onprem.runtime.traffic.scenario_job import ACTION_TIMEOUTS, context_text, echo_profile, retry_timeouts
+
+LOG = logging.getLogger(__name__)
 
 # Escalating limits for idempotent kubectl calls (create tolerates AlreadyExists, get / exec reads change nothing).
 WRITE_TIMEOUTS = (20, 30, 45)
@@ -166,6 +169,14 @@ class DemandResources:
                 or (reported['dnn'], reported['sst'], reported['sd'].upper()) !=
                    (service.dnn, service.sst, (service.sd or '').upper())):
             raise RuntimeError(f"PDU for {service.id}: {reported['sessionState']} {reported.get('reason') or reported['dnn']}")
+        try:  # a session reused from an earlier round (or a restarted backend) may still hold an AMBR an update_qos set
+            from backend.onprem.runtime.resources.ambr_overrides import overrides_for
+            failures = await overrides_for(self.context).restore(
+                lambda ue: identity.supi, ue=self.demand.ue_id)
+            for failure in failures:
+                LOG.warning('AMBR restore failed %s: %s', self.tag(), failure)
+        except Exception as error:
+            LOG.warning('AMBR restore skipped %s: %s', self.tag(), error)
         address = str(ipaddress.IPv4Address(reported['ueIp']))
         interfaces = json.loads(await retry_timeouts(
             lambda limit: self.client.run('exec', self.row['podName'], '-c', 'ue', '--', 'ip', '-j', 'address', 'show',
