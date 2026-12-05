@@ -117,12 +117,14 @@ def main(argv=None):
                 raise RuntimeError('UE credential Secret create failed; existing objects were not overwritten') from None
     ue_credentials=commission_ue_credentials(ue_credentials_source(a.ue_credentials_source,a.state_directory),a.namespace,call,create_ue_secret)
     source=Path(__file__).resolve().parents[2]/'operations/collectors/upf.py'
-    raw=source.read_text(encoding='utf-8');revision=hashlib.sha256(raw.encode()).hexdigest()
+    raw=source.read_text(encoding='utf-8');tc_raw=(source.parent/'tc_stats.py').read_text(encoding='utf-8')
+    revision=hashlib.sha256((raw+tc_raw).encode()).hexdigest()  # tc exporter source rides in both Pods
     apply({'apiVersion':'v1','kind':'ConfigMap','metadata':{'name':'cityverse-upf-collector-source','namespace':a.namespace,'labels':{'app.kubernetes.io/part-of':'cityverse'}},'data':{'onprem__operations__collectors__upf.py':raw}})
     ran_source=source.parents[2]/'api/network/evidence_endpoint.py'
     ran_raw=ran_source.read_text(encoding='utf-8')
-    ran_revision=hashlib.sha256(ran_raw.encode()).hexdigest()
+    ran_revision=hashlib.sha256((ran_raw+tc_raw).encode()).hexdigest()
     apply({'apiVersion':'v1','kind':'ConfigMap','metadata':{'name':'cityverse-ran-evidence-source','namespace':a.namespace,'labels':{'app.kubernetes.io/part-of':'cityverse'}},'data':{'onprem__api__network__evidence_endpoint.py':ran_raw}})
+    apply({'apiVersion':'v1','kind':'ConfigMap','metadata':{'name':'cityverse-tc-exporter-source','namespace':a.namespace,'labels':{'app.kubernetes.io/part-of':'cityverse'}},'data':{'tc_stats.py':tc_raw}})
     scraw=call(['get','storageclass','cityverse-local','--ignore-not-found','-o','json'])
     if scraw.strip():
         sc=json.loads(scraw)

@@ -18,6 +18,8 @@ import time
 
 import httpx
 
+from backend.onprem.runtime.observability.link_verdict import cell_verdict
+
 LOG = logging.getLogger("uvicorn.error.core_reads")
 
 PROMETHEUS_URL_ENV = "CITYVERSE_PROMETHEUS_URL"
@@ -27,6 +29,38 @@ RATE_WINDOW = "30s"  # six 5 s periodic usage reports
 QUERY_TIMEOUT_SECONDS = 3
 DISCOVERY_TIMEOUT_SECONDS = 5
 SITE_LABELS = ("cityverse.io/site", "cityverse.io/compute-site-id")
+TC_SERIES_LABELS = "role, id, interface, direction, classid, parent, peer"
+RATE_WINDOW_SECONDS = 30
+DROP_SAT = 0.9  # a strict row (LINK_SERIES) is congested only when sent / its own ceil reaches this
+READ_ERRORS = (httpx.HTTPError, OSError, TimeoutError, asyncio.TimeoutError, ValueError, RuntimeError)  # a read that failed
+UNEXPECTED_ERRORS = {}  # {where: count} of errors that are programming errors, not failed reads (logged as warnings)
+
+
+def unexpected_error(error, where):
+    """A read helper failed with something that is not a failed read (a TypeError, a KeyError: a bug). Under pytest it is raised so
+    the test fails; in service it is counted in UNEXPECTED_ERRORS and logged as a warning, and the reader falls back to the model."""
+    if "PYTEST_CURRENT_TEST" in os.environ:
+        raise error
+    UNEXPECTED_ERRORS[where] = UNEXPECTED_ERRORS.get(where, 0) + 1
+    LOG.warning("%s_unexpected_error count=%s %s", where, UNEXPECTED_ERRORS[where], repr(error)[:200])
+
+# Which tc classes stand for one direction of a link (docs/cell-measured-load-design-2026-12-06.md 4.3, 4.5).
+# Adding a row is all it takes to cover another link; the exporter and the scrape stay as they are.
+#   own=True : the class lives on the subject's own Pod (role, id=subject). own=False: on any Pod of `role`, and the
+#              class must serve the subject as its peer (the gNB downlink is shaped on the UPF, one class per gNB).
+#   parent   : classid of the parent HTB class. sent and ceil come from it; dropped, backlog and overlimits from the
+#              classes below it, because the kernel counts a tail drop (in the netem under a leaf) only in the leaf.
+#              None = the matching classes are leaves and every counter comes from them.
+#   strict   : the row stands for one capacity of a path with two limits (a gNB's downlink class has the cell ceil under the UPF's
+#              parent class): its drops count as congestion only when this row's own sent / ceil is near full (DROP_SAT).
+# A UPF n3 sum without a peer filter would count parent and children twice: never write such a row.
+LINK_SERIES = (
+    dict(subject="gnb", direction="uplink", role="gnb", interface="n3", own=True, parent="cafe:2"),
+    dict(subject="gnb", direction="downlink", role="upf", interface="n3", own=False, parent=None, strict=True),
+    # A UPF's capacity (docs/upf-capacity-design-2026-12-06.md 5): the parent class cafe:2 of n6 (uplink) and of n3 (downlink).
+    dict(subject="upf", direction="uplink", role="upf", interface="n6", own=True, parent="cafe:2", strict=True),
+    dict(subject="upf", direction="downlink", role="upf", interface="n3", own=True, parent="cafe:2", strict=True),
+)
 
 CORE_NOTE = (
     "coreObservations come from the 5G core and the host, not from the UE receivers. demands[].upfUsage is the UPF's own "
@@ -68,12 +102,20 @@ class PrometheusReads:
             f"(rate(free5gc_smf_pdu_session_volume_bytes_total[{RATE_WINDOW}])) * 8 / 1e6"))
         ages = await self.query(client, (
             "time() - max by (supi, pdu_session_id) (free5gc_smf_pdu_session_last_usage_report_timestamp_seconds)"))
-        sessions = {}
+        # After a steer the window holds the old and the new upf_node of one session: the node that carries the rate is the
+        # session's (the old one reads 0); equal rates keep the later series.
+        by_node = {}
         for labels, mbps in rates:
             key = (labels.get("supi", ""), labels.get("pdu_session_id", ""))
-            row = sessions.setdefault(key, dict(upfNode=labels.get("upf_node")))
+            row = by_node.setdefault((key, labels.get("upf_node")), dict(upfNode=labels.get("upf_node")))
             point = "offered" if labels.get("measurement") == "before_qos" else "delivered"
             row[point + ("Uplink" if labels.get("direction") == "uplink" else "Downlink") + "Mbps"] = mbps
+        sessions = {}
+        for (key, _), row in by_node.items():
+            total = sum(v for k, v in row.items() if k != "upfNode")
+            kept = sessions.get(key)
+            if kept is None or total >= sum(v for k, v in kept.items() if k != "upfNode"):
+                sessions[key] = row
         for labels, age in ages:
             key = (labels.get("supi", ""), labels.get("pdu_session_id", ""))
             if key in sessions:
@@ -107,6 +149,31 @@ class PrometheusReads:
         )
         values = await asyncio.gather(*(self.query(client, q) for q in queries.values()))
         return {name: _round(rows[0][1], 1) if rows else None for name, rows in zip(queries, values)}
+
+    async def tc_links(self, client):
+        """({(role, id, interface, direction, classid, parent, peer): dict(sentMbps, sentPkts, drops, backlogBytes,
+        backlogPkts, minBacklogBytes10s, overlimitsPerS, ceilMbps)}, {(role, id, interface): ageSeconds}) of the
+        cityverse_tc_* series (backend/onprem/operations/collectors/tc_stats.py)."""
+        by, w = TC_SERIES_LABELS, RATE_WINDOW
+        fields = dict(
+            sentMbps=f"sum by ({by}) (rate(cityverse_tc_sent_bytes_total[{w}])) * 8 / 1e6",
+            sentPkts=f"sum by ({by}) (increase(cityverse_tc_sent_packets_total[{w}]))",
+            drops=f"sum by ({by}) (increase(cityverse_tc_dropped_packets_total[{w}]))",
+            backlogBytes=f"sum by ({by}) (cityverse_tc_backlog_bytes)",
+            backlogPkts=f"sum by ({by}) (cityverse_tc_backlog_packets)",
+            minBacklogBytes10s=f"min_over_time((sum by ({by}) (cityverse_tc_backlog_bytes))[10s:5s])",
+            overlimitsPerS=f"sum by ({by}) (rate(cityverse_tc_overlimits_total[{w}]))",
+            ceilMbps=f"max by ({by}) (cityverse_tc_class_ceil_bps) / 1e6",
+        )
+        ages_query = "time() - max by (role, id, interface) (cityverse_tc_last_read_timestamp_seconds)"
+        results = await asyncio.gather(*(self.query(client, q) for q in fields.values()), self.query(client, ages_query))
+        rows = {}
+        for name, result in zip(fields, results[:-1]):
+            for labels, value in result:
+                key = tuple(labels.get(k, "") for k in ("role", "id", "interface", "direction", "classid", "parent", "peer"))
+                rows.setdefault(key, {})[name] = value
+        ages = {(l.get("role", ""), l.get("id", ""), l.get("interface", "")): v for l, v in results[-1]}
+        return rows, ages
 
     async def read_all(self):
         """(sessions, pods, host); each is an Exception when its queries failed."""
@@ -242,3 +309,86 @@ async def core_observations(context, demands, *, reads=None):
     if errors:
         result["partialErrors"] = errors
     return result, usage
+
+
+def _direction_row(series, rows, ages, subject_id, peers, delays):
+    """One direction of one link from the tc rows, or a row of Nones (verdict unknown) when no series matches."""
+    role, interface, parent = series["role"], series["interface"], series["parent"]
+    sent, below = [], []
+    drop_sat = DROP_SAT if series.get("strict") else None
+    for (r_role, r_id, r_if, _direction, classid, r_parent, r_peer), row in rows.items():
+        if r_role != role or r_if != interface or (series["own"] and r_id != subject_id):
+            continue
+        r_peer = r_peer or peers.get((r_role, r_id, r_if, classid), "")
+        if not series["own"] and r_peer != subject_id:
+            continue
+        entry = (classid, r_id, row)
+        if parent is None:
+            sent.append(entry)
+            below.append(entry)
+        elif classid == parent:
+            sent.append(entry)
+        elif r_parent == parent:
+            below.append(entry)
+    if not sent:
+        return dict(sentMbps=None, rateMbps=None, capacityMbps=None, utilization=None, drops=None, sentPkts=None,
+                    dropPct=None, backlogBytes=None, backlogPkts=None, minBacklogBytes10s=None, overlimitsPerS=None,
+                    netemDelayMs=None, ageS=None, windowS=RATE_WINDOW_SECONDS, classes=[], dropSat=drop_sat)
+
+    def total(entries, name):
+        values = [row.get(name) for _, _, row in entries if row.get(name) is not None]
+        return sum(values) if values else None
+    sent_mbps = total(sent, "sentMbps")
+    sent_pkts = total(sent, "sentPkts")
+    drops = total(below, "drops")
+    ceils = [row["ceilMbps"] for _, _, row in sent if row.get("ceilMbps")]
+    capacity = max(ceils) if ceils and max(ceils) < 1e4 else None  # a 10 Gbit class has no capacity limit to measure
+    delay_values = [delays[(role, r_id, interface, classid)] for classid, r_id, _ in below
+                    if (role, r_id, interface, classid) in delays]
+    seen = [ages.get((role, r_id, interface)) for _, r_id, _ in sent]   # a pod without an age (exporter gone) makes the row stale
+    # sentPkts counts the packets the class sent, drops the ones lost below it: loss share of everything offered.
+    offered = (sent_pkts or 0) + (drops or 0)
+    out = dict(
+        sentMbps=_round(sent_mbps, 3), rateMbps=_round(sent_mbps, 3), capacityMbps=capacity,
+        utilization=_round(sent_mbps / capacity, 3) if capacity and sent_mbps is not None else None,
+        drops=None if drops is None else round(drops), sentPkts=None if sent_pkts is None else round(sent_pkts),
+        dropPct=_round(100 * drops / offered, 3) if drops is not None and offered > 0 else 0.0,
+        backlogBytes=total(below, "backlogBytes"), backlogPkts=total(below, "backlogPkts"),
+        minBacklogBytes10s=total(below, "minBacklogBytes10s"), overlimitsPerS=_round(total(below, "overlimitsPerS"), 3),
+        netemDelayMs=max(delay_values) if delay_values else None,
+        ageS=None if not seen or None in seen else _round(max(seen), 1), dropSat=drop_sat, windowS=RATE_WINDOW_SECONDS,
+        classes=sorted({classid for classid, _, _ in sent + below}))
+    return out
+
+
+async def link_loads(reads, subjects, *, peers=None, delays=None):
+    """{(role, id): LinkLoad} measured by tc for the given subjects [("gnb", "gnb-2"), ...]. Never raises; {} on failure.
+
+    peers  {(role, id, interface, classid): peer id}: which peer a class serves while the exporter does not label it
+           (derived from latency_rules.desired_state by the caller). A `peer` label from the exporter wins.
+    delays {(role, id, interface, classid): netem delay ms}: needed by the standing-queue rule of link_verdict.
+    LinkLoad: the worse direction's rateMbps, capacityMbps, utilization, dropPct, backlogPkts, windowS; `directions`
+    (uplink/downlink rows, same fields plus the inputs of link_verdict.classify); `bottleneck` (congested | marginal |
+    not_congested | unknown, fail-open readers treat unknown as no evidence); `classes` for evidence."""
+    try:
+        async with httpx.AsyncClient(timeout=reads.timeout, transport=reads.transport) as client:
+            rows, ages = await reads.tc_links(client)
+    except READ_ERRORS as error:
+        LOG.info("tc_links_failed %s", str(error)[:200] or type(error).__name__)
+        return {}
+    except Exception as error:
+        unexpected_error(error, "tc_links")
+        return {}
+    peers, delays = peers or {}, delays or {}
+    result = {}
+    for kind, subject_id in subjects:
+        directions = {s["direction"]: _direction_row(s, rows, ages, subject_id, peers, delays)
+                      for s in LINK_SERIES if s["subject"] == kind}
+        if not directions:
+            continue
+        worst = max(directions.values(), key=lambda d: (d["utilization"] is not None, d["utilization"] or 0.0))
+        result[(kind, subject_id)] = dict(
+            **{k: worst[k] for k in ("rateMbps", "capacityMbps", "utilization", "dropPct", "backlogPkts", "windowS")},
+            directions=directions, bottleneck=cell_verdict(directions),
+            classes=sorted({c for d in directions.values() for c in d["classes"]}))
+    return result

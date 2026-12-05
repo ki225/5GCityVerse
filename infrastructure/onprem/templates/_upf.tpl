@@ -55,6 +55,9 @@ spec:
         checksum/config: {{ .checksum }}
         {{- if $r.Values.nativeRuntime.enabled }}
         checksum/native-collector: {{ $r.Values.nativeRuntime.upfEvidence | toJson | sha256sum }}
+        prometheus.io/scrape: "true"
+        prometheus.io/path: /metrics
+        prometheus.io/port: "9084"
         {{- end }}
         k8s.v1.cni.cncf.io/networks: {{ list (dict "name" .n3Network "interface" "n3" "ips" (list (printf "%s/24" .n3Ip))) (dict "name" "n4" "interface" "n4" "ips" (list (printf "%s/24" .n4Ip))) (dict "name" .n6Network "interface" "n6" "ips" (list (printf "%s/24" .n6Ip))) | toJson | quote }}
     spec:
@@ -106,6 +109,7 @@ spec:
           resources: {{ $r.Values.nativeRuntime.upfEvidence.resources | toYaml | nindent 12 }}
           readinessProbe: {tcpSocket: {port: 9081}, periodSeconds: 5, timeoutSeconds: 5}
           volumeMounts: [{name: native-collector-source, mountPath: /opt/cityverse/backend, readOnly: true}]
+        - {{ include "cityverse.tcExporterContainer" (list $r "upf" $id) | nindent 10 | trim }}
         {{- end }}
       volumes:
         - name: config
@@ -115,5 +119,9 @@ spec:
           configMap:
             name: {{ required "nativeRuntime.upfEvidence.existingSourceConfigMap is required" $r.Values.nativeRuntime.upfEvidence.existingSourceConfigMap }}
             items: [{key: onprem__operations__collectors__upf.py, path: onprem/operations/collectors/upf.py}]
+        - name: tc-exporter-source
+          configMap:
+            name: cityverse-tc-exporter-source
+            items: [{key: tc_stats.py, path: tc_stats.py}]
         {{- end }}
 {{- end -}}

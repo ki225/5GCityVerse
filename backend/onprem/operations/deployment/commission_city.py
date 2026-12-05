@@ -218,8 +218,9 @@ def commission(args, scratch):
                'nativeRuntime': {'enabled': True, 'smf': {'stateHostPath': str(smf),
                    'managedQos': {'socketDirectory': str(socket_dir)}}}}
     for role, file in [('ranEvidence', 'api/network/evidence_endpoint.py'), ('upfEvidence', 'operations/collectors/upf.py')]:
-        overlay['nativeRuntime'][role] = {'sourceRevision': hashlib.sha256(
-            (backend_root / file).read_text(encoding='utf-8').encode()).hexdigest()}
+        # The tc exporter source is mounted into both Pods too; its bytes are part of the revision so a change rolls them.
+        sources_text = (backend_root / file).read_text(encoding='utf-8') + (backend_root / 'operations/collectors/tc_stats.py').read_text(encoding='utf-8')
+        overlay['nativeRuntime'][role] = {'sourceRevision': hashlib.sha256(sources_text.encode()).hexdigest()}
     layer = scratch / 'runtime-values.json'
     write(layer, overlay)
     sources['overlays'] = [*sources['overlays'], str(layer)]
