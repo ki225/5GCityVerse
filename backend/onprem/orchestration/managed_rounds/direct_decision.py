@@ -14,8 +14,9 @@ from backend.onprem.agents.tools.round_tools import RoundView
 from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.domain.intents.contracts import closed
 from backend.onprem.domain.intents.proposal_schema import validate
-from backend.onprem.orchestration.managed_rounds.action_candidates import (build_candidates, candidate_view,
-                                                                           app_site_limits, choice_of, upf_context,
+from backend.onprem.orchestration.managed_rounds.action_candidates import (build_candidates, candidate_view, cell_overloaded_for_restrict,
+                                                                           app_site_limits, choice_of, downlink_pressure,
+                                                                           upf_context,
                                                                            validate as validate_candidate)
 from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_ID
 from backend.onprem.orchestration.managed_rounds.negotiation import NegotiationFailed, finalize, negotiate, new_record
@@ -23,11 +24,13 @@ from backend.onprem.orchestration.managed_rounds.rule_decision import DEFAULT_DE
 from backend.onprem.domain.scenarios.round_verdict import (MIN_DECISION_PROBES, MIN_DECISION_RATE_SAMPLES, WINDOW_SAMPLES, is_stale,
                                                            round_verdict, sample_shortfalls, window_metrics, window_samples)
 from backend.onprem.storage.scenario.round_events import METRIC_NAMES, _format_value
-from backend.onprem.runtime.observability.core_reads import CORE_NOTE, core_observations
+from backend.onprem.runtime.observability.core_reads import (CORE_NOTE, READ_ERRORS, PrometheusReads, core_observations,
+                                                             link_loads, prometheus_url, unexpected_error)
 from backend.onprem.runtime.scenarios.decision_actions import (AMBR_CEILING_KBPS, ActionRejected, DecisionActions, action_catalog,
                                                                   minimum_ambr)
 from backend.onprem.runtime.resources.upf_slots import registry_for
-from backend.onprem.runtime.ue.access_options import access_note, access_options, gnb_loads
+from backend.onprem.runtime.ue.access_options import (access_note, access_options, gnb_loads, tc_context, upf_core_view,
+                                                      upf_loads)
 from backend.onprem.runtime.ue.direct_gnb import candidates, serving_topology
 
 LOG = logging.getLogger("uvicorn.error.scenario_ai")
@@ -36,6 +39,23 @@ LOG = logging.getLogger("uvicorn.error.scenario_ai")
 # attempt, with these pauses, as long as the pause still fits the decision's model budget. 4xx (not 429) and
 # schema / parse failures are the model's or our answer, not the transport's: they fail at once.
 MODEL_RETRY_BACKOFF_SECONDS = (2, 4, 8)
+
+
+async def measured_links(context, compiled, bindings, demands):
+    """{(role, id): LinkLoad} of the gNBs measured by tc (core_reads.link_loads), {} when Prometheus or the plan is not
+    available: every reader then falls back to the model (bottleneck unknown). Never raises."""
+    try:
+        subjects, peers, delays = tc_context(compiled, bindings, demands)
+        url = await prometheus_url(context) if subjects else None
+        if not url:
+            return {}
+        return await link_loads(PrometheusReads(url), subjects, peers=peers, delays=delays)
+    except READ_ERRORS as error:  # the read failed: no evidence, fall back to the model
+        LOG.info("tc_measured_failed %s", str(error)[:200] or type(error).__name__)
+        return {}
+    except Exception as error:  # a programming error: raised under pytest (the test fails), counted and warned in service
+        unexpected_error(error, "tc_measured")
+        return {}
 
 
 def error_class(error):
@@ -55,6 +75,7 @@ TEXT = {"type": "string", "minLength": 1, "maxLength": 1500}
 
 
 UPF_SLOT_KINDS = ("deploy_upf", "drain_upf")
+UPF_ACTION_KINDS = ("deploy_upf", "steer_session", "drain_upf")
 DEFAULT_ACTION_TIMEOUT = 180
 DEFAULT_UPF_ACTION_TIMEOUT = 300  # a UPF Pod takes up to 120 s to be Ready and 60 s to associate; a drain waits for sessions
 
@@ -381,12 +402,15 @@ class DirectDecisionRunner:
                     await registry.refresh_capability()
                     await registry.retry_cleanup()  # a slot left half removed is finished before anything new is offered
                 slot_view = registry.view() if registry is not None else {}
-                access = access_options(compiled, getattr(self.context.bootstrap_commission, "bindings", ()),
-                                         demands, slot_view)
+                bindings = getattr(self.context.bootstrap_commission, "bindings", ())
+                measured = await measured_links(self.context, compiled, bindings, demands)
+                access = access_options(compiled, bindings, demands, slot_view, measured)
+                upf_rows = upf_loads(compiled, demands, None, measured)
                 for demand_id, value in access.items():
                     demands[demand_id]["accessOptions"] = value
                 LOG.info("scenario_access_options round=%s %s", run, json.dumps(access, ensure_ascii=False))
                 core, upf_usage = await core_observations(self.context, demands)
+                upf_core_view(core, upf_rows)
                 for demand_id, value in upf_usage.items():
                     demands[demand_id]["upfUsage"] = value
                 LOG.info("scenario_core_observations round=%s available=%s %s", run, core.get("available"),
@@ -399,7 +423,7 @@ class DirectDecisionRunner:
                     coreObservations=core,
                     coreNote=CORE_NOTE,
                     accessNote=access_note(compiled, catalog_kinds),
-                    gnbLoad=gnb_loads(compiled, demands),
+                    gnbLoad=gnb_loads(compiled, demands, None, measured),
                     candidateNote=CANDIDATE_NOTE + PRIORITY_NOTE,
                     previousDecisions=[
                         {k: d.get(k) for k in ("choice", "applied", "improved", "error", "comparisons")}
@@ -418,7 +442,7 @@ class DirectDecisionRunner:
                     for slot_id, listed in (await registry.census()).items():
                         if listed is not None:
                             smf_sessions[slot_id] = [by_supi.get(s.get("supi")) or s.get("supi") for s in listed]
-                upf_facts = upf_context(slot_view, compiled, core, shared_upf, smf_sessions)
+                upf_facts = upf_context(slot_view, compiled, core, shared_upf, smf_sessions, upf_rows)
                 pool, excluded = build_candidates(demands, catalog_kinds, history, data["gnbLoad"], deployable,
                                                   AMBR_CEILING_KBPS, upf_facts)
                 by_id = {c["id"]: c for c in pool}
@@ -494,7 +518,7 @@ class DirectDecisionRunner:
                                      core=copy.deepcopy(core), workloads=data["workloads"],
                                      history=copy.deepcopy(data["previousDecisions"]), candidates=copy.deepcopy(pool),
                                      excluded=copy.deepcopy(excluded), upf_slots=copy.deepcopy(slot_view),
-                                     upf_sites=copy.deepcopy(upf_facts["sites"]),
+                                     upf_sites=copy.deepcopy(upf_facts["sites"]), upf_load=copy.deepcopy(upf_rows),
                                      notes={k: data[k] for k in ("qosNote", "accessNote", "coreNote", "candidateNote")})
                     max_calls = self.policy.get("negotiationMaxToolCalls", 8)
                     max_rounds = self.policy.get("negotiationMaxToolRounds", 4)
@@ -598,9 +622,22 @@ class DirectDecisionRunner:
                 # Only a restrict update_qos needs the priorities and the cell load at dispatch.
                 extra = {}
                 if chosen["params"].get("restrict"):
-                    extra = dict(priority_of=priority_of, cell_utilization={
-                        g: load.get("utilization") for g, load in gnb_loads(
-                            compiled, {r["demandId"]: r for r in at_dispatch["startupReceipt"]["demands"]}).items()})
+                    # A cell that tc measures as not congested, or whose downlink is not the loaded direction, is not
+                    # overloaded for a restriction: 0.0 makes validate_restrict refuse "the cell is no longer overloaded".
+                    dispatch_rows = {r["demandId"]: r for r in at_dispatch["startupReceipt"]["demands"]}
+                    now = await measured_links(self.context, compiled, bindings, dispatch_rows)
+                    cells = gnb_loads(compiled, dispatch_rows, None, now)
+                    # The same rule as the offer (cell_overloaded_for_restrict): a measured congested downlink counts.
+                    extra = dict(priority_of=priority_of, cell_utilization={g: load.get("utilization") for g, load in cells.items()},
+                                 cell_overloaded={g: cell_overloaded_for_restrict(load) for g, load in cells.items()})
+                if kind in UPF_ACTION_KINDS:
+                    # The UPF load of the dispatch-time rows; a relief re-reads tc first (the measurement is its gate).
+                    now_rows = {r["demandId"]: r for r in at_dispatch["startupReceipt"]["demands"]}
+                    again = (await measured_links(self.context, compiled, bindings, now_rows)
+                             if (chosen.get("expected") or {}).get("purpose") == "relief" else None)
+                    latest = upf_loads(compiled, now_rows, None, again)
+                    if any(l.get("capacityMbps") for l in latest.values()):  # no UPF capacity: nothing to re-check
+                        extra["upf_load"] = latest
                 rejected = validate_candidate(chosen, at_dispatch["startupReceipt"]["demands"],
                                               at_dispatch.get("aiDecisions", []), self.catalog, minimum_ambr,
                                               registry.view() if registry is not None else {}, shared_upf,

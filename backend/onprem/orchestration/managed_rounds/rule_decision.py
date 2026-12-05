@@ -5,14 +5,16 @@ pick the reattach_ue candidate with the lowest utilizationIfMoved (then the lowe
 exclude destinations that would be overloaded, not lighter, or over the UE's RTT target. One action per round, the UE
 with the largest shortfall first; no match means hold.
 
-Core actions follow when no cell is overloaded, in this order: steer_session of a UE that misses its RTT target to an
-already deployed UPF slot (at least 10% lower model RTT), deploy_upf of a slot for UEs that miss their RTT target (only
+Core actions follow when no cell is overloaded, in this order: relief of an overloaded UPF (docs/upf-capacity-design-2026-12-06.md
+4.3; only when a UE sharing the UPF misses a target): steer_session of the lowest-priority, smallest UE that leaves it (one that
+ends the overload first), else deploy_upf of a slot that takes such a UE; then steer_session of a UE that misses its RTT target
+to an already deployed UPF slot (at least 10% lower model RTT), deploy_upf of a slot for UEs that miss their RTT target (only
 when no slot is deployed and accepting to steer to), drain_upf of a deployed slot that holds no session and was deployed
 at least MIN_SLOT_DECISIONS decisions ago.
 """
 from backend.onprem.domain.city.priority import rank
 from backend.onprem.orchestration.managed_rounds.action_candidates import (HOLD_ID, MIN_RTT_GAIN, MIN_SLOT_DECISIONS,
-                                                                           OVERLOAD, rtt_missed)
+                                                                           OVERLOAD, UPF_OVERLOAD, rtt_missed)
 
 DECISION_POLICIES = ("ai", "rule", "hold", "negotiate")
 DEFAULT_DECISION_POLICY = "ai"
@@ -57,9 +59,39 @@ def rule_decision(demands, candidates, gnb_load):
                   + (f"、模型 RTT {e['modelRttMs']:g} ms" if e.get("modelRttMs") is not None else "")
                   + f",改連該 gNB(候選 {best['id']})。")
         return dict(reason=reason, candidateId=best["id"]), "reattach"
+    def has(c, purpose):
+        # a candidate lists the purposes it serves; one from before purposes (or with no capacity) is a latency move
+        return purpose in (c["expected"].get("purposes") or [c["expected"].get("purpose") or "latency"])
+
+    def relief(c):
+        return has(c, "relief") and any(gaps.get(u, 0) > 0 for u in c["expected"].get("sharingUes") or [])
+    inf = float("inf")
+    relief_steers = [c for c in candidates if c["kind"] == "steer_session" and relief(c)]
+    if relief_steers:
+        # the one that ends the overload first, then the lowest priority, the smallest load, the UE id
+        best = min(relief_steers, key=lambda c: (0 if (c["expected"].get("utilizationAfterLeaving") if c["expected"].get(
+            "utilizationAfterLeaving") is not None else inf) <= UPF_OVERLOAD else 1, priority.get(c["ueId"], 0),
+                                                 c["expected"].get("ueLoadMbps") or 0.0, c["ueId"]))
+        e = best["expected"]
+        reason = (f"規則:{e['upfNow']} 使用率 {e['utilizationNow']:g} 過載,與它共用的 UE 未達標;"
+                  f"把負載較小、優先級較低的 {best['ueId']}({e['ueLoadMbps']:g} Mbit/s)的 PDU session 導到 {e['upf']},"
+                  f"搬入後 {e['utilizationIfMoved'] if e['utilizationIfMoved'] is not None else 0:g}、{e['upfNow']} 降到 "
+                  f"{e['utilizationAfterLeaving'] if e['utilizationAfterLeaving'] is not None else 0:g}(候選 {best['id']})。")
+        return dict(reason=reason, candidateId=best["id"]), "relief_steer"
+    relief_deploys = [c for c in candidates if c["kind"] == "deploy_upf" and relief(c)]
+    if relief_deploys:
+        best = min(relief_deploys, key=lambda c: (-len(c["expected"]["beneficiaries"]),
+                                                  -sum((b["modelRttMsNow"] or 0) - (b["modelRttMsWithApp"] or 0)
+                                                       for b in c["expected"]["beneficiaries"]), c["params"]["slot"]))
+        e = best["expected"]
+        ues = ", ".join(sorted({b["ueId"] for b in e["beneficiaries"]}))
+        reason = (f"規則:{e['overloadedUpf']} 使用率 {e['utilizationNow']:g} 過載,與它共用的 UE 未達標,且沒有已部署可用的 UPF 槽位;"
+                  f"在 {e['site']} 啟用 {e['slot']},{ues} 可搬入且不超過 0.8(候選 {best['id']});之後的輪次再 steer_session。")
+        return dict(reason=reason, candidateId=best["id"]), "relief_deploy"
     missed = {d.get("ueId") for d in demands.values() if d.get("trafficStarted") is not False and rtt_missed(d)}
 
     steers = [c for c in candidates if c["kind"] == "steer_session" and c.get("ueId") in missed and c["expected"].get("toSlot")
+              and has(c, "latency")
               and c["expected"].get("modelRttMsNow") is not None
               and c["expected"]["modelRttMs"] <= c["expected"]["modelRttMsNow"] * (1 - MIN_RTT_GAIN)]
     if steers:
@@ -68,8 +100,9 @@ def rule_decision(demands, candidates, gnb_load):
         reason = (f"規則:{best['ueId']} 的 RTT 未達標,已部署的 {e['upf']} 模型 RTT {e['modelRttMs']:g} ms,"
                   f"低於目前 {e['upfNow']} 的 {e['modelRttMsNow']:g} ms 至少 10%,把它的 PDU session 導過去(候選 {best['id']})。")
         return dict(reason=reason, candidateId=best["id"]), "steer"
-    usable = any(c["kind"] == "steer_session" and c["expected"].get("toSlot") for c in candidates)
-    deploys = [] if usable else [c for c in candidates if c["kind"] == "deploy_upf" and c["expected"].get("beneficiaries")]
+    usable = any(c["kind"] == "steer_session" and c["expected"].get("toSlot") and has(c, "latency") for c in candidates)
+    deploys = [] if usable else [c for c in candidates if c["kind"] == "deploy_upf" and c["expected"].get("beneficiaries")
+                                 and has(c, "latency")]
     if deploys:
         best = min(deploys, key=lambda c: (-len(c["expected"]["beneficiaries"]),
                                            -sum(b["modelRttMsNow"] - b["modelRttMsWithApp"] for b in c["expected"]["beneficiaries"]),

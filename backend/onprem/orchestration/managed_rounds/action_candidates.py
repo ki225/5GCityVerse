@@ -10,6 +10,7 @@ candidate against the round state at dispatch, just before anything is executed.
 from math import ceil
 
 from backend.onprem.domain.city.priority import PRIORITY_RANK, rank
+from backend.onprem.runtime.observability.link_verdict import CONGESTED, NOT_CONGESTED, UNKNOWN
 
 HOLD_ID = "H"
 # Never offered to a decider: they stop service the scenario asked for, or have no observation that says when they help.
@@ -19,6 +20,8 @@ NEVER_OFFERED = {
     "scale_nf": "no control-plane load observation says when it helps",
 }
 OVERLOAD = 1.0  # cell utilization above this saturates the shared cell
+UPF_OVERLOAD = OVERLOAD  # the same for a UPF's capacity (access_options.UPF_OVERLOAD)
+UPF_TARGET_MAX = 0.8  # a relief move (steer or deploy) must leave the target UPF at or below this utilization
 REATTACH_COOLDOWN = 2  # a UE moved by one of the last N applied decisions is not moved again (no A -> B -> A)
 PLACEMENT_COOLDOWN = 2
 MIN_RTT_GAIN = 0.10  # place_application, steer_session and deploy_upf must lower the model RTT by at least 10%
@@ -80,8 +83,11 @@ def app_site_limits(compiled):
             for k, v in ((compiled.get("city") or {}).get("sites") or {}).items()}
 
 
-def upf_context(registry_view, compiled, core, shared, smf_sessions=None):
-    """The core-side facts upf candidates need: slot states, per-site CPU use against the admission budget, host pressure."""
+def upf_context(registry_view, compiled, core, shared, smf_sessions=None, loads=None):
+    """The core-side facts upf candidates need: slot states, per-site CPU use against the admission budget, host pressure.
+
+    loads = access_options.upf_loads(...) {upfId: load} (capacity, offered rate per UE, overloaded, measured verdict); without it
+    no UPF capacity is known and no relief is offered."""
     sites = {}
     city = (compiled or {}).get("city") or {}
     used = (core or {}).get("sites") or {}
@@ -93,7 +99,7 @@ def upf_context(registry_view, compiled, core, shared, smf_sessions=None):
     pressure = ((core or {}).get("host") or {}).get("cpuPressurePercent")
     # smf_sessions = {slotId: [UE id (or supi) of each session the SMF lists on the slot]}
     return dict(shared=shared, slots=dict(registry_view or {}), sites=sites, hostCpuPressurePercent=pressure,
-                smfSessions=dict(smf_sessions or {}))
+                smfSessions=dict(smf_sessions or {}), loads=dict(loads or {}))
 
 
 def recent_choices(history, kind, count):
@@ -155,8 +161,71 @@ def restrict_hold(history, demands, session):
     return None
 
 
+def downlink_pressure(load):
+    """Is the downlink of this cell overloaded or congested, the only direction a session AMBR can relieve?
+
+    The scenario traffic is fixed-rate UDP (runtime/traffic/scenario_job.py:297, `-u -b <rate>`, no congestion control), and the
+    UPF's QER drops downlink packets before the cell but uplink packets after it, so a lower AMBR frees cell capacity in the
+    downlink only. The measured downlink verdict decides when there is one (congested: yes, not_congested: no); otherwise (no
+    reading, or marginal) the offered downlink rate of the demands against the model capacity does."""
+    row = ((load.get("tcMeasured") or {}).get("directions") or {}).get("downlink") or {}
+    verdict = row.get("bottleneck")
+    if verdict == CONGESTED:
+        return True
+    if verdict == NOT_CONGESTED:
+        return False
+    capacity = (load.get("capacityMbps") or 0) * 1e6
+    offered = load.get("offeredDownlinkBps")
+    if offered is None or not capacity:
+        return (load.get("utilization") or 0) > OVERLOAD
+    return offered / capacity > OVERLOAD
+
+
+def restrict_verdict(load):
+    """The tc verdict a restriction is gated by: the downlink row of the cell (an AMBR relieves the downlink only), unknown
+    (fail open to the model) when that direction was not measured, whatever the uplink says."""
+    row = ((load.get("tcMeasured") or {}).get("directions") or {}).get("downlink") or {}
+    return row.get("bottleneck") or UNKNOWN
+
+
+def cell_overloaded_for_restrict(load):
+    """Is this cell overloaded in the sense restrict_candidates offers a restriction for: the downlink is measured congested, or
+    (not measured / marginal) the offered rate is over the capacity; and an AMBR can relieve it (downlink_pressure). The one rule
+    of both the offer and the check at dispatch."""
+    verdict = restrict_verdict(load)
+    if verdict == NOT_CONGESTED or not load.get("capacityMbps") or load.get("utilization") is None:
+        return False
+    return (verdict == CONGESTED or load["utilization"] > OVERLOAD) and downlink_pressure(load)
+
+
+def not_congested_reason(gnb, load):
+    """The exclusion text when the cell was measured and is not the bottleneck."""
+    tc = load.get("tcMeasured") or {}
+    return (f"measured: {gnb} carries {tc.get('rateMbps') or 0:g} Mbit/s of {tc.get('capacityMbps') or load.get('capacityMbps') or 0:g} "
+            f"Mbit/s with {tc.get('dropPct') or 0:g}% drops; the cell is not the bottleneck"
+            + "".join(f" ({name}: {row['note']})" for name, row in sorted((tc.get("directions") or {}).items()) if row.get("note")))
+
+
+def not_congested_upf_reason(upf_id, load):
+    """The exclusion text when the UPF was measured and is not the bottleneck."""
+    tc = load.get("tcMeasured") or {}
+    return (f"measured: {upf_id} carries {tc.get('rateMbps') or 0:g} Mbit/s of {tc.get('capacityMbps') or load.get('capacityMbps') or 0:g} "
+            f"Mbit/s with {tc.get('dropPct') or 0:g}% drops; the UPF is not the bottleneck"
+            + "".join(f" ({name}: {row['note']})" for name, row in sorted((tc.get("directions") or {}).items()) if row.get("note")))
+
+
+def upf_ue_mbps(load, ue):
+    """The larger-direction offered rate (Mbit/s) of one UE on a UPF load row."""
+    bps = (load.get("ueBps") or {}).get(ue)
+    return max(bps.values()) / 1e6 if bps else 0.0
+
+
 def restrict_candidates(demands, history, gnb_load, session, demand_id, floor):
-    """(candidates as dict(params, expected), exclusion reasons) of the restrict mode of update_qos for one session."""
+    """(candidates as dict(params, expected), exclusion reasons) of the restrict mode of update_qos for one session.
+
+    The cell must be the bottleneck of the protected UE and the AMBR must be able to relieve it: the measured tc verdict of the
+    cell (gnb_load[g].bottleneck) rules a cell that is not congested out; unknown (nothing measured) falls back to the offered
+    rate against the model capacity (fail-open). Only downlink congestion is relieved by an AMBR (downlink_pressure)."""
     d = demands[demand_id]
     mine = session_rank(demands, session)
     higher = sorted(k for k, h in demands.items() if unmet(h) and rank(h.get("priority")) > mine and h.get("ueId") != d.get("ueId"))
@@ -169,8 +238,20 @@ def restrict_candidates(demands, history, gnb_load, session, demand_id, floor):
     if not gnb or load.get("utilization") is None or not capacity:
         return [], [f"cell load of {gnb} is unknown"]
     shared = [k for k in higher if gnb_of(demands[k]) == gnb]
-    if not shared or load["utilization"] <= OVERLOAD:
+    bottleneck = load.get("bottleneck") or UNKNOWN
+    verdict = restrict_verdict(load)
+    if not shared:
         return [], [f"{scope} and the unmet higher-priority {demands[higher[0]].get('ueId')} do not share an overloaded cell"]
+    if verdict == NOT_CONGESTED:
+        if bottleneck == CONGESTED:   # the uplink is what is congested: an AMBR cannot relieve it
+            return [], [f"{gnb}: uplink congestion cannot be relieved by a UPF-side AMBR (the UPF drops uplink packets after the "
+                        "cell, and the fixed-rate UDP sender keeps its rate)"]
+        return [], [not_congested_reason(gnb, load)]
+    if load["utilization"] <= OVERLOAD and verdict != CONGESTED:
+        return [], [f"{scope} and the unmet higher-priority {demands[higher[0]].get('ueId')} do not share an overloaded cell"]
+    if not downlink_pressure(load):
+        return [], [f"{gnb}: uplink congestion cannot be relieved by a UPF-side AMBR (the UPF drops uplink packets after the "
+                    "cell, and the fixed-rate UDP sender keeps its rate)"]
     if session_choices(history, demands, session, QOS_RESTRICT_COOLDOWN):
         return [], [f"restricted by one of the last {QOS_RESTRICT_COOLDOWN} decisions"]
     current = current_ambr_kbps(history, demands, session)
@@ -200,6 +281,7 @@ def restrict_candidates(demands, history, gnb_load, session, demand_id, floor):
                               (m.get("priority") for m in demands.values() if running(m) and session_of(m) == session),
                               key=rank))),
                           protects=protects, gnbId=gnb, utilizationNow=load["utilization"],
+                          bottleneck=bottleneck, tcMeasured=load.get("tcMeasured"),
                           utilizationIfRestricted=round(after / capacity, 3),
                           restrictedUeAlsoUnmet=any(unmet(m) for m in demands.values() if session_of(m) == session))))
     return result, []
@@ -254,9 +336,12 @@ def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_fac
                 if why:
                     excluded.append(dict(kind="reattach_ue", scope=ue, reason=why))
                     continue
-                add("reattach_ue", dict(demandId=lead, gnb=o["gnbId"]), ue,
-                    dict(gnbNow=access.get("currentGnbId"), utilizationNow=now, utilizationIfMoved=moved_util,
-                         modelRttMsNow=current.get("modelRttMs"), modelRttMs=o.get("modelRttMs")),
+                expected = dict(gnbNow=access.get("currentGnbId"), utilizationNow=now, utilizationIfMoved=moved_util,
+                                modelRttMsNow=current.get("modelRttMs"), modelRttMs=o.get("modelRttMs"))
+                if "bottleneck" in current or "bottleneck" in o:  # tc evidence beside the model; it does not choose
+                    expected.update(bottleneckNow=current.get("bottleneck", UNKNOWN), tcMeasuredNow=current.get("tcMeasured"),
+                                    bottleneckIfMoved=o.get("bottleneck", UNKNOWN), tcMeasuredIfMoved=o.get("tcMeasured"))
+                add("reattach_ue", dict(demandId=lead, gnb=o["gnbId"]), ue, expected,
                     "the UE re-registers on the new gNB and re-establishes its PDU session; its traffic pauses meanwhile")
 
     if "place_application" in catalog:
@@ -315,6 +400,20 @@ def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_fac
 
     slots = upf.get("slots") or {}
     shared = upf.get("shared")
+    loads = upf.get("loads") or {}
+    capacity_on = any(l.get("capacityMbps") for l in loads.values())
+    over = sorted(u for u, l in loads.items() if l.get("overloaded") and l.get("capacityMbps"))
+
+    def moved_utilization(upf_id, ue):
+        """The UPF's utilization if the UE's started demands were served by it (None without a capacity)."""
+        return ((loads.get(upf_id) or {}).get("ifMoved") or {}).get(ue)
+
+    # A UPF that the offered rate puts over its capacity but tc measures as not congested is not relieved.
+    for upf_id, load in sorted(loads.items()):
+        if load.get("capacityMbps") and load.get("bottleneck") == NOT_CONGESTED and (load.get("utilization") or 0) > UPF_OVERLOAD:
+            for kind in ("steer_session", "deploy_upf"):
+                if kind in catalog:
+                    excluded.append(dict(kind=kind, scope=upf_id, reason=not_congested_upf_reason(upf_id, load)))
 
     def with_app(demand, upf_id):
         """(option, modelRttMsWithApp) of a UPF for this demand: the UE's applications move to the UPF's site too."""
@@ -329,6 +428,40 @@ def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_fac
         if free is not None and free < need:
             return f"site {option.get('appSite')} has {free} free application places, {need} needed"
         return None
+
+    def relief_beneficiaries(slot_id):
+        """(beneficiaries, overloaded UPF of the first, exclusion reasons): the UEs of overloaded UPFs that would fit the absent
+        slot at or below UPF_TARGET_MAX with their application beside it (one of them moves per decision)."""
+        found, source, reasons = [], None, []
+        cap = (loads.get(slot_id) or {}).get("capacityMbps")
+        for u in over:
+            fits = 0
+            for ue in sorted(loads[u].get("ueBps") or {}):
+                mine = upf_ue_mbps(loads[u], ue)
+                ids = [k for k in by_ue.get(ue, []) if running(demands[k])]
+                if mine <= 0 or not ids:
+                    continue
+                via, via_rtt = with_app(demands[ids[0]], slot_id)
+                now = current_upf_option(demands[ids[0]])
+                if via is None or now is None:
+                    continue
+                limit = min((t for t in (rtt_target(demands[k]) for k in ids) if t is not None), default=None)
+                room = site_room(via)
+                if room:
+                    reasons.append(room)
+                elif limit is not None and (via_rtt is None or via_rtt > limit):
+                    reasons.append(f"{slot_id}: modelRttMsWithApp {'unknown' if via_rtt is None else format(via_rtt, 'g') + ' ms'} "
+                                   f"is above the RTT target {limit:g} ms")
+                elif cap and mine / cap > UPF_TARGET_MAX:
+                    reasons.append(f"{slot_id}: {ue} would load it to {mine / cap:g}, above {UPF_TARGET_MAX:g}")
+                else:
+                    fits += 1
+                    source = source or u
+                    found.append(dict(ueId=ue, demandId=ids[0], modelRttMsNow=now.get("modelRttMs"),
+                                      modelRttMsViaSlot=via.get("modelRttMs"), modelRttMsWithApp=via_rtt))
+            if not fits:
+                reasons.append(f"no UE on {u} would fit {slot_id} at or below {UPF_TARGET_MAX:g}")
+        return found, source, list(dict.fromkeys(reasons))
 
     if "deploy_upf" in catalog and slots:
         drained = any((d.get("choice") or {}).get("kind") == "drain_upf" for d in list(history)[-DRAIN_COOLDOWN:] if d.get("applied"))
@@ -346,9 +479,16 @@ def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_fac
                 entry = dict(ueId=d.get("ueId"), demandId=demand_id, modelRttMsNow=now["modelRttMs"],
                              modelRttMsViaSlot=via.get("modelRttMs"), modelRttMsWithApp=via_rtt)
                 (blocked if site_room(via) else helped).append(entry)
+            relief, relief_upf, relief_why = relief_beneficiaries(slot_id) if over else ([], None, [])
+            seen = {h["demandId"] for h in helped}
+            benefit = helped + [r for r in relief if r["demandId"] not in seen]
+            if over and not relief:
+                excluded += [dict(kind="deploy_upf", scope=slot_id, reason=r) for r in relief_why]
             site = (upf.get("sites") or {}).get(slot["site"]) or {}
             budget, used = site.get("budgetMillicores"), site.get("usedMillicores") or 0
             need = slot.get("requestsCpuMillicores") or 0
+            helped_before = helped
+            helped = benefit
             if drained:
                 why = f"a slot was drained by one of the last {DRAIN_COOLDOWN} decisions"
             elif not helped and blocked:
@@ -369,12 +509,64 @@ def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_fac
             if why:
                 excluded.append(dict(kind="deploy_upf", scope=slot_id, reason=why))
                 continue
+            extra = {}
+            if capacity_on:
+                extra = dict(purpose="relief" if relief else "latency",
+                             purposes=(["relief"] if relief else []) + (["latency"] if helped_before or not relief else []))
+                if relief:
+                    extra.update(overloadedUpf=relief_upf, utilizationNow=loads[relief_upf].get("utilization"),
+                                 slotCapacityMbps=(loads.get(slot_id) or {}).get("capacityMbps"),
+                                 sharingUes=sorted({ue for u in over for ue in loads[u].get("ueBps") or {}}),
+                                 reasons=([f"RTT target missed by {len(helped_before)} UE(s)"] if helped_before else [])
+                                 + [f"{relief_upf} is overloaded (utilization {loads[relief_upf].get('utilization'):g}); "
+                                    f"{len(relief)} UE(s) fit {slot_id} at or below {UPF_TARGET_MAX:g}"])
             add("deploy_upf", dict(slot=slot_id), None,
                 dict(slot=slot_id, site=slot["site"], tier=slot.get("tier"), beneficiaries=helped,
                      requestsCpuMillicores=need, applicationsMoveTo=slot["site"],
-                     siteBudgetUtilization=round((used + need) / budget, 3) if budget else None),
+                     siteBudgetUtilization=round((used + need) / budget, 3) if budget else None, **extra),
                 "a new UPF Pod on the shared host (CPU and memory), about 60-120 s; UEs need a steer_session (which also "
                 "moves their applications to the slot's site) to use it")
+
+    def relief_steer(ue, live, lead, now, leaving):
+        """The steer_session that takes this UE off an overloaded UPF (purpose relief), None when there is none; the targets that
+        do not qualify are listed as excluded."""
+        load = loads.get(now["upfId"]) or {}
+        mine = upf_ue_mbps(load, ue)
+        if not load.get("overloaded") or not load.get("capacityMbps") or mine <= 0:
+            return None
+        limit = min((t for t in (rtt_target(demands[k]) for k in live) if t is not None), default=None)
+        fit = []
+        for o in (lead.get("accessOptions") or {}).get("upfOptions") or []:
+            t = o["upfId"]
+            if o.get("current") or not o.get("accepting"):
+                continue
+            after = moved_utilization(t, ue)
+            room = site_room(o)
+            if room:
+                why = f"{t}: {room}"
+            elif after is not None and after > UPF_TARGET_MAX:
+                why = f"{t}: utilization if moved {after:g} is above {UPF_TARGET_MAX:g}"
+            elif limit is not None and (o.get("modelRttMsWithApp") is None or o["modelRttMsWithApp"] > limit):
+                why = (f"{t}: modelRttMsWithApp {'unknown' if o.get('modelRttMsWithApp') is None else format(o['modelRttMsWithApp'], 'g') + ' ms'}"
+                       f" is above the RTT target {limit:g} ms")
+            else:
+                fit.append(o)
+                continue
+            excluded.append(dict(kind="steer_session", scope=ue, reason=why))
+        if not fit:
+            return None
+        inf = float("inf")
+        best = min(fit, key=lambda o: (moved_utilization(o["upfId"], ue) or 0.0,
+                                       inf if o.get("modelRttMsWithApp") is None else o["modelRttMsWithApp"], o["upfId"]))
+        return best, dict(purpose="relief", purposes=["relief"], upfNow=now["upfId"], upf=best["upfId"], toSlot=best["upfId"] in slots,
+                          utilizationNow=load.get("utilization"), utilizationAfterLeaving=(load.get("afterLeaving") or {}).get(ue),
+                          utilizationIfMoved=moved_utilization(best["upfId"], ue), ueLoadMbps=round(mine, 3),
+                          modelRttMsNow=now.get("modelRttMs"), modelRtt=best.get("modelRttMs"),
+                          modelRttMs=best.get("modelRttMsWithApp"), modelRttMsWithApp=best.get("modelRttMsWithApp"),
+                          applicationsMoveTo=best.get("appSite"), applicationSiteNow=lead.get("applicationSite"),
+                          targetSessions=best.get("sessions"), leavesDrainingSlot=leaving,
+                          bottleneck=load.get("bottleneck", UNKNOWN), tcMeasured=load.get("tcMeasured"),
+                          sharingUes=sorted(load.get("ueBps") or {}))
 
     if "steer_session" in catalog and slots is not None and shared:
         moved = {demands[c["demandId"]]["ueId"] for c in recent_choices(history, "reattach_ue", REATTACH_COOLDOWN)
@@ -404,25 +596,39 @@ def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_fac
                 if room:
                     excluded.append(dict(kind="steer_session", scope=ue, reason=f"{o['upfId']}: " + room))
                     continue
+                after = moved_utilization(o["upfId"], ue)
+                if after is not None and after > UPF_OVERLOAD:  # not for latency: a move never overloads the target UPF
+                    excluded.append(dict(kind="steer_session", scope=ue, reason=f"{o['upfId']}: would be overloaded ({after:g})"))
+                    continue
                 usable.append(o)
-            if not usable:
-                continue
-            best = min(usable, key=lambda o: (o["modelRttMsWithApp"], o["upfId"]))
-            faster = now.get("modelRttMs") is not None and best["modelRttMsWithApp"] <= now["modelRttMs"] * (1 - MIN_RTT_GAIN)
-            if not (faster or leaving):
-                if missed:
+            relief = relief_steer(ue, live, lead, now, leaving) if over else None
+            latency = None
+            if usable:
+                best = min(usable, key=lambda o: (o["modelRttMsWithApp"], o["upfId"]))
+                faster = now.get("modelRttMs") is not None and best["modelRttMsWithApp"] <= now["modelRttMs"] * (1 - MIN_RTT_GAIN)
+                if faster or leaving:
+                    latency = best
+                elif missed:
                     excluded.append(dict(kind="steer_session", scope=ue,
                                          reason=f"{best['upfId']} would not be faster than {now['upfId']} with the application beside it "
                                                 f"({best['modelRttMsWithApp']:g} ms vs {now.get('modelRttMs')} ms)"))
-                continue
-            add("steer_session", dict(demandId=live[0], upf=best["upfId"]), ue,
-                dict(upfNow=now["upfId"], upf=best["upfId"], toSlot=best["upfId"] in slots,
-                     modelRttMsNow=now.get("modelRttMs"), modelRtt=best.get("modelRttMs"),
-                     modelRttMs=best["modelRttMsWithApp"], modelRttMsWithApp=best["modelRttMsWithApp"],
-                     applicationsMoveTo=best.get("appSite"), applicationSiteNow=lead.get("applicationSite"),
-                     targetSessions=best.get("sessions"), leavesDrainingSlot=leaving),
-                f"the UE's traffic pauses while its applications move to {best.get('appSite')} and it re-registers with its "
-                "PDU session on the new UPF")
+            if relief and latency is not None and relief[0]["upfId"] == latency["upfId"]:
+                relief[1]["purposes"] = ["relief", "latency"]    # one move that serves both: the latency path may take it too
+            for target, extra in ([(relief[0], relief[1])] if relief else []) + (
+                    [(latency, {})] if latency is not None and not (relief and relief[0]["upfId"] == latency["upfId"]) else []):
+                if not extra:
+                    extra = dict(purpose="latency", purposes=["latency"],
+                                 utilizationIfMoved=moved_utilization(target["upfId"], ue)) if capacity_on else {}
+                    expected = dict(upfNow=now["upfId"], upf=target["upfId"], toSlot=target["upfId"] in slots,
+                                    modelRttMsNow=now.get("modelRttMs"), modelRtt=target.get("modelRttMs"),
+                                    modelRttMs=target["modelRttMsWithApp"], modelRttMsWithApp=target["modelRttMsWithApp"],
+                                    applicationsMoveTo=target.get("appSite"), applicationSiteNow=lead.get("applicationSite"),
+                                    targetSessions=target.get("sessions"), leavesDrainingSlot=leaving, **extra)
+                else:
+                    expected = extra
+                add("steer_session", dict(demandId=live[0], upf=target["upfId"]), ue, expected,
+                    f"the UE's traffic pauses while its applications move to {target.get('appSite')} and it re-registers with its "
+                    "PDU session on the new UPF")
 
     if "drain_upf" in catalog and slots:
         for slot_id, slot in sorted(slots.items()):
@@ -437,6 +643,12 @@ def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_fac
                 excluded.append(dict(kind="drain_upf", scope=slot_id,
                                      reason=f"deployed only {since} decisions ago (at least {MIN_SLOT_DECISIONS} first)"))
                 continue
+            back_util = (loads.get(slot_id) or {}).get("utilizationIfDrained")
+            if on_slot and back_util is not None and back_util > UPF_OVERLOAD:
+                excluded.append(dict(kind="drain_upf", scope=slot_id,
+                                     reason=f"moving {loads[slot_id].get('offeredMbps') or 0:g} Mbit/s back would put {shared} at "
+                                            f"{back_util:g}"))
+                continue
             back = []
             for ue, demand_id in on_slot.items():
                 via, via_rtt = with_app(demands[demand_id], shared)
@@ -446,7 +658,8 @@ def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_fac
             idle = sorted({u for u in (upf.get("smfSessions") or {}).get(slot_id) or [] if u not in on_slot})
             add("drain_upf", dict(slot=slot_id), None,
                 dict(slot=slot_id, sessions=len(on_slot), moveBack=back, decisionsSinceDeploy=since,
-                     idleSessions=len(idle), idleUes=idle, releasedCpuMillicores=slot.get("requestsCpuMillicores")),
+                     idleSessions=len(idle), idleUes=idle, releasedCpuMillicores=slot.get("requestsCpuMillicores"),
+                     **({} if back_util is None else dict(utilizationIfDrained=back_util))),
                 "one session re-establishment per UE with traffic on the slot, applications move back to their default "
                 f"site; {len(idle)} idle session(s) ({', '.join(idle) or 'none'}) are released by re-attaching their UEs, "
                 "which carry no traffic; no disturbance when nothing runs on it")
@@ -485,7 +698,7 @@ def choice_of(candidate):
     return dict(kind=candidate["kind"], **candidate["params"])
 
 
-def validate_restrict(params, row, rows, floor, priority_of, cell_utilization):
+def validate_restrict(params, row, rows, floor, priority_of, cell_utilization, cell_overloaded=None):
     """The reason a restrict-mode update_qos may not run now, None when it may.
 
     priority_of = {demandId: priority} and cell_utilization = {gnbId: utilization} at dispatch; without them it is refused (fail
@@ -510,7 +723,7 @@ def validate_restrict(params, row, rows, floor, priority_of, cell_utilization):
         gnb = row.get("actualGnbId")
         if not gnb or h.get("actualGnbId") != gnb:
             return f"the higher-priority demand {demand_id} no longer shares the restricted session's cell"
-        if (cell_utilization.get(gnb) or 0) <= OVERLOAD:
+        if (not cell_overloaded.get(gnb)) if cell_overloaded is not None else (cell_utilization.get(gnb) or 0) <= OVERLOAD:
             return "the cell is no longer overloaded"
     levels = [params.get("uplinkKbps"), params.get("downlinkKbps")]
     if any(type(v) is not int for v in levels) or levels[0] != levels[1] or not MIN_RESTRICT_KBPS <= levels[0] < floor:
@@ -518,14 +731,38 @@ def validate_restrict(params, row, rows, floor, priority_of, cell_utilization):
     return None
 
 
+def validate_upf_load(candidate, row, upf_load, default_upf):
+    """The reason a UPF action may not run on the load at dispatch, None when it may (upf_load = access_options.upf_loads of the
+    dispatch-time rows, re-read with tc for a relief). A relief needs its UPF still overloaded; a steer must not push the target
+    over UPF_OVERLOAD (UPF_TARGET_MAX for a relief); a drain must not push the shared UPF over it."""
+    kind, params = candidate["kind"], candidate["params"]
+    expected = candidate.get("expected") if isinstance(candidate.get("expected"), dict) else {}
+    relief = expected.get("purpose") == "relief"
+    if kind == "steer_session":
+        if relief and not (upf_load.get(expected.get("upfNow")) or {}).get("overloaded"):
+            return f"{expected.get('upfNow')} is no longer overloaded"
+        after = ((upf_load.get(params["upf"]) or {}).get("ifMoved") or {}).get(row["ueId"])
+        if after is not None and after > (UPF_TARGET_MAX if relief else UPF_OVERLOAD):
+            return f"{params['upf']} would be at {after:g} after the move"
+    elif kind == "deploy_upf" and relief:
+        if not (upf_load.get(expected.get("overloadedUpf")) or {}).get("overloaded"):
+            return f"{expected.get('overloadedUpf')} is no longer overloaded"
+    elif kind == "drain_upf":
+        back = (upf_load.get(params["slot"]) or {}).get("utilizationIfDrained")
+        if back is not None and back > UPF_OVERLOAD:
+            return f"moving the sessions back would overload {default_upf}"
+    return None
+
+
 def validate(candidate, rows, history, catalog, minimum_ambr, upf_slots=None, default_upf=None, app_sites=None,
-             home_site=None, priority_of=None, cell_utilization=None):
+             home_site=None, priority_of=None, cell_utilization=None, upf_load=None, cell_overloaded=None):
     """None when the candidate may still be executed on the dispatch-time rows, else the reason it may not.
 
     upf_slots = the slot registry's view {slotId: dict(state, accepting)} at dispatch; default_upf = the shared UPF id;
     app_sites = {site: admissionBudget.maxApplicationInstances} of every site and home_site = the default application site, which
     steer_session (the applications follow the UPF) and drain_upf (they go back) need. priority_of = {demandId: priority} and
-    cell_utilization = {gnbId: utilization} at dispatch are needed by the restrict mode of update_qos only."""
+    cell_utilization = {gnbId: utilization} at dispatch are needed by the restrict mode of update_qos only. upf_load =
+    {upfId: load} (access_options.upf_loads) at dispatch is checked by the UPF actions when given (see validate_upf_load)."""
     kind, params = candidate["kind"], candidate["params"]
     if kind == "hold":
         return None
@@ -588,12 +825,16 @@ def validate(candidate, rows, history, catalog, minimum_ambr, upf_slots=None, de
             return f"UPF slot {slot} is not deployed any more"
         if app_sites is not None and (not home_site or home_site not in app_sites):
             return "there is no site to move the applications back to"
+    if upf_load is not None and kind in ("steer_session", "deploy_upf", "drain_upf"):
+        reason = validate_upf_load(candidate, row, upf_load, default_upf)
+        if reason:
+            return reason
     if kind == "place_application" and row.get("applicationSite") == params["site"]:
         return f"the application already runs at {params['site']}"
     if kind == "update_qos":
         floor = minimum_ambr(row, rows)
         if params.get("restrict"):
-            return validate_restrict(params, row, rows, floor, priority_of, cell_utilization)
+            return validate_restrict(params, row, rows, floor, priority_of, cell_utilization, cell_overloaded)
         if params["uplinkKbps"] < floor or params["downlinkKbps"] < floor:
             return f"the session's offered traffic now needs at least {floor} kbps"
     return None

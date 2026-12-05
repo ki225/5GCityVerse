@@ -30,6 +30,7 @@ class RoundView:
     notes: dict = field(default_factory=dict)
     upf_slots: dict = field(default_factory=dict)  # {slotId: slot registry view}
     upf_sites: dict = field(default_factory=dict)  # {site: dict(budgetMillicores, usedMillicores)} of the sites with slots
+    upf_load: dict = field(default_factory=dict)  # {upfId: access_options.upf_loads row} of the shared UPF and every slot
 
     def ue_ids(self):
         return sorted({d.get("ueId") for d in self.demands.values() if d.get("ueId")})
@@ -130,6 +131,16 @@ def get_access_options(view, args, ctx):
     return dict(ueId=args["ueId"], demands=result)
 
 
+def _capacity_fields(load):
+    """Capacity, predicted utilization and tc verdict of one UPF (access_options.upf_loads row); empty without a capacity."""
+    if not load or not load.get("capacityMbps"):
+        return {}
+    tc = load.get("tcMeasured") or {}
+    return dict(capacityMbps=load["capacityMbps"], utilization=load.get("utilization"), overloaded=load.get("overloaded"),
+                bottleneck=load.get("bottleneck"), measuredRateMbps=tc.get("rateMbps"), measuredDropPct=tc.get("dropPct"),
+                ueLoadMbps={ue: round(max(b.values()) / 1e6, 3) for ue, b in sorted((load.get("ueBps") or {}).items())})
+
+
 def get_upf_slots(view, args, ctx):
     """The declared UPF slots with their state, the CPU use of their site, their sessions and the UEs a slot would help."""
     served = {}
@@ -153,12 +164,15 @@ def get_upf_slots(view, args, ctx):
                     helped.append(dict(ueId=d.get("ueId"), demandId=demand_id, modelRttMsNow=now["modelRttMs"],
                                        modelRttMsWithApp=via["modelRttMsWithApp"], applicationsMoveTo=via.get("appSite"),
                                        appSiteFree=via.get("appSiteFree"), appsToMove=via.get("appsToMove")))
-        slots.append(dict(id=slot_id, site=slot["site"], tier=slot.get("tier"), state=slot.get("state"),
+        slots.append(dict(**_capacity_fields(view.upf_load.get(slot_id)), id=slot_id, site=slot["site"], tier=slot.get("tier"), state=slot.get("state"),
                           accepting=bool(slot.get("accepting")), sessions=len(served.get(slot_id, ())),
                           requestsCpuMillicores=slot.get("requestsCpuMillicores"), lastError=slot.get("lastError"),
                           siteCpuMillicores=dict(used=site.get("usedMillicores"), budget=site.get("budgetMillicores")),
                           beneficiaries=helped))
-    return dict(available=bool(slots), slots=slots)
+    shared = {u: l for u, l in view.upf_load.items() if u not in view.upf_slots and l.get("capacityMbps")}
+    return dict(available=bool(slots), slots=slots,
+                **({"sharedUpfs": [dict(upfId=u, sessions=len(l.get("ueBps") or {}), **_capacity_fields(l))
+                                   for u, l in sorted(shared.items())]} if shared else {}))
 
 
 def get_upf_usage(view, args, ctx):
@@ -244,7 +258,9 @@ TOOLS = {
     "get_upf_slots": ("The declared UPF slots: state (absent, deploying, registered, accepting, draining), sessions on each, "
                       "the site's CPU in use against its budget, the last error and the UEs a not yet deployed slot would "
                       "help: RTT target missed and modelRttMsWithApp (the UE's application moved to the slot's site, which "
-                      "steer_session does together with the session) at least 10% below the current modelRttMs; use it "
+                      "steer_session does together with the session) at least 10% below the current modelRttMs; with a UPF "
+                      "capacity every slot (and sharedUpfs, the shared UPF) also shows capacityMbps, utilization, overloaded "
+                      "(the tc verdict decides when there is one), bottleneck and each UE's load; use it "
                       "before proposing deploy_upf, steer_session or drain_upf.",
                       _params(), get_upf_slots),
     "get_upf_usage": ("The UPF's own offered/delivered rates, policed percent and report age of the demands of one UE or "
