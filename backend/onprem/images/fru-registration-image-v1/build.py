@@ -34,6 +34,7 @@ PATCHES = {
     'fru-membership-v1.patch': 'be3dbe0a3a8c88337ef71ac17f79dc50df38c9e070265f8432569d20cf672809',
     'fru-registration-nssai-v1.patch': '5931c5dfb3ec550dacd4d13b0bea99fc30374a3f42d4322a199b92deb4a1dca6',
     'fru-gnb-serving-cell.patch': 'c14ca2e5b67b811b468cc99ee35baf124189b61bc12f32c4180a8c9748abf30b',
+    'fru-gnb-per-session-ul-tnl.patch': '045aafaea00b228160c2903825f96fe62ddbd44f0252102c9e1adfd7f0cdcc94',
 }
 
 
@@ -86,14 +87,14 @@ def main():
     package_path = Path(oci.__file__).resolve()
     config_args = dict(base=args.base_oci, base_archive_sha=args.base_sha256, base_manifest=BASE,
         binary=binary, target='free-ran-ue/free-ran-ue', image='docker.io/cityverse/free-ran-ue',
-        tag='docker.io/cityverse/free-ran-ue:registration-v1-nssai', patch=here.parent/'patches'/'fru-registration-nssai-v1.patch',
+        tag='docker.io/cityverse/free-ran-ue:registration-v1-nssai-ultnl', patch=here.parent/'patches'/'fru-registration-nssai-v1.patch',
         created_by='cityverse explicit registration-only UE and deferred gNB PDU lifecycle',
         output=out / 'free-ran-ue-registration.oci.tar')
     result = oci.package('registration', config_args)
     result.update(schemaVersion='cityverse.native-image-capability/v1', sourceCommit=COMMIT,
         sourceRepository='https://github.com/free-ran-ue/free-ran-ue', goVersion=version,
         sourceArchiveSha256=hashlib.sha256(archive).hexdigest(), patchesSha256=PATCHES,
-        capabilities=[CAPABILITY, 'cityverse.free-ran-gnb.snssai-list/v1', 'cityverse.free-ran-gnb.deferred-pdu/v1', 'cityverse.ran-membership/v1', NSSAI_CAPABILITY],
+        capabilities=[CAPABILITY, 'cityverse.free-ran-gnb.snssai-list/v1', 'cityverse.free-ran-gnb.deferred-pdu/v1', 'cityverse.ran-membership/v1', NSSAI_CAPABILITY, 'cityverse.free-ran-gnb.per-session-ul-tnl/v1'],
         membershipRaceTestsPassed=True, nssaiAuthorizationRaceTestsPassed=True,
         capabilityProof=proof, testsPassed=True, imported=False, deployed=False, imageRuntimeTested=False,
         sourceFilesSha256={str(f.relative_to(source)): oci.file_sha256(f) for f in sorted(source.rglob('*'))

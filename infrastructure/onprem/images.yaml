@@ -45,12 +45,13 @@ images:
     kind: built
     chartValue: null                     # not a Helm value; selected by the backend UE runtime
     repository: docker.io/cityverse/free-ran-ue
-    tag: registration-v1-nssai
+    tag: registration-v1-nssai-ultnl
     upstream:
       repository: https://github.com/free-ran-ue/free-ran-ue
       commit: f5f7848585d69dabe2e2023de388833bb80e6581
     description: >-
-      GNB/UE pair for deferred PDU registration and NSSAI authorization.
+      GNB/UE pair for deferred PDU registration and NSSAI authorization;
+      the gNB sends uplink GTP-U per PDU session to the UPF address in its UL NG-U UP TNL Information (per-session UL TNL).
       Use values --pair-dir with this build for commissioning.
     builder:
       script: backend/onprem/images/fru-registration-image-v1/build.py

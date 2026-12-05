@@ -13,6 +13,7 @@
 | 切片授權狀態 | `cityverse.ue-nssai-authorization/v1`,狀態含 `requestedNssai`、`allowedNssai`、`sliceAuthorizationVerified`;只有目前註冊成功才會設為已驗證,重新註冊、拒絕、傳輸失敗或停止都會清除 |
 | gNB 設定 | 必須明確設 `gnb.pduLifecycleMode: deferred` 與 `gnb.pduCompletionTimeoutMilliseconds`;已註冊的閒置 UE 沒有 PDU 期限,計時從註冊後第一則 NAS 開始 |
 | 服務小區識別 | 每個 gNB 一個 NR cell,gNB ID 放在 36-bit NR Cell Identity 高位,本地 cell 號為 1;測試涵蓋 `000351`–`000354` |
+| 每 session 上行終點 | gNB 依 TS 38.413 §8.2.1.2,把每個 PDU session 的 UL NG-U UP TNL Information(IPv4 位址與 TEID)存在該 UE,上行 GTP-U 以未綁定對端的 N3 socket 送往該位址;缺位址或非 IPv4 時退回設定檔 `upfN3Ip`。patch `fru-gnb-per-session-ul-tnl.patch`,映像 tag `registration-v1-nssai-ultnl`,能力 `cityverse.free-ran-gnb.per-session-ul-tnl/v1` |
 | 控制介面 | 私有 Unix socket 上的 HTTP(目錄 0700、socket 0600,不重用既有 socket、不接受符號連結或他人擁有者),不是 TCP API |
 | `/v1/activate` | 嚴格 JSON,欄位剛好是 `supi`、`incarnation`、`operationId`、`expectedRevision`、`dnn`、`sst`、`sd`、`timeoutMilliseconds`;重複、缺少、null 與未知欄位都失敗 |
 | 重放與並行 | 隨機程序世代防重啟重放;相同操作重放回傳目前狀態而不重送 NAS,第一次之後的不同操作被拒;revision 為 compare-and-swap;逾時不視為不存在,也不會自動重新註冊 |
