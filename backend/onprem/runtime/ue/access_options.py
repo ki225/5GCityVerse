@@ -76,15 +76,24 @@ def _moved_utilization(loads, gnb_id, ue_demands, current, capacity_mbps):
     return _ratio(worst, capacity_mbps * 1e6)
 
 
-def access_options(compiled, bindings, demands):
+DEPLOYED_UPF_STATES = ('registered', 'accepting', 'draining')
+
+
+def access_options(compiled, bindings, demands, upf_slots=None):
     """{demandId: dict(current, options)} for demands = {demandId: demand dict with position / serviceIds / gNB ids}.
+
+    upf_slots = {slotId: dict(state=...)} from the slot registry. When the city declares UPF slots every demand also
+    gets upfOptions: the shared UPF and every slot (deployed or not) with the model RTT through that UPF from the
+    current gNB (same model; the application site and the access segment are unchanged).
 
     Uses the same topology builder and latency_model functions as the latency actuator, so modelRttMs equals the
     nominal RTT the tc rules realise. modelRttMs is null when the model is disabled or inputs are missing.
     """
     try:
         model, enabled = lm.load_latency_model(compiled)
-        topo = build_topology(SimpleNamespace(compiled=compiled, bindings=bindings), {'items': []}, {})
+        slot_defs = list(((compiled or {}).get('city') or {}).get('upfSlots') or [])
+        topo = build_topology(SimpleNamespace(compiled=compiled, bindings=bindings), {'items': []}, {},
+                              [s['id'] for s in slot_defs])
         gnbs = {g.gnb_id: g for g in topo.gnbs}
         upfs = {u.upf_id: u for u in topo.upfs}
         from backend.onprem.domain.city.startup import deployed_gnb_cells
@@ -119,6 +128,42 @@ def access_options(compiled, bindings, demands):
             return round(distance_m(upf.position, sites[site_id]['position']), 1)
         except Exception:
             return None
+
+    served = {}
+    for d in demands.values():
+        if d.get('upfId'):
+            served.setdefault(d['upfId'], set()).add(d.get('ueId'))
+    link_sites = {l['targetId']: l.get('computeSiteId') for l in (city.get('n3Links') or [])
+                  if l.get('direction') == 'uplink'}
+    states = upf_slots or {}
+    used_at = {}
+    for d in demands.values():
+        if d.get('applicationSite'):
+            used_at[d['applicationSite']] = used_at.get(d['applicationSite'], 0) + 1
+
+    def upf_options_for(d, position, current, site, own):
+        gnb = gnbs.get(current)
+        shared = gnb.upf_id if gnb else None
+        serving = d.get('upfId') or shared
+        entries = [(shared, link_sites.get(shared), True, True)] if shared else []
+        for slot in slot_defs:
+            state = (states.get(slot['id']) or {}).get('state', 'absent')
+            entries.append((slot['id'], slot['site'], state in DEPLOYED_UPF_STATES, state == 'accepting'))
+        rows = []
+        for upf_id, upf_site, deployed, accepting in entries:
+            row = rtt(position, current, upf_id, site)
+            # Moving the application to the UPF's site removes the UPF-to-application segment; the default site of the
+            # shared UPF is always open, any other site needs admissionBudget.maxApplicationInstances > 0.
+            maximum = ((sites.get(upf_site) or {}).get('admissionBudget') or {}).get('maxApplicationInstances') or 0
+            allowed = bool(upf_site) and (upf_id == shared or maximum > 0)
+            with_app = rtt(position, current, upf_id, upf_site)['modelRttMs'] if allowed else None
+            rows.append(dict(upfId=upf_id, site=upf_site, tier=row['tier'] or (sites.get(upf_site) or {}).get('tier'),
+                             deployed=deployed, accepting=accepting, current=upf_id == serving,
+                             sessions=len(served.get(upf_id, ())), modelRttMs=row['modelRttMs'],
+                             modelRttMsWithApp=with_app, appSite=upf_site, appSiteAllowed=allowed,
+                             appSiteFree=None if upf_id == shared else maximum - used_at.get(upf_site, 0),
+                             appsToMove=sum(1 for x in own if x.get('applicationSite') and x['applicationSite'] != upf_site)))
+        return rows
 
     loads = gnb_loads(compiled, demands, list(cells))
     result = {}
@@ -158,6 +203,8 @@ def access_options(compiled, bindings, demands):
                 value = rtt(position, o['gnbId'], d.get('upfId') if o['current'] else None, site_id)['modelRttMs']
                 if value is not None and (best is None or value < best['modelRttMs']):
                     best = dict(gnbId=o['gnbId'], site=site_id, modelRttMs=value)
+        if slot_defs:
+            upf_options = upf_options_for(d, position, current, site, ue_demands.get(d.get('ueId'), []))
         result[key] = dict(
             currentGnbId=current,
             currentSite=site,
@@ -165,6 +212,7 @@ def access_options(compiled, bindings, demands):
             options=options,
             siteOptions=site_options,
             bestCombination=best,
+            **(dict(upfOptions=upf_options) if slot_defs else {}),
         )
     return result
 
@@ -188,6 +236,16 @@ def access_note(compiled, kinds=None):
             "added. reattach_ue to a gNB with low utilizationIfMoved spreads the load"
             + ("; update_qos lowers the rate of an eMBB demand so the shared cell is no longer saturated" if kinds is not None and 'update_qos' in kinds else "")
             + ". Do not move a UE to a gNB whose utilizationIfMoved is not clearly lower than its current one.")
+    upf = ''
+    if kinds is not None and {'deploy_upf', 'steer_session', 'drain_upf'} & set(kinds):
+        upf = (" demands[].accessOptions.upfOptions lists the shared UPF and every UPF slot with the model RTT through it "
+               "(deployed: the UPF runs; accepting: it takes sessions; sessions: UEs on it). modelRttMs keeps the application "
+               "where it is; modelRttMsWithApp puts the application at the UPF's site too (null when that site allows no "
+               "application): a UPF away from the application adds the application segment, so a slot only helps with the "
+               "application beside it. steer_session moves a UE's PDU session to a deployed accepting UPF and its "
+               "applications to that UPF's site (appSiteFree application places must cover appsToMove), deploy_upf starts "
+               "a slot (about 1-2 minutes, a UE still needs a steer_session to use it) and drain_upf moves the sessions "
+               "and the applications back and removes the slot.")
     return (
         "Simulated latency is "
         f"RTT = 2 * (accessM*{model.a_ms_per_m:g} + backhaulM*{model.b_ms_per_m:g} + tierMs + appM*{model.app_ms_per_m:g}) ms; "
@@ -200,5 +258,5 @@ def access_note(compiled, kinds=None):
         "and both change RTT (not loss or rate). A measured rtt_p95 far above currentModelRttMs is host jitter that no "
         "change can fix. Act only when the RTT target is missed and the current choice has a clearly higher modelRttMs "
         "than another gNB or site; prefer the cheaper change (place_application restarts only that demand's application), "
-        "otherwise hold." + cell
+        "otherwise hold." + upf + cell
     )

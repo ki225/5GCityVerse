@@ -1,10 +1,12 @@
 """Compose the direct city runtime and own the lifetime of its workers."""
 import asyncio
+import logging
 import os
 from contextlib import asynccontextmanager
 
 from backend.onprem.core.resource_locks import ResourceLocks
 from backend.onprem.runtime.resources.kube_cache import KubeCache, Kubectl
+from backend.onprem.runtime.resources.upf_slots import registry_for
 from backend.onprem.runtime.sources.bootstrap_configuration import (
     CommissionedSlotReader, configured_commission, configured_deployment_sources, configured_observation_sources,
 )
@@ -23,6 +25,9 @@ from backend.onprem.orchestration.observations.topology import TopologyMonitor
 from backend.onprem.orchestration.scenario_runs.service import ScenarioCommands, ScenarioScheduler
 from backend.onprem.intents.application.city_demand_workspace import CityDemandWorkspace
 from backend.onprem.intents.sources.city_demand_source import FrozenCityDemandSource, OperatorCityDemandAuthority
+
+
+LOG = logging.getLogger("uvicorn.error.upf_slots")
 
 
 class ApplicationContext:
@@ -44,6 +49,17 @@ class ApplicationContext:
             os.environ.get('CITYVERSE_ONPREM_SCENARIO_ROUNDS_ENABLED', '').lower() == 'true' else None)
         self.service = CityService(self)
 
+    async def recover_upf_slots(self):
+        """Reconcile the declared UPF slots with kube and the SMF (a restart of either side loses the other's view)."""
+        registry = registry_for(self)
+        if registry is None:
+            return
+        try:
+            recovered = await registry.recover()
+            LOG.info("scenario_upf_slot phase=recover result=%s", recovered)
+        except Exception:
+            LOG.warning("scenario_upf_slot phase=recover result=failed", exc_info=True)
+
     @asynccontextmanager
     async def application_lifespan(self, app):
         self.settings.round_state_file.parent.mkdir(parents=True, exist_ok=True)
@@ -60,6 +76,7 @@ class ApplicationContext:
                 self.kube_cache.start()
                 observer = asyncio.create_task(self.topology_monitor.run(stop))
             await self.city_bootstrap.open()
+            await self.recover_upf_slots()
             if self.round_coordinator:
                 await self.round_coordinator.recover()
                 await self.scenario_scheduler.start()

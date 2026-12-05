@@ -16,6 +16,7 @@ from backend.onprem.core.operation_step import logged_step, operation_step
 from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.runtime.resources.kube_cache import KubectlError, KubectlTimeout
+from backend.onprem.runtime.resources.upf_slots import DRAIN_POLL_SECONDS, UpfSlotRejected, registry_for
 from backend.onprem.runtime.scenarios.demand_resources import DemandResources, labels
 from backend.onprem.runtime.traffic.scenario_job import ScenarioJob, context_text, retry_timeouts
 from backend.onprem.runtime.ue.direct_gnb import candidates, deploy, serving_topology
@@ -27,6 +28,8 @@ LOG = logging.getLogger(__name__)
 DELETE_WAIT = 40
 # kubectl scale sets an absolute replica count, so repeating it after a timeout is harmless.
 SCALE_TIMEOUTS = (20, 30, 45)
+# Seconds of the action deadline kept for unregistering and deleting the slot after the sessions are gone.
+DRAIN_REMOVAL_MARGIN = 15
 
 
 class ActionRejected(ValueError):
@@ -49,6 +52,10 @@ def action_catalog(context, config):
         catalog["reattach_ue"] = "ue-control"
     if config.get("kubernetes_scale", {}).get("deployments"):
         catalog["scale_nf"] = "kubernetes_scale"
+    registry = registry_for(context)
+    if registry is not None and registry.capable:
+        # The city declares UPF slots and the SMF can register a UPF at run time.
+        catalog.update(deploy_upf="upf-control", steer_session="upf-control", drain_upf="upf-control")
     socket_path = os.environ.get("CITYVERSE_MANAGED_QOS_SOCKET")
     try:
         qos_ready = bool(socket_path and stat.S_ISSOCK(os.stat(socket_path).st_mode))
@@ -180,12 +187,138 @@ class DecisionActions:
             trafficStarted=row.get("trafficStarted"),
         )
 
-    async def execute(self, run, body, action):
+    def upf_registry(self):
+        registry = registry_for(self.context)
+        if registry is None:
+            raise ActionRejected("The city declares no UPF slots")
+        return registry
+
+    def default_upf(self):
+        return self.context.bootstrap_commission.compiled["bootstrap"]["upf"]["name"]
+
+    async def deploy_upf(self, action, operation):
+        try:
+            return await self.upf_registry().deploy(action["slot"], operation)
+        except UpfSlotRejected as error:
+            raise ActionRejected(str(error)) from None
+
+    async def drain_upf(self, run, body, action, operation):
+        registry, slot, shared = self.upf_registry(), action["slot"], self.default_upf()
+        direct = self.context.round_coordinator.direct
+
+        async def sessions():
+            current = await asyncio.to_thread(direct.store.current, run)
+            owners = {}
+            for r in current["startupReceipt"]["demands"]:
+                if r.get("upfId") == slot and r.get("state") != "failed":
+                    owners.setdefault(r["ueId"], r["demandId"])
+            return sorted(owners.values())
+
+        moved = set()
+
+        async def move(demand_id):
+            await self.execute(run, body, dict(kind="steer_session", demandId=demand_id, upf=shared), operation)
+            moved.add(demand_id)
+
+        async def release(leftovers):
+            """Free the sessions of the SMF listing that no demand on the slot accounts for: the sessions of residents
+            left over from an earlier scenario (idle) and, rarely, a round UE the SMF still places here."""
+            by_supi = {b[1].supi: ue for ue, b in self.context.city_bootstrap.bindings.items()}
+            current = await asyncio.to_thread(direct.store.current, run)
+            by_ue = {}
+            for r in current["startupReceipt"]["demands"]:
+                by_ue.setdefault(r["ueId"], []).append(r)
+            outcomes, seen = [], set()
+            for listed in leftovers:
+                supi = listed.get("supi")
+                ue = by_supi.get(supi)
+                if ue is None:  # not a resident of this city: nothing here may touch it
+                    if supi not in seen:
+                        outcomes.append(dict(supi=supi, ok=False, error="no resident UE has this supi"))
+                    seen.add(supi)
+                    continue
+                if ue in seen or any(r["demandId"] in moved for r in by_ue.get(ue, [])):
+                    continue
+                seen.add(ue)
+                started = time.monotonic()
+                live = [r for r in by_ue.get(ue, []) if r.get("state") != "failed"]
+                try:
+                    if live:  # a UE of the round goes the ordinary steer way
+                        await move(live[0]["demandId"])
+                    else:
+                        await self.release_idle(ue)
+                    outcomes.append(dict(ueId=ue, supi=supi, ok=True, via="steer" if live else "reattach",
+                                         seconds=round(time.monotonic() - started, 3)))
+                except Exception as error:
+                    outcomes.append(dict(ueId=ue, supi=supi, ok=False, error=(str(error) or type(error).__name__)[:200]))
+            return outcomes
+
+        # The SMF poll for empty sessions may use what is left of the action's deadline, less a margin for the removal.
+        budget = DRAIN_POLL_SECONDS
+        deadline = getattr(self, "deadline", None)
+        if deadline is not None and deadline.when() is not None:
+            budget = max(0.0, deadline.when() - asyncio.get_running_loop().time() - DRAIN_REMOVAL_MARGIN)
+        try:
+            return await registry.drain(slot, operation, sessions=sessions, move=move, budget=budget, release=release)
+        except UpfSlotRejected as error:
+            raise ActionRejected(str(error)) from None
+
+    async def release_idle(self, ue):
+        """Release the PDU session of a resident UE that has no demand now. The UE control has no release command, so the UE
+        is re-attached to the gNB it is on (the existing reestablish path): its old registration ends, the SMF drops the
+        session, and the UE comes back registered without a session; the next scenario's setup creates its PDU session
+        through the ordinary placement, i.e. on the shared UPF."""
+        resident = self.context.city_bootstrap.residents.get(ue) or {}
+        cell = next((c for c in deployed_gnb_cells(serving_topology(self.context)) if c["id"] == resident.get("servingGnbId")), None)
+        if cell is None or resident.get("state") != "registered":
+            raise RuntimeError(f"{ue} has no registered resident on a deployed gNB")
+        async with self.context.resource_locks.hold("ue:" + ue, timeout=None):
+            await self.context.city_bootstrap.reattach(ue, cell, resident["podUid"])
+
+    def steer_destination(self, row, action, ue_rows, all_rows):
+        """(UPF, {demandId: application site}) of a steer_session; ActionRejected (nothing written) when it may not.
+
+        The UE's applications move to the target UPF's site, or back to their default site when the target is the shared
+        UPF. A slot's site must allow applications (admissionBudget.maxApplicationInstances) and have room for them."""
+        registry, target = self.upf_registry(), action["upf"]
+        if row.get("state") == "failed":
+            raise ActionRejected(f"demand {row['demandId']} has failed")
+        if target == row.get("upfId"):
+            raise ActionRejected(f"The UE already uses {target}")
+        view = registry.view()
+        if target != self.default_upf() and not (target in view and view[target]["accepting"] and target in registry.targets):
+            raise ActionRejected(f"UPF {target} is not accepting sessions")
+        city = self.context.bootstrap_commission.compiled["city"]
+        central = self.context.bootstrap_commission.compiled["bootstrap"].get("centralSiteId")
+        plan = {}
+        if target == self.default_upf():
+            plan = {k: (r.get("defaultApplicationSite") or central) for k, r in ue_rows.items() if r.get("applicationSite")}
+            missing = sorted({s for s in plan.values() if s not in (city.get("sites") or {})})
+            if missing:
+                raise ActionRejected(f"No site {missing[0]} to move the applications back to")
+        else:
+            site = view[target]["site"]
+            maximum = (((city.get("sites") or {}).get(site) or {}).get("admissionBudget") or {}).get("maxApplicationInstances") or 0
+            plan = {k: site for k, r in ue_rows.items() if r.get("applicationSite")}
+            need = sum(1 for k, r in ue_rows.items() if k in plan and r["applicationSite"] != site)
+            used = sum(1 for r in all_rows if r.get("applicationSite") == site)
+            if need and maximum <= 0:
+                raise ActionRejected(f"Site {site} allows no application")
+            if need and maximum - used < need:
+                raise ActionRejected(f"Site {site} has {maximum - used} free application places, {need} needed")
+        return target, plan
+
+    async def execute(self, run, body, action, operation=None):
         kind = action["kind"]
+        operation = operation or f"{run}:{uuid4().hex[:12]}"
         if kind == "deploy_gnb":
             return await deploy(self.context, run, action["facility"])
         if kind == "scale_nf":
             return await self.scale(action, run)
+        if kind == "deploy_upf":
+            return await self.deploy_upf(action, operation)
+        if kind == "drain_upf":
+            return await self.drain_upf(run, body, action, operation)
         direct = self.context.round_coordinator.direct
         definition = msgspec.convert(body["cityScenarioDefinition"], type=ScenarioDefinition)
         demands = {d.demand_id: d for d in definition.demands}
@@ -259,6 +392,36 @@ class DecisionActions:
                     raise
                 await shaping
 
+            async def remove_app(r):
+                with operation_step("application-remove"):
+                    await self.remove_application(run, r)
+                await save(
+                    r,
+                    applicationPodUid=None,
+                    applicationServiceUid=None,
+                    applicationReady=False,
+                    state="application-removed",
+                )
+
+            async def place_app(r, member, site, node):
+                await save(r, applicationSite=site, applicationNode=node)
+                for resource in ("Pod", "Service"):
+                    with operation_step("application-" + resource.lower()):
+                        await save(r, **await member.create(resource))
+                with operation_step("application-ready"):
+                    ready = await member.ready()
+                if ready["applicationSite"] != site or ready["applicationNode"] != node:
+                    raise RuntimeError("Application Pod readback differs from requested site or node")
+                await save(r, **ready, state="application-ready")
+                if r.get("latencyApplied") and not r.get("latencyReleased"):
+                    # The UPF-to-application delay follows the application: re-plan n6 for the new Pod IP/site.
+                    latency = ScenarioLatency(self.context, direct.store, run)
+                    if latency.enabled:
+                        with operation_step("latency-app-segment"):
+                            targets = latency.targets(r)
+                            await save(r, latencyTargets=targets)
+                            await latency.reconcile(targets)
+
             ops = resources(row)
             before = self.readback(row)
             if kind == "update_qos":
@@ -286,15 +449,7 @@ class DecisionActions:
                 await save(row, resumeTraffic=bool(restart and site))
                 if restart:
                     await stop(row)
-                with operation_step("application-remove"):
-                    await self.remove_application(run, row)
-                await save(
-                    row,
-                    applicationPodUid=None,
-                    applicationServiceUid=None,
-                    applicationReady=False,
-                    state="application-removed",
-                )
+                await remove_app(row)
                 if kind == "remove_application" and row.get("latencyApplied") and not row.get("latencyReleased"):
                     # The application's tc class on the UPF n6 interface outlives its Pod: reconcile now that the row no longer
                     # lists a ready application, which removes the class.
@@ -303,26 +458,15 @@ class DecisionActions:
                         with operation_step("latency-app-release"):
                             await latency.reconcile(row.get("latencyTargets", []))
                 if kind == "place_application":
-                    await save(row, applicationSite=site, applicationNode=node)
-                    for resource in ("Pod", "Service"):
-                        with operation_step("application-" + resource.lower()):
-                            await save(row, **await ops.create(resource))
-                    with operation_step("application-ready"):
-                        ready = await ops.ready()
-                    if ready["applicationSite"] != site or ready["applicationNode"] != node:
-                        raise RuntimeError("Application Pod readback differs from requested site or node")
-                    await save(row, **ready, state="application-ready")
-                    if row.get("latencyApplied") and not row.get("latencyReleased"):
-                        # The UPF-to-application delay follows the application: re-plan n6 for the new Pod IP/site.
-                        latency = ScenarioLatency(self.context, direct.store, run)
-                        if latency.enabled:
-                            with operation_step("latency-app-segment"):
-                                targets = latency.targets(row)
-                                await save(row, latencyTargets=targets)
-                                await latency.reconcile(targets)
+                    await place_app(row, ops, site, node)
                     if restart:
                         await start(row)
-            elif kind in ("reattach_ue", "reestablish_sessions"):
+            elif kind in ("reattach_ue", "reestablish_sessions", "steer_session"):
+                upf_before = row.get("upfId")
+                app_before = {k: r.get("applicationSite") for k, r in rows.items()}
+                upf_target, app_plan = (self.steer_destination(row, action, rows, current["startupReceipt"]["demands"])
+                                        if kind == "steer_session" else (None, {}))
+                moved_apps = []  # (row, site it came from) of every application this action took away from its site
                 destination = action.get("gnb") or row.get("actualGnbId") or row["expectedGnbId"]
                 ops.target = next(c for c in ops.cells if c["id"] == destination)
                 if any(demands[k].service_id not in ops.target["serviceIds"] for k in rows):
@@ -366,6 +510,22 @@ class DecisionActions:
                     await asyncio.gather(*(stop_active(r) for r in active))
                     LOG.info("reattach %s: traffic stopped %.1fs after the action began [%s]", ue,
                              time.monotonic() - moved_at, context_text(run, row))
+                    if app_plan:
+                        # The applications follow the UPF: without them beside it the UPF-to-application segment would
+                        # cost more than the move saves. Done with the traffic stopped and before the re-registration.
+                        await release
+                        for r in rows.values():
+                            site = app_plan.get(r["demandId"])
+                            if not site or r.get("applicationSite") == site:
+                                continue
+                            moved_apps.append((r, r["applicationSite"]))
+                            if not r.get("defaultApplicationSite"):
+                                await save(r, defaultApplicationSite=r["applicationSite"])
+                            member = resources(r)
+                            node = self.site_node(member, site)
+                            with logged_step("application-move", context_text(run, r)):
+                                await remove_app(r)
+                                await place_app(r, member, site, node)
                     try:
                         with logged_step("reattach", context_text(run, row)):
                             replacement = await ops.reattach()
@@ -388,16 +548,39 @@ class DecisionActions:
                         member.target = ops.target
                         with logged_step("placement", context_text(run, r)):
                             await save(r, **await member.placement())
+                            if upf_target:
+                                # The placement picked the default UPF; the UE's sessions go to the chosen one, which
+                                # select_upf then names to the SMF before NAS.
+                                await save(r, upfId=upf_target)
                         with logged_step("pdu-selection", context_text(run, r)):
                             await save(r, **await member.select_upf())
                         with logged_step("session-active", context_text(run, r)):
                             await save(r, **await member.session())
+                            if upf_target and r.get("upfId") != upf_target:
+                                raise RuntimeError(f"The SMF selected {r.get('upfId')} for {ue}, not {upf_target}")
                         if r in active:
                             await start(r)
                 except BaseException as error:
                     if release is not None and not release.done():
                         release.cancel()
                         await asyncio.gather(release, return_exceptions=True)
+                    if moved_apps:
+                        # applied=None / partial: the applications may be on the new site while the session is not on the
+                        # new UPF. A plain failure puts them back; a cancellation (the action's time ran out) cannot, so it is
+                        # reported and the next round repairs it (place_application / steer_session per demand).
+                        stranded = []
+                        for r, old in reversed(moved_apps if isinstance(error, Exception) else []):
+                            try:
+                                member = resources(r)
+                                node = self.site_node(member, old)
+                                await remove_app(r)
+                                await place_app(r, member, old, node)
+                            except Exception as back_error:
+                                LOG.warning("moving the application of %s back to %s failed: %s", r["demandId"], old, back_error)
+                        stranded = [f"{r['demandId']} at {r['applicationSite']} (was {old})" for r, old in moved_apps
+                                    if r.get("applicationSite") != old]
+                        error.add_note("partial: applications left on the new site, the next round repairs them: " + ", ".join(stranded)
+                                       if stranded else "the applications were moved back to their sites after the failure")
                     if not isinstance(error, Exception):
                         raise
                     # The UE's traffic was stopped for the move; if its PDU session is still up (the failure came
@@ -412,7 +595,13 @@ class DecisionActions:
                     raise
             else:
                 raise ValueError("Unknown round action " + kind)
+            steered = dict(upf=dict(before=upf_before, after=row.get("upfId"), requested=upf_target,
+                                    smfSelected=row.get("upfId")),
+                           applicationSiteChange=dict(before=app_before.get(row["demandId"]), after=row.get("applicationSite")),
+                           applications={k: dict(before=app_before.get(k), after=r.get("applicationSite"))
+                                         for k, r in rows.items()}) if kind == "steer_session" else {}
             return dict(
+                **steered,
                 demandId=row["demandId"],
                 ueId=ue,
                 state=row["state"],

@@ -4,8 +4,14 @@ For a UE with a demand that misses a target in its current window while its gNB 
 pick the reattach_ue candidate with the lowest utilizationIfMoved (then the lowest model RTT). The candidates already
 exclude destinations that would be overloaded, not lighter, or over the UE's RTT target. One action per round, the UE
 with the largest shortfall first; no match means hold.
+
+Core actions follow when no cell is overloaded, in this order: steer_session of a UE that misses its RTT target to an
+already deployed UPF slot (at least 10% lower model RTT), deploy_upf of a slot for UEs that miss their RTT target (only
+when no slot is deployed and accepting to steer to), drain_upf of a deployed slot that holds no session and was deployed
+at least MIN_SLOT_DECISIONS decisions ago.
 """
-from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_ID, OVERLOAD
+from backend.onprem.orchestration.managed_rounds.action_candidates import (HOLD_ID, MIN_RTT_GAIN, MIN_SLOT_DECISIONS,
+                                                                           OVERLOAD, rtt_missed)
 
 DECISION_POLICIES = ("ai", "rule", "hold", "negotiate")
 DEFAULT_DECISION_POLICY = "ai"
@@ -46,5 +52,34 @@ def rule_decision(demands, candidates, gnb_load):
                   + (f"、模型 RTT {e['modelRttMs']:g} ms" if e.get("modelRttMs") is not None else "")
                   + f",改連該 gNB(候選 {best['id']})。")
         return dict(reason=reason, candidateId=best["id"]), "reattach"
-    return dict(reason="規則:沒有「未達標且所在 gNB 使用率 > 1.0」並有可搬入的 reattach_ue 候選,維持現狀。",
+    missed = {d.get("ueId") for d in demands.values() if d.get("trafficStarted") is not False and rtt_missed(d)}
+
+    steers = [c for c in candidates if c["kind"] == "steer_session" and c.get("ueId") in missed and c["expected"].get("toSlot")
+              and c["expected"].get("modelRttMsNow") is not None
+              and c["expected"]["modelRttMs"] <= c["expected"]["modelRttMsNow"] * (1 - MIN_RTT_GAIN)]
+    if steers:
+        best = min(steers, key=lambda c: (c["expected"]["modelRttMs"] / c["expected"]["modelRttMsNow"], c["ueId"]))
+        e = best["expected"]
+        reason = (f"規則:{best['ueId']} 的 RTT 未達標,已部署的 {e['upf']} 模型 RTT {e['modelRttMs']:g} ms,"
+                  f"低於目前 {e['upfNow']} 的 {e['modelRttMsNow']:g} ms 至少 10%,把它的 PDU session 導過去(候選 {best['id']})。")
+        return dict(reason=reason, candidateId=best["id"]), "steer"
+    usable = any(c["kind"] == "steer_session" and c["expected"].get("toSlot") for c in candidates)
+    deploys = [] if usable else [c for c in candidates if c["kind"] == "deploy_upf" and c["expected"].get("beneficiaries")]
+    if deploys:
+        best = min(deploys, key=lambda c: (-len(c["expected"]["beneficiaries"]),
+                                           -sum(b["modelRttMsNow"] - b["modelRttMsWithApp"] for b in c["expected"]["beneficiaries"]),
+                                           c["params"]["slot"]))
+        e = best["expected"]
+        ues = ", ".join(sorted({b["ueId"] for b in e["beneficiaries"]}))
+        reason = (f"規則:{ues} 的 RTT 未達標,且沒有已部署可用的 UPF 槽位;在 {e['site']} 啟用 {e['slot']} 並把應用一併搬到該 site,可讓模型 RTT 低至少 10%"
+                  f"(候選 {best['id']});之後的輪次再 steer_session。")
+        return dict(reason=reason, candidateId=best["id"]), "deploy"
+    drains = [c for c in candidates if c["kind"] == "drain_upf" and c["expected"].get("sessions") == 0
+              and (c["expected"].get("decisionsSinceDeploy") is None
+                   or c["expected"]["decisionsSinceDeploy"] >= MIN_SLOT_DECISIONS)]
+    if drains:
+        best = min(drains, key=lambda c: c["params"]["slot"])
+        reason = f"規則:{best['params']['slot']} 上已沒有 session 且部署已滿 {MIN_SLOT_DECISIONS} 次決策,收回槽位(候選 {best['id']})。"
+        return dict(reason=reason, candidateId=best["id"]), "drain"
+    return dict(reason="規則:沒有「未達標且所在 gNB 使用率 > 1.0」並有可搬入的 reattach_ue 候選,也沒有可用的 UPF 動作,維持現狀。",
                 candidateId=HOLD_ID), "no_match"

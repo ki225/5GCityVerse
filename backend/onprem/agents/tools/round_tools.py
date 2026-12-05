@@ -27,6 +27,8 @@ class RoundView:
     candidates: list = field(default_factory=list)
     excluded: list = field(default_factory=list)
     notes: dict = field(default_factory=dict)
+    upf_slots: dict = field(default_factory=dict)  # {slotId: slot registry view}
+    upf_sites: dict = field(default_factory=dict)  # {site: dict(budgetMillicores, usedMillicores)} of the sites with slots
 
     def ue_ids(self):
         return sorted({d.get("ueId") for d in self.demands.values() if d.get("ueId")})
@@ -38,7 +40,8 @@ class RoundView:
             demands={k: dict(ueId=d.get("ueId"), windowQos=d.get("windowQos"), roundVerdict=d.get("roundVerdict"),
                              upfUsage=d.get("upfUsage"), actualGnbId=d.get("actualGnbId"), upfId=d.get("upfId"))
                      for k, d in self.demands.items()},
-            gnbLoad=self.gnb_load, core=self.core, candidates=_candidate_view(self.candidates), excluded=self.excluded)
+            gnbLoad=self.gnb_load, core=self.core, candidates=_candidate_view(self.candidates), excluded=self.excluded,
+            upfSlots={k: {key: s.get(key) for key in ("site", "state", "lastError")} for k, s in self.upf_slots.items()})
         size = len(json.dumps(value, ensure_ascii=False, default=str))
         if size <= MAX_VIEW_BYTES:
             return value
@@ -107,8 +110,43 @@ def get_access_options(view, args, ctx):
     result = {}
     for k, d in sorted(demands.items()):
         access = d.get("accessOptions") or {}
-        result[k] = dict(siteOptions=access.get("siteOptions")) if ctx["role"].name == "core" else access
+        if ctx["role"].name == "core":
+            result[k] = dict(siteOptions=access.get("siteOptions"),
+                             **({"upfOptions": access["upfOptions"]} if "upfOptions" in access else {}))
+        else:
+            result[k] = access
     return dict(ueId=args["ueId"], demands=result)
+
+
+def get_upf_slots(view, args, ctx):
+    """The declared UPF slots with their state, the CPU use of their site, their sessions and the UEs a slot would help."""
+    served = {}
+    for d in view.demands.values():
+        if d.get("upfId"):
+            served.setdefault(d["upfId"], set()).add(d.get("ueId"))
+    slots = []
+    for slot_id, slot in sorted(view.upf_slots.items()):
+        site = view.upf_sites.get(slot["site"]) or {}
+        helped = []
+        if slot.get("state") == "absent":
+            for demand_id, d in sorted(view.demands.items()):
+                options = (d.get("accessOptions") or {}).get("upfOptions") or []
+                via = next((o for o in options if o.get("upfId") == slot_id), None)
+                now = next((o for o in options if o.get("current")), None)
+                # the application moves to the slot's site with the session: modelRttMsWithApp, not modelRttMs
+                missed = any(m.get("key") == "rtt_p95" and m.get("met") is False
+                             for m in (d.get("windowQos") or {}).get("metrics") or [])
+                if (missed and via and now and via.get("modelRttMsWithApp") is not None and now.get("modelRttMs") is not None
+                        and via["modelRttMsWithApp"] <= now["modelRttMs"] * 0.9):
+                    helped.append(dict(ueId=d.get("ueId"), demandId=demand_id, modelRttMsNow=now["modelRttMs"],
+                                       modelRttMsWithApp=via["modelRttMsWithApp"], applicationsMoveTo=via.get("appSite"),
+                                       appSiteFree=via.get("appSiteFree"), appsToMove=via.get("appsToMove")))
+        slots.append(dict(id=slot_id, site=slot["site"], tier=slot.get("tier"), state=slot.get("state"),
+                          accepting=bool(slot.get("accepting")), sessions=len(served.get(slot_id, ())),
+                          requestsCpuMillicores=slot.get("requestsCpuMillicores"), lastError=slot.get("lastError"),
+                          siteCpuMillicores=dict(used=site.get("usedMillicores"), budget=site.get("budgetMillicores")),
+                          beneficiaries=helped))
+    return dict(available=bool(slots), slots=slots)
 
 
 def get_upf_usage(view, args, ctx):
@@ -188,8 +226,15 @@ TOOLS = {
                       "cell is saturated.",
                       _params(gnbId={"type": "string"}), get_cell_load),
     "get_access_options": ("Per-gNB utilization, utilizationIfMoved and model RTT, site options and the best combination for "
-                           "one UE (core sees site options only); use it to compare re-attach and placement targets.",
+                           "one UE (core sees site options and UPF options only: upfOptions has modelRttMs with the application where it is "
+                           "and modelRttMsWithApp with it beside that UPF); use it to compare re-attach, placement and UPF targets.",
                            _params(ueId=UE), get_access_options),
+    "get_upf_slots": ("The declared UPF slots: state (absent, deploying, registered, accepting, draining), sessions on each, "
+                      "the site's CPU in use against its budget, the last error and the UEs a not yet deployed slot would "
+                      "help: RTT target missed and modelRttMsWithApp (the UE's application moved to the slot's site, which "
+                      "steer_session does together with the session) at least 10% below the current modelRttMs; use it "
+                      "before proposing deploy_upf, steer_session or drain_upf.",
+                      _params(), get_upf_slots),
     "get_upf_usage": ("The UPF's own offered/delivered rates, policed percent and report age of the demands of one UE or "
                       'of "all"; use it to tell whether the session QER drops traffic.',
                       _params(ueId=UE_OR_ALL), get_upf_usage),

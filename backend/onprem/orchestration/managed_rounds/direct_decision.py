@@ -15,7 +15,8 @@ from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.domain.intents.contracts import closed
 from backend.onprem.domain.intents.proposal_schema import validate
 from backend.onprem.orchestration.managed_rounds.action_candidates import (build_candidates, candidate_view,
-                                                                           choice_of, validate as validate_candidate)
+                                                                           app_site_limits, choice_of, upf_context,
+                                                                           validate as validate_candidate)
 from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_ID
 from backend.onprem.orchestration.managed_rounds.negotiation import NegotiationFailed, finalize, negotiate, new_record
 from backend.onprem.orchestration.managed_rounds.rule_decision import DEFAULT_DECISION_POLICY, normalize_policy, rule_decision
@@ -25,6 +26,7 @@ from backend.onprem.storage.scenario.round_events import METRIC_NAMES, _format_v
 from backend.onprem.runtime.observability.core_reads import CORE_NOTE, core_observations
 from backend.onprem.runtime.scenarios.decision_actions import (AMBR_CEILING_KBPS, ActionRejected, DecisionActions, action_catalog,
                                                                   minimum_ambr)
+from backend.onprem.runtime.resources.upf_slots import registry_for
 from backend.onprem.runtime.ue.access_options import access_note, access_options, gnb_loads
 from backend.onprem.runtime.ue.direct_gnb import candidates, serving_topology
 
@@ -50,6 +52,18 @@ def retryable_model_error(error):
 SAMPLE_POLL_SECONDS = 2
 ROLES = ("capacity_deployment", "qos_policy", "session_continuity")
 TEXT = {"type": "string", "minLength": 1, "maxLength": 1500}
+
+
+UPF_SLOT_KINDS = ("deploy_upf", "drain_upf")
+DEFAULT_ACTION_TIMEOUT = 180
+DEFAULT_UPF_ACTION_TIMEOUT = 300  # a UPF Pod takes up to 120 s to be Ready and 60 s to associate; a drain waits for sessions
+
+
+def action_timeout(policy, kind):
+    """Seconds one action of this kind may run: deploy_upf / drain_upf have their own limit."""
+    if kind in UPF_SLOT_KINDS:
+        return policy.get("upfActionTimeoutSeconds", DEFAULT_UPF_ACTION_TIMEOUT)
+    return policy.get("actionTimeoutSeconds", DEFAULT_ACTION_TIMEOUT)
 
 
 def options(values):
@@ -320,8 +334,13 @@ class DirectDecisionRunner:
                         },
                     )
                 compiled = self.context.bootstrap_commission.compiled
+                registry = registry_for(self.context)
+                if registry is not None:
+                    await registry.refresh_capability()
+                    await registry.retry_cleanup()  # a slot left half removed is finished before anything new is offered
+                slot_view = registry.view() if registry is not None else {}
                 access = access_options(compiled, getattr(self.context.bootstrap_commission, "bindings", ()),
-                                         demands)
+                                         demands, slot_view)
                 for demand_id, value in access.items():
                     demands[demand_id]["accessOptions"] = value
                 LOG.info("scenario_access_options round=%s %s", run, json.dumps(access, ensure_ascii=False))
@@ -349,8 +368,17 @@ class DirectDecisionRunner:
                 deployed = {c["id"] for c in deployed_gnb_cells(serving)}
                 deployable = [f for f, cell in candidates(self.context).items() if cell.get("id", f) not in deployed]
                 history = current.get("aiDecisions", [])
+                shared_upf = ((compiled.get("bootstrap") or {}).get("upf") or {}).get("name")
+                smf_sessions = {}
+                if registry is not None:
+                    by_supi = {b[1].supi: ue for ue, b in (getattr(getattr(self.context, "city_bootstrap", None),
+                                                                    "bindings", None) or {}).items()}
+                    for slot_id, listed in (await registry.census()).items():
+                        if listed is not None:
+                            smf_sessions[slot_id] = [by_supi.get(s.get("supi")) or s.get("supi") for s in listed]
+                upf_facts = upf_context(slot_view, compiled, core, shared_upf, smf_sessions)
                 pool, excluded = build_candidates(demands, catalog_kinds, history, data["gnbLoad"], deployable,
-                                                  AMBR_CEILING_KBPS)
+                                                  AMBR_CEILING_KBPS, upf_facts)
                 by_id = {c["id"]: c for c in pool}
                 data.update(candidates=candidate_view(pool), excludedCandidates=excluded)
                 LOG.info("scenario_candidates round=%s %s excluded=%s", run,
@@ -422,7 +450,8 @@ class DirectDecisionRunner:
                     view = RoundView(round_id=run, demands=copy.deepcopy(demands), gnb_load=copy.deepcopy(data["gnbLoad"]),
                                      core=copy.deepcopy(core), workloads=data["workloads"],
                                      history=copy.deepcopy(data["previousDecisions"]), candidates=copy.deepcopy(pool),
-                                     excluded=copy.deepcopy(excluded),
+                                     excluded=copy.deepcopy(excluded), upf_slots=copy.deepcopy(slot_view),
+                                     upf_sites=copy.deepcopy(upf_facts["sites"]),
                                      notes={k: data[k] for k in ("qosNote", "accessNote", "coreNote", "candidateNote")})
                     max_calls = self.policy.get("negotiationMaxToolCalls", 8)
                     max_rounds = self.policy.get("negotiationMaxToolRounds", 4)
@@ -509,7 +538,7 @@ class DirectDecisionRunner:
                         return
                     plan, matched = rule_decision(demands, pool, data["gnbLoad"])
                     LOG.info("scenario_rule_decision round=%s result=%s %s", run, matched, json.dumps(plan, ensure_ascii=False))
-                    if matched != "reattach":
+                    if matched == "no_match":
                         await event("completed", **dict(plan, choice=dict(kind="hold")), action="hold", outcome="hold",
                                     skipReason="rule_no_match", provenance=provenance)
                         return
@@ -524,7 +553,10 @@ class DirectDecisionRunner:
                     return
                 at_dispatch = await asyncio.to_thread(direct.store.current, run)
                 rejected = validate_candidate(chosen, at_dispatch["startupReceipt"]["demands"],
-                                              at_dispatch.get("aiDecisions", []), self.catalog, minimum_ambr)
+                                              at_dispatch.get("aiDecisions", []), self.catalog, minimum_ambr,
+                                              registry.view() if registry is not None else {}, shared_upf,
+                                              app_site_limits(compiled),
+                                              (compiled.get("bootstrap") or {}).get("centralSiteId"))
                 if rejected:
                     LOG.warning("scenario_candidate_rejected round=%s candidate=%s %s", run, chosen["id"], rejected)
                     await event("completed", **dict(plan, choice=dict(kind="hold")), action="hold", outcome="hold",
@@ -536,7 +568,13 @@ class DirectDecisionRunner:
                     if "demandId" in choice
                     else [k for k, d in demands.items() if d["trafficStarted"]]
                 )
-                if kind in ("update_qos", "reattach_ue", "reestablish_sessions"):
+                if kind == "deploy_upf":
+                    # Starting a UPF changes no UE's data path: nothing to compare before and after.
+                    selected = []
+                elif kind == "drain_upf":
+                    # Only the demands that really move (traffic on the slot) have a before and after.
+                    selected = [k for k, d in demands.items() if d.get("upfId") == choice["slot"] and d["trafficStarted"]]
+                if kind in ("update_qos", "reattach_ue", "reestablish_sessions", "steer_session"):
                     member = demands[choice["demandId"]]
                     selected = [
                         key
@@ -564,14 +602,16 @@ class DirectDecisionRunner:
                 )
                 phase = "execution"
                 with timed(phase):
-                    async with asyncio.timeout(action_budget) as deadline:
-                        result = await DecisionActions(self.context, self.providers).execute(run, body, choice)
+                    async with asyncio.timeout(action_timeout(self.policy, kind)) as deadline:
+                        actions = DecisionActions(self.context, self.providers)
+                        actions.deadline = deadline
+                        result = await actions.execute(run, body, choice, operation=key)
                 await event(
                     "applied",
                     applied=True,
                     readback=result,
                     appliedAt=time.time(),
-                    outcome="applied",
+                    outcome="applied" if selected or kind not in UPF_SLOT_KINDS else "not_measured",
                     measurementState="receiver_stopped"
                     if kind in ("remove_application", "stop_service_flows")
                     else "awaiting_interval"

@@ -34,8 +34,11 @@ def _container(pod, preferred):
     return preferred if preferred in names else (names[0] if names else None)
 
 
-def build_topology(commission, pods, positions):
-    """Topology from the compiled city (gNB/UPF positions, N3 links, site tiers), live Pods and scenario positions."""
+def build_topology(commission, pods, positions, slots=()):
+    """Topology from the compiled city (gNB/UPF positions, N3 links, site tiers), live Pods and scenario positions.
+
+    slots: ids of declared UPF slots (compiled city.upfSlots) to add as UPFs beside the ones the N3 links name. The
+    gNBs keep their linked UPF as the default; a UE served by a slot UPF gets its classes through ue.serving_upf_id."""
     from backend.onprem.domain.city.startup import deployed_gnb_cells
     city = commission.compiled['city']
     sites = city.get('sites') or {}
@@ -51,6 +54,12 @@ def build_topology(commission, pods, positions):
             pod = _single(items, lambda p, name=link['targetId']: app(p) == name)
             upfs[link['targetId']] = lr.UpfNode(link['targetId'], pod and pod['metadata']['name'],
                 pod and _container(pod, link['targetId']), site['tier'], tuple(site['position']), link['peerIp'])
+    for slot in city.get('upfSlots') or ():
+        site = sites.get(slot.get('site')) or {}
+        if slot['id'] in (slots or ()) and slot['id'] not in upfs and 'position' in site:
+            pod = _single(items, lambda p, name=slot['id']: app(p) == name)
+            upfs[slot['id']] = lr.UpfNode(slot['id'], pod and pod['metadata']['name'], pod and _container(pod, slot['id']),
+                site.get('tier') or slot.get('tier'), tuple(site['position']), slot['n3Ip'])
     gnbs, workloads = [], {}
     for cell in deployed_gnb_cells(commission.compiled):
         workload = cell['workload']

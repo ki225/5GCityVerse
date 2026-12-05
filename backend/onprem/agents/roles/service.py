@@ -6,7 +6,7 @@ SERVICE = Role(
           "targets (windowQos, roundVerdict). You cannot change the network yourself. You protect UEs that meet "
           "their targets from being harmed by a change and you push for changes that fix sustained misses."),
     tools=("get_round_overview", "get_ue_qos", "get_cell_load", "get_access_options", "get_upf_usage", "get_core_load",
-           "get_host_pressure", "get_recent_decisions", "explain_candidate", "list_proposed", "get_notes"),
+           "get_host_pressure", "get_upf_slots", "get_recent_decisions", "explain_candidate", "list_proposed", "get_notes"),
     proposal_kinds=(),
     phases=dict(
         brief=("Write the round's brief: one issue per UE target that is missed or at risk, with severity (critical: "

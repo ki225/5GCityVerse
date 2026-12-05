@@ -153,6 +153,19 @@ def _supi_of(context):
     return result
 
 
+def _upf_names(context):
+    """{N4 address: UPF id} of the shared UPF and the declared UPF slots, so a usage report's upf_node names the slot."""
+    try:
+        compiled = context.bootstrap_commission.compiled
+        names = {slot["n4Ip"]: slot["id"] for slot in compiled["city"].get("upfSlots") or ()}
+        shared = compiled["bootstrap"]["upf"]
+        if shared.get("n4Address") and shared.get("name"):
+            names[shared["n4Address"]] = shared["name"]
+        return names
+    except Exception:
+        return {}
+
+
 def _site_of(context):
     cache = getattr(context, "kube_cache", None)
     if cache is None:
@@ -219,8 +232,10 @@ async def core_observations(context, demands, *, reads=None):
         upf_id = demands[demand_id].get("upfId")
         if upf_id and row.get("upfNode") in upfs:
             upfs[row["upfNode"]]["upfIds"].add(upf_id)
+    names = _upf_names(context)
     upf_view = [dict(u, uplinkMbps=round(u["uplinkMbps"], 2), downlinkMbps=round(u["downlinkMbps"], 2),
-                     upfIds=sorted(u["upfIds"])) for _, u in sorted(upfs.items(), key=lambda item: str(item[0]))]
+                     upfIds=sorted(u["upfIds"]), **({"upfId": names[node]} if node in names else {}))
+                for node, u in sorted(upfs.items(), key=lambda item: str(item[0]))]
     result = dict(available=True, source="prometheus", rateWindow=RATE_WINDOW, upfs=upf_view,
                   sites=_site_view(pods, _site_of(context)), host=None if isinstance(host, Exception) else host,
                   readSeconds=round(time.monotonic() - started, 2))

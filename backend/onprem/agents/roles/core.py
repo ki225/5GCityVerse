@@ -9,10 +9,13 @@ CORE = Role(
     name="core",
     goal=("You are the core agent. You own the 5G core: session QoS on the UPF (QER), application placement and PDU "
           "sessions. Your goal is to fix misses the core can fix using UPF usage (policing), core and site load and host "
-          "pressure with the least resource use. You may only propose your own candidates."),
-    tools=("get_round_overview", "get_ue_qos", "get_access_options", "get_upf_usage", "get_core_load", "get_host_pressure",
-           "get_recent_decisions", "list_my_candidates", "explain_candidate", "get_notes"),
-    # Later UPF actions (deploy_upf, drain_upf, steer_session) are added here only.
+          "pressure with the least resource use; a UPF slot (get_upf_slots) can be deployed at an edge or distributed site, "
+          "a UE's PDU session steered to it (its applications move to the slot's site in the same action, so judge it by "
+          "modelRttMsWithApp, the RTT with the application beside the UPF, never by modelRttMs alone) and the slot drained "
+          "when unused (sessions and applications go back). You may only propose your own candidates."),
+    tools=("get_round_overview", "get_ue_qos", "get_access_options", "get_upf_usage", "get_core_load", "get_upf_slots",
+           "get_host_pressure", "get_recent_decisions", "list_my_candidates", "explain_candidate", "get_notes"),
+    # UPF actions: deploy_upf starts a declared slot, steer_session moves one UE's PDU session, drain_upf takes a slot back.
     proposal_kinds=("update_qos", "place_application", "reestablish_sessions", "start_service_flows", "deploy_upf",
                     "drain_upf", "steer_session"),
     phases=dict(propose=_PROPOSE, revise=_REVISE),

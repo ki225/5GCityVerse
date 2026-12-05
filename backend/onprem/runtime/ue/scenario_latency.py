@@ -6,6 +6,7 @@ import time
 from types import SimpleNamespace
 
 from backend.onprem.runtime.traffic.scenario_job import ACTION_TIMEOUTS, retry_timeouts
+from backend.onprem.runtime.resources.upf_slots import UpfSlots
 from backend.onprem.runtime.ue.direct_gnb import serving_topology
 from dataclasses import replace
 
@@ -64,7 +65,8 @@ class ScenarioLatency:
         positions = {r['ueId']: (r['position']['x'], r['position']['y']) for r in rows}
         inventory = {'items': self.context.kube_cache.list('Pod')}
         city = SimpleNamespace(compiled=serving_topology(self.context), bindings=self.context.bootstrap_commission.bindings)
-        topo = build_topology(city, inventory, positions)
+        registry = getattr(self.context, 'upf_slots', None)
+        topo = build_topology(city, inventory, positions, registry.deployed_ids() if isinstance(registry, UpfSlots) else ())
         selected = {r['ueId']: r for r in rows}
         ues = tuple(replace(u, serving_upf_id=selected[u.ue_id]['upfId']) for u in topo.ues if u.ue_id in selected)
         cells = {u.serving_gnb_id for u in ues}

@@ -159,7 +159,8 @@ def ai_events(db, run, value, ue_of):
             add(db, run, 'ai.action', f'AI 第 {number} 輪:{name}{target}' + (f',原因:{_short_reason(reason)}' if reason else '') + (f"({d['verdictNote']})" if d.get('verdictNote') else ''),
                 source='ai', ue=ue, demand=choice.get('demandId'), params=dict(base, ueId=ue, gnb=choice.get('gnb'), reason=reason[:600], verdictNote=d.get('verdictNote')),
                 dedupe=f'ai:{key}:action')
-        if phase == 'measured' or (phase == 'applied' and d.get('measurementState') == 'round_ended'):
+        unmeasured = phase == 'applied' and d.get('measurementState') == 'no_active_demand' and d.get('outcome') == 'not_measured'
+        if phase == 'measured' or unmeasured or (phase == 'applied' and d.get('measurementState') == 'round_ended'):
             outcome = d.get('outcome') if phase == 'measured' else 'not_measured'
             changes = _changes(d.get('comparisons'), outcome) if phase == 'measured' else []
             change = changes[0] if changes else None

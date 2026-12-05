@@ -10,6 +10,7 @@ from backend.onprem.domain.evidence.registration import BINARY, SOCKET
 from backend.onprem.runtime.resources.application_readback import application_manifest
 from backend.onprem.runtime.resources.bootstrap_workloads import ready_pod
 from backend.onprem.runtime.resources.kube_cache import KubectlError
+from backend.onprem.runtime.resources.upf_slots import UpfSlots
 from backend.onprem.runtime.ue.direct_gnb import serving_topology
 from backend.onprem.runtime.traffic.scenario_job import ACTION_TIMEOUTS, context_text, echo_profile, retry_timeouts
 
@@ -25,6 +26,10 @@ class DemandResources:
     def __init__(self, context, run, demand, participant, row, config):
         self.context, self.run, self.demand = context, run, demand
         self.row, self.catalog, self.smf = row, config['applications'], config['sessions']
+        registry = getattr(context, 'upf_slots', None)
+        if isinstance(registry, UpfSlots):
+            # Deployed slots are SMF targets of the scenario's PDU sessions as long as they exist.
+            self.smf = dict(self.smf, targets=registry.smf_targets(self.smf['targets']))
         self.cache = context.kube_cache
         self.client = self.cache.client
         self.commission = context.bootstrap_commission
