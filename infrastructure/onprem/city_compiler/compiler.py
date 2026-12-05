@@ -14,6 +14,7 @@ from .deployment.pair_profile import compile_pair
 from .deployment.ran_configuration import configuration
 from .deployment.resources import MIB, compile_resources
 from .deployment.runtime_profile import compiled_latency_model, parse_runtime
+from .deployment.upf_slots import compile_upf_slots
 
 
 def canonical_numbers(value):
@@ -124,6 +125,8 @@ def compile_city(definition, records, runtime, base):
                 "peerIp": transport["n3Subnet"] + "." + ("10" if up else str(ran.n3_host)),
                 "delayUs": int(delay), "computeSiteId": central, "tier": "central", "cellId": gnb_id,
                 "model": "declared-connectivity/v1"})
+    upf_slots = compile_upf_slots(adapter.upf_slots, sites=compiled_sites, service_pools=adapter.service_pools.values(),
+        shared=transport, gnb_n3_hosts=[t.n3_host for t in transports.values()], central=central)
     envelope = msgspec.to_builtins(adapter.host_envelope)
     # Decimal strings survive Helm's JSON float decoding even beyond 2**53.
     # The v1 runtime profile remains MiB; this conversion is exact, never rounded.
@@ -146,6 +149,8 @@ def compile_city(definition, records, runtime, base):
     values["city"].update(schemaVersion="cityverse.city-infra/v2", coordinates=msgspec.to_builtins(city.coordinates),
         sites=compiled_sites, gnbs=cells, slices=compiled_services, hostEnvelope=envelope,
         transportDelay=transport_delay, n3Links=links)
+    if upf_slots:  # absent for cities without slots, which keeps their historical digest
+        values["city"]["upfSlots"] = upf_slots
     values["bootstrap"].update(centralSiteId=central, selectedGnbId=selected)
     values["bootstrap"].pop("additionalGnbIds", None)
     values["bootstrap"].pop("gnbConfigurations", None)

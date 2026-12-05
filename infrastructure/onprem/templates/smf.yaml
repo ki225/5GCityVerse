@@ -10,6 +10,28 @@
 {{- $_ := set $origins $upf.n4Address (printf "http://%s-evidence.%s.svc.cluster.local:9081" $upf.name .Release.Namespace) -}}
 {{- $origins = mergeOverwrite $origins (deepCopy $runtimeValues.smf.extraUpfOrigins) -}}
 {{- end -}}
+{{- /* Pre-declared UPF slots become pinned dynamic templates (SMF registers them at run time); upNodes stays shared-only. */ -}}
+{{- $templates := deepCopy $runtimeValues.smf.dynamicUpfTemplates -}}
+{{- if $runtimeValues.enabled -}}
+{{- $dnns := list -}}
+{{- range $slice := .Values.city.slices -}}
+{{- $dnns = append $dnns (default "internet" $slice.dnn) -}}
+{{- end -}}
+{{- range $slot := default (list) .Values.city.upfSlots -}}
+{{- $infos := list -}}
+{{- range $slice := $groups -}}
+{{- $rows := list -}}
+{{- range $service := $slice.services -}}
+{{- $rows = append $rows (dict "dnn" $service.dnn "pools" (list (dict "cidr" $slot.uePool))) -}}
+{{- end -}}
+{{- $infos = append $infos (dict "sNssai" (dict "sst" $slice.sst "sd" $slice.sd) "dnnUpfInfoList" $rows) -}}
+{{- end -}}
+{{- $node := dict "type" "UPF" "nodeID" $slot.n4Ip "addr" $slot.n4Ip "sNssaiUpfInfos" $infos
+      "interfaces" (list (dict "interfaceType" "N3" "endpoints" (list $slot.n3Ip) "networkInstances" ($dnns | uniq))) -}}
+{{- $_ := set $templates $slot.id (dict "node" $node "linkTo" (list "ran-access")) -}}
+{{- $_ := set $origins $slot.n4Ip (printf "http://%s-evidence.%s.svc.cluster.local:9081" $slot.id $.Release.Namespace) -}}
+{{- end -}}
+{{- end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -99,7 +121,7 @@ spec:
         prometheus.io/path: /metrics
         prometheus.io/port: "9091"
         {{- if $runtimeValues.enabled }}
-        checksum/native-config: {{ $runtimeValues.smf | toJson | sha256sum }}
+        checksum/native-config: {{ dict "smf" $runtimeValues.smf "templates" $templates | toJson | sha256sum }}
         {{- end }}
         k8s.v1.cni.cncf.io/networks: '[{"name":"n4","interface":"n4","ips":["172.22.4.10/24"]}]'
     spec:
@@ -122,7 +144,7 @@ spec:
             - name: SMF_SESSION_QER_UPF_ORIGINS
               value: {{ $origins | toJson | quote }}
             - name: SMF_DYNAMIC_UPF_TEMPLATES
-              value: {{ $runtimeValues.smf.dynamicUpfTemplates | toJson | quote }}
+              value: {{ $templates | toJson | quote }}
             {{- end }}
           securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
           resources: {{ .Values.city.core.smf.resources | toYaml | nindent 12 }}

@@ -1,5 +1,6 @@
 """Versioned adapter-only inputs absent from the domain's portable definitions."""
 import ipaddress
+import re
 from typing import Literal
 
 import msgspec
@@ -56,6 +57,15 @@ class SiteApplications(Value):
     max_instances: int
 
 
+class UpfSlot(Value):
+    """A pre-declared UPF slot; addresses and pool are derived by the compiler."""
+    id: str
+    site: str
+
+
+UPF_SLOT_ID = re.compile(r"^upf-[a-z0-9-]+$")
+
+
 class RuntimeProfile(Value):
     schema_version: Literal["cityverse.helm-adapter/v1"]
     ref: str
@@ -71,6 +81,8 @@ class RuntimeProfile(Value):
     gnb_transports: dict[str, RanTransport] = msgspec.field(default_factory=dict)
     # Optional segmented latency actuator (access/backhaul/UPF tier); absent = disabled.
     latency_model: LatencyModelProfile | None = None
+    # Optional pre-declared UPF slots (ordered); the backend activates them at run time.
+    upf_slots: list[UpfSlot] = msgspec.field(default_factory=list)
 
 
 def parse_runtime(raw):
@@ -96,7 +108,14 @@ def parse_runtime(raw):
     if any(pool.version != 4 for pool in pools) or any(
             a.overlaps(b) for i, a in enumerate(pools) for b in pools[i + 1:]):
         raise ValueError("service pools require disjoint IPv4 networks")
+    ids = [slot.id for slot in result.upf_slots]
+    if len(set(ids)) != len(ids) or any(not UPF_SLOT_ID.fullmatch(i) or len(i) > 63 for i in ids):
+        raise ValueError("upfSlots ids must be unique and match ^upf-[a-z0-9-]+$")
+    if len(ids) > 9:  # n3/n6 hosts .11-.19; .20 is the application endpoint (see upf_slots.py)
+        raise ValueError("too many upfSlots for the current IPv4 adapter range")
     raw = msgspec.to_builtins(result)
+    if not raw["upfSlots"]:
+        raw.pop("upfSlots")  # profiles without slots keep their historical digest
     if not raw["gnbTransports"]:
         raw.pop("gnbTransports")  # single-gNB profiles keep their historical digest
     if raw.get("latencyModel") is None:

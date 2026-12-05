@@ -376,6 +376,30 @@
             }
           }
         },
+        "upfSlots": {
+          "type": "array",
+          "maxItems": 9,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "site", "tier", "n3Ip", "n4Ip", "n6Ip", "uePool", "resources"],
+            "properties": {
+              "id": {"type": "string", "pattern": "^upf-[a-z0-9-]+$", "maxLength": 63},
+              "site": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$", "maxLength": 63},
+              "tier": {"enum": ["central", "distributed", "edge"]},
+              "n3Ip": {"type": "string", "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}$"},
+              "n4Ip": {"type": "string", "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}$"},
+              "n6Ip": {"type": "string", "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}$"},
+              "uePool": {"type": "string", "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}/[0-9]{1,2}$"},
+              "resources": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["requests", "limits"],
+                "properties": {"requests": {"type": "object"}, "limits": {"type": "object"}}
+              }
+            }
+          }
+        },
         "schemaVersion": {
           "const": "cityverse.city-infra/v2"
         },

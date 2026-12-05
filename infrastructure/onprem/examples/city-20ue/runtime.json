@@ -16,8 +16,34 @@
     }
   },
   "servicePools": {
-    "embb": "10.101.0.0/21"
+    "embb": "10.101.0.0/24"
   },
+  "upfSlots": [
+    {
+      "id": "upf-edge-nw",
+      "site": "edge-nw"
+    },
+    {
+      "id": "upf-edge-ne",
+      "site": "edge-ne"
+    },
+    {
+      "id": "upf-edge-sw",
+      "site": "edge-sw"
+    },
+    {
+      "id": "upf-edge-se",
+      "site": "edge-se"
+    },
+    {
+      "id": "upf-distributed-north",
+      "site": "distributed-north"
+    },
+    {
+      "id": "upf-distributed-south",
+      "site": "distributed-south"
+    }
+  ],
   "ranTransport": {
     "workload": "gnb-embb",
     "networkIndex": 1,
@@ -29,28 +55,28 @@
       "maxInstances": 2
     },
     "distributed-north": {
-      "allowed": false,
-      "maxInstances": 0
+      "allowed": true,
+      "maxInstances": 2
     },
     "distributed-south": {
-      "allowed": false,
-      "maxInstances": 0
+      "allowed": true,
+      "maxInstances": 2
     },
     "edge-nw": {
-      "allowed": false,
-      "maxInstances": 0
+      "allowed": true,
+      "maxInstances": 2
     },
     "edge-ne": {
-      "allowed": false,
-      "maxInstances": 0
+      "allowed": true,
+      "maxInstances": 2
     },
     "edge-sw": {
-      "allowed": false,
-      "maxInstances": 0
+      "allowed": true,
+      "maxInstances": 2
     },
     "edge-se": {
-      "allowed": false,
-      "maxInstances": 0
+      "allowed": true,
+      "maxInstances": 2
     }
   },
   "transportDelayEnabled": true,

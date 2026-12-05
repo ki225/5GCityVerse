@@ -21,7 +21,7 @@
     "maxRounds": 5,
     "intervalSeconds": 30,
     "decisionTimeoutSeconds": 150,
-    "actionTimeoutSeconds": 180
+    "actionTimeoutSeconds": 300
   },
   "policy_catalog": {
     "allowed_metrics": [
