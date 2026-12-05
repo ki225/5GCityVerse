@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 from oci_artifact import inspect_oci, require, sha
-from artifact_profiles import HISTORICAL_GNB, REGISTRATION_PAIR
+from artifact_profiles import HISTORICAL_GNB, PAIR_PROFILES
 
 CAPABILITY = "cityverse.free-ran-gnb.snssai-list/v1"
 SOURCE = "f5f7848585d69dabe2e2023de388833bb80e6581"
@@ -29,21 +29,35 @@ def regular_file(root, relative):
     return path
 
 
+def select_pair_profile(receipt):
+    """The one known pair profile whose mode and exact capability list equal the receipt's."""
+    matches = [p for p in PAIR_PROFILES
+               if receipt.get("mode") == p.mode and receipt.get("capabilities") == list(p.capabilities)]
+    require(len(matches) == 1, "trusted build lacks required tests/capability")
+    return matches[0]
+
+
 def verify_from_environment(image, gnb_configuration, *, profile=HISTORICAL_GNB, registration_profile=None):
-    require(profile in (HISTORICAL_GNB, REGISTRATION_PAIR), "unsupported reviewed artifact profile")
-    patches = PATCHES | ({"fru-registration-v1.patch", "fru-membership-v1.patch", "fru-registration-nssai-v1.patch"}
-                         if profile == REGISTRATION_PAIR else set())
-    recipe = {"backend/onprem/images/" + profile.builder + "/" + name
-              for name in ("build.py", "capability_checks.py")}
-    recipe |= {"backend/onprem/images/oci_overlay.py"} | {"backend/onprem/images/patches/" + p for p in patches}
+    """profile: HISTORICAL_GNB, or PAIR_PROFILES to accept exactly one known pair profile chosen from the receipt."""
+    require(profile == HISTORICAL_GNB or profile == PAIR_PROFILES, "unsupported reviewed artifact profile")
     directory = os.environ.get("CITYVERSE_GNB_ARTIFACT_DIR")
     if not directory:
         return False
     root = Path(directory).resolve(strict=True)
     receipt_bytes = regular_file(root, "build-receipt.json").read_bytes()
     receipt = json.loads(receipt_bytes)
+    if profile == PAIR_PROFILES:
+        profile = select_pair_profile(receipt)
+    pair = profile in PAIR_PROFILES
+    patches = PATCHES | ({"fru-registration-v1.patch", "fru-membership-v1.patch", "fru-registration-nssai-v1.patch"}
+                         if pair else set()) | {name for name, _ in profile.pinned_patches}
+    for name, digest in profile.pinned_patches:
+        require(receipt.get("patchesSha256", {}).get(name) == digest, "unexpected pinned patch identity: " + name)
+    recipe = {"backend/onprem/images/" + profile.builder + "/" + name
+              for name in ("build.py", "capability_checks.py")}
+    recipe |= {"backend/onprem/images/oci_overlay.py"} | {"backend/onprem/images/patches/" + p for p in patches}
     cell_patch = 'fru-gnb-serving-cell.patch'
-    if profile == REGISTRATION_PAIR and cell_patch in receipt['patchesSha256']:
+    if pair and cell_patch in receipt['patchesSha256']:
         require(receipt['patchesSha256'][cell_patch]=='c14ca2e5b67b811b468cc99ee35baf124189b61bc12f32c4180a8c9748abf30b',
                 'unexpected serving-cell identity patch')
         patches.add(cell_patch)
@@ -102,7 +116,7 @@ def verify_from_environment(image, gnb_configuration, *, profile=HISTORICAL_GNB,
         result = subprocess.run(command, cwd=work, capture_output=True, text=True,
                                 timeout=15, env={"PATH": "/usr/bin:/bin", "LANG": "C"})
         require(result.returncode != 0, "verified binary accepts empty service list")
-        if profile == REGISTRATION_PAIR:
+        if pair:
             from pair_checks import check_pair_cli
             check_pair_cli(executable, work, gnb_configuration, source, registration_profile)
     return True

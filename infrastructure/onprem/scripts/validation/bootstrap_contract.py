@@ -5,7 +5,7 @@ import json
 
 import yaml
 from gnb_artifact import verify_from_environment
-from artifact_profiles import HISTORICAL_GNB, REGISTRATION_PAIR
+from artifact_profiles import HISTORICAL_GNB, PAIR_PROFILES
 from pair_contract import validate_pair
 
 
@@ -71,7 +71,7 @@ def validate_bootstrap(names, *, require_deployable=False):
     if pair is not None:
         validate_pair(pair, actual_image, configured)
     verified = verify_from_environment(actual_image, gnb_configs[0],
-        profile=REGISTRATION_PAIR if pair is not None else HISTORICAL_GNB)
+        profile=PAIR_PROFILES if pair is not None else HISTORICAL_GNB)
     status = "offline_artifact_verified" if verified else "blocked_ran_image_capability"
     if require_deployable:
         require(verified, "bootstrap blocked: explicit trusted offline RAN artifact proof required")

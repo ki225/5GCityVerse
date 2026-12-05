@@ -55,6 +55,12 @@ bootstrap. The current `fru-registration-image-v1` recipe adds
 `fru-registration-v1.patch`, `fru-membership-v1.patch` and
 `fru-registration-nssai-v1.patch`. It must advertise registration-only,
 multi-slice, deferred-PDU, RAN membership and UE NSSAI authorization capabilities.
+A second reviewed pair profile, `REGISTRATION_PAIR_UL_TNL`, is the first plus the
+`fru-gnb-per-session-ul-tnl.patch` (sha256 pinned in `artifact_profiles.py`) and the
+`cityverse.free-ran-gnb.per-session-ul-tnl/v1` capability. The verifier picks the profile
+by exact match of the receipt mode and capability list against these two known profiles;
+each profile accepts only its own patch and capability sets, so a receipt with an unknown
+patch, a missing or extra capability, or a different patch hash is rejected.
 These adapters do not modify existing artifacts.
 The offline status is `offline_pair_capability_verified`, never liveReady.
 
