@@ -89,6 +89,7 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,ac
           <strong>{d.ueId}</strong><span>{serviceName(d.serviceId,ue?.serviceIds.indexOf(d.serviceId)??0)}</span>
           <span>{formatRate(rate)}</span>
           <span className="demand-tag" data-testid="demand-quality">{d.qualityLevel}</span>
+          <span className="demand-tag" data-testid="demand-priority">{terms.priority} {d.priority==='high'?terms.priorityHigh:d.priority==='low'?terms.priorityLow:terms.priorityNormal}</span>
           {(()=>{const moved=gnbChange(gnb,actualGnb?.get(d.ueId));return moved
             ? <span className="demand-tag" data-testid="demand-gnb" data-moved="true" title={`草稿設定 ${moved.draft};目前實際連線在 ${moved.actual}(AI 已調整)`}>{terms.servingGnb} {moved.draft} → {moved.actual}(AI 已調整)</span>
             : <span className="demand-tag" data-testid="demand-gnb">{terms.servingGnb} {gnb??'—'}</span>})()}

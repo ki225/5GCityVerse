@@ -1,6 +1,6 @@
 import {useEffect,useRef,useState} from 'react'
 import {terms,continuityLabels,positionText,serviceName,trafficName} from '../../../i18n/terms'
-import type {DemandCatalog,ServiceDemand} from '../../../services/intent/cityDemandWorkspace'
+import type {DemandCatalog,DemandPriority,ServiceDemand} from '../../../services/intent/cityDemandWorkspace'
 import type {Point} from '../../domain/model'
 import {formatRate,clampRate,parseMbps,mbpsText,RATE_STEP_BPS} from '../../domain/rateFormat'
 
@@ -49,6 +49,11 @@ function withServing(row:ServiceDemand,gnb?:string):ServiceDemand {
   const {servingGnbId:_,...rest}=row
   return gnb?{...rest,servingGnbId:gnb}:rest
 }
+/** A demand with the chosen priority; normal is the absence of the key. */
+function withPriority(row:ServiceDemand,priority:DemandPriority):ServiceDemand {
+  const {priority:_,...rest}=row
+  return priority==='normal'?rest:{...rest,priority}
+}
 export function DemandEditor({catalog,demands,initial,position,editing,editable,servingGnb,onSave,onClose,onRemove}:{
   servingGnb?:string;catalog:DemandCatalog;demands:ServiceDemand[];initial:ServiceDemand;position?:Point;editing:boolean;editable:boolean
   onSave:(row:ServiceDemand)=>void;onClose:()=>void;onRemove:()=>void
@@ -80,6 +85,8 @@ export function DemandEditor({catalog,demands,initial,position,editing,editable,
           <RateBox bps={rate??lo} min={lo} max={hi} onChange={setRate}/></>}</div>
       <Choices label={terms.serviceQuality} values={([terms.basic,terms.highQuality] as const).map(q=>[q,q])} selected={row.qualityLevel}
         onChange={q=>setRow({...row,qualityLevel:q as ServiceDemand['qualityLevel']})}/>
+      <Choices label={terms.priority} values={([['high',terms.priorityHigh],['normal',terms.priorityNormal],['low',terms.priorityLow]] as [string,string][])} selected={row.priority??'normal'}
+        onChange={p=>setRow(withPriority(row,p as DemandPriority))}/>
       <Choices label={terms.continuity} values={(catalog.continuityRequirements??['嚴格連線保持']).map(c=>[c,continuityLabels[c]])} selected={row.continuityRequirement}
         onChange={c=>setRow({...row,continuityRequirement:c as ServiceDemand['continuityRequirement']})}/>
     </fieldset>

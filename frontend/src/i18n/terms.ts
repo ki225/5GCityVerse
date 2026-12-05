@@ -25,7 +25,7 @@ export const terms = {
   continuity: '連線保持', lockDemand: '鎖定需求', emptyDemand: '尚未建立需求',
   placeUe:'新增 UE', editUe:'編輯 UE', add:'加入', cancel:'取消', remove:'移除', service:'服務',
   limitReached:'已達需求上限', limitUnknown:'上限未知', noUnusedUe:'沒有可用 UE', localPosition:'位置未被採用', demandCount:'項需求',
-  aiAutoNote:(max:number|null,cycle?:number)=>'送出後 AI 會自動開始,不需要手動啟動;每輪先量測再調整網路,'+(max?'最多跑 '+max+' 輪':'會連續跑數輪')+(cycle?'(目前第 '+cycle+' 輪)':'')+',結束後流量仍持續。',resultEnded:'已結束',resultEndedHint:'情境已停止,以下是最後一輪的結果與圖表',cleanupRetrying:(attempt:number)=>'清理重試中'+(attempt>0?'(第 '+attempt+' 次)':''),insufficientData:'資料不足',insufficientDetail:(rate:number,probes:number)=>'吞吐量 '+rate+' 筆、回應 '+probes+' 筆',startDisabledPrefix:'無法啟動:',startNeedSave:'需先按「保存」,才能啟動情境',startPending:'處理中,請稍候',startOverLimit:'需求數量超過上限,請先刪除部分需求',startUncertain:'上一次操作結果未確認,請先按「核對」',startAlreadySubmitted:'這份需求已送出;要再跑一次,請先修改需求並按「保存」', placeOnInfra:'這裡是機房或基地台(含名稱),不能放置 UE;請點旁邊的空地',placeOutside:'超出地圖範圍,不能放置 UE', basic:'基本', highQuality:'高品質', apply:'套用',
+  aiAutoNote:(max:number|null,cycle?:number)=>'送出後 AI 會自動開始,不需要手動啟動;每輪先量測再調整網路,'+(max?'最多跑 '+max+' 輪':'會連續跑數輪')+(cycle?'(目前第 '+cycle+' 輪)':'')+',結束後流量仍持續。',resultEnded:'已結束',resultEndedHint:'情境已停止,以下是最後一輪的結果與圖表',cleanupRetrying:(attempt:number)=>'清理重試中'+(attempt>0?'(第 '+attempt+' 次)':''),insufficientData:'資料不足',insufficientDetail:(rate:number,probes:number)=>'吞吐量 '+rate+' 筆、回應 '+probes+' 筆',startDisabledPrefix:'無法啟動:',startNeedSave:'需先按「保存」,才能啟動情境',startPending:'處理中,請稍候',startOverLimit:'需求數量超過上限,請先刪除部分需求',startUncertain:'上一次操作結果未確認,請先按「核對」',startAlreadySubmitted:'這份需求已送出;要再跑一次,請先修改需求並按「保存」', placeOnInfra:'這裡是機房或基地台(含名稱),不能放置 UE;請點旁邊的空地',placeOutside:'超出地圖範圍,不能放置 UE', basic:'基本', priority:'優先級', priorityHigh:'高', priorityNormal:'一般', priorityLow:'低', highQuality:'高品質', apply:'套用',
   addDemand: '新增服務需求', refresh: '重新整理', loading: '載入中', loadFailed: '無法載入城市設定',
   failed: '操作失敗', demandHistory: '需求紀錄', receiverRate: '接收速率',
 } as const
@@ -107,7 +107,7 @@ export const systemTerms={
   diffTitle:'與目前情境的差異', diffNone:'內容與上一輪相同,但送出仍會整輪重啟',cleanupBlocked:'資源清理受阻,可按「重試釋放」再試一次',failedRecoverable:'情境啟動失敗,可按「停止」結束並回到編輯', diffBaseUnknown:'基準未知',
   diffAdded:'新增', diffRemoved:'移除', diffModified:'修改', diffUnchanged:'無變化',
   diffReattach:'⚠ 重新接入', diffInterrupt:'會中斷此 UE 流量(非 handover)', diffRestartAll:'整輪重啟,所有 UE 中斷',
-  fieldNames:{serviceId:'服務',traffic:'流量',qualityLevel:'服務品質',continuityRequirement:'連線保持',position:'位置'} as Record<string,string>,
+  fieldNames:{serviceId:'服務',traffic:'流量',qualityLevel:'服務品質',priority:'優先級',continuityRequirement:'連線保持',position:'位置'} as Record<string,string>,
 }
 
 const slotReasons: Record<string, string> = {

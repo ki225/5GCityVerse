@@ -9,11 +9,15 @@ import {latestStateRevision} from '../systemState'
 import type {DemandLimits} from '../../domain/scenarioLimits'
 
 export type QualityLevel = '基本' | '高品質'
+export type DemandPriority = 'high' | 'normal' | 'low'
+export const DEMAND_PRIORITIES: DemandPriority[] = ['high','normal','low']
 export type ContinuityRequirement = '嚴格連線保持' | '僅觀測連線狀態'
 export interface ServiceDemand {
   position?: {x:number; y:number}
   /** Operator-chosen serving gNB; absent means the access mode decides. Chosen only while editing a draft. */
   servingGnbId?: string
+  /** Absent means normal; the wire form omits 'normal'. */
+  priority?: DemandPriority
   demandId: string; ueId: string; serviceId: string
   traffic: { profileId: string; loadParameters: { targetSendRateBps?: number } }
   qualityLevel: QualityLevel; continuityRequirement: ContinuityRequirement
@@ -160,10 +164,11 @@ export function validateDemandPositions(rows: ServiceDemand[], bounds?: MetreBou
 }
 export function requestDemands(demands:ServiceDemand[], catalog:DemandCatalog) {
   // Project both sides of the dirty check into wire order, independent of JSON key order on readback.
-  return demands.map(({demandId,ueId,serviceId,qualityLevel,continuityRequirement,traffic,position,servingGnbId})=>({
+  return demands.map(({demandId,ueId,serviceId,qualityLevel,continuityRequirement,traffic,position,servingGnbId,priority})=>({
     demandId,ueId,serviceId,qualityLevel,continuityRequirement,
     traffic:{profileId:traffic.profileId,loadParameters:{...traffic.loadParameters}},
     ...(servingGnbId ? {servingGnbId} : {}),
+    ...(priority && priority!=='normal' ? {priority} : {}),
     ...(catalog.positionedDemands===true && position ? {position:{x:position.x,y:position.y}} : {})
   }))
 }
@@ -172,8 +177,9 @@ export function validateServiceDemands(value: unknown, catalog: DemandCatalog): 
   validateDemandPositions(value,catalog.bounds)
   const ids=new Set<string>()
   for(const d of value) {
-    if (!keys(d,['position','servingGnbId','demandId','ueId','serviceId','traffic','qualityLevel','continuityRequirement']) || !string(d.demandId)
+    if (!keys(d,['position','servingGnbId','priority','demandId','ueId','serviceId','traffic','qualityLevel','continuityRequirement']) || !string(d.demandId)
       || (d.servingGnbId!==undefined && !string(d.servingGnbId))
+      || (d.priority!==undefined && !DEMAND_PRIORITIES.includes(d.priority))
       || ids.has(d.demandId) || !string(d.ueId) || !string(d.serviceId)
       || !['基本','高品質'].includes(d.qualityLevel)
       || !(catalog.continuityRequirements??['嚴格連線保持']).includes(d.continuityRequirement)
@@ -202,11 +208,11 @@ export function parseDemandDraft(value: unknown, catalog: DemandCatalog, expecte
   if(!Array.isArray(value.serviceDemands) || value.serviceDemands.length>1024)invalid('invalid_service_demands')
   const rows=value.serviceDemands.map(row=>{
     if(!object(row) || !object(row.traffic) || !object(row.traffic.loadParameters))invalid('invalid_service_demands')
-    const {demandId,ueId,serviceId,qualityLevel,continuityRequirement,position,servingGnbId}=row
+    const {demandId,ueId,serviceId,qualityLevel,continuityRequirement,position,servingGnbId,priority}=row
     const {profileId,loadParameters:{targetSendRateBps}}=row.traffic
     return {demandId,ueId,serviceId,qualityLevel,continuityRequirement,
       traffic:{profileId,loadParameters:targetSendRateBps===undefined?{}:{targetSendRateBps}},
-      ...(position===undefined?{}:{position}),...(servingGnbId===undefined?{}:{servingGnbId})}
+      ...(position===undefined?{}:{position}),...(servingGnbId===undefined?{}:{servingGnbId}),...(priority===undefined||priority==='normal'?{}:{priority})}
   })
   validateServiceDemands(rows,catalog)
   return {schemaVersion:value.schemaVersion,scenarioRunId:value.scenarioRunId,revision:value.revision,
