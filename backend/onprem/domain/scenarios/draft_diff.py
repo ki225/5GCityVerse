@@ -7,7 +7,9 @@ failed or unknown is reported as such and is never treated as "unchanged".
 from __future__ import annotations
 
 SCHEMA = 'cityverse.draft-diff/v1'
-COMPARED = ('serviceId', 'traffic', 'qualityLevel', 'continuityRequirement', 'position')
+COMPARED = ('serviceId', 'traffic', 'qualityLevel', 'continuityRequirement', 'position', 'priority')
+# A field missing from a demand frozen before the field existed compares as its default.
+DEFAULTS = {'priority': 'normal'}
 
 
 def _executed_gnb(rows):
@@ -31,7 +33,7 @@ def draft_diff(draft_demands, base_demands, base_rows, target_gnb):
         if demand_id not in base:
             items.append(dict(kind='added', demandId=demand_id, ueId=row['ueId']))
             continue
-        fields = [k for k in COMPARED if row.get(k) != base[demand_id].get(k)]
+        fields = [k for k in COMPARED if row.get(k, DEFAULTS.get(k)) != base[demand_id].get(k, DEFAULTS.get(k))]
         items.append(dict(kind='modified' if fields else 'unchanged', demandId=demand_id, ueId=row['ueId'],
                           **({'fields': fields} if fields else {})))
     for demand_id, row in base.items():

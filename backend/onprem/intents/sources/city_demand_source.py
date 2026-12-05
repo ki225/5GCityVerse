@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 from backend.onprem.core.errors import ApplicationError
+from backend.onprem.domain.city.priority import DEFAULT_PRIORITY
 from backend.onprem.domain.intents.city_resolution import resolve_city_intent
 
 
@@ -359,7 +360,8 @@ def compile_startup(source, commission, mapping, template, resources):
             invalid("draft.startup_application_incomplete")
         qos = _qos(service.quality_qos[demand["qualityLevel"]], demand["resolvedQualityProfile"])
         demands.append(ServiceDemand(demand["demandId"], ue_id, service_id,
-                                     service.application_profile_ref, service.required_capabilities, int(rate), qos))
+                                     service.application_profile_ref, service.required_capabilities, int(rate), qos,
+                                     demand.get("priority", DEFAULT_PRIORITY)))
         traffic_refs[demand["demandId"]] = profile_ref
         serving = demand.get("servingGnbId")
         participants[ue_id] = (ScenarioUe(ue_id, override, layout, serving) if override is not None

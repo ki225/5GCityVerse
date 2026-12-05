@@ -5,6 +5,7 @@ import re
 import msgspec
 
 from .definitions import Issue, Position, Value
+from .priority import DEFAULT_PRIORITY, PRIORITY_LEVELS
 from backend.onprem.domain.city.profiles import ProfileCatalog
 from .validation import ValidatedCity, position_issues
 
@@ -37,6 +38,7 @@ class ServiceDemand(Value):
     required_capabilities: tuple[str, ...]
     traffic_bps: int
     qos: QosDemand
+    priority: str = DEFAULT_PRIORITY
 
 
 class ScenarioDefinition(Value):
@@ -103,6 +105,8 @@ def validate_scenario_references(city: ValidatedCity, raw: object,
             error(path + ".serviceId", "service not declared or not entitled for this UE", "unauthorized-service")
         if demand.traffic_bps < 0:
             error(path + ".trafficBps", "traffic demand must be nonnegative integer bps")
+        if demand.priority not in PRIORITY_LEVELS:
+            error(path + ".priority", "priority must be one of " + "/".join(PRIORITY_LEVELS))
         qos = demand.qos
         if (qos.max_latency_ms is not None and (not math.isfinite(qos.max_latency_ms) or qos.max_latency_ms < 0)
                 or qos.min_throughput_bps is not None and qos.min_throughput_bps < 0
