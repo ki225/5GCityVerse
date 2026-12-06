@@ -19,6 +19,7 @@ from backend.onprem.domain.intents.managed_actions import scale_rejection
 from backend.onprem.orchestration.managed_rounds.action_candidates import AMBR_HEADROOM, MIN_RESTRICT_KBPS
 from backend.onprem.runtime.resources.ambr_overrides import overrides_for
 from backend.onprem.runtime.resources.kube_cache import KubectlError, KubectlTimeout
+from backend.onprem.runtime.resources.site_budget import context_view, move_room
 from backend.onprem.runtime.resources.upf_slots import DRAIN_POLL_SECONDS, UpfSlotRejected, registry_for
 from backend.onprem.runtime.scenarios.demand_resources import DemandResources, labels
 from backend.onprem.runtime.traffic.scenario_job import ScenarioJob, context_text, retry_timeouts
@@ -285,11 +286,12 @@ class DecisionActions:
         async with self.context.resource_locks.hold("ue:" + ue, timeout=None):
             await self.context.city_bootstrap.reattach(ue, cell, resident["podUid"])
 
-    def steer_destination(self, row, action, ue_rows, all_rows):
+    def steer_destination(self, row, action, ue_rows, all_rows, budget=None):
         """(UPF, {demandId: application site}) of a steer_session; ActionRejected (nothing written) when it may not.
 
         The UE's applications move to the target UPF's site, or back to their default site when the target is the shared
-        UPF. A slot's site must allow applications (admissionBudget.maxApplicationInstances) and have room for them."""
+        UPF. A slot's site must allow applications (admissionBudget.maxApplicationInstances) and have room for them; with
+        budget (site_budget.budget_view) their Pod requests must also fit the site's CPU and memory budget."""
         registry, target = self.upf_registry(), action["upf"]
         if row.get("state") == "failed":
             raise ActionRejected(f"demand {row['demandId']} has failed")
@@ -316,6 +318,10 @@ class DecisionActions:
                 raise ActionRejected(f"Site {site} allows no application")
             if need and maximum - used < need:
                 raise ActionRejected(f"Site {site} has {maximum - used} free application places, {need} needed")
+            if need and budget is not None:
+                full = move_room(budget, site, list(ue_rows.values()))
+                if full:
+                    raise ActionRejected(full)
         return target, plan
 
     async def execute(self, run, body, action, operation=None):
@@ -464,6 +470,12 @@ class DecisionActions:
                 site = action.get("site")
                 if site:
                     node = self.site_node(ops, site)
+                    if kind == "place_application":
+                        registry = registry_for(self.context)
+                        full = move_room(context_view(self.context, registry.view() if registry is not None else {},
+                                                      current["startupReceipt"]["demands"]), site, [row])
+                        if full:
+                            raise ActionRejected(full)
                 await save(row, resumeTraffic=bool(restart and site))
                 if restart:
                     await stop(row)
@@ -482,7 +494,12 @@ class DecisionActions:
             elif kind in ("reattach_ue", "reestablish_sessions", "steer_session"):
                 upf_before = row.get("upfId")
                 app_before = {k: r.get("applicationSite") for k, r in rows.items()}
-                upf_target, app_plan = (self.steer_destination(row, action, rows, current["startupReceipt"]["demands"])
+                budget = None
+                if kind == "steer_session":
+                    registry = registry_for(self.context)
+                    budget = context_view(self.context, registry.view() if registry is not None else {},
+                                          current["startupReceipt"]["demands"])
+                upf_target, app_plan = (self.steer_destination(row, action, rows, current["startupReceipt"]["demands"], budget)
                                         if kind == "steer_session" else (None, {}))
                 moved_apps = []  # (row, site it came from) of every application this action took away from its site
                 destination = action.get("gnb") or row.get("actualGnbId") or row["expectedGnbId"]

@@ -29,7 +29,7 @@ class RoundView:
     excluded: list = field(default_factory=list)
     notes: dict = field(default_factory=dict)
     upf_slots: dict = field(default_factory=dict)  # {slotId: slot registry view}
-    upf_sites: dict = field(default_factory=dict)  # {site: dict(budgetMillicores, usedMillicores)} of the sites with slots
+    upf_sites: dict = field(default_factory=dict)  # {site: dict(budgetMillicores, usedMillicores = measured, requestedMillicores, budgetMemoryBytes, requestedMemoryBytes, unknown)} of the sites with slots
     upf_load: dict = field(default_factory=dict)  # {upfId: access_options.upf_loads row} of the shared UPF and every slot
 
     def ue_ids(self):
@@ -168,7 +168,10 @@ def get_upf_slots(view, args, ctx):
         slots.append(dict(**_capacity_fields(view.upf_load.get(slot_id)), id=slot_id, site=slot["site"], tier=slot.get("tier"), state=slot.get("state"),
                           accepting=bool(slot.get("accepting")), sessions=len(served.get(slot_id, ())),
                           requestsCpuMillicores=slot.get("requestsCpuMillicores"), lastError=slot.get("lastError"),
-                          siteCpuMillicores=dict(used=site.get("usedMillicores"), budget=site.get("budgetMillicores")),
+                          siteCpuMillicores=dict(used=site.get("usedMillicores"), requested=site.get("requestedMillicores"),
+                                                 budget=site.get("budgetMillicores")),
+                          siteMemoryBytes=dict(requested=site.get("requestedMemoryBytes"), budget=site.get("budgetMemoryBytes")),
+                          siteRequestsUnknown=site.get("unknown"),
                           beneficiaries=helped))
     shared = {u: l for u, l in view.upf_load.items() if u not in view.upf_slots and l.get("capacityMbps")}
     return dict(available=bool(slots), slots=slots,
@@ -275,7 +278,9 @@ TOOLS = {
                            "and modelRttMsWithApp with it beside that UPF); use it to compare re-attach, placement and UPF targets.",
                            _params(ueId=UE), get_access_options),
     "get_upf_slots": ("The declared UPF slots: state (absent, deploying, registered, accepting, draining), sessions on each, "
-                      "the site's CPU in use against its budget, the last error and the UEs a not yet deployed slot would "
+                      "the site's CPU and memory against its admission budget (siteCpuMillicores: requested = the Pod requests that decide "
+                      "the budget check, used = measured CPU for reading only; siteMemoryBytes; siteRequestsUnknown set means the "
+                      "requests could not be summed and the site refuses new load), the last error and the UEs a not yet deployed slot would "
                       "help: RTT target missed and modelRttMsWithApp (the UE's application moved to the slot's site, which "
                       "steer_session does together with the session) at least 10% below the current modelRttMs; with a UPF "
                       "capacity every slot (and sharedUpfs, the shared UPF) also shows capacityMbps, utilization, overloaded "

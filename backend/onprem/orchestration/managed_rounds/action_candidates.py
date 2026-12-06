@@ -12,6 +12,7 @@ from math import ceil
 from backend.onprem.domain.city.priority import PRIORITY_RANK, rank
 from backend.onprem.runtime.observability.control_plane_verdict import registration_risk
 from backend.onprem.runtime.observability.link_verdict import CONGESTED, NOT_CONGESTED, UNKNOWN
+from backend.onprem.runtime.resources.site_budget import move_room, room as budget_room
 
 HOLD_ID = "H"
 # Never offered to a decider: they stop service the scenario asked for, or have no observation that says when they help.
@@ -85,8 +86,12 @@ def app_site_limits(compiled):
             for k, v in ((compiled.get("city") or {}).get("sites") or {}).items()}
 
 
-def upf_context(registry_view, compiled, core, shared, smf_sessions=None, loads=None):
+def upf_context(registry_view, compiled, core, shared, smf_sessions=None, loads=None, budget=None):
     """The core-side facts upf candidates need: slot states, per-site CPU use against the admission budget, host pressure.
+
+    budget = site_budget.budget_view(...): the Pod requests per site against the admission budget (CPU and memory), what every
+    site judgement decides on. usedMillicores stays the measured CPU (Prometheus, for the agent to read); without budget (tests
+    only) the old measured-CPU comparison is used.
 
     loads = access_options.upf_loads(...) {upfId: load} (capacity, offered rate per UE, overloaded, measured verdict); without it
     no UPF capacity is known and no relief is offered."""
@@ -95,14 +100,18 @@ def upf_context(registry_view, compiled, core, shared, smf_sessions=None, loads=
     used = (core or {}).get("sites") or {}
     for slot in (registry_view or {}).values():
         site = slot["site"]
-        budget = ((city.get("sites") or {}).get(site) or {}).get("admissionBudget") or {}
-        sites[site] = dict(budgetMillicores=budget.get("cpuMillicores"),
-                           usedMillicores=round(((used.get(site) or {}).get("cpuCores") or 0) * 1000))
+        site_budget = ((city.get("sites") or {}).get(site) or {}).get("admissionBudget") or {}
+        row = dict(budgetMillicores=site_budget.get("cpuMillicores"),
+                   usedMillicores=round(((used.get(site) or {}).get("cpuCores") or 0) * 1000))
+        if budget is not None:
+            row.update({k: ((budget.get("sites") or {}).get(site) or {}).get(k) for k in (
+                "requestedMillicores", "budgetMemoryBytes", "requestedMemoryBytes", "unknown")})
+        sites[site] = row
     pressure = ((core or {}).get("host") or {}).get("cpuPressurePercent")
     control_plane = (core or {}).get("controlPlane")
     # smf_sessions = {slotId: [UE id (or supi) of each session the SMF lists on the slot]}
     return dict(shared=shared, slots=dict(registry_view or {}), sites=sites, hostCpuPressurePercent=pressure,
-                smfSessions=dict(smf_sessions or {}), loads=dict(loads or {}), controlPlane=control_plane)
+                smfSessions=dict(smf_sessions or {}), loads=dict(loads or {}), controlPlane=control_plane, budget=budget)
 
 
 def recent_choices(history, kind, count):
@@ -363,6 +372,11 @@ def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_fac
                     continue
                 if s["modelRttMs"] > now * (1 - MIN_RTT_GAIN):
                     continue  # not a clear gain; too common to list as excluded
+                if upf.get("budget") is not None:
+                    full = move_room(upf["budget"], s["site"], [dict(d, demandId=demand_id)])
+                    if full:
+                        excluded.append(dict(kind="place_application", scope=demand_id, reason=full))
+                        continue
                 add("place_application", dict(demandId=demand_id, site=s["site"]), d.get("ueId"),
                     dict(siteNow=d.get("applicationSite"), modelRttMsNow=now, modelRttMs=s["modelRttMs"]),
                     "restarts this demand's application Pod; its traffic pauses meanwhile")
@@ -423,13 +437,18 @@ def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_fac
         option = upf_option(demand, upf_id)
         return option, (option or {}).get("modelRttMsWithApp")
 
-    def site_room(option):
-        """None when the UPF's site can take the UE's applications, else the reason it cannot."""
+    budget = upf.get("budget")
+
+    def site_room(option, ue=None):
+        """None when the UPF's site can take the UE's applications, else the reason it cannot (their count, and with the
+        budget view their Pod requests against the site's CPU and memory budget)."""
         if not option.get("appSiteAllowed"):
             return f"site {option.get('appSite')} allows no application"
         free, need = option.get("appSiteFree"), option.get("appsToMove") or 0
         if free is not None and free < need:
             return f"site {option.get('appSite')} has {free} free application places, {need} needed"
+        if budget is not None and ue is not None and option.get("upfId") != upf.get("shared"):
+            return move_room(budget, option.get("appSite"), [dict(demands[k], demandId=k) for k in by_ue.get(ue, [])])
         return None
 
     def relief_beneficiaries(slot_id):
@@ -449,7 +468,7 @@ def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_fac
                 if via is None or now is None:
                     continue
                 limit = min((t for t in (rtt_target(demands[k]) for k in ids) if t is not None), default=None)
-                room = site_room(via)
+                room = site_room(via, ue)
                 if room:
                     reasons.append(room)
                 elif limit is not None and (via_rtt is None or via_rtt > limit):
@@ -481,30 +500,36 @@ def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_fac
                     continue
                 entry = dict(ueId=d.get("ueId"), demandId=demand_id, modelRttMsNow=now["modelRttMs"],
                              modelRttMsViaSlot=via.get("modelRttMs"), modelRttMsWithApp=via_rtt)
-                (blocked if site_room(via) else helped).append(entry)
+                (blocked if site_room(via, d.get("ueId")) else helped).append(entry)
             relief, relief_upf, relief_why = relief_beneficiaries(slot_id) if over else ([], None, [])
             seen = {h["demandId"] for h in helped}
             benefit = helped + [r for r in relief if r["demandId"] not in seen]
             if over and not relief:
                 excluded += [dict(kind="deploy_upf", scope=slot_id, reason=r) for r in relief_why]
             site = (upf.get("sites") or {}).get(slot["site"]) or {}
-            budget, used = site.get("budgetMillicores"), site.get("usedMillicores") or 0
+            cpu_budget, used = site.get("budgetMillicores"), site.get("usedMillicores") or 0
             need = slot.get("requestsCpuMillicores") or 0
+            if budget is not None:
+                slot_need = (budget.get("slotNeed") or {}).get(slot_id)
+                need_room = (budget_room(budget, slot["site"], *slot_need) if slot_need is not None
+                             else f"site {slot['site']}: the requests of {slot_id} are unknown")
             helped_before = helped
             helped = benefit
             if drained:
                 why = f"a slot was drained by one of the last {DRAIN_COOLDOWN} decisions"
             elif not helped and blocked:
                 why = (f"{slot['site']} cannot take the applications of the UEs it would help: "
-                       + site_room(with_app(demands[blocked[0]['demandId']], slot_id)[0]))
+                       + site_room(with_app(demands[blocked[0]['demandId']], slot_id)[0], demands[blocked[0]['demandId']].get("ueId")))
             elif not helped and any(running(d) and rtt_missed(d) and (upf_option(d, slot_id) or {}).get("appSiteAllowed") is False
                                     for d in demands.values()):
                 why = f"site {slot['site']} allows no application, so a UE cannot have its application beside the slot"
             elif not helped:
                 why = (f"no running UE misses its RTT target and would be at least {MIN_RTT_GAIN:.0%} faster with "
                        f"its application at {slot['site']} (modelRttMsWithApp through {slot_id})")
-            elif budget is not None and used + need > budget:
-                why = f"site {slot['site']} CPU budget: {used}m in use + {need}m requested > {budget}m"
+            elif budget is not None and need_room:
+                why = need_room
+            elif budget is None and cpu_budget is not None and used + need > cpu_budget:
+                why = f"site {slot['site']} CPU budget: {used}m in use + {need}m requested > {cpu_budget}m"
             elif pressure is not None and pressure >= HOST_PRESSURE_LIMIT:
                 why = f"host CPU pressure {pressure:g}% is at or above {HOST_PRESSURE_LIMIT:g}%"
             else:
@@ -526,7 +551,8 @@ def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_fac
             add("deploy_upf", dict(slot=slot_id), None,
                 dict(slot=slot_id, site=slot["site"], tier=slot.get("tier"), beneficiaries=helped,
                      requestsCpuMillicores=need, applicationsMoveTo=slot["site"],
-                     siteBudgetUtilization=round((used + need) / budget, 3) if budget else None, **extra),
+                     siteBudgetUtilization=round(((site["requestedMillicores"] if site.get("requestedMillicores") is not None else used) + need)
+                                                 / cpu_budget, 3) if cpu_budget else None, **extra),
                 "a new UPF Pod on the shared host (CPU and memory), about 60-120 s; UEs need a steer_session (which also "
                 "moves their applications to the slot's site) to use it")
 
@@ -544,7 +570,7 @@ def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_fac
             if o.get("current") or not o.get("accepting"):
                 continue
             after = moved_utilization(t, ue)
-            room = site_room(o)
+            room = site_room(o, ue)
             if room:
                 why = f"{t}: {room}"
             elif after is not None and after > UPF_TARGET_MAX:
@@ -595,7 +621,7 @@ def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_fac
                     if missed:
                         excluded.append(dict(kind="steer_session", scope=ue, reason=f"{o['upfId']}: " + site_room(o)))
                     continue
-                room = site_room(o)
+                room = site_room(o, ue)
                 if room:
                     excluded.append(dict(kind="steer_session", scope=ue, reason=f"{o['upfId']}: " + room))
                     continue
@@ -765,14 +791,16 @@ def validate_upf_load(candidate, row, upf_load, default_upf):
 
 
 def validate(candidate, rows, history, catalog, minimum_ambr, upf_slots=None, default_upf=None, app_sites=None,
-             home_site=None, priority_of=None, cell_utilization=None, upf_load=None, cell_overloaded=None):
+             home_site=None, priority_of=None, cell_utilization=None, upf_load=None, cell_overloaded=None, budget=None):
     """None when the candidate may still be executed on the dispatch-time rows, else the reason it may not.
 
     upf_slots = the slot registry's view {slotId: dict(state, accepting)} at dispatch; default_upf = the shared UPF id;
     app_sites = {site: admissionBudget.maxApplicationInstances} of every site and home_site = the default application site, which
     steer_session (the applications follow the UPF) and drain_upf (they go back) need. priority_of = {demandId: priority} and
     cell_utilization = {gnbId: utilization} at dispatch are needed by the restrict mode of update_qos only. upf_load =
-    {upfId: load} (access_options.upf_loads) at dispatch is checked by the UPF actions when given (see validate_upf_load)."""
+    {upfId: load} (access_options.upf_loads) at dispatch is checked by the UPF actions when given (see validate_upf_load).
+    budget = site_budget.budget_view at dispatch: deploy_upf, steer_session and place_application must fit the Pod requests of
+    the site (CPU and memory) as well; an unknown request or usage refuses."""
     kind, params = candidate["kind"], candidate["params"]
     if kind == "hold":
         return None
@@ -813,6 +841,12 @@ def validate(candidate, rows, history, catalog, minimum_ambr, upf_slots=None, de
         full = app_room(slots[params["slot"]].get("site"), None)
         if full and "allows no application" in full:
             return full
+        if budget is not None:
+            need = (budget.get("slotNeed") or {}).get(params["slot"])
+            full = (budget_room(budget, slots[params["slot"]].get("site"), *need) if need is not None
+                    else f"the requests of {params['slot']} are unknown")
+            if full:
+                return full
     if kind == "steer_session":
         target = params["upf"]
         if row.get("upfId") == target:
@@ -821,6 +855,10 @@ def validate(candidate, rows, history, catalog, minimum_ambr, upf_slots=None, de
             return f"{target} no longer accepts sessions"
         if target != default_upf and app_room((slots.get(target) or {}).get("site"), row["ueId"]):
             return app_room(slots[target]["site"], row["ueId"])
+        if target != default_upf and budget is not None:
+            full = move_room(budget, (slots.get(target) or {}).get("site"), [r for r in rows if r.get("ueId") == row["ueId"]])
+            if full:
+                return full
         ue = row["ueId"]
         ue_of = {r["demandId"]: r["ueId"] for r in rows}
         if any(ue_of.get(c.get("demandId")) == ue
@@ -841,6 +879,16 @@ def validate(candidate, rows, history, catalog, minimum_ambr, upf_slots=None, de
             return reason
     if kind == "place_application" and row.get("applicationSite") == params["site"]:
         return f"the application already runs at {params['site']}"
+    if kind == "place_application" and app_sites is not None:
+        maximum = app_sites.get(params["site"]) or 0
+        used = sum(1 for r in rows if r.get("applicationSite") == params["site"])
+        if maximum - used < 1:
+            return (f"site {params['site']} allows no application" if maximum <= 0
+                    else f"site {params['site']} has {maximum - used} free application places, 1 needed")
+    if kind == "place_application" and budget is not None:
+        full = move_room(budget, params["site"], [row])
+        if full:
+            return full
     if kind == "update_qos":
         floor = minimum_ambr(row, rows)
         if params.get("restrict"):

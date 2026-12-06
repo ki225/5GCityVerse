@@ -28,6 +28,7 @@ from backend.onprem.runtime.observability.core_reads import (CORE_NOTE, READ_ERR
                                                              link_loads, prometheus_url, unexpected_error)
 from backend.onprem.runtime.scenarios.decision_actions import (AMBR_CEILING_KBPS, ActionRejected, DecisionActions, action_catalog,
                                                                   minimum_ambr)
+from backend.onprem.runtime.resources.site_budget import context_view as site_budget_view
 from backend.onprem.runtime.resources.upf_slots import registry_for
 from backend.onprem.runtime.ue.access_options import (access_note, access_options, gnb_loads, tc_context, upf_core_view,
                                                       upf_loads)
@@ -442,7 +443,8 @@ class DirectDecisionRunner:
                     for slot_id, listed in (await registry.census()).items():
                         if listed is not None:
                             smf_sessions[slot_id] = [by_supi.get(s.get("supi")) or s.get("supi") for s in listed]
-                upf_facts = upf_context(slot_view, compiled, core, shared_upf, smf_sessions, upf_rows)
+                upf_facts = upf_context(slot_view, compiled, core, shared_upf, smf_sessions, upf_rows,
+                                        site_budget_view(self.context, slot_view, rows))
                 pool, excluded = build_candidates(demands, catalog_kinds, history, data["gnbLoad"], deployable,
                                                   AMBR_CEILING_KBPS, upf_facts)
                 by_id = {c["id"]: c for c in pool}
@@ -638,6 +640,8 @@ class DirectDecisionRunner:
                     latest = upf_loads(compiled, now_rows, None, again)
                     if any(l.get("capacityMbps") for l in latest.values()):  # no UPF capacity: nothing to re-check
                         extra["upf_load"] = latest
+                receipt_rows = at_dispatch["startupReceipt"]["demands"]
+                extra["budget"] = site_budget_view(self.context, registry.view() if registry is not None else {}, receipt_rows)
                 rejected = validate_candidate(chosen, at_dispatch["startupReceipt"]["demands"],
                                               at_dispatch.get("aiDecisions", []), self.catalog, minimum_ambr,
                                               registry.view() if registry is not None else {}, shared_upf,
