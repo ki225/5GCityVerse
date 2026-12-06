@@ -81,6 +81,9 @@ def light_candidate(row):
         result['expected'] = summary
     elif isinstance(expected, str):
         result['expected'] = _short(expected)
+    risk = row.get('controlPlaneRisk')
+    if isinstance(risk, dict):  # a control-plane risk signal (nf, verdict): short scalars only
+        result['controlPlaneRisk'] = {k: _short(risk[k]) for k in ('nf', 'verdict') if isinstance(risk.get(k), str)}
     return result
 
 

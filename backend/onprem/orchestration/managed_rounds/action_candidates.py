@@ -10,6 +10,7 @@ candidate against the round state at dispatch, just before anything is executed.
 from math import ceil
 
 from backend.onprem.domain.city.priority import PRIORITY_RANK, rank
+from backend.onprem.runtime.observability.control_plane_verdict import registration_risk
 from backend.onprem.runtime.observability.link_verdict import CONGESTED, NOT_CONGESTED, UNKNOWN
 
 HOLD_ID = "H"
@@ -29,6 +30,7 @@ HOST_PRESSURE_LIMIT = 20.0  # deploy_upf is not offered while the host's CPU pre
 DRAIN_COOLDOWN = 2  # deploy_upf is not offered right after one of the last N decisions drained a slot
 MIN_SLOT_DECISIONS = 3  # a deployed slot is not drained before this many decisions followed its deployment
 UPF_KINDS = ("deploy_upf", "steer_session", "drain_upf")
+REREGISTER_KINDS = ("reattach_ue", "steer_session", "reestablish_sessions")  # replace the UE's Pod or session: it registers again
 DRAINABLE_SLOT_STATES = ("accepting", "draining")
 POLICED_PERCENT = 2.0  # update_qos is offered when the UPF shows the session QER dropping at least this share
 QOS_LEVELS = (1, 2)  # AMBR levels as multiples of the session's floor (its offered traffic with headroom)
@@ -97,9 +99,10 @@ def upf_context(registry_view, compiled, core, shared, smf_sessions=None, loads=
         sites[site] = dict(budgetMillicores=budget.get("cpuMillicores"),
                            usedMillicores=round(((used.get(site) or {}).get("cpuCores") or 0) * 1000))
     pressure = ((core or {}).get("host") or {}).get("cpuPressurePercent")
+    control_plane = (core or {}).get("controlPlane")
     # smf_sessions = {slotId: [UE id (or supi) of each session the SMF lists on the slot]}
     return dict(shared=shared, slots=dict(registry_view or {}), sites=sites, hostCpuPressurePercent=pressure,
-                smfSessions=dict(smf_sessions or {}), loads=dict(loads or {}))
+                smfSessions=dict(smf_sessions or {}), loads=dict(loads or {}), controlPlane=control_plane)
 
 
 def recent_choices(history, kind, count):
@@ -686,12 +689,19 @@ def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_fac
                 add("reestablish_sessions", dict(demandId=demand_id), d.get("ueId"),
                     "the UE's PDU session is set up again on its current gNB",
                     "the UE's traffic pauses while the session is re-established")
+    # A control-plane risk signal only (design 4.6): neither the order nor the set of candidates nor any rule depends on it.
+    risk = registration_risk(upf.get("controlPlane"))
+    if risk:
+        for candidate in result:
+            if candidate["kind"] in REREGISTER_KINDS:
+                candidate["controlPlaneRisk"] = dict(risk)
     return result, excluded
 
 
 def candidate_view(candidates):
     """The decider-facing list: id, kind, parameters, expected effect, cost."""
-    return [{k: c[k] for k in ("id", "kind", "params", "ueId", "expected", "cost") if k in c} for c in candidates]
+    return [{k: c[k] for k in ("id", "kind", "params", "ueId", "expected", "cost", "controlPlaneRisk") if k in c}
+            for c in candidates]
 
 
 def choice_of(candidate):

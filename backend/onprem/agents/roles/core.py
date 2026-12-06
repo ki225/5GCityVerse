@@ -19,7 +19,10 @@ CORE = Role(
           "session to protect a higher-priority UE). Every UE has a priority (high, normal, low; the tools show it). A "
           "restrict candidate is listed only when a higher-priority UE (expected.protects) misses its target and shares an "
           "overloaded gNB with the restricted session, so compare expected.utilizationIfRestricted with what the restricted "
-          "UE gives up. You may only propose your own candidates."),
+          "UE gives up. get_core_load also shows controlPlane, the CPU use and throttle of each core NF with a verdict; it is "
+          "only a risk signal: a candidate that makes a UE register again (reattach_ue, steer_session, reestablish_sessions) "
+          "carries controlPlaneRisk when the AMF or a registration-path NF is busy or saturated, and nothing you can "
+          "propose relieves it. You may only propose your own candidates."),
     tools=("get_round_overview", "get_ue_qos", "get_access_options", "get_upf_usage", "get_core_load", "get_upf_slots",
            "get_host_pressure", "get_recent_decisions", "list_my_candidates", "explain_candidate", "get_notes"),
     # UPF actions: deploy_upf starts a declared slot, steer_session moves one UE's PDU session, drain_upf takes a slot back.

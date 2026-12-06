@@ -61,7 +61,8 @@ def priority_of(demand):
 
 
 def _candidate_view(candidates):
-    return [{k: c[k] for k in ("id", "kind", "params", "ueId", "expected", "cost") if k in c} for c in candidates]
+    return [{k: c[k] for k in ("id", "kind", "params", "ueId", "expected", "cost", "controlPlaneRisk") if k in c}
+            for c in candidates]
 
 
 def _error(message):
@@ -182,8 +183,26 @@ def get_upf_usage(view, args, ctx):
     return dict(demands={k: d.get("upfUsage") for k, d in sorted(demands.items())})
 
 
+CONTROL_PLANE_KEYS = ("nf", "pods", "cpuUtil", "throttleRatio", "sbiErrorRatio", "sbiSlowRatio", "verdict", "reason",
+                      "registrationsPerSec", "registeredUes")
+
+
+def _control_plane_view(control_plane):
+    """The compact controlPlane of the core readings: per NF the CPU use against its limit, the throttle and SBI ratios and the
+    verdict (null = not read). None without it."""
+    if not isinstance(control_plane, dict):
+        return None
+    if not control_plane.get("available"):
+        return dict(available=False, error=control_plane.get("error"))
+    return dict(available=True, worst=control_plane.get("worst"), cpuWindow=control_plane.get("cpuWindow"),
+                nfs=[{k: row.get(k) for k in CONTROL_PLANE_KEYS if k in row} for row in control_plane.get("nfs") or ()])
+
+
 def get_core_load(view, args, ctx):
-    return {k: view.core[k] for k in ("available", "error", "upfs", "sites", "partialErrors") if k in view.core}
+    result = {k: view.core[k] for k in ("available", "error", "upfs", "sites", "partialErrors") if k in view.core}
+    if "controlPlane" in view.core:
+        result["controlPlane"] = _control_plane_view(view.core["controlPlane"])
+    return result
 
 
 def get_host_pressure(view, args, ctx):
@@ -266,8 +285,10 @@ TOOLS = {
     "get_upf_usage": ("The UPF's own offered/delivered rates, policed percent and report age of the demands of one UE or "
                       'of "all"; use it to tell whether the session QER drops traffic.',
                       _params(ueId=UE_OR_ALL), get_upf_usage),
-    "get_core_load": ("Per-UPF session counts and rates, per-site CPU and memory, and whether the core readings are "
-                      "available; use it for core and site load.",
+    "get_core_load": ("Per-UPF session counts and rates, per-site CPU and memory, the control plane (controlPlane: per core NF "
+                      "the CPU use against its limit, throttleRatio, SBI error and slow ratios and a verdict ok, busy, saturated "
+                      "or unknown; a risk signal for actions that make a UE register again, not a goal) and whether the core "
+                      "readings are available; use it for core and site load.",
                       _params(), get_core_load),
     "get_host_pressure": ("Host CPU busy and pressure percent and available memory of the shared host; use it to tell whether a "
                           "latency spike can come from the host.",

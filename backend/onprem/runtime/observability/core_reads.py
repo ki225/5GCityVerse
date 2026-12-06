@@ -18,6 +18,7 @@ import time
 
 import httpx
 
+from backend.onprem.runtime.observability.control_plane_verdict import explain_nf, worst as worst_verdict
 from backend.onprem.runtime.observability.link_verdict import cell_verdict
 
 LOG = logging.getLogger("uvicorn.error.core_reads")
@@ -31,6 +32,24 @@ DISCOVERY_TIMEOUT_SECONDS = 5
 SITE_LABELS = ("cityverse.io/site", "cityverse.io/compute-site-id")
 TC_SERIES_LABELS = "role, id, interface, direction, classid, parent, peer"
 RATE_WINDOW_SECONDS = 30
+# Control plane (docs/control-plane-load-design-2026-12-06.md 4, 6; verdict rules and their B0 evidence in control_plane_verdict.py).
+# The cAdvisor series are sparse (the job is scraped every 10 s but a container shows a sample about every 15-20 s: a 30 s rate over
+# udr came back empty while it was idle), so CPU and throttle use a 60 s window; the NF's own SBI metrics (5 s scrape) use RATE_WINDOW.
+CPU_WINDOW = "60s"
+CPU_WINDOW_SECONDS = 60
+# Core NFs, listed by the name that is the same in all three places that matter: the container name in cAdvisor
+# (container="<nf>", which also keeps sidecars such as amf-evidence and the pause container out), the nf_type label of the NF's SBI
+# metrics, and the key of the NF in commission. The `app` label of the NF metrics is NOT consistent (free5gc-amf, free5gc-udr,
+# smf, nssf; read from up{job="free5gc-nf"} on the cluster), so SBI rows are joined by nf_type and never by app. smf and nssf
+# export no free5gc_sbi_* series at all (checked on the cluster), so their sbi fields stay None.
+CONTROL_PLANE_NFS = ("amf", "smf", "nrf", "udm", "udr", "ausf", "pcf", "nssf")
+# container_spec_cpu_quota is the limit as the kernel enforces it: it is what throttling is measured against and it exists for every
+# container the cityverse scrape keeps, while the Pod spec would need the kube cache (not available to a bare PrometheusReads) and
+# would miss an in-place resize that the kubelet has not applied. cAdvisor's container_spec_cpu_period is not in the scrape
+# whitelist (absent on the cluster), so the period is the CFS default of 100000 us that Kubernetes uses for every container
+# limit (a 50m limit is quota 5000 in the B0 data, a 2 core limit 200000): limitCores = quota / 100000.
+CFS_PERIOD_US = 100000
+SBI_SLOW_LE = "0.05"  # the largest finite bucket of the SBI duration histograms (0.0001 ... 0.05, +Inf): no p95 is possible
 DROP_SAT = 0.9  # a strict row (LINK_SERIES) is congested only when sent / its own ceil reaches this
 READ_ERRORS = (httpx.HTTPError, OSError, TimeoutError, asyncio.TimeoutError, ValueError, RuntimeError)  # a read that failed
 UNEXPECTED_ERRORS = {}  # {where: count} of errors that are programming errors, not failed reads (logged as warnings)
@@ -70,7 +89,12 @@ CORE_NOTE = (
     "coreObservations.upfs sums the sessions per UPF (N4 address upfNode). coreObservations.sites is the CPU (cores) "
     "and memory of the Pods of each virtual site; all sites share one host, so host.cpuBusyPercent and "
     "host.cpuPressurePercent (time some task waited for CPU) say whether a latency spike can come from the host rather "
-    "than the network. available=false means these readings are missing, not zero."
+    "than the network. available=false means these readings are missing, not zero. coreObservations.controlPlane is one row "
+    "per core NF (amf, smf, nrf, udm, udr, ausf, pcf, nssf): cpuUtil (cpu / limit), throttleRatio (share of CPU periods the "
+    "container was throttled, the sign of a CPU-starved NF), SBI error and slow (over 50 ms) ratios and a verdict (ok, busy, "
+    "saturated, unknown = not read, never ok). It is a risk signal only: a busy or saturated AMF or registration-path NF makes "
+    "actions that re-register a UE (reattach_ue, steer_session, reestablish_sessions) slower or less reliable, it is not a goal "
+    "and no action fixes it."
 )
 
 
@@ -175,11 +199,93 @@ class PrometheusReads:
         ages = {(l.get("role", ""), l.get("id", ""), l.get("interface", "")): v for l, v in results[-1]}
         return rows, ages
 
+    async def control_plane(self, client):
+        """The controlPlane dict (see build_control_plane). Raises on a failed cAdvisor query; a failed SBI or AMF query leaves
+        those fields None and is listed under `partialErrors`."""
+        w, c = RATE_WINDOW, CPU_WINDOW
+        nfs = "|".join(CONTROL_PLANE_NFS)
+        cadvisor = f'namespace="{NETWORK_NAMESPACE}", container=~"{nfs}"'
+        sbi = f'path!="/", nf_type=~"{nfs}"'
+        by = "sum by (container, pod)"
+        queries = dict(
+            cpu=f"{by} (rate(container_cpu_usage_seconds_total{{{cadvisor}}}[{c}]))",
+            quota=f"max by (container, pod) (container_spec_cpu_quota{{{cadvisor}}})",
+            throttled=f"{by} (increase(container_cpu_cfs_throttled_periods_total{{{cadvisor}}}[{c}]))",
+            periods=f"{by} (increase(container_cpu_cfs_periods_total{{{cadvisor}}}[{c}]))",
+            sbiRate=f"sum by (nf_type) (rate(free5gc_sbi_inbound_request_total{{{sbi}}}[{w}]))",
+            sbiErrors=f'sum by (nf_type) (rate(free5gc_sbi_inbound_request_total{{{sbi}, status_code!~"2.*"}}[{w}]))',
+            sbiFast=f'sum by (nf_type) (rate(free5gc_sbi_inbound_request_duration_seconds_bucket{{{sbi}, le="{SBI_SLOW_LE}"}}[{w}]))',
+            sbiCount=f"sum by (nf_type) (rate(free5gc_sbi_inbound_request_duration_seconds_count{{{sbi}}}[{w}]))",
+            registrations=f'sum(rate(free5gc_nas_msg_received_total{{name="RegistrationRequest"}}[{w}]))',
+            registered='sum(free5gc_amf_business_ue_gmm_state_count{gmm_state="Registered"})',
+        )
+        results = dict(zip(queries, await asyncio.gather(*(self.query(client, q) for q in queries.values()),
+                                                        return_exceptions=True)))
+        for name in ("cpu", "quota", "throttled", "periods"):
+            if isinstance(results[name], Exception):
+                raise results[name]
+        errors = {name: str(value)[:200] or type(value).__name__ for name, value in results.items()
+                  if isinstance(value, Exception)}
+        return build_control_plane({k: v for k, v in results.items() if not isinstance(v, Exception)}, errors)
+
     async def read_all(self):
-        """(sessions, pods, host); each is an Exception when its queries failed."""
+        """(sessions, pods, host, controlPlane); each is an Exception when its queries failed."""
         async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport) as client:
             return await asyncio.gather(self.session_usage(client), self.pod_usage(client), self.host(client),
-                                        return_exceptions=True)
+                                        self.control_plane(client), return_exceptions=True)
+
+
+def build_control_plane(results, errors=None):
+    """controlPlane from the raw query results {name: [(labels, value)]} (names as in PrometheusReads.control_plane; a name that
+    failed is absent and listed in `errors`).
+
+    dict(available, rateWindow, cpuWindow, nfs=[row], worst, partialErrors?). available=False with no cAdvisor series for any NF.
+    A row: nf, pods, cpuCores, limitCores, cpuUtil, throttleRatio, cfsPeriods (periods in the window the ratio rests on), sbiRps,
+    sbiRequests (requests in the window), sbiErrorRatio (non-2xx, `GET /` probes excluded), sbiSlowRatio (share over 50 ms),
+    verdict, reason; the amf row also has registrationsPerSec and registeredUes. Any reading that is missing is None, never 0."""
+    def by_container(name):
+        table = {}
+        for labels, value in results.get(name) or ():
+            if labels.get("container") in CONTROL_PLANE_NFS and labels.get("pod"):
+                table.setdefault(labels["container"], {})[labels["pod"]] = value
+        return table
+
+    def by_type(name):
+        return {labels["nf_type"]: value for labels, value in results.get(name) or () if labels.get("nf_type")}
+    cpu, quota, throttled, periods = (by_container(n) for n in ("cpu", "quota", "throttled", "periods"))
+    rate, failed, fast, count = (by_type(n) for n in ("sbiRate", "sbiErrors", "sbiFast", "sbiCount"))
+    rows = []
+    for nf in CONTROL_PLANE_NFS:
+        pods = set(cpu.get(nf, ())) | set(quota.get(nf, ()))
+        usage = None if not pods or any(p not in cpu.get(nf, ()) for p in pods) else sum(cpu[nf][p] for p in pods)
+        # a limit of 0 (cAdvisor's "no quota") or a pod without a quota reading leaves the limit unknown
+        limit = None if not pods or any(quota.get(nf, {}).get(p, 0) <= 0 for p in pods) else \
+            sum(quota[nf][p] for p in pods) / CFS_PERIOD_US
+        total_periods = sum(periods.get(nf, {}).values()) if periods.get(nf) else None
+        ratio = sum(throttled.get(nf, {}).values()) / total_periods if total_periods and throttled.get(nf) else None
+        requests = rate.get(nf)
+        sbi_count = count.get(nf)
+        row = dict(nf=nf, pods=len(pods), cpuCores=_round(usage, 4), limitCores=_round(limit, 3),
+                   cpuUtil=_round(usage / limit, 3) if usage is not None and limit else None,
+                   throttleRatio=_round(min(1.0, ratio), 3) if ratio is not None else None,
+                   cfsPeriods=None if total_periods is None else round(total_periods),
+                   sbiRps=_round(requests, 2),
+                   sbiRequests=None if requests is None else round(requests * RATE_WINDOW_SECONDS),
+                   sbiErrorRatio=_round(min(1.0, failed.get(nf, 0.0) / requests), 3) if requests else None,
+                   sbiSlowRatio=_round(min(1.0, max(0.0, 1 - fast.get(nf, 0.0) / sbi_count)), 3) if sbi_count else None)
+        row["verdict"], row["reason"] = explain_nf(row)
+        if nf == "amf":
+            registrations, registered = results.get("registrations"), results.get("registered")
+            row["registrationsPerSec"] = _round(registrations[0][1], 2) if registrations else None
+            row["registeredUes"] = round(registered[0][1]) if registered else None
+        rows.append(row)
+    if not any(row["pods"] for row in rows):
+        return dict(available=False, error="no cAdvisor series for the core NF containers")
+    result = dict(available=True, rateWindow=RATE_WINDOW, cpuWindow=CPU_WINDOW, nfs=rows,
+                  worst=worst_verdict(row["verdict"] for row in rows))
+    if errors:
+        result["partialErrors"] = errors
+    return result
 
 
 async def prometheus_url(context):
@@ -266,15 +372,18 @@ async def core_observations(context, demands, *, reads=None):
             return dict(available=False, error="Prometheus not found (cityverse-observability/prometheus)"), {}
         reads = PrometheusReads(url)
     try:
-        sessions, pods, host = await reads.read_all()
+        sessions, pods, host, control_plane = await reads.read_all()
     except Exception as error:  # httpx client setup itself
-        sessions = pods = host = error
+        sessions = pods = host = control_plane = error
     errors = {name: str(value)[:200] or type(value).__name__
               for name, value in (("sessions", sessions), ("sites", pods), ("host", host)) if isinstance(value, Exception)}
     if len(errors) == 3:
         return dict(available=False, error="; ".join(f"{k}: {v}" for k, v in errors.items())), {}
     sessions = {} if isinstance(sessions, Exception) else sessions
     pods = {} if isinstance(pods, Exception) else pods
+    if isinstance(control_plane, Exception):  # not one of the three that make the core unavailable, but a failed read
+        errors["controlPlane"] = str(control_plane)[:200] or type(control_plane).__name__
+        control_plane = dict(available=False, error=errors["controlPlane"])
 
     supi_of = _supi_of(context)
     usage, upfs = {}, {}
@@ -305,6 +414,7 @@ async def core_observations(context, demands, *, reads=None):
                 for node, u in sorted(upfs.items(), key=lambda item: str(item[0]))]
     result = dict(available=True, source="prometheus", rateWindow=RATE_WINDOW, upfs=upf_view,
                   sites=_site_view(pods, _site_of(context)), host=None if isinstance(host, Exception) else host,
+                  controlPlane=control_plane,
                   readSeconds=round(time.monotonic() - started, 2))
     if errors:
         result["partialErrors"] = errors
