@@ -1,10 +1,14 @@
 """HTTP views of a city's persisted demand milestones and receiver counters."""
+import logging
 import time
 
 from backend.onprem.domain.evidence.topology import project_topology
 from backend.onprem.domain.scenarios.connection_progress import project_connections
 from backend.onprem.domain.scenarios.demand import SCENARIO_SLICES
+from backend.onprem.domain.scenarios.decision_funnel import decision_funnel
 from backend.onprem.domain.scenarios.lifecycle import scenario_lifecycle, round_released
+
+LOG = logging.getLogger('uvicorn.error.scenario_ai')
 
 
 def scenario_for(slice_name, fallback=None):
@@ -43,6 +47,10 @@ def current_view(snapshot, context, summary):
     if snapshot.get('aiDecisions'):
         from backend.onprem.domain.scenarios.decision_results import discussion
         result['orchestration'] = discussion(snapshot)
+        try:
+            result['decisionFunnel'] = decision_funnel(snapshot['aiDecisions'])
+        except Exception:  # a statistic never takes the round view down
+            LOG.warning('decision_funnel_failed round=%s', snapshot.get('roundId'), exc_info=True)
     if summary:
         result['viewSchema'] = 'cityverse.round-summary/v1'
     if not snapshot.get('roundId'):

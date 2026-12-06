@@ -204,6 +204,15 @@ def save_round_data(api, collector, run, run_dir):
     (run_dir / "decisions.json").write_text(json.dumps({"decisions": (view.get("observability") or {}).get("decisions"),
                                                         "changes": (view.get("observability") or {}).get("changes"),
                                                         "verdict": (view.get("observability") or {}).get("verdict")}, ensure_ascii=False))
+    # The funnel the API computes from the whole aiDecisions (decisions.json above keeps only the newest decisions' evidence).
+    try:
+        current = api.call("/api/scenarios/current", timeout=60)
+        funnel = current.get("decisionFunnel") if current.get("roundId") == run else None
+        funnel = funnel or (collector.last or {}).get("decisionFunnel")
+        if funnel:
+            (run_dir / "decision_funnel.json").write_text(json.dumps(funnel, ensure_ascii=False))
+    except Exception as error:  # the funnel is an extra: a failure here must not stop the run
+        print(f"warning: decision_funnel.json not saved: {error}", file=sys.stderr)
     if collector.last:
         snapshot = {k: v for k, v in collector.last.items() if k not in ("recentIntervals", "perUe", "progressEvents")}
         (run_dir / "snapshot.json").write_text(json.dumps(snapshot, ensure_ascii=False))
