@@ -9,8 +9,8 @@
       "context": "REPLACE_WITH_KUBE_CONTEXT",
       "namespace": "free5gc-onprem",
       "deployments": {
-        "nrf": "NRF",
-        "udm": "UDM"
+        "nrf": {"nfType": "NRF", "deployment": "cityverse-free5gc-nrf-nrf"},
+        "udm": {"nfType": "UDM", "deployment": "cityverse-free5gc-udm-udm"}
       },
       "min_replicas": 1,
       "max_replicas": 3,

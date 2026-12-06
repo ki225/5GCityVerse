@@ -15,6 +15,7 @@ import msgspec
 from backend.onprem.core.operation_step import logged_step, operation_step
 from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.domain.city.startup import deployed_gnb_cells
+from backend.onprem.domain.intents.managed_actions import scale_rejection
 from backend.onprem.orchestration.managed_rounds.action_candidates import AMBR_HEADROOM, MIN_RESTRICT_KBPS
 from backend.onprem.runtime.resources.ambr_overrides import overrides_for
 from backend.onprem.runtime.resources.kube_cache import KubectlError, KubectlTimeout
@@ -131,11 +132,19 @@ class DecisionActions:
 
     async def scale(self, action, run=None):
         spec = self.config["kubernetes_scale"]
-        name, count = action["deployment"], action["replicas"]
-        if name not in spec["deployments"] or not spec.get("min_replicas", 1) <= count <= spec.get(
+        # The action names the core component (or its NF type); the Deployment is the one the commission recorded for it.
+        component, count = action["deployment"], action["replicas"]
+        entry = spec["deployments"].get(component)
+        if not isinstance(entry, dict) or not entry.get("deployment") or not spec.get("min_replicas", 1) <= count <= spec.get(
             "max_replicas", 3
         ):
             raise ActionRejected("Invalid Deployment or replica count")
+        name = entry["deployment"]
+        refusal = scale_rejection(entry.get("nfType"))
+        if refusal:
+            raise ActionRejected(refusal)
+        if self.cache.get("Deployment", name) is None:
+            raise ActionRejected(f"Deployment {name} of component {component} does not exist")
         async with self.context.resource_locks.hold("deployment:" + name):
             previous = self.cache.get("Deployment", name) or {}
             before = dict(
@@ -146,7 +155,7 @@ class DecisionActions:
                 lambda limit: self.cache.client.run("scale", "deployment", name, "--replicas=" + str(count), timeout=limit),
                 SCALE_TIMEOUTS,
                 "scale",
-                context_text(run, deployment=name, replicas=count),
+                context_text(run, component=component, deployment=name, replicas=count),
             )
 
             def converged(cache):
@@ -168,7 +177,7 @@ class DecisionActions:
             # Read back what the Deployment reports, not the requested count.
             status = (self.cache.get("Deployment", name) or {}).get("status") or {}
             after = dict(replicas=status.get("replicas"), readyReplicas=status.get("readyReplicas") or 0)
-            return dict(deployment=name, readyReplicas=after["readyReplicas"], before=before, after=after)
+            return dict(component=component, deployment=name, readyReplicas=after["readyReplicas"], before=before, after=after)
 
     def pod_state(self, uid):
         """{uid, name, node} of the Pod with this uid from the watch; node/name None when it is gone, None without a uid."""

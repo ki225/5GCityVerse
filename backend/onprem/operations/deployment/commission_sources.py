@@ -48,26 +48,28 @@ def pin(record):
     return dict(ref=record.ref, version=record.version, digest=record.digest)
 
 
-def write_operator_configuration(commission, origin, directory):
+def scale_provider(commission, workloads):
+    """The kubernetes_scale provider: each scalable core component with the Deployment name the render gave it, or None."""
+    from backend.onprem.domain.intents.managed_actions import scale_rejection
+    # The Deployment name is read from the rendered-observation mapping (the render's controller matched to the component
+    # by its role label, validated one-to-one at admission), never derived from the component name.
+    scalable = {w['componentId']: dict(nfType=str(w.get('nfType') or w['kind']).upper(), deployment=w['workloadName'])
+                for w in workloads if w['workloadKind'] == 'Deployment' and w['kind'] != 'ran'
+                and scale_rejection(w.get('nfType') or w['kind']) is None}
+    return {'context': commission.context, 'namespace': commission.namespace, 'deployments': scalable,
+            'min_replicas': 1, 'max_replicas': 3, 'ready_timeout_seconds': 120} if scalable else None
+
+
+def write_operator_configuration(commission, origin, directory, workloads):
     template = Path(__file__).resolve().parents[4] / 'infrastructure/onprem/examples/city-20ue/operator/intent-configuration.example.json'
     options = json.loads(template.read_text(encoding='utf-8'))
     config = dict(schema=options['schema'], providers={'qos': {'origin': origin, 'timeout': 5}},
                   policy_catalog=options['policy_catalog'],
                   scenario_ai_iteration={key: value for key, value in options['scenario_ai_iteration'].items()
                     if key in ('maxRounds', 'intervalSeconds', 'decisionTimeoutSeconds', 'actionTimeoutSeconds')})
-    from backend.onprem.domain.intents.managed_actions import scale_rejection
-    components = commission.compiled['compiledCity']['coreComponents']
-    types = {c['name']: str(c.get('nfType') or c['kind']).upper() for c in components}
-    scalable = {name: nf_type for name, nf_type in types.items() if scale_rejection(nf_type) is None}
-    if scalable:
-        config['providers']['kubernetes_scale'] = {
-            'context': commission.context,
-            'namespace': commission.namespace,
-            'deployments': scalable,
-            'min_replicas': 1,
-            'max_replicas': 3,
-            'ready_timeout_seconds': 120,
-        }
+    scale = scale_provider(commission, workloads)
+    if scale:
+        config['providers']['kubernetes_scale'] = scale
     intent = directory / 'intent-configuration.json'
     with intent.open('x', encoding='utf-8') as stream:
         json.dump(config, stream, indent=2)
@@ -89,7 +91,7 @@ def source_documents(c, mapping, manifest, docs, observed, kube, args, save, pla
     resources = dict(schemaVersion='cityverse.observation-sources/v2',
                      sessions=save('sessions.json', sessions), applications=save('applications.json', apps))
     directory = Path(manifest['path']).parent
-    variables = write_operator_configuration(c, origin, directory)
+    variables = write_operator_configuration(c, origin, directory, mapping['workloads'])
     variables.update(CITYVERSE_ONPREM_ROUND_STATE_FILE=str(files/'rounds.sqlite3'),
         CITYVERSE_MANAGED_QOS_SOCKET=str(args.state_dir/'managed-qos'/'smf.sock'),
         CITYVERSE_ONPREM_CREDENTIALS_FILE=str(credentials), KUBECONFIG=str(args.kubeconfig),

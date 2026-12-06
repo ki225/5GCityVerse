@@ -24,11 +24,15 @@
 
 # free5GC SBI NFs that keep no per-UE state in the Pod and run behind one
 # Kubernetes Service (state lives in MongoDB/UDR or is request scoped).
-SCALABLE_NF_TYPES = frozenset({'NRF', 'AUSF', 'UDM', 'UDR', 'PCF', 'NSSF'})
+SCALABLE_NF_TYPES = frozenset({'NRF', 'UDM', 'UDR', 'NSSF'})
 # N2/SCTP association state (AMF), PFCP session state (SMF) and GTP-U/PFCP
-# forwarding state (UPF) are bound to one Pod. Replicas break them.
-STATEFUL_NF_TYPES = frozenset({'AMF', 'SMF', 'UPF'})
-STATEFUL_ALTERNATIVES = {'AMF': 'resize_nf', 'SMF': 'resize_nf', 'UPF': 'resize_nf or add_upf'}
+# forwarding state (UPF) are bound to one Pod. Replicas break them. AUSF holds
+# the two-step 5G AKA exchange in process memory (a second replica may receive
+# the confirmation and not know the challenge); PCF holds its UePool and
+# AppSessionPool in process memory. Both are therefore refused as stateful.
+STATEFUL_NF_TYPES = frozenset({'AMF', 'SMF', 'UPF', 'AUSF', 'PCF'})
+STATEFUL_ALTERNATIVES = {'AMF': 'resize_nf', 'SMF': 'resize_nf', 'UPF': 'resize_nf or add_upf',
+                         'AUSF': 'resize_nf', 'PCF': 'resize_nf'}
 
 
 # Stable rejection codes (ContractError/ActuationBlocked messages).
