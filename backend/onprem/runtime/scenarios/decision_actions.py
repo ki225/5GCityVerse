@@ -34,6 +34,10 @@ DELETE_WAIT = 40
 SCALE_TIMEOUTS = (20, 30, 45)
 # Seconds of the action deadline kept for unregistering and deleting the slot after the sessions are gone.
 DRAIN_REMOVAL_MARGIN = 15
+# Seconds a failed steer_session gets to steer the session back (the same as the steer's own limit), and the margin the
+# action deadline keeps beyond it so the steer back's own limit fires first and the original error survives.
+STEER_BACK_TIMEOUT = 180
+STEER_BACK_MARGIN = 10
 
 
 class ActionRejected(ValueError):
@@ -293,7 +297,7 @@ class DecisionActions:
         UPF. A slot's site must allow applications (admissionBudget.maxApplicationInstances) and have room for them; with
         budget (site_budget.budget_view) their Pod requests must also fit the site's CPU and memory budget."""
         registry, target = self.upf_registry(), action["upf"]
-        if row.get("state") == "failed":
+        if row.get("state") == "failed" and not action.get("rollback"):  # a rollback runs because the failed start marked the row
             raise ActionRejected(f"demand {row['demandId']} has failed")
         if target == row.get("upfId"):
             raise ActionRejected(f"The UE already uses {target}")
@@ -324,9 +328,76 @@ class DecisionActions:
                     raise ActionRejected(full)
         return target, plan
 
+    def steer_back_target(self, upf):
+        """The UPF a failed steer puts the session back on: the one it came from, or the shared UPF when that was a slot
+        that no longer accepts sessions (or is gone)."""
+        shared = self.default_upf()
+        registry = registry_for(self.context)
+        view = registry.view() if registry is not None else {}
+        if upf != shared and upf in view and view[upf]["accepting"] and upf in registry.targets:
+            return upf
+        return shared
+
     async def execute(self, run, body, action, operation=None):
-        kind = action["kind"]
+        """Run one action. A steer_session that failed after the UE had registered anew leaves the session on the wrong
+        UPF; the compensation that steers it back runs here, after run_action has released the UE lock (the lock is an
+        asyncio.Lock, not reentrant, so a nested execute inside the lock would wait on itself forever). It runs once: the
+        compensating steer carries rollback=True and is never compensated itself."""
         operation = operation or f"{run}:{uuid4().hex[:12]}"
+        try:
+            return await self.run_action(run, body, action, operation)
+        except Exception as error:
+            back = getattr(error, "steer_back", None)
+            if action["kind"] != "steer_session" or action.get("rollback") or back is None:
+                raise
+            if run in self.context.round_coordinator.direct.stopping:
+                raise
+            steer = dict(kind="steer_session", demandId=action["demandId"], upf=back["upf"], rollback=True)
+            # The steer back has its own time. The caller of a top-level steer_session sets steer_back_window and the action
+            # deadline it holds is pushed out to cover it (the first part stayed within the action's own limit, as before);
+            # the inner limit fires first, so the original error and its notes are kept instead of a bare TimeoutError. A steer
+            # inside a drain has no window: it runs within what the drain's deadline has left.
+            window = getattr(self, "steer_back_window", None)
+            outer = getattr(self, "deadline", None)
+            if window and outer is not None:
+                # A Timeout that is expiring (or expired) cannot be moved (reschedule raises RuntimeError); then there is no
+                # time to steer back, and the original error must not be replaced by that RuntimeError.
+                extended = False
+                if not outer.expired():
+                    try:
+                        now = asyncio.get_running_loop().time()
+                        outer.reschedule(max(outer.when() or 0, now + window + STEER_BACK_MARGIN))  # never shortens a longer limit
+                        extended = True
+                    except RuntimeError:
+                        pass
+                if not extended:
+                    error.add_note(f"no time left to steer the session back to {back['upf']}, the next round repairs it")
+                    raise
+            try:
+                async with asyncio.timeout(window) as limit:
+                    await self.run_action(run, body, steer, operation)
+            except asyncio.CancelledError:
+                error.add_note(f"steering the session back to {back['upf']} was cancelled, the next round repairs it")
+                raise
+            except TimeoutError as back_error:
+                if not limit.expired():  # a timeout of the steer's own (kubectl ...) is a failure like the others
+                    LOG.warning("steering %s back to %s failed: %s", action["demandId"], back["upf"], back_error)
+                    error.add_note(f"partial: steering the session back to {back['upf']} failed: {back_error or 'timed out'}; "
+                                   "the session and the applications are left as they are, the next round repairs them")
+                else:
+                    LOG.warning("steering %s back to %s timed out after %s s", action["demandId"], back["upf"], window)
+                    error.add_note(f"steering the session back to {back['upf']} timed out after {window} s, the next round repairs it")
+            except Exception as back_error:
+                LOG.warning("steering %s back to %s failed: %s", action["demandId"], back["upf"], back_error)
+                reason = " ".join(filter(None, (str(back_error) or type(back_error).__name__, *getattr(back_error, "__notes__", ()))))
+                error.add_note(f"partial: steering the session back to {back['upf']} failed: {reason}; "
+                               "the session and the applications are left as they are, the next round repairs them")
+            else:
+                error.add_note(f"the session was steered back to {back['upf']}")
+            raise
+
+    async def run_action(self, run, body, action, operation):
+        kind = action["kind"]
         if kind == "deploy_gnb":
             return await deploy(self.context, run, action["facility"])
         if kind == "scale_nf":
@@ -400,7 +471,8 @@ class DecisionActions:
                                 await save(r, state="failed", step="traffic-active", receiverVerified=False,
                                            reason=f"traffic-active: {error}")
                             raise
-                        await save(r, state="traffic-active", reason=None, resumeTraffic=False, **verified)
+                        # step is cleared too: a start that works after an earlier failed one (the steer back) must not keep it.
+                        await save(r, state="traffic-active", step=None, reason=None, resumeTraffic=False, **verified)
                     direct.monitor(run, r)
                 except BaseException:
                     shaping.cancel()
@@ -515,6 +587,7 @@ class DecisionActions:
                 ]
                 moved_at = time.monotonic()
                 release = None
+                registered = False  # the UE registered anew: its old session is gone
                 try:
                     latency = ScenarioLatency(self.context, direct.store, run)
 
@@ -571,6 +644,7 @@ class DecisionActions:
                             await save(r, **resident, pduEstablished=bool(r.get("pduEstablished")
                                        and r.get("podUid") == resident["podUid"] and resident["registered"]))
                         raise
+                    registered = True
                     await release
                     LOG.info("reattach %s: traffic stopped, tc released and re-registered %.1fs after the action began [%s]",
                              ue, time.monotonic() - moved_at, context_text(run, row))
@@ -599,6 +673,34 @@ class DecisionActions:
                     if release is not None and not release.done():
                         release.cancel()
                         await asyncio.gather(release, return_exceptions=True)
+                    # The compensating steer (rollback=True) is itself never compensated: its failure takes the old path below.
+                    back = (self.steer_back_target(upf_before)
+                            if kind == "steer_session" and registered and isinstance(error, Exception) and not action.get("rollback")
+                            else None)
+                    # back == row["upfId"] is not "the session is already on back": a failure before the placement leaves the
+                    # row at its old value. Either way nothing is steered back and the old path below runs, as before.
+                    if back is not None and back not in (upf_target, row.get("upfId")):
+                        try:
+                            # Would the steer back be accepted now (site room, budget, target accepting)? Asked here, inside
+                            # the lock and before anything is skipped, so a refusal still gets the old path below.
+                            fresh = await asyncio.to_thread(direct.store.current, run)
+                            registry = registry_for(self.context)
+                            self.steer_destination(
+                                row, dict(kind="steer_session", demandId=row["demandId"], upf=back, rollback=True),
+                                {r["demandId"]: r for r in fresh["startupReceipt"]["demands"] if r["ueId"] == ue},
+                                fresh["startupReceipt"]["demands"],
+                                context_view(self.context, registry.view() if registry is not None else {},
+                                             fresh["startupReceipt"]["demands"]))
+                        except Exception as rejected:  # a refusal, or anything else the check trips on: not steered back either way
+                            error.add_note(f"the session cannot be steered back to {back}: "
+                                           f"{type(rejected).__name__}: {rejected}" if not isinstance(rejected, ActionRejected)
+                                           else f"the session cannot be steered back to {back}: {rejected}")
+                        else:
+                            # The session left upf_before. execute() steers it back once this call has released the UE
+                            # lock; that steer also moves the applications to the site of the UPF it returns to, so they are
+                            # neither moved back nor is the traffic resumed here.
+                            error.steer_back = dict(upf=back)
+                            raise
                     if moved_apps:
                         # applied=None / partial: the applications may be on the new site while the session is not on the
                         # new UPF. A plain failure puts them back; a cancellation (the action's time ran out) cannot, so it is
