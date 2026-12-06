@@ -114,10 +114,24 @@ def upf_context(registry_view, compiled, core, shared, smf_sessions=None, loads=
                 smfSessions=dict(smf_sessions or {}), loads=dict(loads or {}), controlPlane=control_plane, budget=budget)
 
 
+def attempted(decision):
+    """A decision whose action ran or may have run to its end: applied is True, or applied is None because the execution
+    failed, timed out or was cancelled after the write began (partial effects are possible). Not attempted: applied False (rejected before
+    any write), holds and validation rejections, failures before execution, and decisions still in progress."""
+    if (decision.get("choice") or {}).get("kind") in (None, "hold"):
+        return False
+    applied = decision.get("applied")
+    if applied is not None:
+        return applied is True
+    # A failure or a cancellation while the action executed may have written part of it.
+    return (decision.get("phase") == "failed" and decision.get("failedPhase") == "execution"
+            or decision.get("phase") == "cancelled" and decision.get("cancelledPhase") == "execution")
+
+
 def recent_choices(history, kind, count):
-    """Choices of the last `count` applied decisions of this kind, newest first."""
-    applied = [d for d in history if d.get("applied") and (d.get("choice") or {}).get("kind") == kind]
-    return [d["choice"] for d in applied[-count:]][::-1]
+    """Choices of the last `count` attempted decisions of this kind (see attempted), newest first."""
+    ran = [d for d in history if attempted(d) and d["choice"].get("kind") == kind]
+    return [d["choice"] for d in ran[-count:]][::-1]
 
 
 def upf_option(demand, upf_id):
@@ -486,7 +500,7 @@ def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_fac
         return found, source, list(dict.fromkeys(reasons))
 
     if "deploy_upf" in catalog and slots:
-        drained = any((d.get("choice") or {}).get("kind") == "drain_upf" for d in list(history)[-DRAIN_COOLDOWN:] if d.get("applied"))
+        drained = any((d.get("choice") or {}).get("kind") == "drain_upf" for d in list(history)[-DRAIN_COOLDOWN:] if attempted(d))
         pressure = upf.get("hostCpuPressurePercent")
         for slot_id, slot in sorted(slots.items()):
             if slot.get("state") != "absent":
@@ -818,7 +832,7 @@ def validate(candidate, rows, history, catalog, minimum_ambr, upf_slots=None, de
         ue = row["ueId"]
         ue_of = {r["demandId"]: r["ueId"] for r in rows}
         if any(ue_of.get(c.get("demandId")) == ue for c in recent_choices(history, "reattach_ue", REATTACH_COOLDOWN)):
-            return "the UE was moved by a decision applied since the candidates were built"
+            return "the UE was moved by a decision tried since the candidates were built"
     slots = upf_slots or {}
 
     def app_room(site, ue):
@@ -864,7 +878,7 @@ def validate(candidate, rows, history, catalog, minimum_ambr, upf_slots=None, de
         if any(ue_of.get(c.get("demandId")) == ue
                for c in recent_choices(history, "steer_session", REATTACH_COOLDOWN)
                + recent_choices(history, "reattach_ue", REATTACH_COOLDOWN)):
-            return "the UE was moved by a decision applied since the candidates were built"
+            return "the UE was moved by a decision tried since the candidates were built"
     if kind == "drain_upf":
         slot = params["slot"]
         if slot == default_upf:

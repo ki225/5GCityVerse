@@ -20,7 +20,7 @@ NEVER_OFFERED = "never_offered"
 OTHER = "other"
 # (category, keywords): the first category with a keyword inside the text wins, so the order matters.
 REASON_CATEGORIES = (
-    ("cooldown", ("one of the last", "decisions ago", "applied since the candidates", "restricted to protect")),
+    ("cooldown", ("one of the last", "decisions ago", "applied since the candidates", "tried since the candidates", "restricted to protect")),
     (NEVER_OFFERED, ("stops a requested service", "stops requested traffic", "no control-plane load observation")),
     ("site_budget", ("free application places", "allows no application", "cpu budget", "memory budget", "admission budget",
                      "requests unknown", "the requests of", "cannot take the applications", "no site to move")),
