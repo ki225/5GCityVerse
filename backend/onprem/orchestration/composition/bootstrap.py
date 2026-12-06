@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 
 from backend.onprem.core.resource_locks import ResourceLocks
 from backend.onprem.runtime.resources.kube_cache import KubeCache, Kubectl
-from backend.onprem.runtime.resources.upf_slots import registry_for
+from backend.onprem.runtime.resources.upf_slots import recovery_incomplete, registry_for
 from backend.onprem.runtime.sources.bootstrap_configuration import (
     CommissionedSlotReader, configured_commission, configured_deployment_sources, configured_observation_sources,
 )
@@ -28,6 +28,12 @@ from backend.onprem.intents.sources.city_demand_source import FrozenCityDemandSo
 
 
 LOG = logging.getLogger("uvicorn.error.upf_slots")
+
+# Slot recovery that ended in error or skipped (the SMF was not up yet on a first start) is retried at most this many
+# times, each after the delay in seconds, and only once the city is ready; waiting for that is itself bounded.
+UPF_RECOVERY_RETRY_DELAYS = (5, 15, 45, 120)
+UPF_RECOVERY_READY_WAIT = 1800
+UPF_RECOVERY_READY_POLL = 5
 
 
 class ApplicationContext:
@@ -53,12 +59,53 @@ class ApplicationContext:
         """Reconcile the declared UPF slots with kube and the SMF (a restart of either side loses the other's view)."""
         registry = registry_for(self)
         if registry is None:
-            return
+            return None
         try:
             recovered = await registry.recover()
             LOG.info("scenario_upf_slot phase=recover result=%s", recovered)
+            return recovered
         except Exception:
             LOG.warning("scenario_upf_slot phase=recover result=failed", exc_info=True)
+            return {}
+
+    async def _sleep_unless_stopped(self, stop, seconds):
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=seconds)
+        except asyncio.TimeoutError:
+            pass
+        return stop.is_set()
+
+    async def _city_ready(self, stop, wait, poll):
+        """Wait (bounded) for the city to reach CITY_READY: its core, SMF included, is then up."""
+        waited = 0
+        while True:
+            try:
+                if self.city_bootstrap.snapshot()['state'] == 'ready':
+                    return True
+            except Exception:
+                pass
+            if waited >= wait or await self._sleep_unless_stopped(stop, poll):
+                return False
+            waited += poll
+
+    async def retry_upf_slot_recovery(self, stop, recovered, *, delays=UPF_RECOVERY_RETRY_DELAYS,
+                                      ready_wait=UPF_RECOVERY_READY_WAIT, ready_poll=UPF_RECOVERY_READY_POLL):
+        """Retry the slot recovery that did not finish at startup, once the city is ready, with a bounded backoff.
+        Never raises. recover() takes each slot's lock, so a round's UPF action in flight is waited for, not raced."""
+        for attempt, delay in enumerate(delays, 1):
+            if not recovery_incomplete(recovered):
+                return recovered
+            if await self._sleep_unless_stopped(stop, delay):
+                return recovered
+            if not await self._city_ready(stop, ready_wait, ready_poll):
+                LOG.warning("scenario_upf_slot phase=recover-retry result=abandoned reason=city not ready")
+                return recovered
+            LOG.info("scenario_upf_slot phase=recover-retry attempt=%s/%s", attempt, len(delays))
+            recovered = await self.recover_upf_slots()
+            ready_wait = 0  # the city was ready once; later attempts do not wait for it again
+        if recovery_incomplete(recovered):
+            LOG.warning("scenario_upf_slot phase=recover-retry result=gave-up attempts=%s", len(delays))
+        return recovered
 
     @asynccontextmanager
     async def application_lifespan(self, app):
@@ -70,19 +117,24 @@ class ApplicationContext:
         await asyncio.to_thread(self.city_demand_workspace.repository.initialize)
         await asyncio.to_thread(self.intent_service.city_intents.repository.initialize)
         stop = asyncio.Event()
-        observer = None
+        observer = retry = None
         try:
             if self.kube_cache:
                 self.kube_cache.start()
                 observer = asyncio.create_task(self.topology_monitor.run(stop))
             await self.city_bootstrap.open()
-            await self.recover_upf_slots()
+            recovered = await self.recover_upf_slots()
+            if self.kube_cache and recovery_incomplete(recovered):
+                retry = asyncio.create_task(self.retry_upf_slot_recovery(stop, recovered))
             if self.round_coordinator:
                 await self.round_coordinator.recover()
                 await self.scenario_scheduler.start()
             yield
         finally:
             stop.set()
+            if retry:
+                retry.cancel()
+                await asyncio.gather(retry, return_exceptions=True)
             await self.scenario_scheduler.close()
             if self.round_coordinator:
                 await self.round_coordinator.close()

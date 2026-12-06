@@ -84,6 +84,11 @@ def registry_for(context):
     return registry
 
 
+def recovery_incomplete(done):
+    """True when a recover() result still needs another attempt: a slot ended in error or was skipped."""
+    return any(action in ("error", "skipped") for action in (done or {}).values())
+
+
 def _step(slot, phase, started, result):
     LOG.info("scenario_upf_slot slot=%s phase=%s seconds=%.2f result=%s", slot, phase, time.monotonic() - started, result)
 
@@ -556,14 +561,14 @@ class UpfSlots:
         if present:
             self.targets.add(slot_id)
             if smf.get("accepting") is True:
-                self._set(slot_id, "accepting", smfVersion=smf.get("version"))
+                self._set(slot_id, "accepting", smfVersion=smf.get("version"), lastError=None)
             elif previous == "draining":
-                self._set(slot_id, "draining", smfVersion=smf.get("version"))
+                self._set(slot_id, "draining", smfVersion=smf.get("version"), lastError=None)
             elif smf.get("pfcp_associated") is True:
                 await self._write("selection", slot_id, operation, accepting=True)
                 self._set(slot_id, "accepting", lastError=None)
             else:
-                self._set(slot_id, "registered", smfVersion=smf.get("version"))
+                self._set(slot_id, "registered", smfVersion=smf.get("version"), lastError=None)
             return "adopted"
         if known:
             if smf.get("accepting") is True:
@@ -572,6 +577,6 @@ class UpfSlots:
             self._set(slot_id, "absent", smfVersion=None, lastError=None)
             return "unregistered"
         self.targets.discard(slot_id)
-        if previous != "absent":
-            self._set(slot_id, "absent", smfVersion=None)
+        if previous != "absent" or self.row(slot_id).get("lastError"):
+            self._set(slot_id, "absent", smfVersion=None, lastError=None)
         return "absent"
