@@ -1,7 +1,6 @@
 import {AgentHistory,AgentPanel,decisionStatus} from '../../city-map/components/scenario/AgentPanel'
 import {policies,policyNote} from '../../services/intent/cityDemandWorkspace'
-import {CityDiscussionView} from '../../city-map/components/scenario/CityDiscussionView'
-import {useEffect,useMemo,useRef,useState} from 'react'
+import {lazy,Suspense,useEffect,useMemo,useRef,useState} from 'react'
 import {resultEnded} from './resultEnded'
 import {FormalIntentProgress} from './FormalIntentProgress'
 import type {DemandSelection} from '../../city-map/components/demand/DemandEditor'
@@ -27,8 +26,6 @@ import {SystemStateBanner,DraftDiffView,useDraftDiff} from '../../city-map/compo
 import {useOnpremScenario} from '../../onprem/components/OnpremRuntime/ScenarioContext'
 import {ScenarioFlowProvider,useScenarioFlow} from '../../onprem/components/OnpremRuntime/ScenarioFlowContext'
 import {CityBootstrapBadge,useBootstrapReason} from '../../onprem/components/OnpremRuntime/CityBootstrapGate'
-import {IntentVerificationSummary} from '../../onprem/components/OnpremRuntime/results/IntentVerificationSummary'
-import {NetworkDiagnostics,ResourceChangeSummary} from '../../onprem/components/OnpremRuntime/results/NetworkAiPanel'
 import {useRoundEvents} from '../../onprem/components/OnpremRuntime/results/useRoundEvents'
 import {milestones,cleanupRetryState} from '../../onprem/services/evidence/roundEvents'
 import {ExecutionTimeline} from '../../onprem/components/OnpremRuntime/results/ExecutionTimeline'
@@ -42,6 +39,9 @@ import '../../city-map/styles/city-workspace.css'
 import '../../city-map/styles/city-observability.css'
 import { PulseValue, useCityIntro } from '../../city-map/components/CityMotion'
 import '../../city-map/styles/city-motion.css'
+const EventDiagnostics = lazy(() => import('./EventDiagnostics').catch(() => ({
+  default: () => <p role="alert">技術詳情載入失敗。請先儲存編輯內容，再重新整理頁面。</p>,
+})))
 const STEPS = ['全城需求', '情境進度', 'Agent 決策', '結果'] as const;
 export function LearningLab() {
   return <CityMonitorProvider><ScenarioFlowProvider><LearningWorkspace/></ScenarioFlowProvider></CityMonitorProvider>;
@@ -268,10 +268,9 @@ function LearningWorkspace(){
           agents={agentHistory}
           dashboard={<CityDashboard data={shownObs?.data} stale={!!shownObs?.error||!!kept} ended={!!ended}/>}>
           <details><summary>{terms.technical}</summary>
-            <CityDiscussionView view={discussion}/>
-            <pre>{JSON.stringify({readiness:state.executionReadiness,blocker:state.discussionBlocker},null,2)}</pre>
-            {intent && <><IntentVerificationSummary intent={intent} now={adapter.now}/><ResourceChangeSummary intent={intent} now={adapter.now}/></>}
-            <NetworkDiagnostics adapter={scoped}/>
+            <Suspense fallback={<p role="status">{terms.loading}</p>}>
+              <EventDiagnostics adapter={scoped} intent={intent} discussion={discussion} state={state}/>
+            </Suspense>
           </details>
           {state.uncertain && !state.launchStage && !state.stopRequested && state.draft?.status==='frozen' && <button disabled={state.pending} onClick={model.retry}>{terms.reconcile}</button>}
           {flow.uncertain && <button disabled={flow.pending} onClick={()=>void flow.retry()}>{terms.reconcile}</button>}
