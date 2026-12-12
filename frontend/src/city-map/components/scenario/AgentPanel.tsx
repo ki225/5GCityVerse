@@ -1,0 +1,117 @@
+import {useEffect,useState} from 'react'
+import {useRoundList} from '../../../onprem/components/OnpremRuntime/results/useRoundEvents'
+import {roundLabel} from '../../../onprem/services/evidence/roundEvents'
+import {actionLabels} from '../../../i18n/terms'
+import {policies} from '../../../services/intent/cityDemandWorkspace'
+import {readObservationView,type AgentStep,type RoundDecision,type RoundObservability} from '../../../onprem/services/evidence/roundObservability'
+
+const roles:Record<string,string>={service:'服務品質',ran:'無線接取 RAN',core:'核心網路 Core'}
+const phases:Record<string,string>={brief:'需求分析',propose:'提出方案',review:'審查提案',revise:'修正提案',review_revision:'複審',
+  deciding:'收集網路資料',discussed:'分析候選方案',negotiated:'仲裁與安全檢查',applying:'正在套用',applied:'已套用',measured:'量測完成',failed:'執行失敗',cancelled:'已取消'}
+const results:Record<string,string>={improved:'改善',mixed:'部分改善、部分退步','no-improvement':'未見整體改善',incomparable:'無法比較',not_measured:'未量測'}
+const errors:Record<string,string>={provider_http_401:'模型認證失敗（401）',provider_http_403:'模型存取被拒（403）',provider_http_429:'模型額度或頻率受限（429）'}
+const metric:Record<string,string>={rate:'速率',rtt_p95:'RTT p95',loss:'遺失率',none:'其他'}
+const severity:Record<string,string>={critical:'嚴重',major:'主要',minor:'輕微'}
+
+export function decisionStatus(d:RoundDecision){
+  const label=d.action?(actionLabels[d.action]??d.action):''
+  const failure=d.trace?.steps.find(s=>s.error)?.error
+  const phase=d.trace?.pending||d.phase||''
+  const result=d.measurementState==='awaiting_interval'?'量測中':results[d.outcome??'']
+  const state=d.applied?'已套用':d.evidence?.validationError?'安全檢查未通過'
+    :d.action==='hold'?(failure?errors[failure]??failure:'未變更'):phases[phase]??phase
+  return ['第 '+(d.cycle+1)+' 輪',label,state,result].filter(Boolean).join(' · ')
+}
+
+function Step({step:s,decision:d}:{step:AgentStep;decision:RoundDecision}){
+  const candidate=(id:string)=>{
+    const c=d.evidence?.candidates?.find(c=>c.id===id)
+    return [id,c?.ueId,c&&(actionLabels[c.kind]??c.kind)].filter(Boolean).join(' · ')
+  }
+  const recipient=s.phase==='brief'?'網路提案方':s.agent==='service'?'仲裁器':s.proposals?.length?'服務品質':null
+  return <article className="agent-step" data-running={s.running} data-error={!!s.error}>
+    <header><strong>{roles[s.agent]??s.agent}</strong> {phases[s.phase]??s.phase}
+      <small>{s.running?'處理中':(s.model??'')+' · '+s.requests+' 次請求 · '+s.seconds+' 秒'}</small></header>
+    {!s.error&&!s.running&&<small>{recipient?'傳送至 '+recipient:'未提出變更'}</small>}
+    {s.error&&<p role="alert">{errors[s.error]??s.error}</p>}
+    {s.summary&&<p>{s.summary}</p>}
+    {s.issues?.map((v,i)=><span className="agent-tag" key={i}>{v.ueId} · {metric[v.metric]} · {severity[v.severity]}</span>)}
+    {s.proposals?.map(p=><p key={p.candidateId}><b>{candidate(p.candidateId)}</b>　{p.rationale}<br/>預期效果　{p.expectedEffect}</p>)}
+    {s.reviews?.map((r,i)=><p key={i}><b data-alert={r.verdict!=='accept'}>{r.candidateId} · {r.verdict==='accept'?'同意':'反對'}</b>　{r.reason}</p>)}
+    {s.tools.length>0?<details open={s.running}><summary>工具請求 · {s.toolCount} 次　{s.tools[0].name}{s.tools.length>1?' …':''}</summary>
+      {s.tools.map((t,i)=><div key={i} data-alert={t.failed}>{t.name}　{t.blocked?'未執行':t.failed?'失敗':'完成 · '+t.ms+' ms'}</div>)}
+      {s.toolCount>s.tools.length&&<small>僅顯示前 {s.tools.length} 筆</small>}</details>
+      :!s.running&&<small>未呼叫工具</small>}
+  </article>
+}
+
+function value(key:string,n:number|null){
+  if(n==null)return '—'
+  if(key==='app_received_bps')return (n/1e6).toFixed(2)+' Mbps'
+  if(key==='app_probe_loss_ratio')return (n*100).toFixed(2)+'%'
+  return n.toFixed(2)+' ms'
+}
+
+export function AgentHistory({data,active,stale}:{data?:RoundObservability|null;active:boolean;stale:boolean}){
+  const rounds=useRoundList(true)
+  const [selected,select]=useState('')
+  const [archive,setArchive]=useState<RoundObservability>()
+  const [failed,setFailed]=useState('')
+  const id=selected||data?.roundId||(!active&&rounds[0]?.roundId)||''
+  const other=id&&id!==data?.roundId?id:''
+  useEffect(()=>{
+    if(!other)return
+    const request=new AbortController()
+    setFailed('')
+    readObservationView(other,null,0,request.signal).then(v=>setArchive(v.observability))
+      .catch(()=>{if(!request.signal.aborted)setFailed(other)})
+    return ()=>request.abort()
+  },[other])
+  const record=other?(archive?.roundId===other?archive:null):data
+  return <>
+    <label className="events-round">場次
+      <select value={id} onChange={e=>select(e.target.value===data?.roundId?'':e.target.value)}>
+        {!id&&<option value="">尚無場次</option>}
+        {rounds.map(r=><option key={r.roundId} value={r.roundId}>{roundLabel(r)}</option>)}
+      </select>
+    </label>
+    {other&&!record?<p role="status">{failed===other?'讀取決策紀錄失敗':'讀取決策紀錄中…'}</p>
+      :<AgentPanel key={id} data={record} ended={!!other||!active} stale={!other&&stale}/>}
+  </>
+}
+
+export function AgentPanel({data,ended,stale,expand}:{expand?:()=>void;data?:RoundObservability|null;ended:boolean;stale:boolean}){
+  const [selected,select]=useState('')
+  const rounds=data?.decisions??[], latest=rounds[rounds.length-1]
+  const d=rounds.find(row=>row.id===selected)??latest
+  const policy=data?.city?.policy
+  if(!d)return <p className="events-empty">{stale?'觀測中斷':ended?'沒有決策紀錄':'等待情境啟動與 UE 量測。樣本足夠後會顯示決策過程。'}</p>
+  const {arbitration,totals}=d.evidence?.negotiation??{}
+  const trace=d.trace, receipt=trace?.receipt
+  return <div className="city-board agent-panel">
+    <header><strong>{ended?'已結束':stale?'資料中斷':policy?policies[policy]:'決策紀錄'}　{decisionStatus(d)}</strong>
+      {totals&&<span>{totals.seconds} 秒 · 模型 {totals.modelCalls} 次 · 工具請求 {totals.toolCalls} 次 · 輸入 / 輸出 {totals.inputTokens} / {totals.outputTokens} tokens{totals.attemptsWithoutUsage?'（用量不完整）':''}</span>}</header>
+    <nav className="events-chips" aria-label="決策輪次">
+      {expand&&<button onClick={expand}>展開全頁 ↗</button>}
+      <button aria-pressed={d===latest} onClick={()=>select('')}>跟隨最新</button>
+      {rounds.slice(0,-1).map(r=><button key={r.id} aria-pressed={r===d} onClick={()=>select(r.id)}>第 {r.cycle+1} 輪 · {actionLabels[r.action??'']??r.outcome}</button>)}
+    </nav>
+    {(arbitration||d.reason||d.evidence?.validationError)&&<section className="board-decision">
+      {arbitration&&<b>仲裁選擇 {arbitration.candidateId}　{arbitration.reason}</b>}
+      {d.evidence?.validationError&&<p role="alert">{d.evidence.validationError}</p>}
+      {d.reason&&d.reason!==arbitration?.reason&&<p>{d.reason}</p>}
+    </section>}
+    {d.applied&&receipt&&<section>
+      {receipt.actualGnbId&&<p>執行回讀　{receipt.ueId} · {receipt.actualGnbId} · 應用站點 {receipt.applicationSite}</p>}
+      {receipt.slotId&&<p>執行回讀　{receipt.slotId} · {receipt.site} · {receipt.state}</p>}
+      {receipt.beforeAmbrKbps&&receipt.afterAmbrKbps&&<p>會話 AMBR 回讀（上行 / 下行 kbps）　
+        {receipt.beforeAmbrKbps.ul} / {receipt.beforeAmbrKbps.dl} → {receipt.afterAmbrKbps.ul} / {receipt.afterAmbrKbps.dl}</p>}
+    </section>}
+    {trace?.timedOut&&<p className="events-notice">量測逾時，僅列出有足夠樣本的 UE，無法判定整體成效。</p>}
+    {trace?.comparisons.length?<><p>本次調整前後的量測窗口。全城達標狀態另依近期量測與連續確認判定。</p><div className="board-table"><table><thead><tr><th>UE</th><th>指標</th><th>調整前</th><th>調整後</th><th>目標</th></tr></thead>
+      <tbody>{trace.comparisons.map(m=><tr key={m.ue+m.metric}><td>{m.ue}</td><td>{m.metric==='app_rtt_ms'?'RTT p95':m.metric==='app_received_bps'?'接收速率':'探測遺失率'}</td>
+        <td>{value(m.metric,m.before)}</td><td data-alert={m.metAfter===false}>{value(m.metric,m.after)}</td><td>{value(m.metric,m.target)}</td></tr>)}</tbody></table></div></>:null}
+    {!!trace?.steps.length&&<div className="agent-thread">{trace.steps.map((s,i)=>
+      <Step key={d.id+i} step={s} decision={d}/>)}</div>}
+  </div>
+}

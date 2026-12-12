@@ -29,7 +29,6 @@ export function CityDashboard({data,ended,stale}:{data?:RoundObservability|null;
   const path=snapshot?.accessOptions?.[focus.demandId]
   const latest=data.decisions[data.decisions.length-1]
   const evidence=snapshot?.evidence
-  const totals=evidence?.negotiation?.totals
   return <div className="city-board" data-testid="city-dashboard">
     <header><b>{policies[policy]} · {ended?'結束快照':stale?'更新中斷，保留上次資料':'觀測時間'} {clock(data.observedAt)}</b>
       {data.verdict&&<VerdictSummary verdict={data.verdict}/>}</header>
@@ -39,7 +38,7 @@ export function CityDashboard({data,ended,stale}:{data?:RoundObservability|null;
         const v=verdicts.get(d.demandId)
         return <tr key={d.demandId} data-selected={d===focus}>
           <td><button type="button" className="events-link" aria-pressed={d===focus} onClick={()=>select(d.demandId)}>{d.ueId}</button>
-            <small>{d.position?'('+d.position.x+', '+d.position.y+')':'—'}</small></td>
+            <small>{d.position?'('+Math.round(d.position.x)+', '+Math.round(d.position.y)+') m':'—'}</small></td>
           <td>{d.useCase?useCases[d.useCase]?.name:'自訂'} · {d.priority==='high'?'高':d.priority==='low'?'低':'一般'}
             <small>{d.direction?.toUpperCase()} {num(d.offeredBps,1e-6)} Mbps · {d.qualityLevel}</small></td>
           <td>{d.actualGnbId??'—'} → {d.upfId??'—'} → {d.applicationSite??'—'}
@@ -61,9 +60,6 @@ export function CityDashboard({data,ended,stale}:{data?:RoundObservability|null;
         <b>{snapshot.action?(actionLabels[snapshot.action]??snapshot.action):snapshot.outcome==='failed'?'決策失敗':'決策中'} · {snapshot.applied?'已執行':snapshot.action==='hold'?'未變更':'尚未執行'}</b>
         {scale&&<b> · {scale.component} 就緒副本 {scale.before?.readyReplicas} → {scale.after?.readyReplicas}</b>}
         <p>{evidence?.validationError||snapshot.reason||evidence?.negotiation?.arbitration?.reason}</p>
-        {totals&&<details><summary>協商 {totals.seconds} 秒 · 模型 {totals.modelCalls} 次 · 工具 {totals.toolCalls} 次 · 輸入 / 輸出 {totals.inputTokens} / {totals.outputTokens} tokens
-          {totals.attemptsWithoutUsage>0?'（部分用量未知）':''}</summary>
-          {city.calls?.map((c,i)=><p key={i} data-alert={c.failed}>{c.agent} · {c.phase} {c.failed?'失敗':''}　{c.tools.join(' → ')}</p>)}</details>}
       </section>
       <h3>{focus.ueId} · 站點比較 <small>點選上方 UE 切換。固定 {path?.currentGnbId??'gNB'}，模型 RTT 不含排隊，實測以上表為準。</small></h3>
       <div className="board-table"><table><thead><tr><th>站點</th><th>應用 Pod / 上限</th><th>CPU 請求 / 預算 m</th><th>記憶體 MiB</th><th>只移應用</th><th>UPF 與應用同站</th></tr></thead>

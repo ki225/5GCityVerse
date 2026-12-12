@@ -48,15 +48,28 @@ type CitySnapshot = {
   sites?: Record<string, {tier:string; applications:number; maxApplications:number; requestedMillicores:number | null
     budgetMillicores:number; requestedMemoryBytes:number | null; budgetMemoryBytes:number; unknown?:string}>
   nfs?: Array<{nf:string; pods:number; cpuUtil:number | null; throttleRatio:number | null; verdict:string}>
-  calls?: Array<{agent:string; phase:string; failed:boolean; tools:string[]}>
   scale?: {component:string; before:{readyReplicas:number}; after:{readyReplicas:number}}
 }
+export type AgentStep = {
+  agent:string; phase:string; running:boolean; error?:string; seconds:number; requests:number; model?:string; summary:string
+  issues?:Array<{ueId:string; metric:string; severity:string}>
+  proposals?:Array<{candidateId:string; rationale:string; expectedEffect:string}>
+  reviews?:Array<{candidateId:string; verdict:string; reason:string}>
+  toolCount:number; tools:Array<{name:string; ms:number; failed:boolean; blocked:boolean}>
+}
 export type RoundDecision = {
+  phase?:string; measurementState?:string
+  trace?:{pending?:string; steps:AgentStep[]; timedOut:boolean
+    receipt?:{ueId?:string; actualGnbId?:string; applicationSite?:string; slotId?:string; site?:string; state?:string
+      beforeAmbrKbps?:{ul:number;dl:number}; afterAmbrKbps?:{ul:number;dl:number}}
+    comparisons:Array<{
+    ue:string; metric:string; before:number|null; after:number|null; target:number; metAfter:boolean|null
+  }>} | null
   applied?: boolean | null
   gnbLoad?: Record<string,{capacityMbps:number | null; utilization:number | null; bottleneck?:string}>
   accessOptions?: Record<string,{currentGnbId:string; siteOptions:Array<{site:string; current:boolean; modelRttMs:number | null}>
     upfOptions?:Array<{upfId:string; site:string; accepting:boolean; deployed:boolean; modelRttMsWithApp:number | null; utilization:number | null}>}>
-  evidence?: {validationError?:string; negotiationOutcome?:string; negotiation?:{
+  evidence?: {candidates?:Array<{id:string; kind:string; ueId?:string}>; validationError?:string; negotiationOutcome?:string; negotiation?:{
     totals?:{modelCalls:number; toolCalls:number; inputTokens:number; outputTokens:number; attemptsWithoutUsage:number; seconds:number}
     arbitration?:{candidateId:string; reason:string}
   }}
@@ -215,12 +228,14 @@ function parseMeasurements(value: CursorPage<{ samples: QosSample[] }>, roundId:
   return page
 }
 
-export async function readObservationView(roundId: string, generation: number, after: number, signal: AbortSignal): Promise<RoundObservationView> {
-  const value = await scenarioRead<RoundObservationView>(withQuery(api.observationView,{roundId,after,limit:100,view:'current'}), signal)
+export async function readObservationView(roundId: string, generation: number|null, after: number, signal: AbortSignal): Promise<RoundObservationView> {
+  const value = await scenarioRead<RoundObservationView>(withQuery(api.observationView,{roundId,after,limit:generation===null?1:100,view:'current'}), signal)
   // This sequence is the persisted source, not a global clock for live Agent
   // or topology overlays. Their original timestamps remain in the subviews.
   if (!value || value.schemaVersion !== 'cityverse.round-observation-view/v1' || value.roundId !== roundId
-    || value.generation !== generation || !integer(value.sequence)) throw new Error('Invalid observation view')
+    || !integer(value.generation) || (generation!==null&&value.generation!==generation) || !integer(value.sequence)) throw new Error('Invalid observation view')
+  // The history selector has only a round ID. Validate all nested records against the returned generation.
+  generation=value.generation
   parseObservation(value.observability, roundId, generation)
   parseMeasurements(value.measurements, roundId, generation, after)
   if(value.orchestration!==undefined){

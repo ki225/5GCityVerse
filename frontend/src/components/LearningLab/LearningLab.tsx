@@ -1,3 +1,4 @@
+import {AgentHistory,AgentPanel,decisionStatus} from '../../city-map/components/scenario/AgentPanel'
 import {CityDiscussionView} from '../../city-map/components/scenario/CityDiscussionView'
 import {useEffect,useMemo,useRef,useState} from 'react'
 import {resultEnded} from './resultEnded'
@@ -9,7 +10,7 @@ import {actionLabels} from '../../i18n/terms'
 import {CityDemandWorkspaceView,CityStartupView,useDemandWorkspace} from '../../city-map/components/demand/CityDemandWorkspace'
 import {ScenarioLaunchProgress} from '../../city-map/components/scenario/ScenarioLaunchProgress'
 import {CityDashboard,VerdictSummary} from '../../city-map/components/scenario/CityDashboard'
-import {EventLogDrawer,useEventEntries,type Panel} from '../../city-map/components/scenario/EventLogDrawer'
+import {ObservationPages,useEventEntries,type Panel} from '../../city-map/components/scenario/ObservationPages'
 import {useCityDemand} from '../../city-map/context/CityDemandContext'
 import {useFormalIntent} from '../../city-map/context/FormalIntentContext'
 import {CityMonitorProvider} from '../../city-map/context/CityMonitorContext'
@@ -40,7 +41,7 @@ import '../../city-map/styles/city-workspace.css'
 import '../../city-map/styles/city-observability.css'
 import { PulseValue, useCityIntro } from '../../city-map/components/CityMotion'
 import '../../city-map/styles/city-motion.css'
-const STEPS = ['全城需求', '情境進度', '結果'] as const;
+const STEPS = ['全城需求', '情境進度', 'Agent 決策', '結果'] as const;
 export function LearningLab() {
   return <CityMonitorProvider><ScenarioFlowProvider><LearningWorkspace/></ScenarioFlowProvider></CityMonitorProvider>;
 }
@@ -59,8 +60,8 @@ function LearningWorkspace(){
   const lockReason=editLockReason(sys,{unknown:systemTerms.unknown,notEditing:systemTerms.notEditing})
   // The backend decides whether the operator may edit; the model and the map only read this reason.
   useEffect(()=>model.setEditLock(lockReason),[model,lockReason])
-  const [step,setStep]=useState(formal.submission?3:1)
-  // The three steps open where the system state says the operator is, also after a refresh. The tabs stay clickable.
+  const [step,setStep]=useState(formal.submission?4:1)
+  // The steps open where the system state says the operator is, also after a refresh. The tabs stay clickable.
   // A stop (EDITING with no round named) keeps the screen on the progress/result step so the 已結束 result stays visible.
   const stepSeen=useRef<{state:typeof sysState}>({state:undefined})
   useEffect(()=>{
@@ -85,7 +86,7 @@ function LearningWorkspace(){
     const runId=namedDraft.runId,key=namedKey
     void model.loadDraft(runId,namedDraft.revision??undefined).then(ran=>{if(ran)attempted.current=key})
   },[mustLoad,namedKey,state.pending,state.uncertain,model])
-  // After a refresh the backend names the round (system state `scenario.roundId`); steps 2 and 3 read it back from there.
+  // After a refresh the backend names the round (system state `scenario.roundId`); steps 2–4 read it back from there.
   const recovery=recoveryRound(sys)
   const restoreTarget=sys.connectivity==='live'&&sysState!=='NO_CITY'?sysRound??null:null
   const restored=useRef<string|null>(null)
@@ -192,7 +193,8 @@ function LearningWorkspace(){
   // stay (marked 已結束) until another round produces its own observation.
   const lastRound=useRef<{round:string;observation:NonNullable<typeof adapter.observation>;demands:ChartDemand[];summary:ReturnType<typeof summarizeReceivers>}|null>(null)
   if(currentRound&&observedRound&&scoped.observation?.data)lastRound.current={round:observedRound,observation:scoped.observation,demands:chartDemands,summary}
-  const ended=resultEnded({retained:lastRound.current!==null,systemLive:sys.connectivity==='live',systemRoundId:sysRound,hasObservation:Boolean(scoped.observation?.data)})
+  const starting=state.launching||!!startPendingFor||sysState==='SUBMITTING'||sysState==='STARTING'
+  const ended=resultEnded({retained:!starting&&lastRound.current!==null&&(!sysRound||sysRound===lastRound.current.round),systemLive:sys.connectivity==='live',systemRoundId:sysRound,hasObservation:Boolean(scoped.observation?.data)})
   const shownObs=ended?lastRound.current!.observation:scoped.observation
   const shownVerdict=ended?lastRound.current!.observation.data?.verdict:verdict
   const shownMet=ended?shownVerdict?.overall==='met':met, shownFailed=ended?shownVerdict?.overall==='not_met':failed
@@ -220,11 +222,11 @@ function LearningWorkspace(){
   const activeNote=sysState==='EDITING'?'情境進行中（決策已結束，流量持續）':sysState&&['OBSERVING','AI_DECIDING','AI_APPLYING','AI_MEASURING'].includes(sysState)?'情境進行中（'+actor+'運作中）':'情境進行中'
   useEffect(()=>{if(formal.editDemandRevision)setStep(1)},[formal.editDemandRevision])
   const draft=state.draft
-  const completed = [Boolean(draft?.status==='frozen'), Boolean(sub?.status==='completed' || (fresh && connection.progress?.status==='ready')), Boolean(met || failed)]
+  const completed = [Boolean(draft?.status==='frozen'), Boolean(sub?.status==='completed' || (fresh && connection.progress?.status==='ready')), Boolean(shownObs?.data?.decisions.some(d=>d.action)), Boolean(met || failed)]
   const completedBefore = useRef(completed)
   const celebrated = useRef(new Set<string>())
   const stepTabs = useRef<HTMLElement>(null)
-  // One scroll container serves all three steps: each step opens at its top, not where the previous one was scrolled to.
+  // One scroll container serves all steps: each step opens at its top, not where the previous one was scrolled to.
   const content = useRef<HTMLDivElement>(null)
   useEffect(()=>{content.current?.scrollTo?.({top:0})},[step])
   useEffect(() => {
@@ -237,13 +239,13 @@ function LearningWorkspace(){
     })
     completedBefore.current = completed
   })
-  // The backend event journal: the timeline shows its milestones, the 紀錄 drawer lists all of it.
+  // The backend event journal: the timeline shows its milestones, the events page lists all of it.
   // With no round named (after a stop and a reload) the latest round's events are read, so the timeline is not blank.
   const eventState=useRoundEvents(scope??sysRound??null)
   const timeline=useMemo(()=>milestones(eventState.events),[eventState.events])
   const cleanupRetry=useMemo(()=>cleanupRetryState(eventState.events),[eventState.events])
   const ueOfDemand=(id:string)=>chartDemands.find(d=>d.demandId===id)?.ueId
-  const [panel,setPanel]=useState<Panel>(null)
+  const [panel,setPanel]=useState<Panel>('map')
   const rawEntries=useEventEntries([
     {source:terms.save,level:'success',scope:draft?.scenarioRunId,message:draft?.status==='frozen'?terms.locked:terms.saved,
       detail:draft && {revision:draft.revision,status:draft.status}},
@@ -256,11 +258,24 @@ function LearningWorkspace(){
     {source:terms.formal,scope:intent?.intent_id,detail:intent?.latest_operation},
     {source:terms.stopLog,scope:sub?scope:flow.stopLog?.roundId,detail:sub?(state.stopRequested?{requested:true}:null):flow.stopLog},
   ])
+  const agentHistory=<AgentHistory data={shownObs?.data} stale={!!shownObs?.error||!!kept} active={roundActive||!!starting}/>
   return <div className="city-lab-shell bg-slate-50 text-slate-900"><main className="city-layout-main">
-    <div data-testid="learning-workspace" className="city-experiment-workspace" data-intro={intro.phase}>
+        <ObservationPages current={eventState} active={roundActive} rawEntries={rawEntries} stop={stopControl('scenario-stop-page')} panel={panel} onPanel={setPanel}
+          agents={agentHistory}
+          dashboard={<CityDashboard data={shownObs?.data} stale={!!shownObs?.error||!!kept} ended={!!ended}/>}>
+          <details><summary>{terms.technical}</summary>
+            <CityDiscussionView view={discussion}/>
+            <pre>{JSON.stringify({readiness:state.executionReadiness,blocker:state.discussionBlocker},null,2)}</pre>
+            {intent && <><IntentVerificationSummary intent={intent} now={adapter.now}/><ResourceChangeSummary intent={intent} now={adapter.now}/></>}
+            <NetworkDiagnostics adapter={scoped}/>
+          </details>
+          {state.uncertain && !state.launchStage && !state.stopRequested && state.draft?.status==='frozen' && <button disabled={state.pending} onClick={model.retry}>{terms.reconcile}</button>}
+          {flow.uncertain && <button disabled={flow.pending} onClick={()=>void flow.retry()}>{terms.reconcile}</button>}
+        </ObservationPages>
+    <div aria-hidden={panel!=='map'} data-testid="learning-workspace" className="city-experiment-workspace" data-intro={intro.phase}>
       {intro.phase!=='done' && <div className="city-intro-loader" aria-hidden="true"><i/></div>}
       <CityNetworkMap twin={twin} planning={step===1} model={model} state={state} selection={selection} onSelectDemand={setSelection} directions={directions} introStart={intro.start} round={state.stopRequested || flow.stopping || connection.progress?.status==='stopped' ? null : round ?? null} progress={fresh?connection.progress:null}/>
-      <section className="city-flow-panel flex min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white" aria-label="三階段城市實驗">
+      <section className="city-flow-panel flex min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white" aria-label="四階段城市實驗">
         <header className="city-flow-heading"><h2>城市服務實驗</h2><CityBootstrapBadge/></header>
         <SystemStateBanner snapshot={sys}/>
         {roundActive && step!==2 && <div className="round-active-bar" data-testid="round-active-bar" role="status"><span><i aria-hidden="true"/>{activeNote}</span>{stopControl('scenario-stop-bar')}</div>}
@@ -270,6 +285,8 @@ function LearningWorkspace(){
           {step===1 && (catalog ? <CityDemandWorkspaceView actualGnb={actualGnb} onSelectDemand={setSelection} model={model} state={state} onStarted={()=>setStep(2)}/>:
             <CatalogState failed={Boolean(city.catalogError)} refresh={city.refreshCatalog}/>)}
           {step===2 && <>
+            {shownObs?.data?.decisions.length ? <button type="button" className="board-open" onClick={()=>setStep(3)}>
+              Agent 決策 · {decisionStatus(shownObs.data.decisions[shownObs.data.decisions.length-1])}　查看協商 ›</button> : null}
             {sub ? <><CityStartupView state={state} refresh={model.refreshRound}
               resumeApplication={model.hasPendingApplication()?()=>void model.resumePendingStartup():undefined}
               readReceiver={model.hasRetainedReceiver()?()=>void model.readRetainedReceiver():undefined}
@@ -286,7 +303,10 @@ function LearningWorkspace(){
             {stopControl('scenario-stop')}
             {state.error && <p role="alert">{workspaceMessage(state.error)}</p>}
           </>}
-          {step===3 && <>
+          {step===3 && (starting||sysRound||shownObs?.data
+            ? <AgentPanel data={shownObs?.data} stale={!!shownObs?.error||!!kept} ended={!!ended} expand={()=>setPanel('agents')}/>
+            : panel==='map'&&agentHistory)}
+          {step===4 && <>
             <section className="result-card" data-testid="result-card"><header><h3>{terms.result}</h3>{ended&&<span className="result-ended" data-testid="result-ended" title={terms.resultEndedHint}>{terms.resultEnded}</span>}
               <StatusBadge status={shownMet?'running':shownFailed?'error':'unknown'} label={verdictMeta[shownMet?'met':shownFailed?'notMet':'undecided'].label}/></header>
               <dl><div><dt>{terms.measured}</dt><dd>{liveDraft||ended?shownSummary.measured+' / '+shownSummary.total:'—'}</dd></div>
@@ -299,17 +319,7 @@ function LearningWorkspace(){
                 setStep(1)}}>{terms.nextDemand}</button>
           </>}
         </div>
-        <EventLogDrawer current={eventState} active={roundActive} rawEntries={rawEntries} stop={stopControl('scenario-stop-sheet')} panel={panel} onPanel={setPanel}
-          dashboard={<CityDashboard data={shownObs?.data} stale={!!shownObs?.error||!!kept} ended={!!ended}/>}>
-          <details><summary>{terms.technical}</summary>
-            <CityDiscussionView view={discussion}/>
-            <pre>{JSON.stringify({readiness:state.executionReadiness,blocker:state.discussionBlocker},null,2)}</pre>
-            {intent && <><IntentVerificationSummary intent={intent} now={adapter.now}/><ResourceChangeSummary intent={intent} now={adapter.now}/></>}
-            <NetworkDiagnostics adapter={scoped}/>
-          </details>
-          {state.uncertain && !state.launchStage && !state.stopRequested && state.draft?.status==='frozen' && <button disabled={state.pending} onClick={model.retry}>{terms.reconcile}</button>}
-          {flow.uncertain && <button disabled={flow.pending} onClick={()=>void flow.retry()}>{terms.reconcile}</button>}
-        </EventLogDrawer>
+
       </section>
     </div>
   </main></div>

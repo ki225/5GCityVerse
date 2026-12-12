@@ -84,20 +84,22 @@ export function AchievementSummary({ verdict, ueName }: { verdict: RoundVerdict 
   const changing = (verdict?.perUe ?? []).filter(p => p.pending === 'met' || p.pending === 'not_met')
   const summary = achievementFromVerdict(verdict), parts = achievementParts(summary)
   return <article className="result-chart result-achievement" data-testid="result-achievement" data-met={summary.met} data-not-met={summary.notMet} data-undecided={summary.unjudged}>
-    <h4>達標摘要<small>後端判定</small></h4>
+    <h4>達標摘要<small>近期穩定判定</small></h4>
     {summary.total === 0 ? <p className="result-chart-empty">尚無判定</p> : <>
       <p className="result-achievement-line">{parts.map((p, i) => <span key={p.key}>{i > 0 && ' · '}<b style={{ color: verdictMeta[p.key].color }}>{p.n}</b> {p.label}</span>)}</p>
       <div className="result-achievement-bar" role="img" aria-label={parts.map(p => `${p.label} ${p.n}`).join(' / ') + ` / 共 ${summary.total}`}>
         {parts.map(p => <span key={p.key} style={{ flex: p.n, background: verdictMeta[p.key].color }}>{p.n}</span>)}</div>
       {failing.length > 0 && <ul className="result-achievement-failed" data-testid="result-achievement-failed">
         {failing.map(p => <li key={p.demandId}>{ueName?.(p.ueId) ?? p.ueId}：{p.failedMetrics!.map(k => failedMetricLabels[k] ?? k).join('、')}</li>)}</ul>}
+      {failing.some(p=>p.failedMetrics?.some(k=>p.metrics?.some(m=>m.key===k&&m.met)))&&
+        <p>最新量測已回到門檻內，穩定判定仍在等待持續改善。決策頁另列調整前後的獨立量測。</p>}
       {changing.length > 0 && <ul className="result-achievement-pending" data-testid="result-achievement-pending">
         {changing.map(p => <li key={p.demandId} data-pending={p.pending} title={pendingHint}>
           {ueName?.(p.ueId) ?? p.ueId}：<span className="result-pending-mark">{pendingLabel(p.pending!)}</span></li>)}</ul>}</>}
   </article>
 }
 
-/** The step-3 result: charts only. All numbers come from the per-demand receiver samples and AI decisions of the round. */
+/** The result step. All numbers come from the per-demand receiver samples and AI decisions of the round. */
 export function ResultCharts({ samples, decisions, events, demands, ueName, verdict }: {
   verdict?: RoundVerdict | null; samples: QosSample[]; decisions: RoundDecision[]; events: AgentEvent[]; demands: ChartDemand[]; ueName?: (ueId: string) => string
 }) {

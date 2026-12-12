@@ -47,22 +47,21 @@ export function parseSystemState(value:unknown):SystemState {
     error:error?{code:error.code,scope:String(error.scope),retryable:error.retryable===true,at:Number(error.at)||0}:null}
 }
 
-/** Step the three-step view opens on for a state (design B.8). Only a default: the tabs stay clickable. */
+/** Default step on first load. Keep manual navigation between decision cycles. */
 export function stepForState(state:ScenarioStateName|undefined,fallback=1):number {
   if(!state||state==='NO_CITY'||state==='EDITING')return state?1:fallback
-  return 2
+  return state.startsWith('AI_')?3:2
 }
 
-/**
- * Where the step view goes when the system state changes. Entering a running state opens the progress step; leaving one (the AI
- * loop ended, a stop: EDITING again) keeps the operator where they are, so the step they are reading is never taken away and the
- * 已結束 result stays visible until they pick step 1 themselves. Only the first state after a load (no previous state) opens step 1.
- */
+/** Follow the first decision, preserving the step being inspected between cycles and after a stop. */
 export function stepAfterState(current:number,previous:ScenarioStateName|undefined,next:{state:ScenarioStateName;roundId:string|null}|undefined):number {
   if(!next)return current
   const mapped=stepForState(next.state)
-  if(mapped!==1)return mapped
-  return previous!==undefined&&stepForState(previous)===2?current:1
+  if(!previous)return mapped
+  if(next.state==='OBSERVING'&&stepForState(previous)===3)return current
+  if(mapped===3&&previous==='OBSERVING'&&current!==2)return current
+  if(mapped===1&&stepForState(previous)!==1)return current
+  return mapped
 }
 
 /**

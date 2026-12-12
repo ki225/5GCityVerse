@@ -2,6 +2,7 @@
 export type Feasibility = 'feasible' | 'infeasible' | 'unknown'
 export const DOMAIN_ROLES = ['capacity_deployment','qos_policy','session_continuity'] as const
 export type DomainRole = typeof DOMAIN_ROLES[number]
+const MODEL_ROLES = [...DOMAIN_ROLES,'service','ran','core'] as const
 export type ExecutionState = 'not_started' | 'prepared' | 'authorized' | 'applying' | 'verifying' | 'succeeded' | 'partially_applied' | 'failed' | 'unknown'
 export type ObservedFulfilment = 'not_measured' | 'met' | 'not_met' | 'unknown'
 type RatesKbps = {ul:number;dl:number}
@@ -55,7 +56,7 @@ export interface DiscussionView {
     observationId:string|null;inputDigest:string|null;contextDigest:string|null;status:'available'|'unknown';
     evidenceRefs:string[];reasonCodes:string[];sourcePaths:string[]}>
   usage: Record<string, number | boolean | string | null>
-  modelProvenance?: Array<{responseId:string;role:DomainRole;phase:string;requestedModel:string|null;reportedModel:string|null}>
+  modelProvenance?: Array<{responseId:string;role:typeof MODEL_ROLES[number];phase:string;requestedModel:string|null;reportedModel:string|null}>
   qosReadbacks?: DiscussionQosReadback[]
 }
 const object = (value: unknown): value is Record<string, any> => value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -252,7 +253,7 @@ export function parseDiscussion(value: unknown): DiscussionView {
   if(value.modelProvenance!==undefined){
     if(!rows(value.modelProvenance,64))fail()
     modelProvenance=value.modelProvenance.map(row=>{
-      if(!DOMAIN_ROLES.includes(row.role)||!id(row.responseId)||!id(row.phase)
+      if(!MODEL_ROLES.includes(row.role)||!id(row.responseId)||!id(row.phase)
         ||!nullableId(row.requestedModel)||!nullableId(row.reportedModel))fail()
       return {role:row.role,responseId:row.responseId,phase:row.phase,requestedModel:row.requestedModel,reportedModel:row.reportedModel}
     })
