@@ -22,7 +22,7 @@ from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_I
 from backend.onprem.orchestration.managed_rounds.negotiation import NegotiationFailed, finalize, negotiate, new_record
 from backend.onprem.orchestration.managed_rounds.rule_decision import DEFAULT_DECISION_POLICY, normalize_policy, rule_decision
 from backend.onprem.domain.scenarios.round_verdict import (MIN_DECISION_PROBES, MIN_DECISION_RATE_SAMPLES, WINDOW_SAMPLES, is_stale,
-                                                           round_verdict, sample_shortfalls, window_metrics, window_samples)
+                                                           observation_time, round_verdict, sample_shortfalls, window_metrics, window_samples)
 from backend.onprem.storage.scenario.round_events import METRIC_NAMES, _format_value
 from backend.onprem.runtime.observability.core_reads import (CORE_NOTE, READ_ERRORS, PrometheusReads, core_observations,
                                                              link_loads, prometheus_url, unexpected_error)
@@ -363,7 +363,7 @@ class DirectDecisionRunner:
                 rows = current["startupReceipt"]["demands"]
                 targets = body.get("qualityTargets", {})
                 samples = demand_samples(current)
-                newest = max((i["sampledAt"] for i in current.get("recentIntervals", [])), default=0)
+                newest = observation_time(current)
                 verdict = round_verdict(current, targets)
                 seen_verdict = verdict_view(verdict)
                 demands = {}
@@ -629,6 +629,15 @@ class DirectDecisionRunner:
                     await event("completed", **plan, action=kind, outcome="hold", provenance=provenance)
                     return
                 at_dispatch = await asyncio.to_thread(direct.store.current, run)
+                if not at_dispatch or at_dispatch["stage"] != "running" or run in direct.stopping:
+                    await event("cancelled", outcome="cancelled")
+                    return
+                short = sample_shortfalls(at_dispatch, active)
+                if short:
+                    await event("completed", action="hold", choice=dict(kind="hold"), outcome="hold",
+                                reason="協商期間量測已中斷或樣本不足，暫停變更。", skipReason="insufficient_samples",
+                                insufficientSamples=short, provenance=provenance)
+                    return
                 # Only a restrict update_qos needs the priorities and the cell load at dispatch.
                 extra = {}
                 if chosen["params"].get("restrict"):

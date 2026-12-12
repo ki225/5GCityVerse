@@ -6,10 +6,12 @@ the receiver window, RTT p95 and loss ratio from the echo probe. A demand with n
 never judged from an estimate.
 """
 
+import time
+
 from backend.onprem.domain.intents.quality_targets import is_loss_target, is_rate_target, is_rtt_target, target_met
 from backend.onprem.domain.scenarios.decision_results import MIN_SIDE_SAMPLES, metric
 
-# A demand whose newest receiver window is older than this, relative to the newest window of the round, stopped measuring.
+# A demand whose newest receiver window is older than this, relative to the observation clock, stopped measuring.
 STALE_SECONDS = 30
 # Each UE probes about every 12 s, on its own timer, and a probe rides on the next receiver sample, so the newest sample
 # often carries none. Five probes span about 48 s, plus up to one probe interval and one sample of lag to the newest sample.
@@ -99,8 +101,15 @@ def _noise(target, rows):
     return (max(values) - min(values)) / 2 if len(values) >= 2 else 0.0
 
 
+def observation_time(snapshot):
+    """Live receivers can all stall together. Replays and completed rounds keep their own clock."""
+    if snapshot.get("directExecution") and snapshot.get("stage") == "running":
+        return time.time()
+    return max((r["sampledAt"] for r in snapshot.get("recentIntervals") or []), default=0)
+
+
 def is_stale(rows, newest):
-    """True when the demand's newest sample is older than STALE_SECONDS relative to the round's newest sample."""
+    """True when the demand's newest sample is older than STALE_SECONDS relative to the observation clock."""
     return newest - rows[-1]["sampledAt"] > STALE_SECONDS
 
 
@@ -247,7 +256,7 @@ def demand_verdict(rows, targets, newest):
 def round_verdict(snapshot, quality_targets):
     """{overall, counts, perUe} for a round snapshot; quality_targets maps demandId to its target list."""
     intervals = snapshot.get("recentIntervals") or []
-    newest = max((i["sampledAt"] for i in intervals), default=0)
+    newest = observation_time(snapshot)
     by_demand = {}
     for row in sorted(intervals, key=lambda i: i["sequence"]):
         by_demand.setdefault(row["demandId"], []).append(row)
@@ -272,10 +281,13 @@ def sample_shortfalls(snapshot, demand_ids):
     for row in snapshot.get("recentIntervals") or []:
         by_demand.setdefault(row["demandId"], []).append(row)
     short = {}
+    now = observation_time(snapshot)
     for demand in demand_ids:
         since = max((d.get("appliedAt") or 0 for d in snapshot.get("aiDecisions") or ()
                      if d.get("applied") and demand in (d.get("targets") or {})), default=0)
-        rows = by_demand.get(demand, [])
+        rows = [r for r in by_demand.get(demand, []) if now - r.get("sampledAt", now) <= PROBE_SECONDS]
+        if rows and now - rows[-1].get("sampledAt", now) > STALE_SECONDS:
+            rows = []
         rate = sum(1 for r in rows if r.get("windowOpenedAt", 0) >= since
                    and (r.get("receiverInterval") or {}).get("bits_per_second") is not None)
         probes = sum(1 for r in rows if (r.get("applicationProbe") or {}).get("windowStart", 0) >= since

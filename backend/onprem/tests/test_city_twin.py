@@ -10,6 +10,7 @@ from backend.onprem.runtime.resources.nf_scaling import scale_options
 
 from backend.onprem.api.scenarios.direct_views import city_view
 from backend.onprem.storage.scenario import round_events
+from backend.onprem.domain.scenarios import round_verdict, decision_results
 from backend.onprem.agents.roles import ROLES
 from backend.onprem.agents.tools.round_tools import RoundView, call_tool
 from backend.onprem.domain.intents.city_resolution import CityDemandValidationError, parse_service_demands
@@ -110,3 +111,22 @@ def test_city_view_and_path_events_expose_only_observed_changes():
         round_events.demand_events(db, "round", snapshot, row, dict(row, actualGnbId="g1", upfId=None), row, {}, False)
     assert db.execute("SELECT kind,text FROM round_events").fetchall() == [("ue.path_changed", "u gNB g1 → g2")]
     db.close()
+
+
+def test_stalled_city_cannot_authorize_a_change_or_expire_an_archived_round(monkeypatch):
+    rows = [dict(demandId="d", sampledAt=t, windowOpenedAt=t, receiverInterval=dict(bits_per_second=1),
+                 applicationProbe=dict(windowStart=t, sent=1)) for t in range(100, 130, 5)]
+    snapshot = dict(directExecution=True, stage="running", recentIntervals=rows)
+    monkeypatch.setattr(round_verdict.time, "time", lambda: 200)
+    assert round_verdict.sample_shortfalls(snapshot, ["d"])["d"]["rate"] == 0
+    snapshot["stage"] = "completed"
+    assert not round_verdict.sample_shortfalls(snapshot, ["d"])
+
+
+def test_event_poll_does_not_repeat_negotiation_payload():
+    snapshot = dict(roundId="r", sequence=1)
+    decision_results.record_event(snapshot, ("d", "deciding", {}), "a")
+    payload = dict(negotiationOutcome="ok", negotiation=dict(messages=["private"]), view={"demands": {}})
+    decision_results.record_event(snapshot, ("d", "negotiated", payload), "b")
+    assert snapshot["aiEvents"][-1]["outputSummary"] == {"negotiationOutcome": "ok"}
+    assert snapshot["aiDecisions"][-1]["negotiation"] == payload["negotiation"]
