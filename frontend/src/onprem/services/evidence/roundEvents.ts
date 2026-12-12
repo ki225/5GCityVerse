@@ -11,8 +11,13 @@ export type RoundEventPage = { schemaVersion: 'cityverse.round-events/v1'; round
 /** `roundId` null asks for the latest round that has a journal (the page names it); a given id must come back unchanged. */
 export async function readRoundEvents(roundId: string | null, afterSeq: number, signal?: AbortSignal): Promise<RoundEventPage> {
   const page = await scenarioRead<RoundEventPage>(withQuery(api.roundEvents, { ...(roundId ? { roundId } : {}), afterSeq, limit: 1000 }), signal, 'no-store')
-  if (!page || page.schemaVersion !== 'cityverse.round-events/v1' || (roundId !== null && page.roundId !== roundId) || !Array.isArray(page.events)
-    || page.events.some(e => !e || !Number.isSafeInteger(e.seq) || e.seq <= afterSeq || typeof e.text !== 'string' || typeof e.kind !== 'string')) {
+  if (!page || page.schemaVersion !== 'cityverse.round-events/v1' || (roundId !== null && page.roundId !== roundId)
+    || (page.roundId !== null && (typeof page.roundId !== 'string' || !page.roundId))
+    || !Array.isArray(page.events) || page.events.length > 1000 || (page.roundId === null && page.events.length)
+    || typeof page.hasMore !== 'boolean' || (page.hasMore && !page.events.length)
+    || page.events.some((e, i) => !e || !Number.isSafeInteger(e.seq) || e.seq <= (i ? page.events[i - 1].seq : afterSeq)
+      || typeof e.id !== 'string' || !e.id || typeof e.text !== 'string' || typeof e.kind !== 'string')
+    || page.nextSeq !== (page.events.length ? page.events[page.events.length - 1].seq : afterSeq)) {
     throw new Error('Invalid round events')
   }
   return page
@@ -32,7 +37,8 @@ export function applyRoundEventPage(state: RoundEventsState, page: RoundEventPag
     if (state.cursor === 0) return { state: { roundId: page.roundId, cursor: page.nextSeq, events: mergeRoundEvents([], page.events) }, refetch: false }
     return { state: { roundId: page.roundId, cursor: 0, events: [] }, refetch: true }
   }
-  return { state: { roundId: state.roundId, cursor: page.nextSeq, events: page.events.length ? mergeRoundEvents(state.events, page.events) : state.events }, refetch: false }
+  if (!page.events.length && !state.stale && page.nextSeq === state.cursor) return { state, refetch: false }
+  return { state: { roundId: state.roundId, cursor: page.nextSeq, events: mergeRoundEvents(state.events, page.events) }, refetch: false }
 }
 
 /** One recent round of the round selector (GET /api/scenarios/round-events/rounds). */

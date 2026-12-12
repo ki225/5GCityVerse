@@ -9,10 +9,11 @@ export function startScenarioPolling<T>(read: (signal: AbortSignal) => Promise<T
   let cancelNext: (() => void) | undefined
   let activeDeadline: ReturnType<typeof setTimeout> | undefined
   let active: AbortController | undefined
-  let interval = typeof options.intervalMs === 'number' ? options.intervalMs : 3000
   async function poll() {
     if (stopped) return
-    const started = Date.now()
+    let from = Date.now()
+    // An immediate backlog fetch only applies to a successful page, never to its retries.
+    let interval = typeof options.intervalMs === 'number' ? options.intervalMs : 3000
     const controller = new AbortController()
     active = controller
     let timedOut = false
@@ -23,20 +24,23 @@ export function startScenarioPolling<T>(read: (signal: AbortSignal) => Promise<T
     activeDeadline = deadline
     try {
       const value = await read(controller.signal)
-      if (!stopped && !timedOut) {
-        if (typeof options.intervalMs === 'function') interval = options.intervalMs(value)
+      if (timedOut) throw controller.signal.reason
+      if (!stopped) {
+        const next = typeof options.intervalMs === 'function' ? options.intervalMs(value) : interval
         receive(value)
+        interval = next
       }
     } catch (error) {
+      from = Date.now()
       if (!stopped) failure(timedOut ? new Error('Scenario snapshot request timed out; retrying') : error)
     } finally {
       clearTimeout(deadline)
       activeDeadline = undefined
       active = undefined
-      // Target request-start cadence, not response duration plus cadence.
+      // Successful reads keep request-start cadence. Failed reads pause before retrying.
       // Slow GETs remain serial; they never create overlapping requests.
       // A hidden tab waits for visibility; with no scenario in progress idleMs stretches the wait.
-      if (!stopped) cancelNext = scheduleAfter(() => void poll(), interval, options.idleMs ?? interval, started, options.endedMs ?? 0)
+      if (!stopped) cancelNext = scheduleAfter(() => void poll(), interval, options.idleMs ?? interval, from, options.endedMs ?? 0)
     }
   }
   if (pageHidden()) cancelNext = scheduleAfter(() => void poll(), 0)

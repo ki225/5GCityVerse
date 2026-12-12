@@ -15,11 +15,17 @@ export function useRoundEvents(roundId: string | null | undefined, options: { in
     setState({ key: roundId, value: held })
     if (roundId === undefined) return
     const follow = roundId === null
-    return startScenarioPolling(signal => readRoundEvents(roundId, held.cursor, signal), page => {
-      held = applyRoundEventPage(held, page, follow).state
-      setState(current => current.key === roundId ? { key: roundId, value: held } : current)
-    }, () => setState(current => current.key === roundId ? {key:roundId, value:{...held, stale:true}} : current),
-    { intervalMs: page => page.hasMore || applyRoundEventPage(held, page, follow).refetch ? 0 : interval, idleMs: 15000, endedMs: ROUND_ENDED_POLL_MS })
+    return startScenarioPolling(async signal => {
+      const page = await readRoundEvents(roundId, held.cursor, signal)
+      signal.throwIfAborted()
+      const { state, refetch } = applyRoundEventPage(held, page, follow)
+      return { state, immediate: page.hasMore || refetch }
+    }, ({ state }) => {
+      held = state
+      setState(current => current.key === roundId && current.value !== state ? { key: roundId, value: state } : current)
+    }, () => setState(current => current.key === roundId && !current.value.stale
+      ? { key: roundId, value: { ...current.value, stale: true } } : current),
+    { intervalMs: page => page.immediate ? 0 : interval, idleMs: 15000, endedMs: ROUND_ENDED_POLL_MS })
   }, [roundId, interval])
   return state.key === roundId ? state.value : { ...emptyRoundEvents, roundId: roundId ?? null }
 }

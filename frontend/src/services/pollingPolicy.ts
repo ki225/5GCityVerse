@@ -35,6 +35,7 @@ export function scheduleAfter(run: () => void, activeMs: number, idleMs = active
   let cancelled = false
   const fire = () => {
     timer = undefined
+    listeners.delete(onActivity)
     if (cancelled) return
     if (pageHidden()) { document.addEventListener('visibilitychange', onVisible); return }
     run()
@@ -51,7 +52,12 @@ export function scheduleAfter(run: () => void, activeMs: number, idleMs = active
   const onActivity = () => { if (timer !== undefined) arm() }
   listeners.add(onActivity)
   arm()
-  return () => { cancelled = true; if (timer !== undefined) clearTimeout(timer); listeners.delete(onActivity); document.removeEventListener('visibilitychange', onVisible) }
+  return () => {
+    cancelled = true
+    if (timer !== undefined) clearTimeout(timer)
+    listeners.delete(onActivity)
+    globalThis.document?.removeEventListener('visibilitychange', onVisible)
+  }
 }
 
 /** A serial loop: run, wait by policy, run again. `task` errors are the caller's business. */
