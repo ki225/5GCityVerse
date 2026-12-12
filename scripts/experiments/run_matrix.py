@@ -96,7 +96,8 @@ def build_demands(load):
         demands.append({"demandId": f"demand-{index}", "ueId": ue["ueId"], "serviceId": "embb", "qualityLevel": ue["quality"],
                         "continuityRequirement": ue.get("continuityRequirement", "僅觀測連線狀態"),
                         **{k: ue[k] for k in ("priority", "useCase", "servingGnbId") if k in ue},
-                        "traffic": {"profileId": "ue-udp-ul-1200k-5s-v1", "loadParameters": {"targetSendRateBps": ue["rateBps"]}},
+                        "traffic": {"profileId": ue.get("profileId", load.get("profileId", "ue-udp-ul-1200k-5s-v1")),
+                                    "loadParameters": {"targetSendRateBps": ue["rateBps"]}},
                         "position": {"x": x, "y": y}})
     return demands
 
@@ -224,10 +225,11 @@ def save_round_data(api, collector, run, run_dir):
                                             negotiation={"totals": (e.get("negotiation") or {}).get("totals")})
             receipt = row.get("readback")
             if receipt:
-                decision["readback"] = {k: receipt[k] for k in ("ueId", "demandId", "upf", "beforeAmbrKbps", "afterAmbrKbps") if k in receipt}
+                decision["readback"] = {k: receipt[k] for k in ("ueId", "demandId", "upf", "pduSessionId", "component",
+                                                              "beforeAmbrKbps", "afterAmbrKbps") if k in receipt}
                 for side in ("before", "after"):
                     if isinstance(receipt.get(side), dict):
-                        decision["readback"][side] = {k: receipt[side].get(k) for k in ("actualGnbId", "applicationSite")}
+                        decision["readback"][side] = {k: receipt[side].get(k) for k in ("actualGnbId", "applicationSite", "replicas")}
         except Exception as error:
             log("missing readback", decision["id"], type(error).__name__)
     saved = {k: observation.get(k) for k in ("roundId", "decisions", "changes", "verdict")}

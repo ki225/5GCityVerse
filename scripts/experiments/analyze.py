@@ -195,6 +195,15 @@ def reversals(applied):
             before, after = move.get("before"), move.get("after")
         elif kind == "update_qos":
             before, after = r.get("beforeAmbrKbps"), r.get("afterAmbrKbps")
+            if subject and r.get("pduSessionId") is not None:
+                subject = (subject, r["pduSessionId"])
+        elif kind == "scale_nf":
+            subject = r.get("component") or choice.get("deployment")
+            before, after = ((r.get(side) or {}).get("replicas") for side in ("before", "after"))
+        elif kind in ("deploy_upf", "drain_upf"):
+            subject = choice.get("slot") or r.get("slotId")
+            before, after = kind == "drain_upf", kind == "deploy_upf"
+            kind = "upf_slot"
         elif kind in ("reattach_ue", "place_application"):
             key = "actualGnbId" if kind == "reattach_ue" else "applicationSite"
             before, after = ((r.get(side) or {}).get(key) for side in ("before", "after"))
@@ -211,7 +220,7 @@ def reversals(applied):
 
 
 def observed_run(data):
-    """Only sum published negotiation totals and trace errors. These can cover fewer decisions than the verdict."""
+    """Usage and trace subtotals can cover fewer decisions than the verdict."""
     obs = data.get("observation") or data.get("observability") or data
     choices = {e["actionId"]: e["inputSummary"] for e in data.get("events") or [] if e.get("actionId") and e.get("inputSummary")}
     decisions = sorted((dict(d, choice=d.get("choice") or choices.get(d.get("id"))) for d in obs.get("decisions") or []),
@@ -223,6 +232,10 @@ def observed_run(data):
     single = [d["assessment"]["modelUsage"] for d in decisions if (d.get("assessment") or {}).get("modelUsage")]
     steps = [s for d in decisions for s in (d.get("trace") or {}).get("steps", []) if not s.get("running")]
     routes = Counter((d.get("assessment") or {}).get("route") for d in decisions if (d.get("assessment") or {}).get("route"))
+    assessments = [d["assessment"] for d in decisions if (d.get("assessment") or {}).get("ranking")]
+    shadows = [dict(greedy=a["ranking"][0]["candidateId"], domainOnly=a.get("domainOnly"),
+                    beforeConstraints=a.get("beforeConstraints", a["ranking"][0]["candidateId"]),
+                    filteredCount=a.get("filteredCount")) for a in assessments]
     skips = Counter(d["skipReason"] for d in decisions if d.get("skipReason"))
     policies = {d["decisionPolicy"] for d in decisions if d.get("decisionPolicy")}
     city = obs.get("city") or {}
@@ -234,12 +247,22 @@ def observed_run(data):
     complete = n and counts.get("undecided") == 0 and "met" in counts and "not_met" in counts
     impacts = [d["impact"] for d in applied if (d.get("impact") or {}).get("status") == "complete"]
     effects = [{k: a.get(k) for k in ("utilityDelta", "violationUeSeconds", "collateralUes", "newViolations")} for a in impacts]
+    usage = totals + single
+    measured = [a["utilityDelta"] for a in impacts if a.get("utilityDelta") is not None]
+    gains = sum(v > 0 for v in measured)
+    # Cost per gain needs the entire run, including failed attempts, holds and missing telemetry.
+    complete_cost = (len(usage) == len(decisions) and len(measured) == len(applied)
+                     and all(t.get("attemptsWithoutUsage") == 0 and t.get("inputTokens") is not None
+                             and t.get("outputTokens") is not None for t in usage))
     return dict(roundId=obs.get("roundId"), policy=next(iter(policies)) if len(policies) == 1 else None,
                 ues=n or len(city.get("demands") or []) or None, verdictCounts=counts,
                 attainment=counts["met"] / n if complete else None,
                 decisions=len(decisions), applied=len(applied) if decisions else None,
                 outcomes=Counter(d.get("outcome") or "unknown" for d in applied), completeImpacts=effects,
+                tokensPerPositiveImpact=(sum(t["inputTokens"] + t["outputTokens"] for t in usage) / gains
+                                         if complete_cost and gains else None),
                 reversals=reversed_count if receipts else None, comparableReadbacks=receipts,
+                shadowChoices=shadows, changedGreedyChoice=sum(s["greedy"] != s["beforeConstraints"] for s in shadows) if shadows else None,
                 routes=routes, hybridFallbacks=routes["hybrid_fallback"] if routes else None, skips=skips,
                 insufficientSamples=skips["insufficient_samples"] if decisions else None,
                 decisionsWithEvidence=sum(bool(e) for e in evidence),
@@ -249,7 +272,7 @@ def observed_run(data):
                     bool(s.get("running")) for d in decisions for s in (d.get("trace") or {}).get("steps", [])),
                 agentErrors=sum(bool(s.get("error")) for s in steps) if steps else None,
                 toolErrors=sum(bool(t.get("failed")) for s in steps for t in s.get("tools", [])) if steps else None,
-                **{k: sum(t[k] for t in totals + single) if (totals or single) and all(t.get(k) is not None for t in totals + single) else None
+                **{k: sum(t[k] for t in usage) if usage and all(t.get(k) is not None for t in usage) else None
                    for k in ("modelCalls", "toolCalls", "inputTokens", "outputTokens", "seconds", "attemptsWithoutUsage")})
 
 
@@ -299,7 +322,13 @@ def paired_report(root):
     summary = []
     for (load, fingerprint, base, candidate), values in deltas.items():
         median, low, high = bootstrap_median(values)
+        wins, losses = sum(x > 0 for x in values), sum(x < 0 for x in values)
+        n = wins + losses
+        # Two-sided exact paired sign test, excluding ties. One independent pair per repeat.
+        p = min(1., 2 * sum(math.comb(n, i) for i in range(min(wins, losses) + 1)) / 2**n) if n else None
         summary.append(dict(load=load, workload=fingerprint, baseline=base, candidate=candidate, pairs=len(values),
+                            wins=wins, losses=losses, ties=len(values)-n, signTestP=p,
+                            meanDelta=statistics.mean(values), sdDelta=statistics.stdev(values) if len(values)>1 else None,
                             medianDelta=median, bootstrap95=[low, high] if len(values) >= 2 else None))
     if not runs:
         raise ValueError(f"no runs under {root}")
