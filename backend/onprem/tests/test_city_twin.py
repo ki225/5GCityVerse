@@ -76,3 +76,16 @@ def test_priority_breaks_equal_severity_before_disruption():
     chosen, _, _ = arbitrate(brief, dict(ran=[dict(candidateId="a")], core=[dict(candidateId="b")]),
                              {k: dict(verdict="accept") for k in candidates}, candidates, {"urgent": 3, "normal": 2})
     assert chosen == "a"
+
+
+def test_downlink_uses_ue_receiver_only():
+    from backend.onprem.domain.intents.city_resolution import _quality_at_rate
+    from backend.onprem.domain.intents.quality_targets import QUALITY_THRESHOLDS, quality_targets
+    from backend.onprem.domain.scenarios.round_verdict import window_metrics
+
+    profile = dict(targets=quality_targets(QUALITY_THRESHOLDS["基本"], 5000, 1200000))
+    target = _quality_at_rate(profile, 6000000, dict(direction="DL", defaultBps=1200000))["targets"][0]
+    assert target["direction"] == "DL" and target["threshold"] == 5000000
+    row = dict(sampledAt=5, observedAt="t", receiverInterval=dict(bits_per_second=5800000))
+    assert window_metrics([dict(row, direction="ul")], [target])[0]["value"] is None
+    assert window_metrics([dict(row, direction="dl")], [target])[0]["met"] is True

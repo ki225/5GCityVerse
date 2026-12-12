@@ -481,7 +481,7 @@ def _quality_at_rate(quality: dict, rate: Any, traffic: dict) -> dict:
     reference = traffic.get("defaultBps")
     scaled = deepcopy(quality)
     if _number(reference, positive=True) and _number(rate, positive=True):
-        scaled["targets"] = scale_rate_targets(scaled["targets"], rate, reference)
+        scaled["targets"] = scale_rate_targets(scaled["targets"], rate, reference, traffic.get("direction"))
     return scaled
 
 

@@ -57,38 +57,40 @@ def catalog_document(commission, directory):
     layout = save_exact(directory / 'scenario-layout.json', template)
 
     (app,) = [r for r in commission.source_profiles if r.kind == 'application']
-    (traffic,) = [r for r in commission.source_profiles if r.kind == 'traffic']
     _, app_config = profiles.resolve(app.ref, 'application')
-    _, producer = profiles.resolve(traffic.ref, 'traffic')
-    if (producer.protocol, producer.direction, producer.measurement_window_ms) != ('UDP', 'uplink', 5000):
-        raise ValueError('The managed receiver targets require the commissioned uplink UDP workload with a 5 s window')
-    validate_workload_profile(producer, producer.offered_bps)
+    workloads = {}
+    for traffic in commission.source_profiles:
+        if traffic.kind != 'traffic':
+            continue
+        _, producer = profiles.resolve(traffic.ref, 'traffic')
+        validate_workload_profile(producer, producer.offered_bps)
+        if producer.measurement_window_ms != 5000:
+            raise ValueError('Managed receiver targets require a 5 s window')
+        workloads[traffic.ref] = dict(defaultBps=producer.offered_bps, minBps=MIN_TARGET_SEND_BPS,
+                                      maxBps=MAX_TARGET_SEND_BPS, supportsTargetSendRate=True, protocol='udp',
+                                      direction='UL' if producer.direction == 'uplink' else 'DL')
+    defaults = {w['defaultBps'] for w in workloads.values()}
+    if len(defaults) != 1:
+        raise ValueError('Managed workloads must share a reference rate for quality targets')
+    reference = defaults.pop()
     qualities = {}
     for name, thresholds in QUALITY_THRESHOLDS.items():
-        targets = quality_targets(thresholds, producer.measurement_window_ms, producer.offered_bps)
+        targets = quality_targets(thresholds, 5000, reference)
         version = f"receiver-rate{thresholds['rate_ratio'][0]}of{thresholds['rate_ratio'][1]}-rtt{thresholds['rtt_p95_ms']}ms-loss{thresholds['loss_ratio']}-v4"
         qualities[name] = pinned(dict(version=version, targets=targets))
-    workload = dict(
-        defaultBps=producer.offered_bps,
-        minBps=MIN_TARGET_SEND_BPS,
-        maxBps=MAX_TARGET_SEND_BPS,
-        supportsTargetSendRate=True,
-        protocol='udp',
-        direction='UL',
-    )
     services, mappings = {}, {}
     for key, item in public['serviceMappings'].items():
         supported = key in app_config.service_ids
         services[key] = dict(
             **item,
             qualityProfiles=qualities if supported else {},
-            trafficProfiles={traffic.ref: workload} if supported else {},
+            trafficProfiles=workloads if supported else {},
         )
         if supported:
             mappings[key] = dict(
                 applicationProfileRef=app.ref,
                 requiredCapabilities=[],
-                trafficProfileRefs={traffic.ref: traffic.ref},
+                trafficProfileRefs={ref: ref for ref in workloads},
                 qualityQos={
                     level: dict(fiveQi=None, maxLatencyTargetId=None, minThroughputTargetId=None)
                     for level in qualities
@@ -109,7 +111,7 @@ def catalog_document(commission, directory):
     document = dict(
         schemaVersion=CATALOG_SCHEMA,
         cityDefinitionRef=public['cityDefinitionRef'],
-        catalog=pinned(dict(version='managed-iperf3-receiver-v3', services=services)),
+        catalog=pinned(dict(version='managed-iperf3-receiver-v4', services=services)),
         continuityProfile=pinned(
             dict(
                 version='observe-only-v1',

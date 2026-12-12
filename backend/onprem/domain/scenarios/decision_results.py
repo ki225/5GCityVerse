@@ -74,7 +74,7 @@ def judge(metrics):
 
 def metric(target, report):
     echo = report.get("applicationProbe") or {}
-    if is_rate_target(target) and report.get("direction") == "ul":
+    if is_rate_target(target) and report.get("direction") == target["direction"].lower():
         return (report.get("receiverInterval") or {}).get("bits_per_second")
     if is_rtt_target(target):
         return (echo.get("rttMs") or {}).get("p95")

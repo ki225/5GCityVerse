@@ -107,7 +107,7 @@ def is_stale(rows, newest):
 def window_samples(rows):
     """(rate rows, probe rows) of one demand's window; rows are the demand's samples, oldest first, non-empty."""
     last = rows[-1]
-    rate_rows = [r for r in rows[-WINDOW_SAMPLES:] if r.get("direction") == "ul"]
+    rate_rows = [r for r in rows[-WINDOW_SAMPLES:] if r.get("direction") in ("ul", "dl")]
     probe_rows = [r for r in rows if _probe_usable(r) and last["sampledAt"] - r["sampledAt"] <= PROBE_SECONDS][-WINDOW_SAMPLES:]
     return rate_rows, probe_rows
 
@@ -135,7 +135,10 @@ def window_metrics(rows, targets):
         loss_rows = _loss_samples(rows)
     results = []
     for target in targets:
-        window = rate_rows if is_rate_target(target) else loss_rows if is_loss_target(target) else probe_rows
+        if is_rate_target(target):
+            window = [r for r in rate_rows if r["direction"] == target["direction"].lower()]
+        else:
+            window = loss_rows if is_loss_target(target) else probe_rows
         value = _aggregate(target, window)
         results.append(dict(metric=target["metric"], key=METRIC_KEYS.get(target["metric"]), target=target["threshold"],
                             value=value, noise=_noise(target, window), met=None if value is None else target_met(target, value),

@@ -70,8 +70,11 @@ export function DemandEditor({catalog,demands,initial,position,editing,editable,
   const setRate=(bps:number)=>setRow(current=>({...current,traffic:{...current.traffic,loadParameters:{targetSendRateBps:bps}}}))
   function applyPreset(useCase:keyof typeof useCases) {
     const preset=useCases[useCase]
-    const traffic=profile.supportsTargetSendRate
-      ? {...row.traffic,loadParameters:{targetSendRateBps:clampRate(preset.bps,lo,hi)}} : row.traffic
+    const direction=useCase==='emergency'?'UL':'DL'
+    const profileId=Object.keys(profiles).find(id=>profiles[id].direction===direction)??row.traffic.profileId
+    const selected=profiles[profileId]
+    const traffic={profileId,loadParameters:selected.supportsTargetSendRate
+      ? {targetSendRateBps:clampRate(preset.bps,selected.minBps!,selected.maxBps!)} : {}}
     setRow(withPriority({...row,useCase,traffic,qualityLevel:preset.qualityLevel},preset.priority))
   }
   const chosen=row.servingGnbId&&choices.some(g=>g.id===row.servingGnbId)?row.servingGnbId:undefined
@@ -87,7 +90,12 @@ export function DemandEditor({catalog,demands,initial,position,editing,editable,
           <button type="button" key={key} aria-pressed={row.useCase===key} onClick={()=>applyPreset(key)}>{useCases[key].name}</button>)}
       </div><small>以 {profile.protocol.toUpperCase()} {profile.direction} 模擬負載，可再調整速率、品質與優先級。</small></fieldset>
       <Choices label={terms.trafficType} values={Object.entries(profiles).map(([id,p],i)=>[id,trafficName(p.protocol,p.direction,i)])}
-        selected={row.traffic.profileId} onChange={id=>setRow({...row,...chooseProfile(catalog,row.ueId,row.serviceId,id)})}/>
+        selected={row.traffic.profileId} onChange={id=>{
+          const next=chooseProfile(catalog,row.ueId,row.serviceId,id), target=profiles[id]
+          if(target.supportsTargetSendRate && rate!==undefined)
+            next.traffic.loadParameters.targetSendRateBps=clampRate(rate,target.minBps!,target.maxBps!)
+          setRow({...row,...next})
+        }}/>
       <div className="demand-rate"><label htmlFor="demand-rate-range"><span>{terms.sendRate}</span></label><output>{formatRate(rate)}</output>
         {profile.supportsTargetSendRate && <>
           <input id="demand-rate-range" aria-label={terms.sendRate} type="range" min={profile.minBps} max={profile.maxBps} step={RATE_STEP_BPS}

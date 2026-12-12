@@ -1,17 +1,10 @@
-"""Single source for quality-level targets and their Objective / measurement mapping.
-
-Rate targets are predicted from receiver evidence. RTT and loss have no effect
-model: they are executed first and judged on the measured echo probe afterwards.
-"""
+"""Quality thresholds for directional receiver rate and round-trip application probes."""
 
 RATE_DEFINITION = 'app-rate-v1'
 ECHO_DEFINITION = 'udp-application-echo-roundtrip-v1'
 RTT_METRIC, LOSS_METRIC, RATE_METRIC = 'app_rtt_ms', 'app_probe_loss_ratio', 'app_received_bps'
-# Objective.metric names judged on the echo probe instead of receiver throughput windows.
-# Reason carried by an 'unknown' prediction that is deliberately not modelled.
 RTT_TARGET_ID, LOSS_TARGET_ID, RATE_TARGET_ID = 'receiver-p95-rtt-ms', 'receiver-probe-loss-ratio', 'receiver-mean-ul-bps'
 
-# Tune here only (P2c will derive RTT from the virtual-distance delay model).
 # rate_ratio = (numerator, denominator): received rate must reach send rate * ratio.
 # 5/6 and 11/12 equal the former absolute 1.0 / 1.1 Mbps at the 1.2 Mbps default send rate.
 QUALITY_THRESHOLDS = {
@@ -29,7 +22,7 @@ def rate_threshold(ratio, send_bps):
     return -(-send_bps * num // den)
 
 
-def scale_rate_targets(targets, send_bps, reference_bps):
+def scale_rate_targets(targets, send_bps, reference_bps, direction="UL"):
     """Copy of targets whose rate target is rescaled from the reference send rate to send_bps.
 
     The catalog pins the rate threshold at its default (reference) send rate; the threshold
@@ -41,6 +34,8 @@ def scale_rate_targets(targets, send_bps, reference_bps):
     for target in targets:
         target = dict(target)
         if is_rate_target(target):
+            if direction in ("DL", "downlink"):
+                target.update(direction="DL", targetId="receiver-mean-dl-bps")
             target['threshold'] = ceil(Fraction(target['threshold']) * send_bps / reference_bps)
         scaled.append(target)
     return scaled
@@ -62,7 +57,7 @@ def quality_targets(thresholds, window_ms, reference_bps):
 def is_rate_target(target):
     return (target.get('metric') == RATE_METRIC and target.get('unit') == 'bps' and target.get('comparator') == 'gte'
             and target.get('statistic') == 'mean' and target.get('measurementDefinitionRef') == RATE_DEFINITION
-            and target.get('direction') == 'UL')
+            and target.get('direction') in ('UL', 'DL'))
 
 
 def is_rtt_target(target):
@@ -80,6 +75,3 @@ def target_met(target, value):
     if type(value) not in (int, float) or value != value or value in (float('inf'), float('-inf')):
         return False
     return value >= target['threshold'] if target['comparator'] == 'gte' else value <= target['threshold']
-
-
-# ---- echo-probe evidence: aggregation across windows and per-target verdicts ----

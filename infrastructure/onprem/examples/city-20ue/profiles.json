@@ -717,6 +717,21 @@
     }
   },
   {
+    "ref": "ue-udp-dl-1200k-5s-v1",
+    "version": "v1",
+    "kind": "traffic",
+    "data": {
+      "adapter": "iperf3-traffic-manager",
+      "purpose": "workload",
+      "protocol": "UDP",
+      "direction": "downlink",
+      "offeredBps": 1200000,
+      "parallelFlows": 1,
+      "measurementWindowMs": 5000,
+      "repeatWorkload": true
+    }
+  },
+  {
     "ref": "ue-requests-admission-v1",
     "version": "v1",
     "kind": "admission",

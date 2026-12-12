@@ -88,7 +88,7 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,ac
         return <button type="button" key={d.demandId} data-testid="structured-service-demand" className="row-pulse"
           onClick={()=>onSelectDemand?.({kind:'edit',id:d.demandId,focus:true})}>
           <strong>{d.ueId}</strong><span>{d.useCase?useCases[d.useCase].name:serviceName(d.serviceId,ue?.serviceIds.indexOf(d.serviceId)??0)}</span>
-          <span>{formatRate(rate)}</span>
+          <span>{profile?.direction} · {formatRate(rate)}</span>
           <span className="demand-tag" data-testid="demand-quality">{d.qualityLevel}</span>
           <span className="demand-tag" data-testid="demand-priority">{terms.priority} {d.priority==='high'?terms.priorityHigh:d.priority==='low'?terms.priorityLow:terms.priorityNormal}</span>
           {(()=>{const moved=gnbChange(gnb,actualGnb?.get(d.ueId));return moved
