@@ -163,6 +163,7 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
       if(!dx&&!dy)return
       e.preventDefault()
       const {canvas,projection}=renderer
+      const rect=canvas.getBoundingClientRect()
       const p=preview?projection.project(preview):{x:canvas.clientWidth/2,y:canvas.clientHeight/2}
       const step=e.shiftKey?1:12
       // Snap the first position to nearby free space. Subsequent moves follow the arrow.
@@ -173,7 +174,8 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
           const x=p.x+step*dx+offset.dx,y=p.y+step*dy+offset.dy
           if(x<0||x>canvas.clientWidth||y<0||y>canvas.clientHeight)continue
           const point=projection.unproject({x,y})
-          if(pointWithinBounds(point,catalog.coordinates.bounds)&&!renderer.onInfra(point)&&!renderer.pick({x,y})){
+          if(pointWithinBounds(point,catalog.coordinates.bounds)&&!renderer.onInfra(point)&&!renderer.pick({x,y})
+            &&document.elementFromPoint(rect.left+x,rect.top+y)===canvas){
             setPreview(point)
             return
           }
