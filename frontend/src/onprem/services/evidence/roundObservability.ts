@@ -214,10 +214,17 @@ export function parseObservation(value: unknown, roundId: string, generation: nu
   return v
 }
 
-function parsePage<T>(value: CursorPage<T>, cursor: number): CursorPage<T> {
-  if (!value || !integer(value.nextCursor) || value.nextCursor < cursor || typeof value.hasMore !== 'boolean'
-    || typeof value.gap !== 'boolean' || (value.hasMore && value.nextCursor <= cursor)) throw new Error('Invalid observation cursor')
-  return value
+function checkPage(page: CursorPage<unknown>, rows: { sequence: number }[], after: number) {
+  if (!page || !Array.isArray(rows) || rows.length > 100 || !integer(page.nextCursor)
+    || typeof page.hasMore !== 'boolean' || typeof page.gap !== 'boolean' || (page.hasMore && !rows.length))
+    throw new Error('Invalid observation page')
+  // Filtered pages can skip sequence numbers. The cursor still belongs to the last row returned.
+  let cursor = after
+  for (const row of rows) {
+    if (!row || !integer(row.sequence) || row.sequence <= cursor) throw new Error('Invalid observation sequence')
+    cursor = row.sequence
+  }
+  if (page.nextCursor !== cursor) throw new Error('Invalid observation cursor')
 }
 export async function readAgentEvents(roundId: string, after: number, signal: AbortSignal, filter: { cycle?: number | null; actionId?: string | null; callId?: string | null; role?: AgentRole | null } = {}) {
   const params = new URLSearchParams({ roundId, after: String(after), limit: '100' })
@@ -225,19 +232,18 @@ export async function readAgentEvents(roundId: string, after: number, signal: Ab
   if (filter.actionId) params.set('actionId', filter.actionId)
   if (filter.callId) params.set('callId', filter.callId)
   if (filter.role) params.set('role', filter.role)
-  const page = parsePage(await scenarioRead<CursorPage<{ events: AgentEvent[];orchestration?:DiscussionView }>>(withQuery(api.events,params), signal), after)
+  const page = await scenarioRead<CursorPage<{ schemaVersion: string; roundId: string; events: AgentEvent[]; orchestration?: DiscussionView }>>(withQuery(api.events,params), signal)
+  if (page?.schemaVersion !== 'cityverse.discussion-events/v1' || page.roundId !== roundId) throw new Error('Invalid discussion events')
+  checkPage(page, page.events, after)
   if(page.orchestration!==undefined)page.orchestration=parseDiscussion(page.orchestration)
-  if (!Array.isArray(page.events) || page.events.length > 100 || page.events.some((e) => !e || !integer(e.sequence)
-    || e.sequence <= after || e.sequence > page.nextCursor || (e.status != null && typeof e.status !== 'string') || (e.durationMs !== undefined && !numberOrNull(e.durationMs))
+  if (page.events.some((e) => (e.status != null && typeof e.status !== 'string') || (e.durationMs !== undefined && !numberOrNull(e.durationMs))
     || (e.targetRefs !== undefined && !validTargetRefs(e.targetRefs)))) throw new Error('Invalid agent events')
   if (page.events.some((e) => (filter.cycle != null && e.cycle !== filter.cycle) || (filter.callId && e.callId !== filter.callId)
-    || (filter.role && e.role !== filter.role))) throw new Error('Foreign action log')
+    || (filter.actionId && e.actionId !== filter.actionId) || (filter.role && e.role !== filter.role))) throw new Error('Foreign action log')
   return page
 }
-function parseMeasurements(value: CursorPage<{ samples: QosSample[] }>, roundId: string, generation: number, after: number) {
-  const page = parsePage(value, after)
-  if (!Array.isArray(page.samples) || page.samples.length > 100) throw new Error('Invalid measurement page')
-  if (page.samples.some((s) => !s || s.sequence <= after || s.sequence > page.nextCursor)) throw new Error('Invalid measurement cursor')
+function parseMeasurements(page: CursorPage<{ samples: QosSample[] }>, roundId: string, generation: number, after: number) {
+  checkPage(page, page?.samples, after)
   page.samples.forEach((s) => parseQosSample(s, roundId, generation))
   return page
 }
