@@ -802,7 +802,7 @@ class DirectDecisionRunner:
                     if demand_id in impact_scope:
                         metrics = window_metrics(rows_, targets.get(demand_id, []), used_sequences=before_sequences)
                         baseline[demand_id] = dict(rows_[-1], windowQos=metrics)
-                await event(
+                applying = await event(
                     "applying",
                     **plan,
                     action=kind,
@@ -812,6 +812,10 @@ class DirectDecisionRunner:
                     targets={k: targets.get(k, []) for k in selected},
                     beforeSampleIds=[f"{run}:{seq}" for seq in sorted(before_sequences)],
                 )
+                # The round can stop while validation or the applying write is in flight.
+                if run in direct.stopping or (applying is not None and applying.get("stage") != "running"):
+                    await event("cancelled", outcome="cancelled", applied=False, errorCode="scenario.ai_stopped")
+                    return
                 phase = "execution"
                 with timed(phase):
                     async with asyncio.timeout(action_timeout(self.policy, kind)) as deadline:
