@@ -256,7 +256,6 @@ class OpenAIClient:
                 if len(raw)>2*1024*1024:raise OpenAIError('Responses API exceeded size limit')
                 try:
                     body=json.loads(raw)
-                    items=[i for i in body.get('output',[]) if isinstance(i,dict)]
                     reported=body.get('usage') if isinstance(body.get('usage'),dict) else {}
                     if all(type(reported.get(key)) is int and reported[key] >= 0 for key in usage):
                         for key in usage:
@@ -264,7 +263,8 @@ class OpenAIClient:
                         state['usage']=usage
                         state['reported']=state.get('reported',0)+1
                 except (ValueError,AttributeError):
-                    items=[]
+                    raise StructuredOutputError('schema',schema_sha256=digest) from None
+                items=self._response_items(body,digest)
                 pending=[i for i in items if i.get('type')=='function_call']
                 if not pending:
                     answer,meta=self._structured_result(raw,schema,digest)
@@ -308,6 +308,25 @@ class OpenAIClient:
         return request, digest
 
     @staticmethod
+    def _response_items(body, digest):
+        """Apply the same completion and refusal checks before reading tools or a final answer."""
+        response_id=body.get('id')
+        items=body.get('output')
+        def failure(category):
+            return StructuredOutputError(category,response_id=response_id,schema_sha256=digest)
+        if body.get('status')=='incomplete':
+            raise failure('incomplete')
+        if not isinstance(items,list) or any(not isinstance(i,dict) or not isinstance(i.get('content') or [],list) for i in items):
+            raise failure('schema')
+        if any(part.get('type')=='refusal' for item in items for part in item.get('content') or [] if isinstance(part,dict)):
+            raise failure('refusal')
+        if body.get('status')!='completed' or not isinstance(response_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',response_id):
+            raise failure('schema')
+        if any(i.get('type')=='function_call' and i.get('status','completed')!='completed' for i in items):
+            raise failure('incomplete')
+        return items
+
+    @staticmethod
     def _structured_result(raw, schema, digest):
         from backend.onprem.domain.intents.proposal_schema import validate, SchemaMismatch
         response_id=None
@@ -315,14 +334,8 @@ class OpenAIClient:
             if len(raw)>2*1024*1024:raise ValueError
             body=json.loads(raw)
             response_id=body.get('id')
-            if body.get('status')=='incomplete':
-                raise StructuredOutputError('incomplete',response_id=response_id,schema_sha256=digest)
-            if any(part.get('type')=='refusal' for item in body.get('output',[]) if isinstance(item,dict)
-                   for part in item.get('content',[]) if isinstance(part,dict)):
-                raise StructuredOutputError('refusal',response_id=response_id,schema_sha256=digest)
-            if body.get('status')!='completed' or not isinstance(response_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',response_id):
-                raise ValueError
-            texts=[part['text'] for item in body.get('output',[]) if item.get('type')=='message'
+            items=OpenAIClient._response_items(body,digest)
+            texts=[part['text'] for item in items if item.get('type')=='message'
                 for part in item.get('content',[]) if part.get('type')=='output_text' and isinstance(part.get('text'),str)]
             if len(texts)!=1:raise ValueError
             value=json.loads(texts[0],parse_constant=lambda _:(_ for _ in ()).throw(ValueError()))
