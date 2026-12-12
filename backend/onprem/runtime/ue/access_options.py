@@ -93,6 +93,11 @@ def tc_context(compiled, bindings, demands, gnb_ids=None):
     return subjects, peers, delays
 
 
+def _carries_traffic(demand):
+    # Match action_candidates.running even when a failed start left the flag set.
+    return demand.get('trafficStarted') is not False and demand.get('state') != 'failed'
+
+
 def gnb_loads(compiled, demands, gnb_ids=None, tc=None):
     """{gnbId: load} of every deployed gNB (or gnb_ids): the offered rate of the demands attached to it against the cell
     capacity of the latency model. Capacity is per direction, so utilization is the larger of the two directions.
@@ -114,7 +119,7 @@ def gnb_loads(compiled, demands, gnb_ids=None, tc=None):
     incomplete = set()
     for key, d in demands.items():
         load = loads.get(d.get('actualGnbId') or d.get('expectedGnbId'))
-        if load is None or d.get('trafficStarted') is False:
+        if load is None or not _carries_traffic(d):
             continue
         load['demandIds'].append(key)
         measured = _measured_bps(d)
@@ -186,7 +191,7 @@ def upf_loads(compiled, demands, upf_ids=None, measured=None):
                      offeredUplinkBps=0, offeredDownlinkBps=0) for u in ids}
     ue_total = {}
     for key, d in demands.items():
-        if d.get('trafficStarted') is False or d.get('state') == 'failed':   # as action_candidates.running
+        if not _carries_traffic(d):
             continue
         added = _by_direction(d)
         mine = ue_total.setdefault(d.get('ueId'), {'Uplink': 0, 'Downlink': 0})
@@ -255,7 +260,7 @@ def _moved_utilization(loads, gnb_id, ue_demands, current, capacity_mbps):
         return load['utilization']
     added = {'Uplink': 0, 'Downlink': 0}
     for d in ue_demands:
-        if d.get('trafficStarted') is False:
+        if not _carries_traffic(d):
             continue
         for direction in _directions(d):
             added[direction.capitalize()] += d.get('offeredBps') or 0
