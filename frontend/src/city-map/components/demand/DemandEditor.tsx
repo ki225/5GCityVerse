@@ -1,6 +1,6 @@
 import {useEffect,useRef,useState} from 'react'
 import {terms,continuityLabels,positionText,serviceName,trafficName} from '../../../i18n/terms'
-import type {DemandCatalog,DemandPriority,ServiceDemand} from '../../../services/intent/cityDemandWorkspace'
+import {useCases,type DemandCatalog,type DemandPriority,type ServiceDemand} from '../../../services/intent/cityDemandWorkspace'
 import type {Point} from '../../domain/model'
 import {formatRate,clampRate,parseMbps,mbpsText,RATE_STEP_BPS} from '../../domain/rateFormat'
 
@@ -68,6 +68,12 @@ export function DemandEditor({catalog,demands,initial,position,editing,editable,
   const choices=(catalog.servingGnbs??[]).filter(g=>g.serviceIds.includes(row.serviceId))
   const lo=profile.minBps??0, hi=profile.maxBps??Number.MAX_SAFE_INTEGER
   const setRate=(bps:number)=>setRow(current=>({...current,traffic:{...current.traffic,loadParameters:{targetSendRateBps:bps}}}))
+  function applyPreset(useCase:keyof typeof useCases) {
+    const preset=useCases[useCase]
+    const traffic=profile.supportsTargetSendRate
+      ? {...row.traffic,loadParameters:{targetSendRateBps:clampRate(preset.bps,lo,hi)}} : row.traffic
+    setRow(withPriority({...row,useCase,traffic,qualityLevel:preset.qualityLevel},preset.priority))
+  }
   const chosen=row.servingGnbId&&choices.some(g=>g.id===row.servingGnbId)?row.servingGnbId:undefined
   return <section className="demand-editor" role="dialog" aria-labelledby="demand-editor-title" data-testid="demand-editor">
     <header><h3 id="demand-editor-title" ref={header} tabIndex={-1}>{editing?terms.editUe:terms.placeUe}</h3><small>{positionText(position)}</small></header>
@@ -76,6 +82,10 @@ export function DemandEditor({catalog,demands,initial,position,editing,editable,
         onChange={id=>setRow({...row,...chooseProfile(catalog,id)})}/>
       <Choices label={terms.service} values={services.map((id,i)=>[id,serviceName(id,i)])} selected={row.serviceId}
         onChange={id=>setRow({...row,...chooseProfile(catalog,row.ueId,id)})}/>
+      <fieldset className="demand-choices"><legend>使用情境</legend><div>
+        {(Object.keys(useCases) as Array<keyof typeof useCases>).map(key=>
+          <button type="button" key={key} aria-pressed={row.useCase===key} onClick={()=>applyPreset(key)}>{useCases[key].name}</button>)}
+      </div><small>以 {profile.protocol.toUpperCase()} {profile.direction} 模擬負載，可再調整速率、品質與優先級。</small></fieldset>
       <Choices label={terms.trafficType} values={Object.entries(profiles).map(([id,p],i)=>[id,trafficName(p.protocol,p.direction,i)])}
         selected={row.traffic.profileId} onChange={id=>setRow({...row,...chooseProfile(catalog,row.ueId,row.serviceId,id)})}/>
       <div className="demand-rate"><label htmlFor="demand-rate-range"><span>{terms.sendRate}</span></label><output>{formatRate(rate)}</output>

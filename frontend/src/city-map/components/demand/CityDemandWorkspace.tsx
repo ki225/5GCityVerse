@@ -1,5 +1,6 @@
 import {adaptivePoll,ROUND_ENDED_POLL_MS} from '../../../services/pollingPolicy'
 import {useEffect,useMemo,useRef,useSyncExternalStore} from 'react'
+import {useCases} from '../../../services/intent/cityDemandWorkspace'
 import {formatRate} from '../../domain/rateFormat'
 import type {CityDemandRequest} from '../../../services/intent/cityDemand'
 import {availableUes,type DemandSelection} from './DemandEditor'
@@ -86,7 +87,7 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,ac
         const gnb=expectedGnb(catalog,city?.caps?.cityAccessCatalog?.gnbs??[],position??undefined,d.servingGnbId)?.cellId??d.servingGnbId
         return <button type="button" key={d.demandId} data-testid="structured-service-demand" className="row-pulse"
           onClick={()=>onSelectDemand?.({kind:'edit',id:d.demandId,focus:true})}>
-          <strong>{d.ueId}</strong><span>{serviceName(d.serviceId,ue?.serviceIds.indexOf(d.serviceId)??0)}</span>
+          <strong>{d.ueId}</strong><span>{d.useCase?useCases[d.useCase].name:serviceName(d.serviceId,ue?.serviceIds.indexOf(d.serviceId)??0)}</span>
           <span>{formatRate(rate)}</span>
           <span className="demand-tag" data-testid="demand-quality">{d.qualityLevel}</span>
           <span className="demand-tag" data-testid="demand-priority">{terms.priority} {d.priority==='high'?terms.priorityHigh:d.priority==='low'?terms.priorityLow:terms.priorityNormal}</span>

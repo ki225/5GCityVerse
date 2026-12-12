@@ -380,5 +380,7 @@ def compile_startup(source, commission, mapping, template, resources):
                     "cityScenarioDefinitionDigest": digest(scenario),
                     "qualityTargets": {d["demandId"]: d["resolvedQualityProfile"]["targets"]
                                        for d in resolved["serviceDemands"]},
+                    "demandContext": {d["demandId"]: {k: d[k] for k in ("useCase", "qualityLevel", "continuityRequirement") if k in d}
+                                      for d in resolved["serviceDemands"]},
                     "trafficProfileRefs": traffic_refs},
     }

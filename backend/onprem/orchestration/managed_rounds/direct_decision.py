@@ -370,6 +370,7 @@ class DirectDecisionRunner:
                     row = next(r for r in rows if r["demandId"] == d["demandId"])
                     demands[d["demandId"]] = dict(
                         d,
+                        **body.get("demandContext", {}).get(d["demandId"], {}),
                         qualityTargets=targets.get(d["demandId"], []),
                         windowQos=window_qos(samples.get(d["demandId"], []), targets.get(d["demandId"], []), newest),
                         roundVerdict=seen_verdict.get(d["demandId"]),

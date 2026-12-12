@@ -40,7 +40,7 @@ class RoundView:
         value = dict(
             roundId=self.round_id,
             demands={k: dict(ueId=d.get("ueId"), **priority_of(d), windowQos=d.get("windowQos"), roundVerdict=d.get("roundVerdict"),
-                             upfUsage=d.get("upfUsage"), actualGnbId=d.get("actualGnbId"), upfId=d.get("upfId"))
+                             request=demand_request(d), upfUsage=d.get("upfUsage"), actualGnbId=d.get("actualGnbId"), upfId=d.get("upfId"))
                      for k, d in self.demands.items()},
             gnbLoad=self.gnb_load, core=self.core, candidates=_candidate_view(self.candidates), excluded=self.excluded,
             upfSlots={k: {key: s.get(key) for key in ("site", "state", "lastError")} for k, s in self.upf_slots.items()})
@@ -49,6 +49,12 @@ class RoundView:
             return value
         return dict(roundId=self.round_id, truncated=True, bytes=size, demandIds=sorted(self.demands),
                     candidateIds=[c["id"] for c in self.candidates], excludedCount=len(self.excluded))
+
+
+def demand_request(demand):
+    return {key: demand[key] for key in ("useCase", "serviceId", "qualityLevel", "continuityRequirement", "position",
+                                         "direction", "offeredBps", "expectedGnbId", "actualGnbId", "upfId", "applicationSite")
+            if demand.get(key) is not None}
 
 
 def priority_of(demand):
@@ -102,7 +108,7 @@ def get_ue_qos(view, args, ctx):
         return _unknown_ue(view, args.get("ueId"))
     keys = ("key", "value", "target", "met", "noise", "sampleCount")
     return dict(ueId=args["ueId"], demands={
-        k: dict(**priority_of(d), windowQos=dict(stale=(d.get("windowQos") or {}).get("stale"),
+        k: dict(request=demand_request(d), **priority_of(d), windowQos=dict(stale=(d.get("windowQos") or {}).get("stale"),
                                metrics=[{key: m.get(key) for key in keys} for m in (d.get("windowQos") or {}).get("metrics") or []]),
                 roundVerdict=d.get("roundVerdict"), qualityTargets=d.get("qualityTargets"))
         for k, d in sorted(demands.items())})
@@ -267,7 +273,7 @@ TOOLS = {
     "get_round_overview": ("Per-UE summary of the round: demand count, roundVerdict state, failed metrics, gNB and UPF, overloaded "
                            "cells and whether core readings exist; use it first.",
                            _params(), get_round_overview),
-    "get_ue_qos": ("Windowed QoS metrics (value, target, met, noise, sampleCount), roundVerdict and quality targets of each "
+    "get_ue_qos": ("Request (useCase, position, offeredBps, priority, continuity and path), windowed QoS, verdict and targets of each "
                    "demand of one UE; use it to judge how far a UE is from its targets.",
                    _params(ueId=UE), get_ue_qos),
     "get_cell_load": ("Capacity, offered/measured load and utilization of one gNB cell or of all cells; use it to see which "

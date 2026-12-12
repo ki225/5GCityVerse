@@ -206,7 +206,7 @@ def parse_service_demands(value: Any) -> list[dict[str, Any]]:
     serving_by_ue = {}
     for index, row in enumerate(value):
         path = f"$[{index}]"
-        obj = _object(row, {"demandId", "ueId", "serviceId", "traffic"}, {"qualityLevel", "continuityRequirement", "position", "servingGnbId", "priority"}, path)
+        obj = _object(row, {"demandId", "ueId", "serviceId", "traffic"}, {"qualityLevel", "continuityRequirement", "position", "servingGnbId", "priority", "useCase"}, path)
         ue_id = _reference(obj["ueId"], f"{path}.ueId")
         serving = _reference(obj["servingGnbId"], f"{path}.servingGnbId") if "servingGnbId" in obj else None
         if serving_by_ue.setdefault(ue_id, serving) != serving:
@@ -224,6 +224,8 @@ def parse_service_demands(value: Any) -> list[dict[str, Any]]:
         continuity = obj.get("continuityRequirement", STRICT_CONTINUITY)
         if type(continuity) is not str or continuity not in (STRICT_CONTINUITY, OBSERVE_CONTINUITY):
             _fail("invalid_continuity_requirement", f"{path}.continuityRequirement")
+        if "useCase" in obj and obj["useCase"] not in ("web", "video", "emergency"):
+            _fail("invalid_use_case", f"{path}.useCase")
         priority = obj.get("priority", DEFAULT_PRIORITY)
         if type(priority) is not str or priority not in PRIORITY_LEVELS:
             _fail("invalid_priority", f"{path}.priority")
@@ -248,6 +250,7 @@ def parse_service_demands(value: Any) -> list[dict[str, Any]]:
             "qualityLevel": quality,
             "continuityRequirement": continuity,
             "priority": priority,
+            **({"useCase": obj["useCase"]} if "useCase" in obj else {}),
         })
     return result
 

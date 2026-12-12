@@ -1,7 +1,7 @@
 {
   "schemaVersion": "cityverse.helm-adapter/v1",
   "ref": "single-host-helm",
-  "version": "city-20ue-example-v1",
+  "version": "city-20ue-example-v2",
   "hostEnvelope": {
     "cpuMillicores": 16000,
     "memoryMiB": 14848,
@@ -52,15 +52,15 @@
   "siteApplications": {
     "central": {
       "allowed": true,
-      "maxInstances": 2
+      "maxInstances": 20
     },
     "distributed-north": {
       "allowed": true,
-      "maxInstances": 2
+      "maxInstances": 4
     },
     "distributed-south": {
       "allowed": true,
-      "maxInstances": 2
+      "maxInstances": 4
     },
     "edge-nw": {
       "allowed": true,

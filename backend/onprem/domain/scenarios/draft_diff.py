@@ -7,7 +7,7 @@ failed or unknown is reported as such and is never treated as "unchanged".
 from __future__ import annotations
 
 SCHEMA = 'cityverse.draft-diff/v1'
-COMPARED = ('serviceId', 'traffic', 'qualityLevel', 'continuityRequirement', 'position', 'priority')
+COMPARED = ('serviceId', 'traffic', 'qualityLevel', 'continuityRequirement', 'position', 'priority', 'useCase')
 # A field missing from a demand frozen before the field existed compares as its default.
 DEFAULTS = {'priority': 'normal'}
 

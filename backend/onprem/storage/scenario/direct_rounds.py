@@ -284,6 +284,9 @@ class DirectRounds:
                      requestId=body['requestId'], stage=stage, generation=1, sequence=1,
                      observedAt=stamp, directExecution=True, status=stage, queueId=queue,
                      decisionPolicy=body.get('decisionPolicy') or 'ai',
+                     demandContext={d['demandId']: dict(body.get('demandContext', {}).get(d['demandId'], {}),
+                                                        priority=d.get('priority', 'normal'), offeredBps=d.get('trafficBps'))
+                                    for d in definition['demands']},
                      cityScenarioDefinitionDigest=body['cityScenarioDefinitionDigest'],
                      startupReceipt=dict(scenarioRunId=run, configRevision=definition['configRevision'],
                                          scenarioRevision=definition['scenarioRevision'], status=stage, demands=rows))
