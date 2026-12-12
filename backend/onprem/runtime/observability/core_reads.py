@@ -263,8 +263,10 @@ def build_control_plane(results, errors=None):
         # a limit of 0 (cAdvisor's "no quota") or a pod without a quota reading leaves the limit unknown
         limit = None if not pods or any(quota.get(nf, {}).get(p, 0) <= 0 for p in pods) else \
             sum(quota[nf][p] for p in pods) / CFS_PERIOD_US
-        total_periods = sum(periods.get(nf, {}).values()) if periods.get(nf) else None
-        ratio = sum(throttled.get(nf, {}).values()) / total_periods if total_periods and throttled.get(nf) else None
+        # During a rollout the two counters may cover different replicas.
+        cycles, limited = periods.get(nf, {}), throttled.get(nf, {})
+        total_periods = sum(cycles.values()) if pods and cycles.keys() == pods else None
+        ratio = sum(limited.values()) / total_periods if total_periods and limited.keys() == pods else None
         requests = rate.get(nf)
         sbi_count = count.get(nf)
         row = dict(nf=nf, pods=len(pods), cpuCores=_round(usage, 4), limitCores=_round(limit, 3),
@@ -273,8 +275,10 @@ def build_control_plane(results, errors=None):
                    cfsPeriods=None if total_periods is None else round(total_periods),
                    sbiRps=_round(requests, 2),
                    sbiRequests=None if requests is None else round(requests * RATE_WINDOW_SECONDS),
-                   sbiErrorRatio=_round(min(1.0, failed.get(nf, 0.0) / requests), 3) if requests else None,
-                   sbiSlowRatio=_round(min(1.0, max(0.0, 1 - fast.get(nf, 0.0) / sbi_count)), 3) if sbi_count else None)
+                   sbiErrorRatio=_round(min(1.0, failed.get(nf, 0.0) / requests), 3)
+                   if requests and "sbiErrors" in results else None,
+                   sbiSlowRatio=_round(min(1.0, max(0.0, 1 - fast[nf] / sbi_count)), 3)
+                   if sbi_count and nf in fast else None)
         row["verdict"], row["reason"] = explain_nf(row)
         if nf == "amf":
             registrations, registered = results.get("registrations"), results.get("registered")
