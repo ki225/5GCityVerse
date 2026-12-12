@@ -17,10 +17,13 @@ export function perUeSeries(samples: readonly UeSample[]): UeSeries[] {
   const groups = new Map<string, UeSeries>()
   for (const s of samples) {
     const t = toMs(s.observedAt)
-    if (s.quality !== 'observed' || !Number.isFinite(t) || !s.ueId) continue
+    if (!Number.isFinite(t) || !s.ueId) continue
     const key = s.demandId ?? s.ueId
     const series = groups.get(key) ?? { ueId: s.ueId, demandId: key, points: [] }
-    series.points.push({ t, rateMbps: s.receivedUplinkMbps ?? s.receivedDownlinkMbps ?? null, rttMs: s.rttMs ?? null, lossPercent: s.lossPercent ?? null })
+    // A newer missing reading invalidates the live badge without inventing a zero in historical averages.
+    series.points.push(s.quality === 'observed'
+      ? { t, rateMbps: s.receivedUplinkMbps ?? s.receivedDownlinkMbps ?? null, rttMs: s.rttMs ?? null, lossPercent: s.lossPercent ?? null }
+      : { t, rateMbps: null, rttMs: null, lossPercent: null })
     groups.set(key, series)
   }
   for (const series of groups.values()) series.points.sort((a, b) => a.t - b.t)
@@ -32,7 +35,7 @@ export function liveRates(series: readonly UeSeries[], now: number, maxAgeMs = 3
   const rates = new Map<string, number>()
   for (const s of series) {
     const last = s.points[s.points.length - 1]
-    if (!last || last.rateMbps === null || now - last.t > maxAgeMs) continue
+    if (!last || last.rateMbps === null || last.t > now + 1000 || now - last.t > maxAgeMs) continue
     rates.set(s.ueId, (rates.get(s.ueId) ?? 0) + last.rateMbps)
   }
   return rates
@@ -165,7 +168,7 @@ export const formatRate = (mbps: number) => mbps >= 10 ? mbps.toFixed(0) : mbps 
 /** UEs currently served per gNB (registered UEs with a known serving gNB). */
 export function gnbCounts(rows: ReadonlyArray<{ actualGnbId?: string | null; registered?: boolean | null }>): Map<string, number> {
   const counts = new Map<string, number>()
-  for (const row of rows) if (row.actualGnbId && row.registered !== false) counts.set(row.actualGnbId, (counts.get(row.actualGnbId) ?? 0) + 1)
+  for (const row of rows) if (row.actualGnbId && row.registered === true) counts.set(row.actualGnbId, (counts.get(row.actualGnbId) ?? 0) + 1)
   return counts
 }
 
@@ -190,11 +193,11 @@ type RoutePath ={ segments: ReadonlyArray<{ fromId: string | null; toId: string 
  * Taken from the observed service paths; a gNB with no observed path has no route beyond itself.
  */
 export function routeAfterGnb(paths: readonly (RoutePath & { id?: string })[] | undefined, gnbId: string, demandIds?: readonly string[]): string[] {
-  const candidates = [...(demandIds?.length ? (paths ?? []).filter(p => p.id && demandIds.includes(p.id)) : []), ...(paths ?? [])]
-  for (const path of candidates) {
+  for (const path of paths ?? []) {
+    if (demandIds && (!path.id || !demandIds.includes(path.id))) continue
     const n3 = path.segments.find(s => s.interface === 'N3' && s.fromId === gnbId && s.toId)
     if (!n3) continue
-    const n6 = path.segments.find(s => s.interface === 'N6' && s.toId)
+    const n6 = path.segments.find(s => s.interface === 'N6' && s.fromId === n3.toId && s.toId)
     return [n3.toId!, ...(n6?.toId && n6.toId !== n3.toId ? [n6.toId] : [])]
   }
   return []
