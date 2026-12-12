@@ -1,4 +1,4 @@
-import {Fragment,useEffect,useMemo,useState} from 'react'
+import {Fragment,memo,useEffect,useMemo,useState} from 'react'
 import {useRoundEvents,useRoundList} from '../../../onprem/components/OnpremRuntime/results/useRoundEvents'
 import {EVENT_TAG_NAMES,eventTag,filterEvents,highlightParts,isFiltered,isNetEvent,noFilter,roundLabel,ROW_CAP,sortEvents,type EventFilter,type LevelFilter,type RoundEvent,type RoundEventsState} from '../../../onprem/services/evidence/roundEvents'
 
@@ -11,10 +11,10 @@ const LEVELS:Array<[LevelFilter,string]>=[['all','全部'],['warn','警告以上
 
 const Mark=({text,query}:{text:string;query:string})=><>{highlightParts(text,query).map((p,i)=>p.hit?<mark key={i}>{p.text}</mark>:<span key={i}>{p.text}</span>)}</>
 const show=(value:unknown)=>typeof value==='string'?value:JSON.stringify(value)
-const clock=(at:number)=>new Date(at).toLocaleTimeString('zh-TW',{hour12:false})
+const clock=new Intl.DateTimeFormat('zh-TW',{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false})
 
 /** The full event list of a round: sortable, filterable, searchable table of the backend journal. */
-export function EventsPanel({current,active,logs}:{current:RoundEventsState;active:boolean;logs:boolean}){
+export const EventsPanel=memo(function EventsPanel({current,active,logs}:{current:RoundEventsState;active:boolean;logs:boolean}){
   const [selected,setSelected]=useState<string|null>(null)
   const [filter,setFilter]=useState<EventFilter>(noFilter)
   const [scope,setScope]=useState('')
@@ -62,7 +62,7 @@ export function EventsPanel({current,active,logs}:{current:RoundEventsState;acti
         <tbody>
           {rows.map(e=>{const expanded=open.has(e.id);return <Fragment key={e.id}>
             <tr data-level={e.level} data-testid="events-row" data-expanded={expanded} data-net={isNetEvent(e)||undefined}>
-              <td className="events-time"><time dateTime={new Date(e.at).toISOString()}>{clock(e.at)}</time></td>
+              <td className="events-time"><time dateTime={new Date(e.at).toISOString()}>{clock.format(e.at)}</time></td>
               <td><span className="events-level"><i aria-hidden="true"/>{LEVEL_NAMES[e.level]}</span></td>
               <td className="events-source">{isNetEvent(e)&&<span className="events-net" data-testid="events-net" title="來自網路日誌(AMF / gNB / UE)" aria-hidden="true">5G</span>}<button type="button" className="events-link" title="只看此來源" onClick={()=>logs?setScope(String(e.params.scope??'')):patch({sources:[e.source]})}>{source(e)}</button>
                 {e.ueId&&<button type="button" className="events-link events-ue" title="只看此 UE" data-testid="events-ue" onClick={()=>patch({ueId:e.ueId})}><Mark text={e.ueId} query={filter.query}/></button>}</td>
@@ -79,4 +79,4 @@ export function EventsPanel({current,active,logs}:{current:RoundEventsState;acti
       {!rows.length&&<p className="events-empty" data-testid="events-empty">{events.length?'沒有符合篩選的事件':logs?'此場次尚未收到可辨識的 AMF、gNB 或 UE 日誌。':'此場次尚無事件'}</p>}
     </div>
   </div>
-}
+})
