@@ -72,7 +72,7 @@ export function achievementParts(a: Achievement): Array<{ key: 'met' | 'notMet' 
 }
 
 export interface AiChoice { kind?: string; demandId?: string; gnb?: string; facility?: string; site?: string; deployment?: string }
-export interface AiMark { id: string; at: number; action: string | null; ueIds: string[]; gnbIds: string[]; label: string; insufficient?: boolean }
+export interface AiMark { id: string; at: number; beforeUntil?: number; missingApplicationTime?: boolean; action: string | null; ueIds: string[]; gnbIds: string[]; label: string; insufficient?: boolean }
 const choiceOf = (event: AgentEvent): AiChoice | null => {
   const v = event.inputSummary
   return v && typeof v === 'object' && !Array.isArray(v) ? v as AiChoice : null
@@ -84,11 +84,21 @@ const aiEvents = (events: readonly AgentEvent[]) => (events as AiEvent[]).filter
 export function aiMarks(decisions: readonly RoundDecision[], events: readonly AgentEvent[], ueOfDemand: (demandId: string) => string | undefined,
   actionName: (action: string | null) => string): AiMark[] {
   const choices = new Map<string, AiChoice>()
-  for (const e of aiEvents(events)) { const c = choiceOf(e); if (c && e.callId) choices.set(e.callId, c) }
+  const applying = new Map<string, number>(), applied = new Map<string, number>()
+  for (const e of aiEvents(events)) {
+    const c = choiceOf(e), id = e.callId!, at = toMs(e.at)
+    if (c) choices.set(id, c)
+    if (!Number.isFinite(at)) continue
+    if (e.phase === 'applying') applying.set(id, at)
+    if (e.phase === 'applied') applied.set(id, at)
+  }
   // A round the stop request cut short (outcome cancelled / interrupted) never took effect: no mark, so no before/after bar.
   return decisions.filter(d => d.outcome !== 'cancelled' && d.outcome !== 'interrupted').map(d => {
     const choice = choices.get(d.id), ue = choice?.demandId ? ueOfDemand(choice.demandId) : undefined
-    return { id: d.id, at: toMs(d.at), action: d.action, ueIds: ue ? [ue] : [], gnbIds: choice?.gnb ? [choice.gnb] : [],
+    // d.at starts deliberation. Only an applied event establishes the start of the post-change window.
+    const completed = applied.get(d.id)
+    return { id: d.id, at: completed ?? toMs(d.at), action: d.action, ueIds: ue ? [ue] : [], gnbIds: choice?.gnb ? [choice.gnb] : [],
+      beforeUntil: applying.get(d.id), missingApplicationTime: completed === undefined && (d.applied === true || applying.has(d.id)),
       label: d.skipReason === 'insufficient_samples' ? '資料不足' : d.action === 'hold' || !d.action ? '維持現況' : actionName(d.action),
       ...(d.skipReason === 'insufficient_samples' ? { insufficient: true } : {}) }
   }).filter(m => Number.isFinite(m.at)).sort((a, b) => a.at - b.at)
@@ -133,7 +143,17 @@ export function roundComparison(series: readonly UeSeries[], marks: readonly AiM
     }
     return { rate: rates.length ? rates.reduce((a, b) => a + b, 0) / rates.length : null, met, judged }
   }
-  return marks.map((mark, i) => ({ mark, before: sum(i ? marks[i - 1].at : -Infinity, mark.at), after: sum(mark.at, i + 1 < marks.length ? marks[i + 1].at : Infinity) }))
+  // Samples during application are neither baseline nor evidence of the finished change.
+  const interval = (left?: AiMark, right?: AiMark) => left?.missingApplicationTime
+    ? { rate: null, met: 0, judged: 0 }
+    : sum(left?.at ?? -Infinity, right?.beforeUntil ?? right?.at ?? Infinity)
+  let before = interval(undefined, marks[0])
+  return marks.map((mark, i) => {
+    const after = interval(mark, marks[i + 1])
+    const delta = { mark, before, after }
+    before = after
+    return delta
+  })
 }
 
 /** Line width of an access/flow line for a receive rate (Mbps). */
