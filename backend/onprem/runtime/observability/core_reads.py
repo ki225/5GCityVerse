@@ -132,6 +132,8 @@ class PrometheusReads:
         # session's (the old one reads 0); equal rates keep the later series.
         by_node = {}
         for labels, mbps in rates:
+            if labels.get("measurement") not in ("before_qos", "after_qos") or labels.get("direction") not in ("uplink", "downlink"):
+                continue
             key = (labels.get("supi", ""), labels.get("pdu_session_id", ""))
             row = by_node.setdefault((key, labels.get("upf_node")), dict(upfNode=labels.get("upf_node")))
             point = "offered" if labels.get("measurement") == "before_qos" else "delivered"
@@ -142,6 +144,10 @@ class PrometheusReads:
             kept = sessions.get(key)
             if kept is None or total >= sum(v for k, v in kept.items() if k != "upfNode"):
                 sessions[key] = row
+        # A missing before/after counter is not a zero rate or evidence of QER drops.
+        sessions = {key: row for key, row in sessions.items()
+                    if all(("offered" + side in row) == ("delivered" + side in row)
+                           for side in ("UplinkMbps", "DownlinkMbps"))}
         for labels, age in ages:
             key = (labels.get("supi", ""), labels.get("pdu_session_id", ""))
             if key in sessions:
@@ -399,7 +405,7 @@ async def core_observations(context, demands, *, reads=None):
             continue
         session = demand.get("pduSessionId")
         match = sessions.get((supi, str(session))) if session is not None else None
-        if match is None:  # session id unknown: the UE's only active session
+        if session is None:  # session id unknown: the UE's only active session
             own = [row for (s, _), row in sessions.items() if s == supi]
             match = own[0] if len(own) == 1 else None
         if match is not None:
