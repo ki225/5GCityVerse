@@ -378,16 +378,20 @@ class DirectRounds:
     def event_rounds(self, limit=30):
         """Recent rounds (newest first) for the events page: id, start time, UE count, final stage, event count."""
         with self.database.readonly_connection() as db:
-            rows = db.execute("SELECT round_id, json_extract(snapshot,'$.stage') FROM rounds ORDER BY ordinal DESC LIMIT ?",
-                              (limit,)).fetchall()
-            result = []
-            for run, stage in rows:
-                first = db.execute("SELECT at, params FROM round_events WHERE round_id=? AND kind='scenario.submitted' "
-                                   'ORDER BY seq LIMIT 1', (run,)).fetchone()
-                count = db.execute('SELECT COUNT(*) FROM round_events WHERE round_id=?', (run,)).fetchone()[0]
-                result.append(dict(roundId=run, startedAt=first[0] if first else None,
-                                   ueCount=json.loads(first[1]).get('ueCount') if first else None,
-                                   state=stage, eventCount=count))
+            # The small network projection is written with the snapshot. Only legacy rows need the full JSON.
+            rows = db.execute("""
+                SELECT r.round_id,
+                       COALESCE(CASE WHEN json_valid(r.network_json) THEN json_extract(r.network_json, '$.stage') END,
+                                json_extract(r.snapshot, '$.stage')),
+                       first.at, first.params, (SELECT COUNT(*) FROM round_events WHERE round_id=r.round_id)
+                FROM rounds r
+                LEFT JOIN round_events first ON first.rowid=(
+                    SELECT rowid FROM round_events WHERE round_id=r.round_id AND kind='scenario.submitted'
+                    ORDER BY seq LIMIT 1)
+                ORDER BY r.ordinal DESC LIMIT ?
+            """, (limit,))
+            result = [dict(roundId=run, startedAt=at, ueCount=json.loads(params).get('ueCount') if params else None,
+                           state=stage, eventCount=count) for run, stage, at, params, count in rows]
             return dict(schemaVersion='cityverse.round-event-rounds/v1', rounds=result)
 
     def _targets(self, db, value):
