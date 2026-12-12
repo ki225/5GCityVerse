@@ -73,6 +73,33 @@ def judge(metrics):
     return ("better" in kinds), ("improved" if "better" in kinds else "no-improvement")
 
 
+def sent_echoes(probe):
+    sent = probe.get("sent")
+    return type(sent) is int and sent > 0
+
+
+def loss_counts(probe):
+    """The round probe emits sent and on-time received, while some archives store lost directly."""
+    sent, lost, received = probe.get("sent"), probe.get("lost"), probe.get("received")
+    if sent_echoes(probe):
+        if lost is None and type(received) is int:
+            lost = sent - received
+        if type(lost) is int and 0 <= lost <= sent:
+            return lost, sent
+
+
+def loss_ratio(probe):
+    if "sent" in probe:
+        if not sent_echoes(probe):
+            return None
+        if "lost" in probe or "received" in probe:
+            counts = loss_counts(probe)
+            return counts[0] / counts[1] if counts else None
+    ratio = probe.get("lossRatio")
+    if type(ratio) in (int, float) and 0 <= ratio <= 1:
+        return ratio
+
+
 def metric(target, report):
     echo = report.get("applicationProbe") or {}
     if is_rate_target(target) and report.get("direction") == target["direction"].lower():
@@ -80,7 +107,7 @@ def metric(target, report):
     if is_rtt_target(target):
         return (echo.get("rttMs") or {}).get("p95")
     if is_loss_target(target):
-        return echo.get("lossRatio")
+        return loss_ratio(echo)
 
 
 def record_event(snapshot, item, stamp):
@@ -254,7 +281,7 @@ def measure(snapshot, sample, stamp):
         probes = [r["applicationProbe"] for r in loss_samples(after_rows)] if after_rows else []
         lost_all = (
             len(probes) >= MIN_AFTER_PROBES
-            and all(p.get("sent", 0) > 0 and p.get("received") == 0 and p.get("lossRatio") == 1 for p in probes)
+            and all(sent_echoes(p) and p.get("received") == 0 and loss_ratio(p) == 1 for p in probes)
         )
         comparison = []
         for target in targets:

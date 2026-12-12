@@ -9,7 +9,7 @@ never judged from an estimate.
 import time
 
 from backend.onprem.domain.intents.quality_targets import is_loss_target, is_rate_target, is_rtt_target, target_met
-from backend.onprem.domain.scenarios.decision_results import MIN_SIDE_SAMPLES, metric
+from backend.onprem.domain.scenarios.decision_results import MIN_SIDE_SAMPLES, loss_counts, loss_ratio, metric, sent_echoes
 
 # A demand whose newest receiver window is older than this, relative to the observation clock, stopped measuring.
 STALE_SECONDS = 30
@@ -68,13 +68,15 @@ def _aggregate(target, rows):
     if is_rtt_target(target) or is_rate_target(target):
         values = [v for v in (metric(target, r) for r in rows) if v is not None]
         return _median(values) if values else None
+    if not rows or not is_loss_target(target):
+        return None
     probes = [r["applicationProbe"] for r in rows]
-    if probes and all(type(p.get("sent")) is int and type(p.get("lost")) is int and p["sent"] > 0 for p in probes):
-        if len(probes) >= LOSS_TRIM_MIN_PROBES:
-            probes = sorted(probes, key=lambda p: p["lost"] / p["sent"])[:-1]
-        return sum(p["lost"] for p in probes) / sum(p["sent"] for p in probes)
-    values = [v for v in (metric(target, r) for r in rows) if v is not None]
-    return sum(values) / len(values) if values else None
+    if len(probes) >= LOSS_TRIM_MIN_PROBES:
+        probes = sorted(probes, key=loss_ratio)[:-1]
+    counts = [loss_counts(p) for p in probes]
+    if all(counts):
+        return sum(lost for lost, _ in counts) / sum(sent for _, sent in counts)
+    return sum(loss_ratio(p) for p in probes) / len(probes)
 
 
 # Fewer per-sample values than this say nothing about scatter: noise is 0 and only the relative threshold applies.
@@ -126,7 +128,7 @@ def loss_samples(rows):
     """Probe rows for the loss window: every probe that sent echoes, however few came back. Requiring MIN_ECHOES here (as
     RTT p95 must) would drop exactly the heavily lossy probes and understate the window's loss."""
     last = rows[-1]
-    return [r for r in rows if (_probe_usable(r) or ((r.get("applicationProbe") or {}).get("sent") or 0) > 0)
+    return [r for r in rows if loss_ratio(r.get("applicationProbe") or {}) is not None
             and last["sampledAt"] - r["sampledAt"] <= PROBE_SECONDS][-WINDOW_SAMPLES:]
 
 
@@ -294,7 +296,7 @@ def sample_shortfalls(snapshot, demand_ids):
         rate = sum(1 for r in rows if r.get("windowOpenedAt", 0) >= since
                    and (r.get("receiverInterval") or {}).get("bits_per_second") is not None)
         probes = sum(1 for r in rows if (r.get("applicationProbe") or {}).get("windowStart", 0) >= since
-                     and ((r.get("applicationProbe") or {}).get("sent") or 0) > 0)
+                     and sent_echoes(r.get("applicationProbe") or {}))
         if rate < MIN_DECISION_RATE_SAMPLES or probes < MIN_DECISION_PROBES:
             short[demand] = dict(rate=rate, probes=probes, since=since)
     return short
