@@ -260,13 +260,23 @@ class DirectRounds:
 
     def display(self, run=None):
         with self.database.readonly_connection() as db:
-            row = db.execute('SELECT snapshot FROM rounds WHERE (? IS NULL OR round_id=?) ORDER BY ordinal DESC LIMIT 1',
-                             (run, run)).fetchone()
-            current = json.loads(row[0]) if row else None
-            if current and (run or not round_released(current)):
-                return current
-            entry = db.execute("SELECT queue_id,body,submitted_at FROM scenario_submissions WHERE state='queued' "
-                               "AND (? IS NULL OR round_id=?) ORDER BY ordinal LIMIT 1", (run, run)).fetchone()
+            return self._display(db, run)
+
+    def observation_snapshot(self, run):
+        """Read the verdict inputs in one transaction without querying unrelated RTT history."""
+        with self.database.readonly_connection() as db:
+            value = self._display(db, run)
+            targets = self._targets(db, value) if value and value.get('stage') != 'queued' else {}
+            return value, targets
+
+    def _display(self, db, run):
+        row = db.execute('SELECT snapshot FROM rounds WHERE (? IS NULL OR round_id=?) ORDER BY ordinal DESC LIMIT 1',
+                         (run, run)).fetchone()
+        current = json.loads(row[0]) if row else None
+        if current and (run or not round_released(current)):
+            return current
+        entry = db.execute("SELECT queue_id,body,submitted_at FROM scenario_submissions WHERE state='queued' "
+                           "AND (? IS NULL OR round_id=?) ORDER BY ordinal LIMIT 1", (run, run)).fetchone()
         if not entry:
             return current
         body = json.loads(entry[1])

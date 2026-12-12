@@ -32,7 +32,7 @@ class ScenarioQueries:
                 raise ValueError("Unknown scenario")
         except ValueError as exc:
             raise ApplicationError(400, "INVALID_OBSERVABILITY_QUERY", str(exc)) from exc
-        value = await asyncio.to_thread(self.control.store.display, round_id)
+        value, targets = await asyncio.to_thread(self.control.store.observation_snapshot, round_id)
         if value and value.get('directExecution'):
             from backend.onprem.api.scenarios.direct_views import observation_view, scenario_for
             context = self.control.context
@@ -42,11 +42,6 @@ class ScenarioQueries:
                            scenario_for(d['serviceId'], context.city_bootstrap.bindings.get(d['ueId'])) == scenario]
                 archived = await asyncio.to_thread(self.control.store.archived_intervals, value['roundId'],
                                                    after, value['sequence'], limit + 1, demands)
-            try:
-                body, _ = await asyncio.to_thread(self.control.store.decision_inputs, value['roundId'])
-                targets = body.get('qualityTargets', {})
-            except KeyError:
-                targets = {}
             return observation_view(value, context, after, limit, scenario, archived, targets)
         raise ApplicationError(404, 'ROUND_NOT_FOUND', 'Scenario round was not found')
 
