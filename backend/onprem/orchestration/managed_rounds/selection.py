@@ -2,7 +2,7 @@
 from backend.onprem.agents.roles import DOMAIN_OF, PROPOSERS
 from backend.onprem.domain.city.priority import rank
 from .action_candidates import HOLD_ID, MIN_SLOT_DECISIONS, current_ambr_kbps, session_of
-from .constraints import confirmed_met
+from .constraints import confirmed_met, rate_direction
 from .negotiation import disruption
 from .rule_decision import shortfall
 
@@ -68,6 +68,9 @@ def assess(demands, candidates, history, feasibility, *, proactive=False):
                 hotspots = feasibility["hotspots"]
                 source = hotspots.get(facts.get("gnbNow"))
                 if (source and params["gnb"] not in hotspots and facts.get("bottleneckIfMoved") == "not_congested"
+                        and (not source.get("direction") or any(
+                            rate_direction(demands[k]) == source["direction"] and (demands[k].get("offeredBps") or 0) > 0
+                            for k in moved))
                         and facts.get("modelRttMs") is not None and facts.get("modelRttMsNow") is not None
                         and facts["modelRttMs"] <= facts["modelRttMsNow"] and not c.get("controlPlaneRisk")):
                     forecast = min(source["predictedUtilization"] - 1,

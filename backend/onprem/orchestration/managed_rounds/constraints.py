@@ -13,13 +13,17 @@ def _number(value):
     return type(value) in (int, float) and isfinite(value) and value >= 0
 
 
+def rate_direction(demand):
+    return {"ul": "UL", "uplink": "UL", "dl": "DL", "downlink": "DL"}.get(str(demand.get("direction")).lower())
+
+
 def _rates(demands, loads):
     """Necessary rate bounds only. A cap is not a throughput guarantee or an RTT/loss prediction."""
     cells, targets, unknown, impossible = {}, {}, [], []
     for key, d in demands.items():
         if not running(d):
             continue
-        direction = {"ul": "UL", "uplink": "UL", "dl": "DL", "downlink": "DL"}.get(str(d.get("direction")).lower())
+        direction = rate_direction(d)
         target = max((t["threshold"] for t in d.get("qualityTargets") or []
                       if is_rate_target(t) and t["direction"] == direction and _number(t.get("threshold"))), default=None)
         gnb, offered = gnb_of(d), d.get("offeredBps")
@@ -74,11 +78,13 @@ def _hotspots(loads, history):
             if all(map(_number, (a, b, c))) and a < b < c <= OVERLOAD:
                 # gnb_loads reports max(UL, DL). A switch of the dominant direction breaks that trend.
                 rates = ((r.get(prefix + "UplinkBps") or 0, r.get(prefix + "DownlinkBps") or 0) for r in rows)
-                if len({ul > dl for ul, dl in rates if ul != dl}) > 1:
+                directions = {"UL" if ul > dl else "DL" for ul, dl in rates if ul != dl}
+                if len(directions) > 1:
                     continue
                 predicted = round(c + min(b - a, c - b), 3)
                 if predicted > OVERLOAD:
-                    result[gnb] = dict(source=field, utilization=c, predictedUtilization=predicted)
+                    result[gnb] = dict(source=field, utilization=c, predictedUtilization=predicted,
+                                       direction=next(iter(directions), None))
                     break
     return result
 
