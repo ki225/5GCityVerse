@@ -1,5 +1,6 @@
 import asyncio
 import sqlite3
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -7,7 +8,13 @@ import pytest
 from backend.onprem.orchestration.managed_rounds.action_candidates import build_candidates, validate
 from backend.onprem.orchestration.managed_rounds.negotiation import arbitrate, negotiate, new_record
 from backend.onprem.runtime.resources.nf_scaling import scale_options
-
+from backend.onprem.domain.city.profiles import ProfileCatalog, profile_record
+from backend.onprem.domain.city.validation import validate_definition
+from backend.onprem.intents.sources.city_demand_source import OperatorCityDemandAuthority
+from backend.onprem.operations.deployment.commission_catalog import write_catalog
+from backend.onprem.operations.deployment.commission_sources import application_catalog
+from infrastructure.onprem.city_compiler.compiler import compile_city
+from infrastructure.onprem.city_compiler.input import load, load_city
 from backend.onprem.api.scenarios.direct_views import city_view
 from backend.onprem.storage.scenario import round_events
 from backend.onprem.domain.scenarios import round_verdict, decision_results
@@ -130,3 +137,35 @@ def test_event_poll_does_not_repeat_negotiation_payload():
     decision_results.record_event(snapshot, ("d", "negotiated", payload), "b")
     assert snapshot["aiEvents"][-1]["outputSummary"] == {"negotiationOutcome": "ok"}
     assert snapshot["aiDecisions"][-1]["negotiation"] == payload["negotiation"]
+
+
+def test_example_compiles_mixed_ue_traffic_with_real_site_limits(tmp_path, monkeypatch):
+    chart = Path(__file__).resolve().parents[3] / "infrastructure/onprem"
+    definition, records, runtime = load_city(chart / "examples/city-20ue/city.json")
+    base = load(chart / "values.yaml")
+    base["bootstrap"]["upf"] = load(chart / "profiles/shared-upf.yaml")
+    compiled = compile_city(definition, records, runtime, base)
+    sites = compiled["city"]["sites"]
+    assert {s["tier"]: s["admissionBudget"]["maxApplicationInstances"] for s in sites.values()} == {
+        "central": 20, "distributed": 4, "edge": 2}
+    assert sites["central"]["instanceLimits"]["NRF"] == 3
+    profiles = tuple(profile_record(p["ref"], p["version"], p["kind"], p["data"]) for p in records)
+    city = validate_definition(definition, ProfileCatalog(profiles)).normalized
+    commission = SimpleNamespace(city=city, compiled=compiled, source_profiles=profiles, count=20)
+    monkeypatch.setenv("CITYVERSE_DEMAND_CATALOG_FILE", str(write_catalog(commission, tmp_path)))
+    identity = city.profile(city.definition.ues.identity_profile_ref, "identity")
+    _, _, slots = application_catalog(commission, "node", identity.resident_pod.traffic_manager_image)
+    authority = OperatorCityDemandAuthority(commission, {"applications": {"profileBindings": slots}})
+    source = authority.read(city.definition.city_id)
+    for ue, use, direction, bps in zip(source["cityDefinition"]["ueRoster"], ("video", "emergency"),
+                                       ("dl", "ul"), (8000000, 4000000)):
+        source["serviceDemands"].append(dict(
+            demandId=use, ueId=ue["ueId"], serviceId="embb", useCase=use, qualityLevel="高品質",
+            continuityRequirement="僅觀測連線狀態", priority="high" if use == "emergency" else "normal",
+            traffic=dict(profileId=f"ue-udp-{direction}-1200k-5s-v1", loadParameters=dict(targetSendRateBps=bps))))
+    payload = authority.prepare_startup(source)["payload"]
+    assert payload["demandContext"]["video"]["useCase"] == "video"
+    assert payload["qualityTargets"]["video"][0]["direction"] == "DL"
+    assert payload["qualityTargets"]["emergency"][0]["direction"] == "UL"
+    assert {d["demandId"]: d["priority"] for d in payload["cityScenarioDefinition"]["demands"]} == {
+        "video": "normal", "emergency": "high"}
