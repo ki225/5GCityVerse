@@ -9,7 +9,9 @@ never judged from an estimate.
 import time
 
 from backend.onprem.domain.intents.quality_targets import is_loss_target, is_rate_target, is_rtt_target, target_met
-from backend.onprem.domain.scenarios.decision_results import MIN_SIDE_SAMPLES, loss_counts, loss_ratio, metric, sent_echoes
+from backend.onprem.domain.scenarios.decision_results import (
+    MIN_SIDE_SAMPLES, loss_counts, loss_ratio, metric, probe_p95, sent_echoes, started_since, valid_reading,
+)
 
 # A demand whose newest receiver window is older than this, relative to the observation clock, stopped measuring.
 STALE_SECONDS = 30
@@ -46,9 +48,21 @@ MIN_DECISION_PROBES = MIN_SIDE_SAMPLES
 METRIC_KEYS = {"app_received_bps": "rate", "app_rtt_ms": "rtt_p95", "app_probe_loss_ratio": "loss"}
 
 
+def _recent(row, newest, closed):
+    # A fresh poll can carry an old receiver interval or cached echo.
+    return newest - row["sampledAt"] <= PROBE_SECONDS and (
+        closed is None or (valid_reading(closed) and newest - closed <= PROBE_SECONDS))
+
+
+def _rate_usable(row, newest):
+    receiver = row.get("receiverInterval") or {}
+    return valid_reading(receiver.get("bits_per_second")) and _recent(row, newest, receiver.get("closedAt"))
+
+
 def _probe_usable(row):
     probe = row.get("applicationProbe") or {}
-    return probe.get("received", 0) >= MIN_ECHOES and (probe.get("rttMs") or {}).get("p95") is not None
+    received = probe.get("received")
+    return type(received) is int and received >= MIN_ECHOES and valid_reading(probe_p95(probe))
 
 
 def _median(values):
@@ -117,19 +131,20 @@ def is_stale(rows, newest):
 
 def window_samples(rows):
     """(rate rows, probe rows) of one demand's window; rows are the demand's samples, oldest first, non-empty."""
-    last = rows[-1]
+    newest = rows[-1]["sampledAt"]
     rate_rows = [r for r in rows[-WINDOW_SAMPLES:] if r.get("direction") in ("ul", "dl")
-                 and (r.get("receiverInterval") or {}).get("bits_per_second") is not None]
-    probe_rows = [r for r in rows if _probe_usable(r) and last["sampledAt"] - r["sampledAt"] <= PROBE_SECONDS][-WINDOW_SAMPLES:]
+                 and _rate_usable(r, newest)]
+    probe_rows = [r for r in rows if _probe_usable(r)
+                  and _recent(r, newest, r["applicationProbe"].get("windowEnd"))][-WINDOW_SAMPLES:]
     return rate_rows, probe_rows
 
 
 def loss_samples(rows):
     """Probe rows for the loss window: every probe that sent echoes, however few came back. Requiring MIN_ECHOES here (as
     RTT p95 must) would drop exactly the heavily lossy probes and understate the window's loss."""
-    last = rows[-1]
+    newest = rows[-1]["sampledAt"]
     return [r for r in rows if loss_ratio(r.get("applicationProbe") or {}) is not None
-            and last["sampledAt"] - r["sampledAt"] <= PROBE_SECONDS][-WINDOW_SAMPLES:]
+            and _recent(r, newest, r["applicationProbe"].get("windowEnd"))][-WINDOW_SAMPLES:]
 
 
 def window_metrics(rows, targets, *, used_sequences=None):
@@ -168,7 +183,7 @@ def _banded_met(target, value, previous):
     With no previous state the plain threshold decides. A met metric turns not met only when the value is worse than the
     threshold by more than DEADBAND_RATIO (lte: above threshold * (1 + m); gte: below threshold * (1 - m)); a not-met one
     turns met only when it is better by more than the margin. Inside the band the previous state is kept."""
-    if previous is None or type(value) not in (int, float) or value != value or value in (float('inf'), float('-inf')):
+    if previous is None or not valid_reading(value):
         return target_met(target, value)
     threshold = target["threshold"]
     if target["comparator"] == "gte":
@@ -195,10 +210,10 @@ def _raw_verdict(rows, targets, previous=None):
 
 
 def _window_rows(rows, end):
-    """rows[:end] cut to what the window of its newest sample can use (PROBE_SECONDS back, at least WINDOW_SAMPLES rows),
+    """rows[:end] cut to what the window of its newest sample can use (PROBE_SECONDS back),
     so a long walk does not rescan the whole history at every position."""
     start = end - 1
-    while start > 0 and (end - start <= WINDOW_SAMPLES or rows[end - 1]["sampledAt"] - rows[start - 1]["sampledAt"] <= PROBE_SECONDS):
+    while start > 0 and rows[end - 1]["sampledAt"] - rows[start - 1]["sampledAt"] <= PROBE_SECONDS:
         start -= 1
     return rows[start:end]
 
@@ -218,7 +233,10 @@ def _stable_verdict(rows, targets):
     differing = 0
     states = {}
     for end in range(max(1, len(rows) - HYSTERESIS_POSITIONS + 1), len(rows) + 1):
-        verdict, _, _, raw_failed, new_states = _raw_verdict(_window_rows(rows, end), targets, states)
+        window = _window_rows(rows, end)
+        if len(window) == 1:  # No earlier evidence survived the gap.
+            stable, states = None, {}
+        verdict, _, _, raw_failed, new_states = _raw_verdict(window, targets, states)
         states = {**states, **new_states}
         if verdict == "undecided":
             continue
@@ -293,10 +311,9 @@ def sample_shortfalls(snapshot, demand_ids):
         rows = [r for r in by_demand.get(demand, []) if now - r.get("sampledAt", now) <= PROBE_SECONDS]
         if rows and now - rows[-1].get("sampledAt", now) > STALE_SECONDS:
             rows = []
-        rate = sum(1 for r in rows if r.get("windowOpenedAt", 0) >= since
-                   and (r.get("receiverInterval") or {}).get("bits_per_second") is not None)
-        probes = sum(1 for r in rows if (r.get("applicationProbe") or {}).get("windowStart", 0) >= since
-                     and sent_echoes(r.get("applicationProbe") or {}))
+        rate = sum(1 for r in rows if started_since(r.get("windowOpenedAt", 0), since) and _rate_usable(r, now))
+        probes = sum(1 for r in rows if (probe := r.get("applicationProbe")) and sent_echoes(probe)
+                     and started_since(probe.get("windowStart", 0), since) and _recent(r, now, probe.get("windowEnd")))
         if rate < MIN_DECISION_RATE_SAMPLES or probes < MIN_DECISION_PROBES:
             short[demand] = dict(rate=rate, probes=probes, since=since)
     return short

@@ -3,6 +3,7 @@
 from datetime import datetime
 import json
 import logging
+from math import inf
 
 from backend.onprem.domain.scenarios.decision_impact import decision_impact, violation_windows
 from backend.onprem.domain.intents.discussion_readmodel import empty_discussion
@@ -100,12 +101,25 @@ def loss_ratio(probe):
         return ratio
 
 
+def valid_reading(value):
+    return type(value) in (int, float) and 0 <= value < inf
+
+
+def started_since(start, since):
+    return valid_reading(start) and start >= since
+
+
+def probe_p95(probe):
+    rtt = probe.get("rttMs")
+    return rtt.get("p95") if isinstance(rtt, dict) else None
+
+
 def metric(target, report):
     echo = report.get("applicationProbe") or {}
     if is_rate_target(target) and report.get("direction") == target["direction"].lower():
         return (report.get("receiverInterval") or {}).get("bits_per_second")
     if is_rtt_target(target):
-        return (echo.get("rttMs") or {}).get("p95")
+        return probe_p95(echo)
     if is_loss_target(target):
         return loss_ratio(echo)
 
@@ -199,9 +213,9 @@ def _after_rows(snapshot, decision, demand, sample):
     applied = decision["appliedAt"]
     result = []
     for _, row in sorted(rows.items()):
-        if row.get("windowOpenedAt", 0) < applied:
+        if not started_since(row.get("windowOpenedAt", 0), applied):
             continue
-        if (row.get("applicationProbe") or {}).get("windowStart", 0) < applied:
+        if not started_since((row.get("applicationProbe") or {}).get("windowStart", 0), applied):
             row = dict(row, applicationProbe=None)
         result.append(row)
     return result
@@ -266,14 +280,16 @@ def measure(snapshot, sample, stamp):
         ):
             break
         # A buffered receiver report can close before the command readback.
-        if sample.get("windowOpenedAt", 0) < d["appliedAt"]:
+        if not started_since(sample.get("windowOpenedAt", 0), d["appliedAt"]):
             break
         targets = scope[demand]["targets"] if peer else d["targets"][demand]
-        before = d["baseline"].get(demand, {})
+        before = d["baseline"].get(demand) or {}
         # Before: the window ending at the decision (baseline.windowQos); a baseline without it is its single sample.
-        before_window = {m["metric"]: m["value"] for m in before.get("windowQos", ())}
-        before_noise = {m["metric"]: m.get("noise") or 0 for m in before.get("windowQos", ())}
-        before_count = {m["metric"]: m.get("sampleCount") or 0 for m in before.get("windowQos", ())}
+        before_window = {m["metric"]: m for m in before.get("windowQos") or () if m.get("metric")}
+        before_count = {}
+        for key, row in before_window.items():
+            count = row.get("sampleCount")
+            before_count[key] = count if type(count) is int and count > 0 else 0
         after_rows = _after_rows(snapshot, d, demand, sample)
         used = set()
         after_window = {m["metric"]: m for m in window_metrics(after_rows, targets, used_sequences=used)}
@@ -285,9 +301,12 @@ def measure(snapshot, sample, stamp):
         )
         comparison = []
         for target in targets:
-            old = before_window.get(target["metric"]) if "windowQos" in before else metric(target, before)
-            if "windowQos" in before and before_count.get(target["metric"], 0) < MIN_BEFORE_SAMPLES:
-                old = None  # too thin a before window: this metric is incomparable, not improved / worse
+            baseline = before_window.get(target["metric"], {})
+            old = baseline.get("value") if "windowQos" in before else metric(target, before)
+            noise = baseline.get("noise") or 0
+            thin = "windowQos" in before and before_count.get(target["metric"], 0) < MIN_BEFORE_SAMPLES
+            if thin or not valid_reading(old) or not valid_reading(noise):
+                old, noise = None, 0
             found = after_window.get(target["metric"], {})
             need = MIN_AFTER_RATE_SAMPLES if is_rate_target(target) else MIN_AFTER_PROBES
             new = found.get("value") if found.get("sampleCount", 0) >= need else None
@@ -298,7 +317,6 @@ def measure(snapshot, sample, stamp):
                 return max(0, (target["threshold"] - value) * (1 if target["comparator"] == "gte" else -1))
 
             delta_deficit = deficit(old) - deficit(new) if old is not None and new is not None else None
-            noise = before_noise.get(target["metric"], 0) if "windowQos" in before else 0
             met_before = target_met(target, old) if old is not None else None
             met_after = target_met(target, new) if new is not None else None
             comparison.append(
@@ -323,7 +341,7 @@ def measure(snapshot, sample, stamp):
             ue=sample["ueId"],
             metrics=comparison,
             afterSampleCount={k: v["sampleCount"] for k, v in after_window.items()},
-            beforeSampleCount={m["metric"]: m["sampleCount"] for m in before.get("windowQos", ())},
+            beforeSampleCount=before_count,
             sameJob=bool(
                 before.get("nativeJobId")
                 and before["nativeJobId"] == sample.get("nativeJobId")
