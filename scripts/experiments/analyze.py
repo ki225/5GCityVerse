@@ -30,7 +30,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
-from scripts.experiments.run_matrix import POLICIES as POLICY_ORDER
+from scripts.experiments.run_matrix import POLICIES as POLICY_ORDER, build_demands
 
 POLICY_NAMES = {"hold": "P0 不動作", "rule": "P1 規則", "greedy": "貪婪", "proactive": "預測",
                 "ai": "P2 AI", "negotiate": "協商", "hybrid": "混合"}
@@ -63,7 +63,7 @@ def bootstrap_median(values, seed=7, resamples=2000):
 # ---------------------------------------------------------------------------------------------------- loading
 def read_json(path, default=None):
     try:
-        return json.loads(Path(path).read_text(encoding="utf8"))
+        return json.loads(Path(path).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return default
 
@@ -243,8 +243,11 @@ def observed_run(data):
         policies.add(city["policy"])
     verdict = obs.get("verdict") or {}
     counts = verdict.get("counts") or {}
-    n = sum(counts.get(k, 0) for k in ("met", "not_met", "undecided"))
-    complete = n and counts.get("undecided") == 0 and "met" in counts and "not_met" in counts
+    categories = ("met", "not_met", "undecided")
+    valid = all(type(counts.get(k)) is int and counts[k] >= 0 for k in categories)
+    n = sum(counts[k] for k in categories) if valid else 0
+    votes = Counter(r.get("verdict") for r in verdict.get("perUe") or [])
+    complete = n and not counts["undecided"] and (not votes or votes == Counter(counts))
     impacts = [d["impact"] for d in applied if (d.get("impact") or {}).get("status") == "complete"]
     effects = [{k: a.get(k) for k in ("utilityDelta", "violationUeSeconds", "collateralUes", "newViolations")} for a in impacts]
     usage = totals + single
@@ -276,34 +279,64 @@ def observed_run(data):
                    for k in ("modelCalls", "toolCalls", "inputTokens", "outputTokens", "seconds", "attemptsWithoutUsage")})
 
 
+def legacy_round_matches(directory, meta, data, matrix):
+    """Old exports lack decisions.roundId. Bind them via the round's AI events and saved snapshot."""
+    rid = meta.get("roundId")
+    draft = meta.get("draft") or {}
+    template = matrix.get("loads", {}).get(meta.get("load"))
+    if not (rid and template and draft.get("scenarioRunId") == rid
+            and draft.get("serviceDemands") == meta.get("demands") == build_demands(template)):
+        return False
+    snapshot = read_json(directory / "snapshot.json") or {}
+    if snapshot.get("roundId") != rid or snapshot.get("decisionPolicy") != meta.get("policy"):
+        return False
+    events = read_json(directory / "ai_events.json") or []
+    ids = {e["actionId"] for e in events if e.get("actionId") and e.get("id", "").startswith(rid + ":")}
+    decisions = data.get("decisions") or []
+    return len(ids) == len(decisions) > 0 and ids == {d.get("id") for d in decisions}
+
+
 def paired_report(root):
     runs, pairs, seen = [], [], set()
     blocks = defaultdict(dict)
+    matrix = read_json(Path(root) / "matrix.json") or {}
     for done in sorted((Path(root) / "runs").glob("*/done.json")):
-        meta = json.loads(done.read_text(encoding="utf-8-sig"))
+        meta = read_json(done) or {}
         data = read_json(done.with_name("decisions.json"), {}) or {}
         row = observed_run(data)
         plan = meta.get("demands") or []
         city = meta.get("cityDefinitionRef") or (meta.get("draft") or {}).get("cityDefinitionRef")
         rid = meta.get("roundId")
+        duration = meta.get("finalWindowS")
+        window = meta.get("finalWindow") or {}
+        if ("roundId" not in data and "finalWindowS" not in meta
+                and legacy_round_matches(done.parent, meta, data, matrix)):
+            duration = matrix.get("finalWindowS")
+            row.update(roundId=rid, roundIdSource="snapshot_and_events")
+        entries = (data.get("verdict") or {}).get("perUe") or []
         reason = None
-        if not meta.get("ok") or not meta.get("finalWindow"):
+        if meta.get("ok") is not True or not window:
             reason = "unfinished"
-        elif not (rid and city and plan and meta.get("rep") and meta.get("finalWindowS")):
+        elif not (rid and city and plan and meta.get("key") and meta.get("load") and meta.get("rep") and duration):
             reason = "incomplete_plan"
-        elif row["roundId"] != rid or row["policy"] != meta.get("policy"):
+        elif (not all(type(v) in (int, float) and math.isfinite(v) for v in (duration, window.get("start"), window.get("end")))
+              or duration <= 0 or window["end"] - window["start"] + 0.001 < duration):
+            reason = "incomplete_window"
+        elif row["roundId"] != rid or row["policy"] not in POLICY_ORDER or row["policy"] != meta.get("policy"):
             reason = "round_or_policy_mismatch"
         elif (row["ues"] != len(plan) or row["attainment"] is None or
-              sorted(r["ueId"] for r in (data.get("verdict") or {}).get("perUe", [])) != sorted(d["ueId"] for d in plan)):
+              Counter((r.get("ueId"), r.get("demandId")) for r in entries) !=
+              Counter((d.get("ueId"), d.get("demandId")) for d in plan)):
             reason = "incomplete_verdict"
-        row.update(run=meta["key"], load=meta["load"], rep=meta["rep"], requestedPolicy=meta["policy"], excluded=reason)
+        row.update(run=meta.get("key") or done.parent.name, load=meta.get("load"), rep=meta.get("rep"),
+                   requestedPolicy=meta.get("policy"), excluded=reason)
         runs.append(row)
         if reason:
             continue
         if rid in seen:
             raise ValueError(f"duplicate round {rid}")
         seen.add(rid)
-        fingerprint = hashlib.sha256(json.dumps([city, plan, meta["finalWindowS"]], sort_keys=True).encode()).hexdigest()
+        fingerprint = hashlib.sha256(json.dumps([city, plan, duration], sort_keys=True).encode()).hexdigest()
         row["workload"] = fingerprint
         block = blocks[row["load"], fingerprint, row["rep"]]
         if row["policy"] in block:
