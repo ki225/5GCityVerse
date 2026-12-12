@@ -57,7 +57,19 @@ export type AgentStep = {
   reviews?:Array<{candidateId:string; verdict:string; reason:string}>
   toolCount:number; tools:Array<{name:string; ms:number; failed:boolean; blocked:boolean}>
 }
+type ImpactSummary = {weighted:number; weightedFulfilment:number; jain:number|null; worstUe:string; worst:number}
 export type RoundDecision = {
+  assessment?:{
+    route:string; originalCandidateId?:string
+    feasibility:{status:string; gapBps:number|null; hotspots:Record<string,{predictedUtilization:number}>
+      restrictions:{ueId:string;capKbps:number;decisionsSinceRestriction:number;escalationRequired:boolean;recoveryCandidateId?:string|null}[]}
+    ranking:{candidateId:string;kind:string;gain:number;harm:number;cost:number;score:number}[]
+  }
+  impact?:{
+    compared:number; total:number; before:ImpactSummary|null; after:ImpactSummary|null
+    collateralUes:string[]; newViolations:string[]; violationUeSeconds:number|null
+    perUe:{ueId:string;before:number|null;after:number|null;priorSignals:{indications:string[]}[]}[]
+  }
   phase?:string; measurementState?:string
   trace?:{pending?:string; steps:AgentStep[]; timedOut:boolean
     receipt?:{ueId?:string; actualGnbId?:string; applicationSite?:string; slotId?:string; site?:string; state?:string

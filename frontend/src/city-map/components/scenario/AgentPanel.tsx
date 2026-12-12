@@ -52,6 +52,38 @@ function value(key:string,n:number|null){
   return n.toFixed(2)+' ms'
 }
 
+const bounds:Record<string,string>={FEASIBLE:'容量足夠',RECONFIGURATION_REQUIRED:'需要重新分配',INFEASIBLE:'需求超過來源速率',UNKNOWN:'資料不足'}
+const indications:Record<string,string>={gnb_tc:'基地台壅塞',upf_tc:'UPF 壅塞',qer_drops:'QER 丟包'}
+const percent=(n:number|null)=>n==null?'—':(100*n).toFixed(1)+'%'
+
+function DecisionEvidence({assessment:a,impact:i}:RoundDecision){
+  const f=a?.feasibility
+  return <>
+    {f&&<details className="board-decision">
+      <summary>速率需求 · {bounds[f.status]??f.status}{f.gapBps!=null&&f.gapBps>0&&' · 缺 '+(f.gapBps/1e6).toFixed(2)+' Mbps'}
+        {a.route==='fast'?' · 快速調整':a.route==='hybrid_fallback'?' · 已改選替代方案':''}</summary>
+      <p>容量估算僅比較發送速率、接收目標與基地台各方向的容量。</p>
+      {Object.entries(f.hotspots).map(([id,h])=><p key={id}>{id} 下輪預估負載 {percent(h.predictedUtilization)}</p>)}
+      {f.restrictions.map((r,n)=><p key={n}>{r.ueId} 限速 {r.capKbps} kbps · 已過 {r.decisionsSinceRestriction} 輪
+        {r.recoveryCandidateId?' · 可恢復':r.escalationRequired?' · 仍未達標，需另尋方案':''}</p>)}
+      <div className="board-table"><table><thead><tr><th>候選</th><th>預估收益</th><th>降級代價</th><th>操作成本</th><th>淨分</th></tr></thead>
+        <tbody>{a.ranking.map(r=><tr key={r.candidateId}><td>{r.candidateId} · {actionLabels[r.kind]??r.kind}</td>
+          <td>{r.gain}</td><td>{r.harm}</td><td>{r.cost}</td><td>{r.score}</td></tr>)}</tbody></table></div>
+    </details>}
+    {i&&<details className="board-decision">
+      <summary>接收端實測 · {i.compared}/{i.total} 台可比較 · {i.after&&i.before?
+        '加權達標率 '+percent(i.before.weightedFulfilment)+' → '+percent(i.after.weightedFulfilment):'缺少樣本，無法判斷全城成效'}</summary>
+      {i.before&&i.after&&<p>加權滿足度 {percent(i.before.weighted)} → {percent(i.after.weighted)} · Jain 公平指數 {i.before.jain?.toFixed(3)??'—'} → {i.after.jain?.toFixed(3)??'—'} · 調整後最低 {i.after.worstUe} {percent(i.after.worst)}</p>}
+      {i.violationUeSeconds!=null&&<p>觀測到的未達標時間合計 {i.violationUeSeconds.toFixed(1)} UE 秒</p>}
+      {!!i.collateralUes.length&&<p>其他受損 UE　{i.collateralUes.join('、')}</p>}
+      {!!i.newViolations.length&&<p>新未達標 UE　{i.newViolations.join('、')}</p>}
+      <div className="board-table"><table><thead><tr><th>UE</th><th>原滿足度</th><th>新滿足度</th><th>調整前可能瓶頸</th></tr></thead>
+        <tbody>{i.perUe.map(r=><tr key={r.ueId}><td>{r.ueId}</td><td>{percent(r.before)}</td><td>{percent(r.after)}</td>
+          <td>{[...new Set(r.priorSignals.flatMap(s=>s.indications).map(k=>indications[k]))].join('、')||'—'}</td></tr>)}</tbody></table></div>
+    </details>}
+  </>
+}
+
 export function AgentHistory({data,active,stale}:{data?:RoundObservability|null;active:boolean;stale:boolean}){
   const rounds=useRoundList(true)
   const [selected,select]=useState('')
@@ -101,6 +133,7 @@ export function AgentPanel({data,ended,stale,expand}:{expand?:()=>void;data?:Rou
       {d.evidence?.validationError&&<p role="alert">{d.evidence.validationError}</p>}
       {d.reason&&d.reason!==arbitration?.reason&&<p>{d.reason}</p>}
     </section>}
+    <DecisionEvidence {...d}/>
     {d.applied&&receipt&&<section>
       {receipt.actualGnbId&&<p>執行回讀　{receipt.ueId} · {receipt.actualGnbId} · 應用站點 {receipt.applicationSite}</p>}
       {receipt.slotId&&<p>執行回讀　{receipt.slotId} · {receipt.site} · {receipt.state}</p>}

@@ -1,4 +1,5 @@
 import {AgentHistory,AgentPanel,decisionStatus} from '../../city-map/components/scenario/AgentPanel'
+import {policies,policyNote} from '../../services/intent/cityDemandWorkspace'
 import {CityDiscussionView} from '../../city-map/components/scenario/CityDiscussionView'
 import {useEffect,useMemo,useRef,useState} from 'react'
 import {resultEnded} from './resultEnded'
@@ -156,7 +157,7 @@ function LearningWorkspace(){
   const kept=!live.observation?.data&&keptObservation.current&&keptObservation.current.round===(ownRound??scope)?keptObservation.current.value:undefined
   const scoped=kept?{...live,observation:kept}:live
   const policy=scoped.observation?.data?.city?.policy??state.policy
-  const actor=policy==='rule'?'規則引擎':policy==='hold'?'觀測':'AI'
+  const actor=policies[policy]
   const observedVerdict=scoped.observation?.data?.verdict
   const observedSamples=scoped.observation?.samples,observedEvents=scoped.observation?.events
   const twin=useMemo<TwinInput>(()=>{
@@ -312,7 +313,7 @@ function LearningWorkspace(){
               <VerdictSummary verdict={shownVerdict}/> ›</button>}
             <ExecutionTimeline milestones={timeline} ueOfDemand={ueOfDemand} onOpenAll={()=>setPanel('events')} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} disconnected={Boolean(formal.error)}/>
             <FormalIntentProgress submission={liveDraft&&!intent?null:formal.submission} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} error={formal.error}/>
-            {sysState&&sysState!=='EDITING'&&sysState!=='NO_CITY'&&<p data-testid="ai-auto-progress" className="text-xs text-slate-600">{policy==='hold'?'僅觀測流量與資源，不變更網路設定。':policy==='rule'?'依規則評估候選動作，套用前重新檢查限制。':terms.aiAutoNote(sys.state?.ai.maxCycles??null,sys.state?.ai.cycle||undefined)}</p>}
+            {sysState&&sysState!=='EDITING'&&sysState!=='NO_CITY'&&<p data-testid="ai-auto-progress" className="text-xs text-slate-600">{policyNote[policy]??terms.aiAutoNote(sys.state?.ai.maxCycles??null,sys.state?.ai.cycle||undefined)}</p>}
             {stopControl('scenario-stop')}
             {state.error && <p role="alert">{workspaceMessage(state.error)}</p>}
           </>}

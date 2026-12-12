@@ -1,6 +1,6 @@
 import {adaptivePoll,ROUND_ENDED_POLL_MS} from '../../../services/pollingPolicy'
 import {useEffect,useMemo,useRef,useSyncExternalStore} from 'react'
-import {policies,type DecisionPolicy,useCases} from '../../../services/intent/cityDemandWorkspace'
+import {policies,policyNote,type DecisionPolicy,useCases} from '../../../services/intent/cityDemandWorkspace'
 import {formatRate} from '../../domain/rateFormat'
 import type {CityDemandRequest} from '../../../services/intent/cityDemand'
 import {availableUes,type DemandSelection} from './DemandEditor'
@@ -111,7 +111,7 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,ac
           onClick={async()=>{if(await model.launch())onStarted?.()}} className="min-h-9 rounded bg-emerald-700 px-4 font-semibold text-white disabled:opacity-40">
           {state.operationRef && !state.admission ? terms.readOperation : state.launchStage && state.error ? (state.uncertain ? terms.reconcile : terms.retry) : terms.start}</button>
       </div>
-      <p data-testid="ai-auto-note" className="text-xs text-slate-600">{state.policy==='hold'?'持續量測，不呼叫模型或調整網路。':state.policy==='rule'?'依負載與品質規則調整，不呼叫模型。':terms.aiAutoNote(system.state?.ai.maxCycles??null)}</p>
+      <p data-testid="ai-auto-note" className="text-xs text-slate-600">{policyNote[state.policy]??terms.aiAutoNote(system.state?.ai.maxCycles??null)}</p>
       {startBlock && state.demands.length>0 && <p role="status" data-testid="scenario-start-hint" className="text-xs text-slate-600">{terms.startDisabledPrefix}{startBlock}</p>}
     </>}
   </section>
