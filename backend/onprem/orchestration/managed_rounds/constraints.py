@@ -1,7 +1,7 @@
 """Directional rate bounds and reversible session caps for one managed decision. No I/O."""
 from math import ceil, isfinite
 
-from backend.onprem.domain.intents.quality_targets import is_rate_target
+from backend.onprem.domain.intents.quality_targets import is_rate_target, rate_direction
 from backend.onprem.orchestration.managed_rounds.action_candidates import (
     MIN_RESTRICT_KBPS, MIN_SLOT_DECISIONS, OVERLOAD, QOS_RESTRICT_COOLDOWN, RESTRICT_FRACTIONS, gnb_of, may_have_run, restrict_verdict,
     running, session_of, unmet,
@@ -13,17 +13,13 @@ def _number(value):
     return type(value) in (int, float) and isfinite(value) and value >= 0
 
 
-def rate_direction(demand):
-    return {"ul": "UL", "uplink": "UL", "dl": "DL", "downlink": "DL"}.get(str(demand.get("direction")).lower())
-
-
 def _rates(demands, loads):
     """Necessary rate bounds only. A cap is not a throughput guarantee or an RTT/loss prediction."""
     cells, targets, unknown, impossible = {}, {}, [], []
     for key, d in demands.items():
         if not running(d):
             continue
-        direction = rate_direction(d)
+        direction = rate_direction(d.get("direction"))
         target = max((t["threshold"] for t in d.get("qualityTargets") or []
                       if is_rate_target(t) and t["direction"] == direction and _number(t.get("threshold"))), default=None)
         gnb, offered = gnb_of(d), d.get("offeredBps")

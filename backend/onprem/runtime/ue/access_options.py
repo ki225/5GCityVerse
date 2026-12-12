@@ -4,6 +4,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 from backend.onprem.domain.city.definitions import distance_m
+from backend.onprem.domain.intents.quality_targets import rate_direction
 from backend.onprem.runtime.observability.link_verdict import CONGESTED, NOT_CONGESTED, UNKNOWN, classify, explain
 from backend.onprem.runtime.ue import latency_model as lm
 from backend.onprem.runtime.ue import latency_rules as lr
@@ -13,8 +14,8 @@ LOG = logging.getLogger("uvicorn.error.access_options")
 
 
 def _directions(demand):
-    value = str(demand.get('direction')).lower()
-    return ('uplink',) if value in ('ul', 'uplink') else ('downlink',) if value in ('dl', 'downlink') else ('uplink', 'downlink')
+    value = rate_direction(demand.get('direction'))
+    return ('uplink',) if value == 'UL' else ('downlink',) if value == 'DL' else ('uplink', 'downlink')
 
 
 def _measured_bps(demand):

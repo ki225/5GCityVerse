@@ -13,6 +13,10 @@ QUALITY_THRESHOLDS = {
 }
 
 
+def rate_direction(value):
+    return {"ul": "UL", "uplink": "UL", "dl": "DL", "downlink": "DL"}.get(str(value).lower())
+
+
 def rate_threshold(ratio, send_bps):
     """Rate target for a send rate: ceil(send_bps * num / den) in exact integer arithmetic.
 
@@ -34,7 +38,7 @@ def scale_rate_targets(targets, send_bps, reference_bps, direction="UL"):
     for target in targets:
         target = dict(target)
         if is_rate_target(target):
-            if direction in ("DL", "downlink"):
+            if rate_direction(direction) == "DL":
                 target.update(direction="DL", targetId="receiver-mean-dl-bps")
             target['threshold'] = ceil(Fraction(target['threshold']) * send_bps / reference_bps)
         scaled.append(target)

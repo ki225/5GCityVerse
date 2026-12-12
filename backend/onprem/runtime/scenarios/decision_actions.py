@@ -16,6 +16,7 @@ from backend.onprem.core.operation_step import logged_step, operation_step
 from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.domain.intents.managed_actions import scale_rejection
+from backend.onprem.domain.intents.quality_targets import rate_direction
 from backend.onprem.orchestration.managed_rounds.action_candidates import AMBR_HEADROOM, MIN_RESTRICT_KBPS
 from backend.onprem.runtime.resources.ambr_overrides import overrides_for
 from backend.onprem.runtime.resources.kube_cache import KubectlError, KubectlTimeout
@@ -85,15 +86,16 @@ AMBR_CEILING_KBPS = 500000
 def minimum_ambr(row, rows):
     """Lowest session AMBR (decimal kbps) that does not throttle the demands sharing this UE's PDU session: the larger of the
     offered uplink / downlink with headers, plus the echo probe traffic, with 25% burst headroom."""
-    offered = {"ul": 0, "dl": 0}
+    offered = {"UL": 0, "DL": 0}
     echo = 0
     for peer in rows:
         if peer["ueId"] != row["ueId"] or peer.get("pduSessionId") != row.get("pduSessionId"):
             continue
         rate = peer.get("offeredBps")
-        if not rate or peer.get("direction") not in offered:
+        direction = rate_direction(peer.get("direction"))
+        if not rate or not direction:
             continue
-        offered[peer["direction"]] += rate * (UDP_PAYLOAD + UDP_HEADER) / UDP_PAYLOAD
+        offered[direction] += rate * (UDP_PAYLOAD + UDP_HEADER) / UDP_PAYLOAD
         spacing = (peer.get("echoProfile") or {}).get("intervalMs")
         if spacing:
             echo += ECHO_PACKET_BYTES * 8 * 1000 / spacing
