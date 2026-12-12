@@ -29,7 +29,12 @@ def cycle_counts(snapshot, context, default_maximum):
 
 def current_view(snapshot, context, summary):
     stage = snapshot['stage']
-    life = scenario_lifecycle(snapshot, {})
+    life = scenario_lifecycle(snapshot, {}, operations=[])
+    if stage == 'running' and snapshot.get('aiDecisions'):
+        # Direct rounds have no formal operations. Their runner opens the edit window at loop end.
+        last = snapshot['aiDecisions'][-1]
+        progress = 'failed' if last['phase'] == 'failed' else 'completed' if snapshot.get('editWindow') == 'open' else 'running'
+        life.update(evaluationState=progress, orchestrationState=progress)
     can_start = stage == 'idle' or round_released(snapshot)
     control = {'queued': 'preparing_scenario', 'starting': 'starting_traffic', 'running': 'steady',
                'failed': 'recovery_required', 'cleaning': 'releasing_current'}.get(stage, 'idle')
@@ -102,14 +107,46 @@ def city_view(value, observed):
         core = observed.get('coreObservations') or {}
         city.update(decisionId=observed['id'], sites=core.get('siteBudgets', {}),
                     nfs=(core.get('controlPlane') or {}).get('nfs') or [])
-        messages = (observed.get('negotiation') or {}).get('messages') or []
-        city['calls'] = [dict(agent=m.get('agent'), phase=m.get('phase'), failed=bool(m.get('error')),
-                              tools=[t.get('name') for t in m.get('toolCalls') or [] if isinstance(t, dict)])
-                         for m in messages[-24:] if isinstance(m, dict)]
         if observed.get('action') == 'scale_nf' and observed.get('readback'):
             result = observed['readback']
             city['scale'] = {k: result.get(k) for k in ('component', 'deployment', 'before', 'after')}
     return city
+
+
+def agent_trace(d, live=None):
+    """Only public role outputs and tool receipts. Never poll prompts, arguments or raw provider responses."""
+    def excerpt(text):
+        text = str(text)
+        return text if len(text) <= 480 else text[:479] + '…'
+
+    steps = []
+    record = live or d.get('negotiation') or {}
+    for m in (record.get('messages') or [])[-8:]:
+        if not isinstance(m, dict):
+            continue
+        answer = m.get('answer') if isinstance(m.get('answer'), dict) else {}
+        step = {k: m[k] for k in ('agent', 'phase', 'error', 'seconds', 'requests', 'model') if k in m}
+        step['running'] = bool(live and not m.get('attempts') and not m.get('error'))
+        step['summary'] = excerpt(answer.get('summary') or answer.get('note') or '')
+        calls = m.get('toolCalls') or []
+        step['toolCount'] = len(calls)
+        step['tools'] = [dict(name=t.get('name'), ms=t.get('ms'), failed=bool(t.get('error')),
+                              blocked=t.get('error') in ('call_limit', 'invalid_arguments'))
+                         for t in calls[:24] if isinstance(t, dict)]
+        for group, keys in (('issues', ('ueId', 'metric', 'severity')),
+                            ('proposals', ('candidateId', 'rationale', 'expectedEffect')),
+                            ('reviews', ('candidateId', 'verdict', 'reason'))):
+            if answer.get(group):
+                step[group] = [{k: excerpt(item[k]) for k in keys if k in item}
+                               for item in answer[group][:20] if isinstance(item, dict)]
+        steps.append(step)
+    comparisons = [dict(ue=c['ue'], **{k: metric.get(k) for k in ('metric', 'before', 'after', 'target', 'metAfter')})
+                   for c in (d.get('comparisons') or {}).values() for metric in c.get('metrics', [])]
+    result = d.get('readback') or {}
+    receipt = {k: result[k] for k in ('ueId', 'actualGnbId', 'applicationSite', 'slotId', 'site', 'state',
+                                      'beforeAmbrKbps', 'afterAmbrKbps') if k in result}
+    return dict(steps=steps, comparisons=comparisons, receipt=receipt, timedOut=bool(d.get('measurementTimedOut')),
+                pending=next((s['phase'] for s in steps if s['running']), None))
 
 
 def observation_view(value, context, after, limit, scenario, archived=None, quality_targets=None):
@@ -139,14 +176,19 @@ def observation_view(value, context, after, limit, scenario, archived=None, qual
     from backend.onprem.domain.scenarios.round_verdict import round_verdict
     decisions, changes = [], []
     from backend.onprem.storage.scenario.direct_rounds import DETAIL_DECISIONS, decision_detail
+    runner = getattr(getattr(context, 'intent_service', None), 'scenario_iteration_runner', None)
+    live = getattr(runner, 'negotiating', {})
     all_decisions = value.get('aiDecisions', [])
     observed = next((d for d in reversed(all_decisions) if 'accessOptions' in d), None)
     for position, d in enumerate(all_decisions):
+        recent = position >= len(all_decisions) - DETAIL_DECISIONS
         refs = {k:d.get(k, [])[:6] for k in ('beforeSampleIds','afterSampleIds')}
         decisions.append(dict(id=d['id'], cycle=d['cycle'], action=d['action'], reason=d.get('error') or d['reason'],
                               outcome=d.get('outcome', d['phase']), at=d['at'], improvementPercent=None,
                               beforeRef=None, afterRef=None, actionRef=d['id'], **refs,
-                              evidence=decision_detail(d, light=True) if position >= len(all_decisions) - DETAIL_DECISIONS else None,
+                              phase=d['phase'], measurementState=d.get('measurementState'),
+                              trace=agent_trace(d, live.get(d["id"])) if recent else None,
+                              evidence=decision_detail(d, light=True) if recent else None,
                               **{k: d[k] for k in ('skipReason', 'insufficientSamples', 'decisionPolicy', 'applied') if k in d},
                               **({k: d.get(k) for k in ('accessOptions', 'gnbLoad')} if d is observed else {})))
         if d.get('choice') and d['action'] != 'hold':
@@ -156,7 +198,6 @@ def observation_view(value, context, after, limit, scenario, archived=None, qual
                 decisionId=d['id'], cycle=d['cycle'], scenario=sample.get('scenario'), requested=True,
                 accepted=d['applied'], installed=d['applied'], effectVerified=d['improved'],
                 profileId=None, policyRevision=None, podChange='unknown', **refs))
-    runner = getattr(getattr(context, 'intent_service', None), 'scenario_iteration_runner', None)
     catalog = runner.catalog if runner else {}
     view = discussion(value)
     observation = dict(schemaVersion='cityverse.round-observability/v1', **scope, observedAt=value['observedAt'],

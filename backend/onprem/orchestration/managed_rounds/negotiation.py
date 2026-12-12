@@ -175,11 +175,20 @@ async def negotiate(view, ask, record):
         prompt = json.dumps(dict(header, **body), ensure_ascii=False, separators=(",", ":"), default=str)
         message["promptBytes"] = len(prompt.encode())
         answer = None
+
+        def tool(name, args):
+            started = time.monotonic()
+            result = (round_tools.call_tool(view, role, name, args, ctx) if name in names
+                      else dict(error="tool unavailable in this phase"))
+            # Visible while the next model request is in flight. The adapter supplies the final receipts.
+            message["toolCalls"].append(dict(name=name, ms=round((time.monotonic()-started)*1000, 1),
+                                             error=bool(result.get("error")) if isinstance(result, dict) else False))
+            return result
+
         try:
             answer, meta = await ask(agent, phase, prompt, role.instructions(phase),
                                      f"negotiation_{agent}_{phase}", schema, round_tools.tool_specs(role, names),
-                                     lambda name, args: round_tools.call_tool(view, role, name, args, ctx)
-                                     if name in names else dict(error="tool unavailable in this phase"))
+                                     tool)
             message.update(answer=answer, model=meta.get("model") or meta.get("reported_model"),
                            responseId=meta.get("response_id"), toolCalls=list(meta.get("toolCalls") or []))
             # ask() lists each try in meta["attempts"]; one that does not is taken as a single successful try.

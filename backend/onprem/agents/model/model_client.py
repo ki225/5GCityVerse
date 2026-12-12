@@ -205,7 +205,7 @@ class OpenAIClient:
                                                      max_tool_calls=max_tool_calls, state=state)
         except Exception as failure:
             failure.requests = state.get('requests', 0)
-            failure.usage = dict(state['usage']) if state.get('requests') else None
+            failure.usage = state.get('usage')
             raise
 
     async def _structured_with_tools(self, prompt, instructions, *, name, schema, tools, call_tool,
@@ -225,7 +225,6 @@ class OpenAIClient:
         if not isinstance(prompt,str) or not prompt.strip() or not re.fullmatch('[A-Za-z0-9_-]{1,64}',name):
             raise OpenAIError('Invalid structured request')
         calls,usage,history,requests,rounds=[],dict(input_tokens=0,output_tokens=0),[],0,0
-        state['usage']=usage
         headers={'Authorization':'Bearer '+self._api_key,'Content-Type':'application/json'}
         async with httpx.AsyncClient(timeout=self.timeout,transport=self._transport) as client:
             while True:
@@ -236,8 +235,10 @@ class OpenAIClient:
                     'text':{'format':{'type':'json_schema','name':name,'strict':True,'schema':schema}}}
                 if tools:
                     payload.update(tools=tools,tool_choice='none' if forced else 'auto',parallel_tool_calls=True)
-                response=await client.post(self.API_URL,headers=headers,
-                    content=json.dumps(payload,allow_nan=False).encode())
+                content=json.dumps(payload,allow_nan=False).encode()
+                requests+=1
+                state['requests']=requests
+                response=await client.post(self.API_URL,headers=headers,content=content)
                 if not response.is_success:
                     try:
                         failure=response.json().get('error',{})
@@ -246,17 +247,18 @@ class OpenAIClient:
                     except (TypeError,ValueError,AttributeError):detail=''
                     failure=OpenAIError(f'Responses API HTTP {response.status_code} {detail}'.rstrip())
                     failure.http_status=response.status_code
+                    failure.code=f'provider_http_{response.status_code}'
                     raise failure
                 raw=response.content
                 if len(raw)>2*1024*1024:raise OpenAIError('Responses API exceeded size limit')
-                requests+=1
-                state['requests']=requests
                 try:
                     body=json.loads(raw)
                     items=[i for i in body.get('output',[]) if isinstance(i,dict)]
                     reported=body.get('usage') if isinstance(body.get('usage'),dict) else {}
                     for key in usage:
-                        if type(reported.get(key)) is int:usage[key]+=reported[key]
+                        if type(reported.get(key)) is int:
+                            usage[key]+=reported[key]
+                            state['usage']=usage
                 except (ValueError,AttributeError):
                     items=[]
                 pending=[i for i in items if i.get('type')=='function_call']

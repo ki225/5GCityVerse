@@ -15,7 +15,7 @@ from backend.onprem.operations.deployment.commission_catalog import write_catalo
 from backend.onprem.operations.deployment.commission_sources import application_catalog
 from infrastructure.onprem.city_compiler.compiler import compile_city
 from infrastructure.onprem.city_compiler.input import load, load_city
-from backend.onprem.api.scenarios.direct_views import city_view
+from backend.onprem.api.scenarios.direct_views import agent_trace, city_view
 from backend.onprem.storage.scenario import round_events
 from backend.onprem.domain.scenarios import round_verdict, decision_results
 from backend.onprem.agents.roles import ROLES
@@ -129,7 +129,9 @@ def test_city_view_and_path_events_expose_only_observed_changes():
                                                      answer="private")]))
     city = city_view(snapshot, decision)
     assert city["demands"][0]["useCase"] == "video" and city["sites"]["edge"]["applications"] == 2
-    assert city["calls"][0]["tools"] == ["get_core_load"] and "private" not in str(city)
+    trace = agent_trace(decision)
+    assert trace["steps"][0]["tools"][0]["name"] == "get_core_load"
+    assert "private" not in str((city, trace))
     assert "decisionId" not in city_view(snapshot, None)
     db = sqlite3.connect(":memory:")
     round_events.ensure(db)
@@ -147,6 +149,42 @@ def test_stalled_city_cannot_authorize_a_change_or_expire_an_archived_round(monk
     assert round_verdict.sample_shortfalls(snapshot, ["d"])["d"]["rate"] == 0
     snapshot["stage"] = "completed"
     assert not round_verdict.sample_shortfalls(snapshot, ["d"])
+
+
+def test_next_decision_waits_only_for_live_post_action_measurements():
+    from backend.onprem.orchestration.managed_rounds.direct_decision import measurement_wait
+
+    decision = dict(phase="applied", measurementState="awaiting_interval", appliedAt=100)
+    snapshot = dict(aiDecisions=[decision])
+    assert measurement_wait(snapshot, 130) == 150
+    assert measurement_wait(snapshot, 280) == 0
+    decision.update(phase="measured", measurementState="measured")
+    assert measurement_wait(snapshot, 140) == 0
+
+
+def test_rejected_model_request_is_counted_without_exposing_the_error_body():
+    import httpx
+    from backend.onprem.agents.model.model_client import OpenAIClient, OpenAIError
+
+    client = OpenAIClient("test", OpenAIClient.ALLOWED_MODEL)
+    client._transport = httpx.MockTransport(lambda _: httpx.Response(401, json={"error": {"message": "private"}}))
+    schema = ROLES["service"].output_schema("brief", ue_ids=["ue-001"])
+    with pytest.raises(OpenAIError) as failure:
+        asyncio.run(client.structured_with_tools("test", "test", name="brief", schema=schema, tools=[], call_tool=None))
+    error = failure.value
+    assert error.requests == 1 and error.usage is None and error.code == "provider_http_401"
+    assert "private" not in str(error)
+
+
+def test_live_agent_progress_keeps_roles_and_tool_receipts_without_arguments():
+    tool = dict(name="get_core_load", arguments={"id": "private"}, ms=1)
+    proposal = dict(candidateId="C1", rationale="降低延遲", expectedEffect="縮短路徑")
+    record = dict(messages=[dict(agent="ran", phase="propose", attempts=[{}], answer=dict(proposals=[proposal])),
+                            dict(agent="core", phase="propose", toolCalls=[tool], prompt="private")])
+    trace = agent_trace({}, record)
+    assert trace["pending"] == "propose" and "private" not in str(trace)
+    assert trace["steps"][0]["proposals"] == [proposal] and not trace["steps"][0]["running"]
+    assert trace["steps"][1]["running"] and trace["steps"][1]["tools"][0]["ms"] == 1
 
 
 def test_event_poll_does_not_repeat_negotiation_payload():

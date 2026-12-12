@@ -128,6 +128,14 @@ QOS_NOTE = (
 )
 
 
+def measurement_wait(snapshot, now):
+    """A new action could invalidate the previous action's comparison window."""
+    from backend.onprem.domain.scenarios.decision_results import measure_deadline
+
+    return max((d["appliedAt"] + measure_deadline(d) - now for d in snapshot.get("aiDecisions", ())
+                if d.get("phase") == "applied" and d.get("measurementState") == "awaiting_interval"), default=0)
+
+
 def selected_demands(choice, demands):
     """The demands whose before / after the decision is compared: the ones the choice acts on.
 
@@ -254,6 +262,7 @@ class DirectDecisionRunner:
         self.context = context
         self.policy = config.get("scenario_ai_iteration") or {}
         self.providers = config.get("providers", {})
+        self.negotiating = {}  # Transient progress only. The final transcript is saved by the negotiated event.
 
     @property
     def catalog(self):
@@ -330,6 +339,11 @@ class DirectDecisionRunner:
             current = await asyncio.to_thread(direct.store.current, run)
             if not current or current["stage"] != "running" or run in direct.stopping:
                 return
+            while (remaining := measurement_wait(current, time.time())) > 0:
+                await asyncio.sleep(min(remaining, SAMPLE_POLL_SECONDS))
+                current = await asyncio.to_thread(direct.store.current, run)
+                if not current or current["stage"] != "running" or run in direct.stopping:
+                    return
             policy = normalize_policy(current.get("decisionPolicy"))
             phase = "input"
             try:
@@ -579,7 +593,11 @@ class DirectDecisionRunner:
                     try:
                         try:
                             async with asyncio.timeout(self.policy.get("negotiationTimeoutSeconds", 300)) as deadline:
-                                plan = await negotiate(view, ask_agent, record)
+                                self.negotiating[key] = record
+                                try:
+                                    plan = await negotiate(view, ask_agent, record)
+                                finally:
+                                    self.negotiating.pop(key, None)
                             if plan["candidateId"] == HOLD_ID:
                                 ended["outcome"] = "hold"
                         except NegotiationFailed as error:
