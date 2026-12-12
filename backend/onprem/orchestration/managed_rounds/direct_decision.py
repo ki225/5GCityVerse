@@ -24,7 +24,7 @@ from backend.onprem.orchestration.managed_rounds.rule_decision import DEFAULT_DE
 from backend.onprem.orchestration.managed_rounds.constraints import constrain, recovery_clear
 from backend.onprem.orchestration.managed_rounds.selection import assess, fast_path, greedy, reviewed_choice
 from backend.onprem.domain.scenarios.round_verdict import (MIN_DECISION_PROBES, MIN_DECISION_RATE_SAMPLES, WINDOW_SAMPLES, is_stale,
-                                                           observation_time, round_verdict, sample_shortfalls, window_metrics, window_samples)
+                                                           observation_time, round_verdict, sample_shortfalls, window_metrics)
 from backend.onprem.storage.scenario.round_events import METRIC_NAMES, _format_value
 from backend.onprem.runtime.observability.core_reads import (CORE_NOTE, READ_ERRORS, PrometheusReads, core_observations,
                                                              link_loads, prometheus_url, unexpected_error)
@@ -760,13 +760,11 @@ class DirectDecisionRunner:
                                         gnbId=d.get("actualGnbId"), upfId=d.get("upfId"))
                                 for k, d in demands.items() if d.get("trafficStarted") or k in selected} if selected else {}
                 # Before = the window ending at the decision; the newest sample stays for job identity and timestamps.
-                baseline, before_ids = {}, []
+                baseline, before_sequences = {}, set()
                 for demand_id, rows_ in demand_samples(at_dispatch).items():
                     if demand_id in impact_scope:
-                        baseline[demand_id] = dict(rows_[-1], windowQos=window_metrics(rows_, targets.get(demand_id, [])))
-                        rate_rows, probe_rows = window_samples(rows_)
-                        before_ids += [f"{run}:{s['sequence']}" for s in rate_rows + probe_rows
-                                       if f"{run}:{s['sequence']}" not in before_ids]
+                        metrics = window_metrics(rows_, targets.get(demand_id, []), used_sequences=before_sequences)
+                        baseline[demand_id] = dict(rows_[-1], windowQos=metrics)
                 await event(
                     "applying",
                     **plan,
@@ -775,7 +773,7 @@ class DirectDecisionRunner:
                     baseline=baseline,
                     impactScope=impact_scope,
                     targets={k: targets.get(k, []) for k in selected},
-                    beforeSampleIds=before_ids,
+                    beforeSampleIds=[f"{run}:{seq}" for seq in sorted(before_sequences)],
                 )
                 phase = "execution"
                 with timed(phase):

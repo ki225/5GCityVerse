@@ -222,7 +222,7 @@ def close_timed_out(snapshot, stamp):
 
 
 def measure(snapshot, sample, stamp):
-    from backend.onprem.domain.scenarios.round_verdict import WINDOW_SAMPLES, window_metrics  # round_verdict imports this module
+    from backend.onprem.domain.scenarios.round_verdict import loss_samples, window_metrics  # round_verdict imports this module
 
     demand = sample["demandId"]
     close_timed_out(snapshot, stamp)
@@ -248,8 +248,10 @@ def measure(snapshot, sample, stamp):
         before_noise = {m["metric"]: m.get("noise") or 0 for m in before.get("windowQos", ())}
         before_count = {m["metric"]: m.get("sampleCount") or 0 for m in before.get("windowQos", ())}
         after_rows = _after_rows(snapshot, d, demand, sample)
-        after_window = {m["metric"]: m for m in window_metrics(after_rows, targets)} if after_rows else {}
-        probes = [r["applicationProbe"] for r in after_rows[-WINDOW_SAMPLES:] if r.get("applicationProbe")]
+        used = set()
+        after_window = {m["metric"]: m for m in window_metrics(after_rows, targets, used_sequences=used)}
+        # Probes run less often than receiver intervals. Use the same horizon as the loss metric.
+        probes = [r["applicationProbe"] for r in loss_samples(after_rows)] if after_rows else []
         lost_all = (
             len(probes) >= MIN_AFTER_PROBES
             and all(p.get("sent", 0) > 0 and p.get("received") == 0 and p.get("lossRatio") == 1 for p in probes)
@@ -288,7 +290,6 @@ def measure(snapshot, sample, stamp):
         # Too few post-action samples: leave it open (awaiting_interval), and not_measured if the round ends first.
         if any(m["after"] is None and not (m["metric"] == "app_rtt_ms" and lost_all) for m in comparison):
             break
-        used = {r["sequence"] for r in after_rows[-WINDOW_SAMPLES:]}
         if scope:
             d.setdefault("violationWindows", {})[demand] = violation_windows(after_rows, targets)
         d.setdefault(bucket, {})[demand] = dict(
