@@ -19,7 +19,8 @@ LEVELS = ('ok', 'info', 'warn', 'error')
 SOURCES = ('scenario', 'ue', 'gnb', 'ai', 'system', 'net')
 ACTION_NAMES = dict(hold='維持現狀', place_application='調整應用位置', update_qos='調整 QoS 速率', scale_nf='擴縮核心網元',
                     reattach_ue='UE 重新附著', reestablish_sessions='重建連線 Session', remove_application='移除應用',
-                    stop_service_flows='停止服務流量')
+                    stop_service_flows='停止服務流量', deploy_gnb='啟用 gNB', steer_session='切換 UPF',
+                    deploy_upf='啟用 UPF', drain_upf='排空 UPF')
 VERDICT_NAMES = dict(met='達標', not_met='未達標', undecided='未判定')
 METRIC_NAMES = dict(rtt_p95='RTT p95', loss='封包遺失', rate='速率')
 OUTCOME_NAMES = {'improved': '有改善', 'no-improvement': '無改善', 'mixed': '有升有降', 'incomparable': '無法比較', 'not_measured': '未量測'}
@@ -153,11 +154,13 @@ def ai_events(db, run, value, ue_of):
         base = dict(cycle=d['cycle'], action=action, decisionId=key,
                     **{k: d[k] for k in ('skipReason', 'insufficientSamples', 'decisionPolicy') if k in d})
         if phase in ('applied', 'completed', 'measured') and d.get('action') and d.get('applied') is not False:
-            destination = choice.get('gnb') or choice.get('site') or choice.get('facility')
+            destination = next((choice[k] for k in ('deployment', 'upf', 'slot', 'gnb', 'site', 'facility') if choice.get(k)), None)
+            if action == 'scale_nf':
+                destination = f"{destination} → {choice.get('replicas')} Pods"
             target = (f'({ue} → {destination})' if ue and destination else f'(目標 {ue})' if ue else
                       f'({destination})' if destination else '')
             add(db, run, 'ai.action', f'AI 第 {number} 輪:{name}{target}' + (f',原因:{_short_reason(reason)}' if reason else '') + (f"({d['verdictNote']})" if d.get('verdictNote') else ''),
-                source='ai', ue=ue, demand=choice.get('demandId'), params=dict(base, ueId=ue, gnb=choice.get('gnb'), reason=reason[:600], verdictNote=d.get('verdictNote')),
+                source='ai', ue=ue, demand=choice.get('demandId'), params=dict(base, ueId=ue, destination=destination, gnb=choice.get('gnb'), reason=reason[:600], verdictNote=d.get('verdictNote')),
                 dedupe=f'ai:{key}:action')
         unmeasured = phase == 'applied' and d.get('measurementState') == 'no_active_demand' and d.get('outcome') == 'not_measured'
         if phase == 'measured' or unmeasured or (phase == 'applied' and d.get('measurementState') == 'round_ended'):
@@ -197,10 +200,15 @@ def demand_events(db, run, value, target, was, fields, targets, sample_added):
             add(db, run, 'ue.failed', f"{ue} 連線失敗:{_failure_text(raw, fields.get('step'))}", level='error', source='ue', ue=ue,
                 demand=demand, params=dict(reason=raw, step=fields.get('step')),
                 dedupe=f"ue-failed:{demand}:{value['sequence']}")
+    for key, label in (('actualGnbId', 'gNB'), ('upfId', 'UPF'), ('applicationSite', '應用位置')):
+        if was.get(key) and fields.get(key) and was[key] != fields[key]:
+            add(db, run, 'ue.path_changed', f'{ue} {label} {was[key]} → {fields[key]}', source='ue',
+                ue=ue, demand=demand, params=dict(field=key, before=was[key], after=fields[key]),
+                dedupe=f"path:{demand}:{key}:{value['sequence']}")
     if fields.get('pduEstablished') and not was['pduEstablished']:
         gnb = target.get('actualGnbId')
         add(db, run, 'ue.connected', f'{ue} 已連線' + (f',服務 gNB:{gnb}' if gnb else ''), level='ok', source='ue', ue=ue,
-            demand=demand, params=dict(gnbId=gnb), dedupe=f'ue-connected:{demand}')
+            demand=demand, params=dict(gnbId=gnb, upfId=target.get('upfId'), site=target.get('applicationSite')), dedupe=f'ue-connected:{demand}')
         demands = value['startupReceipt']['demands']
         if all(d.get('pduEstablished') for d in demands):
             seconds = _elapsed(db, run, 'scenario.submitted', stamp)

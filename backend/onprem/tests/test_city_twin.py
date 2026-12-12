@@ -1,4 +1,5 @@
 import asyncio
+import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -7,6 +8,8 @@ from backend.onprem.orchestration.managed_rounds.action_candidates import build_
 from backend.onprem.orchestration.managed_rounds.negotiation import arbitrate, negotiate, new_record
 from backend.onprem.runtime.resources.nf_scaling import scale_options
 
+from backend.onprem.api.scenarios.direct_views import city_view
+from backend.onprem.storage.scenario import round_events
 from backend.onprem.agents.roles import ROLES
 from backend.onprem.agents.tools.round_tools import RoundView, call_tool
 from backend.onprem.domain.intents.city_resolution import CityDemandValidationError, parse_service_demands
@@ -89,3 +92,21 @@ def test_downlink_uses_ue_receiver_only():
     row = dict(sampledAt=5, observedAt="t", receiverInterval=dict(bits_per_second=5800000))
     assert window_metrics([dict(row, direction="ul")], [target])[0]["value"] is None
     assert window_metrics([dict(row, direction="dl")], [target])[0]["met"] is True
+
+
+def test_city_view_and_path_events_expose_only_observed_changes():
+    row = dict(ueId="u", demandId="d", state="traffic-active", actualGnbId="g2", upfId="edge", podUid="private")
+    snapshot = dict(sequence=5, startupReceipt=dict(demands=[row]), demandContext={"d": dict(useCase="video")})
+    decision = dict(id="k", coreObservations=dict(siteBudgets={"edge": dict(applications=2)}),
+                    negotiation=dict(messages=[dict(agent="core", phase="proposal", toolCalls=[dict(name="get_core_load")],
+                                                     answer="private")]))
+    city = city_view(snapshot, decision)
+    assert city["demands"][0]["useCase"] == "video" and city["sites"]["edge"]["applications"] == 2
+    assert city["calls"][0]["tools"] == ["get_core_load"] and "private" not in str(city)
+    assert "decisionId" not in city_view(snapshot, None)
+    db = sqlite3.connect(":memory:")
+    round_events.ensure(db)
+    for _ in range(2):
+        round_events.demand_events(db, "round", snapshot, row, dict(row, actualGnbId="g1", upfId=None), row, {}, False)
+    assert db.execute("SELECT kind,text FROM round_events").fetchall() == [("ue.path_changed", "u gNB g1 → g2")]
+    db.close()

@@ -429,7 +429,7 @@ class DirectRounds:
                             'demandId': demand_id, 'observedAt': stamp, **sample['applicationProbe']})))
                     if len(history) > 200:
                         value['intervalsDiscardedThrough'] = history.pop(0)['sequence']
-                was = dict(state=target.get('state'), pduEstablished=target.get('pduEstablished'))
+                was = target.copy()
                 target.update(fields, observedAt=stamp)
                 if fields.get('pduEstablished') and target.get('podUid') and target.get('pduSessionId'):
                     db.execute('INSERT INTO city_session_bindings VALUES(?,?,?,?) ON CONFLICT(ue_id) '

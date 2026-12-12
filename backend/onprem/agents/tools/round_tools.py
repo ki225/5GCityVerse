@@ -209,7 +209,7 @@ def _control_plane_view(control_plane):
 
 
 def get_core_load(view, args, ctx):
-    result = {k: view.core[k] for k in ("available", "error", "upfs", "sites", "partialErrors") if k in view.core}
+    result = {k: view.core[k] for k in ("available", "error", "upfs", "sites", "siteBudgets", "partialErrors") if k in view.core}
     if "controlPlane" in view.core:
         result["controlPlane"] = _control_plane_view(view.core["controlPlane"])
     return result
@@ -297,7 +297,7 @@ TOOLS = {
     "get_upf_usage": ("The UPF's own offered/delivered rates, policed percent and report age of the demands of one UE or "
                       'of "all"; use it to tell whether the session QER drops traffic.',
                       _params(ueId=UE_OR_ALL), get_upf_usage),
-    "get_core_load": ("Per-UPF session counts and rates, per-site CPU and memory, the control plane (controlPlane: per core NF "
+    "get_core_load": ("Per-UPF session counts and rates, siteBudgets (app slots, CPU and memory requests vs limits), the control plane (controlPlane: per core NF "
                       "the CPU use against its limit, throttleRatio, SBI error and slow ratios and a verdict ok, busy, saturated "
                       "or unknown; a risk signal for actions that make a UE register again, not a goal) and whether the core "
                       "readings are available; use it for core and site load.",

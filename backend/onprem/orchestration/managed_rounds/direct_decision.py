@@ -447,6 +447,9 @@ class DirectDecisionRunner:
                             smf_sessions[slot_id] = [by_supi.get(s.get("supi")) or s.get("supi") for s in listed]
                 upf_facts = upf_context(slot_view, compiled, core, shared_upf, smf_sessions, upf_rows,
                                         site_budget_view(self.context, slot_view, rows))
+                sites = (compiled.get("city") or {}).get("sites") or {}
+                core["siteBudgets"] = {site: dict(row, tier=sites.get(site, {}).get("tier"))
+                                       for site, row in upf_facts["budget"]["sites"].items()}
                 scale = self.providers.get("kubernetes_scale", {})
                 if "scale_nf" in catalog_kinds:
                     upf_facts["scaling"] = scale_options(self.context.kube_cache, scale, compiled, core, upf_facts["budget"],

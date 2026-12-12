@@ -180,7 +180,7 @@ class RoundLogs:
             who = self.pod_ue.get(stream)
         if (match.needs_ue or (match.error and match.imsi)) and who is None:
             return at  # a UE outside the round
-        params = dict(match.params, node=node, raw=body[:RAW_LIMIT])
+        params = dict(match.params, scope=scope, node=node, raw=body[:RAW_LIMIT])
         if match.error:
             last = self.errors.setdefault(stream, [None, 0])
             if last[0] is not None and at - last[0] < ERROR_WINDOW_MS:

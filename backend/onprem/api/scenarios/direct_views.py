@@ -87,6 +87,31 @@ def page(rows, key, after, limit):
             'hasMore': len(pending) > limit, 'gap': False}
 
 
+def city_view(value, observed):
+    """Current receipt and the last decision-time resource snapshot. Keep model inputs out of the poll."""
+    context = value.get('demandContext') or {}
+    rows = []
+    for row in (value.get('startupReceipt') or {}).get('demands', []):
+        demand = {**context.get(row['demandId'], {}), **row}
+        rows.append({k: demand.get(k) for k in (
+            'demandId', 'ueId', 'state', 'position', 'actualGnbId', 'expectedGnbId', 'pduEstablished',
+            'upfId', 'applicationSite', 'useCase', 'priority', 'qualityLevel', 'continuityRequirement',
+            'direction', 'offeredBps')})
+    city = dict(demands=rows, policy=value.get('decisionPolicy', 'ai'))
+    if observed:
+        core = observed.get('coreObservations') or {}
+        city.update(decisionId=observed['id'], sites=core.get('siteBudgets', {}),
+                    nfs=(core.get('controlPlane') or {}).get('nfs') or [])
+        messages = (observed.get('negotiation') or {}).get('messages') or []
+        city['calls'] = [dict(agent=m.get('agent'), phase=m.get('phase'), failed=bool(m.get('error')),
+                              tools=[t.get('name') for t in m.get('toolCalls') or [] if isinstance(t, dict)])
+                         for m in messages[-24:] if isinstance(m, dict)]
+        if observed.get('action') == 'scale_nf' and observed.get('readback'):
+            result = observed['readback']
+            city['scale'] = {k: result.get(k) for k in ('component', 'deployment', 'before', 'after')}
+    return city
+
+
 def observation_view(value, context, after, limit, scenario, archived=None, quality_targets=None):
     scope = {k: value[k] for k in ('roundId', 'generation')}
     def sample(row):
@@ -115,13 +140,15 @@ def observation_view(value, context, after, limit, scenario, archived=None, qual
     decisions, changes = [], []
     from backend.onprem.storage.scenario.direct_rounds import DETAIL_DECISIONS, decision_detail
     all_decisions = value.get('aiDecisions', [])
+    observed = next((d for d in reversed(all_decisions) if 'accessOptions' in d), None)
     for position, d in enumerate(all_decisions):
         refs = {k:d.get(k, [])[:6] for k in ('beforeSampleIds','afterSampleIds')}
         decisions.append(dict(id=d['id'], cycle=d['cycle'], action=d['action'], reason=d.get('error') or d['reason'],
                               outcome=d.get('outcome', d['phase']), at=d['at'], improvementPercent=None,
                               beforeRef=None, afterRef=None, actionRef=d['id'], **refs,
                               evidence=decision_detail(d, light=True) if position >= len(all_decisions) - DETAIL_DECISIONS else None,
-                              **{k: d[k] for k in ('skipReason', 'insufficientSamples', 'accessOptions', 'gnbLoad', 'decisionPolicy') if k in d}))
+                              **{k: d[k] for k in ('skipReason', 'insufficientSamples', 'decisionPolicy', 'applied') if k in d},
+                              **({k: d.get(k) for k in ('accessOptions', 'gnbLoad')} if d is observed else {})))
         if d.get('choice') and d['action'] != 'hold':
             demand = d['choice'].get('demandId')
             sample = latest.get(demand) or {}
@@ -134,7 +161,7 @@ def observation_view(value, context, after, limit, scenario, archived=None, qual
     view = discussion(value)
     observation = dict(schemaVersion='cityverse.round-observability/v1', **scope, observedAt=value['observedAt'],
                        verdict=round_verdict(value, quality_targets or {}), latestQos=list(latest.values()), decisions=decisions, changes=changes, actions=[], agent=None,
-                       orchestration=view,
+                       city=city_view(value, observed), orchestration=view,
                        capabilities=dict(podScaling='scale_nf' in catalog, qerPolicy='update_qos' in catalog),
                        nodeStates=project_topology({'items': context.kube_cache.list('Pod') if context.kube_cache else []}, observed_at=time.time()))
     return dict(schemaVersion='cityverse.round-observation-view/v1', **scope, sequence=value['sequence'],
