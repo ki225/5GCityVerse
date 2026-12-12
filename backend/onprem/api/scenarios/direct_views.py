@@ -189,7 +189,8 @@ def observation_view(value, context, after, limit, scenario, archived=None, qual
                               phase=d['phase'], measurementState=d.get('measurementState'),
                               trace=agent_trace(d, live.get(d["id"])) if recent else None,
                               evidence=decision_detail(d, light=True) if recent else None,
-                              **{k: d[k] for k in ('skipReason', 'insufficientSamples', 'decisionPolicy', 'applied') if k in d},
+                              **{k: d[k] for k in ('skipReason', 'insufficientSamples', 'decisionPolicy', 'applied',
+                                                   'assessment', 'impact') if k in d},
                               **({k: d.get(k) for k in ('accessOptions', 'gnbLoad')} if d is observed else {})))
         if d.get('choice') and d['action'] != 'hold':
             demand = d['choice'].get('demandId')
@@ -225,7 +226,7 @@ def decision_evidence(snapshot, answer):
     answer['toolEvidence'][0]['evidence'] = decision_detail(decision)
     answer['toolEvidence'][0].update({k: decision[k] for k in (
         'at', 'endedAt', 'phaseTimings', 'timingSettings', 'failedPhase', 'cancelledPhase',
-        'operationStep', 'timeoutSource') if k in decision})
+        'operationStep', 'timeoutSource', 'assessment', 'impact', 'peerComparisons', 'violationWindows') if k in decision})
     if decision['action'] == 'update_qos' and result:
         def rates(key):
             return dict(ueCount=1, **{name: dict(min=result[key][direction], max=result[key][direction])

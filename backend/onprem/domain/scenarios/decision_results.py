@@ -4,6 +4,7 @@ from datetime import datetime
 import json
 import logging
 
+from backend.onprem.domain.scenarios.decision_impact import decision_impact, violation_windows
 from backend.onprem.domain.intents.discussion_readmodel import empty_discussion
 from backend.onprem.domain.intents.quality_targets import (
     is_loss_target,
@@ -122,6 +123,9 @@ def record_event(snapshot, item, stamp):
         timings = dict(timings, measure=timing)
         fields["phaseTimings"] = d["phaseTimings"] = timings
     if finished:
+        if d.get("impactScope") and (phase == "measured" or measurement == "round_ended"):
+            impact = d["impact"] = decision_impact(d)
+            fields["impact"] = {k: v for k, v in impact.items() if k != "perUe"}
         d["endedAt"] = stamp
         logging.getLogger("uvicorn.error.scenario_ai").info(
             "scenario_decision_timing round=%s cycle=%s id=%s startedAt=%s endedAt=%s outcome=%s "
@@ -152,7 +156,7 @@ def record_event(snapshot, item, stamp):
         message=d.get("error") or d.get("reason") or phase,
         # Full evidence belongs to the decision record. Pollers need only the phase result.
         outputSummary={k: fields[k] for k in ("action", "outcome", "applied", "improved", "skipReason", "errorCode",
-                                             "measurementState", "negotiationOutcome", "decisionPolicy") if k in fields},
+                                             "measurementState", "negotiationOutcome", "decisionPolicy", "impact") if k in fields},
     )
     snapshot.setdefault("aiEvents", []).append(event)
 
@@ -189,6 +193,23 @@ def measure_deadline(decision):
     return max(MEASURE_DEADLINE_SECONDS, 3 * interval)
 
 
+def _finish_measurement(snapshot, d, stamp):
+    # Missing peers may prevent a city-wide conclusion, but never erase a complete target comparison.
+    comparisons = d.get("comparisons", {})
+    fields = dict(measurementState="measured", measuredAt=stamp, comparisons=comparisons)
+    if comparisons and comparisons.keys() == d["targets"].keys():
+        metrics = [m for r in comparisons.values() for m in r["metrics"]]
+        improved, outcome = judge(metrics)
+        met = [m["metAfter"] for m in metrics]
+        fields.update(improved=improved, outcome=outcome,
+                      fulfilment="not_met" if False in met else "met" if met and all(met) else "unknown")
+    else:
+        fields.update(improved=None, outcome="incomparable", fulfilment="unknown",
+                      measurementTimedOut=True, incomparableReason="measurement-timeout")
+    snapshot["sequence"] += 1
+    record_event(snapshot, (d["id"], "measured", fields), stamp)
+
+
 def close_timed_out(snapshot, stamp):
     """Settle every applied decision still awaiting post-action samples past its deadline as incomparable."""
     now = datetime.fromisoformat(stamp).timestamp()
@@ -197,25 +218,7 @@ def close_timed_out(snapshot, stamp):
             continue
         if now - d.get("appliedAt", now) < measure_deadline(d):
             continue
-        snapshot["sequence"] += 1
-        record_event(
-            snapshot,
-            (
-                d["id"],
-                "measured",
-                dict(
-                    improved=None,
-                    measurementState="measured",
-                    fulfilment="unknown",
-                    outcome="incomparable",
-                    measurementTimedOut=True,
-                    incomparableReason="measurement-timeout",
-                    measuredAt=stamp,
-                    comparisons=d.get("comparisons", {}),
-                ),
-            ),
-            stamp,
-        )
+        _finish_measurement(snapshot, d, stamp)
 
 
 def measure(snapshot, sample, stamp):
@@ -224,18 +227,21 @@ def measure(snapshot, sample, stamp):
     demand = sample["demandId"]
     close_timed_out(snapshot, stamp)
     for d in reversed(snapshot.get("aiDecisions", ())):
-        if d.get("action") == "hold" or demand not in d.get("targets", {}):
+        scope = d.get("impactScope") or {}
+        peer = demand not in d.get("targets", {})
+        if d.get("action") == "hold" or (peer and demand not in scope):
             continue
+        bucket = "peerComparisons" if peer else "comparisons"
         if (
             d["phase"] != "applied"
             or d.get("measurementState") in ("receiver_stopped", "round_ended")
-            or demand in d.get("comparisons", {})
+            or demand in d.get(bucket, {})
         ):
             break
         # A buffered receiver report can close before the command readback.
         if sample.get("windowOpenedAt", 0) < d["appliedAt"]:
             break
-        targets = d["targets"][demand]
+        targets = scope[demand]["targets"] if peer else d["targets"][demand]
         before = d["baseline"].get(demand, {})
         # Before: the window ending at the decision (baseline.windowQos); a baseline without it is its single sample.
         before_window = {m["metric"]: m["value"] for m in before.get("windowQos", ())}
@@ -283,7 +289,9 @@ def measure(snapshot, sample, stamp):
         if any(m["after"] is None and not (m["metric"] == "app_rtt_ms" and lost_all) for m in comparison):
             break
         used = {r["sequence"] for r in after_rows[-WINDOW_SAMPLES:]}
-        d.setdefault("comparisons", {})[demand] = dict(
+        if scope:
+            d.setdefault("violationWindows", {})[demand] = violation_windows(after_rows, targets)
+        d.setdefault(bucket, {})[demand] = dict(
             ue=sample["ueId"],
             metrics=comparison,
             afterSampleCount={k: v["sampleCount"] for k, v in after_window.items()},
@@ -297,27 +305,9 @@ def measure(snapshot, sample, stamp):
         d["afterSampleIds"].extend(
             f"{snapshot['roundId']}:{n}" for n in sorted(used) if f"{snapshot['roundId']}:{n}" not in d["afterSampleIds"]
         )
-        if set(d["comparisons"]) == set(d["targets"]):
-            metrics = [m for r in d["comparisons"].values() for m in r["metrics"]]
-            improved, outcome = judge(metrics)
-            met = [m["metAfter"] for m in metrics]
-            snapshot["sequence"] += 1
-            record_event(
-                snapshot,
-                (
-                    d["id"],
-                    "measured",
-                    dict(
-                        improved=improved,
-                        measurementState="measured",
-                        fulfilment="not_met" if False in met else "met" if met and all(met) else "unknown",
-                        outcome=outcome,
-                        measuredAt=stamp,
-                        comparisons=d["comparisons"],
-                    ),
-                ),
-                stamp,
-            )
+        measured = d.get("comparisons", {}).keys() | d.get("peerComparisons", {}).keys()
+        if measured == (scope or d["targets"]).keys():
+            _finish_measurement(snapshot, d, stamp)
         break
 
 
