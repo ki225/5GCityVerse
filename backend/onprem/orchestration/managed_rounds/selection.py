@@ -2,6 +2,7 @@
 from backend.onprem.agents.roles import DOMAIN_OF, PROPOSERS
 from backend.onprem.domain.city.priority import rank
 from .action_candidates import HOLD_ID, MIN_SLOT_DECISIONS, current_ambr_kbps, session_of
+from .constraints import confirmed_met
 from .negotiation import disruption
 from .rule_decision import shortfall
 
@@ -26,6 +27,8 @@ def assess(demands, candidates, history, feasibility, *, proactive=False):
         weights[key] = rank(d.get("priority")) + min(5, max(0, misses.get(key, 0) - 1)) / 10
         by_ue.setdefault(d.get("ueId"), []).append(key)
         by_session.setdefault(session_of(d), []).append(key)
+
+    can_forecast = proactive and not misses and all(map(confirmed_met, demands.values()))
 
     def need(key, *metrics):
         gaps_for_key = gaps.get(key, {})
@@ -61,13 +64,12 @@ def assess(demands, candidates, history, feasibility, *, proactive=False):
                 gain = max(gain, max(need(k) for k in moved) * relief)
             if facts.get("leavesDrainingSlot"):
                 gain = max(gain, 1.)
-            if proactive and kind == "reattach_ue" and not misses:
+            if can_forecast and kind == "reattach_ue":
                 hotspots = feasibility["hotspots"]
                 source = hotspots.get(facts.get("gnbNow"))
                 if (source and params["gnb"] not in hotspots and facts.get("bottleneckIfMoved") == "not_congested"
                         and facts.get("modelRttMs") is not None and facts.get("modelRttMsNow") is not None
-                        and facts["modelRttMs"] <= facts["modelRttMsNow"] and not c.get("controlPlaneRisk")
-                        and all((d.get("roundVerdict") or {}).get("state") == "met" for d in demands.values())):
+                        and facts["modelRttMs"] <= facts["modelRttMsNow"] and not c.get("controlPlaneRisk")):
                     forecast = min(source["predictedUtilization"] - 1,
                                    max(0, source["utilization"] - facts["utilizationIfMoved"]))
                     gain += forecast

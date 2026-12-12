@@ -119,7 +119,7 @@ def _restrictions(demands, loads, history, hotspots):
                 or not rates.get("ul") or rates["ul"] != choice.get("uplinkKbps")
                 or not rates.get("dl") or rates["dl"] != choice.get("downlinkKbps")):
             reason = "no confirmed restriction readback for this session"
-        elif not protected or not all(_met(demands.get(k) or {}) for k in protected):
+        elif not protected or not all(confirmed_met(demands.get(k) or {}) for k in protected):
             reason = "protected demands have not confirmed recovery"
         elif previous.get("capacityMbps") != load.get("capacityMbps") or (
                 "demandIds" in previous and choice["demandId"] not in (previous["demandIds"] or [])):
@@ -136,7 +136,7 @@ def _restrictions(demands, loads, history, hotspots):
     return result
 
 
-def _met(d):
+def confirmed_met(d):
     verdict = d.get("roundVerdict") or {}
     return (running(d) and verdict.get("state") == "met" and not verdict.get("pending")
             and not (d.get("windowQos") or {}).get("stale"))
