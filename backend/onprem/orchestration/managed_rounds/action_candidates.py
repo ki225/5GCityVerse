@@ -10,6 +10,7 @@ candidate against the round state at dispatch, just before anything is executed.
 from math import ceil
 
 from backend.onprem.domain.intents.city_resolution import STRICT_CONTINUITY
+from backend.onprem.domain.intents.quality_targets import rate_direction
 from backend.onprem.domain.city.priority import PRIORITY_RANK, rank
 from backend.onprem.runtime.observability.control_plane_verdict import registration_risk
 from backend.onprem.runtime.observability.link_verdict import CONGESTED, NOT_CONGESTED, UNKNOWN
@@ -282,14 +283,10 @@ def restrict_candidates(demands, history, gnb_load, session, demand_id, floor):
         return [], [f"restricted by one of the last {QOS_RESTRICT_COOLDOWN} decisions"]
     current = current_ambr_kbps(history, demands, session)
     offered_kbps = ceil(floor / AMBR_HEADROOM)
-    # What the session offers into the cell per direction (the rule of access_options.gnb_loads).
-    members = [m for m in demands.values() if running(m) and session_of(m) == session and gnb_of(m) == gnb]
-    offered = {"Uplink": 0, "Downlink": 0}
-    for m in members:
-        direction = m.get("direction")
-        for name in (("Uplink",) if direction in ("ul", "uplink") else ("Downlink",) if direction in ("dl", "downlink")
-                     else ("Uplink", "Downlink")):
-            offered[name] += m.get("offeredBps") or 0
+    # The UPF polices uplink traffic only after it has crossed the cell.
+    downlink = sum(m.get("offeredBps") or 0 for m in demands.values()
+                   if running(m) and session_of(m) == session and gnb_of(m) == gnb
+                   and rate_direction(m.get("direction")) == "DL")
     protects = [dict(ueId=demands[k].get("ueId"), demandId=k, priority=priority_name(demands[k].get("priority")),
                      failedMetrics=list((demands[k].get("roundVerdict") or {}).get("failedMetrics") or []))
                 for k in shared]
@@ -297,8 +294,11 @@ def restrict_candidates(demands, history, gnb_load, session, demand_id, floor):
     for level in sorted({max(MIN_RESTRICT_KBPS, ceil(offered_kbps * f)) for f in RESTRICT_FRACTIONS}):
         if level >= floor or level >= current:
             continue
-        after = max(load.get("offered" + name + "Bps", 0) - max(0, bps - level * 1000) for name, bps in offered.items())
-        if round(after / capacity, 3) >= load["utilization"]:
+        saved = downlink - level * 1000
+        if saved <= 0:
+            continue
+        after = max(load.get("offeredUplinkBps", 0), load.get("offeredDownlinkBps", 0) - saved) / capacity
+        if after >= load["utilization"]:
             continue
         result.append(dict(
             params=dict(demandId=demand_id, uplinkKbps=level, downlinkKbps=level, restrict=True, protects=list(shared)),
@@ -308,7 +308,7 @@ def restrict_candidates(demands, history, gnb_load, session, demand_id, floor):
                               key=rank))),
                           protects=protects, gnbId=gnb, utilizationNow=load["utilization"],
                           bottleneck=bottleneck, tcMeasured=load.get("tcMeasured"),
-                          utilizationIfRestricted=round(after / capacity, 3),
+                          utilizationIfRestricted=after,
                           restrictedUeAlsoUnmet=any(unmet(m) for m in demands.values() if session_of(m) == session))))
     return result, []
 
@@ -796,6 +796,8 @@ def validate_restrict(params, row, rows, floor, priority_of, cell_utilization, c
         return "a restriction names no protected demand"
     session = [r for r in rows if r["ueId"] == row["ueId"] and r.get("pduSessionId") == row.get("pduSessionId")
                and r.get("trafficStarted") is not False and r.get("state") != "failed"]
+    if not session or all(rate_direction(r.get("direction")) == "UL" for r in session):
+        return "the session no longer carries downlink traffic"
     mine = max((rank(priority_of.get(r["demandId"])) for r in session), default=rank(None))
     for demand_id in protects:
         h = next((r for r in rows if r["demandId"] == demand_id), None)
