@@ -249,11 +249,27 @@ async def negotiate(view, ask, record):
                                      ROLES[agent].output_schema(phase, ids=ids))
         if answer is None:
             record["abstained"][agent] = message["error"] or "no_answer"
-        return answer
+        # Publish completed work before waiting on a slower peer.
+        if phase == "propose":
+            record["proposals"][agent] = clean_proposals(answer, set(ids))
+        else:
+            tried = {p["candidateId"] for p in extra["previousProposals"]}
+            record["revisions"][agent] = dict(objections=extra["objections"],
+                                               proposals=clean_proposals(answer, set(ids), exclude=tried))
 
-    answers = await asyncio.gather(*(propose(agent, "propose") for agent in PROPOSERS))
-    proposals = {agent: clean_proposals(a, {c["id"] for c in own[agent]}) for agent, a in zip(PROPOSERS, answers)}
-    record["proposals"] = {agent: list(proposals[agent]) for agent in PROPOSERS}
+    async def together(*requests):
+        tasks = [asyncio.create_task(request) for request in requests]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            # A cancelled child does not cause gather to stop its siblings.
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+    await together(*(propose(agent, "propose") for agent in PROPOSERS))
+    proposals = record["proposals"]
 
     async def review(current, phase):
         """({candidateId: review}, ok). A proposal the reviewer left out is objected to; a failed review accepts nothing."""
@@ -288,13 +304,10 @@ async def negotiate(view, ask, record):
     if rejected:
         objections = {a: [dict(candidateId=p["candidateId"], **reviews[p["candidateId"]]) for p in proposals[a]]
                       for a in rejected}
-        revised_answers = await asyncio.gather(*(
+        await together(*(
             propose(a, "revise", dict(previousProposals=proposals[a], objections=objections[a])) for a in rejected))
-        fresh = {}
-        for agent, answer in zip(rejected, revised_answers):
-            tried = {p["candidateId"] for p in proposals[agent]}
-            fresh[agent] = clean_proposals(answer, {c["id"] for c in own[agent]}, exclude=tried)
-            record["revisions"][agent] = dict(objections=objections[agent], proposals=fresh[agent])
+        fresh = {a: record["revisions"][a]["proposals"] for a in rejected}
+        for agent in rejected:
             effective[agent] += fresh[agent]
         if any(fresh.values()):
             second, _ = await review(fresh, "review_revision")
