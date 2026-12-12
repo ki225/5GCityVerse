@@ -140,9 +140,42 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
   if(!map||!catalog)return <section className="city-lab city-network-map"><header className="city-board-header"><h2>{terms.mapTitle}</h2></header></section>
   const inspectorOpen=Boolean(selected)
   const close=()=>{monitor.setSelectedId(null);renderer?.select(null);mapRegion.current?.focus({preventScroll:true})}
-  return <section ref={mapRegion} tabIndex={-1} className="city-lab city-network-map" aria-labelledby="city-network-map-title" data-testid="city-network-map">
+  const place=(point:Point)=>{
+    if(!placing || !renderer || !state.catalog)return false
+    const outside=!pointWithinBounds(point,catalog.coordinates.bounds)
+    if(outside||renderer.onInfra(point)){
+      flashPlaceNote(outside?terms.placeOutside:terms.placeOnInfra)
+      const control=mapRegion.current?.querySelector('.place-toggle')
+      if(!matchMedia('(prefers-reduced-motion: reduce)').matches)control?.animate([{translate:'-3px'},{translate:'3px'},{translate:'0px'}],180)
+      return true
+    }
+    setPlaceNote('')
+    onSelectDemand({kind:'new',row:newDemand(state.catalog,choices[0].ueId,point)})
+    return true
+  }
+  return <section ref={mapRegion} tabIndex={-1} className="city-lab city-network-map" aria-labelledby="city-network-map-title" data-testid="city-network-map"
+    onKeyDown={e=>{
+      if(!placing||!renderer||e.target!==e.currentTarget||e.altKey||e.ctrlKey||e.metaKey)return
+      if(e.key==='Enter'&&preview){e.preventDefault();place(preview);return}
+      const dx=Number(e.key==='ArrowRight')-Number(e.key==='ArrowLeft')
+      const dy=Number(e.key==='ArrowDown')-Number(e.key==='ArrowUp')
+      if(!dx&&!dy)return
+      e.preventDefault()
+      const {canvas,projection}=renderer
+      const p=preview?projection.project(preview):{x:canvas.clientWidth/2,y:canvas.clientHeight/2}
+      const step=e.shiftKey?1:12
+      // Start at the viewport centre and skip occupied points along the chosen direction.
+      for(let x=p.x+step*dx,y=p.y+step*dy;x>=0&&x<=canvas.clientWidth&&y>=0&&y<=canvas.clientHeight;x+=step*dx,y+=step*dy){
+        const point=projection.unproject({x,y})
+        if(pointWithinBounds(point,catalog.coordinates.bounds)&&!renderer.onInfra(point)&&!renderer.pick({x,y})){
+          setPreview(point)
+          break
+        }
+      }
+    }}>
     <header className="city-board-header">
-      <h2 id="city-network-map-title">{terms.mapTitle}</h2>
+      <h2 id="city-network-map-title" className="shrink-0">{terms.mapTitle}</h2>
+      {placing&&<span role="status" className="text-xs">點選空地，或用方向鍵定位後按 Enter。Esc 取消</span>}
     </header>
     <div className="city-map-surface" data-inspector-open={inspectorOpen} data-placing={placing}
       onPointerLeave={()=>setPreview(null)} onPointerMove={e=>{
@@ -152,18 +185,7 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
         setPreview(pointWithinBounds(world,catalog.coordinates.bounds) && !renderer.pick(pixel) && !renderer.onInfra(world)?world:null)
       }}>
       <CityMapCanvas map={map} introStart={introStart} showLabels={showLabels} className="city-canvas" onReady={setRenderer}
-        onMapClick={(point,object)=>{
-          if(!placing || object || !renderer || !state.catalog)return false
-          const outside=!pointWithinBounds(point,catalog.coordinates.bounds), onInfra=!outside&&renderer.onInfra(point)
-          if(outside||onInfra){
-            flashPlaceNote(outside?terms.placeOutside:terms.placeOnInfra)
-            const control=mapRegion.current?.querySelector('.place-toggle')
-            if(!matchMedia('(prefers-reduced-motion: reduce)').matches)control?.animate([{translate:'-3px'},{translate:'3px'},{translate:'0px'}],180)
-            return true
-          }
-          onSelectDemand({kind:'new',row:newDemand(state.catalog,choices[0].ueId,point)})
-          return true
-        }}
+        onMapClick={(point,object)=>!object&&place(point)}
         onSelect={node=>{if(node && target)onSelectDemand(null);monitor.setSelectedId(node instanceof Gnb||node instanceof DataCenter||node?.layer==='ue'?node.id:null);monitor.setPathId(null)}}/>
       <CityObservationOverlay onChoose={()=>{if(target)onSelectDemand(null)}} map={map} renderer={renderer} labels={showLabels} round={round} twin={twinView}/>
       {planning && renderer && <DemandMapLayer actualGnb={actualGnb} renderer={renderer} state={state} model={model} rows={rows}
@@ -174,7 +196,7 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
         labels={{ visible: showLabels, setVisible: setShowLabels }}
         unbound={Boolean(monitor.snapshot && (monitor.snapshot.configDigest !== catalog.configDigest || monitor.snapshot.cityId !== catalog.cityId))}>
         {planning && <span data-tip={disabledReason??terms.placeUe}><button type="button" className="place-toggle" title={disabledReason??terms.placeUe}
-          disabled={Boolean(disabledReason)} aria-pressed={placing} onClick={()=>onSelectDemand(placing?null:{kind:'place'})}>{terms.placeUe}</button></span>}
+          disabled={Boolean(disabledReason)} aria-pressed={placing} onClick={()=>onSelectDemand(placing?null:{kind:'place'})}>{placing?terms.cancel:terms.placeUe}</button></span>}
       </MapLayers>
       {placeNote && <p className="place-note" role="status" data-testid="place-note">{placeNote}</p>}
       <MapLegend total={planning?state.demands.length:shownDevices.size} unlocated={rows.filter(r=>!r.position||!pointWithinBounds(r.position,catalog.coordinates.bounds)).length}/>
