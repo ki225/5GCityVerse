@@ -44,7 +44,7 @@ export function UeConnectionProgressView({state,now,startedAt = 0,cleanupInLog =
  const activeStep = data && data.requestedUes > 0 ? steps.findIndex(step => data.counts[step.key] === null || data.counts[step.key]! < data.requestedUes) : -1
  const status: NetworkStatus = failed ? 'error' : stale || !data ? 'unknown' : waitingForObservation ? 'deploying'
   : blocked || data.status === 'blocked' ? 'error' : data.status === 'ready' ? 'running' : data.status === 'stopped' ? 'ended' : 'deploying'
- return <section data-testid="scenario-readiness" aria-label="UE 即時連線進度" className="experiment-connection">
+ return <section data-testid="scenario-readiness" aria-label="UE 即時連線進度" className="experiment-connection" data-status={status}>
   <div role={blocked ? 'alert' : 'status'} aria-live="polite">
    <div className="experiment-launch-heading">{!blocked && !finished && <span className="experiment-spinner" aria-hidden="true"/>}<h3>{title}</h3><StatusBadge status={status}/></div>
    {data && <p className="experiment-launch-subtitle">{stages[data.stage] ?? stages[explicitProgress?.phase ?? ''] ?? '確認連線與流量'} · {data.requestedUes} 個 UE</p>}
