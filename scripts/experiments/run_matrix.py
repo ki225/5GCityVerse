@@ -161,12 +161,17 @@ def create_and_submit(api, config, load, policy, meta):
 class Collector:
     """Merges the raw receiver samples of the current round (the snapshot keeps only the newest 200) by sequence."""
 
-    def __init__(self, api):
+    def __init__(self, api, round_id=None):
         self.api, self.samples, self.last = api, {}, None
+        self.round_id = round_id
 
     def poll(self):
         snapshot = self.api.call("/api/scenarios/current", timeout=60)
         if snapshot.get("_http"):
+            return None
+        if self.round_id is None:
+            self.round_id = snapshot.get("roundId")
+        if snapshot.get("roundId") != self.round_id:
             return None
         for row in snapshot.get("recentIntervals") or []:
             self.samples[row["sequence"]] = row
@@ -182,7 +187,7 @@ def wait_ai_done(api, collector, run, config, state_log):
         scenario = state.get("scenario", {})
         state_log.write(json.dumps({"t": time.time(), "scenario": scenario, "ai": state.get("ai"), "editWindow": state.get("editWindow")}) + "\n")
         collector.poll()
-        if scenario.get("roundId") == run and scenario.get("stage") == "running"                 and state.get("editWindow") == "open":
+        if scenario.get("roundId") == run and scenario.get("stage") == "running" and state.get("editWindow") == "open":
             return True, round(time.time() - started, 1)
         if scenario.get("state") in ("FAILED", "ERROR") or (scenario.get("roundId") not in (run, None)):
             return False, round(time.time() - started, 1)
@@ -210,6 +215,8 @@ def save_round_data(api, collector, run, run_dir):
     (run_dir / "ai_events.json").write_text(json.dumps(ai_events, ensure_ascii=False), encoding="utf8")
     view = api.call(f"/api/scenarios/observation-view?roundId={run}&after=0&limit=1&view=current")
     observation = view.get("observability") or {}
+    if observation.get("roundId") != run or not observation.get("verdict"):
+        raise RuntimeError(f"missing or mismatched round verdict for {run}")
     decisions = observation.get("decisions") or []
     choices = {e["actionId"]: e["inputSummary"] for e in ai_events if e.get("actionId") and e.get("inputSummary")}
     for decision in decisions:
@@ -279,19 +286,21 @@ def execute_run(api, config, key, load_name, policy, rep, out):
     try:
         meta.update(wait_ready(api, config, run_dir))
         run = create_and_submit(api, config, config["loads"][load_name], policy, meta)
-        log(key, "submitted", run)
-        collector = Collector(api)
-        with open(run_dir / "state.jsonl", "a", buffering=1) as state_log:
-            ended, seconds = wait_ai_done(api, collector, run, config, state_log)
-            meta.update(aiFinished=ended, aiWaitS=seconds, aiDoneAt=time.time())
-            log(key, "AI loop", "finished" if ended else "NOT finished", f"after {seconds}s; final window {config['finalWindowS']}s")
-            deadline = time.time() + config["finalWindowS"]
-            while time.time() < deadline:
-                collector.poll()
-                time.sleep(config["wait"]["pollS"])
-            meta["finalWindow"] = {"start": deadline - config["finalWindowS"], "end": time.time()}
-        save_round_data(api, collector, run, run_dir)
-        meta.update(end_once(api, run, config))
+        try:
+            log(key, "submitted", run)
+            collector = Collector(api, run)
+            with open(run_dir / "state.jsonl", "a", buffering=1) as state_log:
+                ended, seconds = wait_ai_done(api, collector, run, config, state_log)
+                meta.update(aiFinished=ended, aiWaitS=seconds, aiDoneAt=time.time())
+                log(key, "AI loop", "finished" if ended else "NOT finished", f"after {seconds}s; final window {config['finalWindowS']}s")
+                deadline = time.time() + config["finalWindowS"]
+                while time.time() < deadline:
+                    collector.poll()
+                    time.sleep(config["wait"]["pollS"])
+                meta["finalWindow"] = {"start": deadline - config["finalWindowS"], "end": time.time()}
+            save_round_data(api, collector, run, run_dir)
+        finally:
+            meta.update(end_once(api, run, config))
         meta["ok"] = bool(ended) and meta.get("cleanedS") is not None
     except Exception as error:  # keep the partial data, mark the run, let the matrix go on only if the system is usable
         meta["error"] = f"{type(error).__name__}: {error}"
@@ -331,7 +340,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", required=True)
     parser.add_argument("--out", help="output directory (default docs/experiments/<date-time>); an existing one is resumed")
-    parser.add_argument("--only", nargs="*", help="run only these keys, e.g. L3-rule-r1 (the order of the plan is kept)")
+    parser.add_argument("--only", nargs="+", help="run only these keys, e.g. L3-rule-r1 (the order of the plan is kept)")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--policies", nargs="+", choices=POLICIES)
     parser.add_argument("--repeats", type=int)
@@ -365,7 +374,12 @@ def main():
     if args.stages and len({(tuple(c["policies"]), c.get("repeats", config["repeats"])) for c in config["cells"]}) != 1:
         parser.error("stages require common policies and repeats, set --policies and --repeats")
     out = Path(args.out) if args.out else REPO / "docs" / "experiments" / datetime.now().strftime("%Y%m%d-%H%M")
-    runs = [r for r in plan(config) if not args.only or r[0] in args.only]
+    runs = plan(config)
+    if args.only:
+        unknown = set(args.only) - {r[0] for r in runs}
+        if unknown:
+            parser.error("unknown run keys: " + ", ".join(sorted(unknown)))
+        runs = [r for r in runs if r[0] in args.only]
     log("plan", f"{len(runs)} runs ->", out)
     for item in runs:
         print("  ", item[0])
