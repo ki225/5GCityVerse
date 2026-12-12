@@ -66,7 +66,9 @@ def write_operator_configuration(commission, origin, directory, workloads):
     config = dict(schema=options['schema'], providers={'qos': {'origin': origin, 'timeout': 5}},
                   policy_catalog=options['policy_catalog'],
                   scenario_ai_iteration={key: value for key, value in options['scenario_ai_iteration'].items()
-                    if key in ('maxRounds', 'intervalSeconds', 'decisionTimeoutSeconds', 'actionTimeoutSeconds')})
+                    if key in ('maxRounds', 'intervalSeconds', 'decisionTimeoutSeconds', 'actionTimeoutSeconds',
+                               'negotiationMaxToolCalls', 'negotiationMaxToolRounds', 'negotiationTimeoutSeconds',
+                               'negotiationTokenBudget')})
     scale = scale_provider(commission, workloads)
     if scale:
         config['providers']['kubernetes_scale'] = scale

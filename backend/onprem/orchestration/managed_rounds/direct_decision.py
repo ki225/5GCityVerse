@@ -304,7 +304,11 @@ class DirectDecisionRunner:
             finally:
                 timings[name].update(endedAt=time.time(), seconds=round(time.monotonic() - opened, 3))
 
+        assessment = {}
+
         async def event(phase, **fields):
+            if "modelUsage" in assessment:
+                fields["assessment"] = assessment
             return await direct.save(run, decisionEvent=(key, phase, dict(fields, decisionPolicy=policy,
                                                                          phaseTimings=timings.copy(),
                                                                          timingSettings=settings.copy())))
@@ -325,6 +329,13 @@ class DirectDecisionRunner:
                         )
 
                 data, meta = await request_with_retry(call, deadline, model_attempts, f"round={run} phase={name}")
+                usage = meta.get("usage")
+                totals = assessment.setdefault("modelUsage", dict(modelCalls=0, inputTokens=0, outputTokens=0, attemptsWithoutUsage=0))
+                totals["modelCalls"] += model_attempts["count"]
+                totals["attemptsWithoutUsage"] += model_attempts["count"] - int(usage is not None)
+                if usage:
+                    totals["inputTokens"] += usage.get("input_tokens", 0)
+                    totals["outputTokens"] += usage.get("output_tokens", 0)
                 validate(data, schema)
             provenance.append(
                 dict(
@@ -470,7 +481,7 @@ class DirectDecisionRunner:
                 scale = self.providers.get("kubernetes_scale", {})
                 if "scale_nf" in catalog_kinds:
                     upf_facts["scaling"] = scale_options(self.context.kube_cache, scale, compiled, core, upf_facts["budget"],
-                                                         HOST_PRESSURE_LIMIT)
+                                                         HOST_PRESSURE_LIMIT, history)
                 pool, excluded = build_candidates(demands, catalog_kinds, history, data["gnbLoad"], deployable,
                                                   AMBR_CEILING_KBPS, upf_facts)
                 pool, blocked, feasibility = constrain(demands, data["gnbLoad"], history, pool)
@@ -557,6 +568,12 @@ class DirectDecisionRunner:
                                      notes={k: data[k] for k in ("qosNote", "accessNote", "coreNote", "candidateNote", "rateBounds")})
                     max_calls = self.policy.get("negotiationMaxToolCalls", 8)
                     max_rounds = self.policy.get("negotiationMaxToolRounds", 4)
+                    # Usage arrives after each agent turn. Already in-flight proposals can finish together.
+                    token_budget = self.policy.get("negotiationTokenBudget", 64000)
+                    if type(token_budget) is not int or token_budget <= 0:
+                        raise ValueError("negotiationTokenBudget must be a positive integer")
+                    settings["negotiationTokenBudget"] = token_budget
+                    spent = 0
                     record = new_record(view)
 
                     async def ask_agent(agent, name_, prompt, instructions, schema_name, schema, tools, call_tool):
@@ -565,12 +582,17 @@ class DirectDecisionRunner:
                         tries = []  # one entry per attempt, failed and retried ones too; negotiate() sums them into the totals
 
                         def tried(error, usage, requests, opened):
+                            nonlocal spent
+                            if usage:
+                                spent += usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
                             tries.append(dict(attempt=len(tries) + 1, error=None if error is None else error_class(error),
                                               usage=None if usage is None else dict(input_tokens=usage.get("input_tokens", 0),
                                                                                     output_tokens=usage.get("output_tokens", 0)),
                                               requests=requests or 0, seconds=round(time.monotonic() - opened, 3)))
 
                         async def call():
+                            if spent >= token_budget:
+                                raise NegotiationFailed(name_, "token_budget")
                             opened = time.monotonic()
                             try:
                                 result = await client.structured_with_tools(
@@ -606,6 +628,9 @@ class DirectDecisionRunner:
                                 self.negotiating[key] = record
                                 try:
                                     plan = await negotiate(view, ask_agent, record)
+                                    if spent > token_budget or any(
+                                            message.get("error") == "token_budget" for message in record["messages"]):
+                                        raise NegotiationFailed("negotiation", "token_budget")
                                 finally:
                                     self.negotiating.pop(key, None)
                             if plan["candidateId"] == HOLD_ID:
@@ -712,7 +737,7 @@ class DirectDecisionRunner:
                 if kind == "scale_nf":
                     fresh, _ = await core_observations(self.context, demands)
                     extra["scaling"] = scale_options(self.context.kube_cache, scale, compiled, fresh, extra["budget"],
-                                                     HOST_PRESSURE_LIMIT)
+                                                     HOST_PRESSURE_LIMIT, history)
                 rejected = validate_candidate(chosen, at_dispatch["startupReceipt"]["demands"],
                                               at_dispatch.get("aiDecisions", []), self.catalog, minimum_ambr,
                                               registry.view() if registry is not None else {}, shared_upf,

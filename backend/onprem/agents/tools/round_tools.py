@@ -100,7 +100,8 @@ def get_round_overview(view, args, ctx):
         row["states"].append(verdict.get("state"))
         row["failedMetrics"] += [m for m in verdict.get("failedMetrics") or [] if m not in row["failedMetrics"]]
     overloaded = sorted(g for g, load in view.gnb_load.items() if (load.get("utilization") or 0) > 1.0)
-    return dict(roundId=view.round_id, ues=ues, overloadedCells=overloaded, coreAvailable=bool(view.core.get("available")))
+    return dict(roundId=view.round_id, ues=ues, overloadedCells=overloaded, coreAvailable=bool(view.core.get("available")),
+                **({"rateBounds": view.notes["rateBounds"]} if "rateBounds" in view.notes else {}))
 
 
 def get_ue_qos(view, args, ctx):

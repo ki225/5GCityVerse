@@ -327,7 +327,12 @@ class OpenAIClient:
             raise StructuredOutputError('schema',response_id=response_id,schema_sha256=digest,field_path=error.path) from None
         except Exception:
             raise StructuredOutputError('schema',response_id=response_id,schema_sha256=digest) from None
-        return value,{'response_id':response_id,'reported_model':body.get('model'),'output_format':'json_schema','strict':True,'schema_sha256':digest}
+        meta={'response_id':response_id,'reported_model':body.get('model'),'output_format':'json_schema','strict':True,'schema_sha256':digest}
+        usage=body.get('usage')
+        keys=('input_tokens','output_tokens')
+        if isinstance(usage,dict) and all(type(usage.get(k)) is int and usage[k]>=0 for k in keys):
+            meta['usage']={k:usage[k] for k in keys}
+        return value,meta
 
     def generate_text_with_metadata(self, prompt: str, system_instruction: str = "") -> tuple[str, dict]:
         """Return this response's bounded identity without mutable shared state."""

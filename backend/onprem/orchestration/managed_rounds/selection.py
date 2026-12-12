@@ -74,11 +74,13 @@ def assess(demands, candidates, history, feasibility, *, proactive=False):
             age = facts.get("decisionsSinceDeploy")
             if facts.get("sessions") == 0 and not facts.get("idleSessions") and (age is None or age >= MIN_SLOT_DECISIONS):
                 gain = .2
+        elif kind == "scale_nf" and facts.get("recovery"):
+            gain = .2 if not misses else 0.
         elif kind in ("start_service_flows", "reestablish_sessions", "scale_nf"):
             gain = 1.  # The candidate builder already checks failed sessions or saturation.
         # Compare disruption, extra infrastructure and recent ineffective attempts in the same score units.
         cost = 0. if kind == "hold" else .02 * disruption(c)
-        if kind in ("deploy_gnb", "deploy_upf", "scale_nf"):
+        if kind in ("deploy_gnb", "deploy_upf", "scale_nf") and not facts.get("recovery"):
             cost += .05
         if c.get("controlPlaneRisk"):
             cost += 1.
@@ -111,6 +113,8 @@ def fast_path(assessment, by_id):
     c = by_id[best["candidateId"]]
     if best["kind"] == "drain_upf":
         return not assessment["misses"] and c["expected"].get("decisionsSinceDeploy") is not None
+    if best["kind"] == "scale_nf":
+        return bool(c["expected"].get("recovery"))
     if best["kind"] != "update_qos" or c["params"].get("restrict"):
         return False
     return all(r["score"] <= 0 or by_id[r["candidateId"]]["ueId"] == c["ueId"] for r in assessment["ranking"])

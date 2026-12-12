@@ -162,8 +162,7 @@ async def negotiate(view, ask, record):
         return plan
     header = dict(roundId=view.round_id)
     overview = round_tools.get_round_overview(view, {}, {})
-    if view.notes.get("rateBounds"):
-        overview["rateBounds"] = view.notes["rateBounds"]
+    cache = {}
     priorities = {ue: priority_rank(row.get("priority")) for ue, row in overview["ues"].items()}
 
     async def call(agent, phase, body, schema, ctx=None):
@@ -180,8 +179,17 @@ async def negotiate(view, ask, record):
 
         def tool(name, args):
             started = time.monotonic()
-            result = (round_tools.call_tool(view, role, name, args, ctx) if name in names
-                      else dict(error="tool unavailable in this phase"))
+            # Proposal lists change during review. Candidate views also depend on the caller's domain.
+            if name not in names:
+                result = dict(error="tool unavailable in this phase")
+            elif name == "list_proposed":
+                result = round_tools.call_tool(view, role, name, args, ctx)
+            else:
+                key = (None if name in ("get_round_overview", "get_cell_load", "get_ue_qos", "get_notes") else agent,
+                       name, json.dumps(args, sort_keys=True))
+                if key not in cache:
+                    cache[key] = round_tools.call_tool(view, role, name, args, ctx)
+                result = cache[key]
             # Visible while the next model request is in flight. The adapter supplies the final receipts.
             message["toolCalls"].append(dict(name=name, ms=round((time.monotonic()-started)*1000, 1),
                                              error=bool(result.get("error")) if isinstance(result, dict) else False))

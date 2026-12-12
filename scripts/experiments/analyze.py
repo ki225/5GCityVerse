@@ -220,6 +220,7 @@ def observed_run(data):
     reversed_count, receipts = reversals(applied)
     evidence = [d.get("evidence") or {} for d in decisions]
     totals = [e["negotiation"]["totals"] for e in evidence if (e.get("negotiation") or {}).get("totals")]
+    single = [d["assessment"]["modelUsage"] for d in decisions if (d.get("assessment") or {}).get("modelUsage")]
     steps = [s for d in decisions for s in (d.get("trace") or {}).get("steps", []) if not s.get("running")]
     routes = Counter((d.get("assessment") or {}).get("route") for d in decisions if (d.get("assessment") or {}).get("route"))
     skips = Counter(d["skipReason"] for d in decisions if d.get("skipReason"))
@@ -248,7 +249,7 @@ def observed_run(data):
                     bool(s.get("running")) for d in decisions for s in (d.get("trace") or {}).get("steps", [])),
                 agentErrors=sum(bool(s.get("error")) for s in steps) if steps else None,
                 toolErrors=sum(bool(t.get("failed")) for s in steps for t in s.get("tools", [])) if steps else None,
-                **{k: sum(t[k] for t in totals) if totals and all(t.get(k) is not None for t in totals) else None
+                **{k: sum(t[k] for t in totals + single) if (totals or single) and all(t.get(k) is not None for t in totals + single) else None
                    for k in ("modelCalls", "toolCalls", "inputTokens", "outputTokens", "seconds", "attemptsWithoutUsage")})
 
 
