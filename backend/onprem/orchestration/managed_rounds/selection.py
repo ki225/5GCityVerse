@@ -13,6 +13,7 @@ def _reduction(current, projected):
 def assess(demands, candidates, history, feasibility, *, proactive=False):
     """Weight relative deficits by priority. A sustained miss gets at most half a priority step."""
     gaps, weights, misses = {}, {}, {}
+    by_ue, by_session = {}, {}
     previous = next((d.get("assessment", {}) for d in reversed(history) if d.get("assessment")), {})
     for key, d in demands.items():
         window = d.get("windowQos") or {}
@@ -23,6 +24,8 @@ def assess(demands, candidates, history, feasibility, *, proactive=False):
         if any(deficit.values()):
             misses[key] = previous.get("misses", {}).get(key, 0) + 1
         weights[key] = rank(d.get("priority")) + min(5, max(0, misses.get(key, 0) - 1)) / 10
+        by_ue.setdefault(d.get("ueId"), []).append(key)
+        by_session.setdefault(session_of(d), []).append(key)
 
     def need(key, *metrics):
         gaps_for_key = gaps.get(key, {})
@@ -38,20 +41,24 @@ def assess(demands, candidates, history, feasibility, *, proactive=False):
         facts = c["expected"] if isinstance(c.get("expected"), dict) else {}
         gain = harm = forecast = 0.
         if kind == "update_qos":
+            session = session_of(demands[key])
+            shared = by_session.get(session, ())
             if params.get("restrict"):
                 reduction = _reduction(facts.get("utilizationNow"), facts.get("utilizationIfRestricted"))
                 gain = sum(min(need(k), weights.get(k, 0) * reduction) for k in params["protects"])
-                harm = weights.get(key, 0) * _reduction(facts.get("offeredFloorKbps"), params["downlinkKbps"])
+                harm = max((weights[k] for k in shared), default=0.) * _reduction(facts.get("offeredFloorKbps"), params["downlinkKbps"])
             elif facts.get("recovery"):
                 gain = 1.
-            elif ((facts.get("policedPercentNow") or 0) > 0 and key in demands
-                  and params["downlinkKbps"] > current_ambr_kbps(history, demands, session_of(demands[key]))):
-                gain = need(key, "rate", "loss")
+            elif ((facts.get("policedPercentNow") or 0) > 0
+                  and params["downlinkKbps"] > current_ambr_kbps(history, demands, session)):
+                gain = max((need(k, "rate", "loss") for k in shared), default=0.)
         elif kind in ("reattach_ue", "steer_session", "place_application"):
-            gain = latency(key, facts)
+            # The first demand identifies a UE move, but a different flow may need it.
+            moved = (key,) if kind == "place_application" else by_ue.get(c.get("ueId"), (key,))
+            gain = max(latency(k, facts) for k in moved)
             if (facts.get("utilizationNow") or 0) > 1 or facts.get("purpose") == "relief" or facts.get("bottleneckNow") == "congested":
                 relief = _reduction(facts.get("utilizationNow"), facts.get("utilizationIfMoved"))
-                gain = max(gain, need(key) * relief)
+                gain = max(gain, max(need(k) for k in moved) * relief)
             if facts.get("leavesDrainingSlot"):
                 gain = max(gain, 1.)
             if proactive and kind == "reattach_ue" and not misses:
