@@ -21,10 +21,11 @@ import hashlib
 import json
 import math
 import random
+import re
 import statistics
 import sys
 from collections import Counter, defaultdict
-from itertools import combinations
+from itertools import combinations, product
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -47,7 +48,7 @@ def wilson(k, n, z=1.96):
     denom = 1 + z * z / n
     centre = (p + z * z / (2 * n)) / denom
     half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denom
-    return max(0.0, centre - half), min(1.0, centre + half)
+    return (0.0 if k == 0 else centre - half), (1.0 if k == n else centre + half)
 
 
 def bootstrap_median(values, seed=7, resamples=2000):
@@ -84,10 +85,18 @@ def targets_for(demand):
 
 def final_window_metrics(rows, targets, start, end):
     """window_metrics of the demand's samples inside [start, end]: the backend's windowed value at the end of the window."""
-    from backend.onprem.domain.scenarios.round_verdict import window_metrics
+    from backend.onprem.domain.intents.quality_targets import scale_rate_targets
+    from backend.onprem.domain.scenarios.round_verdict import is_stale, window_metrics
     inside = [r for r in rows if start <= r["sampledAt"] <= end]
-    found = {m["key"]: m for m in window_metrics(inside, targets)} if inside else {}
-    return inside, found
+    if not inside or is_stale(inside, end):
+        return inside, {}
+    # One traffic profile per demand. The quality thresholds are already scaled to its send rate.
+    directions = {r.get("direction") for r in inside}
+    if directions == {"dl"}:
+        targets = scale_rate_targets(targets, 1, 1, "DL")
+    elif directions != {"ul"}:
+        return inside, {}
+    return inside, {m["key"]: m for m in window_metrics(inside, targets)}
 
 
 def ue_rows(run_dir, meta):
@@ -96,7 +105,8 @@ def ue_rows(run_dir, meta):
     window = meta.get("finalWindow") or {}
     result = []
     for demand in meta.get("demands") or []:
-        rows = sorted((r for r in samples if r["demandId"] == demand["demandId"]), key=lambda r: r["sequence"])
+        rows = sorted((r for r in samples if r["demandId"] == demand["demandId"] and r["ueId"] == demand["ueId"]),
+                      key=lambda r: r["sequence"])
         inside, found = final_window_metrics(rows, targets_for(demand), window.get("start", 0), window.get("end", 0))
         row = dict(run=meta["key"], load=meta["load"], policy=meta["policy"], rep=meta["rep"], ueId=demand["ueId"],
                    quality=demand["qualityLevel"], sendMbps=demand["traffic"]["loadParameters"]["targetSendRateBps"] / 1e6,
@@ -106,14 +116,28 @@ def ue_rows(run_dir, meta):
             row[key + "_met"] = (found.get(key) or {}).get("met")
         row["rate_mbps"] = None if row["rate"] is None else row["rate"] / 1e6
         row["loss_pct"] = None if row["loss"] is None else row["loss"] * 100
-        row["all_met"] = all(row[key + "_met"] is True for key in KEYS)
+        flags = [row[key + "_met"] for key in KEYS]
+        row["all_met"] = None if None in flags else all(flags)
         result.append(row)
     return result
 
 
+def recorded_decisions(obs):
+    """Older exports record installation under changes rather than on the decision itself."""
+    installed = {c["decisionId"]: c.get("installed") for c in obs.get("changes") or [] if c.get("decisionId")}
+    return [dict(applied=installed.get(d.get("id"))) | d for d in obs.get("decisions") or []]
+
+
 def decision_rows(run_dir):
     """Decisions of the run (observation-view decisions, newest data) as dicts."""
-    return (read_json(Path(run_dir) / "decisions.json", {}) or {}).get("decisions") or []
+    return recorded_decisions(read_json(Path(run_dir) / "decisions.json") or {})
+
+
+def applied_changes(decisions):
+    changes = [d for d in decisions if d.get("action") not in (None, "hold")]
+    applied = [d for d in changes if d.get("applied") is True]
+    known = decisions and all(isinstance(d.get("applied"), bool) for d in changes)
+    return applied, len(applied) if known else None
 
 
 def action_cost(run_dir, meta):
@@ -122,14 +146,10 @@ def action_cost(run_dir, meta):
     ai_events = read_json(Path(run_dir) / "ai_events.json", []) or []
     round_events = (read_json(Path(run_dir) / "round_events.json", {}) or {}).get("events") or []
     samples = read_jsonl(Path(run_dir) / "samples.jsonl")
-    acted = [d for d in decisions if d.get("action") not in (None, "hold") and d.get("outcome") != "failed"]
+    acted, count = applied_changes(decisions)
     outcomes = {}
     for d in acted:
         outcomes[d.get("outcome") or "unknown"] = outcomes.get(d.get("outcome") or "unknown", 0) + 1
-    applying = {}
-    for event in ai_events:
-        if event.get("status") == "applying":
-            applying[event.get("id", "").split(":")[0]] = event
     disconnect, gaps = [], []
     for event in ai_events:
         choice = event.get("inputSummary") or {}
@@ -156,7 +176,7 @@ def action_cost(run_dir, meta):
     for d in decisions:
         if d.get("skipReason"):
             skip[d["skipReason"]] = skip.get(d["skipReason"], 0) + 1
-    return dict(actions=len(acted), firstActionS=None if first is None or submitted is None else round(first - submitted, 1),
+    return dict(actions=count, firstActionS=None if first is None or submitted is None else round(first - submitted, 1),
                 disconnectS=disconnect, gapS=gaps, outcomes=outcomes, decisionsTotal=len(decisions), skipReasons=skip,
                 policies=sorted({d.get("decisionPolicy") for d in decisions if d.get("decisionPolicy")}))
 
@@ -223,9 +243,9 @@ def observed_run(data):
     """Usage and trace subtotals can cover fewer decisions than the verdict."""
     obs = data.get("observation") or data.get("observability") or data
     choices = {e["actionId"]: e["inputSummary"] for e in data.get("events") or [] if e.get("actionId") and e.get("inputSummary")}
-    decisions = sorted((dict(d, choice=d.get("choice") or choices.get(d.get("id"))) for d in obs.get("decisions") or []),
+    decisions = sorted((dict(d, choice=d.get("choice") or choices.get(d.get("id"))) for d in recorded_decisions(obs)),
                        key=lambda d: d.get("cycle", 0))
-    applied = [d for d in decisions if d.get("applied") is True and d.get("action") not in (None, "hold")]
+    applied, count = applied_changes(decisions)
     reversed_count, receipts = reversals(applied)
     evidence = [d.get("evidence") or {} for d in decisions]
     totals = [e["negotiation"]["totals"] for e in evidence if (e.get("negotiation") or {}).get("totals")]
@@ -254,13 +274,13 @@ def observed_run(data):
     measured = [a["utilityDelta"] for a in impacts if a.get("utilityDelta") is not None]
     gains = sum(v > 0 for v in measured)
     # Cost per gain needs the entire run, including failed attempts, holds and missing telemetry.
-    complete_cost = (len(usage) == len(decisions) and len(measured) == len(applied)
+    complete_cost = (len(usage) == len(decisions) and len(measured) == count
                      and all(t.get("attemptsWithoutUsage") == 0 and t.get("inputTokens") is not None
                              and t.get("outputTokens") is not None for t in usage))
     return dict(roundId=obs.get("roundId"), policy=next(iter(policies)) if len(policies) == 1 else None,
                 ues=n or len(city.get("demands") or []) or None, verdictCounts=counts,
                 attainment=counts["met"] / n if complete else None,
-                decisions=len(decisions), applied=len(applied) if decisions else None,
+                decisions=len(decisions), applied=count,
                 outcomes=Counter(d.get("outcome") or "unknown" for d in applied), completeImpacts=effects,
                 tokensPerPositiveImpact=(sum(t["inputTokens"] + t["outputTokens"] for t in usage) / gains
                                          if complete_cost and gains else None),
@@ -379,8 +399,10 @@ def load_runs(root):
         cost = action_cost(run_dir, meta)
         host = host_stats(run_dir)
         met = sum(1 for r in rows if r["all_met"])
+        missing = sum(r["all_met"] is None for r in rows)
         runs.append(dict(run=meta["key"], load=meta["load"], policy=meta["policy"], rep=meta["rep"], roundId=meta.get("roundId"),
-                         ok=meta.get("ok"), ues=len(rows), ues_met=met, attainment=met / len(rows) if rows else None,
+                         ok=meta.get("ok"), ues=len(rows), ues_met=met, ues_undecided=missing,
+                         attainment=met / len(rows) if rows and not missing else None,
                          actions=cost["actions"], firstActionS=cost["firstActionS"], disconnectS=cost["disconnectS"], gapS=cost["gapS"],
                          outcomes=cost["outcomes"], skipReasons=cost["skipReasons"], decisionPolicies=cost["policies"],
                          psiMedian=host["psiMedian"], psiMax=host["psiMax"], loadMax=host["loadMax"],
@@ -396,11 +418,11 @@ def pct(value):
 
 
 def table1(ues, loads):
-    """{(load, policy): (k, n, low, high)} pooled over every UE of every run."""
+    """{(load, policy): (k, n, low, high)} pooled over UEs with a complete window."""
     cells = {}
     for load in loads:
         for policy in POLICY_ORDER:
-            rows = [r for r in ues if r["load"] == load and r["policy"] == policy]
+            rows = [r for r in ues if r["load"] == load and r["policy"] == policy and r["all_met"] is not None]
             if rows:
                 k = sum(1 for r in rows if r["all_met"])
                 cells[(load, policy)] = (k, len(rows), *wilson(k, len(rows)))
@@ -435,7 +457,7 @@ def write_table1(out, cells, loads):
                 cols.append("-")
         lines.append(f"| {load} | " + " | ".join(cols) + " |")
     lines.append("")
-    lines.append("每格為各次實驗的 UE 合計(達標 UE / UE 數)與 Wilson 95% 信賴區間;達標 = 最後窗口內速率、掉包、RTT p95 全部達標。")
+    lines.append("各格合計最後觀測窗有完整資料的 UE，列出達標比例與 Wilson 95% 信賴區間。速率、掉包與 RTT p95 需全部達標。缺資料的 UE 數見 runs.csv 的 ues_undecided。")
     (out / "table1.md").write_text("\n".join(lines) + "\n", encoding="utf8")
     write_csv(out / "table1.csv", csv_rows, ["load", "policy", "met", "ues", "rate", "wilson_low", "wilson_high"])
 
@@ -444,9 +466,11 @@ def write_table2(out, runs, ues, load):
     lines = [f"表 2:{load} 次要指標與代價(中位數 [bootstrap 95% CI];速率/掉包/RTT 為各 UE 最後窗口值)", "",
              "| 策略 | 次數 | UE 速率 Mbps | UE 掉包 % | UE RTT p95 ms | 動作次數/次 | 斷線秒 | 樣本空窗秒 | 判定分布 | 最高 PSI |", "|---|---|---|---|---|---|---|---|---|---|"]
     csv_rows = []
-    for policy in POLICY_ORDER:
-        mine = [r for r in runs if r["load"] == load and r["policy"] == policy]
-        rows = [r for r in ues if r["load"] == load and r["policy"] == policy]
+    # A load name may occur in several independent stages. Keep every stage and UE count separate.
+    names = sorted({r["load"] for r in runs if r["load"] == load or re.fullmatch(rf"S\d+-{re.escape(load)}-\d+ue", r["load"])})
+    for name, policy in product(names, POLICY_ORDER):
+        mine = [r for r in runs if r["load"] == name and r["policy"] == policy]
+        rows = [r for r in ues if r["load"] == name and r["policy"] == policy]
         if not mine:
             continue
         rate = bootstrap_median([r["rate_mbps"] for r in rows])
@@ -462,9 +486,10 @@ def write_table2(out, runs, ues, load):
         dist = ", ".join(f"{k} {v}" for k, v in sorted(outcomes.items())) or "-"
         psi_max = max((r["psiMax"] for r in mine if r["psiMax"] is not None), default=None)
         flagged = sum(1 for r in mine if r["psiHigh"])
-        lines.append(f"| {POLICY_NAMES[policy]} | {len(mine)} | {fmt(rate, 2)} | {fmt(loss, 2)} | {fmt(rtt, 0)} | {fmt(acts)} | {fmt(down)} | {fmt(gap)} | {dist} | "
+        label = POLICY_NAMES[policy] if name == load else f"{name} {POLICY_NAMES[policy]}"
+        lines.append(f"| {label} | {len(mine)} | {fmt(rate, 2)} | {fmt(loss, 2)} | {fmt(rtt, 0)} | {fmt(acts)} | {fmt(down)} | {fmt(gap)} | {dist} | "
                      f"{'-' if psi_max is None else f'{psi_max:.0f}'}{f' ({flagged} 次 > {PSI_HIGH:.0f})' if flagged else ''} |")
-        csv_rows.append(dict(load=load, policy=policy, runs=len(mine), rate_mbps=rate[0], rate_low=rate[1], rate_high=rate[2],
+        csv_rows.append(dict(load=name, policy=policy, runs=len(mine), rate_mbps=rate[0], rate_low=rate[1], rate_high=rate[2],
                              loss_pct=loss[0], loss_low=loss[1], loss_high=loss[2], rtt_p95_ms=rtt[0], rtt_low=rtt[1], rtt_high=rtt[2],
                              actions_median=acts[0], disconnect_s_median=down[0], gap_s_median=gap[0], outcomes=outcomes, psi_max=psi_max))
     (out / "table2.md").write_text("\n".join(lines) + "\n", encoding="utf8")
@@ -558,7 +583,7 @@ def main():
     loads = sorted({r["load"] for r in runs})
     write_csv(out / "runs.csv", runs, ["run", "load", "policy", "rep", "roundId", "ok", "ues", "ues_met", "attainment", "actions", "firstActionS",
                                        "disconnectS", "gapS", "outcomes", "skipReasons", "decisionPolicies", "psiMedian", "psiMax", "loadMax",
-                                       "psiHigh", "psiWaitS", "aiWaitS", "cleanedS", "durationS"])
+                                       "psiHigh", "psiWaitS", "aiWaitS", "cleanedS", "durationS", "ues_undecided"])
     write_csv(out / "ues.csv", ues, ["run", "load", "policy", "rep", "ueId", "quality", "sendMbps", "samplesInWindow", "rate_mbps", "rate_met",
                                      "loss_pct", "loss_met", "rtt_p95", "rtt_p95_met", "all_met"])
     cells = table1(ues, loads)
