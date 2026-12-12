@@ -6,6 +6,7 @@ export function startScenarioPolling<T>(read: (signal: AbortSignal) => Promise<T
   receive: (value: T) => void, failure: (error: unknown) => void,
   options: { intervalMs?: number | ((value: T) => number); timeoutMs?: number; idleMs?: number; endedMs?: number } = {}) {
   let stopped = false
+  let failures = 0
   let cancelNext: (() => void) | undefined
   let activeDeadline: ReturnType<typeof setTimeout> | undefined
   let active: AbortController | undefined
@@ -28,10 +29,12 @@ export function startScenarioPolling<T>(read: (signal: AbortSignal) => Promise<T
       if (!stopped) {
         const next = typeof options.intervalMs === 'function' ? options.intervalMs(value) : interval
         receive(value)
+        failures = 0
         interval = next
       }
     } catch (error) {
       from = Date.now()
+      failures++
       if (!stopped) failure(timedOut ? new Error('Scenario snapshot request timed out; retrying') : error)
     } finally {
       clearTimeout(deadline)
@@ -40,7 +43,9 @@ export function startScenarioPolling<T>(read: (signal: AbortSignal) => Promise<T
       // Successful reads keep request-start cadence. Failed reads pause before retrying.
       // Slow GETs remain serial; they never create overlapping requests.
       // A hidden tab waits for visibility; with no scenario in progress idleMs stretches the wait.
-      if (!stopped) cancelNext = scheduleAfter(() => void poll(), interval, options.idleMs ?? interval, from, options.endedMs ?? 0)
+      // A finished round may still have unread pages. Allow one normal retry before the slow refresh.
+      if (!stopped) cancelNext = scheduleAfter(() => void poll(), interval, options.idleMs ?? interval, from,
+        failures === 1 ? 0 : options.endedMs ?? 0)
     }
   }
   if (pageHidden()) cancelNext = scheduleAfter(() => void poll(), 0)
