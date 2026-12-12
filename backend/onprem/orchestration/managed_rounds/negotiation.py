@@ -162,6 +162,8 @@ async def negotiate(view, ask, record):
         return plan
     header = dict(roundId=view.round_id)
     overview = round_tools.get_round_overview(view, {}, {})
+    if view.notes.get("rateBounds"):
+        overview["rateBounds"] = view.notes["rateBounds"]
     priorities = {ue: priority_rank(row.get("priority")) for ue, row in overview["ues"].items()}
 
     async def call(agent, phase, body, schema, ctx=None):

@@ -27,7 +27,7 @@ def _optional(payload, name):
 
 
 def _decision_policy(payload):
-    """The optional decisionPolicy of a submit/start request (ai | negotiate | rule | hold); None when absent (the round then uses ai)."""
+    """Return the requested decision policy, or None to keep the default."""
     from backend.onprem.orchestration.managed_rounds.rule_decision import DECISION_POLICIES
     value = payload.get("decisionPolicy")
     if value is not None and value not in DECISION_POLICIES:

@@ -74,7 +74,7 @@
       "type": "object", "additionalProperties": false, "required": ["cityId", "runId", "schemaVersion", "expectedRevision"],
       "properties": {"cityId": {"$ref": "#/$defs/Reference"}, "runId": {"$ref": "#/$defs/Reference"}, "schemaVersion": {"const": "cityverse.scenario-demands/v1"}, "expectedRevision": {"$ref": "#/$defs/Reference"}}
     },
-    "DecisionPolicy": {"enum": ["negotiate", "ai", "rule", "hold"]},
+    "DecisionPolicy": {"enum": ["negotiate", "ai", "rule", "hold", "greedy", "hybrid", "proactive"]},
     "Start": {
       "type": "object", "additionalProperties": false, "required": ["cityId", "runId", "schemaVersion", "expectedRevision"],
       "properties": {

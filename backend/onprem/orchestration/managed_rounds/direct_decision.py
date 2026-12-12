@@ -21,6 +21,8 @@ from backend.onprem.orchestration.managed_rounds.action_candidates import (build
 from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_ID, HOST_PRESSURE_LIMIT
 from backend.onprem.orchestration.managed_rounds.negotiation import NegotiationFailed, finalize, negotiate, new_record
 from backend.onprem.orchestration.managed_rounds.rule_decision import DEFAULT_DECISION_POLICY, normalize_policy, rule_decision
+from backend.onprem.orchestration.managed_rounds.constraints import constrain, recovery_clear
+from backend.onprem.orchestration.managed_rounds.selection import assess, fast_path, greedy, reviewed_choice
 from backend.onprem.domain.scenarios.round_verdict import (MIN_DECISION_PROBES, MIN_DECISION_RATE_SAMPLES, WINDOW_SAMPLES, is_stale,
                                                            observation_time, round_verdict, sample_shortfalls, window_metrics, window_samples)
 from backend.onprem.storage.scenario.round_events import METRIC_NAMES, _format_value
@@ -471,7 +473,15 @@ class DirectDecisionRunner:
                                                          HOST_PRESSURE_LIMIT)
                 pool, excluded = build_candidates(demands, catalog_kinds, history, data["gnbLoad"], deployable,
                                                   AMBR_CEILING_KBPS, upf_facts)
+                pool, blocked, feasibility = constrain(demands, data["gnbLoad"], history, pool)
+                excluded.extend(blocked)
                 by_id = {c["id"]: c for c in pool}
+                assessment = assess(demands, pool, history, feasibility, proactive=policy == "proactive")
+                route = policy
+                if policy == "hybrid":
+                    route = "fast" if fast_path(assessment, by_id) else "negotiate"
+                assessment["route"] = route
+                data["rateBounds"] = {k: feasibility[k] for k in ("status", "gapBps", "affectedDemandIds", "hotspots")}
                 data.update(candidates=candidate_view(pool), excludedCandidates=excluded)
                 LOG.info("scenario_candidates round=%s %s excluded=%s", run,
                          json.dumps(candidate_view(pool), ensure_ascii=False)[:3000],
@@ -506,7 +516,7 @@ class DirectDecisionRunner:
                             roles,
                             "qos_policy",
                         )
-                        await event("discussed", discussion=notes, provenance=list(provenance),
+                        await event("discussed", discussion=notes, provenance=list(provenance), assessment=assessment,
                                     accessOptions=access, gnbLoad=data["gnbLoad"], coreObservations=core,
                                     upfUsage=upf_usage, candidates=data["candidates"], excludedCandidates=excluded)
                         phase = "decision"
@@ -531,20 +541,20 @@ class DirectDecisionRunner:
                             schema,
                             "capacity_deployment",
                         )
-                elif policy == "negotiate":
+                elif route == "negotiate":
                     from backend.onprem.agents.model.model_client import OpenAIClient
 
                     client = getattr(getattr(self.context, "intent_discussion_model", None), "client", None)
                     if client is None and len(pool) > 1:
                         client = OpenAIClient.from_env()
-                    await event("discussed", accessOptions=access, gnbLoad=data["gnbLoad"], coreObservations=core,
+                    await event("discussed", assessment=assessment, accessOptions=access, gnbLoad=data["gnbLoad"], coreObservations=core,
                                 upfUsage=upf_usage, candidates=data["candidates"], excludedCandidates=excluded)
                     view = RoundView(round_id=run, demands=copy.deepcopy(demands), gnb_load=copy.deepcopy(data["gnbLoad"]),
                                      core=copy.deepcopy(core), workloads=data["workloads"],
                                      history=copy.deepcopy(data["previousDecisions"]), candidates=copy.deepcopy(pool),
                                      excluded=copy.deepcopy(excluded), upf_slots=copy.deepcopy(slot_view),
                                      upf_sites=copy.deepcopy(upf_facts["sites"]), upf_load=copy.deepcopy(upf_rows),
-                                     notes={k: data[k] for k in ("qosNote", "accessNote", "coreNote", "candidateNote")})
+                                     notes={k: data[k] for k in ("qosNote", "accessNote", "coreNote", "candidateNote", "rateBounds")})
                     max_calls = self.policy.get("negotiationMaxToolCalls", 8)
                     max_rounds = self.policy.get("negotiationMaxToolRounds", 4)
                     record = new_record(view)
@@ -620,19 +630,24 @@ class DirectDecisionRunner:
                         raise
                     record.update(ended)
                     finalize(record)
-                    await event("negotiated", negotiation=record, view=view.compact(), negotiationOutcome=ended["outcome"])
+                    if policy == "hybrid" and not failure:
+                        plan = reviewed_choice(plan, record, assessment, by_id)
+                    await event("negotiated", assessment=assessment, negotiation=record, view=view.compact(), negotiationOutcome=ended["outcome"])
                     if failure:
                         await event("completed", reason=failure[1], choice=dict(kind="hold"), action="hold", outcome="hold",
                                     skipReason=failure[0], verdictNote=hold_note(verdict), provenance=provenance)
                         return
                 else:
-                    await event("discussed", accessOptions=access, gnbLoad=data["gnbLoad"], coreObservations=core,
+                    await event("discussed", assessment=assessment, accessOptions=access, gnbLoad=data["gnbLoad"], coreObservations=core,
                                 upfUsage=upf_usage, candidates=data["candidates"], excludedCandidates=excluded)
                     if policy == "hold":
                         await event("completed", reason="策略為 hold:照常等樣本並記錄 accessOptions/gnbLoad,不呼叫模型、不動作。",
                                     choice=dict(kind="hold"), action="hold", outcome="hold", skipReason="policy_hold", provenance=provenance)
                         return
-                    plan, matched = rule_decision(demands, pool, data["gnbLoad"])
+                    if route in ("greedy", "proactive", "fast"):
+                        plan, matched = greedy(assessment), route
+                    else:
+                        plan, matched = rule_decision(demands, pool, data["gnbLoad"])
                     LOG.info("scenario_rule_decision round=%s result=%s %s", run, matched, json.dumps(plan, ensure_ascii=False))
                     if matched == "no_match":
                         await event("completed", **dict(plan, choice=dict(kind="hold")), action="hold", outcome="hold",
@@ -657,14 +672,30 @@ class DirectDecisionRunner:
                                 reason="協商期間量測已中斷或樣本不足，暫停變更。", skipReason="insufficient_samples",
                                 insufficientSamples=short, provenance=provenance)
                     return
-                # Only a restrict update_qos needs the priorities and the cell load at dispatch.
+                # Recheck both directions of a cap change against fresh load and service evidence.
                 extra = {}
-                if chosen["params"].get("restrict"):
+                recovery = kind == "update_qos" and chosen["expected"].get("recovery")
+                if chosen["params"].get("restrict") or recovery:
                     # A cell that tc measures as not congested, or whose downlink is not the loaded direction, is not
                     # overloaded for a restriction: 0.0 makes validate_restrict refuse "the cell is no longer overloaded".
                     dispatch_rows = {r["demandId"]: r for r in at_dispatch["startupReceipt"]["demands"]}
                     now = await measured_links(self.context, compiled, bindings, dispatch_rows)
                     cells = gnb_loads(compiled, dispatch_rows, None, now)
+                    fresh_verdict = verdict_view(round_verdict(at_dispatch, targets))
+                    if recovery:
+                        expected = chosen["expected"]
+                        row = dispatch_rows.get(choice["demandId"], {})
+                        clear = (row.get("actualGnbId") == expected["gnbId"]
+                                 and row.get("pduSessionId") == expected["pduSessionId"]
+                                 and recovery_clear(cells.get(expected["gnbId"], {}))
+                                 and all(fresh_verdict.get(k, {}).get("state") == "met" and not fresh_verdict[k]["pending"]
+                                         for k in expected["protects"]))
+                    else:
+                        clear = any(fresh_verdict.get(k, {}).get("state") == "not_met" for k in choice["protects"])
+                    if not clear:
+                        await event("completed", reason="負載或受保護服務的狀態已變更，暫停調整限速。", choice=dict(kind="hold"),
+                                    action="hold", outcome="hold", skipReason="qos_state_changed", provenance=provenance)
+                        return
                     # The same rule as the offer (cell_overloaded_for_restrict): a measured congested downlink counts.
                     extra = dict(priority_of=priority_of, cell_utilization={g: load.get("utilization") for g, load in cells.items()},
                                  cell_overloaded={g: cell_overloaded_for_restrict(load) for g, load in cells.items()})
@@ -695,10 +726,13 @@ class DirectDecisionRunner:
                                 validationError=rejected, verdictNote=hold_note(verdict), provenance=provenance)
                     return
                 selected = selected_demands(choice, demands)
+                impact_scope = {k: dict(ueId=d["ueId"], priority=d.get("priority"), targets=targets.get(k, []),
+                                        gnbId=d.get("actualGnbId"), upfId=d.get("upfId"))
+                                for k, d in demands.items() if d.get("trafficStarted") or k in selected} if selected else {}
                 # Before = the window ending at the decision; the newest sample stays for job identity and timestamps.
                 baseline, before_ids = {}, []
                 for demand_id, rows_ in demand_samples(at_dispatch).items():
-                    if demand_id in selected:
+                    if demand_id in impact_scope:
                         baseline[demand_id] = dict(rows_[-1], windowQos=window_metrics(rows_, targets.get(demand_id, [])))
                         rate_rows, probe_rows = window_samples(rows_)
                         before_ids += [f"{run}:{s['sequence']}" for s in rate_rows + probe_rows
@@ -709,6 +743,7 @@ class DirectDecisionRunner:
                     action=kind,
                     provenance=provenance,
                     baseline=baseline,
+                    impactScope=impact_scope,
                     targets={k: targets.get(k, []) for k in selected},
                     beforeSampleIds=before_ids,
                 )

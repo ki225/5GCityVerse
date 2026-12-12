@@ -16,7 +16,7 @@ from backend.onprem.domain.city.priority import rank
 from backend.onprem.orchestration.managed_rounds.action_candidates import (HOLD_ID, MIN_RTT_GAIN, MIN_SLOT_DECISIONS,
                                                                            OVERLOAD, UPF_OVERLOAD, rtt_missed)
 
-DECISION_POLICIES = ("ai", "rule", "hold", "negotiate")
+DECISION_POLICIES = ("ai", "rule", "hold", "negotiate", "greedy", "hybrid", "proactive")
 DEFAULT_DECISION_POLICY = "ai"
 
 
