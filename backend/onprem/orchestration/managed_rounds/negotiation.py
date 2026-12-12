@@ -4,14 +4,13 @@ Three model agents with different goals, tools and levers read the same RoundVie
 - service: owns the UEs' requirements. It writes the round's brief (which UEs miss which targets, how badly) and reviews
   every proposal; it cannot propose a change itself.
 - ran: proposes from the radio candidates (reattach_ue, deploy_gnb).
-- core: proposes from the core candidates (update_qos, place_application, reestablish_sessions, start_service_flows and,
-  later, the UPF actions).
+- core: proposes QoS, placement, session, UPF and stateless NF changes.
 
 Protocol (brief-propose-review-revise-arbitrate/v1), bounded: brief -> proposals (ran and core at once, up to
 MAX_PROPOSALS each) -> review -> one revision by an agent whose proposals were all objected to -> review of the revised
 proposals -> deterministic arbitration. Agents only name candidate ids built by action_candidates and cannot execute
 anything; the arbiter, not a model, picks the one change: the accepted proposal that addresses the most severe issue in the
-brief, then the least disruptive kind, then the proposing agent's own ranking, then agent order and id. A proposal the
+brief, then beneficiary priority, then the least disruptive kind, then the proposing agent's own ranking, then agent order and id. A proposal the
 reviewer leaves out counts as objected to. No accepted proposal means hold.
 
 negotiate() fills the round record (the verbatim transcript) as it goes, so a timeout or a failure still leaves what was done.
@@ -21,6 +20,7 @@ import json
 import logging
 import time
 
+from backend.onprem.domain.city.priority import rank as priority_rank
 from backend.onprem.agents.roles import DOMAIN_OF, PROPOSERS, ROLES
 from backend.onprem.agents.roles.base import MAX_PROPOSALS
 from backend.onprem.agents.tools import round_tools
@@ -46,6 +46,8 @@ def disruption(candidate):
 def relief_of(candidate, severity):
     """Severity of the issue a candidate addresses. A restrict candidate names the restricted UE, but what it fixes belongs to
     the UEs it protects: the largest severity among them."""
+    if candidate["kind"] == "scale_nf":
+        return 0  # No UE throughput or latency benefit can be attributed to an extra control-plane replica.
     if (candidate.get("params") or {}).get("restrict"):
         expected = candidate.get("expected") if isinstance(candidate.get("expected"), dict) else {}
         return max((severity.get(p.get("ueId"), 0) for p in expected.get("protects") or [] if isinstance(p, dict)), default=0)
@@ -70,13 +72,13 @@ def clean_proposals(answer, allowed, exclude=()):
     seen, result = set(exclude), []
     for p in (answer or {}).get("proposals") or []:
         cid = p.get("candidateId")
-        if cid in allowed and cid not in seen and cid != HOLD_ID:
+        if isinstance(cid, str) and cid in allowed and cid not in seen and cid != HOLD_ID:
             seen.add(cid)
             result.append(dict(p))
     return result[:MAX_PROPOSALS]
 
 
-def arbitrate(brief, proposals, reviews, by_id):
+def arbitrate(brief, proposals, reviews, by_id, priorities=None):
     """(candidateId, reason, ranking): the deterministic choice among the accepted proposals; H when none is accepted.
 
     proposals = {agent: [proposal]} in the agent's own order; reviews = {candidateId: review}. A proposal without an
@@ -95,14 +97,15 @@ def arbitrate(brief, proposals, reviews, by_id):
             c = by_id[cid]
             relief = relief_of(c, severity)
             ranked.append(dict(candidateId=cid, agent=agent, kind=c["kind"], ueId=c.get("ueId"), severity=relief,
+                               priority=relief_of(c, priorities or {}) if c.get("ueId") else 0,
                                disruption=disruption(c), rank=rank))
     if not ranked:
         why = "沒有任何提案" if not count else "沒有被服務代理接受的提案"
         return HOLD_ID, f"仲裁:{why},維持現狀。", []
-    ranked.sort(key=lambda r: (-r["severity"], r["disruption"], r["rank"], PROPOSERS.index(r["agent"]), r["candidateId"]))
+    ranked.sort(key=lambda r: (-r["severity"], -r["priority"], r["disruption"], r["rank"], PROPOSERS.index(r["agent"]), r["candidateId"]))
     best = ranked[0]
     reason = (f"仲裁:採用 {best['agent']} 代理的提案 {best['candidateId']}({best['kind']},對象 {best['ueId'] or '全域'});"
-              f"它處理的問題嚴重度為 {best['severity']}(排序:嚴重度高者先,其次干擾小,其次代理自己的排序)"
+              f"它處理的問題嚴重度為 {best['severity']}(依嚴重度、受益 UE 優先級、干擾程度與代理排序)"
               + (f",共 {len(ranked)} 個被接受的提案。" if len(ranked) > 1 else "。"))
     return best["candidateId"], reason, ranked
 
@@ -152,7 +155,14 @@ async def negotiate(view, ask, record):
     by_id = {c["id"]: c for c in view.candidates}
     ue_ids = view.ue_ids()
     own = {agent: domain_candidates(view.candidates, agent) for agent in PROPOSERS}
-    header = dict(roundId=view.round_id, ues=ue_ids)
+    if not any(own.values()):
+        plan = dict(candidateId=HOLD_ID, reason="沒有符合本輪限制的調整選項，維持現狀。")
+        record["arbitration"] = dict(plan, ranking=[])
+        finalize(record)
+        return plan
+    header = dict(roundId=view.round_id)
+    overview = round_tools.get_round_overview(view, {}, {})
+    priorities = {ue: priority_rank(row.get("priority")) for ue, row in overview["ues"].items()}
 
     async def call(agent, phase, body, schema, ctx=None):
         """(answer or None, message); the message is appended to the transcript before the call so a cut-off keeps it."""
@@ -162,12 +172,14 @@ async def negotiate(view, ask, record):
                        responseId=None, usage=dict(input_tokens=0, output_tokens=0), requests=0, error=None, attempts=[])
         record["messages"].append(message)
         opened = time.monotonic()
-        prompt = json.dumps(dict(header, tools=names, **body), ensure_ascii=False, default=str)
+        prompt = json.dumps(dict(header, **body), ensure_ascii=False, separators=(",", ":"), default=str)
+        message["promptBytes"] = len(prompt.encode())
         answer = None
         try:
             answer, meta = await ask(agent, phase, prompt, role.instructions(phase),
                                      f"negotiation_{agent}_{phase}", schema, round_tools.tool_specs(role, names),
-                                     lambda name, args: round_tools.call_tool(view, role, name, args, ctx))
+                                     lambda name, args: round_tools.call_tool(view, role, name, args, ctx)
+                                     if name in names else dict(error="tool unavailable in this phase"))
             message.update(answer=answer, model=meta.get("model") or meta.get("reported_model"),
                            responseId=meta.get("response_id"), toolCalls=list(meta.get("toolCalls") or []))
             # ask() lists each try in meta["attempts"]; one that does not is taken as a single successful try.
@@ -193,7 +205,8 @@ async def negotiate(view, ask, record):
                      message["error"] or "ok")
         return answer, message
 
-    answer, message = await call("service", "brief", {}, ROLES["service"].output_schema("brief", ue_ids=ue_ids))
+    answer, message = await call("service", "brief", dict(overview=round_tools.bounded_result(overview)),
+                                 ROLES["service"].output_schema("brief", ue_ids=ue_ids))
     if answer is None:
         raise NegotiationFailed("brief", message["error"] or "no_answer")
     brief = answer
@@ -203,7 +216,10 @@ async def negotiate(view, ask, record):
         if not ids:
             record["abstained"][agent] = "no candidates"
             return None
-        answer, message = await call(agent, phase, dict(brief=brief, **(extra or {})),
+        shortlist = [dict(id=c["id"], kind=c["kind"], ueId=c.get("ueId")) for c in own[agent][:24]]
+        recent = [{k: d.get(k) for k in ("choice", "outcome", "improved")} for d in view.history[-3:]]
+        answer, message = await call(agent, phase, dict(brief=brief, candidates=shortlist, total=len(ids),
+                                                        recent=recent, **(extra or {})),
                                      ROLES[agent].output_schema(phase, ids=ids))
         if answer is None:
             record["abstained"][agent] = message["error"] or "no_answer"
@@ -218,7 +234,8 @@ async def negotiate(view, ask, record):
         proposed = [p["candidateId"] for agent in PROPOSERS for p in current.get(agent, [])]
         if not proposed:
             return {}, True
-        listing = [dict(agent=a, candidateId=p["candidateId"], rationale=p.get("rationale"))
+        listing = [dict(agent=a, **p, kind=by_id[p["candidateId"]]["kind"],
+                        params=by_id[p["candidateId"]]["params"])
                    for a in PROPOSERS for p in current.get(a, [])]
         answer, message = await call("service", phase, dict(brief=brief, proposals=listing),
                                      ROLES["service"].output_schema(phase, ids=proposed, ue_ids=ue_ids,
@@ -226,8 +243,11 @@ async def negotiate(view, ask, record):
                                      ctx=dict(proposals=current))
         verdicts = {}
         for r in (answer or {}).get("reviews") or []:
-            if r.get("candidateId") in proposed and r["candidateId"] not in verdicts:
-                verdicts[r["candidateId"]] = {k: v for k, v in r.items() if k != "candidateId"}
+            cid = r.get("candidateId")
+            if cid in verdicts:
+                verdicts[cid] = dict(verdict="object", reason="重複審查，無法確認同意。", reviewed=False)
+            elif cid in proposed:
+                verdicts[cid] = {k: v for k, v in r.items() if k != "candidateId"}
         for cid in proposed:
             verdicts.setdefault(cid, dict(verdict="object", affectedUe="none", metric="none", reviewed=False,
                                           reason="審查沒有涵蓋此提案,視為反對。" if answer is not None
@@ -236,7 +256,7 @@ async def negotiate(view, ask, record):
 
     reviews, ok = await review(proposals, "review")
     record["reviews"] = dict(reviews)
-    rejected = [a for a in PROPOSERS if ok and proposals[a] and all(reviews[p["candidateId"]]["verdict"] == "object"
+    rejected = [a for a in PROPOSERS if ok and 0 < len(proposals[a]) < len(own[a]) and all(reviews[p["candidateId"]]["verdict"] == "object"
                                                                     for p in proposals[a])]
     effective = {a: list(proposals[a]) for a in PROPOSERS}
     if rejected:
@@ -254,7 +274,7 @@ async def negotiate(view, ask, record):
             second, _ = await review(fresh, "review_revision")
             reviews.update(second)
             record["reviews"] = dict(reviews)
-    cid, reason, ranking = arbitrate(brief, effective, reviews, by_id)
+    cid, reason, ranking = arbitrate(brief, effective, reviews, by_id, priorities)
     record["arbitration"] = dict(candidateId=cid, reason=reason, ranking=ranking)
     finalize(record)
     accepted = sum(1 for r in reviews.values() if r["verdict"] == "accept")

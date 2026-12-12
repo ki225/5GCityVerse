@@ -421,7 +421,7 @@ class DirectDecisionRunner:
                 catalog_kinds = list(self.catalog)
                 data = dict(
                     demands=demands,
-                    workloads=workload_view(self.context.kube_cache),
+                    workloads=workload_view(self.context.kube_cache) if policy == "ai" else [],
                     qosNote=QOS_NOTE,
                     coreObservations=core,
                     coreNote=CORE_NOTE,
@@ -429,7 +429,7 @@ class DirectDecisionRunner:
                     gnbLoad=gnb_loads(compiled, demands, None, measured),
                     candidateNote=CANDIDATE_NOTE + PRIORITY_NOTE,
                     previousDecisions=[
-                        {k: d.get(k) for k in ("choice", "applied", "improved", "error", "comparisons")}
+                        {k: d.get(k) for k in ("choice", "applied", "improved", "outcome", "comparisons")}
                         for d in current.get("aiDecisions", [])[-5:]
                     ],
                 )
@@ -516,10 +516,9 @@ class DirectDecisionRunner:
                 elif policy == "negotiate":
                     from backend.onprem.agents.model.model_client import OpenAIClient
 
-                    client = (
-                        getattr(getattr(self.context, "intent_discussion_model", None), "client", None)
-                        or OpenAIClient.from_env()
-                    )
+                    client = getattr(getattr(self.context, "intent_discussion_model", None), "client", None)
+                    if client is None and len(pool) > 1:
+                        client = OpenAIClient.from_env()
                     await event("discussed", accessOptions=access, gnbLoad=data["gnbLoad"], coreObservations=core,
                                 upfUsage=upf_usage, candidates=data["candidates"], excludedCandidates=excluded)
                     view = RoundView(round_id=run, demands=copy.deepcopy(demands), gnb_load=copy.deepcopy(data["gnbLoad"]),

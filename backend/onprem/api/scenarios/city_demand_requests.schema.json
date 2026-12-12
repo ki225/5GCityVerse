@@ -2,18 +2,19 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:cityverse:city-demand:requests",
   "title": "City demand request contracts",
-  "description": "Shape validation only. Server ACL, exact catalog applicability, duplicate demand IDs, UTF-8 byte/depth/node limits and durable CAS remain runtime checks. Workspace HTTP body <= 1 MiB; city intent references <= 16 KiB after parsing. Start is currently fail-closed, not an execution contract.",
+  "description": "Shape validation only. Server ACL, exact catalog applicability, duplicate demand IDs, UTF-8 byte/depth/node limits and durable CAS remain runtime checks. Workspace HTTP body <= 1 MiB; city intent references <= 16 KiB after parsing.",
   "oneOf": [
     {"$ref": "#/$defs/CreateDraft"},
     {"$ref": "#/$defs/UpdateDraft"},
-    {"$ref": "#/$defs/FreezeOrStart"},
-    {"$ref": "#/$defs/RetryStart"},
+    {"$ref": "#/$defs/Start"},
+    {"$ref": "#/$defs/Submit"},
     {"$ref": "#/$defs/CityIntentRequest"}
   ],
   "x-routes": {
     "POST /api/scenarios/create-draft": "#/$defs/CreateDraft",
     "POST /api/scenarios/update-draft": "#/$defs/UpdateDraft",
     "POST /api/scenarios/freeze": "#/$defs/FreezeOrStart",
+    "POST /api/scenarios/submit": "#/$defs/Submit",
     "POST /api/scenarios/start": "#/$defs/Start",
     "POST /api/intents/submit": "#/$defs/CityIntentRequest"
   },
@@ -73,10 +74,25 @@
       "type": "object", "additionalProperties": false, "required": ["cityId", "runId", "schemaVersion", "expectedRevision"],
       "properties": {"cityId": {"$ref": "#/$defs/Reference"}, "runId": {"$ref": "#/$defs/Reference"}, "schemaVersion": {"const": "cityverse.scenario-demands/v1"}, "expectedRevision": {"$ref": "#/$defs/Reference"}}
     },
-    "Start": {"oneOf": [{"$ref": "#/$defs/FreezeOrStart"}, {"$ref": "#/$defs/RetryStart"}]},
-    "RetryStart": {
-      "type": "object", "additionalProperties": false, "required": ["cityId", "runId", "schemaVersion", "expectedRevision", "retryCancelledQueueId"],
-      "properties": {"cityId": {"$ref": "#/$defs/Reference"}, "runId": {"$ref": "#/$defs/Reference"}, "schemaVersion": {"const": "cityverse.scenario-demands/v1"}, "expectedRevision": {"$ref": "#/$defs/Reference"}, "retryCancelledQueueId": {"$ref": "#/$defs/Reference"}}
+    "DecisionPolicy": {"enum": ["negotiate", "ai", "rule", "hold"]},
+    "Start": {
+      "type": "object", "additionalProperties": false, "required": ["cityId", "runId", "schemaVersion", "expectedRevision"],
+      "properties": {
+        "cityId": {"$ref": "#/$defs/Reference"}, "runId": {"$ref": "#/$defs/Reference"},
+        "schemaVersion": {"const": "cityverse.scenario-demands/v1"}, "expectedRevision": {"$ref": "#/$defs/Reference"},
+        "decisionPolicy": {"$ref": "#/$defs/DecisionPolicy"}, "retryCancelledQueueId": {"$ref": "#/$defs/Reference"},
+        "retryProbe": {"type": "string", "pattern": "^probe-[0-9a-f]{64}$"}
+      },
+      "not": {"required": ["retryCancelledQueueId", "retryProbe"]}
+    },
+    "Submit": {
+      "type": "object", "additionalProperties": false,
+      "required": ["cityId", "runId", "schemaVersion", "expectedRevision", "expectedStateRevision", "mode"],
+      "properties": {
+        "cityId": {"$ref": "#/$defs/Reference"}, "runId": {"$ref": "#/$defs/Reference"},
+        "schemaVersion": {"const": "cityverse.scenario-demands/v1"}, "expectedRevision": {"$ref": "#/$defs/Reference"},
+        "decisionPolicy": {"$ref": "#/$defs/DecisionPolicy"}, "expectedStateRevision": {"type": "integer"}, "mode": {"const": "replace"}
+      }
     },
     "CityIntentRequest": {
       "type": "object", "additionalProperties": false, "required": ["schemaVersion", "requestId", "cityDefinitionRef", "scenarioDemandRef"],

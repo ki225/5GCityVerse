@@ -3,10 +3,10 @@ import {resolveDemandLimit} from '../../domain/scenarioLimits'
 import {stopCityScenario,cancelScenarioSubmission,parseScenarioSubmission,retryCityDiscussion,reconcileReceiver} from '../../onprem/services/scenarioFlow'
 import {mayCancelQueuedSubmission,cancelledSubmissionMatches} from '../../onprem/services/scenarioStop'
 import {draftFromRound,readDemandCatalog,createDemandDraft,readDemandDraft,saveDemandDraft,freezeDemandDraft,startDemandDraft,readDemandReadiness,submitStructuredCityDemand,readCityAdmission,
-  requestDemands,validateDemandPositions,validateServiceDemands,WorkspaceError,type DemandCatalog,type DemandDraft,type ServiceDemand,type CityAdmission} from '../../services/intent/cityDemandWorkspace'
+  requestDemands,validateDemandPositions,validateServiceDemands,WorkspaceError,type DecisionPolicy,type DemandCatalog,type DemandDraft,type ServiceDemand,type CityAdmission} from '../../services/intent/cityDemandWorkspace'
 
 export interface WorkspaceState {
-  catalog: DemandCatalog|null; catalogLoadFailed: boolean; draft: DemandDraft|null; demands:ServiceDemand[]
+  policy:DecisionPolicy; catalog: DemandCatalog|null; catalogLoadFailed: boolean; draft: DemandDraft|null; demands:ServiceDemand[]
   stopFailed?:boolean; launchStage?: 'freeze'|'submit'|'start'; pending: boolean; uncertain: boolean; error:string; admission:CityAdmission|null
   operationRef:{intentId:string;operationId:string}|null
   roundDraft:DemandDraft|null; executionReadiness:Awaited<ReturnType<typeof readDemandReadiness>>|null; readinessObservedAt:number
@@ -33,13 +33,16 @@ export interface WorkspacePort {
   stop:typeof stopCityScenario; cancel:typeof cancelScenarioSubmission; runDiscussion:typeof retryCityDiscussion; reconcileReceiver?:typeof reconcileReceiver
 }
 const production:WorkspacePort={catalog:readDemandCatalog,create:createDemandDraft,read:readDemandDraft,save:saveDemandDraft,freeze:freezeDemandDraft,start:startDemandDraft,readiness:readDemandReadiness,stop:stopCityScenario,cancel:cancelScenarioSubmission,submit:submitStructuredCityDemand,operation:readCityAdmission,runDiscussion:retryCityDiscussion,reconcileReceiver,draftFromRound}
-const initial=():WorkspaceState=>({catalog:null,catalogLoadFailed:false,draft:null,demands:[],pending:false,uncertain:false,error:'',admission:null,operationRef:null,roundDraft:null,executionReadiness:null,readinessObservedAt:0,stopRequested:false,readinessPending:false,discussionBlocker:null,editLock:null,launching:false})
+const initial=():WorkspaceState=>({policy:'negotiate',catalog:null,catalogLoadFailed:false,draft:null,demands:[],pending:false,uncertain:false,error:'',admission:null,operationRef:null,roundDraft:null,executionReadiness:null,readinessObservedAt:0,stopRequested:false,readinessPending:false,discussionBlocker:null,editLock:null,launching:false})
 function isMissingDraft(error:unknown) {
   return error instanceof WorkspaceError && (error.code==='draft.not_found'||error.code==='draft.revision_not_found')
 }
 /** A view model with a single in-flight action and exact mutation reconciliation. */
 export class CityDemandWorkspaceModel {
   private value=initial()
+  setPolicy(policy:DecisionPolicy) {
+    if(this.editable() && !this.value.launching)this.publish({policy})
+  }
   private listeners=new Set<()=>void>()
   private abort:AbortController|null=null
   private readinessAbort:AbortController|null=null
@@ -374,7 +377,7 @@ export class CityDemandWorkspaceModel {
     this.stopReadiness()
     this.publish({stopFailed:false,roundDraft:draft,executionReadiness:null,readinessObservedAt:0,stopRequested:false,readinessPending:false,discussionBlocker:null})
     await this.action(async signal=>{
-      const result=await this.port.start(catalog,draft,signal,previousQueue)
+      const result=await this.port.start(catalog,draft,signal,previousQueue,undefined,this.value.policy)
       return {draft:result,roundDraft:result}
     },{mutation:true,retry:this.readRoundProgress})
   }

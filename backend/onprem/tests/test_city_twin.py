@@ -1,8 +1,10 @@
+import asyncio
 from types import SimpleNamespace
 
 import pytest
 
 from backend.onprem.orchestration.managed_rounds.action_candidates import build_candidates, validate
+from backend.onprem.orchestration.managed_rounds.negotiation import arbitrate, negotiate, new_record
 from backend.onprem.runtime.resources.nf_scaling import scale_options
 
 from backend.onprem.agents.roles import ROLES
@@ -58,3 +60,19 @@ def test_strict_continuity_keeps_ue_on_its_session():
     demand = dict(ueId="u", pduEstablished=False, continuityRequirement="嚴格連線保持")
     pool, excluded = build_candidates({"d": demand}, ["reestablish_sessions"])
     assert len(pool) == 1 and "continuity" in excluded[0]["reason"]
+
+
+def test_hold_skips_model_and_tool_inputs_are_closed():
+    view = RoundView("r", candidates=[dict(id="H", kind="hold")])
+    record = new_record(view)
+    plan = asyncio.run(negotiate(view, None, record))
+    assert plan["candidateId"] == "H" and record["totals"]["modelCalls"] == 0
+    assert "error" in call_tool(view, ROLES["service"], "get_round_overview", {"extra": 1})
+
+
+def test_priority_breaks_equal_severity_before_disruption():
+    candidates = {"a": dict(kind="reattach_ue", ueId="urgent"), "b": dict(kind="update_qos", ueId="normal")}
+    brief = dict(issues=[dict(ueId=u, severity="major") for u in ("urgent", "normal")])
+    chosen, _, _ = arbitrate(brief, dict(ran=[dict(candidateId="a")], core=[dict(candidateId="b")]),
+                             {k: dict(verdict="accept") for k in candidates}, candidates, {"urgent": 3, "normal": 2})
+    assert chosen == "a"

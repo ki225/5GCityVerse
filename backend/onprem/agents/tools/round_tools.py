@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 
 from backend.onprem.domain.city.priority import PRIORITY_RANK, rank
 from backend.onprem.domain.intents.contracts import closed
+from backend.onprem.domain.intents.proposal_schema import SchemaMismatch, validate
 
 MAX_RESULT_BYTES = 8 * 1024
 MAX_VIEW_BYTES = 64 * 1024
@@ -44,7 +45,7 @@ class RoundView:
                      for k, d in self.demands.items()},
             gnbLoad=self.gnb_load, core=self.core, candidates=_candidate_view(self.candidates), excluded=self.excluded,
             upfSlots={k: {key: s.get(key) for key in ("site", "state", "lastError")} for k, s in self.upf_slots.items()})
-        size = len(json.dumps(value, ensure_ascii=False, default=str))
+        size = len(json.dumps(value, ensure_ascii=False, default=str).encode())
         if size <= MAX_VIEW_BYTES:
             return value
         return dict(roundId=self.round_id, truncated=True, bytes=size, demandIds=sorted(self.demands),
@@ -328,21 +329,33 @@ def tool_specs(role, names=None):
             for name in role.tools if names is None or name in names]
 
 
-def _limit(result):
+def bounded_result(result):
     text = json.dumps(result, ensure_ascii=False, default=str)
     if len(text.encode()) <= MAX_RESULT_BYTES:
         return result
-    keep = MAX_RESULT_BYTES - 200
-    while True:  # JSON escaping can grow the cut text, so shrink until the wrapped result fits
-        result = dict(truncated=True, data=text.encode()[:keep].decode(errors="ignore"))
-        if len(json.dumps(result, ensure_ascii=False).encode()) <= MAX_RESULT_BYTES:
-            return result
-        keep = int(keep * 0.9)
+    # Keep complete records and stable ids so the next read can target a single entity.
+    summary = dict(truncated=True)
+    for key, rows in result.items():
+        if not isinstance(rows, (dict, list)):
+            continue
+        summary[key + "Count"] = len(rows)
+        if key == "candidates":
+            summary["lookup"] = "Use explain_candidate(candidateId) for details"
+            rows = [{k: c[k] for k in ("id", "kind", "ueId") if k in c} for c in rows]
+        items = list(rows.items()) if isinstance(rows, dict) else rows
+        while items:
+            summary[key] = dict(items) if isinstance(rows, dict) else items
+            if len(json.dumps(summary, default=str).encode()) <= MAX_RESULT_BYTES - 256:
+                break
+            items = items[:len(items) // 2]
+        if not items:
+            summary.pop(key, None)
+    return summary
 
 
 def call_tool(view, role, name, args, ctx=None):
     """The result of one tool call as a dict; never raises. ctx may carry {"proposals": {agent: [proposal]}}."""
-    entry = TOOLS.get(name)
+    entry = TOOLS.get(name) if isinstance(name, str) else None
     if entry is None:
         return _error(f"unknown tool {name!r}")
     if name not in role.tools:
@@ -350,6 +363,9 @@ def call_tool(view, role, name, args, ctx=None):
     if not isinstance(args, dict):
         return _error("arguments must be a JSON object")
     try:
-        return _limit(entry[2](view, args, dict(ctx or {}, role=role)))
+        validate(args, entry[1])
+        return bounded_result(entry[2](view, args, dict(ctx or {}, role=role)))
+    except SchemaMismatch as error:
+        return _error(f"invalid tool arguments: {error.reason}")
     except Exception as error:  # a tool bug must not end the agent's turn
         return _error(f"tool failed: {type(error).__name__}")

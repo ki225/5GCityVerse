@@ -8,6 +8,8 @@ import {parseDiscussion,type DiscussionView} from './discussion'
 import {latestStateRevision} from '../systemState'
 import type {DemandLimits} from '../../domain/scenarioLimits'
 
+export const policies = {negotiate:'多代理協商', ai:'單一模型', rule:'規則決策', hold:'只觀測'}
+export type DecisionPolicy = keyof typeof policies
 export type QualityLevel = '基本' | '高品質'
 export type DemandPriority = 'high' | 'normal' | 'low'
 export const DEMAND_PRIORITIES: DemandPriority[] = ['high','normal','low']
@@ -391,10 +393,10 @@ export function startRequest(base:Record<string,unknown>,options:{retryCancelled
     return {path:api.start,body:{...base,...(retryCancelledQueueId?{retryCancelledQueueId}:{}),...(retryProbe?{retryProbe}:{})}}
   return {path:api.submitScenario,body:{...base,expectedStateRevision:stateRevision,mode:'replace'}}
 }
-export const startDemandDraft=async(catalog:DemandCatalog,draft:DemandDraft,signal?:AbortSignal,retryCancelledQueueId?:string,retryProbe?:string)=>{
+export const startDemandDraft=async(catalog:DemandCatalog,draft:DemandDraft,signal?:AbortSignal,retryCancelledQueueId?:string,retryProbe?:string,decisionPolicy:DecisionPolicy='negotiate')=>{
   if(draft.status!=='frozen')invalid('frozen_demands_required')
   const base={cityId:catalog.cityDefinitionRef.cityId,runId:draft.scenarioRunId,schemaVersion:'cityverse.scenario-demands/v1',expectedRevision:draft.revision}
-  const request=startRequest(base,{retryCancelledQueueId,retryProbe,stateRevision:latestStateRevision()})
+  const request=startRequest(retryProbe?base:{...base,decisionPolicy},{retryCancelledQueueId,retryProbe,stateRevision:latestStateRevision()})
   const result=parseDemandDraft(await workspaceRequest(request.path,{method:'POST',signal,body:JSON.stringify(request.body)},null),catalog,draft.scenarioRunId)
   if(result.status!=='frozen'||result.revision!==draft.revision||!result.nativeExecution.submission)invalid()
   return result
