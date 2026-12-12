@@ -21,7 +21,7 @@ import {terms,workspaceMessage,systemTerms} from '../../i18n/terms'
 import {draftCopySource} from '../../city-map/domain/draftCopyPolicy'
 import {mustLoadNamedDraft,namedDraftKey} from '../../city-map/domain/namedDraftPolicy'
 import {useSystemState} from '../../city-map/context/useSystemState'
-import {effectiveAllowed,editLockReason,stepAfterState,stepForState,recoveryRound} from '../../services/systemState'
+import {effectiveAllowed,editLockReason,unlockedStep,recoveryRound} from '../../services/systemState'
 import {SystemStateBanner,DraftDiffView,useDraftDiff} from '../../city-map/components/demand/SystemStatePanel'
 import {useOnpremScenario} from '../../onprem/components/OnpremRuntime/ScenarioContext'
 import {ScenarioFlowProvider,useScenarioFlow} from '../../onprem/components/OnpremRuntime/ScenarioFlowContext'
@@ -60,17 +60,10 @@ function LearningWorkspace(){
   const lockReason=editLockReason(sys,{unknown:systemTerms.unknown,notEditing:systemTerms.notEditing})
   // The backend decides whether the operator may edit; the model and the map only read this reason.
   useEffect(()=>model.setEditLock(lockReason),[model,lockReason])
-  const [step,setStep]=useState(formal.submission?4:1)
-  // The steps open where the system state says the operator is, also after a refresh. The tabs stay clickable.
-  // A stop (EDITING with no round named) keeps the screen on the progress/result step so the 已結束 result stays visible.
-  const stepSeen=useRef<{state:typeof sysState}>({state:undefined})
-  useEffect(()=>{
-    if(!sysState)return
-    const previous=stepSeen.current.state
-    stepSeen.current={state:sysState}
-    if(previous===sysState||(previous&&stepForState(previous)===stepForState(sysState)))return
-    setStep(current=>stepAfterState(current,previous,{state:sysState,roundId:sysRound??null}))
-  },[sysState,sysRound])
+  // A null selection follows the live round. Earlier steps remain available for review.
+  const [selectedStep,setStep]=useState<number|null>(null)
+  const [nextDraft,setNextDraft]=useState(false)
+  useEffect(()=>{if(sysState!=='EDITING')setNextDraft(false)},[sysState])
   const editingRound=sys.connectivity==='live'&&sysState==='EDITING'&&roundSeq>=1?sysRound:null
   // After a refresh (or in another browser) the backend names the draft to continue; the editor reads it back.
   // A local editable draft is never replaced. The attempt is remembered per run so a failed read does not loop.
@@ -105,7 +98,9 @@ function LearningWorkspace(){
   const copySource=state.draft?.status==='frozen'?state.draft.scenarioRunId:editingRound
   const startPending=useRef<{started:string|undefined;waiting:string|null}>({started:undefined,waiting:null})
   if(state.startedRunId!==startPending.current.started)startPending.current={started:state.startedRunId,waiting:state.startedRunId??null}
-  if(sysState&&sysState!=='EDITING'&&startPending.current.waiting)startPending.current={...startPending.current,waiting:null}
+  if(startPending.current.waiting && sysState && (sysState!=='EDITING'||editingRound===startPending.current.waiting)){
+    startPending.current.waiting=null
+  }
   const startPendingFor=startPending.current.waiting
   const nextSource=draftCopySource({editable,source:copySource,copiedFrom:copiedFrom.current,catalogReady:Boolean(state.catalog),pending:state.pending,
     uncertain:state.uncertain,launching:state.launching,startPendingFor,hasEditableDraft:Boolean(state.draft?.editable),mustLoad})
@@ -116,7 +111,6 @@ function LearningWorkspace(){
   },[nextSource,model])
   const diff=useDraftDiff(state.catalog,state.draft?.scenarioRunId,state.draft?.revision,editingRound,Boolean(state.draft&&!model.hasUnsavedChanges()))
   const [selection,setSelection]=useState<DemandSelection>(null)
-  useEffect(()=>setSelection(null),[model,step])
   const liveDraft=state.roundDraft, sub=liveDraft?.nativeExecution.submission
   const directions = useMemo(() => {
     const byResident = new Map<string,string>()
@@ -189,12 +183,21 @@ function LearningWorkspace(){
   const verdict=scoped.observation?.data?.verdict
   const met=liveDraft?verdict?.overall==='met':(discussion?.observedFulfilment==='met'||(intent && intentEvidence(intent,adapter.now/1000).satisfied))
   const failed=liveDraft?verdict?.overall==='not_met':discussion?.observedFulfilment==='not_met'
-  // B5: the last round's result outlives the round. After a stop the live feed and the draft are replaced, but the result and charts
-  // stay (marked 已結束) until another round produces its own observation.
+  const progressStep=unlockedStep(sys.state,connection.progress?.status==='ready' && round===sysRound)
+  // Only a round that reached results may be reviewed after stop, never an interrupted run.
+  const finishedRound=useRef<string|null>(null)
+  if(startPendingFor || sysState==='SUBMITTING' || sysState==='STARTING' || progressStep===3)finishedRound.current=null
+  else if(progressStep===4)finishedRound.current=sysRound??null
   const lastRound=useRef<{round:string;observation:NonNullable<typeof adapter.observation>;demands:ChartDemand[];summary:ReturnType<typeof summarizeReceivers>}|null>(null)
   if(currentRound&&observedRound&&scoped.observation?.data)lastRound.current={round:observedRound,observation:scoped.observation,demands:chartDemands,summary}
   const starting=state.launching||!!startPendingFor||sysState==='SUBMITTING'||sysState==='STARTING'
   const ended=resultEnded({retained:!starting&&lastRound.current!==null&&(!sysRound||sysRound===lastRound.current.round),systemLive:sys.connectivity==='live',systemRoundId:sysRound,hasObservation:Boolean(scoped.observation?.data)})
+  const reviewResult=ended && !sysRound && sysState==='EDITING' && finishedRound.current===lastRound.current?.round
+  const maxStep=startPendingFor ? 2
+    : sysState==='EDITING' && (nextDraft || state.launching) ? 1
+    : reviewResult ? 4 : progressStep
+  const step=Math.min(selectedStep??maxStep,maxStep)
+  useEffect(()=>setSelection(null),[model,step])
   const shownObs=ended?lastRound.current!.observation:scoped.observation
   const shownVerdict=ended?lastRound.current!.observation.data?.verdict:verdict
   const shownMet=ended?shownVerdict?.overall==='met':met, shownFailed=ended?shownVerdict?.overall==='not_met':failed
@@ -222,7 +225,7 @@ function LearningWorkspace(){
   const activeNote=sysState==='EDITING'?'情境進行中（決策已結束，流量持續）':sysState&&['OBSERVING','AI_DECIDING','AI_APPLYING','AI_MEASURING'].includes(sysState)?'情境進行中（'+actor+'運作中）':'情境進行中'
   useEffect(()=>{if(formal.editDemandRevision)setStep(1)},[formal.editDemandRevision])
   const draft=state.draft
-  const completed = [Boolean(draft?.status==='frozen'), Boolean(sub?.status==='completed' || (fresh && connection.progress?.status==='ready')), Boolean(shownObs?.data?.decisions.some(d=>d.action)), Boolean(met || failed)]
+  const completed = [maxStep>=2,maxStep>=3,maxStep===4,maxStep===4 && Boolean(shownMet || shownFailed)]
   const completedBefore = useRef(completed)
   const celebrated = useRef(new Set<string>())
   const stepTabs = useRef<HTMLElement>(null)
@@ -279,13 +282,23 @@ function LearningWorkspace(){
         <header className="city-flow-heading"><h2>城市服務實驗</h2><CityBootstrapBadge/></header>
         <SystemStateBanner snapshot={sys}/>
         {roundActive && step!==2 && <div className="round-active-bar" data-testid="round-active-bar" role="status"><span><i aria-hidden="true"/>{activeNote}</span>{stopControl('scenario-stop-bar')}</div>}
-        <nav ref={stepTabs} className="city-flow-steps" aria-label="實驗步驟">{STEPS.map((label,i)=><button key={label} onAnimationEnd={e=>{if(e.animationName==='celebrate') e.currentTarget.classList.remove('celebrate')}} type="button" onClick={()=>setStep(i+1)} aria-current={step===i+1?'step':undefined}><span className="city-flow-step-number">{i+1}</span>{label}</button>)}</nav>
+        <nav ref={stepTabs} className="city-flow-steps" aria-label="實驗步驟">{STEPS.map((label,i)=>{
+          const locked=i+1>maxStep
+          const hint=locked?'請先完成「'+STEPS[i-1]+'」':undefined
+          return <button key={label} type="button" disabled={locked} title={hint} aria-description={hint}
+            aria-current={step===i+1?'step':undefined} onClick={()=>setStep(i+1===maxStep?null:i+1)}
+            onAnimationEnd={e=>{if(e.animationName==='celebrate')e.currentTarget.classList.remove('celebrate')}}>
+            <span className="city-flow-step-number">{i+1}{locked && <svg aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6">
+              <rect x="3" y="7" width="10" height="8" rx="2"/><path d="M5 7V5a3 3 0 0 1 6 0v2"/>
+            </svg>}</span>{label}
+          </button>
+        })}</nav>
         <div ref={content} className="city-flow-content min-h-0 flex-1 space-y-3 overflow-y-auto">
           {step===1 && editingRound && <DraftDiffView diff={diff}/>}
-          {step===1 && (catalog ? <CityDemandWorkspaceView actualGnb={actualGnb} onSelectDemand={setSelection} model={model} state={state} onStarted={()=>setStep(2)}/>:
+          {step===1 && (catalog ? <CityDemandWorkspaceView actualGnb={actualGnb} onSelectDemand={setSelection} model={model} state={state} onStarted={()=>{setNextDraft(false);setStep(null)}}/>:
             <CatalogState failed={Boolean(city.catalogError)} refresh={city.refreshCatalog}/>)}
           {step===2 && <>
-            {shownObs?.data?.decisions.length ? <button type="button" className="board-open" onClick={()=>setStep(3)}>
+            {maxStep>=3 && shownObs?.data?.decisions.length ? <button type="button" className="board-open" onClick={()=>setStep(maxStep===3?null:3)}>
               Agent 決策 · {decisionStatus(shownObs.data.decisions[shownObs.data.decisions.length-1])}　查看協商 ›</button> : null}
             {sub ? <><CityStartupView state={state} refresh={model.refreshRound}
               resumeApplication={model.hasPendingApplication()?()=>void model.resumePendingStartup():undefined}
@@ -316,7 +329,7 @@ function LearningWorkspace(){
             <button type="button" className="next-demand-action" data-testid="next-demand" disabled={state.pending||state.uncertain||!editable}
               title={editable?undefined:terms.nextDemandWait} onClick={()=>{
                 if(state.draft?.status==='frozen')void model.draftFromRound(state.draft.scenarioRunId)
-                setStep(1)}}>{terms.nextDemand}</button>
+                setNextDraft(true);setStep(null)}}>{terms.nextDemand}</button>
           </>}
         </div>
 

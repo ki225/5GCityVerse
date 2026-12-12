@@ -14,6 +14,8 @@
 .city-flow-panel nav button[aria-current="step"] { color:var(--experiment-primary); background:#edf7f4; box-shadow:inset 0 -3px var(--experiment-primary); font-weight:700; }
 .city-flow-panel nav button[aria-current="step"] .city-flow-step-number { background:var(--experiment-primary); color:#fff; border-color:var(--experiment-primary); }
 .city-flow-steps button:disabled { color:#68776f; cursor:not-allowed; background:#fafcfb; }
+.city-flow-steps button:disabled .city-flow-step-number { position:relative; border-style:dashed; }
+.city-flow-step-number svg { position:absolute; right:-4px; bottom:-2px; width:13px; height:13px; background:#fafcfb; }
 .city-flow-content { padding:20px; background:#f6f8f7; scrollbar-gutter:stable; scroll-padding:16px; }
 .city-flow-panel :is(button,summary,input,select,textarea,[tabindex]):focus-visible { outline:2px solid var(--experiment-primary); outline-offset:3px; }
 .city-flow-content .text-xs { font-size:13px; line-height:1.65; }
@@ -91,7 +93,6 @@
 .draft-diff li[data-kind="added"] { color:#15803d; }
 .draft-diff li[data-kind="removed"] { color:#6b7280; text-decoration:line-through; }
 
-/* Step 3: charts only. */
 .result-charts { display:grid; gap:12px; }
 .result-chart { padding:12px 14px; border:1px solid var(--color-slate-200); border-radius:12px; background:#fff; }
 .result-chart h4 { display:flex; align-items:baseline; justify-content:space-between; margin:0 0 4px; font-size:14px; font-weight:700; }

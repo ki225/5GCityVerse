@@ -47,21 +47,17 @@ export function parseSystemState(value:unknown):SystemState {
     error:error?{code:error.code,scope:String(error.scope),retryable:error.retryable===true,at:Number(error.at)||0}:null}
 }
 
-/** Default step on first load. Keep manual navigation between decision cycles. */
-export function stepForState(state:ScenarioStateName|undefined,fallback=1):number {
-  if(!state||state==='NO_CITY'||state==='EDITING')return state?1:fallback
-  return state.startsWith('AI_')?3:2
-}
-
-/** Follow the first decision, preserving the step being inspected between cycles and after a stop. */
-export function stepAfterState(current:number,previous:ScenarioStateName|undefined,next:{state:ScenarioStateName;roundId:string|null}|undefined):number {
-  if(!next)return current
-  const mapped=stepForState(next.state)
-  if(!previous)return mapped
-  if(next.state==='OBSERVING'&&stepForState(previous)===3)return current
-  if(mapped===3&&previous==='OBSERVING'&&current!==2)return current
-  if(mapped===1&&stepForState(previous)!==1)return current
-  return mapped
+/** A decision within a cycle is not a final result. The server reopens editing after the loop. */
+export function unlockedStep(system:SystemState|null,connectionReady:boolean):number {
+  if(!system || system.scenario.state==='NO_CITY')return 1
+  const {scenario,ai,lock,error}=system
+  if(scenario.state==='EDITING'){
+    if(!scenario.roundId || scenario.roundSeq<1)return 1
+    if(!lock.held && !error && ['completed','measured','applied'].includes(ai.phase??''))return 4
+    return ai.phase || connectionReady ? 3 : 2
+  }
+  if(scenario.state.startsWith('AI_') || (scenario.state==='OBSERVING' && (ai.phase || connectionReady)))return 3
+  return 2
 }
 
 /**
