@@ -34,8 +34,7 @@ def classify(row):
     sent = row["sentMbps"]
     if sent < MIN_ACTIVE_MBPS:
         return NOT_CONGESTED
-    drops = row.get("drops") or 0
-    drop_pct = row.get("dropPct") or 0.0
+    drops, drop_pct = row.get("drops"), row.get("dropPct")
     saturation = sent / capacity
     delay = row.get("netemDelayMs")
     # A loss counted in a leaf is the leaf's own ceil or an HTB limit above it: a row that stands for one capacity of a
@@ -43,12 +42,14 @@ def classify(row):
     # nearly full; below it the bottleneck is another limit on the path.
     if row.get("dropSat") and saturation < row["dropSat"]:
         return NOT_CONGESTED
-    if drops >= DROP_MIN_PKTS and drop_pct >= DROP_PCT_CONGESTED and saturation >= SAT_LO:
-        return CONGESTED
     standing = row.get("minBacklogBytes10s")
     # Without the netem delay the backlog cannot be told from packets in flight: the queue rule is off.
     if (delay is not None and saturation >= SAT_HI and standing
             and excess_queue_ms(standing, sent, delay) >= QUEUE_MS_STANDING):
+        return CONGESTED
+    if drops is None or drop_pct is None:
+        return UNKNOWN
+    if drops >= DROP_MIN_PKTS and drop_pct >= DROP_PCT_CONGESTED and saturation >= SAT_LO:
         return CONGESTED
     # <= (the design's rule says <, but its case 7 is exactly 40/50 = 0.8 and expects not_congested)
     if (drop_pct < DROP_PCT_QUIET and saturation <= SAT_LO

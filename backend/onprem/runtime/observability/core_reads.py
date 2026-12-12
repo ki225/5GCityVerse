@@ -13,6 +13,7 @@ the model never writes PromQL.
 import asyncio
 import json
 import logging
+from math import isfinite
 import os
 import time
 
@@ -117,7 +118,8 @@ class PrometheusReads:
         body = response.json()
         if body.get("status") != "success":
             raise RuntimeError(body.get("error") or "Prometheus query failed")
-        return [(row["metric"], float(row["value"][1])) for row in body["data"]["result"]]
+        return [(row["metric"], value) for row in body["data"]["result"]
+                if isfinite(value := float(row["value"][1]))]
 
     async def session_usage(self, client):
         """{(supi, pduSessionId): dict(upfNode, offered*/delivered* Mbps, policedPercent, lastReportAgeSeconds)}."""
@@ -446,8 +448,8 @@ def _direction_row(series, rows, ages, subject_id, peers, delays):
                     netemDelayMs=None, ageS=None, windowS=RATE_WINDOW_SECONDS, classes=[], dropSat=drop_sat)
 
     def total(entries, name):
-        values = [row.get(name) for _, _, row in entries if row.get(name) is not None]
-        return sum(values) if values else None
+        values = [row.get(name) for _, _, row in entries]
+        return sum(values) if values and None not in values else None
     sent_mbps = total(sent, "sentMbps")
     sent_pkts = total(sent, "sentPkts")
     drops = total(below, "drops")
@@ -457,12 +459,12 @@ def _direction_row(series, rows, ages, subject_id, peers, delays):
                     if (role, r_id, interface, classid) in delays]
     seen = [ages.get((role, r_id, interface)) for _, r_id, _ in sent]   # a pod without an age (exporter gone) makes the row stale
     # sentPkts counts the packets the class sent, drops the ones lost below it: loss share of everything offered.
-    offered = (sent_pkts or 0) + (drops or 0)
+    offered = sent_pkts + drops if sent_pkts is not None and drops is not None else None
     out = dict(
         sentMbps=_round(sent_mbps, 3), rateMbps=_round(sent_mbps, 3), capacityMbps=capacity,
         utilization=_round(sent_mbps / capacity, 3) if capacity and sent_mbps is not None else None,
         drops=None if drops is None else round(drops), sentPkts=None if sent_pkts is None else round(sent_pkts),
-        dropPct=_round(100 * drops / offered, 3) if drops is not None and offered > 0 else 0.0,
+        dropPct=_round(100 * drops / offered, 3) if offered else None,
         backlogBytes=total(below, "backlogBytes"), backlogPkts=total(below, "backlogPkts"),
         minBacklogBytes10s=total(below, "minBacklogBytes10s"), overlimitsPerS=_round(total(below, "overlimitsPerS"), 3),
         netemDelayMs=max(delay_values) if delay_values else None,
