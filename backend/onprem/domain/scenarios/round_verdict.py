@@ -116,7 +116,8 @@ def is_stale(rows, newest):
 def window_samples(rows):
     """(rate rows, probe rows) of one demand's window; rows are the demand's samples, oldest first, non-empty."""
     last = rows[-1]
-    rate_rows = [r for r in rows[-WINDOW_SAMPLES:] if r.get("direction") in ("ul", "dl")]
+    rate_rows = [r for r in rows[-WINDOW_SAMPLES:] if r.get("direction") in ("ul", "dl")
+                 and (r.get("receiverInterval") or {}).get("bits_per_second") is not None]
     probe_rows = [r for r in rows if _probe_usable(r) and last["sampledAt"] - r["sampledAt"] <= PROBE_SECONDS][-WINDOW_SAMPLES:]
     return rate_rows, probe_rows
 
