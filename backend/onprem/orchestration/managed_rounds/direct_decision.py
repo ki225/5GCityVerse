@@ -214,6 +214,28 @@ def window_qos(rows, targets, newest):
     return dict(windowSamples=WINDOW_SAMPLES, stale=stale, metrics=[] if stale else window_metrics(rows, targets))
 
 
+async def recheck_reattach(context, compiled, bindings, demands, snapshot, targets, slots, chosen):
+    """Rebuild the move from current load, RTT evidence and cooldowns. Candidate IDs are local to each pool."""
+    rows = {r["demandId"]: r for r in snapshot["startupReceipt"]["demands"]}
+    if rows.keys() != demands.keys():
+        return "round demands changed during the decision"
+    for key, original in demands.items():
+        if original["ueId"] == chosen["ueId"] and any(
+                rows[key].get(k) != original.get(k) for k in ("ueId", "actualGnbId", "upfId", "pduSessionId", "trafficStarted")):
+            return "the UE path or active sessions changed during the decision"
+    fresh = {k: dict(d, **rows[k]) for k, d in demands.items()}
+    measured = await measured_links(context, compiled, bindings, fresh)
+    access = access_options(compiled, bindings, fresh, slots, measured)
+    verdict = verdict_view(round_verdict(snapshot, targets))
+    samples, newest = demand_samples(snapshot), observation_time(snapshot)
+    for key, d in fresh.items():
+        d.update(accessOptions=access.get(key), roundVerdict=verdict.get(key),
+                 windowQos=window_qos(samples.get(key, []), targets.get(key, []), newest))
+    pool, _ = build_candidates(fresh, ["reattach_ue"], snapshot.get("aiDecisions", []))
+    if not any(c["params"] == chosen["params"] and c.get("ueId") == chosen["ueId"] for c in pool):
+        return "the selected move is no longer eligible under current load, RTT or cooldown"
+
+
 def workload_view(cache):
     result = []
     for kind in ("Pod", "Deployment", "StatefulSet"):
@@ -761,6 +783,9 @@ class DirectDecisionRunner:
                                               app_site_limits(compiled),
                                               (compiled.get("bootstrap") or {}).get("centralSiteId"),
                                               **extra)
+                if not rejected and kind == "reattach_ue":
+                    rejected = await recheck_reattach(self.context, compiled, bindings, demands, at_dispatch, targets,
+                                                      registry.view() if registry is not None else {}, chosen)
                 if rejected:
                     LOG.warning("scenario_candidate_rejected round=%s candidate=%s %s", run, chosen["id"], rejected)
                     await event("completed", **dict(plan, choice=dict(kind="hold")), action="hold", outcome="hold",
