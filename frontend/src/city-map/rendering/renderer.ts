@@ -1,6 +1,7 @@
 import { accessRibbon } from './trafficRibbon'
 import { streets } from '../data/scenery'
 import { layoutCallouts, onInfraPixel, type Pin } from './calloutLayout'
+import type { LabelRect } from './labelAvoid'
 import { CityMap, CityObject } from '../domain/model'
 import { colors } from '../../theme/colors'
 import type { MapLayer, Point } from '../domain/model'
@@ -31,6 +32,8 @@ export class CityMapRenderer {
   private height = 1
   private illustration = new IsometricProjection()
   pins = new Map<string, Pin>()
+  labelObstacles: LabelRect[] = []
+  private draftPins: readonly Point[] = []
   private layoutKey = ''
   private reduced = matchMedia('(prefers-reduced-motion: reduce)')
   private zoom = 1
@@ -157,11 +160,18 @@ export class CityMapRenderer {
     const camera = this.projection
     const layoutKey = [sceneKey, camera.scale, camera.origin.x, camera.origin.y, this.showLabels].join(':')
     if (layoutKey !== this.layoutKey) {
-      const layout = layoutCallouts(this.map.objects, camera, this.ctx, this.width, this.height, this.showLabels)
+      const layout = layoutCallouts(this.map.objects, camera, this.ctx, this.width, this.height, this.showLabels, this.draftPins)
       this.pins = layout.pins
+      this.labelObstacles = layout.obstacles
       this.layoutKey = layoutKey
     }
     ctxScale(this.ctx, this.width, this.height, this.projection.scale, Math.min(width, height) / 8)
+    this.ctx.beginPath()
+    for (const {anchor, leader} of this.pins.values()) if (leader) {
+      this.ctx.moveTo(anchor.x, anchor.y)
+      this.ctx.lineTo(leader.x, leader.y)
+    }
+    this.ctx.stroke()
     if (this.selected?.space === 'city' && this.visibility[this.selected.layer]) this.drawSelection(this.selected)
     // UI annotations stay above all city geometry and use the actual camera,
     // avoiding depth occlusion and bitmap-scaled text while zooming.
@@ -273,6 +283,12 @@ export class CityMapRenderer {
 
   setLayerVisible(layer: MapLayer, visible: boolean) { this.visibility[layer] = visible; this.invalidate(); if (this.zoom > 1 || this.pan.x || this.pan.y) this.scheduleRefinement() }
   setLabelsVisible(visible: boolean) { this.showLabels = visible; this.invalidate() }
+  setDraftPins(points: readonly Point[]) {
+    if (points.length === this.draftPins.length && points.every((p,i) => p.x === this.draftPins[i].x && p.y === this.draftPins[i].y)) return
+    this.draftPins = points
+    this.layoutKey = ''
+    this.invalidate()
+  }
   setZoom(value: number) { this.zoom = Math.max(.3, Math.min(12, value)); this.invalidate(); this.scheduleRefinement() }
   zoomBy(factor: number) { this.setZoom(this.zoom * factor) }
   resetView() { this.zoom = 1; this.pan = { x: 0, y: 0 }; if (this.refineTimer) clearTimeout(this.refineTimer); this.refineTimer = null; this.refineRequested = false; this.invalidate() }

@@ -30,8 +30,10 @@ export function DemandMapLayer({renderer,state,model,rows,gnbs,showPaths,labels,
   onEdit:(id:string)=>void;onClose:()=>void
 }) {
   const {projection,canvas}=renderer
-  const camera=()=>[projection.scale,projection.origin.x,projection.origin.y,canvas.clientWidth,canvas.clientHeight].join('/')
-  useSyncExternalStore(fn=>renderer.subscribeFrame(fn),camera,camera)
+  const layout=()=>renderer.labelObstacles
+  const obstacles=useSyncExternalStore(fn=>renderer.subscribeFrame(fn),layout,layout)
+  useLayoutEffect(()=>renderer.setDraftPins(rows.flatMap(({position})=>position?[position]:[])),[renderer,rows])
+  useLayoutEffect(()=>()=>renderer.setDraftPins([]),[renderer])
   const card=usePresence(target)
   const frame=useRef<HTMLDivElement|null>(null)
   const [size,setSize]=useState({width:0,height:0})
@@ -58,12 +60,11 @@ export function DemandMapLayer({renderer,state,model,rows,gnbs,showPaths,labels,
   const catalog=state.catalog
   if(!catalog)return null
   // Draft-UE labels avoid the gNB/edge labels drawn on the canvas and each other; with no free spot a label is hidden (tooltip stays).
-  const obstacles=[...renderer.pins.values()].flatMap(pin=>[...(pin.label?[pin.label]:[]),...(pin.icon?[pin.icon]:[])])
   const pills=placePills(rows.flatMap(({row,position})=>{
     if(!position||!labels)return []
     const p=projection.project(position)
     return [{id:row.demandId,x:p.x,y:p.y,width:Math.min(160,row.ueId.length*7+16)}]
-  }),obstacles)
+  }),obstacles,width,height)
   return <div className="demand-map-layer">
     {showPaths && <svg className="demand-links" aria-label={terms.expected}>{rows.map(({row,position})=>{
       const draft=expectedGnb(catalog,gnbs,position,row.servingGnbId)

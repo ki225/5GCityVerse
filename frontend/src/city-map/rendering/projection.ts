@@ -13,11 +13,14 @@ export class IsometricProjection {
     return { x: (x + y) / 2, y: (y - x) / 2 }
   }
   fit(width: number, height: number, viewWidth: number, viewHeight: number, zoom: number, pan: Point, minX = 0, minY = 0) {
-    this.scale = Math.min((viewWidth - 64) / (width + height), (viewHeight - 96) / ((width + height) * 0.5)) * zoom
+    const shallow = viewWidth >= 640 && viewHeight <= 360
+    const narrow = viewWidth < 520
+    this.scale = Math.min((viewWidth - (narrow ? 16 : 64)) / (width + height),
+      (viewHeight - (shallow ? 20 : 96)) / ((width + height) * 0.5)) * zoom
     this.scale = Math.max(Number.EPSILON, this.scale)
     this.origin = {
       x: viewWidth * 0.5 - (width - height) * this.scale * 0.5 + pan.x - (minX-minY)*this.scale,
-      y: (viewHeight - (width + height) * 0.5 * this.scale) * 0.5 + pan.y + 10 - (minX+minY)*this.scale*.5,
+      y: (viewHeight - (width + height) * 0.5 * this.scale) * 0.5 + pan.y + (narrow || shallow ? 0 : 10) - (minX+minY)*this.scale*.5,
     }
   }
 }
