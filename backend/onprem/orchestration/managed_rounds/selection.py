@@ -121,7 +121,8 @@ def fast_path(assessment, by_id):
         return not assessment["misses"] and c["expected"].get("decisionsSinceDeploy") is not None
     if best["kind"] == "scale_nf":
         return bool(c["expected"].get("recovery"))
-    if best["kind"] != "update_qos" or c["params"].get("restrict"):
+    # Policing alone does not establish that the cell has room for a higher AMBR.
+    if best["kind"] != "update_qos" or not c["expected"].get("recovery"):
         return False
     return all(r["score"] <= 0 or by_id[r["candidateId"]]["ueId"] == c["ueId"] for r in assessment["ranking"])
 
