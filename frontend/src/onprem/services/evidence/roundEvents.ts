@@ -96,13 +96,14 @@ export function insufficientSamples(e: Pick<RoundEvent, 'params'>): Insufficient
   if (p.skipReason !== 'insufficient_samples') return null
   const raw = p.insufficientSamples
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
-  return Object.fromEntries(Object.entries(raw as Record<string, any>).filter(([, v]) => v && typeof v === 'object')
-    .map(([k, v]) => [k, { rate: Number(v.rate) || 0, probes: Number(v.probes) || 0 }]))
+  return Object.fromEntries(Object.entries(raw).filter(([, v]) =>
+    Number.isSafeInteger(v?.rate) && v.rate >= 0 && Number.isSafeInteger(v?.probes) && v.probes >= 0)
+    .map(([k, v]) => [k, { rate: v.rate, probes: v.probes }]))
 }
 export function eventTag(e: Pick<RoundEvent, 'kind' | 'params'>): EventTag | null {
   if (e.kind === 'scenario.cleanup_retrying') return 'cleanup_retry'
   if (e.kind === 'scenario.cleanup_retry_succeeded') return 'cleanup_retry_ok'
-  return insufficientSamples(e) ? 'insufficient' : null
+  return e.params?.skipReason === 'insufficient_samples' ? 'insufficient' : null
 }
 export const EVENT_TAG_NAMES: Record<EventTag, string> = { cleanup_retry: '清理重試中', cleanup_retry_ok: '清理重試成功', insufficient: '資料不足' }
 /** Whether the backend is retrying a blocked cleanup right now: the latest retry event decides, a later release or success ends it. */
