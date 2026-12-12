@@ -66,6 +66,7 @@ const workspaceMessages:Record<string,string>={
   'draft.position_invalid':'需求位置無效',
   'draft.position_out_of_bounds':'位置超出城市範圍',
   'draft.position_conflict':'同一 UE 的位置不一致',
+  'draft.version_conflict':'草稿版本已變更，請重新整理並確認需求。',
   city_definition_changed:'城市配置已變更；保留需求，但不能以舊版本送出。',
   scenario_demands_not_editable:'請重新整理，或建立下一個情境。',
   save_demands_before_freeze:'請先保存全部變更，再鎖定需求。',

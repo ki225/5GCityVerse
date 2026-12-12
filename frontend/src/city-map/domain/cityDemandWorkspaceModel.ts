@@ -235,6 +235,7 @@ export class CityDemandWorkspaceModel {
     if(!catalog||!this.editable()){this.publish({error:'scenario_demands_not_editable'});return}
     if(this.overDemandLimit()){this.publish({error:'service_demands_over_limit'});return}
     try{validateServiceDemands(demands,catalog)}catch(error){this.publish({error:error instanceof Error?error.message:'invalid_service_demands'});return}
+    if(this.value.launchStage)this.publish({launchStage:undefined})
     const frozen=structuredClone(demands),requestId=crypto.randomUUID()
     const payload=requestDemands(frozen,catalog)
     const commit=async()=>this.action(async signal=>{
@@ -250,15 +251,16 @@ export class CityDemandWorkspaceModel {
       this.publish({error:'save_demands_before_freeze'});return
     }
     if(this.overDemandLimit()){this.publish({error:'service_demands_over_limit'});return}
+    // Never continue a launch with a revision another editor saved during reconciliation.
+    const observed=(result:DemandDraft):Partial<WorkspaceState>=>result.revision===draft.revision
+      ? {draft:result,demands:this.localDemands(result,catalog,demands)}
+      : {catalog:null,error:'draft.version_conflict',launchStage:undefined}
     // A navigation can interrupt the response after the server has frozen this draft; the backend still names it.
-    const reconcile=async()=>this.action(async signal=>{
-      const result=await this.port.read(catalog,draft.scenarioRunId,signal)
-      return {draft:result,demands:this.localDemands(result,catalog,demands)}
-    })
+    const reconcile=async()=>this.action(async signal=>observed(await this.port.read(catalog,draft.scenarioRunId,signal)))
     await this.action(async signal=>{
       const result=await this.port.freeze(catalog,draft,signal)
       if(result.status!=='frozen'||result.editable)throw Error('freeze_not_confirmed')
-      return {draft:result,demands:this.localDemands(result,catalog,demands)}
+      return observed(result)
     },{mutation:true,retry:reconcile})
   }
   submit=async()=>{
