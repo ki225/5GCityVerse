@@ -3,7 +3,7 @@ from math import ceil, isfinite
 
 from backend.onprem.domain.intents.quality_targets import is_rate_target
 from backend.onprem.orchestration.managed_rounds.action_candidates import (
-    MIN_RESTRICT_KBPS, OVERLOAD, QOS_RESTRICT_COOLDOWN, RESTRICT_FRACTIONS, gnb_of, may_have_run, restrict_verdict,
+    MIN_RESTRICT_KBPS, MIN_SLOT_DECISIONS, OVERLOAD, QOS_RESTRICT_COOLDOWN, RESTRICT_FRACTIONS, gnb_of, may_have_run, restrict_verdict,
     running, session_of, unmet,
 )
 from backend.onprem.runtime.observability.link_verdict import NOT_CONGESTED
@@ -127,6 +127,36 @@ def _met(d):
             and not (d.get("windowQos") or {}).get("stale"))
 
 
+def _reversal(candidate, demands, history):
+    """Suppress a return to a recently vacated location without evidence of a new problem."""
+    kind, params = candidate["kind"], candidate["params"]
+    if kind == "drain_upf":
+        age = candidate["expected"].get("decisionsSinceDeploy")
+        return age is not None and age < MIN_SLOT_DECISIONS
+    if kind not in ("reattach_ue", "steer_session", "place_application"):
+        return False
+    facts = candidate["expected"]
+    if facts.get("leavesDrainingSlot") or facts.get("purpose") == "relief":
+        return False
+    ue = candidate.get("ueId")
+    if any(d.get("ueId") == ue and unmet(d) for d in demands.values()):
+        return False
+    for decision in reversed(history[-MIN_SLOT_DECISIONS:]):
+        if not decision.get("applied"):
+            continue
+        receipt = decision.get("readback") or {}
+        if not ue or receipt.get("ueId") != ue:
+            continue
+        before = receipt.get("before") or {}
+        if kind == "reattach_ue" and before.get("actualGnbId") == params["gnb"]:
+            return True
+        if kind == "steer_session" and (receipt.get("upf") or {}).get("before") == params["upf"]:
+            return True
+        if kind == "place_application" and before.get("applicationSite") == params["site"]:
+            return True
+    return False
+
+
 def constrain(demands, gnb_load, history, pool):
     """Keep candidate IDs and executable parameters intact, including H and the existing catalog gates."""
     if history and history[-1].get("phase") == "deciding":
@@ -136,6 +166,10 @@ def constrain(demands, gnb_load, history, pool):
     active = _restrictions(demands, gnb_load, history, hotspots)
     kept, excluded = [], []
     for candidate in pool:
+        if _reversal(candidate, demands, history):
+            excluded.append(dict(kind=candidate["kind"], scope=candidate.get("ueId") or candidate["params"].get("slot"),
+                                 reason="recently changed resource, no confirmed need to reverse it"))
+            continue
         if candidate["kind"] != "update_qos":
             kept.append(candidate)
             continue

@@ -1,6 +1,7 @@
 """Shared, deterministic comparison of admissible changes. Scores are proxies, never measured gains."""
+from backend.onprem.agents.roles import DOMAIN_OF, PROPOSERS
 from backend.onprem.domain.city.priority import rank
-from .action_candidates import HOLD_ID, MIN_SLOT_DECISIONS
+from .action_candidates import HOLD_ID, MIN_SLOT_DECISIONS, current_ambr_kbps, session_of
 from .negotiation import disruption
 from .rule_decision import shortfall
 
@@ -43,7 +44,8 @@ def assess(demands, candidates, history, feasibility, *, proactive=False):
                 harm = weights.get(key, 0) * _reduction(facts.get("offeredFloorKbps"), params["downlinkKbps"])
             elif facts.get("recovery"):
                 gain = 1.
-            elif (facts.get("policedPercentNow") or 0) > 0:
+            elif ((facts.get("policedPercentNow") or 0) > 0 and key in demands
+                  and params["downlinkKbps"] > current_ambr_kbps(history, demands, session_of(demands[key]))):
                 gain = need(key, "rate", "loss")
         elif kind in ("reattach_ue", "steer_session", "place_application"):
             gain = latency(key, facts)
@@ -91,7 +93,11 @@ def assess(demands, candidates, history, feasibility, *, proactive=False):
                     cost=round(cost, 5), score=round(gain - harm - cost, 5), forecast=round(forecast, 5))
 
     ranking = sorted(map(evaluate, candidates), key=lambda r: (-r["score"], r["candidateId"] != HOLD_ID, r["cost"]))
-    return dict(feasibility=feasibility, misses=misses, ranking=ranking)
+    # Shadow choices only. Never dispatch an ablation or attach observed QoS to an untried option.
+    domain_only = {agent: next(r["candidateId"] for r in ranking
+                               if r["candidateId"] == HOLD_ID or DOMAIN_OF.get(r["kind"]) == agent)
+                   for agent in PROPOSERS}
+    return dict(feasibility=feasibility, misses=misses, ranking=ranking, domainOnly=domain_only)
 
 
 def greedy(assessment):

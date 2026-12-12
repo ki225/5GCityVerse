@@ -484,10 +484,15 @@ class DirectDecisionRunner:
                                                          HOST_PRESSURE_LIMIT, history)
                 pool, excluded = build_candidates(demands, catalog_kinds, history, data["gnbLoad"], deployable,
                                                   AMBR_CEILING_KBPS, upf_facts)
+                original_pool = pool
                 pool, blocked, feasibility = constrain(demands, data["gnbLoad"], history, pool)
                 excluded.extend(blocked)
                 by_id = {c["id"]: c for c in pool}
                 assessment = assess(demands, pool, history, feasibility, proactive=policy == "proactive")
+                assessment["filteredCount"] = len(blocked)
+                if blocked:
+                    shadow = assess(demands, original_pool, history, feasibility, proactive=policy == "proactive")
+                    assessment["beforeConstraints"] = shadow["ranking"][0]["candidateId"]
                 route = policy
                 if policy == "hybrid":
                     route = "fast" if fast_path(assessment, by_id) else "negotiate"
