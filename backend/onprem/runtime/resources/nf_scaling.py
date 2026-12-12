@@ -13,10 +13,12 @@ def owns_replica(history, component, name, obj):
     count = (obj.get("spec") or {}).get("replicas")
     status = obj.get("status") or {}
     if (not uid or not generation or status.get("observedGeneration") != generation or not count
+            or meta.get("deletionTimestamp") or status.get("availableReplicas", count) != count
+            or status.get("unavailableReplicas")
             or any(status.get(k) != count for k in ("replicas", "readyReplicas", "updatedReplicas"))):
         return False
     expected = count
-    for d in reversed(history):
+    for d in reversed(history or ()):
         choice = d.get("choice") or {}
         if choice.get("kind") != "scale_nf" or choice.get("deployment") != component or d.get("applied") is False:
             continue
@@ -40,12 +42,14 @@ def _healthy(core, nf, count, pressure_limit):
     pressure = (core.get("host") or {}).get("cpuPressurePercent")
     cpu, throttle = row.get("cpuUtil"), row.get("throttleRatio")
     requests, errors, slow = row.get("sbiRequests"), row.get("sbiErrorRatio"), row.get("sbiSlowRatio")
+    # sbiRequests rounds to zero at low traffic even when the raw rate yielded an error ratio.
+    idle = requests == 0 and errors is None and slow is None
     return (plane.get("available") and not plane.get("partialErrors") and row.get("verdict") == "ok"
             and pressure is not None and 0 <= pressure < pressure_limit and row.get("pods") == count
             and cpu is not None and 0 <= cpu * count / (count - 1) < UTIL_BUSY
             and (row.get("cfsPeriods") or 0) >= MIN_PERIODS and throttle is not None and 0 <= throttle < THROTTLE_BUSY
-            and (requests == 0 or (requests and requests > 0 and errors is not None and 0 <= errors < ERROR_WARN
-                                   and slow is not None and 0 <= slow < SLOW_BUSY)))
+            and (idle or (requests is not None and requests >= 0 and errors is not None and 0 <= errors < ERROR_WARN
+                          and slow is not None and 0 <= slow < SLOW_BUSY)))
 
 
 def scale_options(cache, spec, compiled, core, budget, pressure_limit, history=()):
@@ -54,6 +58,7 @@ def scale_options(cache, spec, compiled, core, budget, pressure_limit, history=(
     if not plane.get("available") or pressure is None or not 0 <= pressure < pressure_limit:
         return {}
     readings = {r["nf"]: r for r in plane.get("nfs") or []}
+    history = history or ()
     if history and history[-1].get("phase") == "deciding":
         history = history[:-1]
     options = {}

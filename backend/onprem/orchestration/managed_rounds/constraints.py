@@ -24,11 +24,11 @@ def _rates(demands, loads):
                       if is_rate_target(t) and t["direction"] == direction and _number(t.get("threshold"))), default=None)
         gnb, offered = gnb_of(d), d.get("offeredBps")
         capacity = (loads.get(gnb) or {}).get("capacityMbps")
-        if target is None or not _number(offered):
+        if target is None:
             unknown.append(key)
             continue
         targets[key] = direction, target
-        if target > offered:
+        if _number(offered) and target > offered:
             impossible.append(key)
         if not gnb or not _number(capacity) or not capacity:
             unknown.append(key)
@@ -38,7 +38,12 @@ def _rates(demands, loads):
                                               sourceGapBps=0, demandIds=[]))
         row["demandIds"].append(key)
         row["requiredBps"] += target
-        row["sourceGapBps"] += max(0, target - offered)
+        # Missing sender data cannot erase a target from the shared cell or session floor.
+        if not _number(offered):
+            unknown.append(key)
+            row["sourceGapBps"] = None
+        elif row["sourceGapBps"] is not None:
+            row["sourceGapBps"] += max(0, target - offered)
     crowded, gap = [], 0
     for cell in cells.values():
         for row in cell.values():
@@ -46,7 +51,8 @@ def _rates(demands, loads):
             if row["capacityGapBps"]:
                 crowded.extend(row["demandIds"])
             # The same missing bit can be limited by both the sender and the cell.
-            gap += max(row["sourceGapBps"], row["capacityGapBps"])
+            if row["sourceGapBps"] is not None:
+                gap += max(row["sourceGapBps"], row["capacityGapBps"])
     status = ("INFEASIBLE" if impossible else "RECONFIGURATION_REQUIRED" if crowded else
               "UNKNOWN" if unknown or not cells else "FEASIBLE")
     return dict(status=status, cells=cells, affectedDemandIds=sorted(set(crowded + impossible + unknown)),
@@ -63,9 +69,13 @@ def _hotspots(loads, history):
         if (len(rows) < 3 or not _number(capacity) or not capacity or load.get("overCapacity")
                 or any(r.get("capacityMbps") != capacity for r in rows)):
             continue
-        for field in ("utilization", "measuredUtilization"):
+        for field, prefix in (("utilization", "offered"), ("measuredUtilization", "measured")):
             a, b, c = (r.get(field) for r in rows)
             if all(map(_number, (a, b, c))) and a < b < c <= OVERLOAD:
+                # gnb_loads reports max(UL, DL). A switch of the dominant direction breaks that trend.
+                rates = ((r.get(prefix + "UplinkBps") or 0, r.get(prefix + "DownlinkBps") or 0) for r in rows)
+                if len({ul > dl for ul, dl in rates if ul != dl}) > 1:
+                    continue
                 predicted = round(c + min(b - a, c - b), 3)
                 if predicted > OVERLOAD:
                     result[gnb] = dict(source=field, utilization=c, predictedUtilization=predicted)
@@ -111,6 +121,11 @@ def _restrictions(demands, loads, history, hotspots):
             reason = "no confirmed restriction readback for this session"
         elif not protected or not all(_met(demands.get(k) or {}) for k in protected):
             reason = "protected demands have not confirmed recovery"
+        elif previous.get("capacityMbps") != load.get("capacityMbps") or (
+                "demandIds" in previous and choice["demandId"] not in (previous["demandIds"] or [])):
+            reason = "cell capacity or serving cell changed since the previous observation"
+        elif any(not _number(m.get("offeredBps")) for m in demands.values() if running(m) and gnb_of(m) == gnb):
+            reason = "uncapped cell load is unknown"
         elif not age or not gnb or gnb in hotspots or not recovery_clear(previous) or not recovery_clear(load):
             reason = "need two clear downlink observations and room for the uncapped load"
         result[session] = dict(ueId=session[0], pduSessionId=session[1], demandId=choice["demandId"], gnbId=gnb,
@@ -152,13 +167,20 @@ def _reversal(candidate, demands, history):
             return True
         if kind == "steer_session" and (receipt.get("upf") or {}).get("before") == params["upf"]:
             return True
-        if kind == "place_application" and before.get("applicationSite") == params["site"]:
-            return True
+        if kind == "place_application":
+            key = params.get("demandId")
+            app = (receipt.get("applications") or {}).get(key)
+            if app is not None:
+                if app.get("before") == params["site"] and app.get("after") != params["site"]:
+                    return True
+            elif receipt.get("demandId") == key and before.get("applicationSite") == params["site"]:
+                return True
     return False
 
 
 def constrain(demands, gnb_load, history, pool):
     """Keep candidate IDs and executable parameters intact, including H and the existing catalog gates."""
+    history = history or ()
     if history and history[-1].get("phase") == "deciding":
         history = history[:-1]
     report, targets = _rates(demands, gnb_load)
