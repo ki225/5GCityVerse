@@ -225,6 +225,8 @@ def reversals(applied):
             before, after = kind == "drain_upf", kind == "deploy_upf"
             kind = "upf_slot"
         elif kind in ("reattach_ue", "place_application"):
+            if kind == "place_application":
+                subject = r.get("demandId") or choice.get("demandId")
             key = "actualGnbId" if kind == "reattach_ue" else "applicationSite"
             before, after = ((r.get(side) or {}).get(key) for side in ("before", "after"))
         else:
@@ -249,7 +251,15 @@ def observed_run(data):
     reversed_count, receipts = reversals(applied)
     evidence = [d.get("evidence") or {} for d in decisions]
     totals = [e["negotiation"]["totals"] for e in evidence if (e.get("negotiation") or {}).get("totals")]
-    single = [d["assessment"]["modelUsage"] for d in decisions if (d.get("assessment") or {}).get("modelUsage")]
+    # A recorded deterministic route used no model. Missing telemetry for an AI route is still unknown.
+    usage = []
+    for d, e in zip(decisions, evidence):
+        assessment = d.get("assessment") or {}
+        measured_usage = (e.get("negotiation") or {}).get("totals") or assessment.get("modelUsage")
+        if measured_usage:
+            usage.append(measured_usage)
+        elif assessment.get("route") in ("fast", "greedy", "proactive", "rule", "hold"):
+            usage.append(dict(modelCalls=0, toolCalls=0, inputTokens=0, outputTokens=0, attemptsWithoutUsage=0, seconds=0))
     steps = [s for d in decisions for s in (d.get("trace") or {}).get("steps", []) if not s.get("running")]
     routes = Counter((d.get("assessment") or {}).get("route") for d in decisions if (d.get("assessment") or {}).get("route"))
     assessments = [d["assessment"] for d in decisions if (d.get("assessment") or {}).get("ranking")]
@@ -270,7 +280,6 @@ def observed_run(data):
     complete = n and not counts["undecided"] and (not votes or votes == Counter(counts))
     impacts = [d["impact"] for d in applied if (d.get("impact") or {}).get("status") == "complete"]
     effects = [{k: a.get(k) for k in ("utilityDelta", "violationUeSeconds", "collateralUes", "newViolations")} for a in impacts]
-    usage = totals + single
     measured = [a["utilityDelta"] for a in impacts if a.get("utilityDelta") is not None]
     gains = sum(v > 0 for v in measured)
     # Cost per gain needs the entire run, including failed attempts, holds and missing telemetry.
