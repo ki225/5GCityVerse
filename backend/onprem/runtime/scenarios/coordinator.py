@@ -206,8 +206,8 @@ class RoundCoordinator:
         state endpoint must keep answering.
         """
         current = await asyncio.to_thread(self.direct.store.current, run)
-        if not current or current['stage'] != 'running' or self.ai_alive(run):
-            return
+        if not current or current['stage'] != 'running' or self.ai_alive(run) or run in self.direct.stopping:
+            return False
         for d in current.get('aiDecisions', []):
             if d['phase'] in ('deciding', 'discussed', 'applying'):
                 event = ('cancelled', dict(errorCode='ai_lock_orphaned', outcome='interrupted'))
@@ -216,7 +216,10 @@ class RoundCoordinator:
             else:
                 continue
             await self.direct.save(run, decisionEvent=(d['id'], *event))
+            if self.ai_alive(run) or run in self.direct.stopping:
+                return False
         await self.direct.save(run, editWindow='open')
+        return True
 
     async def _manual_decision(self, run, runner):
         await self.close_edit_window(run)

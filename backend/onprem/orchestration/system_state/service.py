@@ -75,18 +75,22 @@ class SystemState:
         coordinator = self.coordinator
         run = (snapshot or {}).get('roundId')
         runner = self._runner()
-        value = derive(city, snapshot, entries, ai_alive=bool(coordinator and run and coordinator.ai_alive(run)),
-                       max_cycles=getattr(runner, 'max_rounds', None), orphan_after=self._timeouts() * 1.5,
-                       editable_draft=draft)
+
+        def current_state(snapshot, entries, *, check_orphan=True):
+            active_run = (snapshot or {}).get('roundId')
+            alive = bool(coordinator and active_run and coordinator.ai_alive(active_run))
+            return derive(city, snapshot, entries, ai_alive=alive, max_cycles=getattr(runner, 'max_rounds', None),
+                          orphan_after=self._timeouts() * 1.5 if check_orphan else float('inf'), editable_draft=draft)
+
+        value = current_state(snapshot, entries)
         if value.pop('orphaned') and coordinator is not None:
-            # The AI task is gone but the decision still says it is working: record it as cancelled, then re-derive.
-            await coordinator.release_orphaned_lock(run)
+            # A retry can start while the watchdog reads or updates the old decision.
+            released = await coordinator.release_orphaned_lock(run)
             snapshot, entries = await asyncio.to_thread(self._collect)
-            value = derive(city, snapshot, entries, ai_alive=False,
-                           max_cycles=getattr(runner, 'max_rounds', None), orphan_after=self._timeouts() * 1.5,
-                           editable_draft=draft)
+            value = current_state(snapshot, entries, check_orphan=False)
             value.pop('orphaned')
-            value['error'] = dict(code='ai_lock_orphaned', scope='ai', retryable=True, at=time.time())
+            if released and (snapshot or {}).get('roundId') == run and not value['error']:
+                value['error'] = dict(code='ai_lock_orphaned', scope='ai', retryable=True, at=time.time())
         key = fingerprint(city, value)
         if key != self._fingerprint:
             self._fingerprint = key
