@@ -11,6 +11,7 @@ import { CityObject, NetworkLink, Gnb, DataCenter } from './domain/model'
 import { useCityDemand } from './context/CityDemandContext'
 import { useCityMonitor } from './context/CityMonitorContext'
 import type { CityMapRenderer } from './rendering/renderer'
+import { nearSpots } from './rendering/labelAvoid'
 import { pointWithinBounds } from '../onprem/services/city/cityCatalog'
 import type { ConnectionProgress } from '../onprem/services/progress/ueConnectionProgress'
 import { terms } from '../i18n/terms'
@@ -164,12 +165,18 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
       const {canvas,projection}=renderer
       const p=preview?projection.project(preview):{x:canvas.clientWidth/2,y:canvas.clientHeight/2}
       const step=e.shiftKey?1:12
-      // Start at the viewport centre and skip occupied points along the chosen direction.
-      for(let x=p.x+step*dx,y=p.y+step*dy;x>=0&&x<=canvas.clientWidth&&y>=0&&y<=canvas.clientHeight;x+=step*dx,y+=step*dy){
-        const point=projection.unproject({x,y})
-        if(pointWithinBounds(point,catalog.coordinates.bounds)&&!renderer.onInfra(point)&&!renderer.pick({x,y})){
-          setPreview(point)
-          break
+      // Snap the first position to nearby free space. Subsequent moves follow the arrow.
+      const reach=Math.max(canvas.clientWidth,canvas.clientHeight)
+      for(let gap=0;gap<=reach;gap+=12){
+        const options=preview||!gap?[{dx:gap*dx,dy:gap*dy}]:nearSpots(0,0,gap,gap)
+        for(const offset of options){
+          const x=p.x+step*dx+offset.dx,y=p.y+step*dy+offset.dy
+          if(x<0||x>canvas.clientWidth||y<0||y>canvas.clientHeight)continue
+          const point=projection.unproject({x,y})
+          if(pointWithinBounds(point,catalog.coordinates.bounds)&&!renderer.onInfra(point)&&!renderer.pick({x,y})){
+            setPreview(point)
+            return
+          }
         }
       }
     }}>

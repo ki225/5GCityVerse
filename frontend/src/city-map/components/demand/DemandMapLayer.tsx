@@ -50,10 +50,10 @@ export function DemandMapLayer({renderer,state,model,rows,gnbs,showPaths,labels,
   const screen=(p:Point)=>{const {x,y}=projection.project(p);return {left:x,top:y}}
   const width=canvas.clientWidth,height=canvas.clientHeight
   const anchor=card.content?.position ? projection.project(card.content.position) : {x:width/2,y:height/2}
-  // Leave room for the pin label on its right as well as for the dot.
+  // Prefer the side with room for the pin, but keep the form usable on narrow maps.
   const spaceLeft=anchor.x-24, spaceRight=width-anchor.x-72
   const placeLeft=spaceLeft>=320 || spaceLeft>=spaceRight
-  const cardWidth=Math.max(0,Math.min(320,placeLeft?spaceLeft:spaceRight,width-16))
+  const cardWidth=Math.max(0,Math.min(320,Math.max(280,spaceLeft,spaceRight),width-16))
   const left=placeLeft ? anchor.x-16-cardWidth : anchor.x+64
   const cardStyle={width:cardWidth,left:Math.max(8,Math.min(left,width-cardWidth-8)),top:Math.max(8,Math.min(anchor.y-size.height/2,height-size.height-8))}
   const ghost=target && !target.editing ? target.position : preview
