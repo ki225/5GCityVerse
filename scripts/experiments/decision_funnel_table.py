@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Decision funnel table of one or more decisions.json files (written by run_matrix.py or exported from a round), grouped by
-decisionPolicy (hold / rule / ai / negotiate).
+decisionPolicy, in the same order as run_matrix.py.
 
 Run it with the backend's Python (it reuses the funnel of the API, domain/scenarios/decision_funnel.py):
 
@@ -24,7 +24,7 @@ sys.path.insert(0, str(REPO))
 
 from backend.onprem.domain.scenarios.decision_funnel import decision_funnel  # noqa: E402
 
-POLICY_ORDER = ("hold", "rule", "ai", "negotiate")
+from scripts.experiments.run_matrix import POLICIES as POLICY_ORDER
 
 
 def flatten(decision):

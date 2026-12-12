@@ -9,6 +9,10 @@ observe a final window, end the round exactly once, wait for the cleanup, idle. 
     python3 scripts/experiments/run_matrix.py --config scripts/experiments/matrix.example.json
     python3 scripts/experiments/run_matrix.py --config ... --out docs/experiments/20261205-2100   # resume
     python3 scripts/experiments/run_matrix.py --config ... --only L3-rule-r1 --dry-run              # print the plan
+    python3 scripts/experiments/run_matrix.py --config scripts/experiments/matrix.example.json --dry-run \
+        --stages L1 L2 L1 --ue-counts 2 3 --repeats 5 --policies hold rule greedy proactive ai negotiate hybrid
+
+Stages use independent rounds (including cleanup). A block repeats the same ordered loads for one policy and UE count.
 """
 import argparse
 import json
@@ -25,6 +29,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 SCHEMA = "cityverse.scenario-demands/v1"
+POLICIES = ("hold", "rule", "greedy", "proactive", "ai", "negotiate", "hybrid")
 
 
 def log(*parts):
@@ -89,7 +94,8 @@ def build_demands(load):
     for index, ue in enumerate(load["ues"], start=1):
         x, y = ue["x"], ue["y"]
         demands.append({"demandId": f"demand-{index}", "ueId": ue["ueId"], "serviceId": "embb", "qualityLevel": ue["quality"],
-                        "continuityRequirement": "僅觀測連線狀態",
+                        "continuityRequirement": ue.get("continuityRequirement", "僅觀測連線狀態"),
+                        **{k: ue[k] for k in ("priority", "useCase", "servingGnbId") if k in ue},
                         "traffic": {"profileId": "ue-udp-ul-1200k-5s-v1", "loadParameters": {"targetSendRateBps": ue["rateBps"]}},
                         "position": {"x": x, "y": y}})
     return demands
@@ -146,7 +152,8 @@ def create_and_submit(api, config, load, policy, meta):
                        timeout=300)
     if started.get("_http"):
         raise RuntimeError(f"submit failed: {started}")
-    meta.update(roundId=run, submittedAt=submitted_at, submitResponseS=round(time.time() - submitted_at, 1), demands=demands)
+    meta.update(roundId=run, submittedAt=submitted_at, submitResponseS=round(time.time() - submitted_at, 1), demands=demands,
+                cityDefinitionRef=frozen["cityDefinitionRef"], finalWindowS=config["finalWindowS"])
     return run
 
 
@@ -197,26 +204,48 @@ def save_round_data(api, collector, run, run_dir):
     collector.poll()
     (run_dir / "samples.jsonl").write_text("".join(json.dumps(row) + "\n" for _, row in sorted(collector.samples.items())))
     events = api.call(f"/api/scenarios/round-events?roundId={run}&afterSeq=0&limit=5000")
-    (run_dir / "round_events.json").write_text(json.dumps(events, ensure_ascii=False))
+    (run_dir / "round_events.json").write_text(json.dumps(events, ensure_ascii=False), encoding="utf8")
     ai_events = paged(api, f"/api/scenarios/events?roundId={run}", "events", "after", "nextCursor", 100)
-    (run_dir / "ai_events.json").write_text(json.dumps(ai_events, ensure_ascii=False))
+    (run_dir / "ai_events.json").write_text(json.dumps(ai_events, ensure_ascii=False), encoding="utf8")
     view = api.call(f"/api/scenarios/observation-view?roundId={run}&after=0&limit=1&view=current")
-    (run_dir / "decisions.json").write_text(json.dumps({"decisions": (view.get("observability") or {}).get("decisions"),
-                                                        "changes": (view.get("observability") or {}).get("changes"),
-                                                        "verdict": (view.get("observability") or {}).get("verdict")}, ensure_ascii=False))
+    observation = view.get("observability") or {}
+    decisions = observation.get("decisions") or []
+    choices = {e["actionId"]: e["inputSummary"] for e in ai_events if e.get("actionId") and e.get("inputSummary")}
+    for decision in decisions:
+        decision["choice"] = choices.get(decision["id"])
+        if decision.get("applied") is not True and decision.get("evidence") is not None:
+            continue
+        try:
+            detail = api.call(f"/api/scenarios/action-evidence?roundId={run}&actionId={decision['id']}")
+            row = next((row for row in detail.get("toolEvidence", []) if row.get("id") == decision["id"]), {})
+            if not decision.get("evidence") and row.get("evidence"):
+                e = row["evidence"]
+                decision["evidence"] = dict(negotiationOutcome=e.get("negotiationOutcome"), validationError=e.get("validationError"),
+                                            negotiation={"totals": (e.get("negotiation") or {}).get("totals")})
+            receipt = row.get("readback")
+            if receipt:
+                decision["readback"] = {k: receipt[k] for k in ("ueId", "demandId", "upf", "beforeAmbrKbps", "afterAmbrKbps") if k in receipt}
+                for side in ("before", "after"):
+                    if isinstance(receipt.get(side), dict):
+                        decision["readback"][side] = {k: receipt[side].get(k) for k in ("actualGnbId", "applicationSite")}
+        except Exception as error:
+            log("missing readback", decision["id"], type(error).__name__)
+    saved = {k: observation.get(k) for k in ("roundId", "decisions", "changes", "verdict")}
+    saved["city"] = {"policy": (observation.get("city") or {}).get("policy")}
+    (run_dir / "decisions.json").write_text(json.dumps(saved, ensure_ascii=False), encoding="utf8")
     # The funnel the API computes from the whole aiDecisions (decisions.json above keeps only the newest decisions' evidence).
     try:
         current = api.call("/api/scenarios/current", timeout=60)
         funnel = current.get("decisionFunnel") if current.get("roundId") == run else None
         funnel = funnel or (collector.last or {}).get("decisionFunnel")
         if funnel:
-            (run_dir / "decision_funnel.json").write_text(json.dumps(funnel, ensure_ascii=False))
+            (run_dir / "decision_funnel.json").write_text(json.dumps(funnel, ensure_ascii=False), encoding="utf8")
     except Exception as error:  # the funnel is an extra: a failure here must not stop the run
         print(f"warning: decision_funnel.json not saved: {error}", file=sys.stderr)
     if collector.last:
         snapshot = {k: v for k, v in collector.last.items() if k not in ("recentIntervals", "perUe", "progressEvents")}
-        (run_dir / "snapshot.json").write_text(json.dumps(snapshot, ensure_ascii=False))
-        (run_dir / "progress_events.json").write_text(json.dumps(collector.last.get("progressEvents") or [], ensure_ascii=False))
+        (run_dir / "snapshot.json").write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf8")
+        (run_dir / "progress_events.json").write_text(json.dumps(collector.last.get("progressEvents") or [], ensure_ascii=False), encoding="utf8")
 
 
 def end_once(api, run, config):
@@ -272,7 +301,7 @@ def execute_run(api, config, key, load_name, policy, rep, out):
     time.sleep(config["wait"]["idleS"])
     meta["finishedAt"] = time.time()
     meta["durationS"] = round(meta["finishedAt"] - meta["startedAt"], 1)
-    (run_dir / "done.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1))
+    (run_dir / "done.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf8")
     return meta
 
 
@@ -281,7 +310,18 @@ def plan(config):
     runs = [(f"{load}-{policy}-r{rep}", load, policy, rep)
             for cell in config["cells"] for load in [cell["load"]] for policy in cell["policies"]
             for rep in range(1, cell.get("repeats", config["repeats"]) + 1)]
-    random.Random(config["seed"]).shuffle(runs)
+    if len({r[0] for r in runs}) != len(runs):
+        raise ValueError("duplicate run key in matrix")
+    rng = random.Random(config["seed"])
+    if config.get("stages"):
+        blocks = {}
+        for row in runs:
+            _, load, policy, rep = row
+            blocks.setdefault((config["loads"][load].get("ueCount"), policy, rep), []).append(row)
+        order = list(blocks.values())
+        rng.shuffle(order)
+        return [r for block in order for r in block]
+    rng.shuffle(runs)
     return runs
 
 
@@ -291,8 +331,37 @@ def main():
     parser.add_argument("--out", help="output directory (default docs/experiments/<date-time>); an existing one is resumed")
     parser.add_argument("--only", nargs="*", help="run only these keys, e.g. L3-rule-r1 (the order of the plan is kept)")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--policies", nargs="+", choices=POLICIES)
+    parser.add_argument("--repeats", type=int)
+    parser.add_argument("--stages", nargs="+", help="ordered load names, each in a fresh round")
+    parser.add_argument("--ue-counts", nargs="+", type=int, help="use the first N configured UEs of each stage")
     args = parser.parse_args()
-    config = json.loads(Path(args.config).read_text())
+    config = json.loads(Path(args.config).read_text(encoding="utf-8-sig"))
+    if args.repeats is not None and args.repeats < 1:
+        parser.error("--repeats must be positive")
+    if args.stages or args.ue_counts:
+        by_load = {cell["load"]: cell for cell in config["cells"]}
+        config["cells"] = []
+        config["stages"] = args.stages
+        for step, load in enumerate(args.stages or by_load, 1):
+            if load not in by_load:
+                parser.error(f"unknown load {load}")
+            template = config["loads"][load]
+            for n in args.ue_counts or [len(template["ues"])]:
+                if not 1 <= n <= len(template["ues"]):
+                    parser.error(f"{load} has {len(template['ues'])} UEs, cannot select {n}")
+                name = f"S{step}-{load}-{n}ue"
+                config["loads"][name] = dict(template, ues=template["ues"][:n], ueCount=n if args.ue_counts else None)
+                config["cells"].append(dict(by_load[load], load=name))
+    for cell in config["cells"]:
+        if args.policies:
+            cell["policies"] = args.policies
+        if args.repeats:
+            cell["repeats"] = args.repeats
+        if not cell["policies"] or set(cell["policies"]) - set(POLICIES):
+            parser.error(f"invalid policies for {cell['load']}")
+    if args.stages and len({(tuple(c["policies"]), c.get("repeats", config["repeats"])) for c in config["cells"]}) != 1:
+        parser.error("stages require common policies and repeats, set --policies and --repeats")
     out = Path(args.out) if args.out else REPO / "docs" / "experiments" / datetime.now().strftime("%Y%m%d-%H%M")
     runs = [r for r in plan(config) if not args.only or r[0] in args.only]
     log("plan", f"{len(runs)} runs ->", out)
@@ -300,8 +369,11 @@ def main():
         print("  ", item[0])
     if args.dry_run:
         return
+    previous = out / "matrix.json"
+    if previous.exists() and json.loads(previous.read_text(encoding="utf8")) != config:
+        parser.error("matrix differs from existing output, choose another --out")
     out.mkdir(parents=True, exist_ok=True)
-    (out / "matrix.json").write_text(json.dumps(config, ensure_ascii=False, indent=1))
+    (out / "matrix.json").write_text(json.dumps(config, ensure_ascii=False, indent=1), encoding="utf8")
     (out / "order.json").write_text(json.dumps([r[0] for r in runs]))
     api = Api(config["backend"])
     for index, (key, load, policy, rep) in enumerate(runs, start=1):

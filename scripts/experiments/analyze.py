@@ -6,23 +6,34 @@ Run it with the backend's Python (it imports the backend's window_metrics so the
 the round verdict):
 
     ~/.venvs/5gcityverse-onprem/bin/python scripts/experiments/analyze.py docs/experiments/<dir> [--secondary-load L3]
+    python scripts/experiments/analyze.py --paired <matrix-dir>
+    python scripts/experiments/analyze.py --snapshots B-final.json C-final.json D-last.json
+
+The two JSON reports use the saved backend verdict, not recomputed thresholds. A paired delta is candidate minus
+baseline for the same demand list, city revision, final window duration, stage and repetition. Resample independent
+run pairs, never UE rows. Standalone observations without a run plan are descriptive only.
 
 Writes into <dir>/analysis/: runs.csv, ues.csv, table1.md/.csv, table2.md/.csv, figure_attainment.svg (+ .png).
 """
 import argparse
 import csv
+import hashlib
 import json
 import math
 import random
 import statistics
 import sys
+from collections import Counter, defaultdict
+from itertools import combinations
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
-POLICY_ORDER = ["hold", "rule", "ai"]
-POLICY_NAMES = {"hold": "P0 不動作", "rule": "P1 規則", "ai": "P2 AI"}
+from scripts.experiments.run_matrix import POLICIES as POLICY_ORDER
+
+POLICY_NAMES = {"hold": "P0 不動作", "rule": "P1 規則", "greedy": "貪婪", "proactive": "預測",
+                "ai": "P2 AI", "negotiate": "協商", "hybrid": "混合"}
 PSI_HIGH = 30.0  # runs whose host PSI max exceeds this are flagged, never dropped
 KEYS = ("rate", "loss", "rtt_p95")
 
@@ -170,6 +181,130 @@ def host_stats(run_dir):
     return dict(psiMedian=statistics.median(psi) if psi else None, psiMax=max(psi) if psi else None, loadMax=max(load) if load else None)
 
 
+def reversals(applied):
+    """Count A -> B -> A for consecutive readbacks of the same resource. Missing receipts break the chain."""
+    previous = {}
+    seen = count = 0
+    for d in applied:
+        kind = d["action"]
+        r = d.get("readback") or (d.get("trace") or {}).get("receipt") or {}
+        choice = d.get("choice") or {}
+        subject = r.get("ueId") or r.get("demandId") or choice.get("demandId")
+        if kind == "steer_session":
+            move = r.get("upf") or ((d.get("evidence") or {}).get("steer") or {}).get("upf") or {}
+            before, after = move.get("before"), move.get("after")
+        elif kind == "update_qos":
+            before, after = r.get("beforeAmbrKbps"), r.get("afterAmbrKbps")
+        elif kind in ("reattach_ue", "place_application"):
+            key = "actualGnbId" if kind == "reattach_ue" else "applicationSite"
+            before, after = ((r.get(side) or {}).get(key) for side in ("before", "after"))
+        else:
+            continue
+        if not subject or before is None or after is None:
+            previous.clear()
+            continue
+        seen += 1
+        key = kind, subject
+        count += before != after and previous.get(key) == (after, before)
+        previous[key] = before, after
+    return count, seen
+
+
+def observed_run(data):
+    """Only sum published negotiation totals and trace errors. These can cover fewer decisions than the verdict."""
+    obs = data.get("observation") or data.get("observability") or data
+    choices = {e["actionId"]: e["inputSummary"] for e in data.get("events") or [] if e.get("actionId") and e.get("inputSummary")}
+    decisions = sorted((dict(d, choice=d.get("choice") or choices.get(d.get("id"))) for d in obs.get("decisions") or []),
+                       key=lambda d: d.get("cycle", 0))
+    applied = [d for d in decisions if d.get("applied") is True and d.get("action") not in (None, "hold")]
+    reversed_count, receipts = reversals(applied)
+    evidence = [d.get("evidence") or {} for d in decisions]
+    totals = [e["negotiation"]["totals"] for e in evidence if (e.get("negotiation") or {}).get("totals")]
+    steps = [s for d in decisions for s in (d.get("trace") or {}).get("steps", []) if not s.get("running")]
+    routes = Counter((d.get("assessment") or {}).get("route") for d in decisions if (d.get("assessment") or {}).get("route"))
+    skips = Counter(d["skipReason"] for d in decisions if d.get("skipReason"))
+    policies = {d["decisionPolicy"] for d in decisions if d.get("decisionPolicy")}
+    city = obs.get("city") or {}
+    if city.get("policy"):
+        policies.add(city["policy"])
+    verdict = obs.get("verdict") or {}
+    counts = verdict.get("counts") or {}
+    n = sum(counts.get(k, 0) for k in ("met", "not_met", "undecided"))
+    complete = n and counts.get("undecided") == 0 and "met" in counts and "not_met" in counts
+    impacts = [d["impact"] for d in applied if (d.get("impact") or {}).get("status") == "complete"]
+    effects = [{k: a.get(k) for k in ("utilityDelta", "violationUeSeconds", "collateralUes", "newViolations")} for a in impacts]
+    return dict(roundId=obs.get("roundId"), policy=next(iter(policies)) if len(policies) == 1 else None,
+                ues=n or len(city.get("demands") or []) or None, verdictCounts=counts,
+                attainment=counts["met"] / n if complete else None,
+                decisions=len(decisions), applied=len(applied) if decisions else None,
+                outcomes=Counter(d.get("outcome") or "unknown" for d in applied), completeImpacts=effects,
+                reversals=reversed_count if receipts else None, comparableReadbacks=receipts,
+                routes=routes, hybridFallbacks=routes["hybrid_fallback"] if routes else None, skips=skips,
+                insufficientSamples=skips["insufficient_samples"] if decisions else None,
+                decisionsWithEvidence=sum(bool(e) for e in evidence),
+                validationErrors=sum(bool(e.get("validationError")) for e in evidence) if any(evidence) else None,
+                negotiationErrors=sum(e.get("negotiationOutcome") in ("failed", "timeout", "error") for e in evidence) if any(evidence) else None,
+                reportedNegotiations=len(totals), agentSteps=len(steps), runningSteps=sum(
+                    bool(s.get("running")) for d in decisions for s in (d.get("trace") or {}).get("steps", [])),
+                agentErrors=sum(bool(s.get("error")) for s in steps) if steps else None,
+                toolErrors=sum(bool(t.get("failed")) for s in steps for t in s.get("tools", [])) if steps else None,
+                **{k: sum(t[k] for t in totals) if totals and all(t.get(k) is not None for t in totals) else None
+                   for k in ("modelCalls", "toolCalls", "inputTokens", "outputTokens", "seconds", "attemptsWithoutUsage")})
+
+
+def paired_report(root):
+    runs, pairs, seen = [], [], set()
+    blocks = defaultdict(dict)
+    for done in sorted((Path(root) / "runs").glob("*/done.json")):
+        meta = json.loads(done.read_text(encoding="utf-8-sig"))
+        data = read_json(done.with_name("decisions.json"), {}) or {}
+        row = observed_run(data)
+        plan = meta.get("demands") or []
+        city = meta.get("cityDefinitionRef") or (meta.get("draft") or {}).get("cityDefinitionRef")
+        rid = meta.get("roundId")
+        reason = None
+        if not meta.get("ok") or not meta.get("finalWindow"):
+            reason = "unfinished"
+        elif not (rid and city and plan and meta.get("rep") and meta.get("finalWindowS")):
+            reason = "incomplete_plan"
+        elif row["roundId"] != rid or row["policy"] != meta.get("policy"):
+            reason = "round_or_policy_mismatch"
+        elif (row["ues"] != len(plan) or row["attainment"] is None or
+              sorted(r["ueId"] for r in (data.get("verdict") or {}).get("perUe", [])) != sorted(d["ueId"] for d in plan)):
+            reason = "incomplete_verdict"
+        row.update(run=meta["key"], load=meta["load"], rep=meta["rep"], requestedPolicy=meta["policy"], excluded=reason)
+        runs.append(row)
+        if reason:
+            continue
+        if rid in seen:
+            raise ValueError(f"duplicate round {rid}")
+        seen.add(rid)
+        fingerprint = hashlib.sha256(json.dumps([city, plan, meta["finalWindowS"]], sort_keys=True).encode()).hexdigest()
+        row["workload"] = fingerprint
+        block = blocks[row["load"], fingerprint, row["rep"]]
+        if row["policy"] in block:
+            raise ValueError(f"duplicate policy for {row['run']}")
+        block[row["policy"]] = row
+    deltas = defaultdict(list)
+    for (load, fingerprint, rep), block in blocks.items():
+        if len(block) == 1:
+            next(iter(block.values()))["excluded"] = "no_matching_policy"
+            continue
+        for base, candidate in combinations([p for p in POLICY_ORDER if p in block], 2):
+            a, b = block[base], block[candidate]
+            diff = b["attainment"] - a["attainment"]
+            pairs.append(dict(baseline=a["run"], candidate=b["run"], rep=rep, delta=diff))
+            deltas[load, fingerprint, base, candidate].append(diff)
+    summary = []
+    for (load, fingerprint, base, candidate), values in deltas.items():
+        median, low, high = bootstrap_median(values)
+        summary.append(dict(load=load, workload=fingerprint, baseline=base, candidate=candidate, pairs=len(values),
+                            medianDelta=median, bootstrap95=[low, high] if len(values) >= 2 else None))
+    if not runs:
+        raise ValueError(f"no runs under {root}")
+    return dict(runs=runs, pairs=pairs, attainmentByRun=summary)
+
+
 def load_runs(root):
     runs, ues = [], []
     for done in sorted((Path(root) / "runs").glob("*/done.json")):
@@ -274,8 +409,9 @@ def write_table2(out, runs, ues, load):
 
 
 def svg_chart(cells, loads):
-    colors = {"hold": "#8c8c8c", "rule": "#3b78c3", "ai": "#d9822b"}
-    width, height, left, top, bottom = 640, 360, 60, 30, 60
+    colors = {"hold": "#8c8c8c", "rule": "#3b78c3", "ai": "#d9822b", "greedy": "#9271ad",
+              "negotiate": "#218776", "hybrid": "#b94354", "proactive": "#695a37"}
+    width, height, left, top, bottom = max(850, 80 + 300 * len(loads)), 360, 60, 30, 60
     plot_h, plot_w = height - top - bottom, width - left - 20
     group = plot_w / max(1, len(loads))
     bar = group * 0.7 / len(POLICY_ORDER)
@@ -312,13 +448,13 @@ def write_figure(out, cells, loads):
     except ImportError:
         return False
     fig, ax = plt.subplots(figsize=(7, 4))
-    width = 0.25
+    width = 0.8 / len(POLICY_ORDER)
     for pi, policy in enumerate(POLICY_ORDER):
         xs, ys, errs = [], [], [[], []]
         for gi, load in enumerate(loads):
             if (load, policy) in cells:
                 k, n, lo, hi = cells[(load, policy)]
-                xs.append(gi + (pi - 1) * width)
+                xs.append(gi + (pi - (len(POLICY_ORDER) - 1) / 2) * width)
                 ys.append(k / n * 100)
                 errs[0].append((k / n - lo) * 100)
                 errs[1].append((hi - k / n) * 100)
@@ -335,10 +471,22 @@ def write_figure(out, cells, loads):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("root", help="experiment directory written by run_matrix.py")
+    parser.add_argument("root", nargs="?", help="experiment directory written by run_matrix.py")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--paired", action="store_true", help="JSON with paired run deltas and bootstrap median 95%% CI")
+    mode.add_argument("--snapshots", nargs="+", type=Path, help="describe observation snapshots without assuming pairing")
     parser.add_argument("--secondary-load", default="L3")
     args = parser.parse_args()
+    if args.snapshots:
+        rows = [dict(observed_run(json.loads(p.read_text(encoding="utf-8-sig"))), file=p.name) for p in args.snapshots]
+        print(json.dumps(dict(runs=rows, pairs=[], reason="no_run_plan"), indent=2))
+        return
+    if not args.root:
+        parser.error("a matrix directory is required")
     root = Path(args.root)
+    if args.paired:
+        print(json.dumps(paired_report(root), indent=2))
+        return
     runs, ues = load_runs(root)
     if not runs:
         sys.exit("no finished runs with a final window under " + str(root))
