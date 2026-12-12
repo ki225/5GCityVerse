@@ -26,20 +26,3 @@ def scale_rejection(nf_type):
     if value not in SCALABLE_NF_TYPES:
         return f'{SCALE_NF_TYPE_UNSUPPORTED}:{value or "unknown"}'
     return None
-
-
-# --- Closeout limits (accepted relaxation of the prediction gate) ----------
-# One action per round may run on an 'unknown' effect prediction; the record
-# carries an explicit marker so it is distinguishable from calibrated actions.
-# Exception (P2b-1): an unknown that is ONLY rtt/loss measured-after (every
-# calibrated rate prediction passed) does not count against this limit, so a
-# multi-action plan can run; rtt/loss are judged on the measured echo probe and
-# each action keeps its own receipt and rollback. A single update_qos plan keeps
-# the qos-trial basis; multi-action plans use predictedServiceFeasibility.
-
-# Single switch (top-level boolean in CITYVERSE_INTENT_CONFIG_FILE, default
-# false): expose add_upf/assign_sessions to the model. The minimal system has
-# no UPF controller and no second node, so they stay hidden by default.
-
-
-# Post-verification outcomes recorded with the verification event.

@@ -23,10 +23,7 @@ Not a delay but a shared bottleneck: each gNB's N3 has a fixed capacity (cellCap
 direction that all UEs under that gNB share, with a bounded queue (cellQueueMs). Delay and RTT numbers above are the
 unloaded values; load adds queueing delay up to the queue bound and loss beyond it.
 
-DEFAULT_LATENCY_MODEL holds the values decided by the project owner for P2c
-(2026-11, "a=0.004 ms/m, b=0.001 ms/m, edge 1 / distributed 3 / central 6 ms,
-jitter +-5 % per segment, access loss 0.1 %/km per direction"). A runtime
-profile may override them through `latencyModel` (compiled to
+A runtime profile may override DEFAULT_LATENCY_MODEL through `latencyModel` (compiled to
 city.transportDelay.latencyModel); load_latency_model() is the only reader.
 """
 from dataclasses import dataclass, field

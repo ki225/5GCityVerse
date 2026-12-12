@@ -678,6 +678,3 @@ def compare(plan, state):
         return False, 'device-absent'
     expected_rules = any(i.mode != 'clear' for i in plan.interfaces)
     return False, 'missing' if expected_rules and not own_seen else 'changed'
-
-
-# ---- serialisation (mutation target <-> plan) -----------------------------
