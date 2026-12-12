@@ -329,13 +329,16 @@ def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_fac
     if "scale_nf" in catalog:
         scaling = upf.get("scaling") or {}
         if not scaling:
-            excluded.append(dict(kind="scale_nf", scope="all", reason="no saturated, ready NF with verified capacity"))
+            excluded.append(dict(kind="scale_nf", scope="all", reason="no saturated, ready NF with verified capacity or spare replica to recover"))
         for component, facts in scaling.items():
             blocked = facts["blocked"]
             if any(c["deployment"] == component for c in recent_choices(history[-2:], "scale_nf", 2)):
                 blocked = "scale attempted in one of the last two decisions"
             if blocked:
                 excluded.append(dict(kind="scale_nf", scope=component, reason=blocked))
+            elif facts.get("recovery"):
+                add("scale_nf", dict(deployment=component, replicas=facts["replicas"] - 1, recovery=True), None,
+                    facts, "release one extra control-plane Pod added in this round after three healthy observations")
             else:
                 add("scale_nf", dict(deployment=component, replicas=facts["replicas"] + 1), None,
                     facts, "one more control-plane Pod; no direct user-plane throughput gain")
@@ -852,7 +855,9 @@ def validate(candidate, rows, history, catalog, minimum_ambr, upf_slots=None, de
         return f"{kind} is no longer available"
     if kind == "scale_nf":
         live = (scaling or {}).get(params.get("deployment"))
-        if not live or live["blocked"] or params.get("replicas") != live["replicas"] + 1:
+        recovery = bool(params.get("recovery"))
+        if (not live or live["blocked"] or recovery != bool(live.get("recovery"))
+                or params.get("replicas") != live["replicas"] + (-1 if recovery else 1)):
             return "NF saturation, replicas or site capacity no longer permit scaling"
         return None
     demand_id = params.get("demandId")

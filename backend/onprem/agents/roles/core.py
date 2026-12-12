@@ -20,8 +20,9 @@ CORE = Role(
           "restrict candidate is listed only when a higher-priority UE (expected.protects) misses its target and shares an "
           "overloaded gNB with the restricted session, so compare expected.utilizationIfRestricted with what the restricted "
           "UE gives up. get_core_load shows controlPlane. scale_nf adds one Pod to a saturated stateless NF. "
-          "Check host pressure and site budget. It can reduce registration risk (controlPlaneRisk), never claim "
-          "it fixes receiver QoS. Prefer it only for a matching control-plane risk."),
+          "A scale_nf recovery releases one extra replica from this round after sustained health. "
+          "Check host pressure and site budget. Scaling out can reduce registration risk (controlPlaneRisk), never claim "
+          "it fixes receiver QoS. Prefer scale-out only for a matching control-plane risk."),
     tools=("get_round_overview", "get_ue_qos", "get_access_options", "get_upf_usage", "get_core_load", "get_upf_slots",
            "get_host_pressure", "get_recent_decisions", "list_my_candidates", "explain_candidate", "get_notes"),
     # UPF actions: deploy_upf starts a declared slot, steer_session moves one UE's PDU session, drain_upf takes a slot back.

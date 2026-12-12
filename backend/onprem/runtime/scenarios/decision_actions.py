@@ -19,6 +19,7 @@ from backend.onprem.domain.intents.managed_actions import scale_rejection
 from backend.onprem.orchestration.managed_rounds.action_candidates import AMBR_HEADROOM, MIN_RESTRICT_KBPS
 from backend.onprem.runtime.resources.ambr_overrides import overrides_for
 from backend.onprem.runtime.resources.kube_cache import KubectlError, KubectlTimeout
+from backend.onprem.runtime.resources.nf_scaling import owns_replica
 from backend.onprem.runtime.resources.site_budget import context_view, move_room
 from backend.onprem.runtime.resources.upf_slots import DRAIN_POLL_SECONDS, UpfSlotRejected, registry_for
 from backend.onprem.runtime.scenarios.demand_resources import DemandResources, labels
@@ -151,16 +152,27 @@ class DecisionActions:
         if self.cache.get("Deployment", name) is None:
             raise ActionRejected(f"Deployment {name} of component {component} does not exist")
         async with self.context.resource_locks.hold("deployment:" + name):
+            recovery = action.get("kind") == "scale_nf" and action.get("recovery")
+            if recovery:
+                direct = self.context.round_coordinator.direct
+                snapshot = await asyncio.to_thread(direct.store.current, run)
+                decisions = (snapshot or {}).get("aiDecisions") or []
+                if count < 1 or not decisions or decisions[-1].get("phase") != "applying" or decisions[-1].get("choice") != action:
+                    raise ActionRejected("No active replica recovery in this round")
             previous = self.cache.get("Deployment", name) or {}
+            prior = dict(previous.get("metadata") or {})
             before = dict(
                 replicas=(previous.get("spec") or {}).get("replicas"),
                 readyReplicas=(previous.get("status") or {}).get("readyReplicas") or 0,
             )
             guard = []
             if action.get("kind") == "scale_nf":
-                if before["replicas"] != count - 1 or before["readyReplicas"] != count - 1:
+                expected = count + 1 if recovery else count - 1
+                if before["replicas"] != expected or before["readyReplicas"] != expected:
                     raise ActionRejected("Deployment changed before scale")
-                guard = [f"--current-replicas={count - 1}"]
+                if recovery and not owns_replica(decisions[:-1], component, name, previous):
+                    raise ActionRejected("This round does not own an extra replica")
+                guard = [f"--current-replicas={expected}"]
             await retry_timeouts(
                 lambda limit: self.cache.client.run("scale", "deployment", name, "--replicas=" + str(count), *guard, timeout=limit),
                 SCALE_TIMEOUTS,
@@ -185,9 +197,15 @@ class DecisionActions:
             with operation_step(f"deployment-ready {name}"):
                 await self.cache.wait_for(converged, spec.get("ready_timeout_seconds", 120))
             # Read back what the Deployment reports, not the requested count.
-            status = (self.cache.get("Deployment", name) or {}).get("status") or {}
+            obj = self.cache.get("Deployment", name) or {}
+            status = obj.get("status") or {}
+            meta = obj.get("metadata") or {}
+            # A replacement or an intervening rollout cannot establish ownership of a new replica.
+            unchanged = (prior.get("uid") == meta.get("uid") and prior.get("generation") is not None
+                         and meta.get("generation") == prior["generation"] + 1)
             after = dict(replicas=status.get("replicas"), readyReplicas=status.get("readyReplicas") or 0)
-            return dict(component=component, deployment=name, readyReplicas=after["readyReplicas"], before=before, after=after)
+            return dict(component=component, deployment=name, readyReplicas=after["readyReplicas"], before=before, after=after,
+                        uid=meta.get("uid") if unchanged else None, generation=meta.get("generation"))
 
     def pod_state(self, uid):
         """{uid, name, node} of the Pod with this uid from the watch; node/name None when it is gone, None without a uid."""
