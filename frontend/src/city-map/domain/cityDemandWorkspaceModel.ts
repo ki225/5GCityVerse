@@ -2,7 +2,7 @@ import type {CityDemandRequest} from '../../services/intent/cityDemand'
 import {resolveDemandLimit} from '../../domain/scenarioLimits'
 import {stopCityScenario,cancelScenarioSubmission,parseScenarioSubmission,retryCityDiscussion,reconcileReceiver} from '../../onprem/services/scenarioFlow'
 import {mayCancelQueuedSubmission,cancelledSubmissionMatches} from '../../onprem/services/scenarioStop'
-import {draftFromRound,readDemandCatalog,createDemandDraft,readDemandDraft,saveDemandDraft,freezeDemandDraft,startDemandDraft,readDemandReadiness,submitStructuredCityDemand,readCityAdmission,
+import {policies,draftFromRound,readDemandCatalog,createDemandDraft,readDemandDraft,saveDemandDraft,freezeDemandDraft,startDemandDraft,readDemandReadiness,submitStructuredCityDemand,readCityAdmission,
   requestDemands,validateDemandPositions,validateServiceDemands,WorkspaceError,type DecisionPolicy,type DemandCatalog,type DemandDraft,type ServiceDemand,type CityAdmission} from '../../services/intent/cityDemandWorkspace'
 
 export interface WorkspaceState {
@@ -95,7 +95,22 @@ export class CityDemandWorkspaceModel {
   }
   getSnapshot=()=>this.value
   subscribe=(listener:()=>void)=>{this.listeners.add(listener);return()=>{this.listeners.delete(listener)}}
-  private publish(patch:Partial<WorkspaceState>){this.value={...this.value,...patch};for(const listener of this.listeners)listener()}
+  private publish(patch:Partial<WorkspaceState>){
+    const next={...this.value,...patch},draft=next.draft
+    // Policy is a launch option, absent from draft readback. Keep it for this exact draft in this tab.
+    if(draft && (patch.policy||draft.scenarioRunId!==this.value.draft?.scenarioRunId||draft.revision!==this.value.draft?.revision)){
+      const key=JSON.stringify([this.cityRef.cityId,this.cityRef.revision,draft.scenarioRunId,draft.revision])
+      try{
+        const saved=history.state?.cityDemandPolicy
+        if(!patch.policy&&saved?.key===key&&typeof saved.policy==='string'&&Object.prototype.hasOwnProperty.call(policies,saved.policy))
+          next.policy=saved.policy
+        else if(patch.policy)
+          history.replaceState({...history.state,cityDemandPolicy:{key,policy:next.policy}},'')
+      }catch{/* Keep the in-memory choice when browser history is unavailable. */}
+    }
+    this.value=next
+    for(const listener of this.listeners)listener()
+  }
   dispose(){this.epoch++;this.abort?.abort();this.abort=null;this.stopReadiness();this.value={...this.value,pending:false,readinessPending:false};this.listeners.clear()}
   private stopReadiness(){
     this.readinessAbort?.abort()
@@ -213,7 +228,7 @@ export class CityDemandWorkspaceModel {
     await this.action(async signal=>{
       const result=await copy(catalog,roundId,signal)
       // The automatic copy after a failed launch must not hide why the launch failed.
-      return {draft:result,demands:this.localDemands(result,catalog,[]),admission:null,operationRef:null,launchStage:undefined,
+      return {draft:result,policy:this.value.policy,demands:this.localDemands(result,catalog,[]),admission:null,operationRef:null,launchStage:undefined,
         ...(options.keepError&&error?{error}:{})}
     },{runId:roundId})
   }
@@ -256,7 +271,7 @@ export class CityDemandWorkspaceModel {
     const commit=async()=>this.action(async signal=>{
       const result=draft?await this.port.save(catalog,draft,payload,signal)
         :await this.port.create(catalog,payload,requestId,signal)
-      return {draft:result,detached:false,demands:this.localDemands(result,catalog,demands)}
+      return {draft:result,policy:this.value.policy,detached:false,demands:this.localDemands(result,catalog,demands)}
     },{mutation:true,retry:commit})
     await commit()
   }
