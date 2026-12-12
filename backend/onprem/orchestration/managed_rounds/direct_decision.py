@@ -576,12 +576,13 @@ class DirectDecisionRunner:
                                      notes={k: data[k] for k in ("qosNote", "accessNote", "coreNote", "candidateNote", "rateBounds")})
                     max_calls = self.policy.get("negotiationMaxToolCalls", 8)
                     max_rounds = self.policy.get("negotiationMaxToolRounds", 4)
-                    # Usage arrives after each agent turn. Already in-flight proposals can finish together.
+                    # Count intermediate tool responses too. Already in-flight requests can finish together.
                     token_budget = self.policy.get("negotiationTokenBudget", 64000)
                     if type(token_budget) is not int or token_budget <= 0:
                         raise ValueError("negotiationTokenBudget must be a positive integer")
                     settings["negotiationTokenBudget"] = token_budget
                     spent = 0
+                    pending_usage = {}
                     record = new_record(view)
 
                     async def ask_agent(agent, name_, prompt, instructions, schema_name, schema, tools, call_tool):
@@ -589,8 +590,14 @@ class DirectDecisionRunner:
 
                         tries = []  # one entry per attempt, failed and retried ones too; negotiate() sums them into the totals
 
+                        def check_budget(usage):
+                            pending_usage[agent] = sum(usage.values())
+                            if spent + sum(pending_usage.values()) >= token_budget:
+                                raise NegotiationFailed(name_, "token_budget")
+
                         def tried(error, usage, requests, opened, incomplete):
                             nonlocal spent
+                            pending_usage.pop(agent, None)
                             if usage:
                                 spent += usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
                             tries.append(dict(attempt=len(tries) + 1, error=None if error is None else error_class(error),
@@ -601,13 +608,12 @@ class DirectDecisionRunner:
                                 tries[-1]["usageIncomplete"] = True
 
                         async def call():
-                            if spent >= token_budget:
-                                raise NegotiationFailed(name_, "token_budget")
+                            check_budget({})
                             opened = time.monotonic()
                             try:
                                 result = await client.structured_with_tools(
                                     prompt, instructions, name=schema_name, schema=schema, tools=tools, call_tool=call_tool,
-                                    max_tool_rounds=max_rounds, max_tool_calls=max_calls)
+                                    max_tool_rounds=max_rounds, max_tool_calls=max_calls, before_request=check_budget)
                             except (asyncio.CancelledError, Exception) as error:
                                 tried(error, getattr(error, "usage", None), getattr(error, "requests", None), opened,
                                       getattr(error, "usage_incomplete", False))

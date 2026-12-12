@@ -213,9 +213,10 @@ async def negotiate(view, ask, record):
         except Exception as error:
             message["error"] = _code(error)
             # The tries ask() made before giving up; else one failed try with whatever usage the error carried.
-            _settle(message, list(getattr(error, "attempts", None) or [dict(
+            attempts = getattr(error, "attempts", None)
+            _settle(message, list(attempts) if attempts is not None else [dict(
                 attempt=1, error=_code(error), usage=_attempt_usage(getattr(error, "usage", None)),
-                requests=getattr(error, "requests", None) or 0, seconds=round(time.monotonic() - opened, 3))]))
+                requests=getattr(error, "requests", None) or 0, seconds=round(time.monotonic() - opened, 3))])
             answer = None
         finally:
             message["seconds"] = round(time.monotonic() - opened, 3)

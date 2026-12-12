@@ -195,14 +195,14 @@ class OpenAIClient:
         return self._structured_result(raw, schema, digest)
 
     async def structured_with_tools(self, prompt, instructions, *, name, schema, tools, call_tool,
-                                    max_tool_rounds=4, max_tool_calls=8):
+                                    max_tool_rounds=4, max_tool_calls=8, before_request=None):
         """The tool loop below (_structured_with_tools: (answer, meta)); a failure carries what the call had used by then:
         `usage` (None while no response had arrived, e.g. a transport error) and `requests`."""
         state = {}
         try:
             return await self._structured_with_tools(prompt, instructions, name=name, schema=schema, tools=tools,
                                                      call_tool=call_tool, max_tool_rounds=max_tool_rounds,
-                                                     max_tool_calls=max_tool_calls, state=state)
+                                                     max_tool_calls=max_tool_calls, state=state, before_request=before_request)
         except (asyncio.CancelledError, Exception) as failure:
             failure.requests = state.get('requests', 0)
             failure.usage = state.get('usage')
@@ -210,7 +210,7 @@ class OpenAIClient:
             raise
 
     async def _structured_with_tools(self, prompt, instructions, *, name, schema, tools, call_tool,
-                                     max_tool_rounds, max_tool_calls, state):
+                                     max_tool_rounds, max_tool_calls, state, before_request):
         """Responses API function calling, then a strict json_schema final answer: (answer, meta).
 
         tools: [{"type":"function","name":..,"description":..,"parameters":{..},"strict":True}]. call_tool(name, args) -> dict
@@ -237,6 +237,8 @@ class OpenAIClient:
                 if tools:
                     payload.update(tools=tools,tool_choice='none' if forced else 'auto',parallel_tool_calls=True)
                 content=json.dumps(payload,allow_nan=False).encode()
+                if before_request is not None:
+                    before_request(usage)
                 requests+=1
                 state['requests']=requests
                 response=await client.post(self.API_URL,headers=headers,content=content)
