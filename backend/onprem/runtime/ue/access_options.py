@@ -29,7 +29,8 @@ def _measured_bps(demand):
 
 
 def _ratio(bps, capacity_bps):
-    return None if not capacity_bps else round(bps / capacity_bps, 3)
+    # Eligibility compares these values with capacity and headroom limits.
+    return None if not capacity_bps else bps / capacity_bps
 
 
 def tc_summary(link_load):
