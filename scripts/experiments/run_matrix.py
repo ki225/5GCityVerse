@@ -115,13 +115,14 @@ def wait_ready(api, config, run_dir):
             break
         time.sleep(5)
     info["psiWaitS"], info["psiAtStart"] = round(time.time() - started, 1), psi
+    started = time.time()
     while True:
         scenario = api.state().get("scenario", {})
         if scenario.get("state") == "EDITING" and not scenario.get("roundId"):
             return info
         if time.time() - started > wait["stateTimeoutS"]:
             info["stateWaitTimedOut"] = True
-            raise RuntimeError(f"system not EDITING/roundId=null: {scenario}")
+            return info
         time.sleep(5)
 
 
@@ -199,11 +200,16 @@ def paged(api, path, key, cursor_param, cursor_key, limit):
     items, cursor = [], 0
     for _ in range(200):
         page = api.call(f"{path}&{cursor_param}={cursor}&limit={limit}", timeout=60)
-        items += page.get(key, [])
+        if not isinstance(page.get(key), list):
+            raise RuntimeError(f"missing {key} page at cursor {cursor}")
+        items.extend(page[key])
         if not page.get("hasMore"):
-            break
-        cursor = page.get(cursor_key, cursor)
-    return items
+            return items
+        following = page.get(cursor_key)
+        if type(following) is not int or following <= cursor:
+            raise RuntimeError(f"{key} cursor did not advance past {cursor}")
+        cursor = following
+    raise RuntimeError(f"{key} exceeded 200 pages")
 
 
 def save_round_data(api, collector, run, run_dir):
@@ -285,6 +291,8 @@ def execute_run(api, config, key, load_name, policy, rep, out):
     monitor.start()
     try:
         meta.update(wait_ready(api, config, run_dir))
+        if meta.get("stateWaitTimedOut"):
+            raise RuntimeError("timed out waiting for EDITING with no active round")
         run = create_and_submit(api, config, config["loads"][load_name], policy, meta)
         try:
             log(key, "submitted", run)
