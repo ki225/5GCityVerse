@@ -14,7 +14,7 @@ at least MIN_SLOT_DECISIONS decisions ago.
 """
 from backend.onprem.domain.city.priority import rank
 from backend.onprem.orchestration.managed_rounds.action_candidates import (HOLD_ID, MIN_RTT_GAIN, MIN_SLOT_DECISIONS,
-                                                                           OVERLOAD, UPF_OVERLOAD, rtt_missed)
+                                                                           OVERLOAD, UPF_OVERLOAD, rtt_missed, running)
 
 DECISION_POLICIES = ("ai", "rule", "hold", "negotiate", "greedy", "hybrid", "proactive")
 DEFAULT_DECISION_POLICY = "ai"
@@ -37,16 +37,19 @@ def shortfall(metrics):
 
 def rule_decision(demands, candidates, gnb_load):
     """(plan, detail): plan = dict(reason, candidateId) like the model's answer; detail says why for the log."""
-    gaps = {}
+    gaps, priority, missed = {}, {}, set()
     for d in demands.values():
-        qos = d.get("windowQos") or {}
-        if d.get("trafficStarted") is False or qos.get("stale"):
+        if not running(d):
             continue
-        gaps[d.get("ueId")] = max(gaps.get(d.get("ueId"), 0.0), shortfall(qos.get("metrics")))
+        ue = d.get("ueId")
+        priority[ue] = max(priority.get(ue, 0), rank(d.get("priority")))
+        qos = d.get("windowQos") or {}
+        if qos.get("stale"):
+            continue
+        gaps[ue] = max(gaps.get(ue, 0.0), shortfall(qos.get("metrics")))
+        if rtt_missed(d):
+            missed.add(ue)
     # Equal shortfalls: the UE of the higher priority is moved first (a tie-break only; the rule never restricts a session).
-    priority = {}
-    for d in demands.values():
-        priority[d.get("ueId")] = max(priority.get(d.get("ueId"), 0), rank(d.get("priority")))
     moves = [c for c in candidates if c["kind"] == "reattach_ue" and gaps.get(c.get("ueId"), 0) > 0
              and (c["expected"].get("utilizationNow") or 0) > OVERLOAD]
     if moves:
@@ -88,7 +91,6 @@ def rule_decision(demands, candidates, gnb_load):
         reason = (f"規則:{e['overloadedUpf']} 使用率 {e['utilizationNow']:g} 過載,與它共用的 UE 未達標,且沒有已部署可用的 UPF 槽位;"
                   f"在 {e['site']} 啟用 {e['slot']},{ues} 可搬入且不超過 0.8(候選 {best['id']});之後的輪次再 steer_session。")
         return dict(reason=reason, candidateId=best["id"]), "relief_deploy"
-    missed = {d.get("ueId") for d in demands.values() if d.get("trafficStarted") is not False and rtt_missed(d)}
 
     steers = [c for c in candidates if c["kind"] == "steer_session" and c.get("ueId") in missed and c["expected"].get("toSlot")
               and has(c, "latency")
