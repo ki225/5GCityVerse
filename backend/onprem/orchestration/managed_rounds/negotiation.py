@@ -122,7 +122,8 @@ def finalize(record):
     record["totals"] = dict(
         # Every attempt counts, failed and retried ones too (a message's usage / requests are the sum over its attempts).
         modelCalls=sum(m.get("requests") or 0 for m in messages),
-        attemptsWithoutUsage=sum(1 for m in messages for a in m.get("attempts") or [] if a.get("usage") is None),
+        attemptsWithoutUsage=sum(1 for m in messages for a in m.get("attempts") or []
+                                 if a.get("usage") is None or a.get("usageIncomplete")),
         toolCalls=sum(len(m.get("toolCalls") or []) for m in messages),
         inputTokens=sum((m.get("usage") or {}).get("input_tokens", 0) for m in messages),
         outputTokens=sum((m.get("usage") or {}).get("output_tokens", 0) for m in messages),

@@ -319,23 +319,26 @@ class DirectDecisionRunner:
             LOG.info("scenario_model_request round=%s phase=%s model=%s", run, name, client.model)
             with timed(name):
                 settings["modelPhaseTimeoutSeconds"] = getattr(client, "timeout", 45)
+                totals = assessment.setdefault("modelUsage", dict(modelCalls=0, inputTokens=0, outputTokens=0, attemptsWithoutUsage=0))
+
                 async def call():
+                    totals["modelCalls"] += 1
+                    totals["attemptsWithoutUsage"] += 1
                     async with asyncio.timeout(settings["modelPhaseTimeoutSeconds"]):
-                        return await client.structured(
+                        data, meta = await client.structured(
                             json.dumps(prompt, ensure_ascii=False, allow_nan=False),
                             instructions,
                             name=name,
                             schema=schema,
                         )
+                    usage = meta.get("usage")
+                    if usage is not None:
+                        totals["attemptsWithoutUsage"] -= 1
+                        totals["inputTokens"] += usage.get("input_tokens", 0)
+                        totals["outputTokens"] += usage.get("output_tokens", 0)
+                    return data, meta
 
                 data, meta = await request_with_retry(call, deadline, model_attempts, f"round={run} phase={name}")
-                usage = meta.get("usage")
-                totals = assessment.setdefault("modelUsage", dict(modelCalls=0, inputTokens=0, outputTokens=0, attemptsWithoutUsage=0))
-                totals["modelCalls"] += model_attempts["count"]
-                totals["attemptsWithoutUsage"] += model_attempts["count"] - int(usage is not None)
-                if usage:
-                    totals["inputTokens"] += usage.get("input_tokens", 0)
-                    totals["outputTokens"] += usage.get("output_tokens", 0)
                 validate(data, schema)
             provenance.append(
                 dict(
@@ -586,7 +589,7 @@ class DirectDecisionRunner:
 
                         tries = []  # one entry per attempt, failed and retried ones too; negotiate() sums them into the totals
 
-                        def tried(error, usage, requests, opened):
+                        def tried(error, usage, requests, opened, incomplete):
                             nonlocal spent
                             if usage:
                                 spent += usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
@@ -594,6 +597,8 @@ class DirectDecisionRunner:
                                               usage=None if usage is None else dict(input_tokens=usage.get("input_tokens", 0),
                                                                                     output_tokens=usage.get("output_tokens", 0)),
                                               requests=requests or 0, seconds=round(time.monotonic() - opened, 3)))
+                            if incomplete:
+                                tries[-1]["usageIncomplete"] = True
 
                         async def call():
                             if spent >= token_budget:
@@ -604,9 +609,10 @@ class DirectDecisionRunner:
                                     prompt, instructions, name=schema_name, schema=schema, tools=tools, call_tool=call_tool,
                                     max_tool_rounds=max_rounds, max_tool_calls=max_calls)
                             except (asyncio.CancelledError, Exception) as error:
-                                tried(error, getattr(error, "usage", None), getattr(error, "requests", None), opened)
+                                tried(error, getattr(error, "usage", None), getattr(error, "requests", None), opened,
+                                      getattr(error, "usage_incomplete", False))
                                 raise
-                            tried(None, result[1].get("usage"), result[1].get("requests"), opened)
+                            tried(None, result[1].get("usage"), result[1].get("requests"), opened, result[1].get("usage_incomplete"))
                             return result
 
                         try:

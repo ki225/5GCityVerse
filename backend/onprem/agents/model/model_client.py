@@ -203,9 +203,10 @@ class OpenAIClient:
             return await self._structured_with_tools(prompt, instructions, name=name, schema=schema, tools=tools,
                                                      call_tool=call_tool, max_tool_rounds=max_tool_rounds,
                                                      max_tool_calls=max_tool_calls, state=state)
-        except Exception as failure:
+        except (asyncio.CancelledError, Exception) as failure:
             failure.requests = state.get('requests', 0)
             failure.usage = state.get('usage')
+            failure.usage_incomplete = state.get('reported', 0) < failure.requests
             raise
 
     async def _structured_with_tools(self, prompt, instructions, *, name, schema, tools, call_tool,
@@ -255,16 +256,18 @@ class OpenAIClient:
                     body=json.loads(raw)
                     items=[i for i in body.get('output',[]) if isinstance(i,dict)]
                     reported=body.get('usage') if isinstance(body.get('usage'),dict) else {}
-                    for key in usage:
-                        if type(reported.get(key)) is int:
+                    if all(type(reported.get(key)) is int and reported[key] >= 0 for key in usage):
+                        for key in usage:
                             usage[key]+=reported[key]
-                            state['usage']=usage
+                        state['usage']=usage
+                        state['reported']=state.get('reported',0)+1
                 except (ValueError,AttributeError):
                     items=[]
                 pending=[i for i in items if i.get('type')=='function_call']
                 if not pending:
                     answer,meta=self._structured_result(raw,schema,digest)
-                    return answer,dict(meta,toolCalls=calls,usage=usage,requests=requests)
+                    return answer,dict(meta,toolCalls=calls,usage=state.get('usage'),requests=requests,
+                                       usage_incomplete=state.get('reported',0)<requests)
                 if forced:  # the model ignored tool_choice none: no final answer to validate
                     raise StructuredOutputError('schema',response_id=body.get('id') if isinstance(body.get('id'),str) else None,
                         schema_sha256=digest)
