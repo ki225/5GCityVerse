@@ -51,30 +51,32 @@ type CitySnapshot = {
   scale?: {component:string; before:{readyReplicas:number}; after:{readyReplicas:number}}
 }
 export type AgentStep = {
-  agent:string; phase:string; running:boolean; error?:string; seconds:number; requests:number; model?:string; summary:string
+  agent:string; phase:string; running:boolean; error?:string; seconds?:number; requests?:number; model?:string; summary:string
   issues?:Array<{ueId:string; metric:string; severity:string}>
   proposals?:Array<{candidateId:string; rationale:string; expectedEffect:string}>
   reviews?:Array<{candidateId:string; verdict:string; reason:string}>
-  toolCount:number; tools:Array<{name:string; ms:number; failed:boolean; blocked:boolean}>
+  toolCount?:number; tools?:Array<{name:string; ms:number|null; failed:boolean; blocked:boolean}>
 }
 type ImpactSummary = {weighted:number; weightedFulfilment:number; jain:number|null; worstUe:string; worst:number}
 export type RoundDecision = {
+  decisionPolicy?:CitySnapshot['policy']
   assessment?:{
     route:string; originalCandidateId?:string
-    feasibility:{status:string; gapBps:number|null; hotspots:Record<string,{predictedUtilization:number}>
-      restrictions:{ueId:string;capKbps:number;decisionsSinceRestriction:number;escalationRequired:boolean;recoveryCandidateId?:string|null}[]}
-    ranking:{candidateId:string;kind:string;gain:number;harm:number;cost:number;score:number}[]
+    feasibility:{status:string; gapBps:number|null; hotspots?:Record<string,{predictedUtilization:number}>
+      restrictions?:{ueId:string;capKbps:number;decisionsSinceRestriction:number;escalationRequired:boolean;recoveryCandidateId?:string|null}[]}
+    ranking?:{candidateId:string;kind:string;gain:number;harm:number;cost:number;score:number}[]
   }
   impact?:{
     compared:number; total:number; before:ImpactSummary|null; after:ImpactSummary|null
-    collateralUes:string[]; newViolations:string[]; violationUeSeconds:number|null
-    perUe:{ueId:string;before:number|null;after:number|null;priorSignals:{indications:string[]}[]}[]
+    status?:'complete'|'insufficient'; utilityDelta?:number|null; affectedUeCount?:number; priorCpuPressurePercent?:number|null
+    collateralUes?:string[]; newViolations?:string[]; violationUeSeconds:number|null
+    perUe?:{ueId:string;before:number|null;after:number|null;priorSignals?:{indications:string[]}[]}[]
   }
   phase?:string; measurementState?:string
-  trace?:{pending?:string; steps:AgentStep[]; timedOut:boolean
+  trace?:{pending?:string; steps?:AgentStep[]; timedOut?:boolean
     receipt?:{ueId?:string; actualGnbId?:string; applicationSite?:string; slotId?:string; site?:string; state?:string
       beforeAmbrKbps?:{ul:number;dl:number}; afterAmbrKbps?:{ul:number;dl:number}}
-    comparisons:Array<{
+    comparisons?:Array<{
     ue:string; metric:string; before:number|null; after:number|null; target:number; metAfter:boolean|null
   }>} | null
   applied?: boolean | null
