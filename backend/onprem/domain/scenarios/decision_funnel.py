@@ -83,10 +83,6 @@ def bucket(decision):
     return "notDecided", "failed" if "failed" in (phase, outcome) else "cancelled" if "cancelled" in (phase, outcome) else "in_flight"
 
 
-def chose_change(decision):
-    return bucket(decision)[0] == "chosen"
-
-
 def applied_state(decision):
     """'applied' / 'notApplied' / 'unknown' of an executed decision (unknown includes decisions still running). Exports without
     the applied flag use the outcome."""

@@ -10,11 +10,7 @@ import sys
 EXAMPLE = "infrastructure/onprem/examples/city-20ue"
 
 FIXED = {
-    "CITYVERSE_ONPREM_RUNTIME": "kubeadm",
-    "CITYVERSE_ONPREM_UE_MUTATIONS_ENABLED": "true",
     "CITYVERSE_ONPREM_SCENARIO_ROUNDS_ENABLED": "true",
-    "CITYVERSE_ONPREM_RAN_BACKEND": "free-ran-ue",
-    "CITYVERSE_ONPREM_PROFILE": "wsl-kubeadm",
 }
 
 STAGED = "written by commission_city into environment.json"
@@ -191,7 +187,7 @@ def format_problems(problems):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Check (dry-run) the backend environment")
     parser.add_argument("--env-file", type=Path, help="dotenv file; values are read, never printed")
-    parser.add_argument("--cluster-environment", "--native-environment", dest="cluster_environment", type=Path,
+    parser.add_argument("--cluster-environment", dest="cluster_environment", type=Path,
                         help="environment.json produced by commission_city")
     parser.add_argument("--deep", action="store_true", help="also load the commission with the backend loader")
     args = parser.parse_args(argv)

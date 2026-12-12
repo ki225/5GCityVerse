@@ -26,19 +26,6 @@ export interface Milestone {
   reason: string
 }
 
-/** Next original proof/contract boundary; one timer, no network polling or new observation clock. */
-export function nextEvidenceDeadline(intent: ServiceIntentView | null, now: number): number | null {
-  if (!intent) return null
-  const after = record(intent.latest_operation?.after)
-  const observed = originalTime(after.observed_at), age = after.maximum_age_seconds
-  const candidates = [originalTime(intent.valid_from), originalTime(intent.valid_until)]
-  if (observed !== null && typeof age === 'number' && Number.isFinite(age) && age > 0) {
-    candidates.push(observed - 1, observed + Math.min(age,15) + .001)
-  }
-  const future = candidates.filter((v): v is number => v !== null && Number.isFinite(v) && v > now)
-  return future.length ? Math.min(...future) : null
-}
-
 /** Present durable server evidence; never turn transport or model invocation into an effect. */
 export function intentEvidence(intent: ServiceIntentView, now = Date.now() / 1000) {
   const op = intent.latest_operation
@@ -82,12 +69,4 @@ export function intentEvidence(intent: ServiceIntentView, now = Date.now() / 100
     { key: 'satisfied', state: satisfied ? 'confirmed' : 'unverified', reason: satisfied ? 'current_receiver_window_verified' : blocked ? 'inactive_or_recovery_current_effect_unverified' : !currentWindow ? 'current_receiver_window_missing_or_stale' : 'current_effect_unverified' },
   ]
   return { milestones, satisfied, currentWindow, model: record(op?.model_provenance), rejected: rejectedMembers(membership.rejected) }
-}
-
-/** Count only a complete set of actual unique server session identities, never UE aggregates. */
-export function actualSessionCount(perSession: unknown, fresh: boolean): number | null {
-  if (!fresh || !Array.isArray(perSession)) return null
-  const keys = perSession.map(value => record(value).sessionKey)
-  if (keys.some(k => typeof k !== 'string' || !k) || new Set(keys).size !== keys.length) return null
-  return keys.length
 }

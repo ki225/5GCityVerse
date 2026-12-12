@@ -166,9 +166,6 @@ function parsePage<T>(value: CursorPage<T>, cursor: number): CursorPage<T> {
     || typeof value.gap !== 'boolean' || (value.hasMore && value.nextCursor <= cursor)) throw new Error('Invalid observation cursor')
   return value
 }
-export async function readObservability(roundId: string, generation: number, signal: AbortSignal) {
-  return (await readObservationView(roundId, generation, 0, signal)).observability
-}
 export async function readAgentEvents(roundId: string, after: number, signal: AbortSignal, filter: { cycle?: number | null; actionId?: string | null; callId?: string | null; role?: AgentRole | null } = {}) {
   const params = new URLSearchParams({ roundId, after: String(after), limit: '100' })
   if (filter.cycle != null) params.set('cycle', String(filter.cycle))
@@ -183,9 +180,6 @@ export async function readAgentEvents(roundId: string, after: number, signal: Ab
   if (page.events.some((e) => (filter.cycle != null && e.cycle !== filter.cycle) || (filter.callId && e.callId !== filter.callId)
     || (filter.role && e.role !== filter.role))) throw new Error('Foreign action log')
   return page
-}
-export async function readQosMeasurements(roundId: string, generation: number, after: number, signal: AbortSignal) {
-  return (await readObservationView(roundId, generation, after, signal)).measurements
 }
 function parseMeasurements(value: CursorPage<{ samples: QosSample[] }>, roundId: string, generation: number, after: number) {
   const page = parsePage(value, after)
@@ -215,9 +209,6 @@ export function mergeObservationRows<T extends { sequence: number }>(current: T[
     .sort((a, b) => a.sequence - b.sequence).slice(-limit)
 }
 export const qosSampleFresh = (sample: QosSample | null, now: number) => Boolean(sample?.quality === 'observed' && freshTimestamp(sample.observedAt, now))
-export const comparableQos = (a: QosSample | null, b: QosSample | null) => Boolean(a && b && a.roundId === b.roundId
-  && a.generation === b.generation && a.scenario === b.scenario && a.slice === b.slice && a.quality === 'observed' && b.quality === 'observed'
-  && a.comparisonFingerprint && a.comparisonFingerprint === b.comparisonFingerprint)
 
 export function qosMetricTarget(sample: QosSample | null, key: QosMetric): number | null {
   if (!sample?.targets || !validQosTargets(sample.targets, sample)) return null

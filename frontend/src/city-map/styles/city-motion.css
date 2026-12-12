@@ -61,9 +61,8 @@
 .city-intro-loader i::after { content:''; display:block; height:100%; width:40%; background:var(--color-primary-500); border-radius:inherit; animation:loader-shine 1.4s linear infinite }
 [data-intro=entering] > .city-intro-loader { opacity:0; visibility:hidden }
 @media(prefers-reduced-motion:no-preference) {
-  .city-map-inspector .city-monitor-panel, .map-legend .floating-content, .city-bootstrap-detail, .event-drawer .drawer-body { animation:insp-in .34s var(--city-enter) both }
-  .city-map-inspector[data-closing=true] .city-monitor-panel, .map-legend[data-closing=true] .floating-content,
-  .city-bootstrap-control[data-closing=true] .city-bootstrap-detail, .drawer-body[data-closing=true] { animation:sch-out .26s var(--city-exit) both }
+  .city-map-inspector .city-monitor-panel, .map-legend .floating-content, .city-bootstrap-detail { animation:insp-in .34s var(--city-enter) both }
+  .city-map-inspector[data-closing=true] .city-monitor-panel, .map-legend[data-closing=true] .floating-content, .city-bootstrap-control[data-closing=true] .city-bootstrap-detail { animation:sch-out .26s var(--city-exit) both }
   .city-pin .pin-dot::after { animation:halo 2.8s ease-out infinite }
   .route-dash { animation:flow-dash .5s linear infinite }
   .route-dash[data-direction=dl] { animation-direction:reverse }

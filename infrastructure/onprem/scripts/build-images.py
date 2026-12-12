@@ -251,7 +251,7 @@ def main():
     p = sub.add_parser('values')
     receipt_source = p.add_mutually_exclusive_group(required=True)
     receipt_source.add_argument('--build-root')
-    receipt_source.add_argument('--pair-dir', '--native-pair-dir', dest='pair_dir', help='Directory produced by build ue; select the registration pair for gNB and UE')
+    receipt_source.add_argument('--pair-dir', dest='pair_dir', help='Directory produced by build ue; select the registration pair for gNB and UE')
     p.add_argument('--require-serving-cell-identity',action='store_true',
                    help='Require the reviewed gNB cell identity fix for multi-gNB deployment')
     p.add_argument('--output')

@@ -76,35 +76,6 @@ export function selectedActivityAction(actions: ActionSummary[], selectedId?: st
     ?? actions.filter((a) => a.type === 'decision').slice(-1)[0] ?? actions.slice(-1)[0] ?? null
 }
 
-/** Compact presentation labels only; never infer target identity from a tool. */
-export function shortActivityLabel(name: string | null | undefined): [string, string] {
-  const labels: Record<string, [string, string]> = {
-    apply: ['套用', 'Apply'], hold: ['維持', 'Hold'], restore: ['還原', 'Restore'],
-    get_nf_resource_usage: ['資源', 'Resources'], get_k8s_resource_usage: ['資源', 'Resources'],
-    get_nf_inventory: ['盤點', 'Inventory'], get_k8s_workloads: ['Pod', 'Pods'], get_nf_health: ['健康', 'Health'],
-    get_environment_overview: ['網路', 'Network'], get_slice_status: ['切片', 'Slice'], get_slice_topology: ['路徑', 'Path'],
-    get_slice_qos: ['QoS', 'QoS'], get_upf_dataplane_state: ['UPF', 'UPF'], get_nf_log_excerpt: ['紀錄', 'Logs'],
-    get_k8s_events: ['事件', 'Events'], get_traffic_metrics: ['流量', 'Traffic'], get_metric_trend: ['趨勢', 'Trend'],
-    read_native_qer: ['QER', 'QER'], verify_effect: ['驗證', 'Verify'], verify_installation: ['安裝', 'Install'],
-    apply_validated_plan: ['套用', 'Apply'], restore_owned_policy: ['還原', 'Restore'], validate_plan: ['檢查', 'Check'],
-    measure_result_window: ['量測', 'Measure'], compare_traffic_windows: ['比較', 'Compare'],
-    get_observation_capabilities: ['能力', 'Capabilities'], get_k8s_cluster_health: ['叢集', 'Cluster'], get_nf_peer_status: ['對等', 'Peers'],
-    get_control_plane_failures: ['失敗', 'Failures'], get_ue_session_summary: ['連線', 'Sessions'], get_ran_status: ['RAN', 'RAN'],
-    get_n6_status: ['N6', 'N6'], get_packet_path_metrics: ['路徑', 'Path'], search_lessons: ['經驗', 'Lessons'],
-    get_previous_decision: ['前次', 'Previous'], get_current_policy: ['政策', 'Policy'], get_traffic_demand: ['需求', 'Demand'],
-    get_network_snapshot: ['快照', 'Snapshot'], list_policy_capabilities: ['能力', 'Capabilities'], inspect_plan: ['方案', 'Plan'],
-    check_round_scope: ['範圍', 'Scope'], check_observation_freshness: ['時效', 'Freshness'], check_policy_capability: ['能力', 'Capabilities'],
-    get_validated_plan: ['方案', 'Plan'], get_action_status: ['狀態', 'Status'], confirm_validated_hold: ['維持', 'Hold'],
-    verify_restoration: ['還原', 'Restore'], decline_stage: ['婉拒', 'Decline'],
-    get_round_context: ['本輪', 'Round'], get_policy_capabilities: ['能力', 'Capabilities'],
-    observe_network: ['網路', 'Network'], observe_traffic: ['流量', 'Traffic'],
-    get_validated_decision: ['決策', 'Decision'], execute_decision: ['執行', 'Execute'],
-    check_proposal: ['檢查', 'Check'], check_execution: ['安裝', 'Install'],
-    check_effect: ['驗證', 'Verify'], check_restoration: ['還原', 'Restore'], record_lesson: ['記憶', 'Memory'],
-  }
-  return labels[name ?? ''] ?? ['操作', 'Action']
-}
-
 export function actionRelatedPanels(action: ActionSummary, evidence?: ActionEvidence | null) {
   const tool = action.tool ?? action.target ?? ''
   const qer = action.action === 'apply' || action.action === 'restore' || /qer|policy/.test(tool)

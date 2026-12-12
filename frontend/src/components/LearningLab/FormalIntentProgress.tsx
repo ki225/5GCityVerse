@@ -36,21 +36,6 @@ export function definitionRequirements(intent: ServiceIntentView): string[] {
   }
   return [...found]
 }
-
-export function definitionOnlyWithoutExecution(intent: ServiceIntentView): boolean {
-  const operation = intent.latest_operation
-  if ((operation?.status ?? intent.status ?? intent.state) !== 'needs_definition') return false
-  return !operation?.receipts?.length && !operation?.compensation?.length && !operation?.released?.length
-    && !(Array.isArray(operation?.plan?.actions) && operation.plan.actions.length)
-}
-export function DefinitionRequirements({ intent, onEdit }: { intent: ServiceIntentView; onEdit?: () => void }) {
-  const requirements = definitionRequirements(intent)
-  return <section data-testid="intent-definition-summary" className="space-y-3 rounded-xl border border-amber-400 bg-amber-50 p-4 text-amber-950">
-    <h3 className="font-bold">需求尚未定義完成</h3>
-    {requirements.length ? <ul className="list-disc space-y-2 pl-4 text-sm">{requirements.map(item => <li key={item}>{item}</li>)}</ul> : <p className="text-sm">{terms.checkDefinition}</p>}
-    {onEdit && <button type="button" onClick={onEdit} className="min-h-11 rounded border border-amber-600 bg-white px-3 text-sm">回城市設定服務目標</button>}
-  </section>
-}
 export function FormalIntentProgress({ submission, intent, observedAt, now, error }: {
   submission: IntentSubmission | null; intent: ServiceIntentView | null; observedAt: number; now: number; error: string;
 }) {

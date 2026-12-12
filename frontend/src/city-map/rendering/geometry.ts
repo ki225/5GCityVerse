@@ -6,7 +6,6 @@ export interface PaintContext { ctx: CanvasRenderingContext2D; projection: Isome
 export type ObjectPainter = (object: CityObject, context: PaintContext) => void
 export type Material = readonly [top: string, left: string, right: string]
 export const ivory: Material = [colors.map.ivory.top, colors.map.ivory.left, colors.map.ivory.right]
-export const teal: Material = [colors.map.teal.top, colors.map.teal.left, colors.map.teal.right]
 
 export function polygon(ctx: CanvasRenderingContext2D, points: readonly Point[], fill: string, stroke?: string) {
   ctx.beginPath(); ctx.moveTo(points[0].x, points[0].y)
@@ -42,23 +41,4 @@ export function facade(context: PaintContext, b: Bounds, height: number, floors 
     const y0 = y + d * (.12 + column * .8 / columns), y1 = y0 + d * .48 / columns
     polygon(context.ctx, [p.project({ x: x + w, y: y0 }, z), p.project({ x: x + w, y: y1 }, z), p.project({ x: x + w, y: y1 }, z1), p.project({ x: x + w, y: y0 }, z1)], '#8bb4ba')
   }
-}
-export function shadow(context: PaintContext, b: Bounds) {
-  tile(context, b.x + .12, b.y + .12, b.width, b.height, '#64765a22', .008)
-}
-export function gable(context: PaintContext, b: Bounds, height: number, rise: number) {
-  const p = context.projection, { x, y, width: w, height: d } = b
-  const a = p.project({ x, y }, height), b1 = p.project({ x: x + w, y }, height)
-  const c = p.project({ x: x + w, y: y + d }, height), d1 = p.project({ x, y: y + d }, height)
-  const ridgeA = p.project({ x, y: y + d / 2 }, height + rise), ridgeB = p.project({ x: x + w, y: y + d / 2 }, height + rise)
-  polygon(context.ctx, [b1, c, ridgeB], '#e5d9bc')
-  polygon(context.ctx, [a, b1, ridgeB, ridgeA], '#e0aa78')
-  polygon(context.ctx, [ridgeA, ridgeB, c, d1], '#c58156')
-}
-export function textAt(context: PaintContext, text: string, x: number, y: number, color = '#24443b', size = 11) {
-  if (context.showLabels === false) return
-  const ctx = context.ctx
-  ctx.font = `600 ${size}px system-ui, sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'
-  ctx.lineWidth = 3; ctx.strokeStyle = '#ffffffed'; ctx.strokeText(text, x, y)
-  ctx.fillStyle = color; ctx.fillText(text, x, y)
 }

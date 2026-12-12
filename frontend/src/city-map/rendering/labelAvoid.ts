@@ -23,11 +23,6 @@ export function nearSpots(width: number, height: number, minGap: number, maxGap:
   }
   return out
 }
-/** Distance from the anchor (0,0) to the nearest point of the badge box placed at `spot`. */
-export function spotGap(spot: BadgeSpot, width: number, height: number): number {
-  const nx = Math.max(spot.dx, Math.min(0, spot.dx + width)), ny = Math.max(spot.dy, Math.min(0, spot.dy + height))
-  return Math.hypot(nx, ny)
-}
 
 /** Place the twin's number badges (rate / UE count) beside their node. Each badge tries its candidate offsets in order; the first that
  *  touches no obstacle (node name pills, node icons) or earlier badge wins. When none is free, a collapsible badge is dropped (null,

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from backend.onprem.core.config_files import service_profile_catalog
 from types import MappingProxyType
-from backend.onprem.core.errors import RoundConflict
 
 _catalog = service_profile_catalog()
 PROFILE_IDS = tuple(row['id'] for row in _catalog['profiles'])
@@ -11,16 +10,6 @@ if PROFILE_IDS != ('embb',):
     raise ValueError('The city catalog contains the single eMBB service')
 PROFILE_SLICES = MappingProxyType({row['id']: row['slice'] for row in _catalog['profiles']})
 SCENARIO_SLICES = dict(PROFILE_SLICES)
-
-
-class ScenarioRequestError(ValueError):
-    def __init__(self, code, detail):
-        super().__init__(detail)
-        self.code = code
-
-
-class RoundUnavailable(RoundConflict):
-    """Valid input cannot currently run against the environment."""
 
 
 def idle_snapshot():

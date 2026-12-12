@@ -19,8 +19,6 @@ const POLL_INTERVAL_MS = 2000;
 // Reconciliation can require both opening and closing observation windows.
 const REQUEST_TIMEOUT_MS = 15 * 60 * 1000;
 const STALLED_STAGE_MS = 180000;
-const ExecutionReady = createContext(false);
-export const useExecutionReady = () => useContext(ExecutionReady);
 const ActiveBootstrapScenario = createContext<string | null>(null);
 export const useActiveBootstrapScenario = () => useContext(ActiveBootstrapScenario);
 export function retryableFailureStartedAt(status: BootstrapStatus, firstSeenAt: number | null, now: number): number | null {
@@ -168,7 +166,6 @@ export function CityBootstrapGate({ children }: {
         if (!checking && !facts.networkReady) console.info('bootstrap', facts.reason);
     }, [checking, facts.networkReady, facts.reason]);
     const infrastructureUnavailable = status?.scenarioAdmission?.reasonCode === 'infrastructure.not_configured';
-    const executionReady = !checking && !problem && facts.canRequestScenario;
     const activeScenarioId = observation?.activeScenarioId ?? activeBootstrapScenario(status);
     const observed = !problem && !checking && observation !== null;
     const network: NetworkStatus = problem ? 'error' : !observed ? 'unknown'
@@ -202,9 +199,7 @@ export function CityBootstrapGate({ children }: {
         </div>
       </div>
     </FloatingDetails>;
-    return <ExecutionReady.Provider value={executionReady}>
-      <ActiveBootstrapScenario.Provider value={activeScenarioId}>
+    return <ActiveBootstrapScenario.Provider value={activeScenarioId}>
         <BootstrapControl.Provider value={control}><BootstrapReason.Provider value={facts.reason}>{children}</BootstrapReason.Provider></BootstrapControl.Provider>
-      </ActiveBootstrapScenario.Provider>
-    </ExecutionReady.Provider>;
+    </ActiveBootstrapScenario.Provider>;
 }

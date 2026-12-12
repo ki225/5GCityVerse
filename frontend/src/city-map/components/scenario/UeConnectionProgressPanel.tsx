@@ -1,22 +1,10 @@
-import { useEffect, useState } from 'react'
-import { connectionProgressState, watchConnectionProgress, type ConnectionPollState } from '../../../onprem/services/progress/ueConnectionProgress'
+import { connectionProgressState, type ConnectionPollState } from '../../../onprem/services/progress/ueConnectionProgress'
 import { parseOperationProgress, progressStatusLabel, progressWaitingLabel, progressRetryLabel, progressReasonLabel } from '../../../onprem/services/progress/progressState'
 import { type NetworkStatus } from '../../../theme/status'
 import { PulseValue } from '../CityMotion'
 import { StatusBadge, StatusDot } from '../../../theme/StatusBadge'
 const stages: Record<string,string> = {allocating:'分配 UE',connecting:'UE 連接基地台',registering:'UE 註冊與認證',pdu_establishing:'建立資料連線',establishing_pdu:'建立資料連線',starting_traffic:'啟動上／下行流量',measuring:'收集接收端量測',receiving:'收集接收端量測',ready:'連線與流量已確認',stopped:'情境已停止'}
 Object.assign(stages, {connection_setup:'建立 UE 連線', receiver_measurement:'收集接收端量測', cleanup:'回收情境資源', results:'核對情境結果'})
-export function UeConnectionProgressPanel({roundId, startedAt = 0}: {roundId:string; startedAt?:number}) {
- const [state,setState] = useState<ConnectionPollState>({progress:null,logs:[],receivedAt:0,fetching:false,error:false,more:false})
- const [now,setNow] = useState(Date.now())
- useEffect(() => {
-  setState({progress:null,logs:[],receivedAt:0,fetching:false,error:false,more:false})
-  const stop = watchConnectionProgress(roundId,setState)
-  const clock = setInterval(() => setNow(Date.now()),1000)
-  return () => { stop(); clearInterval(clock) }
- },[roundId])
- return <UeConnectionProgressView state={state.progress && state.progress.roundId !== roundId ? {progress:null,logs:[],receivedAt:0,fetching:true,error:false,more:false} : state} now={now} startedAt={startedAt}/>
-}
 /** The "received traffic" title is only true once every UE is verified; until then it shows the real count. */
 export function readyTitle(data: {requestedUes:number; counts: {receiverVerified:number|null}}) {
  const verified = data.counts.receiverVerified

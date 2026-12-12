@@ -334,10 +334,10 @@ def main() -> int:
     parser.add_argument("--frontend-command")
     parser.add_argument("--use-existing-backend", action="store_true")
     parser.add_argument("--preflight-only", action="store_true")
-    parser.add_argument("--cluster", "--native", dest="cluster", action="store_true",
-                        help="Start the backend against the commissioned cluster (see cluster_env.py); --native is a legacy alias")
-    parser.add_argument("--cluster-environment", "--native-environment", dest="cluster_environment",
-                        help="environment.json from commission_city (implies --cluster); --native-environment is a legacy alias")
+    parser.add_argument("--cluster", dest="cluster", action="store_true",
+                        help="Start the backend against the commissioned cluster (see cluster_env.py)")
+    parser.add_argument("--cluster-environment", dest="cluster_environment",
+                        help="environment.json from commission_city (implies --cluster)")
     parser.add_argument("--readiness-timeout", type=float, default=120)
     args = parser.parse_args()
     args.cluster = args.cluster or bool(args.cluster_environment)

@@ -64,7 +64,7 @@ def explain(row):
         return None
     if not (row.get("drops") or row.get("backlogBytes")):
         return None
-    return (f"it sends {sent:g} of its {capacity:g} Mbit/s (below {row["dropSat"]:.0%}): the loss and the queue come from another "
+    return (f"it sends {sent:g} of its {capacity:g} Mbit/s (below {row['dropSat']:.0%}): the loss and the queue come from another "
             "limit on the path, not from this capacity")
 
 

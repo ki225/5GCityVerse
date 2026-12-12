@@ -1,16 +1,10 @@
-import {createContext,useContext,useEffect,useRef,useState,type ReactNode} from 'react'
+import {useEffect,useRef,useState,type ReactNode} from 'react'
 import {usePresence} from '../CityMotion'
 import {createPortal} from 'react-dom'
 import {terms} from '../../../i18n/terms'
 import {latestEvent,type RoundEventsState} from '../../../onprem/services/evidence/roundEvents'
 import {EventsPanel} from './EventsPanel'
 
-const Target=createContext<HTMLDivElement|null>(null)
-export const DrawerProvider=Target.Provider
-export function DrawerContent({children}:{children:ReactNode}){
-  const host=useContext(Target)
-  return host?createPortal(children,host):null
-}
 
 export type {Entry as EventEntry}
 export type EventSample={source:string;level?:'info'|'success'|'warning'|'error';message?:string;scope?:string|null;detail:unknown}
@@ -37,7 +31,7 @@ export function useEventEntries(samples:EventSample[]){
 /** `stop` is the round's stop button: the sheet sits over the flow panel's own, so it is repeated in the sheet header.
  *  The 紀錄 entry: a toggle in the flow panel (showing the latest backend event) that opens a wide sheet with the events table.
  *  The polling-diff snapshots are kept only in the collapsed 「原始狀態(除錯)」 section. */
-export function EventLogDrawer({current,active,rawEntries,children,setHost,open:openRequest,onOpenChange,stop}:{current:RoundEventsState;active:boolean;rawEntries:Entry[];children:ReactNode;stop?:ReactNode;setHost:(node:HTMLDivElement|null)=>void;open?:boolean;onOpenChange?:(open:boolean)=>void}){
+export function EventLogDrawer({current,active,rawEntries,children,open:openRequest,onOpenChange,stop}:{current:RoundEventsState;active:boolean;rawEntries:Entry[];children:ReactNode;stop?:ReactNode;open?:boolean;onOpenChange?:(open:boolean)=>void}){
   const [openLocal,setOpenLocal]=useState(false)
   // The sheet opens short so the map stays visible; it can shrink to its title bar or grow to most of the screen.
   const [size,setSize]=useState<'min'|'compact'|'large'>('compact')
@@ -67,7 +61,7 @@ export function EventLogDrawer({current,active,rawEntries,children,setHost,open:
         {rawEntries.length?<ol>{rawEntries.slice().reverse().map(e=><li key={e.id} data-level={e.level??'info'}>
           <time>{new Date(e.at).toLocaleTimeString('zh-TW',{hour12:false})}</time> <b>{e.source}</b> {e.message}<pre>{e.scope} {e.detail}</pre></li>)}</ol>:<p>尚無原始狀態</p>}
       </details>}
-      {size!=='min'&&children}<div ref={setHost}/>
+      {size!=='min'&&children}
     </div>,document.body)}
   </section>
 }

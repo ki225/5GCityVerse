@@ -2,15 +2,6 @@ import { terms } from '../../../i18n/terms'
 import { diagnosticFields, receiverEvidenceCoverage, roundIsReleased, verifiedReceiverMeasurements, type ScenarioSnapshot } from '../../services/onpremScenarios';
 import { type ScenarioAdapter } from './ScenarioContext';
 import { hasV2SessionPublication } from '../../services/onpremScenarios';
-export function onpremJourneyStep(stage?: string): 1 | 2 | 3 | 4 {
-    if (['results_ready', 'cleaning', 'completed'].includes(stage || ''))
-        return 4;
-    if (['applying_policy', 'verifying_policy', 'measuring_result'].includes(stage || ''))
-        return 3;
-    if (['preflight', 'allocating', 'registering', 'establishing_pdu', 'verifying_connectivity', 'measuring_baseline'].includes(stage || ''))
-        return 3;
-    return 1;
-}
 export function OnpremRoundOutcome({ snapshot: s }: {
     snapshot: ScenarioSnapshot | null;
 }) {

@@ -70,16 +70,6 @@ export function achievementFromVerdict(verdict: RoundVerdict | null | undefined)
 export function achievementParts(a: Achievement): Array<{ key: 'met' | 'notMet' | 'undecided'; n: number; label: string }> {
   return ([{ key: 'met', n: a.met, label: '達標' }, { key: 'notMet', n: a.notMet, label: '未達標' }, { key: 'undecided', n: a.unjudged, label: '未判定' }] as const).filter(p => p.n > 0)
 }
-/** ESTIMATE from the receiver samples (mean RTT, receiver loss). Only for chart annotations, never for a verdict count. */
-export function achievement(series: readonly UeSeries[], targets: ReadonlyMap<string, QualityTarget>, windowMs = 15000): Achievement {
-  const result: Achievement = { met: 0, notMet: 0, unjudged: 0, total: series.length }
-  for (const s of series) {
-    const end = s.points[s.points.length - 1]?.t ?? 0
-    const verdict = meetsTarget(average(s.points.filter(p => p.t > end - windowMs)), targets.get(s.demandId))
-    if (verdict === null) result.unjudged++; else if (verdict) result.met++; else result.notMet++
-  }
-  return result
-}
 
 export interface AiChoice { kind?: string; demandId?: string; gnb?: string; facility?: string; site?: string; deployment?: string }
 export interface AiMark { id: string; at: number; action: string | null; ueIds: string[]; gnbIds: string[]; label: string; insufficient?: boolean }
@@ -188,17 +178,4 @@ export function routeAfterGnb(paths: readonly (RoutePath & { id?: string })[] | 
     return [n3.toId!, ...(n6?.toId && n6.toId !== n3.toId ? [n6.toId] : [])]
   }
   return []
-}
-
-const phaseLabels: Record<string, string> = { deciding: '決策中', discussed: '三方討論完成', applying: '調整中', applied: '已套用', measured: '量測調整效果完成',
-  completed: '維持現況', failed: '失敗', cancelled: '已取消' }
-/** AI rounds as timeline rows: one row per phase an AI decision went through. */
-export function aiTimelineEntries(events: readonly AgentEvent[], actionName: (action: string | null) => string): Array<{ id: number; at: number; source: string; message: string }> {
-  return (aiEvents(events) as AiEvent[]).flatMap(e => {
-    const at = toMs(e.at), phase = e.phase ?? e.status ?? ''
-    if (!Number.isFinite(at) || !phaseLabels[phase]) return []
-    const kind = choiceOf(e)?.kind
-    const action = kind && kind !== 'hold' ? ' · ' + actionName(kind) : ''
-    return [{ id: 1e9 + e.sequence, at, source: 'AI', message: `AI 第 ${(e.cycle ?? 0) + 1} 輪 · ${phaseLabels[phase]}${action}` }]
-  })
 }

@@ -25,7 +25,6 @@ export type ScenarioAdapter = {
 };
 const ScenarioContext = createContext<ScenarioAdapter | null>(null);
 export const useOnpremScenario = () => useContext(ScenarioContext);
-export const ScenarioAdapterProvider = ScenarioContext.Provider;
 export function OnpremScenarioProvider({ children }: {
     children: ReactNode;
 }) {

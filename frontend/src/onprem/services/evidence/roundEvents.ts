@@ -46,8 +46,6 @@ const ROUND_STATES: Record<string, string> = { completed: '已結束', cleaning:
 export const roundStateLabel = (state: string | null) => state ? ROUND_STATES[state] ?? state : '未知'
 export const roundLabel = (round: RoundListItem) =>
   `${round.startedAt ? new Date(round.startedAt).toLocaleString('zh-TW', { hour12: false }) : round.roundId} · ${round.ueCount ?? '?'} 台 UE · ${roundStateLabel(round.state)}`
-/** The round the page shows by default: the one that is active, else the newest. */
-export const defaultRound = (active: string | null, rounds: readonly RoundListItem[]): string | null => active ?? rounds[0]?.roundId ?? null
 
 // ---- the events page: filter, sort, search ----
 export type LevelFilter = 'all' | 'warn' | 'error'
@@ -84,12 +82,6 @@ export function highlightParts(text: string, query: string): Array<{ text: strin
 }
 export const latestEvent = (events: readonly RoundEvent[]): RoundEvent | undefined =>
   events.reduce<RoundEvent | undefined>((best, e) => !best || e.at > best.at || (e.at === best.at && e.seq > best.seq) ? e : best, undefined)
-
-/** Machine kinds the screen names itself (zh-TW), beyond the backend's own text: the cleanup retry and the "not enough data" hold. */
-export const EVENT_KIND_NAMES: Record<string, string> = {
-  'scenario.cleanup_retrying': '清理重試中', 'scenario.cleanup_retry_succeeded': '清理重試成功',
-  'scenario.cleanup_blocked': '清理受阻', 'scenario.cleanup_done': '清理完成', 'scenario.stop_requested': '要求停止',
-}
 export type EventTag = 'cleanup_retry' | 'cleanup_retry_ok' | 'insufficient'
 export type InsufficientSamples = Record<string, { rate: number; probes: number }>
 /** The AI held because a UE had too few samples (skipReason insufficient_samples). Returns the per-demand counts ({} when the event carries none). */

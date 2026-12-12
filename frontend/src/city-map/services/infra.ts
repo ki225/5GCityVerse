@@ -1,6 +1,3 @@
-import { Application, DataCenter, Gnb, NetworkFunction } from '../domain/model'
-import type { CityMap, CityObject } from '../domain/model'
-
 export type QuantityPair = { cpu: string | null; memory: string | null }
 export interface InfraContainer { name: string; image: string | null; requests: QuantityPair; limits: QuantityPair; ready: boolean; restarts: number }
 export interface InfraPod {
@@ -10,15 +7,6 @@ export interface InfraPod {
 }
 export interface InfraSnapshot { schemaVersion: 'cityverse.city-infra/v1'; source: 'kubernetes-pod-spec'; observedAt: string; namespace: string; pods: InfraPod[]; usageAvailable: false }
 export interface InfraSource { read(signal: AbortSignal): Promise<InfraSnapshot> }
-
-export function infraTarget(map: CityMap, object: CityObject | null): DataCenter | Gnb | null {
-  if (object instanceof DataCenter || object instanceof Gnb) return object
-  if (object instanceof NetworkFunction || object instanceof Application) {
-    const host = map.get(object.siteId)
-    return host instanceof DataCenter ? host : null
-  }
-  return null
-}
 
 export function parseInfraSnapshot(raw: unknown): InfraSnapshot {
   const data = raw as InfraSnapshot

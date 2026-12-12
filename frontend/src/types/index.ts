@@ -170,7 +170,6 @@ export interface RuntimeStatus {
 }
 // AI Agent
 export type RiskLevel = 'low' | 'medium' | 'high' | 'critical';
-export type AgentStatus = 'idle' | 'analyzing' | 'executing' | 'done' | 'error';
 export interface AgentAction {
     type: 'nef_pfd' | 'nef_traffic_influence' | 'nef_qos' | 'k8s_hpa' | 'iperf3' | 'prometheus' | 'free5gc_subscriber' | 'free5gc_qer';
     tool?: string;
@@ -385,15 +384,6 @@ export interface PacketFlow {
         bitrateMbps: number;
         priority: number;
     }>;
-}
-// City Nodes (SVG)
-export interface CityNode {
-    id: string;
-    label: string;
-    x: number;
-    y: number;
-    type: 'district' | 'core' | 'upf' | 'gnb';
-    activeSlices: SliceType[];
 }
 // WebSocket Messages
 export type WsMessageType = 'pod_event' | 'metrics_update' | 'agent_decision' | 'agent_action' | 'slice_update' | 'event_started' | 'event_blocked' | 'event_reset' | 'runtime_priming' | 'runtime_primed' | 'free5gc_status' | 'network_snapshot';

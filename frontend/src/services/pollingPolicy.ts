@@ -8,14 +8,11 @@ let active = true
 let roundEnded = false
 export const ROUND_ENDED_POLL_MS = 60000
 const listeners = new Set<() => void>()
-
-export const scenarioActive = () => active
 export function setScenarioActive(next: boolean) {
   if (next === active) return
   active = next
   for (const listener of [...listeners]) listener()
 }
-export const isRoundEnded = () => roundEnded
 export function setRoundEnded(next: boolean) {
   if (next === roundEnded) return
   roundEnded = next

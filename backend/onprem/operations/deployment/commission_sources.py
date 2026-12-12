@@ -94,7 +94,7 @@ def source_documents(c, mapping, manifest, docs, observed, kube, args, save, pla
     variables = write_operator_configuration(c, origin, directory, mapping['workloads'])
     variables.update(CITYVERSE_ONPREM_ROUND_STATE_FILE=str(files/'rounds.sqlite3'),
         CITYVERSE_MANAGED_QOS_SOCKET=str(args.state_dir/'managed-qos'/'smf.sock'),
-        CITYVERSE_ONPREM_CREDENTIALS_FILE=str(credentials), KUBECONFIG=str(args.kubeconfig),
+        KUBECONFIG=str(args.kubeconfig),
         CITYVERSE_GNB_ARTIFACT_DIR=str(args.gnb_artifact))
     with (directory/'operator.env').open('x', encoding='utf-8') as stream:
         for key, value in variables.items():

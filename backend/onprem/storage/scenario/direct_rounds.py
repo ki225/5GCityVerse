@@ -39,11 +39,6 @@ def _capped_map(rows, limit=LIST_LIMIT):
     return dict(list(rows.items())[:limit]), dict(total=len(rows), truncated=len(rows) > limit)
 
 
-def _proposal_ids(rows):
-    """Candidate ids of one agent's proposals (negotiation.clean_proposals keeps dict(candidateId=..., ...) rows)."""
-    return [p.get('candidateId') if isinstance(p, dict) else p for p in rows][:10]
-
-
 AGENT_LIMIT = 10           # agents kept per negotiation map in the summary
 APPLICATIONS_LIGHT = 10    # steer.applications entries in the light view
 SHORT_TEXT = 60

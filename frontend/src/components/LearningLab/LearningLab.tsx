@@ -8,7 +8,7 @@ import {aiActivity,liveRates,perUeSeries,type UeSample} from '../../onprem/servi
 import {actionLabels} from '../../i18n/terms'
 import {CityDemandWorkspaceView,CityStartupView,useDemandWorkspace} from '../../city-map/components/demand/CityDemandWorkspace'
 import {ScenarioLaunchProgress} from '../../city-map/components/scenario/ScenarioLaunchProgress'
-import {EventLogDrawer,DrawerProvider,useEventEntries} from '../../city-map/components/scenario/EventLogDrawer'
+import {EventLogDrawer,useEventEntries} from '../../city-map/components/scenario/EventLogDrawer'
 import {useCityDemand} from '../../city-map/context/CityDemandContext'
 import {useFormalIntent} from '../../city-map/context/FormalIntentContext'
 import {CityMonitorProvider} from '../../city-map/context/CityMonitorContext'
@@ -115,7 +115,6 @@ function LearningWorkspace(){
   const diff=useDraftDiff(state.catalog,state.draft?.scenarioRunId,state.draft?.revision,editingRound,Boolean(state.draft&&!model.hasUnsavedChanges()))
   const [selection,setSelection]=useState<DemandSelection>(null)
   useEffect(()=>setSelection(null),[model,step])
-  const [host,setHost]=useState<HTMLDivElement|null>(null)
   const liveDraft=state.roundDraft, sub=liveDraft?.nativeExecution.submission
   const directions = useMemo(() => {
     const byResident = new Map<string,string>()
@@ -254,7 +253,7 @@ function LearningWorkspace(){
     {source:terms.formal,scope:intent?.intent_id,detail:intent?.latest_operation},
     {source:terms.stopLog,scope:sub?scope:flow.stopLog?.roundId,detail:sub?(state.stopRequested?{requested:true}:null):flow.stopLog},
   ])
-  return <DrawerProvider value={host}><div className="city-lab-shell bg-slate-50 text-slate-900"><main className="city-layout-main">
+  return <div className="city-lab-shell bg-slate-50 text-slate-900"><main className="city-layout-main">
     <div data-testid="learning-workspace" className="city-experiment-workspace" data-intro={intro.phase}>
       {intro.phase!=='done' && <div className="city-intro-loader" aria-hidden="true"><i/></div>}
       <CityNetworkMap twin={twin} planning={step===1} model={model} state={state} selection={selection} onSelectDemand={setSelection} directions={directions} introStart={intro.start} round={state.stopRequested || flow.stopping || connection.progress?.status==='stopped' ? null : round ?? null} progress={fresh?connection.progress:null}/>
@@ -295,7 +294,7 @@ function LearningWorkspace(){
                 setStep(1)}}>{terms.nextDemand}</button>
           </>}
         </div>
-        <EventLogDrawer current={eventState} active={roundActive} rawEntries={rawEntries} setHost={setHost} stop={stopControl('scenario-stop-sheet')} open={drawerOpen} onOpenChange={setDrawerOpen}>
+        <EventLogDrawer current={eventState} active={roundActive} rawEntries={rawEntries} stop={stopControl('scenario-stop-sheet')} open={drawerOpen} onOpenChange={setDrawerOpen}>
           <details><summary>{terms.technical}</summary>
             <CityDiscussionView view={discussion}/>
             <pre>{JSON.stringify({readiness:state.executionReadiness,blocker:state.discussionBlocker},null,2)}</pre>
@@ -307,5 +306,5 @@ function LearningWorkspace(){
         </EventLogDrawer>
       </section>
     </div>
-  </main></div></DrawerProvider>
+  </main></div>
 }
