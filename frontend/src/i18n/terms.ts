@@ -37,6 +37,8 @@ export const continuityLabels: Record<ContinuityRequirement,string> = {
 export const siteNames: Record<string,string> = {central:'中心機房',distributed:'區域機房',edge:'邊緣機房',ran:'基地台'}
 
 export const actionLabels: Record<string,string> = {
+  hold: '維持現狀', scale_nf: '調整核心網元副本', reattach_ue: 'UE 重新附著', deploy_gnb: '啟用 gNB',
+  steer_session: '切換 UPF', deploy_upf: '啟用 UPF', drain_upf: '排空 UPF',
   update_qos: '調整流量政策', resize_nf: '調整網元運算容量', add_upf: '增加資料轉送網元', place_nf: '配置網元位置',
   place_application: '部署應用服務', assign_sessions: '分配網路連線', establish_sessions: '建立網路連線',
   reestablish_sessions: '重建網路連線', bind_application_endpoint: '切換應用服務路徑',

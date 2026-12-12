@@ -35,7 +35,32 @@ export type AgentEvent = {
   endedAt: string | number | null; durationMs?: number | null; inputSummary: unknown; outputSummary: unknown
   actionId?: string | null; relation?: string; evidenceRef?: string | null; targetRefs?: TargetRef[]
 }
+type CityDemand = {
+  demandId: string; ueId: string; state: string; position?: {x:number; y:number} | null
+  useCase?: keyof typeof import('../../../services/intent/cityDemandWorkspace').useCases
+  priority?: string; qualityLevel?: string; continuityRequirement?: string
+  direction?: string; offeredBps?: number; actualGnbId?: string; expectedGnbId?: string
+  upfId?: string; applicationSite?: string; pduEstablished?: boolean
+}
+type CitySnapshot = {
+  policy: import('../../../services/intent/cityDemandWorkspace').DecisionPolicy
+  demands: CityDemand[]; decisionId?: string
+  sites?: Record<string, {tier:string; applications:number; maxApplications:number; requestedMillicores:number | null
+    budgetMillicores:number; requestedMemoryBytes:number | null; budgetMemoryBytes:number; unknown?:string}>
+  nfs?: Array<{nf:string; pods:number; cpuUtil:number | null; throttleRatio:number | null; verdict:string}>
+  calls?: Array<{agent:string; phase:string; failed:boolean; tools:string[]}>
+  scale?: {component:string; before:{readyReplicas:number}; after:{readyReplicas:number}}
+}
 export type RoundDecision = {
+  applied?: boolean | null
+  gnbLoad?: Record<string,{capacityMbps:number | null; utilization:number | null; bottleneck?:string}>
+  accessOptions?: Record<string,{currentGnbId:string; siteOptions:Array<{site:string; current:boolean; modelRttMs:number | null}>
+    upfOptions?:Array<{upfId:string; site:string; accepting:boolean; deployed:boolean; modelRttMsWithApp:number | null; utilization:number | null}>}>
+  evidence?: {validationError?:string; negotiationOutcome?:string; negotiation?:{
+    totals?:{modelCalls:number; toolCalls:number; inputTokens:number; outputTokens:number; attemptsWithoutUsage:number; seconds:number}
+    arbitration?:{candidateId:string; reason:string}
+  }}
+
   id: string; cycle: number; action: string | null; reason: string | null; outcome: string | null; improvementPercent: number | null
   beforeRef: string | null; afterRef: string | null; actionRef: string | null
   at?: string | null; beforeSampleIds?: string[]; afterSampleIds?: string[]; scenario?: string | null
@@ -70,6 +95,7 @@ export const failedMetricLabels = { rtt_p95: 'RTT 超標', loss: '遺失率超�
 export type RoundObservability = {
   orchestration?:DiscussionView
   verdict?: RoundVerdict
+  city?: CitySnapshot
   schemaVersion: 'cityverse.round-observability/v1'; roundId: string; generation: number; observedAt: string | null
   agent: { role?: string | null; phase?: string | null; tool?: string | null; status?: string | null; cycle?: number | null
     callId?: string | null; startedAt?: string | number | null; updatedAt?: string | number | null; targetRefs?: TargetRef[] } | null

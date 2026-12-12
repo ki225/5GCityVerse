@@ -22,7 +22,7 @@ export const mergeRoundEvents = (current: RoundEvent[], incoming: RoundEvent[]):
   [...new Map([...current, ...incoming].map(e => [e.id, e])).values()].sort((a, b) => a.seq - b.seq)
 
 /** Polling state of one event list: which round it is, the cursor to ask `afterSeq` with, and the merged events. */
-export type RoundEventsState = { roundId: string | null; cursor: number; events: RoundEvent[] }
+export type RoundEventsState = { roundId: string | null; cursor: number; events: RoundEvent[]; stale?:boolean }
 export const emptyRoundEvents: RoundEventsState = { roundId: null, cursor: 0, events: [] }
 /** Fold one polled page into the state. When following "the latest round" and a different round answers than the one held,
  *  a page asked with a non-zero cursor may have skipped events, so it is dropped and `refetch` says to read again from seq 0
@@ -56,7 +56,7 @@ export const ROW_CAP = 2000
 const flat = (value: unknown): string[] => value === null || value === undefined ? []
   : typeof value === 'object' ? Object.values(value as object).flatMap(flat) : [String(value)]
 /** What the full-text search looks at besides the text: the UE id and every value of `params` (nested too). */
-export const searchText = (e: RoundEvent) => [e.text, e.ueId ?? '', ...flat(e.params)].join('\n').toLowerCase()
+export const searchText = (e: RoundEvent) => [e.kind, e.text, e.demandId ?? '', e.ueId ?? '', ...flat(e.params)].join('\n').toLowerCase()
 export function filterEvents(events: readonly RoundEvent[], filter: EventFilter): RoundEvent[] {
   const query = filter.query.trim().toLowerCase()
   return events.filter(e => (filter.level === 'all' || (filter.level === 'warn' ? e.level === 'warn' || e.level === 'error' : e.level === 'error'))
@@ -115,7 +115,7 @@ export type Milestone = { id: string; at: number; level: RoundEvent['level']; te
   detail?: string }
 /** The few events worth a line in the progress step; everything else lives in the full list. */
 const MILESTONE_KINDS = new Set(['scenario.submitted', 'scenario.all_connected', 'scenario.stop_requested', 'scenario.cleanup_done',
-  'scenario.failed', 'scenario.cleanup_blocked', 'scenario.cleanup_retrying', 'scenario.cleanup_retry_succeeded', 'ue.failed', 'verdict.changed'])
+  'scenario.failed', 'scenario.cleanup_blocked', 'scenario.cleanup_retrying', 'scenario.cleanup_retry_succeeded', 'ue.failed', 'ue.path_changed', 'verdict.changed'])
 /** Network log events (kind `net.*`): only the failure-type ones are milestones; registration, PDU and release lines stay out. */
 const NET_MILESTONE_KINDS = new Set(['net.ue.reg_rejected', 'net.ue.auth_failed', 'net.ue.pdu_rejected', 'net.ue.release_requested',
   'net.gnb.ng_setup_failed', 'net.gnb.ue_setup_failed', 'net.error'])

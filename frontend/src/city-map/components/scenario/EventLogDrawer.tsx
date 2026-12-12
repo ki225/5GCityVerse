@@ -28,40 +28,43 @@ export function useEventEntries(samples:EventSample[]){
   },[samples])
   return entries
 }
-/** `stop` is the round's stop button: the sheet sits over the flow panel's own, so it is repeated in the sheet header.
- *  The 紀錄 entry: a toggle in the flow panel (showing the latest backend event) that opens a wide sheet with the events table.
- *  The polling-diff snapshots are kept only in the collapsed 「原始狀態(除錯)」 section. */
-export function EventLogDrawer({current,active,rawEntries,children,open:openRequest,onOpenChange,stop}:{current:RoundEventsState;active:boolean;rawEntries:Entry[];children:ReactNode;stop?:ReactNode;open?:boolean;onOpenChange?:(open:boolean)=>void}){
-  const [openLocal,setOpenLocal]=useState(false)
-  // The sheet opens short so the map stays visible; it can shrink to its title bar or grow to most of the screen.
-  const [size,setSize]=useState<'min'|'compact'|'large'>('compact')
-  const open=openRequest??openLocal
-  const setOpen=(value:boolean)=>{setOpenLocal(value);onOpenChange?.(value)}
-  const presence=usePresence(open ? true : null)
+const tabs={city:'城市儀表板',events:'事件',logs:'網路日誌'}
+export type Panel=keyof typeof tabs|null
+
+export function EventLogDrawer({current,active,rawEntries,children,panel,onPanel,stop,dashboard}:{
+  current:RoundEventsState; active:boolean; rawEntries:Entry[]; children:ReactNode; stop?:ReactNode
+  panel:Panel; onPanel:(tab:Panel)=>void; dashboard:ReactNode
+}){
+  const [size,setSize]=useState<'min'|'compact'|'large'>('large')
+  const {content,closing}=usePresence(panel)
   const latest=latestEvent(current.events)
-  const section=useRef<HTMLElement>(null)
-  useEffect(()=>{if(openRequest)section.current?.scrollIntoView?.({block:'nearest'})},[openRequest])
   useEffect(()=>{
-    if(!open)return
-    const onKey=(e:KeyboardEvent)=>{if(e.key==='Escape')setOpen(false)}
+    if(!panel)return
+    const onKey=(e:KeyboardEvent)=>{if(e.key==='Escape')onPanel(null)}
     window.addEventListener('keydown',onKey);return()=>window.removeEventListener('keydown',onKey)
-  })
-  return <section ref={section} className="experiment-stop-log event-drawer" data-testid="event-log-drawer">
-    <button type="button" className="experiment-log-toggle" aria-expanded={open} onClick={()=>setOpen(!open)}>
-      <strong>{open?'▾':'▸'} {terms.events}</strong><span>{latest?.text??terms.noEvents}</span><small>{current.events.length}</small>
+  },[panel,onPanel])
+  const nav=<nav className="events-seg" aria-label="城市觀測">
+    {(Object.keys(tabs) as Array<keyof typeof tabs>).map(key=>
+      <button key={key} type="button" aria-pressed={panel===key} onClick={()=>{onPanel(key);setSize('large')}}>
+        {tabs[key]}{key==='events'?' · '+current.events.length:''}</button>)}
+  </nav>
+  return <section className="experiment-stop-log event-drawer" data-testid="event-log-drawer">
+    {nav}
+    <button type="button" className="experiment-log-toggle" aria-expanded={panel!==null} onClick={()=>onPanel(panel?null:'events')}>
+      <span>{current.stale?'事件更新中斷':latest?.text??terms.noEvents}</span>
     </button>
-    {presence.content && createPortal(<div className="events-sheet" role="dialog" aria-label="事件" data-testid="events-sheet" data-size={size} data-closing={presence.closing} aria-hidden={presence.closing}>
-      <header><h2>事件</h2><span className="events-sheet-actions">
+    {content && createPortal(<div className="events-sheet" role="dialog" aria-label={tabs[content]} data-testid="events-sheet" data-size={size} data-closing={closing} aria-hidden={closing}>
+      <header>{nav}<span className="events-sheet-actions">
         {stop}
         <button type="button" data-testid="events-collapse" aria-pressed={size==='min'} onClick={()=>setSize(size==='min'?'compact':'min')}>{size==='min'?'展開':'收合'}</button>
         <button type="button" data-testid="events-enlarge" aria-pressed={size==='large'} onClick={()=>setSize(size==='large'?'compact':'large')}>{size==='large'?'縮小':'放大'}</button>
-        <button type="button" data-testid="events-close" onClick={()=>setOpen(false)}>關閉 ✕</button></span></header>
-      {size!=='min'&&<EventsPanel current={current} active={active}/>}
-      {size!=='min'&&<details className="events-raw" data-testid="events-raw"><summary>原始狀態(除錯)</summary>
+        <button type="button" data-testid="events-close" onClick={()=>onPanel(null)}>關閉 ✕</button></span></header>
+      {size!=='min'&&(content==='city'?dashboard:<EventsPanel key={content} logs={content==='logs'} current={current} active={active}/>)}
+      {size!=='min'&&content==='events'&&<details className="events-raw" data-testid="events-raw"><summary>原始狀態(除錯)</summary>
         {rawEntries.length?<ol>{rawEntries.slice().reverse().map(e=><li key={e.id} data-level={e.level??'info'}>
           <time>{new Date(e.at).toLocaleTimeString('zh-TW',{hour12:false})}</time> <b>{e.source}</b> {e.message}<pre>{e.scope} {e.detail}</pre></li>)}</ol>:<p>尚無原始狀態</p>}
       </details>}
-      {size!=='min'&&children}
+      {size!=='min'&&content==='events'&&children}
     </div>,document.body)}
   </section>
 }

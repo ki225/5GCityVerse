@@ -8,7 +8,8 @@ import {aiActivity,liveRates,perUeSeries,type UeSample} from '../../onprem/servi
 import {actionLabels} from '../../i18n/terms'
 import {CityDemandWorkspaceView,CityStartupView,useDemandWorkspace} from '../../city-map/components/demand/CityDemandWorkspace'
 import {ScenarioLaunchProgress} from '../../city-map/components/scenario/ScenarioLaunchProgress'
-import {EventLogDrawer,useEventEntries} from '../../city-map/components/scenario/EventLogDrawer'
+import {CityDashboard,VerdictSummary} from '../../city-map/components/scenario/CityDashboard'
+import {EventLogDrawer,useEventEntries,type Panel} from '../../city-map/components/scenario/EventLogDrawer'
 import {useCityDemand} from '../../city-map/context/CityDemandContext'
 import {useFormalIntent} from '../../city-map/context/FormalIntentContext'
 import {CityMonitorProvider} from '../../city-map/context/CityMonitorContext'
@@ -159,6 +160,8 @@ function LearningWorkspace(){
   else if(keptObservation.current&&keptObservation.current.round!==(ownRound??scope))keptObservation.current=null
   const kept=!live.observation?.data&&keptObservation.current&&keptObservation.current.round===(ownRound??scope)?keptObservation.current.value:undefined
   const scoped=kept?{...live,observation:kept}:live
+  const policy=scoped.observation?.data?.city?.policy??state.policy
+  const actor=policy==='rule'?'規則引擎':policy==='hold'?'觀測':'AI'
   const observedVerdict=scoped.observation?.data?.verdict
   const observedSamples=scoped.observation?.samples,observedEvents=scoped.observation?.events
   const twin=useMemo<TwinInput>(()=>{
@@ -166,8 +169,8 @@ function LearningWorkspace(){
     const ai=aiActivity(observedEvents??[],adapter.now,ueOf,a=>actionLabels[a??'']??a??'調整')
     const cycle=sys.state?.ai,aiState=sys.state?.scenario.state
     const round=cycle?.maxCycles?` · 第 ${cycle.cycle}/${cycle.maxCycles} 輪`:''
-    const banner=aiState==='AI_APPLYING'||ai.applying?'AI 調整中'+(ai.label?' · '+ai.label:'')+round
-      :aiState==='AI_DECIDING'||ai.thinking?'AI 決策中'+round:aiState==='AI_MEASURING'?'AI 量測調整效果'+round:null
+    const banner=aiState==='AI_APPLYING'||ai.applying?actor+' 調整中'+(ai.label?' · '+ai.label:'')+round
+      :aiState==='AI_DECIDING'||ai.thinking?(policy==='hold'?'收集量測中':actor+' 決策中')+round:aiState==='AI_MEASURING'?'量測調整效果'+round:null
     const demandIds=new Map<string,string[]>()
     for(const d of chartDemands)demandIds.set(d.ueId,[...(demandIds.get(d.ueId)??[]),d.demandId])
     const verdicts=new Map<string,'met'|'not_met'|'undecided'>()
@@ -176,7 +179,7 @@ function LearningWorkspace(){
       verdicts.set(p.ueId,before==='not_met'||p.verdict==='not_met'?'not_met':before==='undecided'||p.verdict==='undecided'?'undecided':'met')
     }
     return {rates:liveRates(perUeSeries((observedSamples??[]) as UeSample[]),adapter.now),demandIds,ai,banner,verdicts}
-  },[observedSamples,observedEvents,observedVerdict,adapter.now,chartDemands,sys.state])
+  },[actor,policy,observedSamples,observedEvents,observedVerdict,adapter.now,chartDemands,sys.state])
   const intent=liveDraft && formal.active?.scenario_binding?.roundId!==scope ? null:formal.active
   const sameDraft=state.draft?.scenarioRunId===liveDraft?.scenarioRunId
   const discussion=liveDraft?.orchestration??(sameDraft?state.admission?.orchestration:undefined)??scoped.snapshot?.orchestration??intent?.latest_operation?.orchestration
@@ -214,7 +217,7 @@ function LearningWorkspace(){
     return null
   }
   const roundActive=allowed.stop&&Boolean(sysRound)&&sys.connectivity==='live'
-  const activeNote=sysState==='EDITING'?'情境進行中(AI 已結束,流量持續)':sysState&&['OBSERVING','AI_DECIDING','AI_APPLYING','AI_MEASURING'].includes(sysState)?'情境進行中(AI 運作中)':'情境進行中'
+  const activeNote=sysState==='EDITING'?'情境進行中（決策已結束，流量持續）':sysState&&['OBSERVING','AI_DECIDING','AI_APPLYING','AI_MEASURING'].includes(sysState)?'情境進行中（'+actor+'運作中）':'情境進行中'
   useEffect(()=>{if(formal.editDemandRevision)setStep(1)},[formal.editDemandRevision])
   const draft=state.draft
   const completed = [Boolean(draft?.status==='frozen'), Boolean(sub?.status==='completed' || (fresh && connection.progress?.status==='ready')), Boolean(met || failed)]
@@ -240,7 +243,7 @@ function LearningWorkspace(){
   const timeline=useMemo(()=>milestones(eventState.events),[eventState.events])
   const cleanupRetry=useMemo(()=>cleanupRetryState(eventState.events),[eventState.events])
   const ueOfDemand=(id:string)=>chartDemands.find(d=>d.demandId===id)?.ueId
-  const [drawerOpen,setDrawerOpen]=useState(false)
+  const [panel,setPanel]=useState<Panel>(null)
   const rawEntries=useEventEntries([
     {source:terms.save,level:'success',scope:draft?.scenarioRunId,message:draft?.status==='frozen'?terms.locked:terms.saved,
       detail:draft && {revision:draft.revision,status:draft.status}},
@@ -275,9 +278,11 @@ function LearningWorkspace(){
               {!['completed','cancelled','blocked','interrupted'].includes(sub.status) && <ScenarioLaunchProgress connection={connection}/>}</> : <ScenarioLaunchProgress/>}
             {!sub&&!flow.reference&&!flow.queued&&!flow.pending&&!recovery && <p>{terms.noScenario}</p>}
             {cleanupRetry?.retrying && <p className="cleanup-retrying" data-testid="cleanup-retrying" role="status">{terms.cleanupRetrying(cleanupRetry.attempt)}</p>}
-            <ExecutionTimeline milestones={timeline} ueOfDemand={ueOfDemand} onOpenAll={()=>setDrawerOpen(true)} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} disconnected={Boolean(formal.error)}/>
+            {shownVerdict&&<button type="button" className="board-open" onClick={()=>setPanel('city')}>
+              <VerdictSummary verdict={shownVerdict}/> ›</button>}
+            <ExecutionTimeline milestones={timeline} ueOfDemand={ueOfDemand} onOpenAll={()=>setPanel('events')} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} disconnected={Boolean(formal.error)}/>
             <FormalIntentProgress submission={liveDraft&&!intent?null:formal.submission} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} error={formal.error}/>
-            {sysState&&sysState!=='EDITING'&&sysState!=='NO_CITY'&&<p data-testid="ai-auto-progress" className="text-xs text-slate-600">{terms.aiAutoNote(sys.state?.ai.maxCycles??null,sys.state?.ai.cycle||undefined)}</p>}
+            {sysState&&sysState!=='EDITING'&&sysState!=='NO_CITY'&&<p data-testid="ai-auto-progress" className="text-xs text-slate-600">{policy==='hold'?'僅觀測流量與資源，不變更網路設定。':policy==='rule'?'依規則評估候選動作，套用前重新檢查限制。':terms.aiAutoNote(sys.state?.ai.maxCycles??null,sys.state?.ai.cycle||undefined)}</p>}
             {stopControl('scenario-stop')}
             {state.error && <p role="alert">{workspaceMessage(state.error)}</p>}
           </>}
@@ -294,7 +299,8 @@ function LearningWorkspace(){
                 setStep(1)}}>{terms.nextDemand}</button>
           </>}
         </div>
-        <EventLogDrawer current={eventState} active={roundActive} rawEntries={rawEntries} stop={stopControl('scenario-stop-sheet')} open={drawerOpen} onOpenChange={setDrawerOpen}>
+        <EventLogDrawer current={eventState} active={roundActive} rawEntries={rawEntries} stop={stopControl('scenario-stop-sheet')} panel={panel} onPanel={setPanel}
+          dashboard={<CityDashboard data={shownObs?.data} stale={!!shownObs?.error||!!kept} ended={!!ended}/>}>
           <details><summary>{terms.technical}</summary>
             <CityDiscussionView view={discussion}/>
             <pre>{JSON.stringify({readiness:state.executionReadiness,blocker:state.discussionBlocker},null,2)}</pre>
