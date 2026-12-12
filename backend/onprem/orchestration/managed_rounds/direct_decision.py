@@ -96,7 +96,8 @@ def options(values):
 CANDIDATE_NOTE = (
     "candidates lists every change allowed this round; choose one by its id (H holds). Each carries its parameters, "
     "the expected effect from the latency / cell-capacity model and the core observations, and its cost. Deterministic "
-    "rules built the list: destinations that would be overloaded, not lighter, or over a UE's RTT target are left out, a "
+    "rules reject overloaded cells and destinations over the UE's RTT target. Equal cell load is allowed for "
+    "an observed RTT miss with at least 10% modeled improvement. A "
     "UE moved by a recent decision is not moved again, and changes that stop requested service are never offered. "
     "excludedCandidates says what was ruled out and why. The chosen candidate is re-checked against the newest round "
     "state before it runs; if it no longer holds, the round holds instead."

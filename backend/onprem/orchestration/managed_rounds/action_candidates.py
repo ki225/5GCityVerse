@@ -362,6 +362,8 @@ def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_fac
             current = next((o for o in options if o.get("current")), {})
             now = current.get("utilization")
             limit = min((t for t in (rtt_target(demands[k]) for k in live) if t is not None), default=None)
+            late = any(unmet(demands[k]) and rtt_missed(demands[k]) for k in live)
+            current_rtt = current.get("modelRttMs")
             for o in options:
                 moved_util = o.get("utilizationIfMoved")
                 if o.get("current") or not o.get("eligible") or moved_util is None:
@@ -369,7 +371,10 @@ def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_fac
                 why = None
                 if moved_util > OVERLOAD:
                     why = f"would overload {o['gnbId']} (utilization {moved_util:g})"
-                elif now is not None and moved_util >= now:
+                elif now is not None and moved_util >= now and not (
+                    moved_util == now and late and current_rtt and o.get("modelRttMs") is not None
+                    and o["modelRttMs"] <= current_rtt * (1 - MIN_RTT_GAIN) and o.get("bottleneck") != CONGESTED
+                ):
                     why = f"{o['gnbId']} would not be lighter than the current gNB ({moved_util:g} >= {now:g})"
                 elif limit is not None and o.get("modelRttMs") is not None and o["modelRttMs"] > limit:
                     why = f"model RTT {o['modelRttMs']:g} ms at {o['gnbId']} exceeds the RTT target {limit:g} ms"

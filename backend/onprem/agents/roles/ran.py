@@ -8,7 +8,8 @@ _REVISE = (_PROPOSE + " The service agent objected to all of your previous propo
 RAN = Role(
     name="ran",
     goal=("You are the RAN agent. You own the radio side: which gNB serves each UE and whether a new gNB is deployed. "
-          "Your goal is to relieve saturated cells (cell load, access options) with as few UE moves as possible. You may "
+          "Relieve saturated cells or address observed RTT misses with as few UE moves as possible. "
+          "For latency, compare path RTT even at equal load. Weigh the interruption of re-registration. You may "
           "only propose your own candidates."),
     tools=("get_round_overview", "get_ue_qos", "get_cell_load", "get_access_options", "get_host_pressure",
            "get_recent_decisions", "list_my_candidates", "explain_candidate", "get_notes"),

@@ -35,6 +35,25 @@ def test_demand_and_path_reach_the_agent():
         parse_service_demands([dict(raw, useCase="unknown")])
 
 
+def test_equal_cell_load_requires_confirmed_latency_need_and_a_safe_shorter_path():
+    current = dict(current=True, gnbId="g1", utilization=.08, modelRttMs=150)
+    target = dict(eligible=True, gnbId="g2", utilizationIfMoved=.08, modelRttMs=80)
+    metric = dict(key="rtt_p95", target=120, met=False)
+    demand = dict(ueId="u", actualGnbId="g1", accessOptions=dict(options=[current, target]),
+                  windowQos=dict(metrics=[metric]), roundVerdict=dict(state="not_met"))
+
+    def moves():
+        return [c for c in build_candidates({"d": demand}, ["reattach_ue"])[0] if c["kind"] == "reattach_ue"]
+
+    assert moves()[0]["params"]["gnb"] == "g2"
+    for change in (dict(modelRttMs=121), dict(utilizationIfMoved=.09), dict(bottleneck="congested")):
+        demand["accessOptions"]["options"] = [current, dict(target, **change)]
+        assert not moves()
+    demand["accessOptions"]["options"] = [current, target]
+    metric["met"] = True
+    assert not moves()
+
+
 def test_scale_only_a_saturated_ready_nf_with_room_and_recheck_before_writing():
     pod = dict(metadata=dict(labels={"cityverse.io/site": "central"}),
                spec=dict(containers=[dict(resources=dict(requests=dict(cpu="100m", memory="32Mi")))]))
