@@ -200,23 +200,28 @@ async def negotiate(view, ask, record):
             answer, meta = await ask(agent, phase, prompt, role.instructions(phase),
                                      f"negotiation_{agent}_{phase}", schema, round_tools.tool_specs(role, names),
                                      tool)
+            # Only the final try supplies full receipts. Keep earlier tries' live tool entries.
+            receipts = meta.get("toolCalls") or []
+            invoked = sum(t.get("error") not in ("invalid_arguments", "call_limit") for t in receipts)
+            if invoked:
+                del message["toolCalls"][-invoked:]
+            message["toolCalls"].extend(receipts)
             message.update(answer=answer, model=meta.get("model") or meta.get("reported_model"),
-                           responseId=meta.get("response_id"), toolCalls=list(meta.get("toolCalls") or []))
+                           responseId=meta.get("response_id"))
             # ask() lists each try in meta["attempts"]; one that does not is taken as a single successful try.
             _settle(message, list(meta.get("attempts") or [dict(
                 attempt=1, error=None, usage=_attempt_usage(meta.get("usage")), requests=meta.get("requests") or 0,
                 seconds=round(time.monotonic() - opened, 3))]))
-        except asyncio.CancelledError as error:
-            message["error"] = "cancelled"
-            _settle(message, list(getattr(error, "attempts", None) or []))
-            raise
-        except Exception as error:
-            message["error"] = _code(error)
+        except (asyncio.CancelledError, Exception) as error:
+            message["error"] = "cancelled" if isinstance(error, asyncio.CancelledError) else _code(error)
             # The tries ask() made before giving up; else one failed try with whatever usage the error carried.
             attempts = getattr(error, "attempts", None)
             _settle(message, list(attempts) if attempts is not None else [dict(
                 attempt=1, error=_code(error), usage=_attempt_usage(getattr(error, "usage", None)),
-                requests=getattr(error, "requests", None) or 0, seconds=round(time.monotonic() - opened, 3))])
+                usageIncomplete=getattr(error, "usage_incomplete", False), requests=getattr(error, "requests", None) or 0,
+                seconds=round(time.monotonic() - opened, 3))])
+            if isinstance(error, asyncio.CancelledError):
+                raise
             answer = None
         finally:
             message["seconds"] = round(time.monotonic() - opened, 3)
