@@ -43,16 +43,20 @@ def disruption(candidate):
     return DISRUPTION.get(candidate["kind"], 9)
 
 
-def relief_of(candidate, severity):
-    """Severity of the issue a candidate addresses. A restrict candidate names the restricted UE, but what it fixes belongs to
-    the UEs it protects: the largest severity among them."""
-    if candidate["kind"] == "scale_nf":
-        return 0  # No UE throughput or latency benefit can be attributed to an extra control-plane replica.
-    if (candidate.get("params") or {}).get("restrict"):
-        expected = candidate.get("expected") if isinstance(candidate.get("expected"), dict) else {}
-        return max((severity.get(p.get("ueId"), 0) for p in expected.get("protects") or [] if isinstance(p, dict)), default=0)
+def relief_of(candidate, severity, priorities):
+    """Keep severity and priority paired for each UE that can benefit."""
+    def score(ue):
+        return severity.get(ue, 0), priorities.get(ue, 0)
+
+    kind = candidate["kind"]
+    expected = candidate.get("expected") if isinstance(candidate.get("expected"), dict) else {}
+    if kind == "scale_nf" or (kind == "drain_upf" and expected.get("sessions") == 0):
+        return 0, 0
+    if (candidate.get("params") or {}).get("restrict") or kind == "deploy_upf":
+        key = "beneficiaries" if kind == "deploy_upf" else "protects"
+        return max((score(p.get("ueId")) for p in expected.get(key) or [] if isinstance(p, dict)), default=(0, 0))
     ue = candidate.get("ueId")
-    return severity.get(ue, 0) if ue else max(severity.values(), default=0)
+    return score(ue) if ue else (max(severity.values(), default=0), 0)
 
 
 class NegotiationFailed(Exception):
@@ -95,10 +99,9 @@ def arbitrate(brief, proposals, reviews, by_id, priorities=None):
             if (reviews.get(cid) or {}).get("verdict") != "accept" or cid not in by_id:
                 continue
             c = by_id[cid]
-            relief = relief_of(c, severity)
+            relief, priority = relief_of(c, severity, priorities or {})
             ranked.append(dict(candidateId=cid, agent=agent, kind=c["kind"], ueId=c.get("ueId"), severity=relief,
-                               priority=relief_of(c, priorities or {}) if c.get("ueId") else 0,
-                               disruption=disruption(c), rank=rank))
+                               priority=priority, disruption=disruption(c), rank=rank))
     if not ranked:
         why = "沒有任何提案" if not count else "沒有被服務代理接受的提案"
         return HOLD_ID, f"仲裁:{why},維持現狀。", []
