@@ -13,14 +13,17 @@ LOG = logging.getLogger("uvicorn.error.access_options")
 
 
 def _directions(demand):
-    value = demand.get('direction')
+    value = str(demand.get('direction')).lower()
     return ('uplink',) if value in ('ul', 'uplink') else ('downlink',) if value in ('dl', 'downlink') else ('uplink', 'downlink')
 
 
 def _measured_bps(demand):
-    for metric in (demand.get('windowQos') or {}).get('metrics') or []:
+    window = demand.get('windowQos') or {}
+    if window.get('stale'):
+        return None
+    for metric in window.get('metrics') or []:
         value = metric.get('value')
-        if metric.get('key') == 'rate' and type(value) in (int, float):
+        if metric.get('key') == 'rate' and type(value) in (int, float) and 0 <= value < float('inf'):
             return value
     return None
 
@@ -108,12 +111,15 @@ def gnb_loads(compiled, demands, gnb_ids=None, tc=None):
     loads = {g: dict(gnbId=g, capacityMbps=capacity / 1e6 if capacity else None, demandIds=[],
                      offeredUplinkBps=0, offeredDownlinkBps=0, measuredUplinkBps=None, measuredDownlinkBps=None)
              for g in gnb_ids}
+    incomplete = set()
     for key, d in demands.items():
         load = loads.get(d.get('actualGnbId') or d.get('expectedGnbId'))
         if load is None or d.get('trafficStarted') is False:
             continue
         load['demandIds'].append(key)
         measured = _measured_bps(d)
+        if measured is None:
+            incomplete.add(load['gnbId'])
         for direction in _directions(d):
             name = direction.capitalize()
             load['offered' + name + 'Bps'] += d.get('offeredBps') or 0
@@ -123,7 +129,8 @@ def gnb_loads(compiled, demands, gnb_ids=None, tc=None):
         load['offeredBps'] = max(load['offeredUplinkBps'], load['offeredDownlinkBps'])
         load['utilization'] = _ratio(load['offeredBps'], capacity)
         measured = [v for v in (load['measuredUplinkBps'], load['measuredDownlinkBps']) if v is not None]
-        load['measuredUtilization'] = _ratio(max(measured), capacity) if measured else None
+        # Growing sample coverage must not look like a rising load to the forecaster.
+        load['measuredUtilization'] = _ratio(max(measured), capacity) if measured and load['gnbId'] not in incomplete else None
         load['overCapacity'] = None if capacity is None else load['offeredBps'] > capacity
     for gnb_id, load in loads.items():
         link = (tc or {}).get(('gnb', gnb_id))
