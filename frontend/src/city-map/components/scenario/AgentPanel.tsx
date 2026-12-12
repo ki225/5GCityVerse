@@ -97,6 +97,7 @@ export function AgentHistory({data,active,stale}:{data?:RoundObservability|null;
   const [selected,select]=useState('')
   const [archive,setArchive]=useState<RoundObservability>()
   const [failed,setFailed]=useState('')
+  const [attempt,retry]=useState(0)
   const id=selected||data?.roundId||(!active&&rounds[0]?.roundId)||''
   const other=id&&id!==data?.roundId?id:''
   useEffect(()=>{
@@ -106,7 +107,7 @@ export function AgentHistory({data,active,stale}:{data?:RoundObservability|null;
     readObservationView(other,null,0,request.signal).then(v=>{if(!request.signal.aborted)setArchive(v.observability)})
       .catch(()=>{if(!request.signal.aborted)setFailed(other)})
     return ()=>request.abort()
-  },[other])
+  },[other,attempt])
   const record=other?(archive?.roundId===other?archive:null):data
   return <>
     <label className="events-round">場次
@@ -117,7 +118,9 @@ export function AgentHistory({data,active,stale}:{data?:RoundObservability|null;
         {rounds.map(r=><option key={r.roundId} value={r.roundId}>{roundLabel(r)}</option>)}
       </select>
     </label>
-    {other&&!record?<p role="status">{failed===other?'讀取決策紀錄失敗':'讀取決策紀錄中…'}</p>
+    {other&&!record?<p role="status">{failed===other
+      ?<>讀取決策紀錄失敗　<button type="button" className="underline" onClick={()=>retry(n=>n+1)}>重試</button></>
+      :'讀取決策紀錄中…'}</p>
       :<AgentPanel key={id} data={record} ended={!!other||!active} stale={!other&&stale}/>}
   </>
 }
