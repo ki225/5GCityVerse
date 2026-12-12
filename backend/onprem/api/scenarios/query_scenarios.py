@@ -96,6 +96,13 @@ class ScenarioQueries:
                 filters = dict(cycle=selected_cycle, actionId=selected_action, callId=selected_call, role=role)
                 combined = sorted([*value.get('progressEvents', []), *value.get('aiEvents', [])],
                                   key=lambda e: e['sequence'])
+                # Older rounds reserved a cursor before closing timed-out measurements, then reused
+                # the last measurement's cursor for 'deciding'. Fill the gap before filtering by role.
+                for i in range(len(combined) - 2, -1, -1):
+                    event = combined[i]
+                    if event.get('phase') == 'measured' and event['sequence'] == combined[i + 1]['sequence']:
+                        seq = event['sequence'] - 1
+                        combined[i] = dict(event, sequence=seq, id=f"{value['roundId']}:{seq}")
                 events = [event for event in combined
                           if all(wanted is None or event.get(key) == wanted for key, wanted in filters.items())]
                 return dict(schemaVersion='cityverse.discussion-events/v1', roundId=round_id,
