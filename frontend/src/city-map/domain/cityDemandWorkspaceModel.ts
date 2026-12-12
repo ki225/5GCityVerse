@@ -18,6 +18,8 @@ export interface WorkspaceState {
   launching:boolean
   /** The draft whose start was accepted; it is not a copy source until the backend reports the round (or its end). */
   startedRunId?:string
+  /** Local edits survived a removed or superseded draft, even if the operator deleted every row. */
+  detached?:boolean
 }
 interface ActionOptions {
   mutation?: boolean
@@ -60,7 +62,8 @@ export class CityDemandWorkspaceModel {
       if(!this.value.catalog)await this.refresh()
       return
     }
-    if(this.value.roundDraft?.scenarioRunId===runId)return
+    if(this.value.uncertain||this.value.roundDraft?.scenarioRunId===runId)return
+    if(this.hasLocalEdits())return this.restoreRound(runId)
     const saved=runId
     await this.action(async signal=>{
       const catalog=await this.loadCatalog(signal)
@@ -82,7 +85,7 @@ export class CityDemandWorkspaceModel {
   loadDraft=async(runId:string,revision?:string):Promise<boolean>=>{
     const {draft,pending,uncertain}=this.value
     if(pending||uncertain)return false      // not attempted: the caller tries again when the model is idle
-    if((draft?.scenarioRunId===runId&&(!revision||draft.revision===revision))||(draft?.editable&&this.hasUnsavedChanges()))return true
+    if((draft?.scenarioRunId===runId&&(!revision||draft.revision===revision))||this.hasLocalEdits())return true
     await this.action(async signal=>{
       const catalog=this.value.catalog??await this.loadCatalog(signal)
       const result=await this.port.read(catalog,runId,signal)
@@ -111,7 +114,8 @@ export class CityDemandWorkspaceModel {
   private forgetDraft(runId:string|undefined,catalog:DemandCatalog|null):Partial<WorkspaceState> {
     const patch:Partial<WorkspaceState>={catalog,error:'',uncertain:false}
     if(this.value.draft?.scenarioRunId===runId){
-      Object.assign(patch,{draft:null,demands:[],admission:null,operationRef:null})
+      Object.assign(patch,{draft:null,admission:null,operationRef:null,launchStage:undefined},
+        this.hasLocalEdits(catalog)?{detached:true,error:'draft_detached'}:{demands:[]})
     }
     if(this.value.roundDraft?.scenarioRunId===runId){
       this.stopReadiness()
@@ -161,6 +165,11 @@ export class CityDemandWorkspaceModel {
           if(isMissingDraft(error))return this.forgetDraft(previous.scenarioRunId,catalog)
           throw error
         }
+        if(this.hasLocalEdits(catalog)&&this.hasUnsavedChanges(catalog,draft)){
+          // Do not silently rebase a local edit onto another writer's version.
+          if(draft.editable&&draft.revision===previous.revision)return {catalog}
+          return this.forgetDraft(previous.scenarioRunId,catalog)
+        }
       }
       return {catalog,...(draft?{draft,demands:this.localDemands(draft,catalog,this.value.demands)}:{})}
     })
@@ -172,10 +181,13 @@ export class CityDemandWorkspaceModel {
       return structuredClone(position ? {...row,position} : row)
     })
   }
-  hasUnsavedChanges=()=>{
-    const {draft,catalog,demands}=this.value
+  private hasLocalEdits(catalog=this.value.catalog){
+    const {draft,detached,demands}=this.value
+    return draft ? draft.editable&&this.hasUnsavedChanges(catalog) : detached||demands.length>0
+  }
+  hasUnsavedChanges=(catalog=this.value.catalog,draft=this.value.draft)=>{
     if(!draft || !catalog)return true
-    return JSON.stringify(requestDemands(demands,catalog))!==JSON.stringify(requestDemands(draft.serviceDemands,catalog))
+    return JSON.stringify(requestDemands(this.value.demands,catalog))!==JSON.stringify(requestDemands(draft.serviceDemands,catalog))
   }
   editable=()=>Boolean(this.value.catalog?.actionAvailability.create && !this.value.pending && !this.value.uncertain && !this.value.editLock
     && (!this.value.draft || (this.value.draft.status==='draft'&&this.value.draft.editable)))
@@ -197,7 +209,7 @@ export class CityDemandWorkspaceModel {
   draftFromRound=async(roundId:string,options:{keepError?:boolean}={})=>{
     const {catalog,draft,error}=this.value,copy=this.port.draftFromRound
     if(!catalog||!copy||this.value.pending||this.value.uncertain||this.value.editLock||this.value.launching)return
-    if(draft?.status==='draft'&&draft.scenarioRunId!==roundId)return
+    if(this.hasLocalEdits()||draft?.status==='draft'&&draft.scenarioRunId!==roundId)return
     await this.action(async signal=>{
       const result=await copy(catalog,roundId,signal)
       // The automatic copy after a failed launch must not hide why the launch failed.
@@ -223,12 +235,15 @@ export class CityDemandWorkspaceModel {
       this.startupCatalog=catalog
       const draft=this.value.draft
       // An editable draft of the operator is never replaced by the round it was copied from.
-      return {catalog,roundDraft:round,discussionBlocker:null,...(!draft||draft.scenarioRunId===roundId?{draft:round,demands:this.localDemands(round,catalog,draft?this.value.demands:[])}:{})}
+      const progress={catalog,roundDraft:round,discussionBlocker:null}
+      if(draft&&draft.scenarioRunId!==roundId)return progress
+      if(this.hasLocalEdits(catalog))return draft?{...this.forgetDraft(roundId,catalog),...progress}:progress
+      return {...progress,draft:round,demands:this.localDemands(round,catalog,this.value.demands)}
     },{runId:roundId})
   }
   newScenario=()=>{
     if(this.value.pending||this.value.uncertain)return
-    this.retryAction=null;this.publish({draft:null,demands:[],admission:null,operationRef:null,launchStage:undefined,error:''})
+    this.retryAction=null;this.publish({draft:null,detached:false,demands:[],admission:null,operationRef:null,launchStage:undefined,error:''})
   }
   save=async()=>{
     const {catalog,draft,demands}=this.value
@@ -241,7 +256,7 @@ export class CityDemandWorkspaceModel {
     const commit=async()=>this.action(async signal=>{
       const result=draft?await this.port.save(catalog,draft,payload,signal)
         :await this.port.create(catalog,payload,requestId,signal)
-      return {draft:result,demands:this.localDemands(result,catalog,demands)}
+      return {draft:result,detached:false,demands:this.localDemands(result,catalog,demands)}
     },{mutation:true,retry:commit})
     await commit()
   }
