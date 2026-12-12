@@ -286,7 +286,7 @@ class DirectRounds:
                      decisionPolicy=body.get('decisionPolicy') or 'ai',
                      demandContext={d['demandId']: dict(body.get('demandContext', {}).get(d['demandId'], {}),
                                                         priority=d.get('priority', 'normal'), offeredBps=d.get('trafficBps'))
-                                    for d in definition['demands']},
+                                    for d in definition.get('demands', [])},
                      cityScenarioDefinitionDigest=body['cityScenarioDefinitionDigest'],
                      startupReceipt=dict(scenarioRunId=run, configRevision=definition['configRevision'],
                                          scenarioRevision=definition['scenarioRevision'], status=stage, demands=rows))

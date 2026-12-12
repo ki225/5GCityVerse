@@ -18,7 +18,7 @@ from backend.onprem.orchestration.managed_rounds.action_candidates import (build
                                                                            app_site_limits, choice_of, downlink_pressure,
                                                                            upf_context,
                                                                            validate as validate_candidate)
-from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_ID
+from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_ID, HOST_PRESSURE_LIMIT
 from backend.onprem.orchestration.managed_rounds.negotiation import NegotiationFailed, finalize, negotiate, new_record
 from backend.onprem.orchestration.managed_rounds.rule_decision import DEFAULT_DECISION_POLICY, normalize_policy, rule_decision
 from backend.onprem.domain.scenarios.round_verdict import (MIN_DECISION_PROBES, MIN_DECISION_RATE_SAMPLES, WINDOW_SAMPLES, is_stale,
@@ -28,6 +28,7 @@ from backend.onprem.runtime.observability.core_reads import (CORE_NOTE, READ_ERR
                                                              link_loads, prometheus_url, unexpected_error)
 from backend.onprem.runtime.scenarios.decision_actions import (AMBR_CEILING_KBPS, STEER_BACK_TIMEOUT, ActionRejected, DecisionActions, action_catalog,
                                                                   minimum_ambr)
+from backend.onprem.runtime.resources.nf_scaling import scale_options
 from backend.onprem.runtime.resources.site_budget import context_view as site_budget_view
 from backend.onprem.runtime.resources.upf_slots import registry_for
 from backend.onprem.runtime.ue.access_options import (access_note, access_options, gnb_loads, tc_context, upf_core_view,
@@ -134,8 +135,8 @@ def selected_demands(choice, demands):
     kind = choice["kind"]
     selected = ([choice["demandId"]] if "demandId" in choice
                 else [k for k, d in demands.items() if d["trafficStarted"]])
-    if kind == "deploy_upf":
-        # Starting a UPF changes no UE's data path: nothing to compare before and after.
+    if kind in ("deploy_upf", "scale_nf"):
+        # A new Pod alone does not change the existing UE data path.
         selected = []
     elif kind == "drain_upf":
         # Only the demands that really move (traffic on the slot) have a before and after.
@@ -446,6 +447,10 @@ class DirectDecisionRunner:
                             smf_sessions[slot_id] = [by_supi.get(s.get("supi")) or s.get("supi") for s in listed]
                 upf_facts = upf_context(slot_view, compiled, core, shared_upf, smf_sessions, upf_rows,
                                         site_budget_view(self.context, slot_view, rows))
+                scale = self.providers.get("kubernetes_scale", {})
+                if "scale_nf" in catalog_kinds:
+                    upf_facts["scaling"] = scale_options(self.context.kube_cache, scale, compiled, core, upf_facts["budget"],
+                                                         HOST_PRESSURE_LIMIT)
                 pool, excluded = build_candidates(demands, catalog_kinds, history, data["gnbLoad"], deployable,
                                                   AMBR_CEILING_KBPS, upf_facts)
                 by_id = {c["id"]: c for c in pool}
@@ -643,6 +648,10 @@ class DirectDecisionRunner:
                         extra["upf_load"] = latest
                 receipt_rows = at_dispatch["startupReceipt"]["demands"]
                 extra["budget"] = site_budget_view(self.context, registry.view() if registry is not None else {}, receipt_rows)
+                if kind == "scale_nf":
+                    fresh, _ = await core_observations(self.context, demands)
+                    extra["scaling"] = scale_options(self.context.kube_cache, scale, compiled, fresh, extra["budget"],
+                                                     HOST_PRESSURE_LIMIT)
                 rejected = validate_candidate(chosen, at_dispatch["startupReceipt"]["demands"],
                                               at_dispatch.get("aiDecisions", []), self.catalog, minimum_ambr,
                                               registry.view() if registry is not None else {}, shared_upf,
@@ -686,7 +695,7 @@ class DirectDecisionRunner:
                     applied=True,
                     readback=result,
                     appliedAt=time.time(),
-                    outcome="applied" if selected or kind not in UPF_SLOT_KINDS else "not_measured",
+                    outcome="applied" if selected or kind not in (*UPF_SLOT_KINDS, "scale_nf") else "not_measured",
                     measurementState="receiver_stopped"
                     if kind in ("remove_application", "stop_service_flows")
                     else "awaiting_interval"

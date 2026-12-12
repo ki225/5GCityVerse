@@ -9,17 +9,17 @@ candidate against the round state at dispatch, just before anything is executed.
 
 from math import ceil
 
+from backend.onprem.domain.intents.city_resolution import STRICT_CONTINUITY
 from backend.onprem.domain.city.priority import PRIORITY_RANK, rank
 from backend.onprem.runtime.observability.control_plane_verdict import registration_risk
 from backend.onprem.runtime.observability.link_verdict import CONGESTED, NOT_CONGESTED, UNKNOWN
 from backend.onprem.runtime.resources.site_budget import move_room, room as budget_room
 
 HOLD_ID = "H"
-# Never offered to a decider: they stop service the scenario asked for, or have no observation that says when they help.
+# A decision may not stop requested services.
 NEVER_OFFERED = {
     "remove_application": "stops a requested service",
     "stop_service_flows": "stops requested traffic",
-    "scale_nf": "no control-plane load observation says when it helps",
 }
 OVERLOAD = 1.0  # cell utilization above this saturates the shared cell
 UPF_OVERLOAD = OVERLOAD  # the same for a UPF's capacity (access_options.UPF_OVERLOAD)
@@ -325,6 +325,20 @@ def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_fac
 
     def add(kind, params, ue, expected, cost):
         result.append(dict(id=f"C{len(result)}", kind=kind, params=params, ueId=ue, expected=expected, cost=cost))
+
+    if "scale_nf" in catalog:
+        scaling = upf.get("scaling") or {}
+        if not scaling:
+            excluded.append(dict(kind="scale_nf", scope="all", reason="no saturated, ready NF with verified capacity"))
+        for component, facts in scaling.items():
+            blocked = facts["blocked"]
+            if any(c["deployment"] == component for c in recent_choices(history[-2:], "scale_nf", 2)):
+                blocked = "scale attempted in one of the last two decisions"
+            if blocked:
+                excluded.append(dict(kind="scale_nf", scope=component, reason=blocked))
+            else:
+                add("scale_nf", dict(deployment=component, replicas=facts["replicas"] + 1), None,
+                    facts, "one more control-plane Pod; no direct user-plane throughput gain")
 
     by_ue = {}
     for demand_id, d in sorted(demands.items()):
@@ -729,7 +743,18 @@ def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_fac
                 add("reestablish_sessions", dict(demandId=demand_id), d.get("ueId"),
                     "the UE's PDU session is set up again on its current gNB",
                     "the UE's traffic pauses while the session is re-established")
-    # A control-plane risk signal only (design 4.6): neither the order nor the set of candidates nor any rule depends on it.
+    strict = {d["ueId"] for d in demands.values() if d.get("continuityRequirement") == STRICT_CONTINUITY}
+    if strict:
+        allowed = []
+        for c in result:
+            affected = {c.get("ueId")} if c["kind"] in (*REREGISTER_KINDS, "place_application") else set()
+            if c["kind"] == "drain_upf":
+                affected = {d.get("ueId") for d in demands.values() if d.get("upfId") == c["params"]["slot"]}
+            if strict & affected:
+                excluded.append(dict(kind=c["kind"], scope=min(strict & affected), reason="strict continuity forbids interruption"))
+            else:
+                allowed.append(c)
+        result = allowed
     risk = registration_risk(upf.get("controlPlane"))
     if risk:
         for candidate in result:
@@ -805,7 +830,7 @@ def validate_upf_load(candidate, row, upf_load, default_upf):
 
 
 def validate(candidate, rows, history, catalog, minimum_ambr, upf_slots=None, default_upf=None, app_sites=None,
-             home_site=None, priority_of=None, cell_utilization=None, upf_load=None, cell_overloaded=None, budget=None):
+             home_site=None, priority_of=None, cell_utilization=None, upf_load=None, cell_overloaded=None, budget=None, scaling=None):
     """None when the candidate may still be executed on the dispatch-time rows, else the reason it may not.
 
     upf_slots = the slot registry's view {slotId: dict(state, accepting)} at dispatch; default_upf = the shared UPF id;
@@ -820,6 +845,11 @@ def validate(candidate, rows, history, catalog, minimum_ambr, upf_slots=None, de
         return None
     if kind not in catalog:
         return f"{kind} is no longer available"
+    if kind == "scale_nf":
+        live = (scaling or {}).get(params.get("deployment"))
+        if not live or live["blocked"] or params.get("replicas") != live["replicas"] + 1:
+            return "NF saturation, replicas or site capacity no longer permit scaling"
+        return None
     demand_id = params.get("demandId")
     row = next((r for r in rows if r["demandId"] == demand_id), None) if demand_id else None
     if demand_id and row is None:

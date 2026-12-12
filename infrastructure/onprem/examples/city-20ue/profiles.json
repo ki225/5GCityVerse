@@ -35,7 +35,7 @@
   {
     "ref": "core-capabilities",
     "kind": "nf",
-    "version": "city-20ue-example-v2",
+    "version": "city-20ue-example-v3",
     "data": {
       "limits": [
         {
@@ -48,15 +48,15 @@
         },
         {
           "nfType": "UDM",
-          "maxInstances": 1
+          "maxInstances": 3
         },
         {
           "nfType": "UDR",
-          "maxInstances": 1
+          "maxInstances": 3
         },
         {
           "nfType": "NRF",
-          "maxInstances": 1
+          "maxInstances": 3
         },
         {
           "nfType": "SMF",
@@ -72,7 +72,7 @@
         },
         {
           "nfType": "NSSF",
-          "maxInstances": 1
+          "maxInstances": 3
         }
       ]
     }

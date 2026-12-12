@@ -1,27 +1,5 @@
 """Identify managed actions and describe their supported policy and execution contracts."""
 
-
-# Kinds with a managed scenario-AI executor (see domain/intents/managed_actions.py).
-
-
-# Identity bound at prepare time rather than read from the frozen observation.
-
-
-# Placement and UE handoff can affect every service on the city's shared RAN/core host.
-
-
-# Every kind the managed scenario loop can carry end to end. Server policy
-# (scenario_ai_iteration.allowedActions, budget.allowed_actions and one
-# TargetPolicy per target) still has to name a kind before it is usable.
-
-# Identity read at validation/prepare time instead of from the frozen
-# observation. Only absolute desired-state actions use this; providers still
-# compare-and-swap on the resourceVersion they read.
-
-# No calibrated service-effect predictor exists for these kinds. Their
-# effect is established only by the post-action verification window, so an
-# 'unknown' prediction does not veto them (an 'infeasible' one still does).
-
 # free5GC SBI NFs that keep no per-UE state in the Pod and run behind one
 # Kubernetes Service (state lives in MongoDB/UDR or is request scoped).
 SCALABLE_NF_TYPES = frozenset({'NRF', 'UDM', 'UDR', 'NSSF'})

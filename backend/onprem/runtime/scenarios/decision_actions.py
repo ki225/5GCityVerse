@@ -140,7 +140,7 @@ class DecisionActions:
         # The action names the core component (or its NF type); the Deployment is the one the commission recorded for it.
         component, count = action["deployment"], action["replicas"]
         entry = spec["deployments"].get(component)
-        if not isinstance(entry, dict) or not entry.get("deployment") or not spec.get("min_replicas", 1) <= count <= spec.get(
+        if not isinstance(entry, dict) or not entry.get("deployment") or type(count) is not int or not spec.get("min_replicas", 1) <= count <= spec.get(
             "max_replicas", 3
         ):
             raise ActionRejected("Invalid Deployment or replica count")
@@ -156,8 +156,13 @@ class DecisionActions:
                 replicas=(previous.get("spec") or {}).get("replicas"),
                 readyReplicas=(previous.get("status") or {}).get("readyReplicas") or 0,
             )
+            guard = []
+            if action.get("kind") == "scale_nf":
+                if before["replicas"] != count - 1 or before["readyReplicas"] != count - 1:
+                    raise ActionRejected("Deployment changed before scale")
+                guard = [f"--current-replicas={count - 1}"]
             await retry_timeouts(
-                lambda limit: self.cache.client.run("scale", "deployment", name, "--replicas=" + str(count), timeout=limit),
+                lambda limit: self.cache.client.run("scale", "deployment", name, "--replicas=" + str(count), *guard, timeout=limit),
                 SCALE_TIMEOUTS,
                 "scale",
                 context_text(run, component=component, deployment=name, replicas=count),

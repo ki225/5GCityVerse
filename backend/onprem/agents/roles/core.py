@@ -19,14 +19,13 @@ CORE = Role(
           "session to protect a higher-priority UE). Every UE has a priority (high, normal, low; the tools show it). A "
           "restrict candidate is listed only when a higher-priority UE (expected.protects) misses its target and shares an "
           "overloaded gNB with the restricted session, so compare expected.utilizationIfRestricted with what the restricted "
-          "UE gives up. get_core_load also shows controlPlane, the CPU use and throttle of each core NF with a verdict; it is "
-          "only a risk signal: a candidate that makes a UE register again (reattach_ue, steer_session, reestablish_sessions) "
-          "carries controlPlaneRisk when the AMF or a registration-path NF is busy or saturated, and nothing you can "
-          "propose relieves it. You may only propose your own candidates."),
+          "UE gives up. get_core_load shows controlPlane. scale_nf adds one Pod to a saturated stateless NF. "
+          "Check host pressure and site budget. It can reduce registration risk (controlPlaneRisk), never claim "
+          "it fixes receiver QoS. Prefer it only for a matching control-plane risk."),
     tools=("get_round_overview", "get_ue_qos", "get_access_options", "get_upf_usage", "get_core_load", "get_upf_slots",
            "get_host_pressure", "get_recent_decisions", "list_my_candidates", "explain_candidate", "get_notes"),
     # UPF actions: deploy_upf starts a declared slot, steer_session moves one UE's PDU session, drain_upf takes a slot back.
-    proposal_kinds=("update_qos", "place_application", "reestablish_sessions", "start_service_flows", "deploy_upf",
+    proposal_kinds=("scale_nf", "update_qos", "place_application", "reestablish_sessions", "start_service_flows", "deploy_upf",
                     "drain_upf", "steer_session"),
     phases=dict(propose=_PROPOSE, revise=_REVISE),
     schemas=dict(propose=proposal_schema, revise=proposal_schema),

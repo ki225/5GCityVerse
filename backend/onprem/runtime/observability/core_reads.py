@@ -92,9 +92,9 @@ CORE_NOTE = (
     "than the network. available=false means these readings are missing, not zero. coreObservations.controlPlane is one row "
     "per core NF (amf, smf, nrf, udm, udr, ausf, pcf, nssf): cpuUtil (cpu / limit), throttleRatio (share of CPU periods the "
     "container was throttled, the sign of a CPU-starved NF), SBI error and slow (over 50 ms) ratios and a verdict (ok, busy, "
-    "saturated, unknown = not read, never ok). It is a risk signal only: a busy or saturated AMF or registration-path NF makes "
-    "actions that re-register a UE (reattach_ue, steer_session, reestablish_sessions) slower or less reliable, it is not a goal "
-    "and no action fixes it."
+    "saturated, unknown = not read, never ok). For registration risk, a busy or saturated AMF or registration-path NF makes "
+    "actions that re-register a UE (reattach_ue, steer_session, reestablish_sessions) slower or less reliable. "
+    "scale_nf adds one replica only for a saturated eligible NF."
 )
 
 

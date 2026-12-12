@@ -32,7 +32,7 @@ PROTOCOL = "brief-propose-review-revise-arbitrate/v1"
 SEVERITY = {"critical": 3, "major": 2, "minor": 1}
 # Lower is less disruptive: no traffic pause first, then one demand's pause, then a UE re-attach, then new workloads.
 DISRUPTION = {"update_qos": 0, "start_service_flows": 0, "place_application": 1, "reestablish_sessions": 1,
-              "steer_session": 2, "reattach_ue": 2, "deploy_gnb": 3, "deploy_upf": 3, "drain_upf": 3}
+              "steer_session": 2, "reattach_ue": 2, "scale_nf": 3, "deploy_gnb": 3, "deploy_upf": 3, "drain_upf": 3}
 
 
 def disruption(candidate):

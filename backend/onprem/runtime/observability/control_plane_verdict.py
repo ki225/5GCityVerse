@@ -2,7 +2,7 @@
 
 A row is one NF as `core_reads.control_plane` builds it (docs/control-plane-load-design-2026-12-06.md section 6): pods,
 cpuCores, limitCores, throttleRatio (cfs throttled periods / cfs periods), cfsPeriods (periods in the window), sbiRequests,
-sbiSlowRatio, sbiErrorRatio. The verdict is a risk signal for the decision loop; it is never a goal and blocks no action.
+sbiSlowRatio, sbiErrorRatio. Only saturation can justify a scale-out candidate.
 
 Thresholds come from the B0 experiment (docs/data/2026-12-06-b0-control-plane/SUMMARY.txt), 20 UEs re-registered in a burst:
 - 2-core limits (baseline, 3 bursts): throttle 0 on every NF, median registration 0.33-0.39 s.

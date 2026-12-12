@@ -30,6 +30,7 @@ ROOT = HERE.parents[3]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from backend.onprem.domain.intents.managed_actions import SCALABLE_NF_TYPES  # noqa: E402
 from backend.onprem.core.settings import BASE_IMSI, SLICES  # noqa: E402
 from backend.onprem.runtime.ue.free_ran import INIT_IMAGE  # noqa: E402
 from infrastructure.onprem.city_compiler.input import load  # noqa: E402
@@ -170,9 +171,12 @@ def build(ue_count=20, gnb_count=4):
                                 **json.loads(json.dumps(RESIDENT_POD_BUDGET))},
             }
         elif record["ref"] == "core-capabilities":
-            record["version"] = "city-20ue-example-v2"
-            central_upf = next(limit for limit in record["data"]["limits"] if limit["nfType"] == "UPF")
-            central_upf["maxInstances"] = 4
+            record["version"] = "city-20ue-example-v3"
+            for limit in record["data"]["limits"]:
+                if limit["nfType"] == "UPF":
+                    limit["maxInstances"] = 4
+                elif limit["nfType"] in SCALABLE_NF_TYPES:
+                    limit["maxInstances"] = 3
         elif record["kind"] == "connectivity":
             links = []
             for name, _, _ in gnbs:
