@@ -338,6 +338,13 @@ def legacy_round_matches(directory, meta, data, matrix):
     return len(ids) == len(decisions) > 0 and ids == {d.get("id") for d in decisions}
 
 
+def complete_window(window, duration):
+    if not isinstance(window, dict) or not all(type(v) in (int, float) and math.isfinite(v)
+                                               for v in (duration, window.get("start"), window.get("end"))):
+        return False
+    return duration > 0 and window["end"] - window["start"] + 0.001 >= duration
+
+
 def paired_report(root):
     runs, pairs, seen = [], [], set()
     blocks = defaultdict(dict)
@@ -361,8 +368,7 @@ def paired_report(root):
             reason = "unfinished"
         elif not (rid and city and plan and meta.get("key") and meta.get("load") and meta.get("rep") and duration):
             reason = "incomplete_plan"
-        elif (not all(type(v) in (int, float) and math.isfinite(v) for v in (duration, window.get("start"), window.get("end")))
-              or duration <= 0 or window["end"] - window["start"] + 0.001 < duration):
+        elif not complete_window(window, duration):
             reason = "incomplete_window"
         elif row["roundId"] != rid or row["policy"] not in POLICY_ORDER or row["policy"] != meta.get("policy"):
             reason = "round_or_policy_mismatch"
@@ -412,19 +418,27 @@ def paired_report(root):
 
 def load_runs(root):
     runs, ues = [], []
+    matrix = read_json(Path(root) / "matrix.json") or {}
     for done in sorted((Path(root) / "runs").glob("*/done.json")):
         meta = read_json(done)
         if not meta or not meta.get("finalWindow"):
             continue
         run_dir = done.parent
-        rows = ue_rows(run_dir, meta)
+        duration = meta.get("finalWindowS", matrix.get("finalWindowS"))
+        complete = complete_window(meta["finalWindow"], duration)
+        excluded = None if complete else "incomplete_window"
+        if meta.get("ok") is not True:
+            excluded = "unfinished"
+        rows = ue_rows(run_dir, meta if complete else dict(meta, finalWindow={}))
+        for row in rows:
+            row["excluded"] = excluded
         cost = action_cost(run_dir, meta)
         host = host_stats(run_dir)
         met = sum(1 for r in rows if r["all_met"])
         missing = sum(r["all_met"] is None for r in rows)
         runs.append(dict(run=meta["key"], load=meta["load"], policy=meta["policy"], rep=meta["rep"], roundId=meta.get("roundId"),
-                         ok=meta.get("ok"), ues=len(rows), ues_met=met, ues_undecided=missing,
-                         attainment=met / len(rows) if rows and not missing else None,
+                         ok=meta.get("ok"), excluded=excluded, ues=len(rows), ues_met=met, ues_undecided=missing,
+                         attainment=met / len(rows) if rows and not missing and not excluded else None,
                          actions=cost["actions"], firstActionS=cost["firstActionS"], disconnectS=cost["disconnectS"], gapS=cost["gapS"],
                          outcomes=cost["outcomes"], skipReasons=cost["skipReasons"], decisionPolicies=cost["policies"],
                          psiMedian=host["psiMedian"], psiMax=host["psiMax"], loadMax=host["loadMax"],
@@ -444,7 +458,8 @@ def table1(ues, loads):
     cells = {}
     for load in loads:
         for policy in POLICY_ORDER:
-            rows = [r for r in ues if r["load"] == load and r["policy"] == policy and r["all_met"] is not None]
+            rows = [r for r in ues if r["load"] == load and r["policy"] == policy
+                    and not r.get("excluded") and r["all_met"] is not None]
             if rows:
                 k = sum(1 for r in rows if r["all_met"])
                 cells[(load, policy)] = (k, len(rows), *wilson(k, len(rows)))
@@ -479,12 +494,14 @@ def write_table1(out, cells, loads):
                 cols.append("-")
         lines.append(f"| {load} | " + " | ".join(cols) + " |")
     lines.append("")
-    lines.append("各格合計最後觀測窗有完整資料的 UE，列出達標比例與 Wilson 95% 信賴區間。速率、掉包與 RTT p95 需全部達標。缺資料的 UE 數見 runs.csv 的 ues_undecided。")
+    lines.append("各格只統計成功結束且觀測時間足夠的回合，列出有完整資料的 UE 達標比例與 Wilson 95% 信賴區間。速率、掉包與 RTT p95 需全部達標。排除原因及缺資料的 UE 數見 runs.csv。")
     (out / "table1.md").write_text("\n".join(lines) + "\n", encoding="utf8")
     write_csv(out / "table1.csv", csv_rows, ["load", "policy", "met", "ues", "rate", "wilson_low", "wilson_high"])
 
 
 def write_table2(out, runs, ues, load):
+    runs = [r for r in runs if not r.get("excluded")]
+    ues = [r for r in ues if not r.get("excluded")]
     lines = [f"表 2:{load} 次要指標與代價(中位數 [bootstrap 95% CI];速率/掉包/RTT 為各 UE 最後窗口值)", "",
              "| 策略 | 次數 | UE 速率 Mbps | UE 掉包 % | UE RTT p95 ms | 動作次數/次 | 斷線秒 | 樣本空窗秒 | 判定分布 | 最高 PSI |", "|---|---|---|---|---|---|---|---|---|---|"]
     csv_rows = []
@@ -605,9 +622,9 @@ def main():
     loads = sorted({r["load"] for r in runs})
     write_csv(out / "runs.csv", runs, ["run", "load", "policy", "rep", "roundId", "ok", "ues", "ues_met", "attainment", "actions", "firstActionS",
                                        "disconnectS", "gapS", "outcomes", "skipReasons", "decisionPolicies", "psiMedian", "psiMax", "loadMax",
-                                       "psiHigh", "psiWaitS", "aiWaitS", "cleanedS", "durationS", "ues_undecided"])
+                                       "psiHigh", "psiWaitS", "aiWaitS", "cleanedS", "durationS", "ues_undecided", "excluded"])
     write_csv(out / "ues.csv", ues, ["run", "load", "policy", "rep", "ueId", "quality", "sendMbps", "samplesInWindow", "rate_mbps", "rate_met",
-                                     "loss_pct", "loss_met", "rtt_p95", "rtt_p95_met", "all_met"])
+                                     "loss_pct", "loss_met", "rtt_p95", "rtt_p95_met", "all_met", "excluded"])
     cells = table1(ues, loads)
     write_table1(out, cells, loads)
     write_table2(out, runs, ues, args.secondary_load)
