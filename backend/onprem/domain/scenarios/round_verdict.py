@@ -7,6 +7,7 @@ never judged from an estimate.
 """
 
 import time
+from itertools import islice
 
 from backend.onprem.domain.intents.quality_targets import is_loss_target, is_rate_target, is_rtt_target, rate_direction, target_met
 from backend.onprem.domain.scenarios.decision_results import (
@@ -129,31 +130,36 @@ def is_stale(rows, newest):
     return newest - rows[-1]["sampledAt"] > STALE_SECONDS
 
 
+def _recent_probes(rows, usable):
+    """Take the newest usable probes, retaining chronological order for tied values."""
+    newest = rows[-1]["sampledAt"]
+    probes = (r for r in reversed(rows) if r.get("applicationProbe")
+              and _recent(r, newest, r["applicationProbe"].get("windowEnd")) and usable(r))
+    return list(islice(probes, WINDOW_SAMPLES))[::-1]
+
+
 def window_samples(rows):
     """(rate rows, probe rows) of one demand's window; rows are the demand's samples, oldest first, non-empty."""
     newest = rows[-1]["sampledAt"]
     rate_rows = [r for r in rows[-WINDOW_SAMPLES:] if rate_direction(r.get("direction"))
                  and _rate_usable(r, newest)]
-    probe_rows = [r for r in rows if _probe_usable(r)
-                  and _recent(r, newest, r["applicationProbe"].get("windowEnd"))][-WINDOW_SAMPLES:]
-    return rate_rows, probe_rows
+    return rate_rows, _recent_probes(rows, _probe_usable)
 
 
 def loss_samples(rows):
     """Probe rows for the loss window: every probe that sent echoes, however few came back. Requiring MIN_ECHOES here (as
     RTT p95 must) would drop exactly the heavily lossy probes and understate the window's loss."""
-    newest = rows[-1]["sampledAt"]
-    return [r for r in rows if loss_ratio(r.get("applicationProbe") or {}) is not None
-            and _recent(r, newest, r["applicationProbe"].get("windowEnd"))][-WINDOW_SAMPLES:]
+    return _recent_probes(rows, lambda r: loss_ratio(r["applicationProbe"]) is not None)
 
 
-def window_metrics(rows, targets, *, used_sequences=None):
+def window_metrics(rows, targets, *, used_sequences=None, details=True):
     """Windowed value of each target for one demand: the single implementation shared by the verdict, the AI input and
     the decision effect check.
 
     rows are the demand's samples, oldest first (the caller bounds them, e.g. up to the decision time). Each result is
     dict(metric, key, target, value, noise, met, sampleCount, windowFrom, windowTo); value is None (sampleCount 0) when no
     sample carries the metric. Staleness is not judged here (see is_stale).
+    Historical confirmation needs only the metric identity and value, without dispersion or display fields.
     """
     if not rows:
         rate_rows = probe_rows = loss_rows = []
@@ -169,6 +175,9 @@ def window_metrics(rows, targets, *, used_sequences=None):
         value = _aggregate(target, window)
         if used_sequences is not None:
             used_sequences.update(row["sequence"] for row in window)
+        if not details:
+            results.append(dict(metric=target["metric"], key=METRIC_KEYS.get(target["metric"]), value=value))
+            continue
         results.append(dict(metric=target["metric"], key=METRIC_KEYS.get(target["metric"]), target=target["threshold"],
                             value=value, noise=_noise(target, window), met=None if value is None else target_met(target, value),
                             sampleCount=len(window) if value is not None else 0,
@@ -194,8 +203,8 @@ def _banded_met(target, value, previous):
 def _raw_verdict(rows, targets, previous=None):
     """(verdict, reason, results, failed keys, banded states) of the window ending at rows[-1], without staleness or
     confirmation. previous maps a metric key to its banded state at the earlier evaluation (None: plain threshold)."""
+    results = window_metrics(rows, targets, details=previous is None)
     previous = previous or {}
-    results = window_metrics(rows, targets)
     states = {}
     for target, r in zip(targets, results):
         if r["value"] is not None:
