@@ -150,26 +150,39 @@ def action_cost(run_dir, meta):
     outcomes = {}
     for d in acted:
         outcomes[d.get("outcome") or "unknown"] = outcomes.get(d.get("outcome") or "unknown", 0) + 1
-    disconnect, gaps = [], []
+    # Bound each attempt by the next move of the same UE. A missing receipt must
+    # not let two attempts claim the same deregistration or sample gap.
+    owners = {r["demandId"]: r["ueId"] for r in samples}
+    owners.update({d["demandId"]: d["ueId"] for d in meta.get("demands") or []})
+    moves = defaultdict(dict)
     for event in ai_events:
         choice = event.get("inputSummary") or {}
         if event.get("status") != "applying" or choice.get("kind") != "reattach_ue":
             continue
         at = _epoch(event.get("at") or event.get("timestamp"))
-        ue = next((r["ueId"] for r in samples if r["demandId"] == choice.get("demandId")), None)
-        if at is None:
-            continue
-        # disconnect: the UE's AMF deregistration after the action started until its PDU session is established again
-        journal = [(e["at"] / 1000, e["kind"], str(e.get("text", "")).split(" ")[0]) for e in round_events if e.get("at")]
-        down = next((t for t, kind, who in journal if kind == "net.ue.deregistered" and who == ue and t >= at), None)
-        up = next((t for t, kind, who in journal if kind == "net.ue.pdu_established" and who == ue and down is not None and t > down), None)
-        if down is not None and up is not None:
-            disconnect.append(round(up - down, 1))
-        mine_samples = sorted((r["sampledAt"] for r in samples if r["demandId"] == choice.get("demandId")))
-        before = [t for t in mine_samples if t <= at]
-        after = [t for t in mine_samples if t > at]
-        if before and after:
-            gaps.append(round(after[0] - before[-1], 1))
+        key = choice.get("demandId")
+        if at is not None and key in owners:
+            moves[owners[key]].setdefault(event.get("actionId") or at, (at, key))
+    journal = defaultdict(list)
+    for event in round_events:
+        if event.get("at") and event.get("kind") in ("net.ue.deregistered", "net.ue.pdu_established"):
+            ue = event.get("ueId") or str(event.get("text", "")).split(" ")[0]
+            journal[ue].append((event["at"] / 1000, event["kind"]))
+    disconnect, gaps = [], []
+    for ue, attempts in moves.items():
+        ordered = sorted(attempts.values())
+        for i, (at, key) in enumerate(ordered):
+            end = ordered[i + 1][0] if i + 1 < len(ordered) else math.inf
+            down = min((t for t, k in journal[ue] if k == "net.ue.deregistered" and at <= t < end), default=None)
+            if down is not None:
+                up = min((t for t, k in journal[ue] if k == "net.ue.pdu_established" and down < t < end), default=None)
+                if up is not None:
+                    disconnect.append(round(up - down, 1))
+            times = [r["sampledAt"] for r in samples if r["demandId"] == key and r["ueId"] == ue]
+            before = max((t for t in times if t <= at), default=None)
+            after = min((t for t in times if at < t < end), default=None)
+            if before is not None and after is not None:
+                gaps.append(round(after - before, 1))
     submitted = meta.get("submittedAt")
     first = min((_epoch(d.get("at")) for d in acted if _epoch(d.get("at"))), default=None)
     skip = {}
