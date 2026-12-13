@@ -196,28 +196,37 @@ def wait_ai_done(api, collector, run, config, state_log):
     return False, round(time.time() - started, 1)
 
 
-def paged(api, path, key, cursor_param, cursor_key, limit):
+def event_pages(api, run, *, journal):
+    if journal:
+        endpoint, cursor_param, cursor_key, sequence, limit = "round-events", "afterSeq", "nextSeq", "seq", 5000
+    else:
+        endpoint, cursor_param, cursor_key, sequence, limit = "events", "after", "nextCursor", "sequence", 100
     items, cursor = [], 0
     for _ in range(200):
-        page = api.call(f"{path}&{cursor_param}={cursor}&limit={limit}", timeout=60)
-        if not isinstance(page.get(key), list):
-            raise RuntimeError(f"missing {key} page at cursor {cursor}")
-        items.extend(page[key])
-        if not page.get("hasMore"):
-            return items
-        following = page.get(cursor_key)
-        if type(following) is not int or following <= cursor:
-            raise RuntimeError(f"{key} cursor did not advance past {cursor}")
-        cursor = following
-    raise RuntimeError(f"{key} exceeded 200 pages")
+        page = api.call(f"/api/scenarios/{endpoint}?roundId={run}&{cursor_param}={cursor}&limit={limit}", timeout=60)
+        rows = page.get("events") if isinstance(page, dict) else None
+        if (not isinstance(rows, list) or page.get("roundId") != run or page.get("gap") or len(rows) > limit
+                or type(page.get("hasMore")) is not bool or (page["hasMore"] and not rows)):
+            raise RuntimeError(f"invalid {endpoint} page for {run} at cursor {cursor}")
+        for row in rows:
+            value = row.get(sequence) if isinstance(row, dict) else None
+            if type(value) is not int or value <= cursor:
+                raise RuntimeError(f"invalid {endpoint} sequence after {cursor}")
+            cursor = value
+        if type(page.get(cursor_key)) is not int or page[cursor_key] != cursor:
+            raise RuntimeError(f"invalid {endpoint} cursor after {cursor}")
+        items.extend(rows)
+        if not page["hasMore"]:
+            return dict(page, events=items)
+    raise RuntimeError(f"{endpoint} exceeded 200 pages")
 
 
 def save_round_data(api, collector, run, run_dir):
     collector.poll()
     (run_dir / "samples.jsonl").write_text("".join(json.dumps(row) + "\n" for _, row in sorted(collector.samples.items())))
-    events = api.call(f"/api/scenarios/round-events?roundId={run}&afterSeq=0&limit=5000")
+    events = event_pages(api, run, journal=True)
     (run_dir / "round_events.json").write_text(json.dumps(events, ensure_ascii=False), encoding="utf8")
-    ai_events = paged(api, f"/api/scenarios/events?roundId={run}", "events", "after", "nextCursor", 100)
+    ai_events = event_pages(api, run, journal=False)["events"]
     (run_dir / "ai_events.json").write_text(json.dumps(ai_events, ensure_ascii=False), encoding="utf8")
     view = api.call(f"/api/scenarios/observation-view?roundId={run}&after=0&limit=1&view=current")
     observation = view.get("observability") or {}
