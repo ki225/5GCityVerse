@@ -8,7 +8,7 @@ never judged from an estimate.
 
 import time
 
-from backend.onprem.domain.intents.quality_targets import is_loss_target, is_rate_target, is_rtt_target, target_met
+from backend.onprem.domain.intents.quality_targets import is_loss_target, is_rate_target, is_rtt_target, rate_direction, target_met
 from backend.onprem.domain.scenarios.decision_results import (
     MIN_SIDE_SAMPLES, loss_counts, loss_ratio, metric, probe_p95, sent_echoes, started_since, valid_reading,
 )
@@ -132,7 +132,7 @@ def is_stale(rows, newest):
 def window_samples(rows):
     """(rate rows, probe rows) of one demand's window; rows are the demand's samples, oldest first, non-empty."""
     newest = rows[-1]["sampledAt"]
-    rate_rows = [r for r in rows[-WINDOW_SAMPLES:] if r.get("direction") in ("ul", "dl")
+    rate_rows = [r for r in rows[-WINDOW_SAMPLES:] if rate_direction(r.get("direction"))
                  and _rate_usable(r, newest)]
     probe_rows = [r for r in rows if _probe_usable(r)
                   and _recent(r, newest, r["applicationProbe"].get("windowEnd"))][-WINDOW_SAMPLES:]
@@ -163,7 +163,7 @@ def window_metrics(rows, targets, *, used_sequences=None):
     results = []
     for target in targets:
         if is_rate_target(target):
-            window = [r for r in rate_rows if r["direction"] == target["direction"].lower()]
+            window = [r for r in rate_rows if rate_direction(r["direction"]) == target["direction"]]
         else:
             window = loss_rows if is_loss_target(target) else probe_rows
         value = _aggregate(target, window)
@@ -305,13 +305,17 @@ def sample_shortfalls(snapshot, demand_ids):
         by_demand.setdefault(row["demandId"], []).append(row)
     short = {}
     now = observation_time(snapshot)
+    directions = {d["demandId"]: rate_direction(d.get("direction"))
+                  for d in (snapshot.get("startupReceipt") or {}).get("demands") or []}
     for demand in demand_ids:
         since = max((d.get("appliedAt") or 0 for d in snapshot.get("aiDecisions") or ()
                      if d.get("applied") and demand in (d.get("targets") or {})), default=0)
         rows = [r for r in by_demand.get(demand, []) if now - r.get("sampledAt", now) <= PROBE_SECONDS]
         if rows and now - rows[-1].get("sampledAt", now) > STALE_SECONDS:
             rows = []
-        rate = sum(1 for r in rows if started_since(r.get("windowOpenedAt", 0), since) and _rate_usable(r, now))
+        direction = directions.get(demand)
+        rate = sum(1 for r in rows if started_since(r.get("windowOpenedAt", 0), since) and _rate_usable(r, now)
+                   and (not direction or rate_direction(r.get("direction")) == direction))
         probes = sum(1 for r in rows if (probe := r.get("applicationProbe")) and sent_echoes(probe)
                      and started_since(probe.get("windowStart", 0), since) and _recent(r, now, probe.get("windowEnd")))
         if rate < MIN_DECISION_RATE_SAMPLES or probes < MIN_DECISION_PROBES:

@@ -11,6 +11,7 @@ from backend.onprem.domain.intents.quality_targets import (
     is_loss_target,
     is_rate_target,
     is_rtt_target,
+    rate_direction,
     target_met,
 )
 
@@ -116,7 +117,7 @@ def probe_p95(probe):
 
 def metric(target, report):
     echo = report.get("applicationProbe") or {}
-    if is_rate_target(target) and report.get("direction") == target["direction"].lower():
+    if is_rate_target(target) and rate_direction(report.get("direction")) == target["direction"]:
         return (report.get("receiverInterval") or {}).get("bits_per_second")
     if is_rtt_target(target):
         return probe_p95(echo)

@@ -85,16 +85,16 @@ def targets_for(demand):
 
 def final_window_metrics(rows, targets, start, end):
     """window_metrics of the demand's samples inside [start, end]: the backend's windowed value at the end of the window."""
-    from backend.onprem.domain.intents.quality_targets import scale_rate_targets
+    from backend.onprem.domain.intents.quality_targets import rate_direction, scale_rate_targets
     from backend.onprem.domain.scenarios.round_verdict import is_stale, window_metrics
     inside = [r for r in rows if start <= r["sampledAt"] <= end]
     if not inside or is_stale(inside, end):
         return inside, {}
     # One traffic profile per demand. The quality thresholds are already scaled to its send rate.
-    directions = {r.get("direction") for r in inside}
-    if directions == {"dl"}:
+    directions = {rate_direction(r.get("direction")) for r in inside}
+    if directions == {"DL"}:
         targets = scale_rate_targets(targets, 1, 1, "DL")
-    elif directions != {"ul"}:
+    elif directions != {"UL"}:
         return inside, {}
     return inside, {m["key"]: m for m in window_metrics(inside, targets)}
 
