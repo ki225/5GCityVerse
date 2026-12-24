@@ -113,6 +113,28 @@ def unmet_precondition(kind, action, row):
     return None
 
 
+BASIS_FIELDS = ("ueId", "actualGnbId", "upfId", "pduSessionId", "pduEstablished", "applicationSite", "trafficStarted")
+
+
+def action_basis(action, rows, slots):
+    """The facts a chosen action rests on: path, session and application of the UEs it names (for a drain, of the demands on
+    the slot) and the state of the UPF slot it names. Measurements are left out: they change all the time."""
+    named = {action.get("demandId"), *(action.get("protects") or ())}
+    ues = {r["ueId"] for r in rows if r["demandId"] in named}
+    slot = action.get("slot") or action.get("upf")
+    facts = {r["demandId"]: [*(r.get(k) for k in BASIS_FIELDS), r.get("state") == "failed"] for r in rows
+             if r["ueId"] in ues or action["kind"] == "drain_upf" and r.get("upfId") == slot}
+    if slot:
+        facts[f"UPF {slot}"] = (slots.get(slot) or {}).get("state")
+    return facts
+
+
+def basis_change(planned, now):
+    """Why an action planned on other facts must be decided again, None when the facts still hold. Other UEs do not matter."""
+    changed = sorted(k for k in planned.keys() | now.keys() if planned.get(k) != now.get(k))
+    return f"{', '.join(changed)} changed since the decision was made" if changed else None
+
+
 def action_catalog(context, config):
     if not getattr(context, "bootstrap_commission", None) or not getattr(context, "kube_cache", None):
         return {}
@@ -590,7 +612,10 @@ class DecisionActions:
             row = rows.get(demand.demand_id)
             if row is None or any(k not in demands or demands[k].ue_id != ue for k in rows):
                 raise ActionRejected(f"the records of {ue} do not match this round's submission")
-            unmet = unmet_precondition(kind, action, row)
+            chosen, planned = getattr(self, "basis", None) or (None, None)
+            registry = registry_for(self.context) if chosen is action else None  # not for the moves of a drain or a steer back
+            unmet = unmet_precondition(kind, action, row) or (chosen is action and basis_change(planned, action_basis(
+                action, current["startupReceipt"]["demands"], registry.view() if registry is not None else {})))
             if unmet:
                 raise ActionRejected(unmet)
             config = await asyncio.to_thread(self.context.city_observation_configuration.scenario_resources)

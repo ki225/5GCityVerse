@@ -27,8 +27,8 @@ from backend.onprem.domain.scenarios.round_verdict import (MIN_DECISION_PROBES, 
 from backend.onprem.storage.scenario.round_events import METRIC_NAMES, _format_value
 from backend.onprem.runtime.observability.core_reads import (CORE_NOTE, READ_ERRORS, PrometheusReads, core_observations,
                                                              link_loads, prometheus_url, unexpected_error)
-from backend.onprem.runtime.scenarios.decision_actions import (AMBR_CEILING_KBPS, STEER_BACK_TIMEOUT, ActionRejected, DecisionActions, action_catalog,
-                                                                  minimum_ambr)
+from backend.onprem.runtime.scenarios.decision_actions import (AMBR_CEILING_KBPS, STEER_BACK_TIMEOUT, ActionRejected, DecisionActions, action_basis,
+                                                                  action_catalog, basis_change, minimum_ambr)
 from backend.onprem.runtime.resources.nf_scaling import scale_options
 from backend.onprem.runtime.resources.site_budget import context_view as site_budget_view
 from backend.onprem.runtime.resources.upf_slots import registry_for
@@ -642,6 +642,10 @@ class DirectDecisionRunner:
                 if not rejected and kind == "reattach_ue":
                     rejected = await recheck_reattach(self.context, compiled, bindings, demands, at_dispatch, targets,
                                                       registry.view() if registry is not None else {}, chosen)
+                # Rows and slots as the agents saw them: a plan on facts that changed since is decided again next cycle.
+                planned = action_basis(choice, rows, slot_view)
+                rejected = rejected or basis_change(planned, action_basis(
+                    choice, receipt_rows, registry.view() if registry is not None else {}))
                 if rejected:
                     LOG.warning("scenario_candidate_rejected round=%s candidate=%s %s", run, chosen["id"], rejected)
                     await event("completed", **dict(plan, choice=dict(kind="hold")), action="hold", outcome="hold",
@@ -677,6 +681,7 @@ class DirectDecisionRunner:
                     async with asyncio.timeout(action_timeout(self.policy, kind)) as deadline:
                         actions = DecisionActions(self.context, self.providers)
                         actions.deadline = deadline
+                        actions.basis = choice, planned  # checked once more under the UE lock
                         if kind == "steer_session":  # a failed steer may take this long to steer the session back, beyond the limit
                             actions.steer_back_window = STEER_BACK_TIMEOUT
                         result = await actions.execute(run, body, choice, operation=key)
