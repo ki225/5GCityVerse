@@ -573,7 +573,10 @@ class DirectDecisionRunner:
                 if kind == "hold":
                     plan["reason"] = hold_reason(plan.get("reason"))
                     plan["verdictNote"] = hold_note(verdict)
-                    await event("completed", **plan, action=kind, outcome="hold", provenance=provenance)
+                    # H is a full decision unless a failed agent call left out a proposal or a review.
+                    incomplete = any(message.get("error") for message in record["messages"])
+                    await event("completed", **plan, action=kind, outcome="hold", provenance=provenance,
+                                **(dict(skipReason="negotiation_incomplete") if incomplete else {}))
                     return
                 at_dispatch = await asyncio.to_thread(direct.store.current, run)
                 if not at_dispatch or at_dispatch["stage"] != "running" or run in direct.stopping:

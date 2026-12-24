@@ -10,6 +10,7 @@ const phases:Record<string,string>={brief:'需求分析',propose:'提出方案',
   deciding:'收集網路資料',discussed:'分析候選方案',negotiated:'仲裁與安全檢查',applying:'正在套用',applied:'已套用',measured:'量測完成',failed:'執行失敗',cancelled:'已取消'}
 const results:Record<string,string>={improved:'目標 UE 改善',mixed:'目標 UE 有升有降','no-improvement':'目標 UE 未見整體改善',incomparable:'目標 UE 無法比較',not_measured:'未量測'}
 const errors:Record<string,string>={provider_http_401:'模型認證失敗（401）',provider_http_403:'模型存取被拒（403）',provider_http_429:'模型額度或頻率受限（429）'}
+const skips:Record<string,string>={negotiation_failed:'協商失敗，未變更',negotiation_timeout:'協商逾時，未變更',negotiation_incomplete:'部分代理失敗，未變更',insufficient_samples:'樣本不足，未變更',qos_state_changed:'狀態已變更，未變更'}
 const metric:Record<string,string>={rate:'速率',rtt_p95:'RTT p95',loss:'遺失率',none:'其他'}
 const severity:Record<string,string>={critical:'嚴重',major:'主要',minor:'輕微'}
 
@@ -23,7 +24,7 @@ export function decisionStatus(d:RoundDecision){
   const phase=d.trace?.pending||d.phase||''
   const result=d.measurementState==='awaiting_interval'?'量測中':d.measurementState==='round_ended'?'量測未完成':results[d.outcome??'']
   const state=d.applied?'已套用':d.evidence?.validationError?'安全檢查未通過'
-    :d.action==='hold'?(failure?errors[failure]??failure:'未變更'):phases[phase]??phase
+    :d.action==='hold'?[skips[d.skipReason??'']??'本輪不操作',failure&&(errors[failure]??failure)].filter(Boolean).join(' · '):phases[phase]??phase
   return ['第 '+(d.cycle+1)+' 輪',label,state,result,d.impact?.status==='insufficient'&&'全城樣本不足'].filter(Boolean).join(' · ')
 }
 
