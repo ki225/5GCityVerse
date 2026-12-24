@@ -120,8 +120,10 @@ def get_ue_qos(view, args, ctx):
     if not demands or args.get("ueId") == "all":
         return _unknown_ue(view, args.get("ueId"))
     keys = ("key", "value", "target", "met", "noise", "sampleCount")
+    # Where a user is belongs to the owner of the requirements; a proposer works from path loads and model RTTs.
+    hidden = {"position"} if ctx["role"].can_propose else ()
     return dict(ueId=args["ueId"], demands={
-        k: dict(request=demand_request(d), **priority_of(d), windowQos=dict(stale=(d.get("windowQos") or {}).get("stale"),
+        k: dict(request={f: v for f, v in demand_request(d).items() if f not in hidden}, **priority_of(d), windowQos=dict(stale=(d.get("windowQos") or {}).get("stale"),
                                metrics=[{key: m.get(key) for key in keys} for m in (d.get("windowQos") or {}).get("metrics") or []]),
                 roundVerdict=d.get("roundVerdict"), qualityTargets=d.get("qualityTargets"))
         for k, d in sorted(demands.items())})
@@ -146,6 +148,8 @@ def get_access_options(view, args, ctx):
         if ctx["role"].name == "core":
             result[k] = dict(siteOptions=access.get("siteOptions"),
                              **({"upfOptions": access["upfOptions"]} if "upfOptions" in access else {}))
+        elif ctx["role"].name == "ran":
+            result[k] = {name: v for name, v in access.items() if name not in ("siteOptions", "upfOptions")}
         else:
             result[k] = access
     return dict(ueId=args["ueId"], demands=result)
@@ -286,14 +290,14 @@ TOOLS = {
     "get_round_overview": ("Per-UE summary of the round: demand count, roundVerdict state, failed metrics, gNB and UPF, overloaded "
                            "cells and whether core readings exist; use it first.",
                            _params(), get_round_overview),
-    "get_ue_qos": ("Request (useCase, position, offeredBps, priority, continuity and path), windowed QoS, verdict and targets of each "
+    "get_ue_qos": ("Request (useCase, offeredBps, priority, continuity and path; service also sees position), windowed QoS, verdict and targets of each "
                    "demand of one UE; use it to judge how far a UE is from its targets.",
                    _params(ueId=UE), get_ue_qos),
     "get_cell_load": ("Capacity, offered/measured load and utilization of one gNB cell or of all cells; use it to see which "
                       "cell is saturated.",
                       _params(gnbId={"type": "string"}), get_cell_load),
     "get_access_options": ("Per-gNB utilization, utilizationIfMoved and model RTT, site options and the best combination for "
-                           "one UE (core sees site options and UPF options only: upfOptions has modelRttMs with the application where it is "
+                           "one UE (ran sees the gNB options only, core the site options and UPF options only: upfOptions has modelRttMs with the application where it is "
                            "and modelRttMsWithApp with it beside that UPF); use it to compare re-attach, placement and UPF targets.",
                            _params(ueId=UE), get_access_options),
     "get_upf_slots": ("The declared UPF slots: state (absent, deploying, registered, accepting, draining), sessions on each, "

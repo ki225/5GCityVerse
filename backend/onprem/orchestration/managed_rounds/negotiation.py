@@ -193,8 +193,8 @@ async def negotiate(view, ask, record):
                     result = round_tools.call_tool(view, role, name, args, ctx)
                 else:
                     gate.note(snapshotVersion=view.version, capturedAt=view.captured_at)
-                    # Candidate views also depend on the caller's domain.
-                    key = (None if name in ("get_round_overview", "get_cell_load", "get_ue_qos", "get_notes") else agent,
+                    # Only answers that are the same for every role are shared; the others are cut to the caller's domain.
+                    key = (None if name in ("get_round_overview", "get_cell_load", "get_notes") else agent,
                            name, json.dumps(args, sort_keys=True))
                     if key in cache:
                         result, source = cache[key]

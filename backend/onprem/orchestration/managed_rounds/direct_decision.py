@@ -421,9 +421,13 @@ class DirectDecisionRunner:
                 if registry is not None:
                     by_supi = {b[1].supi: ue for ue, b in (getattr(getattr(self.context, "city_bootstrap", None),
                                                                     "bindings", None) or {}).items()}
+                    members, others = {d["ueId"] for d in demands.values()}, {}
                     for slot_id, listed in (await registry.census()).items():
                         if listed is not None:
-                            smf_sessions[slot_id] = [by_supi.get(s.get("supi")) or s.get("supi") for s in listed]
+                            # The agents see these through the candidates: a subscriber outside the round is only counted.
+                            owners = [by_supi.get(s.get("supi")) or s.get("supi") for s in listed]
+                            smf_sessions[slot_id] = [o if o in members else others.setdefault(o, f"other-ue-{len(others) + 1}")
+                                                     for o in owners]
                 upf_facts = upf_context(slot_view, compiled, core, shared_upf, smf_sessions, upf_rows,
                                         site_budget_view(self.context, slot_view, rows))
                 sites = (compiled.get("city") or {}).get("sites") or {}
