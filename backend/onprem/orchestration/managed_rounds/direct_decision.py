@@ -11,6 +11,7 @@ from uuid import uuid4
 import httpx
 
 from backend.onprem.agents.tools.round_tools import RoundView
+from backend.onprem.core.errors import ApplicationError
 from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.domain.intents.contracts import closed
 from backend.onprem.domain.intents.proposal_schema import validate
@@ -386,6 +387,8 @@ class DirectDecisionRunner:
             phase = "input"
             try:
                 await event("deciding", trigger=trigger)
+                if policy == "ai":  # a stored round may still carry it; never decide it with another policy
+                    raise ApplicationError(410, "scenario.policy_removed", "決策策略 ai 已移除,請改用 negotiate 建立新的一輪")
                 # No model call on a thin window: wait (within the model budget) for every running UE to have enough samples,
                 # else record the round as "insufficient data" and hold.
                 waited = time.monotonic()
@@ -474,7 +477,6 @@ class DirectDecisionRunner:
                 catalog_kinds = list(self.catalog)
                 data = dict(
                     demands=demands,
-                    workloads=workload_view(self.context.kube_cache) if policy == "ai" else [],
                     qosNote=QOS_NOTE,
                     coreObservations=core,
                     coreNote=CORE_NOTE,
@@ -527,62 +529,7 @@ class DirectDecisionRunner:
                 LOG.info("scenario_candidates round=%s %s excluded=%s", run,
                          json.dumps(candidate_view(pool), ensure_ascii=False)[:3000],
                          json.dumps(excluded, ensure_ascii=False)[:1500])
-                if policy == "ai":
-                    from backend.onprem.agents.model.model_client import OpenAIClient
-
-                    client = (
-                        getattr(getattr(self.context, "intent_discussion_model", None), "client", None)
-                        or OpenAIClient.from_env()
-                    )
-                    phase = "discussion"
-                    roles = closed(
-                        {
-                            role: closed(
-                                {"assessment": options(["feasible", "infeasible", "unknown"]), "reason": TEXT}
-                            )
-                            for role in ROLES
-                        }
-                    )
-                    schema = closed({"reason": TEXT, "candidateId": options(by_id)})
-                    async with asyncio.timeout(model_budget) as deadline:
-                        notes = await ask(
-                            client,
-                            "discussion",
-                            data,
-                            "Assess capacity, QoS and session continuity from these measurements and targets. "
-                            "Per-demand QoS is windowQos (median / aggregate over the last samples, see qosNote); "
-                            "the UPF's own view of each session and the host load are coreObservations and demands[].upfUsage (coreNote); "
-                            "do not treat it as one instantaneous sample. "
-                            "State concrete observations or missing metrics for each perspective.",
-                            roles,
-                            "qos_policy",
-                        )
-                        await event("discussed", discussion=notes, provenance=list(provenance), assessment=assessment,
-                                    accessOptions=access, gnbLoad=data["gnbLoad"], coreObservations=core,
-                                    upfUsage=upf_usage, candidates=data["candidates"], excludedCandidates=excluded)
-                        phase = "decision"
-                        plan = await ask(
-                            client,
-                            "decision",
-                            dict(data, discussion=notes),
-                            "Choose exactly one candidates[].id (candidateNote), or H to hold. "
-                            "When a target is missed and a candidate can address it, choose that candidate. "
-                            "Consider offered rate, receiver rate, loss, RTT (the windowQos values), past effects and "
-                            "disruption. A restrict candidate lowers another UE's rate: choose it only when a UE in its protects misses its target. "
-                            "For RTT misses compare demands[].accessOptions (accessNote): "
-                            "both reattach_ue (gNB) and place_application (application site) change latency; when gnbLoad shows a cell "
-                            "near or above its capacity, RTT and loss there come from sharing it (see accessNote). Act on a sustained miss in windowQos, not on a single outlier. "
-                            "Use coreObservations (coreNote) as the core's own view: demands[].upfUsage tells whether the UPF "
-                            "carried what the UE offered and whether the session QER is policing it; host pressure tells whether "
-                            "a spike may come from the shared host. "
-                            "Explain your choice in Traditional Chinese. When you hold, the reason must name the UEs whose roundVerdict.state is "
-                            "not_met (and the missed metrics) or say that every UE is met, and state why no listed change helps "
-                            "(for example no cell with capacity, already the best option, change just applied); never use a bare "
-                            "'no change'.",
-                            schema,
-                            "capacity_deployment",
-                        )
-                elif route == "negotiate":
+                if route == "negotiate":
                     from backend.onprem.agents.model.model_client import OpenAIClient
 
                     client = getattr(getattr(self.context, "intent_discussion_model", None), "client", None)
@@ -591,7 +538,7 @@ class DirectDecisionRunner:
                     await event("discussed", assessment=assessment, accessOptions=access, gnbLoad=data["gnbLoad"], coreObservations=core,
                                 upfUsage=upf_usage, candidates=data["candidates"], excludedCandidates=excluded)
                     view = RoundView(round_id=run, demands=copy.deepcopy(demands), gnb_load=copy.deepcopy(data["gnbLoad"]),
-                                     core=copy.deepcopy(core), workloads=data["workloads"],
+                                     core=copy.deepcopy(core),
                                      history=copy.deepcopy(data["previousDecisions"]), candidates=copy.deepcopy(pool),
                                      excluded=copy.deepcopy(excluded), upf_slots=copy.deepcopy(slot_view),
                                      upf_sites=copy.deepcopy(upf_facts["sites"]), upf_load=copy.deepcopy(upf_rows),
@@ -858,8 +805,6 @@ class DirectDecisionRunner:
                 if isinstance(error, (TimeoutError, httpx.TimeoutException)) or "timed out" in detail.lower():
                     if phase == "execution":
                         source = "action_deadline" if deadline and deadline.expired() else "native_operation"
-                    elif phase in ("discussion", "decision"):
-                        source = "decision_deadline" if deadline and deadline.expired() else "model_request"
                     else:
                         source = "decision_input"
                     step = step or (kind if phase == "execution" else phase)
@@ -883,7 +828,6 @@ class DirectDecisionRunner:
                     timeoutSource=source,
                     provenance=provenance,
                     diagnostic=getattr(error, "safe_evidence", {}),
-                    modelAttempts=model_attempts["count"] if phase in ("discussion", "decision") else None,
                 )
                 LOG.warning(
                     "scenario_decision_failed round=%s phase=%s code=%s detail=%s",
