@@ -265,7 +265,7 @@ export function parseDemandDraft(value: unknown, catalog: DemandCatalog, expecte
   return {schemaVersion:value.schemaVersion,scenarioRunId:value.scenarioRunId,revision:value.revision,
     cityDefinitionRef:{...value.cityDefinitionRef},scenarioDemandRef:{scenarioRunId:value.scenarioRunId,revision:value.revision},catalogRef:{...value.catalogRef},
     status:value.status,editable:value.editable,serviceDemands:structuredClone(rows),
-    ...(value.intentOrigin?{intentOrigin:intentOrigin(value.intentOrigin)}:{}),
+    ...(value.intentOrigin?.text!==undefined?{intentOrigin:intentOrigin(value.intentOrigin)}:{}),
     reasonCodes:[...value.reasonCodes],nativeExecution:parseRoundExecution(value.nativeExecution,catalog.bounds),
     ...(value.orchestration===undefined?{}:{orchestration:parseDiscussion(value.orchestration)})}
 }
