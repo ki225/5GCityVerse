@@ -48,6 +48,7 @@ interface IntentExpectation {
 export interface IntentPreview {
   requestId:string; origin:IntentOrigin; demands:ServiceDemand[]; ready:boolean
   expectations:IntentExpectation[]
+  clarifications:Array<{field:string;question:string}>
   options:IntentOptions
 }
 interface IntentCapabilities {
@@ -442,7 +443,10 @@ export async function previewIntentDraft(catalog:DemandCatalog,text:string,signa
   if(origin.text!==text)invalid()
   validateServiceDemands(value.serviceDemands,catalog)
   const expectations=readExpectations(value.intentExpectations,value.serviceDemands)
-  return {origin,requestId,options,demands:value.serviceDemands,expectations,ready:value.resolutionStatus==='ready'&&value.serviceDemands.length>0}
+  const clarifications=value.clarifications
+  if(!Array.isArray(clarifications)||!clarifications.every(q=>object(q)&&string(q.field)&&string(q.question)))invalid()
+  return {origin,requestId,options,demands:value.serviceDemands,expectations,clarifications,
+    ready:value.resolutionStatus==='ready'&&value.serviceDemands.length>0&&!clarifications.length}
 }
 export async function createIntentDraft(catalog:DemandCatalog,preview:IntentPreview,signal?:AbortSignal) {
   if(!preview.ready)invalid('intent.incomplete')

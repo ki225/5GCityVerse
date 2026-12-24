@@ -107,10 +107,13 @@ export function IntentDraftEditor({catalog,model}:{catalog:DemandCatalog;model:C
     {preview&&<div role="status" className="space-y-2 break-words">
       {preview.demands.map(d=><div key={d.demandId} className="font-semibold">{d.ueId} · {d.serviceId} · {d.traffic.profileId} · 傳送 {formatRate(d.traffic.loadParameters.targetSendRateBps)} · {d.qualityLevel} · {d.continuityRequirement}</div>)}
       <IntentTargets expectations={preview.expectations}/>
-      <details><summary className="cursor-pointer">核對欄位來源</summary>
+      {Object.keys(preview.origin.fieldSources).length>0&&<details><summary className="cursor-pointer">核對欄位來源</summary>
         {Object.entries(preview.origin.fieldSources).map(([field,source])=><p key={field}>{labels[field]??field} · {source}</p>)}
-      </details>
-      {!preview.ready?<p>需求尚未完整，請補充後重新預覽。</p>:<>
+      </details>}
+      {preview.clarifications.length>0&&<ul className="list-disc space-y-1 pl-4 text-amber-900">
+        {preview.clarifications.map(({field,question})=><li key={field}>{labels[field]??field} · {question}</li>)}
+      </ul>}
+      {!preview.ready?<p>請修正需求後重新預覽。</p>:<>
         <p>{model.editable()&&!model.canCreateIntent()?'請先儲存手動編輯的需求。':'建立新草稿會保留舊稿，不會啟動情境。'}</p>
         <button type="button" disabled={!model.canCreateIntent()} onClick={()=>void model.createIntent(preview)}
           className="min-h-9 rounded bg-emerald-700 px-3 font-semibold text-white disabled:opacity-40">建立新草稿</button>

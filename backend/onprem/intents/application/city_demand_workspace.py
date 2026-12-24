@@ -195,9 +195,16 @@ class CityDemandWorkspace:
 
     def intent_draft(self, city_id, payload):
         """Preview only. Creating the draft rechecks the same request against the current authority."""
-        source, resolved, origin = self._draft_inputs(city_id, payload)
+        try:
+            source, resolved, origin = self._draft_inputs(city_id, payload)
+        except ApplicationError as error:
+            if error.code != "intent.incomplete":
+                raise
+            return dict(schemaVersion="cityverse.intent-draft/v1", cityDefinitionRef=payload["cityDefinitionRef"],
+                        resolutionStatus="needs_clarification", executable=False, serviceDemands=[],
+                        intentExpectations=[], **error.body)
         return dict(schemaVersion="cityverse.intent-draft/v1", cityDefinitionRef=source["cityDefinitionRef"],
-                    serviceDemands=source["serviceDemands"], intentOrigin=origin,
+                    serviceDemands=source["serviceDemands"], intentOrigin=origin, clarifications=[],
                     context=(origin or {}).get("context") or intent_draft.context({}, source),
                     intentExpectations=resolved["intentExpectations"],
                     resolutionStatus=resolved["resolutionStatus"], executable=False)

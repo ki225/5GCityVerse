@@ -20,6 +20,14 @@ _FIELDS = {
     "priority": r"優先權\s*(high|normal|low)",
 }
 RATE = "traffic.loadParameters.targetSendRateBps"
+QUESTIONS = {
+    "ueId": "這項要求適用哪些 UE？請填入城市清單內的 UE ID。",
+    "serviceId": "這些 UE 要使用哪一項已授權的服務？",
+    "traffic.profileId": "要使用該服務的哪個流量設定？",
+    RATE: "傳送速率是多少？請註明 bps、kbps 或 Mbps。",
+    "qualityLevel": "服務品質要求為基本或高品質？",
+    "continuityRequirement": "需要嚴格連線保持或僅觀測連線狀態？請依目錄選擇。",
+}
 
 
 def rate_range(profile):
@@ -86,6 +94,8 @@ def interpret(intent):
     first = re.split(r"(?=使用)", clauses.pop(0), maxsplit=1)
     for index, clause in enumerate([*first, *clauses]):
         clause = clause.strip()
+        if not clause:
+            continue
         for field, pattern in _FIELDS.items():
             if field == "ueId" and index:
                 continue
@@ -104,9 +114,10 @@ def interpret(intent):
             break
         else:
             raise ApplicationError(422, "intent.unsupported_clause", f"Check clause {index + 1} against the catalog example")
-    missing = [k for k in _FIELDS if k != "priority" and k not in values]
+    missing = [dict(field=k, question=q) for k, q in QUESTIONS.items() if k not in values]
     if missing:
-        raise ApplicationError(422, "intent.incomplete", "Missing intent fields", body={"missing": missing})
+        raise ApplicationError(422, "intent.incomplete", "Clarify the request before saving",
+                               body=dict(clarifications=missing, intentOrigin=dict(text=text, fieldSources=sources)))
     demands = []
     members = re.split(r"\s*、\s*", values["ueId"])
     if len(set(members)) != len(members):
