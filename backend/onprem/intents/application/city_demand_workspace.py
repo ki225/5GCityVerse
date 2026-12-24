@@ -195,6 +195,7 @@ class CityDemandWorkspace:
         source, resolved, origin = self._draft_inputs(city_id, payload)
         return dict(schemaVersion="cityverse.intent-draft/v1", cityDefinitionRef=source["cityDefinitionRef"],
                     serviceDemands=source["serviceDemands"], intentOrigin=origin,
+                    intentExpectations=resolved["intentExpectations"],
                     resolutionStatus=resolved["resolutionStatus"], executable=False)
 
     def create(self, city_id, payload):

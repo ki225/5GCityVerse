@@ -559,6 +559,14 @@ def _city_roster(city: Any, city_id: str) -> dict[str, set[str]]:
     return roster
 
 
+def _expectation(demand):
+    """Use the actual receiver targets after directional and workload scaling."""
+    obj = {k: demand[k] for k in ("demandId", "ueId", "serviceId")}
+    quality = demand.get("resolvedQualityProfile") or {}
+    return dict(expectationId=demand["demandId"], expectationObject=obj,
+                expectationTargets=quality.get("targets", []))
+
+
 def resolve_city_intent(request: Any, *, source: Any) -> dict[str, Any]:
     """Resolve exact whole-city references without inference or external I/O.
 
@@ -666,6 +674,7 @@ def resolve_city_intent(request: Any, *, source: Any) -> dict[str, Any]:
         "managementScope": {"kind": "whole-city", "cityId": city["cityId"]},
         "cityDefinition": deepcopy(city),
         "serviceDemands": resolved,
+        "intentExpectations": [_expectation(d) for d in resolved],
         "hardConstraints": {
             "allowedNfTypes": ["UPF"], "noPreemption": True,
             "continuityRequirement": (OBSERVE_CONTINUITY if demands and all(

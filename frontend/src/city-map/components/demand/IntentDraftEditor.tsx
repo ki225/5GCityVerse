@@ -6,6 +6,18 @@ import type {CityDemandWorkspaceModel} from '../../domain/cityDemandWorkspaceMod
 
 const labels:Record<string,string>={ueId:'UE',serviceId:'服務','traffic.profileId':'流量設定',
   'traffic.loadParameters.targetSendRateBps':'傳送速率',qualityLevel:'品質',continuityRequirement:'連線',priority:'優先權'}
+const metrics:Record<string,string>={app_received_bps:'接收速率',app_rtt_ms:'往返延遲',app_probe_loss_ratio:'探測封包遺失率'}
+
+function IntentTargets({expectations}:{expectations:IntentPreview['expectations']}){
+  return <>{expectations.map(({expectationObject:scope,expectationTargets})=>
+    <div key={scope.demandId} className="space-y-1 rounded bg-emerald-50 p-2">
+      <p className="font-semibold">{scope.ueId} · {scope.serviceId} 的驗證目標</p>
+      {expectationTargets.map(t=><p key={t.targetId} title={t.measurementDefinitionRef}>
+        {metrics[t.metric]??t.metric}（{t.direction} · {t.statistic}）{t.comparator==='gte'?'≥':'≤'}{' '}
+        {t.unit==='ratio'?t.threshold.toLocaleString('zh-TW',{style:'percent',maximumFractionDigits:10}):`${t.threshold} ${t.unit}`} · {t.windowMs} ms 視窗
+      </p>)}
+    </div>)}</>
+}
 
 export function IntentDraftEditor({catalog,model}:{catalog:DemandCatalog;model:CityDemandWorkspaceModel}){
   const [text,setText]=useState(''),[error,setError]=useState('')
@@ -55,6 +67,7 @@ export function IntentDraftEditor({catalog,model}:{catalog:DemandCatalog;model:C
     {error&&<p role="alert" className="text-red-700">{error}</p>}
     {preview&&<div role="status" className="space-y-2 break-words">
       {preview.demands.map(d=><div key={d.demandId} className="font-semibold">{d.ueId} · {d.serviceId} · {d.traffic.profileId} · 傳送 {formatRate(d.traffic.loadParameters.targetSendRateBps)} · {d.qualityLevel} · {d.continuityRequirement}</div>)}
+      <IntentTargets expectations={preview.expectations}/>
       <details><summary className="cursor-pointer">核對欄位來源</summary>
         {Object.entries(preview.origin.fieldSources).map(([field,source])=><p key={field}>{labels[field]??field} · {source}</p>)}
       </details>

@@ -34,8 +34,17 @@ export interface ServiceDemand {
 }
 export interface TrafficChoice { supportsTargetSendRate: boolean; minBps?: number; maxBps?: number; defaultBps?: number; protocol: string; direction: string }
 export interface IntentOrigin {text:string; fieldSources:Record<string,string>}
+interface ExpectationTarget {
+  targetId:string; metric:string; unit:string; comparator:'lte'|'gte'; threshold:number
+  statistic:string; direction:string; measurementDefinitionRef:string; windowMs:number
+}
+interface IntentExpectation {
+  expectationId:string; expectationObject:Pick<ServiceDemand,'demandId'|'ueId'|'serviceId'>
+  expectationTargets:ExpectationTarget[]
+}
 export interface IntentPreview {
   requestId:string; origin:IntentOrigin; demands:ServiceDemand[]; ready:boolean
+  expectations:IntentExpectation[]
 }
 interface IntentCapabilities {
   maxTextLength:number; textExample:string|null
@@ -242,6 +251,21 @@ function intentOrigin(value:unknown):IntentOrigin {
     ||!Object.entries(value.fieldSources).every(([field,source])=>string(field)&&string(source)))invalid()
   return {text:value.text,fieldSources:{...value.fieldSources}}
 }
+function readExpectations(value:unknown,demands:ServiceDemand[]):IntentExpectation[] {
+  if(!Array.isArray(value)||value.length!==demands.length)invalid()
+  const pending=new Map(demands.map(d=>[d.demandId,d]))
+  for(const row of value){
+    if(!object(row)||!string(row.expectationId)||!object(row.expectationObject))invalid()
+    const {demandId,ueId,serviceId}=row.expectationObject, demand=pending.get(demandId)
+    if(!demand||demand.ueId!==ueId||demand.serviceId!==serviceId)invalid()
+    pending.delete(demandId)
+    const targets=row.expectationTargets
+    if(!Array.isArray(targets)||!targets.length||!targets.every(t=>object(t)
+      &&[t.targetId,t.metric,t.unit,t.statistic,t.direction,t.measurementDefinitionRef].every(string)
+      &&['gte','lte'].includes(t.comparator)&&Number.isFinite(t.threshold)&&t.threshold>=0&&number(t.windowMs)))invalid()
+  }
+  return value
+}
 export function parseDemandDraft(value: unknown, catalog: DemandCatalog, expectedRun?:string): DemandDraft {
   if (!object(value) || value.schemaVersion!=='cityverse.scenario-demands/v1') invalid()
   cityRef(value.cityDefinitionRef)
@@ -409,10 +433,11 @@ export async function previewIntentDraft(catalog:DemandCatalog,text:string,signa
   if(!object(value)||value.schemaVersion!=='cityverse.intent-draft/v1'||value.executable!==false)invalid()
   cityRef(value.cityDefinitionRef)
   if(!sameCityReference(value.cityDefinitionRef,catalog.cityDefinitionRef))invalid('city_definition_changed')
-  const origin=intentOrigin(value.intentOrigin)
+  const origin=value.resolutionStatus==='rejected'?{text,fieldSources:{}}:intentOrigin(value.intentOrigin)
   if(origin.text!==text)invalid()
   validateServiceDemands(value.serviceDemands,catalog)
-  return {origin,requestId,demands:value.serviceDemands,ready:value.resolutionStatus==='ready'&&value.serviceDemands.length>0}
+  const expectations=readExpectations(value.intentExpectations,value.serviceDemands)
+  return {origin,requestId,demands:value.serviceDemands,expectations,ready:value.resolutionStatus==='ready'&&value.serviceDemands.length>0}
 }
 export async function createIntentDraft(catalog:DemandCatalog,preview:IntentPreview,signal?:AbortSignal) {
   if(!preview.ready)invalid('intent.incomplete')
