@@ -13,6 +13,7 @@ from backend.onprem.domain.intents.quality_targets import is_loss_target, is_rat
 from backend.onprem.domain.scenarios.decision_results import (
     MIN_SIDE_SAMPLES, loss_counts, loss_ratio, metric, probe_p95, sent_echoes, started_since, valid_reading,
 )
+from backend.onprem.domain.scenarios.decision_verification import receiver_matches
 
 # A demand whose newest receiver window is older than this, relative to the observation clock, stopped measuring.
 STALE_SECONDS = 30
@@ -130,12 +131,25 @@ def is_stale(rows, newest):
     return newest - rows[-1]["sampledAt"] > STALE_SECONDS
 
 
+def _distinct(rows, source):
+    """Repeated polls of a cached receiver interval or echo are still one observation."""
+    seen = set()
+    for row in rows:
+        value = row.get(source) or {}
+        end = value.get("closedAt") if source == "receiverInterval" else value.get("windowEnd") or value.get("windowStart")
+        if valid_reading(end):
+            if end in seen:
+                continue
+            seen.add(end)
+        yield row
+
+
 def _recent_probes(rows, usable):
     """Take the newest usable probes, retaining chronological order for tied values."""
     newest = rows[-1]["sampledAt"]
     probes = (r for r in reversed(rows) if r.get("applicationProbe")
               and _recent(r, newest, r["applicationProbe"].get("windowEnd")) and usable(r))
-    return list(islice(probes, WINDOW_SAMPLES))[::-1]
+    return list(islice(_distinct(probes, "applicationProbe"), WINDOW_SAMPLES))[::-1]
 
 
 def window_samples(rows):
@@ -143,7 +157,7 @@ def window_samples(rows):
     newest = rows[-1]["sampledAt"]
     rate_rows = [r for r in rows[-WINDOW_SAMPLES:] if rate_direction(r.get("direction"))
                  and _rate_usable(r, newest)]
-    return rate_rows, _recent_probes(rows, _probe_usable)
+    return list(_distinct(rate_rows, "receiverInterval")), _recent_probes(rows, _probe_usable)
 
 
 def loss_samples(rows):
@@ -285,13 +299,21 @@ def demand_verdict(rows, targets, newest):
             failed if stable == "not_met" else [], pending)
 
 
+def demand_samples(snapshot):
+    """Use the same receiver identity for the baseline, the decision gate and the live verdict."""
+    active = {d["demandId"]: d for d in (snapshot.get("startupReceipt") or {}).get("demands") or []}
+    by_demand = {}
+    for row in sorted(snapshot.get("recentIntervals") or [], key=lambda i: i["sequence"]):
+        demand = row["demandId"]
+        if receiver_matches(row, active.get(demand, {})):
+            by_demand.setdefault(demand, []).append(row)
+    return by_demand
+
+
 def round_verdict(snapshot, quality_targets):
     """{overall, counts, perUe} for a round snapshot; quality_targets maps demandId to its target list."""
-    intervals = snapshot.get("recentIntervals") or []
     newest = observation_time(snapshot)
-    by_demand = {}
-    for row in sorted(intervals, key=lambda i: i["sequence"]):
-        by_demand.setdefault(row["demandId"], []).append(row)
+    by_demand = demand_samples(snapshot)
     per_ue = []
     for demand in (snapshot.get("startupReceipt") or {}).get("demands", []):
         verdict, reason, observed_at, results, failed, pending = demand_verdict(
@@ -309,9 +331,7 @@ def sample_shortfalls(snapshot, demand_ids):
     The window of a demand starts at the appliedAt of the newest applied decision that targeted it (samples before that
     describe the old placement), else at the round's start. A throughput sample is a receiver interval; an echo result
     counts when it sent echoes (as the loss window does), and only if its probe started inside the window."""
-    by_demand = {}
-    for row in snapshot.get("recentIntervals") or []:
-        by_demand.setdefault(row["demandId"], []).append(row)
+    by_demand = demand_samples(snapshot)
     short = {}
     now = observation_time(snapshot)
     directions = {d["demandId"]: rate_direction(d.get("direction"))
@@ -323,9 +343,9 @@ def sample_shortfalls(snapshot, demand_ids):
         if rows and now - rows[-1].get("sampledAt", now) > STALE_SECONDS:
             rows = []
         direction = directions.get(demand)
-        rate = sum(1 for r in rows if started_since(r.get("windowOpenedAt", 0), since) and _rate_usable(r, now)
+        rate = sum(1 for r in _distinct(rows, "receiverInterval") if started_since(r.get("windowOpenedAt", 0), since) and _rate_usable(r, now)
                    and (not direction or rate_direction(r.get("direction")) == direction))
-        probes = sum(1 for r in rows if (probe := r.get("applicationProbe")) and sent_echoes(probe)
+        probes = sum(1 for r in _distinct(rows, "applicationProbe") if (probe := r.get("applicationProbe")) and sent_echoes(probe)
                      and started_since(probe.get("windowStart", 0), since) and _recent(r, now, probe.get("windowEnd")))
         if rate < MIN_DECISION_RATE_SAMPLES or probes < MIN_DECISION_PROBES:
             short[demand] = dict(rate=rate, probes=probes, since=since)

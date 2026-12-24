@@ -6,7 +6,7 @@ import logging
 from math import inf
 
 from backend.onprem.domain.scenarios.decision_impact import decision_impact, violation_windows
-from backend.onprem.domain.scenarios.decision_verification import verification as verify_change
+from backend.onprem.domain.scenarios.decision_verification import data_plane_effect, receiver_matches, verification as verify_change
 from backend.onprem.domain.intents.discussion_readmodel import empty_discussion
 from backend.onprem.domain.intents.quality_targets import (
     is_loss_target,
@@ -215,12 +215,17 @@ def _after_rows(snapshot, decision, demand, sample):
     A receiver window that opened before appliedAt is dropped; an echo probe that started before it is stripped from
     its window, so nothing from before or during the action reaches the "after" value.
     """
-    rows = {r["sequence"]: r for r in snapshot.get("recentIntervals", ()) if r["demandId"] == demand}
+    rows = {r["sequence"]: r for r in snapshot.get("recentIntervals", ())
+            if r["demandId"] == demand and all(r.get(k) == sample.get(k)
+                                               for k in ("ueId", "nativeJobId", "jobStartedAt", "direction"))}
     rows[sample["sequence"]] = sample
     applied = decision["appliedAt"]
     result = []
     for _, row in sorted(rows.items()):
-        if not started_since(row.get("windowOpenedAt", 0), applied):
+        opened = row.get("windowOpenedAt", 0)
+        closed = (row.get("receiverInterval") or {}).get("closedAt")
+        if (not started_since(opened, applied) or not started_since(row.get("sampledAt"), applied)
+                or (closed is not None and not started_since(closed, opened))):
             continue
         if not started_since((row.get("applicationProbe") or {}).get("windowStart", 0), applied):
             row = dict(row, applicationProbe=None)
@@ -244,7 +249,8 @@ def measure_deadline(decision):
 def _finish_measurement(snapshot, d, stamp):
     # Missing peers may prevent a city-wide conclusion, but never erase a complete target comparison.
     comparisons = d.get("comparisons", {})
-    fields = dict(measurementState="measured", measuredAt=stamp, comparisons=comparisons)
+    fields = dict(measurementState="measured", measuredAt=stamp, comparisons=comparisons,
+                  dataPlaneEffective=data_plane_effect(d, comparisons))
     if comparisons and comparisons.keys() == d["targets"].keys():
         metrics = [m for r in comparisons.values() for m in r["metrics"]]
         improved, outcome = judge(metrics)
@@ -291,6 +297,10 @@ def measure(snapshot, sample, stamp):
             break
         targets = scope[demand]["targets"] if peer else d["targets"][demand]
         before = d["baseline"].get(demand) or {}
+        active = next((r for r in (snapshot.get("startupReceipt") or {}).get("demands", ())
+                       if r["demandId"] == demand), {})
+        if not receiver_matches(sample, scope.get(demand) or {"ueId": before.get("ueId")}) or not receiver_matches(sample, active):
+            break
         # Before: the window ending at the decision (baseline.windowQos); a baseline without it is its single sample.
         before_window = {m["metric"]: m for m in before.get("windowQos") or () if m.get("metric")}
         before_count = {}
@@ -329,6 +339,15 @@ def measure(snapshot, sample, stamp):
             comparison.append(
                 dict(
                     metric=target["metric"],
+                    targetId=target.get("targetId"),
+                    direction=target.get("direction"),
+                    comparator=target["comparator"],
+                    unit=target.get("unit"),
+                    statistic=target.get("statistic"),
+                    windowFrom=found.get("windowFrom"),
+                    windowTo=found.get("windowTo"),
+                    beforeWindowFrom=baseline.get("windowFrom"),
+                    beforeWindowTo=baseline.get("windowTo"),
                     noise=noise,
                     significant=significant(old, new, noise, met_before, met_after),
                     target=target["threshold"],
@@ -346,6 +365,7 @@ def measure(snapshot, sample, stamp):
             d.setdefault("violationWindows", {})[demand] = violation_windows(after_rows, targets)
         d.setdefault(bucket, {})[demand] = dict(
             ue=sample["ueId"],
+            sampleIds=[f"{snapshot['roundId']}:{n}" for n in sorted(used)],
             metrics=comparison,
             afterSampleCount={k: v["sampleCount"] for k, v in after_window.items()},
             beforeSampleCount=before_count,

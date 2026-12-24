@@ -26,7 +26,7 @@ from backend.onprem.orchestration.managed_rounds.constraints import constrain, r
 from backend.onprem.orchestration.managed_rounds.selection import assess
 from backend.onprem.domain.scenarios.decision_policy import DEFAULT_DECISION_POLICY, executable_policy
 from backend.onprem.domain.scenarios.round_verdict import (MIN_DECISION_PROBES, MIN_DECISION_RATE_SAMPLES, WINDOW_SAMPLES, is_stale,
-                                                           observation_time, round_verdict, sample_shortfalls, window_metrics)
+                                                           demand_samples, observation_time, round_verdict, sample_shortfalls, window_metrics)
 from backend.onprem.storage.scenario.round_events import METRIC_NAMES, _format_value
 from backend.onprem.runtime.observability.core_reads import (CORE_NOTE, READ_ERRORS, PrometheusReads, core_observations,
                                                              link_loads, prometheus_url, unexpected_error)
@@ -197,14 +197,6 @@ def hold_reason(reason):
     """The model's hold reason; an empty or placeholder one ('選擇暫不變更') is replaced by an explicit statement."""
     text = (reason or "").strip()
     return "目前沒有可改善的調整動作,維持現狀" if not text or len(text) < 8 or text in ("選擇暫不變更", "暫不變更") else text
-
-
-def demand_samples(snapshot):
-    """{demandId: samples oldest first} from the round snapshot's recent intervals."""
-    result = {}
-    for row in sorted(snapshot.get("recentIntervals") or [], key=lambda i: i["sequence"]):
-        result.setdefault(row["demandId"], []).append(row)
-    return result
 
 
 def window_qos(rows, targets, newest):
