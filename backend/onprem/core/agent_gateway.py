@@ -84,14 +84,14 @@ def recording(sink):
 
 
 def _emit(event, fields):
-    record = dict(fields, event=event, at=time.time())
+    record = dict(agent_telemetry.safe_fields(fields), event=event, at=time.time())
     try:
         journalled = agent_telemetry.record(record)
         sink = _SINK.get()
         if sink is not None or not journalled:
             (sink or _log)(record)
     except Exception:  # a broken sink must not change what the call does
-        LOG.warning("agent_gateway sink failed", exc_info=True)
+        LOG.warning("agent_gateway sink failed")
 
 
 def _failure(error):

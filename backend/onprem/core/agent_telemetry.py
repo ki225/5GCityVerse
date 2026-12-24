@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import re
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from hashlib import sha256
@@ -18,6 +19,56 @@ _rates = None
 _ledger = None
 _metrics = GatewayMetrics()
 _decision = ContextVar("agent_decision_id", default=None)
+
+# Operations are labels, never arbitrary model-supplied tool names or resource identifiers.
+_OPERATIONS = frozenset("""
+    get_round_overview get_ue_qos get_cell_load get_access_options get_upf_slots get_upf_usage get_core_load
+    get_host_pressure get_recent_decisions list_my_candidates explain_candidate list_proposed get_notes
+    start_service_flows stop_service_flows place_application remove_application reestablish_sessions
+    reattach_ue update_qos steer_session deploy_upf drain_upf deploy_gnb scale_nf upf_slot.cleanup
+    openai.responses prometheus.query prometheus.discovery core.observations core.link_loads
+    smf.upf_capability smf.slot_census smf.session_rates smf.session-selection smf.upf-control-capability
+    smf.upf-control/read smf.upf-control/register smf.upf-control/selection smf.upf-control/unregister
+    logs get create delete apply scale exec patch replace wait describe round_overview arbitrate
+""".split())
+_ROLE = r"(?:service|ran|core)"
+_PHASE = r"(?:brief|propose|review|review_revision|revise)"
+_MODEL = r"(?:gpt-\d+(?:\.\d+)?|o\d+)(?:-\d{4}-\d{2}-\d{2})?"
+_LABELS = {
+    "agent": _ROLE, "phase": _PHASE, "kind": r"agent|action|read|tool|model", "transport": r"http|unix|kubectl",
+    "model": _MODEL, "reportedModel": _MODEL,
+    "callId": r"[0-9a-f]{32}", "attemptId": r"[0-9a-f]{32}", "parentCallId": r"[0-9a-f]{32}",
+    "sourceCallId": r"[0-9a-f]{32}", "snapshotVersion": r"[0-9a-f]{16}", "traceId": r"[0-9a-f]{32}",
+    "spanId": r"[0-9a-f]{16}", "outcome": r"success|denied|failed|cache_hit|timeout|cancelled",
+    "reason": r"(?:provider_)?http_[1-5]\d\d|[A-Za-z]{1,48}(?:Error|Timeout)|CancelledError|"
+              r"invalid|invalid_arguments|unknown_tool|wrong_task|not_authorized|token_budget|call_limit|tool_error|"
+              r"gateway_unavailable|action_rejected|operation_repeated|agents_only_propose|cleanup_incomplete|"
+              r"prometheus_(?:unavailable|not_found)|model_(?:refused|response_incomplete|response_schema_invalid|transport_unavailable)",
+}
+_NUMBERS = {"capturedAt", "turn", "retry", "number", "ms", "inputTokens", "outputTokens", "cachedTokens", "estimatedUsd"}
+
+
+def _safe_label(key, value):
+    if not isinstance(value, str):
+        return "other"
+    if key in ("name", "target"):
+        return value if value in _OPERATIONS or re.fullmatch(_ROLE + r"\." + _PHASE, value) else "other"
+    return value if re.fullmatch(_LABELS[key], value) else "other"
+
+
+def safe_fields(fields):
+    """Project a closed set before logs, custom sinks and persistent storage, including extension metadata."""
+    result = {}
+    for key, value in fields.items():
+        if key in _LABELS or key in ("name", "target"):
+            result[key] = None if value is None else _safe_label(key, value)
+        elif key in _NUMBERS and type(value) in (float, int) and 0 <= value < 2**63:
+            result[key] = value
+        elif key == "roundId" and isinstance(value, str):
+            result[key] = value if re.fullmatch(r"[a-z]\d{0,3}", value) else sha256(value.encode()).hexdigest()[:32]
+        elif key == "rollback" and type(value) is bool:
+            result[key] = value
+    return result
 
 
 @asynccontextmanager
@@ -94,7 +145,7 @@ def decision_round():
 
 @contextmanager
 def gateway_span(entry):
-    fields = entry.fields
+    fields = safe_fields(entry.fields)
     kind = fields.get("kind")
     attempt = "attemptId" in fields
     name = {"agent": "invoke_agent", "model": "gateway.model", "read": "gateway.read",
@@ -123,11 +174,11 @@ def gateway_span(entry):
         finally:
             for key, attr in (("model", "gen_ai.request.model"), ("reportedModel", "gen_ai.response.model"),
                               ("parentCallId", "cityverse.parent_call.id"), ("sourceCallId", "cityverse.cache.source_id")):
-                if fields.get(key):
-                    current.set_attribute(attr, fields[key])
-            current.set_attribute("cityverse.outcome", entry.outcome or "success")
+                if entry.fields.get(key):
+                    current.set_attribute(attr, _safe_label(key, entry.fields[key]))
+            current.set_attribute("cityverse.outcome", _safe_label("outcome", entry.outcome or "success"))
             if entry.reason:
-                current.set_attribute("cityverse.reason", entry.reason)
+                current.set_attribute("cityverse.reason", _safe_label("reason", entry.reason))
             if entry.outcome in ("timeout", "failed", "denied"):
                 current.set_status(trace.StatusCode.ERROR)
             if kind == "model":
@@ -135,8 +186,8 @@ def gateway_span(entry):
                                   ("cachedTokens", "gen_ai.usage.cache_read.input_tokens"),
                                   ("outputTokens", "gen_ai.usage.output_tokens"),
                                   ("estimatedUsd", "cityverse.cost.estimated_usd")):
-                    if key in fields:
-                        current.set_attribute(attr, fields[key])
+                    if key in entry.fields and type(entry.fields[key]) in (int, float):
+                        current.set_attribute(attr, entry.fields[key])
 
 
 def model_usage(entry, usage, model):
