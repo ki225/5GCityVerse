@@ -260,6 +260,10 @@ async def negotiate(view, ask, record):
                                              f"negotiation_{agent}_{phase}", schema, round_tools.tool_specs(role, names),
                                              tool)
                     gate.note(model=meta.get("model") or gate.fields.get("model"), reportedModel=meta.get("reported_model"))
+                    if not valid_decision(answer, schema):
+                        gate.settle("failed", "invalid")
+                        answer = None
+                        message["error"] = "invalid_decision"
                 except NegotiationFailed as refusal:  # the budget refused it, the agent did not fail
                     gate.settle("denied", refusal.code)
                     raise
@@ -275,9 +279,6 @@ async def negotiate(view, ask, record):
             _settle(message, list(meta.get("attempts") or [dict(
                 attempt=1, error=None, usage=_attempt_usage(meta.get("usage")), requests=meta.get("requests") or 0,
                 seconds=round(time.monotonic() - opened, 3))]))
-            if not valid_decision(answer, schema):
-                answer = message["answer"] = None
-                message["error"] = "invalid_decision"
         except (asyncio.CancelledError, Exception) as error:
             message["error"] = "cancelled" if isinstance(error, asyncio.CancelledError) else _code(error)
             # The tries ask() made before giving up; else one failed try with whatever usage the error carried.
