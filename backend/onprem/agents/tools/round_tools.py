@@ -3,8 +3,8 @@
 Every tool only reads the snapshot built once at the start of the decision: no kubectl, Prometheus or database access, so a
 call takes milliseconds, the same snapshot and the same calls give the same results, and every agent sees one point in time.
 The tools cannot change anything; proposals, reviews and the brief are the agents' structured final answers.
-Which tools a role may call is Role.tools (agents/roles); this module has no permission table. A refused or malformed call
-returns {"error": ...} to the model instead of raising.
+Which tools a role may call is Role.tools and, inside a delegated call, Role.tools_for its phase (agents/roles); this module
+has no permission table. A refused or malformed call returns {"error": ...} to the model instead of raising.
 """
 import hashlib
 import json
@@ -372,9 +372,13 @@ def call_tool(view, role, name, args, ctx=None):
         if entry is None:
             gate.settle("denied", "unknown_tool")
             return _error(f"unknown tool {name!r}")
-        if name not in role.tools:
+        task = gate.attributes  # set by the orchestrator when it delegated, never by the model
+        if name not in (role.tools_for(task["phase"]) if "phase" in task else role.tools):
             gate.settle("denied", "not_authorized")
             return _error(f"tool not available to {role.name}")
+        if task.get("agent", role.name) != role.name or task.get("roundId", view.round_id) != view.round_id:
+            gate.settle("denied", "wrong_task")
+            return _error("tool call does not belong to this task")
         if not isinstance(args, dict):
             gate.settle("denied", "invalid_arguments")
             return _error("arguments must be a JSON object")

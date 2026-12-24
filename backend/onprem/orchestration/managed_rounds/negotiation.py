@@ -174,7 +174,7 @@ async def negotiate(view, ask, record):
     async def call(agent, phase, body, schema, ctx=None):
         """(answer or None, message); the message is appended to the transcript before the call so a cut-off keeps it."""
         role = ROLES[agent]
-        names = [n for n in role.tools if not (phase == "brief" and n == "list_proposed")]
+        names = role.tools_for(phase)
         message = dict(agent=agent, phase=phase, startedAt=time.time(), seconds=0, toolCalls=[], answer=None, model=None,
                        responseId=None, usage=dict(input_tokens=0, output_tokens=0), requests=0, error=None, attempts=[])
         record["messages"].append(message)
