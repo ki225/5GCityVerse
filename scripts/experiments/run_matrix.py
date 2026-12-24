@@ -299,6 +299,8 @@ def execute_run(api, config, key, load_name, policy, rep, out):
     run_dir.mkdir(parents=True, exist_ok=True)
     monitor = HostMonitor(run_dir / "host.jsonl")
     meta = {"key": key, "load": load_name, "policy": policy, "rep": rep, "startedAt": time.time(), "ok": False}
+    # Matrix seed only shuffles execution order. Record declared workload provenance separately.
+    meta.update({k: config[k] for k in ("experimentVersion", "workloadSeed", "modelVersion", "stage") if k in config})
     monitor.start()
     try:
         meta.update(wait_ready(api, config, run_dir))

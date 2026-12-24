@@ -17,7 +17,6 @@ Writes into <dir>/analysis/: runs.csv, ues.csv, table1.md/.csv, table2.md/.csv, 
 """
 import argparse
 import csv
-import hashlib
 import json
 import math
 import random
@@ -25,13 +24,14 @@ import re
 import statistics
 import sys
 from collections import Counter, defaultdict
-from itertools import combinations, product
+from itertools import product
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
 from scripts.experiments.run_matrix import RECORDED_POLICIES as POLICY_ORDER, build_demands
+from scripts.experiments.paired import digest, matched
 
 POLICY_NAMES = {"hold": "P0 不動作", "rule": "P1 規則", "greedy": "貪婪", "proactive": "預測",
                 "ai": "P2 AI", "negotiate": "協商", "hybrid": "混合"}
@@ -346,8 +346,7 @@ def complete_window(window, duration):
 
 
 def paired_report(root):
-    runs, pairs, seen = [], [], set()
-    blocks = defaultdict(dict)
+    runs, pairs = [], []
     matrix = read_json(Path(root) / "matrix.json") or {}
     for done in sorted((Path(root) / "runs").glob("*/done.json")):
         meta = read_json(done) or {}
@@ -376,44 +375,39 @@ def paired_report(root):
               Counter((r.get("ueId"), r.get("demandId")) for r in entries) !=
               Counter((d.get("ueId"), d.get("demandId")) for d in plan)):
             reason = "incomplete_verdict"
+        seed = meta.get("workloadSeed", meta.get("seed"))
+        version = meta.get("experimentVersion")
+        if not reason and (("workloadSeed" in matrix and matrix["workloadSeed"] != seed)
+                           or ("experimentVersion" in matrix and matrix["experimentVersion"] != version)):
+            reason = "manifest_mismatch"
+        workload = digest([city, plan, duration, meta.get("stage"), meta.get("modelVersion"), meta.get("modelSettings")])
         row.update(run=meta.get("key") or done.parent.name, load=meta.get("load"), rep=meta.get("rep"),
-                   requestedPolicy=meta.get("policy"), excluded=reason)
+                   seed=seed, experimentVersion=version, workload=workload, requestedPolicy=meta.get("policy"), excluded=reason)
         runs.append(row)
-        if reason:
-            continue
-        if rid in seen:
-            raise ValueError(f"duplicate round {rid}")
-        seen.add(rid)
-        fingerprint = hashlib.sha256(json.dumps([city, plan, duration], sort_keys=True).encode()).hexdigest()
-        row["workload"] = fingerprint
-        block = blocks[row["load"], fingerprint, row["rep"]]
-        if row["policy"] in block:
-            raise ValueError(f"duplicate policy for {row['run']}")
-        block[row["policy"]] = row
+    counts = Counter(row.get("roundId") for row in runs)
+    for row in runs:
+        if not row["excluded"] and counts[row["roundId"]] > 1:
+            row["excluded"] = "duplicate_round"
     deltas = defaultdict(list)
-    for (load, fingerprint, rep), block in blocks.items():
-        if len(block) == 1:
-            next(iter(block.values()))["excluded"] = "no_matching_policy"
-            continue
-        for base, candidate in combinations([p for p in POLICY_ORDER if p in block], 2):
-            a, b = block[base], block[candidate]
-            diff = b["attainment"] - a["attainment"]
-            pairs.append(dict(baseline=a["run"], candidate=b["run"], rep=rep, delta=diff))
-            deltas[load, fingerprint, base, candidate].append(diff)
+    for a, b in matched(runs, POLICY_ORDER):
+        diff = b["attainment"] - a["attainment"]
+        pairs.append(dict(baseline=a["run"], candidate=b["run"], rep=a["rep"], seed=a["seed"],
+                          experimentVersion=a["experimentVersion"], delta=diff))
+        deltas[a["load"], a["workload"], a["experimentVersion"], a["policy"], b["policy"]].append(diff)
     summary = []
-    for (load, fingerprint, base, candidate), values in deltas.items():
+    for (load, fingerprint, version, base, candidate), values in deltas.items():
         median, low, high = bootstrap_median(values)
         wins, losses = sum(x > 0 for x in values), sum(x < 0 for x in values)
         n = wins + losses
         # Two-sided exact paired sign test, excluding ties. One independent pair per repeat.
         p = min(1., 2 * sum(math.comb(n, i) for i in range(min(wins, losses) + 1)) / 2**n) if n else None
-        summary.append(dict(load=load, workload=fingerprint, baseline=base, candidate=candidate, pairs=len(values),
+        summary.append(dict(load=load, workload=fingerprint, experimentVersion=version, baseline=base, candidate=candidate, pairs=len(values),
                             wins=wins, losses=losses, ties=len(values)-n, signTestP=p,
                             meanDelta=statistics.mean(values), sdDelta=statistics.stdev(values) if len(values)>1 else None,
                             medianDelta=median, bootstrap95=[low, high] if len(values) >= 2 else None))
     if not runs:
         raise ValueError(f"no runs under {root}")
-    return dict(runs=runs, pairs=pairs, attainmentByRun=summary)
+    return dict(comparable=bool(pairs), runs=runs, pairs=pairs, attainmentByRun=summary)
 
 
 def load_runs(root):
