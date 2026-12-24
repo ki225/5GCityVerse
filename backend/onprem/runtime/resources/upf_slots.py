@@ -396,7 +396,10 @@ class UpfSlots:
             async with self._lock(slot_id):
                 if self.row(slot_id)["state"] == "cleanup":
                     try:
-                        done[slot_id] = await self._cleanup(slot_id, "cleanup-" + str(int(self.clock())))
+                        with agent_gateway.call("action", "upf_slot.cleanup") as gate:
+                            done[slot_id] = await self._cleanup(slot_id, "cleanup-" + str(int(self.clock())))
+                            if done[slot_id] != "absent":
+                                gate.settle("failed", "cleanup_incomplete")
                     except Exception as error:
                         done[slot_id] = "error"
                         LOG.warning("scenario_upf_slot slot=%s phase=cleanup result=error %s", slot_id, str(error)[:300])

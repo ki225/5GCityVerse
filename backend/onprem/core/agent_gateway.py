@@ -23,6 +23,10 @@ _CURRENT = ContextVar("agent_gateway_call", default=None)
 _SINK = ContextVar("agent_gateway_sink", default=None)
 
 
+class CallDenied(RuntimeError):
+    """The gateway refused a call before anything ran."""
+
+
 def _label(value):
     """Names and codes can come from the model or a remote answer: only plain identifiers are reported."""
     text = str(value)
@@ -117,6 +121,9 @@ def call(kind, name, **attributes):
     """Open one logical call; settle() it when it is refused, served from a cache or fails without raising."""
     entry = Call(kind, name, _CURRENT.get(), attributes)
     with _reported(entry, "call.received", "call.finished"):
+        if kind == "action" and entry.parent is not None and entry.parent.kind != "action":
+            entry.settle("denied", "agents_only_propose")
+            raise CallDenied(f"{entry.parent.kind} calls may only propose changes, not run {entry.fields['name']}")
         token = _CURRENT.set(entry)
         try:
             yield entry

@@ -12,6 +12,7 @@ from uuid import uuid4
 
 import msgspec
 
+from backend.onprem.core import agent_gateway
 from backend.onprem.core.operation_step import logged_step, operation_step
 from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.domain.city.startup import deployed_gnb_cells
@@ -364,6 +365,16 @@ class DecisionActions:
         return shared
 
     async def execute(self, run, body, action, operation=None):
+        """The only way a chosen change is written: one gateway call per action. The moves of a drain and the steer back of a
+        failed steer are calls of their own under it."""
+        with agent_gateway.call("action", action["kind"], roundId=run) as gate:
+            try:
+                return await self._execute(run, body, action, operation)
+            except ActionRejected:
+                gate.settle("denied", "action_rejected")
+                raise
+
+    async def _execute(self, run, body, action, operation):
         """Run one action. A steer_session that failed after the UE had registered anew leaves the session on the wrong
         UPF; the compensation that steers it back runs here, after run_action has released the UE lock (the lock is an
         asyncio.Lock, not reentrant, so a nested execute inside the lock would wait on itself forever). It runs once: the
@@ -400,7 +411,8 @@ class DecisionActions:
                     raise
             try:
                 async with asyncio.timeout(window) as limit:
-                    await self.run_action(run, body, steer, operation)
+                    with agent_gateway.call("action", "steer_session", rollback=True):
+                        await self.run_action(run, body, steer, operation)
             except asyncio.CancelledError:
                 error.add_note(f"steering the session back to {back['upf']} was cancelled, the next round repairs it")
                 raise
