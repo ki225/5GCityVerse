@@ -26,7 +26,7 @@ from backend.onprem.agents.roles import DOMAIN_OF, PROPOSERS, ROLES
 from backend.onprem.agents.roles.base import MAX_PROPOSALS, valid_decision
 from backend.onprem.agents.tools import evidence, round_tools
 from backend.onprem.core import agent_gateway
-from backend.onprem.orchestration.managed_rounds import negotiation_recheck, negotiation_review
+from backend.onprem.orchestration.managed_rounds import negotiation_audit, negotiation_recheck, negotiation_review
 from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_ID, MIN_RTT_GAIN, OVERLOAD
 from backend.onprem.orchestration.managed_rounds.negotiation_conflicts import conflicts, low_risk
 
@@ -166,13 +166,17 @@ def arbitrate(brief, proposals, reviews, by_id, priorities=None):
             if (reviews.get(cid) or {}).get("verdict") != "accept" or cid not in by_id:
                 continue
             c = by_id[cid]
-            relief, priority = relief_of(c, severity, priorities or {})
+            if "beneficiaryUeIds" in p:
+                relief, priority = max(((severity.get(ue, 0), (priorities or {}).get(ue, 0))
+                                        for ue in p["beneficiaryUeIds"]), default=(0, 0))
+            else:  # Legacy proposals predate explicit beneficiary scope.
+                relief, priority = relief_of(c, severity, priorities or {})
             ranked.append(dict(candidateId=cid, agent=agent, kind=c["kind"], ueId=c.get("ueId"), severity=relief,
                                priority=priority, disruption=disruption(c), rank=rank))
     if not ranked:
         why = "沒有任何提案" if not count else "沒有被服務代理接受的提案"
         return HOLD_ID, f"仲裁:{why},維持現狀。", []
-    ranked.sort(key=lambda r: (-r["severity"], -r["priority"], r["disruption"], r["rank"], PROPOSERS.index(r["agent"]), r["candidateId"]))
+    ranked.sort(key=negotiation_audit.order_key)
     best = ranked[0]
     reason = (f"仲裁:採用 {best['agent']} 代理的提案 {best['candidateId']}({best['kind']},對象 {best['ueId'] or '全域'});"
               f"它處理的問題嚴重度為 {best['severity']}(依嚴重度、受益 UE 優先級、干擾程度與代理排序)"
@@ -284,6 +288,7 @@ async def negotiate(view, ask, record, *, review_all=False, refresh=None):
         record["arbitration"] = dict(plan, ranking=[], holdReason="no_eligible_candidate" if excluded else "no_candidates")
         if any(row["reason"] == "evidence_conflict" for row in excluded.values()):
             record["arbitration"]["holdReason"] = "evidence_conflict"
+        negotiation_audit.explain(record)
         finalize(record)
         return plan
     header = dict(roundId=view.round_id, **snapshot)
@@ -515,6 +520,7 @@ async def negotiate(view, ask, record, *, review_all=False, refresh=None):
         if cid == HOLD_ID:
             reason = record["arbitration"]["reason"] = "提案證據已過期，維持現狀並於下一輪重新取證。"
             record["arbitration"]["holdReason"] = "evidence_expired"
+    negotiation_audit.explain(record)
     finalize(record)
     accepted = sum(1 for r in reviews.values() if r["verdict"] == "accept")
     LOG.info("scenario_negotiation_arbitration round=%s chosen=%s accepted=%s objected=%s", view.round_id, cid, accepted,
