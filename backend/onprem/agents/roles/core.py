@@ -2,7 +2,7 @@ from backend.onprem.agents.roles.base import CROSS_REVIEW, MAX_PROPOSALS, Role, 
 
 _PROPOSE = (f"Read the service agent's brief. Propose at most {MAX_PROPOSALS} of your own candidates (by id, best first) "
             "that address its issues, or none when none helps.")
-_REVISE = (_PROPOSE + " The service agent objected to all of your previous proposals (objections). Propose different "
+_REVISE = (_PROPOSE + " Reviewers objected to all of your previous proposals (objections). Propose different "
            "candidates that avoid those objections, or none.")
 
 CORE = Role(

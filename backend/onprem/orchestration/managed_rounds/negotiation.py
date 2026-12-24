@@ -140,6 +140,15 @@ def clean_proposals(answer, allowed, exclude=()):
     return result[:MAX_PROPOSALS]
 
 
+def alternatives(candidates, previous):
+    """A renamed copy of a rejected operation is not a revision. Evidence is frozen until the next round."""
+    def operation(candidate):
+        return candidate["kind"], candidate.get("ueId"), json.dumps(candidate["params"], sort_keys=True)
+
+    tried = {operation(c) for c in previous}
+    return [c for c in candidates if operation(c) not in tried]
+
+
 def arbitrate(brief, proposals, reviews, by_id, priorities=None):
     """(candidateId, reason, ranking): the deterministic choice among the accepted proposals; H when none is accepted.
 
@@ -303,7 +312,7 @@ async def negotiate(view, ask, record, *, review_all=False, refresh=None):
                 if name not in names:  # authorized for this role and phase before the shared cache is looked at
                     result = dict(error="tool unavailable in this phase")
                     gate.settle("denied", "not_authorized")
-                elif name == "list_proposed" or (name == "explain_candidate" and "proposals" in (ctx or {})):
+                elif name == "list_proposed" or (name in ("explain_candidate", "list_my_candidates") and phase != "propose"):
                     # Review assignments change after each revision. Never use another phase's scope.
                     result = round_tools.call_tool(view, role, name, args, ctx)
                 else:
@@ -418,19 +427,23 @@ async def negotiate(view, ask, record, *, review_all=False, refresh=None):
             item["expiresAt"] = min(record["evidence"][eid]["expiresAt"] for eid in item["evidenceIds"])
 
     async def propose(agent, phase, extra=None):
-        ids = [c["id"] for c in own[agent]]
+        previous = [by_id[p["candidateId"]] for p in (extra or {}).get("previousProposals", ())]
+        available = alternatives(own[agent], previous) if previous else own[agent]
+        ids = [c["id"] for c in available]
         if not ids:
+            if previous:
+                record["revisions"][agent] = dict(objections=extra["objections"], proposals=[], reason="no_new_candidate")
             return None
-        shortlist = [dict(id=c["id"], kind=c["kind"], ueId=c.get("ueId"), evidence=facts.get(c["id"])) for c in own[agent][:24]]
+        shortlist = [dict(id=c["id"], kind=c["kind"], ueId=c.get("ueId"), evidence=facts.get(c["id"])) for c in available[:24]]
         recent = [{k: d.get(k) for k in ("choice", "outcome", "improved")}
                   for d in round_tools.recent_decisions(view, ROLES[agent], 3)]
         body = dict(brief=round_tools.bounded_result(brief), candidates=shortlist, total=len(ids), recent=recent)
         if extra:
             body.update(extra, objections=_only(extra["objections"], OBJECTION_FIELDS))
-        answer, message = await call(agent, phase, body, ROLES[agent].output_schema(phase, ids=ids), ctx=dict(facts=facts))
-        tried = {p["candidateId"] for p in (extra or {}).get("previousProposals", ())}
+        answer, message = await call(agent, phase, body, ROLES[agent].output_schema(phase, ids=ids),
+                                     ctx=dict(facts={cid: facts[cid] for cid in ids}))
         proposals = []
-        for item in clean_proposals(answer, set(ids), exclude=tried):
+        for item in clean_proposals(answer, set(ids)):
             cid = item["candidateId"]
             if facts.get(cid) and facts[cid].keys() <= set(ROLES[agent].evidence_kinds):
                 proposals.append(evidence.proposal(view, by_id[cid], facts[cid]))
@@ -441,6 +454,8 @@ async def negotiate(view, ask, record, *, review_all=False, refresh=None):
             sealed[agent] = message, answer, proposals
         else:
             publish(proposals)
+            for item in proposals:
+                item["replacesCandidateIds"] = [c["id"] for c in previous]
             record["revisions"][agent] = dict(objections=extra["objections"], proposals=proposals)
 
     # Release first drafts together. On cancellation keep any completed work in the partial transcript.
@@ -464,8 +479,8 @@ async def negotiate(view, ask, record, *, review_all=False, refresh=None):
 
     reviews, ok = await review(proposals, "review")
     record["reviews"] = dict(reviews)
-    rejected = [a for a in PROPOSERS if ok and 0 < len(proposals[a]) < len(own[a]) and all(reviews[p["candidateId"]]["verdict"] == "object"
-                                                                    for p in proposals[a])]
+    rejected = [a for a in PROPOSERS if ok and 0 < len(proposals[a]) < len(own[a]) and all(
+        reviews[p["candidateId"]].get("condition") for p in proposals[a])]
     effective = {a: list(proposals[a]) for a in PROPOSERS}
     if rejected:
         objections = {a: [dict(candidateId=p["candidateId"], **reviews[p["candidateId"]]) for p in proposals[a]]
