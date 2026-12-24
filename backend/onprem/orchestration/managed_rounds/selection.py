@@ -1,4 +1,6 @@
-"""Shared, deterministic comparison of admissible changes. Scores are proxies, never measured gains."""
+"""Shared, deterministic comparison of admissible changes. Scores are proxies, never measured gains.
+
+Live rounds only record assess(). greedy, fast_path, reviewed_choice and the proactive forecast are offline baselines."""
 from backend.onprem.agents.roles import DOMAIN_OF, PROPOSERS
 from backend.onprem.domain.city.priority import rank
 from backend.onprem.domain.intents.quality_targets import rate_direction

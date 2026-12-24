@@ -11,7 +11,6 @@ from uuid import uuid4
 import httpx
 
 from backend.onprem.agents.tools.round_tools import RoundView
-from backend.onprem.core.errors import ApplicationError
 from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.domain.intents.proposal_schema import validate
 from backend.onprem.orchestration.managed_rounds.action_candidates import (build_candidates, candidate_view, cell_overloaded_for_restrict,
@@ -20,10 +19,9 @@ from backend.onprem.orchestration.managed_rounds.action_candidates import (build
                                                                            validate as validate_candidate)
 from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_ID, HOST_PRESSURE_LIMIT
 from backend.onprem.orchestration.managed_rounds.negotiation import NegotiationFailed, finalize, negotiate, new_record
-from backend.onprem.orchestration.managed_rounds.rule_decision import rule_decision
 from backend.onprem.orchestration.managed_rounds.constraints import constrain, recovery_clear
-from backend.onprem.orchestration.managed_rounds.selection import assess, fast_path, greedy, reviewed_choice
-from backend.onprem.domain.scenarios.decision_policy import DECISION_POLICIES, DEFAULT_DECISION_POLICY
+from backend.onprem.orchestration.managed_rounds.selection import assess
+from backend.onprem.domain.scenarios.decision_policy import DEFAULT_DECISION_POLICY, executable_policy
 from backend.onprem.domain.scenarios.round_verdict import (MIN_DECISION_PROBES, MIN_DECISION_RATE_SAMPLES, WINDOW_SAMPLES, is_stale,
                                                            observation_time, round_verdict, sample_shortfalls, window_metrics)
 from backend.onprem.storage.scenario.round_events import METRIC_NAMES, _format_value
@@ -310,12 +308,11 @@ class DirectDecisionRunner:
                 current = await asyncio.to_thread(direct.store.current, run)
                 if not current or current["stage"] != "running" or run in direct.stopping:
                     return
-            policy = current.get("decisionPolicy") or DEFAULT_DECISION_POLICY
+            policy = current.get("decisionPolicy", "ai")  # rounds stored before the field existed ran ai (as in direct_views)
             phase = "input"
             try:
                 await event("deciding", trigger=trigger)
-                if policy == "ai" or policy not in DECISION_POLICIES:  # never decide a stored round with another policy
-                    raise ApplicationError(422, "scenario.policy_removed", f"決策策略 {policy} 已移除,請改用 negotiate 建立新的一輪")
+                executable_policy(policy)  # a stored round with a removed or malformed policy fails here, no other policy decides for it
                 # No model call on a thin window: wait (within the model budget) for every running UE to have enough samples,
                 # else record the round as "insufficient data" and hold.
                 waited = time.monotonic()
@@ -442,155 +439,133 @@ class DirectDecisionRunner:
                 pool, blocked, feasibility = constrain(demands, data["gnbLoad"], history, pool)
                 excluded.extend(blocked)
                 by_id = {c["id"]: c for c in pool}
-                assessment = assess(demands, pool, history, feasibility, proactive=policy == "proactive")
+                assessment = assess(demands, pool, history, feasibility)
                 assessment["filteredCount"] = len(blocked)
                 if blocked:
-                    shadow = assess(demands, original_pool, history, feasibility, proactive=policy == "proactive")
+                    shadow = assess(demands, original_pool, history, feasibility)
                     assessment["beforeConstraints"] = shadow["ranking"][0]["candidateId"]
-                route = policy
-                if policy == "hybrid":
-                    route = "fast" if fast_path(assessment, by_id) else "negotiate"
-                assessment["route"] = route
+                assessment["route"] = policy
                 data["rateBounds"] = {k: feasibility[k] for k in ("status", "gapBps", "affectedDemandIds", "hotspots")}
                 data.update(candidates=candidate_view(pool), excludedCandidates=excluded)
                 LOG.info("scenario_candidates round=%s %s excluded=%s", run,
                          json.dumps(candidate_view(pool), ensure_ascii=False)[:3000],
                          json.dumps(excluded, ensure_ascii=False)[:1500])
-                if route == "negotiate":
-                    from backend.onprem.agents.model.model_client import OpenAIClient
+                from backend.onprem.agents.model.model_client import OpenAIClient
 
-                    client = getattr(getattr(self.context, "intent_discussion_model", None), "client", None)
-                    if client is None and len(pool) > 1:
-                        client = OpenAIClient.from_env()
-                    await event("discussed", assessment=assessment, accessOptions=access, gnbLoad=data["gnbLoad"], coreObservations=core,
-                                upfUsage=upf_usage, candidates=data["candidates"], excludedCandidates=excluded)
-                    view = RoundView(round_id=run, demands=copy.deepcopy(demands), gnb_load=copy.deepcopy(data["gnbLoad"]),
-                                     core=copy.deepcopy(core),
-                                     history=copy.deepcopy(data["previousDecisions"]), candidates=copy.deepcopy(pool),
-                                     excluded=copy.deepcopy(excluded), upf_slots=copy.deepcopy(slot_view),
-                                     upf_sites=copy.deepcopy(upf_facts["sites"]), upf_load=copy.deepcopy(upf_rows),
-                                     notes={k: data[k] for k in ("qosNote", "accessNote", "coreNote", "candidateNote", "rateBounds")})
-                    max_calls = self.policy.get("negotiationMaxToolCalls", 8)
-                    max_rounds = self.policy.get("negotiationMaxToolRounds", 4)
-                    # Count intermediate tool responses too. Already in-flight requests can finish together.
-                    token_budget = self.policy.get("negotiationTokenBudget", 64000)
-                    if type(token_budget) is not int or token_budget <= 0:
-                        raise ValueError("negotiationTokenBudget must be a positive integer")
-                    settings["negotiationTokenBudget"] = token_budget
-                    spent = 0
-                    pending_usage = {}
-                    record = new_record(view)
+                client = getattr(getattr(self.context, "intent_discussion_model", None), "client", None)
+                if client is None and len(pool) > 1:
+                    client = OpenAIClient.from_env()
+                await event("discussed", assessment=assessment, accessOptions=access, gnbLoad=data["gnbLoad"], coreObservations=core,
+                            upfUsage=upf_usage, candidates=data["candidates"], excludedCandidates=excluded)
+                view = RoundView(round_id=run, demands=copy.deepcopy(demands), gnb_load=copy.deepcopy(data["gnbLoad"]),
+                                 core=copy.deepcopy(core),
+                                 history=copy.deepcopy(data["previousDecisions"]), candidates=copy.deepcopy(pool),
+                                 excluded=copy.deepcopy(excluded), upf_slots=copy.deepcopy(slot_view),
+                                 upf_sites=copy.deepcopy(upf_facts["sites"]), upf_load=copy.deepcopy(upf_rows),
+                                 notes={k: data[k] for k in ("qosNote", "accessNote", "coreNote", "candidateNote", "rateBounds")})
+                max_calls = self.policy.get("negotiationMaxToolCalls", 8)
+                max_rounds = self.policy.get("negotiationMaxToolRounds", 4)
+                # Count intermediate tool responses too. Already in-flight requests can finish together.
+                token_budget = self.policy.get("negotiationTokenBudget", 64000)
+                if type(token_budget) is not int or token_budget <= 0:
+                    raise ValueError("negotiationTokenBudget must be a positive integer")
+                settings["negotiationTokenBudget"] = token_budget
+                spent = 0
+                pending_usage = {}
+                record = new_record(view)
 
-                    async def ask_agent(agent, name_, prompt, instructions, schema_name, schema, tools, call_tool):
-                        LOG.info("scenario_model_request round=%s agent=%s phase=%s model=%s", run, agent, name_, client.model)
+                async def ask_agent(agent, name_, prompt, instructions, schema_name, schema, tools, call_tool):
+                    LOG.info("scenario_model_request round=%s agent=%s phase=%s model=%s", run, agent, name_, client.model)
 
-                        tries = []  # one entry per attempt, failed and retried ones too; negotiate() sums them into the totals
+                    tries = []  # one entry per attempt, failed and retried ones too; negotiate() sums them into the totals
 
-                        def check_budget(usage):
-                            pending_usage[agent] = sum(usage.values())
-                            if spent + sum(pending_usage.values()) >= token_budget:
-                                raise NegotiationFailed(name_, "token_budget")
+                    def check_budget(usage):
+                        pending_usage[agent] = sum(usage.values())
+                        if spent + sum(pending_usage.values()) >= token_budget:
+                            raise NegotiationFailed(name_, "token_budget")
 
-                        def tried(error, usage, requests, opened, incomplete):
-                            nonlocal spent
-                            pending_usage.pop(agent, None)
-                            if usage:
-                                spent += usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
-                            tries.append(dict(attempt=len(tries) + 1, error=None if error is None else error_class(error),
-                                              usage=None if usage is None else dict(input_tokens=usage.get("input_tokens", 0),
-                                                                                    output_tokens=usage.get("output_tokens", 0)),
-                                              requests=requests or 0, seconds=round(time.monotonic() - opened, 3)))
-                            if incomplete:
-                                tries[-1]["usageIncomplete"] = True
+                    def tried(error, usage, requests, opened, incomplete):
+                        nonlocal spent
+                        pending_usage.pop(agent, None)
+                        if usage:
+                            spent += usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
+                        tries.append(dict(attempt=len(tries) + 1, error=None if error is None else error_class(error),
+                                          usage=None if usage is None else dict(input_tokens=usage.get("input_tokens", 0),
+                                                                                output_tokens=usage.get("output_tokens", 0)),
+                                          requests=requests or 0, seconds=round(time.monotonic() - opened, 3)))
+                        if incomplete:
+                            tries[-1]["usageIncomplete"] = True
 
-                        async def call():
-                            check_budget({})
-                            opened = time.monotonic()
-                            try:
-                                result = await client.structured_with_tools(
-                                    prompt, instructions, name=schema_name, schema=schema, tools=tools, call_tool=call_tool,
-                                    max_tool_rounds=max_rounds, max_tool_calls=max_calls, before_request=check_budget)
-                            except (asyncio.CancelledError, Exception) as error:
-                                tried(error, getattr(error, "usage", None), getattr(error, "requests", None), opened,
-                                      getattr(error, "usage_incomplete", False))
-                                raise
-                            tried(None, result[1].get("usage"), result[1].get("requests"), opened, result[1].get("usage_incomplete"))
-                            return result
-
+                    async def call():
+                        check_budget({})
+                        opened = time.monotonic()
                         try:
-                            data_, meta = await request_with_retry(call, deadline, dict(count=0),
-                                                                   f"round={run} agent={agent} phase={name_}")
-                            try:
-                                validate(data_, schema)
-                            except Exception as error:
-                                tries[-1]["error"] = error_class(error)  # the answer arrived but is not valid
-                                raise
-                        except BaseException as error:
-                            error.attempts = tries
+                            result = await client.structured_with_tools(
+                                prompt, instructions, name=schema_name, schema=schema, tools=tools, call_tool=call_tool,
+                                max_tool_rounds=max_rounds, max_tool_calls=max_calls, before_request=check_budget)
+                        except (asyncio.CancelledError, Exception) as error:
+                            tried(error, getattr(error, "usage", None), getattr(error, "requests", None), opened,
+                                  getattr(error, "usage_incomplete", False))
                             raise
-                        provenance.append(dict(responseId=meta.get("response_id"), role=agent, phase=name_,
-                                               requestedModel=client.model, reportedModel=meta.get("reported_model")))
-                        return data_, dict(meta, model=client.model, attempts=tries)
+                        tried(None, result[1].get("usage"), result[1].get("requests"), opened, result[1].get("usage_incomplete"))
+                        return result
 
-                    phase = "negotiation"
-                    failure = None
-                    ended = dict(outcome="ok", errorClass=None, errorCode=None)
                     try:
+                        data_, meta = await request_with_retry(call, deadline, dict(count=0),
+                                                               f"round={run} agent={agent} phase={name_}")
                         try:
-                            async with asyncio.timeout(self.policy.get("negotiationTimeoutSeconds", 300)) as deadline:
-                                self.negotiating[key] = record
-                                try:
-                                    plan = await negotiate(view, ask_agent, record)
-                                    if spent > token_budget or any(
-                                            message.get("error") == "token_budget" for message in record["messages"]):
-                                        raise NegotiationFailed("negotiation", "token_budget")
-                                finally:
-                                    self.negotiating.pop(key, None)
-                            if plan["candidateId"] == HOLD_ID:
-                                ended["outcome"] = "hold"
-                        except NegotiationFailed as error:
-                            ended = dict(outcome="failed", errorClass="NegotiationFailed", errorCode=error.code)
-                            failure = ("negotiation_failed", f"協商失敗(階段 {error.phase}:{error.code}),本輪維持現狀。")
-                        except TimeoutError:
-                            if not deadline.expired():
-                                raise
-                            ended = dict(outcome="timeout", errorClass="TimeoutError", errorCode=None)
-                            failure = ("negotiation_timeout", "協商逾時,已完成的部分寫入紀錄,本輪維持現狀。")
-                    except Exception as error:
-                        # Unexpected: keep the transcript so far, then let the failed handler below take over (nothing runs).
-                        ended = dict(outcome="error", errorClass=type(error).__name__, errorCode=error_class(error))
-                        record.update(ended)
-                        finalize(record)
-                        try:
-                            await event("negotiated", negotiation=record, view=view.compact(), negotiationOutcome="error")
-                        except Exception:
-                            LOG.warning("scenario_negotiation_record_failed round=%s", run, exc_info=True)
+                            validate(data_, schema)
+                        except Exception as error:
+                            tries[-1]["error"] = error_class(error)  # the answer arrived but is not valid
+                            raise
+                    except BaseException as error:
+                        error.attempts = tries
                         raise
+                    provenance.append(dict(responseId=meta.get("response_id"), role=agent, phase=name_,
+                                           requestedModel=client.model, reportedModel=meta.get("reported_model")))
+                    return data_, dict(meta, model=client.model, attempts=tries)
+
+                phase = "negotiation"
+                failure = None
+                ended = dict(outcome="ok", errorClass=None, errorCode=None)
+                try:
+                    try:
+                        async with asyncio.timeout(self.policy.get("negotiationTimeoutSeconds", 300)) as deadline:
+                            self.negotiating[key] = record
+                            try:
+                                plan = await negotiate(view, ask_agent, record)
+                                if spent > token_budget or any(
+                                        message.get("error") == "token_budget" for message in record["messages"]):
+                                    raise NegotiationFailed("negotiation", "token_budget")
+                            finally:
+                                self.negotiating.pop(key, None)
+                        if plan["candidateId"] == HOLD_ID:
+                            ended["outcome"] = "hold"
+                    except NegotiationFailed as error:
+                        ended = dict(outcome="failed", errorClass="NegotiationFailed", errorCode=error.code)
+                        failure = ("negotiation_failed", f"協商失敗(階段 {error.phase}:{error.code}),本輪維持現狀。")
+                    except TimeoutError:
+                        if not deadline.expired():
+                            raise
+                        ended = dict(outcome="timeout", errorClass="TimeoutError", errorCode=None)
+                        failure = ("negotiation_timeout", "協商逾時,已完成的部分寫入紀錄,本輪維持現狀。")
+                except Exception as error:
+                    # Unexpected: keep the transcript so far, then let the failed handler below take over (nothing runs).
+                    ended = dict(outcome="error", errorClass=type(error).__name__, errorCode=error_class(error))
                     record.update(ended)
                     finalize(record)
-                    if policy == "hybrid" and not failure:
-                        plan = reviewed_choice(plan, record, assessment, by_id)
-                    await event("negotiated", assessment=assessment, negotiation=record, view=view.compact(), negotiationOutcome=ended["outcome"])
-                    if failure:
-                        await event("completed", reason=failure[1], choice=dict(kind="hold"), action="hold", outcome="hold",
-                                    skipReason=failure[0], verdictNote=hold_note(verdict), provenance=provenance)
-                        return
-                else:
-                    await event("discussed", assessment=assessment, accessOptions=access, gnbLoad=data["gnbLoad"], coreObservations=core,
-                                upfUsage=upf_usage, candidates=data["candidates"], excludedCandidates=excluded)
-                    if policy == "hold":
-                        await event("completed", reason="策略為 hold:照常等樣本並記錄 accessOptions/gnbLoad,不呼叫模型、不動作。",
-                                    choice=dict(kind="hold"), action="hold", outcome="hold", skipReason="policy_hold", provenance=provenance)
-                        return
-                    if route in ("greedy", "proactive", "fast"):
-                        plan, matched = greedy(assessment), route
-                    else:
-                        plan, matched = rule_decision(demands, pool, data["gnbLoad"])
-                    LOG.info("scenario_rule_decision round=%s result=%s %s", run, matched, json.dumps(plan, ensure_ascii=False))
-                    if matched == "no_match":
-                        await event("completed", **dict(plan, choice=dict(kind="hold")), action="hold", outcome="hold",
-                                    skipReason="rule_no_match", provenance=provenance)
-                        return
+                    try:
+                        await event("negotiated", negotiation=record, view=view.compact(), negotiationOutcome="error")
+                    except Exception:
+                        LOG.warning("scenario_negotiation_record_failed round=%s", run, exc_info=True)
+                    raise
+                record.update(ended)
+                finalize(record)
+                await event("negotiated", assessment=assessment, negotiation=record, view=view.compact(), negotiationOutcome=ended["outcome"])
+                if failure:
+                    await event("completed", reason=failure[1], choice=dict(kind="hold"), action="hold", outcome="hold",
+                                skipReason=failure[0], verdictNote=hold_note(verdict), provenance=provenance)
+                    return
                 chosen = by_id[plan["candidateId"]]
                 choice = choice_of(chosen)
                 kind = choice["kind"]

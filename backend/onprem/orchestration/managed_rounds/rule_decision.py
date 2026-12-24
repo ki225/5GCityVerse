@@ -1,4 +1,4 @@
-"""Rule baseline of the decision loop (decisionPolicy "rule"): the same candidates as the model, no model call.
+"""Deterministic rule baseline for offline evaluation: the same candidates as the model, no model call. No live round uses it.
 
 For a UE with a demand that misses a target in its current window while its gNB is over capacity (utilization > 1.0),
 pick the reattach_ue candidate with the lowest utilizationIfMoved (then the lowest model RTT). The candidates already

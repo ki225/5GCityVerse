@@ -2,6 +2,7 @@
 import asyncio
 import logging
 from backend.onprem.core.errors import ApplicationError
+from backend.onprem.domain.scenarios.decision_policy import DEFAULT_DECISION_POLICY, executable_policy
 from backend.onprem.domain.scenarios.lifecycle import submission_receipt
 from backend.onprem.storage.scenario.direct_rounds import DirectRounds
 
@@ -71,6 +72,10 @@ class ScenarioCommands:
 
     async def start(self, payload, *, defer_workspace_start=False, expected_queue_id=None):
         self._validate_spatial(payload)
+        # A new submission defaults to negotiate, and the policy is stored with it. A queued one without a policy predates
+        # the field and meant ai, so it is refused like one queued before its policy was removed.
+        policy = executable_policy(payload.get('decisionPolicy', DEFAULT_DECISION_POLICY if expected_queue_id is None else 'ai'))
+        payload = dict(payload, decisionPolicy=policy)
         coordinator = self.context.round_coordinator
         if coordinator is None:
             raise ApplicationError(503, 'scenario.runtime_unavailable', 'Runtime unavailable')

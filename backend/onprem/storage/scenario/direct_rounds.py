@@ -294,7 +294,7 @@ class DirectRounds:
         value = dict(idle_snapshot(), schemaVersion='cityverse.city-scenario-runtime/v1', roundId=run,
                      requestId=body['requestId'], stage=stage, generation=1, sequence=1,
                      observedAt=stamp, directExecution=True, status=stage, queueId=queue,
-                     decisionPolicy=body.get('decisionPolicy') or DEFAULT_DECISION_POLICY,
+                     decisionPolicy=body.get('decisionPolicy', DEFAULT_DECISION_POLICY),  # a malformed value stays visible
                      demandContext={d['demandId']: dict(body.get('demandContext', {}).get(d['demandId'], {}),
                                                         priority=d.get('priority', 'normal'), offeredBps=d.get('trafficBps'))
                                     for d in definition.get('demands', [])},

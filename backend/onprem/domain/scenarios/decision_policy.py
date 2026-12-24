@@ -4,7 +4,6 @@ from backend.onprem.core.errors import ApplicationError, ContractError
 DEFAULT_DECISION_POLICY = "negotiate"
 # Stored rounds may still carry these names: readable history, never executable again.
 REMOVED_POLICIES = ("ai", "rule", "hold", "greedy", "hybrid", "proactive")
-DECISION_POLICIES = (DEFAULT_DECISION_POLICY, *REMOVED_POLICIES)
 
 
 def executable_policy(value):
