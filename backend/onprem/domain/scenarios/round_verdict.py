@@ -272,10 +272,10 @@ def _stable_verdict(rows, targets):
             if differing >= CONFIRM_EVALUATIONS:
                 stable, failed, differing = verdict, raw_failed, 0
         pending = verdict if verdict != stable else None
-    return stable, failed, pending, states
+    return stable, failed, pending, states, differing
 
 
-def demand_verdict(rows, targets, newest):
+def demand_verdict(rows, targets, newest, *, progress=None):
     """(verdict, reason, observedAt, metric results, failed metric keys, pending) of one demand (rows oldest first).
 
     Judged on the last WINDOW_SAMPLES samples of each source, not the newest one. No usable sample of a metric keeps the
@@ -295,7 +295,9 @@ def demand_verdict(rows, targets, newest):
     raw, reason, results, _, _ = _raw_verdict(rows, targets)
     if raw == "undecided":
         return raw, reason, last["observedAt"], results, [], None
-    stable, failed, pending, states = _stable_verdict(rows, targets)
+    stable, failed, pending, states, differing = _stable_verdict(rows, targets)
+    if progress is not None:
+        progress.update(required=CONFIRM_EVALUATIONS, remaining=CONFIRM_EVALUATIONS - differing if pending else 0)
     results = [dict(r, state=states.get(r["key"])) for r in results]
     return (stable, "targets_missed" if stable == "not_met" else None, last["observedAt"], results,
             failed if stable == "not_met" else [], pending)
@@ -319,11 +321,15 @@ def round_verdict(snapshot, quality_targets):
     by_demand = demand_samples(snapshot)
     per_ue = []
     for demand in (snapshot.get("startupReceipt") or {}).get("demands", []):
+        progress = {}
         verdict, reason, observed_at, results, failed, pending = demand_verdict(
-            by_demand.get(demand["demandId"], []), quality_targets.get(demand["demandId"], []), newest)
+            by_demand.get(demand["demandId"], []), quality_targets.get(demand["demandId"], []), newest, progress=progress)
+        met = [r["met"] for r in results]
+        latest = "not_met" if False in met else "met" if met and all(met) else "undecided"
         per_ue.append(dict(demandId=demand["demandId"], ueId=demand["ueId"], serviceId=demand.get("serviceId"),
                            verdict=verdict, reason=reason,
-                           observedAt=observed_at, failedMetrics=failed, metrics=results, pending=pending))
+                           observedAt=observed_at, failedMetrics=failed, metrics=results, pending=pending,
+                           latest=latest, confirmation=progress or None))
     counts = {k: sum(1 for p in per_ue if p["verdict"] == k) for k in ("met", "not_met", "undecided")}
     overall = ("not_met" if counts["not_met"] else "undecided" if counts["undecided"] or not per_ue else "met")
     return dict(schemaVersion="cityverse.round-verdict/v1", overall=overall, counts=counts, perUe=per_ue)

@@ -1,6 +1,7 @@
 import {useState} from 'react'
 import {TrafficQuery} from './TrafficQuery'
 import {DecisionTimeline} from './DecisionTimeline'
+import {IntentStatus} from './IntentStatus'
 import {actionLabels} from '../../../i18n/terms'
 import {policyName,useCases} from '../../../services/intent/cityDemandWorkspace'
 import {failedMetricLabels,type RoundObservability,type RoundVerdict} from '../../../onprem/services/evidence/roundObservability'
@@ -35,7 +36,7 @@ export function CityDashboard({data,ended,stale}:{data?:RoundObservability|null;
     <header><b>{policyName(policy)} ·{ended?'結束快照':stale?'更新中斷，保留上次資料':'觀測時間'} {clock(data.observedAt)}</b>
       {data.verdict&&<VerdictSummary verdict={data.verdict}/>}</header>
     <div className="board-table"><table>
-      <thead><tr><th>UE · 座標</th><th>需求 · 優先級</th><th>gNB → UPF → 應用站點</th><th>接收 / 目標 Mbps</th><th>RTT p95 / 上限 ms</th><th>探測遺失 / 上限 %</th><th>判定 · 取樣時間</th></tr></thead>
+      <thead><tr><th>UE · 座標</th><th>需求 · 優先級</th><th>gNB → UPF → 應用站點</th><th>接收 / 目標 Mbps</th><th>RTT p95 / 上限 ms</th><th>探測遺失 / 上限 %</th><th>最新窗口</th><th>穩定判定 · 確認進度</th></tr></thead>
       <tbody>{demands.map(d=>{
         const v=verdicts.get(d.demandId)
         return <tr key={d.demandId} data-selected={d===focus}>
@@ -51,11 +52,15 @@ export function CityDashboard({data,ended,stale}:{data?:RoundObservability|null;
             return <td key={key} data-alert={m?.met===false}>{num(m?.value,factor)} / {num(m?.target,factor)}
               <small>{m?.sampleCount??0} 筆{m?.met===false?' · '+failedMetricLabels[key]:''}</small></td>
           })}
-          <td data-alert={v?.verdict==='not_met'} title={v?.reason??''}>{missing[v?.reason??'']??states[v?.verdict??'undecided']}{v?.pending?' · 確認中':''}<small>{clock(v?.observedAt)}</small></td>
+          <td data-alert={v?.latest==='not_met'}>{v?.latest?states[v.latest]:'—'}<small>{clock(v?.observedAt)}</small></td>
+          <td data-alert={v?.verdict==='not_met'} title={v?.reason??''}>{missing[v?.reason??'']??states[v?.verdict??'undecided']}
+            <small>{v?.pending?'轉為'+states[v.pending]+(v.confirmation?' 尚需 '+v.confirmation.remaining+' 個窗口':' 待確認'):
+              v?.latest&&v.latest!==v.verdict&&v.confirmation?'未越過遲滯門檻':v?.confirmation?'已確認':'—'}</small></td>
         </tr>
       })}</tbody>
     </table></div>
     <TrafficQuery key={data.roundId+':'+focus.demandId} roundId={data.roundId} demandId={focus.demandId} ueId={focus.ueId}/>
+    <IntentStatus data={data} demandId={focus.demandId}/>
     <DecisionTimeline key={data.roundId} roundId={data.roundId} decisions={data.decisions}/>
     {latest&&latest!==snapshot&&<p>第 {latest.cycle+1} 輪 · {latest.reason||latest.outcome||'收集資料中'}</p>}
     {!snapshot?<p>等待第一輪資源觀測。每輪先收集流量和探測樣本。</p>:<>
