@@ -11,6 +11,7 @@ from uuid import uuid4
 import httpx
 
 from backend.onprem.agents.tools.round_tools import RoundView
+from backend.onprem.core import agent_gateway
 from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.domain.intents.proposal_schema import validate
 from backend.onprem.orchestration.managed_rounds.action_candidates import (build_candidates, candidate_view, cell_overloaded_for_restrict,
@@ -46,13 +47,15 @@ MODEL_RETRY_BACKOFF_SECONDS = (2, 4, 8)
 
 async def measured_links(context, compiled, bindings, demands):
     """{(role, id): LinkLoad} of the gNBs measured by tc (core_reads.link_loads), {} when Prometheus or the plan is not
-    available: every reader then falls back to the model (bottleneck unknown). Never raises."""
+    available: every reader then falls back to the model (bottleneck unknown). Raises only GatewayUnavailable."""
     try:
         subjects, peers, delays = tc_context(compiled, bindings, demands)
         url = await prometheus_url(context) if subjects else None
         if not url:
             return {}
         return await link_loads(PrometheusReads(url), subjects, peers=peers, delays=delays)
+    except agent_gateway.GatewayUnavailable:  # not a missing reading: the decision stops
+        raise
     except READ_ERRORS as error:  # the read failed: no evidence, fall back to the model
         LOG.info("tc_measured_failed %s", str(error)[:200] or type(error).__name__)
         return {}
@@ -312,6 +315,7 @@ class DirectDecisionRunner:
             phase = "input"
             try:
                 await event("deciding", trigger=trigger)
+                agent_gateway.require_open()  # else the round records why it is blocked, without waiting for samples first
                 executable_policy(policy)  # a stored round with a removed or malformed policy fails here, no other policy decides for it
                 # No model call on a thin window: wait (within the model budget) for every running UE to have enough samples,
                 # else record the round as "insufficient data" and hold.
@@ -732,9 +736,11 @@ class DirectDecisionRunner:
                 await event(
                     "failed",
                     outcome="failed",
-                    # A rejected request (ValueError: validation before any write) changed nothing; any other failure or a
-                    # timeout of a write can leave partial effects, so whether it applied is unknown (None).
-                    applied=False if phase == "execution" and isinstance(error, ActionRejected) else None,
+                    # A rejected request (ValueError: validation before any write) or one the closed gateway did not take
+                    # changed nothing; any other failure or a timeout of a write can leave partial effects, so whether it
+                    # applied is unknown (None).
+                    applied=False if (phase == "execution" and isinstance(error, ActionRejected)
+                                      or isinstance(error, agent_gateway.GatewayUnavailable)) else None,
                     errorCode=code,
                     error=detail[:600],
                     failedPhase=phase,

@@ -249,7 +249,7 @@ async def negotiate(view, ask, record):
                 attempt=1, error=_code(error), usage=_attempt_usage(getattr(error, "usage", None)),
                 usageIncomplete=getattr(error, "usage_incomplete", False), requests=getattr(error, "requests", None) or 0,
                 seconds=round(time.monotonic() - opened, 3))])
-            if isinstance(error, asyncio.CancelledError):
+            if isinstance(error, (asyncio.CancelledError, agent_gateway.GatewayUnavailable)):  # no agent can go on: not an abstention
                 raise
             answer = None
         finally:

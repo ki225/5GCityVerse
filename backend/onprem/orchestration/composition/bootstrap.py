@@ -4,6 +4,7 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
+from backend.onprem.core import agent_gateway
 from backend.onprem.core.resource_locks import ResourceLocks
 from backend.onprem.runtime.resources.kube_cache import KubeCache, Kubectl
 from backend.onprem.runtime.resources.upf_slots import recovery_incomplete, registry_for
@@ -116,6 +117,7 @@ class ApplicationContext:
         await asyncio.to_thread(self.scenario_schedule.initialize)
         await asyncio.to_thread(self.city_demand_workspace.repository.initialize)
         await asyncio.to_thread(self.intent_service.city_intents.repository.initialize)
+        agent_gateway.open_gateway()
         stop = asyncio.Event()
         observer = retry = None
         try:
@@ -131,6 +133,7 @@ class ApplicationContext:
                 await self.scenario_scheduler.start()
             yield
         finally:
+            agent_gateway.close_gateway("the application is shutting down")
             stop.set()
             if retry:
                 retry.cancel()

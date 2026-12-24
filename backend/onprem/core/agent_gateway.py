@@ -27,6 +27,38 @@ class CallDenied(RuntimeError):
     """The gateway refused a call before anything ran."""
 
 
+class GatewayUnavailable(CallDenied):
+    """The gateway takes no calls now, so nothing may go out around it either."""
+
+    code = "gateway_unavailable"
+
+
+_closed = None  # why the gateway takes no calls; None while it is open
+
+
+def open_gateway():
+    """The application owns the gateway: it opens it when its stores are ready and closes it before it stops its workers."""
+    global _closed
+    _closed = None
+
+
+def close_gateway(reason):
+    global _closed
+    _closed = reason
+
+
+def require_open(parent=None):
+    """GatewayUnavailable while closed. What runs under an admitted action still goes out: a change that is half done, or
+    the compensation of a failed one, must be able to finish. A sink that fails does not close the gateway."""
+    if _closed is None:
+        return
+    while parent is not None:
+        if parent.kind == "action":
+            return
+        parent = parent.parent
+    raise GatewayUnavailable(f"The agent gateway is closed: {_closed}")
+
+
 def _label(value):
     """Names and codes can come from the model or a remote answer: only plain identifiers are reported."""
     text = str(value)
@@ -118,6 +150,14 @@ def _reported(entry, opened, closed):
                            ms=round((time.monotonic() - started) * 1000, 1)))
 
 
+def _admit(entry, parent):
+    try:
+        require_open(parent)
+    except GatewayUnavailable as refusal:
+        entry.settle("denied", refusal.code)
+        raise
+
+
 @contextmanager
 def call(kind, name, **attributes):
     """Open one logical call; settle() it when it is refused, served from a cache or fails without raising."""
@@ -126,6 +166,7 @@ def call(kind, name, **attributes):
         if kind == "action" and entry.parent is not None and entry.parent.kind != "action":
             entry.settle("denied", "agents_only_propose")
             raise CallDenied(f"{entry.parent.kind} calls may only propose changes, not run {entry.fields['name']}")
+        _admit(entry, entry.parent)
         token = _CURRENT.set(entry)
         try:
             yield entry
@@ -165,6 +206,7 @@ def attempt(transport, target):
         yield entry
     else:
         with _reported(entry, "attempt.started", "attempt.finished"):
+            _admit(entry, parent)  # a retry of an open call is refused too once the gateway has closed
             yield entry
 
 
