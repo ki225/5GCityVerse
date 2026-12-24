@@ -14,6 +14,27 @@ class ScenarioQueries:
     async def readiness(self, round_id):
         return await self.control.readiness(round_id)
 
+    async def traffic_query(self, request):
+        import time
+        from backend.onprem.core import agent_gateway
+        from backend.onprem.domain.intents.traffic_query import validate, network_quality, road_answer
+
+        observed = validate(request)
+        run, key = request["roundId"], request["demandId"]
+        try:
+            with agent_gateway.call("read", "traffic.query", roundId=run):
+                snapshot, targets = await asyncio.to_thread(self.control.store.observation_snapshot, run)
+                if not snapshot or snapshot.get("roundId") != run or not snapshot.get("directExecution"):
+                    raise ApplicationError(404, "ROUND_NOT_FOUND", "Scenario round was not found")
+                demand = next((r for r in snapshot["startupReceipt"]["demands"] if r["demandId"] == key), None)
+                if demand is None:
+                    raise ApplicationError(404, "DEMAND_NOT_FOUND", "Service demand was not found")
+                return dict(schemaVersion="cityverse.traffic-query/v1", roundId=run, demandId=key, road=request["road"],
+                            stage=snapshot["stage"], application=road_answer(request, observed, time.time()),
+                            network=network_quality(snapshot, targets, key, demand))
+        except agent_gateway.GatewayUnavailable:
+            raise ApplicationError(503, "GATEWAY_UNAVAILABLE", "Application query temporarily unavailable") from None
+
     async def observation_view(self, round_id, *, after=0, limit=100, scenario=None, view="current"):
         """One fresh durable read for both display projections, no evidence renewal.
 

@@ -1,4 +1,5 @@
 import {useState} from 'react'
+import {TrafficQuery} from './TrafficQuery'
 import {actionLabels} from '../../../i18n/terms'
 import {policyName,useCases} from '../../../services/intent/cityDemandWorkspace'
 import {failedMetricLabels,type RoundObservability,type RoundVerdict} from '../../../onprem/services/evidence/roundObservability'
@@ -53,6 +54,7 @@ export function CityDashboard({data,ended,stale}:{data?:RoundObservability|null;
         </tr>
       })}</tbody>
     </table></div>
+    <TrafficQuery key={data.roundId+':'+focus.demandId} roundId={data.roundId} demandId={focus.demandId} ueId={focus.ueId}/>
     {latest&&latest!==snapshot&&<p>第 {latest.cycle+1} 輪 · {latest.reason||latest.outcome||'收集資料中'}</p>}
     {!snapshot?<p>等待第一輪資源觀測。每輪先收集流量和探測樣本。</p>:<>
       <h3>第 {snapshot.cycle+1} 輪 · {clock(snapshot.at)} 決策前快照</h3>

@@ -30,6 +30,7 @@
   "readiness": "/api/scenarios/readiness",
   "connectionProgress": "/api/scenarios/connection-progress",
   "observationView": "/api/scenarios/observation-view",
+  "trafficQuery": "/api/scenarios/traffic-query",
   "events": "/api/scenarios/events",
   "roundEvents": "/api/scenarios/round-events",
   "roundEventRounds": "/api/scenarios/round-events/rounds",

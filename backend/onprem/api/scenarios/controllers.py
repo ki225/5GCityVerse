@@ -45,6 +45,10 @@ class ScenarioController:
         body = await command_body(request)
         return JSONResponse(project_submission(await self.service.cancel_queued(required_id(body.get('queueId'), 'queueId'))), status_code=202)
 
+    async def traffic_query(self, request):
+        value = await self.queries.traffic_query(await command_body(request, max_bytes=2048))
+        return JSONResponse(value, headers={'Cache-Control': 'no-store'})
+
     async def observation_view(self, request):
         round_id = query_id(request, 'roundId')
         value = await self.queries.observation_view(round_id,
