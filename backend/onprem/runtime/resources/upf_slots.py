@@ -222,7 +222,7 @@ class UpfSlots:
         if missing:
             raise UpfSlotRejected(f"UPF {slot_id} is not ready for sessions: not {', '.join(missing)}")
 
-    async def _write(self, name, slot_id, operation, **extra):
+    async def _write(self, name, slot_id, operation, *, check_owners=None, **extra):
         """One compare-and-swap write. The version comes from a read just before; a 409 gives no reason, so it is
         re-read once and tried again before it is reported."""
         for attempt in (0, 1):
@@ -234,6 +234,8 @@ class UpfSlots:
                 operation = current.get("operation_id") or operation
             expected = current.get("version") or "absent"
             call = getattr(self.smf(), name)
+            if check_owners:
+                await check_owners(current)
             agent_gateway.begin_write()
             try:
                 result = await asyncio.to_thread(lambda: call(slot_id, **extra, owner=self.owner, operation=operation,
@@ -461,7 +463,7 @@ class UpfSlots:
         return dict(zip(slots, await asyncio.gather(*map(sessions, slots))))
 
     # drain -----------------------------------------------------------------------------------------------------
-    async def drain(self, slot_id, operation, *, sessions, move, release=None, budget=DRAIN_POLL_SECONDS):
+    async def drain(self, slot_id, operation, *, sessions, move, release=None, budget=DRAIN_POLL_SECONDS, check_owners=None):
         """Stop new sessions, move the ones on the slot away (await sessions() -> demand ids on it, await move(demandId)
         steers one to the default UPF), wait for the SMF to report none left, then unregister and remove the objects. A slot that
         cannot be emptied stays draining; the result then has drainComplete=False."""
@@ -472,7 +474,7 @@ class UpfSlots:
                 raise UpfSlotRejected(f"UPF slot {slot_id} is {state}, nothing to drain")
             steps, began = {}, time.monotonic()
             started = time.monotonic()
-            await self._write("selection", slot_id, operation, accepting=False)
+            await self._write("selection", slot_id, operation, accepting=False, check_owners=check_owners)
             self._set(slot_id, "draining", operation=operation, lastError=None)
             steps["selection-closed"] = round(time.monotonic() - started, 3)
             moves, failed = [], []

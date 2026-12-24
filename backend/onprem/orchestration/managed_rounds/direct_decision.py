@@ -16,6 +16,7 @@ from backend.onprem.core import agent_gateway, agent_telemetry
 from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.domain.intents.intent_report import still_degraded
 from backend.onprem.domain.intents.proposal_schema import validate
+from backend.onprem.domain.scenarios.continuity import ContinuityConflict, interrupts, protected_ues
 from backend.onprem.orchestration.managed_rounds.action_candidates import (build_candidates, candidate_view, cell_overloaded_for_restrict,
                                                                            app_site_limits, choice_of, current_ambr_kbps,
                                                                            downlink_pressure, session_of, upf_context,
@@ -382,6 +383,7 @@ class DirectDecisionRunner:
                 body, _ = await asyncio.to_thread(direct.store.decision_inputs, run)
                 definition = body["cityScenarioDefinition"]
                 rows = current["startupReceipt"]["demands"]
+                protected = protected_ues(body, current)
                 targets = body.get("qualityTargets", {})
                 samples = demand_samples(current)
                 newest = observation_time(current)
@@ -492,6 +494,17 @@ class DirectDecisionRunner:
                                                          HOST_PRESSURE_LIMIT, history)
                 pool, excluded = build_candidates(demands, catalog_kinds, history, data["gnbLoad"], deployable,
                                                   AMBR_CEILING_KBPS, upf_facts)
+                if protected:
+                    allowed = []
+                    for candidate in pool:
+                        slot = candidate["params"].get("slot")
+                        if interrupts(candidate["kind"], protected, candidate.get("ueId"), rows=rows, slot=slot,
+                                      owners=smf_sessions.get(slot) or ()):
+                            excluded.append(dict(kind=candidate["kind"], scope=slot or candidate.get("ueId"),
+                                                 reason="continuity forbids interruption"))
+                        else:
+                            allowed.append(candidate)
+                    pool = allowed
                 if reopen:
                     affected = reopen["demandId"]
                     pool = [c for c in pool if c["kind"] == "hold" or c["params"].get("demandId") == affected
@@ -675,6 +688,9 @@ class DirectDecisionRunner:
                     await event("cancelled", outcome="cancelled")
                     return
                 short = sample_shortfalls(at_dispatch, active)
+                if interrupts(kind, protected_ues(body, at_dispatch), chosen.get("ueId"),
+                              rows=at_dispatch["startupReceipt"]["demands"], slot=choice.get("slot")):
+                    raise ContinuityConflict("The change would interrupt a protected UE")
                 if short:
                     await event("completed", action="hold", choice=dict(kind="hold"), outcome="hold",
                                 reason="協商期間量測已中斷或樣本不足，暫停變更。", skipReason="insufficient_samples",
@@ -812,6 +828,9 @@ class DirectDecisionRunner:
                     if selected
                     else "no_active_demand",
                 )
+            except ContinuityConflict:
+                await event("completed", candidateId=HOLD_ID, choice=dict(kind="hold"), action="hold", outcome="hold",
+                            applied=False, reason="連線保持條件衝突，暫停變更。", skipReason="continuity_conflict")
             except agent_gateway.EvidenceExpired:
                 await event("completed", candidateId=HOLD_ID, choice=dict(kind="hold"), action="hold", outcome="hold",
                             applied=False, reason="執行前證據已過期，下一輪重新取證。", skipReason="evidence_expired")

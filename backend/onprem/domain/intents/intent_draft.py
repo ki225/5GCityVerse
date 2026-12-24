@@ -242,3 +242,13 @@ def contract(resolved, scope):
                           targetIds=[t["targetId"] for t in demand["resolvedQualityProfile"]["targets"]])
     return dict(intentId=parent, scenarioDemandRef=ref, context=scope,
                 invariantGuidance=resolved["hardConstraints"], children=tasks)
+
+
+def scenario_contract(resolved, scope):
+    """Freeze operator-approved scenario constraints separately from the read-only city intent's write guards."""
+    from backend.onprem.domain.scenarios.continuity import by_ue
+    result = contract(resolved, scope)
+    for demand in resolved["serviceDemands"]:
+        result["children"][demand["demandId"]]["traffic"] = dict(profileId=demand["traffic"]["profileId"])
+    result["invariantGuidance"] = dict(scope="scenario", noPreemption=True, continuityByUe=by_ue(result["children"]))
+    return result

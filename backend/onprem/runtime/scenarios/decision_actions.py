@@ -17,6 +17,7 @@ from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.domain.intents.managed_actions import scale_rejection
 from backend.onprem.domain.intents.quality_targets import rate_direction
+from backend.onprem.domain.scenarios.continuity import ContinuityConflict, interrupts, protected_ues
 from backend.onprem.orchestration.managed_rounds.action_candidates import AMBR_HEADROOM, MIN_RESTRICT_KBPS
 from backend.onprem.runtime.resources.ambr_overrides import overrides_for
 from backend.onprem.runtime.resources.kube_cache import KubectlError, KubectlTimeout
@@ -363,6 +364,24 @@ class DecisionActions:
         registry, slot, shared = self.upf_registry(), action["slot"], self.default_upf()
         direct = self.context.round_coordinator.direct
 
+        async def check_owners(state):
+            # Called under the slot lock against the same SMF version as the selection write.
+            current = await asyncio.to_thread(direct.store.current, run)
+            protected = protected_ues(body, current)
+            if not protected:
+                return
+            bindings = self.context.city_bootstrap.bindings
+            listed = state.get("sessions")
+            if (not isinstance(listed, list) or state.get("inflight_session_keys")
+                    or len(state.get("active_session_keys") or ()) > len(listed)
+                    or not protected.issubset(bindings)):
+                raise ContinuityConflict("Cannot confirm protected UPF membership")
+            by_supi = {b[1].supi: ue for ue, b in bindings.items()}
+            owners = [by_supi.get(s.get("supi")) if isinstance(s, dict) else None for s in listed]
+            if None in owners or interrupts("drain_upf", protected, rows=current["startupReceipt"]["demands"],
+                                            slot=slot, owners=owners):
+                raise ContinuityConflict("Draining this UPF may interrupt a protected UE")
+
         async def sessions():
             current = await asyncio.to_thread(direct.store.current, run)
             owners = {}
@@ -403,7 +422,7 @@ class DecisionActions:
                     if live:  # a UE of the round goes the ordinary steer way
                         await move(live[0]["demandId"])
                     else:
-                        await self.release_idle(ue)
+                        await self.release_idle(ue, run, body)
                     outcomes.append(dict(ueId=ue, supi=supi, ok=True, via="steer" if live else "reattach",
                                          seconds=round(time.monotonic() - started, 3)))
                 except Exception as error:
@@ -416,11 +435,12 @@ class DecisionActions:
         if deadline is not None and deadline.when() is not None:
             budget = max(0.0, deadline.when() - asyncio.get_running_loop().time() - DRAIN_REMOVAL_MARGIN)
         try:
-            return await registry.drain(slot, operation, sessions=sessions, move=move, budget=budget, release=release)
+            guard = dict(check_owners=check_owners) if body.get("intentContract") or body.get("demandContext") else {}
+            return await registry.drain(slot, operation, sessions=sessions, move=move, budget=budget, release=release, **guard)
         except UpfSlotRejected as error:
             raise ActionRejected(str(error)) from None
 
-    async def release_idle(self, ue):
+    async def release_idle(self, ue, run, body):
         """Release the PDU session of a resident UE that has no demand now. The UE control has no release command, so the UE
         is re-attached to the gNB it is on (the existing reestablish path): its old registration ends, the SMF drops the
         session, and the UE comes back registered without a session; the next scenario's setup creates its PDU session
@@ -430,6 +450,9 @@ class DecisionActions:
         if cell is None or resident.get("state") != "registered":
             raise RuntimeError(f"{ue} has no registered resident on a deployed gNB")
         async with self.context.resource_locks.hold("ue:" + ue, timeout=None):
+            current = await asyncio.to_thread(self.context.round_coordinator.direct.store.current, run)
+            if ue in protected_ues(body, current):
+                raise ContinuityConflict("The resident UE requires uninterrupted service")
             await self.context.city_bootstrap.reattach(ue, cell, resident["podUid"])
 
     def steer_destination(self, row, action, ue_rows, all_rows, budget=None):
@@ -501,6 +524,9 @@ class DecisionActions:
                 return await self._execute(run, body, action, operation)
             except agent_gateway.EvidenceExpired as error:
                 gate.settle("denied", error.code)
+                raise
+            except ContinuityConflict:
+                gate.settle("denied", "action_rejected")
                 raise
             except ActionRejected:
                 gate.settle("denied", "action_rejected")
@@ -605,6 +631,8 @@ class DecisionActions:
             current = await asyncio.to_thread(direct.store.current, run)
             if current["stage"] != "running" or run in direct.stopping:
                 raise RuntimeError("Round has ended")
+            if not restore and interrupts(kind, protected_ues(body, current), ue):
+                raise ContinuityConflict("The UE requires uninterrupted service")
             rows = {r["demandId"]: r for r in current["startupReceipt"]["demands"] if r["ueId"] == ue}
             row = rows.get(demand.demand_id)
             if row is None or any(k not in demands or demands[k].ue_id != ue for k in rows):
