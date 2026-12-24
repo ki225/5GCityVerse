@@ -11,6 +11,7 @@ from uuid import uuid4
 import httpx
 
 from backend.onprem.agents.tools.round_tools import RoundView
+from backend.onprem.runtime.scenarios import decision_readback
 from backend.onprem.core import agent_gateway, agent_telemetry
 from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.domain.intents.proposal_schema import validate
@@ -735,6 +736,7 @@ class DirectDecisionRunner:
                                 applied=False, reason="執行前證據已過期，下一輪重新取證。", skipReason="evidence_expired")
                     return
                 phase = "execution"
+                actions = None
                 with timed(phase):
                     async with asyncio.timeout(action_timeout(self.policy, kind)) as deadline:
                         actions = DecisionActions(self.context, self.providers)
@@ -743,6 +745,8 @@ class DirectDecisionRunner:
                         if kind == "steer_session":  # a failed steer may take this long to steer the session back, beyond the limit
                             actions.steer_back_window = STEER_BACK_TIMEOUT
                         result = await actions.execute(run, body, choice, operation=key)
+                        if not decision_readback.confirmed(choice, result):
+                            raise RuntimeError("Component readback did not confirm the requested change")
                 await event(
                     "applied",
                     applied=True,
@@ -787,8 +791,12 @@ class DirectDecisionRunner:
                 if isinstance(error, KubectlTimeout) or isinstance(cause, KubectlTimeout):
                     await direct.journal(run, "kubectl.failed", f"AI 動作 {kind or ''} 的 kubectl 最後一次嘗試仍失敗",
                                          level="error", source="ai", params=dict(action=kind, step=step))
+                reconciliation = None
+                if phase == "execution" and actions is not None and not isinstance(error, (ActionRejected, agent_gateway.GatewayUnavailable)):
+                    reconciliation = await decision_readback.reconcile(actions, run, choice)
                 await event(
                     "failed",
+                    **({"reconciliation": reconciliation} if reconciliation else {}),
                     outcome="failed",
                     # A rejected request (ValueError: validation before any write) or one the closed gateway did not take
                     # changed nothing; any other failure or a timeout of a write can leave partial effects, so whether it

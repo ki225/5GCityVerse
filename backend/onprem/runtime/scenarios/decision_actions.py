@@ -2,11 +2,9 @@
 
 import asyncio
 from contextlib import AsyncExitStack
-import json
 import logging
 from math import ceil
 import os
-import socket
 import stat
 import time
 from uuid import uuid4
@@ -27,7 +25,8 @@ from backend.onprem.runtime.resources.site_budget import (context_view, move_roo
                                                           with_claims)
 from backend.onprem.runtime.resources.upf_slots import DRAIN_POLL_SECONDS, UpfSlotRejected, registry_for
 from backend.onprem.runtime.scenarios.demand_resources import DemandResources, labels
-from backend.onprem.runtime.traffic.scenario_job import ScenarioJob, context_text, retry_timeouts
+from backend.onprem.runtime.scenarios import decision_readback
+from backend.onprem.runtime.traffic.scenario_job import ScenarioJob, context_text
 from backend.onprem.runtime.ue.direct_gnb import candidates, deploy, serving_topology
 from backend.onprem.runtime.ue.scenario_latency import ScenarioLatency
 
@@ -35,7 +34,7 @@ LOG = logging.getLogger(__name__)
 
 # Seconds a delete may wait for the object to disappear; a loaded node needs well over the default 20.
 DELETE_WAIT = 40
-# kubectl scale sets an absolute replica count, so repeating it after a timeout is harmless.
+# Each retry requires an authoritative read and an unchanged Deployment.
 SCALE_TIMEOUTS = (20, 30, 45)
 # Seconds of the action deadline kept for unregistering and deleting the slot after the sessions are gone.
 DRAIN_REMOVAL_MARGIN = 15
@@ -199,15 +198,7 @@ async def session_rates(row, supi, action):
     )
 
     def write():
-        with (agent_gateway.attempt("unix", "smf.session_rates"),
-              socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer):
-            peer.settimeout(30)
-            peer.connect(os.environ["CITYVERSE_MANAGED_QOS_SOCKET"])
-            peer.sendall(json.dumps(payload).encode())
-            raw = peer.recv(65536)
-        if not raw:
-            raise RuntimeError("SMF closed the direct QER request without readback")
-        response = json.loads(raw)
+        response = decision_readback.smf_exchange(payload)
         if response.get("error") or response.get("afterAmbrKbps") != payload["ratesKbps"]:
             raise RuntimeError(response.get("error") or "AMBR readback differs")
         before = response.get("beforeAmbrKbps") or {}
@@ -276,12 +267,7 @@ class DecisionActions:
                     full = room(with_claims(self.site_budget(()), site, ahead), site, *need)
                     if full:
                         raise ActionRejected(full)
-            await retry_timeouts(
-                lambda limit: self.cache.client.run("scale", "deployment", name, "--replicas=" + str(count), *guard, timeout=limit),
-                SCALE_TIMEOUTS,
-                "scale",
-                context_text(run, component=component, deployment=name, replicas=count),
-            )
+            await decision_readback.scale(self.cache.client, name, count, prior, before["replicas"], guard, SCALE_TIMEOUTS)
 
             def converged(cache):
                 obj = cache.get("Deployment", name)

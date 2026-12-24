@@ -11,8 +11,10 @@ import (
 // DirectSessionRates serializes the native PFCP change against session release.
 func DirectSessionRates(request SessionQerRequest) (map[string]interface{}, error) {
 	id, rates := request.Identity, request.Rates
+	inspect := request.Phase == "inspect"
 	if id.SUPI == "" || id.SessionID < 1 || id.SessionID > 15 ||
-		rates.UL < 1 || rates.UL > 500000 || rates.DL < 1 || rates.DL > 500000 {
+		(inspect && rates != (SessionQerRates{})) || (!inspect && (request.Phase != "direct" ||
+		rates.UL < 1 || rates.UL > 500000 || rates.DL < 1 || rates.DL > 500000)) {
 		return nil, errors.New("invalid PDU or AMBR rate")
 	}
 	origins := map[string]string{}
@@ -38,6 +40,9 @@ func DirectSessionRates(request SessionQerRequest) (map[string]interface{}, erro
 	before, err := read()
 	if err != nil {
 		return nil, err
+	}
+	if inspect {
+		return map[string]interface{}{"observedAmbrKbps": before}, nil
 	}
 	if result := actuateSMContextQERLocked(sm, "", 0, "", rates.UL, rates.DL); result.Status != "applied" {
 		return nil, errors.New("PFCP QER modification did not complete")

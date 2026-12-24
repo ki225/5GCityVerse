@@ -232,7 +232,7 @@ def observation_view(value, context, after, limit, scenario, archived=None, qual
                               trace=agent_trace(d, live.get(d["id"])) if recent else None,
                               evidence=decision_detail(d, light=True) if recent else None,
                               **{k: d[k] for k in ('skipReason', 'insufficientSamples', 'decisionPolicy', 'applied',
-                                                   'assessment', 'impact', 'verification') if k in d},
+                                                   'assessment', 'impact', 'verification', 'reconciliation') if k in d},
                               **({k: d.get(k) for k in ('accessOptions', 'gnbLoad')} if d is observed else {})))
         if d.get('choice') and d['action'] != 'hold':
             demand = d['choice'].get('demandId')

@@ -74,7 +74,7 @@ func serveManagedQos(conn *net.UnixConn, apply func(processor.SessionQerRequest)
 		return
 	}
 	var request processor.SessionQerRequest
-	if json.Unmarshal(body[:n], &request) != nil || request.Phase != "direct" {
+	if json.Unmarshal(body[:n], &request) != nil || (request.Phase != "direct" && request.Phase != "inspect") {
 		return
 	}
 	reply, err := apply(request)

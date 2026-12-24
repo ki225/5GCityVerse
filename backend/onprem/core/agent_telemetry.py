@@ -27,7 +27,8 @@ _OPERATIONS = frozenset("""
     start_service_flows stop_service_flows place_application remove_application reestablish_sessions
     reattach_ue update_qos steer_session deploy_upf drain_upf deploy_gnb scale_nf upf_slot.cleanup
     openai.responses prometheus.query prometheus.discovery core.observations core.link_loads round.reconcile smf.reconcile
-    smf.upf_capability smf.slot_census smf.session_rates smf.session-selection smf.upf-control-capability
+    smf.upf_capability smf.slot_census smf.session_rates smf.session_inspect smf.session-selection smf.upf-control-capability
+    action_readback deployment
     smf.upf-control/read smf.upf-control/register smf.upf-control/selection smf.upf-control/unregister
     logs get create delete apply scale exec patch replace wait describe round_overview arbitrate
 """.split())

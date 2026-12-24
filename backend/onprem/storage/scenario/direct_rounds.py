@@ -344,7 +344,7 @@ class DirectRounds:
         return dict(operation_id=key, kind=d['action'], status=d['phase'], scenarioRunId=run,
                     applied=d['applied'], improved=d['improved'], error=d.get('error'),
                     plan=dict(actions=[d['choice']] if d.get('choice') else []), readback=d.get('readback'),
-                    evidence=decision_detail(d), verification=verification(d),
+                    evidence=decision_detail(d), verification=verification(d), reconciliation=d.get('reconciliation'),
                     orchestration=discussion(dict(roundId=run, aiDecisions=[d])))
 
     def begin(self, body, queue, rows):
