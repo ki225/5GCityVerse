@@ -86,6 +86,25 @@ def check_fields(action):
         raise ActionRejected(f"{kind} needs a valid {', '.join(sorted(wrong))}")
 
 
+def unmet_precondition(kind, action, row):
+    """What must happen to this demand before the action may run, None when it is ready (steer_destination checks a steer).
+
+    A missing field is not a refusal: rows of older rounds do not have them all."""
+    if kind in ("update_qos", "reattach_ue", "place_application", "start_service_flows") and row.get("state") == "failed":
+        return f"demand {row['demandId']} has failed and must be re-established first"
+    if kind in ("update_qos", "start_service_flows") and row.get("pduEstablished") is False:
+        return "the UE has no established PDU session"
+    if kind == "update_qos" and row.get("pduSessionId") is None:
+        return "the UE has no PDU session to change"
+    if kind == "start_service_flows" and row.get("applicationReady") is False:
+        return "the application is not ready"
+    if kind == "start_service_flows" and row.get("trafficStarted") and not row.get("trafficStopped"):
+        return "the traffic already runs"
+    if kind == "place_application" and row.get("applicationSite") == action["site"]:
+        return f"the application already runs at {action['site']}"
+    return None
+
+
 def action_catalog(context, config):
     if not getattr(context, "bootstrap_commission", None) or not getattr(context, "kube_cache", None):
         return {}
@@ -485,6 +504,9 @@ class DecisionActions:
         if kind == "deploy_gnb":
             if action["facility"] not in candidates(self.context):
                 raise ActionRejected(f"{action['facility']} is not a gNB this city can deploy")
+            cell = candidates(self.context)[action["facility"]].get("id", action["facility"])
+            if any(c["id"] == cell for c in deployed_gnb_cells(serving_topology(self.context))):
+                raise ActionRejected(f"gNB {cell} already serves")
             return await deploy(self.context, run, action["facility"])
         if kind == "scale_nf":
             return await self.scale(action, run)
@@ -514,6 +536,9 @@ class DecisionActions:
             row = rows.get(demand.demand_id)
             if row is None or any(k not in demands or demands[k].ue_id != ue for k in rows):
                 raise ActionRejected(f"the records of {ue} do not match this round's submission")
+            unmet = unmet_precondition(kind, action, row)
+            if unmet:
+                raise ActionRejected(unmet)
             config = await asyncio.to_thread(self.context.city_observation_configuration.scenario_resources)
 
             def resources(r):
@@ -671,6 +696,11 @@ class DecisionActions:
                                           current["startupReceipt"]["demands"])
                 upf_target, app_plan = (self.steer_destination(row, action, rows, current["startupReceipt"]["demands"], budget)
                                         if kind == "steer_session" else (None, {}))
+                if upf_target and upf_target != self.default_upf():
+                    try:
+                        await self.upf_registry().require_ready(upf_target)
+                    except UpfSlotRejected as error:
+                        raise ActionRejected(str(error)) from None
                 moved_apps = []  # (row, site it came from) of every application this action took away from its site
                 destination = action.get("gnb") or row.get("actualGnbId") or row["expectedGnbId"]
                 ops.target = next((c for c in ops.cells if c["id"] == destination), None)

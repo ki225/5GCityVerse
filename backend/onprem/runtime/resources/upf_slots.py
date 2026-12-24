@@ -211,6 +211,17 @@ class UpfSlots:
     async def _read(self, slot_id):
         return await asyncio.to_thread(self.smf().read, slot_id)
 
+    async def require_ready(self, slot_id):
+        """UpfSlotRejected unless the SMF, asked now, has the UPF associated and accepting: the saved state does not notice a
+        UPF or SMF that restarted since. An SMF that does not answer is not ready either."""
+        try:
+            state = await self._read(slot_id)
+        except Exception as error:
+            raise UpfSlotRejected(f"UPF {slot_id} readiness is unknown: {type(error).__name__}") from None
+        missing = [k for k in ("registered", "pfcp_associated", "accepting") if state.get(k) is not True]
+        if missing:
+            raise UpfSlotRejected(f"UPF {slot_id} is not ready for sessions: not {', '.join(missing)}")
+
     async def _write(self, name, slot_id, operation, **extra):
         """One compare-and-swap write. The version comes from a read just before; a 409 gives no reason, so it is
         re-read once and tried again before it is reported."""
