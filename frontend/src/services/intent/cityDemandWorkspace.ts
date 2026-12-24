@@ -8,15 +8,9 @@ import {parseDiscussion,type DiscussionView} from './discussion'
 import {latestStateRevision} from '../systemState'
 import type {DemandLimits} from '../../domain/scenarioLimits'
 
+/** Display names of recorded rounds. New rounds always use negotiate. */
 export const policies = {negotiate:'多代理協商', hybrid:'混合控制', ai:'單一模型', greedy:'貪婪評分', proactive:'預測分流', rule:'規則決策', hold:'只觀測'}
 export type DecisionPolicy = keyof typeof policies
-export const policyNote:Partial<Record<DecisionPolicy,string>> = {
-  greedy:'根據服務缺口、優先級和操作成本評分，不呼叫模型。',
-  proactive:'依近三輪負載預測壅塞，提前評估改接較空閒的基地台，不呼叫模型。',
-  hybrid:'單純的限速恢復與閒置資源回收可直接處理，跨域取捨交由多代理協商。',
-  rule:'依負載與品質規則調整，不呼叫模型。',
-  hold:'持續量測，不呼叫模型或調整網路。'
-}
 export type QualityLevel = '基本' | '高品質'
 export type DemandPriority = 'high' | 'normal' | 'low'
 export const DEMAND_PRIORITIES: DemandPriority[] = ['high','normal','low']
@@ -401,10 +395,10 @@ export function startRequest(base:Record<string,unknown>,options:{retryCancelled
     return {path:api.start,body:{...base,...(retryCancelledQueueId?{retryCancelledQueueId}:{}),...(retryProbe?{retryProbe}:{})}}
   return {path:api.submitScenario,body:{...base,expectedStateRevision:stateRevision,mode:'replace'}}
 }
-export const startDemandDraft=async(catalog:DemandCatalog,draft:DemandDraft,signal?:AbortSignal,retryCancelledQueueId?:string,retryProbe?:string,decisionPolicy:DecisionPolicy='negotiate')=>{
+export const startDemandDraft=async(catalog:DemandCatalog,draft:DemandDraft,signal?:AbortSignal,retryCancelledQueueId?:string,retryProbe?:string)=>{
   if(draft.status!=='frozen')invalid('frozen_demands_required')
   const base={cityId:catalog.cityDefinitionRef.cityId,runId:draft.scenarioRunId,schemaVersion:'cityverse.scenario-demands/v1',expectedRevision:draft.revision}
-  const request=startRequest(retryProbe?base:{...base,decisionPolicy},{retryCancelledQueueId,retryProbe,stateRevision:latestStateRevision()})
+  const request=startRequest(retryProbe?base:{...base,decisionPolicy:'negotiate'},{retryCancelledQueueId,retryProbe,stateRevision:latestStateRevision()})
   const result=parseDemandDraft(await workspaceRequest(request.path,{method:'POST',signal,body:JSON.stringify(request.body)},null),catalog,draft.scenarioRunId)
   if(result.status!=='frozen'||result.revision!==draft.revision||!result.nativeExecution.submission)invalid()
   return result

@@ -1,6 +1,6 @@
 import {adaptivePoll,ROUND_ENDED_POLL_MS} from '../../../services/pollingPolicy'
 import {useEffect,useMemo,useRef,useSyncExternalStore} from 'react'
-import {policies,policyNote,type DecisionPolicy,useCases} from '../../../services/intent/cityDemandWorkspace'
+import {useCases} from '../../../services/intent/cityDemandWorkspace'
 import {formatRate} from '../../domain/rateFormat'
 import type {CityDemandRequest} from '../../../services/intent/cityDemand'
 import {availableUes,type DemandSelection} from './DemandEditor'
@@ -97,12 +97,6 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,ac
           <small>{positionText(position??undefined,source)}</small>
         </button>
       })}</div>
-      <label className="flex items-center justify-between gap-2 text-xs">網路調整策略
-        <select className="rounded border px-2 py-2" disabled={!editable||state.launching} value={state.policy}
-          onChange={e=>model.setPolicy(e.target.value as DecisionPolicy)}>
-          {Object.entries(policies).map(([key,name])=><option key={key} value={key}>{name}</option>)}
-        </select>
-      </label>
       <div className="flex flex-wrap gap-2 text-xs">
         <button type="button" title={addHint} disabled={!editable||Boolean(addHint)} onClick={()=>onSelectDemand?.({kind:'place'})} className="min-h-9 rounded border px-3">{terms.addDemand}</button>
         <button type="button" disabled={state.pending || Boolean(limitText) || (!editable && !(state.uncertain && !state.launchStage && (!state.draft || state.draft.editable)))}
@@ -111,7 +105,7 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,ac
           onClick={async()=>{if(await model.launch())onStarted?.()}} className="min-h-9 rounded bg-emerald-700 px-4 font-semibold text-white disabled:opacity-40">
           {state.operationRef && !state.admission ? terms.readOperation : state.launchStage && state.error ? (state.uncertain ? terms.reconcile : terms.retry) : terms.start}</button>
       </div>
-      <p data-testid="ai-auto-note" className="text-xs text-slate-600">{policyNote[state.policy]??terms.aiAutoNote(system.state?.ai.maxCycles??null)}</p>
+      <p data-testid="ai-auto-note" className="text-xs text-slate-600">{terms.aiAutoNote(system.state?.ai.maxCycles??null)}</p>
       {startBlock && state.demands.length>0 && <p role="status" data-testid="scenario-start-hint" className="text-xs text-slate-600">{terms.startDisabledPrefix}{startBlock}</p>}
     </>}
   </section>

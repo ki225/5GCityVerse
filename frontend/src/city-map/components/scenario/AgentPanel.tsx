@@ -13,6 +13,10 @@ const errors:Record<string,string>={provider_http_401:'模型認證失敗（401�
 const metric:Record<string,string>={rate:'速率',rtt_p95:'RTT p95',loss:'遺失率',none:'其他'}
 const severity:Record<string,string>={critical:'嚴重',major:'主要',minor:'輕微'}
 
+/** The recorded stage of a decision that is still being made; undefined once it ended. */
+export const decidingStage=(d?:RoundDecision)=>
+  d&&['deciding','discussed','negotiated'].includes(d.phase??'')?phases[d.trace?.pending||d.phase!]:undefined
+
 export function decisionStatus(d:RoundDecision){
   const label=d.action?(actionLabels[d.action]??d.action):''
   const failure=d.trace?.steps?.find(s=>s.error)?.error

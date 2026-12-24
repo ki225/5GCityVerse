@@ -1,5 +1,5 @@
-import {AgentHistory,AgentPanel,decisionStatus} from '../../city-map/components/scenario/AgentPanel'
-import {policies,policyNote} from '../../services/intent/cityDemandWorkspace'
+import {AgentHistory,AgentPanel,decidingStage,decisionStatus} from '../../city-map/components/scenario/AgentPanel'
+import {policies} from '../../services/intent/cityDemandWorkspace'
 import {lazy,Suspense,useEffect,useMemo,useRef,useState} from 'react'
 import {resultEnded} from './resultEnded'
 import {FormalIntentProgress} from './FormalIntentProgress'
@@ -156,8 +156,8 @@ function LearningWorkspace(){
   else if(keptObservation.current&&keptObservation.current.round!==(ownRound??scope))keptObservation.current=null
   const kept=!live.observation?.data&&keptObservation.current&&keptObservation.current.round===(ownRound??scope)?keptObservation.current.value:undefined
   const scoped=kept?{...live,observation:kept}:live
-  const policy=scoped.observation?.data?.city?.policy??state.policy
-  const actor=policies[policy]
+  const actor=policies.negotiate
+  const stage=decidingStage(scoped.observation?.data?.decisions.slice(-1)[0])??'決策中'
   const observedVerdict=scoped.observation?.data?.verdict
   const observedSamples=scoped.observation?.samples,observedEvents=scoped.observation?.events
   const twin=useMemo<TwinInput>(()=>{
@@ -166,7 +166,7 @@ function LearningWorkspace(){
     const cycle=sys.state?.ai,aiState=sys.state?.scenario.state
     const round=cycle?.maxCycles?` · 第 ${cycle.cycle}/${cycle.maxCycles} 輪`:''
     const banner=aiState==='AI_APPLYING'||ai.applying?actor+' 調整中'+(ai.label?' · '+ai.label:'')+round
-      :aiState==='AI_DECIDING'||ai.thinking?(policy==='hold'?'收集量測中':actor+' 決策中')+round:aiState==='AI_MEASURING'?'量測調整效果'+round:null
+      :aiState==='AI_DECIDING'||ai.thinking?actor+' · '+stage+round:aiState==='AI_MEASURING'?'量測調整效果'+round:null
     const demandIds=new Map<string,string[]>()
     for(const d of chartDemands)demandIds.set(d.ueId,[...(demandIds.get(d.ueId)??[]),d.demandId])
     const verdicts=new Map<string,'met'|'not_met'|'undecided'>()
@@ -175,7 +175,7 @@ function LearningWorkspace(){
       verdicts.set(p.ueId,before==='not_met'||p.verdict==='not_met'?'not_met':before==='undecided'||p.verdict==='undecided'?'undecided':'met')
     }
     return {rates:liveRates(perUeSeries((observedSamples??[]) as UeSample[]),adapter.now),demandIds,ai,banner,verdicts}
-  },[actor,policy,observedSamples,observedEvents,observedVerdict,adapter.now,chartDemands,sys.state])
+  },[actor,stage,observedSamples,observedEvents,observedVerdict,adapter.now,chartDemands,sys.state])
   const intent=liveDraft && formal.active?.scenario_binding?.roundId!==scope ? null:formal.active
   const sameDraft=state.draft?.scenarioRunId===liveDraft?.scenarioRunId
   const discussion=liveDraft?.orchestration??(sameDraft?state.admission?.orchestration:undefined)??scoped.snapshot?.orchestration??intent?.latest_operation?.orchestration
@@ -312,7 +312,7 @@ function LearningWorkspace(){
               <VerdictSummary verdict={shownVerdict}/> ›</button>}
             <ExecutionTimeline milestones={timeline} ueOfDemand={ueOfDemand} onOpenAll={()=>setPanel('events')} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} disconnected={Boolean(formal.error)}/>
             <FormalIntentProgress submission={liveDraft&&!intent?null:formal.submission} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} error={formal.error}/>
-            {sysState&&sysState!=='EDITING'&&sysState!=='NO_CITY'&&<p data-testid="ai-auto-progress" className="text-xs text-slate-600">{policyNote[policy]??terms.aiAutoNote(sys.state?.ai.maxCycles??null,sys.state?.ai.cycle||undefined)}</p>}
+            {sysState&&sysState!=='EDITING'&&sysState!=='NO_CITY'&&<p data-testid="ai-auto-progress" className="text-xs text-slate-600">{terms.aiAutoNote(sys.state?.ai.maxCycles??null,sys.state?.ai.cycle||undefined)}</p>}
             {stopControl('scenario-stop')}
             {state.error && <p role="alert">{workspaceMessage(state.error)}</p>}
           </>}
