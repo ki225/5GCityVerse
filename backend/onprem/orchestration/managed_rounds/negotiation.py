@@ -26,7 +26,7 @@ from backend.onprem.agents.roles import DOMAIN_OF, PROPOSERS, ROLES
 from backend.onprem.agents.roles.base import MAX_PROPOSALS, valid_decision
 from backend.onprem.agents.tools import evidence, round_tools
 from backend.onprem.core import agent_gateway
-from backend.onprem.orchestration.managed_rounds import negotiation_review
+from backend.onprem.orchestration.managed_rounds import negotiation_recheck, negotiation_review
 from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_ID, MIN_RTT_GAIN, OVERLOAD
 from backend.onprem.orchestration.managed_rounds.negotiation_conflicts import conflicts, low_risk
 
@@ -233,7 +233,20 @@ def _settle(message, attempts):
                             output_tokens=sum((a.get("usage") or {}).get("output_tokens", 0) for a in attempts))
 
 
-async def negotiate(view, ask, record, *, review_all=False):
+async def together(*requests):
+    tasks = [asyncio.create_task(request) for request in requests]
+    try:
+        await asyncio.gather(*tasks)
+    except BaseException:
+        # A cancelled child does not cause gather to stop its siblings.
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
+    return [task.result() for task in tasks]
+
+
+async def negotiate(view, ask, record, *, review_all=False, refresh=None):
     """The chosen plan dict(reason, candidateId); `record` (new_record) is filled with the transcript as it happens.
 
     ask(agent, phase, prompt, instructions, name, schema, tools, call_tool) -> (answer, meta) is one model call with tool use
@@ -248,15 +261,20 @@ async def negotiate(view, ask, record, *, review_all=False):
             abstain(record, agent, "propose", "no_authority", "no candidates")
     facts, excluded = assess_candidates(view, own)
     record["ruleExclusions"] = excluded
+    await negotiation_recheck.reconcile(view, by_id, facts, excluded, record, refresh, together)
     for agent, candidates in own.items():
         own[agent] = [c for c in candidates if c["id"] in facts]
         if candidates and not own[agent]:
             reasons = {excluded[c["id"]]["reason"] for c in candidates}
             code = "insufficient_evidence" if "insufficient_evidence" in reasons else "no_improvement"
+            if "evidence_conflict" in reasons:
+                code = "evidence_conflict"
             abstain(record, agent, "propose", code)
     if not any(own.values()):
         plan = dict(candidateId=HOLD_ID, reason="沒有符合本輪限制的調整選項，維持現狀。")
         record["arbitration"] = dict(plan, ranking=[], holdReason="no_eligible_candidate" if excluded else "no_candidates")
+        if any(row["reason"] == "evidence_conflict" for row in excluded.values()):
+            record["arbitration"]["holdReason"] = "evidence_conflict"
         finalize(record)
         return plan
     header = dict(roundId=view.round_id, **snapshot)
@@ -389,6 +407,12 @@ async def negotiate(view, ask, record, *, review_all=False):
                 agent = DOMAIN_OF[by_id[item["candidateId"]]["kind"]]
                 record["evidence"][eid] = evidence.reading(view, agent, kind, value)
             item["evidenceIds"].append(protected)
+            for index, row in enumerate(record.get("rechecks", ())):
+                if row["candidateId"] == item["candidateId"] and row["resolved"]:
+                    eid = f"{view.version}:recheck:{index}"
+                    record["evidence"][eid] = dict(row, kind="authorityRead", statistic=row["field"],
+                                                   expiresAt=view.captured_at + ROLES[agent].validity_seconds)
+                    item["evidenceIds"].append(eid)
             for ue in sorted(set(item["beneficiaryUeIds"] + item["affectedUeIds"])):
                 item["evidenceIds"].extend(checks.get(ue, ()))
             item["expiresAt"] = min(record["evidence"][eid]["expiresAt"] for eid in item["evidenceIds"])
@@ -418,17 +442,6 @@ async def negotiate(view, ask, record, *, review_all=False):
         else:
             publish(proposals)
             record["revisions"][agent] = dict(objections=extra["objections"], proposals=proposals)
-
-    async def together(*requests):
-        tasks = [asyncio.create_task(request) for request in requests]
-        try:
-            await asyncio.gather(*tasks)
-        except BaseException:
-            # A cancelled child does not cause gather to stop its siblings.
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
 
     # Release first drafts together. On cancellation keep any completed work in the partial transcript.
     if fast:

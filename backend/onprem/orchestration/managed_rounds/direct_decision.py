@@ -495,6 +495,34 @@ class DirectDecisionRunner:
                 pending_usage = {}
                 record = new_record(view)
 
+                async def refresh(source, subject, keys):
+                    if source == "smf":
+                        if registry is None:
+                            return {}
+                        await registry.require_ready(subject)
+                        return {("accepting", subject): True}
+                    latest = await asyncio.to_thread(direct.store.current, run)
+                    if not latest or latest.get("stage") != "running" or run in direct.stopping:
+                        return {}
+                    rows = {r["demandId"]: r for r in latest["startupReceipt"]["demands"]}
+                    if rows.keys() != demands.keys():
+                        return {}
+                    values, cells = {}, {}
+                    if any(field == "cell" for field, _ in keys):
+                        fresh = {k: dict(d, **rows[k]) for k, d in demands.items()}
+                        cells = gnb_loads(compiled, fresh)
+                    for field, key in keys:
+                        if field == "cell":
+                            values[field, key] = (cells.get(key) or {}).get("utilization")
+                        elif field in ("gnb", "upf"):
+                            values[field, key] = rows[key].get("actualGnbId" if field == "gnb" else "upfId")
+                        else:
+                            window = window_qos(demand_samples(latest).get(key, []), targets.get(key, []), observation_time(latest))
+                            for metric in window["metrics"]:
+                                if metric["key"] == field:
+                                    values[field, key] = metric["value"], metric["target"], metric["met"]
+                    return values
+
                 async def ask_agent(agent, name_, prompt, instructions, schema_name, schema, tools, call_tool):
                     nonlocal client
                     if client is None:
@@ -558,7 +586,7 @@ class DirectDecisionRunner:
                         async with asyncio.timeout(self.policy.get("negotiationTimeoutSeconds", 300)) as deadline:
                             self.negotiating[key] = record
                             try:
-                                plan = await negotiate(view, ask_agent, record)
+                                plan = await negotiate(view, ask_agent, record, refresh=refresh)
                                 if spent > token_budget or any(
                                         message.get("error") == "token_budget" for message in record["messages"]):
                                     raise NegotiationFailed("negotiation", "token_budget")
