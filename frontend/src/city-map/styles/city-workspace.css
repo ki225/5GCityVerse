@@ -148,6 +148,11 @@
 .board-table tr[data-selected=true] { background:#ecfdf5 }
 .board-strip span, .board-decision { border-radius:8px; border:1px solid #dce5e1; padding:8px 12px; overflow-wrap:anywhere }
 .board-decision summary { cursor:pointer; color:#0f766e }
+.traffic-query { display:grid; gap:10px; align-items:end; grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr)); margin:12px 0; min-width:0 }
+.traffic-query label { display:grid; gap:4px; min-width:0; font-size:13px }
+.traffic-query .traffic-toggle { display:flex; align-items:center; min-height:38px }
+.traffic-query input:not([type=checkbox]), .board-decision select { min-width:0; max-width:100%; padding:7px; border:1px solid #94aaa2; border-radius:6px; background:white; color:#153c32 }
+.traffic-query button { min-height:38px; border-radius:6px; color:#fff; background:#0f766e }
 .city-board [data-alert=true], .city-board [data-alert=true] small, .board-open strong { color:#b45309; font-weight:600 }
 @media(max-width:700px) {
   .board-table th:first-child, .board-table td:first-child { position:sticky; left:0; background:#f0f4f2; box-shadow:1px 0 #dce5e1 }

@@ -34,9 +34,9 @@ export function TrafficQuery({roundId,demandId,ueId}:{roundId:string;demandId:st
   }
   return <details className="board-decision"><summary>道路壅塞查詢 · {ueId}</summary>
     <form onSubmit={submit} onChange={()=>{show(null);fail(false)}}>
-      <fieldset disabled={busy} className="board-strip">
+      <fieldset disabled={busy} className="traffic-query">
         <label>路段 <input name="road" required maxLength={120} placeholder="輸入路段名稱"/></label>
-        <label><input type="checkbox" checked={report} onChange={e=>setReport(e.target.checked)}/>提供現場觀測</label>
+        <label className="traffic-toggle"><input type="checkbox" checked={report} onChange={e=>setReport(e.target.checked)}/>提供現場觀測</label>
         {report&&<>
           <label>觀測時間 <input name="observed" type="datetime-local" required/></label>
           <label>車速 km/h <input name="speed" type="number" min="0" max="300" step="any" required/></label>
