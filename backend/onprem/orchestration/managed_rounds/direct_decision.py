@@ -22,7 +22,7 @@ from backend.onprem.orchestration.managed_rounds.action_candidates import (build
 from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_ID, HOST_PRESSURE_LIMIT
 from backend.onprem.orchestration.managed_rounds.negotiation import NegotiationFailed, abstain, finalize, negotiate, new_record
 from backend.onprem.orchestration.managed_rounds.negotiation_budget import RoundBudget
-from backend.onprem.orchestration.managed_rounds.constraints import constrain, recovery_clear
+from backend.onprem.orchestration.managed_rounds.constraints import constrain, recovery_clear, switch_rejection
 from backend.onprem.orchestration.managed_rounds.selection import assess
 from backend.onprem.domain.scenarios.decision_policy import DEFAULT_DECISION_POLICY, executable_policy
 from backend.onprem.domain.scenarios.round_verdict import (MIN_DECISION_PROBES, MIN_DECISION_RATE_SAMPLES, WINDOW_SAMPLES, is_stale,
@@ -639,13 +639,21 @@ class DirectDecisionRunner:
                 # Recheck both directions of a cap change against fresh load and service evidence.
                 extra = {}
                 recovery = kind == "update_qos" and chosen["expected"].get("recovery")
+                fresh_verdict = None
+                if history or chosen["params"].get("restrict") or recovery:
+                    fresh_verdict = verdict_view(round_verdict(at_dispatch, targets))
+                    changed = switch_rejection(chosen, demands, at_dispatch.get("aiDecisions", ()), fresh_verdict)
+                    if changed:
+                        await event("completed", action="hold", choice=dict(kind="hold"), outcome="hold",
+                                    reason="受影響的資源仍在冷卻，或量測判定尚未穩定。", skipReason=changed,
+                                    provenance=provenance)
+                        return
                 if chosen["params"].get("restrict") or recovery:
                     # A cell that tc measures as not congested, or whose downlink is not the loaded direction, is not
                     # overloaded for a restriction: 0.0 makes validate_restrict refuse "the cell is no longer overloaded".
                     dispatch_rows = {r["demandId"]: r for r in at_dispatch["startupReceipt"]["demands"]}
                     now = await measured_links(self.context, compiled, bindings, dispatch_rows)
                     cells = gnb_loads(compiled, dispatch_rows, None, now)
-                    fresh_verdict = verdict_view(round_verdict(at_dispatch, targets))
                     if recovery:
                         expected = chosen["expected"]
                         row = dispatch_rows.get(choice["demandId"], {})

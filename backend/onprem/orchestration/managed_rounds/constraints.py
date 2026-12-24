@@ -1,5 +1,6 @@
 """Directional rate bounds and reversible session caps for one managed decision. No I/O."""
 from math import ceil, isfinite
+import time
 
 from backend.onprem.domain.intents.quality_targets import is_rate_target, rate_direction
 from backend.onprem.orchestration.managed_rounds.action_candidates import (
@@ -180,6 +181,53 @@ def _reversal(candidate, demands, history):
     return False
 
 
+def _resource(kind, params, demands):
+    if kind in ("deploy_upf", "drain_upf"):
+        return "slot", params.get("slot")
+    if kind == "scale_nf":
+        return "deployment", params.get("deployment")
+    demand = demands.get(params.get("demandId"), {})
+    if kind in ("reattach_ue", "steer_session", "place_application"):
+        return "path", demand.get("ueId")
+    if kind == "update_qos":
+        return "session", session_of(demand)
+
+
+def _recent_changes(history, demands):
+    changes = {}
+    for decision in history:
+        at, choice = decision.get("appliedAt"), decision.get("choice") or {}
+        if decision.get("applied") is not True or not _number(at):
+            continue
+        resource = _resource(choice.get("kind"), choice, demands)
+        if resource:
+            changes[resource] = at
+    return changes
+
+
+def _switch_guard(candidate, demands, changes, now):
+    """Rapid holds cannot bypass the clock. Reuse the verdict's dead band and two-window confirmation."""
+    params = candidate["params"]
+    resource = _resource(candidate["kind"], params, demands)
+    if resource not in changes or (candidate["kind"] == "steer_session" and candidate["expected"].get("leavesDrainingSlot")):
+        return None
+    # Two nominal 30-second windows, even when manual decisions advance the decision count faster.
+    if now - changes[resource] < 60:
+        return "resource_cooldown"
+    if resource[0] in ("path", "session"):
+        ue = demands.get(params.get("demandId"), {}).get("ueId")
+        relevant = [d for key, d in demands.items() if running(d)
+                    and (d.get("ueId") == ue or key in (params.get("protects") or ()))]
+        if any((d.get("roundVerdict") or {}).get("pending") or
+               (d.get("roundVerdict") or {}).get("state") not in ("met", "not_met") for d in relevant):
+            return "awaiting_stable_verdict"
+
+
+def switch_rejection(candidate, demands, history, verdict):
+    current = {k: dict(d, roundVerdict=verdict.get(k)) for k, d in demands.items()}
+    return _switch_guard(candidate, current, _recent_changes(history, current), time.time())
+
+
 def constrain(demands, gnb_load, history, pool):
     """Keep candidate IDs and executable parameters intact, including H and the existing catalog gates."""
     history = history or ()
@@ -188,8 +236,14 @@ def constrain(demands, gnb_load, history, pool):
     report, targets = _rates(demands, gnb_load)
     hotspots = _hotspots(gnb_load, history)
     active = _restrictions(demands, gnb_load, history, hotspots)
+    changes, now = _recent_changes(history, demands), time.time()
     kept, excluded = [], []
     for candidate in pool:
+        if reason := _switch_guard(candidate, demands, changes, now):
+            params = candidate["params"]
+            excluded.append(dict(kind=candidate["kind"], scope=candidate.get("ueId") or params.get("slot") or params.get("deployment"),
+                                 reason=reason))
+            continue
         if _reversal(candidate, demands, history):
             excluded.append(dict(kind=candidate["kind"], scope=candidate.get("ueId") or candidate["params"].get("slot"),
                                  reason="recently changed resource, no confirmed need to reverse it"))
