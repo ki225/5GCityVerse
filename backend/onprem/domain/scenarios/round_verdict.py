@@ -137,6 +137,8 @@ def _distinct(rows, source):
     for row in rows:
         value = row.get(source) or {}
         end = value.get("closedAt") if source == "receiverInterval" else value.get("windowEnd") or value.get("windowStart")
+        if source == "receiverInterval" and end is None and row.get("sequence") is None:
+            end = row.get("windowOpenedAt", row.get("sampledAt"))
         if valid_reading(end):
             if end in seen:
                 continue
@@ -303,7 +305,8 @@ def demand_samples(snapshot):
     """Use the same receiver identity for the baseline, the decision gate and the live verdict."""
     active = {d["demandId"]: d for d in (snapshot.get("startupReceipt") or {}).get("demands") or []}
     by_demand = {}
-    for row in sorted(snapshot.get("recentIntervals") or [], key=lambda i: i["sequence"]):
+    # Stable sorting preserves the input order of unnumbered receiver histories.
+    for row in sorted(snapshot.get("recentIntervals") or [], key=lambda i: i.get("sequence") or 0):
         demand = row["demandId"]
         if receiver_matches(row, active.get(demand, {})):
             by_demand.setdefault(demand, []).append(row)
