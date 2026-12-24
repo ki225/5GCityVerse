@@ -26,13 +26,13 @@ _OPERATIONS = frozenset("""
     get_host_pressure get_recent_decisions list_my_candidates explain_candidate list_proposed get_notes
     start_service_flows stop_service_flows place_application remove_application reestablish_sessions
     reattach_ue update_qos steer_session deploy_upf drain_upf deploy_gnb scale_nf upf_slot.cleanup
-    openai.responses prometheus.query prometheus.discovery core.observations core.link_loads
+    openai.responses prometheus.query prometheus.discovery core.observations core.link_loads round.reconcile smf.reconcile
     smf.upf_capability smf.slot_census smf.session_rates smf.session-selection smf.upf-control-capability
     smf.upf-control/read smf.upf-control/register smf.upf-control/selection smf.upf-control/unregister
     logs get create delete apply scale exec patch replace wait describe round_overview arbitrate
 """.split())
 _ROLE = r"(?:service|ran|core)"
-_PHASE = r"(?:brief|propose|review|review_revision|revise)"
+_PHASE = r"(?:brief|propose|review|review_revision|cross_review|cross_review_revision|revise)"
 _MODEL = r"(?:gpt-\d+(?:\.\d+)?|o\d+)(?:-\d{4}-\d{2}-\d{2})?"
 _LABELS = {
     "agent": _ROLE, "phase": _PHASE, "kind": r"agent|action|read|tool|model", "transport": r"http|unix|kubectl",
@@ -41,7 +41,7 @@ _LABELS = {
     "sourceCallId": r"[0-9a-f]{32}", "snapshotVersion": r"[0-9a-f]{16}", "traceId": r"[0-9a-f]{32}",
     "spanId": r"[0-9a-f]{16}", "outcome": r"success|denied|failed|cache_hit|timeout|cancelled",
     "reason": r"(?:provider_)?http_[1-5]\d\d|[A-Za-z]{1,48}(?:Error|Timeout)|CancelledError|"
-              r"invalid|invalid_arguments|unknown_tool|wrong_task|not_authorized|token_budget|call_limit|tool_error|"
+              r"invalid|invalid_arguments|unknown_tool|wrong_task|not_authorized|token_budget|call_limit|tool_error|missing_evidence|"
               r"gateway_unavailable|action_rejected|operation_repeated|agents_only_propose|cleanup_incomplete|"
               r"prometheus_(?:unavailable|not_found)|model_(?:refused|response_incomplete|response_schema_invalid|transport_unavailable)",
 }

@@ -11,7 +11,7 @@ def disputed(view, candidate, facts):
     key = params.get("demandId")
     demand = view.demands.get(key) or {}
     access = demand.get("accessOptions") or {}
-    if candidate["kind"] == "reattach_ue":
+    if candidate["kind"] == "reattach_ue" and facts:
         move = facts["access"]
         cell = move["gnbNow"]
         observed = (view.gnb_load.get(cell) or {}).get("utilization")
@@ -39,8 +39,8 @@ def disputed(view, candidate, facts):
 
 async def reconcile(view, by_id, facts, excluded, record, refresh, together):
     groups = {}
-    for cid, rows in facts.items():
-        for source, field, key, expected, other in disputed(view, by_id[cid], rows):
+    for cid in (*facts, *excluded):
+        for source, field, key, expected, other in disputed(view, by_id[cid], facts.get(cid)):
             owner = ("smf", key) if source == "smf" else ("round", view.round_id)
             groups.setdefault(owner, []).append((cid, field, key, expected, other))
     if not groups:
@@ -74,7 +74,7 @@ async def reconcile(view, by_id, facts, excluded, record, refresh, together):
             row = dict(receipt, candidateId=cid, field=field, resourceId=key, expected=expected, conflicting=other,
                        authoritative=value, resolved=resolved, snapshotVersion=view.version)
             record["rechecks"].append(row)
-            if not resolved:
+            if not resolved and (cid in facts or excluded[cid]["reason"] == "insufficient_evidence"):
                 agent = DOMAIN_OF[by_id[cid]["kind"]]
                 excluded[cid] = dict(agent=agent, reason="evidence_conflict")
                 facts.pop(cid, None)
