@@ -7,6 +7,22 @@ import sirv from 'sirv'
 
 const pathname = url => url?.split('?', 1)[0]
 const API_PATH = /^\/api\//
+const localHost = host => ['127.0.0.1', 'localhost', '[::1]'].includes(host)
+function controlTransport(request, target) {
+  if (target.protocol !== 'https:' && !localHost(target.hostname)) return false
+  if (request.socket.encrypted) return true
+  if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(request.socket.remoteAddress)) return false
+  if (Object.keys(request.headers).some(k => ['forwarded','via','x-real-ip'].includes(k) || k.startsWith('x-forwarded-'))) return false
+  const host = request.headers.host
+  return /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(host) &&
+    (!request.headers.origin || request.headers.origin === 'http://' + host)
+}
+
+function isIterationControl(url) {
+  try { return decodeURIComponent(url.pathname) === api.iterationControl }
+  catch { return false }
+}
+
 export const capabilityRequest = (method, url) => method === 'GET' && pathname(url) === api.capabilities
 const readinessRequest = (method, url) => method === 'GET' && pathname(url) === api.readiness
 const roundCommand = (method, url) => method === 'POST' && [api.retryDecision, api.end, api.start, api.submitScenario].includes(pathname(url))
@@ -23,9 +39,15 @@ export function createFrontendServer({ directory = fileURLToPath(new URL('./dist
   } })
   const server = http.createServer((request, response) => {
     if (API_PATH.test(request.url ?? '')) {
+      const destination = new URL(request.url, target)
+      if (isIterationControl(destination) && !controlTransport(request, target)) {
+        response.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+        response.end('{"error":"scenario.secure_control_required"}')
+        return
+      }
       const isCapability = capabilityRequest(request.method, request.url)
       let deadline
-      const upstream = transport.request(new URL(request.url, target), { method: request.method, headers: { ...request.headers, host: target.host } }, result => {
+      const upstream = transport.request(destination, { method: request.method, headers: { ...request.headers, host: target.host } }, result => {
         response.writeHead(result.statusCode ?? 502, result.headers); result.pipe(response)
       })
       if (isCapability) deadline = setTimeout(() => {

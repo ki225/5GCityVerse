@@ -33,15 +33,16 @@ def _direct_local(request):
         return False
 
 
-def require_operator(request):
+def require_operator(request, allowed_origins=()):
     """Only a trusted ASGI identity with the control scope or an explicitly configured bearer credential."""
     scope = request.scope
     principal = scope.get('user')
     permissions = getattr(scope.get('auth'), 'scopes', ())
     if (getattr(principal, 'is_authenticated', False) is True and isinstance(permissions, (tuple, list, set, frozenset))
             and 'scenario:control' in permissions):
-        origin = request.headers.get('origin')
-        if origin and origin != f"{request.url.scheme}://{request.url.netloc}":
+        origins = request.headers.getlist('origin')
+        if origins and (len(origins) != 1 or origins[0] in ('null', '*')
+                        or (origins[0] != f"{request.url.scheme}://{request.url.netloc}" and origins[0] not in allowed_origins)):
             raise ApplicationError(403, 'scenario.operator_denied', 'Operator origin mismatch')
         return
     expected = os.environ.get('CITYVERSE_OPERATOR_TOKEN', '')
