@@ -12,6 +12,7 @@ from backend.onprem.runtime.sources.bootstrap_configuration import (
     CommissionedSlotReader, configured_commission, configured_deployment_sources, configured_observation_sources,
 )
 from backend.onprem.runtime.ue.registration_driver import ResidentPodRenderer
+from backend.onprem.storage.core.agent_ledger import AgentLedger
 from backend.onprem.storage.core.connection import RoundDatabase
 from backend.onprem.storage.scenario.queue import ScenarioScheduleRepository
 from backend.onprem.storage.city.residents import ResidentPopulationRepository
@@ -110,7 +111,8 @@ class ApplicationContext:
 
     @asynccontextmanager
     async def application_lifespan(self, app):
-        async with agent_telemetry.running(), self._runtime():
+        self.agent_ledger = AgentLedger(self.settings.round_state_file)
+        async with agent_telemetry.running(ledger=self.agent_ledger), self._runtime():
             yield
 
     @asynccontextmanager

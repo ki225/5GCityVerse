@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from hashlib import sha256
 
 from opentelemetry import trace
@@ -12,12 +13,14 @@ from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapProp
 _W3C = TraceContextTextMapPropagator()
 _tracer = trace.NoOpTracer()
 _rates = None
+_ledger = None
+_decision = ContextVar("agent_decision_id", default=None)
 
 
 @asynccontextmanager
-async def running(exporter=None):
+async def running(exporter=None, *, ledger=None):
     """Keep application ownership of the SDK; background export must not delay decisions."""
-    global _tracer, _rates
+    global _tracer, _rates, _ledger
     from opentelemetry.sdk.resources import Resource
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import BatchSpanProcessor
@@ -33,13 +36,30 @@ async def running(exporter=None):
         exporter = OTLPSpanExporter()
     if exporter is not None:
         provider.add_span_processor(BatchSpanProcessor(exporter))
+    if ledger is not None:
+        ledger.start()
+    _ledger = ledger
     _tracer = provider.get_tracer("cityverse.agents")
     try:
         yield provider
     finally:
         _tracer = trace.NoOpTracer()
         _rates = None
-        await asyncio.to_thread(provider.shutdown)
+        _ledger = None
+        try:
+            await asyncio.to_thread(provider.shutdown)
+        finally:
+            if ledger is not None:
+                await asyncio.to_thread(ledger.close)
+
+
+def record(event):
+    if _decision.get():
+        event["decisionId"] = _decision.get()
+    if _ledger is None:
+        return False
+    _ledger.submit(event.copy())
+    return True
 
 
 @contextmanager
@@ -54,8 +74,14 @@ def span(name, *, context=None, attributes=None, kind=trace.SpanKind.INTERNAL):
             raise
 
 
+@contextmanager
 def decision_round():
-    return span("cityverse.decision.round", context=Context())
+    token = _decision.set(None)
+    try:
+        with span("cityverse.decision.round", context=Context()) as root:
+            yield root
+    finally:
+        _decision.reset(token)
 
 
 @contextmanager
@@ -127,6 +153,7 @@ def model_usage(entry, usage, model):
 
 def decision_context(snapshot, decision_id):
     """The submitted request is the intent identity for rounds predating explicit intent IDs."""
+    _decision.set(decision_id)
     root = trace.get_current_span()
     identity = snapshot.get("intentId") or snapshot.get("requestId") or snapshot["roundId"]
     root.set_attributes({"cityverse.intent.id": sha256(str(identity).encode()).hexdigest()[:32],
