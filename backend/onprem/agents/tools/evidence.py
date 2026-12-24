@@ -1,6 +1,43 @@
 """Derive negotiation facts from the round snapshot. Model answers supply decisions only."""
 from math import isfinite
 
+from backend.onprem.agents.roles import ROLES
+from backend.onprem.domain.scenarios.round_verdict import LOSS_TRIM_MIN_PROBES
+
+SOURCES = {
+    "radio": ("gnbLoad", "peak_direction_window_rate_over_capacity"),
+    "access": ("accessOptions", "eligible_serving_and_destination_paths"),
+    "interruption": ("actionCatalog", "required_traffic_pause"),
+    "sessionPath": ("startupReceipt.demands", "current_session_membership"),
+    "upf": ("accessOptions.upfOptions", "serving_or_admission_state"),
+    "quota": ("startupReceipt.demands+upfLoad", "shared_capacity_and_session_floor"),
+    "controlPlane": ("core.controlPlane", "nf_health_and_replicas"),
+    "targetGap": ("windowQos", "median"),
+    "ueProtection": ("roundVerdict", "protected_set"),
+}
+
+
+def reading(view, agent, kind, value):
+    source, statistic = SOURCES[kind]
+    sampled = view.captured_at
+    if kind == "targetGap":
+        sampled = value["sampledAt"] if number(value.get("sampledAt")) else sampled
+        statistic = {"loss": f"drop_worst_if_n>={LOSS_TRIM_MIN_PROBES}_then_lost_over_sent_or_mean_ratios",
+                     "rtt_p95": "median_of_p95", "rate": "median_bps"}[value["metric"]]
+    elif kind == "radio":
+        rows = value if isinstance(value, list) else [value]
+        if any("rateMbps" in row for row in rows):
+            statistic = "per_cell_measured_utilization_or_tc_mbps"
+        sampled = min((r.get("sampledAt", sampled) for r in rows), default=sampled)
+    elif kind == "upf":
+        source = "upfSlots" if "state" in value else "startupReceipt.demands+accessOptions.upfOptions"
+    elif kind == "quota" and ("site" in value or "placement" in value):
+        source = "core.siteBudgets+startupReceipt.demands+upfLoad" if "placement" in value else "core.siteBudgets+upfSites"
+        statistic = "site_requests_and_budget"
+    valid = ROLES[agent].validity_seconds
+    return dict(kind=kind, agent=agent, source=source, statistic=statistic, capturedAt=sampled,
+                snapshotVersion=view.version, expiresAt=min(sampled, view.captured_at) + valid, value=value)
+
 
 def number(value):
     return type(value) in (int, float) and isfinite(value)
@@ -24,6 +61,8 @@ def service_gaps(view):
             confirmed = verdict.get("state") == "not_met" and key in (verdict.get("failedMetrics") or ())
             if confirmed or row.get("met") is False:
                 issues.append(dict(ueId=ue, demandId=demand_id, metric=key, value=value, target=target,
+                                   sampledAt=(demand.get("sampledAtByMetric") or {}).get(key),
+                                   sampleCount=row.get("sampleCount"), windowFrom=row.get("windowFrom"), windowTo=row.get("windowTo"),
                                    gap=max(0, target - value if key == "rate" else value - target), confirmed=confirmed))
     return dict(issues=issues, protectedUeIds=sorted(protected))
 
@@ -43,9 +82,11 @@ def radio_reading(view, cell):
     load = view.gnb_load.get(cell) or {}
     measured, tc = load.get("measuredUtilization"), load.get("tcMeasured") or {}
     if number(measured):
-        return dict(gnbId=cell, measuredUtilization=measured)
+        times = [(view.demands.get(k, {}).get("sampledAtByMetric") or {}).get("rate") for k in load.get("demandIds") or ()]
+        return dict(gnbId=cell, measuredUtilization=measured, sampledAt=min((t for t in times if number(t)), default=view.captured_at))
     if number(tc.get("rateMbps")):
-        return dict(gnbId=cell, rateMbps=tc["rateMbps"], windowS=tc.get("windowS"))
+        ages = [r["ageS"] for r in (tc.get("directions") or {}).values() if number(r.get("ageS"))]
+        return dict(gnbId=cell, rateMbps=tc["rateMbps"], windowS=tc.get("windowS"), sampledAt=view.captured_at-max(ages, default=0))
 
 
 def radio_facts(view, candidate):
@@ -153,6 +194,6 @@ def proposal(view, candidate, facts):
                for target in d.get("qualityTargets") or () if target.get("targetId")}
     # Operational goals (e.g. release an idle slot) do not assert any receiver SLA.
     cid = candidate["id"]
-    return dict(candidateId=cid, targetIds=sorted(targets) or ["operation:" + kind],
+    return dict(candidateId=cid, targetIds=sorted(targets), **({} if targets else {"operationGoal": kind}),
                 beneficiaryUeIds=sorted(beneficiaries), affectedUeIds=sorted(affected),
                 evidenceIds=[f"{view.version}:{cid}:{key}" for key in facts])

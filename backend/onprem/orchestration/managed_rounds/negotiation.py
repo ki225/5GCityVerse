@@ -275,6 +275,13 @@ async def negotiate(view, ask, record):
     if answer is None:
         raise NegotiationFailed("brief", message["error"] or "no_answer")
     brief = record["brief"] = evidence.service_brief(view, gaps, answer)
+    checks = {}
+    for index, issue in enumerate(brief["issues"]):
+        eid = issue["evidenceId"] = f"{view.version}:service:gap:{index}"
+        record["evidence"][eid] = evidence.reading(view, "service", "targetGap", issue)
+        checks.setdefault(issue["ueId"], []).append(eid)
+    protected = f"{view.version}:service:protected"
+    record["evidence"][protected] = evidence.reading(view, "service", "ueProtection", brief["protectedUeIds"])
 
     sealed = {}
 
@@ -282,7 +289,12 @@ async def negotiate(view, ask, record):
         for item in submitted:
             rows = facts[item["candidateId"]]
             for eid, (kind, value) in zip(item["evidenceIds"], rows.items()):
-                record["evidence"][eid] = dict(kind=kind, value=value)
+                agent = DOMAIN_OF[by_id[item["candidateId"]]["kind"]]
+                record["evidence"][eid] = evidence.reading(view, agent, kind, value)
+            item["evidenceIds"].append(protected)
+            for ue in sorted(set(item["beneficiaryUeIds"] + item["affectedUeIds"])):
+                item["evidenceIds"].extend(checks.get(ue, ()))
+            item["expiresAt"] = min(record["evidence"][eid]["expiresAt"] for eid in item["evidenceIds"])
 
     async def propose(agent, phase, extra=None):
         ids = [c["id"] for c in own[agent]]
@@ -377,8 +389,8 @@ async def negotiate(view, ask, record):
     with agent_gateway.span("arbitrate", roundId=view.round_id):
         now = time.time()
         for agent in PROPOSERS:
-            if now >= min(record["roleCapabilities"][role]["expiresAt"] for role in ("service", agent)):
-                for proposal in effective[agent]:
+            for proposal in effective[agent]:
+                if now >= proposal["expiresAt"]:
                     reviews[proposal["candidateId"]] = dict(verdict="object", reviewed=False, reason="evidence_expired")
         record["reviews"] = dict(reviews)
         cid, reason, ranking = arbitrate(brief, effective, reviews, by_id, priorities)

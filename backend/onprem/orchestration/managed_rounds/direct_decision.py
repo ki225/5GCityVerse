@@ -348,6 +348,8 @@ class DirectDecisionRunner:
                                 action="hold", outcome="hold", skipReason="insufficient_samples", insufficientSamples=short,
                                 provenance=provenance)
                     return
+                # Start the observation budget before reading topology and resource providers.
+                captured_at = time.time()
                 body, _ = await asyncio.to_thread(direct.store.decision_inputs, run)
                 definition = body["cityScenarioDefinition"]
                 rows = current["startupReceipt"]["demands"]
@@ -385,6 +387,10 @@ class DirectDecisionRunner:
                             )
                         },
                     )
+                    key = d["demandId"]
+                    sample_times = {r["observedAt"]: r["sampledAt"] for r in samples.get(key, ())}
+                    demands[key]["sampledAtByMetric"] = {m["key"]: sample_times.get(m["windowTo"])
+                                                          for m in demands[key]["windowQos"]["metrics"]}
                 # A start payload from before priorities has no key: normal (the rows carry no priority; validate needs it at dispatch).
                 priority_of = {d["demandId"]: d.get("priority") or "normal" for d in definition["demands"]}
                 for demand_id, value in priority_of.items():
@@ -471,7 +477,7 @@ class DirectDecisionRunner:
                     client = OpenAIClient.from_env()
                 await event("discussed", assessment=assessment, accessOptions=access, gnbLoad=data["gnbLoad"], coreObservations=core,
                             upfUsage=upf_usage, candidates=data["candidates"], excludedCandidates=excluded)
-                view = RoundView(round_id=run, demands=copy.deepcopy(demands), gnb_load=copy.deepcopy(data["gnbLoad"]),
+                view = RoundView(round_id=run, captured_at=captured_at, demands=copy.deepcopy(demands), gnb_load=copy.deepcopy(data["gnbLoad"]),
                                  core=copy.deepcopy(core),
                                  history=copy.deepcopy(data["previousDecisions"]), candidates=copy.deepcopy(pool),
                                  excluded=copy.deepcopy(excluded), upf_slots=copy.deepcopy(slot_view),
