@@ -16,7 +16,7 @@ import time
 import urllib.error
 import urllib.request
 
-from backend.onprem.core import agent_gateway
+from backend.onprem.core import agent_gateway, agent_telemetry
 from backend.onprem.runtime.clients.http_transport import NoRedirect
 
 ALLOWED_MODEL = "gpt-5.5"
@@ -272,6 +272,7 @@ class OpenAIClient:
                     try:
                         body=json.loads(raw)
                         reported=body.get('usage') if isinstance(body.get('usage'),dict) else {}
+                        agent_telemetry.model_usage(gate,reported,body.get('model'))
                         if all(type(reported.get(key)) is int and reported[key] >= 0 for key in usage):
                             for key in usage:
                                 usage[key]+=reported[key]
@@ -355,6 +356,7 @@ class OpenAIClient:
         try:
             if len(raw)>2*1024*1024:raise ValueError
             body=json.loads(raw)
+            agent_telemetry.model_usage(agent_gateway.current(),body.get('usage'),body.get('model'))
             response_id=body.get('id')
             items=OpenAIClient._response_items(body,digest)
             texts=[part['text'] for item in items if item.get('type')=='message'
@@ -399,6 +401,7 @@ class OpenAIClient:
             body = json.loads(raw)
             if not isinstance(body, dict):
                 raise ValueError
+            agent_telemetry.model_usage(agent_gateway.current(), body.get("usage"), body.get("model"))
             if body.get("status") not in {None, "completed"}:
                 raise OpenAIError("OpenAI did not return a complete answer")
             response_id = body.get("id")

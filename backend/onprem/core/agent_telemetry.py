@@ -1,5 +1,6 @@
 """Process-local agent traces. Only an explicitly configured collector receives spans."""
 import asyncio
+import json
 import os
 from contextlib import asynccontextmanager, contextmanager
 from hashlib import sha256
@@ -10,16 +11,22 @@ from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapProp
 
 _W3C = TraceContextTextMapPropagator()
 _tracer = trace.NoOpTracer()
+_rates = None
 
 
 @asynccontextmanager
 async def running(exporter=None):
     """Keep application ownership of the SDK; background export must not delay decisions."""
-    global _tracer
+    global _tracer, _rates
     from opentelemetry.sdk.resources import Resource
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
+    rates = json.loads(os.getenv("CITYVERSE_MODEL_USD_PER_MILLION", "null"))
+    if rates is not None and (not isinstance(rates, dict) or set(rates) != {"input", "cached", "output"}
+                              or not all(type(v) in (int, float) and 0 <= v <= 1e9 for v in rates.values())):
+        raise ValueError("Set nonnegative USD per million input, cached and output tokens")
+    _rates = rates
     provider = TracerProvider(resource=Resource({"service.name": "cityverse.onprem"}), shutdown_on_exit=False)
     if exporter is None and (os.getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") or os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")):
         from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
@@ -31,6 +38,7 @@ async def running(exporter=None):
         yield provider
     finally:
         _tracer = trace.NoOpTracer()
+        _rates = None
         await asyncio.to_thread(provider.shutdown)
 
 
@@ -88,6 +96,33 @@ def gateway_span(entry):
                 current.set_attribute("cityverse.reason", entry.reason)
             if entry.outcome in ("timeout", "failed", "denied"):
                 current.set_status(trace.StatusCode.ERROR)
+            if kind == "model":
+                for key, attr in (("inputTokens", "gen_ai.usage.input_tokens"),
+                                  ("cachedTokens", "gen_ai.usage.cache_read.input_tokens"),
+                                  ("outputTokens", "gen_ai.usage.output_tokens"),
+                                  ("estimatedUsd", "cityverse.cost.estimated_usd")):
+                    if key in fields:
+                        current.set_attribute(attr, fields[key])
+
+
+def model_usage(entry, usage, model):
+    """Provider-reported counts for one turn. Cached input is included in input_tokens."""
+    if entry is None or entry.kind != "model" or not isinstance(usage, dict) or "inputTokens" in entry.fields:
+        return
+    if isinstance(model, str):
+        entry.note(reportedModel=model)
+    inp, out = usage.get("input_tokens"), usage.get("output_tokens")
+    if not all(type(v) is int and 0 <= v < 2**63 for v in (inp, out)):
+        return
+    entry.note(inputTokens=inp, outputTokens=out)
+    details = usage.get("input_tokens_details")
+    cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    if type(cached) is not int or not 0 <= cached <= inp:
+        return
+    entry.note(cachedTokens=cached)
+    if _rates is not None:
+        cost = (inp - cached) * _rates["input"] + cached * _rates["cached"] + out * _rates["output"]
+        entry.note(estimatedUsd=cost / 1_000_000)
 
 
 def decision_context(snapshot, decision_id):
