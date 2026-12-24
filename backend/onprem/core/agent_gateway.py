@@ -12,6 +12,7 @@ import re
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import wraps
 from itertools import count
 from uuid import uuid4
 
@@ -121,6 +122,22 @@ def call(kind, name, **attributes):
             yield entry
         finally:
             _CURRENT.reset(token)
+
+
+def current():
+    """The call this code runs under, None outside the gateway."""
+    return _CURRENT.get()
+
+
+def managed(kind, name):
+    """Run an async function as one call. One that reports failure in its result settles current() itself."""
+    def wrap(function):
+        @wraps(function)
+        async def run(*args, **kwargs):
+            with call(kind, name):
+                return await function(*args, **kwargs)
+        return run
+    return wrap
 
 
 @contextmanager

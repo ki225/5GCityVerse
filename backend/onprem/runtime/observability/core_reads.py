@@ -19,6 +19,7 @@ import time
 
 import httpx
 
+from backend.onprem.core import agent_gateway
 from backend.onprem.runtime.observability.control_plane_verdict import explain_nf, worst as worst_verdict
 from backend.onprem.runtime.observability.link_verdict import cell_verdict
 
@@ -313,7 +314,8 @@ async def prometheus_url(context):
     if client is None:
         return None
     try:
-        service = json.loads(await client.run("get", "--raw", PROMETHEUS_SERVICE, timeout=DISCOVERY_TIMEOUT_SECONDS))
+        with agent_gateway.call("read", "prometheus.discovery"):
+            service = json.loads(await client.run("get", "--raw", PROMETHEUS_SERVICE, timeout=DISCOVERY_TIMEOUT_SECONDS))
         ip = service["spec"]["clusterIP"]
         port = next(p["port"] for p in service["spec"]["ports"] if p.get("name") == "web")
     except Exception as error:
@@ -375,12 +377,14 @@ def _site_view(pods, site_of):
             for site, r in sorted(sites.items())}
 
 
+@agent_gateway.managed("read", "core.observations")
 async def core_observations(context, demands, *, reads=None):
     """(coreObservations, {demandId: upfUsage}) for the decision input. Never raises."""
     started = time.monotonic()
     if reads is None:
         url = await prometheus_url(context)
         if not url:
+            agent_gateway.current().settle("failed", "prometheus_not_found")
             return dict(available=False, error="Prometheus not found (cityverse-observability/prometheus)"), {}
         reads = PrometheusReads(url)
     try:
@@ -390,6 +394,7 @@ async def core_observations(context, demands, *, reads=None):
     errors = {name: str(value)[:200] or type(value).__name__
               for name, value in (("sessions", sessions), ("sites", pods), ("host", host)) if isinstance(value, Exception)}
     if len(errors) == 3:
+        agent_gateway.current().settle("failed", "prometheus_unavailable")
         return dict(available=False, error="; ".join(f"{k}: {v}" for k, v in errors.items())), {}
     sessions = {} if isinstance(sessions, Exception) else sessions
     pods = {} if isinstance(pods, Exception) else pods
@@ -430,6 +435,7 @@ async def core_observations(context, demands, *, reads=None):
                   readSeconds=round(time.monotonic() - started, 2))
     if errors:
         result["partialErrors"] = errors
+        agent_gateway.current().note(partialErrors=sorted(errors))
     return result, usage
 
 
@@ -483,6 +489,7 @@ def _direction_row(series, rows, ages, subject_id, peers, delays):
     return out
 
 
+@agent_gateway.managed("read", "core.link_loads")
 async def link_loads(reads, subjects, *, peers=None, delays=None):
     """{(role, id): LinkLoad} measured by tc for the given subjects [("gnb", "gnb-2"), ...]. Never raises; {} on failure.
 
@@ -496,9 +503,11 @@ async def link_loads(reads, subjects, *, peers=None, delays=None):
         async with httpx.AsyncClient(timeout=reads.timeout, transport=reads.transport) as client:
             rows, ages = await reads.tc_links(client)
     except READ_ERRORS as error:
+        agent_gateway.current().settle("failed", type(error).__name__)
         LOG.info("tc_links_failed %s", str(error)[:200] or type(error).__name__)
         return {}
     except Exception as error:
+        agent_gateway.current().settle("failed", type(error).__name__)
         unexpected_error(error, "tc_links")
         return {}
     peers, delays = peers or {}, delays or {}

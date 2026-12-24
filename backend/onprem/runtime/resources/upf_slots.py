@@ -32,6 +32,7 @@ import os
 import time
 from pathlib import Path
 
+from backend.onprem.core import agent_gateway
 from backend.onprem.runtime.resources.kube_cache import KubectlError
 from backend.onprem.runtime.resources.upf_control import SmfConflict, SmfUpfClient
 from backend.onprem.runtime.ue.gnb_deployment import ready as pod_ready
@@ -197,10 +198,12 @@ class UpfSlots:
             self._client = SmfUpfClient(sessions["smfOrigin"], timeout=sessions.get("requestTimeoutSeconds", 5))
         return self._client
 
+    @agent_gateway.managed("read", "smf.upf_capability")
     async def refresh_capability(self):
         try:
             self.capable = (await asyncio.to_thread(self.smf().capabilities)).get("register") is True
         except Exception as error:
+            agent_gateway.current().settle("failed", type(error).__name__)
             LOG.info("scenario_upf_slot capability_unavailable %s", str(error)[:200])
             self.capable = False
         return self.capable
@@ -428,15 +431,17 @@ class UpfSlots:
         _step(slot_id, "cleanup", time.monotonic(), "ok")
         return "absent"
 
+    @agent_gateway.managed("read", "smf.slot_census")
     async def census(self):
         """{slotId: [session dicts as the SMF lists them] | None (unreadable)} of the deployed slots."""
-        result = {}
-        for slot_id in self.deployed_ids():
+        async def sessions(slot_id):
             try:
-                result[slot_id] = list((await self._read(slot_id)).get("sessions") or [])
-            except Exception:
-                result[slot_id] = None
-        return result
+                return list((await self._read(slot_id)).get("sessions") or [])
+            except Exception as error:
+                agent_gateway.current().settle("failed", type(error).__name__)
+                return None
+        slots = self.deployed_ids()
+        return dict(zip(slots, await asyncio.gather(*map(sessions, slots))))
 
     # drain -----------------------------------------------------------------------------------------------------
     async def drain(self, slot_id, operation, *, sessions, move, release=None, budget=DRAIN_POLL_SECONDS):

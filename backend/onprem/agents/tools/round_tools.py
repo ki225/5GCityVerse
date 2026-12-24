@@ -12,6 +12,7 @@ import time
 from dataclasses import dataclass, field, fields
 from functools import cached_property
 
+from backend.onprem.core import agent_gateway
 from backend.onprem.domain.city.priority import PRIORITY_RANK, rank
 from backend.onprem.domain.intents.contracts import closed
 from backend.onprem.domain.intents.proposal_schema import SchemaMismatch, validate
@@ -366,17 +367,26 @@ def bounded_result(result):
 
 def call_tool(view, role, name, args, ctx=None):
     """The result of one tool call as a dict; never raises. ctx may carry {"proposals": {agent: [proposal]}}."""
-    entry = TOOLS.get(name) if isinstance(name, str) else None
-    if entry is None:
-        return _error(f"unknown tool {name!r}")
-    if name not in role.tools:
-        return _error(f"tool not available to {role.name}")
-    if not isinstance(args, dict):
-        return _error("arguments must be a JSON object")
-    try:
-        validate(args, entry[1])
-        return bounded_result(entry[2](view, args, dict(ctx or {}, role=role)))
-    except SchemaMismatch as error:
-        return _error(f"invalid tool arguments: {error.reason}")
-    except Exception as error:  # a tool bug must not end the agent's turn
-        return _error(f"tool failed: {type(error).__name__}")
+    with agent_gateway.join("tool", name) as gate:
+        entry = TOOLS.get(name) if isinstance(name, str) else None
+        if entry is None:
+            gate.settle("denied", "unknown_tool")
+            return _error(f"unknown tool {name!r}")
+        if name not in role.tools:
+            gate.settle("denied", "not_authorized")
+            return _error(f"tool not available to {role.name}")
+        if not isinstance(args, dict):
+            gate.settle("denied", "invalid_arguments")
+            return _error("arguments must be a JSON object")
+        try:
+            validate(args, entry[1])
+            result = bounded_result(entry[2](view, args, dict(ctx or {}, role=role)))
+            if result.get("error"):
+                gate.settle("failed", "tool_error")
+            return result
+        except SchemaMismatch as error:
+            gate.settle("denied", "invalid_arguments")
+            return _error(f"invalid tool arguments: {error.reason}")
+        except Exception as error:  # a tool bug must not end the agent's turn
+            gate.settle("failed", type(error).__name__)
+            return _error(f"tool failed: {type(error).__name__}")
