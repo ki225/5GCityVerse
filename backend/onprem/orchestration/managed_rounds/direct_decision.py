@@ -13,7 +13,6 @@ import httpx
 from backend.onprem.agents.tools.round_tools import RoundView
 from backend.onprem.core.errors import ApplicationError
 from backend.onprem.domain.city.startup import deployed_gnb_cells
-from backend.onprem.domain.intents.contracts import closed
 from backend.onprem.domain.intents.proposal_schema import validate
 from backend.onprem.orchestration.managed_rounds.action_candidates import (build_candidates, candidate_view, cell_overloaded_for_restrict,
                                                                            app_site_limits, choice_of, downlink_pressure,
@@ -75,8 +74,6 @@ def retryable_model_error(error):
     return isinstance(status, int) and (status == 429 or 500 <= status <= 599)
 # While waiting for enough samples (round_verdict.sample_shortfalls) the round snapshot is re-read this often.
 SAMPLE_POLL_SECONDS = 2
-ROLES = ("capacity_deployment", "qos_policy", "session_continuity")
-TEXT = {"type": "string", "minLength": 1, "maxLength": 1500}
 
 
 UPF_SLOT_KINDS = ("deploy_upf", "drain_upf")
@@ -90,10 +87,6 @@ def action_timeout(policy, kind):
     if kind in UPF_SLOT_KINDS:
         return policy.get("upfActionTimeoutSeconds", DEFAULT_UPF_ACTION_TIMEOUT)
     return policy.get("actionTimeoutSeconds", DEFAULT_ACTION_TIMEOUT)
-
-
-def options(values):
-    return {"type": "string", "enum": list(values)}
 
 
 CANDIDATE_NOTE = (
@@ -237,31 +230,6 @@ async def recheck_reattach(context, compiled, bindings, demands, snapshot, targe
         return "the selected move is no longer eligible under current load, RTT or cooldown"
 
 
-def workload_view(cache):
-    result = []
-    for kind in ("Pod", "Deployment", "StatefulSet"):
-        for obj in cache.list(kind):
-            m, status = obj["metadata"], obj.get("status", {})
-            labels = m.get("labels", {})
-            result.append(
-                dict(
-                    kind=kind,
-                    name=m["name"],
-                    component=labels.get("cityverse.io/component"),
-                    site=labels.get("cityverse.io/site"),
-                    node=obj["spec"].get("nodeName"),
-                    phase=status.get("phase"),
-                    ready=next(
-                        (c["status"] == "True" for c in status.get("conditions", []) if c["type"] == "Ready"),
-                        None,
-                    ),
-                    replicas=obj["spec"].get("replicas"),
-                    readyReplicas=status.get("readyReplicas"),
-                )
-            )
-    return result
-
-
 async def request_with_retry(call, deadline, attempts, label):
     """Run `call` (one model request); retry a transport failure with MODEL_RETRY_BACKOFF_SECONDS pauses while the pause still
     fits `deadline` (an asyncio Timeout of the decision's model budget, or None). `attempts["count"]` ends as the tries made."""
@@ -309,7 +277,7 @@ class DirectDecisionRunner:
         direct = self.context.round_coordinator.direct
         key = "dai-" + uuid4().hex
         provenance = []
-        timings = {name: None for name in ("discussion", "decision", "execution", "measure")}
+        timings = {name: None for name in ("execution", "measure")}
         model_budget = self.policy.get("decisionTimeoutSeconds", 150)
         action_budget = self.policy.get("actionTimeoutSeconds", 180)
         settings = dict(intervalSeconds=self.interval, decisionTimeoutSeconds=model_budget,
@@ -327,52 +295,10 @@ class DirectDecisionRunner:
             finally:
                 timings[name].update(endedAt=time.time(), seconds=round(time.monotonic() - opened, 3))
 
-        assessment = {}
-
         async def event(phase, **fields):
-            if "modelUsage" in assessment:
-                fields["assessment"] = assessment
             return await direct.save(run, decisionEvent=(key, phase, dict(fields, decisionPolicy=policy,
                                                                          phaseTimings=timings.copy(),
                                                                          timingSettings=settings.copy())))
-
-        model_attempts = dict(count=0)
-
-        async def ask(client, name, prompt, instructions, schema, role):
-            LOG.info("scenario_model_request round=%s phase=%s model=%s", run, name, client.model)
-            with timed(name):
-                settings["modelPhaseTimeoutSeconds"] = getattr(client, "timeout", 45)
-                totals = assessment.setdefault("modelUsage", dict(modelCalls=0, inputTokens=0, outputTokens=0, attemptsWithoutUsage=0))
-
-                async def call():
-                    totals["modelCalls"] += 1
-                    totals["attemptsWithoutUsage"] += 1
-                    async with asyncio.timeout(settings["modelPhaseTimeoutSeconds"]):
-                        data, meta = await client.structured(
-                            json.dumps(prompt, ensure_ascii=False, allow_nan=False),
-                            instructions,
-                            name=name,
-                            schema=schema,
-                        )
-                    usage = meta.get("usage")
-                    if usage is not None:
-                        totals["attemptsWithoutUsage"] -= 1
-                        totals["inputTokens"] += usage.get("input_tokens", 0)
-                        totals["outputTokens"] += usage.get("output_tokens", 0)
-                    return data, meta
-
-                data, meta = await request_with_retry(call, deadline, model_attempts, f"round={run} phase={name}")
-                validate(data, schema)
-            provenance.append(
-                dict(
-                    responseId=meta["response_id"],
-                    role=role,
-                    phase=name,
-                    requestedModel=client.model,
-                    reportedModel=meta.get("reported_model"),
-                )
-            )
-            return data
 
         async with self.context.resource_locks.hold("round-ai:" + run, timeout=None):
             current = await asyncio.to_thread(direct.store.current, run)
