@@ -297,6 +297,7 @@ def explain_candidate(view, args, ctx):
         return _error(f"candidate {candidate['id']} is not in the {ctx['role'].name} domain")
     scopes = {"all", candidate.get("ueId"), (candidate.get("params") or {}).get("demandId")}
     return dict(candidate=_candidate_view([candidate])[0],
+                **(dict(evidence=ctx["facts"].get(candidate["id"])) if "facts" in ctx else {}),
                 excluded=[e for e in view.excluded if e.get("kind") == candidate["kind"] and e.get("scope") in scopes])
 
 

@@ -177,6 +177,7 @@ async def negotiate(view, ask, record):
     with agent_gateway.span("round_overview", roundId=view.round_id):
         overview = round_tools.get_round_overview(view, {}, {})
     cache = {}
+    facts = {c["id"]: evidence.radio_facts(view, c) for c in own["ran"]}
     priorities = {ue: priority_rank(row.get("priority")) for ue, row in overview["ues"].items()}
 
     async def call(agent, phase, body, schema, ctx=None):
@@ -273,22 +274,29 @@ async def negotiate(view, ask, record):
         if not ids:
             record["abstained"][agent] = "no candidates"
             return None
-        shortlist = [dict(id=c["id"], kind=c["kind"], ueId=c.get("ueId")) for c in own[agent][:24]]
+        shortlist = [dict(id=c["id"], kind=c["kind"], ueId=c.get("ueId"), evidence=facts.get(c["id"])) for c in own[agent][:24]]
         recent = [{k: d.get(k) for k in ("choice", "outcome", "improved")}
                   for d in round_tools.recent_decisions(view, ROLES[agent], 3)]
         body = dict(brief=round_tools.bounded_result(brief), candidates=shortlist, total=len(ids), recent=recent)
         if extra:
             body.update(extra, objections=_only(extra["objections"], OBJECTION_FIELDS))
-        answer, message = await call(agent, phase, body, ROLES[agent].output_schema(phase, ids=ids))
+        answer, message = await call(agent, phase, body, ROLES[agent].output_schema(phase, ids=ids), ctx=dict(facts=facts))
         if answer is None:
             record["abstained"][agent] = message["error"] or "no_answer"
+        tried = {p["candidateId"] for p in (extra or {}).get("previousProposals", ())}
+        proposals = []
+        for item in clean_proposals(answer, set(ids), exclude=tried):
+            cid = item["candidateId"]
+            if cid in facts:
+                if not facts[cid]:
+                    continue
+                item["evidence"] = facts[cid]
+            proposals.append(item)
         # Publish completed work before waiting on a slower peer.
         if phase == "propose":
-            record["proposals"][agent] = clean_proposals(answer, set(ids))
+            record["proposals"][agent] = proposals
         else:
-            tried = {p["candidateId"] for p in extra["previousProposals"]}
-            record["revisions"][agent] = dict(objections=extra["objections"],
-                                               proposals=clean_proposals(answer, set(ids), exclude=tried))
+            record["revisions"][agent] = dict(objections=extra["objections"], proposals=proposals)
 
     async def together(*requests):
         tasks = [asyncio.create_task(request) for request in requests]

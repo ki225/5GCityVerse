@@ -10,7 +10,8 @@ RAN = Role(
     goal=("You are the RAN agent. You own the radio side: which gNB serves each UE and whether a new gNB is deployed. "
           "Relieve saturated cells or address observed RTT misses with as few UE moves as possible. "
           "For latency, compare path RTT even at equal load. Weigh the interruption of re-registration. You may "
-          "only propose your own candidates."),
+          "only propose your own candidates. Use the radio measurement, eligible access path and interruption facts "
+          "bound to each candidate. Offered utilization and modeled RTT are not measurements. Omit unsupported moves."),
     tools=("get_round_overview", "get_ue_qos", "get_cell_load", "get_access_options", "get_host_pressure",
            "get_recent_decisions", "list_my_candidates", "explain_candidate", "get_notes"),
     proposal_kinds=("reattach_ue", "deploy_gnb"),
