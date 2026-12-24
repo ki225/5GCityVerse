@@ -92,16 +92,16 @@ def _rule_exclusion(view, candidate, facts):
         if moved > OVERLOAD:
             return "destination_overloaded"
         # Both ratios use offered load / capacity. A measured ratio cannot replace either side.
-        if moved < current:
+        misses = {metric for d in view.demands.values() if d.get("ueId") == candidate["ueId"]
+                  and (d.get("roundVerdict") or {}).get("state") == "not_met"
+                  for metric in d["roundVerdict"].get("failedMetrics") or ()}
+        if moved < current and (misses != {"rtt_p95"} or current > OVERLOAD
+                                or (candidate.get("expected") or {}).get("bottleneckNow") == "congested"):
             return
         before, after = move["modelRttMsNow"], move["modelRttMs"]
-        if (moved == current and evidence.number(before) and before > 0 and evidence.number(after)
+        if (moved <= current and "rtt_p95" in misses and evidence.number(before) and before > 0 and evidence.number(after)
                 and 0 <= after <= before * (1 - MIN_RTT_GAIN) and move.get("bottleneck") != "congested"):
-            for d in view.demands.values():
-                verdict = d.get("roundVerdict") or {}
-                if (d.get("ueId") == candidate["ueId"] and verdict.get("state") == "not_met"
-                        and "rtt_p95" in (verdict.get("failedMetrics") or ())):
-                    return
+            return
         return "no_improvement_with_interruption"
     if kind == "place_application":
         path = facts["sessionPath"]
