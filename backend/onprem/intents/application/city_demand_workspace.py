@@ -11,6 +11,7 @@ from backend.onprem.core.errors import ApplicationError, ContractError
 from backend.onprem.domain.intents.city_resolution import parse_city_demand_request, parse_service_demands
 from backend.onprem.domain.city.startup import deployed_gnb_cells, selected_gnb
 from backend.onprem.domain.intents.city_resolution import resolve_city_intent, supported_continuity_requirements
+from backend.onprem.domain.scenarios.decision_policy import DECISION_POLICIES, DEFAULT_DECISION_POLICY
 
 
 SCHEMA = "cityverse.scenario-demands/v1"
@@ -27,10 +28,11 @@ def _optional(payload, name):
 
 
 def _decision_policy(payload):
-    """Return the requested decision policy, or None to keep the default."""
-    from backend.onprem.orchestration.managed_rounds.rule_decision import DECISION_POLICIES
+    """Return the requested decision policy, the default when the request names none."""
     value = payload.get("decisionPolicy")
-    if value is not None and value not in DECISION_POLICIES:
+    if value is None:
+        return DEFAULT_DECISION_POLICY
+    if value not in DECISION_POLICIES:
         raise ContractError("decisionPolicy must be one of " + ", ".join(DECISION_POLICIES))
     return value
 
@@ -264,8 +266,8 @@ class CityDemandWorkspace:
             if round_id:
                 await guard.close_window(round_id)
             try:
-                return await self.start(city_id, run_id, dict({"schemaVersion": SCHEMA, "expectedRevision": revision},
-                                                              **({"decisionPolicy": policy} if policy else {})))
+                return await self.start(city_id, run_id, {"schemaVersion": SCHEMA, "expectedRevision": revision,
+                                                          "decisionPolicy": policy})
             except BaseException:
                 if round_id:
                     await guard.reopen_window(round_id)
@@ -347,8 +349,7 @@ class CityDemandWorkspace:
         if self.scenario_commands is None:
             raise ApplicationError(503, "scenario.runtime_unavailable", "Scenario runtime is unavailable")
         started = deepcopy(bundle["payload"])
-        if policy:
-            started["decisionPolicy"] = policy
+        started["decisionPolicy"] = policy
         await self.scenario_commands.start(started, defer_workspace_start=True)
         return await asyncio.to_thread(self.get, city_id, run_id, revision)
 

@@ -20,9 +20,10 @@ from backend.onprem.orchestration.managed_rounds.action_candidates import (build
                                                                            validate as validate_candidate)
 from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_ID, HOST_PRESSURE_LIMIT
 from backend.onprem.orchestration.managed_rounds.negotiation import NegotiationFailed, finalize, negotiate, new_record
-from backend.onprem.orchestration.managed_rounds.rule_decision import DEFAULT_DECISION_POLICY, normalize_policy, rule_decision
+from backend.onprem.orchestration.managed_rounds.rule_decision import rule_decision
 from backend.onprem.orchestration.managed_rounds.constraints import constrain, recovery_clear
 from backend.onprem.orchestration.managed_rounds.selection import assess, fast_path, greedy, reviewed_choice
+from backend.onprem.domain.scenarios.decision_policy import DECISION_POLICIES, DEFAULT_DECISION_POLICY
 from backend.onprem.domain.scenarios.round_verdict import (MIN_DECISION_PROBES, MIN_DECISION_RATE_SAMPLES, WINDOW_SAMPLES, is_stale,
                                                            observation_time, round_verdict, sample_shortfalls, window_metrics)
 from backend.onprem.storage.scenario.round_events import METRIC_NAMES, _format_value
@@ -309,12 +310,12 @@ class DirectDecisionRunner:
                 current = await asyncio.to_thread(direct.store.current, run)
                 if not current or current["stage"] != "running" or run in direct.stopping:
                     return
-            policy = normalize_policy(current.get("decisionPolicy"))
+            policy = current.get("decisionPolicy") or DEFAULT_DECISION_POLICY
             phase = "input"
             try:
                 await event("deciding", trigger=trigger)
-                if policy == "ai":  # a stored round may still carry it; never decide it with another policy
-                    raise ApplicationError(410, "scenario.policy_removed", "決策策略 ai 已移除,請改用 negotiate 建立新的一輪")
+                if policy == "ai" or policy not in DECISION_POLICIES:  # never decide a stored round with another policy
+                    raise ApplicationError(422, "scenario.policy_removed", f"決策策略 {policy} 已移除,請改用 negotiate 建立新的一輪")
                 # No model call on a thin window: wait (within the model budget) for every running UE to have enough samples,
                 # else record the round as "insufficient data" and hold.
                 waited = time.monotonic()

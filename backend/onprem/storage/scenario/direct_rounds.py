@@ -4,6 +4,7 @@ import json
 import time
 from uuid import uuid4
 
+from backend.onprem.domain.scenarios.decision_policy import DEFAULT_DECISION_POLICY
 from backend.onprem.domain.scenarios.demand import idle_snapshot
 from backend.onprem.domain.scenarios.lifecycle import round_released
 from backend.onprem.storage.scenario import round_events
@@ -293,7 +294,7 @@ class DirectRounds:
         value = dict(idle_snapshot(), schemaVersion='cityverse.city-scenario-runtime/v1', roundId=run,
                      requestId=body['requestId'], stage=stage, generation=1, sequence=1,
                      observedAt=stamp, directExecution=True, status=stage, queueId=queue,
-                     decisionPolicy=body.get('decisionPolicy') or 'ai',
+                     decisionPolicy=body.get('decisionPolicy') or DEFAULT_DECISION_POLICY,
                      demandContext={d['demandId']: dict(body.get('demandContext', {}).get(d['demandId'], {}),
                                                         priority=d.get('priority', 'normal'), offeredBps=d.get('trafficBps'))
                                     for d in definition.get('demands', [])},

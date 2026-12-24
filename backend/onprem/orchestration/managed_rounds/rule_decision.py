@@ -16,13 +16,6 @@ from backend.onprem.domain.city.priority import rank
 from backend.onprem.orchestration.managed_rounds.action_candidates import (HOLD_ID, MIN_RTT_GAIN, MIN_SLOT_DECISIONS,
                                                                            OVERLOAD, UPF_OVERLOAD, rtt_missed, running)
 
-DECISION_POLICIES = ("ai", "rule", "hold", "negotiate", "greedy", "hybrid", "proactive")
-DEFAULT_DECISION_POLICY = "ai"
-
-
-def normalize_policy(value):
-    return value if value in DECISION_POLICIES else DEFAULT_DECISION_POLICY
-
 
 def shortfall(metrics):
     """Largest relative miss over the missed targets of one window (0 when none is missed)."""
