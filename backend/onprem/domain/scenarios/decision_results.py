@@ -154,6 +154,8 @@ def record_event(snapshot, item, stamp):
     d = next(row for row in reversed(decisions) if row["id"] == key)
     d.update(fields, phase=phase)
     if d.get("action") and d["action"] != "hold":
+        if d.get("measurementState") in ("awaiting_interval", "round_ended"):
+            d.update(verificationState="pending", pendingDemandIds=pending_demands(d))
         d["verification"] = verify_change(d)
     timings = d.get("phaseTimings")
     measurement = d.get("measurementState")
@@ -248,6 +250,14 @@ def measure_deadline(decision):
     return max(MEASURE_DEADLINE_SECONDS, 3 * interval)
 
 
+def pending_demands(d):
+    """Keep missing receivers and thin pre/post comparisons visible even after the deadline."""
+    rows = {**d.get("comparisons", {}), **d.get("peerComparisons", {})}
+    return sorted(key for key in d.get("impactScope") or d.get("targets") or {}
+                  if not rows.get(key, {}).get("metrics")
+                  or any(m.get("before") is None or m.get("after") is None for m in rows[key]["metrics"]))
+
+
 def _finish_measurement(snapshot, d, stamp):
     # Missing peers may prevent a city-wide conclusion, but never erase a complete target comparison.
     comparisons = d.get("comparisons", {})
@@ -263,6 +273,16 @@ def _finish_measurement(snapshot, d, stamp):
         fields.update(improved=None, outcome="incomparable", fulfilment="unknown",
                       measurementTimedOut=True, incomparableReason="measurement-timeout")
     fields.update(targetOutcome=fields["outcome"], peerRegressions=peer_regressions(d))
+    missing = pending_demands(d)
+    fields.update(verificationState="pending" if missing else "complete", pendingDemandIds=missing)
+    if missing:
+        timeout = any(key not in comparisons and key not in d.get("peerComparisons", {}) for key in missing)
+        fields.update(measurementTimedOut=timeout,
+                      incomparableReason="measurement-timeout" if timeout else "insufficient-samples")
+        if fields["fulfilment"] != "not_met":
+            fields["fulfilment"] = "unknown"
+        if fields["improved"] is not False:
+            fields.update(improved=None, outcome="incomparable")
     if fields["peerRegressions"]:
         fields.update(improved=False, outcome="mixed" if fields["improved"] else "no-improvement",
                       fulfilment="not_met")
@@ -307,7 +327,7 @@ def measure(snapshot, sample, stamp):
                        if r["demandId"] == demand), {})
         if not receiver_matches(sample, scope.get(demand) or {"ueId": before.get("ueId")}) or not receiver_matches(sample, active):
             break
-        # Before: the window ending at the decision (baseline.windowQos); a baseline without it is its single sample.
+        # A legacy single reading cannot establish the required pre-action sample count.
         before_window = {m["metric"]: m for m in before.get("windowQos") or () if m.get("metric")}
         before_count = {}
         for key, row in before_window.items():
@@ -325,9 +345,9 @@ def measure(snapshot, sample, stamp):
         comparison = []
         for target in targets:
             baseline = before_window.get(target["metric"], {})
-            old = baseline.get("value") if "windowQos" in before else metric(target, before)
+            old = baseline.get("value")
             noise = baseline.get("noise") or 0
-            thin = "windowQos" in before and before_count.get(target["metric"], 0) < MIN_BEFORE_SAMPLES
+            thin = before_count.get(target["metric"], 0) < MIN_BEFORE_SAMPLES
             if thin or not valid_reading(old) or not valid_reading(noise):
                 old, noise = None, 0
             found = after_window.get(target["metric"], {})
@@ -364,8 +384,9 @@ def measure(snapshot, sample, stamp):
                     deltaDeficit=delta_deficit,
                 )
             )
-        # Too few post-action samples: leave it open (awaiting_interval), and not_measured if the round ends first.
+        # A thin window can still be completed until the deadline.
         if any(m["after"] is None and not (m["metric"] == "app_rtt_ms" and lost_all) for m in comparison):
+            d.update(verificationState="pending", pendingDemandIds=pending_demands(d))
             break
         if scope:
             d.setdefault("violationWindows", {})[demand] = violation_windows(after_rows, targets)
@@ -387,6 +408,8 @@ def measure(snapshot, sample, stamp):
         measured = d.get("comparisons", {}).keys() | d.get("peerComparisons", {}).keys()
         if measured == (scope or d["targets"]).keys():
             _finish_measurement(snapshot, d, stamp)
+        else:
+            d.update(verificationState="pending", pendingDemandIds=pending_demands(d))
         break
 
 
