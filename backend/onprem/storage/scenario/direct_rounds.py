@@ -281,6 +281,7 @@ class DirectRounds:
         if not entry:
             return current
         body = json.loads(entry[1])
+        body.setdefault('decisionPolicy', 'ai')  # queued before the field existed: meant ai (as in ScenarioCommands.start)
         rows = [dict(demandId=d['demandId'], ueId=d['ueId'], serviceId=d['serviceId'], state='queued')
                 for d in body['cityScenarioDefinition']['demands']]
         return self.snapshot(body, entry[0], rows, stage='queued',
