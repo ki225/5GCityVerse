@@ -34,7 +34,8 @@ def brief_schema(*, ue_ids=(), **_):
 
 def proposal_schema(*, ids, **_):
     item = closed({"candidateId": _options(ids), "rationale": TEXT, "expectedEffect": TEXT})
-    return closed({"proposals": {"type": "array", "maxItems": MAX_PROPOSALS, "items": item}, "note": TEXT})
+    return closed({"proposals": {"type": "array", "maxItems": MAX_PROPOSALS, "items": item},
+                   "abstainReason": _options(("none", "no_improvement", "insufficient_evidence"))})
 
 
 def review_schema(*, ids, ue_ids=(), proposers=2, **_):
@@ -71,7 +72,9 @@ class Role:
         phase = PHASE_ALIAS.get(phase, phase)
         if phase not in self.phases:
             raise ValueError(f"role {self.name} has no phase {phase}")
-        return self.goal + " " + self.phases[phase] + LANGUAGE + TOOL_HINT
+        abstain = (" Set abstainReason to none with proposals. Otherwise distinguish no_improvement from "
+                   "insufficient_evidence." if self.can_propose else "")
+        return self.goal + " " + self.phases[phase] + abstain + LANGUAGE + TOOL_HINT
 
     def output_schema(self, phase, **context):
         phase = PHASE_ALIAS.get(phase, phase)

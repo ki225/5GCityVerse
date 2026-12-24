@@ -19,7 +19,7 @@ from backend.onprem.orchestration.managed_rounds.action_candidates import (build
                                                                            upf_context,
                                                                            validate as validate_candidate)
 from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_ID, HOST_PRESSURE_LIMIT
-from backend.onprem.orchestration.managed_rounds.negotiation import NegotiationFailed, finalize, negotiate, new_record
+from backend.onprem.orchestration.managed_rounds.negotiation import NegotiationFailed, abstain, finalize, negotiate, new_record
 from backend.onprem.orchestration.managed_rounds.constraints import constrain, recovery_clear
 from backend.onprem.orchestration.managed_rounds.selection import assess
 from backend.onprem.domain.scenarios.decision_policy import DEFAULT_DECISION_POLICY, executable_policy
@@ -568,6 +568,9 @@ class DirectDecisionRunner:
                     except TimeoutError:
                         if not deadline.expired():
                             raise
+                        for message in record["messages"]:
+                            if message.get("error") == "cancelled":
+                                abstain(record, message["agent"], message["phase"], "budget_exhausted", "negotiation_timeout")
                         ended = dict(outcome="timeout", errorClass="TimeoutError", errorCode=None)
                         failure = ("negotiation_timeout", "協商逾時,已完成的部分寫入紀錄,本輪維持現狀。")
                 except Exception as error:
@@ -596,8 +599,9 @@ class DirectDecisionRunner:
                     plan["verdictNote"] = hold_note(verdict)
                     # H is a full decision unless a failed agent call left out a proposal or a review.
                     incomplete = any(message.get("error") for message in record["messages"])
+                    skip = record["arbitration"].get("holdReason") or ("negotiation_incomplete" if incomplete else None)
                     await event("completed", **plan, action=kind, outcome="hold", provenance=provenance,
-                                **(dict(skipReason="negotiation_incomplete") if incomplete else {}))
+                                **(dict(skipReason=skip) if skip else {}))
                     return
                 at_dispatch = await asyncio.to_thread(direct.store.current, run)
                 if not at_dispatch or at_dispatch["stage"] != "running" or run in direct.stopping:
@@ -679,6 +683,11 @@ class DirectDecisionRunner:
                     if demand_id in impact_scope:
                         metrics = window_metrics(rows_, targets.get(demand_id, []), used_sequences=before_sequences)
                         baseline[demand_id] = dict(rows_[-1], windowQos=metrics)
+                expires = record["arbitration"].get("expiresAt")
+                if expires is not None and time.time() >= expires:
+                    await event("completed", candidateId=HOLD_ID, choice=dict(kind="hold"), action="hold", outcome="hold",
+                                reason="執行前證據已過期，下一輪重新取證。", skipReason="evidence_expired", provenance=provenance)
+                    return
                 applying = await event(
                     "applying",
                     **plan,
@@ -692,6 +701,10 @@ class DirectDecisionRunner:
                 # The round can stop while validation or the applying write is in flight.
                 if run in direct.stopping or (applying is not None and applying.get("stage") != "running"):
                     await event("cancelled", outcome="cancelled", applied=False, errorCode="scenario.ai_stopped")
+                    return
+                if expires is not None and time.time() >= expires:
+                    await event("completed", candidateId=HOLD_ID, choice=dict(kind="hold"), action="hold", outcome="hold",
+                                applied=False, reason="執行前證據已過期，下一輪重新取證。", skipReason="evidence_expired")
                     return
                 phase = "execution"
                 with timed(phase):

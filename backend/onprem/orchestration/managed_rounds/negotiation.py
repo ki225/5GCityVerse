@@ -127,7 +127,28 @@ def new_record(view):
     own = {agent: [c["id"] for c in domain_candidates(view.candidates, agent)] for agent in PROPOSERS}
     return dict(protocol=PROTOCOL, startedAt=time.time(), candidatesByAgent=own, messages=[], proposals={a: [] for a in PROPOSERS},
                 roleCapabilities={k: role.capabilities(view.captured_at) for k, role in ROLES.items()},
-                reviews={}, revisions={}, abstained={}, evidence={}, arbitration=None, totals=None)
+                reviews={}, revisions={}, abstained={}, abstentions={}, evidence={}, arbitration=None, totals=None)
+
+
+def abstain(record, agent, phase, code, detail=None):
+    record["abstained"][agent] = detail or code
+    record["abstentions"][agent] = dict(phase=phase, code=code, snapshotVersion=record["snapshot"]["snapshotVersion"])
+
+
+def abstention_reason(answer, message, candidate_ids, facts):
+    error = message.get("error")
+    if error in ("token_budget", "tool_budget", "TimeoutError") or any(
+            row.get("error") == "call_limit" for row in message.get("toolCalls", ())):
+        return "budget_exhausted"
+    if error in ("not_authorized", "forbidden", "PermissionError"):
+        return "no_authority"
+    if error or not answer:
+        return "agent_failure"
+    if not any(facts.get(cid) for cid in candidate_ids):
+        return "insufficient_evidence"
+    if answer.get("proposals"):
+        return "invalid_proposal"
+    return "no_improvement" if answer.get("abstainReason") == "no_improvement" else "insufficient_evidence"
 
 
 def finalize(record):
@@ -170,12 +191,15 @@ async def negotiate(view, ask, record):
     by_id = {c["id"]: c for c in view.candidates}
     ue_ids = view.ue_ids()
     own = {agent: domain_candidates(view.candidates, agent) for agent in PROPOSERS}
+    snapshot = record["snapshot"] = dict(snapshotVersion=view.version, capturedAt=view.captured_at)
+    for agent, candidates in own.items():
+        if not candidates:
+            abstain(record, agent, "propose", "no_authority", "no candidates")
     if not any(own.values()):
         plan = dict(candidateId=HOLD_ID, reason="沒有符合本輪限制的調整選項，維持現狀。")
         record["arbitration"] = dict(plan, ranking=[])
         finalize(record)
         return plan
-    snapshot = record["snapshot"] = dict(snapshotVersion=view.version, capturedAt=view.captured_at)
     header = dict(roundId=view.round_id, **snapshot)
     with agent_gateway.span("round_overview", roundId=view.round_id):
         overview = round_tools.get_round_overview(view, {}, {})
@@ -273,6 +297,7 @@ async def negotiate(view, ask, record):
                                                          gaps=round_tools.bounded_result(gaps)),
                                  ROLES["service"].output_schema("brief", ue_ids=ue_ids))
     if answer is None:
+        abstain(record, "service", "brief", abstention_reason(answer, message, (), {}), message["error"])
         raise NegotiationFailed("brief", message["error"] or "no_answer")
     brief = record["brief"] = evidence.service_brief(view, gaps, answer)
     checks = {}
@@ -299,7 +324,6 @@ async def negotiate(view, ask, record):
     async def propose(agent, phase, extra=None):
         ids = [c["id"] for c in own[agent]]
         if not ids:
-            record["abstained"][agent] = "no candidates"
             return None
         shortlist = [dict(id=c["id"], kind=c["kind"], ueId=c.get("ueId"), evidence=facts.get(c["id"])) for c in own[agent][:24]]
         recent = [{k: d.get(k) for k in ("choice", "outcome", "improved")}
@@ -308,8 +332,6 @@ async def negotiate(view, ask, record):
         if extra:
             body.update(extra, objections=_only(extra["objections"], OBJECTION_FIELDS))
         answer, message = await call(agent, phase, body, ROLES[agent].output_schema(phase, ids=ids), ctx=dict(facts=facts))
-        if answer is None:
-            record["abstained"][agent] = message["error"] or "no_answer"
         tried = {p["candidateId"] for p in (extra or {}).get("previousProposals", ())}
         proposals = []
         for item in clean_proposals(answer, set(ids), exclude=tried):
@@ -317,6 +339,9 @@ async def negotiate(view, ask, record):
             if facts.get(cid) and facts[cid].keys() <= set(ROLES[agent].evidence_kinds):
                 proposals.append(dict(evidence.proposal(view, by_id[cid], facts[cid]),
                                       **{k: item[k] for k in ("rationale", "expectedEffect") if k in item}))
+        if not proposals:
+            code = abstention_reason(answer, message, ids, facts)
+            abstain(record, agent, phase, code, message["error"])
         if phase == "propose":
             sealed[agent] = message, answer, proposals
         else:
@@ -388,13 +413,24 @@ async def negotiate(view, ask, record):
             record["reviews"] = dict(reviews)
     with agent_gateway.span("arbitrate", roundId=view.round_id):
         now = time.time()
+        expired = []
+        deadlines = {}
         for agent in PROPOSERS:
             for proposal in effective[agent]:
+                deadlines[proposal["candidateId"]] = proposal["expiresAt"]
                 if now >= proposal["expiresAt"]:
+                    expired.append(proposal["candidateId"])
                     reviews[proposal["candidateId"]] = dict(verdict="object", reviewed=False, reason="evidence_expired")
         record["reviews"] = dict(reviews)
         cid, reason, ranking = arbitrate(brief, effective, reviews, by_id, priorities)
     record["arbitration"] = dict(candidateId=cid, reason=reason, ranking=ranking)
+    if cid in deadlines:
+        record["arbitration"]["expiresAt"] = deadlines[cid]
+    if expired:
+        record["arbitration"]["expiredCandidateIds"] = expired
+        if cid == HOLD_ID:
+            reason = record["arbitration"]["reason"] = "提案證據已過期，維持現狀並於下一輪重新取證。"
+            record["arbitration"]["holdReason"] = "evidence_expired"
     finalize(record)
     accepted = sum(1 for r in reviews.values() if r["verdict"] == "accept")
     LOG.info("scenario_negotiation_arbitration round=%s chosen=%s accepted=%s objected=%s", view.round_id, cid, accepted,

@@ -179,6 +179,8 @@ def proposal(view, candidate, facts):
     if params.get("restrict") or kind == "deploy_upf":
         rows = expected.get("protects" if params.get("restrict") else "beneficiaries") or ()
         beneficiaries = {row["ueId"] for row in rows if row.get("ueId")}
+        if params.get("restrict"):
+            beneficiaries = {view.demands[k]["ueId"] for k in params.get("protects", ()) if k in view.demands}
     elif kind == "deploy_gnb":
         cells = {row["gnbId"] for row in facts["radio"]}
         beneficiaries = {d["ueId"] for d in view.demands.values()
