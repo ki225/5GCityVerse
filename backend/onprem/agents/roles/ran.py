@@ -1,4 +1,4 @@
-from backend.onprem.agents.roles.base import MAX_PROPOSALS, Role, proposal_schema
+from backend.onprem.agents.roles.base import CROSS_REVIEW, MAX_PROPOSALS, Role, proposal_schema, review_schema
 
 _PROPOSE = (f"Read the service agent's brief. Propose at most {MAX_PROPOSALS} of your own candidates (by id, best first) "
             "that address its issues, or none when none helps.")
@@ -16,6 +16,6 @@ RAN = Role(
            "get_recent_decisions", "list_my_candidates", "explain_candidate", "get_notes"),
     proposal_kinds=("reattach_ue", "deploy_gnb"),
     evidence_kinds=("radio", "access", "interruption"),
-    phases=dict(propose=_PROPOSE, revise=_REVISE),
-    schemas=dict(propose=proposal_schema, revise=proposal_schema),
+    phases=dict(propose=_PROPOSE, revise=_REVISE, cross_review=CROSS_REVIEW),
+    schemas=dict(propose=proposal_schema, revise=proposal_schema, cross_review=review_schema),
 )

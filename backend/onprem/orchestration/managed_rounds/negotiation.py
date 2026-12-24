@@ -2,7 +2,7 @@
 
 Three model agents with different goals, tools and levers read the same RoundView through read tools (agents/tools/round_tools.py):
 - service: owns the UEs' requirements. It writes the round's brief (which UEs miss which targets, how badly) and reviews
-  every proposal; it cannot propose a change itself.
+  material risks and disputes; it cannot propose a change itself.
 - ran: proposes from the radio candidates (reattach_ue, deploy_gnb).
 - core: proposes QoS, placement, session, UPF and stateless NF changes.
 
@@ -26,6 +26,7 @@ from backend.onprem.agents.roles import DOMAIN_OF, PROPOSERS, ROLES
 from backend.onprem.agents.roles.base import MAX_PROPOSALS, valid_decision
 from backend.onprem.agents.tools import evidence, round_tools
 from backend.onprem.core import agent_gateway
+from backend.onprem.orchestration.managed_rounds import negotiation_review
 from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_ID, MIN_RTT_GAIN, OVERLOAD
 from backend.onprem.orchestration.managed_rounds.negotiation_conflicts import conflicts, low_risk
 
@@ -232,11 +233,12 @@ def _settle(message, attempts):
                             output_tokens=sum((a.get("usage") or {}).get("output_tokens", 0) for a in attempts))
 
 
-async def negotiate(view, ask, record):
+async def negotiate(view, ask, record, *, review_all=False):
     """The chosen plan dict(reason, candidateId); `record` (new_record) is filled with the transcript as it happens.
 
     ask(agent, phase, prompt, instructions, name, schema, tools, call_tool) -> (answer, meta) is one model call with tool use
-    (OpenAIClient.structured_with_tools); meta carries model / response_id / reported_model, toolCalls, usage, requests."""
+    (OpenAIClient.structured_with_tools); meta carries model / response_id / reported_model, toolCalls, usage, requests.
+    review_all is for paired offline evaluation only. It is not exposed as a decision policy."""
     by_id = {c["id"]: c for c in view.candidates}
     ue_ids = view.ue_ids()
     own = {agent: domain_candidates(view.candidates, agent) for agent in PROPOSERS}
@@ -283,7 +285,8 @@ async def negotiate(view, ask, record):
                 if name not in names:  # authorized for this role and phase before the shared cache is looked at
                     result = dict(error="tool unavailable in this phase")
                     gate.settle("denied", "not_authorized")
-                elif name == "list_proposed":  # changes during review: always read live, never the snapshot's
+                elif name == "list_proposed" or (name == "explain_candidate" and "proposals" in (ctx or {})):
+                    # Review assignments change after each revision. Never use another phase's scope.
                     result = round_tools.call_tool(view, role, name, args, ctx)
                 else:
                     gate.note(snapshotVersion=view.version, capturedAt=view.captured_at)
@@ -353,7 +356,7 @@ async def negotiate(view, ask, record):
 
     gaps = evidence.service_gaps(view)
     fast = None
-    if len(facts) == 1 and own["core"]:
+    if not review_all and len(facts) == 1 and own["core"]:
         candidate = own["core"][0]
         cid = candidate["id"]
         item = evidence.proposal(view, candidate, facts[cid])
@@ -432,11 +435,6 @@ async def negotiate(view, ask, record):
         record["decisionPath"] = "single_low_risk"
         record["proposals"]["core"] = [fast]
         publish([fast])
-        cell = view.demands[by_id[fast["candidateId"]]["params"]["demandId"]]["actualGnbId"]
-        eid = f"{view.version}:ran:headroom"
-        row = record["evidence"][eid] = evidence.reading(view, "ran", "radio", evidence.radio_reading(view, cell))
-        fast["evidenceIds"].append(eid)
-        fast["expiresAt"] = min(fast["expiresAt"], row["expiresAt"])
     else:
         try:
             await together(*(propose(agent, "propose") for agent in PROPOSERS))
@@ -449,34 +447,9 @@ async def negotiate(view, ask, record):
     record["conflicts"] = conflicts(view, proposals, by_id, brief["protectedUeIds"])
 
     async def review(current, phase):
-        """({candidateId: review}, ok). A proposal the reviewer left out is objected to; a failed review accepts nothing."""
-        proposed = [p["candidateId"] for agent in PROPOSERS for p in current.get(agent, [])]
-        if not proposed:
-            return {}, True
-        listing = [dict(agent=a, **p, kind=by_id[p["candidateId"]]["kind"], evidence=facts[p["candidateId"]],
-                        params=by_id[p["candidateId"]]["params"])
-                   for a in PROPOSERS for p in current.get(a, [])]
-        answer, message = await call("service", phase, dict(brief=brief, proposals=listing),
-                                     ROLES["service"].output_schema(phase, ids=proposed, ue_ids=ue_ids,
-                                                                    proposers=len(PROPOSERS)),
-                                     ctx=dict(proposals=current, facts=facts))
-        verdicts = {}
-        for r in (answer or {}).get("reviews") or []:
-            cid = r.get("candidateId")
-            if cid in verdicts:
-                verdicts[cid] = dict(verdict="object", reason="重複審查，無法確認同意。", reviewed=False)
-            elif cid in proposed:
-                verdicts[cid] = {k: v for k, v in r.items() if k != "candidateId"}
-        for cid in proposed:
-            verdicts.setdefault(cid, dict(verdict="object", affectedUe="none", metric="none", reviewed=False,
-                                          reason="審查沒有涵蓋此提案,視為反對。" if answer is not None
-                                          else f"審查失敗({message['error']}),不接受任何提案。"))
-        return verdicts, answer is not None
+        return await negotiation_review.review(view, current, phase, record, by_id, facts, call, together, review_all)
 
-    if fast:
-        reviews, ok = {fast["candidateId"]: dict(verdict="accept", reasonCode="single_low_risk", reviewed=False)}, True
-    else:
-        reviews, ok = await review(proposals, "review")
+    reviews, ok = await review(proposals, "review")
     record["reviews"] = dict(reviews)
     rejected = [a for a in PROPOSERS if ok and 0 < len(proposals[a]) < len(own[a]) and all(reviews[p["candidateId"]]["verdict"] == "object"
                                                                     for p in proposals[a])]

@@ -1,4 +1,4 @@
-from backend.onprem.agents.roles.base import MAX_PROPOSALS, Role, proposal_schema
+from backend.onprem.agents.roles.base import CROSS_REVIEW, MAX_PROPOSALS, Role, proposal_schema, review_schema
 
 _PROPOSE = (f"Read the service agent's brief. Propose at most {MAX_PROPOSALS} of your own candidates (by id, best first) "
             "that address its issues, or none when none helps.")
@@ -30,7 +30,7 @@ CORE = Role(
     # UPF actions: deploy_upf starts a declared slot, steer_session moves one UE's PDU session, drain_upf takes a slot back.
     proposal_kinds=("scale_nf", "update_qos", "place_application", "reestablish_sessions", "start_service_flows", "deploy_upf",
                     "drain_upf", "steer_session"),
-    phases=dict(propose=_PROPOSE, revise=_REVISE),
+    phases=dict(propose=_PROPOSE, revise=_REVISE, cross_review=CROSS_REVIEW),
     evidence_kinds=("sessionPath", "upf", "quota", "controlPlane"),
-    schemas=dict(propose=proposal_schema, revise=proposal_schema),
+    schemas=dict(propose=proposal_schema, revise=proposal_schema, cross_review=review_schema),
 )
