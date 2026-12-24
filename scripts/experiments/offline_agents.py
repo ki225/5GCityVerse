@@ -14,6 +14,7 @@ from backend.onprem.orchestration.managed_rounds import negotiation_audit, negot
 from backend.onprem.orchestration.managed_rounds.direct_decision import request_with_retry
 from backend.onprem.orchestration.managed_rounds.negotiation_budget import RoundBudget
 from backend.onprem.orchestration.managed_rounds.negotiation_conflicts import conflicts
+from backend.onprem.orchestration.managed_rounds.selection import assess
 
 # Local to the replay process. Proposer views still suppress positions and subscriber identifiers.
 SINGLE = Role(name="single", goal="Resolve sustained target misses across both radio and core while preserving met targets.",
@@ -169,3 +170,57 @@ class Session:
                 body.update(previousProposals=proposed, brief=brief,
                             conflicts=conflicts(view, proposed, self.by_id, brief["protectedUeIds"]))
         return self.choose(brief, proposed)
+
+    async def rules(self):
+        await self.prepare()
+        pool = [c for c in self.view.candidates if c["id"] in self.facts or c["id"] == protocol.HOLD_ID]
+        scores = assess(self.view.demands, pool, self.view.history, self.view.notes.get("rateBounds", {}))
+        self.record["ruleRanking"] = scores["ranking"]
+        draft = self.proposals(cid for cid in scores["domainOnly"].values() if cid != protocol.HOLD_ID)
+        return self.choose(evidence.service_brief(self.view, self.gaps, {}), draft)
+
+    async def domains(self):
+        await self.prepare()
+        if not self.facts:
+            return self.choose(self.gaps, self.proposals([]))
+        view = self.view
+        body = dict(overview=round_tools.bounded_result(self.overview), gaps=round_tools.bounded_result(self.gaps),
+                    capabilities=self.record["roleCapabilities"]["service"])
+        summary = await self.consult(ROLES["service"], "brief", body, brief_schema(ue_ids=view.ue_ids()), self.facts)
+        brief = evidence.service_brief(view, self.gaps, summary)
+        for index, issue in enumerate(brief["issues"]):
+            issue["evidenceId"] = f"{view.version}:service:gap:{index}"
+
+        async def propose(agent):
+            role = ROLES[agent]
+            ids = [cid for cid in self.facts if self.by_id[cid]["kind"] in role.proposal_kinds]
+            if not ids:
+                return []
+            choices = [dict(id=cid, kind=self.by_id[cid]["kind"], ueId=self.by_id[cid].get("ueId"), evidence=self.facts[cid])
+                       for cid in ids[:24]]
+            recent = [{k: row.get(k) for k in ("choice", "outcome", "improved")}
+                      for row in round_tools.recent_decisions(view, role, 3)]
+            prompt = dict(brief=round_tools.bounded_result(brief), candidates=choices, total=len(ids), recent=recent,
+                          capabilities=self.record["roleCapabilities"][agent])
+            try:
+                answer = await self.consult(role, "propose", prompt, proposal_schema(ids=ids), self.facts)
+            except agent_gateway.GatewayUnavailable:
+                raise
+            except Exception as error:
+                self.record["abstained"][agent] = type(error).__name__
+                return []
+            return [p["candidateId"] for p in answer["proposals"]]
+
+        batches = await protocol.together(*(propose(agent) for agent in PROPOSERS))
+        return self.choose(brief, self.proposals(cid for batch in batches for cid in batch))
+
+    async def decide(self, group):
+        if group in ("D", "E"):
+            plan = await protocol.negotiate(self.view, self.ask, self.record, review_all=group == "D")
+            cid = plan["candidateId"]
+        else:
+            cid = await {"A": self.rules, "B": self.single, "C": self.domains}[group]()
+        if self.budget.ledger["spentTokens"] > self.budget.tokens or any(
+                m.get("error") == "token_budget" for m in self.record["messages"]):
+            raise protocol.NegotiationFailed("negotiation", "token_budget")
+        return cid
