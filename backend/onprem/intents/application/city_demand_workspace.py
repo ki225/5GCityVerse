@@ -9,7 +9,8 @@ import re
 from backend.onprem.domain.intents.contracts import CITY_START_REQUEST_PREFIX
 from backend.onprem.domain.intents import intent_draft
 from backend.onprem.core.errors import ApplicationError, ContractError
-from backend.onprem.domain.intents.city_resolution import parse_city_demand_request, parse_service_demands
+from backend.onprem.domain.intents.city_resolution import CityDemandValidationError, parse_city_demand_request, parse_service_demands
+from backend.onprem.domain.intents.quality_targets import is_rate_target
 from backend.onprem.domain.city.startup import deployed_gnb_cells, selected_gnb
 from backend.onprem.domain.intents.city_resolution import resolve_city_intent, supported_continuity_requirements
 from backend.onprem.domain.scenarios.decision_policy import DEFAULT_DECISION_POLICY, executable_policy
@@ -199,14 +200,20 @@ class CityDemandWorkspace:
         """Preview only. Creating the draft rechecks the same request against the current authority."""
         try:
             source, resolved, origin = self._draft_inputs(city_id, payload)
-        except ApplicationError as error:
-            if error.code != "intent.incomplete":
+        except (ApplicationError, CityDemandValidationError) as error:
+            if isinstance(error, ApplicationError) and error.status != 422:
                 raise
-            return dict(schemaVersion="cityverse.intent-draft/v1", cityDefinitionRef=payload["cityDefinitionRef"],
-                        resolutionStatus="needs_clarification", executable=False, serviceDemands=[],
-                        intentExpectations=[], **error.body)
+            incomplete = error.code == "intent.incomplete"
+            return dict(schemaVersion="cityverse.intent-draft/v1", cityDefinitionRef=payload.get("cityDefinitionRef"),
+                        resolutionStatus="needs_clarification" if incomplete else "rejected",
+                        executable=False, serviceDemands=[], intentExpectations=[],
+                        feasibility=dict(status="unknown" if incomplete else "infeasible", checkedAt=self._now(),
+                                         reasons=[error.code]),
+                        **(error.body if incomplete else {"clarifications": []}))
+        feasibility, _ = self._assess(source, resolved, origin)
         return dict(schemaVersion="cityverse.intent-draft/v1", cityDefinitionRef=source["cityDefinitionRef"],
                     serviceDemands=source["serviceDemands"], intentOrigin=origin, clarifications=[],
+                    feasibility=feasibility,
                     context=(origin or {}).get("context") or intent_draft.context({}, source),
                     intentPolicy=(origin or {}).get("policy") or intent_draft.policy([]),
                     intentExpectations=resolved["intentExpectations"],
@@ -252,24 +259,48 @@ class CityDemandWorkspace:
             return current
         # Resolve all static inputs before the single CAS transaction freezes
         # both demand revision and exact startup inputs. No I/O occurs.
-        bundle = self._startup_inputs(source)
+        resolved = resolve_city_intent(_request(source), source=source)
+        feasibility, bundle = self._assess(source, resolved, current.get("intentOrigin"), required=True)
+        bundle["payload"]["intentFeasibility"] = feasibility
         if scope:
             bundle["payload"]["intentContext"] = scope
         return self.repository.freeze(city_id, run_id, revision, self._now(), bundle)
 
-    def _startup_inputs(self, source):
-        resolved = resolve_city_intent(_request(source), source=source)
-        self._check_serving_gnbs(resolved["serviceDemands"])
-        if resolved["resolutionStatus"] != "ready":
-            raise ApplicationError(422, "draft.definition_incomplete", "Required system quality, continuity or operation definitions are incomplete")
-        if self.ai_managed_enabled():
-            from backend.onprem.domain.scenarios.spatial import check_ai_demand_count
-            check_ai_demand_count(len(resolved["serviceDemands"]))
-        bundle = self.authority.prepare_startup(deepcopy(source))
+    def _assess(self, source, resolved, origin, *, required=False):
+        """Check pinned definitions, sender bounds and actual placement inputs, without applying them."""
+        demands = resolved["serviceDemands"]
+        evidence = dict(scope="startup", checkedAt=self._now(), reasons=[], demandCount=len(demands),
+                        catalogDigest=source["catalog"]["digest"], cityRevision=source["cityDefinitionRef"]["revision"])
+        try:
+            intent_draft.check_admission((origin or {}).get("context", {}), self.clock())
+            self._check_serving_gnbs(demands)
+            if resolved["resolutionStatus"] != "ready":
+                evidence["reasons"] = [r for r in resolved["reasonCodes"] if r != "execution_pipeline_not_commissioned"]
+                raise ApplicationError(422, "draft.definition_incomplete", "Missing quality, continuity or operation definitions")
+            if self.ai_managed_enabled():
+                from backend.onprem.domain.scenarios.spatial import check_ai_demand_count
+                check_ai_demand_count(len(demands))
+            for demand in demands:
+                offered = demand["resolvedTraffic"]["targetSendRateBps"]
+                if any(is_rate_target(t) and t["threshold"] > offered for t in demand["resolvedQualityProfile"]["targets"]):
+                    evidence["demandId"] = demand["demandId"]
+                    raise ApplicationError(422, "intent.receiver_exceeds_sender", "Receiver target exceeds the offered rate")
+            if self.authority.commission is None or not self.authority.resources:
+                raise ApplicationError(422, "execution_pipeline_not_commissioned", "Startup is not commissioned")
+            bundle = self.authority.prepare_startup(deepcopy(source))
+        except ApplicationError as error:
+            unknown = error.code in {"draft.definition_incomplete", "execution_pipeline_not_commissioned"} or error.status >= 500
+            evidence["status"] = "unknown" if unknown else "infeasible"
+            evidence["reasons"].append(error.code)
+            if required:
+                error.body = dict(error.body or {}, feasibility=evidence)
+                raise
+            return evidence, None
+        evidence["status"] = "feasible"
         identity = [source["cityDefinitionRef"], source["scenarioDemandRef"]]
         key = json.dumps(identity, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         bundle["payload"]["requestId"] = CITY_START_REQUEST_PREFIX + hashlib.sha256(key.encode("utf-8")).hexdigest()
-        return bundle
+        return evidence, bundle
 
     def read_source(self, payload):
         request = parse_city_demand_request(payload)

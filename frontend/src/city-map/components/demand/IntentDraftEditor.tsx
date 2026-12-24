@@ -25,6 +25,15 @@ function intentOptions(form:FormData):IntentOptions {
   return {context:Object.keys(context).length?context:undefined,preferences:form.has('suggestRate')?['targetSendRateBps']:undefined}
 }
 
+function FeasibilityResult({result}:{result:IntentPreview['feasibility']}){
+  const label={feasible:'可行',infeasible:'不可行',unknown:'尚無法確認'}
+  return <div className={result.status==='feasible'?'text-emerald-800':'text-amber-900'}>
+    <p>啟動可行性 · {label[result.status]} · <time dateTime={result.checkedAt}>{new Date(result.checkedAt).toLocaleString('zh-TW')}</time></p>
+    {result.reasons.map(reason=><p key={reason}>{workspaceMessage(reason)}</p>)}
+    <p>僅供預覽，啟動前會再次檢查。</p>
+  </div>
+}
+
 function IntentTargets({expectations}:{expectations:IntentPreview['expectations']}){
   return <>{expectations.map(({expectationObject:scope,expectationTargets})=>
     <div key={scope.demandId} className="space-y-1 rounded bg-emerald-50 p-2">
@@ -108,6 +117,7 @@ export function IntentDraftEditor({catalog,model}:{catalog:DemandCatalog;model:C
     </form>
     {error&&<p role="alert" className="text-red-700">{error}</p>}
     {preview&&<div role="status" className="space-y-2 break-words">
+      <FeasibilityResult result={preview.feasibility}/>
       {preview.demands.map(d=><div key={d.demandId} className="font-semibold">{d.ueId} · {d.serviceId} · {d.traffic.profileId} · 傳送 {formatRate(d.traffic.loadParameters.targetSendRateBps)} · {d.qualityLevel} · {d.continuityRequirement}</div>)}
       <IntentTargets expectations={preview.expectations}/>
       {preview.ready&&<p>UE、服務、流量設定、品質、連線與確認後的傳送速率會鎖定，修改須另建草稿。</p>}

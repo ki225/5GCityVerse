@@ -4,7 +4,7 @@ import {pointWithinBounds, type MetreBounds} from '../../onprem/services/city/ci
 import { apiBaseUrl } from '../runtimeConfig'
 import { validateCityDemandRequest, type CityDemandRequest } from './cityDemand'
 import {parseScenarioSubmission,parseScenarioReadiness,type ScenarioSubmission} from '../../onprem/services/scenarioFlow'
-import {parseDiscussion,type DiscussionView} from './discussion'
+import {parseDiscussion,type DiscussionView,type Feasibility} from './discussion'
 import {latestStateRevision} from '../systemState'
 import type {DemandLimits} from '../../domain/scenarioLimits'
 
@@ -47,6 +47,7 @@ interface IntentExpectation {
   expectationTargets:ExpectationTarget[]
 }
 export interface IntentPreview {
+  feasibility:{status:Feasibility;checkedAt:string;reasons:string[]}
   requestId:string; origin:IntentOrigin; demands:ServiceDemand[]; ready:boolean
   expectations:IntentExpectation[]
   clarifications:Array<{field:string;question:string}>
@@ -259,6 +260,14 @@ function intentOrigin(value:unknown):IntentOrigin {
     ||!Object.entries(value.fieldSources).every(([field,source])=>string(field)&&string(source)))invalid()
   return {text:value.text,fieldSources:{...value.fieldSources}}
 }
+function readFeasibility(value:unknown,catalog:DemandCatalog):IntentPreview['feasibility'] {
+  if(!object(value)||!['unknown','feasible','infeasible'].includes(value.status)||!strings(value.reasons)
+    ||!string(value.checkedAt)||!Number.isFinite(Date.parse(value.checkedAt))
+    ||(value.cityId!==undefined&&value.cityId!==catalog.cityDefinitionRef.cityId)
+    ||(value.cityRevision!==undefined&&value.cityRevision!==catalog.cityDefinitionRef.revision)
+    ||(value.catalogDigest!==undefined&&value.catalogDigest!==catalog.catalogRef.digest))invalid()
+  return {status:value.status,checkedAt:value.checkedAt,reasons:value.reasons}
+}
 function readExpectations(value:unknown,demands:ServiceDemand[]):IntentExpectation[] {
   if(!Array.isArray(value)||value.length!==demands.length)invalid()
   const pending=new Map(demands.map(d=>[d.demandId,d]))
@@ -402,6 +411,7 @@ const publicErrorCodes=new Set([
   'intent.incomplete','intent.invalid_rate','intent.unsupported_clause','intent.duplicate_field',
   'intent.group_mismatch','intent.outside_area','intent.outside_admission_window',
   'intent.contract_changed',
+  'intent.receiver_exceeds_sender','execution_pipeline_not_commissioned',
 ])
 export async function workspaceRequest(path:string, options:RequestInit={}, timeoutMs:number|null=15000):Promise<unknown> {
   const base=apiBaseUrl(), endpoint=base+path
@@ -449,7 +459,8 @@ export async function previewIntentDraft(catalog:DemandCatalog,text:string,signa
   const expectations=readExpectations(value.intentExpectations,value.serviceDemands)
   const clarifications=value.clarifications
   if(!Array.isArray(clarifications)||!clarifications.every(q=>object(q)&&string(q.field)&&string(q.question)))invalid()
-  return {origin,requestId,options,demands:value.serviceDemands,expectations,clarifications,
+  const feasibility=readFeasibility(value.feasibility,catalog)
+  return {origin,requestId,options,demands:value.serviceDemands,expectations,clarifications,feasibility,
     ready:value.resolutionStatus==='ready'&&value.serviceDemands.length>0&&!clarifications.length}
 }
 export async function createIntentDraft(catalog:DemandCatalog,preview:IntentPreview,signal?:AbortSignal) {
