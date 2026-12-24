@@ -5,6 +5,8 @@ import logging
 from contextlib import aclosing, asynccontextmanager
 from urllib.parse import quote, urlencode
 
+from backend.onprem.core import agent_gateway
+
 LOG = logging.getLogger(__name__)
 RESOURCES = {
     'Pod': ('api/v1', 'pods'), 'Service': ('api/v1', 'services'),
@@ -40,18 +42,20 @@ class Kubectl:
 
     @asynccontextmanager
     async def process(self, *args, stdin=None):
-        proc = await asyncio.create_subprocess_exec(
-            *self.argv, *args, stdin=stdin, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE, limit=8 * 1024 * 1024)
-        try:
-            yield proc
-        finally:
-            if proc.returncode is None:
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
-                await proc.communicate()
+        # One attempt is one kubectl process; the requests kubectl itself makes (discovery, 429 backoff) are not visible here.
+        with agent_gateway.attempt('kubectl', args[0]):
+            proc = await asyncio.create_subprocess_exec(
+                *self.argv, *args, stdin=stdin, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE, limit=8 * 1024 * 1024)
+            try:
+                yield proc
+            finally:
+                if proc.returncode is None:
+                    try:
+                        proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    await proc.communicate()
 
     @staticmethod
     def check(proc, stderr):

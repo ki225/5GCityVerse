@@ -114,11 +114,12 @@ class PrometheusReads:
 
     async def query(self, client, expr):
         """[(labels, value)] of one instant query. Raises on transport or Prometheus errors."""
-        response = await client.get(self.base_url + "/api/v1/query", params=dict(query=expr))
-        response.raise_for_status()
-        body = response.json()
-        if body.get("status") != "success":
-            raise RuntimeError(body.get("error") or "Prometheus query failed")
+        with agent_gateway.attempt("http", "prometheus.query") as attempt:
+            response = await client.get(self.base_url + "/api/v1/query", params=dict(query=expr), headers=attempt.headers)
+            response.raise_for_status()
+            body = response.json()
+            if body.get("status") != "success":
+                raise RuntimeError(body.get("error") or "Prometheus query failed")
         return [(row["metric"], value) for row in body["data"]["result"]
                 if isfinite(value := float(row["value"][1]))]
 

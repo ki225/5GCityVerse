@@ -111,7 +111,8 @@ async def session_rates(row, supi, action):
     )
 
     def write():
-        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
+        with (agent_gateway.attempt("unix", "smf.session_rates"),
+              socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer):
             peer.settimeout(30)
             peer.connect(os.environ["CITYVERSE_MANAGED_QOS_SOCKET"])
             peer.sendall(json.dumps(payload).encode())

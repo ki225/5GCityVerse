@@ -2,6 +2,7 @@
 import json
 from urllib.error import HTTPError
 from urllib.request import Request, build_opener, ProxyHandler
+from backend.onprem.core import agent_gateway
 from backend.onprem.runtime.clients.http_transport import NoRedirect as _NoRedirect
 
 class SmfConflict(RuntimeError):
@@ -25,18 +26,20 @@ class SmfUpfClient:
         self.opener = opener or build_opener(ProxyHandler({}), _NoRedirect())
 
     def select_session(self, payload):
-        request = Request(self.origin + '/nsmf-oam/v1/session-selection', method='POST',
-                          headers={'Content-Type': 'application/json'}, data=json.dumps(payload).encode())
-        with self.opener.open(request, timeout=self.timeout) as response:
-            return json.loads(response.read(1_048_577))
+        with agent_gateway.attempt('http', 'smf.session-selection') as attempt:
+            request = Request(self.origin + '/nsmf-oam/v1/session-selection', method='POST',
+                              headers={'Content-Type': 'application/json', **attempt.headers}, data=json.dumps(payload).encode())
+            with self.opener.open(request, timeout=self.timeout) as response:
+                return json.loads(response.read(1_048_577))
 
     def _call(self, route, value=None):
-        request = Request(self.origin + '/nsmf-oam/v1/' + route, method='GET' if value is None else 'POST',
-                          headers={'Content-Type': 'application/json'},
-                          data=None if value is None else json.dumps(value, allow_nan=False).encode())
+        data = None if value is None else json.dumps(value, allow_nan=False).encode()
         try:
-            with self.opener.open(request, timeout=self.timeout) as response:
-                result = json.loads(response.read(1_048_577))
+            with agent_gateway.attempt('http', 'smf.' + route) as attempt:
+                request = Request(self.origin + '/nsmf-oam/v1/' + route, method='GET' if value is None else 'POST',
+                                  headers={'Content-Type': 'application/json', **attempt.headers}, data=data)
+                with self.opener.open(request, timeout=self.timeout) as response:
+                    result = json.loads(response.read(1_048_577))
         except HTTPError as error:
             if error.code == 409:
                 raise SmfConflict(route) from None
