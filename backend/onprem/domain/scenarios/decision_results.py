@@ -169,6 +169,9 @@ def record_event(snapshot, item, stamp):
             impact = d["impact"] = decision_impact(d)
             fields["impact"] = {k: v for k, v in impact.items() if k != "perUe"}
         d["endedAt"] = stamp
+        if measurement in ("measured", "round_ended", "receiver_stopped", "no_active_demand") and d.get("traceparent"):
+            from backend.onprem.core.agent_telemetry import verification
+            verification(d)
         logging.getLogger("uvicorn.error.scenario_ai").info(
             "scenario_decision_timing round=%s cycle=%s id=%s startedAt=%s endedAt=%s outcome=%s "
             "action=%s timeoutSource=%s operationStep=%s phases=%s settings=%s",

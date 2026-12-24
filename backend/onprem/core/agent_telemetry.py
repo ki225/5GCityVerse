@@ -1,0 +1,78 @@
+"""Process-local agent traces. Only an explicitly configured collector receives spans."""
+import asyncio
+import os
+from contextlib import asynccontextmanager, contextmanager
+from hashlib import sha256
+
+from opentelemetry import trace
+from opentelemetry.context import Context
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+
+_W3C = TraceContextTextMapPropagator()
+_tracer = trace.NoOpTracer()
+
+
+@asynccontextmanager
+async def running(exporter=None):
+    """Keep application ownership of the SDK; background export must not delay decisions."""
+    global _tracer
+    from opentelemetry.sdk.resources import Resource
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+    provider = TracerProvider(resource=Resource({"service.name": "cityverse.onprem"}), shutdown_on_exit=False)
+    if exporter is None and (os.getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") or os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")):
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+        exporter = OTLPSpanExporter()
+    if exporter is not None:
+        provider.add_span_processor(BatchSpanProcessor(exporter))
+    _tracer = provider.get_tracer("cityverse.agents")
+    try:
+        yield provider
+    finally:
+        _tracer = trace.NoOpTracer()
+        await asyncio.to_thread(provider.shutdown)
+
+
+@contextmanager
+def span(name, *, context=None, attributes=None, kind=trace.SpanKind.INTERNAL):
+    # Never attach exceptions: transport errors can contain model answers or request bodies.
+    with _tracer.start_as_current_span(name, context=context, attributes=attributes, kind=kind,
+                                       record_exception=False, set_status_on_exception=False) as current:
+        try:
+            yield current
+        except BaseException:
+            current.set_status(trace.StatusCode.ERROR)
+            raise
+
+
+def decision_round():
+    return span("cityverse.decision.round", context=Context())
+
+
+def decision_context(snapshot, decision_id):
+    """The submitted request is the intent identity for rounds predating explicit intent IDs."""
+    root = trace.get_current_span()
+    identity = snapshot.get("intentId") or snapshot.get("requestId") or snapshot["roundId"]
+    root.set_attributes({"cityverse.intent.id": sha256(str(identity).encode()).hexdigest()[:32],
+                         "cityverse.decision.id": decision_id, "cityverse.cycle": snapshot.get("decisionCount", 0)})
+    previous = snapshot.get("aiDecisions") or []
+    if previous and previous[-1].get("traceparent"):
+        parent = _W3C.extract({"traceparent": previous[-1]["traceparent"]}, context=Context())
+        link = trace.get_current_span(parent).get_span_context()
+        if link.is_valid:
+            root.add_link(link)
+    carrier = {}
+    _W3C.inject(carrier)
+    return carrier
+
+
+def verification(decision):
+    # Receiver windows close in a later worker, after the decision task has returned.
+    if decision.get("traceparent"):
+        context = _W3C.extract({"traceparent": decision["traceparent"]}, context=Context())
+        with span("cityverse.verify", context=context, attributes={
+            "cityverse.fulfilment": decision.get("fulfilment", "unknown"),
+            "cityverse.measurement": decision["measurementState"],
+        }):
+            pass

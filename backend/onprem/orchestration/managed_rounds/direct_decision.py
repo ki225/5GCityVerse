@@ -11,7 +11,7 @@ from uuid import uuid4
 import httpx
 
 from backend.onprem.agents.tools.round_tools import RoundView
-from backend.onprem.core import agent_gateway
+from backend.onprem.core import agent_gateway, agent_telemetry
 from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.domain.intents.proposal_schema import validate
 from backend.onprem.orchestration.managed_rounds.action_candidates import (build_candidates, candidate_view, cell_overloaded_for_restrict,
@@ -275,7 +275,10 @@ class DirectDecisionRunner:
         return self.policy.get("maxRounds", 5)
 
     async def run(self, *, scenario_run_id, trigger="manual"):
-        run = scenario_run_id
+        with agent_telemetry.decision_round() as root:
+            return await self._run(scenario_run_id, trigger, root)
+
+    async def _run(self, run, trigger, root):
         direct = self.context.round_coordinator.direct
         key = "dai-" + uuid4().hex
         provenance = []
@@ -298,6 +301,9 @@ class DirectDecisionRunner:
                 timings[name].update(endedAt=time.time(), seconds=round(time.monotonic() - opened, 3))
 
         async def event(phase, **fields):
+            root.set_attribute("cityverse.phase", phase)
+            if phase == "failed":
+                root.set_status(agent_telemetry.trace.StatusCode.ERROR)
             return await direct.save(run, decisionEvent=(key, phase, dict(fields, decisionPolicy=policy,
                                                                          phaseTimings=timings.copy(),
                                                                          timingSettings=settings.copy())))
@@ -314,7 +320,7 @@ class DirectDecisionRunner:
             policy = current.get("decisionPolicy", "ai")  # rounds stored before the field existed ran ai (as in direct_views)
             phase = "input"
             try:
-                await event("deciding", trigger=trigger)
+                await event("deciding", trigger=trigger, **agent_telemetry.decision_context(current, key))
                 agent_gateway.require_open()  # else the round records why it is blocked, without waiting for samples first
                 executable_policy(policy)  # a stored round with a removed or malformed policy fails here, no other policy decides for it
                 # No model call on a thin window: wait (within the model budget) for every running UE to have enough samples,

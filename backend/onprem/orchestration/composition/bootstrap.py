@@ -4,7 +4,7 @@ import logging
 import os
 from contextlib import asynccontextmanager
 
-from backend.onprem.core import agent_gateway
+from backend.onprem.core import agent_gateway, agent_telemetry
 from backend.onprem.core.resource_locks import ResourceLocks
 from backend.onprem.runtime.resources.kube_cache import KubeCache, Kubectl
 from backend.onprem.runtime.resources.upf_slots import recovery_incomplete, registry_for
@@ -110,6 +110,11 @@ class ApplicationContext:
 
     @asynccontextmanager
     async def application_lifespan(self, app):
+        async with agent_telemetry.running(), self._runtime():
+            yield
+
+    @asynccontextmanager
+    async def _runtime(self):
         self.settings.round_state_file.parent.mkdir(parents=True, exist_ok=True)
         self.settings.state_file.parent.mkdir(parents=True, exist_ok=True)
         roster = self.bootstrap_commission.bindings if self.bootstrap_commission else ()
