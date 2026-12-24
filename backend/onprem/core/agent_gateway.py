@@ -23,6 +23,7 @@ ATTEMPT_HEADER = "X-Client-Request-Id"  # an opaque random id
 
 _CURRENT = ContextVar("agent_gateway_call", default=None)
 _SINK = ContextVar("agent_gateway_sink", default=None)
+_KUBECTL_RETRY = ContextVar("kubectl_retry", default=0)
 
 
 class CallDenied(RuntimeError):
@@ -128,12 +129,22 @@ class Call(Entry):
         self.reruns = count(0)  # how often the model loop ran under this call: 0 is the first run, the rest are retries
 
 
+@contextmanager
+def kubectl_retry(number):
+    token = _KUBECTL_RETRY.set(number)
+    try:
+        yield
+    finally:
+        _KUBECTL_RETRY.reset(token)
+
+
 class Attempt(Entry):
-    def __init__(self, transport, target, parent):
+    def __init__(self, transport, target, parent, retry):
         super().__init__(transport=transport, target=_label(target))
         self.headers = {}
         if parent is not None:
-            self.note(attemptId=self.id, callId=parent.id, number=next(parent.attempts))
+            self.note(attemptId=self.id, callId=parent.id, number=next(parent.attempts),
+                      retry=_KUBECTL_RETRY.get() if transport == "kubectl" else retry)
             self.headers = {ATTEMPT_HEADER: self.id}  # lets the receiver's log be matched to the attempt
 
 
@@ -201,10 +212,10 @@ def managed(kind, name):
 
 
 @contextmanager
-def attempt(transport, target):
+def attempt(transport, target, *, retry=0):
     """One request leaving this process for the current call. Outside a call (monitors, teardown) nothing is reported."""
     parent = _CURRENT.get()
-    entry = Attempt(transport, target, parent)
+    entry = Attempt(transport, target, parent, retry)
     if parent is None:
         yield entry
     else:

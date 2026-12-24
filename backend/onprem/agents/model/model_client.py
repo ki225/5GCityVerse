@@ -254,7 +254,7 @@ class OpenAIClient:
                             raise
                     requests+=1
                     state['requests']=requests
-                    with agent_gateway.attempt('http','openai.responses') as attempt:
+                    with agent_gateway.attempt('http','openai.responses',retry=retry) as attempt:
                         response=await client.post(self.API_URL,headers={**headers,**attempt.headers},content=content)
                         if not response.is_success:attempt.settle('failed',f'http_{response.status_code}')
                     if not response.is_success:
@@ -439,7 +439,7 @@ class OpenAIClient:
                 raise TimeoutError('Model request deadline exceeded')
             stage='responses_open'
             try:
-                with agent_gateway.attempt('http', 'openai.responses') as gate:
+                with agent_gateway.attempt('http', 'openai.responses', retry=attempt) as gate:
                     for name, value in gate.headers.items():
                         request.add_header(name, value)
                     with opener.open(request, timeout=min(request_timeout, remaining)) as response:

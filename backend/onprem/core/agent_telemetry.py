@@ -53,22 +53,29 @@ def decision_round():
 @contextmanager
 def gateway_span(entry):
     fields = entry.fields
-    if fields.get("transport") == "http" and fields["target"].startswith(("prometheus.", "smf.")):
-        # Only trusted local services participate; never forward baggage or traces to the model provider.
-        _W3C.inject(entry.headers)
-    if "transport" in fields:
-        yield
-        return
     kind = fields.get("kind")
+    attempt = "attemptId" in fields
     name = {"agent": "invoke_agent", "model": "gateway.model", "read": "gateway.read",
             "tool": "gateway.tool", "action": "gateway.action"}.get(kind, "cityverse.internal")
-    attributes = {"cityverse.operation": fields["name"]}
-    if kind:
-        attributes["cityverse.call.id"] = entry.id
+    if attempt:
+        name = "gateway.attempt"
+        attributes = {"cityverse.operation": fields["target"], "cityverse.transport": fields["transport"],
+                      "cityverse.attempt.id": entry.id, "cityverse.attempt.number": fields["number"],
+                      "cityverse.retry": fields["retry"]}
+    else:
+        attributes = {"cityverse.operation": fields["name"]}
+    if "callId" in fields:
+        attributes["cityverse.call.id"] = fields["callId"]
     if kind == "agent":
         attributes.update({"gen_ai.operation.name": name, "gen_ai.agent.name": fields.get("agent", "unknown"),
                            "cityverse.agent.phase": fields.get("phase", "unknown")})
-    with span(name, attributes=attributes) as current:
+    with span(name, attributes=attributes, kind=trace.SpanKind.CLIENT if attempt else trace.SpanKind.INTERNAL) as current:
+        if attempt and fields["transport"] == "http" and fields["target"].startswith(("prometheus.", "smf.")):
+            # Only trusted local services participate; never forward baggage or traces to the model provider.
+            _W3C.inject(entry.headers)
+        context = current.get_span_context()
+        if context.is_valid:
+            entry.note(traceId=trace.format_trace_id(context.trace_id), spanId=trace.format_span_id(context.span_id))
         try:
             yield
         finally:

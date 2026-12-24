@@ -7,6 +7,7 @@ import time
 from collections import deque
 from datetime import datetime
 
+from backend.onprem.core import agent_gateway
 from backend.onprem.runtime.resources.kube_cache import KubectlTimeout
 
 LOG = logging.getLogger(__name__)
@@ -158,7 +159,8 @@ async def retry_timeouts(call, limits, label='kubectl', context=''):
     retried = False
     for attempt, limit in enumerate(limits, 1):
         try:
-            result = await call(limit)
+            with agent_gateway.kubectl_retry(attempt - 1):
+                result = await call(limit)
         except KubectlTimeout:
             LOG.info('kubectl %s timed out on attempt %d/%d (limit %ss)%s', label, attempt, len(limits), limit, suffix)
             if attempt == len(limits):
