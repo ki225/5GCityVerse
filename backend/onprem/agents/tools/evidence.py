@@ -126,3 +126,33 @@ def core_facts(view, candidate):
     elif not number(quota["capacityMbps"]) and not number(quota["minimumAmbrKbps"]):
         return
     return dict(sessionPath=path, upf=availability, quota=quota)
+
+
+def proposal(view, candidate, facts):
+    """Derive impacted parties and targets from authoritative candidate scope, never from provider text."""
+    kind, params = candidate["kind"], candidate["params"]
+    expected = candidate.get("expected")
+    expected = expected if isinstance(expected, dict) else {}
+    affected = {candidate["ueId"]} if candidate.get("ueId") else set()
+    beneficiaries = set(affected)
+    if params.get("restrict") or kind == "deploy_upf":
+        rows = expected.get("protects" if params.get("restrict") else "beneficiaries") or ()
+        beneficiaries = {row["ueId"] for row in rows if row.get("ueId")}
+    elif kind == "deploy_gnb":
+        cells = {row["gnbId"] for row in facts["radio"]}
+        beneficiaries = {d["ueId"] for d in view.demands.values()
+                         if (d.get("actualGnbId") or d.get("expectedGnbId")) in cells}
+    elif kind == "drain_upf":
+        affected.update(view.demands[k]["ueId"] for k in facts["sessionPath"]["onSlot"])
+        affected.update(expected.get("idleUes") or ())
+    elif kind == "steer_session" and expected.get("purpose") == "relief":
+        beneficiaries = set(expected.get("sharingUes") or ()) - affected
+    known = set(view.ue_ids())
+    beneficiaries &= known
+    targets = {target["targetId"] for d in view.demands.values() if d.get("ueId") in beneficiaries
+               for target in d.get("qualityTargets") or () if target.get("targetId")}
+    # Operational goals (e.g. release an idle slot) do not assert any receiver SLA.
+    cid = candidate["id"]
+    return dict(candidateId=cid, targetIds=sorted(targets) or ["operation:" + kind],
+                beneficiaryUeIds=sorted(beneficiaries), affectedUeIds=sorted(affected),
+                evidenceIds=[f"{view.version}:{cid}:{key}" for key in facts])

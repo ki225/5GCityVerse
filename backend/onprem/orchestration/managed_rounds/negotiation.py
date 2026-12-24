@@ -127,7 +127,7 @@ def new_record(view):
     own = {agent: [c["id"] for c in domain_candidates(view.candidates, agent)] for agent in PROPOSERS}
     return dict(protocol=PROTOCOL, startedAt=time.time(), candidatesByAgent=own, messages=[], proposals={a: [] for a in PROPOSERS},
                 roleCapabilities={k: role.capabilities(view.captured_at) for k, role in ROLES.items()},
-                reviews={}, revisions={}, abstained={}, arbitration=None, totals=None)
+                reviews={}, revisions={}, abstained={}, evidence={}, arbitration=None, totals=None)
 
 
 def finalize(record):
@@ -278,6 +278,12 @@ async def negotiate(view, ask, record):
 
     sealed = {}
 
+    def publish(submitted):
+        for item in submitted:
+            rows = facts[item["candidateId"]]
+            for eid, (kind, value) in zip(item["evidenceIds"], rows.items()):
+                record["evidence"][eid] = dict(kind=kind, value=value)
+
     async def propose(agent, phase, extra=None):
         ids = [c["id"] for c in own[agent]]
         if not ids:
@@ -297,11 +303,12 @@ async def negotiate(view, ask, record):
         for item in clean_proposals(answer, set(ids), exclude=tried):
             cid = item["candidateId"]
             if facts.get(cid) and facts[cid].keys() <= set(ROLES[agent].evidence_kinds):
-                proposals.append(dict(candidateId=cid, evidence=facts[cid],
+                proposals.append(dict(evidence.proposal(view, by_id[cid], facts[cid]),
                                       **{k: item[k] for k in ("rationale", "expectedEffect") if k in item}))
         if phase == "propose":
             sealed[agent] = message, answer, proposals
         else:
+            publish(proposals)
             record["revisions"][agent] = dict(objections=extra["objections"], proposals=proposals)
 
     async def together(*requests):
@@ -320,6 +327,7 @@ async def negotiate(view, ask, record):
         await together(*(propose(agent, "propose") for agent in PROPOSERS))
     finally:
         for agent, (message, answer, submitted) in sealed.items():
+            publish(submitted)
             message["answer"] = answer
             record["proposals"][agent] = submitted
     proposals = record["proposals"]
@@ -329,13 +337,13 @@ async def negotiate(view, ask, record):
         proposed = [p["candidateId"] for agent in PROPOSERS for p in current.get(agent, [])]
         if not proposed:
             return {}, True
-        listing = [dict(agent=a, **p, kind=by_id[p["candidateId"]]["kind"],
+        listing = [dict(agent=a, **p, kind=by_id[p["candidateId"]]["kind"], evidence=facts[p["candidateId"]],
                         params=by_id[p["candidateId"]]["params"])
                    for a in PROPOSERS for p in current.get(a, [])]
         answer, message = await call("service", phase, dict(brief=brief, proposals=listing),
                                      ROLES["service"].output_schema(phase, ids=proposed, ue_ids=ue_ids,
                                                                     proposers=len(PROPOSERS)),
-                                     ctx=dict(proposals=current))
+                                     ctx=dict(proposals=current, facts=facts))
         verdicts = {}
         for r in (answer or {}).get("reviews") or []:
             cid = r.get("candidateId")

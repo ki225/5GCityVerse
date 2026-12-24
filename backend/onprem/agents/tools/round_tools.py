@@ -308,6 +308,7 @@ def list_proposed(view, args, ctx):
         for p in proposals:
             rows.append(dict(agent=agent, candidateId=p["candidateId"], rationale=p.get("rationale"),
                              expectedEffect=p.get("expectedEffect"),
+                             **{k: p[k] for k in ("targetIds", "beneficiaryUeIds", "affectedUeIds", "evidenceIds") if k in p},
                              candidate=_candidate_view([by_id[p["candidateId"]]])[0] if p["candidateId"] in by_id else None))
     return dict(proposals=rows)
 
