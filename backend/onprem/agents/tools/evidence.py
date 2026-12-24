@@ -104,13 +104,14 @@ def radio_facts(view, candidate):
     current = next((o for o in options if o.get("current") and o.get("gnbId") == access.get("currentGnbId")), {})
     other = next((o for o in options if o.get("gnbId") == params.get("gnb") and not o.get("current")), {})
     reading = radio_reading(view, current.get("gnbId"))
-    if (not reading or demand.get("ueId") != candidate.get("ueId") or other.get("eligible") is not True
+    if (not reading or not other.get("gnbId") or demand.get("ueId") != candidate.get("ueId") or other.get("eligible") is not True
+            or (demand.get("actualGnbId") and demand["actualGnbId"] != current.get("gnbId"))
             or current["gnbId"] == other["gnbId"] or not number(current.get("utilization"))
             or not number(other.get("utilizationIfMoved"))):
         return
     move = dict(gnbNow=current["gnbId"], gnb=other["gnbId"], eligible=True, utilizationNow=current["utilization"],
                 utilizationIfMoved=other["utilizationIfMoved"], modelRttMsNow=current.get("modelRttMs"),
-                modelRttMs=other.get("modelRttMs"))
+                modelRttMs=other.get("modelRttMs"), bottleneck=other.get("bottleneck"))
     return dict(radio=reading, access=move,
                 interruption=dict(pausesTraffic=True, basis="reregistration_and_pdu_reestablishment",
                                   continuity=demand.get("continuityRequirement")))
@@ -161,6 +162,9 @@ def core_facts(view, candidate):
     quota = dict(capacityMbps=load.get("capacityMbps"), utilization=load.get("utilization"),
                  minimumAmbrKbps=demand.get("minimumAmbrKbps"))
     if kind == "place_application":
+        sites = access.get("siteOptions") or ()
+        path["modelRttMsNow"] = next((s.get("modelRttMs") for s in sites if s.get("current")), None)
+        path["modelRttMs"] = next((s.get("modelRttMs") for s in sites if s.get("site") == params.get("site")), None)
         quota["placement"] = site_quota(view, params.get("site"))
         if not quota["placement"]:
             return

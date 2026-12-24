@@ -26,7 +26,7 @@ from backend.onprem.agents.roles import DOMAIN_OF, PROPOSERS, ROLES
 from backend.onprem.agents.roles.base import MAX_PROPOSALS, valid_decision
 from backend.onprem.agents.tools import evidence, round_tools
 from backend.onprem.core import agent_gateway
-from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_ID
+from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_ID, MIN_RTT_GAIN, OVERLOAD
 
 LOG = logging.getLogger("uvicorn.error.scenario_ai")
 
@@ -79,6 +79,52 @@ def _only(rows, keys):
 
 def domain_candidates(pool, domain):
     return [c for c in pool if DOMAIN_OF.get(c["kind"]) == domain]
+
+
+def _rule_exclusion(view, candidate, facts):
+    if not facts:
+        return "insufficient_evidence"
+    kind = candidate["kind"]
+    if kind == "reattach_ue":
+        move = facts["access"]
+        current, moved = move["utilizationNow"], move["utilizationIfMoved"]
+        if moved > OVERLOAD:
+            return "destination_overloaded"
+        # Both ratios use offered load / capacity. A measured ratio cannot replace either side.
+        if moved < current:
+            return
+        before, after = move["modelRttMsNow"], move["modelRttMs"]
+        if (moved == current and evidence.number(before) and before > 0 and evidence.number(after)
+                and 0 <= after <= before * (1 - MIN_RTT_GAIN) and move.get("bottleneck") != "congested"):
+            for d in view.demands.values():
+                verdict = d.get("roundVerdict") or {}
+                if (d.get("ueId") == candidate["ueId"] and verdict.get("state") == "not_met"
+                        and "rtt_p95" in (verdict.get("failedMetrics") or ())):
+                    return
+        return "no_improvement_with_interruption"
+    if kind == "place_application":
+        path = facts["sessionPath"]
+        before, after = path.get("modelRttMsNow"), path.get("modelRttMs")
+        if not evidence.number(before) or not evidence.number(after):
+            return "insufficient_evidence"
+        if before <= 0 or after < 0 or after > before * (1 - MIN_RTT_GAIN):
+            return "no_improvement_with_interruption"
+
+
+def assess_candidates(view, own):
+    """Only comparable snapshot evidence can establish a gain. Preserve exclusions alongside the decision."""
+    facts, excluded = {}, {}
+    for agent, candidates in own.items():
+        collect = evidence.radio_facts if agent == "ran" else evidence.core_facts
+        for candidate in candidates:
+            cid = candidate["id"]
+            rows = collect(view, candidate)
+            code = _rule_exclusion(view, candidate, rows)
+            if code:
+                excluded[cid] = dict(agent=agent, reason=code)
+            else:
+                facts[cid] = rows
+    return facts, excluded
 
 
 def clean_proposals(answer, allowed, exclude=()):
@@ -206,8 +252,14 @@ async def negotiate(view, ask, record):
     with agent_gateway.span("round_overview", roundId=view.round_id):
         overview = round_tools.get_round_overview(view, {}, {})
     cache = {}
-    facts = {c["id"]: evidence.radio_facts(view, c) for c in own["ran"]}
-    facts.update({c["id"]: evidence.core_facts(view, c) for c in own["core"]})
+    facts, excluded = assess_candidates(view, own)
+    record["ruleExclusions"] = excluded
+    for agent, candidates in own.items():
+        own[agent] = [c for c in candidates if c["id"] in facts]
+        if candidates and not own[agent]:
+            reasons = {excluded[c["id"]]["reason"] for c in candidates}
+            code = "insufficient_evidence" if "insufficient_evidence" in reasons else "no_improvement"
+            abstain(record, agent, "propose", code)
     priorities = {ue: priority_rank(row.get("priority")) for ue, row in overview["ues"].items()}
 
     async def call(agent, phase, body, schema, ctx=None):

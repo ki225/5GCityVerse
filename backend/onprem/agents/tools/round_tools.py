@@ -284,7 +284,8 @@ def get_recent_decisions(view, args, ctx):
 
 def get_my_candidates(view, args, ctx):
     kinds = ctx["role"].proposal_kinds
-    return dict(candidates=_candidate_view([c for c in view.candidates if c["kind"] in kinds]),
+    return dict(candidates=_candidate_view([c for c in view.candidates if c["kind"] in kinds
+                                             and ("facts" not in ctx or c["id"] in ctx["facts"])]),
                 excluded=[e for e in view.excluded if e.get("kind") in kinds])
 
 
@@ -295,6 +296,8 @@ def explain_candidate(view, args, ctx):
     kinds = ctx["role"].proposal_kinds
     if kinds and candidate["kind"] not in kinds:
         return _error(f"candidate {candidate['id']} is not in the {ctx['role'].name} domain")
+    if "facts" in ctx and candidate["id"] not in ctx["facts"]:
+        return _error("candidate excluded by snapshot checks")
     scopes = {"all", candidate.get("ueId"), (candidate.get("params") or {}).get("demandId")}
     return dict(candidate=_candidate_view([candidate])[0],
                 **(dict(evidence=ctx["facts"].get(candidate["id"])) if "facts" in ctx else {}),
