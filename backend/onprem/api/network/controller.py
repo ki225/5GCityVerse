@@ -4,6 +4,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.websockets import WebSocket, WebSocketDisconnect
 from backend.onprem.api.common.http_boundary import json_error
+from backend.onprem.core import agent_telemetry
 
 
 class NetworkController:
@@ -15,7 +16,8 @@ class NetworkController:
         return JSONResponse({"ok": runtime.get("status") == "ready", **runtime})
 
     async def metrics(self, _request: Request) -> JSONResponse:
-        return JSONResponse((await self.context.network_queries.snapshot(include_daily=False))["metrics"])
+        values = (await self.context.network_queries.snapshot(include_daily=False))["metrics"]
+        return JSONResponse(dict(values, agentGateway=agent_telemetry.metrics()))
 
     async def free5gc(self, request: Request) -> JSONResponse:
         values = request.query_params.getlist("includeDaily")

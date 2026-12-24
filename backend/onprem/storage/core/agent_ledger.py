@@ -8,9 +8,9 @@ from threading import Lock, Thread
 class AgentLedger:
     def __init__(self, round_state_file):
         self.path = round_state_file.resolve().with_suffix(".agent-calls.sqlite3")
-        self.queue = Queue(maxsize=4096)
+        self.queue = Queue(maxsize=32768)
         self.lock = Lock()
-        self.written = self.dropped = 0
+        self.submitted = self.written = self.dropped = 0
         self.worker = Thread(target=self._write, name="agent-ledger", daemon=True)
 
     def start(self):
@@ -21,11 +21,18 @@ class AgentLedger:
         self.worker.join()
 
     def submit(self, record):
+        with self.lock:
+            self.submitted += 1
         try:
             self.queue.put_nowait(record)
         except Full:
             with self.lock:
                 self.dropped += 1
+
+    def counters(self):
+        with self.lock:
+            return dict(ledgerWritten=self.written, ledgerDropped=self.dropped,
+                        ledgerPending=self.submitted - self.written - self.dropped)
 
     def _open(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -42,7 +49,7 @@ class AgentLedger:
             while (first := self.queue.get()) is not None:
                 batch = [first]
                 try:
-                    while batch[-1] is not None and len(batch) < 128:
+                    while batch[-1] is not None and len(batch) < 512:
                         batch.append(self.queue.get_nowait())
                 except Empty:
                     pass
@@ -55,7 +62,8 @@ class AgentLedger:
                         db.executemany("INSERT INTO events(decision,body) VALUES(?,?)",
                                        ((r.get("decisionId"), json.dumps(r, allow_nan=False)) for r in batch))
                         db.execute("DELETE FROM events WHERE seq <= last_insert_rowid() - 100000")
-                    self.written += len(batch)
+                    with self.lock:
+                        self.written += len(batch)
                 except (OSError, sqlite3.Error, ValueError, TypeError):
                     with self.lock:
                         self.dropped += len(batch)

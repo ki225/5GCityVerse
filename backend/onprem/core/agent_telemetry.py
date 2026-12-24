@@ -10,20 +10,22 @@ from opentelemetry import trace
 from opentelemetry.context import Context
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 
+from backend.onprem.core.agent_metrics import DeliveryBatch, GatewayMetrics
+
 _W3C = TraceContextTextMapPropagator()
 _tracer = trace.NoOpTracer()
 _rates = None
 _ledger = None
+_metrics = GatewayMetrics()
 _decision = ContextVar("agent_decision_id", default=None)
 
 
 @asynccontextmanager
 async def running(exporter=None, *, ledger=None):
     """Keep application ownership of the SDK; background export must not delay decisions."""
-    global _tracer, _rates, _ledger
+    global _tracer, _rates, _ledger, _metrics
     from opentelemetry.sdk.resources import Resource
     from opentelemetry.sdk.trace import TracerProvider
-    from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
     rates = json.loads(os.getenv("CITYVERSE_MODEL_USD_PER_MILLION", "null"))
     if rates is not None and (not isinstance(rates, dict) or set(rates) != {"input", "cached", "output"}
@@ -34,8 +36,9 @@ async def running(exporter=None, *, ledger=None):
     if exporter is None and (os.getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") or os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")):
         from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
         exporter = OTLPSpanExporter()
+    _metrics = GatewayMetrics()
     if exporter is not None:
-        provider.add_span_processor(BatchSpanProcessor(exporter))
+        provider.add_span_processor(DeliveryBatch(exporter, _metrics))
     if ledger is not None:
         ledger.start()
     _ledger = ledger
@@ -54,12 +57,17 @@ async def running(exporter=None, *, ledger=None):
 
 
 def record(event):
+    _metrics.record(event)
     if _decision.get():
         event["decisionId"] = _decision.get()
     if _ledger is None:
         return False
     _ledger.submit(event.copy())
     return True
+
+
+def metrics():
+    return _metrics.snapshot(_ledger)
 
 
 @contextmanager
