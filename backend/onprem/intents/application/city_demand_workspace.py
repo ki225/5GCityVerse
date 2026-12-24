@@ -174,7 +174,8 @@ class CityDemandWorkspace:
 
     def _draft_inputs(self, city_id, payload):
         natural = isinstance(payload, dict) and "intent" in payload
-        _body(payload, {"schemaVersion", "requestId", "cityDefinitionRef", "intent" if natural else "serviceDemands"})
+        _body(payload, {"schemaVersion", "requestId", "cityDefinitionRef", "intent" if natural else "serviceDemands"}
+              | _optional(payload, "context"))
         request = parse_city_demand_request({"schemaVersion": "cityverse.city-demand/v1",
             "requestId": payload["requestId"], "cityDefinitionRef": payload["cityDefinitionRef"],
             "scenarioDemandRef": {"scenarioRunId": "draft-validation", "revision": "1"}})
@@ -188,6 +189,8 @@ class CityDemandWorkspace:
             raise ApplicationError(409, "draft.city_version_conflict", "Exact city definition is no longer current")
         source["scenarioDemandRef"] = request["scenarioDemandRef"]
         source["serviceDemands"] = demands
+        if "context" in payload:
+            origin = dict(origin or {}, context=intent_draft.context(payload["context"], source))
         return source, resolve_city_intent(request, source=source), origin
 
     def intent_draft(self, city_id, payload):
@@ -195,6 +198,7 @@ class CityDemandWorkspace:
         source, resolved, origin = self._draft_inputs(city_id, payload)
         return dict(schemaVersion="cityverse.intent-draft/v1", cityDefinitionRef=source["cityDefinitionRef"],
                     serviceDemands=source["serviceDemands"], intentOrigin=origin,
+                    context=(origin or {}).get("context") or intent_draft.context({}, source),
                     intentExpectations=resolved["intentExpectations"],
                     resolutionStatus=resolved["resolutionStatus"], executable=False)
 
@@ -214,6 +218,9 @@ class CityDemandWorkspace:
         source = self.repository.source(city_id, run_id, revision)
         self._current_city(city_id, source["cityDefinitionRef"])
         self._check_serving_gnbs(demands)
+        scope = self.repository.get(city_id, run_id, revision).get("intentOrigin", {}).get("context")
+        if scope:
+            intent_draft.context(scope, dict(source, serviceDemands=demands))
         def validate(changed):
             resolve_city_intent(_request(changed), source=changed)
         return self.repository.update(city_id, run_id, revision, demands, self._now(), validate)
@@ -224,12 +231,18 @@ class CityDemandWorkspace:
         source = self.repository.source(city_id, run_id, revision)
         self._current_city(city_id, source["cityDefinitionRef"])
         current = self.repository.get(city_id, run_id, revision)
+        scope = current.get("intentOrigin", {}).get("context")
+        if scope:
+            intent_draft.context(scope, source)
+            intent_draft.check_admission(scope, self.clock())
         if current["status"] == "frozen":
             self.repository.startup(city_id, run_id, revision)
             return current
         # Resolve all static inputs before the single CAS transaction freezes
         # both demand revision and exact startup inputs. No I/O occurs.
         bundle = self._startup_inputs(source)
+        if scope:
+            bundle["payload"]["intentContext"] = scope
         return self.repository.freeze(city_id, run_id, revision, self._now(), bundle)
 
     def _startup_inputs(self, source):

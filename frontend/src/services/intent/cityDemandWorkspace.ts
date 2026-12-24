@@ -38,6 +38,9 @@ interface ExpectationTarget {
   targetId:string; metric:string; unit:string; comparator:'lte'|'gte'; threshold:number
   statistic:string; direction:string; measurementDefinitionRef:string; windowMs:number
 }
+export interface IntentOptions {
+  context?:{ueIds?:string[]; area?:MetreBounds; admitFrom?:string; admitUntil?:string}
+}
 interface IntentExpectation {
   expectationId:string; expectationObject:Pick<ServiceDemand,'demandId'|'ueId'|'serviceId'>
   expectationTargets:ExpectationTarget[]
@@ -45,6 +48,7 @@ interface IntentExpectation {
 export interface IntentPreview {
   requestId:string; origin:IntentOrigin; demands:ServiceDemand[]; ready:boolean
   expectations:IntentExpectation[]
+  options:IntentOptions
 }
 interface IntentCapabilities {
   maxTextLength:number; textExample:string|null
@@ -392,6 +396,7 @@ const publicErrorCodes=new Set([
   'draft.source_manifest_unavailable','draft.startup_source_conflict','draft.startup_identity_conflict','scenario.runtime_unavailable',
   'scenario.policy_removed',
   'intent.incomplete','intent.invalid_rate','intent.unsupported_clause','intent.duplicate_field',
+  'intent.group_mismatch','intent.outside_area','intent.outside_admission_window',
 ])
 export async function workspaceRequest(path:string, options:RequestInit={}, timeoutMs:number|null=15000):Promise<unknown> {
   const base=apiBaseUrl(), endpoint=base+path
@@ -423,13 +428,13 @@ export async function workspaceRequest(path:string, options:RequestInit={}, time
 }
 export const readDemandCatalog=async(ref:CityDemandRequest['cityDefinitionRef'],signal?:AbortSignal)=>
   parseDemandCatalog(await workspaceRequest(withQuery(api.demandCatalog,{cityId:ref.cityId}),{signal}),ref)
-function intentRequest(catalog:DemandCatalog,text:string,requestId:string,signal?:AbortSignal) {
+function intentRequest(catalog:DemandCatalog,text:string,requestId:string,options:IntentOptions,signal?:AbortSignal) {
   return {method:'POST',signal,body:JSON.stringify({cityId:catalog.cityDefinitionRef.cityId,cityDefinitionRef:catalog.cityDefinitionRef,
-    schemaVersion:'cityverse.scenario-demands/v1',requestId,intent:{text}})}
+    schemaVersion:'cityverse.scenario-demands/v1',requestId,intent:{text},context:options.context})}
 }
-export async function previewIntentDraft(catalog:DemandCatalog,text:string,signal?:AbortSignal):Promise<IntentPreview> {
+export async function previewIntentDraft(catalog:DemandCatalog,text:string,signal?:AbortSignal,options:IntentOptions={}):Promise<IntentPreview> {
   const requestId=crypto.randomUUID()
-  const value=await workspaceRequest(api.intentDraft,intentRequest(catalog,text,requestId,signal))
+  const value=await workspaceRequest(api.intentDraft,intentRequest(catalog,text,requestId,options,signal))
   if(!object(value)||value.schemaVersion!=='cityverse.intent-draft/v1'||value.executable!==false)invalid()
   cityRef(value.cityDefinitionRef)
   if(!sameCityReference(value.cityDefinitionRef,catalog.cityDefinitionRef))invalid('city_definition_changed')
@@ -437,13 +442,13 @@ export async function previewIntentDraft(catalog:DemandCatalog,text:string,signa
   if(origin.text!==text)invalid()
   validateServiceDemands(value.serviceDemands,catalog)
   const expectations=readExpectations(value.intentExpectations,value.serviceDemands)
-  return {origin,requestId,demands:value.serviceDemands,expectations,ready:value.resolutionStatus==='ready'&&value.serviceDemands.length>0}
+  return {origin,requestId,options,demands:value.serviceDemands,expectations,ready:value.resolutionStatus==='ready'&&value.serviceDemands.length>0}
 }
 export async function createIntentDraft(catalog:DemandCatalog,preview:IntentPreview,signal?:AbortSignal) {
   if(!preview.ready)invalid('intent.incomplete')
   const {requestId,origin}=preview
   return parseDemandDraft(await workspaceRequest(api.createDraft,{
-    ...intentRequest(catalog,origin.text,requestId,signal),headers:{'Idempotency-Key':requestId}}),catalog)
+    ...intentRequest(catalog,origin.text,requestId,preview.options,signal),headers:{'Idempotency-Key':requestId}}),catalog)
 }
 export const createDemandDraft=async(catalog:DemandCatalog,demands:ServiceDemand[],requestId:string,signal?:AbortSignal)=>{
   validateServiceDemands(demands,catalog)

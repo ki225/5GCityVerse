@@ -1,12 +1,29 @@
 import {useEffect,useRef,useState} from 'react'
 import {workspaceMessage} from '../../../i18n/terms'
-import {previewIntentDraft,WorkspaceError,type DemandCatalog,type IntentPreview} from '../../../services/intent/cityDemandWorkspace'
+import {previewIntentDraft,WorkspaceError,type DemandCatalog,type IntentPreview,type IntentOptions} from '../../../services/intent/cityDemandWorkspace'
 import {formatRate} from '../../domain/rateFormat'
 import type {CityDemandWorkspaceModel} from '../../domain/cityDemandWorkspaceModel'
 
 const labels:Record<string,string>={ueId:'UE',serviceId:'服務','traffic.profileId':'流量設定',
   'traffic.loadParameters.targetSendRateBps':'傳送速率',qualityLevel:'品質',continuityRequirement:'連線',priority:'優先權'}
 const metrics:Record<string,string>={app_received_bps:'接收速率',app_rtt_ms:'往返延遲',app_probe_loss_ratio:'探測封包遺失率'}
+const axes={xMin:'X 下限',xMax:'X 上限',yMin:'Y 下限',yMax:'Y 上限'} as const
+
+function intentOptions(form:FormData):IntentOptions {
+  const context:NonNullable<IntentOptions['context']>={}
+  const read=(key:string)=>String(form.get(key)??'').trim()
+  if(read('ueIds'))context.ueIds=read('ueIds').split(/[、,，]/).map(id=>id.trim())
+  if(Object.keys(axes).some(read)){
+    const [xMin,xMax,yMin,yMax]=Object.keys(axes).map(key=>read(key)?Number(read(key)):NaN)
+    if(!(xMin<xMax&&yMin<yMax))throw new Error('請填寫四個座標，且下限須小於上限。')
+    context.area={xMin,xMax,yMin,yMax}
+  }
+  for(const key of ['admitFrom','admitUntil'] as const){
+    if(read(key))context[key]=new Date(read(key)).toISOString()
+  }
+  if(context.admitFrom&&context.admitUntil&&context.admitFrom>=context.admitUntil)throw new Error('截止時間須晚於開始時間。')
+  return Object.keys(context).length?{context}:{}
+}
 
 function IntentTargets({expectations}:{expectations:IntentPreview['expectations']}){
   return <>{expectations.map(({expectationObject:scope,expectationTargets})=>
@@ -32,12 +49,15 @@ export function IntentDraftEditor({catalog,model}:{catalog:DemandCatalog;model:C
     request.current?.abort()
     setText(value);setPreview(null);setError('');setLoading(false)
   }
-  async function read(){
+  async function read(form:HTMLFormElement){
+    let options:IntentOptions
+    try{options=intentOptions(new FormData(form))}
+    catch(e){setError(e instanceof Error?e.message:'請檢查區域與時段。');return}
     const controller=new AbortController()
     request.current=controller
     setLoading(true);setError('');setPreview(null)
     try{
-      const result=await previewIntentDraft(catalog,text.trim(),controller.signal)
+      const result=await previewIntentDraft(catalog,text.trim(),controller.signal,options)
       if(!controller.signal.aborted)setPreview(result)
     }catch(e){
       if(!controller.signal.aborted)setError(e instanceof WorkspaceError&&e.code!=='workspace_http_error'
@@ -62,8 +82,27 @@ export function IntentDraftEditor({catalog,model}:{catalog:DemandCatalog;model:C
       <textarea rows={3} maxLength={maxTextLength} value={text} disabled={!model.editable()} onChange={e=>edit(e.target.value)}
         className="mt-1 w-full rounded border p-2 text-sm" placeholder="請讓 UE 使用服務，流量設定、傳送速率、品質與連線要求"/>
     </label>
-    <button type="button" disabled={!model.editable()||loading||!text.trim()} onClick={()=>void read()}
-      className="min-h-9 rounded border px-3 disabled:opacity-40">{loading?'解析中…':'預覽需求'}</button>
+    <form className="space-y-2" onChange={()=>edit(text)} onSubmit={e=>{e.preventDefault();void read(e.currentTarget)}}>
+      <fieldset disabled={!model.editable()}>
+        <details className="space-y-2">
+          <summary className="cursor-pointer">限制 UE 群組、區域與啟動時段（選填）</summary>
+          <label className="block">UE 群組須與需求一致
+            <input name="ueIds" className="mt-1 w-full rounded border p-1" placeholder="以頓號分隔，例如 ue1、ue2"/>
+          </label>
+          {catalog.bounds&&<div className="grid grid-cols-2 gap-2">
+            {(Object.keys(axes) as (keyof typeof axes)[]).map(key=><label key={key}>{axes[key]}（公尺）
+              <input type="number" step="any" name={key} placeholder={String(catalog.bounds?.[key])}
+                className="mt-1 w-full rounded border p-1"/>
+            </label>)}
+          </div>}
+          <p>依本機時間限制啟動時機，不會自動排程。</p>
+          <label className="block">開始（含）<input type="datetime-local" name="admitFrom" className="mt-1 w-full rounded border p-1"/></label>
+          <label className="block">截止（不含）<input type="datetime-local" name="admitUntil" className="mt-1 w-full rounded border p-1"/></label>
+        </details>
+      </fieldset>
+      <button type="submit" disabled={!model.editable()||loading||!text.trim()}
+        className="min-h-9 rounded border px-3 disabled:opacity-40">{loading?'解析中…':'預覽需求'}</button>
+    </form>
     {error&&<p role="alert" className="text-red-700">{error}</p>}
     {preview&&<div role="status" className="space-y-2 break-words">
       {preview.demands.map(d=><div key={d.demandId} className="font-semibold">{d.ueId} · {d.serviceId} · {d.traffic.profileId} · 傳送 {formatRate(d.traffic.loadParameters.targetSendRateBps)} · {d.qualityLevel} · {d.continuityRequirement}</div>)}

@@ -2,6 +2,7 @@
 import asyncio
 import logging
 from backend.onprem.core.errors import ApplicationError
+from backend.onprem.domain.intents.intent_draft import check_admission
 from backend.onprem.domain.scenarios.decision_policy import DEFAULT_DECISION_POLICY, executable_policy
 from backend.onprem.domain.scenarios.lifecycle import submission_receipt
 from backend.onprem.storage.scenario.direct_rounds import DirectRounds
@@ -72,6 +73,8 @@ class ScenarioCommands:
 
     async def start(self, payload, *, defer_workspace_start=False, expected_queue_id=None):
         self._validate_spatial(payload)
+        # The dispatcher can reach a frozen request well after the original submit.
+        check_admission(payload.get('intentContext', {}))
         # A new submission defaults to negotiate, and the policy is stored with it. A queued one without a policy predates
         # the field and meant ai, so it is refused like one queued before its policy was removed.
         policy = executable_policy(payload.get('decisionPolicy', DEFAULT_DECISION_POLICY if expected_queue_id is None else 'ai'))

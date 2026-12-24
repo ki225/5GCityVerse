@@ -56,11 +56,23 @@
       }
     },
     "ServiceDemands": {"type": "array", "maxItems": 1024, "items": {"$ref": "#/$defs/ServiceDemand"}},
+    "IntentContext": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "cityId": {"$ref": "#/$defs/Reference"},
+        "ueIds": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/Reference"}},
+        "area": {"type": "object", "additionalProperties": false, "required": ["xMin", "yMin", "xMax", "yMax"],
+          "properties": {"xMin": {"type": "number"}, "xMax": {"type": "number"}, "yMin": {"type": "number"}, "yMax": {"type": "number"}}},
+        "admitFrom": {"type": "string", "format": "date-time"},
+        "admitUntil": {"type": "string", "format": "date-time"}
+      }
+    },
     "CreateDraft": {
       "type": "object", "additionalProperties": false,
       "required": ["cityId", "schemaVersion", "requestId", "cityDefinitionRef"],
       "oneOf": [{"required": ["serviceDemands"]}, {"required": ["intent"]}],
       "properties": {"cityId": {"$ref": "#/$defs/Reference"},
+        "context": {"$ref": "#/$defs/IntentContext"},
         "intent": {"type": "object", "additionalProperties": false, "required": ["text"],
           "properties": {"text": {"type": "string", "minLength": 1, "maxLength": 256}}},
         "schemaVersion": {"const": "cityverse.scenario-demands/v1"}, "requestId": {"$ref": "#/$defs/Reference"},

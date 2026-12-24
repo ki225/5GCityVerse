@@ -1,8 +1,10 @@
 """Interpret explicit city requests locally. Only the pinned catalog can define an SLA."""
 from decimal import Decimal
+from datetime import datetime, timezone
 import re
 
 from backend.onprem.core.errors import ApplicationError, ContractError
+from backend.onprem.domain.city.definitions import bounds, position
 from backend.onprem.domain.city.profiles import MAX_TARGET_SEND_BPS, MIN_TARGET_SEND_BPS, TARGET_SEND_STEP_BPS
 from backend.onprem.domain.intents.city_resolution import (MAX_REFERENCE_LENGTH, OBSERVE_CONTINUITY, STRICT_CONTINUITY,
                                                           _continuity_complete, _quality_complete)
@@ -66,6 +68,8 @@ def capabilities(source):
     modes = [mode for mode in (STRICT_CONTINUITY, OBSERVE_CONTINUITY)
              if _continuity_complete(source.get("continuityProfile"), mode)]
     return dict(expectationObject="serviceDemand", scope="whole-city", services=services,
+                context=dict(ueIds="exact-group", area=(source["cityDefinition"].get("coordinates") or {}).get("bounds"),
+                             admission="admitFrom inclusive, admitUntil exclusive, timezone required"),
                 continuityRequirements=modes, maxTextLength=MAX_REFERENCE_LENGTH,
                 textExample=_example(source["cityDefinition"].get("ueRoster", []), services, modes))
 
@@ -113,3 +117,48 @@ def interpret(intent):
                                          loadParameters=dict(targetSendRateBps=values[RATE])),
                             **{k: values[k] for k in ("qualityLevel", "continuityRequirement", "priority") if k in values}))
     return demands, dict(text=text, fieldSources=sources)
+
+
+def _instant(value):
+    if not isinstance(value, str) or "T" not in value:
+        raise ContractError("Expected ISO 8601 admission time")
+    instant = datetime.fromisoformat(value)
+    if instant.utcoffset() is None:
+        raise ContractError("Admission time requires a timezone")
+    return instant
+
+
+def context(scope, source):
+    """Contexts restrict the declared demands. They never silently add or drop a UE."""
+    if type(scope) is not dict or set(scope) - {"cityId", "ueIds", "area", "admitFrom", "admitUntil"}:
+        raise ContractError("Invalid intent context")
+    city = source["cityDefinition"]
+    members = sorted({d["ueId"] for d in source["serviceDemands"]})
+    ids = scope.get("ueIds", members)
+    if (scope.get("cityId", city["cityId"]) != city["cityId"] or not isinstance(ids, list)
+            or not all(isinstance(v, str) for v in ids) or sorted(ids) != members):
+        raise ApplicationError(422, "intent.group_mismatch", "The requested city and UE group must match the demands")
+    if "area" in scope:
+        coordinates = city.get("coordinates") or {}
+        area = bounds(dict(coordinates, bounds=scope["area"]))
+        for end in ("Min", "Max"):
+            position(dict(x=area["x" + end], y=area["y" + end]), coordinates)
+        roster = {row["ueId"]: row.get("position") for row in city["ueRoster"]}
+        for demand in source["serviceDemands"]:
+            point = demand.get("position") or roster.get(demand["ueId"])
+            if not point or not all(area[k + "Min"] <= point[k] <= area[k + "Max"] for k in ("x", "y")):
+                raise ApplicationError(422, "intent.outside_area", "A UE position is missing or outside the requested area")
+            # Pin the checked coordinates rather than letting startup choose a different template position.
+            demand["position"] = dict(x=point["x"], y=point["y"])
+    times = {k: _instant(scope[k]) for k in ("admitFrom", "admitUntil") if k in scope}
+    if len(times) == 2 and times["admitUntil"] <= times["admitFrom"]:
+        raise ContractError("Admission window must be nonempty")
+    return dict(scope, cityId=city["cityId"], ueIds=members)
+
+
+def check_admission(scope, now=None):
+    """This window limits the start time only. It is independent from each receiver measurement window."""
+    now = now or datetime.now(timezone.utc)
+    if (("admitFrom" in scope and now < _instant(scope["admitFrom"]))
+            or ("admitUntil" in scope and now >= _instant(scope["admitUntil"]))):
+        raise ApplicationError(422, "intent.outside_admission_window", "The requested start window is not open")
