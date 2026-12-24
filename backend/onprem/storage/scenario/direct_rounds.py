@@ -5,6 +5,7 @@ import time
 from uuid import uuid4
 
 from backend.onprem.domain.scenarios.decision_policy import DEFAULT_DECISION_POLICY
+from backend.onprem.domain.scenarios.decision_projection import public_receipt
 from backend.onprem.domain.scenarios.demand import idle_snapshot
 from backend.onprem.domain.scenarios.lifecycle import round_released
 from backend.onprem.storage.scenario import round_events
@@ -106,7 +107,7 @@ def _negotiation_summary(record):
 
 
 def _negotiation(record, light=False):
-    """The negotiation record as stored, or a summary. Full view: summary only over the 64 KB ceiling (truncated = bytes
+    """The negotiation receipts or a summary. Full view: summary only over the 64 KB ceiling (truncated = bytes
     over it). Light view (polled): always the summary, without serialising the record; truncated = the messages are left out."""
     if not isinstance(record, dict):
         return None, None
@@ -180,8 +181,8 @@ def decision_detail(d, light=False):
             core['upfs'], limits['coreUpfs'] = _capped(core['upfs'])
         if isinstance(core.get('sites'), dict):
             core['sites'], limits['coreSites'] = _capped_map(core['sites'])
-        if 'error' in core:
-            core['error'] = _cut(core['error'])
+        if light:
+            core = public_receipt(core)
     usage = d.get('upfUsage')
     if isinstance(usage, dict):
         limits['upfUsage'] = dict(total=len(usage), truncated=len(usage) > USAGE_LIMIT)
@@ -204,7 +205,7 @@ def decision_detail(d, light=False):
                   coreObservations=core, upfUsage=usage, steer=steer, rejectedCandidate=rejected,
                   validationError=_cut(d.get('validationError')))
     detail['projectionLimits'] = {k: v for k, v in limits.items() if v is not None}
-    return _fit(detail) if light else detail
+    return _fit(detail) if light else public_receipt(detail)
 
 
 class DirectRounds:
@@ -349,12 +350,12 @@ class DirectRounds:
             raise IntentNotFound('Decision operation not found')
         run, d = row[0], json.loads(row[1])
         return dict(operation_id=key, kind=d['action'], status=d['phase'], scenarioRunId=run,
-                    applied=d['applied'], improved=d['improved'], error=d.get('error'),
-                    plan=dict(actions=[d['choice']] if d.get('choice') else []), readback=d.get('readback'),
+                    applied=d['applied'], improved=d['improved'], error=public_receipt(d.get('error'), 'error'),
+                    plan=dict(actions=[d['choice']] if d.get('choice') else []), readback=public_receipt(d.get('readback')),
                     evidence=decision_detail(d), verification=verification(d), reconciliation=d.get('reconciliation'),
                     targetOutcome=d.get('targetOutcome'), peerRegressions=d.get('peerRegressions'),
                     verificationState=d.get('verificationState'), pendingDemandIds=d.get('pendingDemandIds'),
-                    incomparableReason=d.get('incomparableReason'), compensation=d.get('compensation'),
+                    incomparableReason=d.get('incomparableReason'), compensation=public_receipt(d.get('compensation')),
                     humanHandoff=d.get('humanHandoff'),
                     orchestration=discussion(dict(roundId=run, aiDecisions=[d])))
 

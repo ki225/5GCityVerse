@@ -130,7 +130,9 @@ class ScenarioQueries:
                 from backend.onprem.api.scenarios.direct_views import page
                 from backend.onprem.domain.scenarios.decision_results import discussion
                 filters = dict(cycle=selected_cycle, actionId=selected_action, callId=selected_call, role=role)
-                combined = sorted([*value.get('progressEvents', []), *value.get('aiEvents', [])],
+                decisions = [dict(e, message='決策失敗') if e.get('phase') == 'failed' else e
+                             for e in value.get('aiEvents', [])]
+                combined = sorted([*value.get('progressEvents', []), *decisions],
                                   key=lambda e: e['sequence'])
                 # Older rounds reserved a cursor before closing timed-out measurements, then reused
                 # the last measurement's cursor for 'deciding'. Fill the gap before filtering by role.

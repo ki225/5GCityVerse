@@ -3,6 +3,7 @@ import logging
 import time
 
 from backend.onprem.domain.evidence.topology import project_topology
+from backend.onprem.domain.scenarios.decision_projection import public_receipt
 from backend.onprem.domain.scenarios.connection_progress import project_connections
 from backend.onprem.domain.scenarios.demand import SCENARIO_SLICES
 from backend.onprem.domain.scenarios.decision_funnel import decision_funnel
@@ -161,6 +162,8 @@ def agent_trace(d, live=None):
         if record.get('protocol') == 'brief-propose-review-revise-arbitrate/v2' and (answer or m.get('error')):
             answer = _decision_view(record, m, answer)
         step = {k: m[k] for k in ('agent', 'phase', 'error', 'seconds', 'requests', 'model') if k in m}
+        if step.get('error'):
+            step['error'] = 'failed'
         step['running'] = bool(live and not m.get('attempts') and not m.get('error'))
         step['summary'] = excerpt(answer.get('summary') or answer.get('note') or '')
         calls = m.get('toolCalls') or []
@@ -229,7 +232,7 @@ def observation_view(value, context, after, limit, scenario, archived=None, qual
         incident = d.get('humanHandoff')
         attribution = (d.get('negotiation') or {}).get('contributions')
         reason = (f"已暫停自動操作，請人工處理（{incident['operationId']}）。{incident['reason']}"
-                  if incident else d.get('error') or d['reason'])
+                  if incident else '決策失敗' if d.get('error') else d['reason'])
         decisions.append(dict(id=d['id'], cycle=d['cycle'], action=d['action'], reason=reason,
                               outcome=d.get('outcome', d['phase']), at=d['at'], improvementPercent=None,
                               beforeRef=None, afterRef=None, actionRef=d['id'], **refs,
@@ -298,4 +301,4 @@ def decision_evidence(snapshot, answer):
             requested=dict(profileId='session-ambr', uplinkKbps=decision['choice']['uplinkKbps'],
                            downlinkKbps=decision['choice']['downlinkKbps']),
             before=rates('beforeAmbrKbps'), readback=rates('afterAmbrKbps'))
-    return answer
+    return public_receipt(answer)

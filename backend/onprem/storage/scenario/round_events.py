@@ -55,6 +55,11 @@ def read(db, run, after=0, limit=1000):
     events = [dict(id=f'{run}:e{r[0]}', seq=r[0], at=r[1], level=r[2], source=r[3],
                    **({'ueId': r[4]} if r[4] else {}), **({'demandId': r[5]} if r[5] else {}),
                    kind=r[6], text=r[7], params=json.loads(r[8])) for r in rows[:limit]]
+    for event in events:
+        if event['source'] == 'ai':
+            event['params'].pop('rawError', None)
+            if event['kind'] == 'ai.failed':
+                event['text'] = 'AI 決策失敗'
     return dict(schemaVersion='cityverse.round-events/v1', roundId=run, events=events,
                 nextSeq=events[-1]['seq'] if events else after, hasMore=len(rows) > limit)
 
