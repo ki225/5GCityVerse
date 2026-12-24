@@ -244,15 +244,6 @@ async def negotiate(view, ask, record):
     for agent, candidates in own.items():
         if not candidates:
             abstain(record, agent, "propose", "no_authority", "no candidates")
-    if not any(own.values()):
-        plan = dict(candidateId=HOLD_ID, reason="沒有符合本輪限制的調整選項，維持現狀。")
-        record["arbitration"] = dict(plan, ranking=[])
-        finalize(record)
-        return plan
-    header = dict(roundId=view.round_id, **snapshot)
-    with agent_gateway.span("round_overview", roundId=view.round_id):
-        overview = round_tools.get_round_overview(view, {}, {})
-    cache = {}
     facts, excluded = assess_candidates(view, own)
     record["ruleExclusions"] = excluded
     for agent, candidates in own.items():
@@ -261,6 +252,15 @@ async def negotiate(view, ask, record):
             reasons = {excluded[c["id"]]["reason"] for c in candidates}
             code = "insufficient_evidence" if "insufficient_evidence" in reasons else "no_improvement"
             abstain(record, agent, "propose", code)
+    if not any(own.values()):
+        plan = dict(candidateId=HOLD_ID, reason="沒有符合本輪限制的調整選項，維持現狀。")
+        record["arbitration"] = dict(plan, ranking=[], holdReason="no_eligible_candidate" if excluded else "no_candidates")
+        finalize(record)
+        return plan
+    header = dict(roundId=view.round_id, **snapshot)
+    with agent_gateway.span("round_overview", roundId=view.round_id):
+        overview = round_tools.get_round_overview(view, {}, {})
+    cache = {}
     priorities = {ue: priority_rank(row.get("priority")) for ue, row in overview["ues"].items()}
 
     async def call(agent, phase, body, schema, ctx=None):

@@ -473,8 +473,6 @@ class DirectDecisionRunner:
                 from backend.onprem.agents.model.model_client import OpenAIClient
 
                 client = getattr(getattr(self.context, "intent_discussion_model", None), "client", None)
-                if client is None and len(pool) > 1:
-                    client = OpenAIClient.from_env()
                 await event("discussed", assessment=assessment, accessOptions=access, gnbLoad=data["gnbLoad"], coreObservations=core,
                             upfUsage=upf_usage, candidates=data["candidates"], excludedCandidates=excluded)
                 view = RoundView(round_id=run, captured_at=captured_at, demands=copy.deepcopy(demands), gnb_load=copy.deepcopy(data["gnbLoad"]),
@@ -495,6 +493,9 @@ class DirectDecisionRunner:
                 record = new_record(view)
 
                 async def ask_agent(agent, name_, prompt, instructions, schema_name, schema, tools, call_tool):
+                    nonlocal client
+                    if client is None:
+                        client = OpenAIClient.from_env()
                     agent_gateway.current().note(model=client.model)
                     LOG.info("scenario_model_request round=%s agent=%s phase=%s model=%s", run, agent, name_, client.model)
 
@@ -600,6 +601,8 @@ class DirectDecisionRunner:
                     # H is a full decision unless a failed agent call left out a proposal or a review.
                     incomplete = any(message.get("error") for message in record["messages"])
                     skip = record["arbitration"].get("holdReason") or ("negotiation_incomplete" if incomplete else None)
+                    if skip in ("no_candidates", "no_eligible_candidate"):
+                        skip = None  # A conclusive rule-based hold is a completed arbitration.
                     await event("completed", **plan, action=kind, outcome="hold", provenance=provenance,
                                 **(dict(skipReason=skip) if skip else {}))
                     return
