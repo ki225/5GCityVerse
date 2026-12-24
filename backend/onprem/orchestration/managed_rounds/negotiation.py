@@ -27,6 +27,7 @@ from backend.onprem.agents.roles.base import MAX_PROPOSALS, valid_decision
 from backend.onprem.agents.tools import evidence, round_tools
 from backend.onprem.core import agent_gateway
 from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_ID, MIN_RTT_GAIN, OVERLOAD
+from backend.onprem.orchestration.managed_rounds.negotiation_conflicts import conflicts
 
 LOG = logging.getLogger("uvicorn.error.scenario_ai")
 
@@ -425,6 +426,7 @@ async def negotiate(view, ask, record):
             message["answer"] = answer
             record["proposals"][agent] = submitted
     proposals = record["proposals"]
+    record["conflicts"] = conflicts(view, proposals, by_id, brief["protectedUeIds"])
 
     async def review(current, phase):
         """({candidateId: review}, ok). A proposal the reviewer left out is objected to; a failed review accepts nothing."""
@@ -465,6 +467,7 @@ async def negotiate(view, ask, record):
         for agent in rejected:
             effective[agent] += fresh[agent]
         if any(fresh.values()):
+            record["conflicts"] = conflicts(view, effective, by_id, brief["protectedUeIds"])
             second, _ = await review(fresh, "review_revision")
             reviews.update(second)
             record["reviews"] = dict(reviews)
