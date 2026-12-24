@@ -50,6 +50,26 @@ def decision_round():
     return span("cityverse.decision.round", context=Context())
 
 
+@contextmanager
+def gateway_span(entry):
+    fields = entry.fields
+    if fields.get("kind") != "agent":
+        yield
+        return
+    with span("invoke_agent", attributes={"gen_ai.operation.name": "invoke_agent",
+                                           "gen_ai.agent.name": fields.get("agent", "unknown"),
+                                           "cityverse.agent.phase": fields.get("phase", "unknown")}) as current:
+        try:
+            yield
+        finally:
+            for key, attr in (("model", "gen_ai.request.model"), ("reportedModel", "gen_ai.response.model")):
+                if fields.get(key):
+                    current.set_attribute(attr, fields[key])
+            current.set_attribute("cityverse.outcome", entry.outcome or "success")
+            if entry.outcome in ("timeout", "failed", "denied"):
+                current.set_status(trace.StatusCode.ERROR)
+
+
 def decision_context(snapshot, decision_id):
     """The submitted request is the intent identity for rounds predating explicit intent IDs."""
     root = trace.get_current_span()

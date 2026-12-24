@@ -16,6 +16,8 @@ from functools import wraps
 from itertools import count
 from uuid import uuid4
 
+from backend.onprem.core import agent_telemetry
+
 LOG = logging.getLogger("uvicorn.error.agent_gateway")
 ATTEMPT_HEADER = "X-Client-Request-Id"  # an opaque random id
 
@@ -138,16 +140,17 @@ class Attempt(Entry):
 @contextmanager
 def _reported(entry, opened, closed):
     started = time.monotonic()
-    if opened:
-        _emit(opened, entry.fields)
-    try:
-        yield entry
-    except BaseException as error:
-        entry.settle(*_failure(error))
-        raise
-    finally:
-        _emit(closed, dict(entry.fields, outcome=entry.outcome or "success", reason=entry.reason,
-                           ms=round((time.monotonic() - started) * 1000, 1)))
+    with agent_telemetry.gateway_span(entry):
+        if opened:
+            _emit(opened, entry.fields)
+        try:
+            yield entry
+        except BaseException as error:
+            entry.settle(*_failure(error))
+            raise
+        finally:
+            _emit(closed, dict(entry.fields, outcome=entry.outcome or "success", reason=entry.reason,
+                               ms=round((time.monotonic() - started) * 1000, 1)))
 
 
 def _admit(entry, parent):

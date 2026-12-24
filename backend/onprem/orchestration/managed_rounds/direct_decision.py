@@ -489,6 +489,7 @@ class DirectDecisionRunner:
                 record = new_record(view)
 
                 async def ask_agent(agent, name_, prompt, instructions, schema_name, schema, tools, call_tool):
+                    agent_gateway.current().note(model=client.model)
                     LOG.info("scenario_model_request round=%s agent=%s phase=%s model=%s", run, agent, name_, client.model)
 
                     tries = []  # one entry per attempt, failed and retried ones too; negotiate() sums them into the totals

@@ -226,6 +226,7 @@ async def negotiate(view, ask, record):
                     answer, meta = await ask(agent, phase, prompt, role.instructions(phase),
                                              f"negotiation_{agent}_{phase}", schema, round_tools.tool_specs(role, names),
                                              tool)
+                    gate.note(model=meta.get("model") or gate.fields.get("model"), reportedModel=meta.get("reported_model"))
                 except NegotiationFailed as refusal:  # the budget refused it, the agent did not fail
                     gate.settle("denied", refusal.code)
                     raise
