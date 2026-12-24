@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Mapping
 
 from backend.onprem.domain.intents.contracts import closed
+from backend.onprem.domain.scenarios.round_verdict import STALE_SECONDS
 
 MAX_PROPOSALS = 2
 SEVERITY_LEVELS = ("critical", "major", "minor")
@@ -48,12 +49,18 @@ class Role:
     goal: str
     tools: tuple
     proposal_kinds: tuple = ()
+    evidence_kinds: tuple = ()
+    validity_seconds: int = STALE_SECONDS
     phases: Mapping[str, str] = field(default_factory=dict)  # phase -> instruction text
     schemas: Mapping[str, Callable] = field(default_factory=dict)  # phase -> schema builder(**context)
 
     @property
     def can_propose(self):
         return bool(self.proposal_kinds)
+
+    def capabilities(self, captured_at):
+        return dict(proposalKinds=list(self.proposal_kinds), evidenceKinds=list(self.evidence_kinds),
+                    validitySeconds=self.validity_seconds, expiresAt=captured_at + self.validity_seconds)
 
     def tools_for(self, phase):
         """The tools of one phase; none for a phase the role does not have."""

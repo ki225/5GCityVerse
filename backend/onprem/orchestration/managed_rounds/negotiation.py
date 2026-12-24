@@ -125,6 +125,7 @@ def arbitrate(brief, proposals, reviews, by_id, priorities=None):
 def new_record(view):
     own = {agent: [c["id"] for c in domain_candidates(view.candidates, agent)] for agent in PROPOSERS}
     return dict(protocol=PROTOCOL, startedAt=time.time(), candidatesByAgent=own, messages=[], proposals={a: [] for a in PROPOSERS},
+                roleCapabilities={k: role.capabilities(view.captured_at) for k, role in ROLES.items()},
                 reviews={}, revisions={}, abstained={}, arbitration=None, totals=None)
 
 
@@ -190,7 +191,8 @@ async def negotiate(view, ask, record):
         record["messages"].append(message)
         opened = time.monotonic()
         # Another agent's rationale stays readable, without the addresses and subscriber identities it may quote.
-        prompt = json.dumps(round_tools.opaque(dict(header, **body)), ensure_ascii=False, separators=(",", ":"))
+        prompt = json.dumps(round_tools.opaque(dict(header, capabilities=record["roleCapabilities"][agent], **body)),
+                            ensure_ascii=False, separators=(",", ":"))
         message["promptBytes"] = len(prompt.encode())
         answer = None
 
@@ -288,7 +290,7 @@ async def negotiate(view, ask, record):
         proposals = []
         for item in clean_proposals(answer, set(ids), exclude=tried):
             cid = item["candidateId"]
-            if facts.get(cid):
+            if facts.get(cid) and facts[cid].keys() <= set(ROLES[agent].evidence_kinds):
                 proposals.append(dict(candidateId=cid, evidence=facts[cid],
                                       **{k: item[k] for k in ("rationale", "expectedEffect") if k in item}))
         # Publish completed work before waiting on a slower peer.
@@ -354,6 +356,12 @@ async def negotiate(view, ask, record):
             reviews.update(second)
             record["reviews"] = dict(reviews)
     with agent_gateway.span("arbitrate", roundId=view.round_id):
+        now = time.time()
+        for agent in PROPOSERS:
+            if now >= min(record["roleCapabilities"][role]["expiresAt"] for role in ("service", agent)):
+                for proposal in effective[agent]:
+                    reviews[proposal["candidateId"]] = dict(verdict="object", reviewed=False, reason="evidence_expired")
+        record["reviews"] = dict(reviews)
         cid, reason, ranking = arbitrate(brief, effective, reviews, by_id, priorities)
     record["arbitration"] = dict(candidateId=cid, reason=reason, ranking=ranking)
     finalize(record)

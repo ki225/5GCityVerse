@@ -15,6 +15,7 @@ RAN = Role(
     tools=("get_round_overview", "get_ue_qos", "get_cell_load", "get_access_options", "get_host_pressure",
            "get_recent_decisions", "list_my_candidates", "explain_candidate", "get_notes"),
     proposal_kinds=("reattach_ue", "deploy_gnb"),
+    evidence_kinds=("radio", "access", "interruption"),
     phases=dict(propose=_PROPOSE, revise=_REVISE),
     schemas=dict(propose=proposal_schema, revise=proposal_schema),
 )

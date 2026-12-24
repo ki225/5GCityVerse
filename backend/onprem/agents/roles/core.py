@@ -31,5 +31,6 @@ CORE = Role(
     proposal_kinds=("scale_nf", "update_qos", "place_application", "reestablish_sessions", "start_service_flows", "deploy_upf",
                     "drain_upf", "steer_session"),
     phases=dict(propose=_PROPOSE, revise=_REVISE),
+    evidence_kinds=("sessionPath", "upf", "quota", "controlPlane"),
     schemas=dict(propose=proposal_schema, revise=proposal_schema),
 )
