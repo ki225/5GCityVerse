@@ -41,8 +41,8 @@ function Step({step:s,decision:d}:{step:AgentStep;decision:RoundDecision}){
     {s.error&&<p role="alert">{errors[s.error]??s.error}</p>}
     {s.summary&&<p>{s.summary}</p>}
     {s.issues?.map((v,i)=><span className="agent-tag" key={i}>{v.ueId} · {metric[v.metric]} · {severity[v.severity]}</span>)}
-    {s.proposals?.map(p=><p key={p.candidateId}><b>{candidate(p.candidateId)}</b>　{p.rationale}<br/>預期效果　{p.expectedEffect}</p>)}
-    {s.reviews?.map((r,i)=><p key={i}><b data-alert={r.verdict!=='accept'}>{r.candidateId} · {r.verdict==='accept'?'同意':'反對'}</b>　{r.reason}</p>)}
+    {s.proposals?.map(p=><p key={p.candidateId}><b>{candidate(p.candidateId)}</b>　{p.rationale}{p.expectedEffect&&<><br/>目標與預期效果　{p.expectedEffect}</>}</p>)}
+    {s.reviews?.map((r,i)=><p key={i}><b data-alert={r.verdict!=='accept'}>{r.candidateId} · {r.verdict==='accept'?'同意':'反對'}</b>　{r.reason??r.reasonCode}</p>)}
     {s.tools?.length?<details open={s.running}><summary>工具請求 · {s.toolCount??s.tools.length} 次　{s.tools[0].name}{s.tools.length>1?' …':''}</summary>
       {s.tools.map((t,i)=><div key={i} data-alert={t.failed}>{t.name}　{t.blocked?'未執行':t.failed?'失敗':t.ms==null?'未記錄耗時':'完成 · '+t.ms+' ms'}</div>)}
       {s.toolCount!=null&&s.toolCount>s.tools.length&&<small>僅顯示前 {s.tools.length} 筆</small>}</details>

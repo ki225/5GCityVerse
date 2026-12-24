@@ -6,7 +6,7 @@ Three model agents with different goals, tools and levers read the same RoundVie
 - ran: proposes from the radio candidates (reattach_ue, deploy_gnb).
 - core: proposes QoS, placement, session, UPF and stateless NF changes.
 
-Protocol (brief-propose-review-revise-arbitrate/v1), bounded: brief -> proposals (ran and core at once, up to
+Protocol (brief-propose-review-revise-arbitrate/v2), bounded: brief -> proposals (ran and core at once, up to
 MAX_PROPOSALS each) -> review -> one revision by an agent whose proposals were all objected to -> review of the revised
 proposals -> deterministic arbitration. Agents only name candidate ids built by action_candidates and cannot execute
 anything; the arbiter, not a model, picks the one change: the accepted proposal that addresses the most severe issue in the
@@ -23,14 +23,14 @@ import time
 
 from backend.onprem.domain.city.priority import rank as priority_rank
 from backend.onprem.agents.roles import DOMAIN_OF, PROPOSERS, ROLES
-from backend.onprem.agents.roles.base import MAX_PROPOSALS
+from backend.onprem.agents.roles.base import MAX_PROPOSALS, valid_decision
 from backend.onprem.agents.tools import evidence, round_tools
 from backend.onprem.core import agent_gateway
 from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_ID
 
 LOG = logging.getLogger("uvicorn.error.scenario_ai")
 
-PROTOCOL = "brief-propose-review-revise-arbitrate/v1"
+PROTOCOL = "brief-propose-review-revise-arbitrate/v2"
 SEVERITY = {"critical": 3, "major": 2, "minor": 1}
 # Lower is less disruptive: no traffic pause first, then one demand's pause, then a UE re-attach, then new workloads.
 DISRUPTION = {"update_qos": 0, "start_service_flows": 0, "place_application": 1, "reestablish_sessions": 1,
@@ -70,7 +70,7 @@ class NegotiationFailed(Exception):
 
 
 # Review text can repeat a user's position. Pass only structured decisions to proposers.
-OBJECTION_FIELDS = ("candidateId", "verdict", "affectedUe", "metric", "reviewed")
+OBJECTION_FIELDS = ("candidateId", "verdict", "affectedUe", "metric", "reasonCode", "reviewed")
 
 
 def _only(rows, keys):
@@ -142,6 +142,8 @@ def abstention_reason(answer, message, candidate_ids, facts):
         return "budget_exhausted"
     if error in ("not_authorized", "forbidden", "PermissionError"):
         return "no_authority"
+    if error in ("invalid_decision", "SchemaMismatch"):
+        return "invalid_proposal"
     if error or not answer:
         return "agent_failure"
     if not any(facts.get(cid) for cid in candidate_ids):
@@ -273,6 +275,9 @@ async def negotiate(view, ask, record):
             _settle(message, list(meta.get("attempts") or [dict(
                 attempt=1, error=None, usage=_attempt_usage(meta.get("usage")), requests=meta.get("requests") or 0,
                 seconds=round(time.monotonic() - opened, 3))]))
+            if not valid_decision(answer, schema):
+                answer = message["answer"] = None
+                message["error"] = "invalid_decision"
         except (asyncio.CancelledError, Exception) as error:
             message["error"] = "cancelled" if isinstance(error, asyncio.CancelledError) else _code(error)
             # The tries ask() made before giving up; else one failed try with whatever usage the error carried.
@@ -337,8 +342,7 @@ async def negotiate(view, ask, record):
         for item in clean_proposals(answer, set(ids), exclude=tried):
             cid = item["candidateId"]
             if facts.get(cid) and facts[cid].keys() <= set(ROLES[agent].evidence_kinds):
-                proposals.append(dict(evidence.proposal(view, by_id[cid], facts[cid]),
-                                      **{k: item[k] for k in ("rationale", "expectedEffect") if k in item}))
+                proposals.append(evidence.proposal(view, by_id[cid], facts[cid]))
         if not proposals:
             code = abstention_reason(answer, message, ids, facts)
             abstain(record, agent, phase, code, message["error"])

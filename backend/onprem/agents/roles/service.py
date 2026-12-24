@@ -20,7 +20,9 @@ SERVICE = Role(
                 "UE and metric it would harm (or none). A restrict update_qos (params.restrict) lowers the AMBR of a "
                 "lower-priority UE to protect the UEs in its protects: accept it only when a UE in protects really misses "
                 "its target and the restricted UE has a lower priority; when the restricted UE misses its own targets too, "
-                "say in the reason why you still accept. Accept scale_nf for a saturated NF when protecting registration "
+                "use protects_service if you still accept. Accept reasons are addresses_issue, protects_service, "
+                "capacity_relief and capacity_recovery. All other reason codes require an objection. "
+                "Accept scale_nf for a saturated NF when protecting registration "
                 "capacity or a recovery that releases a healthy spare replica, never as a fix for measured throughput, loss or RTT.")),
     schemas=dict(brief=brief_schema, review=review_schema),
 )

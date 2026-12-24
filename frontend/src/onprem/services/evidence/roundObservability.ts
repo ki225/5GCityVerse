@@ -53,8 +53,8 @@ type CitySnapshot = {
 export type AgentStep = {
   agent:string; phase:string; running:boolean; error?:string; seconds?:number; requests?:number; model?:string; summary:string
   issues?:Array<{ueId:string; metric:string; severity:string}>
-  proposals?:Array<{candidateId:string; rationale:string; expectedEffect:string}>
-  reviews?:Array<{candidateId:string; verdict:string; reason:string}>
+  proposals?:Array<{candidateId:string; rationale?:string; expectedEffect?:string}>
+  reviews?:Array<{candidateId:string; verdict:string; reason?:string; reasonCode?:string}>
   toolCount?:number; tools?:Array<{name:string; ms:number|null; failed:boolean; blocked:boolean}>
 }
 type ImpactSummary = {weighted:number; weightedFulfilment:number; jain:number|null; worstUe:string; worst:number}

@@ -306,9 +306,9 @@ def list_proposed(view, args, ctx):
     rows = []
     for agent, proposals in (ctx.get("proposals") or {}).items():
         for p in proposals:
-            rows.append(dict(agent=agent, candidateId=p["candidateId"], rationale=p.get("rationale"),
-                             expectedEffect=p.get("expectedEffect"),
-                             **{k: p[k] for k in ("targetIds", "beneficiaryUeIds", "affectedUeIds", "evidenceIds") if k in p},
+            rows.append(dict(agent=agent, candidateId=p["candidateId"],
+                             **{k: p[k] for k in ("rationale", "expectedEffect", "targetIds", "beneficiaryUeIds",
+                                                  "affectedUeIds", "evidenceIds", "operationGoal") if k in p},
                              candidate=_candidate_view([by_id[p["candidateId"]]])[0] if p["candidateId"] in by_id else None))
     return dict(proposals=rows)
 
@@ -372,7 +372,7 @@ TOOLS = {
     "explain_candidate": ("One candidate in full plus the exclusion reasons for the same kind and scope; use it to check "
                           "a candidate before proposing or reviewing it.",
                           _params(candidateId={"type": "string"}), explain_candidate),
-    "list_proposed": ("Every proposal made in this negotiation with its agent, rationale and candidate content; use it "
+    "list_proposed": ("Every proposal made in this negotiation with its agent, evidence references and candidate content; use it "
                       "when reviewing.",
                       _params(), list_proposed),
     "get_notes": ("The explanatory note of a data topic (qos, access, core or candidates); use it to learn how to read "

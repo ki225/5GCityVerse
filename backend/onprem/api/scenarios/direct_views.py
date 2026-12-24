@@ -113,6 +113,36 @@ def city_view(value, observed):
     return city
 
 
+_REASONS = {
+    'addresses_issue': '回應已觀測的目標差距', 'protects_service': '保護現有服務',
+    'capacity_relief': '緩解資源不足', 'capacity_recovery': '回收閒置容量',
+    'no_improvement': '沒有可確認的改善', 'no_authority': '沒有獲授權的候選操作',
+    'insufficient_evidence': '可用證據不足', 'budget_exhausted': '已用完本輪預算',
+    'protected_ue_risk': '可能影響受保護的 UE', 'continuity_risk': '有服務中斷風險',
+    'quota_conflict': '共用配額衝突', 'invalid_proposal': '未通過提案驗證',
+    'evidence_expired': '證據已過期', 'agent_failure': '角色未完成判斷',
+}
+
+
+def _decision_view(record, message, answer):
+    """Render v2 decisions from verified facts. A v1 transcript retains its original text."""
+    role, phase = message.get('agent'), message.get('phase')
+    abstained = (record.get('abstentions') or {}).get(role) or {}
+    if abstained.get('phase') == phase:
+        return dict(summary=_REASONS.get(abstained.get('code'), '本輪未提案'))
+    if phase == 'brief':
+        brief = record.get('brief') or {}
+        return dict(issues=brief.get('issues'), summary=f"保護 {len(brief.get('protectedUeIds') or [])} 個 UE")
+    if phase in ('propose', 'revise'):
+        proposals = ((record.get('proposals') or {}).get(role) if phase == 'propose'
+                     else ((record.get('revisions') or {}).get(role) or {}).get('proposals'))
+        return dict(proposals=[dict(candidateId=p.get('candidateId'),
+                                    rationale=f"引用 {len(p.get('evidenceIds') or [])} 筆證據，影響 {len(p.get('affectedUeIds') or [])} 個 UE",
+                                    expectedEffect='、'.join(p.get('targetIds') or []) or p.get('operationGoal', ''))
+                               for p in proposals or []])
+    return dict(reviews=[dict(r, reason=_REASONS.get(r.get('reasonCode'), '未確認')) for r in answer.get('reviews') or []])
+
+
 def agent_trace(d, live=None):
     """Only public role outputs and tool receipts. Never poll prompts, arguments or raw provider responses."""
     def excerpt(text):
@@ -125,6 +155,8 @@ def agent_trace(d, live=None):
         if not isinstance(m, dict):
             continue
         answer = m.get('answer') if isinstance(m.get('answer'), dict) else {}
+        if record.get('protocol') == 'brief-propose-review-revise-arbitrate/v2' and (answer or m.get('error')):
+            answer = _decision_view(record, m, answer)
         step = {k: m[k] for k in ('agent', 'phase', 'error', 'seconds', 'requests', 'model') if k in m}
         step['running'] = bool(live and not m.get('attempts') and not m.get('error'))
         step['summary'] = excerpt(answer.get('summary') or answer.get('note') or '')
@@ -135,7 +167,7 @@ def agent_trace(d, live=None):
                          for t in calls[:24] if isinstance(t, dict)]
         for group, keys in (('issues', ('ueId', 'metric', 'severity')),
                             ('proposals', ('candidateId', 'rationale', 'expectedEffect')),
-                            ('reviews', ('candidateId', 'verdict', 'reason'))):
+                            ('reviews', ('candidateId', 'verdict', 'reason', 'reasonCode'))):
             if answer.get(group):
                 step[group] = [{k: excerpt(item[k]) for k in keys if k in item}
                                for item in answer[group][:20] if isinstance(item, dict)]
