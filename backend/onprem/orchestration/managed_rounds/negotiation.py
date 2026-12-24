@@ -185,20 +185,23 @@ async def negotiate(view, ask, record):
         def tool(name, args):
             started = time.monotonic()
             with agent_gateway.join("tool", name) as gate:
-                # Proposal lists change during review. Candidate views also depend on the caller's domain.
-                if name not in names:
+                if name not in names:  # authorized for this role and phase before the shared cache is looked at
                     result = dict(error="tool unavailable in this phase")
                     gate.settle("denied", "not_authorized")
-                elif name == "list_proposed":
+                elif name == "list_proposed":  # changes during review: always read live, never the snapshot's
                     result = round_tools.call_tool(view, role, name, args, ctx)
                 else:
+                    gate.note(snapshotVersion=view.version, capturedAt=view.captured_at)
+                    # Candidate views also depend on the caller's domain.
                     key = (None if name in ("get_round_overview", "get_cell_load", "get_ue_qos", "get_notes") else agent,
                            name, json.dumps(args, sort_keys=True))
                     if key in cache:
-                        gate.settle("cache_hit")
+                        result, source = cache[key]
+                        gate.settle("cache_hit", sourceCallId=source)
                     else:
-                        cache[key] = round_tools.call_tool(view, role, name, args, ctx)
-                    result = cache[key]
+                        result = round_tools.call_tool(view, role, name, args, ctx)
+                        if not result.get("error"):
+                            cache[key] = result, gate.id
             # Visible while the next model request is in flight. The adapter supplies the final receipts.
             message["toolCalls"].append(dict(name=name, ms=round((time.monotonic()-started)*1000, 1),
                                              error=bool(result.get("error")) if isinstance(result, dict) else False))

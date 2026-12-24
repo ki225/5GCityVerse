@@ -6,8 +6,11 @@ The tools cannot change anything; proposals, reviews and the brief are the agent
 Which tools a role may call is Role.tools (agents/roles); this module has no permission table. A refused or malformed call
 returns {"error": ...} to the model instead of raising.
 """
+import hashlib
 import json
-from dataclasses import dataclass, field
+import time
+from dataclasses import dataclass, field, fields
+from functools import cached_property
 
 from backend.onprem.domain.city.priority import PRIORITY_RANK, rank
 from backend.onprem.domain.intents.contracts import closed
@@ -32,6 +35,13 @@ class RoundView:
     upf_slots: dict = field(default_factory=dict)  # {slotId: slot registry view}
     upf_sites: dict = field(default_factory=dict)  # {site: dict(budgetMillicores, usedMillicores = measured, requestedMillicores, budgetMemoryBytes, requestedMemoryBytes, unknown)} of the sites with slots
     upf_load: dict = field(default_factory=dict)  # {upfId: access_options.upf_loads row} of the shared UPF and every slot
+    captured_at: float = field(default_factory=time.time, compare=False)  # when the readings were frozen into this view
+
+    @cached_property
+    def version(self):
+        """Short digest of the frozen readings: every answer from this view, cached or not, is attributed to it."""
+        body = [getattr(self, f.name) for f in fields(self) if f.name != "captured_at"]
+        return hashlib.sha256(json.dumps(body, default=str, skipkeys=True).encode()).hexdigest()[:16]
 
     def ue_ids(self):
         return sorted({d.get("ueId") for d in self.demands.values() if d.get("ueId")})
