@@ -333,6 +333,7 @@ class DirectRounds:
 
     def operation(self, key):
         from backend.onprem.domain.scenarios.decision_results import discussion
+        from backend.onprem.domain.scenarios.decision_verification import verification
         with self.database.readonly_connection() as db:
             row = db.execute("SELECT r.round_id,d.value FROM rounds r, json_each(r.snapshot,'$.aiDecisions') d "
                              "WHERE json_extract(d.value,'$.id')=?", (key,)).fetchone()
@@ -343,7 +344,7 @@ class DirectRounds:
         return dict(operation_id=key, kind=d['action'], status=d['phase'], scenarioRunId=run,
                     applied=d['applied'], improved=d['improved'], error=d.get('error'),
                     plan=dict(actions=[d['choice']] if d.get('choice') else []), readback=d.get('readback'),
-                    evidence=decision_detail(d),
+                    evidence=decision_detail(d), verification=verification(d),
                     orchestration=discussion(dict(roundId=run, aiDecisions=[d])))
 
     def begin(self, body, queue, rows):
@@ -432,6 +433,8 @@ class DirectRounds:
             if value['stage'] != 'running' or decision['phase'] != 'applying':
                 return 'refused', f"the decision is {decision['phase']} in a round that is {value['stage']}"
             decision['executionClaimedAt'] = now()
+            from backend.onprem.domain.scenarios.decision_verification import verification
+            decision['verification'] = verification(decision)
             db.execute('UPDATE rounds SET snapshot=? WHERE round_id=?', (json.dumps(value), run))
             return 'claimed', None
 

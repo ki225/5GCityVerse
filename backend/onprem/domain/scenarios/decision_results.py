@@ -6,6 +6,7 @@ import logging
 from math import inf
 
 from backend.onprem.domain.scenarios.decision_impact import decision_impact, violation_windows
+from backend.onprem.domain.scenarios.decision_verification import verification as verify_change
 from backend.onprem.domain.intents.discussion_readmodel import empty_discussion
 from backend.onprem.domain.intents.quality_targets import (
     is_loss_target,
@@ -150,6 +151,8 @@ def record_event(snapshot, item, stamp):
         del decisions[:-1000]
     d = next(row for row in reversed(decisions) if row["id"] == key)
     d.update(fields, phase=phase)
+    if d.get("action") and d["action"] != "hold":
+        d["verification"] = verify_change(d)
     timings = d.get("phaseTimings")
     measurement = d.get("measurementState")
     finished = phase in ("completed", "measured", "failed", "cancelled") or (

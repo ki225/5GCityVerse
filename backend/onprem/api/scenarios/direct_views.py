@@ -6,6 +6,7 @@ from backend.onprem.domain.evidence.topology import project_topology
 from backend.onprem.domain.scenarios.connection_progress import project_connections
 from backend.onprem.domain.scenarios.demand import SCENARIO_SLICES
 from backend.onprem.domain.scenarios.decision_funnel import decision_funnel
+from backend.onprem.domain.scenarios.decision_verification import verification
 from backend.onprem.domain.scenarios.lifecycle import scenario_lifecycle, round_released
 
 LOG = logging.getLogger('uvicorn.error.scenario_ai')
@@ -231,14 +232,16 @@ def observation_view(value, context, after, limit, scenario, archived=None, qual
                               trace=agent_trace(d, live.get(d["id"])) if recent else None,
                               evidence=decision_detail(d, light=True) if recent else None,
                               **{k: d[k] for k in ('skipReason', 'insufficientSamples', 'decisionPolicy', 'applied',
-                                                   'assessment', 'impact') if k in d},
+                                                   'assessment', 'impact', 'verification') if k in d},
                               **({k: d.get(k) for k in ('accessOptions', 'gnbLoad')} if d is observed else {})))
         if d.get('choice') and d['action'] != 'hold':
             demand = d['choice'].get('demandId')
             sample = latest.get(demand) or {}
+            status = verification(d)
             changes.append(dict(id=d['id'], kind='qer-policy' if d['action']=='update_qos' else d['action'],
                 decisionId=d['id'], cycle=d['cycle'], scenario=sample.get('scenario'), requested=True,
-                accepted=d['applied'], installed=d['applied'], effectVerified=d['improved'],
+                accepted=status['accepted'], installed=status['applied'], effectVerified=status['dataPlaneEffective'],
+                serviceFulfilled=status['serviceFulfilled'],
                 profileId=None, policyRevision=None, podChange='unknown', **refs))
     catalog = runner.catalog if runner else {}
     view = discussion(value)
