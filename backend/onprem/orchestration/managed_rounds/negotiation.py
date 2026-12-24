@@ -23,7 +23,7 @@ import time
 from backend.onprem.domain.city.priority import rank as priority_rank
 from backend.onprem.agents.roles import DOMAIN_OF, PROPOSERS, ROLES
 from backend.onprem.agents.roles.base import MAX_PROPOSALS
-from backend.onprem.agents.tools import round_tools
+from backend.onprem.agents.tools import evidence, round_tools
 from backend.onprem.core import agent_gateway
 from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_ID
 
@@ -68,8 +68,7 @@ class NegotiationFailed(Exception):
         self.phase, self.code = phase, code
 
 
-# What a proposer gets of the service agent's answers. Its free text (summary, note, reason) can repeat a user's position.
-ISSUE_FIELDS = ("ueId", "metric", "severity")
+# Review text can repeat a user's position. Pass only structured decisions to proposers.
 OBJECTION_FIELDS = ("candidateId", "verdict", "affectedUe", "metric", "reviewed")
 
 
@@ -261,11 +260,13 @@ async def negotiate(view, ask, record):
                      message["error"] or "ok")
         return answer, message
 
-    answer, message = await call("service", "brief", dict(overview=round_tools.bounded_result(overview)),
+    gaps = evidence.service_gaps(view)
+    answer, message = await call("service", "brief", dict(overview=round_tools.bounded_result(overview),
+                                                         gaps=round_tools.bounded_result(gaps)),
                                  ROLES["service"].output_schema("brief", ue_ids=ue_ids))
     if answer is None:
         raise NegotiationFailed("brief", message["error"] or "no_answer")
-    brief = answer
+    brief = record["brief"] = evidence.service_brief(view, gaps, answer)
 
     async def propose(agent, phase, extra=None):
         ids = [c["id"] for c in own[agent]]
@@ -275,7 +276,7 @@ async def negotiate(view, ask, record):
         shortlist = [dict(id=c["id"], kind=c["kind"], ueId=c.get("ueId")) for c in own[agent][:24]]
         recent = [{k: d.get(k) for k in ("choice", "outcome", "improved")}
                   for d in round_tools.recent_decisions(view, ROLES[agent], 3)]
-        body = dict(brief=dict(issues=_only(brief.get("issues") or [], ISSUE_FIELDS)), candidates=shortlist, total=len(ids), recent=recent)
+        body = dict(brief=round_tools.bounded_result(brief), candidates=shortlist, total=len(ids), recent=recent)
         if extra:
             body.update(extra, objections=_only(extra["objections"], OBJECTION_FIELDS))
         answer, message = await call(agent, phase, body, ROLES[agent].output_schema(phase, ids=ids))

@@ -25,9 +25,10 @@ def _options(values):
 
 
 def brief_schema(*, ue_ids=(), **_):
-    issue = closed({"ueId": _options(ue_ids) if ue_ids else {"type": "string", "maxLength": 64},
-                    "metric": _options(METRICS), "severity": _options(SEVERITY_LEVELS), "note": TEXT})
-    return closed({"summary": TEXT, "issues": {"type": "array", "maxItems": 20, "items": issue}})
+    ue = _options(ue_ids) if ue_ids else {"type": "string", "maxLength": 64}
+    issue = closed({"ueId": ue, "metric": _options(METRICS[:-1]), "severity": _options(SEVERITY_LEVELS)})
+    return closed({"protectedUeIds": {"type": "array", "maxItems": 20, "items": ue},
+                   "issues": {"type": "array", "maxItems": 20, "items": issue}})
 
 
 def proposal_schema(*, ids, **_):
