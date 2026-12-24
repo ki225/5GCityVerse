@@ -43,3 +43,31 @@ def timeline(d):
             events.append(dict(phase="verify", at=d.get("measuredAt"), effective=status["dataPlaneEffective"],
                                fulfilled=status["serviceFulfilled"], missing=len(d.get("pendingDemandIds") or [])))
     return events
+
+
+def gateway_page(ledger, run, decision, after):
+    import sqlite3
+    from backend.onprem.core.agent_telemetry import safe_fields
+
+    if ledger is None:
+        return dict(status="unavailable", events=[], nextCursor=after, hasMore=False)
+    try:
+        rows, cursor, more = ledger.page(decision["id"], after)
+    except (OSError, sqlite3.Error, ValueError):
+        return dict(status="unavailable", events=[], nextCursor=after, hasMore=False)
+    scope = safe_fields(dict(roundId=run))["roundId"]
+    trace = (decision.get("traceparent") or "").split("-")
+    events = []
+    for raw in rows:
+        if (not isinstance(raw, dict) or raw.get("decisionId") != decision["id"]
+                or raw.get("event") not in ("call.received", "call.finished", "attempt.started", "attempt.finished")
+                or raw.get("roundId") not in (None, scope)
+                or (len(trace) == 4 and raw.get("traceId") and raw["traceId"] != trace[1])):
+            continue
+        entry = safe_fields(raw)
+        entry.pop("roundId", None)
+        if not entry.get("callId") or entry["callId"] == "other":
+            continue
+        stamp = raw.get("at")
+        events.append(dict(entry, event=raw["event"], at=stamp if type(stamp) in (float, int) and 0 <= stamp < 2**40 else None))
+    return dict(status="available", events=events, nextCursor=cursor, hasMore=more)

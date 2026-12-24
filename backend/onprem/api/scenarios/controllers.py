@@ -58,7 +58,8 @@ class ScenarioController:
         return await asyncio.to_thread(JSONResponse, value, headers={'Cache-Control': 'no-store'})
 
     async def decision_history(self, request):
-        value = await self.queries.decision_history(query_id(request, 'roundId'), query_id(request, 'decisionId'))
+        cursor = query_id(request, 'callsAfter') if 'callsAfter' in request.query_params else None
+        value = await self.queries.decision_history(query_id(request, 'roundId'), query_id(request, 'decisionId'), cursor)
         return JSONResponse(value, headers={'Cache-Control': 'no-store'})
 
     async def round_events(self, request):

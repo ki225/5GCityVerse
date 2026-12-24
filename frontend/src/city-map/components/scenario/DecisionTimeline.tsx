@@ -2,6 +2,7 @@ import {useEffect,useState} from 'react'
 import {api,withQuery} from '../../../services/apiPaths'
 import {scenarioRead} from '../../../onprem/services/onpremScenarios'
 import type {RoundDecision} from '../../../onprem/services/evidence/roundObservability'
+import {GatewayCalls} from './GatewayCalls'
 
 const phases:Record<string,string>={brief:'服務需求',propose:'提案',review:'服務審查',cross_review:'跨域審查',
   revise:'修訂',review_revision:'修訂審查',cross_review_revision:'跨域複審',arbitrate:'仲裁',hold:'維持現狀',
@@ -63,6 +64,7 @@ export function DecisionTimeline({roundId,decisions}:{roundId:string;decisions:R
         {decisions.map(d=><option key={d.id} value={d.id}>第 {d.cycle+1} 輪</option>)}
       </select></label>{' '}
       <HistoryView key={decision.id} roundId={roundId} decision={decision}/>
+      <GatewayCalls key={'calls-'+decision.id} roundId={roundId} decisionId={decision.id}/>
     </>}
   </details>
 }

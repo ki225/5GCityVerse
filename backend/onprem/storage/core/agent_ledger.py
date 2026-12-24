@@ -73,6 +73,19 @@ class AgentLedger:
             if db is not None:
                 db.close()
 
+    def page(self, decision_id, after, limit=200):
+        """Seek in one authorized decision without blocking a batch writer or loading the full journal."""
+        if not self.path.is_file():
+            return [], after, False
+        db = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=0.5)
+        try:
+            rows = db.execute("SELECT seq,body FROM events WHERE decision=? AND seq>? ORDER BY seq LIMIT ?",
+                              (decision_id, after, limit + 1)).fetchall()
+            return ([json.loads(body) for _, body in rows[:limit]],
+                    rows[min(len(rows), limit) - 1][0] if rows else after, len(rows) > limit)
+        finally:
+            db.close()
+
     def events(self, decision_id):
         """For a decision already authorized by the caller; run on a worker thread."""
         if not self.path.is_file():
