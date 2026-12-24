@@ -141,7 +141,9 @@ def _decision_view(record, message, answer):
                                     rationale=f"引用 {len(p.get('evidenceIds') or [])} 筆證據，影響 {len(p.get('affectedUeIds') or [])} 個 UE",
                                     expectedEffect='、'.join(p.get('targetIds') or []) or p.get('operationGoal', ''))
                                for p in proposals or []])
-    return dict(reviews=[dict(r, reason=_REASONS.get(r.get('reasonCode'), '未確認')) for r in answer.get('reviews') or []])
+    from backend.onprem.api.scenarios.decision_history import review_rows
+    votes = review_rows(record, phase or '', role, answer)
+    return dict(reviews=[dict(r, reason=_REASONS.get(r.get('reasonCode'), '未確認')) for r in votes])
 
 
 def agent_trace(d, live=None):

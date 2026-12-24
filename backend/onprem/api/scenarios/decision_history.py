@@ -11,6 +11,18 @@ def _candidate(value):
     return value if isinstance(value, str) and re.fullmatch(r"H|C[0-9]{1,8}", value) else None
 
 
+def review_rows(record, phase, agent, answer):
+    """A duplicate, invalid or missing reply can differ from the vote used by arbitration."""
+    votes = record.get("reviewVotes")
+    if not isinstance(votes, dict):
+        return [row for row in (answer.get("reviews") or [])[:20] if isinstance(row, dict)]
+    revisions = {_candidate(p.get("candidateId")) for group in (record.get("revisions") or {}).values()
+                 if isinstance(group, dict) for p in group.get("proposals") or [] if isinstance(p, dict)}
+    return [dict(by_role[agent], candidateId=cid) for cid, by_role in votes.items()
+            if _candidate(cid) and (cid in revisions) == phase.endswith("_revision")
+            and isinstance(by_role, dict) and isinstance(by_role.get(agent), dict)][:20]
+
+
 def timeline(d):
     record = d.get("negotiation") or {}
     events = []
@@ -25,9 +37,9 @@ def timeline(d):
         elif phase == "revise":
             proposals = (record.get("revisions", {}).get(agent) or {}).get("proposals", proposals)
         proposed = [_candidate(p.get("candidateId")) for p in proposals[:8] if isinstance(p, dict)]
-        reviews = [dict(candidateId=cid, verdict=r["verdict"]) for r in (answer.get("reviews") or [])[:20]
-                   if isinstance(r, dict) and r.get("verdict") in ("accept", "object")
-                   and (cid := _candidate(r.get("candidateId")))]
+        rows = review_rows(record, phase, agent, answer) if "review" in phase else []
+        reviews = [dict(candidateId=cid, verdict=r["verdict"]) for r in rows
+                   if r.get("verdict") in ("accept", "object") and (cid := _candidate(r.get("candidateId")))]
         events.append(dict(phase=phase, agent=agent, at=message.get("startedAt"), seconds=message.get("seconds"),
                            failed=bool(message.get("error")), proposed=list(filter(None, proposed)), reviews=reviews,
                            issues=len(answer.get("issues") or ())))
