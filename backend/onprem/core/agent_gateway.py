@@ -12,9 +12,11 @@ import re
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
+from itertools import count
 from uuid import uuid4
 
 LOG = logging.getLogger("uvicorn.error.agent_gateway")
+ATTEMPT_HEADER = "X-Client-Request-Id"  # an opaque random id
 
 _CURRENT = ContextVar("agent_gateway_call", default=None)
 _SINK = ContextVar("agent_gateway_sink", default=None)
@@ -83,6 +85,16 @@ class Call(Entry):
         self.attributes = {**(parent.attributes if parent else {}), **attributes}  # a child belongs to its parent's round
         super().__init__(kind=kind, name=_label(name), parentCallId=parent.id if parent else None, **self.attributes)
         self.note(callId=self.id)
+        self.attempts = count(1)  # next() is atomic: parallel tasks and worker threads never share a number
+
+
+class Attempt(Entry):
+    def __init__(self, transport, target, parent):
+        super().__init__(transport=transport, target=_label(target))
+        self.headers = {}
+        if parent is not None:
+            self.note(attemptId=self.id, callId=parent.id, number=next(parent.attempts))
+            self.headers = {ATTEMPT_HEADER: self.id}  # lets the receiver's log be matched to the attempt
 
 
 @contextmanager
@@ -109,6 +121,18 @@ def call(kind, name, **attributes):
             yield entry
         finally:
             _CURRENT.reset(token)
+
+
+@contextmanager
+def attempt(transport, target):
+    """One request leaving this process for the current call. Outside a call (monitors, teardown) nothing is reported."""
+    parent = _CURRENT.get()
+    entry = Attempt(transport, target, parent)
+    if parent is None:
+        yield entry
+    else:
+        with _reported(entry, "attempt.started", "attempt.finished"):
+            yield entry
 
 
 @contextmanager

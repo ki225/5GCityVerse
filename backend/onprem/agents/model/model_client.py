@@ -16,6 +16,8 @@ import time
 import urllib.error
 import urllib.request
 
+from backend.onprem.core import agent_gateway
+
 ALLOWED_MODEL = "gpt-5.5"
 
 _TRANSPORT_CLASSES=frozenset({'authentication','rate_limited','server_error','http_error',
@@ -173,9 +175,11 @@ class OpenAIClient:
         """One cancellable Responses request. The scheduler owns the next attempt."""
         import httpx
         request, digest = self._structured_request(prompt, instructions, name, schema)
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            async with client.stream('POST', self.API_URL, headers=dict(request.header_items()),
-                                     content=request.data) as response:
+        with (agent_gateway.call('model', 'openai.responses', model=self.model),
+              agent_gateway.attempt('http', 'openai.responses') as attempt):
+            async with (httpx.AsyncClient(timeout=self.timeout) as client,
+                        client.stream('POST', self.API_URL, headers={**dict(request.header_items()), **attempt.headers},
+                                      content=request.data) as response):
                 if not response.is_success:
                     try:
                         failure = json.loads(await response.aread()).get('error', {})
@@ -186,6 +190,7 @@ class OpenAIClient:
                         detail = ''
                     failure = OpenAIError(f'Responses API HTTP {response.status_code} {detail}'.rstrip())
                     failure.http_status = response.status_code
+                    attempt.settle('failed', f'http_{response.status_code}')
                     raise failure
                 raw = bytearray()
                 async for chunk in response.aiter_bytes():
@@ -237,21 +242,27 @@ class OpenAIClient:
                 if tools:
                     payload.update(tools=tools,tool_choice='none' if forced else 'auto',parallel_tool_calls=True)
                 content=json.dumps(payload,allow_nan=False).encode()
-                if before_request is not None:
-                    before_request(usage)
-                requests+=1
-                state['requests']=requests
-                response=await client.post(self.API_URL,headers=headers,content=content)
-                if not response.is_success:
-                    try:
-                        failure=response.json().get('error',{})
-                        detail=str(failure.get('code') or failure.get('type') or '')[:90]
-                        if response.status_code==400:detail+=' '+str(failure.get('message') or '')[:220]
-                    except (TypeError,ValueError,AttributeError):detail=''
-                    failure=OpenAIError(f'Responses API HTTP {response.status_code} {detail}'.rstrip())
-                    failure.http_status=response.status_code
-                    failure.code=f'provider_http_{response.status_code}'
-                    raise failure
+                with agent_gateway.call('model','openai.responses',model=self.model,turn=requests+1) as gate:
+                    if before_request is not None:
+                        try:before_request(usage)
+                        except Exception as refusal:
+                            gate.settle('denied',getattr(refusal,'code',None) or type(refusal).__name__)
+                            raise
+                    requests+=1
+                    state['requests']=requests
+                    with agent_gateway.attempt('http','openai.responses') as attempt:
+                        response=await client.post(self.API_URL,headers={**headers,**attempt.headers},content=content)
+                        if not response.is_success:attempt.settle('failed',f'http_{response.status_code}')
+                    if not response.is_success:
+                        try:
+                            failure=response.json().get('error',{})
+                            detail=str(failure.get('code') or failure.get('type') or '')[:90]
+                            if response.status_code==400:detail+=' '+str(failure.get('message') or '')[:220]
+                        except (TypeError,ValueError,AttributeError):detail=''
+                        failure=OpenAIError(f'Responses API HTTP {response.status_code} {detail}'.rstrip())
+                        failure.http_status=response.status_code
+                        failure.code=f'provider_http_{response.status_code}'
+                        raise failure
                 raw=response.content
                 if len(raw)>2*1024*1024:raise OpenAIError('Responses API exceeded size limit')
                 try:
