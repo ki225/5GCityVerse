@@ -47,6 +47,45 @@ class ActionRejected(ValueError):
     """The action was refused by validation before anything was written, so it changed nothing (applied=False)."""
 
 
+# What the executor can change: per kind the fields it needs, then the ones it also takes. Their ranges are checked where the
+# live rows are known; every other field (an owner, a SUPI, an address ...) is refused instead of ignored.
+ACTION_FIELDS = dict(
+    start_service_flows=(dict(demandId=str), {}),
+    stop_service_flows=(dict(demandId=str), {}),
+    place_application=(dict(demandId=str, site=str), {}),
+    remove_application=(dict(demandId=str), {}),
+    reestablish_sessions=(dict(demandId=str), {}),
+    reattach_ue=(dict(demandId=str, gnb=str), {}),
+    update_qos=(dict(demandId=str, uplinkKbps=int, downlinkKbps=int), dict(restrict=bool, protects=list)),
+    steer_session=(dict(demandId=str, upf=str), dict(rollback=bool)),
+    deploy_upf=(dict(slot=str), {}),
+    drain_upf=(dict(slot=str), {}),
+    deploy_gnb=(dict(facility=str), {}),
+    scale_nf=(dict(deployment=str, replicas=int), dict(recovery=bool)),
+)
+
+
+def check_fields(action):
+    """ActionRejected unless the action has exactly the fields its kind supports, each of the right type.
+
+    The reasons are recorded, so they never repeat an unknown kind, and of the unknown fields only plain words (no SUPI or
+    address)."""
+    kind = action.get("kind") if isinstance(action, dict) else None
+    if not isinstance(kind, str) or kind not in ACTION_FIELDS:
+        raise ActionRejected("Unknown round action")
+    required, optional = ACTION_FIELDS[kind]
+    allowed = dict(required, **optional)
+    unsupported = sorted({k if isinstance(k, str) and k.isalpha() and len(k) <= 32 else "invalid"
+                          for k in set(action) - set(allowed) - {"kind"}})
+    if unsupported:
+        raise ActionRejected(f"{kind} cannot change {', '.join(unsupported)}")
+    wrong = {k for k, expected in allowed.items() if (k in required or k in action) and type(action.get(k)) is not expected}
+    if "protects" in action and "protects" not in wrong and not all(isinstance(k, str) and k for k in action["protects"]):
+        wrong.add("protects")
+    if wrong:
+        raise ActionRejected(f"{kind} needs a valid {', '.join(sorted(wrong))}")
+
+
 def action_catalog(context, config):
     if not getattr(context, "bootstrap_commission", None) or not getattr(context, "kube_cache", None):
         return {}
@@ -368,8 +407,14 @@ class DecisionActions:
     async def execute(self, run, body, action, operation=None):
         """The only way a chosen change is written: one gateway call per action. The moves of a drain and the steer back of a
         failed steer are calls of their own under it."""
-        with agent_gateway.call("action", action["kind"], roundId=run) as gate:
+        kind = action.get("kind") if isinstance(action, dict) else None
+        name = kind if isinstance(kind, str) and kind in ACTION_FIELDS else "invalid"  # a made-up kind is not reported
+        with agent_gateway.call("action", name, roundId=run) as gate:
             try:
+                if name == "invalid":
+                    check_fields(action)  # refuses it here, where nothing has read the action yet; run_action checks the rest
+                if action.get("rollback"):  # only _execute may compensate; the mark lifts checks of a normal steer
+                    raise ActionRejected("A rollback cannot be requested")
                 return await self._execute(run, body, action, operation)
             except ActionRejected:
                 gate.settle("denied", "action_rejected")
@@ -435,6 +480,7 @@ class DecisionActions:
             raise
 
     async def run_action(self, run, body, action, operation):
+        check_fields(action)
         kind = action["kind"]
         if kind == "deploy_gnb":
             if action["facility"] not in candidates(self.context):
@@ -590,17 +636,16 @@ class DecisionActions:
                     row.get("trafficStarted") and not row.get("trafficStopped")
                 )
                 site = action.get("site")
-                if site:
+                if kind == "place_application":
                     try:
                         node = self.site_node(ops, site)
                     except ValueError as error:  # unknown site or no node there; nothing was written yet
                         raise ActionRejected(str(error)) from None
-                    if kind == "place_application":
-                        registry = registry_for(self.context)
-                        full = move_room(context_view(self.context, registry.view() if registry is not None else {},
-                                                      current["startupReceipt"]["demands"]), site, [row])
-                        if full:
-                            raise ActionRejected(full)
+                    registry = registry_for(self.context)
+                    full = move_room(context_view(self.context, registry.view() if registry is not None else {},
+                                                  current["startupReceipt"]["demands"]), site, [row])
+                    if full:
+                        raise ActionRejected(full)
                 await save(row, resumeTraffic=bool(restart and site))
                 if restart:
                     await stop(row)
@@ -785,8 +830,6 @@ class DecisionActions:
                             except Exception as resume_error:
                                 LOG.warning("traffic resume after failed %s of %s: %s", kind, r["demandId"], resume_error)
                     raise
-            else:
-                raise ValueError("Unknown round action " + kind)
             steered = dict(upf=dict(before=upf_before, after=row.get("upfId"), requested=upf_target,
                                     smfSelected=row.get("upfId")),
                            applicationSiteChange=dict(before=app_before.get(row["demandId"]), after=row.get("applicationSite")),
