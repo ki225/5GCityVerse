@@ -246,10 +246,9 @@ class CityDemandWorkspace:
         _body(payload, {"schemaVersion", "expectedRevision", "serviceDemands"})
         revision = _revision(payload["expectedRevision"])
         demands = parse_service_demands(payload["serviceDemands"])
-        source = self.repository.source(city_id, run_id, revision)
+        source, origin = self.repository.source(city_id, run_id, revision, with_origin=True)
         self._current_city(city_id, source["cityDefinitionRef"])
         self._check_serving_gnbs(demands)
-        origin = self.repository.get(city_id, run_id, revision).get("intentOrigin", {})
         if origin:
             intent_draft.check_revision(source["serviceDemands"], demands)
             if origin.get("context"):
@@ -394,8 +393,7 @@ class CityDemandWorkspace:
         return await asyncio.to_thread(self._copy, city_id, round_id)
 
     def _copy(self, city_id, round_id):
-        source = self.repository.source(city_id, round_id, require_frozen=True)
-        origin = self.repository.get(city_id, round_id).get("intentOrigin")
+        source, origin = self.repository.source(city_id, round_id, require_frozen=True, with_origin=True)
         request = {
             "schemaVersion": SCHEMA, "requestId": "copy-" + hashlib.sha256(
                 (round_id + ":" + str(source["scenarioDemandRef"]["revision"]) + ":" + self._now()).encode()).hexdigest()[:32],

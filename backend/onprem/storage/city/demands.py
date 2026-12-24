@@ -52,6 +52,11 @@ class CityDemandRepository(Journal):
         return source
 
     @staticmethod
+    def _origin(db, run_id):
+        origin = db.execute("SELECT origin_json FROM city_demand_origins WHERE run_id=?", (run_id,)).fetchone()
+        return json.loads(origin[0]) if origin else None
+
+    @staticmethod
     def _execution_started(db, run_id):
         return db.execute("SELECT 1 FROM scenario_submissions WHERE round_id=? "
                           "UNION ALL SELECT 1 FROM rounds WHERE round_id=? LIMIT 1",
@@ -76,9 +81,9 @@ class CityDemandRepository(Journal):
             "nativeExecution": self._execution_view(db, row, revision),
         }
         result['orchestration'] = self._discussion_view(db, row, source['scenarioDemandRef']['revision'])
-        origin = db.execute("SELECT origin_json FROM city_demand_origins WHERE run_id=?", (row["run_id"],)).fetchone()
+        origin = self._origin(db, row["run_id"])
         if origin:
-            result["intentOrigin"] = json.loads(origin[0])
+            result["intentOrigin"] = origin
         return result
 
     def intent_source(self, city_id, run_id, revision):
@@ -224,7 +229,7 @@ class CityDemandRepository(Journal):
                 break  # a frozen draft that ran: older drafts are history, not work in progress
         return None
 
-    def source(self, city_id, run_id, revision=None, *, require_frozen=False):
+    def source(self, city_id, run_id, revision=None, *, require_frozen=False, with_origin=False):
         with self.read() as db:
             row = self._run(db, city_id, run_id)
             selected = revision or str(row["head_revision"])
@@ -233,8 +238,8 @@ class CityDemandRepository(Journal):
                     fail(409, "draft.not_frozen", "Exact scenario demands must be frozen before admission")
                 if selected != str(row["head_revision"]):
                     fail(409, "draft.version_conflict", "Only the frozen final revision can be admitted")
-            self._view(db, row, selected)
-            return self._source(db, row, selected)
+            source = self._source(db, row, selected)
+            return (source, self._origin(db, run_id)) if with_origin else source
 
     def update(self, city_id, run_id, expected_revision, demands, now, validate):
         with self.write() as db:
