@@ -6,6 +6,7 @@ import logging
 from math import inf
 
 from backend.onprem.domain.scenarios.decision_impact import decision_impact, violation_windows
+from backend.onprem.domain.scenarios.decision_recovery import handoff
 from backend.onprem.domain.scenarios.decision_verification import (
     data_plane_effect, peer_regressions, receiver_matches, verification as verify_change,
 )
@@ -172,6 +173,9 @@ def record_event(snapshot, item, stamp):
         timings = dict(timings, measure=timing)
         fields["phaseTimings"] = d["phaseTimings"] = timings
     if finished:
+        if incident := handoff(d, stamp):
+            d["humanHandoff"] = fields["humanHandoff"] = incident
+            snapshot.setdefault("humanHandoff", incident)
         if d.get("impactScope") and (phase == "measured" or measurement == "round_ended"):
             impact = d["impact"] = decision_impact(d)
             fields["impact"] = {k: v for k, v in impact.items() if k != "perUe"}
@@ -205,10 +209,10 @@ def record_event(snapshot, item, stamp):
         endedAt=stamp if finished else None,
         inputSummary=d.get("choice"),
         status=phase,
-        message=d.get("error") or d.get("reason") or phase,
+        message=(d.get("humanHandoff") or {}).get("reason") or d.get("error") or d.get("reason") or phase,
         # Full evidence belongs to the decision record. Pollers need only the phase result.
         outputSummary={k: fields[k] for k in ("action", "outcome", "applied", "improved", "skipReason", "errorCode",
-                                             "measurementState", "negotiationOutcome", "decisionPolicy", "impact") if k in fields},
+                                             "measurementState", "negotiationOutcome", "decisionPolicy", "impact", "humanHandoff") if k in fields},
     )
     snapshot.setdefault("aiEvents", []).append(event)
 
@@ -433,6 +437,8 @@ def discussion(snapshot):
         reasonCodes=[d["errorCode"]] if d.get("errorCode") else [],
         modelProvenance=d.get("provenance", []),
     )
+    if incident := snapshot.get("humanHandoff"):
+        view["reasonCodes"].append(incident["reasonCode"])
     for role, assessment in d.get("discussion", {}).items():
         view["messages"].append(
             dict(

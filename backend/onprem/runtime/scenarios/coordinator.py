@@ -84,7 +84,7 @@ class RoundCoordinator:
         service = getattr(self.context, 'intent_service', None)
         runner = getattr(service, 'scenario_iteration_runner', None)
         loop = self._decision_schedules.get(round_id)
-        started = (runner and current['stage'] == 'running' and not (loop and not loop.done())
+        started = (runner and current['stage'] == 'running' and not current.get('humanHandoff') and not (loop and not loop.done())
                    and self._start_decision(round_id, runner, 'manual'))
         return dict(schemaVersion='cityverse.discussion-operation/v1', scenarioRunId=round_id,
                     accepted=bool(started), orchestration=discussion(current))
@@ -243,7 +243,7 @@ class RoundCoordinator:
         async def automatic():
             try:
                 current = await asyncio.to_thread(self.direct.store.current, run)
-                if runner is None or current.get('editWindow') == 'open':
+                if runner is None or current.get('editWindow') == 'open' or current.get('humanHandoff'):
                     # Nothing will decide for this round (no AI configured, or the loop already ended).
                     await self.open_edit_window(run)
                     return
@@ -253,6 +253,8 @@ class RoundCoordinator:
                     if task:
                         await asyncio.shield(task)
                         count += 1
+                        if (await asyncio.to_thread(self.direct.store.current, run)).get('humanHandoff'):
+                            break
                     if count < runner.max_rounds:
                         await asyncio.sleep(runner.interval)
                 await self.open_edit_window(run)

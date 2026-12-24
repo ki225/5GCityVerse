@@ -304,17 +304,19 @@ class DirectDecisionRunner:
 
         async with self.context.resource_locks.hold("round-ai:" + run, timeout=None):
             current = await asyncio.to_thread(direct.store.current, run)
-            if not current or current["stage"] != "running" or run in direct.stopping:
+            if not current or current["stage"] != "running" or run in direct.stopping or current.get("humanHandoff"):
                 return
             while (remaining := measurement_wait(current, time.time())) > 0:
                 await asyncio.sleep(min(remaining, SAMPLE_POLL_SECONDS))
                 current = await asyncio.to_thread(direct.store.current, run)
-                if not current or current["stage"] != "running" or run in direct.stopping:
+                if not current or current["stage"] != "running" or run in direct.stopping or current.get("humanHandoff"):
                     return
             policy = current.get("decisionPolicy", "ai")  # rounds stored before the field existed ran ai (as in direct_views)
             phase = "input"
             try:
-                await event("deciding", trigger=trigger, **agent_telemetry.decision_context(current, key))
+                started = await event("deciding", trigger=trigger, **agent_telemetry.decision_context(current, key))
+                if started and started.get("humanHandoff"):
+                    return
                 agent_gateway.require_open()  # else the round records why it is blocked, without waiting for samples first
                 executable_policy(policy)  # a stored round with a removed or malformed policy fails here, no other policy decides for it
                 # No model call on a thin window: wait (within the model budget) for every running UE to have enough samples,
@@ -330,7 +332,7 @@ class DirectDecisionRunner:
                         break
                     await asyncio.sleep(SAMPLE_POLL_SECONDS)
                     current = await asyncio.to_thread(direct.store.current, run)
-                    if not current or current["stage"] != "running" or run in direct.stopping:
+                    if not current or current["stage"] != "running" or run in direct.stopping or current.get("humanHandoff"):
                         return
                 if short:
                     ue_of = {d["demandId"]: d["ueId"] for d in current["startupReceipt"]["demands"]}
@@ -625,7 +627,7 @@ class DirectDecisionRunner:
                                 **(dict(skipReason=skip) if skip else {}))
                     return
                 at_dispatch = await asyncio.to_thread(direct.store.current, run)
-                if not at_dispatch or at_dispatch["stage"] != "running" or run in direct.stopping:
+                if not at_dispatch or at_dispatch["stage"] != "running" or run in direct.stopping or at_dispatch.get("humanHandoff"):
                     await event("cancelled", outcome="cancelled")
                     return
                 short = sample_shortfalls(at_dispatch, active)

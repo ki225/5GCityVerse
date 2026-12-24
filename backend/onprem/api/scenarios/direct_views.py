@@ -224,7 +224,10 @@ def observation_view(value, context, after, limit, scenario, archived=None, qual
     for position, d in enumerate(all_decisions):
         recent = position >= len(all_decisions) - DETAIL_DECISIONS
         refs = {k:d.get(k, [])[:6] for k in ('beforeSampleIds','afterSampleIds')}
-        decisions.append(dict(id=d['id'], cycle=d['cycle'], action=d['action'], reason=d.get('error') or d['reason'],
+        incident = d.get('humanHandoff')
+        reason = (f"已暫停自動操作，請人工處理（{incident['operationId']}）。{incident['reason']}"
+                  if incident else d.get('error') or d['reason'])
+        decisions.append(dict(id=d['id'], cycle=d['cycle'], action=d['action'], reason=reason,
                               outcome=d.get('outcome', d['phase']), at=d['at'], improvementPercent=None,
                               beforeRef=None, afterRef=None, actionRef=d['id'], **refs,
                               phase=d['phase'], measurementState=d.get('measurementState'),
@@ -234,7 +237,7 @@ def observation_view(value, context, after, limit, scenario, archived=None, qual
                               **{k: d[k] for k in ('skipReason', 'insufficientSamples', 'decisionPolicy', 'applied',
                                                    'assessment', 'impact', 'verification', 'reconciliation',
                                                    'targetOutcome', 'peerRegressions', 'verificationState',
-                                                   'pendingDemandIds', 'incomparableReason', 'compensation') if k in d},
+                                                   'pendingDemandIds', 'incomparableReason', 'compensation', 'humanHandoff') if k in d},
                               **({k: d.get(k) for k in ('accessOptions', 'gnbLoad')} if d is observed else {})))
         if d.get('choice') and d['action'] != 'hold':
             demand = d['choice'].get('demandId')
@@ -250,6 +253,7 @@ def observation_view(value, context, after, limit, scenario, archived=None, qual
     verdict = round_verdict(value, quality_targets or {})
     observation = dict(schemaVersion='cityverse.round-observability/v1', **scope, observedAt=value['observedAt'],
                        verdict=verdict, latestQos=list(latest.values()), decisions=decisions, changes=changes, actions=[], agent=None,
+                       humanHandoff=value.get('humanHandoff'),
                        **project(value.get('stage'), verdict, contract=value.get('intentContract'), observed_at=value['observedAt']),
                        city=city_view(value, observed), orchestration=view,
                        capabilities=dict(podScaling='scale_nf' in catalog, qerPolicy='update_qos' in catalog),
@@ -276,7 +280,7 @@ def decision_evidence(snapshot, answer):
         'at', 'endedAt', 'phaseTimings', 'timingSettings', 'failedPhase', 'cancelledPhase',
         'operationStep', 'timeoutSource', 'assessment', 'impact', 'peerComparisons', 'violationWindows',
         'verification', 'reconciliation', 'targetOutcome', 'peerRegressions', 'verificationState',
-        'pendingDemandIds', 'incomparableReason', 'compensation') if k in decision})
+        'pendingDemandIds', 'incomparableReason', 'compensation', 'humanHandoff') if k in decision})
     if decision['action'] == 'update_qos' and result:
         def rates(key):
             return dict(ueCount=1, **{name: dict(min=result[key][direction], max=result[key][direction])

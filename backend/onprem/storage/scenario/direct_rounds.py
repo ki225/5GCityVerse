@@ -348,6 +348,7 @@ class DirectRounds:
                     targetOutcome=d.get('targetOutcome'), peerRegressions=d.get('peerRegressions'),
                     verificationState=d.get('verificationState'), pendingDemandIds=d.get('pendingDemandIds'),
                     incomparableReason=d.get('incomparableReason'), compensation=d.get('compensation'),
+                    humanHandoff=d.get('humanHandoff'),
                     orchestration=discussion(dict(roundId=run, aiDecisions=[d])))
 
     def begin(self, body, queue, rows):
@@ -431,6 +432,8 @@ class DirectRounds:
                 return 'refused', 'it is not what this decision chose'
             if decision.get('applied') is True:
                 return 'applied', decision.get('readback')
+            if value.get('humanHandoff'):
+                return 'refused', 'the round requires human review'
             if decision.get('executionClaimedAt'):
                 return 'refused', 'it was already started and its result is not known'
             if value['stage'] != 'running' or decision['phase'] != 'applying':
@@ -498,6 +501,10 @@ class DirectRounds:
                     from backend.onprem.domain.scenarios.decision_results import close_timed_out, record_event
                     if event[1] == 'deciding':
                         close_timed_out(value, stamp)
+                    if value.get('humanHandoff') and (event[1] == 'deciding' or
+                            not any(d['id'] == event[0] for d in value.get('aiDecisions', ()))):
+                        # A delayed completion cannot revive a decision refused during handoff.
+                        event = None
                 # Timeout measurements above each consume a sequence before this decision.
                 value['sequence'] += 1
                 if event:
