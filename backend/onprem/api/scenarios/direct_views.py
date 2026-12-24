@@ -102,7 +102,7 @@ def city_view(value, observed):
             'demandId', 'ueId', 'state', 'position', 'actualGnbId', 'expectedGnbId', 'pduEstablished',
             'upfId', 'applicationSite', 'useCase', 'priority', 'qualityLevel', 'continuityRequirement',
             'direction', 'offeredBps')})
-    city = dict(demands=rows, policy=value.get('decisionPolicy', 'ai'))
+    city = dict(demands=rows, policy=value.get('decisionPolicy', 'ai'))  # rounds stored before the field existed ran ai
     if observed:
         core = observed.get('coreObservations') or {}
         city.update(decisionId=observed['id'], sites=core.get('siteBudgets', {}),
@@ -149,6 +149,13 @@ def agent_trace(d, live=None):
                 pending=next((s['phase'] for s in steps if s['running']), None))
 
 
+def decision_source(d, live=None):
+    """Who made a stored decision: the models it called and its negotiation protocol, None for a round without one."""
+    pairs = {(p.get('requestedModel'), p.get('reportedModel')): None for p in d.get('provenance') or [] if isinstance(p, dict)}
+    return dict(models=[dict(requested=requested, reported=reported) for requested, reported in pairs],
+                protocol=(live or d.get('negotiation') or {}).get('protocol'))
+
+
 def observation_view(value, context, after, limit, scenario, archived=None, quality_targets=None):
     scope = {k: value[k] for k in ('roundId', 'generation')}
     def sample(row):
@@ -187,6 +194,7 @@ def observation_view(value, context, after, limit, scenario, archived=None, qual
                               outcome=d.get('outcome', d['phase']), at=d['at'], improvementPercent=None,
                               beforeRef=None, afterRef=None, actionRef=d['id'], **refs,
                               phase=d['phase'], measurementState=d.get('measurementState'),
+                              source=decision_source(d, live.get(d['id'])),
                               trace=agent_trace(d, live.get(d["id"])) if recent else None,
                               evidence=decision_detail(d, light=True) if recent else None,
                               **{k: d[k] for k in ('skipReason', 'insufficientSamples', 'decisionPolicy', 'applied',

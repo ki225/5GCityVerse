@@ -1,6 +1,6 @@
 import {useState} from 'react'
 import {actionLabels} from '../../../i18n/terms'
-import {policies,useCases} from '../../../services/intent/cityDemandWorkspace'
+import {policyName,useCases} from '../../../services/intent/cityDemandWorkspace'
 import {failedMetricLabels,type RoundObservability,type RoundVerdict} from '../../../onprem/services/evidence/roundObservability'
 
 const clock=(s?:string|null)=>s?new Date(s).toLocaleTimeString('zh-TW',{hour12:false}):'—'
@@ -30,7 +30,7 @@ export function CityDashboard({data,ended,stale}:{data?:RoundObservability|null;
   const latest=data.decisions[data.decisions.length-1]
   const evidence=snapshot?.evidence
   return <div className="city-board" data-testid="city-dashboard">
-    <header><b>{policies[policy]} · {ended?'結束快照':stale?'更新中斷，保留上次資料':'觀測時間'} {clock(data.observedAt)}</b>
+    <header><b>{policyName(policy)} ·{ended?'結束快照':stale?'更新中斷，保留上次資料':'觀測時間'} {clock(data.observedAt)}</b>
       {data.verdict&&<VerdictSummary verdict={data.verdict}/>}</header>
     <div className="board-table"><table>
       <thead><tr><th>UE · 座標</th><th>需求 · 優先級</th><th>gNB → UPF → 應用站點</th><th>接收 / 目標 Mbps</th><th>RTT p95 / 上限 ms</th><th>探測遺失 / 上限 %</th><th>判定 · 取樣時間</th></tr></thead>

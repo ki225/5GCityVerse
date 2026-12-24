@@ -11,6 +11,7 @@ import type {DemandLimits} from '../../domain/scenarioLimits'
 /** Display names of recorded rounds. New rounds always use negotiate. */
 export const policies = {negotiate:'多代理協商', hybrid:'混合控制', ai:'單一模型', greedy:'貪婪評分', proactive:'預測分流', rule:'規則決策', hold:'只觀測'}
 export type DecisionPolicy = keyof typeof policies
+export const policyName=(policy:DecisionPolicy)=>(policies[policy]??policy)+(policy==='negotiate'?'':'（舊策略，唯讀）')
 export type QualityLevel = '基本' | '高品質'
 export type DemandPriority = 'high' | 'normal' | 'low'
 export const DEMAND_PRIORITIES: DemandPriority[] = ['high','normal','low']

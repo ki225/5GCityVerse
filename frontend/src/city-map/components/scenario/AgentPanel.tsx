@@ -2,7 +2,7 @@ import {useEffect,useState} from 'react'
 import {useRoundList} from '../../../onprem/components/OnpremRuntime/results/useRoundEvents'
 import {roundLabel} from '../../../onprem/services/evidence/roundEvents'
 import {actionLabels} from '../../../i18n/terms'
-import {policies} from '../../../services/intent/cityDemandWorkspace'
+import {policyName} from '../../../services/intent/cityDemandWorkspace'
 import {readObservationView,type AgentStep,type RoundDecision,type RoundObservability} from '../../../onprem/services/evidence/roundObservability'
 
 const roles:Record<string,string>={service:'服務品質',ran:'無線接取 RAN',core:'核心網路 Core'}
@@ -136,9 +136,13 @@ export function AgentPanel({data,ended,stale,expand}:{expand?:()=>void;data?:Rou
   const policy=d?.decisionPolicy??data?.city?.policy
   if(!d)return <p className="events-empty">{stale?'觀測中斷':ended?'沒有決策紀錄':'等待情境啟動與 UE 量測。樣本足夠後會顯示決策過程。'}</p>
   const {arbitration,totals}=d.evidence?.negotiation??{}
+  // Historical rounds stored source as a plain string and kept the protocol only in the negotiation evidence.
+  const models=Array.isArray(d.source?.models)?d.source.models.filter(m=>m&&typeof m==='object'):[]
+  const protocol=[d.source?.protocol,(d.evidence?.negotiation as {protocol?:unknown}|undefined)?.protocol].find(p=>p&&typeof p==='string') as string|undefined
   const trace=d.trace, receipt=trace?.receipt
   return <div className="city-board agent-panel">
-    <header><strong>{ended?'已結束 · ':stale?'資料中斷 · ':''}{policy?policies[policy]??policy:'決策紀錄'}　{decisionStatus(d)}</strong>
+    <header><strong>{ended?'已結束 · ':stale?'資料中斷 · ':''}{policy?policyName(policy):'決策紀錄'}　{decisionStatus(d)}</strong>
+      {(d.source||protocol)&&<span>模型 {models.map(m=>m.reported??(m.requested??'未記錄')+'（請求值）').join('、')||'無紀錄'} · 協定 {protocol??'無紀錄'}</span>}
       {totals&&<span>{totals.seconds} 秒 · 模型 {totals.modelCalls} 次 · 工具請求 {totals.toolCalls} 次 · 輸入 / 輸出 {totals.inputTokens} / {totals.outputTokens} tokens{totals.attemptsWithoutUsage?'（用量不完整）':''}</span>}</header>
     <nav className="events-chips" aria-label="決策輪次">
       {expand&&<button onClick={expand}>展開全頁 ↗</button>}

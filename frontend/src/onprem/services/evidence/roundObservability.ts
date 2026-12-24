@@ -60,6 +60,7 @@ export type AgentStep = {
 type ImpactSummary = {weighted:number; weightedFulfilment:number; jain:number|null; worstUe:string; worst:number}
 export type RoundDecision = {
   decisionPolicy?:CitySnapshot['policy']
+  source?:{models:Array<{requested:string|null;reported:string|null}>; protocol:string|null}
   assessment?:{
     route:string; originalCandidateId?:string
     feasibility:{status:string; gapBps:number|null; hotspots?:Record<string,{predictedUtilization:number}>
