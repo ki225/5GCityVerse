@@ -53,6 +53,9 @@ def decision_round():
 @contextmanager
 def gateway_span(entry):
     fields = entry.fields
+    if fields.get("transport") == "http" and fields["target"].startswith(("prometheus.", "smf.")):
+        # Only trusted local services participate; never forward baggage or traces to the model provider.
+        _W3C.inject(entry.headers)
     if fields.get("kind") != "agent":
         yield
         return
