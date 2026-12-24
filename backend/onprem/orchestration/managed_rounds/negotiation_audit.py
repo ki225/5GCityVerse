@@ -16,6 +16,35 @@ def replay(arbitration):
     return winner["candidateId"] if winner else HOLD_ID
 
 
+def attribute(record, before=HOLD_ID, initial=HOLD_ID, revised=HOLD_ID):
+    """Compare winners on the same admitted pool. A changed choice is not a measured service improvement."""
+    result = record["arbitration"]
+    winner = result["candidateId"]
+    changes = []
+    if before != initial:
+        objections = record.get("reviewVotes", {}).get(before, {})
+        verified = {role: row for role, row in objections.items() if row.get("condition")}
+        changes.append(dict(stage="review", previous=before, winner=initial,
+                            source="objection" if verified else "rule",
+                            reason="verified_objection" if verified else "review_incomplete",
+                            reviewers=sorted(verified), evidenceIds=sorted({row["evidenceId"] for row in verified.values()})))
+    if initial != revised:
+        replacement = next(p for batch in record["revisions"].values() for p in batch["proposals"]
+                           if p["candidateId"] == revised)
+        prior = [record["reviews"][cid] for cid in replacement["replacesCandidateIds"]]
+        changes.append(dict(stage="revision", previous=initial, winner=revised, source="objection", reason="changed_candidate",
+                            replaced=replacement["replacesCandidateIds"],
+                            evidenceIds=[r["evidenceId"] for r in prior if r.get("evidenceId")]))
+    if revised != winner:
+        changes.append(dict(stage="arbitration", previous=revised, winner=winner, source="rule", reason="evidence_expired"))
+    result.update(winnerBeforeReview=before, winnerAfterInitialReview=initial, winnerAfterReview=winner,
+                  changeSource=changes[0]["source"] if changes else "unchanged", changes=changes)
+    # Rechecks precede proposals. Count fresh evidence separately, never as a model's contribution.
+    result["authorityEvidence"] = [dict(candidateId=row["candidateId"], callId=row["callId"],
+                                        source="new_evidence" if row["authoritative"] is not None else "unavailable",
+                                        resolved=row["resolved"]) for row in record.get("rechecks", ())]
+
+
 def explain(record):
     result = record["arbitration"]
     ranking = result["ranking"]

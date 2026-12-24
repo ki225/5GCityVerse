@@ -269,6 +269,7 @@ async def negotiate(view, ask, record, *, review_all=False, refresh=None):
     ue_ids = view.ue_ids()
     own = {agent: domain_candidates(view.candidates, agent) for agent in PROPOSERS}
     snapshot = record["snapshot"] = dict(snapshotVersion=view.version, capturedAt=view.captured_at)
+    record["reviewPolicy"] = "full" if review_all else "conflict_driven"
     for agent, candidates in own.items():
         if not candidates:
             abstain(record, agent, "propose", "no_authority", "no candidates")
@@ -289,6 +290,7 @@ async def negotiate(view, ask, record, *, review_all=False, refresh=None):
         if any(row["reason"] == "evidence_conflict" for row in excluded.values()):
             record["arbitration"]["holdReason"] = "evidence_conflict"
         negotiation_audit.explain(record)
+        negotiation_audit.attribute(record)
         finalize(record)
         return plan
     header = dict(roundId=view.round_id, **snapshot)
@@ -501,6 +503,11 @@ async def negotiate(view, ask, record, *, review_all=False, refresh=None):
             reviews.update(second)
             record["reviews"] = dict(reviews)
     with agent_gateway.span("arbitrate", roundId=view.round_id):
+        # Score the sealed first drafts once with the review gate bypassed for attribution only.
+        all_ids = {p["candidateId"]: dict(verdict="accept") for rows in proposals.values() for p in rows}
+        before, _, baseline = arbitrate(brief, proposals, all_ids, by_id, priorities)
+        initial = next((row["candidateId"] for row in baseline if reviews[row["candidateId"]]["verdict"] == "accept"), HOLD_ID)
+        revised = arbitrate(brief, effective, reviews, by_id, priorities)[0] if record["revisions"] else initial
         now = time.time()
         expired = []
         deadlines = {}
@@ -521,6 +528,7 @@ async def negotiate(view, ask, record, *, review_all=False, refresh=None):
             reason = record["arbitration"]["reason"] = "提案證據已過期，維持現狀並於下一輪重新取證。"
             record["arbitration"]["holdReason"] = "evidence_expired"
     negotiation_audit.explain(record)
+    negotiation_audit.attribute(record, before, initial, revised)
     finalize(record)
     accepted = sum(1 for r in reviews.values() if r["verdict"] == "accept")
     LOG.info("scenario_negotiation_arbitration round=%s chosen=%s accepted=%s objected=%s", view.round_id, cid, accepted,
