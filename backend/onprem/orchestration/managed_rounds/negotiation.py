@@ -68,6 +68,15 @@ class NegotiationFailed(Exception):
         self.phase, self.code = phase, code
 
 
+# What a proposer gets of the service agent's answers. Its free text (summary, note, reason) can repeat a user's position.
+ISSUE_FIELDS = ("ueId", "metric", "severity")
+OBJECTION_FIELDS = ("candidateId", "verdict", "affectedUe", "metric", "reviewed")
+
+
+def _only(rows, keys):
+    return [{k: row[k] for k in keys if k in row} for row in rows]
+
+
 def domain_candidates(pool, domain):
     return [c for c in pool if DOMAIN_OF.get(c["kind"]) == domain]
 
@@ -179,7 +188,8 @@ async def negotiate(view, ask, record):
                        responseId=None, usage=dict(input_tokens=0, output_tokens=0), requests=0, error=None, attempts=[])
         record["messages"].append(message)
         opened = time.monotonic()
-        prompt = json.dumps(dict(header, **body), ensure_ascii=False, separators=(",", ":"), default=str)
+        # Another agent's rationale stays readable, without the addresses and subscriber identities it may quote.
+        prompt = json.dumps(round_tools.opaque(dict(header, **body)), ensure_ascii=False, separators=(",", ":"))
         message["promptBytes"] = len(prompt.encode())
         answer = None
 
@@ -262,10 +272,12 @@ async def negotiate(view, ask, record):
             record["abstained"][agent] = "no candidates"
             return None
         shortlist = [dict(id=c["id"], kind=c["kind"], ueId=c.get("ueId")) for c in own[agent][:24]]
-        recent = [{k: d.get(k) for k in ("choice", "outcome", "improved")} for d in view.history[-3:]]
-        answer, message = await call(agent, phase, dict(brief=brief, candidates=shortlist, total=len(ids),
-                                                        recent=recent, **(extra or {})),
-                                     ROLES[agent].output_schema(phase, ids=ids))
+        recent = [{k: d.get(k) for k in ("choice", "outcome", "improved")}
+                  for d in round_tools.recent_decisions(view, ROLES[agent], 3)]
+        body = dict(brief=dict(issues=_only(brief.get("issues") or [], ISSUE_FIELDS)), candidates=shortlist, total=len(ids), recent=recent)
+        if extra:
+            body.update(extra, objections=_only(extra["objections"], OBJECTION_FIELDS))
+        answer, message = await call(agent, phase, body, ROLES[agent].output_schema(phase, ids=ids))
         if answer is None:
             record["abstained"][agent] = message["error"] or "no_answer"
         # Publish completed work before waiting on a slower peer.

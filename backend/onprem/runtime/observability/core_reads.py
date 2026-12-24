@@ -88,7 +88,7 @@ CORE_NOTE = (
     f"count of the demand's PDU session from PFCP usage reports over the last {RATE_WINDOW}: offered* is measured before "
     "QoS enforcement, delivered* after it, policedPercent is the share the session QER dropped (0 when no QER limits the "
     "session); it includes the GTP-U tunnel's IP/UDP headers, so it reads a few percent above the receiver rate. "
-    "coreObservations.upfs sums the sessions per UPF (N4 address upfNode). coreObservations.sites is the CPU (cores) "
+    "coreObservations.upfs sums the sessions per UPF (upfId; other-upf-N is one without a known id). coreObservations.sites is the CPU (cores) "
     "and memory of the Pods of each virtual site; all sites share one host, so host.cpuBusyPercent and "
     "host.cpuPressurePercent (time some task waited for CPU) say whether a latency spike can come from the host rather "
     "than the network. available=false means these readings are missing, not zero. coreObservations.controlPlane is one row "

@@ -8,6 +8,7 @@ has no permission table. A refused or malformed call returns {"error": ...} to t
 """
 import hashlib
 import json
+import re
 import time
 from dataclasses import dataclass, field, fields
 from functools import cached_property
@@ -19,6 +20,13 @@ from backend.onprem.domain.intents.proposal_schema import SchemaMismatch, valida
 
 MAX_RESULT_BYTES = 8 * 1024
 MAX_VIEW_BYTES = 64 * 1024
+# URLs, IPv4 addresses (with a port), IPv6 addresses (full, or with "::", so a time of day stays) and SUPIs inside a text.
+_HEX = r'[0-9A-Fa-f]{1,4}'
+IDENTIFIERS = re.compile(r'[a-z]+://[^\s"\\]+|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b|\b(?:imsi|suci|nai)-[\w.-]+'
+                         rf'|(?<!\w)(?:(?:{_HEX}:){{7}}{_HEX}|(?:{_HEX}(?::{_HEX})*)?::(?:{_HEX}(?::{_HEX})*)?)(?:\.\d{{1,3}}){{0,3}}(?!\w)')
+# What the RAN agent sees of a gNB option: no UE distance (accessM, backhaulM), which would locate the user.
+RAN_OPTION_KEYS = ("gnbId", "eligible", "current", "ineligibleReason", "capacityMbps", "utilization", "utilizationIfMoved",
+                   "upfId", "tier", "modelRttMs", "bottleneck", "tcMeasured")
 NOTE_KEYS = dict(qos="qosNote", access="accessNote", core="coreNote", candidates="candidateNote")
 
 
@@ -83,6 +91,15 @@ def _candidate_view(candidates):
             for c in candidates]
 
 
+def recent_decisions(view, role, limit):
+    """The last decisions; the RAN agent does not see the site an application was placed on."""
+    rows = view.history[-limit:]
+    if role.name != "ran":
+        return rows
+    return [dict(d, choice={k: v for k, v in d["choice"].items() if k != "site"}) if isinstance(d.get("choice"), dict) else d
+            for d in rows]
+
+
 def _error(message):
     return dict(error=message)
 
@@ -121,7 +138,9 @@ def get_ue_qos(view, args, ctx):
         return _unknown_ue(view, args.get("ueId"))
     keys = ("key", "value", "target", "met", "noise", "sampleCount")
     # Where a user is belongs to the owner of the requirements; a proposer works from path loads and model RTTs.
-    hidden = {"position"} if ctx["role"].can_propose else ()
+    hidden = {"position"} if ctx["role"].can_propose else set()
+    if ctx["role"].name == "ran":
+        hidden.add("applicationSite")
     return dict(ueId=args["ueId"], demands={
         k: dict(request={f: v for f, v in demand_request(d).items() if f not in hidden}, **priority_of(d), windowQos=dict(stale=(d.get("windowQos") or {}).get("stale"),
                                metrics=[{key: m.get(key) for key in keys} for m in (d.get("windowQos") or {}).get("metrics") or []]),
@@ -149,7 +168,8 @@ def get_access_options(view, args, ctx):
             result[k] = dict(siteOptions=access.get("siteOptions"),
                              **({"upfOptions": access["upfOptions"]} if "upfOptions" in access else {}))
         elif ctx["role"].name == "ran":
-            result[k] = {name: v for name, v in access.items() if name not in ("siteOptions", "upfOptions")}
+            result[k] = dict(currentGnbId=access.get("currentGnbId"), currentModelRttMs=access.get("currentModelRttMs"),
+                             options=[{f: o[f] for f in RAN_OPTION_KEYS if f in o} for o in access.get("options") or []])
         else:
             result[k] = access
     return dict(ueId=args["ueId"], demands=result)
@@ -202,11 +222,24 @@ def get_upf_slots(view, args, ctx):
                                    for u, l in sorted(shared.items())]} if shared else {}))
 
 
+def _named_upf(view, row):
+    """A UPF reading under the UPF's logical id instead of its N4 address (upfNode), which only the core needs."""
+    if not isinstance(row, dict) or "upfNode" not in row:
+        return row
+    result = {k: v for k, v in row.items() if k != "upfNode"}
+    known = view.core.get("upfs") or []
+    index = next((i for i, u in enumerate(known) if u.get("upfNode") == row["upfNode"]), None)
+    if index is not None and not result.get("upfId"):
+        ids = known[index].get("upfIds") or []
+        result["upfId"] = known[index].get("upfId") or (ids[0] if len(ids) == 1 else f"other-upf-{index + 1}")
+    return result
+
+
 def get_upf_usage(view, args, ctx):
     demands = _demands_of(view, args.get("ueId"))
     if not demands:
         return _unknown_ue(view, args.get("ueId"))
-    return dict(demands={k: d.get("upfUsage") for k, d in sorted(demands.items())})
+    return dict(demands={k: _named_upf(view, d.get("upfUsage")) for k, d in sorted(demands.items())})
 
 
 CONTROL_PLANE_KEYS = ("nf", "pods", "cpuUtil", "throttleRatio", "sbiErrorRatio", "sbiSlowRatio", "verdict", "reason",
@@ -219,13 +252,20 @@ def _control_plane_view(control_plane):
     if not isinstance(control_plane, dict):
         return None
     if not control_plane.get("available"):
-        return dict(available=False, error=control_plane.get("error"))
+        return dict(available=False, error="control_plane_unavailable")
     return dict(available=True, worst=control_plane.get("worst"), cpuWindow=control_plane.get("cpuWindow"),
                 nfs=[{k: row.get(k) for k in CONTROL_PLANE_KEYS if k in row} for row in control_plane.get("nfs") or ()])
 
 
 def get_core_load(view, args, ctx):
-    result = {k: view.core[k] for k in ("available", "error", "upfs", "sites", "siteBudgets", "partialErrors") if k in view.core}
+    result = {k: view.core[k] for k in ("available", "upfs", "sites", "siteBudgets") if k in view.core}
+    # Error texts of the monitoring stack stay in the round record; an agent only needs which readings are missing.
+    if view.core.get("error"):
+        result["error"] = "core_readings_unavailable"
+    if view.core.get("partialErrors"):
+        result["unavailableReadings"] = sorted(view.core["partialErrors"])
+    if result.get("upfs"):
+        result["upfs"] = [_named_upf(view, row) for row in result["upfs"]]
     if "controlPlane" in view.core:
         result["controlPlane"] = _control_plane_view(view.core["controlPlane"])
     return result
@@ -239,7 +279,7 @@ def get_recent_decisions(view, args, ctx):
     limit = args.get("limit")
     if type(limit) is not int or not 1 <= limit <= 5:
         return _error("limit must be an integer from 1 to 5")
-    return dict(decisions=view.history[-limit:])
+    return dict(decisions=recent_decisions(view, ctx["role"], limit))
 
 
 def get_my_candidates(view, args, ctx):
@@ -297,7 +337,7 @@ TOOLS = {
                       "cell is saturated.",
                       _params(gnbId={"type": "string"}), get_cell_load),
     "get_access_options": ("Per-gNB utilization, utilizationIfMoved and model RTT, site options and the best combination for "
-                           "one UE (ran sees the gNB options only, core the site options and UPF options only: upfOptions has modelRttMs with the application where it is "
+                           "one UE (ran sees the gNB options only, without distances, sites or the best combination, core the site options and UPF options only: upfOptions has modelRttMs with the application where it is "
                            "and modelRttMsWithApp with it beside that UPF); use it to compare re-attach, placement and UPF targets.",
                            _params(ueId=UE), get_access_options),
     "get_upf_slots": ("The declared UPF slots: state (absent, deploying, registered, accepting, draining), sessions on each, "
@@ -316,7 +356,7 @@ TOOLS = {
     "get_core_load": ("Per-UPF session counts and rates, siteBudgets (app slots, CPU and memory requests vs limits), the control plane (controlPlane: per core NF "
                       "the CPU use against its limit, throttleRatio, SBI error and slow ratios and a verdict ok, busy, saturated "
                       "or unknown; a risk signal for actions that make a UE register again, not a goal) and whether the core "
-                      "readings are available; use it for core and site load.",
+                      "readings are available (unavailableReadings names the ones that failed); use it for core and site load.",
                       _params(), get_core_load),
     "get_host_pressure": ("Host CPU busy and pressure percent and available memory of the shared host; use it to tell whether a "
                           "latency spike can come from the host.",
@@ -369,6 +409,18 @@ def bounded_result(result):
     return summary
 
 
+def opaque(result):
+    """The result without network addresses and subscriber identities, which error texts can carry. Agents name objects by
+    logical id only; the executor looks up the SUPI, session and address of what they chose."""
+    if isinstance(result, dict):
+        return {opaque(k): opaque(v) for k, v in result.items()}
+    if isinstance(result, (list, tuple)):
+        return [opaque(v) for v in result]
+    if result is None or isinstance(result, (bool, int, float)):
+        return result
+    return IDENTIFIERS.sub("[hidden]", str(result))
+
+
 def call_tool(view, role, name, args, ctx=None):
     """The result of one tool call as a dict; never raises. ctx may carry {"proposals": {agent: [proposal]}}."""
     with agent_gateway.join("tool", name) as gate:
@@ -388,7 +440,7 @@ def call_tool(view, role, name, args, ctx=None):
             return _error("arguments must be a JSON object")
         try:
             validate(args, entry[1])
-            result = bounded_result(entry[2](view, args, dict(ctx or {}, role=role)))
+            result = opaque(bounded_result(entry[2](view, args, dict(ctx or {}, role=role))))
             if result.get("error"):
                 gate.settle("failed", "tool_error")
             return result
