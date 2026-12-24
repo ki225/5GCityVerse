@@ -217,6 +217,8 @@ def abstention_reason(answer, message, candidate_ids, facts):
 def finalize(record):
     """Fill totals from the messages; safe to call again and on a partial record."""
     messages = record["messages"]
+    if record.get("arbitration"):
+        record["contributions"] = negotiation_audit.contributions(record)
     record["totals"] = dict(
         # Every attempt counts, failed and retried ones too (a message's usage / requests are the sum over its attempts).
         modelCalls=sum(m.get("requests") or 0 for m in messages),

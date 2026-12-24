@@ -1,8 +1,52 @@
 """Deterministic arbitration trace. Replay operates on persisted scores, without tools or a model."""
+import json
+
+from backend.onprem.agents.tools.evidence import SOURCES
 from backend.onprem.agents.roles import PROPOSERS
 from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_ID
 
 ORDER = ("severity", "priority", "disruption", "rank", "agent", "candidateId")
+
+
+def contributions(record):
+    """A fact is unique to a role only if its source, statistic and value are not shared with another role."""
+    result = {role: dict(uniqueEvidence=0, kinds={}, changedWinner=False) for role in ("service", *PROPOSERS)}
+    facts = {}
+    for item in (record.get("evidence") or {}).values():
+        role, kind = item.get("agent"), item.get("kind")
+        if role not in result or kind not in SOURCES or item.get("value") is None:
+            continue
+        value = item["value"]
+        if isinstance(value, dict):
+            value = {k: v for k, v in value.items() if k not in ("evidenceId", "sampledAt")}
+        key = (item.get("source"), item.get("statistic"), json.dumps(value, sort_keys=True, default=str))
+        facts.setdefault(key, {})[role] = kind
+    for owners in facts.values():
+        if len(owners) == 1:
+            role, kind = next(iter(owners.items()))
+            result[role]["uniqueEvidence"] += 1
+            counts = result[role]["kinds"]
+            counts[kind] = counts.get(kind, 0) + 1
+    arbitration = record.get("arbitration") or {}
+    winner = arbitration.get("candidateId")
+    changes = arbitration.get("changes") or []
+    if not changes or winner == arbitration.get("winnerBeforeReview"):
+        return result
+    # Attribute only the final change. Expiry, incomplete review and authoritative rereads are never role credits.
+    final = changes[-1]
+    if final.get("source") != "objection" or final.get("winner") != winner:
+        return result
+    roles = set(final.get("reviewers") or ())
+    if final.get("stage") == "revision":
+        for role, revision in (record.get("revisions") or {}).items():
+            if any(p.get("candidateId") == winner for p in revision.get("proposals", ())):
+                roles.add(role)
+        for cid in final.get("replaced", ()):
+            votes = record.get("reviewVotes", {}).get(cid, {})
+            roles.update(role for role, vote in votes.items() if vote.get("condition"))
+    for role in roles & result.keys():
+        result[role]["changedWinner"] = True
+    return result
 
 
 def order_key(row, agents=PROPOSERS):

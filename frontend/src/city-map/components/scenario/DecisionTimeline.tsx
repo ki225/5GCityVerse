@@ -10,7 +10,8 @@ const phases:Record<string,string>={brief:'服務需求',propose:'提案',review
 type Step={phase:string;agent?:string;at?:number|string;seconds?:number;failed?:boolean;candidateId?:string
   proposed?:string[];reviews?:{candidateId:string;verdict:string}[];issues?:number
   accepted?:boolean|null;applied?:boolean|null;effective?:boolean|null;fulfilled?:boolean|null;missing?:number}
-type History={schemaVersion:string;roundId:string;decisionId:string;timeline:Step[]}
+type History={schemaVersion:string;roundId:string;decisionId:string;timeline:Step[]
+  contributions?:Record<string,{uniqueEvidence:number;kinds:Record<string,number>;changedWinner:boolean}>}
 const checked=(v?:boolean|null)=>v==null?'未知':v?'是':'否'
 
 function StepResult({step:s}:{step:Step}){
@@ -24,11 +25,12 @@ function StepResult({step:s}:{step:Step}){
   return <>{s.reviews?.map(r=>r.candidateId+(r.verdict==='object'?' 異議':' 接受')).join('、')||'無審查紀錄'}</>
 }
 
-function HistoryView({roundId,decision}:{roundId:string;decision:RoundDecision}){
+function HistoryView({roundId,decision,decisions}:{roundId:string;decision:RoundDecision;decisions:RoundDecision[]}){
   const [record,setRecord]=useState<History|null>(null)
   const [failed,fail]=useState(false)
   const [reload,refresh]=useState(0)
   const id=decision.id
+  const attributed=decisions.filter(d=>d.winnerChanges!==undefined)
   useEffect(()=>{
     const controller=new AbortController()
     fail(false)
@@ -47,6 +49,17 @@ function HistoryView({roundId,decision}:{roundId:string;decision:RoundDecision})
         {s.seconds!=null&&<small> · {s.seconds.toFixed(2)} 秒</small>}
         <div><StepResult step={s}/></div>
       </li>)}</ol>:<p>尚無可顯示的階段紀錄。</p>}
+      {record.contributions&&<>
+        <h3>角色貢獻</h3>
+        <div className="board-table"><table><thead><tr><th>角色</th><th>本輪獨有證據</th><th>改變本輪勝出選擇</th><th>累計改變次數</th></tr></thead>
+          <tbody>{Object.entries(record.contributions).map(([role,r])=><tr key={role}>
+            <td>{role}</td><td>{r.uniqueEvidence} 筆<small>{Object.entries(r.kinds).map(([k,n])=>k+' × '+n).join('、')}</small></td>
+            <td>{r.changedWinner?'是':'否'}</td>
+            <td>{attributed.length?attributed.filter(d=>d.winnerChanges?.includes(role)).length+' / '+attributed.length:'無歷史統計'}</td>
+          </tr>)}</tbody>
+        </table></div>
+        <small>以來源、統計口徑與內容去重。僅計入有紀錄的最終異議或修訂，各角色可能共同促成同一改變。實際服務效果以接收端驗證為準。</small>
+      </>}
     </>}
   </>
 }
@@ -63,7 +76,7 @@ export function DecisionTimeline({roundId,decisions}:{roundId:string;decisions:R
         <option value="">跟隨最新決策</option>
         {decisions.map(d=><option key={d.id} value={d.id}>第 {d.cycle+1} 輪</option>)}
       </select></label>{' '}
-      <HistoryView key={decision.id} roundId={roundId} decision={decision}/>
+      <HistoryView key={decision.id} roundId={roundId} decision={decision} decisions={decisions}/>
       <GatewayCalls key={'calls-'+decision.id} roundId={roundId} decisionId={decision.id}/>
     </>}
   </details>

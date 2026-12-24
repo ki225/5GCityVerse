@@ -225,6 +225,7 @@ def observation_view(value, context, after, limit, scenario, archived=None, qual
         recent = position >= len(all_decisions) - DETAIL_DECISIONS
         refs = {k:d.get(k, [])[:6] for k in ('beforeSampleIds','afterSampleIds')}
         incident = d.get('humanHandoff')
+        attribution = (d.get('negotiation') or {}).get('contributions')
         reason = (f"已暫停自動操作，請人工處理（{incident['operationId']}）。{incident['reason']}"
                   if incident else d.get('error') or d['reason'])
         decisions.append(dict(id=d['id'], cycle=d['cycle'], action=d['action'], reason=reason,
@@ -232,6 +233,8 @@ def observation_view(value, context, after, limit, scenario, archived=None, qual
                               beforeRef=None, afterRef=None, actionRef=d['id'], **refs,
                               phase=d['phase'], measurementState=d.get('measurementState'),
                               source=decision_source(d, live.get(d['id'])),
+                              **(dict(winnerChanges=[role for role in ('service', 'ran', 'core')
+                                                     if attribution.get(role, {}).get('changedWinner')]) if attribution else {}),
                               trace=agent_trace(d, live.get(d["id"])) if recent else None,
                               evidence=decision_detail(d, light=True) if recent else None,
                               **{k: d[k] for k in ('skipReason', 'insufficientSamples', 'decisionPolicy', 'applied',

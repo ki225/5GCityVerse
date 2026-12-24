@@ -80,6 +80,10 @@ class ScenarioQueries:
             result["gateway"] = await asyncio.to_thread(gateway_page, ledger, run, decision, int(calls_after))
         else:
             result["timeline"] = timeline(decision)
+            record = decision.get("negotiation") or {}
+            if record.get("arbitration") and record.get("protocol") == "brief-propose-review-revise-arbitrate/v2":
+                from backend.onprem.orchestration.managed_rounds.negotiation_audit import contributions
+                result["contributions"] = contributions(record)
         return result
 
     async def round_events(self, round_id, *, after=0, limit=1000):
