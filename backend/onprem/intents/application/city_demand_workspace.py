@@ -519,5 +519,9 @@ class CityIntentApplicationService:
         live = {key: view.pop(key) for key in status if key in view}
         if result.get("status") not in ("released", "needs_definition"):
             status.update(live)
+        if (not live or result.get("status") == "released") and canonical.get("resolutionStatus") == "ready":
+            # A submitted or released intent remains queryable even without an active round.
+            targets = {d["demandId"]: d["resolvedQualityProfile"]["targets"] for d in canonical["serviceDemands"]}
+            status = project(result.get("status"), contract=intent_draft.contract(canonical, {}), quality_targets=targets)
         status["intentReport"]["intentId"] = canonical["intentId"]
         return dict(result, orchestration=view, **status)

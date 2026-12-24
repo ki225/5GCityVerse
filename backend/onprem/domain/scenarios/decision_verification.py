@@ -7,6 +7,8 @@ def receiver_matches(row, demand):
     """Bind receiver evidence to the active service, including a restart of the same traffic job."""
     if demand.get("ueId") and row.get("ueId") != demand["ueId"]:
         return False
+    if demand.get("serviceId") and row.get("serviceId") is not None and row["serviceId"] != demand["serviceId"]:
+        return False
     direction = rate_direction(demand.get("direction"))
     if direction and rate_direction(row.get("direction")) != direction:
         return False

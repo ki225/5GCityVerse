@@ -318,7 +318,8 @@ def round_verdict(snapshot, quality_targets):
     for demand in (snapshot.get("startupReceipt") or {}).get("demands", []):
         verdict, reason, observed_at, results, failed, pending = demand_verdict(
             by_demand.get(demand["demandId"], []), quality_targets.get(demand["demandId"], []), newest)
-        per_ue.append(dict(demandId=demand["demandId"], ueId=demand["ueId"], verdict=verdict, reason=reason,
+        per_ue.append(dict(demandId=demand["demandId"], ueId=demand["ueId"], serviceId=demand.get("serviceId"),
+                           verdict=verdict, reason=reason,
                            observedAt=observed_at, failedMetrics=failed, metrics=results, pending=pending))
     counts = {k: sum(1 for p in per_ue if p["verdict"] == k) for k in ("met", "not_met", "undecided")}
     overall = ("not_met" if counts["not_met"] else "undecided" if counts["undecided"] or not per_ue else "met")

@@ -467,6 +467,10 @@ class DirectRounds:
                                  message=(fields.get('reason') or fields.get('cleanupError') or status)[:2000])
                     value.setdefault('progressEvents', []).append(event)
                 sample = fields.get('receiverMeasurement')
+                if sample and any(k in sample and sample[k] != target.get(k) for k in ('ueId', 'serviceId', 'demandId')):
+                    # Never relabel an explicitly mismatched receiver as the submitted service.
+                    fields = {k: v for k, v in fields.items() if k != 'receiverMeasurement'}
+                    sample = None
                 if sample and sample != target.get('receiverMeasurement'):
                     sample = dict(sample, sequence=sequence, observedAt=stamp, demandId=demand_id,
                                   ueId=target['ueId'], serviceId=target['serviceId'])

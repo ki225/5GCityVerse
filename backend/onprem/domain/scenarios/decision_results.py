@@ -225,7 +225,7 @@ def _after_rows(snapshot, decision, demand, sample):
     """
     rows = {r["sequence"]: r for r in snapshot.get("recentIntervals", ())
             if r["demandId"] == demand and all(r.get(k) == sample.get(k)
-                                               for k in ("ueId", "nativeJobId", "jobStartedAt", "direction"))}
+                                               for k in ("ueId", "serviceId", "nativeJobId", "jobStartedAt", "direction"))}
     rows[sample["sequence"]] = sample
     applied = decision["appliedAt"]
     result = []

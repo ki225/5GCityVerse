@@ -1,17 +1,83 @@
 """Project receiver fulfilment separately from the intent handling lifecycle (TS 28.312 sections 4.7 and 6.2)."""
 
+from backend.onprem.domain.intents.quality_targets import target_met
+from backend.onprem.domain.scenarios.decision_results import MIN_SIDE_SAMPLES, valid_reading
 
-def project(stage, verdict=None, *, contract=None, observed_at=None):
+
+def _target(identifier, target, reading):
+    count = reading.get("sampleCount", 0)
+    value = reading.get("value")
+    reason = None
+    if not target:
+        reason = "missing_target_definition"
+    elif not valid_reading(value):
+        reason = "no_measurement"
+    elif type(count) is not int or count < MIN_SIDE_SAMPLES:
+        reason = "insufficient_samples"
+    elif not reading.get("windowFrom") or not reading.get("windowTo"):
+        reason = "missing_evidence_window"
+    elif not target_met(target, value):
+        reason = "target_missed"
+    result = {k: target.get(k) for k in ("metric", "comparator", "threshold", "unit", "statistic", "direction",
+                                         "measurementDefinitionRef", "windowMs")}
+    state = "not_met" if reason == "target_missed" else "undecided" if reason else "met"
+    return dict(result, targetId=identifier, measurementState=state, reasonCode=reason,
+                evidence=dict(value=value, sampleCount=count, minimumSamples=MIN_SIDE_SAMPLES,
+                              windowFrom=reading.get("windowFrom"), windowTo=reading.get("windowTo")))
+
+
+def child_report(key, child, targets, row):
+    """Only the pinned expectation and fresh evidence for this UE can satisfy a child."""
+    reasons = []
+    if not row or child.get("ueId") != row.get("ueId") or child.get("serviceId") != row.get("serviceId"):
+        reasons.append("receiver_mismatch" if row else "no_measurement")
+        row = {}
+    if row.get("reason"):
+        reasons.append(row["reason"])
+    if row.get("pending"):
+        reasons.append("awaiting_confirmation")
+    definitions = {t["targetId"]: t for t in targets if t.get("targetId")}
+    metrics = {m["metric"]: m for m in row.get("metrics", ())}
+    results = []
+    for identifier in child.get("targetIds", ()):
+        definition = definitions.get(identifier, {})
+        target = _target(identifier, definition, metrics.get(definition.get("metric"), {}))
+        if target["reasonCode"]:
+            reasons.append(target["reasonCode"])
+        results.append(target)
+    if not results:
+        reasons.append("no_targets")
+    states = [r["measurementState"] for r in results]
+    state = "undecided"
+    if "not_met" in states and row.get("verdict") == "not_met" and not row.get("pending"):
+        state = "not_met"
+    elif not reasons and row.get("verdict") == "met":
+        state = "met"
+    elif not reasons:
+        reasons.append("awaiting_confirmation")
+    return dict(child, demandId=key, measurementState=state, observedAt=row.get("observedAt"),
+                fulfilmentStatus="FULFILLED" if state == "met" else "NOT_FULFILLED",
+                reasonCodes=list(dict.fromkeys(reasons)), targets=results)
+
+
+def project(stage, verdict=None, *, contract=None, observed_at=None, quality_targets=None, handoff=None):
     """A completed operation, an incomplete set of demands, or no measurement cannot establish fulfilment."""
     readings = (verdict or {}).get("perUe", [])
-    observed = {r["demandId"] for r in readings}
-    expected = set((contract or {}).get("children", {}))
+    observed = {r["demandId"]: r for r in readings}
+    expected = (contract or {}).get("children", {})
     overall = (verdict or {}).get("overall", "undecided")
-    if not observed or (expected and expected != observed):
+    children = {key: child_report(key, child, (quality_targets or {}).get(key, []), observed.get(key))
+                for key, child in expected.items()}
+    reasons = [code for child in children.values() for code in child["reasonCodes"]]
+    if not observed or len(observed) != len(readings) or (contract and (not expected or expected.keys() != observed.keys())):
         overall = "undecided"
+        reasons.append("incomplete_scope" if observed else "no_measurement")
+    elif children:
+        states = [child["measurementState"] for child in children.values()]
+        overall = "not_met" if "not_met" in states else "undecided" if "undecided" in states else "met"
     if stage in ("completed", "failed", "released", "cancelled", "cleaning"):
         lifecycle = "TERMINATED"
-    elif stage in ("suspended", "blocked"):
+    elif stage in ("suspended", "blocked") or handoff:
         lifecycle = "SUSPENDED"
     elif stage == "running":
         lifecycle = {"met": "FULFILLED", "not_met": "DEGRADED"}.get(overall, "FULFILLING")
@@ -19,8 +85,14 @@ def project(stage, verdict=None, *, contract=None, observed_at=None):
         lifecycle = "EVALUATING"
     else:
         lifecycle = "RECEIVED"
+    if handoff:
+        reasons.append(handoff["reasonCode"])
+    if lifecycle != "FULFILLED" and not reasons:
+        reasons.append("targets_missed" if overall == "not_met" else "not_evaluated" if stage == "running" else "not_running")
     report = dict(fulfilmentStatus="FULFILLED" if lifecycle == "FULFILLED" else "NOT_FULFILLED",
-                  measurementState=overall, scope="receiver_quality", observedAt=observed_at)
+                  measurementState=overall, scope="receiver_quality", observedAt=observed_at,
+                  reasonCodes=list(dict.fromkeys(reasons)), children=children)
     if contract:
-        report["intentId"] = contract["intentId"]
+        report.update(intentId=contract["intentId"], contractIntentId=contract["intentId"],
+                      scenarioDemandRef=contract.get("scenarioDemandRef"))
     return dict(intentLifecycleState=lifecycle, intentReport=report)
