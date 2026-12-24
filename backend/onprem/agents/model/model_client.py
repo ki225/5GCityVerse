@@ -17,6 +17,7 @@ import urllib.error
 import urllib.request
 
 from backend.onprem.core import agent_gateway
+from backend.onprem.runtime.clients.http_transport import NoRedirect
 
 ALLOWED_MODEL = "gpt-5.5"
 
@@ -231,6 +232,8 @@ class OpenAIClient:
         if not isinstance(prompt,str) or not prompt.strip() or not re.fullmatch('[A-Za-z0-9_-]{1,64}',name):
             raise OpenAIError('Invalid structured request')
         calls,usage,history,requests,rounds=[],dict(input_tokens=0,output_tokens=0),[],0,0
+        parent=agent_gateway.current()
+        retry=next(parent.reruns) if parent else 0  # the caller retries by running this whole loop again
         headers={'Authorization':'Bearer '+self._api_key,'Content-Type':'application/json'}
         async with httpx.AsyncClient(timeout=self.timeout,transport=self._transport) as client:
             while True:
@@ -242,7 +245,7 @@ class OpenAIClient:
                 if tools:
                     payload.update(tools=tools,tool_choice='none' if forced else 'auto',parallel_tool_calls=True)
                 content=json.dumps(payload,allow_nan=False).encode()
-                with agent_gateway.call('model','openai.responses',model=self.model,turn=requests+1) as gate:
+                with agent_gateway.call('model','openai.responses',model=self.model,turn=requests+1,retry=retry) as gate:
                     if before_request is not None:
                         try:before_request(usage)
                         except Exception as refusal:
@@ -411,7 +414,11 @@ class OpenAIClient:
             raise OpenAIError("OpenAI returned no answer text")
         return text, metadata
 
-    def _send_with_retry(self, request: urllib.request.Request, *, deadline_at=None, timeout=None, max_retries=None) -> bytes:
+    def _send_with_retry(self, request: urllib.request.Request, **limits) -> bytes:
+        with agent_gateway.call('model', 'openai.responses', model=self.model):
+            return self._send_attempts(request, **limits)
+
+    def _send_attempts(self, request, *, deadline_at=None, timeout=None, max_retries=None):
         # A cancelled asyncio waiter cannot interrupt urllib in its worker
         # thread. Bound the request and retries themselves, then reject late
         # responses at the caller rather than claiming cancellation succeeded.
@@ -423,15 +430,20 @@ class OpenAIClient:
         retry_limit = self.max_retries if max_retries is None else max_retries
         if type(retry_limit) is not int or not 0 <= retry_limit <= self.max_retries:
             raise OpenAIError('Invalid model retry budget')
+        # urlopen would follow a redirect with a second request that no attempt counts.
+        opener = urllib.request.build_opener(NoRedirect())
         for attempt in range(retry_limit + 1):
             remaining = float('inf') if deadline_at is None else deadline_at-time.time()
             if remaining <= 0:
                 raise TimeoutError('Model request deadline exceeded')
             stage='responses_open'
             try:
-                with urllib.request.urlopen(request, timeout=min(request_timeout, remaining)) as response:
-                    stage='responses_read'
-                    return response.read(2 * 1024 * 1024 + 1)
+                with agent_gateway.attempt('http', 'openai.responses') as gate:
+                    for name, value in gate.headers.items():
+                        request.add_header(name, value)
+                    with opener.open(request, timeout=min(request_timeout, remaining)) as response:
+                        stage='responses_read'
+                        return response.read(2 * 1024 * 1024 + 1)
             except urllib.error.HTTPError as exc:
                 status=exc.code if type(exc.code) is int and 100<=exc.code<=599 else None
                 retryable = status is not None and (status in {408, 409, 429} or 500 <= status <= 599)

@@ -91,6 +91,7 @@ class Call(Entry):
         super().__init__(kind=kind, name=_label(name), parentCallId=parent.id if parent else None, **self.attributes)
         self.note(callId=self.id)
         self.attempts = count(1)  # next() is atomic: parallel tasks and worker threads never share a number
+        self.reruns = count(0)  # how often the model loop ran under this call: 0 is the first run, the rest are retries
 
 
 class Attempt(Entry):
