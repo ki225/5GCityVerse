@@ -101,7 +101,8 @@ class IntentController:
             intent_id = required_id(body.pop('intentId', None), 'intentId')
             if set(body) - {'control_options'} or body.get('control_options') is not None:
                 raise ContractError('Release cannot carry control options')
-            return await invoke(self.city_service().repository.release, intent_id)
+            service = self.city_service()
+            return await service.public_readmodel(await invoke(service.repository.release, intent_id))
         return await self.dispatch(request, action, status=202)
 
     async def members(self, request):

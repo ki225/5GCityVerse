@@ -90,13 +90,13 @@ class CityDemandRepository(Journal):
             fail(404, 'draft.not_found', 'Scenario demand revision was not found')
         return json.loads(row[0])
 
-    def discussion_view(self, city_id, run_id, revision):
+    def discussion_view(self, city_id, run_id, revision, *, targets=None):
         with self.read() as db:
             row = db.execute('SELECT * FROM city_demand_runs WHERE city_id=? AND run_id=?',
                              (city_id, run_id)).fetchone()
             if row is None:
                 fail(404, 'draft.not_found', 'Scenario demand was not found')
-            return self._discussion_view(db, row, revision)
+            return self._discussion_view(db, row, revision, targets=targets)
 
     def discussion_for_run(self, run_id):
         with self.read() as db:
@@ -105,7 +105,7 @@ class CityDemandRepository(Journal):
                 fail(404, 'draft.not_found', 'Scenario demand was not found')
             return self._discussion_view(db, row, str(row['head_revision']))
 
-    def _discussion_view(self, db, row, revision):
+    def _discussion_view(self, db, row, revision, *, targets=None):
         from backend.onprem.domain.intents.discussion_readmodel import empty_discussion
         from backend.onprem.domain.scenarios.decision_results import discussion
         run = row['run_id']
@@ -114,7 +114,13 @@ class CityDemandRepository(Journal):
         if saved:
             snapshot = json.loads(saved[0])
             if snapshot['startupReceipt']['scenarioRevision'] == revision:
-                return discussion(snapshot)
+                view = discussion(snapshot)
+                if targets is not None:
+                    from backend.onprem.domain.intents.intent_report import project
+                    from backend.onprem.domain.scenarios.round_verdict import round_verdict
+                    view.update(project(snapshot.get("stage"), round_verdict(snapshot, targets),
+                                        contract=snapshot.get("intentContract"), observed_at=snapshot.get("observedAt")))
+                return view
         return empty
 
     @staticmethod

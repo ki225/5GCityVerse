@@ -181,6 +181,7 @@ def observation_view(value, context, after, limit, scenario, archived=None, qual
     measurements = page(selected, 'samples', after, limit)
     from backend.onprem.domain.scenarios.decision_results import discussion
     from backend.onprem.domain.scenarios.round_verdict import round_verdict
+    from backend.onprem.domain.intents.intent_report import project
     decisions, changes = [], []
     from backend.onprem.storage.scenario.direct_rounds import DETAIL_DECISIONS, decision_detail
     runner = getattr(getattr(context, 'intent_service', None), 'scenario_iteration_runner', None)
@@ -209,8 +210,10 @@ def observation_view(value, context, after, limit, scenario, archived=None, qual
                 profileId=None, policyRevision=None, podChange='unknown', **refs))
     catalog = runner.catalog if runner else {}
     view = discussion(value)
+    verdict = round_verdict(value, quality_targets or {})
     observation = dict(schemaVersion='cityverse.round-observability/v1', **scope, observedAt=value['observedAt'],
-                       verdict=round_verdict(value, quality_targets or {}), latestQos=list(latest.values()), decisions=decisions, changes=changes, actions=[], agent=None,
+                       verdict=verdict, latestQos=list(latest.values()), decisions=decisions, changes=changes, actions=[], agent=None,
+                       **project(value.get('stage'), verdict, contract=value.get('intentContract'), observed_at=value['observedAt']),
                        city=city_view(value, observed), orchestration=view,
                        capabilities=dict(podScaling='scale_nf' in catalog, qerPolicy='update_qos' in catalog),
                        nodeStates=project_topology({'items': context.kube_cache.list('Pod') if context.kube_cache else []}, observed_at=time.time()))

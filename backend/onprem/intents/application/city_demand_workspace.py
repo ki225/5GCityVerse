@@ -511,8 +511,15 @@ class CityIntentApplicationService:
         return [await self.public_readmodel(result) for result in results]
 
     async def public_readmodel(self, result):
+        from backend.onprem.domain.intents.intent_report import project
         from backend.onprem.domain.intents.discussion_readmodel import empty_discussion
         canonical = result['canonicalIntent']
         reader = getattr(self.source, 'discussion', None)
         view = await invoke(reader, canonical) if callable(reader) else empty_discussion()
-        return dict(result, orchestration=view)
+        view = dict(view)
+        status = project(result.get("status"))
+        live = {key: view.pop(key) for key in status if key in view}
+        if result.get("status") not in ("released", "needs_definition"):
+            status.update(live)
+        status["intentReport"]["intentId"] = canonical["intentId"]
+        return dict(result, orchestration=view, **status)

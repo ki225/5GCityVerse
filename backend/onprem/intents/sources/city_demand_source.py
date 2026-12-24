@@ -187,8 +187,10 @@ class FrozenCityDemandSource:
 
     def discussion(self, canonical):
         ref = canonical['scenarioDemandRef']
+        targets = {d["demandId"]: (d.get("resolvedQualityProfile") or {}).get("targets", [])
+                   for d in canonical.get("serviceDemands", [])}
         return self.workspace.repository.discussion_view(canonical['cityDefinitionRef']['cityId'],
-            ref['scenarioRunId'], ref['revision'])
+            ref['scenarioRunId'], ref['revision'], targets=targets)
 
 from typing import Literal
 
