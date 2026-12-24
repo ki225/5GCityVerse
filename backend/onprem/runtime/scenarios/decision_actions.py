@@ -437,6 +437,8 @@ class DecisionActions:
     async def run_action(self, run, body, action, operation):
         kind = action["kind"]
         if kind == "deploy_gnb":
+            if action["facility"] not in candidates(self.context):
+                raise ActionRejected(f"{action['facility']} is not a gNB this city can deploy")
             return await deploy(self.context, run, action["facility"])
         if kind == "scale_nf":
             return await self.scale(action, run)
@@ -447,15 +449,25 @@ class DecisionActions:
         direct = self.context.round_coordinator.direct
         definition = msgspec.convert(body["cityScenarioDefinition"], type=ScenarioDefinition)
         demands = {d.demand_id: d for d in definition.demands}
-        demand = demands[action["demandId"]]
+        # The UE and its session follow from the round's own submission and rows; an action only names a demand of this round.
+        if getattr(definition, "scenario_run_id", run) != run:
+            raise ActionRejected("The submission belongs to another round")
+        demand = demands.get(action["demandId"])
+        participant = next((p for p in definition.participants if demand and p.ue_id == demand.ue_id), None)
+        if participant is None:
+            raise ActionRejected(f"demand {action['demandId']} is not part of this round")
         ue = demand.ue_id
-        participant = next(p for p in definition.participants if p.ue_id == ue)
+        outside = [k for k in action.get("protects") or () if k not in demands or demands[k].ue_id == ue]
+        if outside:
+            raise ActionRejected(f"{outside[0]} is not another UE's demand of this round")
         async with self.context.resource_locks.hold("ue:" + ue, timeout=None):
             current = await asyncio.to_thread(direct.store.current, run)
             if current["stage"] != "running" or run in direct.stopping:
                 raise RuntimeError("Round has ended")
             rows = {r["demandId"]: r for r in current["startupReceipt"]["demands"] if r["ueId"] == ue}
-            row = rows[demand.demand_id]
+            row = rows.get(demand.demand_id)
+            if row is None or any(k not in demands or demands[k].ue_id != ue for k in rows):
+                raise ActionRejected(f"the records of {ue} do not match this round's submission")
             config = await asyncio.to_thread(self.context.city_observation_configuration.scenario_resources)
 
             def resources(r):
@@ -579,7 +591,10 @@ class DecisionActions:
                 )
                 site = action.get("site")
                 if site:
-                    node = self.site_node(ops, site)
+                    try:
+                        node = self.site_node(ops, site)
+                    except ValueError as error:  # unknown site or no node there; nothing was written yet
+                        raise ActionRejected(str(error)) from None
                     if kind == "place_application":
                         registry = registry_for(self.context)
                         full = move_room(context_view(self.context, registry.view() if registry is not None else {},
@@ -613,7 +628,9 @@ class DecisionActions:
                                         if kind == "steer_session" else (None, {}))
                 moved_apps = []  # (row, site it came from) of every application this action took away from its site
                 destination = action.get("gnb") or row.get("actualGnbId") or row["expectedGnbId"]
-                ops.target = next(c for c in ops.cells if c["id"] == destination)
+                ops.target = next((c for c in ops.cells if c["id"] == destination), None)
+                if ops.target is None:
+                    raise ActionRejected(f"gNB {destination} is not deployed")
                 if any(demands[k].service_id not in ops.target["serviceIds"] for k in rows):
                     raise ActionRejected("Target gNB cannot serve every demand for " + ue)
                 if kind == "reattach_ue" and row.get("actualGnbId") == destination:
