@@ -176,25 +176,39 @@ class CityDemandWorkspace:
     def _draft_inputs(self, city_id, payload):
         natural = isinstance(payload, dict) and "intent" in payload
         _body(payload, {"schemaVersion", "requestId", "cityDefinitionRef", "intent" if natural else "serviceDemands"}
-              | _optional(payload, "context") | _optional(payload, "preferences"))
+              | _optional(payload, "context") | _optional(payload, "preferences") | _optional(payload, "acceptRecommendation"))
         request = parse_city_demand_request({"schemaVersion": "cityverse.city-demand/v1",
             "requestId": payload["requestId"], "cityDefinitionRef": payload["cityDefinitionRef"],
             "scenarioDemandRef": {"scenarioRunId": "draft-validation", "revision": "1"}})
         if request["cityDefinitionRef"]["cityId"] != city_id:
             raise ApplicationError(409, "draft.city_version_conflict", "City path and reference differ")
         rows, origin = intent_draft.interpret(payload["intent"]) if natural else (payload["serviceDemands"], None)
-        demands = parse_service_demands(rows)
-        self._check_serving_gnbs(demands)
         source = self.authority.read(city_id)
         if source["cityDefinitionRef"] != request["cityDefinitionRef"]:
             raise ApplicationError(409, "draft.city_version_conflict", "Exact city definition is no longer current")
+        policy = intent_draft.policy(payload.get("preferences", []))
+        alternative = intent_draft.rate_alternative(rows, source["catalog"]) if policy["preferences"] else None
+        demands = parse_service_demands(alternative if alternative else rows)
+        self._check_serving_gnbs(demands)
         source["scenarioDemandRef"] = request["scenarioDemandRef"]
         source["serviceDemands"] = demands
         if "context" in payload:
             origin = dict(origin or {}, context=intent_draft.context(payload["context"], source))
         if origin or "preferences" in payload:
-            origin = dict(origin or {}, policy=intent_draft.policy(payload.get("preferences", [])))
-        return source, resolve_city_intent(request, source=source), origin
+            origin = dict(origin or {}, policy=policy)
+        resolved = resolve_city_intent(request, source=source)
+        if alternative:
+            offer = intent_draft.recommendation_id(payload, source)
+            feasibility, _ = self._assess(source, resolved, origin, required=True)
+            if "acceptRecommendation" not in payload:
+                recommendation = dict(id=offer, serviceDemands=demands, reason="rate_outside_supported_range_or_step",
+                                      feasibility=feasibility, intentExpectations=resolved["intentExpectations"])
+                raise ApplicationError(422, "intent.recommendation_pending", "The alternative needs explicit acceptance",
+                                       body=dict(recommendation=recommendation))
+            origin["acceptedRecommendation"] = offer
+        if "acceptRecommendation" in payload and (not alternative or payload["acceptRecommendation"] != offer):
+            raise ApplicationError(409, "intent.stale_recommendation", "Preview the current recommendation before accepting")
+        return source, resolved, origin
 
     def intent_draft(self, city_id, payload):
         """Preview only. Creating the draft rechecks the same request against the current authority."""
@@ -209,7 +223,7 @@ class CityDemandWorkspace:
                         executable=False, serviceDemands=[], intentExpectations=[],
                         feasibility=dict(status="unknown" if incomplete else "infeasible", checkedAt=self._now(),
                                          reasons=[error.code]),
-                        **(error.body if incomplete else {"clarifications": []}))
+                        **(error.body if incomplete else dict(clarifications=[], recommendation=(error.body or {}).get("recommendation"))))
         feasibility, _ = self._assess(source, resolved, origin)
         return dict(schemaVersion="cityverse.intent-draft/v1", cityDefinitionRef=source["cityDefinitionRef"],
                     serviceDemands=source["serviceDemands"], intentOrigin=origin, clarifications=[],

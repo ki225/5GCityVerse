@@ -1,6 +1,9 @@
 """Interpret explicit city requests locally. Only the pinned catalog can define an SLA."""
 from decimal import Decimal
 from datetime import datetime, timezone
+from copy import deepcopy
+import hashlib
+import json
 import re
 
 from backend.onprem.core.errors import ApplicationError, ContractError
@@ -77,6 +80,7 @@ def capabilities(source):
     modes = [mode for mode in (STRICT_CONTINUITY, OBSERVE_CONTINUITY)
              if _continuity_complete(source.get("continuityProfile"), mode)]
     return dict(expectationObject="serviceDemand", scope="whole-city", services=services,
+                feasibilityChecks=["FEASIBILITYCHECK_WITH_RECOMMENDATIONS"],
                 negotiableFields=["targetSendRateBps"],
                 context=dict(ueIds="exact-group", area=(source["cityDefinition"].get("coordinates") or {}).get("bounds"),
                              admission="admitFrom inclusive, admitUntil exclusive, timezone required"),
@@ -191,3 +195,34 @@ def check_revision(original, updated):
                 for d in rows}
     if locked(original) != locked(updated):
         raise ApplicationError(409, "intent.contract_changed", "Submit a new intent to change accepted service requirements")
+
+
+def rate_alternative(rows, catalog):
+    """Only explicit rate preferences are eligible. The proposed rows still go through the full resolver."""
+    if type(rows) is not list:
+        return None
+    alternative = None
+    for index, row in enumerate(rows):
+        try:
+            demand = row["traffic"]
+            rate = demand["loadParameters"].get("targetSendRateBps")
+            profile = catalog["services"][row["serviceId"]]["trafficProfiles"][demand["profileId"]]
+        except (AttributeError, TypeError, KeyError):
+            return None  # let the normal parser reject malformed or unregistered input
+        limits = rate_range(profile)
+        if not limits or type(rate) not in (int, float) or not 0 < rate <= 2**53 - 1:
+            continue
+        step = limits["stepBps"]
+        supported = max(limits["minBps"], min(limits["maxBps"], int(rate // step) * step))
+        if supported != rate:
+            if alternative is None:
+                alternative = deepcopy(rows)
+            alternative[index]["traffic"]["loadParameters"]["targetSendRateBps"] = supported
+    return alternative
+
+
+def recommendation_id(request, source):
+    """Bind acknowledgement to both the original operator request and the currently resolved alternative."""
+    proposed = {k: v for k, v in request.items() if k != "acceptRecommendation"}
+    encoded = json.dumps([proposed, source], ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode()).hexdigest()

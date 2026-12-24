@@ -54,6 +54,8 @@ export function IntentDraftEditor({catalog,model}:{catalog:DemandCatalog;model:C
   const capabilities=catalog.ihfCapabilities
   if(!capabilities)return null
   const {textExample,profiles,maxTextLength}=capabilities
+  const offer=preview?.recommendation
+  const proposal=offer??preview
   function edit(value:string){
     request.current?.abort()
     setText(value);setPreview(null);setError('');setLoading(false)
@@ -116,21 +118,28 @@ export function IntentDraftEditor({catalog,model}:{catalog:DemandCatalog;model:C
         className="min-h-9 rounded border px-3 disabled:opacity-40">{loading?'解析中…':'預覽需求'}</button>
     </form>
     {error&&<p role="alert" className="text-red-700">{error}</p>}
-    {preview&&<div role="status" className="space-y-2 break-words">
+    {preview&&proposal&&<div role="status" className="space-y-2 break-words">
       <FeasibilityResult result={preview.feasibility}/>
-      {preview.demands.map(d=><div key={d.demandId} className="font-semibold">{d.ueId} · {d.serviceId} · {d.traffic.profileId} · 傳送 {formatRate(d.traffic.loadParameters.targetSendRateBps)} · {d.qualityLevel} · {d.continuityRequirement}</div>)}
-      <IntentTargets expectations={preview.expectations}/>
-      {preview.ready&&<p>UE、服務、流量設定、品質、連線與確認後的傳送速率會鎖定，修改須另建草稿。</p>}
+      {offer&&<>
+        <p className="font-semibold">替代傳送速率建議</p>
+        <FeasibilityResult result={offer.feasibility}/>
+      </>}
+      {proposal.demands.map(d=><div key={d.demandId} className="font-semibold">{d.ueId} · {d.serviceId} · {d.traffic.profileId} · 傳送 {formatRate(d.traffic.loadParameters.targetSendRateBps)} · {d.qualityLevel} · {d.continuityRequirement}</div>)}
+      <IntentTargets expectations={proposal.expectations}/>
       {Object.keys(preview.origin.fieldSources).length>0&&<details><summary className="cursor-pointer">核對欄位來源</summary>
         {Object.entries(preview.origin.fieldSources).map(([field,source])=><p key={field}>{labels[field]??field} · {source}</p>)}
       </details>}
       {preview.clarifications.length>0&&<ul className="list-disc space-y-1 pl-4 text-amber-900">
         {preview.clarifications.map(({field,question})=><li key={field}>{labels[field]??field} · {question}</li>)}
       </ul>}
-      {!preview.ready?<p>請修正需求後重新預覽。</p>:<>
+      {!preview.ready&&!offer?<p>請修正需求後重新預覽。</p>:<>
+        <p>UE、服務、流量設定、品質、連線與確認後的傳送速率會鎖定，修改須另建草稿。</p>
         <p>{model.editable()&&!model.canCreateIntent()?'請先儲存手動編輯的需求。':'建立新草稿會保留舊稿，不會啟動情境。'}</p>
-        <button type="button" disabled={!model.canCreateIntent()} onClick={()=>void model.createIntent(preview)}
-          className="min-h-9 rounded bg-emerald-700 px-3 font-semibold text-white disabled:opacity-40">建立新草稿</button>
+        <button type="button" disabled={!model.canCreateIntent()}
+          onClick={()=>void model.createIntent(offer?{...preview,...offer,acceptRecommendation:offer.id,ready:true}:preview)}
+          className="min-h-9 rounded bg-emerald-700 px-3 font-semibold text-white disabled:opacity-40">
+          {offer?'接受建議速率並建立新草稿':'建立新草稿'}
+        </button>
       </>}
     </div>}
   </details>

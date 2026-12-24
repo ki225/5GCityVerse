@@ -104,6 +104,8 @@ const workspaceMessages:Record<string,string>={
   'intent.contract_changed':'已確認的條件不可直接修改，請重新預覽並建立新草稿。',
   'intent.receiver_exceeds_sender':'接收端目標超過指定的傳送速率。',
   execution_pipeline_not_commissioned:'執行資源尚未配置完成，無法確認可行性。',
+  'intent.recommendation_pending':'原速率不符合可用範圍或步進，請確認是否接受建議。',
+  'intent.stale_recommendation':'建議已變更，請重新預覽後再確認。',
   'system.locked_by_ai':'AI 正在調整網路,完成後才能編輯。',
   'system.not_editing':'目前情境不在編輯中,請等待狀態更新。',
   'system.state_changed':'系統狀態已變更,請確認最新狀態後再送出。',

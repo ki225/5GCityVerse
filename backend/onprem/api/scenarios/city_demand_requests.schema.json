@@ -74,6 +74,7 @@
       "properties": {"cityId": {"$ref": "#/$defs/Reference"},
         "context": {"$ref": "#/$defs/IntentContext"},
         "preferences": {"type": "array", "maxItems": 1, "items": {"const": "targetSendRateBps"}},
+        "acceptRecommendation": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
         "intent": {"type": "object", "additionalProperties": false, "required": ["text"],
           "properties": {"text": {"type": "string", "minLength": 1, "maxLength": 256}}},
         "schemaVersion": {"const": "cityverse.scenario-demands/v1"}, "requestId": {"$ref": "#/$defs/Reference"},

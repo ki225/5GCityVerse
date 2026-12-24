@@ -46,10 +46,14 @@ interface IntentExpectation {
   expectationId:string; expectationObject:Pick<ServiceDemand,'demandId'|'ueId'|'serviceId'>
   expectationTargets:ExpectationTarget[]
 }
-export interface IntentPreview {
+interface IntentProposal {
+  demands:ServiceDemand[]; expectations:IntentExpectation[]
   feasibility:{status:Feasibility;checkedAt:string;reasons:string[]}
-  requestId:string; origin:IntentOrigin; demands:ServiceDemand[]; ready:boolean
-  expectations:IntentExpectation[]
+}
+export interface IntentPreview extends IntentProposal {
+  requestId:string; origin:IntentOrigin; ready:boolean
+  recommendation?:IntentProposal&{id:string}
+  acceptRecommendation?:string
   clarifications:Array<{field:string;question:string}>
   options:IntentOptions
 }
@@ -412,6 +416,7 @@ const publicErrorCodes=new Set([
   'intent.group_mismatch','intent.outside_area','intent.outside_admission_window',
   'intent.contract_changed',
   'intent.receiver_exceeds_sender','execution_pipeline_not_commissioned',
+  'intent.recommendation_pending','intent.stale_recommendation',
 ])
 export async function workspaceRequest(path:string, options:RequestInit={}, timeoutMs:number|null=15000):Promise<unknown> {
   const base=apiBaseUrl(), endpoint=base+path
@@ -443,9 +448,14 @@ export async function workspaceRequest(path:string, options:RequestInit={}, time
 }
 export const readDemandCatalog=async(ref:CityDemandRequest['cityDefinitionRef'],signal?:AbortSignal)=>
   parseDemandCatalog(await workspaceRequest(withQuery(api.demandCatalog,{cityId:ref.cityId}),{signal}),ref)
-function intentRequest(catalog:DemandCatalog,text:string,requestId:string,options:IntentOptions,signal?:AbortSignal) {
+function intentRequest(catalog:DemandCatalog,text:string,requestId:string,options:IntentOptions,signal?:AbortSignal,acceptRecommendation?:string) {
   return {method:'POST',signal,body:JSON.stringify({cityId:catalog.cityDefinitionRef.cityId,cityDefinitionRef:catalog.cityDefinitionRef,
-    schemaVersion:'cityverse.scenario-demands/v1',requestId,intent:{text},context:options.context,preferences:options.preferences})}
+    schemaVersion:'cityverse.scenario-demands/v1',requestId,intent:{text},context:options.context,preferences:options.preferences,acceptRecommendation})}
+}
+function readProposal(value:Record<string,any>,catalog:DemandCatalog):IntentProposal {
+  validateServiceDemands(value.serviceDemands,catalog)
+  const expectations=readExpectations(value.intentExpectations,value.serviceDemands)
+  return {demands:value.serviceDemands,expectations,feasibility:readFeasibility(value.feasibility,catalog)}
 }
 export async function previewIntentDraft(catalog:DemandCatalog,text:string,signal?:AbortSignal,options:IntentOptions={}):Promise<IntentPreview> {
   const requestId=crypto.randomUUID()
@@ -455,19 +465,26 @@ export async function previewIntentDraft(catalog:DemandCatalog,text:string,signa
   if(!sameCityReference(value.cityDefinitionRef,catalog.cityDefinitionRef))invalid('city_definition_changed')
   const origin=value.resolutionStatus==='rejected'?{text,fieldSources:{}}:intentOrigin(value.intentOrigin)
   if(origin.text!==text)invalid()
-  validateServiceDemands(value.serviceDemands,catalog)
-  const expectations=readExpectations(value.intentExpectations,value.serviceDemands)
+  const proposal=readProposal(value,catalog)
   const clarifications=value.clarifications
   if(!Array.isArray(clarifications)||!clarifications.every(q=>object(q)&&string(q.field)&&string(q.question)))invalid()
-  const feasibility=readFeasibility(value.feasibility,catalog)
-  return {origin,requestId,options,demands:value.serviceDemands,expectations,clarifications,feasibility,
-    ready:value.resolutionStatus==='ready'&&value.serviceDemands.length>0&&!clarifications.length}
+  const offer=value.recommendation
+  let recommendation:IntentPreview['recommendation']
+  if(offer!=null){
+    if(options.preferences?.[0]!=='targetSendRateBps'||!object(offer)||!string(offer.id)
+      ||offer.reason!=='rate_outside_supported_range_or_step'||value.resolutionStatus!=='rejected'||clarifications.length)invalid()
+    recommendation={id:offer.id,...readProposal(offer,catalog)}
+    if(!recommendation.demands.length||recommendation.feasibility.status!=='feasible')invalid()
+  }
+  return {origin,requestId,options,...proposal,clarifications,recommendation,
+    ready:value.resolutionStatus==='ready'&&proposal.demands.length>0&&!clarifications.length}
 }
 export async function createIntentDraft(catalog:DemandCatalog,preview:IntentPreview,signal?:AbortSignal) {
   if(!preview.ready)invalid('intent.incomplete')
+  if(preview.recommendation?.id!==preview.acceptRecommendation)invalid('intent.recommendation_pending')
   const {requestId,origin}=preview
   return parseDemandDraft(await workspaceRequest(api.createDraft,{
-    ...intentRequest(catalog,origin.text,requestId,preview.options,signal),headers:{'Idempotency-Key':requestId}}),catalog)
+    ...intentRequest(catalog,origin.text,requestId,preview.options,signal,preview.acceptRecommendation),headers:{'Idempotency-Key':requestId}}),catalog)
 }
 export const createDemandDraft=async(catalog:DemandCatalog,demands:ServiceDemand[],requestId:string,signal?:AbortSignal)=>{
   validateServiceDemands(demands,catalog)
