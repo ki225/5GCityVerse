@@ -10,7 +10,11 @@ def _path(demand):
 def conflicts(view, proposals, by_id, protected):
     paths = {}
     for demand in view.demands.values():
-        paths.setdefault(demand.get("ueId"), set()).update(_path(demand))
+        path = paths.setdefault(demand.get("ueId"), set())
+        path.update(_path(demand))
+        site = (view.upf_slots.get(demand.get("upfId")) or {}).get("site")
+        if site:
+            path.add(f"site:{site}")
 
     scopes, result = {}, {}
     for agent, rows in proposals.items():
@@ -24,6 +28,11 @@ def conflicts(view, proposals, by_id, protected):
                               ("facility", "facility"), ("deployment", "deployment")):
                 if params.get(key):
                     resources.add(f"{kind}:{params[key]}")
+            expected = candidate.get("expected") if isinstance(candidate.get("expected"), dict) else {}
+            slot = view.upf_slots.get(params.get("slot") or params.get("upf")) or {}
+            for site in (slot.get("site"), expected.get("site"), expected.get("applicationsMoveTo")):
+                if site:
+                    resources.add(f"site:{site}")
             if candidate["kind"] == "reattach_ue":
                 demand = view.demands.get(params.get("demandId")) or {}
                 cell = (demand.get("accessOptions") or {}).get("currentGnbId")
