@@ -2,6 +2,7 @@ import {useState} from 'react'
 import {TrafficQuery} from './TrafficQuery'
 import {DecisionTimeline} from './DecisionTimeline'
 import {IntentStatus} from './IntentStatus'
+import {IterationControl} from './IterationControl'
 import {actionLabels} from '../../../i18n/terms'
 import {policyName,useCases} from '../../../services/intent/cityDemandWorkspace'
 import {failedMetricLabels,type RoundObservability,type RoundVerdict} from '../../../onprem/services/evidence/roundObservability'
@@ -35,6 +36,8 @@ export function CityDashboard({data,ended,stale}:{data?:RoundObservability|null;
   return <div className="city-board" data-testid="city-dashboard">
     <header><b>{policyName(policy)} ·{ended?'結束快照':stale?'更新中斷，保留上次資料':'觀測時間'} {clock(data.observedAt)}</b>
       {data.verdict&&<VerdictSummary verdict={data.verdict}/>}</header>
+    {!ended&&policy==='negotiate'&&data.iterationControl&&
+      <IterationControl key={data.roundId+':'+data.iterationControl.revision+':'+(data.humanHandoff?.operationId??'')} data={data} stale={stale}/>}
     <div className="board-table"><table>
       <thead><tr><th>UE · 座標</th><th>需求 · 優先級</th><th>gNB → UPF → 應用站點</th><th>接收 / 目標 Mbps</th><th>RTT p95 / 上限 ms</th><th>探測遺失 / 上限 %</th><th>最新窗口</th><th>穩定判定 · 確認進度</th></tr></thead>
       <tbody>{demands.map(d=>{

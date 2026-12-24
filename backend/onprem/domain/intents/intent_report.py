@@ -102,7 +102,7 @@ def still_degraded(recovery, contract, targets, verdict):
         t["measurementState"] == "not_met" and t["targetId"] in recovery["targetIds"] for t in report["targets"])
 
 
-def project(stage, verdict=None, *, contract=None, observed_at=None, quality_targets=None, handoff=None, recovery=None):
+def project(stage, verdict=None, *, contract=None, observed_at=None, quality_targets=None, handoff=None, recovery=None, control=None):
     """A completed operation, an incomplete set of demands, or no measurement cannot establish fulfilment."""
     readings = (verdict or {}).get("perUe", [])
     observed = {r["demandId"]: r for r in readings}
@@ -119,7 +119,7 @@ def project(stage, verdict=None, *, contract=None, observed_at=None, quality_tar
         overall = "not_met" if "not_met" in states else "undecided" if "undecided" in states else "met"
     if stage in ("completed", "failed", "released", "cancelled", "cleaning"):
         lifecycle = "TERMINATED"
-    elif stage in ("suspended", "blocked") or handoff:
+    elif stage in ("suspended", "blocked") or handoff or (control or {}).get("paused"):
         lifecycle = "SUSPENDED"
     elif stage == "running":
         lifecycle = {"met": "FULFILLED", "not_met": "DEGRADED"}.get(overall, "FULFILLING")
@@ -129,6 +129,8 @@ def project(stage, verdict=None, *, contract=None, observed_at=None, quality_tar
         lifecycle = "RECEIVED"
     if handoff:
         reasons.append(handoff["reasonCode"])
+    if (control or {}).get("paused"):
+        reasons.append("operator_pause")
     if lifecycle != "FULFILLED" and not reasons:
         reasons.append("targets_missed" if overall == "not_met" else "not_evaluated" if stage == "running" else "not_running")
     report = dict(fulfilmentStatus="FULFILLED" if lifecycle == "FULFILLED" else "NOT_FULFILLED",

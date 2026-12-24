@@ -242,6 +242,7 @@ class CityScenarioExecution:
                         latest = await self.save(run, row['demandId'], receiverMeasurement=result,
                                                  workloadReports=[result], measurementError=None)
                         if (latest and (latest.get('intentRecovery') or {}).get('status') == 'pending'
+                                and not (latest.get('iterationControl') or {}).get('paused')
                                 and run not in self.stopping and not self.coordinator.ai_alive(run)):
                             self.coordinator._schedule_startup_ai(run)
                         missed = 0

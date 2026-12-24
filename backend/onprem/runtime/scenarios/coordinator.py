@@ -75,6 +75,28 @@ class RoundCoordinator:
                 self._schedule_startup_ai(round_id)
             return result
 
+    async def iteration_control(self, request):
+        from backend.onprem.core.errors import ApplicationError
+        run = request['roundId']
+        pause = request['operation'] == 'pause'
+        async with self._lock:
+            runner = getattr(getattr(self.context, 'intent_service', None), 'scenario_iteration_runner', None)
+            if run in self.direct.stopping or (not pause and (not runner or self.ai_alive(run))):
+                raise ApplicationError(409, 'scenario.control_changed', 'Cannot resume this round')
+            snapshot = await asyncio.to_thread(self.direct.store.control_iterations, request)
+            if pause:
+                # Never interrupt an admitted write, its readback, or its compensation.
+                latest = (snapshot.get('aiDecisions') or [{}])[-1]
+                if latest.get('phase') == 'applying':
+                    schedule = self._decision_schedules.get(run)
+                    if schedule:
+                        schedule.cancel()
+                else:
+                    await self.stop_decisions(run)
+            else:
+                self._schedule_startup_ai(run)
+            return dict(schemaVersion='cityverse.iteration-control/v1', roundId=run, **snapshot['iterationControl'])
+
     async def start_city_iterations_retry(self, round_id):
         from backend.onprem.domain.scenarios.decision_results import discussion
         current = await asyncio.to_thread(self.direct.store.current, round_id)
@@ -85,6 +107,7 @@ class RoundCoordinator:
         runner = getattr(service, 'scenario_iteration_runner', None)
         loop = self._decision_schedules.get(round_id)
         started = (runner and current['stage'] == 'running' and not current.get('humanHandoff') and not (loop and not loop.done())
+                   and not (current.get('iterationControl') or {}).get('paused')
                    and (current.get('intentRecovery') or {}).get('status') != 'pending'
                    and self._start_decision(round_id, runner, 'manual'))
         return dict(schemaVersion='cityverse.discussion-operation/v1', scenarioRunId=round_id,
@@ -246,7 +269,7 @@ class RoundCoordinator:
                 count = 0
                 while run not in self.direct.stopping:
                     current = await asyncio.to_thread(self.direct.store.current, run)
-                    if not current or current.get('stage') != 'running':
+                    if not current or current.get('stage') != 'running' or (current.get('iterationControl') or {}).get('paused'):
                         return
                     count = max(count, current.get('automaticDecisions', 0))
                     recovery = current.get('intentRecovery') or {}

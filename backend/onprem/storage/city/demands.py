@@ -126,7 +126,7 @@ class CityDemandRepository(Journal):
                     view.update(project(snapshot.get("stage"), round_verdict(snapshot, targets),
                                         contract=snapshot.get("intentContract"), observed_at=snapshot.get("observedAt"),
                                         quality_targets=targets, handoff=snapshot.get("humanHandoff"),
-                                        recovery=snapshot.get("intentRecovery")))
+                                        recovery=snapshot.get("intentRecovery"), control=snapshot.get("iterationControl")))
                 return view
         return empty
 

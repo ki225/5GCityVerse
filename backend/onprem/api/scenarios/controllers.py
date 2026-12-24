@@ -144,6 +144,10 @@ class ScenarioController:
         result = await self._discussion(request, result, round_id)
         return JSONResponse(result, headers={'Cache-Control': 'no-store'})
 
+    async def iteration_control(self, request):
+        result = await self.service.iteration_control(await command_body(request, max_bytes=1024))
+        return JSONResponse(result, headers={'Cache-Control': 'no-store'})
+
     async def retry_iterations(self, request):
         from backend.onprem.core.errors import ApplicationError
         body = await command_body(request)

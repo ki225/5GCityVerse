@@ -6,6 +6,7 @@ const reasons:Record<string,string>={insufficient_samples:'樣本不足',missing
   no_measurement:'尚無量測',stale_measurement:'量測過期',target_missed:'未達目標',targets_missed:'仍有目標未達',
   receiver_mismatch:'接收端與契約不符',incomplete_scope:'未涵蓋全部需求',awaiting_confirmation:'待確認',
   budget_exhausted:'自動輪數已用完',human_handoff:'需人工處理',operator_control:'由操作員控制',
+  operator_pause:'操作員已暫停協商',
   recovery_not_confirmed:'退化未持續',policy_unavailable:'目前無協商權限',not_running:'未執行'}
 const states={met:'達標',not_met:'未達標',undecided:'待驗證'}
 const reason=(key:string)=>reasons[key]??key
@@ -19,7 +20,7 @@ export function IntentStatus({data,demandId}:{data:RoundObservability;demandId:s
   return <details className="board-decision">
     <summary>意圖報告 · {lifecycle[data.intentLifecycleState??'']??'狀態未知'} ·
       {report.fulfilmentStatus==='FULFILLED'?' 已履行':' 尚未確認履行'}</summary>
-    <p>{report.contractIntentId??'無已釘選的契約'} · {report.reasonCodes?.map(reason).join('、')}</p>
+    <p>{report.contractIntentId??'無已鎖定的契約'} · {report.reasonCodes?.map(reason).join('、')}</p>
     {recovery&&<p>退化重協商 · {recovery.demandId} · {recovery.status} {recovery.reasonCode&&reason(recovery.reasonCode)}
       <small>　達標 {stamp(recovery.fulfilledAt)} → 退化 {stamp(recovery.degradedAt)} · {recovery.targetIds.join('、')} {recovery.decisionId}</small></p>}
     {!child?<p>無此需求的分項報告。</p>:<>

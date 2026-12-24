@@ -305,7 +305,8 @@ class DirectDecisionRunner:
 
         async with self.context.resource_locks.hold("round-ai:" + run, timeout=None):
             current = await asyncio.to_thread(direct.store.current, run)
-            if not current or current["stage"] != "running" or run in direct.stopping or current.get("humanHandoff"):
+            if (not current or current["stage"] != "running" or run in direct.stopping or current.get("humanHandoff")
+                    or (current.get("iterationControl") or {}).get("paused")):
                 return
             while (remaining := measurement_wait(current, time.time())) > 0:
                 await asyncio.sleep(min(remaining, SAMPLE_POLL_SECONDS))
@@ -323,7 +324,7 @@ class DirectDecisionRunner:
             phase = "input"
             try:
                 started = await event("deciding", trigger=trigger, **agent_telemetry.decision_context(current, decision_id))
-                if started and started.get("humanHandoff"):
+                if started and (started.get("humanHandoff") or (started.get("iterationControl") or {}).get("paused")):
                     return
                 reopen = (started or {}).get("intentRecovery") or {}
                 if reopen.get("decisionId") != decision_id:
@@ -647,7 +648,8 @@ class DirectDecisionRunner:
                                 **(dict(skipReason=skip) if skip else {}))
                     return
                 at_dispatch = await asyncio.to_thread(direct.store.current, run)
-                if not at_dispatch or at_dispatch["stage"] != "running" or run in direct.stopping or at_dispatch.get("humanHandoff"):
+                if (not at_dispatch or at_dispatch["stage"] != "running" or run in direct.stopping or at_dispatch.get("humanHandoff")
+                        or (at_dispatch.get("iterationControl") or {}).get("paused")):
                     await event("cancelled", outcome="cancelled")
                     return
                 short = sample_shortfalls(at_dispatch, active)
@@ -756,7 +758,8 @@ class DirectDecisionRunner:
                     beforeSampleIds=[f"{run}:{seq}" for seq in sorted(before_sequences)],
                 )
                 # The round can stop while validation or the applying write is in flight.
-                if run in direct.stopping or (applying is not None and applying.get("stage") != "running"):
+                if run in direct.stopping or (applying is not None and (
+                        applying.get("stage") != "running" or (applying.get("iterationControl") or {}).get("paused"))):
                     await event("cancelled", outcome="cancelled", applied=False, errorCode="scenario.ai_stopped")
                     return
                 if expires is not None and time.time() >= expires:

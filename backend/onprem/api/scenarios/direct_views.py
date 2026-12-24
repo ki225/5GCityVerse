@@ -262,9 +262,10 @@ def observation_view(value, context, after, limit, scenario, archived=None, qual
     observation = dict(schemaVersion='cityverse.round-observability/v1', **scope, observedAt=value['observedAt'],
                        verdict=verdict, latestQos=list(latest.values()), decisions=decisions, changes=changes, actions=[], agent=None,
                        humanHandoff=value.get('humanHandoff'),
+                       iterationControl=value.get('iterationControl') or dict(paused=False, revision=0),
                        **project(value.get('stage'), verdict, contract=value.get('intentContract'), observed_at=value['observedAt'],
                                  quality_targets=quality_targets, handoff=value.get('humanHandoff'),
-                                 recovery=value.get('intentRecovery')),
+                                 recovery=value.get('intentRecovery'), control=value.get('iterationControl')),
                        city=city_view(value, observed), orchestration=view,
                        capabilities=dict(podScaling='scale_nf' in catalog, qerPolicy='update_qos' in catalog),
                        nodeStates=project_topology({'items': context.kube_cache.list('Pod') if context.kube_cache else []}, observed_at=time.time()))

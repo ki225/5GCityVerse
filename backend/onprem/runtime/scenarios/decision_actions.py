@@ -491,6 +491,8 @@ class DecisionActions:
                         gate.settle("cache_hit", "operation_repeated")
                         return detail
                     if state != "claimed":
+                        if state == "paused":
+                            raise ActionRejected("Round control is paused")
                         if detail == "evidence_expired":
                             raise agent_gateway.EvidenceExpired("Decision evidence expired before claim")
                         gate.settle("denied", "operation_repeated")

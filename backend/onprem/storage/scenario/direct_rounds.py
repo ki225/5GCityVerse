@@ -426,6 +426,23 @@ class DirectRounds:
         row = db.execute('SELECT body FROM scenario_submissions WHERE queue_id=?', (value.get('queueId'),)).fetchone()
         return json.loads(row[0]).get('qualityTargets', {}) if row else {}
 
+    def control_iterations(self, request):
+        """Serialize pause/resume with receiver samples and the write claim."""
+        from backend.onprem.domain.scenarios.iteration_control import transition
+        with self.database.connection() as db:
+            row = db.execute('SELECT snapshot FROM rounds ORDER BY ordinal DESC LIMIT 1').fetchone()
+            value = json.loads(row[0]) if row else {}
+            pause = request['operation'] == 'pause'
+            stamp = now()
+            control = transition(value, request, {} if pause else self._targets(db, value), stamp)
+            run = value['roundId']
+            round_events.add(db, run, 'ai.paused' if pause else 'ai.resumed',
+                             '操作員已暫停自動協商' if pause else '重新驗證通過，已恢復協商', source='ai', params=control)
+            value.update(sequence=value['sequence'] + 1, observedAt=stamp)
+            db.execute('UPDATE rounds SET snapshot=?, network_json=? WHERE round_id=?',
+                       (json.dumps(value), self.network_json(value), run))
+            return value
+
     def claim_execution(self, run, key, action):
         """Return ('claimed', evidence deadline) once, ('applied', readback) on replay, else ('refused', reason).
 
@@ -439,6 +456,8 @@ class DirectRounds:
                 return 'refused', 'it is not what this decision chose'
             if decision.get('applied') is True:
                 return 'applied', decision.get('readback')
+            if (value.get('iterationControl') or {}).get('paused'):
+                return 'paused', 'round_paused'
             if value.get('humanHandoff'):
                 return 'refused', 'the round requires human review'
             if decision.get('executionClaimedAt'):
@@ -519,9 +538,10 @@ class DirectRounds:
                     from backend.onprem.domain.scenarios.decision_results import close_timed_out, record_event
                     if event[1] == 'deciding':
                         close_timed_out(value, stamp)
-                    if value.get('humanHandoff') and (event[1] == 'deciding' or
+                    blocked = value.get('humanHandoff') or (value.get('iterationControl') or {}).get('paused')
+                    if blocked and (event[1] == 'deciding' or
                             not any(d['id'] == event[0] for d in value.get('aiDecisions', ()))):
-                        # A delayed completion cannot revive a decision refused during handoff.
+                        # A delayed completion cannot revive a decision refused during handoff or pause.
                         event = None
                 # Timeout measurements above each consume a sequence before this decision.
                 value['sequence'] += 1

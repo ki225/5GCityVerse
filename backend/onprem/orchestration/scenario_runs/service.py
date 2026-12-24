@@ -95,6 +95,31 @@ class ScenarioCommands:
         return dict(commandKey=options.get('command_key'), result=dict(value['startupReceipt']),
                     roundId=round_id, stage=value['stage'])
 
+    async def iteration_control(self, request):
+        from backend.onprem.domain.scenarios.iteration_control import validate
+        from backend.onprem.core import agent_gateway
+        validate(request)
+        guard = self.context.system_state
+        coordinator = self.context.round_coordinator
+        if not coordinator:
+            raise ApplicationError(503, 'scenario.runtime_unavailable', 'Runtime unavailable')
+        async with guard.submit_lock:
+            pause = request['operation'] == 'pause'
+            if pause:
+                state = await guard.read()
+            else:
+                state = await guard.ensure_editing(need_round=True, expected_revision=request['stateRevision'])
+                try:
+                    agent_gateway.require_open()
+                except agent_gateway.GatewayUnavailable:
+                    raise ApplicationError(503, 'GATEWAY_UNAVAILABLE', 'Cannot resume without the gateway') from None
+            scenario = state['scenario']
+            if (state['stateRevision'] != request['stateRevision'] or scenario['roundId'] != request['roundId']
+                    or scenario.get('stage') != 'running' or scenario.get('submission')
+                    or not state['allowed']['stop' if pause else 'retryAi'] or (not pause and state['city'].get('stale'))):
+                raise ApplicationError(409, 'scenario.control_changed', 'Round control is unavailable')
+            return await coordinator.iteration_control(request)
+
     async def retry_iterations(self, round_id):
         coordinator = self.context.round_coordinator
         if coordinator is None:

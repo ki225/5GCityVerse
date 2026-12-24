@@ -123,6 +123,8 @@ export type RoundVerdict = {
 }
 export const failedMetricLabels = { rtt_p95: 'RTT 超標', loss: '遺失率超標', rate: '速率不足' } as const
 export type RoundObservability = {
+  iterationControl?:{paused:boolean;revision:number;changedAt?:string;reviewedOperationId?:string}
+  humanHandoff?:{operationId:string;action:string;reasonCode:string;reason:string;at:string}|null
   intentLifecycleState?:string
   intentReport?:{
     fulfilmentStatus:string;measurementState:VerdictState;contractIntentId?:string;reasonCodes?:string[]
