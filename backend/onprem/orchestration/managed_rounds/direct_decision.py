@@ -5,7 +5,7 @@ import copy
 import json
 import logging
 import time
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from uuid import uuid4
 
 import httpx
@@ -41,6 +41,27 @@ from backend.onprem.runtime.ue.access_options import (access_note, access_option
 from backend.onprem.runtime.ue.direct_gnb import candidates, serving_topology
 
 LOG = logging.getLogger("uvicorn.error.scenario_ai")
+
+
+@asynccontextmanager
+async def negotiation_checkpoints(store, run, decision_id):
+    """Overlap each journal commit with the next read-only group. Flush in order before any dispatch."""
+    if not hasattr(store, "checkpoint"):
+        yield None
+        return
+    pending = None
+
+    async def checkpoint(stage, progress):
+        nonlocal pending
+        if pending:
+            await asyncio.shield(pending)
+        pending = asyncio.create_task(asyncio.to_thread(store.checkpoint, run, decision_id, stage, progress))
+
+    try:
+        yield checkpoint
+    finally:
+        if pending:
+            await pending
 
 # A model request that fails to connect (or times out reading, or gets HTTP 429/5xx) is retried this many times after the first
 # attempt, with these pauses, as long as the pause still fits the decision's model budget. 4xx (not 429) and
@@ -596,7 +617,8 @@ class DirectDecisionRunner:
                         async with asyncio.timeout(self.policy.get("negotiationTimeoutSeconds", 300)) as deadline:
                             self.negotiating[decision_id] = record
                             try:
-                                plan = await negotiate(view, ask_agent, record, refresh=refresh)
+                                async with negotiation_checkpoints(direct.store, run, decision_id) as checkpoint:
+                                    plan = await negotiate(view, ask_agent, record, refresh=refresh, checkpoint=checkpoint)
                                 if budget.ledger["spentTokens"] > token_budget or any(
                                         message.get("error") == "token_budget" for message in record["messages"]):
                                     raise NegotiationFailed("negotiation", "token_budget")

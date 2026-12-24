@@ -11,6 +11,7 @@ type Step={phase:string;agent?:string;at?:number|string;seconds?:number;failed?:
   proposed?:string[];reviews?:{candidateId:string;verdict:string}[];issues?:number
   accepted?:boolean|null;applied?:boolean|null;effective?:boolean|null;fulfilled?:boolean|null;missing?:number}
 type History={schemaVersion:string;roundId:string;decisionId:string;timeline:Step[]
+  checkpoints?:{phase:string;at:number;calls:number}[]
   contributions?:Record<string,{uniqueEvidence:number;kinds:Record<string,number>;changedWinner:boolean}>}
 const checked=(v?:boolean|null)=>v==null?'未知':v?'是':'否'
 
@@ -43,6 +44,8 @@ function HistoryView({roundId,decision,decisions}:{roundId:string;decision:Round
   return <>
     <button className="events-link" type="button" onClick={()=>refresh(i=>i+1)}>更新紀錄</button>
     {failed?<p role="alert">此輪決策紀錄暫時無法載入。</p>:!record?<p>讀取中…</p>:<>
+      {!!record.checkpoints?.length&&<small>已保存的協商階段 · {record.checkpoints.map(c=>
+        phases[c.phase]+' '+new Date(c.at).toLocaleTimeString('zh-TW',{hour12:false})+'（'+c.calls+' 次調用）').join(' → ')}</small>}
       {record.timeline.length?<ol className="list-decimal pl-5">{record.timeline.map((s,i)=><li key={i}>
         <strong>{phases[s.phase]??'其他流程'}</strong> {s.agent}
         {s.at&&<small> · {new Date(typeof s.at==='number'?s.at*1000:s.at).toLocaleTimeString('zh-TW',{hour12:false})}</small>}

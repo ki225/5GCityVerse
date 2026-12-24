@@ -15,7 +15,7 @@ STALE_AFTER_SECONDS = 10
 # stopped. That gate IS the AI lock derived below (`lock.held`), and emergencyAbort 'manual-before-gate-allowed' is
 # `allowed.stop` staying true while the lock is held. definitions.py accepts only this value, so the two cannot drift.
 USER_ACTION_GATE = 'ai-iteration-stopped'
-ACTIVE_PHASES = ('deciding', 'discussed', 'applying')
+ACTIVE_PHASES = ('deciding', 'discussed', 'negotiated', 'applying')
 AI_STATES = ('OBSERVING', 'AI_DECIDING', 'AI_APPLYING', 'AI_MEASURING')
 CITY_STATES = {'ready': 'CITY_READY', 'absent': 'CITY_ABSENT', 'starting': 'CITY_STARTING',
                'partial': 'CITY_PARTIAL', 'failed': 'CITY_FAILED', 'blocked': 'CITY_BLOCKED'}
@@ -97,7 +97,7 @@ def derive(city, snapshot, entries, *, ai_alive=False, max_cycles=None, now=None
         busy = phase in ACTIVE_PHASES or awaiting
         if window_open and not (busy and not orphaned) and not ai_alive:
             state = 'EDITING'
-        elif phase in ('deciding', 'discussed'):
+        elif phase in ('deciding', 'discussed', 'negotiated'):
             state = 'AI_DECIDING'
         elif phase == 'applying':
             state = 'AI_APPLYING'

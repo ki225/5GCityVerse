@@ -332,12 +332,24 @@ class DirectRounds:
                              (run,)).fetchone()
         return body, json.loads(rtt[0]) if rtt else None
 
+    def checkpoint(self, run, key, phase, progress):
+        """Append-only, bounded markers. Never serialize the entire round per agent."""
+        self.emit(run, 'ai.checkpoint', f'協商階段已保存 · {phase}', source='ai',
+                  params=dict(decisionId=key, phase=phase, **progress), dedupe=f'checkpoint:{key}:{phase}')
+
     def decision_record(self, run, key):
         """Look up both identifiers together before any decision-scoped telemetry is read."""
         with self.database.readonly_connection() as db:
             row = db.execute("SELECT d.value FROM rounds r, json_each(r.snapshot,'$.aiDecisions') d "
                              "WHERE r.round_id=? AND json_extract(d.value,'$.id')=? LIMIT 1", (run, key)).fetchone()
-        return json.loads(row[0]) if row else None
+            if not row:
+                return None
+            decision = json.loads(row[0])
+            markers = db.execute("SELECT at,params FROM round_events WHERE round_id=? AND kind='ai.checkpoint' "
+                                 "AND dedupe IN (?,?,?,?) ORDER BY seq", (run, *(f'checkpoint:{key}:{phase}'
+                                 for phase in ('brief', 'propose', 'review', 'revise'))))
+            decision['checkpoints'] = [dict(json.loads(params), at=at) for at, params in markers]
+            return decision
 
     def operation(self, key):
         from backend.onprem.domain.scenarios.decision_results import discussion

@@ -261,7 +261,7 @@ async def together(*requests):
     return [task.result() for task in tasks]
 
 
-async def negotiate(view, ask, record, *, review_all=False, refresh=None):
+async def negotiate(view, ask, record, *, review_all=False, refresh=None, checkpoint=None):
     """The chosen plan dict(reason, candidateId); `record` (new_record) is filled with the transcript as it happens.
 
     ask(agent, phase, prompt, instructions, name, schema, tools, call_tool) -> (answer, meta) is one model call with tool use
@@ -402,6 +402,16 @@ async def negotiate(view, ask, record, *, review_all=False, refresh=None):
         scope = conflicts(view, {"core": [item]}, by_id, gaps["protectedUeIds"])[cid]
         if item["targetIds"] and low_risk(view, candidate, facts[cid], gaps, scope):
             fast = item
+    async def save_phase(phase, candidates=()):
+        """One durable marker per completed parallel group. Arbitration already persists the final transcript."""
+        if checkpoint is None:
+            return
+        calls = [dict(role=m["agent"], callId=m.get("callId"), failed=bool(m.get("error")))
+                 for m in record["messages"] if m["phase"] in (phase, "cross_" + phase)]
+        if calls:
+            await checkpoint(phase, dict(snapshotVersion=view.version, calls=calls,
+                                         candidateIds=sorted(set(candidates))))
+
     answer = {}
     if not fast:
         answer, message = await call("service", "brief", dict(overview=round_tools.bounded_result(overview),
@@ -418,6 +428,7 @@ async def negotiate(view, ask, record, *, review_all=False, refresh=None):
         checks.setdefault(issue["ueId"], []).append(eid)
     protected = f"{view.version}:service:protected"
     record["evidence"][protected] = evidence.reading(view, "service", "ueProtection", brief["protectedUeIds"])
+    await save_phase("brief")
 
     sealed = {}
 
@@ -485,6 +496,7 @@ async def negotiate(view, ask, record, *, review_all=False, refresh=None):
                 record["proposals"][agent] = submitted
     proposals = record["proposals"]
     record["conflicts"] = conflicts(view, proposals, by_id, brief["protectedUeIds"])
+    await save_phase("propose", (p["candidateId"] for rows in proposals.values() for p in rows))
 
     async def review(current, phase):
         return await negotiation_review.review(view, current, phase, record, by_id, facts, call, together, review_all)
@@ -495,6 +507,7 @@ async def negotiate(view, ask, record, *, review_all=False, refresh=None):
         reviews[p["candidateId"]].get("condition") for p in proposals[a])]
     effective = {a: list(proposals[a]) for a in PROPOSERS}
     if rejected:
+        await save_phase("review", reviews)
         objections = {a: [dict(candidateId=p["candidateId"], **reviews[p["candidateId"]]) for p in proposals[a]]
                       for a in rejected}
         await together(*(
@@ -503,6 +516,7 @@ async def negotiate(view, ask, record, *, review_all=False, refresh=None):
         for agent in rejected:
             effective[agent] += fresh[agent]
         if any(fresh.values()):
+            await save_phase("revise", (p["candidateId"] for rows in fresh.values() for p in rows))
             record["conflicts"] = conflicts(view, effective, by_id, brief["protectedUeIds"])
             second, _ = await review(fresh, "review_revision")
             reviews.update(second)

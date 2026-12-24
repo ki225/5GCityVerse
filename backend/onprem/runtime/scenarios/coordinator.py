@@ -2,6 +2,7 @@
 import asyncio
 import logging
 from backend.onprem.domain.scenarios.lifecycle import round_released
+from backend.onprem.orchestration.system_state.state import ACTIVE_PHASES
 
 LOG = logging.getLogger(__name__)
 # Pauses before the automatic cleanup retries of a blocked round: the first two, then the last one repeated until the
@@ -233,7 +234,7 @@ class RoundCoordinator:
         if not current or current['stage'] != 'running' or self.ai_alive(run) or run in self.direct.stopping:
             return False
         for d in current.get('aiDecisions', []):
-            if d['phase'] in ('deciding', 'discussed', 'applying'):
+            if d['phase'] in ACTIVE_PHASES:
                 event = ('cancelled', dict(errorCode='ai_lock_orphaned', outcome='interrupted'))
             elif d['phase'] == 'applied' and d.get('measurementState') == 'awaiting_interval':
                 event = ('applied', dict(measurementState='round_ended', errorCode='ai_lock_orphaned'))
@@ -324,6 +325,33 @@ class RoundCoordinator:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
+    async def _interrupt_decision(self, run, decision):
+        """Never replay a proposal or an admitted write. A matching current value does not prove ownership."""
+        from backend.onprem.core import agent_telemetry
+        from backend.onprem.runtime.scenarios import decision_readback
+        from backend.onprem.runtime.scenarios.decision_actions import DecisionActions
+        fields = dict(errorCode='scenario.ai_process_restarted', outcome='interrupted',
+                      interruptedPhase=decision['phase'])
+        phase = 'cancelled'
+        if decision.get('applied') is True:
+            # A recorded receipt wins over an unfinished phase label.
+            phase = 'applied'
+            fields = dict(outcome='applied', measurementState=decision.get('measurementState') or 'no_active_demand')
+        elif decision.get('executionClaimedAt') and decision.get('applied') is None:
+            runner = getattr(getattr(self.context, 'intent_service', None), 'scenario_iteration_runner', None)
+            fields.update(cancelledPhase='execution', reconciliation=dict(status='unknown', resend=False))
+            if decision.get('choice') and hasattr(self.context, 'kube_cache'):
+                with agent_telemetry.decision_readback(decision):
+                    actions = DecisionActions(self.context, getattr(runner, 'providers', {}))
+                    fields['reconciliation'] = await decision_readback.reconcile(actions, run, decision['choice'])
+        elif decision['phase'] == 'applying':
+            if (decision.get('negotiation') or {}).get('protocol') == 'brief-propose-review-revise-arbitrate/v2':
+                fields.update(applied=False)
+            else:
+                # Old snapshots may predate persistent claims. Do not infer that no write occurred.
+                fields.update(cancelledPhase='execution')
+        return await self.direct.save(run, decisionEvent=(decision['id'], phase, fields))
+
     async def recover(self):
         """Invoke once after controller acquires its process fence."""
         async with self._lock:
@@ -348,10 +376,12 @@ class RoundCoordinator:
                     self.schedule_cleanup_retry(run)
                 if current['stage'] == 'running':
                     for d in current.get('aiDecisions', []):
-                        if d['phase'] in ('deciding', 'discussed', 'applying'):
-                            await self.direct.save(run, decisionEvent=(d['id'], 'cancelled',
-                                dict(errorCode='scenario.ai_process_restarted', outcome='interrupted')))
-                    self._schedule_startup_ai(run)
+                        if d['phase'] in ACTIVE_PHASES:
+                            current = await self._interrupt_decision(run, d)
+                    if current.get('humanHandoff') or (current.get('iterationControl') or {}).get('paused'):
+                        await self.open_edit_window(run)
+                    else:
+                        self._schedule_startup_ai(run)
                     await self.direct.network_logs.start(run)
                     for row in current['startupReceipt']['demands']:
                         if row['state'] == 'traffic-active':

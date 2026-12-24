@@ -145,6 +145,18 @@ def decision_round():
 
 
 @contextmanager
+def decision_readback(decision):
+    """Continue only the read-only branch of an interrupted decision's trace."""
+    token = _decision.set(decision["id"])
+    try:
+        context = _W3C.extract({"traceparent": decision.get("traceparent") or ""}, context=Context())
+        with span("cityverse.reconcile", context=context, attributes={"cityverse.decision.id": decision["id"]}):
+            yield
+    finally:
+        _decision.reset(token)
+
+
+@contextmanager
 def gateway_span(entry):
     fields = safe_fields(entry.fields)
     kind = fields.get("kind")

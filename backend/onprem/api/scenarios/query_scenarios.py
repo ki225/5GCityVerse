@@ -80,6 +80,9 @@ class ScenarioQueries:
             result["gateway"] = await asyncio.to_thread(gateway_page, ledger, run, decision, int(calls_after))
         else:
             result["timeline"] = timeline(decision)
+            result["checkpoints"] = [dict(at=c["at"], phase=c["phase"], calls=len(c.get("calls") or ()))
+                                     for c in decision.get("checkpoints", ()) if c.get("decisionId") == key
+                                     and c.get("phase") in ("brief", "propose", "review", "revise")]
             record = decision.get("negotiation") or {}
             if record.get("arbitration") and record.get("protocol") == "brief-propose-review-revise-arbitrate/v2":
                 from backend.onprem.orchestration.managed_rounds.negotiation_audit import contributions
