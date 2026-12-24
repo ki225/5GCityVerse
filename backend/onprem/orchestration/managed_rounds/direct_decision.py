@@ -789,6 +789,7 @@ class DirectDecisionRunner:
                 await event(
                     "failed",
                     **({"reconciliation": reconciliation} if reconciliation else {}),
+                    **({"compensation": error.compensation} if hasattr(error, "compensation") else {}),
                     outcome="failed",
                     # A rejected request (ValueError: validation before any write) or one the closed gateway did not take
                     # changed nothing; any other failure or a timeout of a write can leave partial effects, so whether it

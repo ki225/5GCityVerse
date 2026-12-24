@@ -134,6 +134,12 @@ def basis_change(planned, now):
     return f"{', '.join(changed)} changed since the decision was made" if changed else None
 
 
+def _restore_basis(rows):
+    """The original lock is released before a steer-back. Never replace another session or application."""
+    return {key: tuple(row.get(k) for k in (*BASIS_FIELDS, "state", "podUid", "applicationPodUid", "jobStartedAt",
+                                             "trafficStopped", "resumeTraffic")) for key, row in rows.items()}
+
+
 def action_catalog(context, config):
     if not getattr(context, "bootstrap_commission", None) or not getattr(context, "kube_cache", None):
         return {}
@@ -463,16 +469,6 @@ class DecisionActions:
                     raise ActionRejected(full)
         return target, plan
 
-    def steer_back_target(self, upf):
-        """The UPF a failed steer puts the session back on: the one it came from, or the shared UPF when that was a slot
-        that no longer accepts sessions (or is gone)."""
-        shared = self.default_upf()
-        registry = registry_for(self.context)
-        view = registry.view() if registry is not None else {}
-        if upf != shared and upf in view and view[upf]["accepting"] and upf in registry.targets:
-            return upf
-        return shared
-
     async def execute(self, run, body, action, operation=None):
         """The only way a chosen change is written: one gateway call per action. The moves of a drain and the steer back of a
         failed steer are calls of their own under it.
@@ -513,6 +509,8 @@ class DecisionActions:
             back = getattr(error, "steer_back", None)
             if action["kind"] != "steer_session" or action.get("rollback") or back is None:
                 raise
+            compensation = error.compensation = dict(kind="steer_session", operationId=operation, status="blocked",
+                                                     demandId=action["demandId"], upf=back["upf"])
             if run in self.context.round_coordinator.direct.stopping:
                 raise
             steer = dict(kind="steer_session", demandId=action["demandId"], upf=back["upf"], rollback=True)
@@ -538,8 +536,12 @@ class DecisionActions:
                     raise
             try:
                 async with asyncio.timeout(window) as limit:
-                    with agent_gateway.call("action", "steer_session", rollback=True):
-                        await self.run_action(run, body, steer, operation)
+                    with agent_gateway.call("action", "steer_session", rollback=True, roundId=run):
+                        compensation["status"] = "failed"
+                        result = await self.run_action(run, body, steer, operation, restore=back)
+                        if not decision_readback.confirmed(steer, result):
+                            raise RuntimeError("SMF did not confirm the original UPF")
+                        compensation.update(status="restored", checkedAt=time.time(), smfSelected=result["upf"]["smfSelected"])
             except asyncio.CancelledError:
                 error.add_note(f"steering the session back to {back['upf']} was cancelled, the next round repairs it")
                 raise
@@ -560,7 +562,7 @@ class DecisionActions:
                 error.add_note(f"the session was steered back to {back['upf']}")
             raise
 
-    async def run_action(self, run, body, action, operation):
+    async def run_action(self, run, body, action, operation, *, restore=None):
         check_fields(action)
         kind = action["kind"]
         if kind == "deploy_gnb":
@@ -598,6 +600,10 @@ class DecisionActions:
             row = rows.get(demand.demand_id)
             if row is None or any(k not in demands or demands[k].ue_id != ue for k in rows):
                 raise ActionRejected(f"the records of {ue} do not match this round's submission")
+            if action.get("rollback"):
+                if (not restore or restore["operation"] != operation or restore["upf"] != action["upf"]
+                        or restore["basis"] != _restore_basis(rows)):
+                    raise ActionRejected("The failed move no longer owns this UE path")
             chosen, planned = getattr(self, "basis", None) or (None, None)
             registry = registry_for(self.context) if chosen is action else None  # not for the moves of a drain or a steer back
             unmet = unmet_precondition(kind, action, row) or (chosen is action and basis_change(planned, action_basis(
@@ -757,6 +763,8 @@ class DecisionActions:
                 if kind == "steer_session":
                     every = current["startupReceipt"]["demands"]
                     upf_target, app_plan = self.steer_destination(row, action, rows, every, self.site_budget(every))
+                    if restore and app_plan != restore["sites"]:
+                        raise ActionRejected("Steering back would change the original application placement")
                     for site in sorted(set(app_plan.values())):
                         moving = [r for k, r in rows.items() if app_plan.get(k) == site]
                         budget, every = await self.reserve_move(run, claims, site, moving, every)
@@ -869,7 +877,7 @@ class DecisionActions:
                         release.cancel()
                         await asyncio.gather(release, return_exceptions=True)
                     # The compensating steer (rollback=True) is itself never compensated: its failure takes the old path below.
-                    back = (self.steer_back_target(upf_before)
+                    back = (upf_before
                             if kind == "steer_session" and registered and isinstance(error, Exception) and not action.get("rollback")
                             else None)
                     # back == row["upfId"] is not "the session is already on back": a failure before the placement leaves the
@@ -879,11 +887,15 @@ class DecisionActions:
                             # Would the steer back be accepted now (site room, budget, target accepting)? Asked here, inside
                             # the lock and before anything is skipped, so a refusal still gets the old path below.
                             fresh = await asyncio.to_thread(direct.store.current, run)
+                            inverse = dict(kind="steer_session", demandId=row["demandId"], upf=back, rollback=True)
+                            members = {r["demandId"]: r for r in fresh["startupReceipt"]["demands"] if r["ueId"] == ue}
                             self.steer_destination(
-                                row, dict(kind="steer_session", demandId=row["demandId"], upf=back, rollback=True),
-                                {r["demandId"]: r for r in fresh["startupReceipt"]["demands"] if r["ueId"] == ue},
+                                row, inverse, members,
                                 fresh["startupReceipt"]["demands"], self.site_budget(fresh["startupReceipt"]["demands"]))
+                            basis = _restore_basis(members)
                         except Exception as rejected:  # a refusal, or anything else the check trips on: not steered back either way
+                            error.compensation = dict(kind="steer_session", operationId=operation, status="blocked",
+                                                      demandId=row["demandId"], upf=back)
                             error.add_note(f"the session cannot be steered back to {back}: "
                                            f"{type(rejected).__name__}: {rejected}" if not isinstance(rejected, ActionRejected)
                                            else f"the session cannot be steered back to {back}: {rejected}")
@@ -891,7 +903,8 @@ class DecisionActions:
                             # The session left upf_before. execute() steers it back once this call has released the UE
                             # lock; that steer also moves the applications to the site of the UPF it returns to, so they are
                             # neither moved back nor is the traffic resumed here.
-                            error.steer_back = dict(upf=back)
+                            error.steer_back = dict(upf=back, operation=operation, basis=basis,
+                                                    sites={k: v for k, v in app_before.items() if v})
                             raise
                     if moved_apps:
                         # applied=None / partial: the applications may be on the new site while the session is not on the
@@ -902,8 +915,9 @@ class DecisionActions:
                             try:
                                 member = resources(r)
                                 node = self.site_node(member, old)
-                                await remove_app(r)
-                                await place_app(r, member, old, node)
+                                with agent_gateway.call("action", "place_application", rollback=True, roundId=run):
+                                    await remove_app(r)
+                                    await place_app(r, member, old, node)
                             except Exception as back_error:
                                 LOG.warning("moving the application of %s back to %s failed: %s", r["demandId"], old, back_error)
                         stranded = [f"{r['demandId']} at {r['applicationSite']} (was {old})" for r, old in moved_apps
@@ -918,7 +932,8 @@ class DecisionActions:
                     for r in active:
                         if r.get("pduEstablished") and r.get("trafficStopped") and run not in direct.stopping:
                             try:
-                                await start(r)
+                                with agent_gateway.call("action", "start_service_flows", rollback=True, roundId=run):
+                                    await start(r)
                             except Exception as resume_error:
                                 LOG.warning("traffic resume after failed %s of %s: %s", kind, r["demandId"], resume_error)
                     raise
