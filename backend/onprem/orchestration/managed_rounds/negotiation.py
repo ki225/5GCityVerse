@@ -27,7 +27,7 @@ from backend.onprem.agents.roles.base import MAX_PROPOSALS, valid_decision
 from backend.onprem.agents.tools import evidence, round_tools
 from backend.onprem.core import agent_gateway
 from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_ID, MIN_RTT_GAIN, OVERLOAD
-from backend.onprem.orchestration.managed_rounds.negotiation_conflicts import conflicts
+from backend.onprem.orchestration.managed_rounds.negotiation_conflicts import conflicts, low_risk
 
 LOG = logging.getLogger("uvicorn.error.scenario_ai")
 
@@ -352,12 +352,22 @@ async def negotiate(view, ask, record):
         return answer, message
 
     gaps = evidence.service_gaps(view)
-    answer, message = await call("service", "brief", dict(overview=round_tools.bounded_result(overview),
-                                                         gaps=round_tools.bounded_result(gaps)),
-                                 ROLES["service"].output_schema("brief", ue_ids=ue_ids))
-    if answer is None:
-        abstain(record, "service", "brief", abstention_reason(answer, message, (), {}), message["error"])
-        raise NegotiationFailed("brief", message["error"] or "no_answer")
+    fast = None
+    if len(facts) == 1 and own["core"]:
+        candidate = own["core"][0]
+        cid = candidate["id"]
+        item = evidence.proposal(view, candidate, facts[cid])
+        scope = conflicts(view, {"core": [item]}, by_id, gaps["protectedUeIds"])[cid]
+        if item["targetIds"] and low_risk(view, candidate, facts[cid], gaps, scope):
+            fast = item
+    answer = {}
+    if not fast:
+        answer, message = await call("service", "brief", dict(overview=round_tools.bounded_result(overview),
+                                                             gaps=round_tools.bounded_result(gaps)),
+                                     ROLES["service"].output_schema("brief", ue_ids=ue_ids))
+        if answer is None:
+            abstain(record, "service", "brief", abstention_reason(answer, message, (), {}), message["error"])
+            raise NegotiationFailed("brief", message["error"] or "no_answer")
     brief = record["brief"] = evidence.service_brief(view, gaps, answer)
     checks = {}
     for index, issue in enumerate(brief["issues"]):
@@ -418,13 +428,23 @@ async def negotiate(view, ask, record):
             raise
 
     # Release first drafts together. On cancellation keep any completed work in the partial transcript.
-    try:
-        await together(*(propose(agent, "propose") for agent in PROPOSERS))
-    finally:
-        for agent, (message, answer, submitted) in sealed.items():
-            publish(submitted)
-            message["answer"] = answer
-            record["proposals"][agent] = submitted
+    if fast:
+        record["decisionPath"] = "single_low_risk"
+        record["proposals"]["core"] = [fast]
+        publish([fast])
+        cell = view.demands[by_id[fast["candidateId"]]["params"]["demandId"]]["actualGnbId"]
+        eid = f"{view.version}:ran:headroom"
+        row = record["evidence"][eid] = evidence.reading(view, "ran", "radio", evidence.radio_reading(view, cell))
+        fast["evidenceIds"].append(eid)
+        fast["expiresAt"] = min(fast["expiresAt"], row["expiresAt"])
+    else:
+        try:
+            await together(*(propose(agent, "propose") for agent in PROPOSERS))
+        finally:
+            for agent, (message, answer, submitted) in sealed.items():
+                publish(submitted)
+                message["answer"] = answer
+                record["proposals"][agent] = submitted
     proposals = record["proposals"]
     record["conflicts"] = conflicts(view, proposals, by_id, brief["protectedUeIds"])
 
@@ -453,7 +473,10 @@ async def negotiate(view, ask, record):
                                           else f"審查失敗({message['error']}),不接受任何提案。"))
         return verdicts, answer is not None
 
-    reviews, ok = await review(proposals, "review")
+    if fast:
+        reviews, ok = {fast["candidateId"]: dict(verdict="accept", reasonCode="single_low_risk", reviewed=False)}, True
+    else:
+        reviews, ok = await review(proposals, "review")
     record["reviews"] = dict(reviews)
     rejected = [a for a in PROPOSERS if ok and 0 < len(proposals[a]) < len(own[a]) and all(reviews[p["candidateId"]]["verdict"] == "object"
                                                                     for p in proposals[a])]

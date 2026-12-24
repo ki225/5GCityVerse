@@ -1,6 +1,10 @@
 """Conflict checks use resource membership from the snapshot, never a model's claimed scope."""
 from itertools import combinations
 
+from backend.onprem.agents.tools import evidence
+from backend.onprem.orchestration.managed_rounds.action_candidates import (OVERLOAD, POLICED_PERCENT, current_ambr_kbps,
+                                                                         session_of)
+
 
 def _path(demand):
     return {f"{kind}:{key}" for kind, key in (("gnb", demand.get("actualGnbId") or demand.get("expectedGnbId")),
@@ -59,3 +63,50 @@ def conflicts(view, proposals, by_id, protected):
             if exclusive:
                 result[cid]["mutuallyExclusive"].append(other)
     return result
+
+
+def low_risk(view, candidate, facts, gaps, scope):
+    """An isolated flow start or measured policing relief. A quota floor alone does not establish headroom."""
+    kind, params = candidate["kind"], candidate["params"]
+    if (kind not in ("update_qos", "start_service_flows") or params.get("restrict") or scope["protectedUeIds"]
+            or scope["sharedResources"] or scope["mutuallyExclusive"]):
+        return False
+    key = params["demandId"]
+    demand = view.demands[key]
+    cell = view.gnb_load.get(demand.get("actualGnbId")) or {}
+    quota = facts["quota"]
+    if (not facts["upf"]["serving"] or facts["sessionPath"]["demandIds"] != [key]
+            or not demand.get("qualityTargets") or demand.get("state") == "failed"
+            or not all(evidence.number(x) and 0 <= x < OVERLOAD for x in (
+                cell.get("utilization"), cell.get("measuredUtilization"), quota["utilization"]))
+            or not all(evidence.number(x) and x > 0 for x in (
+                quota["minimumAmbrKbps"], quota["capacityMbps"], cell.get("capacityMbps"), demand.get("offeredBps")))):
+        return False
+    for resource in (cell, view.upf_load[demand["upfId"]]):
+        if resource.get("bottleneck") == "congested" or resource.get("overCapacity") or resource.get("overloaded"):
+            return False
+        ratios = (resource["utilization"], resource.get("measuredUtilization"),
+                  (resource.get("tcMeasured") or {}).get("utilization"))
+        if any(not evidence.number(v) or v < 0 or (OVERLOAD - v) * resource["capacityMbps"] * 1e6 < demand["offeredBps"]
+               for v in ratios if v is not None):
+            return False
+    if kind == "start_service_flows":
+        return demand.get("trafficStarted") is False
+    for row in view.demands.values():
+        if row.get("ueId") != demand["ueId"]:
+            continue
+        verdict = row.get("roundVerdict") or {}
+        if verdict.get("pending") or set(verdict.get("failedMetrics") or ()) != {"rate"}:
+            return False
+        if any(m.get("key") != "rate" and m.get("met") is not True for m in (row.get("windowQos") or {}).get("metrics") or ()):
+            return False
+    policed = facts["upf"]["policedPercent"]
+    level = params.get("uplinkKbps")
+    current = demand.get("currentAmbrKbps")
+    if current is None:
+        current = current_ambr_kbps(view.history, view.demands, session_of(demand))
+    return (demand.get("trafficStarted") is True and evidence.number(policed) and POLICED_PERCENT <= policed <= 100
+            and evidence.number(level) and level == params.get("downlinkKbps") and level >= quota["minimumAmbrKbps"]
+            and evidence.number(current) and level > current
+            and any(i["demandId"] == key and i["metric"] == "rate" and i["confirmed"] and i["gap"] > 0
+                    and evidence.number(i["sampledAt"]) for i in gaps["issues"]))

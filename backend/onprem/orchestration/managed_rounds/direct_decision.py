@@ -15,8 +15,8 @@ from backend.onprem.core import agent_gateway, agent_telemetry
 from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.domain.intents.proposal_schema import validate
 from backend.onprem.orchestration.managed_rounds.action_candidates import (build_candidates, candidate_view, cell_overloaded_for_restrict,
-                                                                           app_site_limits, choice_of, downlink_pressure,
-                                                                           upf_context,
+                                                                           app_site_limits, choice_of, current_ambr_kbps,
+                                                                           downlink_pressure, session_of, upf_context,
                                                                            validate as validate_candidate)
 from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_ID, HOST_PRESSURE_LIMIT
 from backend.onprem.orchestration.managed_rounds.negotiation import NegotiationFailed, abstain, finalize, negotiate, new_record
@@ -432,6 +432,9 @@ class DirectDecisionRunner:
                 deployed = {c["id"] for c in deployed_gnb_cells(serving)}
                 deployable = [f for f, cell in candidates(self.context).items() if cell.get("id", f) not in deployed]
                 history = current.get("aiDecisions", [])
+                # The five-message prompt window can omit the last applied cap on a long-lived session.
+                for demand in demands.values():
+                    demand["currentAmbrKbps"] = current_ambr_kbps(history, demands, session_of(demand))
                 shared_upf = ((compiled.get("bootstrap") or {}).get("upf") or {}).get("name")
                 smf_sessions = {}
                 if registry is not None:
