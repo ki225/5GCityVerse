@@ -412,6 +412,8 @@ const publicErrorCodes=new Set([
   'draft.invalid_probe_reference','draft.probe_retry_unavailable','draft.startup_recovery_conflict',
   'draft.source_manifest_unavailable','draft.startup_source_conflict','draft.startup_identity_conflict','scenario.runtime_unavailable',
   'scenario.policy_removed',
+  'scenario.operator_denied','scenario.operator_unavailable','scenario.secure_control_required',
+  'scenario.unconfirmed_write','scenario.evidence_not_ready','scenario.control_changed',
   'intent.incomplete','intent.invalid_rate','intent.unsupported_clause','intent.duplicate_field',
   'intent.group_mismatch','intent.outside_area','intent.outside_admission_window',
   'intent.contract_changed',
@@ -426,7 +428,8 @@ export async function workspaceRequest(path:string, options:RequestInit={}, time
   if(options.signal?.aborted) abort.abort()
   const timer=timeoutMs===null?undefined:setTimeout(relay,timeoutMs)
   try {
-    const response=await fetch(endpoint,{...options,signal:abort.signal,cache:'no-store',credentials:'omit',redirect:'error',
+    const response=await fetch(endpoint,{...options,signal:abort.signal,cache:'no-store',
+      credentials:path===api.iterationControl?'same-origin':'omit',redirect:'error',
       headers:{'Content-Type':'application/json',...options.headers}})
     const reader=response.body?.getReader()
     if(!reader) invalid()

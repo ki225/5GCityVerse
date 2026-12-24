@@ -145,6 +145,8 @@ class ScenarioController:
         return JSONResponse(result, headers={'Cache-Control': 'no-store'})
 
     async def iteration_control(self, request):
+        from backend.onprem.api.scenarios.iteration_access import require_operator
+        require_operator(request)
         result = await self.service.iteration_control(await command_body(request, max_bytes=1024))
         return JSONResponse(result, headers={'Cache-Control': 'no-store'})
 

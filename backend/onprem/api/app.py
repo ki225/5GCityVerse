@@ -66,7 +66,7 @@ from backend.onprem.domain.intents.contracts import AttachmentDefinitionError
 from backend.onprem.api.common.http_boundary import attachment_definition_error_handler
 import os
 from starlette.applications import Starlette
-from starlette.middleware.cors import CORSMiddleware
+from backend.onprem.api.scenarios.iteration_access import scoped_cors
 
 from backend.onprem.api.network.controller import NetworkController
 from backend.onprem.api.scenarios.controllers import ScenarioController
@@ -122,7 +122,7 @@ def create_app(*, settings=None, context=None):
             AttachmentDefinitionError: attachment_definition_error_handler,
             ApplicationError: application_error_handler})
     app.state.context = context
-    app.add_middleware(CORSMiddleware,
+    app.add_middleware(scoped_cors,
         allow_origins=list(context.settings.cors_origins), allow_credentials=False,
         allow_methods=["GET", "POST", "OPTIONS"],
         allow_headers=["Content-Type", "X-CityVerse-Session-Id", "X-Session-Id", "X-CityVerse-Request-Id", "Idempotency-Key", "If-Match"],
