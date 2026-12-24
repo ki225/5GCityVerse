@@ -28,12 +28,12 @@ _OPERATIONS = frozenset("""
     reattach_ue update_qos steer_session deploy_upf drain_upf deploy_gnb scale_nf upf_slot.cleanup
     openai.responses prometheus.query prometheus.discovery core.observations core.link_loads round.reconcile smf.reconcile
     smf.upf_capability smf.slot_census smf.session_rates smf.session_inspect smf.session-selection smf.upf-control-capability
-    action_readback deployment traffic.query
+    action_readback deployment traffic.query road_congestion verify_bearer
     smf.upf-control/read smf.upf-control/register smf.upf-control/selection smf.upf-control/unregister
     logs get create delete apply scale exec patch replace wait describe round_overview arbitrate
 """.split())
-_ROLE = r"(?:service|ran|core)"
-_PHASE = r"(?:brief|propose|review|review_revision|cross_review|cross_review_revision|revise)"
+_ROLE = r"(?:service|ran|core|traffic)"
+_PHASE = r"(?:brief|propose|review|review_revision|cross_review|cross_review_revision|revise|application)"
 _MODEL = r"(?:gpt-\d+(?:\.\d+)?|o\d+)(?:-\d{4}-\d{2}-\d{2})?"
 _LABELS = {
     "agent": _ROLE, "phase": _PHASE, "kind": r"agent|action|read|tool|model", "transport": r"http|unix|kubectl",

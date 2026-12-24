@@ -15,9 +15,9 @@ class ScenarioQueries:
         return await self.control.readiness(round_id)
 
     async def traffic_query(self, request):
-        import time
         from backend.onprem.core import agent_gateway
-        from backend.onprem.domain.intents.traffic_query import validate, network_quality, road_answer
+        from backend.onprem.domain.intents.traffic_query import validate
+        from backend.onprem.agents.tools.traffic_query import dispatch
 
         observed = validate(request)
         run, key = request["roundId"], request["demandId"]
@@ -30,8 +30,7 @@ class ScenarioQueries:
                 if demand is None:
                     raise ApplicationError(404, "DEMAND_NOT_FOUND", "Service demand was not found")
                 return dict(schemaVersion="cityverse.traffic-query/v1", roundId=run, demandId=key, road=request["road"],
-                            stage=snapshot["stage"], application=road_answer(request, observed, time.time()),
-                            network=network_quality(snapshot, targets, key, demand))
+                            stage=snapshot["stage"], **dispatch(request, observed, snapshot, targets, demand))
         except agent_gateway.GatewayUnavailable:
             raise ApplicationError(503, "GATEWAY_UNAVAILABLE", "Application query temporarily unavailable") from None
 

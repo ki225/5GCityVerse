@@ -6,6 +6,7 @@ import {workspaceRequest} from '../../../services/intent/cityDemandWorkspace'
 type TrafficResult={
   schemaVersion:string;roundId:string;demandId:string;road:string;stage:string
   application:{answer:string;status:string}
+  assignments?:{task:string;agent:string|null}[]
   network:{measurementState:'met'|'not_met'|'undecided';observedAt?:string}
 }
 const states={met:'達標',not_met:'未達標',undecided:'待驗證'}
@@ -46,6 +47,7 @@ export function TrafficQuery({roundId,demandId,ueId}:{roundId:string;demandId:st
     {failed&&<p role="alert">無法查詢，請確認服務需求與輸入資料。</p>}
     {result&&<div role="status"><p>{result.road} · {result.application.answer}</p>
       <p>網路承載 · {ueId} · {states[result.network.measurementState]}{result.stage!=='running'?'（歷史）':''}
-        {result.network.observedAt&&' · '+new Date(result.network.observedAt).toLocaleString('zh-TW')}</p></div>}
+        {result.network.observedAt&&' · '+new Date(result.network.observedAt).toLocaleString('zh-TW')}</p>
+      <small>{result.assignments?.map(a=>(a.task==='road_congestion'?'路況':'承載')+' · '+(a.agent??'無適任角色')).join('　')}</small></div>}
   </details>
 }

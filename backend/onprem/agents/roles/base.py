@@ -68,6 +68,7 @@ class Role:
     tools: tuple
     proposal_kinds: tuple = ()
     evidence_kinds: tuple = ()
+    application_tasks: tuple = ()
     validity_seconds: int = STALE_SECONDS
     phases: Mapping[str, str] = field(default_factory=dict)  # phase -> instruction text
     schemas: Mapping[str, Callable] = field(default_factory=dict)  # phase -> schema builder(**context)
@@ -78,6 +79,7 @@ class Role:
 
     def capabilities(self, captured_at):
         return dict(proposalKinds=list(self.proposal_kinds), evidenceKinds=list(self.evidence_kinds),
+                    applicationTasks=list(self.application_tasks),
                     validitySeconds=self.validity_seconds, expiresAt=captured_at + self.validity_seconds)
 
     def tools_for(self, phase):
