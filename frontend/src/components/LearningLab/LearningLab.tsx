@@ -9,7 +9,7 @@ import {aiActivity,liveRates,perUeSeries,type UeSample} from '../../onprem/servi
 import {actionLabels} from '../../i18n/terms'
 import {CityDemandWorkspaceView,CityStartupView,useDemandWorkspace} from '../../city-map/components/demand/CityDemandWorkspace'
 import {ScenarioLaunchProgress} from '../../city-map/components/scenario/ScenarioLaunchProgress'
-import {CityDashboard,VerdictSummary} from '../../city-map/components/scenario/CityDashboard'
+import {VerdictSummary} from '../../city-map/components/scenario/VerdictSummary'
 import {ObservationPages,useEventEntries,type Panel} from '../../city-map/components/scenario/ObservationPages'
 import {useCityDemand} from '../../city-map/context/CityDemandContext'
 import {useFormalIntent} from '../../city-map/context/FormalIntentContext'
@@ -29,7 +29,7 @@ import {CityBootstrapBadge,useBootstrapReason} from '../../onprem/components/Onp
 import {useRoundEvents} from '../../onprem/components/OnpremRuntime/results/useRoundEvents'
 import {milestones,cleanupRetryState} from '../../onprem/services/evidence/roundEvents'
 import {ExecutionTimeline} from '../../onprem/components/OnpremRuntime/results/ExecutionTimeline'
-import {ResultCharts,type ChartDemand} from '../../onprem/components/OnpremRuntime/results/ResultCharts'
+import type {ChartDemand} from '../../onprem/components/OnpremRuntime/results/ResultCharts'
 import {watchConnectionProgress,currentConnection,type ConnectionPollState} from '../../onprem/services/progress/ueConnectionProgress'
 import {actualGnbByUe} from '../../city-map/domain/actualGnb'
 import {summarizeReceivers} from '../../city-map/domain/startupDisplay'
@@ -39,6 +39,14 @@ import '../../city-map/styles/city-workspace.css'
 import '../../city-map/styles/city-observability.css'
 import { PulseValue, useCityIntro } from '../../city-map/components/CityMotion'
 import '../../city-map/styles/city-motion.css'
+const ResultCharts = lazy(() => import('../../onprem/components/OnpremRuntime/results/ResultCharts')
+  .then(({ResultCharts})=>({default:ResultCharts})).catch(()=>({
+    default: () => <p role="alert">結果圖表載入失敗。請先儲存編輯內容，再重新整理頁面。</p>,
+  })))
+const CityDashboard = lazy(() => import('../../city-map/components/scenario/CityDashboard')
+  .then(({CityDashboard})=>({default:CityDashboard})).catch(()=>({
+    default: () => <p role="alert">城市觀測載入失敗。請先儲存編輯內容，再重新整理頁面。</p>,
+  })))
 const EventDiagnostics = lazy(() => import('./EventDiagnostics').catch(() => ({
   default: () => <p role="alert">技術詳情載入失敗。請先儲存編輯內容，再重新整理頁面。</p>,
 })))
@@ -266,7 +274,9 @@ function LearningWorkspace(){
   return <div className="city-lab-shell bg-slate-50 text-slate-900"><main className="city-layout-main">
         <ObservationPages current={eventState} active={roundActive} rawEntries={rawEntries} stop={stopControl('scenario-stop-page')} panel={panel} onPanel={setPanel}
           agents={agentHistory}
-          dashboard={<CityDashboard data={shownObs?.data} stale={!!shownObs?.error||!!kept} ended={!!ended}/>}>
+          dashboard={<Suspense fallback={<p role="status">{terms.loading}</p>}>
+            <CityDashboard data={shownObs?.data} stale={!!shownObs?.error||!!kept} ended={!!ended}/>
+          </Suspense>}>
           <details><summary>{terms.technical}</summary>
             <Suspense fallback={<p role="status">{terms.loading}</p>}>
               <EventDiagnostics adapter={scoped} intent={intent} discussion={discussion} state={state}/>
@@ -324,8 +334,10 @@ function LearningWorkspace(){
               <StatusBadge status={shownMet?'running':shownFailed?'error':'unknown'} label={verdictMeta[shownMet?'met':shownFailed?'notMet':'undecided'].label}/></header>
               <dl><div><dt>{terms.measured}</dt><dd>{liveDraft||ended?shownSummary.measured+' / '+shownSummary.total:'—'}</dd></div>
                 <div><dt>{terms.rate}</dt><dd><PulseValue value={shownSummary.measured?shownSummary.mbps:undefined}>{shownSummary.measured?shownSummary.mbps.toFixed(2):'—'} <small>Mbps</small></PulseValue></dd></div></dl></section>
-            <ResultCharts samples={shownObs?.samples??[]} decisions={shownObs?.data?.decisions??[]} events={shownObs?.events??[]}
-              demands={shownDemands} ueName={ueName} verdict={shownVerdict}/>
+            <Suspense fallback={<p role="status">{terms.loading}</p>}>
+              <ResultCharts samples={shownObs?.samples??[]} decisions={shownObs?.data?.decisions??[]} events={shownObs?.events??[]}
+                demands={shownDemands} ueName={ueName} verdict={shownVerdict}/>
+            </Suspense>
             <button type="button" className="next-demand-action" data-testid="next-demand" disabled={state.pending||state.uncertain||!editable}
               title={editable?undefined:terms.nextDemandWait} onClick={()=>{
                 if(state.draft?.status==='frozen')void model.draftFromRound(state.draft.scenarioRunId)

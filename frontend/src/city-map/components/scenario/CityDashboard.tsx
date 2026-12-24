@@ -5,7 +5,8 @@ import {IntentStatus} from './IntentStatus'
 import {IterationControl} from './IterationControl'
 import {actionLabels} from '../../../i18n/terms'
 import {policyName,useCases} from '../../../services/intent/cityDemandWorkspace'
-import {failedMetricLabels,type RoundObservability,type RoundVerdict} from '../../../onprem/services/evidence/roundObservability'
+import {failedMetricLabels,type RoundObservability} from '../../../onprem/services/evidence/roundObservability'
+import {VerdictSummary} from './VerdictSummary'
 
 const clock=(s?:string|null)=>s?new Date(s).toLocaleTimeString('zh-TW',{hour12:false}):'—'
 const num=(v?:number|null,scale=1)=>v==null?'—':Number((v*scale).toFixed(2))
@@ -14,13 +15,6 @@ const states={met:'達標',not_met:'未達標',undecided:'待判定'}
 const missing:Record<string,string>={no_targets:'無品質目標',no_measurement:'尚無量測',stale_measurement:'量測過期',no_rate:'暫無速率',no_echo_probe:'等待探測'}
 const load:Record<string,string>={congested:'壅塞',marginal:'接近飽和',not_congested:'正常',unknown:'待量測'}
 const nfState:Record<string,string>={ok:'正常',busy:'繁忙',saturated:'飽和',unknown:'待量測'}
-
-export function VerdictSummary({verdict}:{verdict:RoundVerdict}){
-  const {counts,perUe}=verdict
-  const issue=perUe.find(d=>d.verdict==='not_met')
-  return <span>達標 {counts.met}　未達標 {counts.not_met}　待判定 {counts.undecided}
-    {issue&&<strong> · {issue.ueId} {issue.failedMetrics?.map(k=>failedMetricLabels[k]).join('、')}</strong>}</span>
-}
 
 export function CityDashboard({data,ended,stale}:{data?:RoundObservability|null;ended:boolean;stale:boolean}){
   const [selected,select]=useState('')
