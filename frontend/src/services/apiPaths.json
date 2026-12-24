@@ -31,6 +31,7 @@
   "connectionProgress": "/api/scenarios/connection-progress",
   "observationView": "/api/scenarios/observation-view",
   "trafficQuery": "/api/scenarios/traffic-query",
+  "decisionHistory": "/api/scenarios/decision-history",
   "events": "/api/scenarios/events",
   "roundEvents": "/api/scenarios/round-events",
   "roundEventRounds": "/api/scenarios/round-events/rounds",

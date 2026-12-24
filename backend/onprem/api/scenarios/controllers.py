@@ -57,6 +57,10 @@ class ScenarioController:
         value = await self._discussion(request, value, round_id)
         return await asyncio.to_thread(JSONResponse, value, headers={'Cache-Control': 'no-store'})
 
+    async def decision_history(self, request):
+        value = await self.queries.decision_history(query_id(request, 'roundId'), query_id(request, 'decisionId'))
+        return JSONResponse(value, headers={'Cache-Control': 'no-store'})
+
     async def round_events(self, request):
         """The round's structured event journal in `seq` order; a reload restores the full list with afterSeq=0."""
         round_id = request.query_params.get('roundId')

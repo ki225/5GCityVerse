@@ -65,6 +65,15 @@ class ScenarioQueries:
             return observation_view(value, context, after, limit, scenario, archived, targets)
         raise ApplicationError(404, 'ROUND_NOT_FOUND', 'Scenario round was not found')
 
+    async def decision_history(self, run, key):
+        from backend.onprem.api.scenarios.decision_history import timeline
+        if not all(isinstance(v, str) and re.fullmatch(r'[A-Za-z0-9_.:-]{1,256}', v) for v in (run, key)):
+            raise ApplicationError(400, 'INVALID_REQUEST', 'Invalid round or decision')
+        decision = await asyncio.to_thread(self.control.store.decision_record, run, key)
+        if not decision:
+            raise ApplicationError(404, 'DECISION_NOT_FOUND', 'Decision is unavailable for this round')
+        return dict(schemaVersion='cityverse.decision-history/v1', roundId=run, decisionId=key, timeline=timeline(decision))
+
     async def round_events(self, round_id, *, after=0, limit=1000):
         try:
             after, limit = int(after), int(limit)

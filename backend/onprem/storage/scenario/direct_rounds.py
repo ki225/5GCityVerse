@@ -331,6 +331,13 @@ class DirectRounds:
                              (run,)).fetchone()
         return body, json.loads(rtt[0]) if rtt else None
 
+    def decision_record(self, run, key):
+        """Look up both identifiers together before any decision-scoped telemetry is read."""
+        with self.database.readonly_connection() as db:
+            row = db.execute("SELECT d.value FROM rounds r, json_each(r.snapshot,'$.aiDecisions') d "
+                             "WHERE r.round_id=? AND json_extract(d.value,'$.id')=? LIMIT 1", (run, key)).fetchone()
+        return json.loads(row[0]) if row else None
+
     def operation(self, key):
         from backend.onprem.domain.scenarios.decision_results import discussion
         from backend.onprem.domain.scenarios.decision_verification import verification
