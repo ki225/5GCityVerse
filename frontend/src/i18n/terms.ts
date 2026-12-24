@@ -93,6 +93,7 @@ const workspaceMessages:Record<string,string>={
   'scenario.demand_exceeds_application_slots':'需求數超過可用的流量名額。',
   'scenario.ai_receiver_demand_required':'AI 管理情境至少需要一項接收端需求。',
   'scenario.runtime_unavailable':'城市執行服務目前無法使用。',
+  'scenario.policy_removed':'此決策策略已移除，請重新整理頁面後以多代理協商送出。',
   'system.locked_by_ai':'AI 正在調整網路,完成後才能編輯。',
   'system.not_editing':'目前情境不在編輯中,請等待狀態更新。',
   'system.state_changed':'系統狀態已變更,請確認最新狀態後再送出。',

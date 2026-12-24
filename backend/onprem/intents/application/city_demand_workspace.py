@@ -11,7 +11,7 @@ from backend.onprem.core.errors import ApplicationError, ContractError
 from backend.onprem.domain.intents.city_resolution import parse_city_demand_request, parse_service_demands
 from backend.onprem.domain.city.startup import deployed_gnb_cells, selected_gnb
 from backend.onprem.domain.intents.city_resolution import resolve_city_intent, supported_continuity_requirements
-from backend.onprem.domain.scenarios.decision_policy import DECISION_POLICIES, DEFAULT_DECISION_POLICY
+from backend.onprem.domain.scenarios.decision_policy import DEFAULT_DECISION_POLICY, executable_policy
 
 
 SCHEMA = "cityverse.scenario-demands/v1"
@@ -28,13 +28,7 @@ def _optional(payload, name):
 
 
 def _decision_policy(payload):
-    """Return the requested decision policy, the default when the request names none."""
-    value = payload.get("decisionPolicy")
-    if value is None:
-        return DEFAULT_DECISION_POLICY
-    if value not in DECISION_POLICIES:
-        raise ContractError("decisionPolicy must be one of " + ", ".join(DECISION_POLICIES))
-    return value
+    return executable_policy(payload.get("decisionPolicy", DEFAULT_DECISION_POLICY))
 
 
 def _revision(value):

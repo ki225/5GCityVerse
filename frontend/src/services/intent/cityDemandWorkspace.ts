@@ -335,6 +335,7 @@ const publicErrorCodes=new Set([
   'draft.serving_gnb_conflict','draft.serving_gnb_not_deployed','draft.serving_gnb_service_unsupported','draft.serving_gnb_unavailable',
   'draft.invalid_probe_reference','draft.probe_retry_unavailable','draft.startup_recovery_conflict',
   'draft.source_manifest_unavailable','draft.startup_source_conflict','draft.startup_identity_conflict','scenario.runtime_unavailable',
+  'scenario.policy_removed',
 ])
 export async function workspaceRequest(path:string, options:RequestInit={}, timeoutMs:number|null=15000):Promise<unknown> {
   const base=apiBaseUrl(), endpoint=base+path
