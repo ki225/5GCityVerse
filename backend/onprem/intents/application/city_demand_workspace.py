@@ -229,7 +229,7 @@ class CityDemandWorkspace:
                     serviceDemands=source["serviceDemands"], intentOrigin=origin, clarifications=[],
                     feasibility=feasibility,
                     context=(origin or {}).get("context") or intent_draft.context({}, source),
-                    intentPolicy=(origin or {}).get("policy") or intent_draft.policy([]),
+                    intentPolicy=(origin or {}).get("policy"),
                     intentExpectations=resolved["intentExpectations"],
                     resolutionStatus=resolved["resolutionStatus"], executable=False)
 
