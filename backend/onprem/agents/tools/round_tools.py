@@ -27,7 +27,7 @@ IDENTIFIERS = re.compile(r'[a-z]+://[^\s"\\]+|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?
 # What the RAN agent sees of a gNB option: no UE distance (accessM, backhaulM), which would locate the user.
 RAN_OPTION_KEYS = ("gnbId", "eligible", "current", "ineligibleReason", "capacityMbps", "utilization", "utilizationIfMoved",
                    "upfId", "tier", "modelRttMs", "bottleneck", "tcMeasured")
-NOTE_KEYS = dict(qos="qosNote", access="accessNote", core="coreNote", candidates="candidateNote")
+NOTE_KEYS = dict(qos="qosNote", access="accessNote", core="coreNote", candidates="candidateNote", standards="standards")
 
 
 @dataclass(frozen=True)
@@ -320,6 +320,9 @@ def get_notes(view, args, ctx):
     key = NOTE_KEYS.get(args.get("topic"))
     if key is None:
         return _error("topic must be one of " + ", ".join(NOTE_KEYS))
+    if key == "standards":
+        from backend.onprem.domain.intents.knowledge import references
+        return dict(topic=key, references=references(), note="TS specification, TR study. Neither establishes current service quality.")
     return dict(topic=args["topic"], note=view.notes.get(key, ""))
 
 
@@ -378,8 +381,7 @@ TOOLS = {
     "list_proposed": ("Every proposal made in this negotiation with its agent, evidence references and candidate content; use it "
                       "when reviewing.",
                       _params(), list_proposed),
-    "get_notes": ("The explanatory note of a data topic (qos, access, core or candidates); use it to learn how to read "
-                  "that data.",
+    "get_notes": ("Read a data note or look up pinned 3GPP document versions and clauses with topic standards.",
                   _params(topic={"type": "string", "enum": list(NOTE_KEYS)}), get_notes),
 }
 

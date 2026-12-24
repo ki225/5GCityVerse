@@ -7,6 +7,7 @@ type TrafficResult={
   schemaVersion:string;roundId:string;demandId:string;road:string;stage:string
   application:{answer:string;status:string}
   assignments?:{task:string;agent:string|null}[]
+  references?:{id:string;document:string;version:string;clause:string;url:string;guidance:string}[]
   network:{measurementState:'met'|'not_met'|'undecided';observedAt?:string}
 }
 const states={met:'達標',not_met:'未達標',undecided:'待驗證'}
@@ -48,6 +49,11 @@ export function TrafficQuery({roundId,demandId,ueId}:{roundId:string;demandId:st
     {result&&<div role="status"><p>{result.road} · {result.application.answer}</p>
       <p>網路承載 · {ueId} · {states[result.network.measurementState]}{result.stage!=='running'?'（歷史）':''}
         {result.network.observedAt&&' · '+new Date(result.network.observedAt).toLocaleString('zh-TW')}</p>
-      <small>{result.assignments?.map(a=>(a.task==='road_congestion'?'路況':'承載')+' · '+(a.agent??'無適任角色')).join('　')}</small></div>}
+      <small>{result.assignments?.map(a=>(a.task==='road_congestion'?'路況':'承載')+' · '+(a.agent??'無適任角色')).join('　')}</small>
+      {result.references?.length&&<details><summary>規格與研究依據 · 下載原文</summary>
+        {result.references.map(r=><p key={r.id}><a className="events-link" target="_blank" rel="noopener noreferrer"
+          href={r.url.startsWith('https://www.3gpp.org/ftp/Specs/archive/')?r.url:undefined}>
+          {r.document} V{r.version} §{r.clause}</a> · {r.guidance}</p>)}
+      </details>}</div>}
   </details>
 }
