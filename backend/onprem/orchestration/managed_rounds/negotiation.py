@@ -16,6 +16,7 @@ reviewer leaves out counts as objected to. No accepted proposal means hold.
 negotiate() fills the round record (the verbatim transcript) as it goes, so a timeout or a failure still leaves what was done.
 """
 import asyncio
+from copy import deepcopy
 import json
 import logging
 import time
@@ -174,7 +175,8 @@ async def negotiate(view, ask, record):
         record["arbitration"] = dict(plan, ranking=[])
         finalize(record)
         return plan
-    header = dict(roundId=view.round_id)
+    snapshot = record["snapshot"] = dict(snapshotVersion=view.version, capturedAt=view.captured_at)
+    header = dict(roundId=view.round_id, **snapshot)
     with agent_gateway.span("round_overview", roundId=view.round_id):
         overview = round_tools.get_round_overview(view, {}, {})
     cache = {}
@@ -186,7 +188,7 @@ async def negotiate(view, ask, record):
         """(answer or None, message); the message is appended to the transcript before the call so a cut-off keeps it."""
         role = ROLES[agent]
         names = role.tools_for(phase)
-        message = dict(agent=agent, phase=phase, startedAt=time.time(), seconds=0, toolCalls=[], answer=None, model=None,
+        message = dict(agent=agent, phase=phase, **snapshot, startedAt=time.time(), seconds=0, toolCalls=[], answer=None, model=None,
                        responseId=None, usage=dict(input_tokens=0, output_tokens=0), requests=0, error=None, attempts=[])
         record["messages"].append(message)
         opened = time.monotonic()
@@ -211,11 +213,12 @@ async def negotiate(view, ask, record):
                            name, json.dumps(args, sort_keys=True))
                     if key in cache:
                         result, source = cache[key]
+                        result = deepcopy(result)
                         gate.settle("cache_hit", sourceCallId=source)
                     else:
                         result = round_tools.call_tool(view, role, name, args, ctx)
                         if not result.get("error"):
-                            cache[key] = result, gate.id
+                            cache[key] = deepcopy(result), gate.id
             # Visible while the next model request is in flight. The adapter supplies the final receipts.
             message["toolCalls"].append(dict(name=name, ms=round((time.monotonic()-started)*1000, 1),
                                              error=bool(result.get("error")) if isinstance(result, dict) else False))
@@ -224,6 +227,7 @@ async def negotiate(view, ask, record):
         try:
             # Every delegation to an agent leaves here; its model turns and tool calls are children of this call.
             with agent_gateway.call("agent", f"{agent}.{phase}", roundId=view.round_id, agent=agent, phase=phase) as gate:
+                gate.note(**snapshot)
                 message["callId"] = gate.id
                 try:
                     answer, meta = await ask(agent, phase, prompt, role.instructions(phase),
@@ -239,7 +243,7 @@ async def negotiate(view, ask, record):
             if invoked:
                 del message["toolCalls"][-invoked:]
             message["toolCalls"].extend(receipts)
-            message.update(answer=answer, model=meta.get("model") or meta.get("reported_model"),
+            message.update(answer=None if phase == "propose" else answer, model=meta.get("model") or meta.get("reported_model"),
                            responseId=meta.get("response_id"))
             # ask() lists each try in meta["attempts"]; one that does not is taken as a single successful try.
             _settle(message, list(meta.get("attempts") or [dict(
@@ -272,6 +276,8 @@ async def negotiate(view, ask, record):
         raise NegotiationFailed("brief", message["error"] or "no_answer")
     brief = record["brief"] = evidence.service_brief(view, gaps, answer)
 
+    sealed = {}
+
     async def propose(agent, phase, extra=None):
         ids = [c["id"] for c in own[agent]]
         if not ids:
@@ -293,9 +299,8 @@ async def negotiate(view, ask, record):
             if facts.get(cid) and facts[cid].keys() <= set(ROLES[agent].evidence_kinds):
                 proposals.append(dict(candidateId=cid, evidence=facts[cid],
                                       **{k: item[k] for k in ("rationale", "expectedEffect") if k in item}))
-        # Publish completed work before waiting on a slower peer.
         if phase == "propose":
-            record["proposals"][agent] = proposals
+            sealed[agent] = message, answer, proposals
         else:
             record["revisions"][agent] = dict(objections=extra["objections"], proposals=proposals)
 
@@ -310,7 +315,13 @@ async def negotiate(view, ask, record):
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
 
-    await together(*(propose(agent, "propose") for agent in PROPOSERS))
+    # Release first drafts together. On cancellation keep any completed work in the partial transcript.
+    try:
+        await together(*(propose(agent, "propose") for agent in PROPOSERS))
+    finally:
+        for agent, (message, answer, submitted) in sealed.items():
+            message["answer"] = answer
+            record["proposals"][agent] = submitted
     proposals = record["proposals"]
 
     async def review(current, phase):
