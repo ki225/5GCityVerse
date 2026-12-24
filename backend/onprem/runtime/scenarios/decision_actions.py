@@ -273,6 +273,7 @@ class DecisionActions:
                     full = room(with_claims(self.site_budget(()), site, ahead), site, *need)
                     if full:
                         raise ActionRejected(full)
+            agent_gateway.begin_write()
             await decision_readback.scale(self.cache.client, name, count, prior, before["replicas"], guard, SCALE_TIMEOUTS)
 
             def converged(cache):
@@ -490,9 +491,15 @@ class DecisionActions:
                         gate.settle("cache_hit", "operation_repeated")
                         return detail
                     if state != "claimed":
+                        if detail == "evidence_expired":
+                            raise agent_gateway.EvidenceExpired("Decision evidence expired before claim")
                         gate.settle("denied", "operation_repeated")
                         raise OperationRepeated(f"Operation {operation} is not run: {detail}")
+                    gate.expires_at = detail
                 return await self._execute(run, body, action, operation)
+            except agent_gateway.EvidenceExpired as error:
+                gate.settle("denied", error.code)
+                raise
             except ActionRejected:
                 gate.settle("denied", "action_rejected")
                 raise
@@ -720,11 +727,14 @@ class DecisionActions:
                 ):
                     raise ActionRejected(f"Session AMBR must be between {low} and {high} kbps")
                 # Noted before it is sent: the session keeps this QER after the round, and the note is how it is put back.
+                agent_gateway.begin_write()
                 overrides_for(self.context).note(ue, row["pduSessionId"], action["uplinkKbps"])
                 return dict(await session_rates(row, binding.supi, action), minimumAmbrKbps=floor)
             if kind == "start_service_flows":
+                agent_gateway.begin_write()
                 await start(row)
             elif kind == "stop_service_flows":
+                agent_gateway.begin_write()
                 await stop(row)
                 await save(row, resumeTraffic=False)
             elif kind in ("remove_application", "place_application"):
@@ -741,6 +751,7 @@ class DecisionActions:
                     full = move_room(budget, site, [row])
                     if full:
                         raise ActionRejected(full)
+                agent_gateway.begin_write()
                 await save(row, resumeTraffic=bool(restart and site))
                 if restart:
                     await stop(row)
@@ -788,6 +799,7 @@ class DecisionActions:
                     for r in rows.values()
                     if r.get("resumeTraffic") or (r.get("trafficStarted") and not r.get("trafficStopped"))
                 ]
+                agent_gateway.begin_write()
                 moved_at = time.monotonic()
                 release = None
                 registered = False  # the UE registered anew: its old session is gone

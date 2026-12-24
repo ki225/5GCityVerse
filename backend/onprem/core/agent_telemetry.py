@@ -43,7 +43,7 @@ _LABELS = {
     "spanId": r"[0-9a-f]{16}", "outcome": r"success|denied|failed|cache_hit|timeout|cancelled",
     "reason": r"(?:provider_)?http_[1-5]\d\d|[A-Za-z]{1,48}(?:Error|Timeout)|CancelledError|"
               r"invalid|invalid_arguments|unknown_tool|wrong_task|not_authorized|token_budget|call_limit|tool_error|missing_evidence|"
-              r"gateway_unavailable|action_rejected|operation_repeated|agents_only_propose|cleanup_incomplete|"
+              r"gateway_unavailable|action_rejected|operation_repeated|agents_only_propose|cleanup_incomplete|evidence_expired|"
               r"prometheus_(?:unavailable|not_found)|model_(?:refused|response_incomplete|response_schema_invalid|transport_unavailable)",
 }
 _NUMBERS = {"capturedAt", "turn", "retry", "number", "ms", "inputTokens", "outputTokens", "cachedTokens", "estimatedUsd"}

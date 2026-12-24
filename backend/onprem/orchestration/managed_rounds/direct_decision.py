@@ -787,6 +787,9 @@ class DirectDecisionRunner:
                     if selected
                     else "no_active_demand",
                 )
+            except agent_gateway.EvidenceExpired:
+                await event("completed", candidateId=HOLD_ID, choice=dict(kind="hold"), action="hold", outcome="hold",
+                            applied=False, reason="執行前證據已過期，下一輪重新取證。", skipReason="evidence_expired")
             except asyncio.CancelledError as error:
                 await event("cancelled", outcome="cancelled", errorCode="scenario.ai_cancelled",
                             operationStep=getattr(error, "operation_step", None), cancelledPhase=phase,

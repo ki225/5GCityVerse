@@ -2,6 +2,7 @@
 
 import json
 
+from backend.onprem.core import agent_gateway
 from backend.onprem.runtime.resources.kube_cache import KubectlError
 from backend.onprem.runtime.ue.gnb_deployment import FACILITY, manifests, ready, with_cells
 
@@ -36,6 +37,7 @@ async def deploy(context, run, facility):
         before = pods(cache)
         templates = context.direct_gnb_templates
         docs = manifests(context.bootstrap_commission, cell, templates)
+        agent_gateway.begin_write()
         for doc in docs:
             kind, name = doc["kind"], doc["metadata"]["name"]
             try:

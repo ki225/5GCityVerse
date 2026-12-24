@@ -30,6 +30,23 @@ class CallDenied(RuntimeError):
     """The gateway refused a call before anything ran."""
 
 
+class EvidenceExpired(CallDenied):
+    code = "evidence_expired"
+
+
+def evidence_expired(expires):
+    return expires is not None and (type(expires) not in (int, float) or not time.time() < expires < float("inf"))
+
+
+def begin_write():
+    """Recheck after waiting for resources. Once started, the operation and its compensation must finish."""
+    gate = _CURRENT.get()
+    if gate is not None and gate.expires_at is not None:
+        if evidence_expired(gate.expires_at):
+            raise EvidenceExpired("Decision evidence expired before the first write")
+        gate.expires_at = None
+
+
 class GatewayUnavailable(CallDenied):
     """The gateway takes no calls now, so nothing may go out around it either."""
 
@@ -125,6 +142,7 @@ class Entry:
 class Call(Entry):
     def __init__(self, kind, name, parent, attributes):
         self.kind, self.parent = kind, parent
+        self.expires_at = None
         self.attributes = {**(parent.attributes if parent else {}), **attributes}  # a child belongs to its parent's round
         super().__init__(kind=kind, name=_label(name), parentCallId=parent.id if parent else None, **self.attributes)
         self.note(callId=self.id)

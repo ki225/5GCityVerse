@@ -234,6 +234,7 @@ class UpfSlots:
                 operation = current.get("operation_id") or operation
             expected = current.get("version") or "absent"
             call = getattr(self.smf(), name)
+            agent_gateway.begin_write()
             try:
                 result = await asyncio.to_thread(lambda: call(slot_id, **extra, owner=self.owner, operation=operation,
                                                               expected=expected))
@@ -312,6 +313,7 @@ class UpfSlots:
         slot = self.slot(slot_id)
         async with self._lock(slot_id):
             if self.row(slot_id)["state"] == "cleanup":
+                agent_gateway.begin_write()
                 await self._cleanup(slot_id, operation)
             if self.row(slot_id)["state"] != "absent":
                 raise UpfSlotRejected(f"UPF slot {slot_id} is {self.row(slot_id)['state']}, not absent")
@@ -321,6 +323,7 @@ class UpfSlots:
             docs = [config_map, deployment]
             steps, created, registered, selected = {}, [], False, False
             cache = self.context.kube_cache
+            agent_gateway.begin_write()
             self._set(slot_id, "deploying", owner=self.owner, operation=operation, lastError=None)
             began = time.monotonic()
 

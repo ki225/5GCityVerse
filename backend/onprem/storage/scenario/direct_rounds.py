@@ -426,8 +426,7 @@ class DirectRounds:
         return json.loads(row[0]).get('qualityTargets', {}) if row else {}
 
     def claim_execution(self, run, key, action):
-        """Give the one execution of decision `key` away: ('claimed', None) for the first request, ('applied', readback) once
-        it has been applied, ('refused', reason) for anything else.
+        """Return ('claimed', evidence deadline) once, ('applied', readback) on replay, else ('refused', reason).
 
         The mark is written in the same transaction that checks it, before the first network write, so a resend is recognised
         after a crash as well. The same change wanted again later is a new decision with its own key."""
@@ -445,11 +444,18 @@ class DirectRounds:
                 return 'refused', 'it was already started and its result is not known'
             if value['stage'] != 'running' or decision['phase'] != 'applying':
                 return 'refused', f"the decision is {decision['phase']} in a round that is {value['stage']}"
+            from backend.onprem.core.agent_gateway import evidence_expired
+            record = decision.get('negotiation') or {}
+            arbitration = record.get('arbitration') or {}
+            expiry = arbitration.get('expiresAt')
+            required = 'expiresAt' in arbitration or record.get('protocol') == 'brief-propose-review-revise-arbitrate/v2'
+            if required and (expiry is None or evidence_expired(expiry)):
+                return 'refused', 'evidence_expired'
             decision['executionClaimedAt'] = now()
             from backend.onprem.domain.scenarios.decision_verification import verification
             decision['verification'] = verification(decision)
             db.execute('UPDATE rounds SET snapshot=? WHERE round_id=?', (json.dumps(value), run))
-            return 'claimed', None
+            return 'claimed', expiry
 
     def update(self, run, *, demand=None, stage=None, deferred_failures=None, **patch):
         with self.database.connection() as db:
