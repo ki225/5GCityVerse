@@ -3,25 +3,52 @@ import os
 from collections import Counter
 from threading import Lock
 
+from opentelemetry import metrics
 from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter, SpanExportResult
+
+_KINDS = {"agent", "model", "tool", "read", "action"}
+_OUTCOMES = {"success", "cache_hit", "denied", "timeout", "failed", "cancelled"}
 
 
 class GatewayMetrics:
-    def __init__(self):
+    def __init__(self, resource=None):
         self.lock = Lock()
         self.counts = Counter()
+        self.calls = Counter()
         self.exporting = False
+        self.owned_provider = None
+        provider = metrics.get_meter_provider()
+        if resource is not None and (os.getenv("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT") or os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")):
+            from opentelemetry.sdk.metrics import MeterProvider
+            if not isinstance(provider, MeterProvider):
+                from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
+                from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
+                reader = PeriodicExportingMetricReader(OTLPMetricExporter())
+                self.owned_provider = provider = MeterProvider(metric_readers=[reader], resource=resource, shutdown_on_exit=False)
+        meter = provider.get_meter("cityverse.agents")
+        self.counter = meter.create_counter("cityverse.gateway.calls", unit="{call}")
+        self.latency = meter.create_histogram("cityverse.gateway.duration", unit="s")
 
     def record(self, event):
         with self.lock:
             self.counts[event["event"]] += 1
+            if event["event"] != "call.finished":
+                return
+            kind = event["kind"] if event["kind"] in _KINDS else "other"
+            outcome = event["outcome"] if event["outcome"] in _OUTCOMES else "other"
+            self.calls[kind, outcome] += 1
+        labels = {"cityverse.kind": kind, "cityverse.outcome": outcome}
+        self.counter.add(1, labels)
+        self.latency.record(event["ms"] / 1000, labels)
 
     def snapshot(self, ledger):
         with self.lock:
             n = self.counts.copy()
+            calls = self.calls.copy()
         received, finished = n["call.received"], n["call.finished"]
         total = n["exported"] + n["failed"] + n["dropped"] + n["pending"]
         return dict(callsReceived=received, callsFinished=finished, callCoverage=finished / received if received else None,
+                    calls=[dict(kind=k, outcome=o, count=c) for (k, o), c in sorted(calls.items())],
                     attemptsStarted=n["attempt.started"], attemptsFinished=n["attempt.finished"],
                     **(ledger.counters() if ledger else dict(ledgerWritten=0, ledgerDropped=0, ledgerPending=0)),
                     exportEnabled=self.exporting, spansExported=n["exported"], spansFailed=n["failed"],

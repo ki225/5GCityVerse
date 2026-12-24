@@ -87,7 +87,7 @@ async def running(exporter=None, *, ledger=None):
     if exporter is None and (os.getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT") or os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")):
         from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
         exporter = OTLPSpanExporter()
-    _metrics = GatewayMetrics()
+    _metrics = GatewayMetrics(provider.resource)
     if exporter is not None:
         provider.add_span_processor(DeliveryBatch(exporter, _metrics))
     if ledger is not None:
@@ -100,21 +100,21 @@ async def running(exporter=None, *, ledger=None):
         _tracer = trace.NoOpTracer()
         _rates = None
         _ledger = None
-        try:
-            await asyncio.to_thread(provider.shutdown)
-        finally:
-            if ledger is not None:
-                await asyncio.to_thread(ledger.close)
+        shutdown = [provider.shutdown]
+        if _metrics.owned_provider is not None:
+            shutdown.append(_metrics.owned_provider.shutdown)
+        if ledger is not None:
+            shutdown.append(ledger.close)
+        await asyncio.gather(*(asyncio.to_thread(stop) for stop in shutdown))
 
 
 def record(event):
-    _metrics.record(event)
     if _decision.get():
         event["decisionId"] = _decision.get()
-    if _ledger is None:
-        return False
-    _ledger.submit(event.copy())
-    return True
+    if _ledger is not None:
+        _ledger.submit(event.copy())
+    _metrics.record(event)
+    return _ledger is not None
 
 
 def metrics():
