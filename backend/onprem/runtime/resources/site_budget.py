@@ -151,6 +151,21 @@ def room(view, site, cpu=0, memory=0, apps=0):
     return None
 
 
+def with_claims(view, site, claims):
+    """The view with (apps, cpu, memory) claims of other running actions added to the site's usage.
+
+    ponytail: a claim stays until its action ends, so a Pod that already runs counts twice for that long; the other action is
+    then refused once too often, never once too few."""
+    row = view["sites"].get(site)
+    if not claims or row is None:
+        return view
+    apps, cpu, memory = (sum(claim[i] or 0 for claim in claims) for i in range(3))
+    held = dict(row, applications=row["applications"] + apps)
+    if not row["unknown"]:
+        held.update(requestedMillicores=row["requestedMillicores"] + cpu, requestedMemoryBytes=row["requestedMemoryBytes"] + memory)
+    return dict(view, sites={**view["sites"], site: held})
+
+
 def moving_need(view, rows, site):
     """(count, cpu, memory) of the applications among these demand rows that would move to `site`; cpu / memory None when one
     of their sizes is unknown."""

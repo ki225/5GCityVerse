@@ -1,6 +1,7 @@
 """Actuate a single model-selected change against the running round's resources."""
 
 import asyncio
+from contextlib import AsyncExitStack
 import json
 import logging
 from math import ceil
@@ -22,7 +23,8 @@ from backend.onprem.orchestration.managed_rounds.action_candidates import AMBR_H
 from backend.onprem.runtime.resources.ambr_overrides import overrides_for
 from backend.onprem.runtime.resources.kube_cache import KubectlError, KubectlTimeout
 from backend.onprem.runtime.resources.nf_scaling import owns_replica
-from backend.onprem.runtime.resources.site_budget import context_view, move_room
+from backend.onprem.runtime.resources.site_budget import (context_view, move_room, moving_need, room, site_of, spec_requests,
+                                                          with_claims)
 from backend.onprem.runtime.resources.upf_slots import DRAIN_POLL_SECONDS, UpfSlotRejected, registry_for
 from backend.onprem.runtime.scenarios.demand_resources import DemandResources, labels
 from backend.onprem.runtime.traffic.scenario_job import ScenarioJob, context_text, retry_timeouts
@@ -213,7 +215,7 @@ class DecisionActions:
             raise ActionRejected(refusal)
         if self.cache.get("Deployment", name) is None:
             raise ActionRejected(f"Deployment {name} of component {component} does not exist")
-        async with self.context.resource_locks.hold("deployment:" + name):
+        async with self.context.resource_locks.hold("deployment:" + name), AsyncExitStack() as claims:
             recovery = action.get("kind") == "scale_nf" and action.get("recovery")
             if recovery:
                 direct = self.context.round_coordinator.direct
@@ -235,6 +237,17 @@ class DecisionActions:
                 if recovery and not owns_replica(decisions[:-1], component, name, previous):
                     raise ActionRejected("This round does not own an extra replica")
                 guard = [f"--current-replicas={expected}"]
+                if not recovery:
+                    template = (previous.get("spec") or {}).get("template") or {}
+                    site = site_of(template)
+                    try:
+                        need = spec_requests(template["spec"])
+                    except (KeyError, ValueError) as error:
+                        raise ActionRejected(f"The requests of {component} are unknown: {error}") from None
+                    ahead = claims.enter_context(self.context.resource_locks.claim(f"site:{site}", (0, *need)))
+                    full = room(with_claims(self.site_budget(()), site, ahead), site, *need)
+                    if full:
+                        raise ActionRejected(full)
             await retry_timeouts(
                 lambda limit: self.cache.client.run("scale", "deployment", name, "--replicas=" + str(count), *guard, timeout=limit),
                 SCALE_TIMEOUTS,
@@ -296,9 +309,32 @@ class DecisionActions:
     def default_upf(self):
         return self.context.bootstrap_commission.compiled["bootstrap"]["upf"]["name"]
 
+    def site_budget(self, rows, without=None):
+        """The admission budget of every site now; `without` leaves out a slot that is about to be deployed."""
+        registry = registry_for(self.context)
+        slots = registry.view() if registry is not None else {}
+        return context_view(self.context, {k: v for k, v in slots.items() if k != without}, rows)
+
+    async def reserve_move(self, run, claims, site, moving, rows):
+        """(budget, rows) for moving these rows' applications to `site`. What they need stays claimed until the action ends,
+        and both are read after the claim, so two actions that only fit one at a time cannot both see room."""
+        ahead = claims.enter_context(self.context.resource_locks.claim(
+            "site:" + site, moving_need(self.site_budget(rows), moving, site)))
+        current = await asyncio.to_thread(self.context.round_coordinator.direct.store.current, run)
+        rows = current["startupReceipt"]["demands"]
+        return with_claims(self.site_budget(rows), site, ahead), rows
+
     async def deploy_upf(self, action, operation):
+        registry = self.upf_registry()
         try:
-            return await self.upf_registry().deploy(action["slot"], operation)
+            slot = registry.slot(action["slot"])
+            budget = self.site_budget((), without=slot["id"])
+            need = budget["slotNeed"].get(slot["id"]) or (None, None)
+            with self.context.resource_locks.claim("site:" + slot["site"], (0, *need)) as ahead:
+                full = room(with_claims(budget, slot["site"], ahead), slot["site"], *need)
+                if full:
+                    raise ActionRejected(full)
+                return await registry.deploy(slot["id"], operation)
         except UpfSlotRejected as error:
             raise ActionRejected(str(error)) from None
 
@@ -528,7 +564,7 @@ class DecisionActions:
         outside = [k for k in action.get("protects") or () if k not in demands or demands[k].ue_id == ue]
         if outside:
             raise ActionRejected(f"{outside[0]} is not another UE's demand of this round")
-        async with self.context.resource_locks.hold("ue:" + ue, timeout=None):
+        async with self.context.resource_locks.hold("ue:" + ue, timeout=None), AsyncExitStack() as claims:
             current = await asyncio.to_thread(direct.store.current, run)
             if current["stage"] != "running" or run in direct.stopping:
                 raise RuntimeError("Round has ended")
@@ -666,9 +702,8 @@ class DecisionActions:
                         node = self.site_node(ops, site)
                     except ValueError as error:  # unknown site or no node there; nothing was written yet
                         raise ActionRejected(str(error)) from None
-                    registry = registry_for(self.context)
-                    full = move_room(context_view(self.context, registry.view() if registry is not None else {},
-                                                  current["startupReceipt"]["demands"]), site, [row])
+                    budget, _ = await self.reserve_move(run, claims, site, [row], current["startupReceipt"]["demands"])
+                    full = move_room(budget, site, [row])
                     if full:
                         raise ActionRejected(full)
                 await save(row, resumeTraffic=bool(restart and site))
@@ -689,13 +724,14 @@ class DecisionActions:
             elif kind in ("reattach_ue", "reestablish_sessions", "steer_session"):
                 upf_before = row.get("upfId")
                 app_before = {k: r.get("applicationSite") for k, r in rows.items()}
-                budget = None
+                upf_target, app_plan = None, {}
                 if kind == "steer_session":
-                    registry = registry_for(self.context)
-                    budget = context_view(self.context, registry.view() if registry is not None else {},
-                                          current["startupReceipt"]["demands"])
-                upf_target, app_plan = (self.steer_destination(row, action, rows, current["startupReceipt"]["demands"], budget)
-                                        if kind == "steer_session" else (None, {}))
+                    every = current["startupReceipt"]["demands"]
+                    upf_target, app_plan = self.steer_destination(row, action, rows, every, self.site_budget(every))
+                    for site in sorted(set(app_plan.values())):
+                        moving = [r for k, r in rows.items() if app_plan.get(k) == site]
+                        budget, every = await self.reserve_move(run, claims, site, moving, every)
+                        self.steer_destination(row, action, rows, every, budget)  # again: the room is ours only now
                 if upf_target and upf_target != self.default_upf():
                     try:
                         await self.upf_registry().require_ready(upf_target)
@@ -814,13 +850,10 @@ class DecisionActions:
                             # Would the steer back be accepted now (site room, budget, target accepting)? Asked here, inside
                             # the lock and before anything is skipped, so a refusal still gets the old path below.
                             fresh = await asyncio.to_thread(direct.store.current, run)
-                            registry = registry_for(self.context)
                             self.steer_destination(
                                 row, dict(kind="steer_session", demandId=row["demandId"], upf=back, rollback=True),
                                 {r["demandId"]: r for r in fresh["startupReceipt"]["demands"] if r["ueId"] == ue},
-                                fresh["startupReceipt"]["demands"],
-                                context_view(self.context, registry.view() if registry is not None else {},
-                                             fresh["startupReceipt"]["demands"]))
+                                fresh["startupReceipt"]["demands"], self.site_budget(fresh["startupReceipt"]["demands"]))
                         except Exception as rejected:  # a refusal, or anything else the check trips on: not steered back either way
                             error.add_note(f"the session cannot be steered back to {back}: "
                                            f"{type(rejected).__name__}: {rejected}" if not isinstance(rejected, ActionRejected)
