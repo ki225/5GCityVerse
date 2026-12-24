@@ -1,0 +1,53 @@
+import {useEffect,useRef,useState} from 'react'
+import {workspaceMessage} from '../../../i18n/terms'
+import {previewIntentDraft,WorkspaceError,type DemandCatalog,type IntentPreview} from '../../../services/intent/cityDemandWorkspace'
+import {formatRate} from '../../domain/rateFormat'
+import type {CityDemandWorkspaceModel} from '../../domain/cityDemandWorkspaceModel'
+
+const labels:Record<string,string>={ueId:'UE',serviceId:'服務','traffic.profileId':'流量設定',
+  'traffic.loadParameters.targetSendRateBps':'傳送速率',qualityLevel:'品質',continuityRequirement:'連線',priority:'優先權'}
+
+export function IntentDraftEditor({catalog,model}:{catalog:DemandCatalog;model:CityDemandWorkspaceModel}){
+  const [text,setText]=useState(''),[error,setError]=useState('')
+  const [preview,setPreview]=useState<IntentPreview|null>(null)
+  const [loading,setLoading]=useState(false)
+  const request=useRef<AbortController|null>(null)
+  useEffect(()=>()=>request.current?.abort(),[catalog])
+  function edit(value:string){
+    request.current?.abort()
+    setText(value);setPreview(null);setError('');setLoading(false)
+  }
+  async function read(){
+    const controller=new AbortController()
+    request.current=controller
+    setLoading(true);setError('');setPreview(null)
+    try{
+      const result=await previewIntentDraft(catalog,text.trim(),controller.signal)
+      if(!controller.signal.aborted)setPreview(result)
+    }catch(e){
+      if(!controller.signal.aborted)setError(e instanceof WorkspaceError&&e.code!=='workspace_http_error'
+        ?workspaceMessage(e.code):'無法預覽，請確認 UE、服務與流量設定符合目前的城市目錄。')
+    }finally{if(!controller.signal.aborted)setLoading(false)}
+  }
+  return <details className="space-y-2 rounded-lg border border-slate-200 p-2 text-xs">
+    <summary className="cursor-pointer font-semibold text-emerald-800">用中文描述需求</summary>
+    <label className="block">需求內容
+      <textarea rows={3} maxLength={256} value={text} disabled={!model.editable()} onChange={e=>edit(e.target.value)}
+        className="mt-1 w-full rounded border p-2 text-sm" placeholder="請讓 UE 使用服務，流量設定、傳送速率、品質與連線要求"/>
+    </label>
+    <button type="button" disabled={!model.editable()||loading||!text.trim()} onClick={()=>void read()}
+      className="min-h-9 rounded border px-3 disabled:opacity-40">{loading?'解析中…':'預覽需求'}</button>
+    {error&&<p role="alert" className="text-red-700">{error}</p>}
+    {preview&&<div role="status" className="space-y-2 break-words">
+      {preview.demands.map(d=><div key={d.demandId} className="font-semibold">{d.ueId} · {d.serviceId} · {d.traffic.profileId} · 傳送 {formatRate(d.traffic.loadParameters.targetSendRateBps)} · {d.qualityLevel} · {d.continuityRequirement}</div>)}
+      <details><summary className="cursor-pointer">核對欄位來源</summary>
+        {Object.entries(preview.origin.fieldSources).map(([field,source])=><p key={field}>{labels[field]??field} · {source}</p>)}
+      </details>
+      {!preview.ready?<p>需求尚未完整，請補充後重新預覽。</p>:<>
+        <p>{model.editable()&&!model.canCreateIntent()?'請先儲存手動編輯的需求。':'建立新草稿會保留舊稿，不會啟動情境。'}</p>
+        <button type="button" disabled={!model.canCreateIntent()} onClick={()=>void model.createIntent(preview)}
+          className="min-h-9 rounded bg-emerald-700 px-3 font-semibold text-white disabled:opacity-40">建立新草稿</button>
+      </>}
+    </div>}
+  </details>
+}

@@ -15,6 +15,7 @@ import { StatusBadge } from '../../../theme/StatusBadge'
 import { operationStatus } from '../../../theme/status'
 import { PulseValue } from '../CityMotion'
 import { CatalogState } from './CatalogState'
+import { IntentDraftEditor } from './IntentDraftEditor'
 import { useSystemState } from '../../context/useSystemState'
 import { expectedGnb } from './DemandMapLayer'
 import { gnbChange } from '../../domain/actualGnb'
@@ -75,6 +76,8 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,ac
         {limit.max===null&&<span data-testid="city-demand-limit-unknown" className="text-slate-600">{terms.limitUnknown}{limit.reason?' · '+slotReasonMessage(limit.reason):''}</span>}
       </div>
       {limitText&&<p role="alert" data-testid="city-demand-over-limit" className="text-xs text-red-700">{limitText}</p>}
+      {state.draft?.intentOrigin&&<p className="break-words text-xs text-slate-600">建立草稿時的需求 · {state.draft.intentOrigin.text}</p>}
+      <IntentDraftEditor key={state.draft?.scenarioRunId??'new'} catalog={catalog} model={model}/>
       {state.demands.length===0&&<p role="status" className="text-sm">{terms.emptyDemand}</p>}
       <div className="demand-list">{state.demands.map(d=>{
         const profile=catalog.catalog.services[d.serviceId]?.trafficProfiles[d.traffic.profileId]

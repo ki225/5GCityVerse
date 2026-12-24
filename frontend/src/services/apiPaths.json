@@ -14,6 +14,7 @@
   "bootstrapStatus": "/api/city/bootstrap-status",
   "startBootstrap": "/api/city/start-bootstrap",
   "demandCatalog": "/api/scenarios/demand-catalog",
+  "intentDraft": "/api/scenarios/intent-draft",
   "createDraft": "/api/scenarios/create-draft",
   "draft": "/api/scenarios/draft",
   "updateDraft": "/api/scenarios/update-draft",

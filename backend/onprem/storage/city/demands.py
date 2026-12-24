@@ -31,6 +31,8 @@ class CityDemandRepository(Journal):
                        "run_id TEXT NOT NULL, revision TEXT NOT NULL, source_json TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(run_id,revision))")
             db.execute("CREATE TABLE IF NOT EXISTS city_demand_startup_inputs ("
                        "run_id TEXT PRIMARY KEY, revision TEXT NOT NULL, bundle_json TEXT NOT NULL)")
+            # Keep the original operator request out of the pinned execution source and all model prompts.
+            db.execute("CREATE TABLE IF NOT EXISTS city_demand_origins (run_id TEXT PRIMARY KEY, origin_json TEXT NOT NULL)")
 
     @staticmethod
     def _run(db, city_id, run_id):
@@ -74,6 +76,9 @@ class CityDemandRepository(Journal):
             "nativeExecution": self._execution_view(db, row, revision),
         }
         result['orchestration'] = self._discussion_view(db, row, source['scenarioDemandRef']['revision'])
+        origin = db.execute("SELECT origin_json FROM city_demand_origins WHERE run_id=?", (row["run_id"],)).fetchone()
+        if origin:
+            result["intentOrigin"] = json.loads(origin[0])
         return result
 
     def intent_source(self, city_id, run_id, revision):
@@ -172,7 +177,7 @@ class CityDemandRepository(Journal):
         db.execute("INSERT INTO city_demand_versions VALUES(?,?,?,?)",
                    (run_id, revision, text, now))
 
-    def create(self, request, source, now):
+    def create(self, request, source, now, *, origin=None):
         city_id = request["cityDefinitionRef"]["cityId"]
         with self.write() as db:
             run_id = "sc08-" + str(uuid4())
@@ -181,6 +186,8 @@ class CityDemandRepository(Journal):
             db.execute("INSERT INTO city_demand_runs VALUES(?,?,?,?,?,?,?,?)",
                        (run_id, city_id, 1, "draft", now, now, None, request["requestId"]))
             self._write_version(db, run_id, "1", source, now)
+            if origin:
+                db.execute("INSERT INTO city_demand_origins VALUES(?,?)", (run_id, encoded(origin)))
             return self._view(db, self._run(db, city_id, run_id))
 
     def get(self, city_id, run_id, revision=None):

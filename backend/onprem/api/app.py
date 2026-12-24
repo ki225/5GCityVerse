@@ -26,6 +26,7 @@ def routes(*, network, topology, observations, city_infra, city_observability, p
         Route('/api/city/bootstrap-status', bootstrap.bootstrap_status, methods=['GET']),
         Route('/api/city/start-bootstrap', bootstrap.bootstrap_start, methods=['POST']),
         Route('/api/scenarios/demand-catalog', drafts.catalog, methods=['GET']),
+        Route('/api/scenarios/intent-draft', drafts.intent_draft, methods=['POST']),
         Route('/api/scenarios/create-draft', drafts.create, methods=['POST']),
         Route('/api/scenarios/draft', drafts.get, methods=['GET']),
         Route('/api/scenarios/update-draft', drafts.update, methods=['POST']),

@@ -12,6 +12,7 @@
   ],
   "x-routes": {
     "POST /api/scenarios/create-draft": "#/$defs/CreateDraft",
+    "POST /api/scenarios/intent-draft": "#/$defs/CreateDraft",
     "POST /api/scenarios/update-draft": "#/$defs/UpdateDraft",
     "POST /api/scenarios/freeze": "#/$defs/FreezeOrStart",
     "POST /api/scenarios/submit": "#/$defs/Submit",
@@ -57,8 +58,11 @@
     "ServiceDemands": {"type": "array", "maxItems": 1024, "items": {"$ref": "#/$defs/ServiceDemand"}},
     "CreateDraft": {
       "type": "object", "additionalProperties": false,
-      "required": ["cityId", "schemaVersion", "requestId", "cityDefinitionRef", "serviceDemands"],
+      "required": ["cityId", "schemaVersion", "requestId", "cityDefinitionRef"],
+      "oneOf": [{"required": ["serviceDemands"]}, {"required": ["intent"]}],
       "properties": {"cityId": {"$ref": "#/$defs/Reference"},
+        "intent": {"type": "object", "additionalProperties": false, "required": ["text"],
+          "properties": {"text": {"type": "string", "minLength": 1, "maxLength": 256}}},
         "schemaVersion": {"const": "cityverse.scenario-demands/v1"}, "requestId": {"$ref": "#/$defs/Reference"},
         "cityDefinitionRef": {"$ref": "#/$defs/CityDefinitionRef"}, "serviceDemands": {"$ref": "#/$defs/ServiceDemands"}
       }

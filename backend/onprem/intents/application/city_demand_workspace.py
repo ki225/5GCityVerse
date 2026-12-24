@@ -7,6 +7,7 @@ import json
 import re
 
 from backend.onprem.domain.intents.contracts import CITY_START_REQUEST_PREFIX
+from backend.onprem.domain.intents import intent_draft
 from backend.onprem.core.errors import ApplicationError, ContractError
 from backend.onprem.domain.intents.city_resolution import parse_city_demand_request, parse_service_demands
 from backend.onprem.domain.city.startup import deployed_gnb_cells, selected_gnb
@@ -170,22 +171,34 @@ class CityDemandWorkspace:
                 "actionAvailability": {"create": True, "execute": self.authority.commission is not None and bool(self.authority.resources)},
                 "reasonCodes": [] if self.authority.resources else ["execution_pipeline_not_commissioned"]}
 
-    def create(self, city_id, payload):
-        _body(payload, {"schemaVersion", "requestId", "cityDefinitionRef", "serviceDemands"})
+    def _draft_inputs(self, city_id, payload):
+        natural = isinstance(payload, dict) and "intent" in payload
+        _body(payload, {"schemaVersion", "requestId", "cityDefinitionRef", "intent" if natural else "serviceDemands"})
         request = parse_city_demand_request({"schemaVersion": "cityverse.city-demand/v1",
             "requestId": payload["requestId"], "cityDefinitionRef": payload["cityDefinitionRef"],
             "scenarioDemandRef": {"scenarioRunId": "draft-validation", "revision": "1"}})
         if request["cityDefinitionRef"]["cityId"] != city_id:
             raise ApplicationError(409, "draft.city_version_conflict", "City path and reference differ")
-        demands = parse_service_demands(payload["serviceDemands"])
+        rows, origin = intent_draft.interpret(payload["intent"]) if natural else (payload["serviceDemands"], None)
+        demands = parse_service_demands(rows)
         self._check_serving_gnbs(demands)
         source = self.authority.read(city_id)
         if source["cityDefinitionRef"] != request["cityDefinitionRef"]:
             raise ApplicationError(409, "draft.city_version_conflict", "Exact city definition is no longer current")
         source["scenarioDemandRef"] = request["scenarioDemandRef"]
         source["serviceDemands"] = demands
-        resolve_city_intent(request, source=source)
-        return self.repository.create(payload, source, self._now())
+        return source, resolve_city_intent(request, source=source), origin
+
+    def intent_draft(self, city_id, payload):
+        """Preview only. Creating the draft rechecks the same request against the current authority."""
+        source, resolved, origin = self._draft_inputs(city_id, payload)
+        return dict(schemaVersion="cityverse.intent-draft/v1", cityDefinitionRef=source["cityDefinitionRef"],
+                    serviceDemands=source["serviceDemands"], intentOrigin=origin,
+                    resolutionStatus=resolved["resolutionStatus"], executable=False)
+
+    def create(self, city_id, payload):
+        source, _, origin = self._draft_inputs(city_id, payload)
+        return self.repository.create(payload, source, self._now(), **({"origin": origin} if origin else {}))
 
     def get(self, city_id, run_id, revision=None):
         if revision is not None:

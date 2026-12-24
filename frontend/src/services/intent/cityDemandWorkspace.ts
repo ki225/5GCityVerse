@@ -33,6 +33,10 @@ export interface ServiceDemand {
   qualityLevel: QualityLevel; continuityRequirement: ContinuityRequirement
 }
 export interface TrafficChoice { supportsTargetSendRate: boolean; minBps?: number; maxBps?: number; defaultBps?: number; protocol: string; direction: string }
+export interface IntentOrigin {text:string; fieldSources:Record<string,string>}
+export interface IntentPreview {
+  requestId:string; origin:IntentOrigin; demands:ServiceDemand[]; ready:boolean
+}
 export interface DemandCatalog {
   positionedDemands?: boolean
   accessMode?: 'fixed-logical-association' | 'nearest-deployed-gnb'
@@ -51,6 +55,7 @@ export interface DemandCatalog {
   reasonCodes: string[]
 }
 export interface DemandDraft {
+  intentOrigin?:IntentOrigin
   schemaVersion: 'cityverse.scenario-demands/v1'; scenarioRunId: string; revision: string
   cityDefinitionRef: CityDemandRequest['cityDefinitionRef']
   scenarioDemandRef: CityDemandRequest['scenarioDemandRef']
@@ -207,6 +212,11 @@ export function validateServiceDemands(value: unknown, catalog: DemandCatalog): 
     if (!number(rate) || (profile.supportsTargetSendRate && (rate<profile.minBps! || rate>profile.maxBps!))) invalid('traffic_rate_out_of_catalog_range')
   }
 }
+function intentOrigin(value:unknown):IntentOrigin {
+  if(!object(value)||!string(value.text)||!object(value.fieldSources)
+    ||!Object.entries(value.fieldSources).every(([field,source])=>string(field)&&string(source)))invalid()
+  return {text:value.text,fieldSources:{...value.fieldSources}}
+}
 export function parseDemandDraft(value: unknown, catalog: DemandCatalog, expectedRun?:string): DemandDraft {
   if (!object(value) || value.schemaVersion!=='cityverse.scenario-demands/v1') invalid()
   cityRef(value.cityDefinitionRef)
@@ -230,6 +240,7 @@ export function parseDemandDraft(value: unknown, catalog: DemandCatalog, expecte
   return {schemaVersion:value.schemaVersion,scenarioRunId:value.scenarioRunId,revision:value.revision,
     cityDefinitionRef:{...value.cityDefinitionRef},scenarioDemandRef:{scenarioRunId:value.scenarioRunId,revision:value.revision},catalogRef:{...value.catalogRef},
     status:value.status,editable:value.editable,serviceDemands:structuredClone(rows),
+    ...(value.intentOrigin?{intentOrigin:intentOrigin(value.intentOrigin)}:{}),
     reasonCodes:[...value.reasonCodes],nativeExecution:parseRoundExecution(value.nativeExecution,catalog.bounds),
     ...(value.orchestration===undefined?{}:{orchestration:parseDiscussion(value.orchestration)})}
 }
@@ -331,6 +342,7 @@ const publicErrorCodes=new Set([
   'draft.invalid_probe_reference','draft.probe_retry_unavailable','draft.startup_recovery_conflict',
   'draft.source_manifest_unavailable','draft.startup_source_conflict','draft.startup_identity_conflict','scenario.runtime_unavailable',
   'scenario.policy_removed',
+  'intent.incomplete','intent.invalid_rate','intent.unsupported_clause','intent.duplicate_field',
 ])
 export async function workspaceRequest(path:string, options:RequestInit={}, timeoutMs:number|null=15000):Promise<unknown> {
   const base=apiBaseUrl(), endpoint=base+path
@@ -362,6 +374,27 @@ export async function workspaceRequest(path:string, options:RequestInit={}, time
 }
 export const readDemandCatalog=async(ref:CityDemandRequest['cityDefinitionRef'],signal?:AbortSignal)=>
   parseDemandCatalog(await workspaceRequest(withQuery(api.demandCatalog,{cityId:ref.cityId}),{signal}),ref)
+function intentRequest(catalog:DemandCatalog,text:string,requestId:string,signal?:AbortSignal) {
+  return {method:'POST',signal,body:JSON.stringify({cityId:catalog.cityDefinitionRef.cityId,cityDefinitionRef:catalog.cityDefinitionRef,
+    schemaVersion:'cityverse.scenario-demands/v1',requestId,intent:{text}})}
+}
+export async function previewIntentDraft(catalog:DemandCatalog,text:string,signal?:AbortSignal):Promise<IntentPreview> {
+  const requestId=crypto.randomUUID()
+  const value=await workspaceRequest(api.intentDraft,intentRequest(catalog,text,requestId,signal))
+  if(!object(value)||value.schemaVersion!=='cityverse.intent-draft/v1'||value.executable!==false)invalid()
+  cityRef(value.cityDefinitionRef)
+  if(!sameCityReference(value.cityDefinitionRef,catalog.cityDefinitionRef))invalid('city_definition_changed')
+  const origin=intentOrigin(value.intentOrigin)
+  if(origin.text!==text)invalid()
+  validateServiceDemands(value.serviceDemands,catalog)
+  return {origin,requestId,demands:value.serviceDemands,ready:value.resolutionStatus==='ready'&&value.serviceDemands.length>0}
+}
+export async function createIntentDraft(catalog:DemandCatalog,preview:IntentPreview,signal?:AbortSignal) {
+  if(!preview.ready)invalid('intent.incomplete')
+  const {requestId,origin}=preview
+  return parseDemandDraft(await workspaceRequest(api.createDraft,{
+    ...intentRequest(catalog,origin.text,requestId,signal),headers:{'Idempotency-Key':requestId}}),catalog)
+}
 export const createDemandDraft=async(catalog:DemandCatalog,demands:ServiceDemand[],requestId:string,signal?:AbortSignal)=>{
   validateServiceDemands(demands,catalog)
   return parseDemandDraft(await workspaceRequest(api.createDraft,{method:'POST',signal,
