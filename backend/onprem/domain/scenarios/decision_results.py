@@ -136,6 +136,10 @@ def record_event(snapshot, item, stamp):
     if phase == "deciding":
         if fields.get("trigger") == "automatic":
             snapshot["automaticDecisions"] = snapshot.get("automaticDecisions", 0) + 1
+            recovery = snapshot.get("intentRecovery") or {}
+            if recovery.get("status") == "pending":
+                recovery.update(status="running", decisionId=key, startedAt=stamp)
+                fields["recoveryFor"] = recovery["intentId"]
         cycle = snapshot.get("decisionCount", 0)
         snapshot["decisionCount"] = cycle + 1
         decisions.append(
@@ -176,6 +180,13 @@ def record_event(snapshot, item, stamp):
         if incident := handoff(d, stamp):
             d["humanHandoff"] = fields["humanHandoff"] = incident
             snapshot.setdefault("humanHandoff", incident)
+        recovery = snapshot.get("intentRecovery") or {}
+        if recovery.get("decisionId") == key:
+            recovery.update(status=phase, outcome=d.get("outcome"), endedAt=stamp)
+            if d.get("skipReason"):
+                recovery["reasonCode"] = d["skipReason"]
+        elif snapshot.get("humanHandoff") and recovery.get("status") == "pending":
+            recovery.update(status="blocked", reasonCode="human_handoff")
         if d.get("impactScope") and (phase == "measured" or measurement == "round_ended"):
             impact = d["impact"] = decision_impact(d)
             fields["impact"] = {k: v for k, v in impact.items() if k != "perUe"}

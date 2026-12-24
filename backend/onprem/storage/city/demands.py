@@ -125,7 +125,8 @@ class CityDemandRepository(Journal):
                     from backend.onprem.domain.scenarios.round_verdict import round_verdict
                     view.update(project(snapshot.get("stage"), round_verdict(snapshot, targets),
                                         contract=snapshot.get("intentContract"), observed_at=snapshot.get("observedAt"),
-                                        quality_targets=targets, handoff=snapshot.get("humanHandoff")))
+                                        quality_targets=targets, handoff=snapshot.get("humanHandoff"),
+                                        recovery=snapshot.get("intentRecovery")))
                 return view
         return empty
 

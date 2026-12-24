@@ -60,7 +60,49 @@ def child_report(key, child, targets, row):
                 reasonCodes=list(dict.fromkeys(reasons)), targets=results)
 
 
-def project(stage, verdict=None, *, contract=None, observed_at=None, quality_targets=None, handoff=None):
+def observe(snapshot, demand, targets, reading, sample, now):
+    """Reuse the journal's per-demand evaluation. Arm one recovery only after every pinned child was met together."""
+    from backend.onprem.domain.scenarios.round_verdict import STALE_SECONDS
+
+    contract = snapshot.get("intentContract") or {}
+    children = contract.get("children") or {}
+    if snapshot.get("stage") != "running" or demand not in children or snapshot.get("intentRecovery"):
+        return
+    monitor = snapshot.setdefault("intentMonitoring", {"readings": {}})
+    report = child_report(demand, children[demand], targets, reading)
+    observations = monitor["readings"]
+    observations[demand] = dict(state=report["measurementState"], sampledAt=sample["sampledAt"],
+                                jobStartedAt=sample.get("jobStartedAt"))
+    active = {r["demandId"]: r for r in snapshot["startupReceipt"]["demands"]}
+    monitor["allMet"] = (active.keys() == observations.keys() == children.keys()
+                         and all(r["state"] == "met" and 0 <= now - r["sampledAt"] <= STALE_SECONDS
+                                 and r["jobStartedAt"] == active[k].get("jobStartedAt")
+                                 for k, r in observations.items()))
+    if monitor["allMet"]:
+        monitor.setdefault("fulfilledAt", sample["observedAt"])
+    elif (monitor.get("fulfilledAt") and report["measurementState"] == "not_met"
+          and 0 <= now - sample["sampledAt"] <= STALE_SECONDS):
+        recovery = dict(status="pending", intentId=contract["intentId"], demandId=demand,
+                        targetIds=[t["targetId"] for t in report["targets"] if t["measurementState"] == "not_met"],
+                        fulfilledAt=monitor["fulfilledAt"], degradedAt=sample["observedAt"], sequence=sample["sequence"])
+        if snapshot.get("humanHandoff"):
+            recovery.update(status="blocked", reasonCode="human_handoff")
+        snapshot["intentRecovery"] = recovery
+
+
+def still_degraded(recovery, contract, targets, verdict):
+    """A recovery cannot be repurposed for another UE, revision or a newly failing metric."""
+    key = recovery["demandId"]
+    child = (contract or {}).get("children", {}).get(key)
+    if not child or contract["intentId"] != recovery["intentId"]:
+        return False
+    row = next((r for r in verdict["perUe"] if r["demandId"] == key), None)
+    report = child_report(key, child, targets.get(key, []), row)
+    return report["measurementState"] == "not_met" and any(
+        t["measurementState"] == "not_met" and t["targetId"] in recovery["targetIds"] for t in report["targets"])
+
+
+def project(stage, verdict=None, *, contract=None, observed_at=None, quality_targets=None, handoff=None, recovery=None):
     """A completed operation, an incomplete set of demands, or no measurement cannot establish fulfilment."""
     readings = (verdict or {}).get("perUe", [])
     observed = {r["demandId"]: r for r in readings}
@@ -95,4 +137,6 @@ def project(stage, verdict=None, *, contract=None, observed_at=None, quality_tar
     if contract:
         report.update(intentId=contract["intentId"], contractIntentId=contract["intentId"],
                       scenarioDemandRef=contract.get("scenarioDemandRef"))
+    if recovery:
+        report["recovery"] = recovery
     return dict(intentLifecycleState=lifecycle, intentReport=report)

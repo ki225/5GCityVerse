@@ -9,7 +9,9 @@ import json
 import re
 import time
 
-from backend.onprem.domain.scenarios.round_verdict import demand_verdict
+from backend.onprem.domain.intents.intent_report import observe
+from backend.onprem.domain.scenarios.decision_verification import receiver_matches
+from backend.onprem.domain.scenarios.round_verdict import demand_verdict, observation_time
 
 SCHEMA = ('CREATE TABLE IF NOT EXISTS round_events (round_id TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, '
           'level TEXT NOT NULL, source TEXT NOT NULL, ue_id TEXT, demand_id TEXT, kind TEXT NOT NULL, '
@@ -93,11 +95,17 @@ def _format_value(key, value):
 def verdict_events(db, run, value, demand_id, ue, targets):
     """Emit the confirmed verdict change of one demand: compared with the last verdict emitted for it (idempotent)."""
     intervals = value.get('recentIntervals') or []
-    rows = sorted((i for i in intervals if i['demandId'] == demand_id), key=lambda i: i['sequence'])
+    active = next((r for r in value['startupReceipt']['demands'] if r['demandId'] == demand_id), {})
+    rows = sorted((i for i in intervals if i['demandId'] == demand_id and receiver_matches(i, active)),
+                  key=lambda i: i['sequence'])
     if not rows:
         return
     newest = max(i['sampledAt'] for i in intervals)
-    verdict, _, _, results, failed, _ = demand_verdict(rows, targets.get(demand_id, []), newest)
+    verdict, reason, observed, results, failed, pending = demand_verdict(rows, targets.get(demand_id, []), newest)
+    if value.get('intentContract'):
+        reading = dict(ueId=ue, serviceId=active.get('serviceId'), verdict=verdict, reason=reason,
+                       pending=pending, observedAt=observed, metrics=results)
+        observe(value, demand_id, targets.get(demand_id, []), reading, rows[-1], observation_time(value))
     if verdict == 'undecided':
         return
     last = db.execute("SELECT params FROM round_events WHERE round_id=? AND demand_id=? AND kind IN "

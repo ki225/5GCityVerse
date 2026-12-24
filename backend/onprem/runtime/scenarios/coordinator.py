@@ -85,6 +85,7 @@ class RoundCoordinator:
         runner = getattr(service, 'scenario_iteration_runner', None)
         loop = self._decision_schedules.get(round_id)
         started = (runner and current['stage'] == 'running' and not current.get('humanHandoff') and not (loop and not loop.done())
+                   and (current.get('intentRecovery') or {}).get('status') != 'pending'
                    and self._start_decision(round_id, runner, 'manual'))
         return dict(schemaVersion='cityverse.discussion-operation/v1', scenarioRunId=round_id,
                     accepted=bool(started), orchestration=discussion(current))
@@ -242,19 +243,48 @@ class RoundCoordinator:
 
         async def automatic():
             try:
-                current = await asyncio.to_thread(self.direct.store.current, run)
-                if runner is None or current.get('editWindow') == 'open' or current.get('humanHandoff'):
-                    # Nothing will decide for this round (no AI configured, or the loop already ended).
-                    await self.open_edit_window(run)
-                    return
-                count = current.get('automaticDecisions', 0)
-                while count < runner.max_rounds and run not in self.direct.stopping:
+                count = 0
+                while run not in self.direct.stopping:
+                    current = await asyncio.to_thread(self.direct.store.current, run)
+                    if not current or current.get('stage') != 'running':
+                        return
+                    count = max(count, current.get('automaticDecisions', 0))
+                    recovery = current.get('intentRecovery') or {}
+                    if recovery and recovery.get('status') != 'pending':
+                        break  # a recovery consumes at most one of this round's remaining decisions
+                    blocked = None
+                    if current.get('humanHandoff'):
+                        blocked = 'human_handoff'
+                    elif not runner or (recovery and current.get('decisionPolicy') != 'negotiate'):
+                        blocked = 'policy_unavailable'
+                    elif count >= runner.max_rounds:
+                        blocked = 'budget_exhausted'
+                    elif current.get('editWindow') == 'open' and not (recovery and current.get('awaitingIntentDegradation')):
+                        blocked = 'operator_control'
+                    if blocked:
+                        if recovery:
+                            await self.direct.save(run, intentRecovery=dict(recovery, status='blocked', reasonCode=blocked))
+                        break
+                    if not recovery and (current.get('intentMonitoring') or {}).get('allMet'):
+                        # Release the edit lock now and reserve the unused budget for a confirmed degradation.
+                        await self.direct.save(run, awaitingIntentDegradation=True, editWindow='open')
+                        return
+                    if recovery:
+                        await self.direct.save(run, awaitingIntentDegradation=False, editWindow='closed')
                     task = self._start_decision(run, runner, 'automatic')
                     if task:
                         await asyncio.shield(task)
                         count += 1
-                        if (await asyncio.to_thread(self.direct.store.current, run)).get('humanHandoff'):
-                            break
+                    latest = await asyncio.to_thread(self.direct.store.current, run)
+                    if recovery:
+                        # A runner that returned before claiming a decision must not be called on every receiver poll.
+                        if (latest.get('intentRecovery') or {}).get('status') == 'pending':
+                            await self.direct.save(run, intentRecovery=dict(recovery, status='blocked', reasonCode='decision_not_started'))
+                        break
+                    if latest.get('humanHandoff'):
+                        break
+                    if latest.get('intentRecovery') or (latest.get('intentMonitoring') or {}).get('allMet'):
+                        continue
                     if count < runner.max_rounds:
                         await asyncio.sleep(runner.interval)
                 await self.open_edit_window(run)

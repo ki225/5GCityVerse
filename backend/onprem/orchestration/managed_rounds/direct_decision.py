@@ -14,6 +14,7 @@ from backend.onprem.agents.tools.round_tools import RoundView
 from backend.onprem.runtime.scenarios import decision_readback
 from backend.onprem.core import agent_gateway, agent_telemetry
 from backend.onprem.domain.city.startup import deployed_gnb_cells
+from backend.onprem.domain.intents.intent_report import still_degraded
 from backend.onprem.domain.intents.proposal_schema import validate
 from backend.onprem.orchestration.managed_rounds.action_candidates import (build_candidates, candidate_view, cell_overloaded_for_restrict,
                                                                            app_site_limits, choice_of, current_ambr_kbps,
@@ -312,11 +313,21 @@ class DirectDecisionRunner:
                 if not current or current["stage"] != "running" or run in direct.stopping or current.get("humanHandoff"):
                     return
             policy = current.get("decisionPolicy", "ai")  # rounds stored before the field existed ran ai (as in direct_views)
+            pending = current.get("intentRecovery")
+            if trigger == "automatic" and pending:
+                if pending.get("status") != "pending":
+                    return
+                if current.get("automaticDecisions", 0) >= self.max_rounds:
+                    await direct.save(run, intentRecovery=dict(pending, status="blocked", reasonCode="budget_exhausted"))
+                    return
             phase = "input"
             try:
                 started = await event("deciding", trigger=trigger, **agent_telemetry.decision_context(current, key))
                 if started and started.get("humanHandoff"):
                     return
+                reopen = (started or {}).get("intentRecovery") or {}
+                if reopen.get("decisionId") != key:
+                    reopen = None
                 agent_gateway.require_open()  # else the round records why it is blocked, without waiting for samples first
                 executable_policy(policy)  # a stored round with a removed or malformed policy fails here, no other policy decides for it
                 # No model call on a thin window: wait (within the model budget) for every running UE to have enough samples,
@@ -353,6 +364,11 @@ class DirectDecisionRunner:
                 samples = demand_samples(current)
                 newest = observation_time(current)
                 verdict = round_verdict(current, targets)
+                if reopen and (body.get("intentContract") != current.get("intentContract") or
+                               not still_degraded(reopen, current.get("intentContract"), targets, verdict)):
+                    await event("completed", action="hold", choice=dict(kind="hold"), outcome="hold",
+                                reason="原目標或退化證據未通過重新確認。", skipReason="recovery_not_confirmed")
+                    return
                 seen_verdict = verdict_view(verdict)
                 demands = {}
                 for d in definition["demands"]:
@@ -454,6 +470,10 @@ class DirectDecisionRunner:
                                                          HOST_PRESSURE_LIMIT, history)
                 pool, excluded = build_candidates(demands, catalog_kinds, history, data["gnbLoad"], deployable,
                                                   AMBR_CEILING_KBPS, upf_facts)
+                if reopen:
+                    affected = reopen["demandId"]
+                    pool = [c for c in pool if c["kind"] == "hold" or c["params"].get("demandId") == affected
+                            or affected in (c["params"].get("protects") or ())]
                 original_pool = pool
                 pool, blocked, feasibility = constrain(demands, data["gnbLoad"], history, pool)
                 excluded.extend(blocked)
@@ -640,8 +660,14 @@ class DirectDecisionRunner:
                 extra = {}
                 recovery = kind == "update_qos" and chosen["expected"].get("recovery")
                 fresh_verdict = None
-                if history or chosen["params"].get("restrict") or recovery:
-                    fresh_verdict = verdict_view(round_verdict(at_dispatch, targets))
+                if history or chosen["params"].get("restrict") or recovery or reopen:
+                    refreshed = round_verdict(at_dispatch, targets)
+                    if reopen and (at_dispatch.get("intentContract") != body.get("intentContract")
+                                   or not still_degraded(reopen, at_dispatch.get("intentContract"), targets, refreshed)):
+                        await event("completed", action="hold", choice=dict(kind="hold"), outcome="hold",
+                                    reason="派發前原目標已恢復或退化證據不足。", skipReason="recovery_not_confirmed")
+                        return
+                    fresh_verdict = verdict_view(refreshed)
                     changed = switch_rejection(chosen, demands, at_dispatch.get("aiDecisions", ()), fresh_verdict)
                     if changed:
                         await event("completed", action="hold", choice=dict(kind="hold"), outcome="hold",
