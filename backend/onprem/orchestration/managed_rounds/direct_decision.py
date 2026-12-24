@@ -20,6 +20,7 @@ from backend.onprem.orchestration.managed_rounds.action_candidates import (build
                                                                            validate as validate_candidate)
 from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_ID, HOST_PRESSURE_LIMIT
 from backend.onprem.orchestration.managed_rounds.negotiation import NegotiationFailed, abstain, finalize, negotiate, new_record
+from backend.onprem.orchestration.managed_rounds.negotiation_budget import RoundBudget
 from backend.onprem.orchestration.managed_rounds.constraints import constrain, recovery_clear
 from backend.onprem.orchestration.managed_rounds.selection import assess
 from backend.onprem.domain.scenarios.decision_policy import DEFAULT_DECISION_POLICY, executable_policy
@@ -491,9 +492,8 @@ class DirectDecisionRunner:
                 if type(token_budget) is not int or token_budget <= 0:
                     raise ValueError("negotiationTokenBudget must be a positive integer")
                 settings["negotiationTokenBudget"] = token_budget
-                spent = 0
-                pending_usage = {}
                 record = new_record(view)
+                budget = RoundBudget(record, token_budget, max_calls, max_rounds)
 
                 async def refresh(source, subject, keys):
                     if source == "smf":
@@ -532,16 +532,10 @@ class DirectDecisionRunner:
 
                     tries = []  # one entry per attempt, failed and retried ones too; negotiate() sums them into the totals
 
-                    def check_budget(usage):
-                        pending_usage[agent] = sum(usage.values())
-                        if spent + sum(pending_usage.values()) >= token_budget:
-                            raise NegotiationFailed(name_, "token_budget")
+                    check_budget, bounded_tool = budget.allowance(agent, name_, call_tool)
 
                     def tried(error, usage, requests, opened, incomplete):
-                        nonlocal spent
-                        pending_usage.pop(agent, None)
-                        if usage:
-                            spent += usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
+                        budget.settle(agent, usage, requests)
                         tries.append(dict(attempt=len(tries) + 1, error=None if error is None else error_class(error),
                                           usage=None if usage is None else dict(input_tokens=usage.get("input_tokens", 0),
                                                                                 output_tokens=usage.get("output_tokens", 0)),
@@ -554,7 +548,7 @@ class DirectDecisionRunner:
                         opened = time.monotonic()
                         try:
                             result = await client.structured_with_tools(
-                                prompt, instructions, name=schema_name, schema=schema, tools=tools, call_tool=call_tool,
+                                prompt, instructions, name=schema_name, schema=schema, tools=tools, call_tool=bounded_tool,
                                 max_tool_rounds=max_rounds, max_tool_calls=max_calls, before_request=check_budget)
                         except (asyncio.CancelledError, Exception) as error:
                             tried(error, getattr(error, "usage", None), getattr(error, "requests", None), opened,
@@ -587,7 +581,7 @@ class DirectDecisionRunner:
                             self.negotiating[key] = record
                             try:
                                 plan = await negotiate(view, ask_agent, record, refresh=refresh)
-                                if spent > token_budget or any(
+                                if budget.ledger["spentTokens"] > token_budget or any(
                                         message.get("error") == "token_budget" for message in record["messages"]):
                                     raise NegotiationFailed("negotiation", "token_budget")
                             finally:

@@ -245,13 +245,16 @@ class OpenAIClient:
                     'text':{'format':{'type':'json_schema','name':name,'strict':True,'schema':schema}}}
                 if tools:
                     payload.update(tools=tools,tool_choice='none' if forced else 'auto',parallel_tool_calls=True)
-                content=json.dumps(payload,allow_nan=False).encode()
                 with agent_gateway.call('model','openai.responses',model=self.model,turn=requests+1,retry=retry) as gate:
                     if before_request is not None:
-                        try:before_request(usage)
+                        try:
+                            if before_request(usage) is False and tools:
+                                forced=True
+                                payload['tool_choice']='none'
                         except Exception as refusal:
                             gate.settle('denied',getattr(refusal,'code',None) or type(refusal).__name__)
                             raise
+                    content=json.dumps(payload,allow_nan=False).encode()
                     requests+=1
                     state['requests']=requests
                     with agent_gateway.attempt('http','openai.responses',retry=retry) as attempt:
