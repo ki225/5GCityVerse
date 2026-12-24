@@ -410,6 +410,28 @@ class DirectRounds:
         row = db.execute('SELECT body FROM scenario_submissions WHERE queue_id=?', (value.get('queueId'),)).fetchone()
         return json.loads(row[0]).get('qualityTargets', {}) if row else {}
 
+    def claim_execution(self, run, key, action):
+        """Give the one execution of decision `key` away: ('claimed', None) for the first request, ('applied', readback) once
+        it has been applied, ('refused', reason) for anything else.
+
+        The mark is written in the same transaction that checks it, before the first network write, so a resend is recognised
+        after a crash as well. The same change wanted again later is a new decision with its own key."""
+        with self.database.connection() as db:
+            row = db.execute('SELECT snapshot FROM rounds WHERE round_id=?', (run,)).fetchone()
+            value = json.loads(row[0]) if row else {}
+            decision = next((d for d in value.get('aiDecisions', []) if d['id'] == key), None)
+            if decision is None or decision.get('choice') != action:
+                return 'refused', 'it is not what this decision chose'
+            if decision.get('applied') is True:
+                return 'applied', decision.get('readback')
+            if decision.get('executionClaimedAt'):
+                return 'refused', 'it was already started and its result is not known'
+            if value['stage'] != 'running' or decision['phase'] != 'applying':
+                return 'refused', f"the decision is {decision['phase']} in a round that is {value['stage']}"
+            decision['executionClaimedAt'] = now()
+            db.execute('UPDATE rounds SET snapshot=? WHERE round_id=?', (json.dumps(value), run))
+            return 'claimed', None
+
     def update(self, run, *, demand=None, stage=None, deferred_failures=None, **patch):
         with self.database.connection() as db:
             row = db.execute('SELECT snapshot FROM rounds WHERE round_id=?', (run,)).fetchone()

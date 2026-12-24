@@ -49,6 +49,12 @@ class ActionRejected(ValueError):
     """The action was refused by validation before anything was written, so it changed nothing (applied=False)."""
 
 
+class OperationRepeated(RuntimeError):
+    """A resent operation that is not run again. Not an ActionRejected: the first request may have changed the network."""
+
+    code = "scenario.operation_repeated"
+
+
 # What the executor can change: per kind the fields it needs, then the ones it also takes. Their ranges are checked where the
 # live rows are known; every other field (an owner, a SUPI, an address ...) is refused instead of ignored.
 ACTION_FIELDS = dict(
@@ -461,7 +467,10 @@ class DecisionActions:
 
     async def execute(self, run, body, action, operation=None):
         """The only way a chosen change is written: one gateway call per action. The moves of a drain and the steer back of a
-        failed steer are calls of their own under it."""
+        failed steer are calls of their own under it.
+
+        operation = the id of the decision that chose the action: it runs once, a resend gets the recorded readback. The moves
+        of a drain carry the drain's id and run under its claim."""
         kind = action.get("kind") if isinstance(action, dict) else None
         name = kind if isinstance(kind, str) and kind in ACTION_FIELDS else "invalid"  # a made-up kind is not reported
         with agent_gateway.call("action", name, roundId=run) as gate:
@@ -470,6 +479,15 @@ class DecisionActions:
                     check_fields(action)  # refuses it here, where nothing has read the action yet; run_action checks the rest
                 if action.get("rollback"):  # only _execute may compensate; the mark lifts checks of a normal steer
                     raise ActionRejected("A rollback cannot be requested")
+                if operation and gate.parent is None:
+                    state, detail = await asyncio.to_thread(self.context.round_coordinator.direct.store.claim_execution,
+                                                            run, operation, action)
+                    if state == "applied":
+                        gate.settle("cache_hit", "operation_repeated")
+                        return detail
+                    if state != "claimed":
+                        gate.settle("denied", "operation_repeated")
+                        raise OperationRepeated(f"Operation {operation} is not run: {detail}")
                 return await self._execute(run, body, action, operation)
             except ActionRejected:
                 gate.settle("denied", "action_rejected")
