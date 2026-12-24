@@ -17,6 +17,7 @@ from backend.onprem.agents.tools.round_tools import RoundView
 from backend.onprem.domain.intents.quality_targets import QUALITY_THRESHOLDS, quality_targets, target_met
 from backend.onprem.orchestration.managed_rounds.action_candidates import build_candidates
 from backend.onprem.orchestration.managed_rounds.constraints import constrain
+from scripts.experiments.paired import digest
 
 STRATA = {
     "cell-pressure": ("ran", "offered load exceeds serving cell capacity"),
@@ -86,13 +87,15 @@ def case(name, seed):
     view = RoundView(round_id=f"{name}-{seed}", captured_at=0, demands=demands, gnb_load=cells, candidates=pool,
                      upf_load=upfs, excluded=excluded + blocked, history=history, notes={"rateBounds": bounds},
                      core=dict(available=True))
-    return dict(load=name, seed=seed, stratum=stratum, knownCause=cause, view=asdict(view))
+    snapshot = asdict(view)
+    return dict(load=name, seed=seed, stratum=stratum, knownCause=cause, view=snapshot, snapshotHash=digest(snapshot))
 
 
 def manifest(seeds):
     if not seeds or len(set(seeds)) != len(seeds):
         raise ValueError("Distinct workload seeds required")
     return dict(experimentVersion="cityverse-offline-v1", source="synthetic",
+                observationPlan=dict(windowS=60, windows=3, consecutive=2),
                 cases=[case(name, seed) for seed in seeds for name in STRATA])
 
 
