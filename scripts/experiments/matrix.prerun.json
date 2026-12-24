@@ -17,7 +17,7 @@
       {"ueId": "ue-004", "x": 11900, "y": 5600, "rateBps": 1000000, "quality": "高品質"}]}
   },
   "cells": [
-    {"load": "L1", "policies": ["ai"]},
-    {"load": "L3", "policies": ["rule", "ai", "hold"]}
+    {"load": "L1", "policies": ["negotiate"]},
+    {"load": "L3", "policies": ["negotiate"]}
   ]
 }

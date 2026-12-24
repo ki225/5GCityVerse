@@ -31,7 +31,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO))
 
-from scripts.experiments.run_matrix import POLICIES as POLICY_ORDER, build_demands
+from scripts.experiments.run_matrix import RECORDED_POLICIES as POLICY_ORDER, build_demands
 
 POLICY_NAMES = {"hold": "P0 不動作", "rule": "P1 規則", "greedy": "貪婪", "proactive": "預測",
                 "ai": "P2 AI", "negotiate": "協商", "hybrid": "混合"}

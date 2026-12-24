@@ -24,7 +24,7 @@ sys.path.insert(0, str(REPO))
 
 from backend.onprem.domain.scenarios.decision_funnel import decision_funnel  # noqa: E402
 
-from scripts.experiments.run_matrix import POLICIES as POLICY_ORDER
+from scripts.experiments.run_matrix import RECORDED_POLICIES as POLICY_ORDER
 
 
 def flatten(decision):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the decision-policy experiment matrix against a running backend (standard library only).
+"""Run the negotiate experiment matrix against a running backend (standard library only).
 
 Per run: wait until the host is quiet (PSI cpu some avg10 below a threshold) and the system is EDITING with no round,
 create the draft (fixed UE positions and rates), submit it with decisionPolicy, wait for the automatic AI rounds to finish,
@@ -8,10 +8,11 @@ observe a final window, end the round exactly once, wait for the cleanup, idle. 
 
     python3 scripts/experiments/run_matrix.py --config scripts/experiments/matrix.example.json
     python3 scripts/experiments/run_matrix.py --config ... --out docs/experiments/20261205-2100   # resume
-    python3 scripts/experiments/run_matrix.py --config ... --only L3-rule-r1 --dry-run              # print the plan
+    python3 scripts/experiments/run_matrix.py --config ... --only L3-negotiate-r1 --dry-run         # print the plan
     python3 scripts/experiments/run_matrix.py --config scripts/experiments/matrix.example.json --dry-run \
-        --stages L1 L2 L1 --ue-counts 2 3 --repeats 5 --policies hold rule greedy proactive ai negotiate hybrid
+        --stages L1 L2 L1 --ue-counts 2 3 --repeats 5
 
+The backend runs negotiate only. Deterministic baselines are compared offline.
 Stages use independent rounds (including cleanup). A block repeats the same ordered loads for one policy and UE count.
 """
 import argparse
@@ -29,7 +30,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 SCHEMA = "cityverse.scenario-demands/v1"
-POLICIES = ("hold", "rule", "greedy", "proactive", "ai", "negotiate", "hybrid")
+POLICIES = ("negotiate",)  # what the backend accepts for a new round
+RECORDED_POLICIES = ("hold", "rule", "greedy", "proactive", "ai", "negotiate", "hybrid")  # saved runs, in report order
 
 
 def log(*parts):
@@ -357,7 +359,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", required=True)
     parser.add_argument("--out", help="output directory (default docs/experiments/<date-time>); an existing one is resumed")
-    parser.add_argument("--only", nargs="+", help="run only these keys, e.g. L3-rule-r1 (the order of the plan is kept)")
+    parser.add_argument("--only", nargs="+", help="run only these keys, e.g. L3-negotiate-r1 (the order of the plan is kept)")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--policies", nargs="+", choices=POLICIES)
     parser.add_argument("--repeats", type=int)
@@ -387,7 +389,7 @@ def main():
         if args.repeats:
             cell["repeats"] = args.repeats
         if not cell["policies"] or set(cell["policies"]) - set(POLICIES):
-            parser.error(f"invalid policies for {cell['load']}")
+            parser.error(f"invalid policies for {cell['load']}: only {', '.join(POLICIES)} can run")
     if args.stages and len({(tuple(c["policies"]), c.get("repeats", config["repeats"])) for c in config["cells"]}) != 1:
         parser.error("stages require common policies and repeats, set --policies and --repeats")
     out = Path(args.out) if args.out else REPO / "docs" / "experiments" / datetime.now().strftime("%Y%m%d-%H%M")
