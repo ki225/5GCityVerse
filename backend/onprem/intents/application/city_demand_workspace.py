@@ -175,7 +175,7 @@ class CityDemandWorkspace:
     def _draft_inputs(self, city_id, payload):
         natural = isinstance(payload, dict) and "intent" in payload
         _body(payload, {"schemaVersion", "requestId", "cityDefinitionRef", "intent" if natural else "serviceDemands"}
-              | _optional(payload, "context"))
+              | _optional(payload, "context") | _optional(payload, "preferences"))
         request = parse_city_demand_request({"schemaVersion": "cityverse.city-demand/v1",
             "requestId": payload["requestId"], "cityDefinitionRef": payload["cityDefinitionRef"],
             "scenarioDemandRef": {"scenarioRunId": "draft-validation", "revision": "1"}})
@@ -191,6 +191,8 @@ class CityDemandWorkspace:
         source["serviceDemands"] = demands
         if "context" in payload:
             origin = dict(origin or {}, context=intent_draft.context(payload["context"], source))
+        if origin or "preferences" in payload:
+            origin = dict(origin or {}, policy=intent_draft.policy(payload.get("preferences", [])))
         return source, resolve_city_intent(request, source=source), origin
 
     def intent_draft(self, city_id, payload):
@@ -206,6 +208,7 @@ class CityDemandWorkspace:
         return dict(schemaVersion="cityverse.intent-draft/v1", cityDefinitionRef=source["cityDefinitionRef"],
                     serviceDemands=source["serviceDemands"], intentOrigin=origin, clarifications=[],
                     context=(origin or {}).get("context") or intent_draft.context({}, source),
+                    intentPolicy=(origin or {}).get("policy") or intent_draft.policy([]),
                     intentExpectations=resolved["intentExpectations"],
                     resolutionStatus=resolved["resolutionStatus"], executable=False)
 
@@ -225,9 +228,11 @@ class CityDemandWorkspace:
         source = self.repository.source(city_id, run_id, revision)
         self._current_city(city_id, source["cityDefinitionRef"])
         self._check_serving_gnbs(demands)
-        scope = self.repository.get(city_id, run_id, revision).get("intentOrigin", {}).get("context")
-        if scope:
-            intent_draft.context(scope, dict(source, serviceDemands=demands))
+        origin = self.repository.get(city_id, run_id, revision).get("intentOrigin", {})
+        if origin:
+            intent_draft.check_revision(source["serviceDemands"], demands)
+            if origin.get("context"):
+                intent_draft.context(origin["context"], dict(source, serviceDemands=demands))
         def validate(changed):
             resolve_city_intent(_request(changed), source=changed)
         return self.repository.update(city_id, run_id, revision, demands, self._now(), validate)
@@ -311,11 +316,21 @@ class CityDemandWorkspace:
         if payload:
             raise ContractError("draft-from-round takes only cityId and roundId")
         await self.system_state.ensure_editing()
-        source = await asyncio.to_thread(self.repository.source, city_id, round_id, require_frozen=True)
-        return await asyncio.to_thread(self.create, city_id, {
+        return await asyncio.to_thread(self._copy, city_id, round_id)
+
+    def _copy(self, city_id, round_id):
+        source = self.repository.source(city_id, round_id, require_frozen=True)
+        origin = self.repository.get(city_id, round_id).get("intentOrigin")
+        request = {
             "schemaVersion": SCHEMA, "requestId": "copy-" + hashlib.sha256(
                 (round_id + ":" + str(source["scenarioDemandRef"]["revision"]) + ":" + self._now()).encode()).hexdigest()[:32],
-            "cityDefinitionRef": source["cityDefinitionRef"], "serviceDemands": deepcopy(source["serviceDemands"])})
+            "cityDefinitionRef": source["cityDefinitionRef"], "serviceDemands": source["serviceDemands"]}
+        if not origin:
+            return self.create(city_id, request)
+        copied, _, _ = self._draft_inputs(city_id, request)
+        if copied["catalog"]["digest"] != source["catalog"]["digest"]:
+            raise ApplicationError(409, "intent.catalog_changed", "Review the new catalog before submitting another intent")
+        return self.repository.create(request, copied, self._now(), origin=origin)
 
     def _target_gnb(self):
         """Function(demand) -> the gNB the draft would use, from servingGnbId or the access mode; None if unknowable."""

@@ -40,6 +40,7 @@ interface ExpectationTarget {
 }
 export interface IntentOptions {
   context?:{ueIds?:string[]; area?:MetreBounds; admitFrom?:string; admitUntil?:string}
+  preferences?:['targetSendRateBps']
 }
 interface IntentExpectation {
   expectationId:string; expectationObject:Pick<ServiceDemand,'demandId'|'ueId'|'serviceId'>
@@ -53,6 +54,7 @@ export interface IntentPreview {
 }
 interface IntentCapabilities {
   maxTextLength:number; textExample:string|null
+  suggestRate:boolean
   profiles:Array<{service:string; qualities:string[]; profile:string; range:{minBps:number;maxBps:number;stepBps:number}|null}>
 }
 export interface DemandCatalog {
@@ -145,7 +147,8 @@ function readCapabilities(value:unknown,services:DemandCatalog['catalog']['servi
       profiles.push({service,profile,qualities,range})
     }
   }
-  return {maxTextLength:value.maxTextLength,textExample:value.textExample,profiles}
+  const suggestRate=strings(value.negotiableFields)&&value.negotiableFields.includes('targetSendRateBps')
+  return {maxTextLength:value.maxTextLength,textExample:value.textExample,profiles,suggestRate}
 }
 export function parseDemandCatalog(value: unknown, expected: CityDemandRequest['cityDefinitionRef']): DemandCatalog {
   if (!object(value) || value.schemaVersion !== 'cityverse.demand-catalog/v1') invalid()
@@ -398,6 +401,7 @@ const publicErrorCodes=new Set([
   'scenario.policy_removed',
   'intent.incomplete','intent.invalid_rate','intent.unsupported_clause','intent.duplicate_field',
   'intent.group_mismatch','intent.outside_area','intent.outside_admission_window',
+  'intent.contract_changed',
 ])
 export async function workspaceRequest(path:string, options:RequestInit={}, timeoutMs:number|null=15000):Promise<unknown> {
   const base=apiBaseUrl(), endpoint=base+path
@@ -431,7 +435,7 @@ export const readDemandCatalog=async(ref:CityDemandRequest['cityDefinitionRef'],
   parseDemandCatalog(await workspaceRequest(withQuery(api.demandCatalog,{cityId:ref.cityId}),{signal}),ref)
 function intentRequest(catalog:DemandCatalog,text:string,requestId:string,options:IntentOptions,signal?:AbortSignal) {
   return {method:'POST',signal,body:JSON.stringify({cityId:catalog.cityDefinitionRef.cityId,cityDefinitionRef:catalog.cityDefinitionRef,
-    schemaVersion:'cityverse.scenario-demands/v1',requestId,intent:{text},context:options.context})}
+    schemaVersion:'cityverse.scenario-demands/v1',requestId,intent:{text},context:options.context,preferences:options.preferences})}
 }
 export async function previewIntentDraft(catalog:DemandCatalog,text:string,signal?:AbortSignal,options:IntentOptions={}):Promise<IntentPreview> {
   const requestId=crypto.randomUUID()

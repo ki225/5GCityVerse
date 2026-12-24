@@ -20,6 +20,7 @@ _FIELDS = {
     "priority": r"優先權\s*(high|normal|low)",
 }
 RATE = "traffic.loadParameters.targetSendRateBps"
+HARD_FIELDS = ("demandId", "ueId", "serviceId", "qualityLevel", "continuityRequirement", "traffic.profileId")
 QUESTIONS = {
     "ueId": "這項要求適用哪些 UE？請填入城市清單內的 UE ID。",
     "serviceId": "這些 UE 要使用哪一項已授權的服務？",
@@ -76,6 +77,7 @@ def capabilities(source):
     modes = [mode for mode in (STRICT_CONTINUITY, OBSERVE_CONTINUITY)
              if _continuity_complete(source.get("continuityProfile"), mode)]
     return dict(expectationObject="serviceDemand", scope="whole-city", services=services,
+                negotiableFields=["targetSendRateBps"],
                 context=dict(ueIds="exact-group", area=(source["cityDefinition"].get("coordinates") or {}).get("bounds"),
                              admission="admitFrom inclusive, admitUntil exclusive, timezone required"),
                 continuityRequirements=modes, maxTextLength=MAX_REFERENCE_LENGTH,
@@ -173,3 +175,19 @@ def check_admission(scope, now=None):
     if (("admitFrom" in scope and now < _instant(scope["admitFrom"]))
             or ("admitUntil" in scope and now >= _instant(scope["admitUntil"]))):
         raise ApplicationError(422, "intent.outside_admission_window", "The requested start window is not open")
+
+
+def policy(preferences):
+    if preferences not in ([], ["targetSendRateBps"]):
+        raise ContractError("Only the send rate can be marked as a preference")
+    return dict(hardFields=list(HARD_FIELDS) + ([] if preferences else [RATE]),
+                preferences=[RATE] if preferences else [], requiresAcceptance=True)
+
+
+def check_revision(original, updated):
+    """An accepted rate is pinned too. Changing the contract requires a new operator submission."""
+    def locked(rows):
+        return {d["demandId"]: (d["ueId"], d["serviceId"], d["qualityLevel"], d["continuityRequirement"], d["traffic"])
+                for d in rows}
+    if locked(original) != locked(updated):
+        raise ApplicationError(409, "intent.contract_changed", "Submit a new intent to change accepted service requirements")

@@ -101,6 +101,7 @@ const workspaceMessages:Record<string,string>={
   'intent.group_mismatch':'指定的 UE 群組與需求不一致。',
   'intent.outside_area':'UE 缺少位置或超出指定區域。',
   'intent.outside_admission_window':'目前不在允許啟動的時段。',
+  'intent.contract_changed':'已確認的條件不可直接修改，請重新預覽並建立新草稿。',
   'system.locked_by_ai':'AI 正在調整網路,完成後才能編輯。',
   'system.not_editing':'目前情境不在編輯中,請等待狀態更新。',
   'system.state_changed':'系統狀態已變更,請確認最新狀態後再送出。',
