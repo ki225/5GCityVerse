@@ -220,7 +220,7 @@ class OpenAIClient:
 
         tools: [{"type":"function","name":..,"description":..,"parameters":{..},"strict":True}]. call_tool(name, args) -> dict
         runs synchronously and cheaply (a pure read). meta is the usual structured() metadata plus toolCalls=[{name,
-        arguments, ms, resultBytes, error}], usage={input_tokens, output_tokens} summed over the requests, and requests=n.
+        arguments, ms, resultBytes, error, callId}], usage={input_tokens, output_tokens} summed over the requests, and requests=n.
         After max_tool_rounds tool rounds or max_tool_calls calls the next request carries tool_choice "none". With
         store=false every request carries the whole history: the prompt, all earlier output items (reasoning included)
         and the function_call_output items."""
@@ -282,27 +282,34 @@ class OpenAIClient:
                     return answer,dict(meta,toolCalls=calls,usage=state.get('usage'),requests=requests,
                                        usage_incomplete=state.get('reported',0)<requests)
                 if forced:  # the model ignored tool_choice none: no final answer to validate
+                    for item in pending:
+                        with agent_gateway.call('tool',item.get('name')) as gate:gate.settle('denied','call_limit')
                     raise StructuredOutputError('schema',response_id=body.get('id') if isinstance(body.get('id'),str) else None,
                         schema_sha256=digest)
                 rounds+=1
                 history+=items
                 for item in pending:
                     tool,error,result,arguments,ms=item.get('name'),None,None,{},0
-                    try:
-                        arguments=json.loads(item.get('arguments') or '{}')
-                        if not isinstance(arguments,dict):raise ValueError
-                    except ValueError:
-                        arguments,result,error={},dict(error='arguments are not a JSON object'),'invalid_arguments'
-                    if result is None and len(calls)>=max_tool_calls:
-                        result,error=dict(error='tool call limit reached; give the final answer'),'call_limit'
-                    if result is None:
-                        started=time.monotonic()
-                        try:result=call_tool(tool,arguments)
-                        except Exception as failure:result=dict(error=f'tool failed: {type(failure).__name__}')
-                        ms=round((time.monotonic()-started)*1000,1)
-                        error=result.get('error') if isinstance(result,dict) else None
+                    with agent_gateway.call('tool',tool) as gate:  # received first: the refusals below never reach call_tool
+                        try:
+                            arguments=json.loads(item.get('arguments') or '{}')
+                            if not isinstance(arguments,dict):raise ValueError
+                        except ValueError:
+                            arguments,result,error={},dict(error='arguments are not a JSON object'),'invalid_arguments'
+                        if result is None and len(calls)>=max_tool_calls:
+                            result,error=dict(error='tool call limit reached; give the final answer'),'call_limit'
+                        if result is not None:gate.settle('denied',error)
+                        else:
+                            started=time.monotonic()
+                            try:result=call_tool(tool,arguments)
+                            except Exception as failure:
+                                result=dict(error=f'tool failed: {type(failure).__name__}')
+                                gate.settle('failed',type(failure).__name__)
+                            ms=round((time.monotonic()-started)*1000,1)
+                            error=result.get('error') if isinstance(result,dict) else None
+                            if error:gate.settle('failed','tool_error')
                     text=json.dumps(result,ensure_ascii=False,default=str)
-                    calls.append(dict(name=tool,arguments=arguments,ms=ms,resultBytes=len(text.encode()),error=error))
+                    calls.append(dict(name=tool,arguments=arguments,ms=ms,resultBytes=len(text.encode()),error=error,callId=gate.id))
                     history.append(dict(type='function_call_output',call_id=item.get('call_id'),output=text))
 
     def _structured_request(self, prompt, system_instruction, name, schema):
