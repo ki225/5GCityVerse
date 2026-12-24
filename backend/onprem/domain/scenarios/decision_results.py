@@ -6,7 +6,9 @@ import logging
 from math import inf
 
 from backend.onprem.domain.scenarios.decision_impact import decision_impact, violation_windows
-from backend.onprem.domain.scenarios.decision_verification import data_plane_effect, receiver_matches, verification as verify_change
+from backend.onprem.domain.scenarios.decision_verification import (
+    data_plane_effect, peer_regressions, receiver_matches, verification as verify_change,
+)
 from backend.onprem.domain.intents.discussion_readmodel import empty_discussion
 from backend.onprem.domain.intents.quality_targets import (
     is_loss_target,
@@ -260,6 +262,10 @@ def _finish_measurement(snapshot, d, stamp):
     else:
         fields.update(improved=None, outcome="incomparable", fulfilment="unknown",
                       measurementTimedOut=True, incomparableReason="measurement-timeout")
+    fields.update(targetOutcome=fields["outcome"], peerRegressions=peer_regressions(d))
+    if fields["peerRegressions"]:
+        fields.update(improved=False, outcome="mixed" if fields["improved"] else "no-improvement",
+                      fulfilment="not_met")
     snapshot["sequence"] += 1
     record_event(snapshot, (d["id"], "measured", fields), stamp)
 

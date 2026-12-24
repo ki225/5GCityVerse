@@ -345,6 +345,7 @@ class DirectRounds:
                     applied=d['applied'], improved=d['improved'], error=d.get('error'),
                     plan=dict(actions=[d['choice']] if d.get('choice') else []), readback=d.get('readback'),
                     evidence=decision_detail(d), verification=verification(d), reconciliation=d.get('reconciliation'),
+                    targetOutcome=d.get('targetOutcome'), peerRegressions=d.get('peerRegressions'),
                     orchestration=discussion(dict(roundId=run, aiDecisions=[d])))
 
     def begin(self, body, queue, rows):

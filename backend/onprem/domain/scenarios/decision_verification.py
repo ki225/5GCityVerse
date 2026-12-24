@@ -38,6 +38,16 @@ def data_plane_effect(decision, comparisons):
     return (after - before) * (rate["after"] - rate["before"]) > 0
 
 
+def peer_regressions(decision):
+    """A protected service may itself be included among the selected demands (e.g. an AMBR restriction)."""
+    direct = (decision.get("choice") or {}).get("demandId")
+    rows = {**decision.get("comparisons", {}), **decision.get("peerComparisons", {})}
+    return [dict(demandId=key, ueId=row["ue"], metric=m["metric"], targetId=m.get("targetId"),
+                 before=m["before"], after=m["after"], threshold=m["target"])
+            for key, row in rows.items() if key != direct
+            for m in row["metrics"] if m["metBefore"] is True and m["metAfter"] is False]
+
+
 def verification(decision):
     applied = decision.get("applied")
     accepted = True if decision.get("executionClaimedAt") or applied is True else False if applied is False else None
