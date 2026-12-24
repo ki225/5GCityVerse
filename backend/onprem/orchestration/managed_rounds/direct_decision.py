@@ -275,7 +275,7 @@ class DirectDecisionRunner:
 
     async def _run(self, run, trigger, root):
         direct = self.context.round_coordinator.direct
-        key = "dai-" + uuid4().hex
+        decision_id = "dai-" + uuid4().hex
         provenance = []
         timings = {name: None for name in ("execution", "measure")}
         model_budget = self.policy.get("decisionTimeoutSeconds", 150)
@@ -299,7 +299,7 @@ class DirectDecisionRunner:
             root.set_attribute("cityverse.phase", phase)
             if phase == "failed":
                 root.set_status(agent_telemetry.trace.StatusCode.ERROR)
-            return await direct.save(run, decisionEvent=(key, phase, dict(fields, decisionPolicy=policy,
+            return await direct.save(run, decisionEvent=(decision_id, phase, dict(fields, decisionPolicy=policy,
                                                                          phaseTimings=timings.copy(),
                                                                          timingSettings=settings.copy())))
 
@@ -322,11 +322,11 @@ class DirectDecisionRunner:
                     return
             phase = "input"
             try:
-                started = await event("deciding", trigger=trigger, **agent_telemetry.decision_context(current, key))
+                started = await event("deciding", trigger=trigger, **agent_telemetry.decision_context(current, decision_id))
                 if started and started.get("humanHandoff"):
                     return
                 reopen = (started or {}).get("intentRecovery") or {}
-                if reopen.get("decisionId") != key:
+                if reopen.get("decisionId") != decision_id:
                     reopen = None
                 agent_gateway.require_open()  # else the round records why it is blocked, without waiting for samples first
                 executable_policy(policy)  # a stored round with a removed or malformed policy fails here, no other policy decides for it
@@ -593,14 +593,14 @@ class DirectDecisionRunner:
                 try:
                     try:
                         async with asyncio.timeout(self.policy.get("negotiationTimeoutSeconds", 300)) as deadline:
-                            self.negotiating[key] = record
+                            self.negotiating[decision_id] = record
                             try:
                                 plan = await negotiate(view, ask_agent, record, refresh=refresh)
                                 if budget.ledger["spentTokens"] > token_budget or any(
                                         message.get("error") == "token_budget" for message in record["messages"]):
                                     raise NegotiationFailed("negotiation", "token_budget")
                             finally:
-                                self.negotiating.pop(key, None)
+                                self.negotiating.pop(decision_id, None)
                         if plan["candidateId"] == HOLD_ID:
                             ended["outcome"] = "hold"
                     except NegotiationFailed as error:
@@ -772,7 +772,7 @@ class DirectDecisionRunner:
                         actions.basis = choice, planned  # checked once more under the UE lock
                         if kind == "steer_session":  # a failed steer may take this long to steer the session back, beyond the limit
                             actions.steer_back_window = STEER_BACK_TIMEOUT
-                        result = await actions.execute(run, body, choice, operation=key)
+                        result = await actions.execute(run, body, choice, operation=decision_id)
                         if not decision_readback.confirmed(choice, result):
                             raise RuntimeError("Component readback did not confirm the requested change")
                 await event(
