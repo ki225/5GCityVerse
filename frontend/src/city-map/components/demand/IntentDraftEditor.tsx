@@ -12,7 +12,10 @@ export function IntentDraftEditor({catalog,model}:{catalog:DemandCatalog;model:C
   const [preview,setPreview]=useState<IntentPreview|null>(null)
   const [loading,setLoading]=useState(false)
   const request=useRef<AbortController|null>(null)
-  useEffect(()=>()=>request.current?.abort(),[catalog])
+  useEffect(()=>()=>request.current?.abort(),[])
+  const capabilities=catalog.ihfCapabilities
+  if(!capabilities)return null
+  const {textExample,profiles,maxTextLength}=capabilities
   function edit(value:string){
     request.current?.abort()
     setText(value);setPreview(null);setError('');setLoading(false)
@@ -31,8 +34,20 @@ export function IntentDraftEditor({catalog,model}:{catalog:DemandCatalog;model:C
   }
   return <details className="space-y-2 rounded-lg border border-slate-200 p-2 text-xs">
     <summary className="cursor-pointer font-semibold text-emerald-800">用中文描述需求</summary>
+    {textExample&&<div className="space-y-1 rounded bg-slate-50 p-2">
+      <p className="break-words">{textExample}</p>
+      <button type="button" className="min-h-8 font-semibold text-emerald-800 disabled:opacity-40"
+        disabled={!model.editable()} onClick={()=>edit(textExample)}>套用例句</button>
+    </div>}
+    <details className="space-y-1 break-words">
+      <summary className="cursor-pointer">查看本市可用的服務與速率</summary>
+      <p>連線要求 · {catalog.continuityRequirements?.join('、')}</p>
+      {profiles.map(({service,qualities,profile,range})=><p key={JSON.stringify([service,profile])}>
+        {service} · {profile} · {qualities.join('、')} · {range?`${formatRate(range.minBps)} 至 ${formatRate(range.maxBps)}，每步 ${formatRate(range.stepBps)}`:'不可調整速率'}
+      </p>)}
+    </details>
     <label className="block">需求內容
-      <textarea rows={3} maxLength={256} value={text} disabled={!model.editable()} onChange={e=>edit(e.target.value)}
+      <textarea rows={3} maxLength={maxTextLength} value={text} disabled={!model.editable()} onChange={e=>edit(e.target.value)}
         className="mt-1 w-full rounded border p-2 text-sm" placeholder="請讓 UE 使用服務，流量設定、傳送速率、品質與連線要求"/>
     </label>
     <button type="button" disabled={!model.editable()||loading||!text.trim()} onClick={()=>void read()}

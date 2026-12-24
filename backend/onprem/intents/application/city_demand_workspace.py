@@ -162,6 +162,7 @@ class CityDemandWorkspace:
     def catalog(self, city_id):
         source = self.authority.read(city_id)
         return {"schemaVersion": "cityverse.demand-catalog/v1", "positionedDemands": True,
+                "ihfCapabilities": intent_draft.capabilities(source),
                 "cityDefinitionRef": deepcopy(source["cityDefinitionRef"]),
                 "catalogRef": {"version": source["catalog"]["version"], "digest": source["catalog"]["digest"]},
                 "cityDefinition": deepcopy(source["cityDefinition"]), "catalog": deepcopy(source["catalog"]),

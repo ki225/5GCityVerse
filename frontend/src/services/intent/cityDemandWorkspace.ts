@@ -37,7 +37,12 @@ export interface IntentOrigin {text:string; fieldSources:Record<string,string>}
 export interface IntentPreview {
   requestId:string; origin:IntentOrigin; demands:ServiceDemand[]; ready:boolean
 }
+interface IntentCapabilities {
+  maxTextLength:number; textExample:string|null
+  profiles:Array<{service:string; qualities:string[]; profile:string; range:{minBps:number;maxBps:number;stepBps:number}|null}>
+}
 export interface DemandCatalog {
+  ihfCapabilities?:IntentCapabilities
   positionedDemands?: boolean
   accessMode?: 'fixed-logical-association' | 'nearest-deployed-gnb'
   fixedGnbId?: string
@@ -110,6 +115,24 @@ function parseLimits(value:unknown):DemandLimits|undefined {
 }
 /** The deployment advertises only the continuity requirements it can honour, in this order. */
 const continuityChoices=[['嚴格連線保持'],['僅觀測連線狀態'],['嚴格連線保持','僅觀測連線狀態']]
+function readCapabilities(value:unknown,services:DemandCatalog['catalog']['services']):IntentCapabilities|undefined {
+  if(!object(value)||value.expectationObject!=='serviceDemand'||!object(value.services)
+    ||!count(value.maxTextLength)||value.maxTextLength<1||value.maxTextLength>256
+    ||!(value.textExample===null||string(value.textExample)))return
+  const profiles:IntentCapabilities['profiles']=[]
+  for(const [service,row] of Object.entries(value.services)){
+    if(!services[service]||!object(row)||!object(row.targetsAtDefaultRate)||!object(row.trafficProfiles))return
+    const qualities=Object.keys(row.targetsAtDefaultRate)
+    if(!qualities.every(q=>q==='基本'||q==='高品質'))return
+    for(const [profile,choice] of Object.entries(row.trafficProfiles)){
+      if(!services[service].trafficProfiles[profile]||!object(choice))return
+      const range=choice.editableRange
+      if(range!==null&&(!object(range)||!number(range.minBps)||!number(range.maxBps)||!number(range.stepBps)||range.minBps>range.maxBps))return
+      profiles.push({service,profile,qualities,range})
+    }
+  }
+  return {maxTextLength:value.maxTextLength,textExample:value.textExample,profiles}
+}
 export function parseDemandCatalog(value: unknown, expected: CityDemandRequest['cityDefinitionRef']): DemandCatalog {
   if (!object(value) || value.schemaVersion !== 'cityverse.demand-catalog/v1') invalid()
   cityRef(value.cityDefinitionRef)
@@ -152,7 +175,9 @@ export function parseDemandCatalog(value: unknown, expected: CityDemandRequest['
     }
     services[id]={trafficProfiles}
   }
+  const ihfCapabilities=readCapabilities(value.ihfCapabilities,services)
   return {schemaVersion:value.schemaVersion,cityDefinitionRef:{...value.cityDefinitionRef},catalogRef:{...value.catalogRef},
+    ...(ihfCapabilities?{ihfCapabilities}:{}),
     cityDefinition:{cityId:city.cityId,ueRoster:city.ueRoster.map((ue:any)=>({ueId:ue.ueId,serviceIds:[...ue.serviceIds]}))},
     ...(bounds?{bounds:{...bounds}}:{}),
     ...(value.positionedDemands===undefined?{}:{positionedDemands:value.positionedDemands}),

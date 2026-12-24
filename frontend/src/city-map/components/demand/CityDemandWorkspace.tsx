@@ -77,7 +77,7 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,ac
       </div>
       {limitText&&<p role="alert" data-testid="city-demand-over-limit" className="text-xs text-red-700">{limitText}</p>}
       {state.draft?.intentOrigin&&<p className="break-words text-xs text-slate-600">建立草稿時的需求 · {state.draft.intentOrigin.text}</p>}
-      <IntentDraftEditor key={state.draft?.scenarioRunId??'new'} catalog={catalog} model={model}/>
+      {catalog.ihfCapabilities&&<IntentDraftEditor key={JSON.stringify([catalog.cityDefinitionRef,catalog.catalogRef,state.draft?.scenarioRunId])} catalog={catalog} model={model}/>}
       {state.demands.length===0&&<p role="status" className="text-sm">{terms.emptyDemand}</p>}
       <div className="demand-list">{state.demands.map(d=>{
         const profile=catalog.catalog.services[d.serviceId]?.trafficProfiles[d.traffic.profileId]

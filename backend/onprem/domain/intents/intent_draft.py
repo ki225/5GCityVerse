@@ -3,7 +3,9 @@ from decimal import Decimal
 import re
 
 from backend.onprem.core.errors import ApplicationError, ContractError
-from backend.onprem.domain.intents.city_resolution import MAX_REFERENCE_LENGTH
+from backend.onprem.domain.city.profiles import MAX_TARGET_SEND_BPS, MIN_TARGET_SEND_BPS, TARGET_SEND_STEP_BPS
+from backend.onprem.domain.intents.city_resolution import (MAX_REFERENCE_LENGTH, OBSERVE_CONTINUITY, STRICT_CONTINUITY,
+                                                          _continuity_complete, _quality_complete)
 
 _ID = r"[\w.:-]+"
 _FIELDS = {
@@ -16,6 +18,56 @@ _FIELDS = {
     "priority": r"優先權\s*(high|normal|low)",
 }
 RATE = "traffic.loadParameters.targetSendRateBps"
+
+
+def rate_range(profile):
+    """Intersection of the authorized profile and the rates the traffic job can actually represent."""
+    if not profile.get("supportsTargetSendRate"):
+        return None
+    low, high = profile.get("minBps"), profile.get("maxBps")
+    if type(low) not in (float, int) or type(high) not in (float, int):
+        return None
+    step = TARGET_SEND_STEP_BPS
+    low = int(-(-max(low, MIN_TARGET_SEND_BPS) // step)) * step
+    high = int(min(high, MAX_TARGET_SEND_BPS) // step) * step
+    if low <= high:
+        return dict(minBps=low, maxBps=high, stepBps=step)
+
+
+def _example(roster, services, modes):
+    if not modes:
+        return None
+    for ue in roster:
+        for name in ue["serviceIds"]:
+            service = services.get(name)
+            if not service or not service["targetsAtDefaultRate"]:
+                continue
+            level = next(iter(service["targetsAtDefaultRate"]))
+            for key, profile in service["trafficProfiles"].items():
+                rate = profile["editableRange"]
+                ids = (ue["ueId"], name, key)
+                if not rate or not all(re.fullmatch(_ID, k) and "使用" not in k for k in ids):
+                    continue
+                text = (f"請讓 {ue['ueId']} 使用 {name}，流量設定 {key}，傳送速率 {rate['minBps']} bps，"
+                        f"品質 {level}，連線 {modes[0]}")
+                if len(text) <= MAX_REFERENCE_LENGTH:
+                    return text
+
+
+def capabilities(source):
+    """Describe accepted inputs, not a guarantee of resource availability."""
+    services = {}
+    for name, service in source["catalog"].get("services", {}).items():
+        targets = {level: profile["targets"] for level, profile in (service.get("qualityProfiles") or {}).items()
+                   if _quality_complete(profile)}
+        profiles = {key: dict(defaultBps=p.get("defaultBps"), editableRange=rate_range(p))
+                    for key, p in (service.get("trafficProfiles") or {}).items() if p}
+        services[name] = dict(targetsAtDefaultRate=targets, trafficProfiles=profiles)
+    modes = [mode for mode in (STRICT_CONTINUITY, OBSERVE_CONTINUITY)
+             if _continuity_complete(source.get("continuityProfile"), mode)]
+    return dict(expectationObject="serviceDemand", scope="whole-city", services=services,
+                continuityRequirements=modes, maxTextLength=MAX_REFERENCE_LENGTH,
+                textExample=_example(source["cityDefinition"].get("ueRoster", []), services, modes))
 
 
 def interpret(intent):
