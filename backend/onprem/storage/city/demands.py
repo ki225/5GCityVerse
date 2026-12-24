@@ -144,6 +144,9 @@ class CityDemandRepository(Journal):
                 result["status"] = "unknown"
             return result
         request_id = bundle["payload"]["requestId"]
+        for field in ("intentContract", "intentFeasibility"):
+            if field in bundle["payload"]:
+                result[field] = bundle["payload"][field]
         submission = db.execute("SELECT queue_id,request_id,state,round_id,error_code FROM scenario_submissions "
                                 "WHERE request_id=? AND round_id=? ORDER BY ordinal DESC LIMIT 1", (request_id, row["run_id"])).fetchone()
         if submission is None:

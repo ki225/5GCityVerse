@@ -303,6 +303,9 @@ class DirectRounds:
                      startupReceipt=dict(scenarioRunId=run, configRevision=definition['configRevision'],
                                          scenarioRevision=definition['scenarioRevision'], status=stage, demands=rows))
         count = len(definition['participants'])
+        for field in ('intentContract', 'intentFeasibility'):
+            if field in body:
+                value[field] = body[field]
         value['allocation'].update(baselineUes=count, total=count)
         return value
 

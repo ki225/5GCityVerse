@@ -226,3 +226,19 @@ def recommendation_id(request, source):
     proposed = {k: v for k, v in request.items() if k != "acceptRecommendation"}
     encoded = json.dumps([proposed, source], ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":"))
     return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def contract(resolved, scope):
+    """One downstream task per demand. The target IDs reference this revision's pinned qualityTargets."""
+    ref = resolved["scenarioDemandRef"]
+    parent = f"scenario-{ref['scenarioRunId']}-r{ref['revision']}"
+    tasks = {}
+    for demand in resolved["serviceDemands"]:
+        key = demand["demandId"]
+        tasks[key] = dict(intentId=f"{parent}/{key}", parentIntentId=parent, expectationId=key,
+                          ueId=demand["ueId"], serviceId=demand["serviceId"], qualityLevel=demand["qualityLevel"],
+                          continuityRequirement=demand["continuityRequirement"],
+                          targetSendRateBps=demand["resolvedTraffic"]["targetSendRateBps"],
+                          targetIds=[t["targetId"] for t in demand["resolvedQualityProfile"]["targets"]])
+    return dict(intentId=parent, scenarioDemandRef=ref, context=scope,
+                invariantGuidance=resolved["hardConstraints"], children=tasks)

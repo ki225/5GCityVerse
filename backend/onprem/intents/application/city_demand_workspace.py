@@ -277,6 +277,7 @@ class CityDemandWorkspace:
         resolved = resolve_city_intent(_request(source), source=source)
         feasibility, bundle = self._assess(source, resolved, current.get("intentOrigin"), required=True)
         bundle["payload"]["intentFeasibility"] = feasibility
+        bundle["payload"]["intentContract"] = intent_draft.contract(resolved, scope or intent_draft.context({}, source))
         if scope:
             bundle["payload"]["intentContext"] = scope
         return self.repository.freeze(city_id, run_id, revision, self._now(), bundle)
