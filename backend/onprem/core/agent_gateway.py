@@ -1,0 +1,122 @@
+"""The one exit for agent calls: a call gets its id here before any check, cache lookup or transport.
+
+A call is reported as received first and finished once, so a refused or cached call leaves the same trail as one that ran.
+Reports go to the sink of the current context (recording()), else to the log. They carry ids, names and outcomes, never
+arguments, prompts or results. The current call is a context variable: tasks and to_thread workers inherit their parent, and
+nothing is kept here once a call has ended.
+"""
+import asyncio
+import json
+import logging
+import re
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+from uuid import uuid4
+
+LOG = logging.getLogger("uvicorn.error.agent_gateway")
+
+_CURRENT = ContextVar("agent_gateway_call", default=None)
+_SINK = ContextVar("agent_gateway_sink", default=None)
+
+
+def _label(value):
+    """Names and codes can come from the model or a remote answer: only plain identifiers are reported."""
+    text = str(value)
+    return text if re.fullmatch(r"[A-Za-z0-9_.:/-]{1,80}", text) else "invalid"
+
+
+def _log(record):
+    LOG.log(logging.INFO if record["event"].endswith(".finished") else logging.DEBUG, "agent_gateway %s",
+            json.dumps(record, ensure_ascii=False, default=str))
+
+
+@contextmanager
+def recording(sink):
+    """Send the reports of this context to sink(record). Worker threads report too, so the sink must be thread-safe and fast."""
+    token = _SINK.set(sink)
+    try:
+        yield
+    finally:
+        _SINK.reset(token)
+
+
+def _emit(event, fields):
+    record = dict(fields, event=event, at=time.time())
+    try:
+        (_SINK.get() or _log)(record)
+    except Exception:  # a broken sink must not change what the call does
+        LOG.warning("agent_gateway sink failed", exc_info=True)
+
+
+def _failure(error):
+    """(outcome, reason) of a raised error. Transport libraries have their own timeout classes, hence the name check."""
+    reason = _label(getattr(error, "code", None) or type(error).__name__)
+    if isinstance(error, (asyncio.CancelledError, GeneratorExit)):
+        return "cancelled", reason
+    cause = getattr(error, "reason", None)
+    if isinstance(error, TimeoutError) or isinstance(cause, TimeoutError) or "Timeout" in type(error).__name__:
+        return "timeout", reason
+    return "failed", reason
+
+
+class Entry:
+    """One reported unit of work; the first settled outcome stands."""
+
+    def __init__(self, **fields):
+        self.id = uuid4().hex
+        self.fields = fields
+        self.outcome = self.reason = None
+
+    def note(self, **details):
+        self.fields.update(details)
+
+    def settle(self, outcome, reason=None, **details):
+        if self.outcome is None:
+            self.outcome, self.reason = outcome, None if reason is None else _label(reason)
+            self.note(**details)
+
+
+class Call(Entry):
+    def __init__(self, kind, name, parent, attributes):
+        self.kind, self.parent = kind, parent
+        self.attributes = {**(parent.attributes if parent else {}), **attributes}  # a child belongs to its parent's round
+        super().__init__(kind=kind, name=_label(name), parentCallId=parent.id if parent else None, **self.attributes)
+        self.note(callId=self.id)
+
+
+@contextmanager
+def _reported(entry, opened, closed):
+    started = time.monotonic()
+    _emit(opened, entry.fields)
+    try:
+        yield entry
+    except BaseException as error:
+        entry.settle(*_failure(error))
+        raise
+    finally:
+        _emit(closed, dict(entry.fields, outcome=entry.outcome or "success", reason=entry.reason,
+                           ms=round((time.monotonic() - started) * 1000, 1)))
+
+
+@contextmanager
+def call(kind, name, **attributes):
+    """Open one logical call; settle() it when it is refused, served from a cache or fails without raising."""
+    entry = Call(kind, name, _CURRENT.get(), attributes)
+    with _reported(entry, "call.received", "call.finished"):
+        token = _CURRENT.set(entry)
+        try:
+            yield entry
+        finally:
+            _CURRENT.reset(token)
+
+
+@contextmanager
+def join(kind, name):
+    """The open call of this kind when the caller already received the request, else a new one: one request, one id."""
+    entry = _CURRENT.get()
+    if entry is not None and entry.kind == kind:
+        yield entry
+    else:
+        with call(kind, name) as entry:
+            yield entry

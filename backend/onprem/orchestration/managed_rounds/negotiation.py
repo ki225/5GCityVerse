@@ -24,6 +24,7 @@ from backend.onprem.domain.city.priority import rank as priority_rank
 from backend.onprem.agents.roles import DOMAIN_OF, PROPOSERS, ROLES
 from backend.onprem.agents.roles.base import MAX_PROPOSALS
 from backend.onprem.agents.tools import round_tools
+from backend.onprem.core import agent_gateway
 from backend.onprem.orchestration.managed_rounds.action_candidates import HOLD_ID
 
 LOG = logging.getLogger("uvicorn.error.scenario_ai")
@@ -183,17 +184,21 @@ async def negotiate(view, ask, record):
 
         def tool(name, args):
             started = time.monotonic()
-            # Proposal lists change during review. Candidate views also depend on the caller's domain.
-            if name not in names:
-                result = dict(error="tool unavailable in this phase")
-            elif name == "list_proposed":
-                result = round_tools.call_tool(view, role, name, args, ctx)
-            else:
-                key = (None if name in ("get_round_overview", "get_cell_load", "get_ue_qos", "get_notes") else agent,
-                       name, json.dumps(args, sort_keys=True))
-                if key not in cache:
-                    cache[key] = round_tools.call_tool(view, role, name, args, ctx)
-                result = cache[key]
+            with agent_gateway.join("tool", name) as gate:
+                # Proposal lists change during review. Candidate views also depend on the caller's domain.
+                if name not in names:
+                    result = dict(error="tool unavailable in this phase")
+                    gate.settle("denied", "not_authorized")
+                elif name == "list_proposed":
+                    result = round_tools.call_tool(view, role, name, args, ctx)
+                else:
+                    key = (None if name in ("get_round_overview", "get_cell_load", "get_ue_qos", "get_notes") else agent,
+                           name, json.dumps(args, sort_keys=True))
+                    if key in cache:
+                        gate.settle("cache_hit")
+                    else:
+                        cache[key] = round_tools.call_tool(view, role, name, args, ctx)
+                    result = cache[key]
             # Visible while the next model request is in flight. The adapter supplies the final receipts.
             message["toolCalls"].append(dict(name=name, ms=round((time.monotonic()-started)*1000, 1),
                                              error=bool(result.get("error")) if isinstance(result, dict) else False))
