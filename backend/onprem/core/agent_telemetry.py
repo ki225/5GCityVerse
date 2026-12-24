@@ -56,19 +56,29 @@ def gateway_span(entry):
     if fields.get("transport") == "http" and fields["target"].startswith(("prometheus.", "smf.")):
         # Only trusted local services participate; never forward baggage or traces to the model provider.
         _W3C.inject(entry.headers)
-    if fields.get("kind") != "agent":
+    if "transport" in fields:
         yield
         return
-    with span("invoke_agent", attributes={"gen_ai.operation.name": "invoke_agent",
-                                           "gen_ai.agent.name": fields.get("agent", "unknown"),
-                                           "cityverse.agent.phase": fields.get("phase", "unknown")}) as current:
+    kind = fields.get("kind")
+    name = {"agent": "invoke_agent", "model": "gateway.model", "read": "gateway.read",
+            "tool": "gateway.tool", "action": "gateway.action"}.get(kind, "cityverse.internal")
+    attributes = {"cityverse.operation": fields["name"]}
+    if kind:
+        attributes["cityverse.call.id"] = entry.id
+    if kind == "agent":
+        attributes.update({"gen_ai.operation.name": name, "gen_ai.agent.name": fields.get("agent", "unknown"),
+                           "cityverse.agent.phase": fields.get("phase", "unknown")})
+    with span(name, attributes=attributes) as current:
         try:
             yield
         finally:
-            for key, attr in (("model", "gen_ai.request.model"), ("reportedModel", "gen_ai.response.model")):
+            for key, attr in (("model", "gen_ai.request.model"), ("reportedModel", "gen_ai.response.model"),
+                              ("parentCallId", "cityverse.parent_call.id"), ("sourceCallId", "cityverse.cache.source_id")):
                 if fields.get(key):
                     current.set_attribute(attr, fields[key])
             current.set_attribute("cityverse.outcome", entry.outcome or "success")
+            if entry.reason:
+                current.set_attribute("cityverse.reason", entry.reason)
             if entry.outcome in ("timeout", "failed", "denied"):
                 current.set_status(trace.StatusCode.ERROR)
 
