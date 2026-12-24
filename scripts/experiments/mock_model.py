@@ -1,4 +1,4 @@
-"""Deterministic transport for protocol checks. No measurement, billing or model quality is inferred."""
+"""Synthetic model responses for protocol replay. No measurement, billing or model quality is inferred."""
 import json
 
 import httpx

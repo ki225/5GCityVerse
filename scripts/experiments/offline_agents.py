@@ -159,16 +159,22 @@ class Session:
         schema["required"] = list(schema["properties"])
         options = [dict(id=cid, kind=self.by_id[cid]["kind"], ueId=self.by_id[cid].get("ueId"), evidence=rows)
                    for cid, rows in self.facts.items()]
+        shortlist = [c for agent in PROPOSERS for c in [item for item in options if DOMAIN_OF[item["kind"]] == agent][:24]]
         body = dict(overview=round_tools.bounded_result(self.overview), gaps=round_tools.bounded_result(self.gaps),
-                    candidates=options[:24 * len(PROPOSERS)], total=len(options))
+                    candidates=shortlist, total=len(options))
         for phase in ("propose", "revise"):
             answer = await self.consult(SINGLE, phase, body, schema, self.facts)
             brief = evidence.service_brief(view, self.gaps, answer)
             proposed = self.proposals(p["candidateId"] for p in answer["proposals"])
             if phase == "propose":
                 self.record["firstDraft"] = proposed
-                body.update(previousProposals=proposed, brief=brief,
-                            conflicts=conflicts(view, proposed, self.by_id, brief["protectedUeIds"]))
+                # Give the self-check the same protection test on alternatives without publishing private resource paths.
+                checks = {}
+                for choice in shortlist:
+                    cid = choice["id"]
+                    scope = conflicts(view, self.proposals([cid]), self.by_id, brief["protectedUeIds"])[cid]
+                    checks[cid] = dict(protectedUeIds=scope["protectedUeIds"])
+                body.update(previousProposals=proposed, brief=brief, conflicts=checks)
         return self.choose(brief, proposed)
 
     async def rules(self):

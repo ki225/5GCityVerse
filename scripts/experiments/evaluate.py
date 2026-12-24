@@ -81,7 +81,7 @@ async def evaluate(manifest, groups, repeats, limits, managed=False):
         load, seed, snapshot = case["load"], case["seed"], case["view"]
         if type(seed) is not int or not isinstance(load, str) or not load.strip():
             raise ValueError("Every case needs a name and integer workload seed")
-        workload = digest([snapshot, settings, case["stratum"]])
+        workload = digest([snapshot, settings, case["stratum"], manifest.get("source")])
         for rep in range(1, repeats + 1):
             order = list(groups)
             random.Random(f"{load}:{seed}:{rep}").shuffle(order)
@@ -89,9 +89,11 @@ async def evaluate(manifest, groups, repeats, limits, managed=False):
                 run = f"{load}:{seed}:{rep}:{group}"
                 result = await decide(group, snapshot, client, limits)
                 rows.append(dict(run=run, policy=group, load=load, stratum=case["stratum"], experimentVersion=version,
+                                 knownCause=case.get("knownCause"),
                                  seed=seed, rep=rep, workload=workload, executed=False, **result))
     pairs = matched(rows, GROUPS)
     return dict(settings=settings, experimentVersion=version, kind="decision_replay", comparable=bool(pairs), runs=rows,
+                workloadSource=manifest.get("source", "unspecified"), syntheticResponses=not managed,
                 pairs=[dict(baseline=a["run"], candidate=b["run"]) for a, b in pairs])
 
 
