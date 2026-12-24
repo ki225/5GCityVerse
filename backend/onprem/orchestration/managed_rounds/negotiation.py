@@ -178,6 +178,7 @@ async def negotiate(view, ask, record):
         overview = round_tools.get_round_overview(view, {}, {})
     cache = {}
     facts = {c["id"]: evidence.radio_facts(view, c) for c in own["ran"]}
+    facts.update({c["id"]: evidence.core_facts(view, c) for c in own["core"]})
     priorities = {ue: priority_rank(row.get("priority")) for ue, row in overview["ues"].items()}
 
     async def call(agent, phase, body, schema, ctx=None):
@@ -287,11 +288,9 @@ async def negotiate(view, ask, record):
         proposals = []
         for item in clean_proposals(answer, set(ids), exclude=tried):
             cid = item["candidateId"]
-            if cid in facts:
-                if not facts[cid]:
-                    continue
-                item["evidence"] = facts[cid]
-            proposals.append(item)
+            if facts.get(cid):
+                proposals.append(dict(candidateId=cid, evidence=facts[cid],
+                                      **{k: item[k] for k in ("rationale", "expectedEffect") if k in item}))
         # Publish completed work before waiting on a slower peer.
         if phase == "propose":
             record["proposals"][agent] = proposals

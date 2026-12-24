@@ -22,7 +22,9 @@ CORE = Role(
           "UE gives up. get_core_load shows controlPlane. scale_nf adds one Pod to a saturated stateless NF. "
           "A scale_nf recovery releases one extra replica from this round after sustained health. "
           "Check host pressure and site budget. Scaling out can reduce registration risk (controlPlaneRisk), never claim "
-          "it fixes receiver QoS. Prefer scale-out only for a matching control-plane risk."),
+          "it fixes receiver QoS. Prefer scale-out only for a matching control-plane risk. Use each candidate's "
+          "verified session path, UPF status and shared quota, or control-plane and site facts for NF changes. "
+          "A serving UPF need not accept new sessions. Abstain when the required facts are missing."),
     tools=("get_round_overview", "get_ue_qos", "get_access_options", "get_upf_usage", "get_core_load", "get_upf_slots",
            "get_host_pressure", "get_recent_decisions", "list_my_candidates", "explain_candidate", "get_notes"),
     # UPF actions: deploy_upf starts a declared slot, steer_session moves one UE's PDU session, drain_upf takes a slot back.

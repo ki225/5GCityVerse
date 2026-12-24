@@ -73,3 +73,56 @@ def radio_facts(view, candidate):
     return dict(radio=reading, access=move,
                 interruption=dict(pausesTraffic=True, basis="reregistration_and_pdu_reestablishment",
                                   continuity=demand.get("continuityRequirement")))
+
+
+def site_quota(view, site):
+    row = (view.core.get("siteBudgets") or {}).get(site) or view.upf_sites.get(site) or {}
+    if not row.get("unknown") and number(row.get("budgetMillicores")) and number(row.get("requestedMillicores")):
+        return dict(site=site, **{k: row.get(k) for k in ("budgetMillicores", "requestedMillicores",
+                                                       "budgetMemoryBytes", "requestedMemoryBytes")})
+
+
+def core_facts(view, candidate):
+    """Use logical demand IDs for session membership. Never expose a subscriber, address or PDU session number."""
+    kind, params = candidate["kind"], candidate["params"]
+    if kind == "scale_nf":
+        facts = candidate["expected"]
+        quota = site_quota(view, facts.get("site"))
+        if quota and facts.get("verdict") and not facts.get("blocked"):
+            return dict(controlPlane=dict(deployment=params["deployment"], verdict=facts["verdict"],
+                                          replicas=facts.get("replicas")), quota=quota)
+        return
+    if kind in ("deploy_upf", "drain_upf"):
+        slot = view.upf_slots.get(params["slot"]) or {}
+        state = slot.get("state")
+        quota = site_quota(view, slot.get("site"))
+        if not quota or state not in (("absent",) if kind == "deploy_upf" else ("accepting", "draining")):
+            return
+        members = [k for k, d in view.demands.items() if d.get("upfId") == params["slot"]]
+        return dict(sessionPath=dict(onSlot=members), upf=dict(upfId=params["slot"], state=state), quota=quota)
+    key = params.get("demandId")
+    demand = view.demands.get(key) or {}
+    ue, session = demand.get("ueId"), demand.get("pduSessionId")
+    upf, established = demand.get("upfId"), demand.get("pduEstablished")
+    if (not ue or ue != candidate.get("ueId") or not upf or session is None
+            or established is not True and not (kind == "reestablish_sessions" and established is False)):
+        return
+    members = [k for k, d in view.demands.items() if d.get("ueId") == ue and d.get("pduSessionId") == session]
+    access = demand.get("accessOptions") or {}
+    target = params.get("upf", upf)
+    option = next((o for o in access.get("upfOptions") or () if o.get("upfId") == target), {})
+    if kind == "steer_session" and (option.get("deployed") is not True or option.get("accepting") is not True):
+        return
+    load = view.upf_load.get(target) or {}
+    path = dict(demandIds=members, upfId=upf, pduEstablished=established, applicationSite=demand.get("applicationSite"))
+    availability = dict(upfId=target, deployed=option.get("deployed"), accepting=option.get("accepting"),
+                        serving=established and target == upf, policedPercent=(demand.get("upfUsage") or {}).get("policedPercent"))
+    quota = dict(capacityMbps=load.get("capacityMbps"), utilization=load.get("utilization"),
+                 minimumAmbrKbps=demand.get("minimumAmbrKbps"))
+    if kind == "place_application":
+        quota["placement"] = site_quota(view, params.get("site"))
+        if not quota["placement"]:
+            return
+    elif not number(quota["capacityMbps"]) and not number(quota["minimumAmbrKbps"]):
+        return
+    return dict(sessionPath=path, upf=availability, quota=quota)
