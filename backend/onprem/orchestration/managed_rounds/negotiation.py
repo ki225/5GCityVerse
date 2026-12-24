@@ -166,7 +166,8 @@ async def negotiate(view, ask, record):
         finalize(record)
         return plan
     header = dict(roundId=view.round_id)
-    overview = round_tools.get_round_overview(view, {}, {})
+    with agent_gateway.span("round_overview", roundId=view.round_id):
+        overview = round_tools.get_round_overview(view, {}, {})
     cache = {}
     priorities = {ue: priority_rank(row.get("priority")) for ue, row in overview["ues"].items()}
 
@@ -208,9 +209,16 @@ async def negotiate(view, ask, record):
             return result
 
         try:
-            answer, meta = await ask(agent, phase, prompt, role.instructions(phase),
-                                     f"negotiation_{agent}_{phase}", schema, round_tools.tool_specs(role, names),
-                                     tool)
+            # Every delegation to an agent leaves here; its model turns and tool calls are children of this call.
+            with agent_gateway.call("agent", f"{agent}.{phase}", roundId=view.round_id, agent=agent, phase=phase) as gate:
+                message["callId"] = gate.id
+                try:
+                    answer, meta = await ask(agent, phase, prompt, role.instructions(phase),
+                                             f"negotiation_{agent}_{phase}", schema, round_tools.tool_specs(role, names),
+                                             tool)
+                except NegotiationFailed as refusal:  # the budget refused it, the agent did not fail
+                    gate.settle("denied", refusal.code)
+                    raise
             # Only the final try supplies full receipts. Keep earlier tries' live tool entries.
             receipts = meta.get("toolCalls") or []
             invoked = sum(t.get("error") not in ("invalid_arguments", "call_limit") for t in receipts)
@@ -324,7 +332,8 @@ async def negotiate(view, ask, record):
             second, _ = await review(fresh, "review_revision")
             reviews.update(second)
             record["reviews"] = dict(reviews)
-    cid, reason, ranking = arbitrate(brief, effective, reviews, by_id, priorities)
+    with agent_gateway.span("arbitrate", roundId=view.round_id):
+        cid, reason, ranking = arbitrate(brief, effective, reviews, by_id, priorities)
     record["arbitration"] = dict(candidateId=cid, reason=reason, ranking=ranking)
     finalize(record)
     accepted = sum(1 for r in reviews.values() if r["verdict"] == "accept")

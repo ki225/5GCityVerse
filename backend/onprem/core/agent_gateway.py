@@ -105,7 +105,8 @@ class Attempt(Entry):
 @contextmanager
 def _reported(entry, opened, closed):
     started = time.monotonic()
-    _emit(opened, entry.fields)
+    if opened:
+        _emit(opened, entry.fields)
     try:
         yield entry
     except BaseException as error:
@@ -129,6 +130,13 @@ def call(kind, name, **attributes):
             yield entry
         finally:
             _CURRENT.reset(token)
+
+
+@contextmanager
+def span(name, **attributes):
+    """Local deterministic work of a round: reported as internal, never counted as a call."""
+    with _reported(Entry(name=_label(name), **attributes), None, "span.finished") as entry:
+        yield entry
 
 
 def current():
