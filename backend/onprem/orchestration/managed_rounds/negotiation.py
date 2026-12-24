@@ -72,7 +72,7 @@ class NegotiationFailed(Exception):
 
 
 # Review text can repeat a user's position. Pass only structured decisions to proposers.
-OBJECTION_FIELDS = ("candidateId", "verdict", "affectedUe", "metric", "reasonCode", "reviewed")
+OBJECTION_FIELDS = ("candidateId", "verdict", "affectedUe", "metric", "reasonCode", "condition", "evidenceId", "reviewed")
 
 
 def _only(rows, keys):

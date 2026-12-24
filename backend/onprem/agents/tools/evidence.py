@@ -14,6 +14,7 @@ SOURCES = {
     "controlPlane": ("core.controlPlane", "nf_health_and_replicas"),
     "targetGap": ("windowQos", "median"),
     "ueProtection": ("roundVerdict", "protected_set"),
+    "reviewScope": ("roundVerdict+windowQos+startupReceipt.demands", "target_coverage_and_resource_membership"),
 }
 
 

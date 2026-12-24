@@ -42,9 +42,11 @@ def proposal_schema(*, ids, **_):
 
 
 def review_schema(*, ids, ue_ids=(), proposers=2, **_):
-    verdict = closed({"candidateId": _options(ids), "verdict": _options(["accept", "object"]),
-                      "affectedUe": _options(list(ue_ids) + ["none"]), "metric": _options(METRICS),
-                      "reasonCode": _options(ACCEPT_REASONS + OBJECT_REASONS)})
+    fields = dict(candidateId=_options(ids), affectedUe=_options(list(ue_ids) + ["none"]), metric=_options(METRICS))
+    choice = dict(type="string", minLength=1, maxLength=120)
+    verdict = {"anyOf": [closed(dict(fields, verdict=_options(["accept"]), reasonCode=_options(ACCEPT_REASONS))),
+                         closed(dict(fields, verdict=_options(["object"]), reasonCode=_options(OBJECT_REASONS),
+                                     condition=choice, evidenceId=choice))]}
     return closed({"reviews": {"type": "array", "maxItems": 2 * MAX_PROPOSALS * proposers, "items": verdict}})
 
 
@@ -89,6 +91,9 @@ class Role:
             raise ValueError(f"role {self.name} has no phase {phase}")
         abstain = (" Set abstainReason to none with proposals. Otherwise distinguish no_improvement from "
                    "insufficient_evidence." if phase in ("propose", "revise") else "")
+        if phase in ("review", "cross_review"):
+            abstain = (" For each objection, copy one complete entry from that proposal's objectionOptions. "
+                       "Never invent a condition or cite evidence from another candidate. If unable to verify, omit the vote.")
         return self.goal + " " + self.phases[phase] + abstain + TOOL_HINT
 
     def output_schema(self, phase, **context):

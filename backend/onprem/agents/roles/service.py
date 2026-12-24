@@ -10,7 +10,7 @@ SERVICE = Role(
     tools=("get_round_overview", "get_ue_qos", "get_cell_load", "get_access_options", "get_upf_usage", "get_core_load",
            "get_host_pressure", "get_upf_slots", "get_recent_decisions", "explain_candidate", "list_proposed", "get_notes"),
     proposal_kinds=(),
-    evidence_kinds=("targetGap", "ueProtection"),
+    evidence_kinds=("targetGap", "ueProtection", "reviewScope"),
     phases=dict(
         brief=("Prioritize observed target gaps only. Give one issue per UE and metric (critical: severe sustained "
                "miss, major: sustained miss, minor: at risk). Name additional vulnerable UEs in protectedUeIds. "
