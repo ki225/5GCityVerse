@@ -269,7 +269,8 @@ class CityDemandWorkspace:
             intent_draft.context(scope, source)
             intent_draft.check_admission(scope, self.clock())
         if current["status"] == "frozen":
-            self.repository.startup(city_id, run_id, revision)
+            bundle = self.repository.startup(city_id, run_id, revision)
+            self.check_current(bundle["payload"])
             return current
         # Resolve all static inputs before the single CAS transaction freezes
         # both demand revision and exact startup inputs. No I/O occurs.
@@ -280,11 +281,38 @@ class CityDemandWorkspace:
             bundle["payload"]["intentContext"] = scope
         return self.repository.freeze(city_id, run_id, revision, self._now(), bundle)
 
+    @staticmethod
+    def _capability_refs(source):
+        return dict(cityId=source["cityDefinitionRef"]["cityId"], cityRevision=source["cityDefinitionRef"]["revision"],
+                    catalogDigest=source["catalog"]["digest"],
+                    continuityDigest=(source.get("continuityProfile") or {}).get("digest"),
+                    operationDigest=(source.get("operationProfile") or {}).get("digest"))
+
+    def _check_capacity(self, count):
+        if self.authority.commission is None or not self.authority.resources:
+            raise ApplicationError(422, "execution_pipeline_not_commissioned", "Startup is not commissioned")
+        limits = self.limits()
+        if limits["slotReasonCode"] in {"slots_mismatch_city_definition", "observation_sources_invalid"}:
+            raise ApplicationError(422, "draft.slot_inventory_unavailable", "The configured slot inventory is inconsistent")
+        if limits["maxDemands"] is not None and count > limits["maxDemands"]:
+            raise ApplicationError(422, "scenario.demand_exceeds_application_slots", "Insufficient application slots")
+
+    def check_current(self, payload):
+        """A frozen bundle is immutable, but a capability can be withdrawn while it waits in the queue."""
+        intent_draft.check_admission(payload.get("intentContext", {}), self.clock())
+        evidence = payload.get("intentFeasibility")
+        if not evidence:
+            return  # existing bundles predate the capability references
+        self._check_capacity(evidence["demandCount"])
+        live = self._capability_refs(self.authority.read(evidence["cityId"]))
+        if any(evidence.get(k) != value for k, value in live.items()):
+            raise ApplicationError(409, "intent.capabilities_changed", "The approved intent capabilities have changed")
+
     def _assess(self, source, resolved, origin, *, required=False):
         """Check pinned definitions, sender bounds and actual placement inputs, without applying them."""
         demands = resolved["serviceDemands"]
         evidence = dict(scope="startup", checkedAt=self._now(), reasons=[], demandCount=len(demands),
-                        catalogDigest=source["catalog"]["digest"], cityRevision=source["cityDefinitionRef"]["revision"])
+                        **self._capability_refs(source))
         try:
             intent_draft.check_admission((origin or {}).get("context", {}), self.clock())
             self._check_serving_gnbs(demands)
@@ -299,8 +327,9 @@ class CityDemandWorkspace:
                 if any(is_rate_target(t) and t["threshold"] > offered for t in demand["resolvedQualityProfile"]["targets"]):
                     evidence["demandId"] = demand["demandId"]
                     raise ApplicationError(422, "intent.receiver_exceeds_sender", "Receiver target exceeds the offered rate")
-            if self.authority.commission is None or not self.authority.resources:
-                raise ApplicationError(422, "execution_pipeline_not_commissioned", "Startup is not commissioned")
+            self._check_capacity(len(demands))
+            if required and self._capability_refs(self.authority.read(evidence["cityId"])) != self._capability_refs(source):
+                raise ApplicationError(409, "intent.capabilities_changed", "The approved intent capabilities have changed")
             bundle = self.authority.prepare_startup(deepcopy(source))
         except ApplicationError as error:
             unknown = error.code in {"draft.definition_incomplete", "execution_pipeline_not_commissioned"} or error.status >= 500
@@ -439,6 +468,7 @@ class CityDemandWorkspace:
             raise ApplicationError(503, "scenario.runtime_unavailable", "Scenario runtime is unavailable")
         started = deepcopy(bundle["payload"])
         started["decisionPolicy"] = policy
+        await asyncio.to_thread(self.check_current, started)
         await self.scenario_commands.start(started, defer_workspace_start=True)
         return await asyncio.to_thread(self.get, city_id, run_id, revision)
 
