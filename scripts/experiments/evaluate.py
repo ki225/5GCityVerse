@@ -15,7 +15,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from backend.onprem.agents.model.model_client import OpenAIClient
+from backend.onprem.agents.model.model_client import OpenAIClient, OpenAIError
 from backend.onprem.agents.tools.round_tools import RoundView
 from backend.onprem.core import agent_gateway
 from backend.onprem.orchestration.managed_rounds.negotiation import HOLD_ID, NegotiationFailed, PROTOCOL
@@ -52,6 +52,8 @@ async def decide(group, snapshot, client, limits):
         error = exc.code
     except TimeoutError:
         error = "timeout"
+    except (OpenAIError, agent_gateway.GatewayUnavailable) as exc:
+        error = type(exc).__name__
     elapsed = time.monotonic() - started
     record = session.record
     failed = [r["error"] for r in record["messages"] if r.get("error")]
@@ -81,6 +83,13 @@ async def evaluate(manifest, groups, repeats, limits, managed=False):
         load, seed, snapshot = case["load"], case["seed"], case["view"]
         if type(seed) is not int or not isinstance(load, str) or not load.strip():
             raise ValueError("Every case needs a name and integer workload seed")
+        ids = [c["id"] for c in snapshot["candidates"]]
+        if HOLD_ID not in ids or len(set(ids)) != len(ids):
+            raise ValueError(f"{load}: distinct candidate IDs including hold are required")
+        for c in snapshot["candidates"]:
+            if c["kind"] == "deploy_gnb" and (not isinstance(c.get("expected"), dict)
+                                              or not c["expected"].get("relievesOverloaded")):
+                raise ValueError(f"{load}: deploy_gnb lacks expected.relievesOverloaded")
         workload = digest([snapshot, settings, case["stratum"], manifest.get("source")])
         for rep in range(1, repeats + 1):
             order = list(groups)

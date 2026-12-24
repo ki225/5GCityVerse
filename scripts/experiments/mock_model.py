@@ -4,6 +4,7 @@ import json
 import httpx
 
 from backend.onprem.agents.model.model_client import OpenAIClient
+from backend.onprem.agents.roles import DOMAIN_OF
 
 
 def answer(name, prompt):
@@ -26,8 +27,9 @@ def answer(name, prompt):
                   (prompt.get("conflicts", {}).get(c["id"]) or {}).get("protectedUeIds")]
     # Prefer the least loaded eligible cell. A self-check or objection can rule out an initially attractive move.
     drafts = []
-    if candidates:
-        best = min(candidates, key=lambda c: ((c["evidence"].get("access") or {}).get("utilizationIfMoved", 1), c["id"]))
+    for domain in sorted({DOMAIN_OF[c["kind"]] for c in candidates}):
+        choices = (c for c in candidates if DOMAIN_OF[c["kind"]] == domain)
+        best = min(choices, key=lambda c: ((c["evidence"].get("access") or {}).get("utilizationIfMoved", 1), c["id"]))
         drafts.append(dict(candidateId=best["id"]))
     result = dict(proposals=drafts, abstainReason="none" if drafts else "no_improvement")
     if name.startswith("negotiation_single_"):
