@@ -5,6 +5,7 @@ from backend.onprem.domain.evidence.topology import project_topology
 from backend.onprem.domain.scenarios.connection_progress import project_connections
 from backend.onprem.domain.scenarios.demand import SCENARIO_SLICES
 from backend.onprem.domain.scenarios.lifecycle import scenario_lifecycle, round_released
+from backend.onprem.runtime.ue.direct_gnb import serving_topology
 
 
 def scenario_for(slice_name, fallback=None):
@@ -36,8 +37,7 @@ def current_view(snapshot, context, summary):
     if not snapshot.get('roundId'):
         return result
     bootstrap = context.city_bootstrap
-    commission = context.bootstrap_commission
-    cells = commission.compiled['city']['gnbs'] if commission else ()
+    cells = serving_topology(context)['city']['gnbs'] if context.bootstrap_commission else ()
     progress = project_connections(snapshot, bootstrap.residents, context.kube_cache, 0, 1, cells=cells)
     rows = []
     allocation = dict.fromkeys(snapshot['allocation']['events'], 0)

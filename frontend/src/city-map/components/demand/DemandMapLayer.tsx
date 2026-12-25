@@ -9,18 +9,20 @@ import {demandLimitReached} from '../../../domain/scenarioLimits'
 import {statusMeta} from '../../../theme/status'
 import {DemandEditor} from './DemandEditor'
 
-/** The gNB the backend will register this UE on; undefined when it cannot be determined. */
-export function expectedGnb(catalog:{accessMode?:string;fixedGnbId?:string},gnbs:{cellId:string;position:Point}[],position?:Point) {
-  if(catalog.accessMode==='fixed-logical-association')return gnbs.find(g=>g.cellId===catalog.fixedGnbId)
-  if(catalog.accessMode!=='nearest-deployed-gnb'||!position)return undefined
-  // Same order as backend selected_gnb: (distance, id).
-  const d=(g:typeof gnbs[number])=>Math.hypot(position.x-g.position.x,position.y-g.position.y)
-  return gnbs.reduce<typeof gnbs[number]|undefined>((a,b)=>!a||d(b)<d(a)||(d(b)===d(a)&&b.cellId<a.cellId)?b:a,undefined)
+type Cell={cellId:string;position:Point;serviceIds?:string[];coverageRadiusM?:number}
+export function expectedGnb(catalog:{accessMode?:string;fixedGnbId?:string},gnbs:Cell[],position?:Point,serviceIds:string[]=[]) {
+  const fixed=catalog.accessMode==='fixed-logical-association'
+  if(!fixed && catalog.accessMode!=='nearest-deployed-gnb')return undefined
+  const usable=gnbs.filter(g=>(!fixed||g.cellId===catalog.fixedGnbId) && serviceIds.every(id=>g.serviceIds?.includes(id)))
+  if(!position)return fixed?usable[0]:undefined
+  const d=(g:Cell)=>Math.hypot(position.x-g.position.x,position.y-g.position.y)
+  return usable.filter(g=>d(g)<=(g.coverageRadiusM??6000))
+    .reduce<Cell|undefined>((a,b)=>!a||d(b)<d(a)||(d(b)===d(a)&&b.cellId<a.cellId)?b:a,undefined)
 }
 export interface EditorTarget {row:ServiceDemand; position?:Point; editing:boolean}
 export function DemandMapLayer({renderer,state,model,rows,gnbs,showPaths,labels,target,preview,onEdit,onClose}:{
   renderer:CityMapRenderer;state:WorkspaceState;model:CityDemandWorkspaceModel
-  rows:{row:ServiceDemand;position?:Point}[];gnbs:{cellId:string;position:Point}[]
+  rows:{row:ServiceDemand;position?:Point}[];gnbs:Cell[]
   showPaths:boolean;labels:boolean;target:EditorTarget|null;preview:Point|null
   onEdit:(id:string)=>void;onClose:()=>void
 }) {
@@ -52,9 +54,10 @@ export function DemandMapLayer({renderer,state,model,rows,gnbs,showPaths,labels,
   const ghost=target && !target.editing ? target.position : preview
   const catalog=state.catalog
   if(!catalog)return null
+  const services=(row:ServiceDemand)=>[row.serviceId,...state.demands.filter(d=>d.ueId===row.ueId&&d.demandId!==row.demandId).map(d=>d.serviceId)]
   return <div className="demand-map-layer">
     {showPaths && <svg className="demand-links" aria-label={terms.expected}>{rows.map(({row,position})=>{
-      const nearest=expectedGnb(catalog,gnbs,position)
+      const nearest=expectedGnb(catalog,gnbs,position,services(row))
       if(!position || !nearest)return null
       const a=projection.project(position),b=projection.project(nearest.position)
       return <line key={row.demandId} data-demand-link={row.demandId} data-gnb={nearest.cellId} x1={a.x} y1={a.y} x2={b.x} y2={b.y}><title>{terms.expected} · {nearest.cellId}</title></line>
@@ -76,7 +79,7 @@ export function DemandMapLayer({renderer,state,model,rows,gnbs,showPaths,labels,
       aria-hidden={card.closing}>
       <DemandEditor key={card.content.row.demandId} initial={card.content.row} position={card.content.position} editing={card.content.editing}
         editable={model.editable() && (card.content.editing || !demandLimitReached(state.demands.length,model.demandLimit()))}
-        catalog={catalog} servingGnb={expectedGnb(catalog,gnbs,card.content.position)?.cellId} demands={state.demands} onClose={onClose}
+        catalog={catalog} servingGnb={expectedGnb(catalog,gnbs,card.content.position,services(card.content.row))?.cellId} demands={state.demands} onClose={onClose}
         onRemove={()=>{if(!target?.editing)return;model.replaceDemands(state.demands.filter(row=>row.demandId!==target.row.demandId));onClose()}}
         onSave={row=>{
           if(!target)return

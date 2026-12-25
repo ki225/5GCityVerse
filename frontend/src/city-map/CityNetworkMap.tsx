@@ -58,7 +58,7 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
     if(disabledReason && (selection?.kind==='place'||selection?.kind==='new'))onSelectDemand(null)
   },[disabledReason,selection,onSelectDemand])
   const deployed=new Set(!monitor.error && observationMatchesCity(monitor.snapshot,catalog,monitor.now)
-    ? monitor.snapshot?.infra.filter(site=>observationFresh(site,monitor.now) && (site.readyReplicas??0)>0 && !['inactive','reserved'].includes(site.health)).map(s=>s.id) : [])
+    ? monitor.snapshot?.infra.filter(site=>observationFresh(site,monitor.now) && (site.readyReplicas??0)>0 && !['error','inactive','reserved'].includes(site.health)).map(s=>s.id) : [])
   const closeEditor=()=>{onSelectDemand(null);mapRegion.current?.focus({preventScroll:true})}
   useEffect(()=>{
     if(!map||!catalog)return

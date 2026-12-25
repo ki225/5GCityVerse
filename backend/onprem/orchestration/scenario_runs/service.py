@@ -16,9 +16,9 @@ class ScenarioControlReads:
         value = await asyncio.to_thread(self.store.display, round_id)
         if not value:
             raise ApplicationError(404, 'ROUND_NOT_FOUND', 'Scenario round was not found')
+        from backend.onprem.runtime.ue.direct_gnb import serving_topology
         context = self.context
-        commission = context.bootstrap_commission
-        cells = commission.compiled['city']['gnbs'] if commission else ()
+        cells = serving_topology(context)['city']['gnbs'] if context.bootstrap_commission else ()
         result = project_connections(value, context.city_bootstrap.residents, context.kube_cache, after, limit, cells=cells)
         result['readiness']['populationRevision'] = context.city_bootstrap.revisions.get('populationRevision')
         return result

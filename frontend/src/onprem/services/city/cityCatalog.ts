@@ -9,7 +9,7 @@ export type CityAccessCatalog = { schemaVersion: 'cityverse.city-catalog/v2'; so
   sites: Array<{ siteId: string; tier: 'central' | 'distributed' | 'edge'; position: { x: number; y: number };
     admissionBudget: Record<string, unknown>; allowedWorkloadKinds: string[]; deploymentEligibility: string;
     runtime: null; effectState: 'declared' }>;
-  gnbs: Array<{ cellId: string; position: { x: number; y: number }; serviceIds: string[]; runtime: null; effectState: 'declared' }>;
+  gnbs: Array<{ cellId: string; position: { x: number; y: number }; serviceIds: string[]; coverageRadiusM?: number; runtime: null; effectState: 'declared' }>;
   services: Record<string, unknown> }
 const object = (v: unknown): v is Record<string, any> => !!v && typeof v === 'object' && !Array.isArray(v)
 const text = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0
@@ -35,7 +35,8 @@ export function parseCityCatalog(raw: unknown): CityAccessCatalog {
     || !v.sites.every(s => s && text(s.siteId) && ['central','distributed','edge'].includes(s.tier)
       && s.position && pointWithinBounds(s.position,b) && s.runtime === null && s.effectState === 'declared')
     || !v.gnbs.every(g => g && text(g.cellId) && g.position && pointWithinBounds(g.position,b)
-      && g.runtime === null && g.effectState === 'declared' && Array.isArray(g.serviceIds) && g.serviceIds.every(text))
+      && g.runtime === null && g.effectState === 'declared' && Array.isArray(g.serviceIds) && g.serviceIds.every(text)
+      && (g.coverageRadiusM === undefined || (Number.isFinite(g.coverageRadiusM) && g.coverageRadiusM > 0)))
     || new Set([...v.sites.map(s=>s.siteId),...v.gnbs.map(g=>g.cellId)]).size !== v.sites.length+v.gnbs.length) {
     throw Error('無法載入城市設定')
   }
