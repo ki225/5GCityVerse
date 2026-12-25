@@ -3,8 +3,9 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
-from backend.onprem.governance.managed_actions import ACTION_FIELDS
+from backend.onprem.governance.managed_actions import ACTION_FIELDS, RETIRED_ACTIONS
 from backend.onprem.governance.registry import AgentRegistry
 from backend.onprem.core.errors import ApplicationError
 from backend.onprem.core.resource_locks import ResourceLocks
@@ -30,12 +31,17 @@ class AuthorizationTest(unittest.IsolatedAsyncioTestCase):
                 for d in demands]
         self.current = DirectRounds.snapshot(self.body, "queue", rows, stage="running")
         store = SimpleNamespace(current=lambda run: self.current)
+        self.deployment = dict(metadata=dict(uid="nf", generation=1), spec=dict(replicas=1))
+        cache = SimpleNamespace(synced={"Deployment"}, errors={}, get=lambda kind, name: self.deployment)
         context = SimpleNamespace(
             agent_registry=AgentRegistry(), agent_journal=self.journal, resource_locks=ResourceLocks(),
-            round_coordinator=SimpleNamespace(direct=SimpleNamespace(store=store)))
+            round_coordinator=SimpleNamespace(direct=SimpleNamespace(store=store)), kube_cache=cache)
+        self.options = {"pcf": [2, 3]}
+        self.enterContext(patch("backend.onprem.runtime.scenarios.decision_actions.scale_options",
+                                lambda context, providers: self.options, create=True))
         self.config = {}
         self.auth = ActionAuthorization(context, self.config)
-        self.choice = dict(kind="update_qos", demandId="d1", uplinkKbps=10, downlinkKbps=20)
+        self.choice = dict(kind="scale_nf", deployment="pcf", replicas=2)
         self.asked = asyncio.Event()
         self.phases = []
 
@@ -75,7 +81,7 @@ class AuthorizationTest(unittest.IsolatedAsyncioTestCase):
         current["startupReceipt"]["demands"][1]["jobId"] = "replaced"
         with self.assertRaises(ApplicationError):
             self.auth.recheck("run", self.body, current, self.choice, self.catalog, grant)
-        self.assertEqual(self.reasons(), [("approval_requested", "shared_effect"),
+        self.assertEqual(self.reasons(), [("approval_requested", "infrastructure_change"),
                                           ("permission_allowed", "approval.approved")])
 
     async def test_resource_change_during_approval(self):
@@ -93,7 +99,6 @@ class AuthorizationTest(unittest.IsolatedAsyncioTestCase):
             "run", "key", self.body, self.choice, self.catalog, self.event))
 
     async def test_outstanding_measurement_can_complete_during_approval(self):
-        self.current["startupReceipt"]["demands"][1]["pduSessionId"] = 2
         previous = dict(measurementState="awaiting_interval", targets=dict(d1=[]))
         self.current["aiDecisions"] = [previous]
         task = await self.start()
@@ -101,24 +106,53 @@ class AuthorizationTest(unittest.IsolatedAsyncioTestCase):
         await self.auth.respond("run", "key", True)
         grant, _ = await task
         self.assertEqual(grant["reason"], "verification_pending")
+        self.assertEqual(self.reasons()[0], ("approval_requested", "verification_pending"))
 
-    def test_planner_choices_obey_scope_and_limits(self):
-        self.config["agent_policy"] = dict(allowed_ues=["u1"], max_rate_kbps=12)
+    def test_planner_choices_obey_scope_and_options(self):
         demands = {"d1": dict(ueId="u1"), "d2": dict(ueId="u2")}
-        schema = self.auth.choices(["update_qos", "deploy_gnb"], demands, {}, ["f"])
-        hold, qos = schema["anyOf"]
-        fields = qos["properties"]["update_qos"]["properties"]
-        self.assertEqual(fields["demandId"]["enum"], ["d1"])
-        self.assertEqual(fields["uplinkKbps"]["maximum"], 12)
-        self.assertEqual(fields["downlinkKbps"]["maximum"], 12)
+        self.options = {"udm": [], "pcf": [2, 3]}
+        catalog = ["scale_nf", *RETIRED_ACTIONS]
+        hold, scale = self.auth.choices(catalog, demands)["anyOf"]
+        fields = scale["properties"]["scale_nf"]["properties"]
+        self.assertEqual((fields["deployment"]["enum"], fields["replicas"]["enum"]), (["pcf"], [2, 3]))
+        self.config["agent_policy"] = dict(allowed_ues=["u1"])
+        self.assertEqual(self.auth.choices(catalog, demands)["anyOf"], [hold])
+
+    def test_legacy_config_only_narrows_the_catalog(self):
+        def providers():
+            return dict.fromkeys([*ACTION_FIELDS, *RETIRED_ACTIONS], "provider")
+
+        self.assertEqual(list(self.auth.catalog(providers())), ["scale_nf"])
+        self.config["agent_policy"] = dict(allowed_actions=["update_qos"], max_rate_kbps=19)
+        self.assertEqual(self.auth.catalog(providers()), {})
+        self.config["agent_policy"]["allowed_actions"].append("scale_nf")
+        self.assertEqual(list(self.auth.catalog(providers())), ["scale_nf"])
+
+    async def test_unpermitted_targets_and_retired_actions_are_audited(self):
+        for choice, code in ((dict(self.choice, replicas=4), "policy.target_not_permitted"),
+                             (dict(self.choice, deployment="amf"), "policy.target_not_permitted"),
+                             (dict(kind="update_qos", demandId="d1"), "policy.unknown_action")):
+            self.choice = choice
+            await self.declined(code, self.auth.authorize(
+                "run", "key", self.body, choice, self.catalog, self.event))
+            self.assertEqual(self.reasons()[-1], ("permission_denied", code))
+        self.assertEqual(self.phases, [])
+
+    async def test_options_change_during_approval(self):
+        task = await self.start()
+        self.options = {}
+        await self.auth.respond("run", "key", True)
+        await self.declined("policy.target_not_permitted", task)
 
     async def test_reactivation_never_restores_old_grants(self):
         task = await self.start()
-        await self.auth.set_active("qos", False)
-        await self.auth.set_active("qos", True)
+        await self.auth.set_active("resource", False)
+        await self.auth.set_active("resource", True)
         await self.declined("approval.rejected", task)
-        self.current["startupReceipt"]["demands"][1]["pduSessionId"] = 2
-        grant, current = await self.auth.authorize("run", "key", self.body, self.choice, self.catalog, self.event)
+        self.asked.clear()
+        task = await self.start()
+        await self.auth.respond("run", "key", True)
+        grant, current = await task
         await self.auth.set_active("monitor", False)
         await self.auth.set_active("monitor", True)
         with self.assertRaises(ApplicationError) as caught:
@@ -153,8 +187,8 @@ class AuthorizationTest(unittest.IsolatedAsyncioTestCase):
         for limits in ({"other": 1}, {"allowed_actions": ["hold"]}, {"max_rate_kbps": True}, None):
             self.config["agent_policy"] = limits
             await self.declined("policy.invalid_config", run())
-        self.config["agent_policy"] = {"max_rate_kbps": 19}
-        await self.declined("policy.rate_over_budget", run())
+        self.config["agent_policy"] = {"allowed_actions": ["update_qos"]}
+        await self.declined("policy.action_not_allowed", run())
         del self.config["agent_policy"]
         for agent_id in ("planner", "monitor"):
             self.auth.context.agent_registry.set_active(agent_id, False)

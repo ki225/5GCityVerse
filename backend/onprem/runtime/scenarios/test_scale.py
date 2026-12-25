@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from backend.onprem.core.resource_locks import ResourceLocks
-from backend.onprem.runtime.scenarios.decision_actions import DecisionActions
+from backend.onprem.runtime.scenarios.decision_actions import DecisionActions, scale_options
 
 
 class ScaleTest(unittest.IsolatedAsyncioTestCase):
@@ -15,7 +15,14 @@ class ScaleTest(unittest.IsolatedAsyncioTestCase):
         self.outcomes = []
         self.write_error = None
         cache = SimpleNamespace(client=SimpleNamespace(run=self.run_kubectl), get=self.get, wait_for=self.wait_for)
-        context = SimpleNamespace(kube_cache=cache, resource_locks=ResourceLocks())
+        cache.synced, cache.errors = {"Deployment"}, {}
+        self.labels = {"cityverse.io/site": "central", "nf": "nrf"}
+        self.policy = dict(allowedNfTypes=["NRF"], instanceLimits={"NRF": 3},
+                           deploymentEligibility="requires-runtime-admission")
+        compiled = dict(city=dict(core=dict(worker=dict(site="central")), sites=dict(central=self.policy)),
+                        compiledCity=dict(coreComponents=[dict(kind="nf", name="worker", nfType="NRF")]))
+        context = SimpleNamespace(kube_cache=cache, resource_locks=ResourceLocks(),
+                                  bootstrap_commission=SimpleNamespace(compiled=compiled))
         self.actions = DecisionActions(context, dict(kubernetes_scale=dict(deployments={"worker": "NRF"})),
                                        recheck=AsyncMock(), deployment=("u", 5, 1))
 
@@ -23,7 +30,7 @@ class ScaleTest(unittest.IsolatedAsyncioTestCase):
         status = dict.fromkeys(("replicas", "updatedReplicas", "readyReplicas"), self.replicas)
         return dict(
             metadata=dict(uid="u", generation=self.generation, resourceVersion=str(self.version)),
-            spec=dict(replicas=self.replicas),
+            spec=dict(replicas=self.replicas, template=dict(metadata=dict(labels=self.labels))),
             status=dict(status, observedGeneration=self.generation),
         )
 
@@ -68,6 +75,27 @@ class ScaleTest(unittest.IsolatedAsyncioTestCase):
     async def test_revoked_while_waiting(self):
         self.actions.recheck.side_effect = PermissionError
         with self.assertRaises(PermissionError):
+            await self.scale()
+        self.assertEqual(self.writes, [])
+
+    async def test_rejects_forged_actions_and_out_of_site_workloads(self):
+        for kind in ("deploy_gnb", "reattach_ue", "place_application", "update_qos", "remove_application",
+                     "start_service_flows", "stop_service_flows", "reestablish_sessions"):
+            with self.assertRaises(ValueError):
+                await self.actions.execute("run", {}, dict(kind=kind, deployment="worker", replicas=2))
+        self.labels["cityverse.io/site"] = "elsewhere"
+        with self.assertRaises(ValueError):
+            await self.scale()
+        self.labels.update({"cityverse.io/site": "central", "nf": "gnb"})
+        with self.assertRaises(ValueError):
+            await self.scale()
+        self.assertEqual(self.writes, [])
+
+    async def test_configured_limits_and_readback_identity(self):
+        self.policy["instanceLimits"]["NRF"] = 2
+        self.assertEqual(scale_options(self.actions.context, self.actions.config), {"worker": [2]})
+        self.policy["instanceLimits"]["NRF"] = 1
+        with self.assertRaises(ValueError):
             await self.scale()
         self.assertEqual(self.writes, [])
 

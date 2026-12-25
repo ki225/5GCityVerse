@@ -35,7 +35,10 @@ class AgentApiTest(ApiCase):
         self.addAsyncCleanup(coordinator.close)
         compiled = dict(bootstrap=dict(selectedGnbId='g'), city=dict(gnbs=[dict(id='g', networkIndex=0)], sites={}))
         self.enterContext(patch.object(context, 'bootstrap_commission', SimpleNamespace(compiled=compiled)))
-        cache = SimpleNamespace(list=lambda *args: [], synced={'Pod'}, errors={})
+        cache = SimpleNamespace(list=lambda *args: [], synced={'Pod', 'Deployment'}, errors={},
+                                get=lambda *args: dict(metadata=dict(uid='deployment', generation=1), spec=dict(replicas=1)))
+        self.enterContext(patch('backend.onprem.runtime.scenarios.decision_actions.scale_options',
+                                return_value={'nssf': [2]}))
         self.enterContext(patch.object(context, 'kube_cache', cache))
         store = coordinator.direct.store
         demand = dict(demandId='d', ueId='u', serviceId='web')
@@ -44,11 +47,11 @@ class AgentApiTest(ApiCase):
         store.begin(body, store.enqueue(body), [dict(demand, state='traffic-stopped', trafficStarted=False)])
         store.update('r', stage='running')
         assessments = {role: dict(assessment='unknown', reason='sample') for role in ROLES}
-        choice = dict(choice=dict(start_service_flows=dict(demandId='d')), reason='restart')
+        choice = dict(choice=dict(scale_nf=dict(deployment='nssf', replicas=2)), reason='scale')
         replies = [(assessments, dict(response_id='review')), (choice, dict(response_id='decision'))]
         context.intent_discussion_model = SimpleNamespace(client=SimpleNamespace(
             model='offline', structured=AsyncMock(side_effect=replies)))
-        execute = self.enterContext(patch.object(DecisionActions, 'execute', return_value=dict(trafficStarted=True)))
+        execute = self.enterContext(patch.object(DecisionActions, 'execute', return_value=dict(readyReplicas=2)))
         response = await self.client.post('/api/ai/control', json=dict(roundId='r', mode='manual'))
         self.assertEqual(response.json()['mode'], 'manual')
         state = (await self.client.get('/api/ai/network-state?roundId=r')).json()

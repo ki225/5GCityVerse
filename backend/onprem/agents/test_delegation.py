@@ -27,7 +27,7 @@ class DelegationTest(unittest.IsolatedAsyncioTestCase):
         if self.checks == self.revoke_at:
             raise PermissionError("revoked")
 
-    def dispatch(self, kind="update_qos", agent="qos", event=None):
+    def dispatch(self, kind="scale_nf", agent="resource", event=None):
         grant = dict(agentId=agent, choice=dict(kind=kind))
         return self.delegation.dispatch("run", "key", {}, grant, event or self.event, self.recheck)
 
@@ -36,24 +36,22 @@ class DelegationTest(unittest.IsolatedAsyncioTestCase):
         return [m["state"] for m in self.messages]
 
     async def test_routes_once_and_returns_readback(self):
-        for kind, agent in (("update_qos", "qos"), ("deploy_gnb", "ran"),
-                            ("reestablish_sessions", "core"), ("scale_nf", "resource")):
-            self.messages.clear()
-            self.execute.reset_mock()
-            self.assertIs(await self.dispatch(kind, agent), self.execute.return_value)
-            self.execute.assert_awaited_once_with("run", {}, dict(kind=kind))
-            self.assertEqual(self.states(), ["sent", "accepted", "completed"])
-            self.assertEqual({(m["runId"], m["decisionId"], m["recipient"]) for m in self.messages},
-                             {("run", "key", agent)})
-            self.assertEqual(len({m["messageId"] for m in self.messages}), 1)
+        self.assertIs(await self.dispatch(), self.execute.return_value)
+        self.execute.assert_awaited_once_with("run", {}, dict(kind="scale_nf"))
+        self.assertEqual(self.states(), ["sent", "accepted", "completed"])
+        self.assertEqual({(m["runId"], m["decisionId"], m["recipient"]) for m in self.messages},
+                         {("run", "key", "resource")})
+        self.assertEqual(len({m["messageId"] for m in self.messages}), 1)
 
     async def test_wrong_or_disabled_agent_is_rejected(self):
         with self.assertRaises(ApplicationError):
             await self.dispatch(agent="ran")
-        self.registry.set_active("qos", False)
+        with self.assertRaises(ApplicationError):
+            await self.dispatch("update_qos", "qos")
+        self.registry.set_active("resource", False)
         with self.assertRaises(ApplicationError):
             await self.dispatch()
-        self.assertEqual([m["state"] for m in self.messages], ["sent", "rejected"] * 2)
+        self.assertEqual([m["state"] for m in self.messages], ["sent", "rejected"] * 3)
         self.execute.assert_not_awaited()
 
     async def test_revocation_prevents_execution(self):

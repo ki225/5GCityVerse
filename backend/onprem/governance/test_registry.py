@@ -1,22 +1,8 @@
-import ast
 import json
 import unittest
-from pathlib import Path
 
+from backend.onprem.governance.managed_actions import ACTION_FIELDS, RETIRED_ACTIONS
 from backend.onprem.governance.registry import AgentRegistry
-
-
-def native_actions():
-    path = Path(__file__).parents[1] / "runtime" / "scenarios" / "decision_actions.py"
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    catalog = next(n for n in tree.body if getattr(n, "name", None) == "action_catalog")
-    names = set()
-    for node in ast.walk(catalog):
-        if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "dict":
-            names.update(k.arg for k in node.keywords)
-        if isinstance(node, ast.Subscript) and getattr(node.value, "id", None) == "catalog":
-            names.add(node.slice.value)
-    return names
 
 
 class AgentRegistryTest(unittest.TestCase):
@@ -30,26 +16,30 @@ class AgentRegistryTest(unittest.TestCase):
             [a["id"] for a in agents], ["planner", "monitor", "qos", "ran", "core", "resource"]
         )
         self.assertEqual([a["id"] for a in self.registry.discover(domain="ran")], ["ran"])
-        self.assertEqual([a["id"] for a in self.registry.discover("update_qos")], ["qos"])
-        self.assertEqual(self.registry.discover("update_qos", "ran"), [])
+        self.assertEqual([a["id"] for a in self.registry.discover("scale_nf")], ["resource"])
+        self.assertEqual(self.registry.discover("scale_nf", "ran"), [])
 
-    def test_every_native_action_has_one_executor(self):
-        executors = [a for a in self.registry.discover() if a["role"] == "executor"]
-        actions = [name for a in executors for name in a["capabilities"]]
-        self.assertEqual(sorted(actions), sorted(native_actions()))
-        for name in actions:
-            self.assertIn(name, self.registry.executor_for(name)["capabilities"])
+    def test_only_scaling_is_executable_and_reviewers_observe(self):
+        agents = {a["id"]: a for a in self.registry.discover()}
+        executors = [a for a in agents.values() if a["role"] == "executor"]
+        self.assertEqual([name for a in executors for name in a["capabilities"]], list(ACTION_FIELDS))
+        for agent_id in ("qos", "ran", "core"):
+            self.assertEqual((agents[agent_id]["role"], agents[agent_id]["capabilities"],
+                              agents[agent_id]["scopes"]), ("observer", [], ["network:read"]))
+        for name in RETIRED_ACTIONS:
+            with self.assertRaises(KeyError):
+                self.registry.executor_for(name)
 
     def test_disable_fails_closed_and_reenables(self):
-        self.registry.set_active("qos", False)
-        self.assertEqual(self.registry.discover("update_qos"), [])
+        self.registry.set_active("resource", False)
+        self.assertEqual(self.registry.discover("scale_nf"), [])
         with self.assertRaises(PermissionError):
-            self.registry.resolve("qos")
+            self.registry.resolve("resource")
         with self.assertRaises(PermissionError):
-            self.registry.executor_for("update_qos")
-        self.assertTrue(AgentRegistry().resolve("qos")["active"])
-        self.registry.set_active("qos", True)
-        self.assertTrue(self.registry.resolve("qos")["active"])
+            self.registry.executor_for("scale_nf")
+        self.assertTrue(AgentRegistry().resolve("resource")["active"])
+        self.registry.set_active("resource", True)
+        self.assertTrue(self.registry.resolve("resource")["active"])
 
     def test_rejects_unknown_and_non_bool(self):
         with self.assertRaises(KeyError):

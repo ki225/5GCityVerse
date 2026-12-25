@@ -15,7 +15,6 @@ from backend.onprem.domain.intents.proposal_schema import validate
 from backend.onprem.orchestration.observations.network_state import decision_context
 from backend.onprem.agents.delegation import Delegation
 from backend.onprem.runtime.scenarios.decision_actions import action_catalog
-from backend.onprem.runtime.ue.direct_gnb import candidates, serving_topology
 
 LOG = logging.getLogger("uvicorn.error.scenario_ai")
 ROLES = ("capacity_deployment", "qos_policy", "session_continuity")
@@ -39,8 +38,7 @@ class DirectDecisionRunner:
         return self.authorization.catalog(action_catalog(self.context, self.providers))
 
     def decision_schema(self, demands):
-        choices = self.authorization.choices(
-            self.catalog, demands, serving_topology(self.context), candidates(self.context))
+        choices = self.authorization.choices(self.catalog, demands)
         return closed({"reason": TEXT, "choice": choices})
 
     @property
@@ -219,9 +217,7 @@ class DirectDecisionRunner:
                     readback=result,
                     appliedAt=time.time(),
                     outcome="applied",
-                    measurementState="receiver_stopped"
-                    if kind in ("remove_application", "stop_service_flows")
-                    else "awaiting_interval"
+                    measurementState="awaiting_interval"
                     if selected
                     else "no_active_demand",
                 )

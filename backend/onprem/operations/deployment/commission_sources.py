@@ -48,7 +48,7 @@ def pin(record):
     return dict(ref=record.ref, version=record.version, digest=record.digest)
 
 
-def write_operator_configuration(commission, origin, directory):
+def write_operator_configuration(commission, origin, directory, mapping):
     template = Path(__file__).resolve().parents[4] / 'infrastructure/onprem/examples/city-20ue/operator/intent-configuration.example.json'
     options = json.loads(template.read_text(encoding='utf-8'))
     config = dict(schema=options['schema'], providers={'qos': {'origin': origin, 'timeout': 5}},
@@ -56,9 +56,8 @@ def write_operator_configuration(commission, origin, directory):
                   scenario_ai_iteration={key: value for key, value in options['scenario_ai_iteration'].items()
                     if key in ('maxRounds', 'intervalSeconds', 'decisionTimeoutSeconds', 'actionTimeoutSeconds')})
     from backend.onprem.governance.managed_actions import scale_rejection
-    components = commission.compiled['compiledCity']['coreComponents']
-    types = {c['name']: str(c.get('nfType') or c['kind']).upper() for c in components}
-    scalable = {name: nf_type for name, nf_type in types.items() if scale_rejection(nf_type) is None}
+    scalable = {r['workloadName']: r['nfType'] for r in mapping['workloads']
+                if r['workloadKind'] == 'Deployment' and r['kind'] == 'nf' and scale_rejection(r['nfType']) is None}
     if scalable:
         config['providers']['kubernetes_scale'] = {
             'context': commission.context,
@@ -89,7 +88,7 @@ def source_documents(c, mapping, manifest, docs, observed, kube, args, save, pla
     resources = dict(schemaVersion='cityverse.observation-sources/v2',
                      sessions=save('sessions.json', sessions), applications=save('applications.json', apps))
     directory = Path(manifest['path']).parent
-    variables = write_operator_configuration(c, origin, directory)
+    variables = write_operator_configuration(c, origin, directory, mapping)
     variables.update(CITYVERSE_ONPREM_ROUND_STATE_FILE=str(files/'rounds.sqlite3'),
         CITYVERSE_MANAGED_QOS_SOCKET=str(args.state_dir/'managed-qos'/'smf.sock'),
         CITYVERSE_ONPREM_CREDENTIALS_FILE=str(credentials), KUBECONFIG=str(args.kubeconfig),

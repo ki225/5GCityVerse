@@ -8,9 +8,8 @@ class ExperienceTest(unittest.TestCase):
         base = dict(action="scale_nf", improved=True, deficitChanges={"rate": 1}, fulfilment="met")
         result = summarize([base, dict(base, deficitChanges={}), dict(base, action="unknown"),
                             dict(base, action="update_qos", deficitChanges={"rate": 2, "loss": -1})])
-        self.assertEqual(result[0], dict(action="scale_nf", samples=1, improved=1, regressed=0, met=1))
-        self.assertEqual(result[1]["regressed"], 1)
-        self.assertEqual(result[1]["improved"], 0)
+        self.assertEqual(result, [dict(action="scale_nf", samples=1, improved=1, regressed=0, met=1)])
+        self.assertEqual(summarize([dict(base, deficitChanges={"loss": -1})])[0]["regressed"], 1)
 
     def test_knowledge_selection(self):
         state = dict(assurance=dict(needsRenegotiation=False), agentReviews=[])

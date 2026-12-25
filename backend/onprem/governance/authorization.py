@@ -3,13 +3,14 @@ import math
 import time
 
 from backend.onprem.governance.policy import evaluate
-from backend.onprem.governance.managed_actions import ACTION_FIELDS, choices
+from backend.onprem.governance.managed_actions import ACTION_FIELDS, RETIRED_ACTIONS, choices
 from backend.onprem.core.errors import ApplicationError
 
 _BINDINGS = ("podUid", "applicationPodUid", "applicationServiceUid", "actualGnbId", "jobId", "jobStartedAt",
              "pduSessionId", "trafficStarted", "pduEstablished", "resumeTraffic")
 _LIMITS = {
-    "allowed_actions": lambda v: type(v) is list and all(type(x) is str and x in ACTION_FIELDS for x in v),
+    "allowed_actions": lambda v: type(v) is list and all(
+        type(x) is str and (x in ACTION_FIELDS or x in RETIRED_ACTIONS) for x in v),
     "allowed_ues": lambda v: type(v) is list and all(type(x) is str and x for x in v),
     "max_rate_kbps": lambda v: type(v) is int and v > 0,
 }
@@ -63,19 +64,26 @@ class ActionAuthorization:
         limits, _ = self._settings()
         actions = {kind for agent in self.context.agent_registry.discover() for kind in agent["capabilities"]}
         return {kind: provider for kind, provider in providers.items()
-                if kind in actions and kind in limits.get("allowed_actions", ACTION_FIELDS)}
+                if kind in ACTION_FIELDS and kind in actions
+                and kind in limits.get("allowed_actions", ACTION_FIELDS)}
 
-    def choices(self, catalog, demands, city, facilities):
+    def _scale_options(self):
+        from backend.onprem.runtime.scenarios.decision_actions import scale_options
+
+        return scale_options(self.context, self.config.get("providers", {}))
+
+    def choices(self, catalog, demands):
         limits, _ = self._settings()
-        scale = self.config.get("providers", {}).get("kubernetes_scale", {})
-        return choices(catalog, demands, city, scale, facilities, limits)
+        options = self._scale_options() if "scale_nf" in catalog else {}
+        return choices(catalog, demands, options, limits)
 
     def _grant(self, run, body, current, choice, catalog):
         limits, _ = self._settings()
         self.require_planner()
         if run in getattr(self.context.round_coordinator.direct, "stopping", ()):
             raise ApplicationError(409, "policy.not_running", "The scenario round is stopping")
-        grant = evaluate(self.context.agent_registry, catalog(), body, current, choice, **limits)
+        grant = evaluate(self.context.agent_registry, catalog(), body, current, choice,
+                         allowed_actions=limits.get("allowed_actions"), allowed_ues=limits.get("allowed_ues"))
         if current["roundId"] != run:
             raise ApplicationError(409, "policy.stale_run", "The scenario round changed")
         rows = {r["demandId"]: r for r in current["startupReceipt"]["demands"]}
@@ -88,20 +96,20 @@ class ActionAuthorization:
         grant["identityRevisions"] = tuple(self.context.agent_registry.revision(agent)
                                            for agent in ("planner", "monitor", grant["agentId"]))
         keys = grant["affectedDemands"]
-        deployment = None
-        if choice["kind"] == "scale_nf":
-            cache = self.context.kube_cache
-            item = cache.get("Deployment", choice["deployment"])
-            if not item or "Deployment" not in cache.synced or "Deployment" in cache.errors:
-                raise ApplicationError(409, "policy.target_unknown", "Deployment is not synchronized")
-            deployment = (item["metadata"]["uid"], item["metadata"]["generation"], item["spec"]["replicas"])
+        cache = self.context.kube_cache
+        item = cache.get("Deployment", choice["deployment"])
+        if not item or "Deployment" not in cache.synced or "Deployment" in cache.errors:
+            raise ApplicationError(409, "policy.target_unknown", "Deployment is not synchronized")
+        if choice["replicas"] not in self._scale_options().get(choice["deployment"], ()):
+            raise ApplicationError(409, "policy.target_not_permitted", "The replica change is not permitted")
+        deployment = (item["metadata"]["uid"], item["metadata"]["generation"], item["spec"]["replicas"])
         return dict(grant, choice=dict(choice), deployment=deployment,
                     bindings={k: {name: rows[k].get(name) for name in _BINDINGS} for k in keys})
 
     def recheck(self, run, body, current, choice, catalog, grant):
         fresh = self._grant(run, body, current, choice, catalog)
-        if grant["reason"] == "verification_pending" and fresh["reason"] == "allowed":
-            fresh.update(reason=grant["reason"], requiresApproval=True)
+        if grant["reason"] == "verification_pending" and fresh["reason"] == "infrastructure_change":
+            fresh["reason"] = grant["reason"]
         if fresh != grant:
             raise ApplicationError(409, "policy.authorization_stale", "The authorized resources changed")
 

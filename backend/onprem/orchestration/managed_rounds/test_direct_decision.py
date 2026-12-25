@@ -32,8 +32,7 @@ class DecisionTest(unittest.IsolatedAsyncioTestCase):
         self.runner = decisions.DirectDecisionRunner(self.context, dict(
             providers=dict(kubernetes_scale=dict(deployments={"worker": "NRF"}))))
         self.enterContext(patch.object(decisions, "action_catalog", return_value={"scale_nf": "kubernetes"}))
-        self.enterContext(patch.object(decisions, "serving_topology", return_value={}))
-        self.enterContext(patch.object(decisions, "candidates", return_value=[]))
+        self.enterContext(patch.object(self.runner.authorization, "_scale_options", return_value={"worker": [2]}))
         self.execute = self.enterContext(patch.object(DecisionActions, "execute", return_value={}))
 
     async def save(self, run, decisionEvent):

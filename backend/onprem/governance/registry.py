@@ -13,20 +13,17 @@ def _executor(domain, *actions):
     return _Agent("executor", domain, actions, ("network:read", domain + ":execute"))
 
 
+def _reviewer(domain):
+    return _Agent("observer", domain, (), ("network:read",))
+
+
 _AGENTS = MappingProxyType({
     "planner": _Agent("planner", "management", ("plan_actions",), ("network:read", "plan:propose")),
     "monitor": _Agent("observer", "observability", ("observe_network",), ("network:read",)),
-    "qos": _executor("qos", "update_qos"),
-    "ran": _executor("ran", "deploy_gnb", "reattach_ue"),
-    "core": _executor("core", "reestablish_sessions"),
-    "resource": _executor(
-        "resource",
-        "start_service_flows",
-        "stop_service_flows",
-        "place_application",
-        "remove_application",
-        "scale_nf",
-    ),
+    "qos": _reviewer("qos"),
+    "ran": _reviewer("ran"),
+    "core": _reviewer("core"),
+    "resource": _executor("resource", "scale_nf"),
 })
 
 _EXECUTORS = MappingProxyType({
