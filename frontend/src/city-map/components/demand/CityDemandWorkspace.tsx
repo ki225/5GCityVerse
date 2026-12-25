@@ -6,7 +6,6 @@ import {CityDemandWorkspaceModel,type WorkspaceState} from '../../domain/cityDem
 import {useActiveBootstrapScenario} from '../../../onprem/components/OnpremRuntime/CityBootstrapGate'
 import {resolveDemandLimit,demandLimitMessage,demandLimitReached} from '../../../domain/scenarioLimits'
 import {summarizeReceivers,receiverSummaryText} from '../../domain/startupDisplay'
-import { residentForDemand } from '../../../onprem/services/city/cityPopulation'
 import { useCityDemand } from '../../context/CityDemandContext'
 import { terms, workspaceMessage, slotReasonMessage, serviceName, positionText } from '../../../i18n/terms'
 import { StatusBadge } from '../../../theme/StatusBadge'
@@ -76,12 +75,14 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,ta
     await model.save()
   }
   const limit=resolveDemandLimit(catalog?.limits),limitText=demandLimitMessage(state.demands.length,limit),atLimit=demandLimitReached(state.demands.length,limit)
+  const needsPosition=editable && state.demands.some(d=>!d.position)
   const addHint=atLimit?terms.limitReached:catalog&&!availableUes(catalog,state.demands).length?terms.noUnusedUe:undefined
-  return <section data-testid="structured-city-demand-workspace" className="space-y-3 rounded-xl border border-emerald-200 bg-white p-3">
+  return <section data-testid="structured-city-demand-workspace" className="space-y-3 rounded-xl border border-primary-200 bg-white p-3">
     {!catalog && <CatalogState failed={Boolean(state.error)} refresh={refresh} message={state.catalogLoadFailed ? terms.loadFailed : workspaceMessage(state.error)}/>}
     {catalog && state.error && <p role="alert" className="text-xs text-red-700">{state.launchStage && terms[state.launchStage]+' · '}{workspaceMessage(state.error)}</p>}
     {catalog&&<>
       {locked&&<p role="status" className="text-xs text-slate-600">實驗進行中，以下設定僅供查看。</p>}
+      {needsPosition&&<p role="status" className="text-sm">請在流量設定中為每台 UE 選擇位置，再儲存情境。</p>}
       {limitText&&<p role="alert" data-testid="city-demand-over-limit" className="text-xs text-red-700">{limitText}</p>}
       <div role="tabpanel" id="learn-demand-panel" aria-labelledby="learn-demand-tab" hidden={tab!=='demand'} className="space-y-3">
       <div className="flex items-center justify-between gap-3 text-xs">
@@ -93,25 +94,26 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,ta
       <div className="demand-list">{state.demands.map(d=>{
         const profile=catalog.catalog.services[d.serviceId]?.trafficProfiles[d.traffic.profileId]
         const rate=d.traffic.loadParameters.targetSendRateBps??profile?.defaultBps
-        const resident=residentForDemand(city?.population,d.ueId)
-        const position=d.position??resident?.position
-        const source=d.position ? (catalog.positionedDemands ? 'demand' : undefined) : resident?.positionSource
+        const action=d.position?'移動':'在地圖定位'
         const ue=catalog.cityDefinition.ueRoster.find(row=>row.ueId===d.ueId)
-        return <button type="button" key={d.demandId} data-testid="structured-service-demand" className="row-pulse"
+        return <div key={d.demandId} className="flex gap-1">
+          <button type="button" data-testid="structured-service-demand" className="row-pulse flex-1"
           onClick={()=>onSelectDemand?.({kind:'edit',id:d.demandId,focus:true})}>
           <strong>{d.ueId}</strong><span>{serviceName(d.serviceId,ue?.serviceIds.indexOf(d.serviceId)??0)}</span>
-          <span>{formatRate(rate)}</span><small>{positionText(position??undefined,source)}</small>
-        </button>
+          <span>{formatRate(rate)}</span><small>{positionText(d.position,catalog.positionedDemands?'demand':undefined)}</small>
+          </button>
+          {editable&&<button type="button" aria-label={action+' '+d.ueId} onClick={()=>onSelectDemand?.({kind:'move',id:d.demandId})}>{action}</button>}
+        </div>
       })}</div>
       <div className="learning-actions text-xs">
         <button type="button" title={addHint} disabled={!editable||Boolean(addHint)} onClick={()=>onSelectDemand?.({kind:'place'})} className="min-h-9 rounded border px-3">{terms.addDemand}</button>
-        <button type="button" disabled={state.pending || Boolean(limitText) || (!editable && !(reconciling && (!state.draft || state.draft.editable)))}
+        <button type="button" disabled={state.pending || needsPosition || Boolean(limitText) || (!editable && !(reconciling && (!state.draft || state.draft.editable)))}
           onClick={async()=>{
             if(state.uncertain)await model.retry()
             else await save()
             const next=model.getSnapshot()
             if(!next.error&&!next.uncertain&&next.draft)onGoals?.()
-          }} className="min-h-9 rounded bg-emerald-700 px-4 font-semibold text-white disabled:opacity-40">{reconciling ? terms.reconcile : '保存並前往 AI 管理目標'}</button>
+          }} className="min-h-9 rounded bg-primary-600 px-4 font-semibold text-white disabled:opacity-40">{reconciling ? terms.reconcile : '保存並前往 AI 管理目標'}</button>
         {!editable&&<button type="button" onClick={onGoals} className="min-h-9 rounded border px-3">查看 AI 管理目標</button>}
       </div>
       </div>
@@ -137,11 +139,11 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,ta
       {state.draft?.status==='frozen'&&!locked&&!state.draft.nativeExecution.submission&&state.error&&
         <button type="button" disabled={state.pending||state.uncertain} className="text-xs underline" onClick={model.copyUnstarted}>複製到新草稿並清除授權</button>}
       <div className="learning-actions text-xs">
-        <button type="button" disabled={editing || state.pending || Boolean(limitText) || (!editable && !(reconciling && (!state.draft || state.draft.editable)))}
+        <button type="button" disabled={editing || state.pending || needsPosition || Boolean(limitText) || (!editable && !(reconciling && (!state.draft || state.draft.editable)))}
           onClick={()=>void (state.uncertain ? model.retry() : save())} className="min-h-9 rounded border px-3">{reconciling ? terms.reconcile : '保存管理目標'}</button>
-        <button type="button" data-testid="scenario-start" disabled={locked || state.pending || !state.draft || Boolean(limitText) || reconciling ||
+        <button type="button" data-testid="scenario-start" disabled={locked || needsPosition || state.pending || !state.draft || Boolean(limitText) || reconciling ||
           (!state.launchStage && Boolean(state.draft.nativeExecution.submission) && !model.canRetryStart()) || dirty || editing || negotiating}
-          onClick={async()=>{if(await model.launch())onStarted?.()}} className="min-h-9 rounded bg-emerald-700 px-4 font-semibold text-white disabled:opacity-40">
+          onClick={async()=>{if(await model.launch())onStarted?.()}} className="min-h-9 rounded bg-primary-600 px-4 font-semibold text-white disabled:opacity-40">
           {state.operationRef && !state.admission ? terms.readOperation : state.launchStage && state.error ? (state.uncertain ? terms.reconcile : terms.retry) : terms.start}</button>
       </div>
       </div>

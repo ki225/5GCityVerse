@@ -63,7 +63,7 @@ export function AgentGovernance({ running }: { running: boolean }) {
           <p>影響需求 {row.affectedDemands.join('、') || '無'}</p>
           <dl>{Object.entries(row.choice).map(([key, value]) => <div key={key} className="flex gap-2"><dt>{key}</dt><dd>{String(value)}</dd></div>)}</dl>
           <p>期限 {date(row.expiresAt)}{expired && ' · 已逾期'}</p>
-          <button type="button" disabled={busy || expired} onClick={() => void act(() => decideApproval(row, true))} className="min-h-9 rounded bg-emerald-700 px-4 font-semibold text-white disabled:opacity-40">核准</button>
+          <button type="button" disabled={busy || expired} onClick={() => void act(() => decideApproval(row, true))} className="min-h-9 rounded bg-primary-600 px-4 font-semibold text-white disabled:opacity-40">核准</button>
           <button type="button" disabled={busy || expired} onClick={() => void act(() => decideApproval(row, false))} className="ml-2 min-h-9 rounded border px-3">拒絕</button>
         </div>
       })}

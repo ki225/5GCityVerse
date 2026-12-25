@@ -1,3 +1,4 @@
+import {residentForDemand} from '../../onprem/services/city/cityPopulation'
 import { api } from '../../services/apiPaths'
 import {useEffect,useMemo,useRef,useState} from 'react'
 import { terms,siteNames,positionText } from '../../i18n/terms'
@@ -21,14 +22,14 @@ export function NodeDetailPanel({node,progress,onClose}:{node:CityObject;progres
   const source=useMemo(()=>new HttpInfraSource(import.meta.env.VITE_CITY_INFRA_API_URL || apiBaseUrl()+api.infra,sessionHeaders),[])
   const bound=!monitor.error && observationMatchesCity(monitor.snapshot,city.caps?.cityAccessCatalog,monitor.now)
   const health=bound?monitor.snapshot?.infra.find(s=>s.id===node.id&&observationFresh(s,monitor.now)):undefined
-  const resident=node.layer==='ue'?city.population?.residents.find(r=>r.deviceId===node.label):null
-  const row=resident && resident.scenarioId===progress?.roundId ? progress?.ues.find(r=>r.deviceId===resident.deviceId):null
-  const status=resident ? city.populationError?'unknown':residentStatus[resident.status] : healthStatus[siteState(health,monitor.now)]
+  const resident=node.layer==='ue'?residentForDemand(city.population,node.label):null
+  const row=node.layer==='ue' ? progress?.ues.find(r=>r.deviceId===node.label||r.deviceId===resident?.deviceId):null
+  const status=node.layer==='ue' ? city.populationError||!resident?'unknown':residentStatus[resident.status] : healthStatus[siteState(health,monitor.now)]
   const capacity=health?.nfCapacity
   const rows=[
-    [terms.category,resident?terms.ue:siteNames[node instanceof DataCenter?node.tier:'ran']],
-    [terms.position,positionText(node.position,resident?.positionSource)],
-    ...(resident ? [[terms.allocation,terms[resident.status]],[terms.baseStation,row?.actualGnbId??(row?.expectedGnbId?terms.expected+' '+row.expectedGnbId:'—')]] :
+    [terms.category,node.layer==='ue'?terms.ue:siteNames[node instanceof DataCenter?node.tier:'ran']],
+    [terms.position,positionText(node.position,node.layer==='ue'?'demand':undefined)],
+    ...(node.layer==='ue' ? [[terms.allocation,resident?terms[resident.status]:'—'],[terms.baseStation,row?.actualGnbId??(row?.expectedGnbId?terms.expected+' '+row.expectedGnbId:'—')]] :
       [[terms.replicas,health?`${health.readyReplicas??'—'} / ${health.desiredReplicas??'—'}`:'—'],[terms.functions,health?.workloads.filter(w=>w.desiredReplicas!==0).length??'—']]),
     ...(capacity ? [['NF Pod 占用 / 上限',`${capacity.usedNfPods} / ${capacity.maxNfPods}`],
       ['可用 NF Pod 數',capacity.freeNfPods],['站點占用成本',capacity.cost===null?'—':`${(capacity.cost*100).toFixed(1)}%`]] : [])

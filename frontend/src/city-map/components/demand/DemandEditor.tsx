@@ -4,7 +4,7 @@ import type {DemandCatalog,ServiceDemand} from '../../../services/intent/cityDem
 import type {Point} from '../../domain/model'
 import {formatRate,RATE_GRANULARITY_BPS,RATE_STEP_BPS} from '../../domain/rateFormat'
 
-export type DemandSelection = {kind:'place'} | {kind:'new';row:ServiceDemand} | {kind:'edit';id:string;focus?:boolean} | null
+export type DemandSelection = {kind:'place'} | {kind:'move';id:string} | {kind:'new';row:ServiceDemand} | {kind:'edit';id:string;focus?:boolean} | null
 
 function servicesFor(catalog:DemandCatalog,ueId:string) {
   const ue=catalog.cityDefinition.ueRoster.find(row=>row.ueId===ueId)

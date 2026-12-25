@@ -33,13 +33,15 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
   const [showLabels,setShowLabels]=useState(true)
   const mapRegion=useRef<HTMLElement>(null)
   const population=city.population
-  const claimed=useMemo(()=>new Set(planning ? state.demands.map(row=>residentForDemand(population,row.ueId)?.deviceId) : []),[planning,state.demands,population])
+  const demands=planning ? state.demands : state.nativeDraft?.serviceDemands ?? state.demands
+  const rows=useMemo(()=>demands.map(row=>({row,position:row.position})),[demands])
   const atLimit=demandLimitReached(state.demands.length,model.demandLimit())
   const choices=state.catalog ? availableUes(state.catalog,state.demands) : []
   const disabledReason=atLimit?terms.limitReached:!choices.length?terms.noUnusedUe:!model.editable()?terms.locked:undefined
-  const placing=planning && selection?.kind==='place' && !disabledReason
+  const moving=selection?.kind==='move' && model.editable() ? demands.find(d=>d.demandId===selection.id) : undefined
+  const placing=planning && (Boolean(moving) || (selection?.kind==='place' && !disabledReason))
+  const placementLabel=placing?'取消定位':disabledReason??terms.placeUe
   const [preview,setPreview]=useState<Point|null>(null)
-  const rows=state.demands.map(row=>({row,position:row.position??residentForDemand(population,row.ueId)?.position??undefined}))
   const edited=selection?.kind==='edit' ? rows.find(r=>r.row.demandId===selection.id) : undefined
   const target=edited ? {...edited,editing:true} : selection?.kind==='new' ? {row:selection.row,position:selection.row.position,editing:false} : null
   useEffect(()=>{
@@ -47,7 +49,7 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
     if(!selection)return
     monitor.setSelectedId(null)
     renderer?.select(null)
-    if(selection.kind==='place')mapRegion.current?.focus({preventScroll:true})
+    if(selection.kind==='place'||selection.kind==='move')mapRegion.current?.focus({preventScroll:true})
     mapRegion.current?.scrollIntoView({block:'nearest'})
     if(selection.kind==='edit' && selection.focus && edited?.position)renderer?.focusPoint(edited.position)
     const escape=(e:KeyboardEvent)=>{if(e.key==='Escape'){onSelectDemand(null);mapRegion.current?.focus({preventScroll:true})}}
@@ -66,17 +68,18 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
       const old=new Set(map.ordered('ue').map(node=>node.id))
       const links=new Map(map.links.filter(link=>map.get(link.from)?.layer==='ue').map(link=>[link.from,link]))
       const connections=new Map(progress?.ues.map(row=>[row.deviceId,row]))
-      for(const ue of population?.residents??[]){
-        if(claimed.has(ue.deviceId)||!ue.position||!pointWithinBounds(ue.position,catalog.coordinates.bounds))continue
-        const id='resident/'+ue.deviceId
-        const color=statusMeta[city.populationError?'unknown':residentStatus[ue.status]].color
+      if(!planning) for(const {row:demand,position} of rows){
+        if(!position||!pointWithinBounds(position,catalog.coordinates.bounds))continue
+        const ue=residentForDemand(population,demand.ueId)
+        const id='resident/'+demand.ueId
+        const color=statusMeta[city.populationError||!ue?'unknown':residentStatus[ue.status]].color
         old.delete(id)
         let node=map.get(id)
         if(!node || node.color!==color){
           if(node){map.remove(id);links.delete(id)}
-          node=map.add(new CityObject('resident','ue',{id,label:ue.deviceId,...ue.position,color}))
-        }else node.setPosition(ue.position.x,ue.position.y)
-        const row=ue.scenarioId===progress?.roundId ? connections.get(ue.deviceId) : undefined
+          node=map.add(new CityObject('resident','ue',{id,label:demand.ueId,...position,color}))
+        }else node.setPosition(position.x,position.y)
+        const row=round && progress?.roundId===round ? connections.get(demand.ueId)??(ue && connections.get(ue.deviceId)) : undefined
         const dest=city.populationError ? null : row?.actualGnbId??row?.expectedGnbId, expected=!row?.actualGnbId
         const link=links.get(id)
         if(link && (link.to!==dest||link.expected!==expected))map.removeLink(link.id)
@@ -85,7 +88,7 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
       }
       for(const id of old)map.remove(id)
     })
-  },[map,catalog,population,progress,city.populationError,claimed])
+  },[map,catalog,population,progress,city.populationError,planning,rows,round])
   useEffect(()=>renderer?.registerPainter('resident',(node,{ctx,projection})=>{
     const p=projection.project(node.position)
     ctx.beginPath(); ctx.arc(p.x,p.y,5,0,Math.PI*2); ctx.fillStyle=monitor.showHealth ? node.color : colors.slate[500]; ctx.fill()
@@ -96,10 +99,10 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
   if(!map||!catalog)return <section className="city-lab city-network-map"><header className="city-board-header"><h2>{terms.mapTitle}</h2></header></section>
   const inspectorOpen=Boolean(selected)
   const close=()=>{monitor.setSelectedId(null);renderer?.select(null);mapRegion.current?.focus({preventScroll:true})}
-  const unlocated=population?.residents.filter(ue=>!ue.position||!pointWithinBounds(ue.position,catalog.coordinates.bounds)).length
   return <section ref={mapRegion} tabIndex={-1} className="city-lab city-network-map" aria-labelledby="city-network-map-title" data-testid="city-network-map">
     <header className="city-board-header">
       <h2 id="city-network-map-title">{terms.mapTitle}</h2>
+      {placing && <span role="status" className="text-xs">點選地圖空白處放置 {moving?.ueId??terms.ue}</span>}
     </header>
     <div className="city-map-surface" data-inspector-open={inspectorOpen} data-placing={placing}
       onPointerLeave={()=>setPreview(null)} onPointerMove={e=>{
@@ -116,7 +119,11 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
             if(!matchMedia('(prefers-reduced-motion: reduce)').matches)control?.animate([{translate:'-3px'},{translate:'3px'},{translate:'0px'}],180)
             return true
           }
-          if(!renderer.sceneryAt(point))onSelectDemand({kind:'new',row:newDemand(state.catalog,choices[0].ueId,point)})
+          if(renderer.sceneryAt(point))return true
+          if(moving){
+            model.replaceDemands(state.demands.map(d=>d.demandId===moving.demandId?{...d,position:point}:d))
+            if(!model.getSnapshot().error)closeEditor()
+          }else onSelectDemand({kind:'new',row:newDemand(state.catalog,choices[0].ueId,point)})
           return true
         }}
         onSelect={node=>{if(node && target)onSelectDemand(null);monitor.setSelectedId(node instanceof Gnb||node instanceof DataCenter||node?.layer==='ue'?node.id:null);monitor.setPathId(null)}}/>
@@ -128,10 +135,10 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
         status={{ visible: monitor.showHealth, setVisible: monitor.setShowHealth }}
         labels={{ visible: showLabels, setVisible: setShowLabels }}
         unbound={Boolean(monitor.snapshot && (monitor.snapshot.configDigest !== catalog.configDigest || monitor.snapshot.cityId !== catalog.cityId))}>
-        {planning && <span data-tip={disabledReason??terms.placeUe}><button type="button" className="place-toggle" title={disabledReason??terms.placeUe}
-          disabled={Boolean(disabledReason)} aria-pressed={placing} onClick={()=>onSelectDemand(placing?null:{kind:'place'})}>{terms.placeUe}</button></span>}
+        {planning && <span data-tip={placementLabel}><button type="button" className="place-toggle" title={placementLabel}
+          disabled={!placing && Boolean(disabledReason)} aria-pressed={placing} onClick={()=>onSelectDemand(placing?null:{kind:'place'})}>{placing?'取消定位':terms.placeUe}</button></span>}
       </MapLayers>
-      <MapLegend total={population?.total} unlocated={planning ? (population?.residents.filter(r=>!claimed.has(r.deviceId) && (!r.position || !pointWithinBounds(r.position,catalog.coordinates.bounds))).length??0)+rows.filter(r=>!r.position).length : unlocated}/>
+      <MapLegend total={rows.length} unlocated={rows.filter(r=>!r.position).length}/>
       <aside className="city-map-inspector" aria-hidden={!inspectorOpen} data-closing={detail.closing}>
         {detail.content && <NodeDetailPanel key={detail.content.id} node={detail.content} progress={progress} onClose={close}/>}
       </aside>

@@ -336,7 +336,7 @@ function Questions({ draft, report, onNext }: { draft: DemandDraft; report: Mana
     {!ready && <p className="text-slate-600">回合完成且報告與目前需求版本一致時，才能詢問 AI。</p>}
     <AssistantLog assistant={assistant} />
     <p>下一輪草稿沿用原有流量與管理目標；擴充與重新連線授權會清除，須由您重新同意。</p>
-    <button type="button" className="min-h-9 rounded bg-emerald-700 px-4 font-semibold text-white"
+    <button type="button" className="min-h-9 rounded bg-primary-600 px-4 font-semibold text-white"
       onClick={() => next([])}>建立下一輪草稿</button>
     {options.length > 0 && <fieldset className="space-y-2 rounded border p-2">
       <legend className="font-semibold">可選：放寬未達標的目標（依優先級排列）</legend>

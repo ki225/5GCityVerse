@@ -80,7 +80,7 @@ export function TopNavigation({ route: { view, filters }, navigate }: { route: A
     const observing = view !== null && view !== 'experiments';
     return <nav className="obs-topnav" aria-label="主要導覽">
         <span className="obs-brand"><svg viewBox="0 0 28 28" width="26" height="26" aria-hidden="true">
-            <rect x="1" y="1" width="26" height="26" rx="7" fill="#0f766e"/>
+            <rect x="1" y="1" width="26" height="26" rx="7" fill="var(--color-primary-600)"/>
             <path d="M7 20v-6m5 6V9m5 11V6m5 14V11" stroke="white" strokeWidth="2.5"/>
         </svg>5GCityVerse</span>
         <RouteLink href={hrefFor(null, filters)} current={view === null} navigate={navigate}>城市模擬</RouteLink>

@@ -97,6 +97,7 @@ export function IntentUnderstanding({ catalog, demands, onApply }: {
       <textarea className="w-full rounded border p-2" rows={3} maxLength={4000} value={input} placeholder={example}
         onChange={event => setInput(event.target.value)} />
     </label>
+    <p>可填寫「位置 (x, y)」，或加入需求後在地圖定位。</p>
     <div className="flex flex-wrap gap-2">
       <button type="button" disabled={busy || !input.trim()} onClick={() => void analyze()} className="min-h-9 rounded border px-3 disabled:opacity-40">{busy ? '分析中…' : '分析需求'}</button>
       {example && <button type="button" onClick={() => setInput(example)} className="min-h-9 rounded border px-3">帶入範例</button>}
@@ -141,7 +142,7 @@ export function IntentUnderstanding({ catalog, demands, onApply }: {
         <ul className="list-disc pl-4">{result.assumptions.map((assumption, i) => <li key={i}>{assumption}</li>)}</ul>
       </div>}
       {error && <p role="alert" className="text-red-700">{error}</p>}
-      <button type="button" disabled={!ready || error !== null} onClick={confirm} className="min-h-9 rounded bg-emerald-700 px-4 font-semibold text-white disabled:opacity-40">確認加入需求</button>
+      <button type="button" disabled={!ready || error !== null} onClick={confirm} className="min-h-9 rounded bg-primary-600 px-4 font-semibold text-white disabled:opacity-40">確認加入需求</button>
     </div>}
   </section>
 }

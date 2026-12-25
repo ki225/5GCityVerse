@@ -218,7 +218,7 @@ function Panel({ catalog, draft, negotiableIds, onSettled, onBlocked }: Props) {
         </li>)}</ul>
       </li>)}</ul>
       {!valid && <p role="alert" className="text-red-700">方案內容與目前需求不一致，無法接受；請重新整理。</p>}
-      {offer && <button type="button" disabled={busy || !valid} onClick={() => settle(offer, i)} className="min-h-9 rounded bg-emerald-700 px-4 font-semibold text-white disabled:opacity-40">接受方案 {i + 1}</button>}
+      {offer && <button type="button" disabled={busy || !valid} onClick={() => settle(offer, i)} className="min-h-9 rounded bg-primary-600 px-4 font-semibold text-white disabled:opacity-40">接受方案 {i + 1}</button>}
     </article>
   }
 

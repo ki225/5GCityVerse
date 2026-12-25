@@ -3,7 +3,7 @@ import { colors } from './colors'
 export const statusMeta = {
   idle:      { label: '未部署', icon: '○', color: colors.zinc[600], background: colors.zinc[100] },
   deploying: { label: '部署中', icon: '◐', color: colors.amber[800], background: colors.amber[50] },
-  running:   { label: '運行',   icon: '●', color: colors.emerald[700], background: colors.emerald[50] },
+  running:   { label: '運行',   icon: '●', color: colors.primary[700], background: colors.primary[50] },
   error:     { label: '異常',   icon: '×', color: colors.red[700], background: colors.red[50] },
   unknown:   { label: '未知',   icon: '？', color: colors.sky[800], background: colors.sky[50] },
   ended:     { label: '已結束', icon: '■', color: colors.zinc[800], background: colors.zinc[200] },

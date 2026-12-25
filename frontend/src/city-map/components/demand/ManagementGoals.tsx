@@ -210,7 +210,7 @@ export function ManagementGoals({ demands, value, onChange, disabled, onDirty, s
       {changed && <p role="status" className="text-amber-700">有尚未套用的變更。</p>}
       <div className="flex flex-wrap gap-2">
         <button type="button" disabled={!changed || Boolean(input.trim()) || errors.length > 0 || pending.length > 0 || problems.length > 0}
-          onClick={() => { onChange(draft); setNotes([]) }} className="min-h-9 rounded bg-emerald-700 px-4 font-semibold text-white disabled:opacity-40">套用管理目標</button>
+          onClick={() => { onChange(draft); setNotes([]) }} className="min-h-9 rounded bg-primary-600 px-4 font-semibold text-white disabled:opacity-40">套用管理目標</button>
         <button type="button" disabled={!editing} onClick={() => { setDraft(value); clearChat() }} className={button}>還原</button>
       </div>
     </fieldset>
