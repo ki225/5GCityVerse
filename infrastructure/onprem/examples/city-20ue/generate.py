@@ -168,6 +168,9 @@ def build(ue_count=20, gnb_count=4):
                 "residentPod": {"trafficManagerImage": traffic_manager_image(),
                                 **json.loads(json.dumps(RESIDENT_POD_BUDGET))},
             }
+        elif record["ref"] == "central-capacity":
+            record["version"] = "city-20ue-example-v2"
+            record["data"]["cap"] = dict(cpuMillicores=3600, memoryBytes=4096 * 1024**2)
         elif record["kind"] == "nf":
             record["version"] = "city-20ue-example-v3"
             record["data"]["maxNfPods"] = {"edge-capabilities": 1, "upf-capabilities": 2,

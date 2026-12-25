@@ -2,11 +2,11 @@
   {
     "ref": "central-capacity",
     "kind": "capacity",
-    "version": "city-20ue-example-v1",
+    "version": "city-20ue-example-v2",
     "data": {
       "cap": {
-        "cpuMillicores": 2300,
-        "memoryBytes": 2415919104
+        "cpuMillicores": 3600,
+        "memoryBytes": 4294967296
       }
     }
   },
