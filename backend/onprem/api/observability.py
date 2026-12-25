@@ -196,3 +196,31 @@ class Observability:
                             cleanup=value.get('cleanupStatus'))
 
         return reply(await asyncio.to_thread(read))
+
+class RequestFailures:
+    def __init__(self, app, context):
+        self.app = app
+        self.context = context
+
+    async def __call__(self, scope, receive, send):
+        if scope['type'] != 'http':
+            return await self.app(scope, receive, send)
+        started = time.monotonic()
+        status = 500
+
+        async def observe(message):
+            nonlocal status
+            if message['type'] == 'http.response.start':
+                status = message['status']
+            await send(message)
+
+        try:
+            await self.app(scope, receive, observe)
+        finally:
+            endpoint = getattr(scope.get('endpoint'), '__name__', None)
+            if endpoint and status >= 400:
+                level = 'error' if status >= 500 else 'warning'
+                duration = round((time.monotonic() - started) * 1000)
+                self.context.recorder.add('api', 'request_failed', resource=endpoint, level=level,
+                                          code=status, durationMs=duration)
+                self.context.logs.put('backend', f'{endpoint} HTTP {status} {duration}ms', time.time(), level=level)

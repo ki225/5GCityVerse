@@ -115,7 +115,7 @@ def create_app(*, settings=None, context=None):
     city_observability = CityObservabilityController(context, reader=context.city_observability_reader)
     from backend.onprem.api.intents.intents import IntentController
     from backend.onprem.api.intents.agents import AgentController
-    from backend.onprem.api.observability import Observability
+    from backend.onprem.api.observability import Observability, RequestFailures
     intents = IntentController(context)
     from backend.onprem.api.scenarios.controllers import CityDemandController
     city_demands = CityDemandController(context)
@@ -127,6 +127,7 @@ def create_app(*, settings=None, context=None):
             AttachmentDefinitionError: attachment_definition_error_handler,
             ApplicationError: application_error_handler})
     app.state.context = context
+    app.add_middleware(RequestFailures, context=context)
     app.add_middleware(OperatorAccess, origins=context.settings.cors_origins)
     app.add_middleware(CORSMiddleware,
         allow_origins=list(context.settings.cors_origins), allow_credentials=False,

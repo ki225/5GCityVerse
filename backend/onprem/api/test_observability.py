@@ -191,6 +191,14 @@ class ObservabilityTest(ApiCase):
         rows = (await self.read(source='kubernetes'))['items']
         self.assertEqual([r['kind'] for r in rows], ['watch_resumed', 'pod_deleted', 'watch_gap'])
 
+    async def test_api_failures_only_log_endpoint_and_status(self):
+        response = await self.client.get('/api/observability/events?unknown=untrusted')
+        self.assertEqual(response.status_code, 400)
+        self.app.state.context.recorder.flush()
+        event, = (await self.read(source='api'))['items']
+        self.assertEqual((event['resource'], event['detail']['code']), ('events', 400))
+        self.assertNotIn('untrusted', str(event))
+
     async def test_event_transaction(self):
         self.begin()
         with self.assertRaises(RuntimeError), self.store.database.connection() as db:
