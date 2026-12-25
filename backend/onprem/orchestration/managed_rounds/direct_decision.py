@@ -16,6 +16,7 @@ from backend.onprem.governance.managed_actions import scale_rejection
 from backend.onprem.domain.intents.proposal_schema import validate
 from backend.onprem.orchestration.observations.network_state import network_state
 from backend.onprem.agents.delegation import Delegation
+from backend.onprem.agents.reviews import reviews
 from backend.onprem.runtime.scenarios.decision_actions import action_catalog
 from backend.onprem.runtime.ue.direct_gnb import candidates, serving_topology
 
@@ -150,6 +151,7 @@ class DirectDecisionRunner:
                 targets = body.get("qualityTargets", {})
                 data = network_state(self.context, body, current, latest_rtt)
                 demands = data["demands"]
+                data["agentReviews"] = reviews(self.context.agent_registry, data)
                 data["previousDecisions"] = [
                     {k: d.get(k) for k in ("choice", "applied", "improved", "errorCode", "comparisons")}
                     for d in current.get("aiDecisions", [])[-5:]
@@ -183,12 +185,13 @@ class DirectDecisionRunner:
                         "discussion",
                         data,
                         "Assess capacity, QoS and session continuity from these measurements and targets. "
+                        "Reconcile independent agentReviews. Report disagreements and missing reviews. "
                         "Treat stale or unknown evidence as unverified. Distinguish allocatable from free capacity. "
                         "State concrete observations or missing metrics for each perspective.",
                         roles,
                         "qos_policy",
                     )
-                    await event("discussed", discussion=notes, provenance=list(provenance))
+                    await event("discussed", discussion=notes, agentReviews=data["agentReviews"], provenance=list(provenance))
                     phase = "decision"
                     plan = await ask(
                         client,
