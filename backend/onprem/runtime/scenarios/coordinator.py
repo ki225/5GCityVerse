@@ -86,7 +86,6 @@ class RoundCoordinator:
                 raise ApplicationError(409, 'scenario.control_changed', 'Cannot resume this round')
             snapshot = await asyncio.to_thread(self.direct.store.control_iterations, request)
             if pause:
-                # Never interrupt an admitted write, its readback, or its compensation.
                 latest = (snapshot.get('aiDecisions') or [{}])[-1]
                 if latest.get('phase') == 'applying':
                     schedule = self._decision_schedules.get(run)
@@ -275,7 +274,7 @@ class RoundCoordinator:
                     count = max(count, current.get('automaticDecisions', 0))
                     recovery = current.get('intentRecovery') or {}
                     if recovery and recovery.get('status') != 'pending':
-                        break  # a recovery consumes at most one of this round's remaining decisions
+                        break
                     blocked = None
                     if current.get('humanHandoff'):
                         blocked = 'human_handoff'
@@ -290,7 +289,6 @@ class RoundCoordinator:
                             await self.direct.save(run, intentRecovery=dict(recovery, status='blocked', reasonCode=blocked))
                         break
                     if not recovery and (current.get('intentMonitoring') or {}).get('allMet'):
-                        # Release the edit lock now and reserve the unused budget for a confirmed degradation.
                         await self.direct.save(run, awaitingIntentDegradation=True, editWindow='open')
                         return
                     if recovery:
@@ -301,7 +299,6 @@ class RoundCoordinator:
                         count += 1
                     latest = await asyncio.to_thread(self.direct.store.current, run)
                     if recovery:
-                        # A runner that returned before claiming a decision must not be called on every receiver poll.
                         if (latest.get('intentRecovery') or {}).get('status') == 'pending':
                             await self.direct.save(run, intentRecovery=dict(recovery, status='blocked', reasonCode='decision_not_started'))
                         break
@@ -326,7 +323,6 @@ class RoundCoordinator:
         await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _interrupt_decision(self, run, decision):
-        """Never replay a proposal or an admitted write. A matching current value does not prove ownership."""
         from backend.onprem.core import agent_telemetry
         from backend.onprem.runtime.scenarios import decision_readback
         from backend.onprem.runtime.scenarios.decision_actions import DecisionActions
@@ -348,7 +344,6 @@ class RoundCoordinator:
             if (decision.get('negotiation') or {}).get('protocol') == 'brief-propose-review-revise-arbitrate/v2':
                 fields.update(applied=False)
             else:
-                # Old snapshots may predate persistent claims. Do not infer that no write occurred.
                 fields.update(cancelledPhase='execution')
         return await self.direct.save(run, decisionEvent=(decision['id'], phase, fields))
 

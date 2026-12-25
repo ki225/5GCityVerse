@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One-command cold start of the 20-UE reference city, following README.md:
+# One-command cold start of the 20-UE city:
 # images -> city/render -> commission -> launcher -> bootstrap + subscribers -> ready.
 #
 # Run as root from the repository root (one sudo prompt for the whole run):
@@ -111,7 +111,7 @@ PY
 [[ -x $NODE_BIN/node && -x $NODE_BIN/npm ]] || die "Linux node/npm not found (use --node-bin-dir; Windows executables are unsupported)"
 "$NODE_BIN/node" -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=12)?0:1)' \
   || die "node 22.12+ required, found $("$NODE_BIN/node" -v)"
-[[ -x $PY ]] || die "project Python not found: $PY (see README: Install dependencies)"
+[[ -x $PY ]] || die "project Python not found: $PY"
 [[ -f $REPO/.env ]] || die ".env missing (copy .env.example and set OPENAI_API_KEY)"
 grep -Eq '^OPENAI_API_KEY=.+' "$REPO/.env" && ! grep -Eq '^OPENAI_API_KEY=(REPLACE_|$)' "$REPO/.env" \
   || die "OPENAI_API_KEY is not set in .env"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write an SVG for the common receiver-trial cohort. python scripts/experiments/plot_results.py comparison.json chart.svg"""
+"""Plot paired receiver results."""
 import argparse
 import json
 from pathlib import Path

@@ -1,4 +1,4 @@
-"""Per-demand gNB and application-site options with the nominal RTT of the latency model (no I/O, never raises)."""
+"""Compute serving options and link loads."""
 import logging
 from dataclasses import replace
 from types import SimpleNamespace
@@ -30,13 +30,10 @@ def _measured_bps(demand):
 
 
 def _ratio(bps, capacity_bps):
-    # Eligibility compares these values with capacity and headroom limits.
     return None if not capacity_bps else bps / capacity_bps
 
 
 def tc_summary(link_load):
-    """The compact, decision-facing form of one core_reads.link_loads entry (rates, drops and a verdict per direction), or
-    None when no direction was measured. The raw rows stay in the Prometheus readings, not in the decision input."""
     directions = {}
     for name, row in ((link_load or {}).get('directions') or {}).items():
         if row.get('sentMbps') is None:
@@ -53,13 +50,6 @@ def tc_summary(link_load):
 
 
 def tc_context(compiled, bindings, demands, gnb_ids=None):
-    """(subjects, peers, delays) to read the tc counters of the deployed gNBs with core_reads.link_loads.
-
-    peers {(role, id, interface, classid): peer id} and delays {(role, id, interface, classid): netem delay ms} come from
-    latency_rules.desired_state, the plan the latency actuator applies, so a class id means what the actuator made it mean
-    (the exporter cannot label the peer yet). UPF subjects (docs/upf-capacity-design-2026-12-06.md) are added to `subjects`
-    here and need no other change. demands must be {demandId: demand}: any other type is a programming error and raises
-    TypeError. ([], {}, {}) when the plan cannot be built from the city (logged)."""
     if not isinstance(demands, dict):
         raise TypeError(f'tc_context needs {{demandId: demand}}, got {type(demands).__name__}')
     try:
@@ -69,7 +59,6 @@ def tc_context(compiled, bindings, demands, gnb_ids=None):
             gnb_ids = [c['id'] for c in deployed_gnb_cells(compiled)]
         subjects = [('gnb', g) for g in gnb_ids]
         slots = [s['id'] for s in ((compiled or {}).get('city') or {}).get('upfSlots') or []]
-        # a UPF with a capacity has the parent class cafe:2 the exporter counts; one without has nothing to measure
         subjects += [('upf', u) for u in _upf_ids(compiled) if enabled and lm.upf_capacity_bps(model, compiled, u)]
         topo = build_topology(SimpleNamespace(compiled=compiled, bindings=bindings), {'items': []}, {}, slots)
         ues = {}
@@ -96,17 +85,10 @@ def tc_context(compiled, bindings, demands, gnb_ids=None):
 
 
 def _carries_traffic(demand):
-    # Match action_candidates.running even when a failed start left the flag set.
     return demand.get('trafficStarted') is not False and demand.get('state') != 'failed'
 
 
 def gnb_loads(compiled, demands, gnb_ids=None, tc=None):
-    """{gnbId: load} of every deployed gNB (or gnb_ids): the offered rate of the demands attached to it against the cell
-    capacity of the latency model. Capacity is per direction, so utilization is the larger of the two directions.
-    Demands whose traffic is not started are left out. measured* fields appear only where a demand has a measured rate.
-    tc = core_reads.link_loads result {('gnb', id): LinkLoad}: tcMeasured (compact tc counters of the cell) and
-    bottleneck (congested | marginal | not_congested | unknown) are added; utilization stays the model's offered/capacity.
-    Never raises; {} when the cells cannot be read."""
     try:
         model, enabled = lm.load_latency_model(compiled)
         capacity = lm.cell_capacity_bps(model) if enabled else None
@@ -136,7 +118,6 @@ def gnb_loads(compiled, demands, gnb_ids=None, tc=None):
         load['offeredBps'] = max(load['offeredUplinkBps'], load['offeredDownlinkBps'])
         load['utilization'] = _ratio(load['offeredBps'], capacity)
         measured = [v for v in (load['measuredUplinkBps'], load['measuredDownlinkBps']) if v is not None]
-        # Growing sample coverage must not look like a rising load to the forecaster.
         load['measuredUtilization'] = _ratio(max(measured), capacity) if measured and load['gnbId'] not in incomplete else None
         load['overCapacity'] = None if capacity is None else load['offeredBps'] > capacity
     for gnb_id, load in loads.items():
@@ -146,7 +127,7 @@ def gnb_loads(compiled, demands, gnb_ids=None, tc=None):
     return loads
 
 
-UPF_OVERLOAD = 1.0  # UPF utilization above this saturates its capacity
+UPF_OVERLOAD = 1.0
 
 
 def _upf_ids(compiled):
@@ -157,8 +138,6 @@ def _upf_ids(compiled):
 
 
 def upf_overloaded(utilization, bottleneck):
-    """Is a UPF over its capacity? The tc verdict decides when it has one (congested: yes, not_congested: no, whatever the
-    offered rate says); marginal, unknown or no reading fall back to the offered rate against the capacity."""
     if bottleneck == CONGESTED:
         return True
     if bottleneck == NOT_CONGESTED:
@@ -172,16 +151,6 @@ def _by_direction(demand):
 
 
 def upf_loads(compiled, demands, upf_ids=None, measured=None):
-    """{upfId: load} of the shared UPF and every slot (or upf_ids): the offered rate of the started demands served by it
-    against its capacity (docs/upf-capacity-design-2026-12-06.md 4.1). Capacity is per direction, so utilization is the larger
-    direction. A demand's serving UPF is its upfId, else the shared UPF. No capacity (off, or latency model disabled) gives
-    capacityMbps / utilization None. measured = core_reads.link_loads result {('upf', id): LinkLoad}: tcMeasured and
-    bottleneck (congested | marginal | not_congested | unknown) are added, and overloaded follows upf_overloaded.
-
-    Per UE (all in the load row): ueBps {ueId: {Uplink, Downlink}} on this UPF, afterLeaving {ueId: utilization once that UE
-    leaves}, ifMoved {ueId: utilization if all the UE's started demands were served here (the current one: utilization)},
-    utilizationIfDrained (a slot only: the shared UPF's utilization if this slot's load went back to it).
-    Never raises; {} when the city cannot be read."""
     try:
         model, enabled = lm.load_latency_model(compiled)
         shared = (((compiled or {}).get('bootstrap') or {}).get('upf') or {}).get('name')
@@ -233,8 +202,6 @@ def upf_loads(compiled, demands, upf_ids=None, measured=None):
 
 
 def upf_core_view(core, loads):
-    """coreObservations.upfs[] gain capacityMbps, urrUtilization (the larger URR direction over the capacity; the URR counts
-    what entered the UPF, so it can exceed 1) and tcMeasured where the UPF is known by id. Edits and returns `core`."""
     for row in (core or {}).get('upfs') or []:
         load = (loads or {}).get(row.get('upfId'))
         if load is None:
@@ -242,7 +209,6 @@ def upf_core_view(core, loads):
         cap = load['capacityMbps']
         row.update(capacityMbps=cap, tcMeasured=load['tcMeasured'],
                    urrUtilization=None if not cap else round(max(row.get('uplinkMbps') or 0, row.get('downlinkMbps') or 0) / cap, 3))
-    # A UPF the tc counters measure but no session report names (an accepting slot before its first session) still gets its row.
     if isinstance((core or {}).get('upfs'), list):
         named = {row.get('upfId') for row in core['upfs']}
         for upf_id, load in sorted((loads or {}).items()):
@@ -254,7 +220,6 @@ def upf_core_view(core, loads):
 
 
 def _moved_utilization(loads, gnb_id, ue_demands, current, capacity_mbps):
-    """Utilization of gnb_id if the UE with ue_demands (its started demands) were attached to it."""
     load = loads.get(gnb_id)
     if load is None or not capacity_mbps:
         return None
@@ -274,18 +239,6 @@ DEPLOYED_UPF_STATES = ('registered', 'accepting', 'draining')
 
 
 def access_options(compiled, bindings, demands, upf_slots=None, measured=None):
-    """{demandId: dict(current, options)} for demands = {demandId: demand dict with position / serviceIds / gNB ids}.
-
-    upf_slots = {slotId: dict(state=...)} from the slot registry. When the city declares UPF slots every demand also
-    gets upfOptions: the shared UPF and every slot (deployed or not) with the model RTT through that UPF from the
-    current gNB (same model; the application site and the access segment are unchanged).
-
-    measured = core_reads.link_loads result: when given (even empty), every gNB option also carries bottleneck and tcMeasured
-    (evidence beside utilization; nothing here chooses by it). Without it the options are exactly as before.
-
-    Uses the same topology builder and latency_model functions as the latency actuator, so modelRttMs equals the
-    nominal RTT the tc rules realise. modelRttMs is null when the model is disabled or inputs are missing.
-    """
     try:
         model, enabled = lm.load_latency_model(compiled)
         slot_defs = list(((compiled or {}).get('city') or {}).get('upfSlots') or [])
@@ -349,8 +302,6 @@ def access_options(compiled, bindings, demands, upf_slots=None, measured=None):
         rows = []
         for upf_id, upf_site, deployed, accepting in entries:
             row = rtt(position, current, upf_id, site)
-            # Moving the application to the UPF's site removes the UPF-to-application segment; the default site of the
-            # shared UPF is always open, any other site needs admissionBudget.maxApplicationInstances > 0.
             maximum = ((sites.get(upf_site) or {}).get('admissionBudget') or {}).get('maxApplicationInstances') or 0
             allowed = bool(upf_site) and (upf_id == shared or maximum > 0)
             with_app = rtt(position, current, upf_id, upf_site)['modelRttMs'] if allowed else None
@@ -428,7 +379,6 @@ def access_options(compiled, bindings, demands, upf_slots=None, measured=None):
 
 
 def access_note(compiled, kinds=None):
-    """The AI-facing explanation of the latency model, with the coefficients read from the model itself."""
     try:
         model, _ = lm.load_latency_model(compiled)
     except Exception:

@@ -73,12 +73,9 @@ class ScenarioCommands:
 
     async def start(self, payload, *, defer_workspace_start=False, expected_queue_id=None):
         self._validate_spatial(payload)
-        # The dispatcher can reach a frozen request well after the original submit.
         check_admission(payload.get('intentContext', {}))
         if expected_queue_id is not None and 'intentFeasibility' in payload:
             await asyncio.to_thread(self.context.city_demand_workspace.check_current, payload)
-        # A new submission defaults to negotiate, and the policy is stored with it. A queued one without a policy predates
-        # the field and meant ai, so it is refused like one queued before its policy was removed.
         policy = executable_policy(payload.get('decisionPolicy', DEFAULT_DECISION_POLICY if expected_queue_id is None else 'ai'))
         payload = dict(payload, decisionPolicy=policy)
         coordinator = self.context.round_coordinator

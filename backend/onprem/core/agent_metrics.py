@@ -1,4 +1,4 @@
-"""Low-cardinality delivery and gateway counters, independent of trace sampling."""
+"""Record gateway and export metrics."""
 import os
 from collections import Counter
 from threading import Lock
@@ -65,7 +65,7 @@ class CountedExporter(SpanExporter):
         try:
             result = self.exporter.export(spans)
         except Exception:
-            pass  # Count failures without logging exporter details (headers or endpoints).
+            pass
         with self.metrics.lock:
             self.metrics.counts["pending"] -= len(spans)
             self.metrics.counts["exported" if result == SpanExportResult.SUCCESS else "failed"] += len(spans)
@@ -76,7 +76,6 @@ class CountedExporter(SpanExporter):
 
 
 class DeliveryBatch(BatchSpanProcessor):
-    """Bound queued + in-flight spans before SDK enqueue so drops are countable without SDK internals."""
     def __init__(self, exporter, metrics):
         self.limit = int(os.getenv("OTEL_BSP_MAX_QUEUE_SIZE", "2048"))
         self.metrics = metrics

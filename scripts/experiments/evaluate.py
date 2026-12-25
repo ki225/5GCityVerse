@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Run a paired, decision-only replay. No deployment or execution. Default transport is a local mock.
-
-python scripts/experiments/evaluate.py snapshots.json --output results.json
-Only --managed-model sends approved snapshot fields to the configured provider.
-"""
+"""Replay decisions on paired inputs."""
 import argparse
 import asyncio
 from copy import deepcopy
@@ -27,7 +23,6 @@ GROUPS = ("A", "B", "C", "D", "E")
 
 
 def thaw(snapshot):
-    """Preserve time since sampling, including stale samples, with each arm starting its own deadline."""
     data = deepcopy(snapshot)
     now = time.time()
     offset = now - data["captured_at"]

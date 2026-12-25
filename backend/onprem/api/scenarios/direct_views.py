@@ -104,7 +104,7 @@ def city_view(value, observed):
             'demandId', 'ueId', 'state', 'position', 'actualGnbId', 'expectedGnbId', 'pduEstablished',
             'upfId', 'applicationSite', 'useCase', 'priority', 'qualityLevel', 'continuityRequirement',
             'direction', 'offeredBps')})
-    city = dict(demands=rows, policy=value.get('decisionPolicy', 'ai'))  # rounds stored before the field existed ran ai
+    city = dict(demands=rows, policy=value.get('decisionPolicy', 'ai'))
     if observed:
         core = observed.get('coreObservations') or {}
         city.update(decisionId=observed['id'], sites=core.get('siteBudgets', {}),
@@ -191,7 +191,7 @@ def agent_trace(d, live=None):
 
 
 def decision_source(d, live=None):
-    """Who made a stored decision: the models it called and its negotiation protocol, None for a round without one."""
+    """Report the models and protocol used for a decision."""
     pairs = {(p.get('requestedModel'), p.get('reportedModel')): None for p in d.get('provenance') or [] if isinstance(p, dict)}
     return dict(models=[dict(requested=requested, reported=reported) for requested, reported in pairs],
                 protocol=(live or d.get('negotiation') or {}).get('protocol'))

@@ -1,14 +1,12 @@
-"""The decision policy of a round."""
+"""Validate the policy for a new round."""
 from backend.onprem.core.errors import ApplicationError, ContractError
 
 DEFAULT_DECISION_POLICY = "negotiate"
-# Stored rounds may still carry these names: readable history, never executable again.
 REMOVED_POLICIES = ("ai", "rule", "hold", "greedy", "hybrid", "proactive")
 
 
 def executable_policy(value):
-    """The policy to run. A removed or malformed one (null included) is refused, never replaced by another one.
-    Only the caller can tell an omitted key, so the caller supplies the default."""
+    """Validate the submitted decision policy."""
     if value == DEFAULT_DECISION_POLICY:
         return DEFAULT_DECISION_POLICY
     if value in REMOVED_POLICIES:

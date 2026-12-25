@@ -35,7 +35,6 @@ LOG = logging.getLogger(__name__)
 
 # Seconds a delete may wait for the object to disappear; a loaded node needs well over the default 20.
 DELETE_WAIT = 40
-# Each retry requires an authoritative read and an unchanged Deployment.
 SCALE_TIMEOUTS = (20, 30, 45)
 # Seconds of the action deadline kept for unregistering and deleting the slot after the sessions are gone.
 DRAIN_REMOVAL_MARGIN = 15
@@ -50,13 +49,10 @@ class ActionRejected(ValueError):
 
 
 class OperationRepeated(RuntimeError):
-    """A resent operation that is not run again. Not an ActionRejected: the first request may have changed the network."""
 
     code = "scenario.operation_repeated"
 
 
-# What the executor can change: per kind the fields it needs, then the ones it also takes. Their ranges are checked where the
-# live rows are known; every other field (an owner, a SUPI, an address ...) is refused instead of ignored.
 ACTION_FIELDS = dict(
     start_service_flows=(dict(demandId=str), {}),
     stop_service_flows=(dict(demandId=str), {}),
@@ -74,10 +70,6 @@ ACTION_FIELDS = dict(
 
 
 def check_fields(action):
-    """ActionRejected unless the action has exactly the fields its kind supports, each of the right type.
-
-    The reasons are recorded, so they never repeat an unknown kind, and of the unknown fields only plain words (no SUPI or
-    address)."""
     kind = action.get("kind") if isinstance(action, dict) else None
     if not isinstance(kind, str) or kind not in ACTION_FIELDS:
         raise ActionRejected("Unknown round action")
@@ -95,9 +87,6 @@ def check_fields(action):
 
 
 def unmet_precondition(kind, action, row):
-    """What must happen to this demand before the action may run, None when it is ready (steer_destination checks a steer).
-
-    A missing field is not a refusal: rows of older rounds do not have them all."""
     if kind in ("update_qos", "reattach_ue", "place_application", "start_service_flows") and row.get("state") == "failed":
         return f"demand {row['demandId']} has failed and must be re-established first"
     if kind in ("update_qos", "start_service_flows") and row.get("pduEstablished") is False:
@@ -117,8 +106,7 @@ BASIS_FIELDS = ("ueId", "actualGnbId", "upfId", "pduSessionId", "pduEstablished"
 
 
 def action_basis(action, rows, slots):
-    """The facts a chosen action rests on: path, session and application of the UEs it names (for a drain, of the demands on
-    the slot) and the state of the UPF slot it names. Measurements are left out: they change all the time."""
+    """Capture the state used to authorize an action."""
     named = {action.get("demandId"), *(action.get("protects") or ())}
     ues = {r["ueId"] for r in rows if r["demandId"] in named}
     slot = action.get("slot") or action.get("upf")
@@ -130,13 +118,11 @@ def action_basis(action, rows, slots):
 
 
 def basis_change(planned, now):
-    """Why an action planned on other facts must be decided again, None when the facts still hold. Other UEs do not matter."""
     changed = sorted(k for k in planned.keys() | now.keys() if planned.get(k) != now.get(k))
     return f"{', '.join(changed)} changed since the decision was made" if changed else None
 
 
 def _restore_basis(rows):
-    """The original lock is released before a steer-back. Never replace another session or application."""
     return {key: tuple(row.get(k) for k in (*BASIS_FIELDS, "state", "podUid", "applicationPodUid", "jobStartedAt",
                                              "trafficStopped", "resumeTraffic")) for key, row in rows.items()}
 
@@ -332,14 +318,12 @@ class DecisionActions:
         return self.context.bootstrap_commission.compiled["bootstrap"]["upf"]["name"]
 
     def site_budget(self, rows, without=None):
-        """The admission budget of every site now; `without` leaves out a slot that is about to be deployed."""
         registry = registry_for(self.context)
         slots = registry.view() if registry is not None else {}
         return context_view(self.context, {k: v for k, v in slots.items() if k != without}, rows)
 
     async def reserve_move(self, run, claims, site, moving, rows):
-        """(budget, rows) for moving these rows' applications to `site`. What they need stays claimed until the action ends,
-        and both are read after the claim, so two actions that only fit one at a time cannot both see room."""
+        """Reserve capacity at the destination site."""
         ahead = claims.enter_context(self.context.resource_locks.claim(
             "site:" + site, moving_need(self.site_budget(rows), moving, site)))
         current = await asyncio.to_thread(self.context.round_coordinator.direct.store.current, run)
@@ -365,7 +349,6 @@ class DecisionActions:
         direct = self.context.round_coordinator.direct
 
         async def check_owners(state):
-            # Called under the slot lock against the same SMF version as the selection write.
             current = await asyncio.to_thread(direct.store.current, run)
             protected = protected_ues(body, current)
             if not protected:
@@ -494,18 +477,14 @@ class DecisionActions:
         return target, plan
 
     async def execute(self, run, body, action, operation=None):
-        """The only way a chosen change is written: one gateway call per action. The moves of a drain and the steer back of a
-        failed steer are calls of their own under it.
-
-        operation = the id of the decision that chose the action: it runs once, a resend gets the recorded readback. The moves
-        of a drain carry the drain's id and run under its claim."""
+        """Dispatch an approved change through the gateway."""
         kind = action.get("kind") if isinstance(action, dict) else None
-        name = kind if isinstance(kind, str) and kind in ACTION_FIELDS else "invalid"  # a made-up kind is not reported
+        name = kind if isinstance(kind, str) and kind in ACTION_FIELDS else "invalid"
         with agent_gateway.call("action", name, roundId=run) as gate:
             try:
                 if name == "invalid":
-                    check_fields(action)  # refuses it here, where nothing has read the action yet; run_action checks the rest
-                if action.get("rollback"):  # only _execute may compensate; the mark lifts checks of a normal steer
+                    check_fields(action)
+                if action.get("rollback"):
                     raise ActionRejected("A rollback cannot be requested")
                 if operation and gate.parent is None:
                     state, detail = await asyncio.to_thread(self.context.round_coordinator.direct.store.claim_execution,
@@ -616,7 +595,6 @@ class DecisionActions:
         direct = self.context.round_coordinator.direct
         definition = msgspec.convert(body["cityScenarioDefinition"], type=ScenarioDefinition)
         demands = {d.demand_id: d for d in definition.demands}
-        # The UE and its session follow from the round's own submission and rows; an action only names a demand of this round.
         if getattr(definition, "scenario_run_id", run) != run:
             raise ActionRejected("The submission belongs to another round")
         demand = demands.get(action["demandId"])
@@ -642,7 +620,7 @@ class DecisionActions:
                         or restore["basis"] != _restore_basis(rows)):
                     raise ActionRejected("The failed move no longer owns this UE path")
             chosen, planned = getattr(self, "basis", None) or (None, None)
-            registry = registry_for(self.context) if chosen is action else None  # not for the moves of a drain or a steer back
+            registry = registry_for(self.context) if chosen is action else None
             unmet = unmet_precondition(kind, action, row) or (chosen is action and basis_change(planned, action_basis(
                 action, current["startupReceipt"]["demands"], registry.view() if registry is not None else {})))
             if unmet:
@@ -775,7 +753,7 @@ class DecisionActions:
                 if kind == "place_application":
                     try:
                         node = self.site_node(ops, site)
-                    except ValueError as error:  # unknown site or no node there; nothing was written yet
+                    except ValueError as error:
                         raise ActionRejected(str(error)) from None
                     budget, _ = await self.reserve_move(run, claims, site, [row], current["startupReceipt"]["demands"])
                     full = move_room(budget, site, [row])
@@ -809,7 +787,7 @@ class DecisionActions:
                     for site in sorted(set(app_plan.values())):
                         moving = [r for k, r in rows.items() if app_plan.get(k) == site]
                         budget, every = await self.reserve_move(run, claims, site, moving, every)
-                        self.steer_destination(row, action, rows, every, budget)  # again: the room is ours only now
+                        self.steer_destination(row, action, rows, every, budget)
                 if upf_target and upf_target != self.default_upf():
                     try:
                         await self.upf_registry().require_ready(upf_target)

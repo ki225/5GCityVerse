@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Generate labelled, synthetic RoundViews with the deployed candidate builder and constraints.
-
-python scripts/experiments/cases.py --seeds 7 19 --output snapshots.json
-These are inputs, not counterfactual post-action observations.
-"""
+"""Build labelled decision scenarios."""
 import argparse
 from dataclasses import asdict
 import json

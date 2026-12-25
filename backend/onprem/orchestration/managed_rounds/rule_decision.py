@@ -1,24 +1,10 @@
-"""Deterministic rule baseline for offline evaluation: the same candidates as the model, no model call. No live round uses it.
-
-For a UE with a demand that misses a target in its current window while its gNB is over capacity (utilization > 1.0),
-pick the reattach_ue candidate with the lowest utilizationIfMoved (then the lowest model RTT). The candidates already
-exclude destinations that would be overloaded, not lighter, or over the UE's RTT target. One action per round, the UE
-with the largest shortfall first; no match means hold.
-
-Core actions follow when no cell is overloaded, in this order: relief of an overloaded UPF (docs/upf-capacity-design-2026-12-06.md
-4.3; only when a UE sharing the UPF misses a target): steer_session of the lowest-priority, smallest UE that leaves it (one that
-ends the overload first), else deploy_upf of a slot that takes such a UE; then steer_session of a UE that misses its RTT target
-to an already deployed UPF slot (at least 10% lower model RTT), deploy_upf of a slot for UEs that miss their RTT target (only
-when no slot is deployed and accepting to steer to), drain_upf of a deployed slot that holds no session and was deployed
-at least MIN_SLOT_DECISIONS decisions ago.
-"""
+"""Select an offline baseline action."""
 from backend.onprem.domain.city.priority import rank
 from backend.onprem.orchestration.managed_rounds.action_candidates import (HOLD_ID, MIN_RTT_GAIN, MIN_SLOT_DECISIONS,
                                                                            OVERLOAD, UPF_OVERLOAD, rtt_missed, running)
 
 
 def shortfall(metrics):
-    """Largest relative miss over the missed targets of one window (0 when none is missed)."""
     worst = 0.0
     for m in metrics or []:
         if m.get("met") is not False or type(m.get("value")) not in (int, float) or not m.get("target"):
@@ -29,7 +15,6 @@ def shortfall(metrics):
 
 
 def rule_decision(demands, candidates, gnb_load):
-    """(plan, detail): plan = dict(reason, candidateId) like the model's answer; detail says why for the log."""
     gaps, priority, missed = {}, {}, set()
     for d in demands.values():
         if not running(d):
@@ -42,7 +27,6 @@ def rule_decision(demands, candidates, gnb_load):
         gaps[ue] = max(gaps.get(ue, 0.0), shortfall(qos.get("metrics")))
         if rtt_missed(d):
             missed.add(ue)
-    # Equal shortfalls: the UE of the higher priority is moved first (a tie-break only; the rule never restricts a session).
     moves = [c for c in candidates if c["kind"] == "reattach_ue" and gaps.get(c.get("ueId"), 0) > 0
              and (c["expected"].get("utilizationNow") or 0) > OVERLOAD]
     if moves:
@@ -56,7 +40,6 @@ def rule_decision(demands, candidates, gnb_load):
                   + f",改連該 gNB(候選 {best['id']})。")
         return dict(reason=reason, candidateId=best["id"]), "reattach"
     def has(c, purpose):
-        # a candidate lists the purposes it serves; one from before purposes (or with no capacity) is a latency move
         return purpose in (c["expected"].get("purposes") or [c["expected"].get("purpose") or "latency"])
 
     def relief(c):
@@ -64,7 +47,6 @@ def rule_decision(demands, candidates, gnb_load):
     inf = float("inf")
     relief_steers = [c for c in candidates if c["kind"] == "steer_session" and relief(c)]
     if relief_steers:
-        # the one that ends the overload first, then the lowest priority, the smallest load, the UE id
         best = min(relief_steers, key=lambda c: (0 if (c["expected"].get("utilizationAfterLeaving") if c["expected"].get(
             "utilizationAfterLeaving") is not None else inf) <= UPF_OVERLOAD else 1, priority.get(c["ueId"], 0),
                                                  c["expected"].get("ueLoadMbps") or 0.0, c["ueId"]))

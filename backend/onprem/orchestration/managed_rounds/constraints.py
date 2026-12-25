@@ -206,12 +206,10 @@ def _recent_changes(history, demands):
 
 
 def _switch_guard(candidate, demands, changes, now):
-    """Rapid holds cannot bypass the clock. Reuse the verdict's dead band and two-window confirmation."""
     params = candidate["params"]
     resource = _resource(candidate["kind"], params, demands)
     if resource not in changes or (candidate["kind"] == "steer_session" and candidate["expected"].get("leavesDrainingSlot")):
         return None
-    # Two nominal 30-second windows, even when manual decisions advance the decision count faster.
     if now - changes[resource] < 60:
         return "resource_cooldown"
     if resource[0] in ("path", "session"):

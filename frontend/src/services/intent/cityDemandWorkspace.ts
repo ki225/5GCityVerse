@@ -8,7 +8,7 @@ import {parseDiscussion,type DiscussionView,type Feasibility} from './discussion
 import {latestStateRevision} from '../systemState'
 import type {DemandLimits} from '../../domain/scenarioLimits'
 
-/** Display names of recorded rounds. New rounds always use negotiate. */
+/** Policy labels for recorded rounds. */
 export const policies = {negotiate:'多代理協商', hybrid:'混合控制', ai:'單一模型', greedy:'貪婪評分', proactive:'預測分流', rule:'規則決策', hold:'只觀測'}
 export type DecisionPolicy = keyof typeof policies
 export const policyName=(policy:DecisionPolicy)=>(policies[policy]??policy)+(policy==='negotiate'?'':'（舊策略，唯讀）')

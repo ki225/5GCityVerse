@@ -1,4 +1,4 @@
-"""Synthetic model responses for protocol replay. No measurement, billing or model quality is inferred."""
+"""Generate synthetic decisions for offline replay."""
 import json
 
 import httpx
@@ -25,7 +25,6 @@ def answer(name, prompt):
 
     candidates = [c for c in prompt["candidates"] if not
                   (prompt.get("conflicts", {}).get(c["id"]) or {}).get("protectedUeIds")]
-    # Prefer the least loaded eligible cell. A self-check or objection can rule out an initially attractive move.
     drafts = []
     for domain in sorted({DOMAIN_OF[c["kind"]] for c in candidates}):
         choices = (c for c in candidates if DOMAIN_OF[c["kind"]] == domain)

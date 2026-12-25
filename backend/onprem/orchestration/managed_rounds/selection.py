@@ -1,6 +1,4 @@
-"""Shared, deterministic comparison of admissible changes. Scores are proxies, never measured gains.
-
-Live rounds only record assess(). greedy, fast_path, reviewed_choice and the proactive forecast are offline baselines."""
+"""Rank admissible candidates."""
 from backend.onprem.agents.roles import DOMAIN_OF, PROPOSERS
 from backend.onprem.domain.city.priority import rank
 from backend.onprem.domain.intents.quality_targets import rate_direction
@@ -15,7 +13,6 @@ def _reduction(current, projected):
 
 
 def assess(demands, candidates, history, feasibility, *, proactive=False):
-    """Weight relative deficits by priority. A sustained miss gets at most half a priority step."""
     gaps, weights, misses = {}, {}, {}
     by_ue, by_session = {}, {}
     previous = next((d.get("assessment", {}) for d in reversed(history) if d.get("assessment")), {})
@@ -59,7 +56,6 @@ def assess(demands, candidates, history, feasibility, *, proactive=False):
                   and params["downlinkKbps"] > current_ambr_kbps(history, demands, session)):
                 gain = max((need(k, "rate", "loss") for k in shared), default=0.)
         elif kind in ("reattach_ue", "steer_session", "place_application"):
-            # The first demand identifies a UE move, but a different flow may need it.
             moved = (key,) if kind == "place_application" else by_ue.get(c.get("ueId"), (key,))
             gain = max(latency(k, facts) for k in moved)
             if (facts.get("utilizationNow") or 0) > 1 or facts.get("purpose") == "relief" or facts.get("bottleneckNow") == "congested":
@@ -80,7 +76,6 @@ def assess(demands, candidates, history, feasibility, *, proactive=False):
                                    max(0, source["utilization"] - facts["utilizationIfMoved"]))
                     gain += forecast
         elif kind == "deploy_upf":
-            # Discount a deployment which still needs a subsequent steer.
             for b in facts.get("beneficiaries", []):
                 k = b["demandId"]
                 gain += .5 * (need(k) if facts.get("purpose") == "relief" else latency(k, b))
@@ -94,8 +89,7 @@ def assess(demands, candidates, history, feasibility, *, proactive=False):
         elif kind == "scale_nf" and facts.get("recovery"):
             gain = .2 if not misses else 0.
         elif kind in ("start_service_flows", "reestablish_sessions", "scale_nf"):
-            gain = 1.  # The candidate builder already checks failed sessions or saturation.
-        # Compare disruption, extra infrastructure and recent ineffective attempts in the same score units.
+            gain = 1.
         cost = 0. if kind == "hold" else .02 * disruption(c)
         if kind in ("deploy_gnb", "deploy_upf", "scale_nf") and not facts.get("recovery"):
             cost += .05
@@ -108,7 +102,6 @@ def assess(demands, candidates, history, feasibility, *, proactive=False):
                     cost=round(cost, 5), score=round(gain - harm - cost, 5), forecast=round(forecast, 5))
 
     ranking = sorted(map(evaluate, candidates), key=lambda r: (-r["score"], r["candidateId"] != HOLD_ID, r["cost"]))
-    # Shadow choices only. Never dispatch an ablation or attach observed QoS to an untried option.
     domain_only = {agent: next(r["candidateId"] for r in ranking
                                if r["candidateId"] == HOLD_ID or DOMAIN_OF.get(r["kind"]) == agent)
                    for agent in PROPOSERS}
@@ -125,7 +118,6 @@ def greedy(assessment):
 
 
 def fast_path(assessment, by_id):
-    """Only uncontested, reversible maintenance can bypass negotiation."""
     best = assessment["ranking"][0]
     if len(by_id) == 1:
         return True
@@ -136,14 +128,12 @@ def fast_path(assessment, by_id):
         return not assessment["misses"] and c["expected"].get("decisionsSinceDeploy") is not None
     if best["kind"] == "scale_nf":
         return bool(c["expected"].get("recovery"))
-    # Policing alone does not establish that the cell has room for a higher AMBR.
     if best["kind"] != "update_qos" or not c["expected"].get("recovery"):
         return False
     return all(r["score"] <= 0 or by_id[r["candidateId"]]["ueId"] == c["ueId"] for r in assessment["ranking"])
 
 
 def reviewed_choice(plan, record, assessment, by_id):
-    """Only compare accepted alternatives for the same operation and beneficiary."""
     chosen = plan["candidateId"]
     if chosen == HOLD_ID:
         return plan

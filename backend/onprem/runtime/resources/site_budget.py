@@ -1,11 +1,4 @@
-"""Site admission budget: what each virtual site has requested (Pod requests) against city.sites[s].admissionBudget.
-
-One pure judgement, used by the candidates, validate() and the executors. The usage is the sum of the requests of the Pods
-that carry the site's label (deterministic, what render-time validation and the scheduler also count), never the measured
-CPU: Prometheus is lag and noise, and a measured value is far below the budget anyway. Whatever cannot be known (the Pod list,
-a container without a request, an application template) makes the site "unknown" and the judgement refuses; it never counts
-as 0.
-"""
+"""Check available site capacity."""
 from backend.onprem.domain.capacity.pod_requests import pod_spec_requests, resource_quantity
 
 SITE_LABELS = ("cityverse.io/site", "cityverse.io/compute-site-id")
@@ -15,8 +8,6 @@ MIB = 1024 * 1024
 
 
 def spec_requests(spec):
-    """(cpu millicores, memory bytes) of a Pod spec; ValueError when a container that runs beside the Pod has no cpu or memory
-    request (the scheduler would count it as 0, which here is an unknown, not a size)."""
     running = list(spec.get("containers") or []) + [c for c in spec.get("initContainers") or [] if c.get("restartPolicy") == "Always"]
     for container in running:
         requests = (container.get("resources") or {}).get("requests") or {}
@@ -33,7 +24,6 @@ def site_of(pod):
 
 
 def application_requests(applications, row):
-    """(cpu millicores, memory bytes) of the application Pod of this demand row, None when the template cannot be read."""
     try:
         slot = applications["slots"][row["slotId"]]
         return spec_requests(applications["templates"][slot["template_id"]]["pod"]["spec"])
@@ -42,9 +32,6 @@ def application_requests(applications, row):
 
 
 def _slot_needs(compiled, pods):
-    """{slotId: (cpu, memory)} one deployed slot Pod asks for. The compiled declaration is the main container only; the slot
-    template shares the shared UPF's pod shape (an evidence sidecar beside the UPF), so the shared UPF's own Pod is the
-    better size when it is in the cache."""
     city = (compiled or {}).get("city") or {}
     shared = (((compiled or {}).get("bootstrap") or {}).get("upf") or {}).get("name")
     floor = (0, 0)
@@ -67,14 +54,6 @@ def _slot_needs(compiled, pods):
 
 
 def budget_view(compiled, pods, slot_view, rows, applications=None):
-    """The per-site budget state at one moment.
-
-    pods = the Pod list of the kube cache (None when there is none); slot_view = the slot registry view {slotId: dict(site, state)};
-    rows = the demand rows (their applicationSite counts the applications of a site); applications = the commissioned
-    application catalog ({slots, templates}) for the size of one application Pod.
-    Returns dict(sites={site: dict(budgetMillicores, budgetMemoryBytes, maxApplications, applications, requestedMillicores,
-    requestedMemoryBytes, unknown)}, appNeed={demandId: (cpu, memory) | None}, slotNeed={slotId: (cpu, memory) | None}).
-    requested* is None, and unknown names the reason, when the site's requests cannot be known."""
     sites = ((compiled or {}).get("city") or {}).get("sites") or {}
     used = {s: [0, 0] for s in sites}
     unknown = {}
@@ -95,7 +74,6 @@ def budget_view(compiled, pods, slot_view, rows, applications=None):
                 continue
             used[site][0] += cpu
             used[site][1] += memory
-        # A slot that is not absent holds its place from the moment it is deploying, before its Pod exists.
         for slot_id, slot in (slot_view or {}).items():
             site = slot.get("site")
             if site not in sites or slot.get("state") in (None, "absent") or slot_id in live:
@@ -130,8 +108,6 @@ def _mib(value):
 
 
 def room(view, site, cpu=0, memory=0, apps=0):
-    """None when the site can take this much more, else the reason it cannot (apps, then CPU, then memory; an unknown request or
-    usage refuses). cpu / memory None = the size of what is added is unknown."""
     row = ((view or {}).get("sites") or {}).get(site)
     if row is None:
         return f"site {site} has no admission budget"
@@ -152,10 +128,7 @@ def room(view, site, cpu=0, memory=0, apps=0):
 
 
 def with_claims(view, site, claims):
-    """The view with (apps, cpu, memory) claims of other running actions added to the site's usage.
-
-    ponytail: a claim stays until its action ends, so a Pod that already runs counts twice for that long; the other action is
-    then refused once too often, never once too few."""
+    """Include outstanding reservations in site usage."""
     row = view["sites"].get(site)
     if not claims or row is None:
         return view
@@ -167,8 +140,6 @@ def with_claims(view, site, claims):
 
 
 def moving_need(view, rows, site):
-    """(count, cpu, memory) of the applications among these demand rows that would move to `site`; cpu / memory None when one
-    of their sizes is unknown."""
     count, cpu, memory = 0, 0, 0
     for row in rows:
         if not row.get("applicationSite") or row["applicationSite"] == site:
@@ -184,14 +155,11 @@ def moving_need(view, rows, site):
 
 
 def move_room(view, site, rows):
-    """The reason these demand rows' applications cannot move to `site`, None when they can."""
     count, cpu, memory = moving_need(view, rows, site)
     return room(view, site, cpu, memory, count) if count else None
 
 
 def context_view(context, slot_view, rows):
-    """budget_view of the running city: the compiled city, the kube cache's Pods (None when there is no cache or it cannot be
-    listed), the commissioned application catalog (None when it cannot be read)."""
     try:
         pods = list(context.kube_cache.list("Pod"))
     except Exception:

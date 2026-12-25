@@ -211,7 +211,6 @@ class CityDemandWorkspace:
         return source, resolved, origin
 
     def intent_draft(self, city_id, payload):
-        """Preview only. Creating the draft rechecks the same request against the current authority."""
         try:
             source, resolved, origin = self._draft_inputs(city_id, payload)
         except (ApplicationError, CityDemandValidationError) as error:
@@ -298,7 +297,6 @@ class CityDemandWorkspace:
             raise ApplicationError(422, "scenario.demand_exceeds_application_slots", "Insufficient application slots")
 
     def check_current(self, payload):
-        """A frozen bundle is immutable, but a capability can be withdrawn while it waits in the queue."""
         intent_draft.check_admission(payload.get("intentContext", {}), self.clock())
         evidence = payload.get("intentFeasibility")
         if not evidence:
@@ -309,7 +307,6 @@ class CityDemandWorkspace:
             raise ApplicationError(409, "intent.capabilities_changed", "The approved intent capabilities have changed")
 
     def _assess(self, source, resolved, origin, *, required=False):
-        """Check pinned definitions, sender bounds and actual placement inputs, without applying them."""
         demands = resolved["serviceDemands"]
         evidence = dict(scope="startup", checkedAt=self._now(), reasons=[], demandCount=len(demands),
                         **self._capability_refs(source))
@@ -520,7 +517,6 @@ class CityIntentApplicationService:
         if result.get("status") not in ("released", "needs_definition"):
             status.update(live)
         if (not live or result.get("status") == "released") and canonical.get("resolutionStatus") == "ready":
-            # A submitted or released intent remains queryable even without an active round.
             targets = {d["demandId"]: d["resolvedQualityProfile"]["targets"] for d in canonical["serviceDemands"]}
             status = project(result.get("status"), contract=intent_draft.contract(canonical, {}), quality_targets=targets)
         status["intentReport"]["intentId"] = canonical["intentId"]

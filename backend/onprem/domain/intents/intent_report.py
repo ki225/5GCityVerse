@@ -1,4 +1,4 @@
-"""Project receiver fulfilment separately from the intent handling lifecycle."""
+"""Summarize fulfilment by target."""
 
 from backend.onprem.domain.intents.quality_targets import target_met
 from backend.onprem.domain.scenarios.decision_results import MIN_SIDE_SAMPLES, valid_reading
@@ -27,7 +27,6 @@ def _target(identifier, target, reading):
 
 
 def child_report(key, child, targets, row):
-    """Only the pinned expectation and fresh evidence for this UE can satisfy a child."""
     reasons = []
     if not row or child.get("ueId") != row.get("ueId") or child.get("serviceId") != row.get("serviceId"):
         reasons.append("receiver_mismatch" if row else "no_measurement")
@@ -61,7 +60,6 @@ def child_report(key, child, targets, row):
 
 
 def observe(snapshot, demand, targets, reading, sample, now):
-    """Reuse the journal's per-demand evaluation. Arm one recovery only after every pinned child was met together."""
     from backend.onprem.domain.scenarios.round_verdict import STALE_SECONDS
 
     contract = snapshot.get("intentContract") or {}
@@ -91,7 +89,6 @@ def observe(snapshot, demand, targets, reading, sample, now):
 
 
 def still_degraded(recovery, contract, targets, verdict):
-    """A recovery cannot be repurposed for another UE, revision or a newly failing metric."""
     key = recovery["demandId"]
     child = (contract or {}).get("children", {}).get(key)
     if not child or contract["intentId"] != recovery["intentId"]:
@@ -103,7 +100,6 @@ def still_degraded(recovery, contract, targets, verdict):
 
 
 def project(stage, verdict=None, *, contract=None, observed_at=None, quality_targets=None, handoff=None, recovery=None, control=None):
-    """A completed operation, an incomplete set of demands, or no measurement cannot establish fulfilment."""
     readings = (verdict or {}).get("perUe", [])
     observed = {r["demandId"]: r for r in readings}
     expected = (contract or {}).get("children", {})

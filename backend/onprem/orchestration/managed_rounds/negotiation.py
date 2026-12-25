@@ -1,20 +1,4 @@
-"""Multi-agent negotiation of one decision round (decisionPolicy "negotiate").
-
-Three model agents with different goals, tools and levers read the same RoundView through read tools (agents/tools/round_tools.py):
-- service: owns the UEs' requirements. It writes the round's brief (which UEs miss which targets, how badly) and reviews
-  material risks and disputes; it cannot propose a change itself.
-- ran: proposes from the radio candidates (reattach_ue, deploy_gnb).
-- core: proposes QoS, placement, session, UPF and stateless NF changes.
-
-Protocol (brief-propose-review-revise-arbitrate/v2), bounded: brief -> proposals (ran and core at once, up to
-MAX_PROPOSALS each) -> review -> one revision by an agent whose proposals were all objected to -> review of the revised
-proposals -> deterministic arbitration. Agents only name candidate ids built by action_candidates and cannot execute
-anything; the arbiter, not a model, picks the one change: the accepted proposal that addresses the most severe issue in the
-brief, then beneficiary priority, then the least disruptive kind, then the proposing agent's own ranking, then agent order and id. A proposal the
-reviewer leaves out counts as objected to. No accepted proposal means hold.
-
-negotiate() fills the round record (the verbatim transcript) as it goes, so a timeout or a failure still leaves what was done.
-"""
+"""Coordinate proposals, review and arbitration."""
 import asyncio
 from copy import deepcopy
 import json
@@ -34,14 +18,11 @@ LOG = logging.getLogger("uvicorn.error.scenario_ai")
 
 PROTOCOL = "brief-propose-review-revise-arbitrate/v2"
 SEVERITY = {"critical": 3, "major": 2, "minor": 1}
-# Lower is less disruptive: no traffic pause first, then one demand's pause, then a UE re-attach, then new workloads.
 DISRUPTION = {"update_qos": 0, "start_service_flows": 0, "place_application": 1, "reestablish_sessions": 1,
               "steer_session": 2, "reattach_ue": 2, "scale_nf": 3, "deploy_gnb": 3, "deploy_upf": 3, "drain_upf": 3}
 
 
 def disruption(candidate):
-    """Sort key of how disruptive a candidate is. A restrict update_qos caps another UE's rate (no pause): between no change
-    and a re-attach."""
     if (candidate.get("params") or {}).get("restrict"):
         return 1
     return DISRUPTION.get(candidate["kind"], 9)
@@ -71,7 +52,6 @@ class NegotiationFailed(Exception):
         self.phase, self.code = phase, code
 
 
-# Review text can repeat a user's position. Pass only structured decisions to proposers.
 OBJECTION_FIELDS = ("candidateId", "verdict", "affectedUe", "metric", "reasonCode", "condition", "evidenceId", "reviewed")
 
 
@@ -92,7 +72,6 @@ def _rule_exclusion(view, candidate, facts):
         current, moved = move["utilizationNow"], move["utilizationIfMoved"]
         if moved > OVERLOAD:
             return "destination_overloaded"
-        # Both ratios use offered load / capacity. A measured ratio cannot replace either side.
         misses = {metric for d in view.demands.values() if d.get("ueId") == candidate["ueId"]
                   and (d.get("roundVerdict") or {}).get("state") == "not_met"
                   for metric in d["roundVerdict"].get("failedMetrics") or ()}
@@ -114,7 +93,6 @@ def _rule_exclusion(view, candidate, facts):
 
 
 def assess_candidates(view, own):
-    """Only comparable snapshot evidence can establish a gain. Preserve exclusions alongside the decision."""
     facts, excluded = {}, {}
     for agent, candidates in own.items():
         collect = evidence.radio_facts if agent == "ran" else evidence.core_facts
@@ -130,7 +108,6 @@ def assess_candidates(view, own):
 
 
 def clean_proposals(answer, allowed, exclude=()):
-    """The answer's proposals restricted to `allowed` ids, without duplicates, `exclude`d ids or hold, at most MAX_PROPOSALS."""
     seen, result = set(exclude), []
     for p in (answer or {}).get("proposals") or []:
         cid = p.get("candidateId")
@@ -141,7 +118,6 @@ def clean_proposals(answer, allowed, exclude=()):
 
 
 def alternatives(candidates, previous):
-    """A renamed copy of a rejected operation is not a revision. Evidence is frozen until the next round."""
     def operation(candidate):
         return candidate["kind"], candidate.get("ueId"), json.dumps(candidate["params"], sort_keys=True)
 
@@ -150,10 +126,6 @@ def alternatives(candidates, previous):
 
 
 def arbitrate(brief, proposals, reviews, by_id, priorities=None):
-    """(candidateId, reason, ranking): the deterministic choice among the accepted proposals; H when none is accepted.
-
-    proposals = {agent: [proposal]} in the agent's own order; reviews = {candidateId: review}. A proposal without an
-    accept review does not compete. ranking lists the accepted ones, the chosen first, with their sort keys."""
     severity = {}
     for issue in (brief or {}).get("issues") or []:
         ue = issue.get("ueId")
@@ -169,7 +141,7 @@ def arbitrate(brief, proposals, reviews, by_id, priorities=None):
             if "beneficiaryUeIds" in p:
                 relief, priority = max(((severity.get(ue, 0), (priorities or {}).get(ue, 0))
                                         for ue in p["beneficiaryUeIds"]), default=(0, 0))
-            else:  # Legacy proposals predate explicit beneficiary scope.
+            else:
                 relief, priority = relief_of(c, severity, priorities or {})
             ranked.append(dict(candidateId=cid, agent=agent, kind=c["kind"], ueId=c.get("ueId"), severity=relief,
                                priority=priority, disruption=disruption(c), rank=rank))
@@ -215,12 +187,10 @@ def abstention_reason(answer, message, candidate_ids, facts):
 
 
 def finalize(record):
-    """Fill totals from the messages; safe to call again and on a partial record."""
     messages = record["messages"]
     if record.get("arbitration"):
         record["contributions"] = negotiation_audit.contributions(record)
     record["totals"] = dict(
-        # Every attempt counts, failed and retried ones too (a message's usage / requests are the sum over its attempts).
         modelCalls=sum(m.get("requests") or 0 for m in messages),
         attemptsWithoutUsage=sum(1 for m in messages for a in m.get("attempts") or []
                                  if a.get("usage") is None or a.get("usageIncomplete")),
@@ -241,7 +211,6 @@ def _attempt_usage(usage):
 
 
 def _settle(message, attempts):
-    """Put `attempts` on the message and make its usage / requests the sum over all of them (a null usage adds nothing)."""
     message["attempts"] = attempts
     message["requests"] = sum(a.get("requests") or 0 for a in attempts)
     message["usage"] = dict(input_tokens=sum((a.get("usage") or {}).get("input_tokens", 0) for a in attempts),
@@ -253,7 +222,6 @@ async def together(*requests):
     try:
         await asyncio.gather(*tasks)
     except BaseException:
-        # A cancelled child does not cause gather to stop its siblings.
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -262,11 +230,6 @@ async def together(*requests):
 
 
 async def negotiate(view, ask, record, *, review_all=False, refresh=None, checkpoint=None):
-    """The chosen plan dict(reason, candidateId); `record` (new_record) is filled with the transcript as it happens.
-
-    ask(agent, phase, prompt, instructions, name, schema, tools, call_tool) -> (answer, meta) is one model call with tool use
-    (OpenAIClient.structured_with_tools); meta carries model / response_id / reported_model, toolCalls, usage, requests.
-    review_all is for paired offline evaluation only. It is not exposed as a decision policy."""
     by_id = {c["id"]: c for c in view.candidates}
     ue_ids = view.ue_ids()
     own = {agent: domain_candidates(view.candidates, agent) for agent in PROPOSERS}
@@ -302,14 +265,13 @@ async def negotiate(view, ask, record, *, review_all=False, refresh=None, checkp
     priorities = {ue: priority_rank(row.get("priority")) for ue, row in overview["ues"].items()}
 
     async def call(agent, phase, body, schema, ctx=None):
-        """(answer or None, message); the message is appended to the transcript before the call so a cut-off keeps it."""
+        """Track one logical agent call."""
         role = ROLES[agent]
         names = role.tools_for(phase)
         message = dict(agent=agent, phase=phase, **snapshot, startedAt=time.time(), seconds=0, toolCalls=[], answer=None, model=None,
                        responseId=None, usage=dict(input_tokens=0, output_tokens=0), requests=0, error=None, attempts=[])
         record["messages"].append(message)
         opened = time.monotonic()
-        # Another agent's rationale stays readable, without the addresses and subscriber identities it may quote.
         prompt = json.dumps(round_tools.opaque(dict(header, capabilities=record["roleCapabilities"][agent], **body)),
                             ensure_ascii=False, separators=(",", ":"))
         message["promptBytes"] = len(prompt.encode())
@@ -318,15 +280,13 @@ async def negotiate(view, ask, record, *, review_all=False, refresh=None, checkp
         def tool(name, args):
             started = time.monotonic()
             with agent_gateway.join("tool", name) as gate:
-                if name not in names:  # authorized for this role and phase before the shared cache is looked at
+                if name not in names:
                     result = dict(error="tool unavailable in this phase")
                     gate.settle("denied", "not_authorized")
                 elif name == "list_proposed" or (name in ("explain_candidate", "list_my_candidates") and phase != "propose"):
-                    # Review assignments change after each revision. Never use another phase's scope.
                     result = round_tools.call_tool(view, role, name, args, ctx)
                 else:
                     gate.note(snapshotVersion=view.version, capturedAt=view.captured_at)
-                    # Only answers that are the same for every role are shared; the others are cut to the caller's domain.
                     key = (None if name in ("get_round_overview", "get_cell_load", "get_notes") else agent,
                            name, json.dumps(args, sort_keys=True))
                     if key in cache:
@@ -339,13 +299,11 @@ async def negotiate(view, ask, record, *, review_all=False, refresh=None, checkp
                             cache[key] = deepcopy(result), gate.id
             if name == "get_notes" and result.get("topic") == "rules":
                 message["consultedRules"] = list(result["rules"])
-            # Visible while the next model request is in flight. The adapter supplies the final receipts.
             message["toolCalls"].append(dict(name=name, ms=round((time.monotonic()-started)*1000, 1),
                                              error=bool(result.get("error")) if isinstance(result, dict) else False))
             return result
 
         try:
-            # Every delegation to an agent leaves here; its model turns and tool calls are children of this call.
             with agent_gateway.call("agent", f"{agent}.{phase}", roundId=view.round_id, agent=agent, phase=phase) as gate:
                 gate.note(**snapshot)
                 message["callId"] = gate.id
@@ -358,10 +316,9 @@ async def negotiate(view, ask, record, *, review_all=False, refresh=None, checkp
                         gate.settle("failed", "invalid")
                         answer = None
                         message["error"] = "invalid_decision"
-                except NegotiationFailed as refusal:  # the budget refused it, the agent did not fail
+                except NegotiationFailed as refusal:
                     gate.settle("denied", refusal.code)
                     raise
-            # Only the final try supplies full receipts. Keep earlier tries' live tool entries.
             receipts = meta.get("toolCalls") or []
             invoked = sum(t.get("error") not in ("invalid_arguments", "call_limit") for t in receipts)
             if invoked:
@@ -369,19 +326,17 @@ async def negotiate(view, ask, record, *, review_all=False, refresh=None, checkp
             message["toolCalls"].extend(receipts)
             message.update(answer=None if phase == "propose" else answer, model=meta.get("model") or meta.get("reported_model"),
                            responseId=meta.get("response_id"))
-            # ask() lists each try in meta["attempts"]; one that does not is taken as a single successful try.
             _settle(message, list(meta.get("attempts") or [dict(
                 attempt=1, error=None, usage=_attempt_usage(meta.get("usage")), requests=meta.get("requests") or 0,
                 seconds=round(time.monotonic() - opened, 3))]))
         except (asyncio.CancelledError, Exception) as error:
             message["error"] = "cancelled" if isinstance(error, asyncio.CancelledError) else _code(error)
-            # The tries ask() made before giving up; else one failed try with whatever usage the error carried.
             attempts = getattr(error, "attempts", None)
             _settle(message, list(attempts) if attempts is not None else [dict(
                 attempt=1, error=_code(error), usage=_attempt_usage(getattr(error, "usage", None)),
                 usageIncomplete=getattr(error, "usage_incomplete", False), requests=getattr(error, "requests", None) or 0,
                 seconds=round(time.monotonic() - opened, 3))])
-            if isinstance(error, (asyncio.CancelledError, agent_gateway.GatewayUnavailable)):  # no agent can go on: not an abstention
+            if isinstance(error, (asyncio.CancelledError, agent_gateway.GatewayUnavailable)):
                 raise
             answer = None
         finally:
@@ -402,7 +357,6 @@ async def negotiate(view, ask, record, *, review_all=False, refresh=None, checkp
         if item["targetIds"] and low_risk(view, candidate, facts[cid], gaps, scope):
             fast = item
     async def save_phase(phase, candidates=()):
-        """One durable marker per completed parallel group. Arbitration already persists the final transcript."""
         if checkpoint is None:
             return
         calls = [dict(role=m["agent"], callId=m.get("callId"), failed=bool(m.get("error")))
@@ -480,7 +434,6 @@ async def negotiate(view, ask, record, *, review_all=False, refresh=None, checkp
                 item["replacesCandidateIds"] = [c["id"] for c in previous]
             record["revisions"][agent] = dict(objections=extra["objections"], proposals=proposals)
 
-    # Release first drafts together. On cancellation keep any completed work in the partial transcript.
     if fast:
         record["decisionPath"] = "single_low_risk"
         record["proposals"]["core"] = [fast]
@@ -521,7 +474,6 @@ async def negotiate(view, ask, record, *, review_all=False, refresh=None, checkp
             reviews.update(second)
             record["reviews"] = dict(reviews)
     with agent_gateway.span("arbitrate", roundId=view.round_id):
-        # Score the sealed first drafts once with the review gate bypassed for attribution only.
         all_ids = {p["candidateId"]: dict(verdict="accept") for rows in proposals.values() for p in rows}
         before, _, baseline = arbitrate(brief, proposals, all_ids, by_id, priorities)
         initial = next((row["candidateId"] for row in baseline if reviews[row["candidateId"]]["verdict"] == "accept"), HOLD_ID)

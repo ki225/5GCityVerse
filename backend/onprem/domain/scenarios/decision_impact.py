@@ -1,4 +1,4 @@
-"""Matched receiver evidence across all active UEs. This never changes the action's own target verdict."""
+"""Measure post-action changes across active UEs."""
 
 from math import isfinite
 
@@ -7,7 +7,7 @@ from backend.onprem.domain.intents.quality_targets import RATE_METRIC
 
 
 def violation_windows(rows, targets):
-    """Observed post-action breaches only. Never charge the gaps between probes as downtime."""
+    """Count observed post-action breaches."""
     from backend.onprem.domain.scenarios.round_verdict import window_metrics
 
     windows = []
@@ -37,7 +37,6 @@ def _seconds(windows):
 
 
 def _score(metrics, side):
-    # Each UE gets one vote. Its least satisfied target across all services limits its score.
     scores = []
     for m in metrics:
         value, target = m[side], m["target"]
@@ -63,7 +62,6 @@ def _summary(rows, side):
 
 
 def _signals(decision, key, member):
-    """Decision-time readings can corroborate a bottleneck, never prove what caused a later change."""
     core = decision.get("coreObservations") or {}
     usage = (decision.get("upfUsage") or {}).get(key) or {}
     cell = (decision.get("gnbLoad") or {}).get(member.get("gnbId")) or {}

@@ -1,13 +1,5 @@
 #!/usr/bin/env python3
-"""Grade receiver trials without using agent choices, reported improvement or the policy's final verdict.
-
-python scripts/experiments/end_state.py cases.json trials.json --output scores.json
-The workload manifest fixes the cases, targets and observation plan before collection. A receiver_trials file
-declares source (measured or synthetic), experimentVersion, settings (modelVersion, reasoning, limits) and runs.
-Each run has run, roundId, load, seed, rep, policy, snapshotHash, startedAt, completed, timedOut, hardViolations,
-samples (the captured samples.jsonl rows), and optionally costUsd, decisionSeconds (list) and actionCount.
-Never attach the outcome of one arm to a replayed alternative.
-"""
+"""Score receiver trials."""
 import argparse
 from collections import Counter, defaultdict
 import json
@@ -27,7 +19,6 @@ def number(value):
 
 
 def measure(rows, demand, start, end):
-    """Only independent receiver intervals and probes wholly inside this window can count."""
     usable = []
     for row in rows:
         if not receiver_matches(row, demand):
@@ -36,7 +27,6 @@ def measure(rows, demand, start, end):
         value = dict(row, observedAt=row.get("observedAt", row["sampledAt"]))
         for key, opened, closed in (("receiverInterval", row.get("windowOpenedAt"), receiver.get("closedAt")),
                                     ("applicationProbe", probe.get("windowStart"), probe.get("windowEnd"))):
-            # sampledAt marks the poll start. A receiver or echo may finish later in the same window.
             if not (number(opened) and number(closed) and start <= opened < closed <= end and start <= row["sampledAt"] < end):
                 value[key] = None
         if value.get("receiverInterval") or value.get("applicationProbe"):

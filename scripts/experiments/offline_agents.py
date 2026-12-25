@@ -1,4 +1,4 @@
-"""Experiment-only decision makers. Nothing in this module owns an actuator or a live policy."""
+"""Run offline decision policies."""
 import asyncio
 import json
 import time
@@ -16,7 +16,6 @@ from backend.onprem.orchestration.managed_rounds.negotiation_budget import Round
 from backend.onprem.orchestration.managed_rounds.negotiation_conflicts import conflicts
 from backend.onprem.orchestration.managed_rounds.selection import assess
 
-# Local to the replay process. Proposer views still suppress positions and subscriber identifiers.
 SINGLE = Role(name="single", goal="Resolve sustained target misses across both radio and core while preserving met targets.",
               tools=tuple(dict.fromkeys(name for role in ROLES.values() for name in role.tools)),
               proposal_kinds=tuple(DOMAIN_OF), phases={
@@ -32,7 +31,6 @@ class Session:
         self.attempts, self.cache = [], {}
 
     async def ask(self, agent, phase, prompt, instructions, name, schema, tools, call_tool):
-        """Use the deployed adapter, gateway, shared caps and transport retry schedule even on a mock transport."""
         budget_phase = "self_review" if agent == SINGLE.name and phase == "revise" else phase
         check, tool = self.budget.allowance(agent, budget_phase, call_tool)
         attempts = []
@@ -168,7 +166,6 @@ class Session:
             proposed = self.proposals(p["candidateId"] for p in answer["proposals"])
             if phase == "propose":
                 self.record["firstDraft"] = proposed
-                # Give the self-check the same protection test on alternatives without publishing private resource paths.
                 checks = {}
                 for choice in shortlist:
                     cid = choice["id"]

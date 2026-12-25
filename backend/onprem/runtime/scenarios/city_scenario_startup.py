@@ -268,7 +268,6 @@ class CityScenarioExecution:
                         await self._save_monitor_error(run, row, str(error) or type(error).__name__)
             finally:
                 await job.close()
-        # A monitor outlives the action that restarted the traffic: its reads are not that action's calls.
         self.monitors[key] = asyncio.create_task(sample(), context=Context())
 
     async def _save_monitor_error(self, run, row, message):

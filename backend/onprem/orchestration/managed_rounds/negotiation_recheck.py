@@ -1,4 +1,4 @@
-"""Recheck conflicting facts once at their owner. Do not silently rebase proposals onto a different snapshot."""
+"""Refresh conflicting observations."""
 import time
 
 from backend.onprem.agents.roles import DOMAIN_OF
@@ -28,7 +28,6 @@ def disputed(view, candidate, facts):
                 yield "round", "upf", key, demand.get("upfId"), option["upfId"]
         if demand.get("actualGnbId") and access.get("currentGnbId") and demand["actualGnbId"] != access["currentGnbId"]:
             yield "round", "gnb", key, demand["actualGnbId"], access["currentGnbId"]
-        # Compare only the raw comparator. A pending/hysteretic verdict may legitimately differ from a window.
         for row in (demand.get("windowQos") or {}).get("metrics") or ():
             metric, value, target = row.get("key"), row.get("value"), row.get("target")
             if metric in ("rate", "loss", "rtt_p95") and evidence.number(value) and evidence.number(target):

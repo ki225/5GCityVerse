@@ -1,4 +1,4 @@
-"""Conflict checks use resource membership from the snapshot, never a model's claimed scope."""
+"""Detect conflicts between proposals."""
 from itertools import combinations
 
 from backend.onprem.agents.tools import evidence
@@ -52,7 +52,6 @@ def conflicts(view, proposals, by_id, protected):
         left_ues, left_resources = scopes[left]
         right_ues, right_resources = scopes[right]
         shared = left_resources & right_resources
-        # One UE's session may be rebuilt by a radio move. Also exclude two writes to one named slot/NF.
         exclusive = left_ues & right_ues or any(r.startswith(("deployment:", "facility:")) for r in shared)
         a, b = by_id[left]["params"], by_id[right]["params"]
         exclusive = exclusive or (a.get("slot") and a["slot"] in (b.get("upf"), b.get("slot"))) or (
@@ -66,7 +65,7 @@ def conflicts(view, proposals, by_id, protected):
 
 
 def low_risk(view, candidate, facts, gaps, scope):
-    """An isolated flow start or measured policing relief. A quota floor alone does not establish headroom."""
+    """Check eligibility for direct arbitration."""
     kind, params = candidate["kind"], candidate["params"]
     if (kind not in ("update_qos", "start_service_flows") or params.get("restrict") or scope["protectedUeIds"]
             or scope["sharedResources"] or scope["mutuallyExclusive"]):

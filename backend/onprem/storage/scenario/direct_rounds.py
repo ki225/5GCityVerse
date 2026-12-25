@@ -15,7 +15,7 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
-# Size limits of the evidence a decision carries in the API (docs/decision-projection-design-2026-12-05.md).
+# Size limits of the evidence a decision carries in the API.
 LIST_LIMIT = 40            # candidates, excluded candidates, core upfs, core sites
 USAGE_LIMIT = 50           # per-demand upfUsage / steer applications entries
 TEXT_LIMIT = 300           # one reason / error string
@@ -107,8 +107,7 @@ def _negotiation_summary(record):
 
 
 def _negotiation(record, light=False):
-    """The negotiation receipts or a summary. Full view: summary only over the 64 KB ceiling (truncated = bytes
-    over it). Light view (polled): always the summary, without serialising the record; truncated = the messages are left out."""
+    """Project bounded negotiation receipts."""
     if not isinstance(record, dict):
         return None, None
     if light:
@@ -282,7 +281,7 @@ class DirectRounds:
         if not entry:
             return current
         body = json.loads(entry[1])
-        body.setdefault('decisionPolicy', 'ai')  # queued before the field existed: meant ai (as in ScenarioCommands.start)
+        body.setdefault('decisionPolicy', 'ai')
         rows = [dict(demandId=d['demandId'], ueId=d['ueId'], serviceId=d['serviceId'], state='queued')
                 for d in body['cityScenarioDefinition']['demands']]
         return self.snapshot(body, entry[0], rows, stage='queued',
@@ -333,12 +332,10 @@ class DirectRounds:
         return body, json.loads(rtt[0]) if rtt else None
 
     def checkpoint(self, run, key, phase, progress):
-        """Append-only, bounded markers. Never serialize the entire round per agent."""
         self.emit(run, 'ai.checkpoint', f'協商階段已保存 · {phase}', source='ai',
                   params=dict(decisionId=key, phase=phase, **progress), dedupe=f'checkpoint:{key}:{phase}')
 
     def decision_record(self, run, key):
-        """Look up both identifiers together before any decision-scoped telemetry is read."""
         with self.database.readonly_connection() as db:
             row = db.execute("SELECT d.value FROM rounds r, json_each(r.snapshot,'$.aiDecisions') d "
                              "WHERE r.round_id=? AND json_extract(d.value,'$.id')=? LIMIT 1", (run, key)).fetchone()
@@ -456,10 +453,7 @@ class DirectRounds:
             return value
 
     def claim_execution(self, run, key, action):
-        """Return ('claimed', evidence deadline) once, ('applied', readback) on replay, else ('refused', reason).
-
-        The mark is written in the same transaction that checks it, before the first network write, so a resend is recognised
-        after a crash as well. The same change wanted again later is a new decision with its own key."""
+        """Claim one execution or return its existing result."""
         with self.database.connection() as db:
             row = db.execute('SELECT snapshot FROM rounds WHERE round_id=?', (run,)).fetchone()
             value = json.loads(row[0]) if row else {}
@@ -513,7 +507,6 @@ class DirectRounds:
                     value.setdefault('progressEvents', []).append(event)
                 sample = fields.get('receiverMeasurement')
                 if sample and any(k in sample and sample[k] != target.get(k) for k in ('ueId', 'serviceId', 'demandId')):
-                    # Never relabel an explicitly mismatched receiver as the submitted service.
                     fields = {k: v for k, v in fields.items() if k != 'receiverMeasurement'}
                     sample = None
                 if sample and sample != target.get('receiverMeasurement'):
@@ -553,7 +546,6 @@ class DirectRounds:
                     blocked = value.get('humanHandoff') or (value.get('iterationControl') or {}).get('paused')
                     if blocked and (event[1] == 'deciding' or
                             not any(d['id'] == event[0] for d in value.get('aiDecisions', ()))):
-                        # A delayed completion cannot revive a decision refused during handoff or pause.
                         event = None
                 # Timeout measurements above each consume a sequence before this decision.
                 value['sequence'] += 1

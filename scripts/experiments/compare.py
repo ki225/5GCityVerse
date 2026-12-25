@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pair independent receiver trials. python scripts/experiments/compare.py scores.json --output comparison.json"""
+"""Compare paired receiver trials."""
 import argparse
 from collections import defaultdict
 from itertools import combinations
@@ -19,7 +19,6 @@ GROUPS = ("A", "B", "C", "D", "E")
 
 
 def intervals(deltas, rng, draws):
-    """Paired percentile bootstrap. One difference per whole repetition, including ties."""
     n = len(deltas)
     if n < 2:
         return None
@@ -78,7 +77,6 @@ def compare(report, groups=GROUPS, seed=7, draws=2000):
                 continue
             for name in strata(a):
                 paired[name, baseline, candidate].append((a, b))
-        # The graph compares all selected arms on identical workloads. Missing an arm never changes just one bar.
         if len(block) == len(requested):
             for policy, trial in block.items():
                 if trial.get("infeasible"):

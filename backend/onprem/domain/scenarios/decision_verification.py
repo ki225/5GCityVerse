@@ -1,10 +1,10 @@
-"""Evidence for a managed change. Unknown stays distinct from a negative result."""
+"""Verify data-plane changes and peer service levels."""
 
 from backend.onprem.domain.intents.quality_targets import rate_direction
 
 
 def receiver_matches(row, demand):
-    """Bind receiver evidence to the active service, including a restart of the same traffic job."""
+    """Match a sample to its service and traffic run."""
     if demand.get("ueId") and row.get("ueId") != demand["ueId"]:
         return False
     if demand.get("serviceId") and row.get("serviceId") is not None and row["serviceId"] != demand["serviceId"]:
@@ -19,7 +19,7 @@ def receiver_matches(row, demand):
 
 
 def data_plane_effect(decision, comparisons):
-    """Verify traffic after a confirmed path change. A cap needs a visible rate change in the intended direction."""
+    """Check the measured effect of an applied action."""
     choice = decision.get("choice") or {}
     kind = choice.get("kind")
     if decision.get("applied") is not True or kind not in (
@@ -41,7 +41,7 @@ def data_plane_effect(decision, comparisons):
 
 
 def peer_regressions(decision):
-    """A protected service may itself be included among the selected demands (e.g. an AMBR restriction)."""
+    """Identify previously satisfied services that regressed."""
     direct = (decision.get("choice") or {}).get("demandId")
     rows = {**decision.get("comparisons", {}), **decision.get("peerComparisons", {})}
     return [dict(demandId=key, ueId=row["ue"], metric=m["metric"], targetId=m.get("targetId"),

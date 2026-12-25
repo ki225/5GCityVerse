@@ -289,7 +289,7 @@ class OpenAIClient:
                         answer,meta=self._structured_result(raw,schema,digest)
                         return answer,dict(meta,toolCalls=calls,usage=state.get('usage'),requests=requests,
                                            usage_incomplete=state.get('reported',0)<requests)
-                    if forced:  # the model ignored tool_choice none: no final answer to validate
+                    if forced:
                         for item in pending:
                             with agent_gateway.call('tool',item.get('name')) as gate:gate.settle('denied','call_limit')
                         raise StructuredOutputError('schema',response_id=body.get('id') if isinstance(body.get('id'),str) else None,
@@ -298,7 +298,7 @@ class OpenAIClient:
                 history+=items
                 for item in pending:
                     tool,error,result,arguments,ms=item.get('name'),None,None,{},0
-                    with agent_gateway.call('tool',tool) as gate:  # received first: the refusals below never reach call_tool
+                    with agent_gateway.call('tool',tool) as gate:
                         try:
                             arguments=json.loads(item.get('arguments') or '{}')
                             if not isinstance(arguments,dict):raise ValueError
@@ -437,7 +437,6 @@ class OpenAIClient:
         retry_limit = self.max_retries if max_retries is None else max_retries
         if type(retry_limit) is not int or not 0 <= retry_limit <= self.max_retries:
             raise OpenAIError('Invalid model retry budget')
-        # urlopen would follow a redirect with a second request that no attempt counts.
         opener = urllib.request.build_opener(NoRedirect())
         for attempt in range(retry_limit + 1):
             remaining = float('inf') if deadline_at is None else deadline_at-time.time()

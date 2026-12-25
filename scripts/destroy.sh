@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stop and remove a deployment created by setup.sh (README "Stop and remove the deployment"):
+# Stop and remove a deployment created by setup.sh:
 # check active round -> stop launcher -> decommission plan -> apply -> verify cleanup.
 #
 #   ./scripts/destroy.sh [--yes] [--state-dir /var/lib/cityverse-20ue-XXXXXXXX]

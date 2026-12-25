@@ -1,4 +1,4 @@
-"""Select a read-only handler from local registrations. No model, provider or network write is needed."""
+"""Dispatch road and network queries by role."""
 import time
 
 from backend.onprem.agents.roles import APPLICATION_ROLES

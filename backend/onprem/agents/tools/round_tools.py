@@ -1,11 +1,4 @@
-"""Read tools of the negotiation agents over one immutable round snapshot (RoundView).
-
-Every tool only reads the snapshot built once at the start of the decision: no kubectl, Prometheus or database access, so a
-call takes milliseconds, the same snapshot and the same calls give the same results, and every agent sees one point in time.
-The tools cannot change anything; proposals, reviews and the brief are the agents' structured final answers.
-Which tools a role may call is Role.tools and, inside a delegated call, Role.tools_for its phase (agents/roles); this module
-has no permission table. A refused or malformed call returns {"error": ...} to the model instead of raising.
-"""
+"""Read a frozen round snapshot."""
 import hashlib
 import json
 import re
@@ -21,11 +14,9 @@ from backend.onprem.domain.intents.proposal_schema import SchemaMismatch, valida
 
 MAX_RESULT_BYTES = 8 * 1024
 MAX_VIEW_BYTES = 64 * 1024
-# URLs, IPv4 addresses (with a port), IPv6 addresses (full, or with "::", so a time of day stays) and SUPIs inside a text.
 _HEX = r'[0-9A-Fa-f]{1,4}'
 IDENTIFIERS = re.compile(r'[a-z]+://[^\s"\\]+|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b|\b(?:imsi|suci|nai)-[\w.-]+'
                          rf'|(?<!\w)(?:(?:{_HEX}:){{7}}{_HEX}|(?:{_HEX}(?::{_HEX})*)?::(?:{_HEX}(?::{_HEX})*)?)(?:\.\d{{1,3}}){{0,3}}(?!\w)')
-# What the RAN agent sees of a gNB option: no UE distance (accessM, backhaulM), which would locate the user.
 RAN_OPTION_KEYS = ("gnbId", "eligible", "current", "ineligibleReason", "capacityMbps", "utilization", "utilizationIfMoved",
                    "upfId", "tier", "modelRttMs", "bottleneck", "tcMeasured")
 NOTE_KEYS = dict(qos="qosNote", access="accessNote", core="coreNote", candidates="candidateNote", rules="rules")
@@ -42,14 +33,13 @@ class RoundView:
     candidates: list = field(default_factory=list)
     excluded: list = field(default_factory=list)
     notes: dict = field(default_factory=dict)
-    upf_slots: dict = field(default_factory=dict)  # {slotId: slot registry view}
-    upf_sites: dict = field(default_factory=dict)  # {site: dict(budgetMillicores, usedMillicores = measured, requestedMillicores, budgetMemoryBytes, requestedMemoryBytes, unknown)} of the sites with slots
-    upf_load: dict = field(default_factory=dict)  # {upfId: access_options.upf_loads row} of the shared UPF and every slot
-    captured_at: float = field(default_factory=time.time, compare=False)  # when the readings were frozen into this view
+    upf_slots: dict = field(default_factory=dict)
+    upf_sites: dict = field(default_factory=dict)
+    upf_load: dict = field(default_factory=dict)
+    captured_at: float = field(default_factory=time.time, compare=False)
 
     @cached_property
     def version(self):
-        """Short digest of the frozen readings: every answer from this view, cached or not, is attributed to it."""
         body = [getattr(self, f.name) for f in fields(self) if f.name != "captured_at"]
         return hashlib.sha256(json.dumps(body, default=str, skipkeys=True).encode()).hexdigest()[:16]
 
@@ -57,7 +47,6 @@ class RoundView:
         return sorted({d.get("ueId") for d in self.demands.values() if d.get("ueId")})
 
     def compact(self):
-        """The part of the snapshot worth keeping in the round record (replay, blog figures); a summary when over 64 KB."""
         value = dict(
             roundId=self.round_id,
             demands={k: dict(ueId=d.get("ueId"), **priority_of(d), windowQos=d.get("windowQos"), roundVerdict=d.get("roundVerdict"),
@@ -79,8 +68,6 @@ def demand_request(demand):
 
 
 def priority_of(demand):
-    """{"priority": ...} of a demand (normal when invalid), empty when the snapshot has no priority for it (a round built before
-    priorities existed), so such a snapshot reads exactly as it did."""
     if "priority" not in demand:
         return {}
     value = demand["priority"]
@@ -93,7 +80,6 @@ def _candidate_view(candidates):
 
 
 def recent_decisions(view, role, limit):
-    """The last decisions; the RAN agent does not see the site an application was placed on."""
     rows = view.history[-limit:]
     if role.name != "ran":
         return rows
@@ -116,7 +102,6 @@ def _unknown_ue(view, ue_id):
     return _error(f"unknown ueId {ue_id!r}; known: {', '.join(view.ue_ids())}")
 
 
-# tools -------------------------------------------------------------------------------------------------------------
 def get_round_overview(view, args, ctx):
     ues = {}
     for demand_id, d in sorted(view.demands.items()):
@@ -138,7 +123,6 @@ def get_ue_qos(view, args, ctx):
     if not demands or args.get("ueId") == "all":
         return _unknown_ue(view, args.get("ueId"))
     keys = ("key", "value", "target", "met", "noise", "sampleCount")
-    # Where a user is belongs to the owner of the requirements; a proposer works from path loads and model RTTs.
     hidden = {"position"} if ctx["role"].can_propose else set()
     if ctx["role"].name == "ran":
         hidden.add("applicationSite")
@@ -177,7 +161,6 @@ def get_access_options(view, args, ctx):
 
 
 def _capacity_fields(load):
-    """Capacity, predicted utilization and tc verdict of one UPF (access_options.upf_loads row); empty without a capacity."""
     if not load or not load.get("capacityMbps"):
         return {}
     tc = load.get("tcMeasured") or {}
@@ -187,7 +170,6 @@ def _capacity_fields(load):
 
 
 def get_upf_slots(view, args, ctx):
-    """The declared UPF slots with their state, the CPU use of their site, their sessions and the UEs a slot would help."""
     served = {}
     for d in view.demands.values():
         if d.get("upfId"):
@@ -201,7 +183,6 @@ def get_upf_slots(view, args, ctx):
                 options = (d.get("accessOptions") or {}).get("upfOptions") or []
                 via = next((o for o in options if o.get("upfId") == slot_id), None)
                 now = next((o for o in options if o.get("current")), None)
-                # the application moves to the slot's site with the session: modelRttMsWithApp, not modelRttMs
                 missed = any(m.get("key") == "rtt_p95" and m.get("met") is False
                              for m in (d.get("windowQos") or {}).get("metrics") or [])
                 if (missed and via and now and via.get("modelRttMsWithApp") is not None and now.get("modelRttMs") is not None
@@ -224,7 +205,6 @@ def get_upf_slots(view, args, ctx):
 
 
 def _named_upf(view, row):
-    """A UPF reading under the UPF's logical id instead of its N4 address (upfNode), which only the core needs."""
     if not isinstance(row, dict) or "upfNode" not in row:
         return row
     result = {k: v for k, v in row.items() if k != "upfNode"}
@@ -248,8 +228,6 @@ CONTROL_PLANE_KEYS = ("nf", "pods", "cpuUtil", "throttleRatio", "sbiErrorRatio",
 
 
 def _control_plane_view(control_plane):
-    """The compact controlPlane of the core readings: per NF the CPU use against its limit, the throttle and SBI ratios and the
-    verdict (null = not read). None without it."""
     if not isinstance(control_plane, dict):
         return None
     if not control_plane.get("available"):
@@ -260,7 +238,6 @@ def _control_plane_view(control_plane):
 
 def get_core_load(view, args, ctx):
     result = {k: view.core[k] for k in ("available", "upfs", "sites", "siteBudgets") if k in view.core}
-    # Error texts of the monitoring stack stay in the round record; an agent only needs which readings are missing.
     if view.core.get("error"):
         result["error"] = "core_readings_unavailable"
     if view.core.get("partialErrors"):
@@ -333,7 +310,6 @@ def _params(**properties):
 UE = {"type": "string"}
 UE_OR_ALL = {"type": "string"}
 
-# name -> (description, parameters, function)
 TOOLS = {
     "get_round_overview": ("Per-UE summary of the round: demand count, roundVerdict state, failed metrics, gNB and UPF, overloaded "
                            "cells and whether core readings exist; use it first.",
@@ -387,7 +363,6 @@ TOOLS = {
 
 
 def tool_specs(role, names=None):
-    """Responses API function tool definitions the role may use (optionally restricted to `names`)."""
     return [dict(type="function", name=name, description=TOOLS[name][0], parameters=TOOLS[name][1], strict=True)
             for name in role.tools if names is None or name in names]
 
@@ -396,7 +371,6 @@ def bounded_result(result):
     text = json.dumps(result, ensure_ascii=False, default=str)
     if len(text.encode()) <= MAX_RESULT_BYTES:
         return result
-    # Keep complete records and stable ids so the next read can target a single entity.
     summary = dict(truncated=True)
     for key, rows in result.items():
         if not isinstance(rows, (dict, list)):
@@ -417,8 +391,6 @@ def bounded_result(result):
 
 
 def opaque(result):
-    """The result without network addresses and subscriber identities, which error texts can carry. Agents name objects by
-    logical id only; the executor looks up the SUPI, session and address of what they chose."""
     if isinstance(result, dict):
         return {opaque(k): opaque(v) for k, v in result.items()}
     if isinstance(result, (list, tuple)):
@@ -429,13 +401,12 @@ def opaque(result):
 
 
 def call_tool(view, role, name, args, ctx=None):
-    """The result of one tool call as a dict; never raises. ctx may carry {"proposals": {agent: [proposal]}}."""
     with agent_gateway.join("tool", name) as gate:
         entry = TOOLS.get(name) if isinstance(name, str) else None
         if entry is None:
             gate.settle("denied", "unknown_tool")
             return _error(f"unknown tool {name!r}")
-        task = gate.attributes  # set by the orchestrator when it delegated, never by the model
+        task = gate.attributes
         if name not in (role.tools_for(task["phase"]) if "phase" in task else role.tools):
             gate.settle("denied", "not_authorized")
             return _error(f"tool not available to {role.name}")
@@ -454,6 +425,6 @@ def call_tool(view, role, name, args, ctx=None):
         except SchemaMismatch as error:
             gate.settle("denied", "invalid_arguments")
             return _error(f"invalid tool arguments: {error.reason}")
-        except Exception as error:  # a tool bug must not end the agent's turn
+        except Exception as error:
             gate.settle("failed", type(error).__name__)
             return _error(f"tool failed: {type(error).__name__}")

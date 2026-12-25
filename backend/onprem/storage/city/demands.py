@@ -31,7 +31,6 @@ class CityDemandRepository(Journal):
                        "run_id TEXT NOT NULL, revision TEXT NOT NULL, source_json TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(run_id,revision))")
             db.execute("CREATE TABLE IF NOT EXISTS city_demand_startup_inputs ("
                        "run_id TEXT PRIMARY KEY, revision TEXT NOT NULL, bundle_json TEXT NOT NULL)")
-            # Keep the original operator request out of the pinned execution source and all model prompts.
             db.execute("CREATE TABLE IF NOT EXISTS city_demand_origins (run_id TEXT PRIMARY KEY, origin_json TEXT NOT NULL)")
 
     @staticmethod

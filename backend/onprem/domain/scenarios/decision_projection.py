@@ -1,4 +1,4 @@
-"""Public decision receipts. Raw agent transcripts and adapter diagnostics stay in the journal."""
+"""Project public decision receipts."""
 
 _RECEIPTS = {
     "messages": {"agent", "phase", "startedAt", "seconds", "toolCalls", "attempts", "usage", "requests", "error",

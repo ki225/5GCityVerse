@@ -1,25 +1,15 @@
-"""Derive the single system state the UI and the write guards read.
-
-Nothing here stores state: every value is computed from the persisted round
-snapshot, its AI decisions, the submission queue and the liveness of the
-in-memory AI tasks. The only stored additions are the round's `editWindow`
-flag and the service's revision counter.
-"""
+"""Derive system status from active rounds and tasks."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
 
 SCHEMA = 'cityverse.system-state/v1'
 STALE_AFTER_SECONDS = 10
-# The city definition's scenarioLifecycle.userActionGate: operators may edit or submit only once the AI iteration has
-# stopped. That gate IS the AI lock derived below (`lock.held`), and emergencyAbort 'manual-before-gate-allowed' is
-# `allowed.stop` staying true while the lock is held. definitions.py accepts only this value, so the two cannot drift.
 USER_ACTION_GATE = 'ai-iteration-stopped'
 ACTIVE_PHASES = ('deciding', 'discussed', 'negotiated', 'applying')
 AI_STATES = ('OBSERVING', 'AI_DECIDING', 'AI_APPLYING', 'AI_MEASURING')
 CITY_STATES = {'ready': 'CITY_READY', 'absent': 'CITY_ABSENT', 'starting': 'CITY_STARTING',
                'partial': 'CITY_PARTIAL', 'failed': 'CITY_FAILED', 'blocked': 'CITY_BLOCKED'}
-# Which user operations each state allows (design B.5). stop/retryAi also need a live round (roundSeq >= 1).
 ALLOWED = {
     'NO_CITY': dict(editMap=False, submit=False, stop=False, retryAi=False, view=False),
     'EDITING': dict(editMap=True, submit=True, stop=True, retryAi=True, view=True),
@@ -58,12 +48,6 @@ def lock_reason(state, cycle, maximum):
 
 
 def derive(city, snapshot, entries, *, ai_alive=False, max_cycles=None, now=None, orphan_after=495, editable_draft=None):
-    """Return the scenario/lock/ai/allowed/error members of the system state.
-
-    city: bootstrap snapshot dict (needs `state`).  snapshot: current round snapshot or None.
-    entries: queued / dispatching / blocked submissions.  ai_alive: an AI decision or schedule task exists.
-    editable_draft: {runId, revision, editable} of the draft to continue, shown only while the system is EDITING.
-    """
     now = now if now is not None else datetime.now(timezone.utc).timestamp()
     snapshot = snapshot or {}
     stage = snapshot.get('stage')
@@ -118,8 +102,6 @@ def derive(city, snapshot, entries, *, ai_alive=False, max_cycles=None, now=None
                 sinceAt=(last or {}).get('at') if held and last else None,
                 decisionId=(last or {}).get('id') if held and last else None,
                 phase=phase if held else None)
-    # EDITING: the newest editable draft is what the operator continues (so a refresh or another browser gets it back);
-    # otherwise the draft of the current round, frozen. Not editing: the round's frozen draft only.
     if state == 'EDITING' and editable_draft:
         draft = dict(runId=editable_draft['runId'], revision=editable_draft['revision'], editable=editable_draft['editable'])
     elif has_round and snapshot.get('roundId'):
@@ -130,15 +112,12 @@ def derive(city, snapshot, entries, *, ai_alive=False, max_cycles=None, now=None
                     stage=stage if has_round else None, draft=draft,
                     submission=dict(queueId=pending['queueId'], status=pending['status']) if pending else None)
     ai = dict(cycle=cycle, maxCycles=max_cycles, nextAt=None, phase=phase if has_round else None)
-    # Whether the operator may edit the next scenario now (design B.8); the stored round flag alone
-    # is not enough, because a first round has no snapshot and a live AI task keeps the window shut.
     edit_window = 'open' if state == 'EDITING' else 'closed'
     return dict(scenario=scenario, lock=lock, ai=ai, allowed=allowed, error=error, editWindow=edit_window,
                 orphaned=orphaned)
 
 
 def fingerprint(city, value):
-    """What counts as a state change for stateRevision. Samples and draft saves do not."""
     s, lock = value['scenario'], value['lock']
     return (city.get('state'), s['state'], s['roundId'], s['roundSeq'], lock['held'], lock['decisionId'], lock['phase'],
             (s['submission'] or {}).get('queueId'), (s['submission'] or {}).get('status'))

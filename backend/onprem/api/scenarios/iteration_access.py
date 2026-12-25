@@ -34,7 +34,6 @@ def _direct_local(request):
 
 
 def require_operator(request, allowed_origins=()):
-    """Only a trusted ASGI identity with the control scope or an explicitly configured bearer credential."""
     scope = request.scope
     principal = scope.get('user')
     permissions = getattr(scope.get('auth'), 'scopes', ())

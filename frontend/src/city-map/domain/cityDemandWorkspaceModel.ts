@@ -218,10 +218,8 @@ export class CityDemandWorkspaceModel {
         ...(options.keepError&&error?{error}:{})}
     },{runId:roundId})
   }
-  /** End a round by its backend id (design T26/T28). Never the queued-withdrawal route: that answers 409 once the start began. */
   endRound=async(roundId:string)=>{
     if(this.value.pending||this.value.uncertain)return
-    // A fresh key per click: a retry of a blocked cleanup must run again, not replay the stored failure.
     await this.action(async()=>{await this.port.stop(roundId,crypto.randomUUID());return {}},{runId:roundId})
   }
   /** Attach the round the backend names (system state `scenario.roundId`) for the progress and result steps after a refresh. */

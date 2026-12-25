@@ -1,4 +1,4 @@
-"""Bounded local call journal, independent of trace sampling or collector health."""
+"""Store bounded agent call history."""
 import json
 import sqlite3
 from queue import Empty, Full, Queue
@@ -74,7 +74,6 @@ class AgentLedger:
                 db.close()
 
     def page(self, decision_id, after, limit=200):
-        """Seek in one authorized decision without blocking a batch writer or loading the full journal."""
         if not self.path.is_file():
             return [], after, False
         db = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=0.5)

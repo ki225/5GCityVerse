@@ -1,4 +1,4 @@
-"""Derive negotiation facts from the round snapshot. Model answers supply decisions only."""
+"""Collect proposal evidence from the round snapshot."""
 from math import isfinite
 
 from backend.onprem.agents.roles import ROLES
@@ -69,7 +69,6 @@ def service_gaps(view):
 
 
 def service_brief(view, gaps, answer):
-    """An omitted confirmed miss stays visible. A single crossing cannot be promoted to a sustained miss."""
     levels = {(i.get("ueId"), i.get("metric")): i["severity"] for i in answer.get("issues") or ()
               if i.get("severity") in ("critical", "major", "minor")}
     protected = set(gaps["protectedUeIds"])
@@ -126,7 +125,6 @@ def site_quota(view, site):
 
 
 def core_facts(view, candidate):
-    """Use logical demand IDs for session membership. Never expose a subscriber, address or PDU session number."""
     kind, params = candidate["kind"], candidate["params"]
     if kind == "scale_nf":
         facts = candidate["expected"]
@@ -175,7 +173,6 @@ def core_facts(view, candidate):
 
 
 def proposal(view, candidate, facts):
-    """Derive impacted parties and targets from authoritative candidate scope, never from provider text."""
     kind, params = candidate["kind"], candidate["params"]
     expected = candidate.get("expected")
     expected = expected if isinstance(expected, dict) else {}
@@ -199,7 +196,6 @@ def proposal(view, candidate, facts):
     beneficiaries &= known
     targets = {target["targetId"] for d in view.demands.values() if d.get("ueId") in beneficiaries
                for target in d.get("qualityTargets") or () if target.get("targetId")}
-    # Operational goals (e.g. release an idle slot) do not assert any receiver SLA.
     cid = candidate["id"]
     return dict(candidateId=cid, targetIds=sorted(targets), **({} if targets else {"operationGoal": kind}),
                 beneficiaryUeIds=sorted(beneficiaries), affectedUeIds=sorted(affected),

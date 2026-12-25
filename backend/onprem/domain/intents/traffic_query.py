@@ -1,4 +1,4 @@
-"""A road observation is application evidence. The receiver can only attest to its network service."""
+"""Assess traffic and service quality separately."""
 from datetime import datetime
 
 from backend.onprem.core.errors import ApplicationError

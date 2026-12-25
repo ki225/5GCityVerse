@@ -1,4 +1,4 @@
-"""Process-local agent traces. Only an explicitly configured collector receives spans."""
+"""Trace agent calls and filter exported fields."""
 import asyncio
 import json
 import os
@@ -20,7 +20,6 @@ _ledger = None
 _metrics = GatewayMetrics()
 _decision = ContextVar("agent_decision_id", default=None)
 
-# Operations are labels, never arbitrary model-supplied tool names or resource identifiers.
 _OPERATIONS = frozenset("""
     get_round_overview get_ue_qos get_cell_load get_access_options get_upf_slots get_upf_usage get_core_load
     get_host_pressure get_recent_decisions list_my_candidates explain_candidate list_proposed get_notes
@@ -58,7 +57,6 @@ def _safe_label(key, value):
 
 
 def safe_fields(fields):
-    """Project a closed set before logs, custom sinks and persistent storage, including extension metadata."""
     result = {}
     for key, value in fields.items():
         if key in _LABELS or key in ("name", "target"):
@@ -74,7 +72,6 @@ def safe_fields(fields):
 
 @asynccontextmanager
 async def running(exporter=None, *, ledger=None):
-    """Keep application ownership of the SDK; background export must not delay decisions."""
     global _tracer, _rates, _ledger, _metrics
     from opentelemetry.sdk.resources import Resource
     from opentelemetry.sdk.trace import TracerProvider
@@ -124,7 +121,6 @@ def metrics():
 
 @contextmanager
 def span(name, *, context=None, attributes=None, kind=trace.SpanKind.INTERNAL):
-    # Never attach exceptions: transport errors can contain model answers or request bodies.
     with _tracer.start_as_current_span(name, context=context, attributes=attributes, kind=kind,
                                        record_exception=False, set_status_on_exception=False) as current:
         try:
@@ -146,7 +142,6 @@ def decision_round():
 
 @contextmanager
 def decision_readback(decision):
-    """Continue only the read-only branch of an interrupted decision's trace."""
     token = _decision.set(decision["id"])
     try:
         context = _W3C.extract({"traceparent": decision.get("traceparent") or ""}, context=Context())
@@ -177,7 +172,6 @@ def gateway_span(entry):
                            "cityverse.agent.phase": fields.get("phase", "unknown")})
     with span(name, attributes=attributes, kind=trace.SpanKind.CLIENT if attempt else trace.SpanKind.INTERNAL) as current:
         if attempt and fields["transport"] == "http" and fields["target"].startswith(("prometheus.", "smf.")):
-            # Only trusted local services participate; never forward baggage or traces to the model provider.
             _W3C.inject(entry.headers)
         context = current.get_span_context()
         if context.is_valid:
@@ -204,7 +198,6 @@ def gateway_span(entry):
 
 
 def model_usage(entry, usage, model):
-    """Provider-reported counts for one turn. Cached input is included in input_tokens."""
     if entry is None or entry.kind != "model" or not isinstance(usage, dict) or "inputTokens" in entry.fields:
         return
     if isinstance(model, str):
@@ -224,7 +217,6 @@ def model_usage(entry, usage, model):
 
 
 def decision_context(snapshot, decision_id):
-    """The submitted request is the intent identity for rounds predating explicit intent IDs."""
     _decision.set(decision_id)
     root = trace.get_current_span()
     identity = snapshot.get("intentId") or snapshot.get("requestId") or snapshot["roundId"]
@@ -242,7 +234,6 @@ def decision_context(snapshot, decision_id):
 
 
 def verification(decision):
-    # Receiver windows close in a later worker, after the decision task has returned.
     if decision.get("traceparent"):
         context = _W3C.extract({"traceparent": decision["traceparent"]}, context=Context())
         with span("cityverse.verify", context=context, attributes={

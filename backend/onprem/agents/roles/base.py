@@ -19,7 +19,6 @@ TOOL_HINT = " Use supplied evidence first. Request missing details only. Never i
 PHASE_ALIAS = {"review_revision": "review", "cross_review_revision": "cross_review"}
 CROSS_REVIEW = ("Review the assigned resource conflicts only. Check your own domain's evidence for a violation. "
                 "Accept or object to each assigned proposal. Do not propose a candidate or decide the winner.")
-# Tools that only make sense in some phases; the other tools of a role serve all of its phases.
 PHASE_TOOLS = {"list_my_candidates": ("propose", "revise"), "explain_candidate": ("propose", "revise", "review"),
                "list_proposed": ("review",)}
 
@@ -83,7 +82,6 @@ class Role:
                     validitySeconds=self.validity_seconds, expiresAt=captured_at + self.validity_seconds)
 
     def tools_for(self, phase):
-        """The tools of one phase; none for a phase the role does not have."""
         phase = PHASE_ALIAS.get(phase, phase)
         return tuple(n for n in self.tools if phase in self.phases and phase in PHASE_TOOLS.get(n, self.phases))
 

@@ -2,7 +2,7 @@ import {api} from './apiPaths'
 import {workspaceRequest} from './intent/cityDemandWorkspace'
 import {scenarioStateIsActive,scheduleAfter,setScenarioActive,setRoundEnded} from './pollingPolicy'
 
-/** The backend's single system state (design B.8). The UI never derives editability from anything else. */
+/** Server state and available operations. */
 export type ScenarioStateName='NO_CITY'|'EDITING'|'SUBMITTING'|'STARTING'|'OBSERVING'|'AI_DECIDING'|'AI_APPLYING'|'AI_MEASURING'
   |'STOPPING'|'FAILED_RECOVERABLE'|'CLEANUP_BLOCKED'
 const scenarioStates:ScenarioStateName[]=['NO_CITY','EDITING','SUBMITTING','STARTING','OBSERVING','AI_DECIDING','AI_APPLYING','AI_MEASURING',
@@ -60,10 +60,7 @@ export function unlockedStep(system:SystemState|null,connectionReady:boolean):nu
   return 2
 }
 
-/**
- * The round the screen may end when the backend reports a blocked cleanup or a recoverable failure (design T26/T28).
- * Ending is the route the backend accepts there; withdrawing a queued submission answers 409 once the start began.
- */
+/** Find the round eligible for cleanup. */
 export function recoveryRound(snapshot:SystemSnapshot):{roundId:string;state:'CLEANUP_BLOCKED'|'FAILED_RECOVERABLE'}|null {
   const {state}=snapshot
   if(!state||snapshot.connectivity!=='live'||!state.allowed.stop||!state.scenario.roundId)return null

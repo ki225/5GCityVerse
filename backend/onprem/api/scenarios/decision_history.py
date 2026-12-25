@@ -1,4 +1,4 @@
-"""On-demand, bounded projections for one round's decision. Never return prompts, tool arguments or raw errors."""
+"""Project decision history for one round."""
 import re
 
 from backend.onprem.domain.scenarios.decision_verification import verification
@@ -12,7 +12,6 @@ def _candidate(value):
 
 
 def review_rows(record, phase, agent, answer):
-    """A duplicate, invalid or missing reply can differ from the vote used by arbitration."""
     votes = record.get("reviewVotes")
     if not isinstance(votes, dict):
         return [row for row in (answer.get("reviews") or [])[:20] if isinstance(row, dict)]

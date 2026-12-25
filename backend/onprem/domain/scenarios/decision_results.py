@@ -1,4 +1,4 @@
-"""Direct decision history, per-demand target comparisons and public discussion projection."""
+"""Compare receiver metrics before and after an action."""
 
 from datetime import datetime
 import json
@@ -20,26 +20,17 @@ from backend.onprem.domain.intents.quality_targets import (
 )
 
 
-# Samples each side of a before / after comparison needs per metric: receiver windows for rate, usable echo probes for
-# RTT / loss (the probe runs on some windows only). Three is the smallest count with a scatter estimate at all (see
-# round_verdict.NOISE_MIN_SAMPLES: fewer than 3 values give noise 0, so any wobble would pass the "real change" test).
-# Fewer post-action samples keep the decision unmeasured (it waits); fewer pre-action samples make the metric incomparable.
-# It never judges improved / worse from a guess.
 MIN_SIDE_SAMPLES = 3
 MIN_AFTER_RATE_SAMPLES = MIN_SIDE_SAMPLES
 MIN_AFTER_PROBES = MIN_SIDE_SAMPLES
 MIN_BEFORE_SAMPLES = MIN_SIDE_SAMPLES
 
 
-# A change counts only when it exceeds this fraction of the before value and the before window's own scatter (the "noise"
-# of window_metrics: MAD for RTT, trimmed half-range for loss, half-range for rate; none with fewer than 3 samples). A before
-# window without per-sample values (older stored baselines) is judged on the relative threshold alone. A metric that crosses
-# its target line (met before != met after) is significant whatever the noise.
 CHANGE_RATIO = 0.10
 
 
 def significant(before, after, noise=0, met_before=None, met_after=None):
-    """True when the metric crossed its target line, or |after - before| exceeds both before * CHANGE_RATIO and the noise."""
+    """Check for a target crossing or a change above noise and threshold."""
     if before is None or after is None:
         return False
     if met_before is not None and met_after is not None and met_before != met_after:
@@ -49,12 +40,7 @@ def significant(before, after, noise=0, met_before=None, met_after=None):
 
 
 def direction(m):
-    """'better' / 'worse' / None for one comparison row: which way the metric moved relative to its target.
-
-    Better needs a significant gain. Worse is a significant loss, or a metric that still misses its target after the action
-    and moved the wrong way by at least half the change ratio (such a drift is not proof of harm, but an action that
-    leaves a failing metric visibly further from its target must not be reported as a plain improvement).
-    """
+    """Classify one metric change."""
     delta = m.get("deltaDeficit")
     if delta is None:
         return None
@@ -70,7 +56,7 @@ def direction(m):
 
 
 def judge(metrics):
-    """(improved, outcome) of one decision: improved / mixed (some better, some worse) / no-improvement / incomparable."""
+    """Combine metric changes into a decision outcome."""
     kinds = [direction(m) for m in metrics]
     if "worse" in kinds:
         return False, "mixed" if "better" in kinds else "no-improvement"
@@ -85,7 +71,7 @@ def sent_echoes(probe):
 
 
 def loss_counts(probe):
-    """The round probe emits sent and on-time received, while some archives store lost directly."""
+    """Count probes sent and received on time."""
     sent, lost, received = probe.get("sent"), probe.get("lost"), probe.get("received")
     if sent_echoes(probe):
         if lost is None and type(received) is int:
@@ -221,7 +207,6 @@ def record_event(snapshot, item, stamp):
         inputSummary=d.get("choice"),
         status=phase,
         message=(d.get("humanHandoff") or {}).get("reason") or d.get("error") or d.get("reason") or phase,
-        # Full evidence belongs to the decision record. Pollers need only the phase result.
         outputSummary={k: fields[k] for k in ("action", "outcome", "applied", "improved", "skipReason", "errorCode",
                                              "measurementState", "negotiationOutcome", "decisionPolicy", "impact", "humanHandoff") if k in fields},
     )
@@ -229,11 +214,7 @@ def record_event(snapshot, item, stamp):
 
 
 def _after_rows(snapshot, decision, demand, sample):
-    """The demand's samples taken after the action completed, oldest first (the new sample included).
-
-    A receiver window that opened before appliedAt is dropped; an echo probe that started before it is stripped from
-    its window, so nothing from before or during the action reaches the "after" value.
-    """
+    """Select samples recorded after the action."""
     rows = {r["sequence"]: r for r in snapshot.get("recentIntervals", ())
             if r["demandId"] == demand and all(r.get(k) == sample.get(k)
                                                for k in ("ueId", "serviceId", "nativeJobId", "jobStartedAt", "direction"))}
@@ -252,11 +233,6 @@ def _after_rows(snapshot, decision, demand, sample):
     return result
 
 
-# An applied decision waits for enough post-action samples (MIN_AFTER_*); a UE that reports nothing, or probes that never
-# complete, would otherwise leave it at awaiting_interval until the round ends. The wait ends this long after appliedAt:
-# 180 s covers three 30 s decision windows plus the re-registration / traffic restart that follows a reattach (appliedAt is
-# only set once the action finished, but the first full post-action receiver window and 3 probe windows still take ~100 s);
-# a policy with a longer interval waits three of its windows instead.
 MEASURE_DEADLINE_SECONDS = 180
 
 
@@ -266,7 +242,6 @@ def measure_deadline(decision):
 
 
 def pending_demands(d):
-    """Keep missing receivers and thin pre/post comparisons visible even after the deadline."""
     rows = {**d.get("comparisons", {}), **d.get("peerComparisons", {})}
     return sorted(key for key in d.get("impactScope") or d.get("targets") or {}
                   if not rows.get(key, {}).get("metrics")
@@ -274,7 +249,6 @@ def pending_demands(d):
 
 
 def _finish_measurement(snapshot, d, stamp):
-    # Missing peers may prevent a city-wide conclusion, but never erase a complete target comparison.
     comparisons = d.get("comparisons", {})
     fields = dict(measurementState="measured", measuredAt=stamp, comparisons=comparisons,
                   dataPlaneEffective=data_plane_effect(d, comparisons))
@@ -306,7 +280,7 @@ def _finish_measurement(snapshot, d, stamp):
 
 
 def close_timed_out(snapshot, stamp):
-    """Settle every applied decision still awaiting post-action samples past its deadline as incomparable."""
+    """Close decisions past the measurement deadline."""
     now = datetime.fromisoformat(stamp).timestamp()
     for d in snapshot.get("aiDecisions", ()):
         if d.get("phase") != "applied" or d.get("measurementState") != "awaiting_interval":
@@ -317,7 +291,7 @@ def close_timed_out(snapshot, stamp):
 
 
 def measure(snapshot, sample, stamp):
-    from backend.onprem.domain.scenarios.round_verdict import loss_samples, window_metrics  # round_verdict imports this module
+    from backend.onprem.domain.scenarios.round_verdict import loss_samples, window_metrics
 
     demand = sample["demandId"]
     close_timed_out(snapshot, stamp)
@@ -333,7 +307,6 @@ def measure(snapshot, sample, stamp):
             or demand in d.get(bucket, {})
         ):
             break
-        # A buffered receiver report can close before the command readback.
         if not started_since(sample.get("windowOpenedAt", 0), d["appliedAt"]):
             break
         targets = scope[demand]["targets"] if peer else d["targets"][demand]
@@ -342,7 +315,6 @@ def measure(snapshot, sample, stamp):
                        if r["demandId"] == demand), {})
         if not receiver_matches(sample, scope.get(demand) or {"ueId": before.get("ueId")}) or not receiver_matches(sample, active):
             break
-        # A legacy single reading cannot establish the required pre-action sample count.
         before_window = {m["metric"]: m for m in before.get("windowQos") or () if m.get("metric")}
         before_count = {}
         for key, row in before_window.items():
@@ -351,7 +323,6 @@ def measure(snapshot, sample, stamp):
         after_rows = _after_rows(snapshot, d, demand, sample)
         used = set()
         after_window = {m["metric"]: m for m in window_metrics(after_rows, targets, used_sequences=used)}
-        # Probes run less often than receiver intervals. Use the same horizon as the loss metric.
         probes = [r["applicationProbe"] for r in loss_samples(after_rows)] if after_rows else []
         lost_all = (
             len(probes) >= MIN_AFTER_PROBES
@@ -399,7 +370,6 @@ def measure(snapshot, sample, stamp):
                     deltaDeficit=delta_deficit,
                 )
             )
-        # A thin window can still be completed until the deadline.
         if any(m["after"] is None and not (m["metric"] == "app_rtt_ms" and lost_all) for m in comparison):
             d.update(verificationState="pending", pendingDemandIds=pending_demands(d))
             break

@@ -1,4 +1,4 @@
-"""Discuss, choose and apply one bounded change using direct round storage and the kube watch."""
+"""Run a managed decision round."""
 
 import asyncio
 import copy
@@ -46,7 +46,7 @@ LOG = logging.getLogger("uvicorn.error.scenario_ai")
 
 @asynccontextmanager
 async def negotiation_checkpoints(store, run, decision_id):
-    """Overlap each journal commit with the next read-only group. Flush in order before any dispatch."""
+    """Persist completed stages in order."""
     if not hasattr(store, "checkpoint"):
         yield None
         return
@@ -64,33 +64,27 @@ async def negotiation_checkpoints(store, run, decision_id):
         if pending:
             await pending
 
-# A model request that fails to connect (or times out reading, or gets HTTP 429/5xx) is retried this many times after the first
-# attempt, with these pauses, as long as the pause still fits the decision's model budget. 4xx (not 429) and
-# schema / parse failures are the model's or our answer, not the transport's: they fail at once.
 MODEL_RETRY_BACKOFF_SECONDS = (2, 4, 8)
 
 
 async def measured_links(context, compiled, bindings, demands):
-    """{(role, id): LinkLoad} of the gNBs measured by tc (core_reads.link_loads), {} when Prometheus or the plan is not
-    available: every reader then falls back to the model (bottleneck unknown). Raises only GatewayUnavailable."""
     try:
         subjects, peers, delays = tc_context(compiled, bindings, demands)
         url = await prometheus_url(context) if subjects else None
         if not url:
             return {}
         return await link_loads(PrometheusReads(url), subjects, peers=peers, delays=delays)
-    except agent_gateway.GatewayUnavailable:  # not a missing reading: the decision stops
+    except agent_gateway.GatewayUnavailable:
         raise
-    except READ_ERRORS as error:  # the read failed: no evidence, fall back to the model
+    except READ_ERRORS as error:
         LOG.info("tc_measured_failed %s", str(error)[:200] or type(error).__name__)
         return {}
-    except Exception as error:  # a programming error: raised under pytest (the test fails), counted and warned in service
+    except Exception as error:
         unexpected_error(error, "tc_measured")
         return {}
 
 
 def error_class(error):
-    """The error's code when it has one (else its class name): the category recorded in negotiation attempts."""
     return str(getattr(error, "code", None) or type(error).__name__)[:80]
 
 
@@ -99,18 +93,16 @@ def retryable_model_error(error):
         return True
     status = getattr(error, "http_status", None)
     return isinstance(status, int) and (status == 429 or 500 <= status <= 599)
-# While waiting for enough samples (round_verdict.sample_shortfalls) the round snapshot is re-read this often.
 SAMPLE_POLL_SECONDS = 2
 
 
 UPF_SLOT_KINDS = ("deploy_upf", "drain_upf")
 UPF_ACTION_KINDS = ("deploy_upf", "steer_session", "drain_upf")
 DEFAULT_ACTION_TIMEOUT = 180
-DEFAULT_UPF_ACTION_TIMEOUT = 300  # a UPF Pod takes up to 120 s to be Ready and 60 s to associate; a drain waits for sessions
+DEFAULT_UPF_ACTION_TIMEOUT = 300
 
 
 def action_timeout(policy, kind):
-    """Seconds one action of this kind may run: deploy_upf / drain_upf have their own limit."""
     if kind in UPF_SLOT_KINDS:
         return policy.get("upfActionTimeoutSeconds", DEFAULT_UPF_ACTION_TIMEOUT)
     return policy.get("actionTimeoutSeconds", DEFAULT_ACTION_TIMEOUT)
@@ -160,18 +152,12 @@ def measurement_wait(snapshot, now):
 
 
 def selected_demands(choice, demands):
-    """The demands whose before / after the decision is compared: the ones the choice acts on.
-
-    A restrict update_qos acts on a lower-priority session but its effect is meant for the demands it protects, so those are
-    compared too; otherwise comparisons and improved would never see the effect."""
     kind = choice["kind"]
     selected = ([choice["demandId"]] if "demandId" in choice
                 else [k for k, d in demands.items() if d["trafficStarted"]])
     if kind in ("deploy_upf", "scale_nf"):
-        # A new Pod alone does not change the existing UE data path.
         selected = []
     elif kind == "drain_upf":
-        # Only the demands that really move (traffic on the slot) have a before and after.
         selected = [k for k, d in demands.items() if d.get("upfId") == choice["slot"] and d["trafficStarted"]]
     if kind in ("update_qos", "reattach_ue", "reestablish_sessions", "steer_session"):
         member = demands[choice["demandId"]]
@@ -189,13 +175,11 @@ def selected_demands(choice, demands):
 
 
 def verdict_view(verdict):
-    """{demandId: {state, failedMetrics, pending}} of a round verdict, the part the model needs."""
     return {p["demandId"]: dict(state=p["verdict"], failedMetrics=p["failedMetrics"], pending=p["pending"])
             for p in verdict["perUe"]}
 
 
 def unmet_summary(verdict):
-    """One line naming the UEs that miss their targets in this verdict, with the missed metrics and values; '' when none."""
     parts = []
     for p in verdict["perUe"]:
         if p["verdict"] != "not_met":
@@ -207,8 +191,6 @@ def unmet_summary(verdict):
 
 
 def hold_note(verdict):
-    """What the round verdict said at decision time, recorded beside a hold's reason so the stated reason can never read as
-    'all met' next to a UE that was judged not met."""
     unmet = unmet_summary(verdict)
     if unmet:
         return f"決策當下判定未達標:{unmet}"
@@ -217,7 +199,6 @@ def hold_note(verdict):
 
 
 def hold_reason(reason):
-    """The model's hold reason; an empty or placeholder one ('選擇暫不變更') is replaced by an explicit statement."""
     text = (reason or "").strip()
     return "目前沒有可改善的調整動作,維持現狀" if not text or len(text) < 8 or text in ("選擇暫不變更", "暫不變更") else text
 
@@ -228,7 +209,6 @@ def window_qos(rows, targets, newest):
 
 
 async def recheck_reattach(context, compiled, bindings, demands, snapshot, targets, slots, chosen):
-    """Rebuild the move from current load, RTT evidence and cooldowns. Candidate IDs are local to each pool."""
     rows = {r["demandId"]: r for r in snapshot["startupReceipt"]["demands"]}
     if rows.keys() != demands.keys():
         return "round demands changed during the decision"
@@ -250,8 +230,6 @@ async def recheck_reattach(context, compiled, bindings, demands, snapshot, targe
 
 
 async def request_with_retry(call, deadline, attempts, label):
-    """Run `call` (one model request); retry a transport failure with MODEL_RETRY_BACKOFF_SECONDS pauses while the pause still
-    fits `deadline` (an asyncio Timeout of the decision's model budget, or None). `attempts["count"]` ends as the tries made."""
     attempts["count"] = 0
     while True:
         attempts["count"] += 1
@@ -263,7 +241,7 @@ async def request_with_retry(call, deadline, attempts, label):
                 raise
             pause = MODEL_RETRY_BACKOFF_SECONDS[retry]
             if deadline is not None and asyncio.get_running_loop().time() + pause >= deadline.when():
-                raise  # the pause would outlive the model budget
+                raise
             LOG.warning("scenario_model_retry %s attempt=%s error=%s status=%s wait=%ss", label, attempts["count"],
                         type(error).__name__, getattr(error, "http_status", None), pause)
             await asyncio.sleep(pause)
@@ -274,7 +252,7 @@ class DirectDecisionRunner:
         self.context = context
         self.policy = config.get("scenario_ai_iteration") or {}
         self.providers = config.get("providers", {})
-        self.negotiating = {}  # Transient progress only. The final transcript is saved by the negotiated event.
+        self.negotiating = {}
 
     @property
     def catalog(self):
@@ -306,7 +284,7 @@ class DirectDecisionRunner:
                         actionTimeoutSeconds=action_budget)
         deadline = None
         kind = None
-        policy = DEFAULT_DECISION_POLICY  # replaced by the round's decisionPolicy once the snapshot is read
+        policy = DEFAULT_DECISION_POLICY
 
         @contextmanager
         def timed(name):
@@ -335,7 +313,7 @@ class DirectDecisionRunner:
                 current = await asyncio.to_thread(direct.store.current, run)
                 if not current or current["stage"] != "running" or run in direct.stopping or current.get("humanHandoff"):
                     return
-            policy = current.get("decisionPolicy", "ai")  # rounds stored before the field existed ran ai (as in direct_views)
+            policy = current.get("decisionPolicy", "ai")
             pending = current.get("intentRecovery")
             if trigger == "automatic" and pending:
                 if pending.get("status") != "pending":
@@ -351,14 +329,10 @@ class DirectDecisionRunner:
                 reopen = (started or {}).get("intentRecovery") or {}
                 if reopen.get("decisionId") != decision_id:
                     reopen = None
-                agent_gateway.require_open()  # else the round records why it is blocked, without waiting for samples first
-                executable_policy(policy)  # a stored round with a removed or malformed policy fails here, no other policy decides for it
-                # No model call on a thin window: wait (within the model budget) for every running UE to have enough samples,
-                # else record the round as "insufficient data" and hold.
+                agent_gateway.require_open()
+                executable_policy(policy)
                 waited = time.monotonic()
                 while True:
-                    # A demand that failed (no receiver interval at start, UE gone) never produces samples: waiting for it would only burn
-                    # the whole budget every round, so it is left out of the sample wait (the verdict still names it).
                     active = [d["demandId"] for d in current["startupReceipt"]["demands"]
                               if d.get("trafficStarted") and d.get("state") != "failed"]
                     short = sample_shortfalls(current, active)
@@ -378,7 +352,6 @@ class DirectDecisionRunner:
                                 action="hold", outcome="hold", skipReason="insufficient_samples", insufficientSamples=short,
                                 provenance=provenance)
                     return
-                # Start the observation budget before reading topology and resource providers.
                 captured_at = time.time()
                 body, _ = await asyncio.to_thread(direct.store.decision_inputs, run)
                 definition = body["cityScenarioDefinition"]
@@ -427,7 +400,6 @@ class DirectDecisionRunner:
                     sample_times = {r["observedAt"]: r["sampledAt"] for r in samples.get(key, ())}
                     demands[key]["sampledAtByMetric"] = {m["key"]: sample_times.get(m["windowTo"])
                                                           for m in demands[key]["windowQos"]["metrics"]}
-                # A start payload from before priorities has no key: normal (the rows carry no priority; validate needs it at dispatch).
                 priority_of = {d["demandId"]: d.get("priority") or "normal" for d in definition["demands"]}
                 for demand_id, value in priority_of.items():
                     demands[demand_id]["priority"] = value
@@ -435,7 +407,7 @@ class DirectDecisionRunner:
                 registry = registry_for(self.context)
                 if registry is not None:
                     await registry.refresh_capability()
-                    await registry.retry_cleanup()  # a slot left half removed is finished before anything new is offered
+                    await registry.retry_cleanup()
                 slot_view = registry.view() if registry is not None else {}
                 bindings = getattr(self.context.bootstrap_commission, "bindings", ())
                 measured = await measured_links(self.context, compiled, bindings, demands)
@@ -468,7 +440,6 @@ class DirectDecisionRunner:
                 deployed = {c["id"] for c in deployed_gnb_cells(serving)}
                 deployable = [f for f, cell in candidates(self.context).items() if cell.get("id", f) not in deployed]
                 history = current.get("aiDecisions", [])
-                # The five-message prompt window can omit the last applied cap on a long-lived session.
                 for demand in demands.values():
                     demand["currentAmbrKbps"] = current_ambr_kbps(history, demands, session_of(demand))
                 shared_upf = ((compiled.get("bootstrap") or {}).get("upf") or {}).get("name")
@@ -479,7 +450,6 @@ class DirectDecisionRunner:
                     members, others = {d["ueId"] for d in demands.values()}, {}
                     for slot_id, listed in (await registry.census()).items():
                         if listed is not None:
-                            # The agents see these through the candidates: a subscriber outside the round is only counted.
                             owners = [by_supi.get(s.get("supi")) or s.get("supi") for s in listed]
                             smf_sessions[slot_id] = [o if o in members else others.setdefault(o, f"other-ue-{len(others) + 1}")
                                                      for o in owners]
@@ -537,7 +507,6 @@ class DirectDecisionRunner:
                                  notes={k: data[k] for k in ("qosNote", "accessNote", "coreNote", "candidateNote", "rateBounds")})
                 max_calls = self.policy.get("negotiationMaxToolCalls", 8)
                 max_rounds = self.policy.get("negotiationMaxToolRounds", 4)
-                # Count intermediate tool responses too. Already in-flight requests can finish together.
                 token_budget = self.policy.get("negotiationTokenBudget", 64000)
                 if type(token_budget) is not int or token_budget <= 0:
                     raise ValueError("negotiationTokenBudget must be a positive integer")
@@ -580,7 +549,7 @@ class DirectDecisionRunner:
                     agent_gateway.current().note(model=client.model)
                     LOG.info("scenario_model_request round=%s agent=%s phase=%s model=%s", run, agent, name_, client.model)
 
-                    tries = []  # one entry per attempt, failed and retried ones too; negotiate() sums them into the totals
+                    tries = []
 
                     check_budget, bounded_tool = budget.allowance(agent, name_, call_tool)
 
@@ -613,7 +582,7 @@ class DirectDecisionRunner:
                         try:
                             validate(data_, schema)
                         except Exception as error:
-                            tries[-1]["error"] = error_class(error)  # the answer arrived but is not valid
+                            tries[-1]["error"] = error_class(error)
                             raise
                     except BaseException as error:
                         error.attempts = tries
@@ -651,7 +620,6 @@ class DirectDecisionRunner:
                         ended = dict(outcome="timeout", errorClass="TimeoutError", errorCode=None)
                         failure = ("negotiation_timeout", "協商逾時,已完成的部分寫入紀錄,本輪維持現狀。")
                 except Exception as error:
-                    # Unexpected: keep the transcript so far, then let the failed handler below take over (nothing runs).
                     ended = dict(outcome="error", errorClass=type(error).__name__, errorCode=error_class(error))
                     record.update(ended)
                     finalize(record)
@@ -674,11 +642,10 @@ class DirectDecisionRunner:
                 if kind == "hold":
                     plan["reason"] = hold_reason(plan.get("reason"))
                     plan["verdictNote"] = hold_note(verdict)
-                    # H is a full decision unless a failed agent call left out a proposal or a review.
                     incomplete = any(message.get("error") for message in record["messages"])
                     skip = record["arbitration"].get("holdReason") or ("negotiation_incomplete" if incomplete else None)
                     if skip in ("no_candidates", "no_eligible_candidate"):
-                        skip = None  # A conclusive rule-based hold is a completed arbitration.
+                        skip = None
                     await event("completed", **plan, action=kind, outcome="hold", provenance=provenance,
                                 **(dict(skipReason=skip) if skip else {}))
                     return
@@ -696,7 +663,6 @@ class DirectDecisionRunner:
                                 reason="協商期間量測已中斷或樣本不足，暫停變更。", skipReason="insufficient_samples",
                                 insufficientSamples=short, provenance=provenance)
                     return
-                # Recheck both directions of a cap change against fresh load and service evidence.
                 extra = {}
                 recovery = kind == "update_qos" and chosen["expected"].get("recovery")
                 fresh_verdict = None
@@ -715,8 +681,6 @@ class DirectDecisionRunner:
                                     provenance=provenance)
                         return
                 if chosen["params"].get("restrict") or recovery:
-                    # A cell that tc measures as not congested, or whose downlink is not the loaded direction, is not
-                    # overloaded for a restriction: 0.0 makes validate_restrict refuse "the cell is no longer overloaded".
                     dispatch_rows = {r["demandId"]: r for r in at_dispatch["startupReceipt"]["demands"]}
                     now = await measured_links(self.context, compiled, bindings, dispatch_rows)
                     cells = gnb_loads(compiled, dispatch_rows, None, now)
@@ -734,16 +698,14 @@ class DirectDecisionRunner:
                         await event("completed", reason="負載或受保護服務的狀態已變更，暫停調整限速。", choice=dict(kind="hold"),
                                     action="hold", outcome="hold", skipReason="qos_state_changed", provenance=provenance)
                         return
-                    # The same rule as the offer (cell_overloaded_for_restrict): a measured congested downlink counts.
                     extra = dict(priority_of=priority_of, cell_utilization={g: load.get("utilization") for g, load in cells.items()},
                                  cell_overloaded={g: cell_overloaded_for_restrict(load) for g, load in cells.items()})
                 if kind in UPF_ACTION_KINDS:
-                    # The UPF load of the dispatch-time rows; a relief re-reads tc first (the measurement is its gate).
                     now_rows = {r["demandId"]: r for r in at_dispatch["startupReceipt"]["demands"]}
                     again = (await measured_links(self.context, compiled, bindings, now_rows)
                              if (chosen.get("expected") or {}).get("purpose") == "relief" else None)
                     latest = upf_loads(compiled, now_rows, None, again)
-                    if any(l.get("capacityMbps") for l in latest.values()):  # no UPF capacity: nothing to re-check
+                    if any(l.get("capacityMbps") for l in latest.values()):
                         extra["upf_load"] = latest
                 receipt_rows = at_dispatch["startupReceipt"]["demands"]
                 extra["budget"] = site_budget_view(self.context, registry.view() if registry is not None else {}, receipt_rows)
@@ -760,7 +722,6 @@ class DirectDecisionRunner:
                 if not rejected and kind == "reattach_ue":
                     rejected = await recheck_reattach(self.context, compiled, bindings, demands, at_dispatch, targets,
                                                       registry.view() if registry is not None else {}, chosen)
-                # Rows and slots as the agents saw them: a plan on facts that changed since is decided again next cycle.
                 planned = action_basis(choice, rows, slot_view)
                 rejected = rejected or basis_change(planned, action_basis(
                     choice, receipt_rows, registry.view() if registry is not None else {}))
@@ -774,7 +735,6 @@ class DirectDecisionRunner:
                 impact_scope = {k: dict(ueId=d["ueId"], priority=d.get("priority"), targets=targets.get(k, []),
                                         gnbId=d.get("actualGnbId"), upfId=d.get("upfId"))
                                 for k, d in demands.items() if d.get("trafficStarted") or k in selected} if selected else {}
-                # Before = the window ending at the decision; the newest sample stays for job identity and timestamps.
                 baseline, before_sequences = {}, set()
                 for demand_id, rows_ in demand_samples(at_dispatch).items():
                     if demand_id in impact_scope:
@@ -795,7 +755,6 @@ class DirectDecisionRunner:
                     targets={k: targets.get(k, []) for k in selected},
                     beforeSampleIds=[f"{run}:{seq}" for seq in sorted(before_sequences)],
                 )
-                # The round can stop while validation or the applying write is in flight.
                 if run in direct.stopping or (applying is not None and (
                         applying.get("stage") != "running" or (applying.get("iterationControl") or {}).get("paused"))):
                     await event("cancelled", outcome="cancelled", applied=False, errorCode="scenario.ai_stopped")
@@ -810,8 +769,8 @@ class DirectDecisionRunner:
                     async with asyncio.timeout(action_timeout(self.policy, kind)) as deadline:
                         actions = DecisionActions(self.context, self.providers)
                         actions.deadline = deadline
-                        actions.basis = choice, planned  # checked once more under the UE lock
-                        if kind == "steer_session":  # a failed steer may take this long to steer the session back, beyond the limit
+                        actions.basis = choice, planned
+                        if kind == "steer_session":
                             actions.steer_back_window = STEER_BACK_TIMEOUT
                         result = await actions.execute(run, body, choice, operation=decision_id)
                         if not decision_readback.confirmed(choice, result):
@@ -841,8 +800,6 @@ class DirectDecisionRunner:
                 raise
             except Exception as error:
                 if run in direct.stopping:
-                    # The operator stopped the round while this decision ran; whatever broke (a UE Pod removed under the action,
-                    # a model call cut off) is the stop, not an AI failure. Recorded as an interrupted (cancelled) decision.
                     await event("cancelled", outcome="cancelled", errorCode="scenario.ai_stopped", cancelledPhase=phase,
                                 operationStep=getattr(error, "operation_step", None),
                                 diagnostic={"stoppedAfter": str(error)[:300] or type(error).__name__})
@@ -874,9 +831,6 @@ class DirectDecisionRunner:
                     **({"reconciliation": reconciliation} if reconciliation else {}),
                     **({"compensation": error.compensation} if hasattr(error, "compensation") else {}),
                     outcome="failed",
-                    # A rejected request (ValueError: validation before any write) or one the closed gateway did not take
-                    # changed nothing; any other failure or a timeout of a write can leave partial effects, so whether it
-                    # applied is unknown (None).
                     applied=False if (phase == "execution" and isinstance(error, ActionRejected)
                                       or isinstance(error, agent_gateway.GatewayUnavailable)) else None,
                     errorCode=code,

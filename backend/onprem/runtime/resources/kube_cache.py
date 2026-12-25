@@ -42,7 +42,6 @@ class Kubectl:
 
     @asynccontextmanager
     async def process(self, *args, stdin=None):
-        # One attempt is one kubectl process; the requests kubectl itself makes (discovery, 429 backoff) are not visible here.
         with agent_gateway.attempt('kubectl', args[0]):
             proc = await asyncio.create_subprocess_exec(
                 *self.argv, *args, stdin=stdin, stdout=asyncio.subprocess.PIPE,

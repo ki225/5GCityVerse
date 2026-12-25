@@ -1,30 +1,4 @@
-"""Registry of the pre-declared UPF slots: deploy, drain and recovery after a restart.
-
-A slot is a UPF the city compiler declared (compiled city.upfSlots) but did not render: its ConfigMap and Deployment
-live as templates in the ConfigMap cityverse-upf-slots. Deploying a slot creates those objects, registers the UPF with
-the SMF (upf-control), waits for the PFCP association and only then lets the SMF select it; draining reverses it.
-
-State transitions (every one is covered by tests/test_upf_slot_registry.py):
-
-  absent    --deploy-->                      deploying
-  deploying --Pod ready, register, PFCP-->   registered
-  registered --selection(accepting)-->       accepting
-  deploying/registered --failure, rollback ok--> absent
-  deploying/registered --failure, rollback failed--> cleanup
-  accepting --drain: selection(false)-->     draining
-  draining  --sessions moved, objects gone--> removing --> absent
-  draining  --sessions remain-->             draining (partial; a later drain continues)
-  removing  --unregister fails-->            draining (the SMF still knows the UPF)
-  removing  --unregister done, delete fails--> cleanup
-  cleanup   --retry_cleanup / deploy / recover: unregister if registered, delete objects--> absent (else stays cleanup)
-  deploying/removing/cleanup found at start-up --recover--> cleanup attempt (never revived as accepting)
-  absent/accepting/draining/registered at start-up --recover--> re-registered | adopted | unregistered | absent
-
-deploying and removing are never resting states: they exist only while the slot lock is held, and a failure or a restart
-moves them to absent or cleanup, which the next round (retry_cleanup) or deploy retries. The state, the SMF version
-last seen, the owner and the last error are kept in <state dir>/upf-slots.json (written atomically). The SMF is the
-authority for what is registered: after a restart of either side recover() compares kube, the SMF and the file.
-"""
+"""Manage UPF slot allocation and recovery."""
 import asyncio
 import json
 import logging
@@ -41,11 +15,11 @@ LOG = logging.getLogger(__name__)
 
 TEMPLATES = "cityverse-upf-slots"
 STATES = ("absent", "deploying", "registered", "accepting", "draining", "removing", "cleanup")
-DEPLOYED = ("registered", "accepting", "draining")  # a UPF Pod exists and the SMF knows it
+DEPLOYED = ("registered", "accepting", "draining")
 READY_TIMEOUT = 120
 PFCP_TIMEOUT = 60
 POLL_SECONDS = 1.0
-DRAIN_POLL_SECONDS = 45  # only the default; the action passes the budget it has left
+DRAIN_POLL_SECONDS = 45
 SYNC_TIMEOUT = 30
 
 
@@ -67,7 +41,6 @@ def slot_definitions(compiled):
 
 
 def registry_for(context):
-    """The registry of this context, created on first use; None when the city declares no UPF slots."""
     existing = getattr(context, "upf_slots", None)
     if isinstance(existing, UpfSlots):
         return existing
@@ -86,7 +59,6 @@ def registry_for(context):
 
 
 def recovery_incomplete(done):
-    """True when a recover() result still needs another attempt: a slot ended in error or was skipped."""
     return any(action in ("error", "skipped") for action in (done or {}).values())
 
 
@@ -104,10 +76,9 @@ class UpfSlots:
         self.ready_timeout, self.pfcp_timeout, self.poll, self.clock = ready_timeout, pfcp_timeout, poll, clock
         self.sync_timeout = sync_timeout
         self.capable = False
-        self.targets = set()  # slot ids the backend may name as an SMF session target
+        self.targets = set()
         self._state = None
 
-    # definitions and persisted state ---------------------------------------------------------------------------
     @property
     def slots(self):
         return slot_definitions(self.context.bootstrap_commission.compiled)
@@ -166,14 +137,13 @@ class UpfSlots:
             self._save()
         except OSError:
             row.clear()
-            row.update(before)  # a state that was not written is not entered
+            row.update(before)
             raise
 
     def deployed_ids(self):
         return [s["id"] for s in self.slots if self.row(s["id"])["state"] in DEPLOYED]
 
     def view(self):
-        """{slotId: dict} for decisions and tools: the declaration plus the current state."""
         result = {}
         for slot in self.slots:
             row = self.row(slot["id"])
@@ -185,13 +155,11 @@ class UpfSlots:
         return result
 
     def smf_targets(self, base):
-        """The SMF session targets of the scenario configuration plus the slots that may hold sessions."""
         targets = dict(base)
         for slot_id in self.targets:
             targets.setdefault(slot_id, {})
         return targets
 
-    # SMF -------------------------------------------------------------------------------------------------------
     def smf(self):
         if self._client is None:
             sessions = self.context.city_observation_configuration.scenario_resources()["sessions"]
@@ -212,8 +180,6 @@ class UpfSlots:
         return await asyncio.to_thread(self.smf().read, slot_id)
 
     async def require_ready(self, slot_id):
-        """UpfSlotRejected unless the SMF, asked now, has the UPF associated and accepting: the saved state does not notice a
-        UPF or SMF that restarted since. An SMF that does not answer is not ready either."""
         try:
             state = await self._read(slot_id)
         except Exception as error:
@@ -223,14 +189,11 @@ class UpfSlots:
             raise UpfSlotRejected(f"UPF {slot_id} is not ready for sessions: not {', '.join(missing)}")
 
     async def _write(self, name, slot_id, operation, *, check_owners=None, **extra):
-        """One compare-and-swap write. The version comes from a read just before; a 409 gives no reason, so it is
-        re-read once and tried again before it is reported."""
         for attempt in (0, 1):
             current = await self._read(slot_id)
             if name == "unregister":
                 if current.get("registered") is not True:
-                    return None  # not (or no longer) registered: already clear
-                # The SMF accepts the removal only with the operation of its last write.
+                    return None
                 operation = current.get("operation_id") or operation
             expected = current.get("version") or "absent"
             call = getattr(self.smf(), name)
@@ -265,7 +228,6 @@ class UpfSlots:
                 raise TimeoutError(f"{slot_id}: no PFCP association after {self.pfcp_timeout:g}s")
             await asyncio.sleep(self.poll)
 
-    # kube ------------------------------------------------------------------------------------------------------
     async def _template(self, slot_id):
         cache = self.context.kube_cache
         config = cache.get("ConfigMap", TEMPLATES)
@@ -310,7 +272,6 @@ class UpfSlots:
     def _lock(self, slot_id):
         return self.context.resource_locks.hold("upf-slot:" + slot_id, timeout=None)
 
-    # deploy ----------------------------------------------------------------------------------------------------
     async def deploy(self, slot_id, operation):
         slot = self.slot(slot_id)
         async with self._lock(slot_id):
@@ -336,7 +297,7 @@ class UpfSlots:
             try:
                 started = time.monotonic()
                 for doc in docs:
-                    created.append(doc)  # a create that timed out may still have gone through: it is rolled back too
+                    created.append(doc)
                     await self._create(doc)
                 done("create", started)
                 started = time.monotonic()
@@ -347,7 +308,7 @@ class UpfSlots:
                     raise TimeoutError(f"{slot_id}: Pod not Ready after {self.ready_timeout:g}s") from None
                 done("pod-ready", started)
                 started = time.monotonic()
-                registered = True  # the SMF may apply a register whose answer is lost: the rollback always unregisters
+                registered = True
                 await self._write("register", slot_id, operation)
                 self._set(slot_id, "registered", smfVersion=self.row(slot_id).get("smfVersion"))
                 done("register", started)
@@ -355,7 +316,7 @@ class UpfSlots:
                 await self._wait_pfcp(slot_id)
                 done("pfcp-associated", started)
                 started = time.monotonic()
-                self.targets.add(slot_id)  # every PDU names its target once more than one UPF exists: before selection
+                self.targets.add(slot_id)
                 selected = True
                 await self._write("selection", slot_id, operation, accepting=True)
                 final = await self._read(slot_id)
@@ -391,7 +352,6 @@ class UpfSlots:
             except Exception as error:
                 errors.append(f"delete: {error}")
         message = failure + ("; rollback: " + "; ".join(errors) if errors else "")
-        # Nothing is left behind unless a rollback step itself failed; then the slot is in cleanup, which is retried.
         self._set_quietly(slot_id, "absent" if not errors else "cleanup", lastError=message[:600])
         LOG.warning("scenario_upf_slot slot=%s phase=rollback result=%s", slot_id, message[:300])
 
@@ -399,11 +359,9 @@ class UpfSlots:
         try:
             self._set(slot_id, state, **fields)
         except OSError:
-            self.row(slot_id).update(state=state, **fields)  # in memory at least; the file follows with the next write
+            self.row(slot_id).update(state=state, **fields)
 
-    # cleanup ---------------------------------------------------------------------------------------------------
     async def retry_cleanup(self):
-        """Retry the cleanup of every slot left in cleanup (called once per decision round). Never raises."""
         done = {}
         for slot in self.slots:
             slot_id = slot["id"]
@@ -422,7 +380,6 @@ class UpfSlots:
         return done
 
     async def _cleanup(self, slot_id, operation):
-        """Close, unregister and remove whatever of the slot is left; absent when all of it is gone, else cleanup."""
         errors = []
         self.targets.discard(slot_id)
         try:
@@ -452,7 +409,6 @@ class UpfSlots:
 
     @agent_gateway.managed("read", "smf.slot_census")
     async def census(self):
-        """{slotId: [session dicts as the SMF lists them] | None (unreadable)} of the deployed slots."""
         async def sessions(slot_id):
             try:
                 return list((await self._read(slot_id)).get("sessions") or [])
@@ -462,11 +418,7 @@ class UpfSlots:
         slots = self.deployed_ids()
         return dict(zip(slots, await asyncio.gather(*map(sessions, slots))))
 
-    # drain -----------------------------------------------------------------------------------------------------
     async def drain(self, slot_id, operation, *, sessions, move, release=None, budget=DRAIN_POLL_SECONDS, check_owners=None):
-        """Stop new sessions, move the ones on the slot away (await sessions() -> demand ids on it, await move(demandId)
-        steers one to the default UPF), wait for the SMF to report none left, then unregister and remove the objects. A slot that
-        cannot be emptied stays draining; the result then has drainComplete=False."""
         self.slot(slot_id)
         async with self._lock(slot_id):
             state = self.row(slot_id)["state"]
@@ -488,8 +440,6 @@ class UpfSlots:
                     moves.append(dict(demandId=demand_id, ok=False, error=(str(error) or type(error).__name__)[:200]))
                 _step(slot_id, "drain-move " + demand_id, started, "ok" if demand_id not in failed else "failed")
             if release is not None:
-                # Sessions the SMF still lists on the slot that no demand of the round accounts for (they outlive a
-                # scenario): release(listed sessions) frees each one and answers one outcome dict per UE or session.
                 leftovers = list((await self._read(slot_id)).get("sessions") or [])
                 if leftovers:
                     for outcome in await release(leftovers):
@@ -522,7 +472,6 @@ class UpfSlots:
             try:
                 await self._delete([deployment, config_map])
             except BaseException as error:
-                # The SMF no longer knows the UPF: only the objects are left, which cleanup retries.
                 self._set_quietly(slot_id, "cleanup", lastError=("delete: " + (str(error) or type(error).__name__))[:600])
                 raise
             self.targets.discard(slot_id)
@@ -532,18 +481,13 @@ class UpfSlots:
             return dict(slotId=slot_id, state="absent", drainComplete=True, remainingSessions=0, remainingDemands=[],
                         moves=moves, steps=steps, seconds=round(time.monotonic() - began, 3))
 
-    # recovery ---------------------------------------------------------------------------------------------------
     async def recover(self):
-        """Reconcile every slot with kube and the SMF after a restart of the backend (or of the SMF, which forgets
-        its registrations). Never raises; {slotId: action} says what was done."""
         done = {}
         if not self.slots:
             return done
         await self.refresh_capability()
         cache = self.context.kube_cache
         try:
-            # An unsynchronised cache has no Deployments yet: a healthy slot would look gone. Without that fact nothing
-            # destructive is done.
             await cache.wait_for(lambda c: "Deployment" in c.synced, self.sync_timeout)
         except (TimeoutError, asyncio.TimeoutError):
             LOG.warning("scenario_upf_slot phase=recover result=skipped reason=kube cache not synced after %ss", self.sync_timeout)
@@ -567,7 +511,7 @@ class UpfSlots:
         previous = self.row(slot_id)["state"]
         operation = "recover-" + str(int(self.clock()))
         if previous in ("deploying", "removing", "cleanup"):
-            return await self._cleanup(slot_id, operation)  # an interrupted deploy or removal is finished, never revived
+            return await self._cleanup(slot_id, operation)
         present = cache.get("Deployment", slot_id) is not None
         smf = await self._read(slot_id)
         known = smf.get("registered") is True

@@ -1,4 +1,4 @@
-"""One tool and token ledger for all agents, iterations and transport retries in a round."""
+"""Track the shared negotiation budget."""
 import json
 
 from backend.onprem.core import agent_gateway
@@ -29,15 +29,12 @@ class RoundBudget:
         reserve = 0 if "review" in phase else self.ledger["reviewReserveTokens"]
         available = self.tokens - self.ledger["spentTokens"] - sum(self.pending.values())
         remaining = available - reserve
-        # Protect at least one measured review turn while allowing an exact fit on a small budget.
         if remaining <= 0 or available < self.cost * (len(self.pending) + bool(reserve)):
             self.pending.pop(agent, None)
             raise NegotiationFailed(phase, "token_budget")
-        # A last answer is still needed after a tool call. Never budget on unreported future usage alone.
         return remaining > (1 + len(self.pending)) * self.cost
 
     def allowance(self, agent, phase, call_tool):
-        """Callbacks share atomic synchronous counters. No lock is held across model I/O."""
         keep = 0 if "review" in phase else 1
         repeated, in_round, cached = False, False, False
 

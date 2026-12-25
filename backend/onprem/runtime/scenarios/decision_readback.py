@@ -1,4 +1,4 @@
-"""Read-only reconciliation of a managed write. Observing its target does not prove who wrote it."""
+"""Reconcile managed actions with observed state."""
 import asyncio
 import json
 import os
@@ -28,7 +28,6 @@ def valid_rates(value):
 
 
 def confirmed(action, receipt):
-    """Check component receipts against the selected operation before declaring installation."""
     if not isinstance(receipt, dict):
         return False
     kind = action["kind"]
@@ -61,7 +60,6 @@ async def deployment(client, name):
 
 
 async def scale(client, name, count, prior, previous, guard, limits):
-    """A lost acknowledgement permits another CAS only against the unchanged Deployment."""
     for attempt, limit in enumerate(limits):
         try:
             with agent_gateway.kubectl_retry(attempt):
@@ -110,7 +108,7 @@ async def _observe(actions, run, action):
 
 
 async def reconcile(actions, run, action):
-    """Never repeat an unacknowledged operation. Do not interrupt cancellation or mask the original failure."""
+    """Read back an uncertain operation."""
     try:
         with agent_gateway.call("read", "action_readback", roundId=run):
             async with asyncio.timeout(6):

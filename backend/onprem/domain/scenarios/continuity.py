@@ -1,4 +1,4 @@
-"""A radio registration, PDU session and its applications belong to the UE, not just one demand."""
+"""Resolve continuity requirements per UE."""
 
 from backend.onprem.domain.intents.city_resolution import OBSERVE_CONTINUITY, STRICT_CONTINUITY
 
@@ -30,7 +30,6 @@ def _preserve(source):
 
 
 def protected_ues(body, current):
-    """Match the frozen submission to the live scope, including legacy rounds that only stored demandContext."""
     contract = body.get("intentContract")
     if contract != current.get("intentContract"):
         raise ContinuityConflict("The intent contract changed")

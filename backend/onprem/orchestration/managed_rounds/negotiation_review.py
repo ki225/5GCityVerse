@@ -1,4 +1,4 @@
-"""Conflict-driven review. A reviewer sees only its assigned proposals and can veto only those."""
+"""Assign cross-domain reviews."""
 from backend.onprem.agents.roles import ROLES
 from backend.onprem.agents.tools import evidence
 from backend.onprem.orchestration.managed_rounds.negotiation_conflicts import low_risk
@@ -8,12 +8,10 @@ from backend.onprem.runtime.observability.link_verdict import CONGESTED, NOT_CON
 def reviewers(view, candidate, facts, brief, scope, all_scopes, review_all):
     if not review_all and low_risk(view, candidate, facts, brief, scope):
         return []
-    # Service owns interruptions, uncertain benefit, and any risk to a protected target.
     roles = ["service"]
     affected = {key for ids in scope["protectedResources"].values() for key in ids}
     for other, ids in scope["sharedResources"].items():
         if all_scopes[other]["agent"] != scope["agent"]:
-            # Incidental path overlap alone is not a dispute over a resource.
             for key in ids:
                 if not key.startswith(("gnb:", "upf:")):
                     continue
@@ -42,7 +40,6 @@ def visible_scope(reviewer, scope):
 
 
 def objections(view, record, item, scope, facts):
-    """Enumerate verifiable grounds. No unsupported reviewer-supplied claims enter a revision."""
     cid = item["candidateId"]
     eid = f"{view.version}:{cid}:review"
     targets = [i["evidenceId"] for i in record["brief"]["issues"] if i["confirmed"] and i["ueId"] in item["beneficiaryUeIds"]]

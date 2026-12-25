@@ -1,15 +1,4 @@
-"""Read tools over Prometheus for the decision loop: the 5G core user plane, site load and host pressure.
-
-Sources (infrastructure/onprem/observability/prometheus.yaml):
-- SMF PFCP usage reports (URR) per PDU session, measured at the UPF before and after QoS enforcement
-  (backend/onprem/images/smf-image/managed/context/usage_metrics.go).
-- kubelet cAdvisor container CPU and memory, summed per virtual site through the Pod's cityverse.io/site label.
-- node-exporter host CPU, pressure stall information and available memory.
-
-Every reader returns plain dicts for the model input and never raises. When Prometheus cannot be reached the result is
-dict(available=False, error=...) and a decision still runs on the receiver samples alone. The queries are fixed here;
-the model never writes PromQL.
-"""
+"""Collect core network metrics."""
 import asyncio
 import json
 import logging
@@ -28,57 +17,31 @@ LOG = logging.getLogger("uvicorn.error.core_reads")
 PROMETHEUS_URL_ENV = "CITYVERSE_PROMETHEUS_URL"
 PROMETHEUS_SERVICE = "/api/v1/namespaces/cityverse-observability/services/prometheus"
 NETWORK_NAMESPACE = "free5gc-onprem"
-RATE_WINDOW = "30s"  # six 5 s periodic usage reports
+RATE_WINDOW = "30s"
 QUERY_TIMEOUT_SECONDS = 3
 DISCOVERY_TIMEOUT_SECONDS = 5
 SITE_LABELS = ("cityverse.io/site", "cityverse.io/compute-site-id")
 TC_SERIES_LABELS = "role, id, interface, direction, classid, parent, peer"
 RATE_WINDOW_SECONDS = 30
-# Control plane (docs/control-plane-load-design-2026-12-06.md 4, 6; verdict rules and their B0 evidence in control_plane_verdict.py).
-# The cAdvisor series are sparse (the job is scraped every 10 s but a container shows a sample about every 15-20 s: a 30 s rate over
-# udr came back empty while it was idle), so CPU and throttle use a 60 s window; the NF's own SBI metrics (5 s scrape) use RATE_WINDOW.
 CPU_WINDOW = "60s"
 CPU_WINDOW_SECONDS = 60
-# Core NFs, listed by the name that is the same in all three places that matter: the container name in cAdvisor
-# (container="<nf>", which also keeps sidecars such as amf-evidence and the pause container out), the nf_type label of the NF's SBI
-# metrics, and the key of the NF in commission. The `app` label of the NF metrics is NOT consistent (free5gc-amf, free5gc-udr,
-# smf, nssf; read from up{job="free5gc-nf"} on the cluster), so SBI rows are joined by nf_type and never by app. smf and nssf
-# export no free5gc_sbi_* series at all (checked on the cluster), so their sbi fields stay None.
 CONTROL_PLANE_NFS = ("amf", "smf", "nrf", "udm", "udr", "ausf", "pcf", "nssf")
-# container_spec_cpu_quota is the limit as the kernel enforces it: it is what throttling is measured against and it exists for every
-# container the cityverse scrape keeps, while the Pod spec would need the kube cache (not available to a bare PrometheusReads) and
-# would miss an in-place resize that the kubelet has not applied. cAdvisor's container_spec_cpu_period is not in the scrape
-# whitelist (absent on the cluster), so the period is the CFS default of 100000 us that Kubernetes uses for every container
-# limit (a 50m limit is quota 5000 in the B0 data, a 2 core limit 200000): limitCores = quota / 100000.
 CFS_PERIOD_US = 100000
-SBI_SLOW_LE = "0.05"  # the largest finite bucket of the SBI duration histograms (0.0001 ... 0.05, +Inf): no p95 is possible
-DROP_SAT = 0.9  # a strict row (LINK_SERIES) is congested only when sent / its own ceil reaches this
-READ_ERRORS = (httpx.HTTPError, OSError, TimeoutError, asyncio.TimeoutError, ValueError, RuntimeError)  # a read that failed
-UNEXPECTED_ERRORS = {}  # {where: count} of errors that are programming errors, not failed reads (logged as warnings)
+SBI_SLOW_LE = "0.05"
+DROP_SAT = 0.9
+READ_ERRORS = (httpx.HTTPError, OSError, TimeoutError, asyncio.TimeoutError, ValueError, RuntimeError)
+UNEXPECTED_ERRORS = {}
 
 
 def unexpected_error(error, where):
-    """A read helper failed with something that is not a failed read (a TypeError, a KeyError: a bug). Under pytest it is raised so
-    the test fails; in service it is counted in UNEXPECTED_ERRORS and logged as a warning, and the reader falls back to the model."""
     if "PYTEST_CURRENT_TEST" in os.environ:
         raise error
     UNEXPECTED_ERRORS[where] = UNEXPECTED_ERRORS.get(where, 0) + 1
     LOG.warning("%s_unexpected_error count=%s %s", where, UNEXPECTED_ERRORS[where], repr(error)[:200])
 
-# Which tc classes stand for one direction of a link (docs/cell-measured-load-design-2026-12-06.md 4.3, 4.5).
-# Adding a row is all it takes to cover another link; the exporter and the scrape stay as they are.
-#   own=True : the class lives on the subject's own Pod (role, id=subject). own=False: on any Pod of `role`, and the
-#              class must serve the subject as its peer (the gNB downlink is shaped on the UPF, one class per gNB).
-#   parent   : classid of the parent HTB class. sent and ceil come from it; dropped, backlog and overlimits from the
-#              classes below it, because the kernel counts a tail drop (in the netem under a leaf) only in the leaf.
-#              None = the matching classes are leaves and every counter comes from them.
-#   strict   : the row stands for one capacity of a path with two limits (a gNB's downlink class has the cell ceil under the UPF's
-#              parent class): its drops count as congestion only when this row's own sent / ceil is near full (DROP_SAT).
-# A UPF n3 sum without a peer filter would count parent and children twice: never write such a row.
 LINK_SERIES = (
     dict(subject="gnb", direction="uplink", role="gnb", interface="n3", own=True, parent="cafe:2"),
     dict(subject="gnb", direction="downlink", role="upf", interface="n3", own=False, parent=None, strict=True),
-    # A UPF's capacity (docs/upf-capacity-design-2026-12-06.md 5): the parent class cafe:2 of n6 (uplink) and of n3 (downlink).
     dict(subject="upf", direction="uplink", role="upf", interface="n6", own=True, parent="cafe:2", strict=True),
     dict(subject="upf", direction="downlink", role="upf", interface="n3", own=True, parent="cafe:2", strict=True),
 )
@@ -113,7 +76,6 @@ class PrometheusReads:
         self.transport = transport
 
     async def query(self, client, expr):
-        """[(labels, value)] of one instant query. Raises on transport or Prometheus errors."""
         with agent_gateway.attempt("http", "prometheus.query") as attempt:
             response = await client.get(self.base_url + "/api/v1/query", params=dict(query=expr), headers=attempt.headers)
             response.raise_for_status()
@@ -124,14 +86,11 @@ class PrometheusReads:
                 if isfinite(value := float(row["value"][1]))]
 
     async def session_usage(self, client):
-        """{(supi, pduSessionId): dict(upfNode, offered*/delivered* Mbps, policedPercent, lastReportAgeSeconds)}."""
         rates = await self.query(client, (
             "sum by (supi, pdu_session_id, upf_node, measurement, direction) "
             f"(rate(free5gc_smf_pdu_session_volume_bytes_total[{RATE_WINDOW}])) * 8 / 1e6"))
         ages = await self.query(client, (
             "time() - max by (supi, pdu_session_id) (free5gc_smf_pdu_session_last_usage_report_timestamp_seconds)"))
-        # After a steer the window holds the old and the new upf_node of one session: the node that carries the rate is the
-        # session's (the old one reads 0); equal rates keep the later series.
         by_node = {}
         for labels, mbps in rates:
             if labels.get("measurement") not in ("before_qos", "after_qos") or labels.get("direction") not in ("uplink", "downlink"):
@@ -146,7 +105,6 @@ class PrometheusReads:
             kept = sessions.get(key)
             if kept is None or total >= sum(v for k, v in kept.items() if k != "upfNode"):
                 sessions[key] = row
-        # A missing before/after counter is not a zero rate or evidence of QER drops.
         sessions = {key: row for key, row in sessions.items()
                     if all(("offered" + side in row) == ("delivered" + side in row)
                            for side in ("UplinkMbps", "DownlinkMbps"))}
@@ -175,7 +133,6 @@ class PrometheusReads:
         return pods
 
     async def host(self, client):
-        """dict(cpuBusyPercent, cpuPressurePercent, memoryAvailableMiB) of the single host."""
         queries = dict(
             cpuBusyPercent=f'(1 - avg(rate(node_cpu_seconds_total{{mode="idle"}}[{RATE_WINDOW}]))) * 100',
             cpuPressurePercent=f"max(rate(node_pressure_cpu_waiting_seconds_total[{RATE_WINDOW}])) * 100",
@@ -185,9 +142,6 @@ class PrometheusReads:
         return {name: _round(rows[0][1], 1) if rows else None for name, rows in zip(queries, values)}
 
     async def tc_links(self, client):
-        """({(role, id, interface, direction, classid, parent, peer): dict(sentMbps, sentPkts, drops, backlogBytes,
-        backlogPkts, minBacklogBytes10s, overlimitsPerS, ceilMbps)}, {(role, id, interface): ageSeconds}) of the
-        cityverse_tc_* series (backend/onprem/operations/collectors/tc_stats.py)."""
         by, w = TC_SERIES_LABELS, RATE_WINDOW
         fields = dict(
             sentMbps=f"sum by ({by}) (rate(cityverse_tc_sent_bytes_total[{w}])) * 8 / 1e6",
@@ -210,8 +164,6 @@ class PrometheusReads:
         return rows, ages
 
     async def control_plane(self, client):
-        """The controlPlane dict (see build_control_plane). Raises on a failed cAdvisor query; a failed SBI or AMF query leaves
-        those fields None and is listed under `partialErrors`."""
         w, c = RATE_WINDOW, CPU_WINDOW
         nfs = "|".join(CONTROL_PLANE_NFS)
         cadvisor = f'namespace="{NETWORK_NAMESPACE}", container=~"{nfs}"'
@@ -239,20 +191,12 @@ class PrometheusReads:
         return build_control_plane({k: v for k, v in results.items() if not isinstance(v, Exception)}, errors)
 
     async def read_all(self):
-        """(sessions, pods, host, controlPlane); each is an Exception when its queries failed."""
         async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport) as client:
             return await asyncio.gather(self.session_usage(client), self.pod_usage(client), self.host(client),
                                         self.control_plane(client), return_exceptions=True)
 
 
 def build_control_plane(results, errors=None):
-    """controlPlane from the raw query results {name: [(labels, value)]} (names as in PrometheusReads.control_plane; a name that
-    failed is absent and listed in `errors`).
-
-    dict(available, rateWindow, cpuWindow, nfs=[row], worst, partialErrors?). available=False with no cAdvisor series for any NF.
-    A row: nf, pods, cpuCores, limitCores, cpuUtil, throttleRatio, cfsPeriods (periods in the window the ratio rests on), sbiRps,
-    sbiRequests (requests in the window), sbiErrorRatio (non-2xx, `GET /` probes excluded), sbiSlowRatio (share over 50 ms),
-    verdict, reason; the amf row also has registrationsPerSec and registeredUes. Any reading that is missing is None, never 0."""
     def by_container(name):
         table = {}
         for labels, value in results.get(name) or ():
@@ -268,10 +212,8 @@ def build_control_plane(results, errors=None):
     for nf in CONTROL_PLANE_NFS:
         pods = set(cpu.get(nf, ())) | set(quota.get(nf, ()))
         usage = None if not pods or any(p not in cpu.get(nf, ()) for p in pods) else sum(cpu[nf][p] for p in pods)
-        # a limit of 0 (cAdvisor's "no quota") or a pod without a quota reading leaves the limit unknown
         limit = None if not pods or any(quota.get(nf, {}).get(p, 0) <= 0 for p in pods) else \
             sum(quota[nf][p] for p in pods) / CFS_PERIOD_US
-        # During a rollout the two counters may cover different replicas.
         cycles, limited = periods.get(nf, {}), throttled.get(nf, {})
         total_periods = sum(cycles.values()) if pods and cycles.keys() == pods else None
         ratio = sum(limited.values()) / total_periods if total_periods and limited.keys() == pods else None
@@ -303,8 +245,6 @@ def build_control_plane(results, errors=None):
 
 
 async def prometheus_url(context):
-    """Base URL of the city's Prometheus: CITYVERSE_PROMETHEUS_URL, else the ClusterIP of the Service (looked up once
-    through the shared kubectl client and cached on the context). None when neither is available."""
     configured = os.environ.get(PROMETHEUS_URL_ENV)
     if configured:
         return configured
@@ -342,7 +282,6 @@ def _supi_of(context):
 
 
 def _upf_names(context):
-    """{N4 address: UPF id} of the shared UPF and the declared UPF slots, so a usage report's upf_node names the slot."""
     try:
         compiled = context.bootstrap_commission.compiled
         names = {slot["n4Ip"]: slot["id"] for slot in compiled["city"].get("upfSlots") or ()}
@@ -380,7 +319,6 @@ def _site_view(pods, site_of):
 
 @agent_gateway.managed("read", "core.observations")
 async def core_observations(context, demands, *, reads=None):
-    """(coreObservations, {demandId: upfUsage}) for the decision input. Never raises."""
     started = time.monotonic()
     if reads is None:
         url = await prometheus_url(context)
@@ -390,7 +328,7 @@ async def core_observations(context, demands, *, reads=None):
         reads = PrometheusReads(url)
     try:
         sessions, pods, host, control_plane = await reads.read_all()
-    except Exception as error:  # httpx client setup itself
+    except Exception as error:
         sessions = pods = host = control_plane = error
     errors = {name: str(value)[:200] or type(value).__name__
               for name, value in (("sessions", sessions), ("sites", pods), ("host", host)) if isinstance(value, Exception)}
@@ -399,7 +337,7 @@ async def core_observations(context, demands, *, reads=None):
         return dict(available=False, error="; ".join(f"{k}: {v}" for k, v in errors.items())), {}
     sessions = {} if isinstance(sessions, Exception) else sessions
     pods = {} if isinstance(pods, Exception) else pods
-    if isinstance(control_plane, Exception):  # not one of the three that make the core unavailable, but a failed read
+    if isinstance(control_plane, Exception):
         errors["controlPlane"] = str(control_plane)[:200] or type(control_plane).__name__
         control_plane = dict(available=False, error=errors["controlPlane"])
 
@@ -411,7 +349,7 @@ async def core_observations(context, demands, *, reads=None):
             continue
         session = demand.get("pduSessionId")
         match = sessions.get((supi, str(session))) if session is not None else None
-        if session is None:  # session id unknown: the UE's only active session
+        if session is None:
             own = [row for (s, _), row in sessions.items() if s == supi]
             match = own[0] if len(own) == 1 else None
         if match is not None:
@@ -441,7 +379,6 @@ async def core_observations(context, demands, *, reads=None):
 
 
 def _direction_row(series, rows, ages, subject_id, peers, delays):
-    """One direction of one link from the tc rows, or a row of Nones (verdict unknown) when no series matches."""
     role, interface, parent = series["role"], series["interface"], series["parent"]
     sent, below = [], []
     drop_sat = DROP_SAT if series.get("strict") else None
@@ -471,11 +408,10 @@ def _direction_row(series, rows, ages, subject_id, peers, delays):
     sent_pkts = total(sent, "sentPkts")
     drops = total(below, "drops")
     ceils = [row["ceilMbps"] for _, _, row in sent if row.get("ceilMbps")]
-    capacity = max(ceils) if ceils and max(ceils) < 1e4 else None  # a 10 Gbit class has no capacity limit to measure
+    capacity = max(ceils) if ceils and max(ceils) < 1e4 else None
     delay_values = [delays[(role, r_id, interface, classid)] for classid, r_id, _ in below
                     if (role, r_id, interface, classid) in delays]
-    seen = [ages.get((role, r_id, interface)) for _, r_id, _ in sent]   # a pod without an age (exporter gone) makes the row stale
-    # sentPkts counts the packets the class sent, drops the ones lost below it: loss share of everything offered.
+    seen = [ages.get((role, r_id, interface)) for _, r_id, _ in sent]
     offered = sent_pkts + drops if sent_pkts is not None and drops is not None else None
     out = dict(
         sentMbps=_round(sent_mbps, 3), rateMbps=_round(sent_mbps, 3), capacityMbps=capacity,
@@ -492,14 +428,6 @@ def _direction_row(series, rows, ages, subject_id, peers, delays):
 
 @agent_gateway.managed("read", "core.link_loads")
 async def link_loads(reads, subjects, *, peers=None, delays=None):
-    """{(role, id): LinkLoad} measured by tc for the given subjects [("gnb", "gnb-2"), ...]. Never raises; {} on failure.
-
-    peers  {(role, id, interface, classid): peer id}: which peer a class serves while the exporter does not label it
-           (derived from latency_rules.desired_state by the caller). A `peer` label from the exporter wins.
-    delays {(role, id, interface, classid): netem delay ms}: needed by the standing-queue rule of link_verdict.
-    LinkLoad: the worse direction's rateMbps, capacityMbps, utilization, dropPct, backlogPkts, windowS; `directions`
-    (uplink/downlink rows, same fields plus the inputs of link_verdict.classify); `bottleneck` (congested | marginal |
-    not_congested | unknown, fail-open readers treat unknown as no evidence); `classes` for evidence."""
     try:
         async with httpx.AsyncClient(timeout=reads.timeout, transport=reads.transport) as client:
             rows, ages = await reads.tc_links(client)

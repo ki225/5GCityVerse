@@ -1,4 +1,4 @@
-"""Interpret explicit city requests locally. Only the pinned catalog can define an SLA."""
+"""Parse and validate city demands."""
 from decimal import Decimal
 from datetime import datetime, timezone
 from copy import deepcopy
@@ -35,7 +35,6 @@ QUESTIONS = {
 
 
 def rate_range(profile):
-    """Intersection of the authorized profile and the rates the traffic job can actually represent."""
     if not profile.get("supportsTargetSendRate"):
         return None
     low, high = profile.get("minBps"), profile.get("maxBps")
@@ -69,7 +68,6 @@ def _example(roster, services, modes):
 
 
 def capabilities(source):
-    """Describe accepted inputs, not a guarantee of resource availability."""
     services = {}
     for name, service in source["catalog"].get("services", {}).items():
         targets = {level: profile["targets"] for level, profile in (service.get("qualityProfiles") or {}).items()
@@ -89,7 +87,6 @@ def capabilities(source):
 
 
 def interpret(intent):
-    """Read the UE/service clause followed by unordered named clauses. Never ignore an unknown constraint."""
     if type(intent) is not dict or set(intent) != {"text"}:
         raise ContractError("Expected an intent with text")
     text = intent["text"]
@@ -146,7 +143,6 @@ def _instant(value):
 
 
 def context(scope, source):
-    """Contexts restrict the declared demands. They never silently add or drop a UE."""
     if type(scope) is not dict or set(scope) - {"cityId", "ueIds", "area", "admitFrom", "admitUntil"}:
         raise ContractError("Invalid intent context")
     city = source["cityDefinition"]
@@ -165,7 +161,6 @@ def context(scope, source):
             point = demand.get("position") or roster.get(demand["ueId"])
             if not point or not all(area[k + "Min"] <= point[k] <= area[k + "Max"] for k in ("x", "y")):
                 raise ApplicationError(422, "intent.outside_area", "A UE position is missing or outside the requested area")
-            # Pin the checked coordinates rather than letting startup choose a different template position.
             demand["position"] = dict(x=point["x"], y=point["y"])
     times = {k: _instant(scope[k]) for k in ("admitFrom", "admitUntil") if k in scope}
     if len(times) == 2 and times["admitUntil"] <= times["admitFrom"]:
@@ -174,7 +169,7 @@ def context(scope, source):
 
 
 def check_admission(scope, now=None):
-    """This window limits the start time only. It is independent from each receiver measurement window."""
+    """Check the allowed start time."""
     now = now or datetime.now(timezone.utc)
     if (("admitFrom" in scope and now < _instant(scope["admitFrom"]))
             or ("admitUntil" in scope and now >= _instant(scope["admitUntil"]))):
@@ -189,7 +184,7 @@ def policy(preferences):
 
 
 def check_revision(original, updated):
-    """An accepted rate is pinned too. Changing the contract requires a new operator submission."""
+    """Validate changes against the frozen requirements."""
     def locked(rows):
         return {d["demandId"]: (d["ueId"], d["serviceId"], d["qualityLevel"], d["continuityRequirement"], d["traffic"])
                 for d in rows}
@@ -198,7 +193,6 @@ def check_revision(original, updated):
 
 
 def rate_alternative(rows, catalog):
-    """Only explicit rate preferences are eligible. The proposed rows still go through the full resolver."""
     if type(rows) is not list:
         return None
     alternative = None
@@ -208,7 +202,7 @@ def rate_alternative(rows, catalog):
             rate = demand["loadParameters"].get("targetSendRateBps")
             profile = catalog["services"][row["serviceId"]]["trafficProfiles"][demand["profileId"]]
         except (AttributeError, TypeError, KeyError):
-            return None  # let the normal parser reject malformed or unregistered input
+            return None
         limits = rate_range(profile)
         if not limits or type(rate) not in (int, float) or not 0 < rate <= 2**53 - 1:
             continue
@@ -222,14 +216,13 @@ def rate_alternative(rows, catalog):
 
 
 def recommendation_id(request, source):
-    """Bind acknowledgement to both the original operator request and the currently resolved alternative."""
+    """Identify an offered alternative for the current request."""
     proposed = {k: v for k, v in request.items() if k != "acceptRecommendation"}
     encoded = json.dumps([proposed, source], ensure_ascii=False, sort_keys=True, allow_nan=False, separators=(",", ":"))
     return hashlib.sha256(encoded.encode()).hexdigest()
 
 
 def contract(resolved, scope):
-    """One downstream task per demand. The target IDs reference this revision's pinned qualityTargets."""
     ref = resolved["scenarioDemandRef"]
     parent = f"scenario-{ref['scenarioRunId']}-r{ref['revision']}"
     tasks = {}
@@ -245,7 +238,6 @@ def contract(resolved, scope):
 
 
 def scenario_contract(resolved, scope):
-    """Freeze operator-approved scenario constraints separately from the read-only city intent's write guards."""
     from backend.onprem.domain.scenarios.continuity import by_ue
     result = contract(resolved, scope)
     for demand in resolved["serviceDemands"]:

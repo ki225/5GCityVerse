@@ -1,4 +1,4 @@
-"""Strict, read-only pairing of independent runs, never individual measurement windows."""
+"""Pair compatible trials."""
 import hashlib
 import json
 from collections import Counter, defaultdict
@@ -10,7 +10,6 @@ def digest(value):
 
 
 def matched(rows, policies):
-    """Set exclusion reasons on the report rows only. Never infer a seed from a repetition or ordering index."""
     blocks = defaultdict(dict)
     identities = Counter(row.get("run") for row in rows)
     for row in rows:

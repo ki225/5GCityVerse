@@ -1,4 +1,4 @@
-"""Deterministic arbitration trace. Replay operates on persisted scores, without tools or a model."""
+"""Record and replay arbitration results."""
 import json
 
 from backend.onprem.agents.tools.evidence import SOURCES
@@ -9,7 +9,7 @@ ORDER = ("severity", "priority", "disruption", "rank", "agent", "candidateId")
 
 
 def contributions(record):
-    """A fact is unique to a role only if its source, statistic and value are not shared with another role."""
+    """Count unique evidence by role."""
     result = {role: dict(uniqueEvidence=0, kinds={}, changedWinner=False) for role in ("service", *PROPOSERS)}
     facts = {}
     for item in (record.get("evidence") or {}).values():
@@ -32,7 +32,6 @@ def contributions(record):
     changes = arbitration.get("changes") or []
     if not changes or winner == arbitration.get("winnerBeforeReview"):
         return result
-    # Attribute only the final change. Expiry, incomplete review and authoritative rereads are never role credits.
     final = changes[-1]
     if final.get("source") != "objection" or final.get("winner") != winner:
         return result
@@ -61,7 +60,7 @@ def replay(arbitration):
 
 
 def attribute(record, before=HOLD_ID, initial=HOLD_ID, revised=HOLD_ID):
-    """Compare winners on the same admitted pool. A changed choice is not a measured service improvement."""
+    """Identify what changed the winning choice."""
     result = record["arbitration"]
     winner = result["candidateId"]
     changes = []
@@ -83,7 +82,6 @@ def attribute(record, before=HOLD_ID, initial=HOLD_ID, revised=HOLD_ID):
         changes.append(dict(stage="arbitration", previous=revised, winner=winner, source="rule", reason="evidence_expired"))
     result.update(winnerBeforeReview=before, winnerAfterInitialReview=initial, winnerAfterReview=winner,
                   changeSource=changes[0]["source"] if changes else "unchanged", changes=changes)
-    # Rechecks precede proposals. Count fresh evidence separately, never as a model's contribution.
     result["authorityEvidence"] = [dict(candidateId=row["candidateId"], callId=row["callId"],
                                         source="new_evidence" if row["authoritative"] is not None else "unavailable",
                                         resolved=row["resolved"]) for row in record.get("rechecks", ())]

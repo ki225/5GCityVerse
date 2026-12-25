@@ -1,20 +1,5 @@
 #!/usr/bin/env python3
-"""Run the negotiate experiment matrix against a running backend (standard library only).
-
-Per run: wait until the host is quiet (PSI cpu some avg10 below a threshold) and the system is EDITING with no round,
-create the draft (fixed UE positions and rates), submit it with decisionPolicy, wait for the automatic AI rounds to finish,
-observe a final window, end the round exactly once, wait for the cleanup, idle. Raw data of each run goes to
-<out>/runs/<runKey>/. A finished run (done.json) is skipped when the script is started again with the same --out.
-
-    python3 scripts/experiments/run_matrix.py --config scripts/experiments/matrix.example.json
-    python3 scripts/experiments/run_matrix.py --config ... --out docs/experiments/20261205-2100   # resume
-    python3 scripts/experiments/run_matrix.py --config ... --only L3-negotiate-r1 --dry-run         # print the plan
-    python3 scripts/experiments/run_matrix.py --config scripts/experiments/matrix.example.json --dry-run \
-        --stages L1 L2 L1 --ue-counts 2 3 --repeats 5
-
-The backend runs negotiate only. Deterministic baselines are compared offline.
-Stages use independent rounds (including cleanup). A block repeats the same ordered loads for one policy and UE count.
-"""
+"""Run the negotiation experiment matrix."""
 import argparse
 import json
 import random
@@ -299,7 +284,6 @@ def execute_run(api, config, key, load_name, policy, rep, out):
     run_dir.mkdir(parents=True, exist_ok=True)
     monitor = HostMonitor(run_dir / "host.jsonl")
     meta = {"key": key, "load": load_name, "policy": policy, "rep": rep, "startedAt": time.time(), "ok": False}
-    # Matrix seed only shuffles execution order. Record declared workload provenance separately.
     meta.update({k: config[k] for k in ("experimentVersion", "workloadSeed", "modelVersion", "stage") if k in config})
     monitor.start()
     try:
