@@ -12,6 +12,7 @@ import { terms, workspaceMessage, slotReasonMessage, serviceName, positionText }
 import { StatusBadge } from '../../../theme/StatusBadge'
 import { operationStatus } from '../../../theme/status'
 import { PulseValue } from '../CityMotion'
+import { IntentUnderstanding } from './IntentUnderstanding'
 import { CatalogState } from './CatalogState'
 export function CityStartupView({state,refresh,resumeApplication,retryProbe,readReceiver,recoverWorkload,runDiscussion,canRunDiscussion=false}: {
   state:WorkspaceState;refresh:()=>void;resumeApplication?:()=>void;retryProbe?:(id:string)=>void;readReceiver?:()=>void;recoverWorkload?:()=>void;runDiscussion?:()=>void;canRunDiscussion?:boolean
@@ -60,6 +61,7 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand}:{
         <span className="rounded-full bg-slate-100 px-2 py-1">{state.demands.length} {terms.demandCount}</span>
         {limit.max===null&&<span data-testid="city-demand-limit-unknown" className="text-slate-600">{terms.limitUnknown}{limit.reason?' · '+slotReasonMessage(limit.reason):''}</span>}
       </div>
+      {editable&&!atLimit&&<IntentUnderstanding catalog={catalog} demands={state.demands} onApply={model.replaceDemands}/>}
       {limitText&&<p role="alert" data-testid="city-demand-over-limit" className="text-xs text-red-700">{limitText}</p>}
       {state.demands.length===0&&<p role="status" className="text-sm">{terms.emptyDemand}</p>}
       <div className="demand-list">{state.demands.map(d=>{

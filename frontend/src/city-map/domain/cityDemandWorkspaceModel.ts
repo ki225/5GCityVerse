@@ -6,7 +6,7 @@ import {readDemandCatalog,createDemandDraft,readDemandDraft,saveDemandDraft,free
   requestDemands,validateDemandPositions,validateServiceDemands,WorkspaceError,type DemandCatalog,type DemandDraft,type ServiceDemand,type CityAdmission} from '../../services/intent/cityDemandWorkspace'
 
 export interface WorkspaceState {
-  catalog: DemandCatalog|null; catalogLoadFailed: boolean; draft: DemandDraft|null; demands:ServiceDemand[]
+  catalog: DemandCatalog|null; catalogLoadFailed: boolean; draft: DemandDraft|null; demands:ServiceDemand[]; negotiableIds?:string[]
   stopFailed?:boolean; launchStage?: 'freeze'|'submit'|'start'; pending: boolean; uncertain: boolean; error:string; admission:CityAdmission|null
   operationRef:{intentId:string;operationId:string}|null
   nativeDraft:DemandDraft|null; nativeReadiness:Awaited<ReturnType<typeof readDemandReadiness>>|null; nativeObservedAt:number
@@ -169,7 +169,7 @@ export class CityDemandWorkspaceModel {
   /** One demand takes one receiver slot; the backend catalog states how many exist. */
   demandLimit=()=>resolveDemandLimit(this.value.catalog?.limits)
   overDemandLimit=()=>{const {max}=this.demandLimit();return max!==null&&this.value.demands.length>max}
-  replaceDemands=(demands:ServiceDemand[])=>{
+  replaceDemands=(demands:ServiceDemand[], addedNegotiable:string[]=[])=>{
     if(!this.editable()){this.publish({error:'scenario_demands_not_editable'});return}
     if(demands.length>1024){this.publish({error:'service_demands_limit'});return}
     // Removing demands stays possible while a restored draft is over the limit.
@@ -177,12 +177,13 @@ export class CityDemandWorkspaceModel {
     try {
       validateDemandPositions(demands,this.value.catalog?.bounds)
     } catch (error) {this.publish({error:error instanceof Error ? error.message : 'draft.position_invalid'});return}
-    this.publish({demands:structuredClone(demands),error:''})
+    const negotiableIds=[...(this.value.negotiableIds??[]),...addedNegotiable].filter(id=>demands.some(row=>row.demandId===id))
+    this.publish({demands:structuredClone(demands),negotiableIds,error:''})
   }
   newScenario=()=>{
     if(this.value.pending||this.value.uncertain)return
     this.rememberRun(null)
-    this.retryAction=null;this.publish({draft:null,demands:[],admission:null,operationRef:null,launchStage:undefined,error:''})
+    this.retryAction=null;this.publish({draft:null,demands:[],negotiableIds:[],admission:null,operationRef:null,launchStage:undefined,error:''})
   }
   save=async()=>{
     const {catalog,draft,demands}=this.value
