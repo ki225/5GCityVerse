@@ -238,6 +238,25 @@ class ScaleTest(unittest.IsolatedAsyncioTestCase):
                 evaluate(None, {}, {}, {}, dict(kind="scale_nf", deployment="upf-central-2", replicas=replicas))
             self.assertEqual(caught.exception.code, code)
 
+    async def test_undo_scales_only_the_generation_this_action_created(self):
+        receipt = await self.scale()
+        await self.actions.undo("r", {}, receipt)
+        self.assertEqual(self.writes, [2, 1])
+        self.change(2)
+        with self.assertRaises(RuntimeError):
+            await self.actions.undo("r", {}, receipt)
+        self.assertEqual(self.writes, [2, 1])
+
+    async def test_undo_restores_pdu_before_retiring_slot(self):
+        self.slot(1)
+        receipt = dict(deployment="upf-central-2", deploymentUid="u", generation=5, readyReplicas=1,
+                       previousReplicas=0, previousUpfs={"ue1": "upf-shared"})
+        with patch("backend.onprem.runtime.scenarios.upf_routing.reroute") as reroute:
+            await self.actions.undo("r", {}, receipt)
+            reroute.assert_awaited_once_with(self.actions.context, "r", {}, "upf-central-2",
+                                            restore=receipt["previousUpfs"])
+        self.assertEqual(self.writes, [0])
+
     async def test_success(self):
         self.assertEqual((await self.scale())["previousReplicas"], 1)
         self.assertEqual(self.writes, [2])

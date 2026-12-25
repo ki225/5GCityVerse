@@ -7,7 +7,7 @@ from backend.onprem.governance.managed_actions import ACTION_FIELDS, RETIRED_ACT
 from backend.onprem.core.errors import ApplicationError
 
 _BINDINGS = ("podUid", "applicationPodUid", "applicationServiceUid", "actualGnbId", "jobId", "jobStartedAt",
-             "pduSessionId", "trafficStarted", "pduEstablished", "resumeTraffic")
+             "pduSessionId", "upfId", "trafficStarted", "pduEstablished", "resumeTraffic")
 _LIMITS = {
     "allowed_actions": lambda v: type(v) is list and all(
         type(x) is str and (x in ACTION_FIELDS or x in RETIRED_ACTIONS) for x in v),

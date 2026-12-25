@@ -5,7 +5,7 @@ import json
 
 from backend.onprem.core.operation_step import operation_step
 from backend.onprem.governance.managed_actions import scale_rejection
-from backend.onprem.runtime.scenarios.nf_inventory import nf_replicas, nf_role, require_idle_upf
+from backend.onprem.runtime.scenarios.nf_inventory import nf_costs, nf_replicas, nf_role, require_idle_upf
 
 
 def scale_options(context, providers):
@@ -78,7 +78,12 @@ class DecisionActions:
         self.config = config
         self.cache = context.kube_cache
 
-    async def scale(self, action, *, run=None, body=None):
+    async def undo(self, run, body, applied):
+        self.deployment = (applied["deploymentUid"], applied["generation"], applied["readyReplicas"])
+        action = dict(deployment=applied["deployment"], replicas=applied["previousReplicas"])
+        return await self.scale(action, run=run, body=body, undo=applied)
+
+    async def scale(self, action, *, run=None, body=None, undo=None):
         spec = self.config["kubernetes_scale"]
         name, count = action["deployment"], action["replicas"]
         async with self.context.resource_locks.hold("nf-capacity"):
@@ -142,17 +147,26 @@ class DecisionActions:
 
             write = previous = None
             routes = {}
+            jobs = {}
+            cost_before = nf_costs(self.context, {})["totalCost"]
             try:
                 before = await observe()
                 previous, uid = before["spec"]["replicas"], before["metadata"]["uid"]
-                if count == 0:
-                    await require_idle_upf(self.context, name)
                 await self.recheck()
                 cached = self.cache.get("Deployment", name, uid=uid)
                 if not cached or before["spec"]["template"] != cached["spec"]["template"]:
                     raise RuntimeError("Deployment template differs from approved NF")
                 if (uid, before["metadata"]["generation"], previous) != self.deployment:
                     raise RuntimeError("Deployment changed since approval")
+                if count == 0:
+                    if undo and undo.get("previousUpfs"):
+                        from backend.onprem.runtime.scenarios.upf_routing import reroute
+                        await reroute(self.context, run, body, name, restore=undo["previousUpfs"])
+                    await require_idle_upf(self.context, name)
+                    await self.recheck()
+                    before = await observe()
+                    if (before["metadata"]["uid"], before["metadata"]["generation"], before["spec"]["replicas"]) != self.deployment:
+                        raise RuntimeError("UPF changed during session verification")
                 owned = before["metadata"]["generation"] + (count != previous)
                 write = asyncio.create_task(resize(before, count))
                 if cancelled := await finish(write):
@@ -165,7 +179,12 @@ class DecisionActions:
                     slots = self.context.bootstrap_commission.compiled["city"]["upfs"]
                     await self.cache.wait_for(lambda c: "Pod" in c.synced and "Pod" not in c.errors
                                              and name in ready_upfs(slots, c.list("Pod")), 15)
-                    routes = await reroute(self.context, run, body, name)
+                    if undo is None:
+                        routes = await reroute(self.context, run, body, name)
+                        if routes:
+                            snapshot = await asyncio.to_thread(self.context.round_coordinator.direct.store.current, run)
+                            jobs = {row["demandId"]: row["jobId"] for row in snapshot["startupReceipt"]["demands"]
+                                    if row["ueId"] in routes}
             except (Exception, asyncio.CancelledError) as error:
                 failure = error
                 status = "skipped" if write is None or count == previous else "unknown"
@@ -176,7 +195,8 @@ class DecisionActions:
                 failure.safe_evidence = dict(status=status, deployment=name, previousReplicas=previous)
                 raise failure
             return dict(deployment=name, readyReplicas=count, previousReplicas=previous,
-                        previousUpfs=routes, deploymentUid=uid, generation=owned)
+                        previousUpfs=routes, deploymentUid=uid, generation=owned, replacementJobs=jobs,
+                        totalCostBefore=cost_before, totalCostAfter=nf_costs(self.context, {})["totalCost"])
 
     async def execute(self, run, body, action):
         if set(action) != {"kind", "deployment", "replicas"} or action["kind"] != "scale_nf":
