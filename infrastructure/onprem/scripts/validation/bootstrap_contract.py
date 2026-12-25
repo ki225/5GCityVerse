@@ -4,6 +4,7 @@ import ipaddress
 import json
 
 import yaml
+from compiled_contract import deployed_cells, upf_peers
 from gnb_artifact import verify_from_environment
 from native_artifact_profiles import HISTORICAL_GNB, REGISTRATION_PAIR
 from native_pair_contract import validate_pair
@@ -81,31 +82,44 @@ def validate_bootstrap(names, *, require_deployable=False):
     return status
 
 
+def declared_upfs(names):
+    document = names.get(("ConfigMap", "cityverse-city-inventory"))
+    return json.loads(document["data"]["city.json"]).get("upfs") if document else None
+
+
 def validate_service_routes(names, contract):
-    """Every approved service maps to the same single bootstrap PFCP anchor."""
     services = contract["serviceCatalog"]
     expected = {(s["sst"], s["sd"], s["dnn"], s["uePool"]) for s in services.values()}
     smf = yaml.safe_load(names[("ConfigMap", "smf-config")]["data"]["smfcfg.yaml"])["configuration"]
     nodes = smf["userplaneInformation"]["upNodes"]
     anchors = {name: node for name, node in nodes.items() if node["type"] == "UPF"}
-    require(set(anchors) == {contract["upfInstanceId"]}, "SMF bootstrap must have exactly one shared UPF")
-    anchor = anchors[contract["upfInstanceId"]]
-    actual = {(s["sNssai"]["sst"], s["sNssai"]["sd"], d["dnn"], pool["cidr"])
-              for s in anchor["sNssaiUpfInfos"] for d in s["dnnUpfInfoList"] for pool in d["pools"]}
-    require(actual == expected, "shared UPF SMF service routes differ from catalog")
+    upfs = declared_upfs(names)
+    slots = {u["name"]: u for u in upfs} if upfs else {contract["upfInstanceId"]: None}
+    require(contract["upfInstanceId"] in slots and set(anchors) == set(slots),
+            "SMF UPF set differs from declared UPFs")
+    if upfs:
+        links = smf["userplaneInformation"]["links"]
+        require(len(links) == len(slots) and all(link["A"] == "ran-access" for link in links)
+                and {link["B"] for link in links} == set(slots), "SMF UPF links differ from declared UPFs")
+    for name, slot in slots.items():
+        anchor = anchors[name]
+        routes = expected if slot is None else {(s["sst"], s["sd"], s["dnn"], slot["uePools"][key])
+                                                for key, s in services.items()}
+        actual = {(s["sNssai"]["sst"], s["sNssai"]["sd"], d["dnn"], pool["cidr"])
+                  for s in anchor["sNssaiUpfInfos"] for d in s["dnnUpfInfoList"] for pool in d["pools"]}
+        require(actual == routes, "UPF SMF service routes differ from catalog: " + name)
+        upf = yaml.safe_load(names[("ConfigMap", name + "-config")]["data"]["upfcfg.yaml"])
+        require({(d["dnn"], d["cidr"]) for d in upf["dnnList"]} == {row[2:] for row in routes},
+                "UPF DNN pools differ from catalog: " + name)
+        require(anchor["nodeID"] == upf["pfcp"]["nodeID"] == upf["pfcp"]["addr"],
+                "UPF PFCP identities disagree: " + name)
+        require(len(upf["gtpu"]["ifList"]) == 1 and len(anchor["interfaces"]) == 1,
+                "bootstrap requires one N3 interface per UPF")
+        require(anchor["interfaces"][0]["endpoints"] == [upf["gtpu"]["ifList"][0]["addr"]],
+                "UPF N3 endpoints disagree: " + name)
     admitted = {(s["sNssai"]["sst"], s["sNssai"]["sd"], d["dnn"])
                 for s in smf["snssaiInfos"] for d in s["dnnInfos"]}
     require(admitted == {row[:3] for row in expected}, "SMF admitted services differ from catalog")
-    config_name = contract["upfInstanceId"] + "-config"
-    upf = yaml.safe_load(names[("ConfigMap", config_name)]["data"]["upfcfg.yaml"])
-    require({(d["dnn"], d["cidr"]) for d in upf["dnnList"]} == {row[2:] for row in expected},
-            "UPF DNN pools differ from catalog")
-    require(anchor["nodeID"] == upf["pfcp"]["nodeID"] == upf["pfcp"]["addr"],
-            "shared UPF PFCP identities disagree")
-    require(len(upf["gtpu"]["ifList"]) == 1 and len(anchor["interfaces"]) == 1,
-            "bootstrap requires one shared N3 interface")
-    require(anchor["interfaces"][0]["endpoints"] == [upf["gtpu"]["ifList"][0]["addr"]],
-            "shared UPF N3 endpoints disagree")
     amfs = [yaml.safe_load(doc["data"]["amfcfg.yaml"])["configuration"]
             for (kind, _), doc in names.items()
             if kind == "ConfigMap" and "amfcfg.yaml" in doc.get("data", {})]
@@ -170,8 +184,7 @@ def validate_transport_and_nssf(names, contract, gnb_config, namespace):
             and gnb["ranN3Ip"] != gnb["upfN3Ip"], "gNB local address differs from attachment")
     require(all(d["natifname"] == "n6" for d in upf["dnnList"]), "UPF DNN egress differs from N6 interface")
     inventory = config("cityverse-virtual-sites", "virtual-sites.json")
-    deployed = {cell["cellId"]: cell["gnbWorkload"] for cell in inventory["cells"]
-                if cell.get("deployed", cell.get("bootstrapSelected", False))}
+    deployed = deployed_cells(inventory)
     expected_cells = [contract["selectedGnbId"], *contract.get("additionalGnbIds", ())]
     require(set(expected_cells) == set(deployed) and len(expected_cells) == len(deployed)
             and len(set(deployed.values())) == len(deployed)
@@ -188,6 +201,41 @@ def validate_transport_and_nssf(names, contract, gnb_config, namespace):
                 and cfg["upfN3Ip"] == upf_nets["n3"][1], "gNB transport differs: " + cell_id)
         n3_addresses[name] = local["n3"][1]
         expected_links.update(((name, upf_name, cell_id), (upf_name, name, cell_id)))
+    upfs = declared_upfs(names)
+    if upfs:
+        expected_links = set()
+        n4_addresses, n6_addresses = [smf_nets["n4"][1]], []
+        for slot in upfs:
+            slot_name = slot["name"]
+            nets = networks(slot_name, {"n3", "n4", "n6"})
+            slot_cfg = config(slot_name + "-config", "upfcfg.yaml")
+            require(all(nets[key][2] == upf_nets[key][2] for key in ("n3", "n4", "n6"))
+                    and nets["n3"][:2] == (slot["n3Network"], f"{slot['n3Subnet']}.{int(slot['n3Host'])}")
+                    and nets["n4"][:2] == ("n4", slot["n4Address"])
+                    and nets["n6"][:2] == (slot["n6Network"], f"{slot['n6Subnet']}.{int(slot['n6Host'])}"),
+                    "UPF attachments differ from declared transport: " + slot_name)
+            require(slot_cfg["pfcp"]["addr"] == slot_cfg["pfcp"]["nodeID"] == nets["n4"][1]
+                    and slot_cfg["gtpu"]["ifList"][0]["addr"] == nets["n3"][1]
+                    and all(d["natifname"] == "n6" for d in slot_cfg["dnnList"]),
+                    "UPF configuration differs from attachments: " + slot_name)
+            spec = names[("Deployment", slot_name)]["spec"]
+            pod = spec["template"]
+            require(spec["replicas"] == slot["replicas"], "UPF replicas differ from declaration: " + slot_name)
+            require(spec["selector"]["matchLabels"]["app.kubernetes.io/name"]
+                    == pod["metadata"]["labels"]["app.kubernetes.io/name"] == slot_name
+                    and [v["configMap"]["name"] for v in pod["spec"]["volumes"] if v["name"] == "config"]
+                    == [slot_name + "-config"]
+                    and all(c["args"][:4] == ["--upf", slot_name, "--commissioned-upf", slot_name]
+                            for c in pod["spec"]["containers"] if c["name"] == "upf-evidence"),
+                    "UPF workload identity differs: " + slot_name)
+            n3_addresses[slot_name] = nets["n3"][1]
+            n4_addresses.append(nets["n4"][1])
+            n6_addresses.append(nets["n6"][1])
+            for cell_id in upf_peers(inventory["compiledCity"]["connectivity"], deployed, slot["site"]):
+                name = deployed[cell_id]
+                expected_links.update(((name, slot_name, cell_id), (slot_name, name, cell_id)))
+        require(len(set(n4_addresses)) == len(n4_addresses) and len(set(n6_addresses)) == len(n6_addresses),
+                "UPF N4 or N6 addresses overlap")
     require(len(set(n3_addresses.values())) == len(n3_addresses), "bootstrap N3 addresses overlap")
     require(len(inventory["links"]) == len(expected_links) and
             {(link["sourceId"], link["targetId"], link["cellId"]) for link in inventory["links"]}

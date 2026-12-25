@@ -140,6 +140,9 @@ def main():
     ran_memory = Decimal(0)
     rendered = {}
     hostnames = set()
+    city = json.loads(names[("ConfigMap", "cityverse-city-inventory")]["data"]["city.json"])
+    slots = {u["name"]: u for u in city.get("upfs", []) if u["replicas"] == 0}
+    slot_counts = defaultdict(int)
     # Explicit non-workload allowlist: Pod/Job/DaemonSet/custom operators and
     # scaling controllers cannot bypass census by having an unhandled kind.
     non_workload_kinds = {
@@ -156,6 +159,18 @@ def main():
         name = doc["metadata"]["name"]
         require(name not in rendered, f"duplicate rendered workload {name}")
         rendered[name] = doc
+        if name in slots:
+            site = slots[name]["site"]
+            template = doc["spec"]["template"]
+            hostname = template["spec"].get("nodeSelector", {}).get("kubernetes.io/hostname")
+            require(doc["kind"] == "Deployment" and name not in workloads and doc["spec"].get("replicas") == 0,
+                    f"inactive UPF slot must be an uncounted zero-replica Deployment: {name}")
+            require(isinstance(hostname, str) and hostname, f"single-node hostname selector missing: {name}")
+            require(site in sites and template["metadata"].get("labels", {}).get("cityverse.io/compute-site-id") == site,
+                    f"compute site mismatch: {name}")
+            hostnames.add(hostname)
+            slot_counts[site] += 1
+            continue
         require(name in workloads, f"workload absent from inventory: {name}")
         item = workloads[name]
         template = doc["spec"]["template"]
@@ -178,7 +193,7 @@ def main():
             occupancy[site]["cpuMillicores"] += cpu
             occupancy[site]["memoryBytes"] += memory * 1024**2
             occupancy[site]["upfInstances"] += item["kind"] == "UPF"
-    require(set(rendered) == set(workloads), "inventory and rendered workloads differ")
+    require(set(rendered) == set(workloads) | set(slots), "inventory and rendered workloads differ")
     require(len(hostnames) == 1, "fixed workloads target different Kubernetes nodes")
 
     total_cpu = 0
@@ -189,7 +204,7 @@ def main():
         used = occupancy[site_id]
         for metric in ("cpuMillicores", "memoryBytes"):
             require(used[metric] <= int(budget[metric]), f"{site_id} baseline exceeds {metric} budget")
-        require(used["upfInstances"] <= budget["maxUpfInstances"], f"{site_id} UPF count exceeds budget")
+        require(used["upfInstances"] + slot_counts[site_id] <= budget["maxUpfInstances"], f"{site_id} UPF count exceeds budget")
         total_cpu += budget["cpuMillicores"]
         total_memory += int(budget["memoryBytes"])
         report_sites[site_id] = {"usedCpuMillicores": int(used["cpuMillicores"]), "usedMemoryBytes": str(used["memoryBytes"]), "upfInstances": used["upfInstances"], "budget": budget}
@@ -217,14 +232,16 @@ def main():
         require(int(envelope["memoryBytes"]) <= memory_mib(allocatable["memory"]) * 1024**2, "host memory envelope exceeds node allocatable")
 
     links = inventory["links"]
-    require(len(links) == sum(item["kind"] == "gNB" for item in workloads.values()) * 2, "N3 link count mismatch")
+    require("upfs" in city or len(links) == sum(item["kind"] == "gNB" for item in workloads.values()) * 2,
+            "N3 link count mismatch")
+    kinds = {**{name: item["kind"] for name, item in workloads.items()}, **{name: "UPF" for name in slots}}
     expected = defaultdict(list)
     for link in links:
         require(link["plane"] == "N3" and link["direction"] in ("uplink", "downlink"), "unsupported link")
         require(link["computeSiteId"] in sites, "N3 link references unknown site")
         require(link["sourceId"] in rendered and link["targetId"] in rendered, "N3 link references unknown workload")
-        source_kind = workloads[link["sourceId"]]["kind"]
-        target_kind = workloads[link["targetId"]]["kind"]
+        source_kind = kinds[link["sourceId"]]
+        target_kind = kinds[link["targetId"]]
         require((source_kind, target_kind) == (("gNB", "UPF") if link["direction"] == "uplink" else ("UPF", "gNB")), "N3 link direction disagrees with workload kinds")
         expected[link["sourceId"]].append((link["peerIp"], link["delayUs"], link["computeSiteId"]))
     require(set(expected) == set(delay["endpoints"]), "N3 endpoint set mismatch")

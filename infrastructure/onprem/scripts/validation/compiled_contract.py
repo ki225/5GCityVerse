@@ -1,5 +1,6 @@
 """Bind rendered bootstrap back to its metre authority, not a legacy city fallback."""
 import hashlib
+from ipaddress import IPv4Network
 import json
 import math
 
@@ -22,6 +23,65 @@ def canonical_numbers(value):
 def digest(value):
     return hashlib.sha256(json.dumps(canonical_numbers(value), sort_keys=True,
                                     separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def deployed_cells(inventory):
+    return {cell["cellId"]: cell["gnbWorkload"] for cell in inventory["cells"]
+            if cell.get("deployed", cell.get("bootstrapSelected", False))}
+
+
+def upf_peers(connectivity, cells, site):
+    routes = {(l["fromId"], l["toId"]) for l in connectivity if l["interface"] == "N3" and l["reachable"]}
+    return [cell for cell in cells if (cell, site) in routes and (site, cell) in routes]
+
+
+def validate_upf_slots(city, inventory, primary_name, central):
+    connectivity = inventory["compiledCity"]["connectivity"]
+    cells = deployed_cells(inventory)
+    peers = {site: upf_peers(connectivity, cells, site) for site in city["sites"]}
+    require(len(peers[central]) == len(cells), "central UPF cannot reach every deployed gNB")
+    expected = [(primary_name, central, 1)]
+    for site, policy in sorted(city["sites"].items()):
+        if not peers[site] or policy["deploymentEligibility"] != "requires-runtime-admission":
+            continue
+        count = min(policy["instanceLimits"].get("UPF", 0), policy["maxNfPods"])
+        expected.extend((f"upf-{site}-{ordinal}", site, 0)
+                        for ordinal in range(1 + (site == central), int(count) + 1))
+    upfs = city["upfs"]
+    require([(u["name"], u["site"], u["replicas"]) for u in upfs] == expected,
+            "UPF slot set differs from city configuration")
+    primary = upfs[0]
+    require(primary["n3Host"] == primary["n6Host"] == 10, "bootstrap UPF transport identity differs")
+    prefix = primary["n4Address"].rsplit(".", 1)[0]
+    require(all(u["n3Host"] == u["n6Host"] and u["n4Address"] == f"{prefix}.{int(u['n3Host'])}"
+                and all(u[key] == primary[key] for key in ("n3Network", "n3Subnet", "n6Network", "n6Subnet", "resources"))
+                for u in upfs[1:]), "UPF slot transport or resources differ from city configuration")
+    for key in ("n3Host", "n4Address", "n6Host"):
+        require(len({u[key] for u in upfs}) == len(upfs), "UPF slot identity reused: " + key)
+    bits = (len(upfs) - 1).bit_length()
+    require(all(set(u["uePools"]) == set(city["slices"]) for u in upfs), "UPF pool service set differs")
+    for service_id, service in city["slices"].items():
+        subnets = IPv4Network(service["uePool"]).subnets(prefixlen_diff=bits)
+        require(all(u["uePools"][service_id] == str(subnet) for u, subnet in zip(upfs, subnets)),
+                "UPF pool partition differs: " + service_id)
+
+    declared = {(l["fromId"], l["toId"]): l["declaredDelayMs"] for l in connectivity
+                if l["interface"] == "N3" and l["reachable"]}
+    links = {}
+    for upf in upfs:
+        site = upf["site"]
+        for cell in peers[site]:
+            for direction, source, target, pair in (
+                    ("uplink", cells[cell], upf["name"], (cell, site)),
+                    ("downlink", upf["name"], cells[cell], (site, cell))):
+                links[source, target] = (cell, direction, site, city["sites"][site]["tier"], declared[pair] * 1000)
+    actual = {(l["sourceId"], l["targetId"]): l for l in inventory["links"]}
+    require(len(actual) == len(inventory["links"]) and set(actual) == set(links), "UPF N3 link set differs")
+    for key, (cell, direction, site, tier, delay) in links.items():
+        link = actual[key]
+        require((link["cellId"], link["direction"], link["computeSiteId"], link["tier"]) == (cell, direction, site, tier)
+                and math.isclose(delay, link["delayUs"], rel_tol=0, abs_tol=1e-9),
+                "UPF N3 link differs from explicit connectivity profile")
 
 
 def validate_compiled_city(names, inventory, pod_requests):
@@ -81,6 +141,13 @@ def validate_compiled_city(names, inventory, pod_requests):
             require(workload["computeSiteId"] == definition["bootstrap"]["centralSiteId"], "core outside central")
             seen.add(kind)
     require(seen == set(expected), "rendered core differs from pinned profile")
+    if "upfs" in city:
+        validate_upf_slots(city, inventory, bootstrap["upfInstanceId"], definition["bootstrap"]["centralSiteId"])
+        for upf in city["upfs"]:
+            cpu, mib = pod_requests(names[("Deployment", upf["name"])]["spec"]["template"]["spec"])
+            require(cpu == expected["UPF"]["cpuMillicores"] and mib * 1024 * 1024 == expected["UPF"]["memoryBytes"],
+                    "rendered whole-pod requests differ from pinned core profile: " + upf["name"])
+        return
     for link in inventory["links"]:
         up = link["direction"] == "uplink"
         a, b = link.get("cellId", definition["bootstrap"]["gnbId"]), definition["bootstrap"]["centralSiteId"]
