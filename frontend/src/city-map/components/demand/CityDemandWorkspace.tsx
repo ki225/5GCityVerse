@@ -132,8 +132,10 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,ta
           <div><dt>自動重新連線</dt><dd>{goals.allowReconnect?'允許':'不允許'}</dd></div>
           <div><dt>決策次數上限</dt><dd>{goals.maxDecisions} 次</dd></div>
         </dl>
-        <p role="status">{dirty?'尚有未保存的設定，保存後才能啟動。':'以上為已保存的設定，啟動後生效。'}</p>
+        <p role="status">{negotiating?'請先確認協商結果。':dirty?'尚有未保存的設定，保存後才能啟動。':'以上為已保存的設定，啟動後生效。'}</p>
       </section>
+      {state.draft?.status==='frozen'&&!locked&&!state.draft.nativeExecution.submission&&state.error&&
+        <button type="button" disabled={state.pending||state.uncertain} className="text-xs underline" onClick={model.copyUnstarted}>複製到新草稿並清除授權</button>}
       <div className="learning-actions text-xs">
         <button type="button" disabled={editing || state.pending || Boolean(limitText) || (!editable && !(reconciling && (!state.draft || state.draft.editable)))}
           onClick={()=>void (state.uncertain ? model.retry() : save())} className="min-h-9 rounded border px-3">{reconciling ? terms.reconcile : '保存管理目標'}</button>

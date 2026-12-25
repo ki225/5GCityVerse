@@ -243,7 +243,7 @@ function Panel({ catalog, draft, negotiableIds, onSettled, onBlocked }: Props) {
       {result.alternatives.map((option, i) => alternative(option, i))}
     </div>}
     {lapsed && <div role="status" className="space-y-2 rounded border-2 border-amber-500 p-2">
-      <p>{expiredMessage}逾期方案清除前，無法啟動情境。</p>
+      <p>{expiredMessage}</p>
       <button type="button" disabled={busy} onClick={() => settle(lapsed, null)} className={button}>清除逾期方案</button>
     </div>}
     {historyFailed && <p role="alert" className="text-red-700">無法讀取協商紀錄。</p>}

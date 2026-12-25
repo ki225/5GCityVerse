@@ -131,7 +131,9 @@ export class CityDemandWorkspaceModel {
       }
       this.publish({error:error instanceof WorkspaceError?error.code:'workspace_request_failed',
         ...(mutation?{uncertain:!definitive}:{}),...(!preserveCatalogOnConflict&&definitive&&error instanceof WorkspaceError&&error.status===409
-          &&!['negotiation.pending','capacity_exceeded','empty_demands','scenario.demand_exceeds_application_slots'].includes(error.code)?{catalog:null}:{})})
+          &&!['negotiation.pending','capacity_exceeded','empty_demands','scenario.demand_exceeds_application_slots',
+            'throughput_exceeds_offered','rtt_exceeded','rate_exceeded','loss_exceeded','intent.admission_mismatch',
+            'intent.admission_required','intent.already_admitted','intent.run_owned'].includes(error.code)?{catalog:null}:{})})
     }finally{
       if(epoch===this.epoch){this.abort=null;this.publish({pending:false})}
     }
@@ -210,10 +212,19 @@ export class CityDemandWorkspaceModel {
     this.publish({managementGoals:requestManagementGoals(value),error:''})
   }
   startNextExperiment=(goals?:ManagementGoalsValue):boolean=>{
-    const {nativeDraft,catalog,draft,demands:local,pending,uncertain}=this.value
-    if(pending||uncertain||!catalog?.actionAvailability.create||nativeDraft?.nativeExecution.submission?.status!=='completed')return false
-    const demands=this.localDemands(nativeDraft,catalog,draft?.scenarioRunId===nativeDraft.scenarioRunId?local:[])
-    const source=goals??nativeDraft.managementGoals
+    const previous=this.value.nativeDraft
+    if(previous?.nativeExecution.submission?.status!=='completed')return false
+    return this.copyExperiment(previous,goals)
+  }
+  copyUnstarted=()=>{
+    const current=this.value.draft
+    if(current?.status==='frozen'&&!this.currentExecution()?.submission)this.copyExperiment(current)
+  }
+  private copyExperiment(previous:DemandDraft,goals?:ManagementGoalsValue){
+    const {catalog,draft,demands:local,pending,uncertain}=this.value
+    if(this.live()||pending||uncertain||!catalog?.actionAvailability.create)return false
+    const demands=this.localDemands(previous,catalog,draft?.scenarioRunId===previous.scenarioRunId?local:[])
+    const source=goals??previous.managementGoals
     const managementGoals=source&&{...source,allowScaling:false,allowReconnect:false}
     try{
       validateServiceDemands(demands,catalog)
@@ -352,7 +363,10 @@ export class CityDemandWorkspaceModel {
       if(this.value.draft?.status==='draft'){
         this.publish({launchStage:'freeze'})
         await this.freeze()
-        if(this.value.error||this.getSnapshot().draft?.status!=='frozen')return false
+        if(this.value.error||this.getSnapshot().draft?.status!=='frozen'){
+          if(!this.value.uncertain)this.publish({launchStage:undefined})
+          return false
+        }
       }
       if(!this.currentExecution()?.submission && !this.value.operationRef){
         this.publish({launchStage:'submit'})
@@ -370,6 +384,10 @@ export class CityDemandWorkspaceModel {
       if(!this.currentExecution()?.submission || this.canRetryStart()){
         this.publish({launchStage:'start'})
         await this.start(this.canRetryStart())
+        if(['intent.admission_mismatch','intent.admission_required'].includes(this.value.error)){
+          this.publish({admission:null,operationRef:null,launchStage:undefined})
+          return false
+        }
       }
       const completed = !this.value.error && !this.value.uncertain &&
         ['queued','active','dispatching','completed'].includes(this.currentExecution()?.submission?.status??'')
