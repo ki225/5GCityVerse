@@ -26,7 +26,9 @@ class CityScenarioExecution:
         self.context = coordinator.context
         commission = getattr(self.context, 'bootstrap_commission', None)
         slots = commission.compiled['city'].get('upfs', ()) if commission else ()
-        self.store = DirectRounds(coordinator.schedule, {s['name']: s['site'] for s in slots})
+        from backend.onprem.orchestration.observations.metrics import resources
+        self.store = DirectRounds(coordinator.schedule, {s['name']: s['site'] for s in slots},
+                                  resource_reader=lambda: resources(self.context))
         self.monitors = {}
         self.checked_interfaces = {}
         self.stopping = set()

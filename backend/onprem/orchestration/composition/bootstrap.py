@@ -74,6 +74,8 @@ class ApplicationContext:
         self.recorder.add('system', 'backend_started')
         recording = asyncio.create_task(self.recorder.run(closing))
         collecting = asyncio.create_task(run_logs(self, stop))
+        from backend.onprem.orchestration.observations.metrics import collect_usage
+        usage = asyncio.create_task(collect_usage(self, stop)) if self.kube_cache else None
         try:
             if self.kube_cache:
                 self.kube_cache.start()
@@ -86,6 +88,8 @@ class ApplicationContext:
         finally:
             stop.set()
             await collecting
+            if usage:
+                await usage
             await self.scenario_scheduler.close()
             if self.round_coordinator:
                 await self.round_coordinator.close()

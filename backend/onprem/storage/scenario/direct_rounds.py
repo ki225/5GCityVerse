@@ -18,7 +18,8 @@ def now():
 
 
 class DirectRounds:
-    def __init__(self, schedule, sites=None):
+    def __init__(self, schedule, sites=None, resource_reader=None):
+        self.resource_reader = resource_reader
         self.sites = sites or {}
         self.schedule = schedule
         self.database = schedule.database
@@ -280,6 +281,12 @@ class DirectRounds:
                     key, raw = baseline
                     value.setdefault('initialInterfaces', {}).setdefault(key, raw)
                 value.update(patch)
+            if stage in ('cleaning', 'completed', 'failed') and 'finalService' not in value:
+                from backend.onprem.orchestration.observations.metrics import summary
+                targets = {r['demandId']: r.get('observationTargets') for r in receipt['demands']}
+                captured = time.time()
+                resources = self.resource_reader() if self.resource_reader else dict(sites=[], totalCost=None)
+                value['finalService'] = dict(summary(value, targets, captured), **resources, capturedAt=captured)
             if stage == 'cleaning':
                 from backend.onprem.domain.scenarios.decision_results import record_event
                 for decision in value.get('aiDecisions', []):

@@ -68,6 +68,22 @@ class ObservabilityTest(ApiCase):
         self.assertEqual(len((await self.read(resource='gnb-2'))['items']), 1)
         self.assertEqual(len((await self.read(roundId='trial', source='ai'))['items']), 1)
 
+    async def test_metrics_archive_and_no_live_fallback(self):
+        self.begin()
+        self.store.update('trial', demand='d', pduEstablished=True, registered=True,
+                          receiverMeasurement=dict(direction='bidirectional', receivedMbps=4, packets=100, lostPackets=1,
+                                                   receiverInterval=dict(jitter_ms=2), applicationProbe=dict(
+                                                       rttMs=dict(mean=10, p95=12)), downlink=dict(receivedMbps=7)))
+        self.store.update('trial', stage='cleaning')
+        self.store.update('trial', demand='d', registered=False, pduEstablished=False)
+        self.store.update('trial', stage='completed')
+        self.begin('other')
+        data = await self.read('metrics', roundId='trial')
+        self.assertEqual((data['registered'], data['sessions'], data['historical']), (1, 1, True))
+        sample, = data['series']
+        self.assertEqual([sample[k] for k in ('ul', 'dl', 'rtt', 'p95', 'loss', 'jitter')], [4, 7, 10, 12, 1, 2])
+        self.assertEqual((await self.read('metrics', roundId='trial', demandId='missing'))['series'], [])
+
     async def test_event_transaction(self):
         self.begin()
         with self.assertRaises(RuntimeError), self.store.database.connection() as db:

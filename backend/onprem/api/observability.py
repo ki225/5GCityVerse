@@ -98,3 +98,38 @@ class Observability:
                 return page(read_events(db, filters, since, before, limit), limit)
 
         return reply(await asyncio.to_thread(read))
+
+    async def metrics(self, request):
+        import json
+        from backend.onprem.core.time_codec import seconds
+        from backend.onprem.orchestration.observations.metrics import resources, summary, series
+
+        filters, span, before, _ = arguments(request, ('demandId',))
+
+        def read():
+            run = filters.get('roundId')
+            with self.database.readonly_connection() as db:
+                db.row_factory = sqlite3.Row
+                row = db.execute('SELECT snapshot,released FROM rounds WHERE ? IS NULL OR round_id=? '
+                                 'ORDER BY ordinal DESC LIMIT 1', (run, run)).fetchone()
+                if not row and run:
+                    raise ApplicationError(404, 'round_missing', 'Unknown round')
+                value = json.loads(row['snapshot']) if row else {}
+                run = value.get('roundId')
+                now = time.time()
+                since = start_time(db, run, span)
+                historical = bool(row and row['released'])
+                demands = value.get('startupReceipt', {}).get('demands', [])
+                targets = {r['demandId']: r.get('observationTargets') for r in demands}
+                readings = value.get('finalService') if historical else None
+                if not readings:
+                    readings = summary(value, targets, now)
+                    readings.update(dict(sites=[], totalCost=None) if historical else resources(self.context))
+                data = series(db, run, since, filters.get('demandId')) if run else []
+                events = read_events(db, dict(roundId=run), since, before, 99)
+                return dict(**readings, roundId=run, historical=historical, stage=value.get('stage', 'idle'),
+                            observedAt=readings.get('capturedAt') or (seconds(value['observedAt']) if run else now),
+                            series=data, events=events,
+                            demands=[dict(id=r['demandId'], ueId=r['ueId']) for r in demands])
+
+        return reply(await asyncio.to_thread(read))
