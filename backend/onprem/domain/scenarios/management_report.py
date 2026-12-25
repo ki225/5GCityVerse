@@ -38,6 +38,19 @@ def freeze_final(snapshot, stage, now):
         snapshot if snapshot["stage"] == "running" else dict(snapshot, stage=stage), now)
 
 
+def unsafe_stop(decisions):
+    found = None
+    for row in decisions:
+        diagnostic = row.get("diagnostic") or {}
+        compensation = diagnostic.get("status") if diagnostic.get("deployment") else None
+        if (row.get("outcome") == "rollback_failed" or (row.get("rollback") or {}).get("status") == "failed"
+                or compensation == "failure"):
+            return "rollback_failed"
+        if compensation == "unknown" or row.get("cancelledPhase") == "applying":
+            found = "apply_ambiguous"
+    return found
+
+
 def _present(fields):
     return {key: value for key, value in fields.items() if value is not None}
 
@@ -78,7 +91,8 @@ def project(snapshot, *, now=None):
         current = _assurance(snapshot, time.time() if now is None else now)
     decisions = snapshot.get("aiDecisions", [])
     return dict(snapshot, managementReport=dict(
-        report, stopReason=snapshot.get("managementStop"),
+        report, stopReason=snapshot.get("managementStop")
+        or (unsafe_stop(decisions) if stage in ("cleaning", "completed", "failed") else None),
         decisions=[_decision(row) for row in decisions[-_DECISIONS:]],
         status=current["status"] if current else "pending" if stage in ("queued", "starting") else "unknown",
         needsRenegotiation=bool(current and current["needsRenegotiation"]

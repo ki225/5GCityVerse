@@ -2,9 +2,10 @@
 import asyncio
 import logging
 import time
-from backend.onprem.domain.scenarios.assurance import assurance
+from backend.onprem.domain.scenarios.assurance import WINDOWS, assurance
 from backend.onprem.domain.scenarios.lifecycle import round_released
-from backend.onprem.intents.planning import scenario_tasks
+from backend.onprem.domain.scenarios.management_report import unsafe_stop
+from backend.onprem.intents.planning import management_tasks, scenario_tasks
 
 
 class NativeRoundCoordinator:
@@ -106,11 +107,12 @@ class NativeRoundCoordinator:
         finally:
             self.direct.stopping.discard(round_id)
 
-    def _start_decision(self, run, runner, trigger):
+    def _start_decision(self, run, runner, trigger, verify=None):
         task = self._decision_tasks.get(run)
         if run in self.direct.stopping or (task and not task.done()):
             return None
-        task = asyncio.create_task(runner.run(scenario_run_id=run, trigger=trigger))
+        task = asyncio.create_task(runner.verify_effect(run, *verify) if verify
+                                   else runner.run(scenario_run_id=run, trigger=trigger))
         self._decision_tasks[run] = task
         def finished(done):
             if self._decision_tasks.get(run) is done:
@@ -132,6 +134,18 @@ class NativeRoundCoordinator:
         limit = goals.get('maxDecisions') if isinstance(goals, dict) else None
         return body if type(limit) is int and 1 <= limit <= 20 else None
 
+    async def _verify_change(self, run, runner, key, body):
+        for _ in range(2):
+            task = self._start_decision(run, runner, 'automatic', (key, body))
+            if task:
+                try:
+                    await asyncio.shield(task)
+                    return True
+                except Exception as error:
+                    logging.getLogger(__name__).warning('Experiment verification %s: %s', run, error)
+            await asyncio.sleep(self.BASELINE_POLL)
+        return False
+
     async def _run_experiment(self, run, body, runner):
         goals = body['managementGoals']
         owner = asyncio.current_task()
@@ -146,6 +160,8 @@ class NativeRoundCoordinator:
         current = await load()
         if current and current.get('managementStop'):
             return current['managementStop']
+        if current and (reason := unsafe_stop(current.get('aiDecisions', []))):
+            return reason
         deadline = time.monotonic() + self.BASELINE_TIMEOUT
         while current:
             baseline = (current.get('managementReport') or {}).get('baseline')
@@ -164,15 +180,34 @@ class NativeRoundCoordinator:
             return 'runner_unavailable'
         cap = min(runner.max_rounds, goals['maxDecisions'])
         attempts = holds = failures = 0
+        verified, seen = None, None
         while current := await load():
             last = (current.get('aiDecisions') or [{}])[-1]
-            # An applied change still needs verify_effect, even when the budget is spent.
-            unverified = bool((last.get('readback') or {}).get('deploymentUid') and not last.get('rollback')
-                              and (last.get('phase') == 'applied'
-                                   or (last.get('impact') or {}).get('rollbackRequired')))
-            spent = current.get('automaticDecisions', 0) >= cap or attempts >= cap
-            if spent and (not unverified or attempts > cap):
+            impact = last.get('impact')
+            if ((last.get('readback') or {}).get('deploymentUid')
+                    and not last.get('rollback')
+                    and (last.get('phase') == 'applied' or (impact or {}).get('rollbackRequired')
+                         or (not impact and last.get('phase') in ('failed', 'cancelled')))):
+                if last.get('id') == verified or not await self._verify_change(run, runner, last['id'], body):
+                    return 'verification_failed'
+                verified = last['id']
+                continue
+            if reason := unsafe_stop(current.get('aiDecisions', [])):
+                return reason
+            if last.get('phase') == 'applying' and run not in self._decision_tasks:
+                return 'apply_ambiguous'
+            if failures >= 2:
+                return 'decision_failed'
+            if current.get('automaticDecisions', 0) >= cap or attempts >= cap:
                 return 'budget_exhausted'
+            if seen:
+                measured = assurance(current, body.get('qualityTargets', {}))
+                if all((measured['demands'].get(key, {}).get('evidence') or {}).get('sequence') in (None, seq)
+                       for key, seq in seen):
+                    if time.monotonic() >= deadline:
+                        return 'evidence_timeout'
+                    await asyncio.sleep(self.BASELINE_POLL)
+                    continue
             task = self._start_decision(run, runner, 'automatic')
             if not task:
                 await asyncio.sleep(self.BASELINE_POLL)
@@ -188,22 +223,37 @@ class NativeRoundCoordinator:
             if not current:
                 return None
             last = (current.get('aiDecisions') or [{}])[-1]
-            if last.get('outcome') == 'rollback_failed':
-                return 'rollback_failed'
             failures = failures + 1 if errored or last.get('phase') in ('failed', 'cancelled') else 0
-            if failures >= 2:
-                return 'decision_failed'
-            status = None
+            result = None
             if last.get('phase') == 'completed' and last.get('outcome') == 'hold':
-                status = assurance(current, body.get('qualityTargets', {}))['status']
-                if status == 'met':
-                    return 'goals_met'
-            holds = holds + 1 if status == 'violated' else 0
+                result = assurance(current, body.get('qualityTargets', {}))
+            if result and result['status'] != 'violated' and (result['status'] == 'met' or any(
+                    d['incident']['state'] == 'recovering' for d in result['demands'].values())):
+                deadline = time.monotonic() + self.BASELINE_TIMEOUT
+                while result['status'] != 'violated':
+                    if result['status'] == 'met' and all(
+                            d['consecutiveMet'] >= WINDOWS for d in result['demands'].values()):
+                        return 'goals_met'
+                    if time.monotonic() >= deadline:
+                        return 'recovery_unconfirmed'
+                    await asyncio.sleep(self.BASELINE_POLL)
+                    current = await load()
+                    if not current:
+                        return None
+                    result = assurance(current, body.get('qualityTargets', {}))
+                result = None
+            if result and result['status'] == 'violated':
+                evidence = {(key, d['evidence']['sequence']) for key, d in result['demands'].items()
+                            if d['status'] == 'violated'}
+                holds, seen = holds + (evidence != seen), evidence
+                deadline = time.monotonic() + self.BASELINE_TIMEOUT
+            else:
+                holds, seen = 0, None
             if holds >= 2:
                 return 'no_action'
-            if current.get('automaticDecisions', 0) >= cap or attempts >= cap:
-                return 'budget_exhausted'
-            await asyncio.sleep(runner.interval)
+            if not (unsafe_stop(current.get('aiDecisions', [])) or failures >= 2
+                    or current.get('automaticDecisions', 0) >= cap or attempts >= cap):
+                await asyncio.sleep(runner.interval)
         return None
 
     async def _stop_experiment(self, run, reason):
@@ -323,8 +373,12 @@ class NativeRoundCoordinator:
                 if current['stage'] == 'running':
                     for d in current.get('aiDecisions', []):
                         if d['phase'] in ('deciding', 'discussed', 'awaiting_approval', 'applying'):
-                            await self.direct.save(run, decisionEvent=(d['id'], 'cancelled',
-                                dict(errorCode='scenario.ai_process_restarted', outcome='interrupted')))
+                            fields = dict(errorCode='scenario.ai_process_restarted', outcome='interrupted',
+                                          cancelledPhase=d['phase'])
+                            if d.get('taskPlan'):
+                                fields['taskPlan'] = management_tasks.fail(
+                                    d['taskPlan'], 'scenario.ai_process_restarted', canceled=True)
+                            await self.direct.save(run, decisionEvent=(d['id'], 'cancelled', fields))
                     self._schedule_startup_ai(run)
                     for row in current['startupReceipt']['demands']:
                         if row['state'] == 'traffic-active':
