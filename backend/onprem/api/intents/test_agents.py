@@ -33,10 +33,14 @@ class AgentApiTest(ApiCase):
         coordinator = NativeRoundCoordinator(context)
         self.enterContext(patch.object(context, 'round_coordinator', coordinator))
         self.addAsyncCleanup(coordinator.close)
-        compiled = dict(bootstrap=dict(selectedGnbId='g'), city=dict(gnbs=[dict(id='g', networkIndex=0)], sites={}))
+        compiled = dict(bootstrap=dict(selectedGnbId='g'), city=dict(gnbs=[dict(id='g', networkIndex=0)],
+                        sites=dict(central=dict(tier='central', maxNfPods=2))))
         self.enterContext(patch.object(context, 'bootstrap_commission', SimpleNamespace(compiled=compiled)))
-        cache = SimpleNamespace(list=lambda *args: [], synced={'Pod', 'Deployment'}, errors={},
-                                get=lambda *args: dict(metadata=dict(uid='deployment', generation=1), spec=dict(replicas=1)))
+        labels = {'cityverse.io/site': 'central', 'nf': 'nssf'}
+        deployment = dict(kind='Deployment', metadata=dict(name='nssf', uid='deployment', generation=1),
+                          spec=dict(replicas=1, template=dict(metadata=dict(labels=labels))))
+        cache = SimpleNamespace(list=lambda kind, *args: [deployment] if kind == 'Deployment' else [],
+                                synced={'Pod', 'Deployment'}, errors={}, get=lambda *args: deployment)
         self.enterContext(patch('backend.onprem.runtime.scenarios.decision_actions.scale_options',
                                 return_value={'nssf': [2]}))
         self.enterContext(patch.object(context, 'kube_cache', cache))
