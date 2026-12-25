@@ -1,6 +1,8 @@
 from collections import defaultdict
 
 from backend.onprem.domain.city.definitions import Position
+from backend.onprem.domain.intents.city_resolution import OBSERVE_CONTINUITY
+from backend.onprem.runtime.scenarios.nf_inventory import nf_costs
 from backend.onprem.domain.city.startup import deployed_gnb_cells, selected_gnb
 from backend.onprem.domain.scenarios.spatial import application_limits
 from backend.onprem.runtime.ue.direct_gnb import available_cells
@@ -65,3 +67,47 @@ def draft_paths(context, source, resolved):
                     offeredBps=d['resolvedTraffic']['targetSendRateBps'],
                     qualityTargets=d['resolvedQualityProfile']['targets']) for d in resolved['serviceDemands']]
     return {key: entry['path'] for key, entry in service_plans(context, demands).items()}
+
+
+def deployment_plan(context, demands, assurance, options):
+    costs = nf_costs(context, options)
+    if costs['status'] != 'known':
+        return costs, {} if getattr(context, 'bootstrap_commission', None) else options
+    topology = context.bootstrap_commission.compiled
+    cells = {c['id']: c for c in deployed_gnb_cells(topology)}
+    protected = {d['ueId'] for d in demands.values() if d.get('continuityRequirement') != OBSERVE_CONTINUITY
+                 or d.get('state') != 'traffic-active'}
+    serving = {d.get('upfId') for d in demands.values()}
+    used_sites = set()
+    eligible = {}
+    for name, changes in sorted(costs['options'].items()):
+        for change in changes:
+            if change['deltaCost'] is None or (assurance.get('status') == 'met' and change['deltaCost'] >= 0):
+                continue
+            if change['nfType'] == 'UPF':
+                if name in serving:
+                    continue
+                if change['replicas']:
+                    site = change['siteId']
+                    if site in used_sites:
+                        continue
+                    gains = {}
+                    for key, d in demands.items():
+                        cell = cells.get(d.get('actualGnbId'))
+                        before = d.get('path', {}).get('selectedRttMs')
+                        if (not cell or before is None or d['ueId'] in protected
+                                or assurance['demands'].get(key, {}).get('status') != 'violated'):
+                            continue
+                        after = evaluate_path(topology, Position(**d['position']), [cell], d['applicationSite'],
+                                              d['qualityTargets'], d['offeredBps'], current_upf=name)
+                        if after['selectedRttMs'] is not None and after['selectedRttMs'] < before:
+                            gains[key] = dict(beforeRttMs=before, afterRttMs=after['selectedRttMs'],
+                                              remainingLimits=after['reasons'])
+                    if not gains:
+                        continue
+                    change['projectedPaths'] = gains
+                    used_sites.add(site)
+            eligible.setdefault(name, []).append(change['replicas'])
+    costs['options'] = {name: [c for c in costs['options'][name] if c['replicas'] in counts]
+                        for name, counts in eligible.items()}
+    return costs, eligible

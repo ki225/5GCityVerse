@@ -72,9 +72,11 @@ class ActionAuthorization:
 
         return scale_options(self.context, self.config.get("providers", {}))
 
-    def choices(self, catalog, demands):
+    def choices(self, catalog, demands, eligible=None):
         limits, _ = self._settings()
         options = self._scale_options() if "scale_nf" in catalog else {}
+        if eligible is not None:
+            options = {name: [n for n in counts if n in eligible.get(name, ())] for name, counts in options.items()}
         return choices(catalog, demands, options, limits)
 
     def _grant(self, run, body, current, choice, catalog):

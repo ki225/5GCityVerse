@@ -14,7 +14,7 @@ from backend.onprem.domain.scenarios.spatial import application_limits
 from backend.onprem.intents.application.city_demand_workspace import CityDemandWorkspace
 from backend.onprem.intents.sources.city_demand_source import OperatorCityDemandAuthority, StartupMapping, compile_startup
 from backend.onprem.operations.deployment.commission_catalog import catalog_document
-from backend.onprem.orchestration.observations.service_planning import draft_paths
+from backend.onprem.orchestration.observations.service_planning import deployment_plan, draft_paths
 from infrastructure.onprem.city_compiler.compiler import compile_city
 from infrastructure.onprem.city_compiler.input import load
 
@@ -53,6 +53,28 @@ class PlanningTest(TestCase):
 
     def assess(self):
         return self.workspace._assessment(self.source, [], None)
+
+    def test_only_improving_slots_for_observe_only_demand(self):
+        cell = self.commission.compiled['city']['gnbs'][1]
+        row = dict(ueId='u', state='traffic-active', actualGnbId=cell['id'], applicationSite='central',
+                   position=dict(zip(('x', 'y'), cell['position'])), upfId='upf-shared', qualityTargets=[],
+                   offeredBps=1_000_000, continuityRequirement=OBSERVE_CONTINUITY, path=dict(selectedRttMs=12))
+        objects = {u['name']: dict(spec=dict(replicas=u['replicas'], template=dict(metadata=dict(
+            labels={'nf': 'upf', 'cityverse.io/site': u['site']})))) for u in self.commission.compiled['city']['upfs']}
+        cache = SimpleNamespace(synced={'Deployment'}, errors={}, list=lambda kind: objects.values(),
+                                get=lambda kind, name: objects[name])
+        context = SimpleNamespace(bootstrap_commission=self.commission, kube_cache=cache)
+        options = {name: [1] for name in objects if name != 'upf-shared'}
+        def plan(status):
+            return deployment_plan(context, {'d': row}, dict(demands=dict(d=dict(status=status))), options)
+        costs, eligible = plan('violated')
+        self.assertEqual(eligible, {'upf-distributed-south-1': [1]})
+        change = costs['options']['upf-distributed-south-1'][0]
+        self.assertEqual(change['deltaCost'], 0.5)
+        self.assertEqual(change['projectedPaths']['d']['afterRttMs'], 11)
+        self.assertEqual(plan('met')[1], {})
+        row['continuityRequirement'] = None
+        self.assertEqual(plan('violated')[1], {})
 
     def test_current_and_proposed_coverage(self):
         self.assertEqual(application_limits(self.commission, self.app), {'central': 20})

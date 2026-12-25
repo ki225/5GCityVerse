@@ -13,6 +13,7 @@ from backend.onprem.domain.intents.contracts import closed
 from backend.onprem.governance.authorization import ActionAuthorization
 from backend.onprem.domain.intents.proposal_schema import validate
 from backend.onprem.orchestration.observations.network_state import decision_context
+from backend.onprem.orchestration.observations.service_planning import deployment_plan
 from backend.onprem.agents.delegation import Delegation
 from backend.onprem.runtime.scenarios.decision_actions import action_catalog
 
@@ -37,8 +38,8 @@ class DirectDecisionRunner:
     def catalog(self):
         return self.authorization.catalog(action_catalog(self.context, self.providers))
 
-    def decision_schema(self, demands):
-        choices = self.authorization.choices(self.catalog, demands)
+    def decision_schema(self, demands, eligible=None):
+        choices = self.authorization.choices(self.catalog, demands, eligible)
         return closed({"reason": TEXT, "choice": choices})
 
     @property
@@ -129,15 +130,20 @@ class DirectDecisionRunner:
                     {k: d.get(k) for k in ("choice", "applied", "improved", "errorCode", "comparisons")}
                     for d in current.get("aiDecisions", [])[-5:]
                 ]
-                schema = self.decision_schema(demands)
+                costs, eligible = deployment_plan(self.context, demands, data["assurance"], self.authorization._scale_options())
+                data["nfDeployment"] = costs
+                schema = self.decision_schema(demands, eligible)
                 no_change = len(schema["properties"]["choice"]["anyOf"]) == 1
                 unmet = [d for key, d in demands.items()
                          if data["assurance"]["demands"].get(key, {}).get("status") != "met"]
                 unreachable = any(d.get("path", {}).get("status") == "negotiate" for d in unmet)
+                can_route = any(c.get("projectedPaths") for group in costs["options"].values() for c in group)
+                can_save = any(c["deltaCost"] is not None and c["deltaCost"] < 0
+                               for group in costs["options"].values() for c in group)
                 reason = None
-                if not unmet:
+                if not unmet and not can_save:
                     reason = "各項服務量測均已達標，維持現有 NF Pod。"
-                elif unreachable:
+                elif unreachable and not can_route:
                     reason = "固定拓撲下有需求無法達標，調整 NF 副本無法縮短路徑，請協商服務要求。"
                 elif no_change:
                     reason = "目前沒有符合站點設定與權限的 NF 副本調整選項。"
@@ -182,7 +188,11 @@ class DirectDecisionRunner:
                         "decision",
                         dict(data, discussion=notes),
                         "Only change a listed NF replica count at its configured site, or hold. "
-                        "Sites, coverage, associations, sessions, applications, traffic and QoS targets are fixed. "
+                        "Sites, coverage, gNBs, applications, offered traffic and QoS goals are fixed. "
+                        "UPF slots have 0 or 1 replica. RAN reselects a shorter path only for eligible sessions, "
+                        "with a temporary reconnect. Strict continuity UEs stay on their current UPF. "
+                        "Minimize totalCost (sum of NF occupancy fractions). Prefer the cheapest option "
+                        "that meets missed targets. If all targets are met, only consider removing idle capacity. "
                         "Choose hold unless evidence links a missed target to a remediable NF condition. "
                         "Consider offered rate, receiver rate, loss, RTT, past effects and disruption. "
                         "Use measured outcomes as context only. Explain any repeated regression. "
@@ -213,6 +223,7 @@ class DirectDecisionRunner:
                     provenance=provenance,
                     agentId=grant["agentId"],
                     authorizationReason=grant["reason"],
+                    nfDeployment=costs,
                     baseline=baseline,
                     targets={k: targets.get(k, []) for k in selected},
                     beforeSampleIds=[f"{run}:{s['sequence']}" for s in baseline.values()],
@@ -222,7 +233,7 @@ class DirectDecisionRunner:
                 async def recheck():
                     fresh = await asyncio.to_thread(direct.store.current, run)
                     self.authorization.recheck(run, body, fresh, choice, lambda: self.catalog, grant)
-                    validate(dict(choice={kind: parameters}, reason=plan["reason"]), self.decision_schema(demands))
+                    validate(dict(choice={kind: parameters}, reason=plan["reason"]), self.decision_schema(demands, eligible))
 
                 with timed(phase):
                     async with asyncio.timeout(action_budget) as deadline:
