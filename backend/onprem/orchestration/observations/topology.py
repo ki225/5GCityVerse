@@ -65,7 +65,8 @@ class TopologyMonitor:
                 raise ValueError('Topology collector not configured')
             # Source time is taken before the API read, never after persistence.
             collected = self.collector()
-            nodes = project_topology(collected, observed_at=checked_at)
+            nodes = project_topology(collected, observed_at=checked_at,
+                                     demands=current.get('startupReceipt', {}).get('demands', ()))
             inventory = collected
         except Exception as error:
             logger.warning('Topology read unavailable errorType=%s', type(error).__name__)

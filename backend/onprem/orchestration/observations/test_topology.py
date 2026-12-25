@@ -21,6 +21,16 @@ class TopologyLatencyTest(unittest.TestCase):
     def historical(self, monitor):
         return monitor.snapshot(at=self.now, round_id='r', generation=1)['latency']
 
+    def test_site_upf_is_bound_to_the_observed_service(self):
+        from backend.onprem.domain.evidence.topology import project_topology
+        name = 'upf-distributed-south-1'
+        labels = {'app.kubernetes.io/name': name, 'cityverse.io/role': 'upf'}
+        pod = dict(metadata=dict(name=name, uid='u', labels=labels),
+                   status=dict(phase='Running', conditions=[dict(type='Ready', status='True')]))
+        nodes = project_topology(dict(items=[pod]), observed_at=100,
+                                 demands=[dict(serviceId='v2x', upfId=name)])
+        self.assertEqual([n['slice'] for n in nodes if n['status'] == 'running'], ['v2x'])
+
     def test_historical_keeps_captured_latency_and_current_is_live(self):
         value = dict(enabled=True, reconciledAt='captured')
         monitor = self.monitor(lambda current, inventory: dict(value))

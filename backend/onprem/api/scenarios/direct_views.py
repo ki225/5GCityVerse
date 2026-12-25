@@ -1,7 +1,7 @@
 """HTTP views of a city's persisted demand milestones and receiver counters."""
 import time
 
-from backend.onprem.domain.evidence.topology import project_topology
+from backend.onprem.domain.evidence.topology import project_topology, unknown_nodes
 from backend.onprem.domain.scenarios.connection_progress import project_connections
 from backend.onprem.domain.scenarios.demand import SCENARIO_SLICES
 from backend.onprem.domain.scenarios.lifecycle import scenario_lifecycle, round_released
@@ -71,8 +71,9 @@ def page(rows, key, after, limit):
 
 def observation_view(value, context, after, limit, scenario, archived=None):
     scope = {k: value[k] for k in ('roundId', 'generation')}
+    historical = round_released(value)
     def sample(row):
-        binding = context.city_bootstrap.bindings.get(row['ueId'])
+        binding = None if historical else context.city_bootstrap.bindings.get(row['ueId'])
         name = scenario_for(row['serviceId'], binding)
         downlink = row if row['direction'] == 'dl' else row.get('downlink') or {}
         legs = (row, downlink) if row['direction'] == 'bidirectional' else (row,)
@@ -116,7 +117,9 @@ def observation_view(value, context, after, limit, scenario, archived=None):
                        latestQos=list(latest.values()), decisions=decisions, changes=changes, actions=[], agent=None,
                        orchestration=view,
                        capabilities=dict(podScaling='scale_nf' in catalog, qerPolicy=False),
-                       nodeStates=project_topology({'items': context.kube_cache.list('Pod') if context.kube_cache else []}, observed_at=time.time()))
+                       nodeStates=(value.get('finalNodeStates') or unknown_nodes('no_saved_evidence')) if historical else
+                       project_topology({'items': context.kube_cache.list('Pod') if context.kube_cache else []},
+                                        observed_at=time.time(), demands=value['startupReceipt']['demands']))
     return dict(schemaVersion='cityverse.round-observation-view/v1', **scope, sequence=value['sequence'],
                 observability=observation, measurements=measurements, orchestration=view)
 
