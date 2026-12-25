@@ -49,13 +49,13 @@ class AgentJournal(Journal):
         with self.write(synchronous='FULL') as db:
             self._append(db, event, agent_id, run, decision, action, reason)
 
-    def events(self, limit=50, run=None):
+    def events(self, limit=50, run=None, before=2**63 - 1):
         if type(limit) is not int or limit < 1:
             raise ValueError('limit must be a positive int')
         _reference(run)
         with self.read() as db:
-            rows = db.execute('SELECT * FROM events WHERE ? IS NULL OR run=? ORDER BY id DESC LIMIT ?',
-                              (run, run, limit))
+            rows = db.execute('SELECT * FROM events WHERE (? IS NULL OR run=?) AND id < ? ORDER BY id DESC LIMIT ?',
+                              (run, run, before, limit))
             return [dict(row) for row in rows]
 
     @staticmethod

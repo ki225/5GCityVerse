@@ -45,6 +45,16 @@ class ObservabilityTest(ApiCase):
         event = (await self.read(operation='op'))['items'][0]
         self.assertEqual((event['kind'], event['resource']), ('rollback_success', 'edge'))
 
+    async def test_audit_history(self):
+        journal = self.app.state.context.agent_journal
+        for run in ('trial', 'other', 'trial'):
+            journal.record('approval_requested', 'planner', run=run)
+        path = '/api/ai/audit?roundId=trial&limit=1'
+        first = (await self.client.get(path)).json()
+        second = (await self.client.get(path + '&before=' + str(first['next']))).json()
+        self.assertGreater(first['events'][0]['id'], second['events'][0]['id'])
+        self.assertIsNone(second['next'])
+
     async def test_event_transaction(self):
         self.begin()
         with self.assertRaises(RuntimeError), self.store.database.connection() as db:

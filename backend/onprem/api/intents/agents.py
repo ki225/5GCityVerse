@@ -62,5 +62,9 @@ class AgentController:
         run = request.query_params.get('roundId')
         if run is not None and (not run.strip() or len(run) > 256):
             raise ApplicationError(400, 'agent.invalid_round', 'Invalid roundId')
-        events = await invoke(self.context.agent_journal.events, run=run)
-        return JSONResponse(dict(events=events), headers={'Cache-Control': 'no-store'})
+        from backend.onprem.api.observability import positive
+        before = positive(request.query_params.get('before', str(2**63-1)), 2**63-1)
+        limit = positive(request.query_params.get('limit', '50'), 500)
+        events = await invoke(self.context.agent_journal.events, limit=limit + 1, run=run, before=before)
+        cursor = events[limit - 1]['id'] if len(events) > limit else None
+        return JSONResponse(dict(events=events[:limit], next=cursor), headers={'Cache-Control': 'no-store'})
