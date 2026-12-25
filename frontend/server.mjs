@@ -7,6 +7,9 @@ import sirv from 'sirv'
 
 const pathname = url => url?.split('?', 1)[0]
 const API_PATH = /^\/api\//
+const LOCAL_PEER = /^(::1|(::ffff:)?127\.\d+\.\d+\.\d+)$/i
+const LOCAL_HOST = /^(localhost|127(\.\d{1,3}){3}|\[::1\])(:\d{1,5})?$/i
+export const localCaller = request => LOCAL_PEER.test(request.socket.remoteAddress ?? '') && LOCAL_HOST.test(request.headers.host ?? '')
 export const capabilityRequest = (method, url) => method === 'GET' && pathname(url) === api.capabilities
 const readinessRequest = (method, url) => method === 'GET' && pathname(url) === api.readiness
 const nativeRoundCommand = (method, url) => method === 'POST' && [api.retryDecision, api.end, api.start].includes(pathname(url))
@@ -23,6 +26,9 @@ export function createFrontendServer({ directory = fileURLToPath(new URL('./dist
   } })
   const server = http.createServer((request, response) => {
     if (API_PATH.test(request.url ?? '')) {
+      if (!localCaller(request) && !(request.method === 'GET' && pathname(request.url) === '/api/system/live')) {
+        response.writeHead(403, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }); response.end('{"error":"ACCESS_DENIED"}'); return
+      }
       const isCapability = capabilityRequest(request.method, request.url)
       let deadline
       const upstream = transport.request(new URL(request.url, target), { method: request.method, headers: { ...request.headers, host: target.host } }, result => {
@@ -56,7 +62,7 @@ export function createFrontendServer({ directory = fileURLToPath(new URL('./dist
     })
   })
   server.on('upgrade', (request, socket, head) => {
-    if (pathname(request.url) !== api.stream) { socket.destroy(); return }
+    if (pathname(request.url) !== api.stream || !localCaller(request)) { socket.destroy(); return }
     const upstream = transport.request(new URL(request.url, target), { headers: { ...request.headers, host: target.host } })
     upstream.on('upgrade', (result, peer, peerHead) => {
       socket.write('HTTP/1.1 101 Switching Protocols\r\n' + Object.entries(result.headers).map(([key, value]) => key + ': ' + value).join('\r\n') + '\r\n\r\n')

@@ -69,6 +69,7 @@ from backend.onprem.orchestration.composition.bootstrap import ApplicationContex
 from backend.onprem.api.system.websockets import WebSocketPublisher
 from backend.onprem.core.errors import ApplicationError
 from backend.onprem.core.settings import ApiSettings
+from backend.onprem.governance.access import OperatorAccess
 from backend.onprem.api.network.topology import TopologyController
 from backend.onprem.api.city.city import CityProjection
 
@@ -113,6 +114,7 @@ def create_app(*, settings=None, context=None):
             AttachmentDefinitionError: attachment_definition_error_handler,
             ApplicationError: application_error_handler})
     app.state.context = context
+    app.add_middleware(OperatorAccess, origins=context.settings.cors_origins)
     app.add_middleware(CORSMiddleware,
         allow_origins=list(context.settings.cors_origins), allow_credentials=False,
         allow_methods=["GET", "POST", "OPTIONS"],
