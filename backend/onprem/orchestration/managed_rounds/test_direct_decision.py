@@ -7,6 +7,7 @@ from backend.onprem.core.resource_locks import ResourceLocks
 from backend.onprem.domain.scenarios.decision_results import discussion, record_event
 from backend.onprem.governance.registry import AgentRegistry
 from backend.onprem.orchestration.managed_rounds import direct_decision as decisions
+from backend.onprem.runtime.scenarios.decision_actions import DecisionActions
 from backend.onprem.storage.scenario.direct_rounds import DirectRounds
 
 
@@ -31,7 +32,7 @@ class DecisionTest(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(decisions, "action_catalog", return_value={"scale_nf": "kubernetes"}))
         self.enterContext(patch.object(decisions, "serving_topology", return_value={}))
         self.enterContext(patch.object(decisions, "candidates", return_value=[]))
-        self.execute = self.enterContext(patch.object(decisions.DecisionActions, "execute", return_value={}))
+        self.execute = self.enterContext(patch.object(DecisionActions, "execute", return_value={}))
 
     async def save(self, run, decisionEvent):
         record_event(self.current, decisionEvent, "2026-01-01T00:00:00+00:00")
@@ -64,6 +65,8 @@ class DecisionTest(unittest.IsolatedAsyncioTestCase):
                 await task
                 self.assertEqual(discussion(self.current)["executionAllowed"], mode == "approve")
                 self.assertEqual(self.execute.await_count, int(mode == "approve"))
+
+        self.assertEqual(self.current["aiDecisions"][-1]["delegation"]["state"], "completed")
 
     async def test_expiry(self):
         self.runner.authorization.config["approval_timeout_seconds"] = 0.02

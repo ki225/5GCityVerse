@@ -15,7 +15,8 @@ from backend.onprem.governance.authorization import ActionAuthorization
 from backend.onprem.governance.managed_actions import scale_rejection
 from backend.onprem.domain.intents.proposal_schema import validate
 from backend.onprem.orchestration.observations.network_state import network_state
-from backend.onprem.runtime.scenarios.decision_actions import DecisionActions, action_catalog
+from backend.onprem.agents.delegation import Delegation
+from backend.onprem.runtime.scenarios.decision_actions import action_catalog
 from backend.onprem.runtime.ue.direct_gnb import candidates, serving_topology
 
 LOG = logging.getLogger("uvicorn.error.scenario_ai")
@@ -59,6 +60,7 @@ class DirectDecisionRunner:
     def __init__(self, context, config):
         self.context = context
         self.authorization = ActionAuthorization(context, config)
+        self.delegation = Delegation(context, config.get("providers", {}))
         self.policy = config.get("scenario_ai_iteration") or {}
         self.providers = config.get("providers", {})
 
@@ -227,14 +229,17 @@ class DirectDecisionRunner:
                     beforeSampleIds=[f"{run}:{s['sequence']}" for s in baseline.values()],
                 )
                 phase = "execution"
+
+                async def recheck():
+                    fresh = await asyncio.to_thread(direct.store.current, run)
+                    self.authorization.recheck(run, body, fresh, choice, lambda: self.catalog, grant)
+                    validate(dict(choice={kind: parameters}, reason=plan["reason"]), decision_schema(
+                        self.catalog, demands, serving_topology(self.context),
+                        self.providers.get("kubernetes_scale", {}), candidates(self.context)))
+
                 with timed(phase):
                     async with asyncio.timeout(action_budget) as deadline:
-                        current = await asyncio.to_thread(direct.store.current, run)
-                        self.authorization.recheck(run, body, current, choice, lambda: self.catalog, grant)
-                        validate(dict(choice={kind: parameters}, reason=plan["reason"]), decision_schema(
-                            self.catalog, demands, serving_topology(self.context),
-                            self.providers.get("kubernetes_scale", {}), candidates(self.context)))
-                        result = await DecisionActions(self.context, self.providers).execute(run, body, choice)
+                        result = await self.delegation.dispatch(run, key, body, grant, event, recheck)
                 await event(
                     "applied",
                     applied=True,
