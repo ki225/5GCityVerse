@@ -199,6 +199,22 @@ class ObservabilityTest(ApiCase):
         self.assertEqual((event['resource'], event['detail']['code']), ('events', 400))
         self.assertNotIn('untrusted', str(event))
 
+    async def test_switch_completion_correlates_receiver_and_decision(self):
+        self.begin()
+        update = self.store.update
+        update('trial', decisionEvent=('switch', 'deciding', {}))
+        update('trial', demand='d', upfId='central', state='traffic-active',
+               receiverMeasurement=dict(applicationProbe=dict(rttMs=dict(p95=20))))
+        update('trial', demand='d', state='rerouting', receiverMeasurement=None)
+        update('trial', demand='d', upfId='edge', sessionOperationId='new')
+        update('trial', demand='d', receiverMeasurement=dict(applicationProbe=dict(rttMs=dict(p95=8))))
+        update('trial', demand='d', state='traffic-active')
+        switch, = (await self.read(operation='switch', q='switch_completed'))['items']
+        detail = switch['detail']
+        self.assertEqual((detail['before'], detail['after'], detail['beforeP95'], detail['afterP95']),
+                         ('central', 'edge', 20, 8))
+        self.assertGreaterEqual(detail['durationMs'], 0)
+
     async def test_event_transaction(self):
         self.begin()
         with self.assertRaises(RuntimeError), self.store.database.connection() as db:

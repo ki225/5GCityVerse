@@ -43,9 +43,29 @@ def read_events(db, filters, since, before, limit, until=None):
     return [dict(row, detail=json.loads(row['detail'])) for row in rows]
 
 
-def demand_events(db, run, row, changes, sequence, sites):
+def demand_events(db, run, row, changes, sequence, sites, decision):
+    state = changes.get('state')
+    switch = row.get('switchInProgress')
+    if state == 'rerouting':
+        if switch:
+            emit(db, run, 'session', 'switch_interrupted', ue=row['ueId'], demandId=row['demandId'],
+                 resource=row.get('upfId'), level='warning', operation=switch['operation'])
+        report = row.get('receiverMeasurement') or {}
+        switch = row['switchInProgress'] = dict(
+            operation=decision.get('id'), startedAt=time.time(), before=row.get('upfId'),
+            beforeP95=((report.get('applicationProbe') or {}).get('rttMs') or {}).get('p95'))
+    if switch and state in ('traffic-active', 'failed'):
+        after = changes.get('upfId', row.get('upfId'))
+        report = changes.get('receiverMeasurement') or row.get('receiverMeasurement') or {}
+        success = state == 'traffic-active'
+        emit(db, run, 'session', 'switch_completed' if success else 'switch_failed',
+             ue=row['ueId'], demandId=row['demandId'], resource=after, site=sites.get(after),
+             level='info' if success else 'error', sequence=sequence, **switch, after=after,
+             afterP95=((report.get('applicationProbe') or {}).get('rttMs') or {}).get('p95'),
+             durationMs=max(0, round((time.time() - switch['startedAt']) * 1000)))
+        row.pop('switchInProgress')
     common = dict(ue=row['ueId'], demandId=row['demandId'], sequence=sequence,
-                  operation=changes.get('sessionOperationId', row.get('sessionOperationId')),
+                  operation=(switch or {}).get('operation') or changes.get('sessionOperationId', row.get('sessionOperationId')),
                   site=sites.get(changes.get('upfId', row.get('upfId'))),
                   applicationSite=changes.get('applicationSite', row.get('applicationSite')))
     for key, source in (('actualGnbId', 'ue'), ('registered', 'ue'), ('upfId', 'session'),

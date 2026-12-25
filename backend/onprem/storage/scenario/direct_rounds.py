@@ -249,7 +249,7 @@ class DirectRounds:
             for demand_id, fields in updates.items():
                 target = next(d for d in receipt['demands'] if d['demandId'] == demand_id)
                 sequence = value['sequence'] + 1
-                demand_events(db, run, target, fields, sequence, self.sites)
+                demand_events(db, run, target, fields, sequence, self.sites, (value.get('aiDecisions') or [{}])[-1])
                 if 'state' in fields or 'cleanupStatus' in fields:
                     status = fields.get('state') or fields['cleanupStatus']
                     event = dict(id=f'{run}:{sequence}', sequence=sequence, timestamp=stamp, at=stamp,
