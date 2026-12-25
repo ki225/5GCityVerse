@@ -146,6 +146,9 @@ class DecisionActions:
                 if (meta["uid"], meta["generation"], current["spec"]["replicas"]) != (uid, owned, count):
                     return "skipped"
                 if previous == 0 and spec["deployments"].get(name) == "UPF":
+                    if routes:
+                        from backend.onprem.runtime.scenarios.upf_routing import reroute
+                        await reroute(self.context, run, body, name, restore=routes)
                     await require_idle_upf(self.context, name)
                 await resize(current, previous)
                 await ready(previous, owned + 1)

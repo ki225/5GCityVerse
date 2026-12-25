@@ -2,7 +2,7 @@ import asyncio
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from backend.onprem.core.errors import ApplicationError
 from backend.onprem.core.resource_locks import ResourceLocks
@@ -261,6 +261,22 @@ class ScaleTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(RuntimeError):
             await self.actions.undo("r", {}, receipt)
         self.assertEqual(self.writes, [2, 1])
+
+    async def test_failed_receipt_restores_moved_sessions_before_retirement(self):
+        self.slot(0)
+        context = self.actions.context
+        context.kube_cache.synced.add("Pod")
+        store = SimpleNamespace(current=Mock(side_effect=RuntimeError("lost receipt")))
+        context.round_coordinator = SimpleNamespace(direct=SimpleNamespace(store=store))
+        name = "upf-central-2"
+        routes = {"ue1": "upf-shared"}
+        with patch("backend.onprem.runtime.ue.direct_gnb.ready_upfs", return_value={name}), \
+             patch("backend.onprem.runtime.scenarios.upf_routing.reroute", return_value=routes) as reroute:
+            with self.assertRaisesRegex(RuntimeError, "lost receipt") as caught:
+                await self.actions.scale(dict(deployment=name, replicas=1), run="r", body={})
+            reroute.assert_awaited_with(context, "r", {}, name, restore=routes)
+            self.assertEqual(caught.exception.safe_evidence["status"], "success")
+            self.assertEqual(self.writes, [1, 0])
 
     async def test_undo_restores_pdu_before_retiring_slot(self):
         self.slot(1)
