@@ -3,6 +3,7 @@ from starlette.responses import JSONResponse
 from backend.onprem.api.common.http_boundary import command_body, query_id, required_id
 from backend.onprem.orchestration.observations.network_state import decision_context
 from backend.onprem.core.errors import ApplicationError
+from backend.onprem.domain.scenarios.lifecycle import round_released
 from backend.onprem.intents.application.execution import invoke
 
 
@@ -17,6 +18,10 @@ class AgentController:
             if set(body) != {'agentId', 'active'} or type(body['active']) is not bool:
                 raise ApplicationError(400, 'agent.invalid_state', 'Expected agentId and a boolean active')
             agent_id = required_id(body['agentId'], 'agentId')
+            coordinator = self.context.round_coordinator
+            current = await invoke(coordinator.direct.store.current) if coordinator else None
+            if current and 'managementReport' in current and not round_released(current):
+                raise ApplicationError(409, 'agent.experiment_locked', '實驗進行中，無法變更代理啟用狀態；如需中止請結束實驗')
             authorization = self.context.intent_service.scenario_iteration_runner.authorization
             value = await authorization.set_active(agent_id, body['active'])
         else:
@@ -35,7 +40,10 @@ class AgentController:
         if not current or current['stage'] != 'running':
             raise ApplicationError(409, 'agent.not_running', 'Network state requires a running round')
         body, rtt = await invoke(store.decision_inputs, run)
-        return JSONResponse(await decision_context(self.context, body, current, rtt), headers={'Cache-Control': 'no-store'})
+        value = await decision_context(self.context, body, current, rtt)
+        if 'managementReport' in current:
+            value['managementReport'] = current['managementReport']
+        return JSONResponse(value, headers={'Cache-Control': 'no-store'})
 
     async def control(self, request):
         body = await command_body(request)

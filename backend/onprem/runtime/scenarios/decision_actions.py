@@ -188,7 +188,8 @@ class DecisionActions:
                     slots = self.context.bootstrap_commission.compiled["city"]["upfs"]
                     await self.cache.wait_for(lambda c: "Pod" in c.synced and "Pod" not in c.errors
                                              and name in ready_upfs(slots, c.list("Pod")), 15)
-                    if undo is None:
+                    goals = (body or {}).get("managementGoals")
+                    if undo is None and (goals is None or goals.get("allowReconnect") is True):
                         routes = await reroute(self.context, run, body, name)
                         if routes:
                             snapshot = await asyncio.to_thread(self.context.round_coordinator.direct.store.current, run)
