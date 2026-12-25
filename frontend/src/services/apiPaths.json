@@ -32,6 +32,7 @@
   "reconcileStartup": "/api/scenarios/reconcile-startup",
   "retryDecision": "/api/ai/retry-decision",
   "agents": "/api/ai/agents",
+  "approval": "/api/ai/approval",
   "agentAudit": "/api/ai/audit",
   "submit": "/api/intents/submit",
   "list": "/api/intents/list",

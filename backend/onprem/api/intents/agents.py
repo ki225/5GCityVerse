@@ -28,6 +28,18 @@ class AgentController:
                                                   include_disabled=params.get('includeDisabled') == 'true'))
         return JSONResponse(value, headers={'Cache-Control': 'no-store'})
 
+    async def approval(self, request):
+        authorization = self.context.intent_service.scenario_iteration_runner.authorization
+        if request.method == 'POST':
+            body = await command_body(request)
+            if set(body) != {'decisionId', 'roundId', 'approved'}:
+                raise ApplicationError(400, 'approval.invalid', 'Expected roundId, decisionId and approved')
+            value = await authorization.respond(required_id(body['roundId'], 'roundId'),
+                                                required_id(body['decisionId'], 'decisionId'), body['approved'])
+        else:
+            value = dict(pending=authorization.pending(request.query_params.get('roundId')))
+        return JSONResponse(value, headers={'Cache-Control': 'no-store'})
+
     async def audit(self, request):
         run = request.query_params.get('roundId')
         if run is not None and (not run.strip() or len(run) > 256):

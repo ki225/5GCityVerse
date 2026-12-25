@@ -21,6 +21,13 @@ class AgentApiTest(unittest.IsolatedAsyncioTestCase):
         self.client = await self.enterAsyncContext(httpx.AsyncClient(transport=transport,
                                                                     base_url='http://localhost:8000'))
 
+    async def test_approval_contract(self):
+        path = '/api/ai/approval'
+        self.assertEqual((await self.client.get(path)).json(), {'pending': []})
+        data = dict(roundId='run', decisionId='absent', approved=True)
+        self.assertEqual((await self.client.post(path, json=data)).status_code, 404)
+        self.assertEqual((await self.client.post(path, json=dict(data, choice={}))).status_code, 400)
+
     async def test_lifecycle(self):
         path = '/api/ai/agents'
         data = dict(agentId='qos', active=False)
