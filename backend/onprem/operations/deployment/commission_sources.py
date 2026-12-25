@@ -57,7 +57,8 @@ def write_operator_configuration(commission, origin, directory, mapping):
                     if key in ('maxRounds', 'intervalSeconds', 'decisionTimeoutSeconds', 'actionTimeoutSeconds')})
     from backend.onprem.governance.managed_actions import scale_rejection
     scalable = {r['workloadName']: r['nfType'] for r in mapping['workloads']
-                if r['workloadKind'] == 'Deployment' and r['kind'] == 'nf' and scale_rejection(r['nfType']) is None}
+                if r['workloadKind'] == 'Deployment' and r['kind'] == 'nf'
+                and (scale_rejection(r['nfType']) is None or (r['nfType'] == 'UPF' and r['count'] == 0))}
     if scalable:
         config['providers']['kubernetes_scale'] = {
             'context': commission.context,

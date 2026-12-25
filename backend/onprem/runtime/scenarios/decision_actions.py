@@ -5,7 +5,7 @@ import json
 
 from backend.onprem.core.operation_step import operation_step
 from backend.onprem.governance.managed_actions import scale_rejection
-from backend.onprem.runtime.scenarios.nf_inventory import nf_replicas, nf_role
+from backend.onprem.runtime.scenarios.nf_inventory import nf_replicas, nf_role, require_idle_upf
 
 
 def scale_options(context, providers):
@@ -21,16 +21,15 @@ def scale_options(context, providers):
         return {}
     configured = spec.get("deployments", {})
     options = {}
-    for component in compiled["compiledCity"]["coreComponents"]:
-        nf = component.get("nfType")
-        if component["kind"] != "nf" or scale_rejection(nf):
-            continue
-        key = component["name"]
-        core = city["core"].get(key)
-        name = key if core else "free5gc-" + key
+    components = [(c["name"], c.get("nfType"), None) for c in compiled["compiledCity"]["coreComponents"]
+                  if c["kind"] == "nf" and not scale_rejection(c.get("nfType"))]
+    components += [(u["name"], "UPF", u["site"]) for u in city.get("upfs", ()) if u["replicas"] == 0]
+    for key, nf, slot_site in components:
+        core = None if slot_site else city["core"].get(key)
+        name = key if core or slot_site else "free5gc-" + key
         if configured.get(name, configured.get(key)) != nf:
             continue
-        site = core["site"] if core else compiled["bootstrap"]["centralSiteId"]
+        site = slot_site or (core["site"] if core else compiled["bootstrap"]["centralSiteId"])
         policy = city["sites"].get(site, {})
         if nf not in policy.get("allowedNfTypes", ()) or policy.get("deploymentEligibility") != "requires-runtime-admission":
             continue
@@ -38,6 +37,8 @@ def scale_options(context, providers):
         if not obj or obj["metadata"].get("deletionTimestamp"):
             continue
         labels = obj["spec"]["template"]["metadata"].get("labels", {})
+        if slot_site and (labels.get("cityverse.io/role") != "upf" or labels.get("app.kubernetes.io/name") != name):
+            continue
         if (obj["metadata"].get("name", name) != name or nf_role(labels) != nf.lower()
                 or labels.get("cityverse.io/compute-site-id", labels.get("cityverse.io/site")) != site
                 or labels.get("cityverse.io/site", site) != site):
@@ -53,7 +54,10 @@ def scale_options(context, providers):
                     budget - used[site].total() + current,
                     spec.get("max_replicas", 3))
         lower = max(1, spec.get("min_replicas", 1))
-        counts = [n for n in range(lower, max(upper + 1, current)) if n != current]
+        if slot_site:
+            counts = [1 - current] if current == 1 or (current == 0 and upper >= 1) else []
+        else:
+            counts = [n for n in range(lower, max(upper + 1, current)) if n != current]
         if counts:
             options[name] = counts
     return options
@@ -130,6 +134,8 @@ class DecisionActions:
                 meta = current["metadata"]
                 if (meta["uid"], meta["generation"], current["spec"]["replicas"]) != (uid, owned, count):
                     return "skipped"
+                if previous == 0 and spec["deployments"].get(name) == "UPF":
+                    await require_idle_upf(self.context, name)
                 await resize(current, previous)
                 await ready(previous, owned + 1)
                 return "success"
@@ -138,6 +144,8 @@ class DecisionActions:
             try:
                 before = await observe()
                 previous, uid = before["spec"]["replicas"], before["metadata"]["uid"]
+                if count == 0:
+                    await require_idle_upf(self.context, name)
                 await self.recheck()
                 cached = self.cache.get("Deployment", name, uid=uid)
                 if not cached or before["spec"]["template"] != cached["spec"]["template"]:

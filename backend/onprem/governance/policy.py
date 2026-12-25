@@ -13,7 +13,7 @@ def evaluate(registry, catalog, body, current, action, *, allowed_actions=None, 
     fields = ACTION_FIELDS[kind]
     if set(action) != {"kind", *fields} or any(
         type(action[name]) is not expected or (expected is str and not action[name])
-        or (expected is int and action[name] < 1)
+        or (expected is int and action[name] < 0)
         for name, expected in fields.items()
     ):
         _decline(403, "invalid_action", "The action fields are invalid")

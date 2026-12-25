@@ -2,9 +2,12 @@ import asyncio
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
+from backend.onprem.core.errors import ApplicationError
 from backend.onprem.core.resource_locks import ResourceLocks
+from backend.onprem.governance.policy import evaluate
+from backend.onprem.runtime.resources.upf_control import NativeSmfUpfClient
 from backend.onprem.runtime.scenarios.decision_actions import DecisionActions, scale_options
 
 
@@ -36,7 +39,9 @@ class ScaleTest(unittest.IsolatedAsyncioTestCase):
             status=dict(status, observedGeneration=self.generation),
         )
 
-    async def run_kubectl(self, *args):
+    async def run_kubectl(self, *args, **kwargs):
+        if args[0] == "exec":
+            return json.dumps(self.native)
         if args[0] == "get":
             return json.dumps(self.get())
         if self.write_error:
@@ -153,6 +158,77 @@ class ScaleTest(unittest.IsolatedAsyncioTestCase):
         del self.policy["maxNfPods"]
         self.actions.cache.synced.clear()
         self.assertEqual(self.options(), [])
+
+    def slot(self, replicas):
+        self.replicas = replicas
+        self.labels.update({"nf": "upf", "cityverse.io/role": "upf", "app.kubernetes.io/name": "upf-central-2"})
+        self.policy.update(allowedNfTypes=["UPF"], instanceLimits={"UPF": 1})
+        context = self.actions.context
+        context.bootstrap_commission.compiled["city"]["upfs"] = [
+            dict(name="upf-shared", site="central", replicas=1),
+            dict(name="upf-central-2", site="central", replicas=0)]
+        self.actions.config["kubernetes_scale"]["deployments"] = {"upf-shared": "UPF", "upf-central-2": "UPF"}
+        self.actions.deployment = ("u", self.generation, replicas)
+        context.bootstrap_commission.bindings = [SimpleNamespace(ue_id="ue1", supi="imsi-1")]
+        context.bootstrap_commission.registration = SimpleNamespace(control_timeout_ms=1000)
+        context.city_bootstrap = SimpleNamespace(
+            residents=dict(ue1=dict(state="registered", podName="p", podUid="pu")))
+        context.city_observation_configuration = SimpleNamespace(sessions=dict(
+            smfOrigin="http://smf:8000", requestTimeoutSeconds=1,
+            targets={"upf-shared": {}, "upf-central-2": {}}))
+        pod = dict(metadata={}, status=dict(phase="Running"))
+        context.kube_cache.get = lambda kind, *a, **k: pod if kind == "Pod" else self.get()
+        self.native = dict(supi="imsi-1", registrationState="registered", sessionState="active", nextPduSessionId=1)
+        return self.enterContext(patch.object(NativeSmfUpfClient, "select_session",
+                                              return_value=dict(name="upf-shared")))
+
+    def retire(self):
+        return self.actions.scale(dict(deployment="upf-central-2", replicas=0))
+
+    async def test_only_extra_upf_slots_toggle(self):
+        self.slot(0)
+        self.assertEqual(scale_options(self.actions.context, self.actions.config), {"upf-central-2": [1]})
+        self.policy["maxNfPods"] = 0
+        self.assertEqual(scale_options(self.actions.context, self.actions.config), {})
+        self.replicas = 1
+        self.assertEqual(scale_options(self.actions.context, self.actions.config), {"upf-central-2": [0]})
+
+    async def test_idle_upf_slot_is_retired(self):
+        select = self.slot(1)
+        await self.retire()
+        self.assertEqual(self.writes, [0])
+        select.assert_called_once_with(dict(supi="imsi-1", pduSessionId=1))
+
+    async def test_retirement_fails_closed(self):
+        select = self.slot(1)
+        residents = self.actions.context.city_bootstrap.residents
+        cases = (
+            lambda: setattr(select, "return_value", dict(name="upf-central-2")),
+            lambda: setattr(select, "return_value", dict(name="other")),
+            lambda: setattr(select, "side_effect", OSError),
+            lambda: self.native.update(sessionState="pending"),
+            lambda: self.native.update(registrationState="deregistered"),
+            lambda: self.native.update(supi="imsi-2"),
+            lambda: self.actions.context.bootstrap_commission.bindings.append(
+                SimpleNamespace(ue_id="ue2", supi="imsi-2")),
+            lambda: residents["ue1"].update(state="pending"),
+        )
+        for index, broken in enumerate(cases):
+            with self.subTest(index):
+                select = self.slot(1)
+                residents = self.actions.context.city_bootstrap.residents
+                select.side_effect = None
+                broken()
+                with self.assertRaises((RuntimeError, OSError)) as caught:
+                    await self.retire()
+                self.assertEqual(caught.exception.safe_evidence["status"], "skipped")
+                self.assertEqual(self.writes, [])
+
+    def test_policy_accepts_zero_but_not_negative_replicas(self):
+        for replicas, code in ((0, "policy.action_unavailable"), (-1, "policy.invalid_action")):
+            with self.assertRaises(ApplicationError) as caught:
+                evaluate(None, {}, {}, {}, dict(kind="scale_nf", deployment="upf-central-2", replicas=replicas))
+            self.assertEqual(caught.exception.code, code)
 
     async def test_success(self):
         self.assertEqual((await self.scale())["previousReplicas"], 1)
