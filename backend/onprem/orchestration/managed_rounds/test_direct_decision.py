@@ -47,6 +47,24 @@ class DecisionTest(unittest.IsolatedAsyncioTestCase):
             data = dict(choice=dict(scale_nf=dict(deployment="worker", replicas=2)), reason="capacity")
         return data, dict(response_id=name)
 
+    async def test_no_permitted_replica_change_skips_model_and_write(self):
+        with patch.object(self.runner.authorization, "_scale_options", return_value={}):
+            self.assertEqual(await self.runner.run(scenario_run_id="run"), "hold")
+        self.assertEqual(self.current["aiDecisions"][-1]["action"], "hold")
+        self.client.structured.assert_not_awaited()
+        self.execute.assert_not_awaited()
+
+    async def test_distance_breach_cannot_trigger_scaling(self):
+        state = dict(demands={"d": dict(ueId="u", path=dict(status="negotiate"))},
+                     assurance=dict(demands={"d": dict(status="violated")}, needsRenegotiation=False),
+                     agentReviews=[])
+        with patch.object(decisions, "decision_context", return_value=state):
+            self.assertEqual(await self.runner.run(scenario_run_id="run"), "hold")
+        self.assertTrue(self.current["aiDecisions"][-1]["needsRenegotiation"])
+        self.assertEqual(discussion(self.current)["decisionState"], "infeasible")
+        self.client.structured.assert_not_awaited()
+        self.execute.assert_not_awaited()
+
     async def test_operator_decision(self):
         for mode in ("reject", "revoke", "stop", "approve"):
             with self.subTest(mode=mode):

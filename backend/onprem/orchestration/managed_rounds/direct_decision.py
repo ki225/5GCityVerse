@@ -129,6 +129,23 @@ class DirectDecisionRunner:
                     {k: d.get(k) for k in ("choice", "applied", "improved", "errorCode", "comparisons")}
                     for d in current.get("aiDecisions", [])[-5:]
                 ]
+                schema = self.decision_schema(demands)
+                no_change = len(schema["properties"]["choice"]["anyOf"]) == 1
+                unmet = [d for key, d in demands.items()
+                         if data["assurance"]["demands"].get(key, {}).get("status") != "met"]
+                unreachable = any(d.get("path", {}).get("status") == "negotiate" for d in unmet)
+                reason = None
+                if not unmet:
+                    reason = "各項服務量測均已達標，維持現有 NF Pod。"
+                elif unreachable:
+                    reason = "固定拓撲下有需求無法達標，調整 NF 副本無法縮短路徑，請協商服務要求。"
+                elif no_change:
+                    reason = "目前沒有符合站點設定與權限的 NF 副本調整選項。"
+                if reason:
+                    await event("completed", choice=dict(kind="hold"), action="hold", outcome="hold",
+                                reason=reason, needsRenegotiation=unreachable or data["assurance"]["needsRenegotiation"],
+                                assurance=data["assurance"], agentReviews=data["agentReviews"], provenance=[])
+                    return "hold"
                 from backend.onprem.agents.model.model_client import OpenAIClient
 
                 client = (
@@ -144,7 +161,6 @@ class DirectDecisionRunner:
                         for role in ROLES
                     }
                 )
-                schema = self.decision_schema(demands)
                 async with asyncio.timeout(model_budget) as deadline:
                     notes = await ask(
                         client,
@@ -165,9 +181,9 @@ class DirectDecisionRunner:
                         client,
                         "decision",
                         dict(data, discussion=notes),
-                        "Select one enumerated change for the running demands, or hold if appropriate. "
-                        "When a target is missed and a change can address it, select that change. "
-                        "Maintain requested service and traffic. Stop or remove only an unwanted workload. "
+                        "Only change a listed NF replica count at its configured site, or hold. "
+                        "Sites, coverage, associations, sessions, applications, traffic and QoS targets are fixed. "
+                        "Choose hold unless evidence links a missed target to a remediable NF condition. "
                         "Consider offered rate, receiver rate, loss, RTT, past effects and disruption. "
                         "Use measured outcomes as context only. Explain any repeated regression. "
                         "For sustained breaches recommend renegotiation without silently lowering any target. "
@@ -180,7 +196,7 @@ class DirectDecisionRunner:
                 plan["choice"] = choice
                 if kind == "hold":
                     await event("completed", **plan, action=kind, outcome="hold", provenance=provenance)
-                    return
+                    return "hold"
                 phase = "authorization"
                 grant, at_dispatch = await self.authorization.authorize(
                     run, key, body, choice, lambda: self.catalog, event)

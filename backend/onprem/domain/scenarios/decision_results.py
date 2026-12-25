@@ -276,6 +276,9 @@ def discussion(snapshot):
     )
     if kind == "hold":
         view["placementOutcome"] = "no-op"
+        if d.get("needsRenegotiation"):
+            view.update(decisionState="infeasible", predictedServiceFeasibility="infeasible",
+                        reasonCodes=["service_negotiation_required"])
         return view
     if not d.get("agentId") and phase not in ("applying", "applied", "measured") and not d.get("baseline"):
         if phase == "awaiting_approval":

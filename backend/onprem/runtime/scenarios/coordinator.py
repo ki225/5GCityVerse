@@ -22,6 +22,8 @@ class NativeRoundCoordinator:
         _, execution = profiles.resolve(application.execution_policy_ref, 'application-execution')
         from backend.onprem.domain.city.profiles import validate_workload_profile
         validate_workload_profile(traffic, demand.traffic_bps)
+        if traffic.direction == 'bidirectional' and application.max_concurrent_flows_per_instance < 2:
+            raise ValueError('Bidirectional traffic requires two application flows')
         return traffic, application, execution
 
     @property
@@ -126,7 +128,8 @@ class NativeRoundCoordinator:
                 while count < runner.max_rounds and run not in self.direct.stopping:
                     task = self._start_decision(run, runner, 'automatic')
                     if task:
-                        await asyncio.shield(task)
+                        if await asyncio.shield(task) == 'hold':
+                            break
                         count += 1
                     if count < runner.max_rounds:
                         await asyncio.sleep(runner.interval)
