@@ -29,6 +29,10 @@ def infra_from_compiled(values):
         workloads.append(dict(workload=workload, function=component['nfType'] or name,
             siteId=central, resources=deepcopy(resources), category='nf' if component['kind'] == 'nf' else 'service',
             effectState='declared'))
+    for upf in city.get('upfs', ()):
+        if not upf['replicas']:
+            workloads.append(dict(workload=upf['name'], function='UPF', siteId=upf['site'],
+                                  resources=deepcopy(upf['resources']), category='nf', effectState='declared'))
     for gnb_id in (selected, *values['bootstrap'].get('additionalGnbIds', ())):
         ran = next(g for g in city['gnbs'] if g['id'] == gnb_id)
         workloads.append(dict(workload=ran['workload'], function='gNB', siteId=gnb_id,
