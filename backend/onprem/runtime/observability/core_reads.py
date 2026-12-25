@@ -9,6 +9,7 @@ import time
 import httpx
 
 from backend.onprem.core import agent_gateway
+from backend.onprem.core.config_files import NETWORK_NAMESPACE
 from backend.onprem.runtime.observability.control_plane_verdict import explain_nf, worst as worst_verdict
 from backend.onprem.runtime.observability.link_verdict import cell_verdict
 
@@ -16,7 +17,6 @@ LOG = logging.getLogger("uvicorn.error.core_reads")
 
 PROMETHEUS_URL_ENV = "CITYVERSE_PROMETHEUS_URL"
 PROMETHEUS_SERVICE = "/api/v1/namespaces/cityverse-observability/services/prometheus"
-NETWORK_NAMESPACE = "free5gc-onprem"
 RATE_WINDOW = "30s"
 QUERY_TIMEOUT_SECONDS = 3
 DISCOVERY_TIMEOUT_SECONDS = 5
@@ -260,7 +260,7 @@ async def prometheus_url(context):
         ip = service["spec"]["clusterIP"]
         port = next(p["port"] for p in service["spec"]["ports"] if p.get("name") == "web")
     except Exception as error:
-        LOG.info("prometheus_discovery_failed %s", str(error)[:200] or type(error).__name__)
+        LOG.info("prometheus_discovery_failed %s", type(error).__name__)
         return None
     url = f"http://{ip}:{port}"
     try:

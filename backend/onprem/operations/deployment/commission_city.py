@@ -17,7 +17,7 @@ import yaml
 
 from backend.onprem.operations.deployment import source_staging, cluster_runtime
 from backend.onprem.operations.deployment.commission_sources import source_documents
-from backend.onprem.core.config_files import require
+from backend.onprem.core.config_files import NETWORK_NAMESPACE, require
 
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -228,8 +228,9 @@ def commission(args, scratch):
     write(inputs, sources)
     creds = scratch / 'credential-groups.json'
     write(creds, json.loads(args.credentials.read_bytes()))
-    cluster_runtime.commission_ue_credentials(creds, 'free5gc-onprem', lambda _: '', lambda _: None)
     def generate(c, manifest, mapping, save):
+        require(c.namespace == NETWORK_NAMESPACE, 'Unexpected namespace')
+        cluster_runtime.commission_ue_credentials(creds, c.namespace, lambda _: '', lambda _: None)
         from backend.onprem.operations.deployment.host_n6 import n6_plan, configure as configure_n6, verify_cluster_use
         docs = list(yaml.safe_load_all(Path(manifest['path']).read_bytes()))
         n6 = n6_plan(docs)

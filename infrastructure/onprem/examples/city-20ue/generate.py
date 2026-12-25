@@ -14,6 +14,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from backend.onprem.domain.intents.managed_actions import SCALABLE_NF_TYPES  # noqa: E402
+from backend.onprem.core.config_files import NETWORK_NAMESPACE  # noqa: E402
 from backend.onprem.core.settings import BASE_IMSI, SLICES  # noqa: E402
 from backend.onprem.runtime.ue.free_ran import INIT_IMAGE  # noqa: E402
 from infrastructure.onprem.city_compiler.input import load  # noqa: E402
@@ -218,7 +219,7 @@ def build(ue_count=20, gnb_count=4):
     commission_template = {
         "registrationProfile": {"path": "registration-profile.json"},
         "identityMapping": {"path": "identity-mapping.json"},
-        "execution": {"context": "REPLACE_WITH_KUBE_CONTEXT", "namespace": "free5gc-onprem",
+        "execution": {"context": "REPLACE_WITH_KUBE_CONTEXT", "namespace": NETWORK_NAMESPACE,
                       "initImage": INIT_IMAGE, "policy": dict(EXECUTION_POLICY)},
     }
     return {"city": city, "profiles": profiles, "runtime": runtime, "positions": positions,
@@ -248,7 +249,7 @@ def drift(directory, documents):
     return changed
 
 
-def materialize(example, output, *, context, namespace="free5gc-onprem", overlays=()):
+def materialize(example, output, *, context, namespace=NETWORK_NAMESPACE, overlays=()):
     """Write absolute-path host documents and pin a selected pair in both profiles."""
     example, output = Path(example).resolve(strict=True), Path(output).resolve()
     if not context or context.startswith("REPLACE"):
@@ -339,7 +340,7 @@ def main(argv=None):
     command.add_argument("--example", type=Path, default=HERE)
     command.add_argument("--output", type=Path, required=True)
     command.add_argument("--context", required=True)
-    command.add_argument("--namespace", default="free5gc-onprem")
+    command.add_argument("--namespace", default=NETWORK_NAMESPACE)
     command.add_argument("--values", action="append", default=[], type=Path,
                          help="Operational values used at render time, in the same order (repeatable).")
     args = parser.parse_args(argv)

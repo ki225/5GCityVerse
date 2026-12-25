@@ -16,7 +16,13 @@ import socket
 import base64
 import re
 import stat
+import sys
 from pathlib import Path
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+
+from backend.onprem.core.config_files import NETWORK_NAMESPACE
 
 def ue_credentials_source(explicit, state_directory):
     """Use the exact backend credential source, never generate new keys."""
@@ -74,7 +80,7 @@ def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--kubeconfig',default=Path('/etc/kubernetes/admin.conf'),type=Path)
     p.add_argument('--context')
-    p.add_argument('--namespace',default='free5gc-onprem',choices=['free5gc-onprem'])
+    p.add_argument('--namespace',default=NETWORK_NAMESPACE,choices=[NETWORK_NAMESPACE])
     p.add_argument('--node',default=socket.gethostname())
     p.add_argument('--state-directory',default=Path('/var/lib/cityverse/operator-native'),type=Path)
     p.add_argument('--ue-credentials-source',type=Path,help='Same private groups.json used by the backend; defaults to backend-arguments.json --credentials')

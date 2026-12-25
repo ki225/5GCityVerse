@@ -4,14 +4,21 @@ import hashlib
 import ipaddress
 import json
 from pathlib import Path
+import socket
 import sys
 from urllib.parse import urlsplit
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+
+from backend.onprem.core.config_files import NETWORK_NAMESPACE
 
 PYTHON_IMAGE = "python:3.11-slim@sha256:e41613d42d4891e4930f79523f93f81bbc7632584ec65e36ab055f41a800b41e"
 CALLBACK_IMAGE = "docker.io/cityverse/af-callback-deps@sha256:6a8615abc96e044348cf57a4b9ff32dd40a41742bdef85a141225b5dc88ef6df"
 
 
-def objects(pcf_ip, namespace="free5gc-onprem", node="cv5g-cp", resource_base=None):
+def objects(pcf_ip, namespace=NETWORK_NAMESPACE, node=None, resource_base=None):
+    node = node or socket.gethostname()
     ipaddress.ip_address(pcf_ip)  # No CIDR, wildcard, or inferred trusted peer.
     if resource_base is not None:
         parsed = urlsplit(resource_base)
@@ -69,8 +76,8 @@ def objects(pcf_ip, namespace="free5gc-onprem", node="cv5g-cp", resource_base=No
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pcf-ip", required=True)
-    parser.add_argument("--namespace", default="free5gc-onprem")
-    parser.add_argument("--node", default="cv5g-cp")
+    parser.add_argument("--namespace", default=NETWORK_NAMESPACE)
+    parser.add_argument("--node", default=socket.gethostname())
     parser.add_argument("--pcf-resource-base", required=True)
     args = parser.parse_args()
     json.dump({"apiVersion": "v1", "kind": "List", "items": objects(args.pcf_ip, args.namespace, args.node, args.pcf_resource_base)}, sys.stdout)

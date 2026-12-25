@@ -17,10 +17,9 @@ import urllib.error
 import urllib.request
 
 from backend.onprem.core import agent_gateway, agent_telemetry
+from backend.onprem.core.config_files import ALLOWED_MODEL
 from backend.onprem.core.decision_settings import ITERATION_DEFAULTS
 from backend.onprem.runtime.clients.http_transport import NoRedirect
-
-ALLOWED_MODEL = "gpt-5.5"
 
 _TRANSPORT_CLASSES=frozenset({'authentication','rate_limited','server_error','http_error',
     'connect_timeout','read_timeout','timeout','dns','tls','connection','cancelled','unknown'})
@@ -117,7 +116,7 @@ class OpenAIClient:
         if not api_key.strip() or any(c in api_key for c in "\r\n"):
             raise OpenAIError("OPENAI_API_KEY is required and must be a single line")
         if model != self.ALLOWED_MODEL:
-            raise OpenAIError("Only OPENAI_MODEL=gpt-5.5 is allowed")
+            raise OpenAIError(f"Only OPENAI_MODEL={self.ALLOWED_MODEL} is allowed")
         if not math.isfinite(timeout) or timeout <= 0:
             raise OpenAIError("OPENAI_TIMEOUT_SECONDS must be finite and greater than zero")
         if not isinstance(max_output_tokens, int) or max_output_tokens <= 0:

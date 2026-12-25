@@ -7,6 +7,10 @@ import os
 from pathlib import Path
 import sys
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+
+from backend.onprem.core.config_files import ALLOWED_MODEL
 from backend.onprem.core.decision_settings import iteration_settings, validate_providers
 
 EXAMPLE = "infrastructure/onprem/examples/city-20ue"
@@ -98,7 +102,7 @@ def _nonempty(value):
 
 
 def _openai_model(value):
-    return None if value == "gpt-5.5" else "backend accepts only OPENAI_MODEL=gpt-5.5 (model_client.py)"
+    return None if value == ALLOWED_MODEL else f"backend accepts only OPENAI_MODEL={ALLOWED_MODEL}"
 
 
 # (name, validator, how to produce it)
@@ -115,7 +119,7 @@ REQUIRED = (
     ("CITYVERSE_INTENT_CONFIG_FILE", _intent_configuration,
      f"copy {EXAMPLE}/operator/intent-configuration.example.json, fill origins/targets, set the absolute path"),
     ("OPENAI_API_KEY", _nonempty, "set OPENAI_API_KEY in the environment or --env-file"),
-    ("OPENAI_MODEL", _openai_model, "set OPENAI_MODEL=gpt-5.5 (the launcher defaults it when unset)"),
+    ("OPENAI_MODEL", _openai_model, f"set OPENAI_MODEL={ALLOWED_MODEL}"),
 )
 
 
@@ -123,7 +127,7 @@ def build_cluster_environment(env, staged=None):
     """Return (environment, problems). ``env`` is never mutated."""
     result = dict(env)
     problems = []
-    result.setdefault("OPENAI_MODEL", "gpt-5.5")
+    result.setdefault("OPENAI_MODEL", ALLOWED_MODEL)
     for key, value in (staged or {}).items():
         if key not in STAGED_KEYS or not isinstance(value, str) or not Path(value).is_absolute():
             problems.append(f"--cluster-environment: unexpected or non-absolute entry {key}")
@@ -192,7 +196,7 @@ def main(argv=None):
     base = {}
     if args.env_file is not None:
         # Same literal dotenv reader as the launcher (Linux only: it imports fcntl).
-        from .service_launcher import dotenv
+        from backend.onprem.operations.deployment.service_launcher import dotenv
         base.update(dotenv(args.env_file))
     base.update(os.environ)
     try:

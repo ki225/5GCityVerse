@@ -17,6 +17,10 @@ from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, build_opener
 
 ROOT = Path(__file__).resolve().parents[4]
+if not __package__:
+    sys.path.insert(0, str(ROOT))
+
+from backend.onprem.core.config_files import ALLOWED_MODEL
 
 
 def dotenv(path: Path) -> dict[str, str]:
@@ -251,7 +255,7 @@ def start(args: argparse.Namespace, state_path: Path) -> None:
         if not args.use_existing_backend:
             backend_env = {**env, "CITYVERSE_HOST": args.backend_host, "CITYVERSE_PORT": str(args.backend_port),
                            "CITYVERSE_CORS_ORIGINS": f"http://localhost:{args.frontend_port},{frontend_url}",
-                           "OPENAI_MODEL": env.get("OPENAI_MODEL") or "gpt-5.5"}
+                           "OPENAI_MODEL": env.get("OPENAI_MODEL") or ALLOWED_MODEL}
             command = args.backend_command or env.get("ONPREM_BACKEND_COMMAND")
             if not command:
                 command = f"{shlex.quote(sys.executable)} -m backend.onprem.api.system.server"
@@ -296,8 +300,8 @@ def start(args: argparse.Namespace, state_path: Path) -> None:
 
 
 def cluster_environment(env: dict, staged_file: str | None) -> dict:
-    """Profile: fixed switches plus checked operator files (cluster_env.py)."""
-    from . import cluster_env
+    """Validate the cluster environment."""
+    from backend.onprem.operations.deployment import cluster_env
     staged = cluster_env.read_staged(resolve(staged_file)) if staged_file else None
     environment, problems = cluster_env.build_cluster_environment(env, staged)
     if not problems:
@@ -335,7 +339,7 @@ def main() -> int:
     parser.add_argument("--use-existing-backend", action="store_true")
     parser.add_argument("--preflight-only", action="store_true")
     parser.add_argument("--cluster", dest="cluster", action="store_true",
-                        help="Start the backend against the commissioned cluster (see cluster_env.py)")
+                        help="Start the backend against the commissioned cluster")
     parser.add_argument("--cluster-environment", dest="cluster_environment",
                         help="environment.json from commission_city (implies --cluster)")
     parser.add_argument("--readiness-timeout", type=float, default=120)
