@@ -198,6 +198,12 @@ class CityDemandController(IntentController):
                 and submission['intentId'] not in (None, intent_id)):
             raise ApplicationError(409, 'intent.run_owned', '此回合已由另一個意圖啟動，請建立新的實驗')
 
+    async def assistant(self, request):
+        async def action():
+            from backend.onprem.agents.experiment_assistant import reply
+            return await reply(self.context, await command_body(request))
+        return await self.dispatch(request, action)
+
     async def evaluate(self, request):
         return await self._call(request, 'evaluate', body=True)
 
