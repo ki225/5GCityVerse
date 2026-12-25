@@ -1,14 +1,15 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useState } from 'react'
 import { serviceName } from '../../../i18n/terms'
-import { WorkspaceError, type DemandCatalog, type DemandDraft, type ServiceDemand } from '../../../services/intent/cityDemandWorkspace'
+import { requestManagementGoals, WorkspaceError, type DemandCatalog, type DemandDraft, type ServiceDemand } from '../../../services/intent/cityDemandWorkspace'
 import { evaluateIntent, negotiateIntent, readNegotiations, settleIntent, type Alternative, type Assessment, type Offer } from '../../../services/intent/negotiation'
+import { formatGoal, metricLabels, metricUnits, type GoalMetric } from '../../domain/managementGoals'
 import { formatRate } from '../../domain/rateFormat'
 
-interface Props { catalog: DemandCatalog; draft: DemandDraft; negotiableIds: string[]; onSettled: () => void }
+interface Props { catalog: DemandCatalog; draft: DemandDraft; negotiableIds: string[]; onSettled: () => void; onBlocked?: (blocked: boolean) => void }
 
 const statusLabels = { feasible: '可行', infeasible: '不可行', unknown: '無法確認' }
-const offerLabels = { pending: '待決定', accepted: '已接受', rejected: '已拒絕', superseded: '已被取代' }
-const alternativeLabels: Record<string, string> = { fewest_changes: '最少變更', proportional_concession: '按比例讓步', basic_quality: '改採基本品質' }
+const offerLabels = { pending: '待決定', accepted: '已接受', rejected: '已拒絕', superseded: '已被取代', expired: '已逾期' }
+const alternativeLabels: Record<string, string> = { fewest_changes: '最少變更', proportional_concession: '按比例讓步', basic_quality: '改採基本品質', relaxed_targets: '放寬管理目標' }
 const pathLabels = { maintain:'維持現況', adjust:'調整後可達', negotiate:'需協商', unknown:'待確認' }
 const reasonLabels: Record<string, string> = {
   automatic_association:'服務啟動時依 UE 位置自動選站',
@@ -23,7 +24,13 @@ const reasonLabels: Record<string, string> = {
   slot_limit_unknown: '名額上限未知', slots_not_commissioned: '名額尚未經部署確認',
   execution_pipeline_not_commissioned: '執行環境尚未部署', capacity_unknown: '容量未知',
   budget_exceeded: '超過指定的速率預算', empty_demands: '請先新增需求', capacity_exceeded: '超過容量上限', negotiable_headroom_insufficient: '可協商流量的調降空間不足',
+  throughput_exceeds_offered: '吞吐量目標高於目前傳送速率（不會自動提高流量）',
 }
+const expiry = (offer: Offer) => {
+  const at = offer.expiresAt ?? offer.terms.expiresAt
+  return at ? Date.parse(at) : Infinity
+}
+const expired = (offer: Offer) => offer.status === 'pending' && Date.now() >= expiry(offer)
 const button = 'min-h-9 rounded border px-3 disabled:opacity-40'
 const rateText = (bps: number | null) => bps === null ? '未知' : formatRate(bps)
 
@@ -34,13 +41,14 @@ function budget(input: string) {
 }
 
 export function IntentNegotiation(props: Props) {
-  return <Panel key={`${props.draft.scenarioRunId}:${props.draft.revision}`} {...props} />
+  return <Panel key={JSON.stringify([props.draft.scenarioRunId, props.draft.revision, props.negotiableIds])} {...props} />
 }
 
-function Panel({ catalog, draft, negotiableIds, onSettled }: Props) {
+function Panel({ catalog, draft, negotiableIds, onSettled, onBlocked }: Props) {
   const [selected, setSelected] = useState(negotiableIds)
   const [input, setInput] = useState('')
-  const [evaluation, setEvaluation] = useState<{ key: string; result: Assessment }>()
+  const [evaluation, setEvaluation] = useState<{ key: string; result?: Assessment }>()
+  const [, setExpiredAt] = useState(0)
   const [offers, setOffers] = useState<Offer[]>()
   const [reload, setReload] = useState(0)
   const [busy, setBusy] = useState(false)
@@ -59,7 +67,8 @@ function Panel({ catalog, draft, negotiableIds, onSettled }: Props) {
 
   const rateOf = (row: ServiceDemand) => row.traffic.loadParameters.targetSendRateBps
     ?? catalog.catalog.services[row.serviceId]?.trafficProfiles[row.traffic.profileId]?.defaultBps
-  const editable = (row: ServiceDemand) => catalog.catalog.services[row.serviceId]?.trafficProfiles[row.traffic.profileId]?.supportsTargetSendRate === true
+  const targeted = (row: ServiceDemand) => draft.managementGoals?.targets.some(t => t.demandId === row.demandId) === true
+  const editable = (row: ServiceDemand) => !targeted(row) && catalog.catalog.services[row.serviceId]?.trafficProfiles[row.traffic.profileId]?.supportsTargetSendRate === true
   const label = (demandId: string) => {
     const i = draft.serviceDemands.findIndex(row => row.demandId === demandId)
     const row = draft.serviceDemands[i]
@@ -70,16 +79,36 @@ function Panel({ catalog, draft, negotiableIds, onSettled }: Props) {
   const ids = draft.serviceDemands.filter(row => editable(row) && selected.includes(row.demandId)).map(row => row.demandId)
   const key = JSON.stringify([ids, budgetBps])
   const result = evaluation?.key === key ? evaluation.result : undefined
-  const active = offers?.find(offer => offer.status === 'pending' && offer.revision === draft.revision)
+  const pending = offers?.find(offer => offer.status === 'pending' && offer.revision === draft.revision)
+  const active = pending && !expired(pending) ? pending : undefined
+  useLayoutEffect(() => {
+    onBlocked?.(busy || !!active || (!offers && !historyFailed))
+    return () => onBlocked?.(false)
+  }, [active, busy, offers, historyFailed, onBlocked])
+  const lapsed = pending && !active ? pending : undefined
+  const expiredMessage = '方案已逾期，未套用任何變更；請重新評估並提出方案。'
 
-  async function run(action: () => Promise<void>) {
+  useEffect(() => {
+    if (!active || expiry(active) === Infinity) return
+    const check = () => {
+      if (!expired(active)) return
+      setEvaluation(undefined)
+      setExpiredAt(Date.now())
+    }
+    const timer = setTimeout(check, Math.max(0, expiry(active) - Date.now()))
+    document.addEventListener('visibilitychange', check)
+    return () => { clearTimeout(timer); document.removeEventListener('visibilitychange', check) }
+  })
+
+  async function run(action: () => Promise<void>, expires = Infinity) {
     setBusy(true)
     setMessage('')
     try {
       await action()
     } catch (error) {
       const stale = error instanceof WorkspaceError && error.status === 409
-      setMessage(stale ? '資料已變更，已重新讀取，請確認後再試。' : '操作失敗或結果未知，已重新讀取，請核對紀錄後再試。')
+      setMessage(stale && Date.now() >= expires ? expiredMessage
+        : stale ? '資料已變更，已重新讀取，請確認後再試。' : '操作失敗或結果未知，已重新讀取，請核對紀錄後再試。')
       setEvaluation(undefined)
       setReload(n => n + 1)
       onSettled()
@@ -95,14 +124,31 @@ function Panel({ catalog, draft, negotiableIds, onSettled }: Props) {
     await negotiateIntent(catalog, draft, { negotiableIds: ids, budgetBps: budgetBps! })
     setReload(n => n + 1)
   })
-  const settle = (offerId: string, choice: number | null) => run(async () => {
-    await settleIntent(catalog, draft, offerId, choice)
-    setReload(n => n + 1)
-    onSettled()
-  })
+  const settle = (offer: Offer, choice: number | null) => {
+    if (choice !== null && expired(offer)) {
+      setEvaluation(undefined)
+      setMessage(expiredMessage)
+      return
+    }
+    void run(async () => {
+      await settleIntent(catalog, draft, offer.offerId, choice)
+      setEvaluation(undefined)
+      setReload(n => n + 1)
+      onSettled()
+    }, choice === null ? Infinity : expiry(offer))
+  }
+
+  const goalText = (metric: GoalMetric, value: number) => `${metricUnits[metric].comparator} ${formatGoal(metric, value)}`
 
   const summary = (assessment: Assessment) => <div className="space-y-1">
     <p className="font-semibold">結果 · {statusLabels[assessment.status]}</p>
+    {!!assessment.conflicts?.length && <div className="rounded border border-red-300 p-2">
+      <p className="font-semibold">未達成的目標（衝突）</p>
+      <ul aria-label="未達成的目標" className="list-disc pl-4 break-all">{assessment.conflicts.map(c => <li key={`${c.demandId}:${c.metric}`}>
+        {label(c.demandId)} · {metricLabels[c.metric]}：要求 {goalText(c.metric, c.required)}，
+        目前可達 {c.available === null ? '無法取得' : formatGoal(c.metric, c.available)}；原因：{reasonLabels[c.reason] ?? c.reason}
+      </li>)}</ul>
+    </div>}
     <p>要求總速率 {rateText(assessment.requestedBps)}，需求 {assessment.demandCount} 項／名額 {assessment.slotLimit ?? '未知'}</p>
     {assessment.capacityBps!==null && <p>容量上限 {rateText(assessment.capacityBps)}</p>}
     {assessment.shortfallBps!==null && <p>速率缺口 {rateText(assessment.shortfallBps)}</p>}
@@ -118,23 +164,54 @@ function Panel({ catalog, draft, negotiableIds, onSettled }: Props) {
     <p className="text-amber-700">KPI 顯示目標門檻，實際達成情況須由執行後量測確認。</p>
   </div>
 
-  const alternative = (option: Alternative, i: number, offerId?: string) => {
+  const faithful = (option: Alternative) => {
+    const relaxed = option.reason === 'relaxed_targets'
+    const sameRows = option.serviceDemands.length === draft.serviceDemands.length && option.serviceDemands.every(row => {
+      const before = draft.serviceDemands.find(item => item.demandId === row.demandId)
+      return before && before.ueId === row.ueId && before.serviceId === row.serviceId && before.traffic.profileId === row.traffic.profileId
+        && before.continuityRequirement === row.continuityRequirement
+        && before.position?.x === row.position?.x && before.position?.y === row.position?.y
+        && (!relaxed || (before.qualityLevel === row.qualityLevel && rateOf(before) === rateOf(row)))
+    })
+    if (!sameRows || !relaxed) return sameRows
+    const goals = draft.managementGoals
+    if (!goals || !option.managementGoals || !option.impact) return false
+    const expected = { ...goals, targets: goals.targets.map(t => {
+      const change = option.impact!.find(row => row.demandId === t.demandId && row.metric === t.metric && row.from === t.threshold)
+      return change ? { ...t, threshold: change.to } : t
+    }) }
+    return JSON.stringify(requestManagementGoals(expected)) === JSON.stringify(requestManagementGoals(option.managementGoals))
+  }
+
+  const alternative = (option: Alternative, i: number, offer?: Offer) => {
     const changes = option.serviceDemands.flatMap(row => {
       const before = draft.serviceDemands.find(item => item.demandId === row.demandId)
       if (!before) return []
-      if (before.qualityLevel!==row.qualityLevel) return [{id:row.demandId, from:before.qualityLevel, to:row.qualityLevel}]
-      return rateOf(before) !== rateOf(row) ? [{ id: row.demandId, from: formatRate(rateOf(before)), to: formatRate(rateOf(row)) }] : []
+      const parts = [
+        before.qualityLevel !== row.qualityLevel && `品質 ${before.qualityLevel} → ${row.qualityLevel}`,
+        rateOf(before) !== rateOf(row) && `傳送速率 ${formatRate(rateOf(before))} → ${formatRate(rateOf(row))}`,
+      ].filter(Boolean)
+      return parts.length ? [{ id: row.demandId, text: parts.join('；') }] : []
     })
+    const valid = faithful(option)
     return <article key={i} className="space-y-1 rounded border p-2 break-all">
       <p className="font-semibold">方案 {i + 1} · {alternativeLabels[option.reason] ?? option.reason}</p>
-      <p>總速率 {formatRate(option.totalBps)}，代價（調降） {formatRate(option.costBps)}，效用（平均保留速率） {(option.utility * 100).toFixed(1)}%</p>
+      <p>總速率 {formatRate(option.totalBps)}，代價（調降） {formatRate(option.costBps)}，效用（{option.impact ? '依優先級加權的目標保留比例' : '平均保留速率'}） {(option.utility * 100).toFixed(1)}%</p>
+      {option.impact && <>
+        <p>傳送速率與品質等級不變，僅在您同意的最差可接受值內放寬目標：</p>
+        <ul aria-label={`方案 ${i + 1} 的目標影響`} className="list-disc pl-4">{option.impact.map(row => <li key={`${row.demandId}:${row.metric}`}>
+          {label(row.demandId)} · {metricLabels[row.metric]}：{goalText(row.metric, row.from)} → {goalText(row.metric, row.to)}
+          （最差可接受 {formatGoal(row.metric, row.limit)}，優先級 {row.priority}）
+        </li>)}</ul>
+      </>}
       <ul className="list-disc pl-4">{changes.map(change => <li key={change.id}>
-        {label(change.id)} · {change.from} → {change.to}
+        {label(change.id)} · {change.text}
         <ul className="pl-3">{(option.targets[change.id] ?? []).map(t => <li key={t.targetId}>
           調整後 {t.direction} {t.metric}（{t.statistic}） {t.comparator === 'gte' ? '≥' : '≤'} {t.threshold} {t.unit}
         </li>)}</ul>
       </li>)}</ul>
-      {offerId && <button type="button" disabled={busy} onClick={() => void settle(offerId, i)} className="min-h-9 rounded bg-emerald-700 px-4 font-semibold text-white disabled:opacity-40">接受方案 {i + 1}</button>}
+      {!valid && <p role="alert" className="text-red-700">方案內容與目前需求不一致，無法接受；請重新整理。</p>}
+      {offer && <button type="button" disabled={busy || !valid} onClick={() => settle(offer, i)} className="min-h-9 rounded bg-emerald-700 px-4 font-semibold text-white disabled:opacity-40">接受方案 {i + 1}</button>}
     </article>
   }
 
@@ -144,12 +221,12 @@ function Panel({ catalog, draft, negotiableIds, onSettled }: Props) {
       <legend>勾選可協商速率或品質的流量，未勾選者為硬性需求</legend>
       {draft.serviceDemands.map(row => <label key={row.demandId} className="flex items-center gap-2 break-all">
         <input type="checkbox" disabled={!editable(row)} checked={ids.includes(row.demandId)}
-          onChange={event => setSelected(event.target.checked ? [...selected, row.demandId] : selected.filter(id => id !== row.demandId))} />
-        <span>{label(row.demandId)}（{formatRate(rateOf(row))}） · {!editable(row) ? '硬性（不可調整）' : ids.includes(row.demandId) ? '可協商' : '硬性'}</span>
+          onChange={event => { setEvaluation(old => old && { key: '' }); setSelected(event.target.checked ? [...selected, row.demandId] : selected.filter(id => id !== row.demandId)) }} />
+        <span>{label(row.demandId)}（{formatRate(rateOf(row))}） · {targeted(row) ? '硬性（由管理目標控管）' : !editable(row) ? '硬性（不可調整）' : ids.includes(row.demandId) ? '可協商' : '硬性'}</span>
       </label>)}
       <label className="block space-y-1">
         <span>總速率上限 (Mbps，選填，以 0.001 為單位)</span>
-        <input type="number" min="0.001" step="0.001" className="w-full rounded border p-2" value={input} onChange={event => setInput(event.target.value)} />
+        <input type="number" min="0.001" step="0.001" className="w-full rounded border p-2" value={input} onChange={event => { setEvaluation(old => old && { key: '' }); setInput(event.target.value) }} />
       </label>
       <p>雙向流量分別計入上下行速率。協商方案須經您接受才會變更需求。</p>
     </fieldset>
@@ -165,20 +242,25 @@ function Panel({ catalog, draft, negotiableIds, onSettled }: Props) {
       {result.alternatives.length === 0 && <p>沒有可提出的替代方案。</p>}
       {result.alternatives.map((option, i) => alternative(option, i))}
     </div>}
+    {lapsed && <div role="status" className="space-y-2 rounded border-2 border-amber-500 p-2">
+      <p>{expiredMessage}逾期方案清除前，無法啟動情境。</p>
+      <button type="button" disabled={busy} onClick={() => settle(lapsed, null)} className={button}>清除逾期方案</button>
+    </div>}
     {historyFailed && <p role="alert" className="text-red-700">無法讀取協商紀錄。</p>}
     {!offers && !historyFailed && <p role="status">讀取協商紀錄中…</p>}
     <button type="button" disabled={busy} onClick={() => { setMessage(''); setReload(n => n + 1); onSettled() }} className={button}>重新整理</button>
     {active && <div className="space-y-2 rounded border-2 p-2">
       <p className="font-bold">目前方案（接受前不會變更需求）</p>
       <p>總速率上限 · {active.terms.budgetBps === null ? '未設定' : formatRate(active.terms.budgetBps)}，可協商 · {active.terms.negotiableIds.map(label).join('、') || '無'}</p>
+      {expiry(active) !== Infinity && <p>有效期限 · {new Date(expiry(active)).toLocaleString('zh-TW')}</p>}
       {summary(active.terms)}
-      {active.terms.alternatives.map((option, i) => alternative(option, i, active.offerId))}
-      <button type="button" disabled={busy} onClick={() => void settle(active.offerId, null)} className={button}>拒絕方案</button>
+      {active.terms.alternatives.map((option, i) => alternative(option, i, active))}
+      <button type="button" disabled={busy} onClick={() => settle(active, null)} className={button}>拒絕方案</button>
     </div>}
     {offers && offers.length > 0 && <details>
       <summary>協商紀錄（{offers.length}）</summary>
       <ul className="list-disc pl-4">{offers.map(offer => <li key={offer.offerId}>
-        {new Date(offer.createdAt).toLocaleString('zh-TW')} · 版本 {offer.revision} · {offerLabels[offer.status]}
+        {new Date(offer.createdAt).toLocaleString('zh-TW')} · 版本 {offer.revision} · {offerLabels[expired(offer) ? 'expired' : offer.status]}
         {offer.choice !== null && ` · 方案 ${offer.choice + 1}`} · 上限 {offer.terms.budgetBps === null ? '未設定' : formatRate(offer.terms.budgetBps)}
       </li>)}</ul>
     </details>}
