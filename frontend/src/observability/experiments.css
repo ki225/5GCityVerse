@@ -1,0 +1,28 @@
+.obs-exp { display:flex; flex-direction:column; gap:12px; min-width:0; font-size:13px; }
+.obs-exp h2 { margin:8px 0 0; font-size:16px; font-weight:700; overflow-wrap:anywhere; }
+.obs-exp h3 { margin:0; font-size:13px; font-weight:700; }
+.obs-exp a { color:#0f766e; text-decoration:underline; }
+.obs-exp-bar { display:flex; flex-wrap:wrap; align-items:center; gap:12px; color:#47597a; }
+.obs-exp :is(button,select) { height:32px; padding:0 10px; color:#14264a; background:#fff; border:1px solid #c5d0de; border-radius:8px; }
+.obs-exp button:disabled { opacity:.45; cursor:default; }
+.obs-exp-error { margin:0; padding:8px 12px; color:#b42318; background:#fef3f2; border:1px solid #fecdca; border-radius:8px; }
+.obs-exp-scroll { flex-shrink:0; max-height:420px; overflow:auto; background:#fff; border:1px solid #dce3ec; border-radius:10px; }
+.obs-exp table { width:100%; border-collapse:collapse; }
+.obs-exp :is(th,td) { padding:7px 10px; text-align:left; vertical-align:top; white-space:nowrap; border-bottom:1px solid #e8edf3; }
+.obs-exp th { position:sticky; top:0; font-size:12px; color:#47597a; background:#fff; }
+.obs-exp-summary { display:grid; grid-template-columns:repeat(auto-fill,minmax(180px,1fr)); gap:8px; margin:0; }
+.obs-exp-summary div { padding:8px 12px; background:#fff; border:1px solid #dce3ec; border-radius:10px; }
+.obs-exp-summary dt { font-size:12px; color:#47597a; }
+.obs-exp-summary dd { margin:0; font-weight:600; overflow-wrap:anywhere; }
+.obs-exp-frame { display:flex; flex-wrap:wrap; align-items:center; gap:8px; color:#47597a; }
+.obs-exp-frame select { max-width:100%; }
+.obs-exp-map { margin:0; padding:8px; background:#fff; border:1px solid #dce3ec; border-radius:10px; }
+.obs-exp-map svg { display:block; width:100%; max-height:460px; }
+.obs-exp-map text { font-size:12px; text-anchor:middle; fill:#14264a; }
+.obs-exp-map figcaption { font-size:12px; color:#47597a; }
+.obs-exp-access { stroke:#0f766e; stroke-width:2; }
+.obs-exp-application { stroke:#b45309; stroke-width:2; stroke-dasharray:6 4; }
+.obs-exp-site { fill:#e6f4f2; stroke:#0f766e; stroke-width:2; }
+.obs-exp-cell { fill:#fff; stroke:#14264a; stroke-width:2; }
+
+.obs-exp :is(a,button,select,.obs-exp-scroll):focus-visible { outline:2px solid #0f766e; outline-offset:-2px; }

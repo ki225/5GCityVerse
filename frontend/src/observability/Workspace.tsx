@@ -3,6 +3,7 @@ import './workspace.css';
 import Events from './Events';
 import Logs from './Logs';
 import { Overview, Metrics } from './Dashboard';
+import Experiments from './Experiments';
 
 const VIEW_LABELS = { overview: '總覽', events: '事件', logs: '日誌', metrics: '指標', experiments: '實驗歷史' } as const;
 const RANGE_LABELS = { '15m': '最近 15 分鐘', '1h': '最近 1 小時', '24h': '最近 24 小時', all: '全部' } as const;
@@ -15,16 +16,12 @@ export type ObservabilityViewProps = { filters: ObservabilityFilters };
 export type AppRoute = { view: ObservabilityView | null; filters: ObservabilityFilters };
 export type Navigate = (href: string) => void;
 
-function Placeholder(_props: ObservabilityViewProps) {
-    return <p className="obs-empty">此檢視尚未建置。</p>;
-}
-
 const VIEWS: Record<ObservabilityView, ComponentType<ObservabilityViewProps>> = {
     overview: Overview,
     events: Events,
     logs: Logs,
     metrics: Metrics,
-    experiments: Placeholder,
+    experiments: Experiments,
 };
 
 const has = (object: object, key: string) => Object.prototype.hasOwnProperty.call(object, key);
@@ -116,7 +113,7 @@ export function ObservabilityWorkspace({ view, filters, navigate }: {
                     event.preventDefault();
                     apply({ roundId: String(new FormData(event.currentTarget).get('roundId') ?? '').trim() });
                 }}>
-                    <label>回合 ID<input key={filters.roundId} name="roundId" defaultValue={filters.roundId} placeholder="全部回合" autoComplete="off" spellCheck={false}/></label>
+                    <label>回合 ID<input key={filters.roundId} name="roundId" defaultValue={filters.roundId} placeholder={view === 'overview' || view === 'metrics' ? '最新回合' : '全部回合'} autoComplete="off" spellCheck={false}/></label>
                     <label>時間範圍<select value={filters.range} onChange={(event) => apply({ range: event.target.value as ObservabilityRange })}>
                         {Object.entries(RANGE_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
                     </select></label>
