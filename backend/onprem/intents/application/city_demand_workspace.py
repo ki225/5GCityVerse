@@ -34,7 +34,8 @@ def _request(source, request_id="workspace-validation"):
 
 class CityDemandWorkspace:
     def __init__(self, repository, authority, *, clock=None, scenario_commands=None,
-                 ai_managed_enabled=None, slot_reader=None):
+                 ai_managed_enabled=None, slot_reader=None, capacity_bps=None):
+        self.capacity_bps = capacity_bps
         self.ai_managed_enabled = ai_managed_enabled or (lambda: False)
         self.slot_reader = slot_reader
         self.repository, self.authority = repository, authority
@@ -178,6 +179,59 @@ class CityDemandWorkspace:
             resolve_city_intent(_request(changed), source=changed)
         return self.repository.update(city_id, run_id, revision, demands, self._now(), validate)
 
+    def _assessment(self, source, ids, budget):
+        from backend.onprem.domain.intents.feasibility import assess
+        demands = source["serviceDemands"]
+        resolved = resolve_city_intent(_request(source), source=source)
+        result = assess(demands, resolved, self._catalog(source), set(ids),
+                        capacity_bps=self.capacity_bps, budget_bps=budget)
+        for alternative in result["alternatives"]:
+            changed = dict(source, serviceDemands=alternative["serviceDemands"])
+            proposed = resolve_city_intent(_request(changed), source=changed)
+            alternative["targets"] = {d["demandId"]: (d["resolvedQualityProfile"] or {}).get("targets", [])
+                                      for d in proposed["serviceDemands"]}
+        return dict(result, negotiableIds=ids)
+
+    def evaluate(self, city_id, run_id, payload):
+        if set(payload) != {"expectedRevision", "negotiableIds", "budgetBps"}:
+            raise ContractError("Expected revision, negotiable demand IDs and optional budget")
+        revision = _revision(payload["expectedRevision"])
+        ids, budget = payload["negotiableIds"], payload["budgetBps"]
+        if budget is not None and (type(budget) is not int or not 0 < budget <= 2**53 - 1 or budget % 1000):
+            raise ContractError("Invalid rate budget")
+        source = self.repository.source(city_id, run_id, revision)
+        self._current_city(city_id, source["cityDefinitionRef"])
+        if (type(ids) is not list or not all(type(key) is str for key in ids)
+                or len(set(ids)) != len(ids) or not set(ids) <= {d["demandId"] for d in source["serviceDemands"]}):
+            raise ContractError("Unknown or repeated negotiable demand")
+        return self._assessment(source, ids, budget)
+
+    def negotiate(self, city_id, run_id, payload):
+        terms = self.evaluate(city_id, run_id, payload)
+        if not terms["alternatives"]:
+            raise ApplicationError(409, "negotiation.no_alternative", "No acceptable rate alternative")
+        return self.repository.offer(city_id, run_id, payload["expectedRevision"], terms, self._now())
+
+    def negotiations(self, city_id, run_id):
+        return {"items": self.repository.history(city_id, run_id)}
+
+    def settle(self, city_id, run_id, payload):
+        if set(payload) != {"expectedRevision", "offerId", "choice"}:
+            raise ContractError("Expected revision, offer ID and choice")
+        revision = _revision(payload["expectedRevision"])
+        offer_id = _revision(payload["offerId"])
+
+        def validate(source):
+            self._current_city(city_id, source["cityDefinitionRef"])
+            self._check_limits(source)
+
+        return self.repository.settle(city_id, run_id, revision, offer_id, payload["choice"], self._now(), validate)
+
+    def _check_limits(self, source):
+        result = self._assessment(source, [], None)
+        if result["status"] == "infeasible":
+            raise ApplicationError(409, result["reasons"][0], "Demand exceeds commissioned constraints")
+
     def freeze(self, city_id, run_id, payload):
         _body(payload, {"schemaVersion", "expectedRevision"})
         revision = _revision(payload["expectedRevision"])
@@ -189,6 +243,7 @@ class CityDemandWorkspace:
             return current
         # Resolve all static inputs before the single CAS transaction freezes
         # both demand revision and exact startup inputs. No native I/O occurs.
+        self._check_limits(source)
         bundle = self._startup_inputs(source)
         return self.repository.freeze(city_id, run_id, revision, self._now(), bundle)
 
@@ -231,6 +286,9 @@ class CityDemandWorkspace:
         revision = _revision(payload["expectedRevision"])
         draft = await asyncio.to_thread(self.get, city_id, run_id, revision)
         bundle = await asyncio.to_thread(self.repository.startup, city_id, run_id, revision)
+        if self.capacity_bps is not None:
+            source = await asyncio.to_thread(self.repository.source, city_id, run_id, revision, require_frozen=True)
+            await asyncio.to_thread(self._check_limits, source)
         submission = draft["nativeExecution"]["submission"]
         if probe_requested:
             if not submission or submission['status'] != 'active' or submission['roundId'] != run_id or self.scenario_commands is None:

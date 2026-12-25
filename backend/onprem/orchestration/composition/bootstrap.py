@@ -95,6 +95,7 @@ def compose_application(context, *, publisher_factory):
         ai_managed_enabled=lambda: bool(context.intent_service.scenario_iteration_runner.policy),
         slot_reader=CommissionedSlotReader(os.environ))
     context.intent_service = configured_intent_service(context, FrozenCityDemandSource(context.city_demand_workspace))
+    context.city_demand_workspace.capacity_bps = context.intent_service.config.get("capacity_bps")
     context.topology_monitor = TopologyMonitor.from_context(context)
     context.event_publisher = publisher_factory()
     return context

@@ -21,4 +21,7 @@ def load_configuration(environ=None):
     value = json.loads(raw)
     if not isinstance(value, dict) or value.get('schema') != 'cityverse.intent-configuration/v1':
         raise ContractError('invalid_intent_configuration_schema')
+    capacity = value.get("capacity_bps")
+    if capacity is not None and (type(capacity) is not int or not 0 < capacity <= 2**53 - 1):
+        raise ContractError('invalid_intent_capacity')
     return value

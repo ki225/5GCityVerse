@@ -149,6 +149,18 @@ class CityDemandController(IntentController):
             return await invoke(getattr(self.context.city_demand_workspace, method), *args)
         return await self.dispatch(request, action, status=status)
 
+    async def evaluate(self, request):
+        return await self._call(request, 'evaluate', body=True)
+
+    async def negotiate(self, request):
+        return await self._call(request, 'negotiate', body=True, status=201)
+
+    async def negotiations(self, request):
+        return await self._call(request, 'negotiations')
+
+    async def settle(self, request):
+        return await self._call(request, 'settle', body=True)
+
     async def understand(self, request):
         return await self._call(request, 'understand', body=True)
 
