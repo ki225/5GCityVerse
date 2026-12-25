@@ -24,11 +24,14 @@ export function NodeDetailPanel({node,progress,onClose}:{node:CityObject;progres
   const resident=node.layer==='ue'?city.population?.residents.find(r=>r.deviceId===node.label):null
   const row=resident && resident.scenarioId===progress?.roundId ? progress?.ues.find(r=>r.deviceId===resident.deviceId):null
   const status=resident ? city.populationError?'unknown':residentStatus[resident.status] : healthStatus[siteState(health,monitor.now)]
+  const capacity=health?.nfCapacity
   const rows=[
     [terms.category,resident?terms.ue:siteNames[node instanceof DataCenter?node.tier:'ran']],
     [terms.position,positionText(node.position,resident?.positionSource)],
     ...(resident ? [[terms.allocation,terms[resident.status]],[terms.baseStation,row?.actualGnbId??(row?.expectedGnbId?terms.expected+' '+row.expectedGnbId:'—')]] :
-      [[terms.replicas,health?`${health.readyReplicas??'—'} / ${health.desiredReplicas??'—'}`:'—'],[terms.functions,health?.workloads.length??'—']])
+      [[terms.replicas,health?`${health.readyReplicas??'—'} / ${health.desiredReplicas??'—'}`:'—'],[terms.functions,health?.workloads.filter(w=>w.desiredReplicas!==0).length??'—']]),
+    ...(capacity ? [['NF Pod 占用 / 上限',`${capacity.usedNfPods} / ${capacity.maxNfPods}`],
+      ['可用 NF Pod 數',capacity.freeNfPods],['站點占用成本',capacity.cost===null?'—':`${(capacity.cost*100).toFixed(1)}%`]] : [])
   ]
   return <section className="city-monitor-panel" data-testid="node-detail" aria-label={terms.node} onKeyDown={e=>{if(e.key==='Escape')onClose()}}>
     <header className="city-monitor-heading"><h2>{node.label}</h2><button ref={close} onClick={onClose} aria-label={terms.close}>×</button></header>
