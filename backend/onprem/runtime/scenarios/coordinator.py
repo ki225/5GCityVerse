@@ -1,11 +1,18 @@
 """Run direct scenario startup, monitoring, recovery and automatic decisions."""
 import asyncio
 import logging
+import time
+from backend.onprem.domain.scenarios.assurance import assurance
 from backend.onprem.domain.scenarios.lifecycle import round_released
 from backend.onprem.intents.planning import scenario_tasks
 
 
 class NativeRoundCoordinator:
+    BASELINE_TIMEOUT = 120
+    BASELINE_POLL = 1
+    OBSERVATION_SECONDS = 30
+    CLEANUP_RETRY = 10
+
     def __init__(self, context):
         self.context = context
         self.schedule = context.scenario_schedule
@@ -77,6 +84,9 @@ class NativeRoundCoordinator:
         if not current:
             from backend.onprem.core.errors import ApplicationError
             raise ApplicationError(404, 'ROUND_NOT_FOUND', 'Scenario round was not found')
+        if not round_released(current) and await self._experiment(round_id):
+            return dict(status='blocked', userActionEligible=False, scenarioRunId=round_id,
+                        orchestration=discussion(current), reason='scenario.experiment_locked')
         service = getattr(self.context, 'intent_service', None)
         runner = getattr(service, 'scenario_iteration_runner', None)
         started = (runner and current['stage'] == 'running'
@@ -110,17 +120,130 @@ class NativeRoundCoordinator:
         task.add_done_callback(finished)
         return task
 
+    async def _experiment(self, run):
+        read = getattr(self.direct.store, 'decision_inputs', None)
+        if read is None:
+            return None
+        try:
+            body, _ = await asyncio.to_thread(read, run)
+        except KeyError:
+            return None
+        goals = body.get('managementGoals')
+        limit = goals.get('maxDecisions') if isinstance(goals, dict) else None
+        return body if type(limit) is int and 1 <= limit <= 20 else None
+
+    async def _run_experiment(self, run, body, runner):
+        goals = body['managementGoals']
+        owner = asyncio.current_task()
+
+        async def load():
+            current = await asyncio.to_thread(self.direct.store.current, run)
+            owned = (current and current['roundId'] == run and current['stage'] == 'running'
+                     and run not in self.direct.stopping and self._decision_schedules.get(run) is owner
+                     and current.get('agentMode') != 'manual')
+            return current if owned else None
+
+        current = await load()
+        if current and current.get('managementStop'):
+            return current['managementStop']
+        deadline = time.monotonic() + self.BASELINE_TIMEOUT
+        while current:
+            baseline = (current.get('managementReport') or {}).get('baseline')
+            if baseline and baseline.get('status') in ('met', 'violated'):
+                break
+            if time.monotonic() >= deadline:
+                return 'baseline_timeout'
+            await asyncio.sleep(self.BASELINE_POLL)
+            current = await load()
+        if not current:
+            return None
+        if not goals.get('allowScaling'):
+            await asyncio.sleep(runner.interval if runner else self.OBSERVATION_SECONDS)
+            return 'observation_only'
+        if runner is None:
+            return 'runner_unavailable'
+        cap = min(runner.max_rounds, goals['maxDecisions'])
+        attempts = holds = failures = 0
+        while current := await load():
+            last = (current.get('aiDecisions') or [{}])[-1]
+            # An applied change still needs verify_effect, even when the budget is spent.
+            unverified = bool((last.get('readback') or {}).get('deploymentUid') and not last.get('rollback')
+                              and (last.get('phase') == 'applied'
+                                   or (last.get('impact') or {}).get('rollbackRequired')))
+            spent = current.get('automaticDecisions', 0) >= cap or attempts >= cap
+            if spent and (not unverified or attempts > cap):
+                return 'budget_exhausted'
+            task = self._start_decision(run, runner, 'automatic')
+            if not task:
+                await asyncio.sleep(self.BASELINE_POLL)
+                continue
+            attempts += 1
+            try:
+                await asyncio.shield(task)
+                errored = False
+            except Exception as error:
+                logging.getLogger(__name__).warning('Experiment decision %s: %s', run, error)
+                errored = True
+            current = await load()
+            if not current:
+                return None
+            last = (current.get('aiDecisions') or [{}])[-1]
+            if last.get('outcome') == 'rollback_failed':
+                return 'rollback_failed'
+            failures = failures + 1 if errored or last.get('phase') in ('failed', 'cancelled') else 0
+            if failures >= 2:
+                return 'decision_failed'
+            status = None
+            if last.get('phase') == 'completed' and last.get('outcome') == 'hold':
+                status = assurance(current, body.get('qualityTargets', {}))['status']
+                if status == 'met':
+                    return 'goals_met'
+            holds = holds + 1 if status == 'violated' else 0
+            if holds >= 2:
+                return 'no_action'
+            if current.get('automaticDecisions', 0) >= cap or attempts >= cap:
+                return 'budget_exhausted'
+            await asyncio.sleep(runner.interval)
+        return None
+
+    async def _stop_experiment(self, run, reason):
+        for attempt in range(3):
+            if attempt:
+                await asyncio.sleep(self.CLEANUP_RETRY)
+            try:
+                async with self._lock:
+                    current = await asyncio.to_thread(self.direct.store.current, run)
+                    if (not current or current['roundId'] != run or round_released(current)
+                            or current['stage'] not in ('running', 'cleaning') or run in self.direct.stopping):
+                        return
+                    await self.direct.save(run, managementStop=reason)
+                    result = await self.direct.end(run)
+                if result.get('cleanupStatus') == 'verified':
+                    return
+            except Exception as error:
+                logging.getLogger(__name__).warning('Experiment cleanup %s: %s', run, error)
+
     def _schedule_startup_ai(self, run):
         active = self._decision_schedules.get(run)
         if active and not active.done():
             return
         service = getattr(self.context, 'intent_service', None)
         runner = getattr(service, 'scenario_iteration_runner', None)
-        if runner is None:
-            return
 
         async def automatic():
             try:
+                body = await self._experiment(run)
+                if body:
+                    try:
+                        reason = await self._run_experiment(run, body, runner)
+                    except Exception as error:
+                        logging.getLogger(__name__).warning('Experiment schedule %s: %s', run, error)
+                        reason = 'internal_error'
+                    if reason:
+                        await self._stop_experiment(run, reason)
+                    return
+                if runner is None:
+                    return
                 current = await asyncio.to_thread(self.direct.store.current, run)
                 if current.get('agentMode') == 'manual':
                     return
@@ -136,7 +259,8 @@ class NativeRoundCoordinator:
             except Exception as error:
                 logging.getLogger(__name__).warning('Automatic decision schedule %s: %s', run, error)
             finally:
-                self._decision_schedules.pop(run, None)
+                if self._decision_schedules.get(run) is asyncio.current_task():
+                    self._decision_schedules.pop(run)
         self._decision_schedules[run] = asyncio.create_task(automatic())
 
     async def control(self, run, mode):
@@ -147,6 +271,8 @@ class NativeRoundCoordinator:
             current = await asyncio.to_thread(self.direct.store.current, run)
             if not current or current['stage'] != 'running' or run in self.direct.stopping:
                 raise ApplicationError(409, 'agent.not_running', 'Control requires a running round')
+            if await self._experiment(run):
+                raise ApplicationError(409, 'agent.experiment_locked', '實驗進行中，無法手動控制代理')
             if mode != current.get('agentMode', 'automatic'):
                 await self.direct.save(run, agentMode=mode, agentControlRevision=current.get('agentControlRevision', 0)+1)
                 runner = self.context.intent_service.scenario_iteration_runner
@@ -163,7 +289,9 @@ class NativeRoundCoordinator:
         return dict(roundId=run, mode=mode)
 
     async def stop_decisions(self, run):
-        tasks = [t for t in (self._decision_schedules.get(run), self._decision_tasks.get(run)) if t]
+        # An experiment's own schedule ends the round; it must not cancel itself.
+        tasks = [t for t in (self._decision_schedules.get(run), self._decision_tasks.get(run))
+                 if t and t is not asyncio.current_task()]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -190,6 +318,8 @@ class NativeRoundCoordinator:
                 if (current['stage'] in ('failed', 'cleaning') and current.get('executionOutcome') == 'failed'
                         and current.get('cleanupStatus') != 'verified'):
                     return await self.direct.end(run, failed_startup=True)
+                if current['stage'] == 'cleaning' and current.get('managementStop'):
+                    return await self.direct.end(run)
                 if current['stage'] == 'running':
                     for d in current.get('aiDecisions', []):
                         if d['phase'] in ('deciding', 'discussed', 'awaiting_approval', 'applying'):
