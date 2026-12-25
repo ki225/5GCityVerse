@@ -1,9 +1,11 @@
 import asyncio
 import logging
 import sqlite3
+from threading import Lock
 import time
 from queue import Full, Queue
 
+from backend.onprem.core.time_codec import seconds
 from backend.onprem.storage.scenario.events import emit
 
 
@@ -24,6 +26,8 @@ class Recorder:
         self.agents = context.agent_journal
         self.queue = Queue(maxsize=4096)
         self.dropped = 0
+        self.batch = []
+        self.lock = Lock()
 
     def add(self, source, kind, **data):
         try:
@@ -54,29 +58,44 @@ class Recorder:
         self.add('kubernetes', event, level=level, resource=meta['name'], site=site, before=before, after=after)
 
     def flush(self):
+        with self.lock:
+            self._write()
+
+    def _write(self):
         with self.database.readonly_connection() as db:
             last = db.execute('SELECT last_id FROM audit_cursor').fetchone()[0]
         with self.agents.read() as db:
             audits = db.execute('SELECT * FROM events WHERE id>? ORDER BY id LIMIT 500', (last,)).fetchall()
-        if self.queue.empty() and not audits and not self.dropped:
+        if not self.batch:
+            self.batch = [self.queue.get_nowait() for _ in range(self.queue.qsize())]
+        if not self.batch and not audits and not self.dropped:
             return
+        dropped = self.dropped
         with self.database.connection() as db:
             if audits and db.execute('UPDATE audit_cursor SET last_id=? WHERE last_id=?', (audits[-1]['id'], last)).rowcount:
                 for row in audits:
                     emit(db, row['run'], 'ai', row['event'], operation=row['decision'], at=row['at'],
                          resource=row['agent_id'], action=row['action'], code=row['reason'],
                          level='warning' if 'denied' in row['event'] else 'info')
-            scopes = db.execute("""SELECT roundId, MIN(at), MAX(CASE WHEN kind IN ('completed','failed') THEN at END)
-                FROM observation_events WHERE source='scenario' AND kind IN ('starting','completed','failed')
-                GROUP BY roundId HAVING SUM(kind='starting')>0 ORDER BY MIN(at) DESC LIMIT 20""").fetchall()
-            if self.dropped:
-                emit(db, None, 'system', 'events_dropped', level='error', count=self.dropped)
-                self.dropped = 0
-            for _ in range(self.queue.qsize()):
-                event = self.queue.get_nowait()
-                run = next((key for key, start, end in scopes if start <= event['at'] and
-                            (end is None or event['at'] <= end)), None)
-                emit(db, event.pop('run', run), **event)
+            if dropped:
+                emit(db, None, 'system', 'events_dropped', level='error', count=dropped)
+            if self.batch:
+                oldest = min(e['at'] for e in self.batch)
+                scopes = []
+                for key, start, released, end in db.execute("""
+                    SELECT r.round_id,s.submitted_at,r.released,json_extract(r.network_json,'$.observedAt')
+                    FROM rounds r JOIN scenario_submissions s ON s.round_id=r.round_id
+                    WHERE s.state IN ('active','completed') ORDER BY r.ordinal DESC"""):
+                    until = seconds(end) if released else None
+                    if until is not None and until < oldest:
+                        break
+                    scopes.append((key, start, until))
+                for event in self.batch:
+                    run = next((key for key, start, end in scopes if start <= event['at'] and
+                                (end is None or event['at'] <= end)), None)
+                    emit(db, run, **event)
+        self.dropped -= dropped
+        self.batch.clear()
 
     async def run(self, stop):
         while True:

@@ -129,6 +129,21 @@ class ObservabilityTest(ApiCase):
             self.assertEqual(result['items'][0]['at'], stamp)
             cursor = dict(before=result['next'])
 
+    async def test_failed_flush_retries_with_original_time_and_cleanup_scope(self):
+        import sqlite3
+        from unittest.mock import patch
+        self.begin()
+        self.store.update('trial', stage='failed')
+        self.store.update('trial', stage='cleaning')
+        recorder = self.context.recorder
+        recorder.add('kubernetes', 'pod_deleted', resource='removed')
+        with patch('backend.onprem.orchestration.observations.recorder.emit', side_effect=sqlite3.OperationalError):
+            with self.assertRaises(sqlite3.OperationalError):
+                recorder.flush()
+        recorder.flush()
+        recorder.flush()
+        self.assertEqual(len((await self.read(roundId='trial', resource='removed'))['items']), 1)
+
     async def test_event_transaction(self):
         self.begin()
         with self.assertRaises(RuntimeError), self.store.database.connection() as db:
