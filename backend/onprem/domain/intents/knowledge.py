@@ -1,4 +1,12 @@
-"""Local decision rules shared by agent tools and the city view."""
+"""Local decision rules and related 3GPP clauses."""
+
+
+def standards():
+    return {
+        "intent_report": "3GPP TS 28.312 V20.1.0 §4.3, §§5.3.7–5.3.9",
+        "traffic_case": "3GPP TR 23.801-02 V1.0.0 §A.2.2.1",
+        "agent_governance": "3GPP TR 32.801-01 V0.6.0 §7.7",
+    }
 
 
 def decision_rules():

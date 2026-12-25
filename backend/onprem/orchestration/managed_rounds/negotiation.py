@@ -297,7 +297,7 @@ async def negotiate(view, ask, record, *, review_all=False, refresh=None, checkp
                         result = round_tools.call_tool(view, role, name, args, ctx)
                         if not result.get("error"):
                             cache[key] = deepcopy(result), gate.id
-            if name == "get_notes" and result.get("topic") == "rules":
+            if name == "get_notes" and result.get("topic") in ("rules", "standards"):
                 message["consultedRules"] = list(result["rules"])
             message["toolCalls"].append(dict(name=name, ms=round((time.monotonic()-started)*1000, 1),
                                              error=bool(result.get("error")) if isinstance(result, dict) else False))

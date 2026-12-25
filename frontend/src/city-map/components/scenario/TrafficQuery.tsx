@@ -8,6 +8,7 @@ type TrafficResult={
   application:{answer:string;status:string}
   assignments?:{task:string;agent:string|null}[]
   rules?:Record<string,string>
+  standards?:Record<string,string>
   network:{measurementState:'met'|'not_met'|'undecided';observedAt?:string}
 }
 const states={met:'達標',not_met:'未達標',undecided:'待驗證'}
@@ -51,7 +52,9 @@ export function TrafficQuery({roundId,demandId,ueId}:{roundId:string;demandId:st
         {result.network.observedAt&&' · '+new Date(result.network.observedAt).toLocaleString('zh-TW')}</p>
       <small>{result.assignments?.map(a=>(a.task==='road_congestion'?'路況':'承載')+' · '+(a.agent??'無適任角色')).join('　')}</small>
       {result.rules&&<details><summary>判定規則</summary>
-        {Object.entries(result.rules).map(([id,rule])=><p key={id}>{rule}</p>)}
+        {Object.entries(result.rules).map(([id,rule])=><p key={id}>{rule}
+          {result.standards?.[id]&&<small> · {result.standards[id]}</small>}
+        </p>)}
       </details>}</div>}
   </details>
 }

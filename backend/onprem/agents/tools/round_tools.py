@@ -10,7 +10,7 @@ from backend.onprem.core import agent_gateway
 from backend.onprem.core.decision_settings import MIN_RTT_GAIN
 from backend.onprem.domain.city.priority import PRIORITY_RANK, rank
 from backend.onprem.domain.intents.contracts import closed
-from backend.onprem.domain.intents.knowledge import decision_rules
+from backend.onprem.domain.intents.knowledge import decision_rules, standards
 from backend.onprem.domain.intents.proposal_schema import SchemaMismatch, validate
 
 MAX_RESULT_BYTES = 8 * 1024
@@ -20,7 +20,8 @@ IDENTIFIERS = re.compile(r'[a-z]+://[^\s"\\]+|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?
                          rf'|(?<!\w)(?:(?:{_HEX}:){{7}}{_HEX}|(?:{_HEX}(?::{_HEX})*)?::(?:{_HEX}(?::{_HEX})*)?)(?:\.\d{{1,3}}){{0,3}}(?!\w)')
 RAN_OPTION_KEYS = ("gnbId", "eligible", "current", "ineligibleReason", "capacityMbps", "utilization", "utilizationIfMoved",
                    "upfId", "tier", "modelRttMs", "bottleneck", "tcMeasured")
-NOTE_KEYS = dict(qos="qosNote", access="accessNote", core="coreNote", candidates="candidateNote", rules="rules")
+NOTE_KEYS = dict(qos="qosNote", access="accessNote", core="coreNote", candidates="candidateNote",
+                 rules="rules", standards="standards")
 
 
 @dataclass(frozen=True)
@@ -299,8 +300,9 @@ def get_notes(view, args, ctx):
     key = NOTE_KEYS.get(args.get("topic"))
     if key is None:
         return _error("topic must be one of " + ", ".join(NOTE_KEYS))
-    if key == "rules":
-        return dict(topic=key, rules=decision_rules(), note="Use current measurements to assess service quality.")
+    if key in ("rules", "standards"):
+        return dict(topic=key, rules=decision_rules(), standards=standards(),
+                    note="TS denotes a specification and TR a study. Assess service quality from current measurements.")
     return dict(topic=args["topic"], note=view.notes.get(key, ""))
 
 
@@ -358,7 +360,7 @@ TOOLS = {
     "list_proposed": ("Every proposal made in this negotiation with its agent, evidence references and candidate content; use it "
                       "when reviewing.",
                       _params(), list_proposed),
-    "get_notes": ("Read a data note or local decision rules.",
+    "get_notes": ("Read data notes, local decision rules and related 3GPP clauses.",
                   _params(topic={"type": "string", "enum": list(NOTE_KEYS)}), get_notes),
 }
 
