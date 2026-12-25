@@ -144,6 +144,18 @@ class ObservabilityTest(ApiCase):
         recorder.flush()
         self.assertEqual(len((await self.read(roundId='trial', resource='removed'))['items']), 1)
 
+    async def test_missing_topology_does_not_block_cleanup(self):
+        from unittest.mock import Mock
+        self.begin()
+        self.store.capture = Mock(side_effect=ValueError('bad input'))
+        self.store.update('trial', stage='cleaning')
+        self.store.update('trial', stage='completed')
+        data = await self.read('experiments', roundId='trial')
+        self.assertEqual(data['round']['stage'], 'completed')
+        self.assertFalse(data['frames'])
+        event, = (await self.read(q='frame_unavailable'))['items']
+        self.assertEqual(event['detail']['code'], 'ValueError')
+
     async def test_event_transaction(self):
         self.begin()
         with self.assertRaises(RuntimeError), self.store.database.connection() as db:

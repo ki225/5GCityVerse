@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 import json
 import math
+import sqlite3
 import time
 from uuid import uuid4
 from backend.onprem.storage.scenario.events import emit, demand_events, decision_events, service_event
@@ -200,10 +201,14 @@ class DirectRounds:
 
     def _frame(self, db, value, stage):
         if self.capture:
-            frame, stats, nodes = self.capture(value, stage)
-            db.execute('INSERT INTO round_frames VALUES (?,?,?)',
-                       (value['roundId'], value['sequence'], json.dumps(frame)))
-            return stats, nodes
+            try:
+                frame, stats, nodes = self.capture(value, stage)
+                db.execute('INSERT INTO round_frames VALUES (?,?,?)',
+                           (value['roundId'], value['sequence'], json.dumps(frame, allow_nan=False)))
+                return stats, nodes
+            except (KeyError, ValueError, TypeError, AttributeError, RuntimeError, sqlite3.Error) as error:
+                emit(db, value['roundId'], 'system', 'frame_unavailable', level='warning',
+                     stage=stage, code=type(error).__name__)
         return dict(sites=[], totalCost=None), None
 
     def begin(self, body, queue, rows):
