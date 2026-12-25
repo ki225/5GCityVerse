@@ -13,6 +13,7 @@ from backend.onprem.domain.intents.contracts import closed
 from backend.onprem.domain.scenarios.assurance import assurance
 from backend.onprem.governance.authorization import ActionAuthorization
 from backend.onprem.domain.intents.proposal_schema import validate
+from backend.onprem.intents.planning import management_tasks
 from backend.onprem.orchestration.observations.network_state import decision_context
 from backend.onprem.orchestration.observations.service_planning import deployment_plan
 from backend.onprem.agents.delegation import Delegation
@@ -78,6 +79,9 @@ class DirectDecisionRunner:
             cancelled = error
         impact = decision.get("impact")
         if impact and not impact["rollbackRequired"]:
+            if decision.get("taskPlan"):
+                await direct.save(run, decisionEvent=(key, "measured", dict(
+                    taskPlan=management_tasks.verify(decision["taskPlan"], passed=True))))
             return
         receipt = decision["readback"]
         if not impact:
@@ -95,7 +99,12 @@ class DirectDecisionRunner:
                 rollback = dict(status="failed", errorType=type(error).__name__,
                                 diagnostic=getattr(error, "safe_evidence", {}))
                 LOG.warning("NF rollback failed for %s: %s", key, type(error).__name__)
+            report = {}
+            if decision.get("taskPlan"):
+                report["taskPlan"] = management_tasks.verify(
+                    decision["taskPlan"], passed=False, rollback=rollback["status"])
             await direct.save(run, decisionEvent=(key, "measured", dict(
+                report,
                 measurementState=decision.get("measurementState") if decision.get("impact") else "incomplete",
                 impact=impact, rollback=rollback, improved=decision.get("improved"),
                 outcome="rolled_back" if rollback["status"] == "success" else "rollback_failed")))
@@ -124,6 +133,7 @@ class DirectDecisionRunner:
         deadline = None
         kind = None
         grant = None
+        goals = tasks = reported = None
 
         @contextmanager
         def timed(name):
@@ -135,8 +145,14 @@ class DirectDecisionRunner:
                 timings[name].update(endedAt=time.time(), seconds=round(time.monotonic() - opened, 3))
 
         async def event(phase, **fields):
-            return await direct.save(run, decisionEvent=(key, phase, dict(fields, phaseTimings=timings.copy(),
-                                                                         timingSettings=settings.copy())))
+            nonlocal reported
+            current_tasks = tasks
+            if current_tasks is not reported:
+                fields["taskPlan"] = current_tasks
+            result = await direct.save(run, decisionEvent=(key, phase, dict(fields, phaseTimings=timings.copy(),
+                                                                           timingSettings=settings.copy())))
+            reported = current_tasks
+            return result
 
         async def outcome(status):
             if grant:
@@ -195,6 +211,37 @@ class DirectDecisionRunner:
                     for d in current.get("aiDecisions", [])[-5:]
                 ]
                 costs, eligible = deployment_plan(self.context, demands, data["assurance"], self.authorization._scale_options())
+                goals = body.get("managementGoals")
+                held = None
+                if goals is not None:
+                    history = current.get("aiDecisions", [])
+                    costs["options"] = management_tasks.bound_changes(
+                        goals, costs["options"] if costs.get("status") == "known" else {},
+                        demands=demands, assurance=data["assurance"], decisions=history)
+                    eligible = {name: [c["replicas"] for c in group] for name, group in costs["options"].items()}
+                    tasks = management_tasks.build_plan(
+                        self.context.agent_registry, scenario_run_id=run, intent_id=body.get("intentId"),
+                        scenario_revision=body["cityScenarioDefinition"]["scenarioRevision"], demands=demands,
+                        assurance=data["assurance"], agent_reviews=data["agentReviews"], nf_deployment=costs,
+                        eligible=eligible, action_authorized="scale_nf" in self.catalog,
+                        previous=next((d["taskPlan"] for d in reversed(history) if d.get("taskPlan")), None))
+                    if not goals["allowScaling"]:
+                        held = "管理目標未允許調整 NF 副本，維持現有部署。"
+                    elif management_tasks.unverified(demands, data["assurance"]):
+                        held = "部分需求缺少有效的基準量測，暫不調整 NF 副本。"
+                    elif costs.get("status") != "known":
+                        held = "無法取得部署成本，暫不調整 NF 副本。"
+                    elif tasks["action"]["blockedBy"]:
+                        held = "必要的代理或授權無法使用，暫停 NF 副本調整。"
+                        costs["options"], eligible = {}, {}
+                    data["management"] = dict(
+                        {k: goals[k] for k in ("objective", "targets", "allowScaling", "allowReconnect")},
+                        failedChanges=management_tasks.failed_choices(history)[-10:],
+                        recovery={k: dict(incident=(v.get("incident") or {}).get("state"),
+                                          consecutiveBreaches=v.get("consecutiveBreaches"),
+                                          consecutiveMet=v.get("consecutiveMet"),
+                                          causes=sorted({c["code"] for c in v.get("diagnosis", ())}))
+                                  for k, v in data["assurance"]["demands"].items()})
                 data["nfDeployment"] = costs
                 schema = self.decision_schema(demands, eligible)
                 no_change = len(schema["properties"]["choice"]["anyOf"]) == 1
@@ -207,11 +254,15 @@ class DirectDecisionRunner:
                 reason = None
                 if not unmet and not can_save:
                     reason = "各項服務量測均已達標，維持現有 NF Pod。"
+                elif held:
+                    reason = held
                 elif unreachable and not can_route:
                     reason = "固定拓撲下有需求無法達標，調整 NF 副本無法縮短路徑，請協商服務要求。"
                 elif no_change:
                     reason = "目前沒有符合站點設定與權限的 NF 副本調整選項。"
                 if reason:
+                    if tasks:
+                        tasks = management_tasks.decide(tasks, self.context.agent_registry, "hold")
                     await event("completed", choice=dict(kind="hold"), action="hold", outcome="hold",
                                 reason=reason, needsRenegotiation=unreachable or data["assurance"]["needsRenegotiation"],
                                 assurance=data["assurance"], agentReviews=data["agentReviews"], provenance=[])
@@ -261,7 +312,11 @@ class DirectDecisionRunner:
                         "Consider offered rate, receiver rate, loss, RTT, past effects and disruption. "
                         "Use measured outcomes as context only. Explain any repeated regression. "
                         "For sustained breaches recommend renegotiation without silently lowering any target. "
-                        "Explain your choice in Traditional Chinese.",
+                        "Explain your choice in Traditional Chinese."
+                        + ("" if goals is None else
+                           " Follow management.objective and target priority (5 is highest). A target limit is the "
+                           "worst acceptable bound, not a new target. Never degrade a met target or retry a "
+                           "failedChanges entry. Use recovery evidence; hold when the cause is unknown."),
                         schema,
                         "capacity_deployment",
                     )
@@ -269,9 +324,13 @@ class DirectDecisionRunner:
                 choice = dict(kind=kind, **parameters)
                 plan["choice"] = choice
                 if kind == "hold":
+                    if tasks:
+                        tasks = management_tasks.decide(tasks, self.context.agent_registry, kind)
                     await event("completed", **plan, action=kind, outcome="hold", provenance=provenance)
                     return "hold"
                 phase = "authorization"
+                if tasks:
+                    tasks = management_tasks.propose(tasks)
                 grant, at_dispatch = await self.authorization.authorize(
                     run, key, body, choice, lambda: self.catalog, event)
                 selected = grant["affectedDemands"]
@@ -280,6 +339,8 @@ class DirectDecisionRunner:
                     any(latest["demands"][k]["status"] not in ("met", "violated") for k in selected)
                     or (latest["status"] == "met" and parameters["replicas"] > grant["deployment"][2])
                 ):
+                    if tasks:
+                        tasks = management_tasks.decide(tasks, self.context.agent_registry, "hold")
                     await event("completed", action="hold", choice=dict(kind="hold"), outcome="hold",
                                 reason="核准後的最新量測不足以支持原提案，維持現有 NF Pod。",
                                 assurance=latest, provenance=provenance)
@@ -289,6 +350,8 @@ class DirectDecisionRunner:
                     for s in at_dispatch.get("recentIntervals", [])
                     if s["demandId"] in selected
                 }
+                if tasks:
+                    tasks = management_tasks.decide(tasks, self.context.agent_registry, kind)
                 await event(
                     "applying",
                     **plan,
@@ -311,6 +374,9 @@ class DirectDecisionRunner:
                 with timed(phase):
                     async with asyncio.timeout(action_budget) as deadline:
                         result = await self.delegation.dispatch(run, key, body, grant, event, recheck)
+                if tasks:
+                    tasks = management_tasks.apply(
+                        tasks, verifiable=bool(selected and result.get("deploymentUid")))
                 await event(
                     "applied",
                     applied=True,
@@ -329,6 +395,8 @@ class DirectDecisionRunner:
                 if phase == "measure":
                     raise
                 await outcome("execution_cancelled")
+                if tasks:
+                    tasks = management_tasks.fail(tasks, "scenario.ai_cancelled", canceled=True)
                 await event("cancelled", outcome="cancelled", errorCode="scenario.ai_cancelled",
                             operationStep=getattr(error, "operation_step", None), cancelledPhase=phase,
                             diagnostic=getattr(error, "safe_evidence", {}))
@@ -350,8 +418,11 @@ class DirectDecisionRunner:
                     step = step or (kind if phase == "execution" else phase)
                 detail = " ".join(filter(None, (step, detail, *getattr(error, "__notes__", ()),
                                                 *getattr(cause, "__notes__", ()))))
+                if tasks:
+                    tasks = management_tasks.fail(tasks, code)
                 await event(
                     "failed",
+                    **({"choice": choice} if tasks and kind not in (None, "hold") else {}),
                     outcome="failed",
                     applied=False if phase == "execution" else None,
                     errorCode=code,

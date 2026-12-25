@@ -125,7 +125,7 @@ def record_event(snapshot, item, stamp):
         inputSummary=d.get("choice"),
         status=phase,
         message=d.get("error") or d.get("reason") or phase,
-        outputSummary={k: v for k, v in fields.items() if k not in ("baseline", "targets")},
+        outputSummary={k: v for k, v in fields.items() if k not in ("baseline", "targets", "taskPlan")},
     )
     snapshot.setdefault("aiEvents", []).append(event)
 
