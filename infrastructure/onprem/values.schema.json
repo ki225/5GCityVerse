@@ -264,7 +264,13 @@
                   }
                 },
                 "jitterRatio": {"type": "number", "minimum": 0, "exclusiveMaximum": 1},
-                "accessLossPerKm": {"type": "number", "minimum": 0, "maximum": 1}
+                "accessLossPerKm": {"type": "number", "minimum": 0, "maximum": 1},
+                "serviceMsPerMetre": {"type": "number", "minimum": 0},
+                "backhaulLossPerKm": {"type": "number", "minimum": 0, "maximum": 1},
+                "serviceLossPerKm": {"type": "number", "minimum": 0, "maximum": 1},
+                "accessJitterRatio": {"type": "number", "minimum": 0, "exclusiveMaximum": 1},
+                "backhaulJitterRatio": {"type": "number", "minimum": 0, "exclusiveMaximum": 1},
+                "serviceJitterRatio": {"type": "number", "minimum": 0, "exclusiveMaximum": 1}
               }
             }
           }
