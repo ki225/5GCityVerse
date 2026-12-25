@@ -24,7 +24,9 @@ class CityScenarioExecution:
     def __init__(self, coordinator):
         self.coordinator = coordinator
         self.context = coordinator.context
-        self.store = DirectRounds(coordinator.schedule)
+        commission = getattr(self.context, 'bootstrap_commission', None)
+        slots = commission.compiled['city'].get('upfs', ()) if commission else ()
+        self.store = DirectRounds(coordinator.schedule, {s['name']: s['site'] for s in slots})
         self.monitors = {}
         self.checked_interfaces = {}
         self.stopping = set()

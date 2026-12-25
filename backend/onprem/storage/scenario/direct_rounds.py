@@ -4,7 +4,7 @@ import json
 import math
 import time
 from uuid import uuid4
-from backend.onprem.storage.scenario.events import emit
+from backend.onprem.storage.scenario.events import emit, demand_events, decision_events, service_event
 
 from backend.onprem.domain.intents.quality_targets import LOSS_METRIC, RATE_METRIC, RTT_METRIC
 from backend.onprem.domain.scenarios.demand import idle_snapshot
@@ -18,7 +18,8 @@ def now():
 
 
 class DirectRounds:
-    def __init__(self, schedule):
+    def __init__(self, schedule, sites=None):
+        self.sites = sites or {}
         self.schedule = schedule
         self.database = schedule.database
 
@@ -208,6 +209,10 @@ class DirectRounds:
             if not submission:
                 return None
             value = self.snapshot(body, queue, rows)
+            for item in rows:
+                targets = body.get('qualityTargets', {}).get(item['demandId'])
+                if targets:
+                    item['observationTargets'] = targets
             db.execute('INSERT INTO rounds(round_id,network_json,snapshot) VALUES(?,?,?)',
                        (run, self.network_json(value), json.dumps(value)))
             db.execute("UPDATE scenario_submissions SET state='active' WHERE queue_id=?", (queue,))
@@ -224,10 +229,12 @@ class DirectRounds:
                 return value
             stamp = now()
             receipt = value['startupReceipt']
+            offset = len(value.get('aiEvents', ()))
             updates = {demand: patch} if demand is not None else (deferred_failures or {})
             for demand_id, fields in updates.items():
                 target = next(d for d in receipt['demands'] if d['demandId'] == demand_id)
                 sequence = value['sequence'] + 1
+                demand_events(db, run, target, fields, sequence, self.sites)
                 if 'state' in fields or 'cleanupStatus' in fields:
                     status = fields.get('state') or fields['cleanupStatus']
                     event = dict(id=f'{run}:{sequence}', sequence=sequence, timestamp=stamp, at=stamp,
@@ -260,6 +267,7 @@ class DirectRounds:
                 value['sequence'] = sequence
                 if sample and sample.get('sequence') == sequence:
                     from backend.onprem.domain.scenarios.decision_results import measure
+                    service_event(db, value, target, sample)
                     measure(value, sample, stamp)
             if demand is None:
                 value['sequence'] += 1
@@ -285,6 +293,7 @@ class DirectRounds:
                 value.update(stage=stage, status='ended' if stage == 'completed' else stage)
                 receipt['status'] = {'running': 'complete' if all(d['state'] == 'traffic-active' for d in receipt['demands'])
                                      else 'partial', 'completed': 'ended'}.get(stage, stage)
+            decision_events(db, value, offset, self.sites)
             value['observedAt'] = stamp
             ended = round_released(value)
             db.execute('UPDATE rounds SET snapshot=?, network_json=?, released=? WHERE round_id=?',

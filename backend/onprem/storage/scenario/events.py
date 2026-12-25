@@ -32,3 +32,58 @@ def read_events(db, filters, since, before, limit):
     rows = db.execute('SELECT * FROM observation_events WHERE ' + ' AND '.join(conditions)
                       + ' ORDER BY id DESC LIMIT ?', [*args, limit + 1])
     return [dict(row, detail=json.loads(row['detail'])) for row in rows]
+
+
+def demand_events(db, run, row, changes, sequence, sites):
+    common = dict(ue=row['ueId'], demandId=row['demandId'], sequence=sequence,
+                  operation=changes.get('sessionOperationId', row.get('sessionOperationId')),
+                  site=sites.get(changes.get('upfId', row.get('upfId'))),
+                  applicationSite=changes.get('applicationSite', row.get('applicationSite')))
+    for key, source in (('actualGnbId', 'ue'), ('registered', 'ue'), ('upfId', 'session'),
+                        ('pduEstablished', 'session'), ('pduSessionId', 'session'),
+                        ('trafficStarted', 'traffic'), ('trafficStopped', 'traffic'),
+                        ('receiverVerified', 'traffic'), ('cleanupStatus', 'scenario'), ('state', 'scenario')):
+        if key not in changes or changes[key] == row.get(key):
+            continue
+        after = changes[key]
+        resource = after if key in ('actualGnbId', 'upfId') else changes.get('upfId', row.get('upfId'))
+        emit(db, run, source, key, resource=resource, before=row.get(key), after=after,
+             level='error' if after in ('failed', 'blocked') else 'warning' if after == 'retrying' else 'info', **common)
+    if 'measurementError' in changes and bool(changes['measurementError']) != bool(row.get('measurementError')):
+        failed = bool(changes['measurementError'])
+        emit(db, run, 'traffic', 'measurement_failed' if failed else 'measurement_resumed',
+             level='warning' if failed else 'info', **common)
+
+
+def decision_events(db, snapshot, offset, sites):
+    for row in snapshot.get('aiEvents', [])[offset:]:
+        fields = row['outputSummary']
+        choice = row.get('inputSummary') or {}
+        receipt = fields.get('readback') or {}
+        rollback = (fields.get('rollback') or {}).get('status')
+        kind = 'rollback_' + rollback if rollback else row['phase']
+        emit(db, snapshot['roundId'], 'nf' if receipt.get('deployment') or rollback else 'ai', kind,
+             operation=row['callId'], resource=choice.get('deployment') or receipt.get('deployment'),
+             level='error' if kind in ('failed', 'rollback_failed') else 'info',
+             sequence=row['sequence'], action=row['tool'], agentId=fields.get('agentId'),
+             site=sites.get(choice.get('deployment') or receipt.get('deployment')),
+             before=receipt.get('previousReplicas'), after=receipt.get('readyReplicas'),
+             requested=choice.get('replicas'), impact=fields.get('impact'), outcome=fields.get('outcome'),
+             code=fields.get('errorCode'), delegation=(fields.get('delegation') or {}).get('state'))
+
+
+def service_event(db, snapshot, row, sample):
+    from backend.onprem.domain.scenarios.assurance import assurance
+    targets = row.get('observationTargets')
+    if not targets or snapshot['stage'] != 'running':
+        return
+    key = row['demandId']
+    status = assurance(dict(stage='running', startupReceipt=dict(demands=[row]), recentIntervals=[sample]),
+                       {key: targets})['demands'][key]['status']
+    previous = row.get('observedSla')
+    if status not in ('met', 'violated') or status == previous:
+        return
+    row['observedSla'] = status
+    emit(db, snapshot['roundId'], 'qos', 'sla_' + status, ue=row['ueId'], resource=row.get('upfId'),
+         level='warning' if status == 'violated' else 'info', demandId=key, before=previous, after=status,
+         sequence=sample['sequence'])

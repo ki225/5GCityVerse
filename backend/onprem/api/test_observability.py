@@ -31,6 +31,20 @@ class ObservabilityTest(ApiCase):
         for param in ('before=-1', 'range=2s', 'limit=501', 'q=a&q=b'):
             self.assertEqual((await self.client.get('/api/observability/events?' + param)).status_code, 400)
 
+    async def test_session_and_rollback_history(self):
+        self.begin()
+        for upf in ('central', 'edge', 'edge'):
+            self.store.update('trial', demand='d', upfId=upf, pduEstablished=True)
+        events = (await self.read(source='session', ueId='ue-1', resource='edge'))['items']
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]['detail']['before'], 'central')
+        self.assertEqual(events[0]['detail']['after'], 'edge')
+        self.store.update('trial', decisionEvent=('op', 'deciding', {}))
+        self.store.update('trial', decisionEvent=('op', 'measured', dict(
+            action='scale_nf', choice=dict(deployment='edge'), rollback=dict(status='success'))))
+        event = (await self.read(operation='op'))['items'][0]
+        self.assertEqual((event['kind'], event['resource']), ('rollback_success', 'edge'))
+
     async def test_event_transaction(self):
         self.begin()
         with self.assertRaises(RuntimeError), self.store.database.connection() as db:
