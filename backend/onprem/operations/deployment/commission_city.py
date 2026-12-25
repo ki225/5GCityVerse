@@ -381,6 +381,8 @@ def main():
         except Exception:
             print(f'Private plan diagnostics: {scratch}',file=sys.stderr)
             raise
+        finally:
+            (scratch / 'credential-groups.json').unlink(missing_ok=True)
 
 
 if __name__ == '__main__':

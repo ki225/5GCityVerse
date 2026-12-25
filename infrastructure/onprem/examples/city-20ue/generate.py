@@ -1,21 +1,4 @@
-"""Generate the N-UE / M-gNB example city, roster and commission templates.
-
-The checked-in files in this directory are produced by ``generate.py write``
-with the defaults (20 UEs, 4 gNBs). ``generate.py check`` fails when they drift
-from the generator. ``generate.py materialize`` writes the two host documents
-that the tooling only accepts with absolute paths (city input-path
-manifest and commission template).
-
-Identity values are the free5GC public test credentials (PLMN 208/93,
-K=8baf473f2f8fd09487cccbd7097c6862, OPc=8e27b6af0e692e750f32667a3b14605d,
-AMF=8000). They are published test values, not secrets.
-
-SUPIs start at the backend's current credential adapter base
-(``backend.onprem.core.settings.BASE_IMSI`` = 208930100000001). The adapter maps
-``(supi - BASE_IMSI) // 250`` to the credential group and rejects any SUPI
-below the base, so the free5GC WebConsole default range 208930000000001.. is
-rejected by ``compile_commission`` (see README "Known limits").
-"""
+"""Generate example city inputs, subscriber rosters and commission templates."""
 from __future__ import annotations
 
 import argparse
@@ -38,9 +21,6 @@ from infrastructure.onprem.city_compiler.input import load  # noqa: E402
 CHART = ROOT / "infrastructure" / "onprem"
 METRE = CHART / "examples" / "metre-city"
 
-FREE5GC_TEST_KEY = "8baf473f2f8fd09487cccbd7097c6862"
-FREE5GC_TEST_OPC = "8e27b6af0e692e750f32667a3b14605d"
-FREE5GC_TEST_AMF = "8000"
 PLMN = {"mcc": "208", "mnc": "93"}
 NETWORK_SCOPE = "cityverse-onprem"
 MAPPING_VERSION = "free5gc-test-roster-v1"
@@ -71,7 +51,6 @@ FILES = {
     "ue-positions.json": "positions",
     "commission/identity-mapping.json": "mapping",
     "commission/registration-profile.json": "registration",
-    "commission/credential-groups.json": "groups",
     "commission/commission-template.json": "commission_template",
 }
 
@@ -236,8 +215,6 @@ def build(ue_count=20, gnb_count=4):
         "pduCompletionTimeoutMilliseconds": REGISTRATION_TIMEOUTS["activationMilliseconds"],
         "registrationProfile": registration,
     }
-    # Four groups because the adapter indexes groups[(supi-BASE_IMSI)//250].
-    groups = [{"key": FREE5GC_TEST_KEY, "opc": FREE5GC_TEST_OPC} for _ in range(4)]
     commission_template = {
         "registrationProfile": {"path": "registration-profile.json"},
         "identityMapping": {"path": "identity-mapping.json"},
@@ -245,7 +222,7 @@ def build(ue_count=20, gnb_count=4):
                       "initImage": INIT_IMAGE, "policy": dict(EXECUTION_POLICY)},
     }
     return {"city": city, "profiles": profiles, "runtime": runtime, "positions": positions,
-            "mapping": mapping, "registration": registration, "groups": groups,
+            "mapping": mapping, "registration": registration,
             "commission_template": commission_template}
 
 
