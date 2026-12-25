@@ -7,6 +7,7 @@ import re
 import msgspec
 
 from backend.onprem.core.struct_digest import digest
+from backend.onprem.domain.city.definitions import DEFAULT_COVERAGE_RADIUS_M
 from backend.onprem.domain.city.profiles import ProfileCatalog, profile_record
 from backend.onprem.domain.city.validation import validate_definition
 
@@ -92,7 +93,9 @@ def compile_city(definition, records, runtime, base):
         # Undeployed declarations have no reserved IP or protocol identity.
         workload = transport.workload if active else "gnb-declared-" + hashlib.sha256(facility.id.encode()).hexdigest()[:16]
         cell = {"id": facility.id, "workload": workload,
-                "position": [facility.position.x, facility.position.y], "serviceIds": sorted(s.id for s in services)}
+                "position": [facility.position.x, facility.position.y], "serviceIds": sorted(s.id for s in services),
+                "coverageRadiusM": DEFAULT_COVERAGE_RADIUS_M if facility.coverage_radius_m is msgspec.UNSET
+                                   else facility.coverage_radius_m}
         if active:
             cell.update(networkIndex=transport.network_index, n3Host=transport.n3_host)
         cells.append(cell)

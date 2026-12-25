@@ -1,6 +1,8 @@
 """Read the pinned compiler authority and project declared infrastructure."""
 from copy import deepcopy
 
+from backend.onprem.domain.city.definitions import DEFAULT_COVERAGE_RADIUS_M
+
 
 def infra_from_compiled(values):
     city, contract = values['city'], values['compiledCity']
@@ -9,7 +11,8 @@ def infra_from_compiled(values):
         admissionBudget=deepcopy(row['admissionBudget']), managementMode='declared', runtime=None)
         for name, row in city['sites'].items()]
     sites.extend(dict(id=g['id'], tier='ran', position=dict(zip(('x', 'y'), g['position'])),
-                      managementMode='declared', runtime=None) for g in city['gnbs'])
+                      managementMode='declared', runtime=None,
+                      coverageRadiusM=g.get('coverageRadiusM', DEFAULT_COVERAGE_RADIUS_M)) for g in city['gnbs'])
     # This adapter's physical names are explicit compiler outputs, not site-ID guesses.
     workloads = []
     for component in contract['coreComponents']:
@@ -38,7 +41,8 @@ def infra_from_compiled(values):
 
 def declared_cells(city):
     return [dict(cellId=g['id'], position=dict(zip(('x', 'y'), g['position'])),
-                 serviceIds=deepcopy(g['serviceIds']), runtime=None, effectState='declared') for g in city['gnbs']]
+                 serviceIds=deepcopy(g['serviceIds']), runtime=None, effectState='declared',
+                 coverageRadiusM=g.get('coverageRadiusM', DEFAULT_COVERAGE_RADIUS_M)) for g in city['gnbs']]
 
 
 def catalog(city):

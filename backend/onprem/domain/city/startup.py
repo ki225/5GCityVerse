@@ -4,7 +4,7 @@
 from decimal import Decimal, localcontext
 from fractions import Fraction
 
-from backend.onprem.domain.city.definitions import Position, Value
+from backend.onprem.domain.city.definitions import DEFAULT_COVERAGE_RADIUS_M, Position, Value
 
 
 class Distance(Value):
@@ -45,6 +45,21 @@ def selected_gnb(bootstrap, deployed, position):
     if bootstrap.access_mode != 'nearest-deployed-gnb':
         raise ValueError('unsupported bootstrap access mode')
     return min(deployed, key=lambda row: (distance(position, Position(*row['position']))[0], row['id']))
+
+
+def in_coverage(cell, position):
+    radius = cell.get('coverageRadiusM', DEFAULT_COVERAGE_RADIUS_M)
+    return distance(position, Position(*cell['position']))[0] <= Fraction(radius) ** 2
+
+
+def eligible_cells(bootstrap, deployed, position, service_ids=()):
+    if bootstrap.access_mode == 'fixed-logical-association':
+        deployed = [row for row in deployed if row['id'] == bootstrap.gnb_id]
+    elif bootstrap.access_mode != 'nearest-deployed-gnb':
+        raise ValueError('unsupported bootstrap access mode')
+    required = set(service_ids)
+    return sorted((row for row in deployed if required <= set(row['serviceIds']) and in_coverage(row, position)),
+                  key=lambda row: (distance(position, Position(*row['position']))[0], row['id']))
 
 
 def assign_bootstrap_gnbs(definition, identity, compiled):

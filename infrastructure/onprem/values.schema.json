@@ -331,6 +331,10 @@
               "replicas": {
                 "const": 1
               },
+              "coverageRadiusM": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              },
               "serviceIds": {
                 "type": "array",
                 "minItems": 1,

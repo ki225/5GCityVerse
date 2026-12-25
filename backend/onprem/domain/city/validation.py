@@ -120,6 +120,9 @@ def validate_definition(raw: object, catalog: ProfileCatalog) -> ValidationResul
     for index, facility in enumerate(city.facilities):
         path = f"$.facilities[{index}]"
         issues.extend(position_issues(facility.position, city, path + ".position"))
+        radius = facility.coverage_radius_m
+        if radius is not msgspec.UNSET and (facility.kind != "gnb" or not math.isfinite(radius) or radius <= 0):
+            error(path + ".coverageRadiusM", "only gNB facilities accept a positive finite coverage radius in metres")
         if facility.kind != "gnb":
             resolve(facility.capacity_profile_ref, "capacity", path + ".capacityProfileRef")
             resolve(facility.allowed_nf_profile_ref, "nf", path + ".allowedNfProfileRef")
