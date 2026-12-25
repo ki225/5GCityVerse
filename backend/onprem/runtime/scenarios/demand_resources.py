@@ -4,14 +4,14 @@ import ipaddress
 import json
 
 from backend.onprem.core.struct_digest import digest
-from backend.onprem.domain.city.definitions import Position
 from backend.onprem.domain.city.profiles import DIRECTIONAL_RECEIVER_INTERVAL_SECONDS
-from backend.onprem.domain.city.startup import deployed_gnb_cells, distance
+from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.domain.evidence.registration import BINARY, SOCKET
 from backend.onprem.runtime.resources.application_readback import application_manifest
 from backend.onprem.runtime.resources.bootstrap_workloads import ready_pod
 from backend.onprem.runtime.resources.kube_cache import KubectlError
 from backend.onprem.runtime.ue.direct_gnb import available_cells, serving_topology
+from backend.onprem.runtime.ue.service_paths import serving_link
 from backend.onprem.runtime.traffic.scenario_job import echo_profile
 
 
@@ -70,15 +70,10 @@ class DemandResources:
                 uid = pod['metadata']['uid']
         if policy.access_mode == 'fixed-logical-association' and actual != cell['id']:
             raise RuntimeError(f"{ue} is not registered on its fixed gNB {cell['id']}")
-        city = self.topology['city']
-        links = [link for link in city['n3Links'] if link['direction'] == 'uplink'
-                 and link['sourceId'] == cell['workload']]
-        if not links:
+        link = serving_link(self.topology, cell)
+        if not link:
             raise ValueError(f"No N3 route from {cell['id']}")
-        def rank(link):
-            site = city['sites'][link['computeSiteId']]
-            return distance(Position(*cell['position']), Position(*site['position']))[0], link['targetId']
-        upf = min(links, key=rank)['targetId']
+        upf = link['targetId']
         return dict(podName=name, podUid=uid, registered=registered,
                     expectedGnbId=cell['id'], actualGnbId=actual, upfId=upf)
 
