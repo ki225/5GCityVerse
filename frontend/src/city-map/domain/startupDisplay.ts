@@ -24,10 +24,13 @@ export function summarizeReceivers(rows: Row[] | undefined): ReceiverSummary {
     const sample = row.receiverMeasurement
     if (!sample) { summary.missing.push({ demandId: row.demandId, ueId: row.ueId, reason: noMeasurementReason(row) }); continue }
     summary.measured += 1
-    summary.mbps += sample.receivedMbps
-    summary.packets += sample.packets
-    summary.lostPackets += sample.lostPackets
-    if (sample.packets === 0) summary.unknownLoss += 1
+    const legs=sample.downlink?[sample,sample.downlink]:[sample]
+    for(const leg of legs) {
+      summary.mbps += leg.receivedMbps
+      summary.packets += leg.packets
+      summary.lostPackets += leg.lostPackets
+    }
+    if(legs.some(leg=>leg.packets===0))summary.unknownLoss += 1
   }
   return summary
 }

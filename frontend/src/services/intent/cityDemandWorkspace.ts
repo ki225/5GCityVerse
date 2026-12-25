@@ -41,6 +41,9 @@ export interface DemandDraft {
   reasonCodes: string[]; nativeExecution: NativeExecution
   orchestration?: DiscussionView
 }
+interface Receiver {
+  nativeJobId:string; receivedBytes:number; receivedMbps:number; packets:number; lostPackets:number; seconds:number
+}
 export interface NativeExecution {
   workloadRecoveryAvailable?:true
   preRouteRecoveryAvailable?:true
@@ -50,7 +53,7 @@ export interface NativeExecution {
   status: 'not_started'|'queued'|'running'|'partial'|'failed'|'completed'|'unknown'|'cancelled'|'blocked'
   operationRef?: {kind:'scenario_startup';operationId:string}|null
   submission?: ScenarioSubmission|null
-  demands?: Array<{demandId:string;ueId:string;subIntentTasks?:Record<string,{outcome:string;dependsOn:string[]}>;position?:ServiceDemand['position'];positionSource?:'demand'|'bootstrap';state:string;reason?:string;registrationObserved?:true;pduSessionId?:number;applicationReady?:boolean;probeRetryAvailable?:true;retryableProbeCommandId?:string;trafficRunIds?:string[];receiverTrafficObserved?:boolean;receiverMeasurementInvalid?:true;receiverMeasurement?:{nativeJobId:string;receivedBytes:number;receivedMbps:number;packets:number;lostPackets:number;seconds:number}}>
+  demands?: Array<{demandId:string;ueId:string;subIntentTasks?:Record<string,{outcome:string;dependsOn:string[]}>;position?:ServiceDemand['position'];positionSource?:'demand'|'bootstrap';state:string;reason?:string;registrationObserved?:true;pduSessionId?:number;applicationReady?:boolean;probeRetryAvailable?:true;retryableProbeCommandId?:string;trafficRunIds?:string[];receiverTrafficObserved?:boolean;receiverMeasurementInvalid?:true;receiverMeasurement?:Receiver & {downlink?:Receiver}}>
   qualityVerified?: false
 }
 export interface CityAdmission {
@@ -211,6 +214,16 @@ export function parseDemandDraft(value: unknown, catalog: DemandCatalog, expecte
     reasonCodes:[...value.reasonCodes],nativeExecution:parseNativeExecution(value.nativeExecution,catalog.bounds),
     ...(value.orchestration===undefined?{}:{orchestration:parseDiscussion(value.orchestration)})}
 }
+function receiver(sample:unknown, jobs:string[]|undefined):Receiver|undefined {
+  if(!object(sample)||!string(sample.nativeJobId)||!jobs?.includes(sample.nativeJobId)
+    ||!number(sample.seconds)||!count(sample.receivedBytes)||!count(sample.packets)||!count(sample.lostPackets)
+    ||!(sample.receivedMbps===0||number(sample.receivedMbps))
+    ||(sample.receivedBytes>0)!==(sample.receivedMbps>0)||sample.lostPackets>sample.packets
+    ||(sample.receivedBytes>0)!==(sample.lostPackets<sample.packets))return undefined
+  return {nativeJobId:sample.nativeJobId,receivedBytes:sample.receivedBytes,receivedMbps:sample.receivedMbps,
+    packets:sample.packets,lostPackets:sample.lostPackets,seconds:sample.seconds}
+}
+
 function parseNativeExecution(value:Record<string,any>, bounds?:MetreBounds):NativeExecution {
   if(!['not_started','queued','running','partial','failed','completed','unknown','cancelled','blocked'].includes(value.status))invalid()
   const result:NativeExecution={status:value.status}
@@ -255,14 +268,13 @@ function parseNativeExecution(value:Record<string,any>, bounds?:MetreBounds):Nat
       let receiverMeasurement: NonNullable<NativeExecution['demands']>[number]['receiverMeasurement']
       let receiverMeasurementInvalid:true|undefined
       if(sample!==undefined){
-        if(!object(sample)||!string(sample.nativeJobId)||!row.trafficRunIds?.includes(sample.nativeJobId)
-          ||!number(sample.seconds)||!count(sample.receivedBytes)||!count(sample.packets)||!count(sample.lostPackets)
-          ||!(sample.receivedMbps===0||number(sample.receivedMbps))
-          ||(sample.receivedBytes>0&&row.receiverTrafficObserved!==true)
-          ||(sample.receivedBytes>0)!==(sample.receivedMbps>0)||sample.lostPackets>sample.packets
-          ||(sample.receivedBytes>0)!==(sample.lostPackets<sample.packets))receiverMeasurementInvalid=true
-        else receiverMeasurement={nativeJobId:sample.nativeJobId,receivedBytes:sample.receivedBytes,receivedMbps:sample.receivedMbps,
-          packets:sample.packets,lostPackets:sample.lostPackets,seconds:sample.seconds}
+        const primary=receiver(sample,row.trafficRunIds)
+        const both=sample?.direction==='bidirectional'
+        const downlink=both?receiver(sample.downlink,row.trafficRunIds):undefined
+        if(!primary || (both && (!downlink || downlink.nativeJobId!==primary.nativeJobId+'-dl'))
+          || (primary.receivedBytes>0 && (!downlink||downlink.receivedBytes>0) && row.receiverTrafficObserved!==true))
+          receiverMeasurementInvalid=true
+        else receiverMeasurement=downlink?{...primary,downlink}:primary
       }
       if(row.positionSource!==undefined && !['demand','bootstrap'].includes(row.positionSource))invalid()
       if(row.position!==undefined)validatePosition(row.position,bounds)

@@ -75,6 +75,9 @@ def observation_view(value, context, after, limit, scenario, archived=None):
         binding = context.city_bootstrap.bindings.get(row['ueId'])
         name = scenario_for(row['serviceId'], binding)
         downlink = row if row['direction'] == 'dl' else row.get('downlink') or {}
+        legs = (row, downlink) if row['direction'] == 'bidirectional' else (row,)
+        packets = sum(s['packets'] for s in legs) if all(s.get('packets') is not None for s in legs) else None
+        lost = sum(s['lostPackets'] for s in legs) if all(s.get('lostPackets') is not None for s in legs) else None
         probe = row.get('applicationProbe') or {}
         count = probe.get('received', 0)
         rtt = probe.get('rttMs') or {}
@@ -84,8 +87,8 @@ def observation_view(value, context, after, limit, scenario, archived=None):
             startedAt=None, finishedAt=None, observedAt=row['observedAt'], sampleCount=max(1, count),
             receivedUplinkMbps=row['receivedMbps'] if row['direction'] != 'dl' else None,
             receivedDownlinkMbps=downlink.get('receivedMbps'),
-            rttMs=rtt.get('mean'), rttP95Ms=rtt.get('p95') if count >= 20 else None, packets=row['packets'], lostPackets=row['lostPackets'],
-            lossPercent=(row.get('receiverWindow') or row['receiverInterval']).get('lost_percent'), policyRevision=value['policyRevision'],
+            rttMs=rtt.get('mean'), rttP95Ms=rtt.get('p95') if count >= 20 else None, packets=packets, lostPackets=lost,
+            lossPercent=100 * lost / packets if packets and lost is not None else None, policyRevision=value['policyRevision'],
             comparisonFingerprint=None, targets=None)
     samples = [sample(row) for row in value.get('recentIntervals', [])]
     latest = {s['demandId']: s for s in samples}
