@@ -5,18 +5,18 @@ import time
 from backend.onprem.agents.experience import guidance, summarize
 from backend.onprem.agents.reviews import reviews
 from backend.onprem.core.time_codec import COMMISSION_MAX_AGE_SECONDS, FUTURE_SKEW_SECONDS, seconds
-from backend.onprem.domain.city.definitions import Position
 from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.domain.evidence.measurements import receiver_matches, receiver_time
 from backend.onprem.domain.scenarios.assurance import assurance
-from backend.onprem.runtime.ue.direct_gnb import available_cells, serving_topology
+from backend.onprem.orchestration.observations.service_planning import service_plans
+from backend.onprem.runtime.ue.direct_gnb import serving_topology
 from backend.onprem.runtime.ue.gnb_deployment import ready
 
 MAX_NODES = 50
 _KINDS = ("Pod", "Deployment", "StatefulSet", "Node")
 _ROW_FIELDS = ("state", "podName", "applicationSite", "position", "expectedGnbId",
                "pduSessionId", "actualGnbId", "upfId", "direction", "offeredBps", "pduEstablished",
-               "trafficStarted")
+               "trafficStarted", "applicationReady")
 
 
 def _condition(obj):
@@ -114,8 +114,6 @@ def network_state(context, body, current, latest_rtt, *, now=None):
     latest = {m["demandId"]: m for m in current.get("recentIntervals", [])}
     demands, metrics = {}, {}
     definition = body["cityScenarioDefinition"]
-    topology = serving_topology(context) if getattr(context, "bootstrap_commission", None) else None
-    options = {}
     for demand in definition["demands"]:
         key = demand["demandId"]
         row = rows[key]
@@ -123,19 +121,14 @@ def network_state(context, body, current, latest_rtt, *, now=None):
         demands[key] = dict(demand, qualityTargets=targets.get(key, []), latestInterval=_interval(sample),
                             measurementFailed=bool(row.get("measurementError")),
                             **{k: row.get(k) for k in _ROW_FIELDS})
-        if topology and row.get("position"):
-            ue = row["ueId"]
-            if ue not in options:
-                services = {d["serviceId"] for d in definition["demands"] if d["ueId"] == ue}
-                active, planned = available_cells(context, topology, Position(**row["position"]), services)
-                options[ue] = dict(eligibleGnbIds=[c["id"] for c in active],
-                                   deployableGnbIds=[c["id"] for c in planned])
-            demands[key].update(options[ue])
         sample = sample or {}
         observed = receiver_time(sample)
         metrics[key] = _freshness(observed, now, COMMISSION_MAX_AGE_SECONDS)
         if not receiver_matches(row, sample):
             metrics[key]["status"] = "unknown"
+    if getattr(context, "bootstrap_commission", None) and all(d.get("applicationProfileRef") for d in demands.values()):
+        for key, options in service_plans(context, list(demands.values())).items():
+            demands[key].update(options)
     cache = context.kube_cache
     return dict(
         demands=demands, assurance=assurance(current, targets, now=now), mode=current.get("agentMode", "automatic"),

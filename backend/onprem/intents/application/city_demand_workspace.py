@@ -34,7 +34,8 @@ def _request(source, request_id="workspace-validation"):
 
 class CityDemandWorkspace:
     def __init__(self, repository, authority, *, clock=None, scenario_commands=None,
-                 ai_managed_enabled=None, slot_reader=None, capacity_bps=None):
+                 ai_managed_enabled=None, slot_reader=None, capacity_bps=None, path_reader=None):
+        self.path_reader = path_reader
         self.capacity_bps = capacity_bps
         self.ai_managed_enabled = ai_managed_enabled or (lambda: False)
         self.slot_reader = slot_reader
@@ -184,7 +185,32 @@ class CityDemandWorkspace:
         demands = source["serviceDemands"]
         resolved = resolve_city_intent(_request(source), source=source)
         result = assess(demands, resolved, self._catalog(source), set(ids),
-                        capacity_bps=self.capacity_bps, budget_bps=budget)
+                        capacity_bps=self.capacity_bps, budget_bps=budget, capacity_required=self.path_reader is None)
+        if self.path_reader and resolved["resolutionStatus"] == "ready" and demands:
+            paths = self.path_reader(source, resolved)
+            result["paths"] = paths
+            reasons = result["reasons"]
+            blocked = set()
+            for key, path in paths.items():
+                if path["status"] == "negotiate":
+                    blocked.add(key)
+                elif path["status"] == "unknown":
+                    if result["status"] != "infeasible":
+                        result["status"] = "unknown"
+                else:
+                    continue
+                reasons.extend(r for r in path["reasons"] if r not in reasons)
+            if blocked:
+                if result["status"] == "feasible" and blocked.issubset(ids):
+                    changed = [dict(d, qualityLevel="基本") if d["demandId"] in blocked else d for d in demands]
+                    if changed != demands:
+                        proposal = self._assessment(dict(source, serviceDemands=changed), [], budget)
+                        if proposal["status"] == "feasible":
+                            result["alternatives"].append(dict(serviceDemands=changed, reason="basic_quality",
+                                                               totalBps=result["requestedBps"], costBps=0, utility=1))
+                else:
+                    result["alternatives"] = []
+                result["status"] = "infeasible"
         for alternative in result["alternatives"]:
             changed = dict(source, serviceDemands=alternative["serviceDemands"])
             proposed = resolve_city_intent(_request(changed), source=changed)
@@ -286,7 +312,7 @@ class CityDemandWorkspace:
         revision = _revision(payload["expectedRevision"])
         draft = await asyncio.to_thread(self.get, city_id, run_id, revision)
         bundle = await asyncio.to_thread(self.repository.startup, city_id, run_id, revision)
-        if self.capacity_bps is not None:
+        if self.capacity_bps is not None or (self.path_reader and not probe_requested and not draft["nativeExecution"]["submission"]):
             source = await asyncio.to_thread(self.repository.source, city_id, run_id, revision, require_frozen=True)
             await asyncio.to_thread(self._check_limits, source)
         submission = draft["nativeExecution"]["submission"]

@@ -87,11 +87,13 @@ def compose_application(context, *, publisher_factory):
     context.scenario_service = ScenarioCommands(context)
     context.scenario_scheduler = ScenarioScheduler(context)
     context.population_service = ResidentPopulationService(context)
+    from backend.onprem.orchestration.observations.service_planning import draft_paths
     context.city_demand_workspace = CityDemandWorkspace(
         CityDemandRepository(context.settings.round_state_file), OperatorCityDemandAuthority(
             context.bootstrap_commission, context.city_observation_configuration.scenario_resources()
             if context.city_observation_configuration else {}),
         scenario_commands=context.scenario_service,
+        path_reader=(lambda source, resolved: draft_paths(context, source, resolved)) if context.bootstrap_commission else None,
         ai_managed_enabled=lambda: bool(context.intent_service.scenario_iteration_runner.policy),
         slot_reader=CommissionedSlotReader(os.environ))
     context.intent_service = configured_intent_service(context, FrozenCityDemandSource(context.city_demand_workspace))
