@@ -42,7 +42,9 @@ export function parseAssuranceDemands(value: unknown) {
       }),
       targets: array(row.targets ?? []).map(entry => {
         const target = object(entry)
-        return { id: text(target.targetId), metric: text(target.metric), incident: nullable(target.incident, text) }
+        return { id: text(target.targetId), metric: text(target.metric), incident: nullable(target.incident, text),
+          direction: nullable(target.direction, text), breaches: count(target.consecutiveBreaches ?? 0),
+          passes: count(target.consecutiveMet ?? 0) }
       }),
       diagnosis: array(row.diagnosis ?? []).map(parseDiagnosis),
     }
@@ -66,7 +68,7 @@ function parseTaskPlan(value: unknown) {
     subintents: array(plan.subintents).map(entry => {
       const row = object(entry)
       return { id: String(row.id), demandId: text(row.demandId), serviceId: nullable(row.serviceId, text),
-        evidenceStatus: text(row.evidenceStatus), violations: texts(row.violations), taskIds: array(row.taskIds).map(id => String(id)) }
+        priority: nullable(row.priority, count), evidenceStatus: text(row.evidenceStatus), violations: texts(row.violations), taskIds: array(row.taskIds).map(id => String(id)) }
     }),
     tasks: Object.entries(object(plan.tasks)).map(([id, entry]) => {
       const task = object(entry)

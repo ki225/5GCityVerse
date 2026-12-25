@@ -112,37 +112,49 @@ function Panel({ roundId, onRenegotiate }: Props) {
           </p>)}
         </details>)}
       </section>
-      <section aria-label="資源新鮮度">
-        <h4 className="font-bold">資源新鮮度</h4>
-        <p>{data.resources.map(row => `${row.kind} ${label(row.status)}`).join(' · ')}</p>
-        {data.metrics.map(row => <p key={row.id} className="break-all">{row.id} 指標 {label(row.status)} · {seconds(row.ageSeconds)}</p>)}
-      </section>
-      <section aria-label="節點配置">
-        <h4 className="font-bold">節點配置 · {label(data.nodeStatus)}</h4>
-        {data.nodes.length === 0 && <p>沒有節點資料。</p>}
-        {data.nodes.map(node => <p key={node.name} className="break-all">
-          {node.name} · {node.ready === null ? '狀態不明' : node.ready ? '已就緒' : '未就緒'} · 可配置 CPU {node.cpu ?? '不明'} · 記憶體 {node.memory ?? '不明'}
-        </p>)}
-        {data.nodesTruncated && <p>僅顯示部分節點。</p>}
-      </section>
-      <section aria-label="代理審查">
-        <h4 className="font-bold">代理審查</h4>
-        {data.reviews.length === 0 && <p>沒有代理審查。</p>}
-        {data.reviews.map(review => <details key={review.sender}>
-          <summary>{label(review.sender)} · {label(review.assessment)}{review.reasons.length > 0 && ` · ${reasons(review.reasons)}`}</summary>
-          <p>共 {review.total} 項證據，顯示 {review.items.length} 項</p>
-          <ul className="max-h-48 overflow-auto">{review.items.map((item, index) => <li key={index} className="break-all">
-            {item.id ?? '整體'} · {label(item.assessment)}{item.reasons.length > 0 && ` · ${reasons(item.reasons)}`}
-          </li>)}</ul>
-        </details>)}
-      </section>
-      <section aria-label="過往量測成效">
-        <h4 className="font-bold">過往量測成效</h4>
-        {data.memory.length === 0 && <p>尚無紀錄。</p>}
-        {data.memory.map(row => <p key={row.action} className="break-all">
-          {row.action} · 樣本 {row.samples} · 改善 {row.improved} · 退步 {row.regressed} · 達標 {row.met}
-        </p>)}
-      </section>
+      <ResourceEvidence data={data} />
+      <AgentEvidence data={data} />
     </>}
   </details>
+}
+
+export function ResourceEvidence({ data }: { data: Assurance }) {
+  return <>
+    <section aria-label="資源新鮮度">
+      <h4 className="font-bold">資源新鮮度</h4>
+      <p>{data.resources.map(row => `${row.kind} ${label(row.status)}`).join(' · ')}</p>
+      {data.metrics.map(row => <p key={row.id} className="break-all">{row.id} 指標 {label(row.status)} · {seconds(row.ageSeconds)}</p>)}
+    </section>
+    <section aria-label="節點配置">
+      <h4 className="font-bold">節點配置 · {label(data.nodeStatus)}</h4>
+      {data.nodes.length === 0 && <p>沒有節點資料。</p>}
+      {data.nodes.map(node => <p key={node.name} className="break-all">
+        {node.name} · {node.ready === null ? '狀態不明' : node.ready ? '已就緒' : '未就緒'} · 可配置 CPU {node.cpu ?? '不明'} · 記憶體 {node.memory ?? '不明'}
+      </p>)}
+      {data.nodesTruncated && <p>僅顯示部分節點。</p>}
+    </section>
+  </>
+}
+
+export function AgentEvidence({ data }: { data: Assurance }) {
+  return <>
+    <section aria-label="代理審查">
+      <h4 className="font-bold">代理審查</h4>
+      {data.reviews.length === 0 && <p>沒有代理審查。</p>}
+      {data.reviews.map(review => <details key={review.sender}>
+        <summary>{label(review.sender)} · {label(review.assessment)}{review.reasons.length > 0 && ` · ${reasons(review.reasons)}`}</summary>
+        <p>共 {review.total} 項證據，顯示 {review.items.length} 項</p>
+        <ul className="max-h-48 overflow-auto">{review.items.map((item, index) => <li key={index} className="break-all">
+          {item.id ?? '整體'} · {label(item.assessment)}{item.reasons.length > 0 && ` · ${reasons(item.reasons)}`}
+        </li>)}</ul>
+      </details>)}
+    </section>
+    <section aria-label="過往量測成效">
+      <h4 className="font-bold">過往量測成效</h4>
+      {data.memory.length === 0 && <p>尚無紀錄。</p>}
+      {data.memory.map(row => <p key={row.action} className="break-all">
+        {row.action} · 樣本 {row.samples} · 改善 {row.improved} · 退步 {row.regressed} · 達標 {row.met}
+      </p>)}
+    </section>
+  </>
 }

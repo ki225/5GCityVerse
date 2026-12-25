@@ -22,6 +22,8 @@ import {ExecutionTimeline} from '../../onprem/components/OnpremRuntime/results/E
 import {QosTimeline} from '../../onprem/components/OnpremRuntime/results/QosTimeline'
 import {IntentWorkspace} from '../../onprem/components/IntentWorkspace/IntentWorkspace'
 import {watchConnectionProgress,type ConnectionPollState} from '../../onprem/services/progress/ueConnectionProgress'
+import {AgentGovernance} from '../../city-map/components/demand/AgentGovernance'
+import {AgentAssurance} from '../../city-map/components/demand/AgentAssurance'
 import {ExperimentReview,LiveManagement} from './ExperimentManagement'
 import type {ManagementGoalsValue} from '../../city-map/domain/managementGoals'
 import {summarizeReceivers} from '../../city-map/domain/startupDisplay'
@@ -160,17 +162,21 @@ function LearningWorkspace(){
         {step===2 && <PanelTabs label="實驗進行中" tabs={[['network','網路狀態'],['decisions','AI 決策']]} value={liveTab} onChange={setLiveTab}/>}
         {step===3 && <PanelTabs label="實驗結果" tabs={[['ask','詢問 AI'],['report','實驗報告']]} value={resultTab} onChange={setResultTab}/>}
         <div className="city-flow-content min-h-0 flex-1 space-y-3 overflow-y-auto">
+          {step===1 && setupTab==='goals' && !live && <AgentGovernance running={false}/>}
           {step===1 && (catalog ? <CityDemandWorkspaceView onSelectDemand={setSelection} model={model} state={state} onStarted={()=>setStep(2)}
             tab={setupTab} onGoals={()=>setSetupTab('goals')} locked={live}/>:
             <CatalogState failed={Boolean(city.catalogError)} refresh={city.refreshCatalog}/>)}
           {step===2 && <>
-            {round&&live&&<LiveManagement roundId={round} decisions={liveTab==='decisions'}/>}
+            {round&&live&&(native?.managementGoals
+              ? <LiveManagement roundId={round} decisions={liveTab==='decisions'}/>
+              : <><AgentGovernance running/><AgentAssurance roundId={round}/></>)}
             <div role="tabpanel" id="learn-network-panel" aria-labelledby="learn-network-tab" hidden={liveTab!=='network'} className="space-y-3">
             {sub ? <><CityStartupView state={state} refresh={model.refreshNative}
               resumeApplication={model.hasPendingApplication()?()=>void model.resumePendingStartup():undefined}
               readReceiver={model.hasRetainedReceiver()?()=>void model.readRetainedReceiver():undefined}
               recoverWorkload={model.hasRetainedWorkload()?()=>void model.readRetainedReceiver(true):undefined}
-              retryProbe={native?.managementGoals?undefined:id=>void model.resumePendingStartup(id)}/>
+              retryProbe={native?.managementGoals?undefined:id=>void model.resumePendingStartup(id)}
+              runDiscussion={native?.managementGoals?undefined:model.runDiscussion} canRunDiscussion={model.canRunDiscussion()}/>
               {!['completed','cancelled','blocked','interrupted'].includes(sub.status) && <ScenarioLaunchProgress connection={connection}/>}</> : <ScenarioLaunchProgress/>}
             {!sub&&!flow.reference&&!flow.queued&&!flow.pending && <p>{terms.noScenario}</p>}
             <FormalIntentProgress submission={native&&!intent?null:formal.submission} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} error={formal.error}/>

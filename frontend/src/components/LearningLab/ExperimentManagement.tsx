@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { AgentEvidence, ResourceEvidence } from '../../city-map/components/demand/AgentAssurance'
 import { formatRate } from '../../city-map/domain/rateFormat'
 import { formatGoal, metricLabels, metricUnits, type GoalMetric, type ManagementGoalsValue } from '../../city-map/domain/managementGoals'
 import { serviceName } from '../../i18n/terms'
@@ -36,7 +37,8 @@ const label = (code: string) => labels[code] ?? code
 const stopLabels: Record<string, string> = {
   goals_met: '目標均達標，回合完成', observation_only: '未授權擴充，僅觀察後結束', no_action: '兩次確認未達標但均選擇不調整',
   budget_exhausted: '已達決策次數上限', baseline_timeout: '逾時仍沒有可用的基準量測', runner_unavailable: '決策代理無法使用',
-  decision_failed: '連續兩次決策失敗', rollback_failed: 'NF 副本回復失敗', internal_error: '系統內部錯誤',
+  evidence_timeout: '未取得下一次有效量測，已停止決策', recovery_unconfirmed: '量測尚未證實服務已穩定恢復', verification_failed: '未能確認調整效果或回復結果',
+  apply_ambiguous: '調整結果不明，已停止後續操作', decision_failed: '連續兩次決策失敗', rollback_failed: 'NF 副本回復失敗', internal_error: '系統內部錯誤',
 }
 const stopText = (report: ManagementReport) => report.stopReason
   ? `回合停止原因：${stopLabels[report.stopReason] ?? report.stopReason}` : '沒有記錄自動停止原因。'
@@ -67,10 +69,18 @@ const button = 'min-h-9 rounded border px-3 disabled:opacity-40'
 type Name = (demandId: string) => string
 
 function Diagnoses({ row }: { row: AssuranceDemand }) {
-  return row.diagnosis.length > 0 ? <ul className="list-disc pl-4">{row.diagnosis.map((item, i) => <li key={i}>
-    {item.summary}
-    {item.evidence.length > 0 && <span className="text-slate-600">（{item.evidence.map(e => `${label(e.key)} ${evidenceText(e.key, e.value)}`).join('；')}）</span>}
-  </li>)}</ul> : null
+  return <>
+    {row.targets.filter(t => t.incident === 'open' || t.incident === 'recovering').map(t =>
+      <p key={t.id} className="text-amber-800">
+        {label(t.metric)}{t.direction && t.direction !== 'round-trip' && ` · ${label(t.direction.toUpperCase())}`}
+        {t.incident === 'recovering' ? `正在恢復，已連續達標 ${t.passes} 次`
+          : t.breaches ? `已連續未達標 ${t.breaches} 次` : '仍待確認是否恢復'}
+      </p>)}
+    {row.diagnosis.length > 0 && <ul className="list-disc pl-4">{row.diagnosis.map((item, i) => <li key={i}>
+      {item.summary}
+      {item.evidence.length > 0 && <span className="text-slate-600">（{item.evidence.map(e => `${label(e.key)} ${evidenceText(e.key, e.value)}`).join('；')}）</span>}
+    </li>)}</ul>}
+  </>
 }
 
 function Plan({ plan, name }: { plan: TaskPlan; name: Name }) {
@@ -83,7 +93,7 @@ function Plan({ plan, name }: { plan: TaskPlan; name: Name }) {
     {plan.summary && <p>{plan.summary}</p>}
     {plan.blockedBy.length > 0 && <p className="text-amber-700">阻擋原因：{plan.blockedBy.map(row => row.split(':').map(label).join('：')).join('、')}</p>}
     <ul className="list-disc pl-4">{plan.subintents.map(row => <li key={row.id}>
-      {name(row.demandId)} · {label(row.evidenceStatus)}{row.violations.length > 0 && ` · ${row.violations.map(label).join('、')}`}
+      {name(row.demandId)}{row.priority !== null && ` · 優先級 ${row.priority}`} · {label(row.evidenceStatus)}{row.violations.length > 0 && ` · ${row.violations.map(label).join('、')}`}
     </li>)}</ul>
     <ol aria-label="工作與相依關係" className="max-h-60 list-decimal overflow-auto pl-4">{plan.tasks.map(task => <li key={task.id}>
       {title(task.id)} · {label(task.status)}{task.assessment && ` · 審查${label(task.assessment)}`}{task.reason && ` · ${label(task.reason)}`}{task.reused && ' · 沿用'}
@@ -138,7 +148,7 @@ function Live({ roundId, decisions }: { roundId: string; decisions: boolean }) {
     <h4 className="font-bold">{decisions ? '代理決策' : '即時品質與診斷'}{data && ` · ${label(data.status)}`}</h4>
     {failed && <p role="alert" className="text-red-700">資料讀取失敗，顯示內容可能不是最新。</p>}
     {!data && !failed && <p>讀取中。</p>}
-    {data?.needsRenegotiation && <p className="text-amber-700">有需求持續未達標，需要重新協商。</p>}
+    {data?.needsRenegotiation && <p className="text-amber-700">有需求持續未達標，回合結束後可查看報告並重新協商。</p>}
     {data && !decisions && <>
       {data.demands.length === 0 && <p>尚無需求量測。</p>}
       {data.demands.map(row => <div key={row.id} className="rounded border p-2">
@@ -149,16 +159,12 @@ function Live({ roundId, decisions }: { roundId: string; decisions: boolean }) {
         </p>)}
         <Diagnoses row={row} />
       </div>)}
+      <details className="space-y-2"><summary>資源狀態與節點配置</summary><ResourceEvidence data={data} /></details>
     </>}
     {data && decisions && <>
+      <details className="space-y-2"><summary>各代理的審查依據與歷史成效</summary><AgentEvidence data={data} /></details>
       {data.managementReportInvalid && <p role="alert" className="text-red-700">決策紀錄格式無法辨識。</p>}
       {!data.managementReportInvalid && <Decisions rows={report?.decisions ?? []} name={id => id} />}
-      {data.reviews.length > 0 && <div>
-        <p className="font-semibold">目前代理審查</p>
-        <ul className="list-disc pl-4">{data.reviews.map(review => <li key={review.sender}>
-          {label(review.sender)} · {label(review.assessment)}{review.reasons.length > 0 && ` · ${review.reasons.map(label).join('、')}`}
-        </li>)}</ul>
-      </div>}
     </>}
   </section>
 }
