@@ -1,6 +1,7 @@
 from starlette.responses import JSONResponse
 
-from backend.onprem.api.common.http_boundary import command_body, required_id
+from backend.onprem.api.common.http_boundary import command_body, query_id, required_id
+from backend.onprem.orchestration.observations.network_state import network_state
 from backend.onprem.core.errors import ApplicationError
 from backend.onprem.intents.application.execution import invoke
 
@@ -27,6 +28,18 @@ class AgentController:
             value = dict(agents=registry.discover(params.get('capability'), params.get('domain'),
                                                   include_disabled=params.get('includeDisabled') == 'true'))
         return JSONResponse(value, headers={'Cache-Control': 'no-store'})
+
+    async def network_state(self, request):
+        run = query_id(request, 'roundId')
+        coordinator = self.context.round_coordinator
+        if not coordinator or not self.context.agent_registry.discover('observe_network'):
+            raise ApplicationError(503, 'agent.observation_unavailable', 'Network observer unavailable')
+        store = coordinator.direct.store
+        current = await invoke(store.current, run)
+        if not current or current['stage'] != 'running':
+            raise ApplicationError(409, 'agent.not_running', 'Network state requires a running round')
+        body, rtt = await invoke(store.decision_inputs, run)
+        return JSONResponse(network_state(self.context, body, current, rtt), headers={'Cache-Control': 'no-store'})
 
     async def approval(self, request):
         authorization = self.context.intent_service.scenario_iteration_runner.authorization

@@ -1,0 +1,115 @@
+import math
+import time
+
+from backend.onprem.core.time_codec import COMMISSION_MAX_AGE_SECONDS, FUTURE_SKEW_SECONDS, seconds
+from backend.onprem.domain.city.startup import deployed_gnb_cells
+from backend.onprem.runtime.ue.direct_gnb import serving_topology
+from backend.onprem.runtime.ue.gnb_deployment import ready
+
+MAX_NODES = 50
+_KINDS = ("Pod", "Deployment", "StatefulSet", "Node")
+_ROW_FIELDS = ("state", "podName", "applicationSite", "position", "expectedGnbId",
+               "pduSessionId", "actualGnbId", "upfId", "direction", "offeredBps", "pduEstablished",
+               "trafficStarted")
+
+
+def _condition(obj):
+    return next((c["status"] == "True" for c in obj.get("status", {}).get("conditions", [])
+                 if c["type"] == "Ready"), None)
+
+
+def _freshness(stamp, now, max_age):
+    observed = seconds(stamp, measurement=True)
+    if observed is None or now - observed < -FUTURE_SKEW_SECONDS:
+        return dict(status="unknown", observedAt=None, ageSeconds=None)
+    age = max(0, now - observed)
+    return dict(status="fresh" if age <= max_age else "stale", observedAt=observed, ageSeconds=round(age, 3))
+
+
+def _source(cache, kind):
+    if cache is None or kind not in cache.synced:
+        return "unknown"
+    return "stale" if kind in cache.errors else "fresh"
+
+
+def _workloads(cache):
+    result = []
+    for kind in ("Pod", "Deployment", "StatefulSet"):
+        for obj in cache.list(kind) if cache is not None else ():
+            meta, status = obj["metadata"], obj.get("status", {})
+            labels = meta.get("labels", {})
+            result.append(dict(
+                kind=kind, name=meta["name"], component=labels.get("cityverse.io/component"),
+                site=labels.get("cityverse.io/site"), node=obj["spec"].get("nodeName"),
+                phase=status.get("phase"), ready=_condition(obj), replicas=obj["spec"].get("replicas"),
+                readyReplicas=status.get("readyReplicas")))
+    return result
+
+
+def _topology(context):
+    commission = getattr(context, "bootstrap_commission", None)
+    if commission is None or context.kube_cache is None:
+        return dict(status="unknown", gnbs=None, sites=None)
+    city = serving_topology(context)
+    live = {p["metadata"].get("labels", {}).get("app.kubernetes.io/name")
+            for p in context.kube_cache.list("Pod", {"cityverse.io/component": "gnb"}) if ready(p)}
+    source = _source(context.kube_cache, "Pod")
+    gnbs = [dict(id=c["id"], ready=None if source == "unknown" or "workload" not in c else c["workload"] in live)
+            for c in deployed_gnb_cells(city)]
+    return dict(status=source, gnbs=gnbs, sites=sorted(city["city"]["sites"]))
+
+
+def _nodes(cache):
+    nodes = sorted(cache.list("Node"), key=lambda n: n["metadata"]["name"]) if cache is not None else []
+    return dict(
+        status=_source(cache, "Node"), truncated=len(nodes) > MAX_NODES,
+        items=[dict(name=n["metadata"]["name"], ready=_condition(n),
+                    allocatable={k: n.get("status", {}).get("allocatable", {}).get(k) for k in ("cpu", "memory")})
+               for n in nodes[:MAX_NODES]])
+
+
+def _probe(probe):
+    if not probe:
+        return None
+    return dict(demandId=probe.get("demandId"), observedAt=probe.get("observedAt"),
+                lossRatio=probe.get("lossRatio"), rttMs=dict(p95=(probe.get("rttMs") or {}).get("p95")))
+
+
+def _interval(sample):
+    if not sample:
+        return None
+    value = {key: sample.get(key) for key in (
+        "sequence", "observedAt", "sampledAt", "direction", "receivedBytes", "nativeJobId")}
+    for key in ("receiverInterval", "senderInterval"):
+        value[key] = {name: (sample.get(key) or {}).get(name) for name in ("bits_per_second", "start", "end")}
+    return dict(value, applicationProbe=_probe(sample.get("applicationProbe")))
+
+
+def network_state(context, body, current, latest_rtt, *, now=None):
+    now = time.time() if now is None else now
+    if not math.isfinite(now):
+        raise ValueError("now must be finite")
+    rows = {r["demandId"]: r for r in current["startupReceipt"]["demands"]}
+    targets = body.get("qualityTargets", {})
+    latest = {m["demandId"]: m for m in current.get("recentIntervals", [])}
+    demands, metrics = {}, {}
+    for demand in body["cityScenarioDefinition"]["demands"]:
+        key = demand["demandId"]
+        row = rows[key]
+        sample = latest.get(key) or row.get("receiverMeasurement")
+        demands[key] = dict(demand, qualityTargets=targets.get(key, []), latestInterval=_interval(sample),
+                            measurementFailed=bool(row.get("measurementError")),
+                            **{k: row.get(k) for k in _ROW_FIELDS})
+        sample = sample or {}
+        metrics[key] = _freshness(sample.get("observedAt", sample.get("sampledAt")), now, COMMISSION_MAX_AGE_SECONDS)
+    cache = context.kube_cache
+    return dict(
+        demands=demands,
+        workloads=_workloads(cache),
+        latestRttObservation=_probe(latest_rtt),
+        roundId=current.get("roundId"), sequence=current.get("sequence"),
+        metadata=dict(
+            generatedAt=now, maxAgeSeconds=COMMISSION_MAX_AGE_SECONDS, metrics=metrics,
+            latestRtt=_freshness((latest_rtt or {}).get("observedAt"), now, COMMISSION_MAX_AGE_SECONDS),
+            resources={kind: _source(cache, kind) for kind in _KINDS},
+            topology=_topology(context), capacity=_nodes(cache)))

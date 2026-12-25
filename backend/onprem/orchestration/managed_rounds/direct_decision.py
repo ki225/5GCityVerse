@@ -14,6 +14,7 @@ from backend.onprem.domain.intents.contracts import closed
 from backend.onprem.governance.authorization import ActionAuthorization
 from backend.onprem.governance.managed_actions import scale_rejection
 from backend.onprem.domain.intents.proposal_schema import validate
+from backend.onprem.orchestration.observations.network_state import network_state
 from backend.onprem.runtime.scenarios.decision_actions import DecisionActions, action_catalog
 from backend.onprem.runtime.ue.direct_gnb import candidates, serving_topology
 
@@ -52,31 +53,6 @@ def decision_schema(catalog, demands, city, scale, facilities):
                 fields.update(uplinkKbps=rate, downlinkKbps=rate)
         branches.append(closed({kind: closed(fields)}))
     return closed({"reason": TEXT, "choice": {"anyOf": branches}})
-
-
-def workload_view(cache):
-    result = []
-    for kind in ("Pod", "Deployment", "StatefulSet"):
-        for obj in cache.list(kind):
-            m, status = obj["metadata"], obj.get("status", {})
-            labels = m.get("labels", {})
-            result.append(
-                dict(
-                    kind=kind,
-                    name=m["name"],
-                    component=labels.get("cityverse.io/component"),
-                    site=labels.get("cityverse.io/site"),
-                    node=obj["spec"].get("nodeName"),
-                    phase=status.get("phase"),
-                    ready=next(
-                        (c["status"] == "True" for c in status.get("conditions", []) if c["type"] == "Ready"),
-                        None,
-                    ),
-                    replicas=obj["spec"].get("replicas"),
-                    readyReplicas=status.get("readyReplicas"),
-                )
-            )
-    return result
 
 
 class DirectDecisionRunner:
@@ -169,46 +145,13 @@ class DirectDecisionRunner:
                 await event("deciding", trigger=trigger)
                 self.authorization.require_planner()
                 body, latest_rtt = await asyncio.to_thread(direct.store.decision_inputs, run)
-                definition = body["cityScenarioDefinition"]
-                rows = current["startupReceipt"]["demands"]
                 targets = body.get("qualityTargets", {})
-                latest = {m["demandId"]: m for m in current.get("recentIntervals", [])}
-                demands = {}
-                for d in definition["demands"]:
-                    row = next(r for r in rows if r["demandId"] == d["demandId"])
-                    sample = latest.get(d["demandId"]) or row.get("receiverMeasurement")
-                    demands[d["demandId"]] = dict(
-                        d,
-                        qualityTargets=targets.get(d["demandId"], []),
-                        latestInterval=sample,
-                        **{
-                            k: row.get(k)
-                            for k in (
-                                "state",
-                                "measurementError",
-                                "podName",
-                                "applicationSite",
-                                "position",
-                                "expectedGnbId",
-                                "pduSessionId",
-                                "actualGnbId",
-                                "upfId",
-                                "direction",
-                                "offeredBps",
-                                "pduEstablished",
-                                "trafficStarted",
-                            )
-                        },
-                    )
-                data = dict(
-                    demands=demands,
-                    workloads=workload_view(self.context.kube_cache),
-                    latestRttObservation=latest_rtt,
-                    previousDecisions=[
-                        {k: d.get(k) for k in ("choice", "applied", "improved", "error", "comparisons")}
-                        for d in current.get("aiDecisions", [])[-5:]
-                    ],
-                )
+                data = network_state(self.context, body, current, latest_rtt)
+                demands = data["demands"]
+                data["previousDecisions"] = [
+                    {k: d.get(k) for k in ("choice", "applied", "improved", "errorCode", "comparisons")}
+                    for d in current.get("aiDecisions", [])[-5:]
+                ]
                 from backend.onprem.agents.model.model_client import OpenAIClient
 
                 client = (
@@ -238,6 +181,7 @@ class DirectDecisionRunner:
                         "discussion",
                         data,
                         "Assess capacity, QoS and session continuity from these measurements and targets. "
+                        "Treat stale or unknown evidence as unverified. Distinguish allocatable from free capacity. "
                         "State concrete observations or missing metrics for each perspective.",
                         roles,
                         "qos_policy",
