@@ -3,6 +3,7 @@ import time
 
 from backend.onprem.core.time_codec import COMMISSION_MAX_AGE_SECONDS, FUTURE_SKEW_SECONDS, seconds
 from backend.onprem.domain.city.startup import deployed_gnb_cells
+from backend.onprem.domain.scenarios.assurance import assurance
 from backend.onprem.runtime.ue.direct_gnb import serving_topology
 from backend.onprem.runtime.ue.gnb_deployment import ready
 
@@ -80,8 +81,10 @@ def _interval(sample):
         return None
     value = {key: sample.get(key) for key in (
         "sequence", "observedAt", "sampledAt", "direction", "receivedBytes", "nativeJobId")}
-    for key in ("receiverInterval", "senderInterval"):
-        value[key] = {name: (sample.get(key) or {}).get(name) for name in ("bits_per_second", "start", "end")}
+    for key in ("receiverInterval", "senderInterval", "receiverWindow"):
+        if not sample.get(key):
+            continue
+        value[key] = {name: (sample.get(key) or {}).get(name) for name in ("bits_per_second", "start", "end", "seconds", "closedAt")}
     return dict(value, applicationProbe=_probe(sample.get("applicationProbe")))
 
 
@@ -101,10 +104,13 @@ def network_state(context, body, current, latest_rtt, *, now=None):
                             measurementFailed=bool(row.get("measurementError")),
                             **{k: row.get(k) for k in _ROW_FIELDS})
         sample = sample or {}
-        metrics[key] = _freshness(sample.get("observedAt", sample.get("sampledAt")), now, COMMISSION_MAX_AGE_SECONDS)
+        observed = (sample.get("receiverInterval") or {}).get("closedAt") or sample.get("sampledAt") or sample.get("observedAt")
+        metrics[key] = _freshness(observed, now, COMMISSION_MAX_AGE_SECONDS)
+        if row.get("measurementError") or (row.get("jobId") and sample.get("nativeJobId") != row["jobId"]):
+            metrics[key]["status"] = "unknown"
     cache = context.kube_cache
     return dict(
-        demands=demands,
+        demands=demands, assurance=assurance(current, targets, now=now), mode=current.get("agentMode", "automatic"),
         workloads=_workloads(cache),
         latestRttObservation=_probe(latest_rtt),
         roundId=current.get("roundId"), sequence=current.get("sequence"),

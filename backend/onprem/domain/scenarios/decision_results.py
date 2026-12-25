@@ -16,6 +16,8 @@ from backend.onprem.domain.intents.quality_targets import (
 def metric(target, report):
     echo = report.get("applicationProbe") or {}
     if is_rate_target(target) and report.get("direction") == "ul":
+        if target.get("windowMs") == 5000:
+            return (report.get("receiverWindow") or {}).get("bits_per_second")
         return (report.get("receiverInterval") or {}).get("bits_per_second")
     if is_rtt_target(target):
         return (echo.get("rttMs") or {}).get("p95")
@@ -118,6 +120,10 @@ def measure(snapshot, sample, stamp):
         if sample.get("windowOpenedAt", 0) < d["appliedAt"]:
             break
         targets = d["targets"][demand]
+        window = sample.get("receiverWindow")
+        if (window and any(is_rate_target(t) and t.get("windowMs") == 5000 for t in targets)
+                and window["closedAt"] - window["seconds"] < d["appliedAt"]):
+            break
         before = d["baseline"].get(demand, {})
         comparison = []
         for target in targets:

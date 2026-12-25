@@ -11,7 +11,7 @@ def snapshot():
     demand = dict(
         state="traffic-active", podName="ue", actualGnbId="g", expectedGnbId="g", pduEstablished=True,
         pduSessionId=1, measurementFailed=False,
-        qualityTargets=quality_targets(next(iter(QUALITY_THRESHOLDS.values())), 5000, 1_200_000),
+        qualityTargets=quality_targets(next(iter(QUALITY_THRESHOLDS.values())), 1000, 1_200_000),
         latestInterval=dict(direction="ul", receiverInterval=dict(bits_per_second=1_200_000),
                             applicationProbe=dict(rttMs=dict(p95=10), lossRatio=0)))
     return dict(

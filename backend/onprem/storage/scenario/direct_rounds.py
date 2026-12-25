@@ -228,6 +228,7 @@ class DirectRounds:
                 sample = fields.get('receiverMeasurement')
                 if sample and sample != target.get('receiverMeasurement'):
                     sample = dict(sample, sequence=sequence, observedAt=stamp, demandId=demand_id,
+                                  pduSessionId=target.get("pduSessionId"),
                                   ueId=target['ueId'], serviceId=target['serviceId'])
                     history = value.setdefault('recentIntervals', [])
                     history.append(sample)

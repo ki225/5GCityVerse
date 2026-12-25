@@ -30,6 +30,9 @@ def _live(demand, snapshot, key):
         return "not_live"
     if demand.get("measurementFailed"):
         return "measurement_failed"
+    evidence = snapshot.get("assurance", {}).get("demands", {}).get(key, {})
+    if evidence.get("status") == "unknown" and "no_targets" not in evidence["reasons"]:
+        return "metric_stale" if "evidence_stale" in evidence["reasons"] else "metric_missing"
     status = snapshot["metadata"]["metrics"].get(key, {}).get("status")
     if status != "fresh" or not demand.get("latestInterval"):
         return "metric_stale" if status == "stale" else "metric_missing"
