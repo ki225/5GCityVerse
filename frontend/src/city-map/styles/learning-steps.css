@@ -1,0 +1,14 @@
+.city-flow-panel .city-flow-content { overflow-wrap:anywhere; }
+.city-flow-panel .learning-tabs { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); flex-shrink:0; gap:4px; padding:6px 12px; border-bottom:1px solid var(--experiment-border); background:#fff; }
+.city-flow-panel .learning-tabs button { min-height:40px; border-radius:8px; font-size:13px; color:var(--experiment-muted); }
+.city-flow-panel .learning-tabs button[aria-selected="true"] { background:#edf7f4; color:#0f766e; font-weight:700; }
+.city-flow-panel .learning-actions { display:flex; flex-wrap:wrap; flex-shrink:0; justify-content:flex-end; align-items:center; gap:8px; padding:10px 12px; border-top:1px solid var(--experiment-border); background:#fff; }
+.city-flow-panel .city-flow-content .learning-actions { position:sticky; bottom:-20px; z-index:2; }
+.city-flow-panel .learning-actions button:disabled { opacity:.4; cursor:not-allowed; }
+.city-flow-panel .learning-actions [role="alert"] { width:100%; color:#991b1b; font-size:13px; }
+.city-flow-panel .learning-summary { padding:12px; border:1px solid var(--experiment-border); border-radius:12px; background:#fff; }
+.city-flow-panel .learning-summary dl > div { display:flex; justify-content:space-between; gap:12px; }
+@media(max-width:599px) {
+  .city-flow-panel .city-flow-content .learning-actions { bottom:-12px; }
+  .city-flow-panel .learning-actions button { flex:1 1 auto; }
+}
