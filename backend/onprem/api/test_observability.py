@@ -74,3 +74,45 @@ class ObservabilityTest(ApiCase):
             emit(db, 'trial', 'nf', 'incomplete')
             raise RuntimeError()
         self.assertFalse((await self.read(source='nf'))['items'])
+
+    async def test_masked_log_history_and_source_filter(self):
+        import time
+        self.begin()
+        logs = self.context.logs
+        now = time.time()
+        logs.put('pod/ue', 'WARN connection lost', now, origin='line')
+        logs.put('pod/ue', 'WARN connection lost', now, True, 'line')
+        logs.put('pod/amf', 'Authorization: ' + 'omitted', now)
+        logs.put('pod/ue', 'earlier', now - 100)
+        logs.flush()
+        self.store.update('trial', stage='completed')
+        logs.put('pod/ue', 'newer', now + 30)
+        logs.flush()
+        result = await self.read('logs', roundId='trial', source=['pod/ue', 'pod/amf'])
+        self.assertEqual([r['text'] for r in result['items']], ['[redacted]', 'WARN connection lost'])
+        self.assertTrue(result['items'][1]['previous'])
+        self.assertEqual(len((await self.read('logs', source='pod/ue', level='warning', at=now))['items']), 1)
+        self.assertEqual((await self.client.get('/api/observability/logs?at=nan')).status_code, 400)
+
+    async def test_native_container_stream(self):
+        from contextlib import asynccontextmanager
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from datetime import datetime, timezone
+        from backend.onprem.orchestration.observations.logs import stream
+        self.begin()
+
+        async def lines():
+            yield (datetime.now(timezone.utc).isoformat() + ' UE ready\n').encode()
+
+        @asynccontextmanager
+        async def process(*args):
+            self.assertIn('--previous', args)
+            self.assertNotIn('--follow', args)
+            yield SimpleNamespace(stdout=lines(), stderr=SimpleNamespace(read=AsyncMock()), wait=AsyncMock(return_value=0))
+
+        cache = SimpleNamespace(get=lambda *a, **kw: True, client=SimpleNamespace(process=process))
+        await stream(cache, self.context.logs, ('u', 'ue', 1), 'radio', False, True)
+        self.context.logs.flush()
+        rows = (await self.read('logs', source='radio/ue'))['items']
+        self.assertEqual([(r['text'], r['previous']) for r in rows], [('UE ready', True)])

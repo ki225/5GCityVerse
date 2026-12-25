@@ -23,6 +23,8 @@ from backend.onprem.orchestration.commission.intent_population import ResidentPo
 from backend.onprem.orchestration.composition.intent_service import configured_intent_service
 from backend.onprem.orchestration.observations.topology import TopologyMonitor
 from backend.onprem.orchestration.observations.recorder import Recorder
+from backend.onprem.orchestration.observations.logs import run_logs
+from backend.onprem.storage.journals.logs import LogArchive
 from backend.onprem.orchestration.scenario_runs.service import ScenarioCommands, ScenarioScheduler
 from backend.onprem.intents.application.city_demand_workspace import CityDemandWorkspace
 from backend.onprem.intents.sources.city_demand_source import FrozenCityDemandSource, OperatorCityDemandAuthority
@@ -43,6 +45,7 @@ class ApplicationContext:
         self.resident_population = ResidentPopulationRepository(population)
         self.scenario_schedule = ScenarioScheduleRepository(RoundDatabase(settings.round_state_file), initialize=False)
         self.recorder = Recorder(self)
+        self.logs = LogArchive(settings.round_state_file.with_name('observability-logs.sqlite3'))
         if self.kube_cache:
             self.kube_cache.observe = self.recorder.resource
         self.city_bootstrap = CityBootstrap(self)
@@ -60,6 +63,7 @@ class ApplicationContext:
         await asyncio.to_thread(self.resident_population.initialize, [b.resident() for b in roster])
         await asyncio.to_thread(self.scenario_schedule.initialize)
         await asyncio.to_thread(self.agent_journal.initialize)
+        await asyncio.to_thread(self.logs.initialize)
         for agent_id in await asyncio.to_thread(self.agent_journal.disabled):
             self.agent_registry.set_active(agent_id, False)
         await asyncio.to_thread(self.city_demand_workspace.repository.initialize)
@@ -69,6 +73,7 @@ class ApplicationContext:
         closing = asyncio.Event()
         self.recorder.add('system', 'backend_started')
         recording = asyncio.create_task(self.recorder.run(closing))
+        collecting = asyncio.create_task(run_logs(self, stop))
         try:
             if self.kube_cache:
                 self.kube_cache.start()
@@ -80,6 +85,7 @@ class ApplicationContext:
             yield
         finally:
             stop.set()
+            await collecting
             await self.scenario_scheduler.close()
             if self.round_coordinator:
                 await self.round_coordinator.close()

@@ -1,4 +1,5 @@
 import asyncio
+import math
 import sqlite3
 import time
 
@@ -19,7 +20,7 @@ def arguments(request, extra=()):
     allowed = {'range', 'roundId', 'limit', 'before', *extra}
     spans = {'15m': 900, '1h': 3600, '24h': 86400, 'all': None}
     period = query.get('range', 'all')
-    if period not in spans or any(k not in allowed or len(query.getlist(k)) != 1 or len(query[k]) > 256
+    if period not in spans or any(k not in allowed or (k != 'source' and len(query.getlist(k)) != 1) or len(query[k]) > 256
                                   or '\x00' in query[k] for k in query):
         raise ApplicationError(400, 'invalid_filter', 'Invalid observation filter')
     return dict(query), spans[period], positive(query.get('before', str(2**63-1)), 2**63-1), positive(query.get('limit', '100'), 500)
@@ -50,6 +51,42 @@ class Observability:
     def __init__(self, context):
         self.context = context
         self.database = context.scenario_schedule.database
+
+    async def logs(self, request):
+        filters, span, before, limit = arguments(request, ('source', 'level', 'q', 'at'))
+        sources = request.query_params.getlist('source')
+        if len(sources) > 128 or any(not s or len(s) > 512 for s in sources):
+            raise ApplicationError(400, 'invalid_source', 'Invalid source filter')
+        try:
+            at = float(filters.get('at', 0))
+            if not math.isfinite(at) or at < 0:
+                raise ValueError
+        except ValueError:
+            raise ApplicationError(400, 'invalid_time', 'Invalid timestamp') from None
+        archive = self.context.logs
+
+        def read():
+            run = filters.get('roundId')
+            with self.database.readonly_connection() as db:
+                since = at - 60 if at else start_time(db, run, span)
+                until = at + 60 if at else time.time() + 1
+                if run:
+                    row = db.execute("""SELECT s.submitted_at,r.released,json_extract(r.snapshot,'$.observedAt')
+                        FROM rounds r JOIN scenario_submissions s ON s.queue_id=json_extract(r.snapshot,'$.queueId')
+                        WHERE r.round_id=?""", (run,)).fetchone()
+                    if not row:
+                        return [], []
+                    since = max(since, row[0])
+                    if row[1]:
+                        from backend.onprem.core.time_codec import seconds
+                        until = min(until, seconds(row[2]))
+            return archive.search(filters, sources, since, until, before, limit)
+
+        items, names = await asyncio.to_thread(read)
+        status = 'backend' if not self.context.kube_cache else f'backend + {len(archive.active)} containers'
+        if archive.failures or archive.dropped:
+            status += f' | unavailable {len(archive.failures)} | dropped {archive.dropped}'
+        return reply(dict(page(items, limit), sources=sorted(set(names) | archive.active), collector=status))
 
     async def events(self, request):
         filters, span, before, limit = arguments(request, ('source', 'level', 'ueId', 'resource', 'site', 'operation', 'q'))
