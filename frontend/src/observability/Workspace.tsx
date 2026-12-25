@@ -2,6 +2,7 @@ import { useEffect, useState, type ComponentType, type MouseEvent } from 'react'
 import './workspace.css';
 import Events from './Events';
 import Logs from './Logs';
+import { Overview, Metrics } from './Dashboard';
 
 const VIEW_LABELS = { overview: '總覽', events: '事件', logs: '日誌', metrics: '指標', experiments: '實驗歷史' } as const;
 const RANGE_LABELS = { '15m': '最近 15 分鐘', '1h': '最近 1 小時', '24h': '最近 24 小時', all: '全部' } as const;
@@ -19,10 +20,10 @@ function Placeholder(_props: ObservabilityViewProps) {
 }
 
 const VIEWS: Record<ObservabilityView, ComponentType<ObservabilityViewProps>> = {
-    overview: Placeholder,
+    overview: Overview,
     events: Events,
     logs: Logs,
-    metrics: Placeholder,
+    metrics: Metrics,
     experiments: Placeholder,
 };
 

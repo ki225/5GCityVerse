@@ -20,9 +20,12 @@ def emit(db, run, source, kind, *, level='info', ue=None, resource=None, site=No
          json.dumps({k: v for k, v in detail.items() if v is not None}, ensure_ascii=False)))
 
 
-def read_events(db, filters, since, before, limit):
+def read_events(db, filters, since, before, limit, until=None):
     conditions = ['at >= ?', 'id < ?']
     args = [since, before]
+    if until is not None:
+        conditions.append('at <= ?')
+        args.append(until)
     for key in ('roundId', 'source', 'level', 'ueId', 'resource', 'site', 'operation'):
         if filters.get(key):
             conditions.append(key + ' = ?')

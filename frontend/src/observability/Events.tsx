@@ -94,7 +94,9 @@ export default function Events({ filters: { roundId, range } }: ObservabilityVie
     const [exportError, setExportError] = useState('');
     const exporter = useRef<AbortController>();
 
+    const at = Number(new URLSearchParams(window.location.search).get('at'));
     const base = new URLSearchParams({ range, limit: '100' });
+    if (Number.isFinite(at) && at > 0) base.set('at', String(at));
     if (roundId) base.set('roundId', roundId);
     for (const name of FIELD_NAMES) if (applied[name]) base.set(name, applied[name]);
     const before = cursors[cursors.length - 1];
@@ -184,6 +186,8 @@ export default function Events({ filters: { roundId, range } }: ObservabilityVie
     }
 
     return <section className="obs-ev">
+        {base.has('at') && <div className="obs-ev-bar">顯示 {time(at)} 前後 60 秒
+            <a href={window.location.href.replace(/([?&])at=[^&]*/, '$1')} onClick={openLogs}>清除時間定位</a></div>}
         <form className="obs-filters" onSubmit={apply}>
             {FIELD_NAMES.map((name) => <label key={name}>{FIELDS[name]}
                 {OPTIONS[name]

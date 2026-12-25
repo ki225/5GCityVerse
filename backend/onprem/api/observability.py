@@ -26,6 +26,16 @@ def arguments(request, extra=()):
     return dict(query), spans[period], positive(query.get('before', str(2**63-1)), 2**63-1), positive(query.get('limit', '100'), 500)
 
 
+def anchor(filters):
+    try:
+        at = float(filters.get('at', 0))
+        if not math.isfinite(at) or at < 0:
+            raise ValueError
+        return at
+    except ValueError:
+        raise ApplicationError(400, 'invalid_time', 'Invalid timestamp') from None
+
+
 def start_time(db, run, span):
     if span is None:
         return 0
@@ -57,12 +67,7 @@ class Observability:
         sources = request.query_params.getlist('source')
         if len(sources) > 128 or any(not s or len(s) > 512 for s in sources):
             raise ApplicationError(400, 'invalid_source', 'Invalid source filter')
-        try:
-            at = float(filters.get('at', 0))
-            if not math.isfinite(at) or at < 0:
-                raise ValueError
-        except ValueError:
-            raise ApplicationError(400, 'invalid_time', 'Invalid timestamp') from None
+        at = anchor(filters)
         archive = self.context.logs
 
         def read():
@@ -89,13 +94,14 @@ class Observability:
         return reply(dict(page(items, limit), sources=sorted(set(names) | archive.active), collector=status))
 
     async def events(self, request):
-        filters, span, before, limit = arguments(request, ('source', 'level', 'ueId', 'resource', 'site', 'operation', 'q'))
+        filters, span, before, limit = arguments(request, ('source', 'level', 'ueId', 'resource', 'site', 'operation', 'q', 'at'))
+        at = anchor(filters)
 
         def read():
             with self.database.readonly_connection() as db:
                 db.row_factory = sqlite3.Row
-                since = start_time(db, filters.get('roundId'), span)
-                return page(read_events(db, filters, since, before, limit), limit)
+                since = at - 60 if at else start_time(db, filters.get('roundId'), span)
+                return page(read_events(db, filters, since, before, limit, until=at + 60 if at else None), limit)
 
         return reply(await asyncio.to_thread(read))
 
