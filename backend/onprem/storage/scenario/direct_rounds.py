@@ -1,9 +1,11 @@
 """Persist direct execution in the submission queue and the round business journal."""
 from datetime import datetime, timezone
 import json
+import math
 import time
 from uuid import uuid4
 
+from backend.onprem.domain.intents.quality_targets import LOSS_METRIC, RATE_METRIC, RTT_METRIC
 from backend.onprem.domain.scenarios.demand import idle_snapshot
 from backend.onprem.domain.scenarios.lifecycle import round_released
 
@@ -117,6 +119,59 @@ class DirectRounds:
             rtt = db.execute('SELECT observation FROM rtt_observations WHERE round_id=? ORDER BY rowid DESC LIMIT 1',
                              (run,)).fetchone()
         return body, json.loads(rtt[0]) if rtt else None
+
+    def related_outcomes(self, run, *, limit=30):
+        if limit <= 0:
+            return []
+
+        def services(definition):
+            return {d['serviceId'] for d in definition['demands']}
+
+        def finite(value):
+            return type(value) in (int, float) and math.isfinite(value)
+
+        result = []
+        with self.database.readonly_connection() as db:
+            current = db.execute("SELECT r.ordinal,s.body FROM rounds r JOIN scenario_submissions s ON "
+                                 "s.queue_id=json_extract(r.snapshot,'$.queueId') WHERE r.round_id=?",
+                                 (run,)).fetchone()
+            if not current:
+                raise KeyError(run)
+            city = db.execute("SELECT city_id FROM city_demand_runs WHERE run_id=?", (run,)).fetchone()
+            if not city:
+                return []
+            definition = json.loads(current[1])['cityScenarioDefinition']
+            wanted = services(definition)
+            rounds = db.execute(
+                "SELECT r.ordinal,s.body FROM (SELECT ordinal,snapshot FROM rounds WHERE ordinal<? AND released=1 "
+                "ORDER BY ordinal DESC LIMIT 100) r JOIN scenario_submissions s ON "
+                "s.queue_id=json_extract(r.snapshot,'$.queueId') "
+                "JOIN city_demand_runs c ON c.run_id=s.round_id AND c.city_id=? "
+                "WHERE json_extract(s.body,'$.cityScenarioDefinition.configRevision')=? ORDER BY r.ordinal DESC",
+                (current[0], city[0], definition['configRevision'])).fetchall()
+            for ordinal, body in rounds:
+                if services(json.loads(body)['cityScenarioDefinition']) != wanted:
+                    continue
+                decisions = db.execute(
+                    "SELECT d.value FROM rounds r, json_each(r.snapshot,'$.aiDecisions') d WHERE r.ordinal=? "
+                    "AND json_extract(d.value,'$.measurementState')='measured' ORDER BY d.key DESC LIMIT ?",
+                    (ordinal, limit - len(result))).fetchall()
+                for row in decisions:
+                    decision = json.loads(row[0])
+                    changes = {}
+                    for comparison in decision.get('comparisons', {}).values():
+                        if not comparison.get('sameJob'):
+                            continue
+                        for m in comparison['metrics']:
+                            if (m['metric'] in (RATE_METRIC, RTT_METRIC, LOSS_METRIC)
+                                    and all(finite(m.get(k)) for k in ('before', 'after', 'deltaDeficit'))):
+                                changes[m['metric']] = changes.get(m['metric'], 0) + m['deltaDeficit']
+                    result.append(dict(action=decision.get('action'), outcome=decision.get('outcome'),
+                                       fulfilment=decision.get('fulfilment'), improved=decision.get('improved'),
+                                       deficitChanges=changes))
+                if len(result) >= limit:
+                    break
+        return result
 
     def operation(self, key):
         from backend.onprem.domain.scenarios.decision_results import discussion
