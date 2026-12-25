@@ -36,7 +36,8 @@ def service_plans(context, demands):
                 reason = ('session_conflict' if conflict else 'no_application_site' if unavailable
                           else 'inventory_unknown' if not fresh else 'position_unknown')
                 plan = dict(status='negotiate' if conflict or unavailable else 'unknown', reasons=[reason],
-                            gnbId=None, applicationSite=None, minimumRttMs=None, selectedRttMs=None, echoLossRatio=None)
+                            gnbId=None, applicationSite=None, minimumRttMs=None, selectedRttMs=None,
+                            selectedUpfId=None, selectedUpfSite=None, echoLossRatio=None)
             else:
                 plan = evaluate_path(topology, point, active, current, d['qualityTargets'], d['offeredBps'],
                                      current_gnb=d.get('actualGnbId'), current_upf=d.get('upfId'),

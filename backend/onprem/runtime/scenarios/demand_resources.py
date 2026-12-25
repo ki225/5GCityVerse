@@ -44,9 +44,11 @@ class DemandResources:
         ue = self.demand.ue_id
         resident = self.context.city_bootstrap.residents.get(ue, {})
         policy = self.commission.city.definition.bootstrap
-        cell = self.target
-        if cell not in available_cells(self.context, self.topology, self.position, self.services):
+        cell = next((c for c in available_cells(self.context, self.topology, self.position, self.services)
+                     if self.target and c['id'] == self.target['id']), None)
+        if not cell:
             raise RuntimeError('Target gNB is no longer available')
+        self.target = cell
         registered = resident.get('state') == 'registered'
         if not registered and not resident.get('reattachFromUid'):
             raise RuntimeError(f'{ue} has no registered resident')
@@ -125,6 +127,8 @@ class DemandResources:
         result = await asyncio.to_thread(client.select_session, request)
         for name, spec in self.smf['targets'].items():
             if name == result['name'] or spec.get('native_upf_id') == result['upfId']:
+                if native['sessionState'] == 'absent' and name != planned:
+                    raise RuntimeError(f"SMF selected {name} instead of {planned} for {native['supi']}")
                 return dict(upfId=name)
         raise ValueError(f"Unconfigured serving UPF {result['name']} for {native['supi']}")
 
@@ -159,6 +163,8 @@ class DemandResources:
         if not tun:
             raise RuntimeError(f'No UE interface for PDU address {address}')
         serving = await self._session_target(native) if len(self.smf['targets']) > 1 else {}
+        if serving and serving['upfId'] != self.row['upfId']:
+            raise RuntimeError(f"PDU for {service.id} is on {serving['upfId']}, not {self.row['upfId']}")
         return dict(**serving, pduEstablished=True, reusedPdu=reused, ueIp=address, tun=tun,
                     pduSessionId=native['nextPduSessionId'], sessionKey=dict(ueId=self.demand.ue_id,
                     pduSessionId=native['nextPduSessionId'], generation=native['incarnation']))

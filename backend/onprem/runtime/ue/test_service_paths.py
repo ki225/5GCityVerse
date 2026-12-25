@@ -2,7 +2,7 @@ import unittest
 
 from backend.onprem.domain.city.definitions import Position
 from backend.onprem.domain.intents.quality_targets import quality_targets
-from backend.onprem.runtime.ue.service_paths import evaluate_path
+from backend.onprem.runtime.ue.service_paths import evaluate_path, serving_link
 
 
 def cell(name, x):
@@ -14,7 +14,7 @@ def topology(enabled=True):
     links = [dict(direction='uplink', sourceId=name, targetId=upf, computeSiteId=site)
              for name, upf, site in (('a', 'u-edge', 'edge'), ('a', 'u-central', 'central'),
                                      ('b', 'u-central', 'central'))]
-    return dict(bootstrap=dict(centralSiteId='central'),
+    return dict(bootstrap=dict(centralSiteId='central', upf=dict(name='upf-shared')),
                 city=dict(sites=sites, n3Links=links, transportDelay=dict(latencyModel=dict(enabled=enabled))))
 
 
@@ -47,6 +47,22 @@ class ServicePathTest(unittest.TestCase):
         self.assertEqual(result['applicationSite'], 'central')
         result = evaluate([cell('a', 100)], current_gnb='gone')
         self.assertEqual(result['reasons'], ['no_coverage'])
+
+    def test_ready_upfs_limit_selection_without_rerouting_current(self):
+        ready = dict(cell('a', 100), readyUpfs=['u-central'])
+        result = evaluate([ready])
+        self.assertEqual((result['selectedUpfId'], result['selectedUpfSite']), ('u-central', 'central'))
+        result = evaluate([ready], current_upf='u-edge')
+        self.assertEqual((result['reasons'], result['selectedUpfId']), (['no_coverage'], None))
+        self.assertIsNotNone(result['minimumRttMs'])
+        result = evaluate([cell('a', 100)], current_upf='u-central')
+        self.assertLess(result['minimumRttMs'], result['selectedRttMs'])
+
+    def test_equal_latency_prefers_shared(self):
+        city = topology()
+        city['city']['n3Links'] = [dict(direction='uplink', sourceId='a', targetId=name, computeSiteId='edge')
+                                   for name in ('a-slot', 'upf-shared')]
+        self.assertEqual(serving_link(city, cell('a', 100))['targetId'], 'upf-shared')
 
     def test_loss(self):
         result = evaluate([cell('a', 5000)], wanted=targets(loss=0.001))

@@ -43,7 +43,7 @@ class PlanningTest(TestCase):
                                              traffic=dict(profileId='web-browsing', loadParameters={}))]
         self.source['scenarioDemandRef'] = dict(scenarioRunId='test', revision='1')
         labels = [c['workload'] for c in values['city']['gnbs'] if 'networkIndex' in c]
-        pods = [dict(metadata=dict(uid=name, labels={'app.kubernetes.io/name': name}),
+        pods = [dict(metadata=dict(uid=name, labels={'app.kubernetes.io/name': name, 'cityverse.io/site': 'central'}),
                      status=dict(phase='Running', conditions=[dict(type='Ready', status='True')]))
                 for name in labels + [values['bootstrap']['upf']['name']]]
         self.cache = SimpleNamespace(synced={'Pod'}, errors={}, list=lambda *args: pods)

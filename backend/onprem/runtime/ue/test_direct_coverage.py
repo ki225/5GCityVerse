@@ -1,8 +1,10 @@
 from types import SimpleNamespace
-from unittest import TestCase
+from unittest import IsolatedAsyncioTestCase, TestCase
+from unittest.mock import patch
 
 from backend.onprem.domain.city.definitions import Position
-from backend.onprem.runtime.ue.direct_gnb import available_cells
+from backend.onprem.runtime.scenarios.demand_resources import DemandResources
+from backend.onprem.runtime.ue.direct_gnb import available_cells, ready_upfs
 
 
 def pod(name, ready=True):
@@ -30,3 +32,25 @@ class CoverageTest(TestCase):
         self.assertEqual([], options(7000))
         cache.errors['Pod'] = 'offline'
         self.assertEqual([], options(0))
+
+    def test_only_single_ready_upf_at_configured_site(self):
+        def upf(name, site='edge', ready=True):
+            result = pod(name, ready)
+            result['metadata']['labels']['cityverse.io/site'] = site
+            return result
+        slots = [dict(name=name, site='edge') for name in ('ok', 'asleep', 'missing', 'twice', 'moved')]
+        pods = [upf('ok'), upf('asleep', ready=False), upf('twice'), upf('twice'), upf('moved', 'central')]
+        self.assertEqual(['ok'], ready_upfs(slots, pods))
+
+
+class SessionUpfTest(IsolatedAsyncioTestCase):
+    async def test_smf_readback_must_match_requested_upf(self):
+        ops = object.__new__(DemandResources)
+        ops.smf = dict(smfOrigin='http://smf', requestTimeoutSeconds=1, targets={'a': {}, 'b': {}})
+        ops.row = dict(upfId='a')
+        native = dict(supi='s', nextPduSessionId=1, sessionState='absent')
+        with patch('backend.onprem.runtime.resources.upf_control.NativeSmfUpfClient') as client:
+            client.return_value.select_session.return_value = dict(name='b', upfId='b')
+            with self.assertRaisesRegex(RuntimeError, 'instead of a'):
+                await ops._session_target(native)
+            self.assertEqual(dict(upfId='b'), await ops._session_target(dict(native, sessionState='active')))

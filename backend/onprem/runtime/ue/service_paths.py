@@ -5,15 +5,28 @@ from backend.onprem.domain.intents.quality_targets import is_loss_target, is_rat
 from backend.onprem.runtime.ue.latency_model import echo_loss, load_latency_model, rtt_ms
 
 
+def _uplinks(topology, cell):
+    ready = cell.get('readyUpfs')
+    return [link for link in topology['city']['n3Links']
+            if link['direction'] == 'uplink' and link['sourceId'] == cell['workload']
+            and (ready is None or link['targetId'] in ready)]
+
+
 def serving_link(topology, cell, current_upf=None):
-    city = topology['city']
-    links = [link for link in city['n3Links']
-             if link['direction'] == 'uplink' and link['sourceId'] == cell['workload']
-             and (not current_upf or link['targetId'] == current_upf)]
+    links = [link for link in _uplinks(topology, cell) if not current_upf or link['targetId'] == current_upf]
+    if len(links) < 2:
+        return links[0] if links else None
+    model, _ = load_latency_model(topology)
+    sites = topology['city']['sites']
+    central = sites[topology['bootstrap']['centralSiteId']]['position']
 
     def rank(link):
-        return distance_m(cell['position'], city['sites'][link['computeSiteId']]['position']), link['targetId']
-    return min(links, key=rank, default=None)
+        site = sites[link['computeSiteId']]
+        rtt = rtt_ms(model, 0, distance_m(cell['position'], site['position']), site['tier'],
+                     distance_m(site['position'], central))
+        shared = topology['bootstrap'].get('upf', {}).get('name')
+        return rtt, link['targetId'] != shared, link['targetId']
+    return min(links, key=rank)
 
 
 def evaluate_path(topology, position, active, site, targets, offered_bps, *, current_gnb=None,
@@ -24,7 +37,8 @@ def evaluate_path(topology, position, active, site, targets, offered_bps, *, cur
     if current_gnb is None and active:
         current_gnb = active[0]['id']
 
-    def judge(cell, upf):
+    def judge(cell, link):
+        upf = city['sites'][link['computeSiteId']]
         rtt = loss = None
         if enabled:
             segments = (distance_m(ue, cell['position']), distance_m(cell['position'], upf['position']))
@@ -47,15 +61,15 @@ def evaluate_path(topology, position, active, site, targets, offered_bps, *, cur
             elif not enabled:
                 unknown = True
         failed = list(dict.fromkeys(failed))
-        return dict(gnb=cell['id'], rtt=rtt, loss=loss, failed=failed,
-                    unknown=unknown and not failed)
+        return dict(gnb=cell['id'], upf=link['targetId'], upfSite=link['computeSiteId'], rtt=rtt, loss=loss,
+                    failed=failed, unknown=unknown and not failed)
 
-    paths = []
-    for cell in active:
-        link = serving_link(topology, cell, current_upf if cell['id'] == current_gnb else None)
-        if link and site:
-            paths.append(judge(cell, city['sites'][link['computeSiteId']]))
-    path = next((p for p in paths if p['gnb'] == current_gnb), None)
+    path, live = None, []
+    for cell in active if site else ():
+        live += [judge(cell, link) for link in _uplinks(topology, cell)]
+        if cell['id'] == current_gnb:
+            link = serving_link(topology, cell, current_upf)
+            path = link and judge(cell, link)
     status, reasons = 'maintain', []
     if not path:
         status, reasons = 'negotiate', ['no_application_site' if not site else 'no_coverage']
@@ -66,5 +80,6 @@ def evaluate_path(topology, position, active, site, targets, offered_bps, *, cur
     elif registered_gnb and registered_gnb != current_gnb:
         status, reasons = 'adjust', ['automatic_association']
     return dict(status=status, reasons=reasons, gnbId=path and current_gnb, applicationSite=site,
-                minimumRttMs=min((p['rtt'] for p in paths if p['rtt'] is not None), default=None),
+                selectedUpfId=path and path['upf'], selectedUpfSite=path and path['upfSite'],
+                minimumRttMs=min((p['rtt'] for p in live if p['rtt'] is not None), default=None),
                 selectedRttMs=path and path['rtt'], echoLossRatio=path and path['loss'])
