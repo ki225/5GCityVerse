@@ -87,7 +87,8 @@ def validate_scenario_references(city: ValidatedCity, raw: object,
         issues.extend(position_issues(participant.position, city.definition, f"$.participants[{index}].position"))
         if participant.layout_position is not None:
             issues.extend(position_issues(participant.layout_position, city.definition, f"$.participants[{index}].layoutPosition"))
-    service_ids = {s.id for s in city.profile(city.definition.service_catalog_ref, "services").services}
+    sessions = {}
+    services = {s.id: (s.dnn, s.sst, s.sd) for s in city.profile(city.definition.service_catalog_ref, "services").services}
     app_ids = set(city.profile(city.definition.application_services.profile_catalog_ref, "applications").profile_ids)
     try:
         profiles.resolve(scenario.startup_policy_ref, "startup")
@@ -98,8 +99,10 @@ def validate_scenario_references(city: ValidatedCity, raw: object,
         if demand.ue_id not in participant_ids:
             error(path + ".ueId", "demand UE is not a scenario participant", "unresolved-reference")
         identity = identities.get(demand.ue_id)
-        if demand.service_id not in service_ids or identity is None or demand.service_id not in identity.service_ids:
+        if demand.service_id not in services or identity is None or demand.service_id not in identity.service_ids:
             error(path + ".serviceId", "service not declared or not entitled for this UE", "unauthorized-service")
+        elif sessions.setdefault(demand.ue_id, services[demand.service_id]) != services[demand.service_id]:
+            error(path + ".serviceId", "One UE requires a shared DNN and slice", "session-conflict")
         if demand.traffic_bps < 0:
             error(path + ".trafficBps", "traffic demand must be nonnegative integer bps")
         qos = demand.qos
