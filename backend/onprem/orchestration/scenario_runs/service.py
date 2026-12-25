@@ -46,6 +46,8 @@ class ScenarioCommands:
         if not checked.valid:
             raise ApplicationError(422, 'scenario.definition_invalid',
                                    str(msgspec.to_builtins(checked.errors)))
+        from backend.onprem.domain.scenarios.spatial import check_application_start
+        check_application_start(commission, checked.normalized.scenario.demands)
         demand_ids = {d.demand_id for d in checked.normalized.scenario.demands}
         traffic = body.get('trafficProfileRefs', {})
         if (type(traffic) is not dict or set(traffic) - demand_ids

@@ -237,7 +237,7 @@ class ApplicationProfile(Value):
     # An older declaration remains readable, but missing execution fields are not
     # treated as executable defaults by the application runtime query.
     ports: tuple[ApplicationPort, ...] | None = None
-    placement: Literal["central-only"] | None = None
+    placement: Literal["central-only", "allowed-sites"] | None = None
     execution_policy_ref: str | None = None
 
 

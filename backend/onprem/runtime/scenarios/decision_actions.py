@@ -14,6 +14,7 @@ import msgspec
 from backend.onprem.core.operation_step import operation_step
 from backend.onprem.governance.managed_actions import scale_rejection
 from backend.onprem.domain.city.scenario import ScenarioDefinition
+from backend.onprem.domain.scenarios.spatial import application_limits
 from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.runtime.scenarios.demand_resources import DemandResources, labels
 from backend.onprem.runtime.traffic.scenario_job import ScenarioJob
@@ -256,6 +257,12 @@ class DecisionActions:
                 )
                 site = action.get("site")
                 if site:
+                    limit = application_limits(ops.commission, demand.application_profile_ref).get(site, 0)
+                    occupied = sum(1 for other in current["startupReceipt"]["demands"]
+                                   if other is not row and other.get("applicationPodUid")
+                                   and other.get("applicationSite") == site)
+                    if occupied >= limit or row.get("applicationReady") and site == row.get("applicationSite"):
+                        raise ValueError("Application site is unavailable or already in use")
                     node = self.site_node(ops, site)
                 await save(row, resumeTraffic=bool(restart and site))
                 if restart:

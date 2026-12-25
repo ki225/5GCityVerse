@@ -26,8 +26,8 @@ def profile_issues(profile, catalog, ref):
             or len(set(profile.service_ids)) != len(profile.service_ids)):
         issues.append(Issue("invalid-definition", ref, "invalid resource/concurrency/service profile"))
     issues.extend(port_issues(profile.ports, ref))
-    if profile.placement != "central-only" or not profile.execution_policy_ref:
-        issues.append(Issue("provisioning-prerequisite-missing", ref, "explicit central placement and execution policy required"))
+    if profile.placement not in ("central-only", "allowed-sites") or not profile.execution_policy_ref:
+        issues.append(Issue("provisioning-prerequisite-missing", ref, "explicit placement and execution policy required"))
         return issues, pins
     try:
         record, policy = catalog.resolve(profile.execution_policy_ref, "application-execution")
