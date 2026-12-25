@@ -1,4 +1,5 @@
 import asyncio
+import json
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -7,6 +8,7 @@ import msgspec
 from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.domain.intents.city_resolution import OBSERVE_CONTINUITY
 from backend.onprem.domain.scenarios.assurance import assurance
+from backend.onprem.runtime.resources.bootstrap_workloads import ue_exited
 from backend.onprem.runtime.scenarios.demand_resources import DemandResources
 from backend.onprem.runtime.traffic.scenario_job import ScenarioJob
 from backend.onprem.runtime.ue.scenario_latency import ScenarioLatency
@@ -72,6 +74,11 @@ async def reroute(context, run, body, deployment, *, restore=None):
         await direct.save(run, row['demandId'], **patch)
         row.update(patch)
 
+    async def exited(row):
+        pod = json.loads(await context.kube_cache.client.run(
+            'get', 'pod', row['podName'], '--ignore-not-found', '-o', 'json') or 'null')
+        return not pod or pod['metadata']['uid'] != row['podUid'] or ue_exited(pod)
+
     async def move(group, upf):
         old = []
         for ops in group:
@@ -84,7 +91,20 @@ async def reroute(context, run, body, deployment, *, restore=None):
                        workloadReports=[], measurementError=None, jobStartedAt=None, trafficRunIds=[],
                        latencyTargets=[], latencyApplied=False, latencyAppliedAt=None)
         await latency.reconcile(old)
-        await group[0].reconnect()
+        if (recovering or restore is not None) and await exited(group[0].row):
+            # reconnect needs a live control socket; replace the dead UE on the same gNB.
+            cell = next((c for c in group[0].eligible if c['id'] == group[0].row['actualGnbId']), None)
+            if not cell:
+                raise RuntimeError('UE serving gNB is no longer available for reattach')
+            group[0].target = cell
+            replacement = await group[0].reattach()
+            for ops in group:
+                await save(ops.row, **replacement)
+                await save(ops.row, applicationReady=False)
+                await save(ops.row, **await ops.replace_receiver())
+                await save(ops.row, **await ops.ready())
+        else:
+            await group[0].reconnect()
         for ops in group:
             job = uuid4().hex
             await save(ops.row, jobId=job, sessionOperationId='pdu-' + job, upfId=upf, pduEstablished=False)

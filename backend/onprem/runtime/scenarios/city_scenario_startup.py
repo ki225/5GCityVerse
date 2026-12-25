@@ -360,6 +360,8 @@ class CityScenarioExecution:
                             raise error
                     await self.save(run, demand, latencyReleased=True)
                     await latency.reconcile(row.get('latencyTargets', []))
+                    if row.get('podName') and self.context.city_bootstrap.resident_state(row['ueId']) != 'registered':
+                        raise RuntimeError(f"{row['ueId']} UE is not registered on a live Pod; recovery is unproven")
                     await self.save(run, demand, cleanupStatus='verified', slotReleased=True, cleanupError=None)
             except Exception as error:
                 await self.save(run, demand, cleanupStatus='blocked', cleanupError=str(error) or type(error).__name__)

@@ -1,4 +1,6 @@
 """Project the resident roster with positions from the current round."""
+
+
 class ResidentPopulationService:
     def __init__(self, context):
         self.context = context
@@ -26,6 +28,10 @@ class ResidentPopulationService:
             else:
                 point = bootstrap.get(ue)
                 row['position'] = {'x': point.x, 'y': point.y} if point else None
+        for row in snapshot['residents']:
+            ue, bootstrap_state = row['citizenId'], self.context.city_bootstrap
+            if bootstrap_state.residents.get(ue, {}).get('podName') and bootstrap_state.resident_state(ue) != 'registered':
+                row['status'] = 'unavailable'
         for status in ('available', 'allocated', 'unavailable'):
             snapshot[status] = sum(row['status'] == status for row in snapshot['residents'])
         return snapshot

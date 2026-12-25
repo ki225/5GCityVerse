@@ -5,7 +5,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 
 from backend.onprem.domain.city.startup import commission_serving_gnb, public_registration
-from backend.onprem.runtime.resources.bootstrap_workloads import BootstrapWorkloads, WORKLOADS, ready_pod
+from backend.onprem.runtime.resources.bootstrap_workloads import BootstrapWorkloads, WORKLOADS, ready_pod, ue_exited
 
 
 def now():
@@ -90,9 +90,14 @@ class CityBootstrap:
         row = self.residents.get(ue, {})
         if row.get('state') == 'registered':
             pod = self.context.kube_cache.get('Pod', row['podName'], uid=row['podUid'])
-            if not pod or pod['metadata'].get('deletionTimestamp') or pod.get('status', {}).get('phase') != 'Running':
+            if (not pod or pod['metadata'].get('deletionTimestamp') or pod.get('status', {}).get('phase') != 'Running'
+                    or ue_exited(pod)):
                 row = dict(row, state='unknown', reason='Registered Pod is no longer running')
         return {'ueId': ue, 'state': 'absent', 'position': None, 'evidenceRef': 'roster:' + ue, **public_registration(row)}
+
+    def resident_state(self, ue):
+        """Recorded registration checked against the cached Pod identity and UE container."""
+        return self._resident(ue)['state']
 
     def snapshot(self):
         c = self.commission
