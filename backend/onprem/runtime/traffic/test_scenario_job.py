@@ -3,7 +3,7 @@ import unittest
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, Mock, patch
 
-from backend.onprem.runtime.traffic.scenario_job import ScenarioJob, latest_counter
+from backend.onprem.runtime.traffic.scenario_job import LAUNCH, STOP, ScenarioJob, latest_counter, received
 
 
 def line(index, sender=False, **changes):
@@ -95,6 +95,64 @@ class ScenarioJobTest(unittest.IsolatedAsyncioTestCase):
                          (5015, 50, 5, 5))
         self.assertAlmostEqual(result['receivedMbps'], 5015 * 8 / 5 / 1e6)
         self.assertEqual(result['receiverInterval']['end'], 8)
+
+    async def test_downlink_window_from_client_ring(self):
+        ring = '\n'.join(f'{1001 + i}.25 {line(i)}' for i in range(6))
+        target = job(ring, line(0, True))
+        target.row.update(direction='dl', jobStartedAt=1000)
+        result = await target.sample()
+        self.assertEqual((result['receiverWindow']['seconds'], result['receiverWindow']['closedAt']), (5, 1006.25))
+        self.assertEqual((result['receivedBytes'], result['packets']), (5000, 50))
+
+    async def test_bidirectional_uses_two_clients_and_one_probe(self):
+        launched, stopped, probes = [], [], []
+        dl_bytes = [0]
+
+        async def run(verb, *args, **kwargs):
+            if verb == 'get':
+                return json.dumps(dict(metadata=dict(uid='u'), status=dict(phase='Running')))
+            if verb == 'logs':
+                return line(0, args[2] == 'dl-l')
+            if '--round-probe' in args:
+                probes.append(1)
+                return json.dumps(dict(error='x', lossRatio=0))
+            script, name = args[6], args[8]
+            if script == LAUNCH:
+                launched.append((name, args[args.index('-p') + 1], '-R' in args))
+                return ''
+            if script == STOP:
+                stopped.append(name)
+                return ''
+            return line(0, True) if name == 'j' else line(0, bytes=dl_bytes[0], bits_per_second=dl_bytes[0] * 8,
+                                                           lost_packets=0 if dl_bytes[0] else 10)
+
+        target = job('', '')
+        target.client.run = run
+        target.row.update(direction='bidirectional', port=1, dlPort=2, listener='l', dlListener='dl-l',
+                          address='a', offeredBps=1, ueIp='i', tun='t', echoProfile=dict(port=1))
+        self.assertEqual((await target.start())['trafficRunIds'], ['j', 'j-dl'])
+        self.assertEqual(launched, [('j', '1', False), ('j-dl', '2', True)])
+        self.assertFalse(received(await target.sample()))
+        dl_bytes[0] = 500
+        result = await target.sample(probe=True)
+        self.assertTrue(received(result))
+        self.assertEqual((result['direction'], result['nativeJobId'], result['receivedBytes']),
+                         ('bidirectional', 'j', 1000))
+        self.assertEqual((result['downlink']['direction'], result['downlink']['nativeJobId'],
+                          result['downlink']['receivedBytes']), ('dl', 'j-dl', 500))
+        self.assertIs(result['applicationProbe'], result['downlink']['applicationProbe'])
+        self.assertEqual(len(probes), 1)
+        await target.stop()
+        self.assertEqual(stopped, ['j', 'j-dl'])
+
+    async def test_partial_launch_stops_both_clients(self):
+        target = job('', '')
+        target.row.update(direction='bidirectional', port=1, dlPort=2, address='a', offeredBps=1, ueIp='i', tun='t')
+        target.client_exec = AsyncMock(side_effect=['', RuntimeError('boom')])
+        target.stop = AsyncMock()
+        with self.assertRaisesRegex(RuntimeError, 'boom'):
+            await target.start()
+        target.stop.assert_awaited_once()
 
 
 if __name__ == '__main__':

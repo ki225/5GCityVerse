@@ -230,8 +230,11 @@ class DemandResources:
         if template.get('endpoint_interface'):
             networks = json.loads(pod['metadata']['annotations']['k8s.v1.cni.cncf.io/network-status'])
             pod_ip = address = next(n['ips'][0] for n in networks if n.get('interface') == template['endpoint_interface'])
-        listener = template['direction_listeners'][self.row['direction']]
-        return dict(applicationReady=True, applicationSite=pod['metadata'].get('labels', {}).get('cityverse.io/site'),
+        listeners, direction = template['direction_listeners'], self.row['direction']
+        both = direction == 'bidirectional'
+        listener = listeners['ul' if both else direction]
+        downlink = dict(dlPort=listeners['dl']['port'], dlListener=listeners['dl']['container']) if both else {}
+        return dict(**downlink, applicationReady=True, applicationSite=pod['metadata'].get('labels', {}).get('cityverse.io/site'),
                     applicationNode=pod['spec'].get('nodeName'), address=str(ipaddress.IPv4Address(address)), probeAddress=pod_ip,
                     port=listener['port'], listener=listener['container'],
                     echoProfile=echo_profile(template))

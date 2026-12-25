@@ -157,7 +157,8 @@ class CityScenarioExecution:
                         raise ValueError('No application slot for ' + demand.application_profile_ref)
                     step = 'traffic-profile'
                     traffic, _, _ = self.coordinator.city_workload_policy(definition, demand, body)
-                    await save(direction='ul' if traffic.direction == 'uplink' else 'dl',
+                    direction = {'uplink': 'ul', 'downlink': 'dl', 'bidirectional': 'bidirectional'}[traffic.direction]
+                    await save(direction=direction,
                                offeredBps=demand.traffic_bps, expectedGnbId=target, coverageCandidates=[])
                     await native('placement', ops.placement)
                     if row['expectedGnbId'] != row.get('actualGnbId'):
@@ -243,7 +244,9 @@ class CityScenarioExecution:
             job = ScenarioJob(self.context.kube_cache, row)
             latency = ScenarioLatency(self.context, self.store, run) if row.get('latencyTargets') else None
             verify_at = 0
-            previous = (row.get('receiverMeasurement') or {}).get('receiverInterval', {}).get('end')
+            def ends(report):
+                return [s['receiverInterval']['end'] for s in (report, report.get('downlink')) if s]
+            previous = ends(row.get('receiverMeasurement') or {})
             missed = 0
             loop = asyncio.get_running_loop()
             next_sample = loop.time()
@@ -260,7 +263,7 @@ class CityScenarioExecution:
                         await self.save(run, row['demandId'], **verified)
                         verify_at = asyncio.get_running_loop().time() + 15
                     result = await job.sample(probe=True)
-                    if result is None or result['receiverInterval']['end'] == previous:
+                    if result is None or any(new <= old for new, old in zip(ends(result), previous)):
                         if missed == 1:
                             await self.save(run, row['demandId'], measurementError='No new receiver interval')
                         missed += 1
@@ -268,7 +271,7 @@ class CityScenarioExecution:
                     await self.save(run, row['demandId'], receiverMeasurement=result,
                                     workloadReports=[result], measurementError=None)
                     missed = 0
-                    previous = result['receiverInterval']['end']
+                    previous = ends(result)
                 except Exception as error:
                     LOG.warning('Receiver monitor %s/%s: %s', run, row['demandId'], error)
                     try:

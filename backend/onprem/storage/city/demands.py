@@ -3,7 +3,7 @@ from copy import deepcopy
 import hashlib
 import json
 import time
-from backend.onprem.domain.evidence.measurements import receiving_at, receiver_time, receiver_matches
+from backend.onprem.domain.evidence.measurements import received, receiving_at, receiver_time, receiver_matches
 from backend.onprem.core.time_codec import COMMISSION_WINDOW
 from uuid import uuid4
 
@@ -177,7 +177,7 @@ class CityDemandRepository(Journal):
                 result["manualEndAvailable"] = True
             else:
                 for item in result["demands"]:
-                    item["receiverTrafficObserved"] = bool((item.get("receiverMeasurement") or {}).get("receivedBytes"))
+                    item["receiverTrafficObserved"] = received(item.get("receiverMeasurement"))
             result["status"] = {"starting": "running", "cleaning": "running"}.get(snapshot["stage"], snapshot["stage"])
         return result
 

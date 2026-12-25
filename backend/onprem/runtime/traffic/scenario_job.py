@@ -1,12 +1,13 @@
 """A run/demand scoped iperf client and its two native interval streams."""
 import asyncio
+import contextlib
 import json
 import math
 import time
 from datetime import datetime
+from backend.onprem.domain.evidence.measurements import received
 from backend.onprem.domain.scenarios.decision_results import echo_matches
 
-# Store the latest complete line atomically. An unlimited test must not fill the UE emptyDir.
 LAUNCH = r'''
 set -eu
 dir=/tmp/cityverse-job-$1
@@ -28,7 +29,9 @@ fi
 (
     mkfifo "$dir/stream"
     (while IFS= read -r line; do
-        printf '%s %s\n' "$(date +%s)" "$line" > "$dir/next" && mv "$dir/next" "$dir/last"
+        stamp=$(date +%s.%N)
+        case "$stamp" in *N*) stamp=$(date +%s);; esac
+        { tail -n 15 "$dir/last" 2>/dev/null || true; printf '%s %s\n' "$stamp" "$line"; } > "$dir/next" && mv "$dir/next" "$dir/last"
         case "$line" in *'"error"'*|iperf3:*|*'error - '*) printf '%s\n' "$line" > "$dir/error";; esac
     done < "$dir/stream") &
     reader=$!
@@ -90,7 +93,7 @@ def events(output, since):
             stamp = None
             if not line.startswith('{') and ' ' in line:
                 prefix, line = line.split(' ', 1)
-                stamp = float(prefix) if prefix.isdecimal() else datetime.fromisoformat(prefix.replace('Z', '+00:00')).timestamp()
+                stamp = float(prefix) if prefix.replace('.', '', 1).isdecimal() else datetime.fromisoformat(prefix.replace('Z', '+00:00')).timestamp()
             event = json.loads(line)
         except ValueError:
             continue
@@ -186,23 +189,41 @@ class ScenarioJob:
     def __init__(self, cache, row):
         self.cache, self.client, self.row = cache, cache.client, row
 
-    def client_exec(self, script, *args):
+    def client_exec(self, script, *args, job=None):
         r = self.row
         return self.client.run('exec', r['podName'], '-c', 'traffic', '--', 'sh', '-c',
-                               script, 'scenario-job', r['jobId'], *args, timeout=6)
+                               script, 'scenario-job', job or r['jobId'], *args, timeout=6)
+
+    def legs(self):
+        r = self.row
+        if r['direction'] != 'bidirectional':
+            return [(r['direction'], r['jobId'], r.get('port'), r.get('listener'))]
+        return [('ul', r['jobId'], r.get('port'), r.get('listener')),
+                ('dl', r['jobId'] + '-dl', r.get('dlPort'), r.get('dlListener'))]
 
     async def start(self):
         r = self.row
-        argv = ['-c', r['address'], '-p', str(r['port']), '-u', '-b', str(r['offeredBps']),
-                '-l', '1200', '-t', '0', '-B', r['ueIp'], '--bind-dev', r['tun'],
-                '--connect-timeout', '3000', '--json-stream', '--forceflush', '-i', '1']
-        if r['direction'] == 'dl':
-            argv.append('-R')
         started = time.time()
-        status = await self.client_exec(LAUNCH, *argv)
-        if status.strip() == 'running':
+        running = True
+        legs = self.legs()
+        try:
+            for direction, job, port, _ in legs:
+                argv = ['-c', r['address'], '-p', str(port), '-u', '-b', str(r['offeredBps']),
+                        '-l', '1200', '-t', '0', '-B', r['ueIp'], '--bind-dev', r['tun'],
+                        '--connect-timeout', '3000', '--json-stream', '--forceflush', '-i', '1']
+                if direction == 'dl':
+                    argv.append('-R')
+                status = await self.client_exec(LAUNCH, *argv, job=job)
+                running = running and status.strip() == 'running'
+        except (Exception, asyncio.CancelledError):
+            if len(legs) > 1:
+                with contextlib.suppress(Exception):
+                    await self.stop()
+            raise
+        if running:
             started = r.get('jobStartedAt') or started
-        return dict(trafficStarted=True, trafficLaunchPending=False, jobStartedAt=started, trafficRunIds=[r['jobId']])
+        return dict(trafficStarted=True, trafficLaunchPending=False, jobStartedAt=started,
+                    trafficRunIds=[job for _, job, _, _ in legs])
 
     async def echo(self):
         r = self.row
@@ -227,22 +248,47 @@ class ScenarioJob:
             raise RuntimeError('Application Pod disappeared')
         echo = await self.echo() if probe else None
         started = time.time()
-        client, server = await asyncio.gather(
+        legs = self.legs()
+        outputs = await asyncio.gather(*(call for _, job, _, listener in legs for call in (
             self.client_exec('d=/tmp/cityverse-job-$1; '
                              'if [ -f "$d/done" ]; then echo "iperf process exited"; fi; '
-                             'if [ -f "$d/error" ]; then cat "$d/error"; fi; '
-                             'if [ -f "$d/last" ]; then cat "$d/last"; fi'),
-            self.client.run('logs', r['applicationInstanceId'], '-c', r['listener'], '--tail=16', '--timestamps=true', timeout=6))
-        uplink = r['direction'] == 'ul'
+                             'if [ -f "$d/last" ]; then cat "$d/last"; fi; '
+                             'if [ -f "$d/error" ]; then cat "$d/error"; fi', job=job),
+            self.client.run('logs', r['applicationInstanceId'], '-c', listener, '--tail=16',
+                            '--timestamps=true', timeout=6))))
+        samples, errors, client_ended = [], [], False
+        for index, (direction, job, _, _) in enumerate(legs):
+            try:
+                samples.append(self.measure(direction, job, *outputs[index * 2:index * 2 + 2], echo, started))
+            except IperfEnded as error:
+                errors.append((direction + ' ' if len(legs) > 1 else '') + str(error))
+                client_ended = client_ended or error.client_ended
+        if errors:
+            raise IperfEnded(' | '.join(errors), client_ended=client_ended)
+        if not all(samples):
+            return None
+        if echo and 'error' not in echo and not all(
+                echo_matches(s, echo)
+                for s in samples):
+            echo = {'error': 'Echo and receiver windows do not match'}
+        for sample in samples:
+            sample['applicationProbe'] = echo
+        if len(samples) == 1:
+            return samples[0]
+        return dict(samples[0], direction='bidirectional', downlink=samples[1])
+
+    def measure(self, direction, job, client, server, echo, sampled):
+        r = self.row
+        uplink = direction == 'ul'
         errors = []
         try:
-            client_counter = latest_counter(client, uplink)
+            client_counter = latest_counter(client, uplink, r.get('jobStartedAt', 0))
         except IperfEnded as error:
             client_counter = None
             errors.append('client: ' + str(error))
         if client.startswith('iperf process exited'):
             lines = client.splitlines()
-            errors.append('client exited: ' + (lines[1][:250] if len(lines) > 1 else 'no output'))
+            errors.append('client exited: ' + (lines[-1][:250] if len(lines) > 1 else 'no output'))
         client_ended = bool(errors)
         try:
             server_counter = latest_counter(server, not uplink, r.get('jobStartedAt', 0))
@@ -252,20 +298,18 @@ class ScenarioJob:
         if errors:
             raise IperfEnded(' | '.join(errors), client_ended=client_ended)
         ended = (echo or {}).get('windowEnd')
-        window = receiver_window(server, r.get('jobStartedAt'), ended + 1 if ended else None,
-                                 counts=True) if uplink else None
+        window = receiver_window(server if uplink else client, r.get('jobStartedAt'),
+                                 ended + 1 if ended else None, counts=True)
         client, server = client_counter, server_counter
         sender, receiver = (client, server) if uplink else (server, client)
         if not receiver or (receiver.get('closedAt') and receiver['closedAt'] < r.get('jobStartedAt', 0)):
             return None
         counted = window or receiver
-        if echo and 'error' not in echo and not echo_matches(dict(direction=r['direction'], receiverInterval=counted), echo):
-            echo = {'error': 'Echo and receiver windows do not match'}
-        return dict({'receiverWindow': window} if window else {}, nativeJobId=r['jobId'],
-                    jobStartedAt=r.get('jobStartedAt'), direction=r['direction'], receivedBytes=counted['bytes'],
+        return dict({'receiverWindow': window} if window else {}, nativeJobId=job,
+                    jobStartedAt=r.get('jobStartedAt'), direction=direction, receivedBytes=counted['bytes'],
                     receivedMbps=counted['bits_per_second'] / 1e6, seconds=counted['seconds'],
                     packets=counted.get('packets'), lostPackets=counted.get('lost_packets'),
-                    receiverInterval=receiver, senderInterval=sender, sampledAt=started, applicationProbe=echo,
+                    receiverInterval=receiver, senderInterval=sender, sampledAt=sampled,
                     windowOpenedAt=(counted.get('closedAt') or 0) - counted['seconds'])
 
     async def first_interval(self):
@@ -289,7 +333,7 @@ class ScenarioJob:
                         restart_error = ''
                     try:
                         sample = await self.sample()
-                        if sample and sample['receivedBytes'] > 0:
+                        if received(sample):
                             sample = await self.sample(probe=True)
                     except IperfEnded as error:
                         last_error = str(error)
@@ -299,7 +343,7 @@ class ScenarioJob:
                             await asyncio.sleep(.5)
                         continue
                     if sample:
-                        if sample['receivedBytes'] > 0:
+                        if received(sample):
                             break
                         last_error = 'receiver interval has zero throughput'
                     await asyncio.sleep(.5)
@@ -314,4 +358,8 @@ class ScenarioJob:
         pod = json.loads(await self.client.run('get', 'pod', r['podName'], '--ignore-not-found',
                                                '-o', 'json') or 'null')
         if pod and pod['metadata']['uid'] == r['podUid'] and pod.get('status', {}).get('phase') == 'Running':
-            await self.client_exec(STOP)
+            results = await asyncio.gather(*(self.client_exec(STOP, job=job) for _, job, _, _ in self.legs()),
+                                           return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
