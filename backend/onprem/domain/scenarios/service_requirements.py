@@ -7,5 +7,5 @@ class ServiceRequirementCompiler:
     @staticmethod
     def capabilities():
         return {"schemaVersion": SCHEMA, "protocols": ["udp"],
-                "rtt": {"statistic": "mean", "sameTrafficWindowAvailable": False,
-                        "reason": "Current native probe is adjacent to the traffic window"}}
+                "rtt": {"statistic": "mean", "sameTrafficWindowAvailable": True,
+                        "reason": "Native probe overlaps the uplink receiver window"}}

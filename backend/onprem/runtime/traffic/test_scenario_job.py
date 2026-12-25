@@ -1,5 +1,6 @@
 import json
 import unittest
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, Mock, patch
 
 from backend.onprem.runtime.traffic.scenario_job import ScenarioJob, latest_counter
@@ -62,11 +63,38 @@ class ScenarioJobTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_first_interval_waits_for_positive_throughput(self):
         target = job('', '')
-        target.sample = AsyncMock(side_effect=[dict(receivedBytes=0), dict(receivedBytes=1000)])
+        target.sample = AsyncMock(side_effect=[dict(receivedBytes=0), dict(receivedBytes=500),
+                                               dict(receivedBytes=1000)])
         with patch('asyncio.sleep', AsyncMock()):
             result = await target.first_interval()
         self.assertEqual(result['receiverMeasurement']['receivedBytes'], 1000)
-        self.assertEqual(target.sample.await_count, 2)
+        self.assertEqual(target.sample.await_args.kwargs, dict(probe=True))
+
+    async def test_probe_precedes_reads_and_selects_matching_window(self):
+        def logged(index):
+            stamp = datetime.fromtimestamp(1001 + index, timezone.utc).isoformat()
+            return stamp + ' ' + line(index, bytes=1000 + index, lost_packets=1)
+
+        calls = []
+
+        async def run(verb, *args, **kwargs):
+            if '--round-probe' in args:
+                calls.append('probe')
+                return json.dumps(dict(lossRatio=0, windowStart=1000.5, windowEnd=1005.5))
+            calls.append(verb)
+            return line(0, True) if verb == 'exec' else '\n'.join(logged(i) for i in range(8))
+
+        target = job('', '')
+        target.client.run = run
+        target.row.update(echoProfile=dict(port=1), tun='t', ueIp='i', address='a', jobStartedAt=1000)
+        result = await target.sample(probe=True)
+        self.assertEqual(calls[0], 'probe')
+        window = result['receiverWindow']
+        self.assertEqual((window['closedAt'], window['seconds']), (1006, 5))
+        self.assertEqual((result['receivedBytes'], result['packets'], result['lostPackets'], result['seconds']),
+                         (5015, 50, 5, 5))
+        self.assertAlmostEqual(result['receivedMbps'], 5015 * 8 / 5 / 1e6)
+        self.assertEqual(result['receiverInterval']['end'], 8)
 
 
 if __name__ == '__main__':

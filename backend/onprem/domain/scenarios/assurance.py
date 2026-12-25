@@ -3,7 +3,7 @@ import time
 
 from backend.onprem.core.time_codec import COMMISSION_MAX_AGE_SECONDS, COMMISSION_WINDOW, seconds
 from backend.onprem.domain.intents.quality_targets import is_loss_target, is_rate_target, is_rtt_target, target_met
-from backend.onprem.domain.scenarios.decision_results import metric
+from backend.onprem.domain.scenarios.decision_results import echo_matches, metric
 
 WINDOWS = 3
 
@@ -37,7 +37,8 @@ def _window(sample, row, now):
     opened, ended = probe.get("windowStart"), probe.get("windowEnd")
     if not (_number(opened) and _number(ended) and ended > opened and _number(probe.get("sent")) and probe["sent"] > 0
             and (not _number(started) or opened >= started)
-            and abs(closed - ended) <= 5 and COMMISSION_WINDOW.contains_age(now - ended)):
+            and abs(closed - ended) <= 5 and echo_matches(sample, probe)
+            and COMMISSION_WINDOW.contains_age(now - ended)):
         probe = {}
     return dict(sample=dict(sample, applicationProbe=probe), start=start, end=end, closed=closed,
                 probe=probe, job=(sample["nativeJobId"], started)), None

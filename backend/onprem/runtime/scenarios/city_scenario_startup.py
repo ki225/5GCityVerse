@@ -236,8 +236,11 @@ class CityScenarioExecution:
             verify_at = 0
             previous = (row.get('receiverMeasurement') or {}).get('receiverInterval', {}).get('end')
             missed = 0
+            loop = asyncio.get_running_loop()
+            next_sample = loop.time()
             while True:
-                await asyncio.sleep(5)
+                await asyncio.sleep(max(0, next_sample - loop.time()))
+                next_sample = loop.time() + 5
                 try:
                     if latency and asyncio.get_running_loop().time() >= verify_at:
                         try:

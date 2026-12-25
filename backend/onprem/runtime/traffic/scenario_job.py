@@ -4,6 +4,7 @@ import json
 import math
 import time
 from datetime import datetime
+from backend.onprem.domain.scenarios.decision_results import echo_matches
 
 # Store the latest complete line atomically. An unlimited test must not fill the UE emptyDir.
 LAUNCH = r'''
@@ -139,7 +140,7 @@ def latest_counter(output, sender, since=0):
     return None
 
 
-def receiver_window(output, since):
+def receiver_window(output, since, until=None, *, counts=False):
     if not since:
         return None
     rows = []
@@ -148,7 +149,7 @@ def receiver_window(output, since):
             kind = event.get('event')
             if kind in ('start', 'end', 'error'):
                 return None
-            if kind != 'interval':
+            if kind != 'interval' or (until and stamp and stamp > until):
                 continue
             value = event['data']['sum']
             if not stamp or not usable(value, False) or abs(value['end'] - value['start'] - value['seconds']) > .05:
@@ -163,8 +164,13 @@ def receiver_window(output, since):
                 return None
             if seconds >= 4.95:
                 total = sum(row['bytes'] for row, _ in rows)
-                return dict(bytes=total, bits_per_second=total * 8 / seconds, seconds=seconds,
-                            start=value['start'], end=rows[0][0]['end'], closedAt=rows[0][1])
+                window = dict(bytes=total, bits_per_second=total * 8 / seconds, seconds=seconds,
+                              start=value['start'], end=rows[0][0]['end'], closedAt=rows[0][1])
+                if counts:
+                    packets, lost = (sum(row[key] for row, _ in rows) for key in ('packets', 'lost_packets'))
+                    window.update(packets=packets, lost_packets=lost,
+                                  lost_percent=100 * lost / packets if packets else None)
+                return window
     except (KeyError, TypeError):
         return None
     return None
@@ -214,19 +220,19 @@ class ScenarioJob:
             return {'error': str(error)[:300]}
 
     async def sample(self, *, probe=False):
-        started = time.time()
         r = self.row
         if not self.cache.get('Pod', r['podName'], uid=r['podUid']):
             raise RuntimeError('UE Pod disappeared')
         if not self.cache.get('Pod', r['applicationInstanceId'], uid=r['applicationPodUid']):
             raise RuntimeError('Application Pod disappeared')
-        client, server, echo = await asyncio.gather(
+        echo = await self.echo() if probe else None
+        started = time.time()
+        client, server = await asyncio.gather(
             self.client_exec('d=/tmp/cityverse-job-$1; '
                              'if [ -f "$d/done" ]; then echo "iperf process exited"; fi; '
                              'if [ -f "$d/error" ]; then cat "$d/error"; fi; '
                              'if [ -f "$d/last" ]; then cat "$d/last"; fi'),
-            self.client.run('logs', r['applicationInstanceId'], '-c', r['listener'], '--tail=12', '--timestamps=true', timeout=6),
-            self.echo() if probe else asyncio.sleep(0))
+            self.client.run('logs', r['applicationInstanceId'], '-c', r['listener'], '--tail=16', '--timestamps=true', timeout=6))
         uplink = r['direction'] == 'ul'
         errors = []
         try:
@@ -245,17 +251,22 @@ class ScenarioJob:
             errors.append('server: ' + str(error))
         if errors:
             raise IperfEnded(' | '.join(errors), client_ended=client_ended)
-        window = receiver_window(server, r.get('jobStartedAt')) if uplink else None
+        ended = (echo or {}).get('windowEnd')
+        window = receiver_window(server, r.get('jobStartedAt'), ended + 1 if ended else None,
+                                 counts=True) if uplink else None
         client, server = client_counter, server_counter
         sender, receiver = (client, server) if uplink else (server, client)
         if not receiver or (receiver.get('closedAt') and receiver['closedAt'] < r.get('jobStartedAt', 0)):
             return None
+        counted = window or receiver
+        if echo and 'error' not in echo and not echo_matches(dict(direction=r['direction'], receiverInterval=counted), echo):
+            echo = {'error': 'Echo and receiver windows do not match'}
         return dict({'receiverWindow': window} if window else {}, nativeJobId=r['jobId'],
-                    jobStartedAt=r.get('jobStartedAt'), direction=r['direction'], receivedBytes=receiver['bytes'],
-                    receivedMbps=receiver['bits_per_second'] / 1e6, seconds=receiver['seconds'],
-                    packets=receiver.get('packets'), lostPackets=receiver.get('lost_packets'),
+                    jobStartedAt=r.get('jobStartedAt'), direction=r['direction'], receivedBytes=counted['bytes'],
+                    receivedMbps=counted['bits_per_second'] / 1e6, seconds=counted['seconds'],
+                    packets=counted.get('packets'), lostPackets=counted.get('lost_packets'),
                     receiverInterval=receiver, senderInterval=sender, sampledAt=started, applicationProbe=echo,
-                    windowOpenedAt=(receiver.get('closedAt') or 0) - receiver['seconds'])
+                    windowOpenedAt=(counted.get('closedAt') or 0) - counted['seconds'])
 
     async def first_interval(self):
         last_error = 'no receiver interval'
@@ -278,6 +289,8 @@ class ScenarioJob:
                         restart_error = ''
                     try:
                         sample = await self.sample()
+                        if sample and sample['receivedBytes'] > 0:
+                            sample = await self.sample(probe=True)
                     except IperfEnded as error:
                         last_error = str(error)
                         # Older receiver Pods can still emit probe-only end events.
@@ -294,7 +307,6 @@ class ScenarioJob:
             raise TimeoutError(f"No valid receiver interval for job {self.row['jobId']} within 30s: "
                                f"{last_error}{restart_error}") from None
 
-        sample['applicationProbe'] = await self.echo()
         return dict(restarted, receiverVerified=True, receiverMeasurement=sample, workloadReports=[sample])
 
     async def stop(self):

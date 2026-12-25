@@ -5,6 +5,8 @@ import json
 import logging
 
 from backend.onprem.domain.intents.discussion_readmodel import empty_discussion
+from backend.onprem.core.time_codec import COMMISSION_WINDOW, seconds
+from backend.onprem.domain.evidence.measurements import receiver_time
 from backend.onprem.domain.intents.quality_targets import (
     is_loss_target,
     is_rate_target,
@@ -23,6 +25,20 @@ def metric(target, report):
         return (echo.get("rttMs") or {}).get("p95")
     if is_loss_target(target):
         return echo.get("lossRatio")
+
+
+def echo_matches(report, probe):
+    if report.get("direction") != "ul":
+        return True
+    interval = report.get("receiverWindow") or report.get("receiverInterval") or {}
+    try:
+        closed = interval["closedAt"]
+        length = interval.get("seconds") or interval["end"] - interval["start"]
+        opened, ended = probe["windowStart"], probe["windowEnd"]
+        return (opened < ended and abs(closed - ended) <= 1 and abs(closed - length - opened) <= 1
+                and min(closed, ended) > max(closed - length, opened))
+    except (KeyError, TypeError):
+        return False
 
 
 def record_event(snapshot, item, stamp):
@@ -120,17 +136,24 @@ def measure(snapshot, sample, stamp):
         if sample.get("windowOpenedAt", 0) < d["appliedAt"]:
             break
         targets = d["targets"][demand]
+        closed, now = receiver_time(sample), seconds(stamp, measurement=True)
+        if closed is None or now is None or not COMMISSION_WINDOW.contains_age(now - closed):
+            break
         window = sample.get("receiverWindow")
         if (window and any(is_rate_target(t) and t.get("windowMs") == 5000 for t in targets)
                 and window["closedAt"] - window["seconds"] < d["appliedAt"]):
             break
+        probe = sample.get("applicationProbe") or {}
+        if (any(is_rtt_target(t) or is_loss_target(t) for t in targets)
+                and (probe.get("windowStart", 0) < d["appliedAt"] or not echo_matches(sample, probe))):
+            break
         before = d["baseline"].get(demand, {})
+        before_matches = echo_matches(before, before.get("applicationProbe") or {})
         comparison = []
         for target in targets:
             old, new = metric(target, before), metric(target, sample)
-            if is_rtt_target(target) or is_loss_target(target):
-                if (sample.get("applicationProbe") or {}).get("windowStart", 0) < d["appliedAt"]:
-                    new = None
+            if (is_rtt_target(target) or is_loss_target(target)) and not before_matches:
+                old = None
 
             def deficit(value):
                 return max(0, (target["threshold"] - value) * (1 if target["comparator"] == "gte" else -1))
@@ -146,7 +169,6 @@ def measure(snapshot, sample, stamp):
                     deltaDeficit=deficit(old) - deficit(new) if old is not None and new is not None else None,
                 )
             )
-        probe = sample.get("applicationProbe") or {}
         lost_all = probe.get("sent", 0) > 0 and probe.get("received") == 0 and probe.get("lossRatio") == 1
         if any(m["after"] is None and not (m["metric"] == "app_rtt_ms" and lost_all) for m in comparison):
             break

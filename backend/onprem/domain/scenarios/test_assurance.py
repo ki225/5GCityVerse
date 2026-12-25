@@ -2,6 +2,7 @@ import unittest
 
 from backend.onprem.domain.intents.quality_targets import QUALITY_THRESHOLDS, quality_targets
 from backend.onprem.domain.scenarios.assurance import assurance
+from backend.onprem.domain.scenarios.decision_results import measure
 
 TARGETS = dict(d1=quality_targets(QUALITY_THRESHOLDS["基本"], 1000, 1_200_000))
 
@@ -10,7 +11,7 @@ def sample(n, bps=1_100_000, loss=0, job="j1", received=20):
     closed = 970 + n * 8
     return dict(demandId="d1", sequence=n, nativeJobId=job, jobStartedAt=900, direction="ul",
                 receiverInterval=dict(start=n * 8, end=n * 8 + 1, closedAt=closed, bits_per_second=bps),
-                applicationProbe=dict(windowStart=closed - 2, windowEnd=closed - 1, sent=20, received=received,
+                applicationProbe=dict(windowStart=closed - 2, windowEnd=closed - .5, sent=20, received=received,
                                       lossRatio=loss, rttMs=dict(p95=10) if received else None))
 
 
@@ -84,6 +85,18 @@ class AssuranceTest(unittest.TestCase):
                 demand = run([older, sample(3, bps=1)])["demands"]["d1"]
                 self.assertEqual(demand["consecutiveBreaches"], 1)
                 self.assertEqual(demand["reasons"], ["target_missed", reason])
+
+    def test_mismatched_echo_is_not_judged_or_compared(self):
+        stale = sample(3)
+        stale["applicationProbe"].update(windowStart=stale["applicationProbe"]["windowStart"] - 3,
+                                         windowEnd=stale["applicationProbe"]["windowEnd"] - 3)
+        self.check(run([stale]), "unknown", "metric_unavailable")
+        for after, compared in ((stale, False), (sample(3), True)):
+            decision = dict(id="a", cycle=0, at="now", phase="applied", action="update_qos", appliedAt=950,
+                            targets=TARGETS, baseline={}, afterSampleIds=[])
+            snapshot = dict(roundId="r", sequence=3, aiDecisions=[decision])
+            measure(snapshot, dict(after, ueId="u", windowOpenedAt=993), "1970-01-01T00:16:35Z")
+            self.assertEqual("comparisons" in decision, compared)
 
     def test_pending_and_empty(self):
         self.check(run([], stage="starting"), "pending", "awaiting_service")

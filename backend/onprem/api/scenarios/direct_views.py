@@ -86,7 +86,7 @@ def observation_view(value, context, after, limit, scenario, archived=None):
             receivedUplinkMbps=row['receivedMbps'] if uplink else None,
             receivedDownlinkMbps=row['receivedMbps'] if not uplink else None,
             rttMs=rtt.get('mean'), rttP95Ms=rtt.get('p95') if count >= 20 else None, packets=row['packets'], lostPackets=row['lostPackets'],
-            lossPercent=row['receiverInterval'].get('lost_percent'), policyRevision=value['policyRevision'],
+            lossPercent=(row.get('receiverWindow') or row['receiverInterval']).get('lost_percent'), policyRevision=value['policyRevision'],
             comparisonFingerprint=None, targets=None)
     samples = [sample(row) for row in value.get('recentIntervals', [])]
     latest = {s['demandId']: s for s in samples}
