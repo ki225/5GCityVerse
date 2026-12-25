@@ -78,7 +78,7 @@ class DecisionActions:
         self.config = config
         self.cache = context.kube_cache
 
-    async def scale(self, action):
+    async def scale(self, action, *, run=None, body=None):
         spec = self.config["kubernetes_scale"]
         name, count = action["deployment"], action["replicas"]
         async with self.context.resource_locks.hold("nf-capacity"):
@@ -141,6 +141,7 @@ class DecisionActions:
                 return "success"
 
             write = previous = None
+            routes = {}
             try:
                 before = await observe()
                 previous, uid = before["spec"]["replicas"], before["metadata"]["uid"]
@@ -158,6 +159,13 @@ class DecisionActions:
                     raise cancelled
                 write.result()
                 await ready(count, owned)
+                if count and spec["deployments"].get(name) == "UPF" and run is not None:
+                    from backend.onprem.runtime.scenarios.upf_routing import reroute
+                    from backend.onprem.runtime.ue.direct_gnb import ready_upfs
+                    slots = self.context.bootstrap_commission.compiled["city"]["upfs"]
+                    await self.cache.wait_for(lambda c: "Pod" in c.synced and "Pod" not in c.errors
+                                             and name in ready_upfs(slots, c.list("Pod")), 15)
+                    routes = await reroute(self.context, run, body, name)
             except (Exception, asyncio.CancelledError) as error:
                 failure = error
                 status = "skipped" if write is None or count == previous else "unknown"
@@ -167,9 +175,10 @@ class DecisionActions:
                     status = "failure" if compensation.cancelled() or compensation.exception() else compensation.result()
                 failure.safe_evidence = dict(status=status, deployment=name, previousReplicas=previous)
                 raise failure
-            return dict(deployment=name, readyReplicas=count, previousReplicas=previous)
+            return dict(deployment=name, readyReplicas=count, previousReplicas=previous,
+                        previousUpfs=routes, deploymentUid=uid, generation=owned)
 
     async def execute(self, run, body, action):
         if set(action) != {"kind", "deployment", "replicas"} or action["kind"] != "scale_nf":
             raise ValueError("Only configured NF replica changes are allowed")
-        return await self.scale(action)
+        return await self.scale(action, run=run, body=body)
