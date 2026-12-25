@@ -52,9 +52,10 @@ class IntentController:
                 import asyncio
                 run = result['canonicalIntent']['scenarioDemandRef']['scenarioRunId']
                 current = await asyncio.to_thread(coordinator.direct.store.current, run)
-                if (current and current['stage'] == 'running' and current['startupReceipt']['scenarioRevision'] ==
+                if (current and current['stage'] == 'running' and current.get('agentMode') != 'manual'
+                        and current['startupReceipt']['scenarioRevision'] ==
                         result['canonicalIntent']['scenarioDemandRef']['revision']):
-                    await coordinator.start_city_iterations_retry(run)
+                    await coordinator.start_city_iterations_retry(run, trigger='admission')
             return result
         return await self.dispatch(request, action, status=202)
 

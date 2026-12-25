@@ -27,6 +27,10 @@ class ControlTest(unittest.IsolatedAsyncioTestCase):
         coordinator._schedule_startup_ai("r")
         await coordinator._decision_schedules["r"]
         runner.run.assert_not_awaited()
+        snapshot["roundId"] = "r"
+        response = await coordinator.start_city_iterations_retry("r", trigger="admission")
+        self.assertEqual(response["status"], "blocked")
+        runner.run.assert_not_awaited()
         await coordinator.control("r", "automatic")
         await coordinator._decision_schedules["r"]
         runner.run.assert_awaited_once_with(scenario_run_id="r", trigger="automatic")

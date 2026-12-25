@@ -69,7 +69,7 @@ class NativeRoundCoordinator:
                 self._schedule_startup_ai(round_id)
             return result
 
-    async def start_city_iterations_retry(self, round_id):
+    async def start_city_iterations_retry(self, round_id, *, trigger='manual'):
         from backend.onprem.domain.scenarios.decision_results import discussion
         current = await asyncio.to_thread(self.direct.store.current, round_id)
         if not current:
@@ -77,7 +77,12 @@ class NativeRoundCoordinator:
             raise ApplicationError(404, 'ROUND_NOT_FOUND', 'Scenario round was not found')
         service = getattr(self.context, 'intent_service', None)
         runner = getattr(service, 'scenario_iteration_runner', None)
-        started = runner and current['stage'] == 'running' and self._start_decision(round_id, runner, 'manual')
+        started = (runner and current['stage'] == 'running'
+                   and (trigger == 'manual' or current.get('agentMode') != 'manual')
+                   and self._start_decision(round_id, runner, trigger))
+        if not started:
+            return dict(status='blocked', userActionEligible=False, scenarioRunId=round_id,
+                        orchestration=discussion(current), reason='scenario.ai_execution_or_evidence_unavailable')
         return dict(schemaVersion='cityverse.discussion-operation/v1', scenarioRunId=round_id,
                     accepted=bool(started), orchestration=discussion(current))
 

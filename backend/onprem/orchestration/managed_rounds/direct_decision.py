@@ -142,7 +142,7 @@ class DirectDecisionRunner:
             current = await asyncio.to_thread(direct.store.current, run)
             if not current or current["stage"] != "running" or run in direct.stopping:
                 return
-            if trigger == "automatic" and current.get("agentMode") == "manual":
+            if trigger != "manual" and current.get("agentMode") == "manual":
                 return
             phase = "input"
             try:

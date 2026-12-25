@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { retryCityDiscussion } from '../../../onprem/services/scenarioFlow'
 import { readAssurance, setAgentMode, type Assurance, type Mode } from '../../../services/intent/assurance'
 
 const labels: Record<string, string> = {
@@ -35,6 +36,7 @@ function Panel({ roundId, onRenegotiate }: Props) {
   const [data, setData] = useState<Assurance>()
   const [loadFailed, setLoadFailed] = useState(false)
   const [actionFailed, setActionFailed] = useState(false)
+  const [decision, setDecision] = useState('')
   const [busy, setBusy] = useState(false)
   const [reload, setReload] = useState(0)
 
@@ -58,7 +60,18 @@ function Panel({ roundId, onRenegotiate }: Props) {
     return () => { abort.abort(); clearInterval(timer); document.removeEventListener('visibilitychange', refresh) }
   }, [roundId, open, reload])
 
+  async function requestDecision() {
+    setBusy(true)
+    setDecision('')
+    try {
+      const result = await retryCityDiscussion(roundId, crypto.randomUUID())
+      setDecision(result.status === 'blocked' ? '目前無法啟動決策，請先核對回合和待處理操作。' : '已送出決策要求，請至代理治理核對待核准動作。')
+    } catch { setDecision('尚未確認決策要求，請核對回合狀態。') }
+    finally { setBusy(false) }
+  }
+
   async function control(mode: Mode) {
+    setDecision('')
     setBusy(true)
     setActionFailed(false)
     try {
@@ -77,6 +90,8 @@ function Panel({ roundId, onRenegotiate }: Props) {
     {!data && !loadFailed && <p>讀取中。</p>}
     <p>手動接管會停止之後的自動決策並拒絕待核准項目，已在執行的原生操作仍可能完成，也可以手動重試。</p>
     <button type="button" disabled={busy || !data || loadFailed} onClick={() => void control(manual ? 'automatic' : 'manual')} className="min-h-9 rounded border px-3">{manual ? '恢復自動' : '手動接管'}</button>
+    {manual && <button type="button" disabled={busy || loadFailed} onClick={() => void requestDecision()} className="ml-2 min-h-9 rounded border px-3">要求單次決策</button>}
+    {decision && <p role="status">{decision}</p>}
     {data && <>
       {data.needsRenegotiation && <div role="alert" className="space-y-1 rounded border border-amber-600 p-2">
         <p>需求持續未達標，請重新協商。此操作只建立修訂草稿，不會變更執行中的需求。</p>
