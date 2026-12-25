@@ -287,6 +287,7 @@ export class WorkspaceError extends Error {
   constructor(readonly status:number,readonly code:string){super(code)}
 }
 const publicErrorCodes=new Set([
+  'negotiation.pending','capacity_exceeded','empty_demands',
   'control_not_steady','authentication_required','EVIDENCE_UNAVAILABLE','EVIDENCE_CONFLICT','MANUAL_INTERVENTION_REQUIRED',
   'draft.position_invalid','draft.position_out_of_bounds','draft.position_conflict','principal_owner_mismatch','scenario_revision_conflict',
   'draft.not_found','draft.revision_not_found','draft.stored_definition_invalid','draft.catalog_version_conflict',

@@ -128,7 +128,8 @@ export class CityDemandWorkspaceModel {
         return
       }
       this.publish({error:error instanceof WorkspaceError?error.code:'workspace_request_failed',
-        ...(mutation?{uncertain:!definitive}:{}),...(!preserveCatalogOnConflict&&definitive&&error instanceof WorkspaceError&&error.status===409?{catalog:null}:{})})
+        ...(mutation?{uncertain:!definitive}:{}),...(!preserveCatalogOnConflict&&definitive&&error instanceof WorkspaceError&&error.status===409
+          &&!['negotiation.pending','capacity_exceeded','empty_demands','scenario.demand_exceeds_application_slots'].includes(error.code)?{catalog:null}:{})})
     }finally{
       if(epoch===this.epoch){this.abort=null;this.publish({pending:false})}
     }

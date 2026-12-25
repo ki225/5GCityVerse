@@ -59,6 +59,9 @@ export function bootstrapReason(code: string) {
 }
 
 const workspaceMessages:Record<string,string>={
+  'negotiation.pending':'目前有待決定的方案，請先接受、拒絕或提出反方案。',
+  'capacity_exceeded':'要求速率超過部署容量，請調整需求或先協商速率。',
+  'empty_demands':'請先新增服務需求。',
   EVIDENCE_UNAVAILABLE:'稍後重試', EVIDENCE_CONFLICT:'資料已變更，請重新讀取',
   MANUAL_INTERVENTION_REQUIRED:'需人工處理：證據不一致',
   'draft.position_invalid':'需求位置無效',
