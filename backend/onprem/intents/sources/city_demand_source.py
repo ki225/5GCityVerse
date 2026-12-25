@@ -251,6 +251,8 @@ def validate_catalog_workloads(catalog, mapping, profiles, city):
         for profile_id, choice in choices.items():
             _, traffic = profiles.resolve(selected.traffic_profile_refs.get(profile_id), "traffic")
             validate_workload_profile(traffic, traffic.offered_bps)
+            if traffic.direction == "bidirectional" and app.max_concurrent_flows_per_instance < 2:
+                raise ValueError("Bidirectional workload requires application concurrency of at least 2")
             if (choice.get("defaultBps") != traffic.offered_bps
                     or str(choice.get("protocol")).lower() != traffic.protocol.lower()
                     or TRAFFIC_DIRECTIONS.get(choice.get("direction")) != traffic.direction
