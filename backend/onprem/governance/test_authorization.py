@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from backend.onprem.governance.managed_actions import ACTION_FIELDS
 from backend.onprem.governance.registry import AgentRegistry
 from backend.onprem.core.errors import ApplicationError
+from backend.onprem.core.resource_locks import ResourceLocks
 from backend.onprem.governance.authorization import ActionAuthorization
 from backend.onprem.storage.journals.agents import AgentJournal
 from backend.onprem.storage.scenario.direct_rounds import DirectRounds
@@ -30,7 +31,7 @@ class AuthorizationTest(unittest.IsolatedAsyncioTestCase):
         self.current = DirectRounds.snapshot(self.body, "queue", rows, stage="running")
         store = SimpleNamespace(current=lambda run: self.current)
         context = SimpleNamespace(
-            agent_registry=AgentRegistry(), agent_journal=self.journal,
+            agent_registry=AgentRegistry(), agent_journal=self.journal, resource_locks=ResourceLocks(),
             round_coordinator=SimpleNamespace(direct=SimpleNamespace(store=store)))
         self.config = {}
         self.auth = ActionAuthorization(context, self.config)
@@ -110,6 +111,19 @@ class AuthorizationTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fields["demandId"]["enum"], ["d1"])
         self.assertEqual(fields["uplinkKbps"]["maximum"], 12)
         self.assertEqual(fields["downlinkKbps"]["maximum"], 12)
+
+    async def test_reactivation_never_restores_old_grants(self):
+        task = await self.start()
+        await self.auth.set_active("qos", False)
+        await self.auth.set_active("qos", True)
+        await self.declined("approval.rejected", task)
+        self.current["startupReceipt"]["demands"][1]["pduSessionId"] = 2
+        grant, current = await self.auth.authorize("run", "key", self.body, self.choice, self.catalog, self.event)
+        await self.auth.set_active("monitor", False)
+        await self.auth.set_active("monitor", True)
+        with self.assertRaises(ApplicationError) as caught:
+            self.auth.recheck("run", self.body, current, self.choice, self.catalog, grant)
+        self.assertEqual(caught.exception.code, "policy.authorization_stale")
 
     async def test_rejected(self):
         task = await self.start()

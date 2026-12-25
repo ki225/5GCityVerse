@@ -12,17 +12,13 @@ class AgentController:
 
     async def agents(self, request):
         registry = self.context.agent_registry
-        journal = self.context.agent_journal
         if request.method == 'POST':
             body = await command_body(request)
             if set(body) != {'agentId', 'active'} or type(body['active']) is not bool:
                 raise ApplicationError(400, 'agent.invalid_state', 'Expected agentId and a boolean active')
             agent_id = required_id(body['agentId'], 'agentId')
-            if agent_id not in {a['id'] for a in registry.discover(include_disabled=True)}:
-                raise ApplicationError(404, 'agent.not_found', 'Unknown agent')
-            async with self.context.resource_locks.hold('agent-registry'):
-                await invoke(journal.set_active, agent_id, body['active'])
-                value = registry.set_active(agent_id, body['active'])
+            authorization = self.context.intent_service.scenario_iteration_runner.authorization
+            value = await authorization.set_active(agent_id, body['active'])
         else:
             params = request.query_params
             value = dict(agents=registry.discover(params.get('capability'), params.get('domain'),

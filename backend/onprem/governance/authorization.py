@@ -21,6 +21,28 @@ class ActionAuthorization:
         self.config = config
         self._pending = {}
 
+    async def set_active(self, agent_id, active):
+        registry = self.context.agent_registry
+        async with self.context.resource_locks.hold("agent-registry"):
+            try:
+                registry.revision(agent_id)
+            except KeyError:
+                raise ApplicationError(404, "agent.not_found", "Unknown agent") from None
+
+            async def update():
+                await asyncio.to_thread(self.context.agent_journal.set_active, agent_id, active)
+                state = registry.set_active(agent_id, active)
+                if not active:
+                    self.revoke(agent_id=agent_id)
+                return state
+
+            task = asyncio.create_task(update())
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
+
     def _settings(self):
         limits = self.config.get("agent_policy", {})
         timeout = self.config.get("approval_timeout_seconds", 120)
@@ -63,6 +85,8 @@ class ActionAuthorization:
                 raise ApplicationError(409, "policy.manual_control", "Automatic decisions are paused")
             grant.update(requiresApproval=True, reason="manual_control")
         grant["controlRevision"] = current.get("agentControlRevision", 0)
+        grant["identityRevisions"] = tuple(self.context.agent_registry.revision(agent)
+                                           for agent in ("planner", "monitor", grant["agentId"]))
         keys = grant["affectedDemands"]
         deployment = None
         if choice["kind"] == "scale_nf":
@@ -141,9 +165,10 @@ class ActionAuthorization:
         return [self._public(record) for future, record in self._pending.values()
                 if not future.done() and record["expiresAt"] > now and run in (None, record["roundId"])]
 
-    def revoke(self, run):
+    def revoke(self, run=None, *, agent_id=None):
         for future, record in self._pending.values():
-            if record["roundId"] == run and not future.done():
+            if (run in (None, record["roundId"]) and agent_id in (None, "planner", "monitor", record["agentId"])
+                    and not future.done()):
                 future.set_result(False)
 
     async def respond(self, run, key, approved):

@@ -40,6 +40,10 @@ _EXECUTORS = MappingProxyType({
 class AgentRegistry:
     def __init__(self):
         self._disabled = set()
+        self._revisions = dict.fromkeys(_AGENTS, 0)
+
+    def revision(self, agent_id):
+        return self._revisions[agent_id]
 
     def _public(self, agent_id):
         agent = _AGENTS[agent_id]
@@ -73,6 +77,8 @@ class AgentRegistry:
             raise KeyError("Unknown agent")
         if type(active) is not bool:
             raise TypeError("active must be a bool")
+        if active != (agent_id not in self._disabled):
+            self._revisions[agent_id] += 1
         if active:
             self._disabled.discard(agent_id)
         else:
