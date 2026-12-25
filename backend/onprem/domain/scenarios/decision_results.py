@@ -244,6 +244,10 @@ def discussion(snapshot):
     if kind == "hold":
         view["placementOutcome"] = "no-op"
         return view
+    if not d.get("agentId") and phase not in ("applying", "applied", "measured") and not d.get("baseline"):
+        if phase == "awaiting_approval":
+            view["pauseReason"] = "approval.pending"
+        return view
     state = {
         "applying": "in-flight",
         "applied": "succeeded",
@@ -252,7 +256,7 @@ def discussion(snapshot):
         "cancelled": "unknown",
     }.get(phase, "pending")
     view.update(
-        executionAllowed=phase in ("applying", "applied", "measured", "completed"),
+        executionAllowed=True,
         managedPlan=dict(proposalId=d["id"], operationId=d["id"]),
         executionState={"in-flight": "applying", "pending": "prepared"}.get(state, state),
         operations=[dict(operationId=d["id"], state=state)],

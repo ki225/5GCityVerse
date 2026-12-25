@@ -58,6 +58,8 @@ class DecisionTest(unittest.IsolatedAsyncioTestCase):
                 await asyncio.wait_for(self.waiting.wait(), 2)
                 pending, = self.runner.authorization.pending()
                 self.assertFalse(discussion(self.current)["executionAllowed"])
+                self.assertNotIn("managedPlan", discussion(self.current))
+                self.assertEqual(discussion(self.current)["operations"], [])
                 self.execute.assert_not_awaited()
                 if mode == "revoke":
                     self.context.agent_registry.set_active("resource", False)
