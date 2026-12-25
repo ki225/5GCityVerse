@@ -9,7 +9,7 @@
 {{- $payload := dict "schemaVersion" "cityverse.n3-delay/v1" "enabled" .Values.city.transportDelay.enabled "model" "declared directional connectivity profile; coordinates do not derive delay" "endpoints" $endpoints -}}
 {{- /* Segmented actuator (runtime-profile latencyModel): omitted numbers use the backend defaults in runtime/ue/latency_model.py. */ -}}
 {{- with .Values.city.transportDelay.latencyModel -}}
-{{- $_ := set $payload "latencyModel" (dict "formula" "rttMs = 2 * (accessM * aMsPerMetre + backhaulM * bMsPerMetre + tierMs[UPF tier])" "overrides" . "appliedBy" "backend, tc netem in UE (ueTun0), gNB (eth0, n3) and UPF (n3, n6) Pods") -}}
+{{- $_ := set $payload "latencyModel" (dict "formula" "rttMs = 2 * (accessM * aMsPerMetre + backhaulM * bMsPerMetre + serviceM * serviceMsPerMetre + tierMs[UPF tier])" "overrides" . "appliedBy" "backend, tc netem in UE (ueTun0), gNB (eth0, n3) and UPF (n3, n6, upfgtp) Pods") -}}
 {{- end -}}
 {{- $revision := .Values.city | toJson | sha256sum -}}
 {{- $_ := set $payload "topologyRevision" $revision -}}

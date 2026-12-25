@@ -5,6 +5,8 @@ import json
 import logging
 
 from backend.onprem.domain.intents.discussion_readmodel import empty_discussion
+from backend.onprem.core.time_codec import COMMISSION_WINDOW, seconds
+from backend.onprem.domain.evidence.measurements import receiver_time
 from backend.onprem.domain.intents.quality_targets import (
     is_loss_target,
     is_rate_target,
@@ -15,12 +17,37 @@ from backend.onprem.domain.intents.quality_targets import (
 
 def metric(target, report):
     echo = report.get("applicationProbe") or {}
-    if is_rate_target(target) and report.get("direction") == "ul":
+    if is_rate_target(target):
+        direction = target["direction"].lower()
+        if report.get("direction") == "bidirectional":
+            if direction == "dl":
+                report = report.get("downlink") or {}
+        elif report.get("direction") != direction:
+            return None
+        if target.get("windowMs") == 5000:
+            window = report.get("receiverWindow") or {}
+            if abs(window.get("seconds", 0) - 5) <= .05:
+                return window.get("bits_per_second")
+            return None
         return (report.get("receiverInterval") or {}).get("bits_per_second")
     if is_rtt_target(target):
         return (echo.get("rttMs") or {}).get("p95")
     if is_loss_target(target):
         return echo.get("lossRatio")
+
+
+def echo_matches(report, probe):
+    if report.get("direction") == "bidirectional" and not echo_matches(report.get("downlink") or {}, probe):
+        return False
+    interval = report.get("receiverWindow") or report.get("receiverInterval") or {}
+    try:
+        closed = interval["closedAt"]
+        length = interval.get("seconds") or interval["end"] - interval["start"]
+        opened, ended = probe["windowStart"], probe["windowEnd"]
+        return (opened < ended and abs(closed - ended) <= 1 and abs(closed - length - opened) <= 1
+                and min(closed, ended) > max(closed - length, opened))
+    except (KeyError, TypeError):
+        return False
 
 
 def record_event(snapshot, item, stamp):
@@ -47,6 +74,13 @@ def record_event(snapshot, item, stamp):
         )
         del decisions[:-1000]
     d = next(row for row in reversed(decisions) if row["id"] == key)
+    if phase == "applied" and fields.get("applied"):
+        for prior in decisions:
+            if prior is d or prior.get("measurementState") != "awaiting_interval":
+                continue
+            unresolved = set(prior.get("targets", {})) - set(prior.get("comparisons", {}))
+            if unresolved.intersection(d.get("targets", {})):
+                prior.update(measurementState="superseded", supersededBy=key, endedAt=stamp)
     d.update(fields, phase=phase)
     timings = d.get("phaseTimings")
     measurement = d.get("measurementState")
@@ -91,9 +125,41 @@ def record_event(snapshot, item, stamp):
         inputSummary=d.get("choice"),
         status=phase,
         message=d.get("error") or d.get("reason") or phase,
-        outputSummary={k: v for k, v in fields.items() if k not in ("baseline", "targets")},
+        outputSummary={k: v for k, v in fields.items() if k not in ("baseline", "targets", "taskPlan")},
     )
     snapshot.setdefault("aiEvents", []).append(event)
+
+
+def nf_impact(d, results):
+    readback = d.get("readback") or {}
+    costs = d.get("nfDeployment") or {}
+    before_cost = readback.get("totalCostBefore", costs.get("totalCost"))
+    after_cost = readback.get("totalCostAfter")
+    if "totalCostAfter" not in readback:
+        options = (costs.get("options") or {}).get(readback.get("deployment"), ())
+        after_cost = next((o.get("totalCost") for o in options
+                           if o.get("replicas") == readback.get("readyReplicas")), None)
+    metrics = [m for r in results for m in r["metrics"]]
+
+    def ratio(key):
+        if not metrics or any(m[key] is None for m in metrics) or any(not r["metrics"] for r in results):
+            return None
+        return sum(all(m[key] for m in r["metrics"]) for r in results) / len(results)
+
+    before, after = ratio("metBefore"), ratio("metAfter")
+    rollback = True
+    if before is None or after is None or not all(r.get("comparable", r["sameJob"]) for r in results):
+        reason = "incomparable"
+    elif any(m["deltaDeficit"] < 0 for m in metrics):
+        reason = "qos_regression"
+    elif after > before:
+        rollback, reason = False, "qos_improved"
+    elif before_cost is not None and after_cost is not None and after_cost < before_cost:
+        rollback, reason = False, "cost_reduced"
+    else:
+        reason = "no_benefit"
+    return dict(beforeCost=before_cost, afterCost=after_cost, beforeMetRatio=before,
+                afterMetRatio=after, rollbackRequired=rollback, reason=reason)
 
 
 def measure(snapshot, sample, stamp):
@@ -111,20 +177,50 @@ def measure(snapshot, sample, stamp):
         if sample.get("windowOpenedAt", 0) < d["appliedAt"]:
             break
         targets = d["targets"][demand]
+        closed, now = receiver_time(sample), seconds(stamp, measurement=True)
+        if closed is None or now is None or not COMMISSION_WINDOW.contains_age(now - closed):
+            break
+        if sample.get("direction") == "bidirectional" and (sample.get("downlink") or {}).get("windowOpenedAt", 0) < d["appliedAt"]:
+            break
+        windows = [leg.get("receiverWindow") for leg in (sample, sample.get("downlink") or {})]
+        if (any(is_rate_target(t) and t.get("windowMs") == 5000 for t in targets)
+                and any(w and w["closedAt"] - w["seconds"] < d["appliedAt"] for w in windows)):
+            break
+        probe = sample.get("applicationProbe") or {}
+        if (any(is_rtt_target(t) or is_loss_target(t) for t in targets)
+                and (probe.get("windowStart", 0) < d["appliedAt"] or not echo_matches(sample, probe))):
+            break
         before = d["baseline"].get(demand, {})
+        before_matches = echo_matches(before, before.get("applicationProbe") or {})
+        nf = "nfDeployment" in d
+        same_job = bool(
+            before.get("nativeJobId")
+            and before["nativeJobId"] == sample.get("nativeJobId")
+            and before.get("jobStartedAt") == sample.get("jobStartedAt")
+        )
+        readback = d.get("readback") or {}
+        comparable = same_job
+        if nf and sample["ueId"] in (readback.get("previousUpfs") or {}):
+            replacement = (readback.get("replacementJobs") or {}).get(demand)
+            comparable = bool(before.get("nativeJobId") and replacement and not same_job
+                              and sample.get("nativeJobId") == replacement)
+        if nf and sample.get("direction") == "bidirectional":
+            comparable = comparable and all(
+                (leg.get("downlink") or {}).get("nativeJobId") == str(leg.get("nativeJobId")) + "-dl"
+                for leg in (before, sample))
+        wrong_job = nf and not comparable
         comparison = []
         for target in targets:
-            old, new = metric(target, before), metric(target, sample)
-            if is_rtt_target(target) or is_loss_target(target):
-                if (sample.get("applicationProbe") or {}).get("windowStart", 0) < d["appliedAt"]:
-                    new = None
+            old, new = metric(target, before), None if wrong_job else metric(target, sample)
+            if (is_rtt_target(target) or is_loss_target(target)) and not before_matches:
+                old = None
 
             def deficit(value):
                 return max(0, (target["threshold"] - value) * (1 if target["comparator"] == "gte" else -1))
 
             comparison.append(
                 dict(
-                    metric=target["metric"],
+                    metric=target["metric"], direction=target.get("direction"),
                     target=target["threshold"],
                     before=old,
                     after=new,
@@ -133,19 +229,12 @@ def measure(snapshot, sample, stamp):
                     deltaDeficit=deficit(old) - deficit(new) if old is not None and new is not None else None,
                 )
             )
-        probe = sample.get("applicationProbe") or {}
         lost_all = probe.get("sent", 0) > 0 and probe.get("received") == 0 and probe.get("lossRatio") == 1
-        if any(m["after"] is None and not (m["metric"] == "app_rtt_ms" and lost_all) for m in comparison):
+        if not wrong_job and any(
+                m["after"] is None and not (m["metric"] == "app_rtt_ms" and lost_all) for m in comparison):
             break
-        d.setdefault("comparisons", {})[demand] = dict(
-            ue=sample["ueId"],
-            metrics=comparison,
-            sameJob=bool(
-                before.get("nativeJobId")
-                and before["nativeJobId"] == sample.get("nativeJobId")
-                and before.get("jobStartedAt") == sample.get("jobStartedAt")
-            ),
-        )
+        d.setdefault("comparisons", {})[demand] = dict(ue=sample["ueId"], metrics=comparison, sameJob=same_job,
+                                                       comparable=comparable)
         d["afterSampleIds"].append(f"{snapshot['roundId']}:{sample['sequence']}")
         if set(d["comparisons"]) == set(d["targets"]):
             metrics = [m for r in d["comparisons"].values() for m in r["metrics"]]
@@ -156,6 +245,10 @@ def measure(snapshot, sample, stamp):
             elif changes and None not in changes:
                 improved = any(v > 0 for v in changes)
             met = [m["metAfter"] for m in metrics]
+            extra = {}
+            if nf:
+                impact = extra["impact"] = nf_impact(d, d["comparisons"].values())
+                improved = None if impact["reason"] == "incomparable" else not impact["rollbackRequired"]
             snapshot["sequence"] += 1
             record_event(
                 snapshot,
@@ -173,6 +266,7 @@ def measure(snapshot, sample, stamp):
                         else "incomparable",
                         measuredAt=stamp,
                         comparisons=d["comparisons"],
+                        **extra,
                     ),
                 ),
                 stamp,
@@ -230,6 +324,13 @@ def discussion(snapshot):
     )
     if kind == "hold":
         view["placementOutcome"] = "no-op"
+        if d.get("needsRenegotiation"):
+            view.update(decisionState="infeasible", predictedServiceFeasibility="infeasible",
+                        reasonCodes=["service_negotiation_required"])
+        return view
+    if not d.get("agentId") and phase not in ("applying", "applied", "measured") and not d.get("baseline"):
+        if phase == "awaiting_approval":
+            view["pauseReason"] = "approval.pending"
         return view
     state = {
         "applying": "in-flight",
@@ -246,18 +347,24 @@ def discussion(snapshot):
         operationApplied=d["applied"],
         observedFulfilment=d.get("fulfilment", "not_measured"),
     )
+    if kind == "scale_nf" and d.get("impact"):
+        rollback = (d.get("rollback") or {}).get("status")
+        view["nfImpact"] = dict(d["impact"], rollback=rollback, deployment=d["readback"]["deployment"])
+        if rollback == "failed":
+            view.update(executionState="failed", attentionRequired=True, observedFulfilment="unknown")
+            view["operations"][0]["state"] = "failed"
     if kind == "update_qos" and d.get("applied"):
         q = d["readback"]
         comparison = None
         demand = d["choice"]["demandId"]
         rows = d.get("comparisons", {}).get(demand, {}).get("metrics", [])
-        rate = next((m for m in rows if m["metric"] == "app_received_bps"), None)
+        rates = [dict(metric="dl_throughput" if m.get("direction") == "DL" else "ul_throughput",
+                      beforeBps=m["before"], afterBps=m["after"]) for m in rows
+                 if m["metric"] == "app_received_bps" and m["before"] is not None and m["after"] is not None]
         baseline = d["baseline"].get(demand) or {}
         if (
             d.get("comparisons", {}).get(demand, {}).get("sameJob")
-            and rate
-            and rate["before"] is not None
-            and rate["after"] is not None
+            and rates
             and baseline.get("observedAt")
         ):
             comparison = dict(
@@ -265,7 +372,7 @@ def discussion(snapshot):
                 observationId=d["afterSampleIds"][0],
                 observedAt=datetime.fromisoformat(d["measuredAt"]).timestamp(),
                 baselineClosedAt=datetime.fromisoformat(baseline["observedAt"]).timestamp(),
-                rates=[dict(metric="ul_throughput", beforeBps=rate["before"], afterBps=rate["after"])],
+                rates=rates,
             )
         view["qosReadbacks"] = [dict(q, operationId=d["id"], receiverComparison=comparison)]
     view["perUeProgress"] = []
@@ -276,7 +383,7 @@ def discussion(snapshot):
             delta = m["after"] - m["before"] if m["before"] is not None and m["after"] is not None else None
             view["perUeProgress"].append(
                 dict(
-                    ueRef=result["ue"],
+                    ueRef=result["ue"], direction=m.get("direction") or "UL",
                     beforeBps=m["before"],
                     afterBps=m["after"],
                     targetBps=m["target"],

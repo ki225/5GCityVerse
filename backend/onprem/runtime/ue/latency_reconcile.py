@@ -57,11 +57,12 @@ def build_topology(commission, pods, positions):
         workloads[workload] = cell['id']
         up = [l for l in links if l.get('direction') == 'uplink' and l['sourceId'] == workload]
         down = [l for l in links if l.get('direction') == 'downlink' and l['targetId'] == workload]
-        if len(up) != 1 or len(down) != 1:
+        addresses = {l['peerIp'] for l in down}
+        if not up or len(addresses) != 1:
             continue
         pod = _single(items, lambda p: app(p) == workload)
         gnbs.append(lr.GnbNode(cell['id'], pod and pod['metadata']['name'], pod and _container(pod, workload),
-                               tuple(cell['position']), down[0]['peerIp'], up[0]['targetId']))
+                               tuple(cell['position']), addresses.pop(), up[0]['targetId'] if len(up) == 1 else None))
     by_supi = {b.supi: b.ue_id for b in commission.bindings}
     ues = []
     for pod in items:

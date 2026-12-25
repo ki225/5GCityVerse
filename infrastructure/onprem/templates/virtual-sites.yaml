@@ -1,6 +1,6 @@
 {{- $sites := list -}}
 {{- range $id, $site := .Values.city.sites -}}
-{{- $sites = append $sites (dict "siteId" $id "tier" $site.tier "positionM" $site.position "admissionBudget" $site.admissionBudget "allowedWorkloadKinds" $site.allowedWorkloadKinds "allowedNfTypes" $site.allowedNfTypes "instanceLimits" $site.instanceLimits "hostRef" $site.hostRef "deploymentEligibility" $site.deploymentEligibility "servingCandidate" false) -}}
+{{- $sites = append $sites (dict "siteId" $id "tier" $site.tier "positionM" $site.position "admissionBudget" $site.admissionBudget "allowedWorkloadKinds" $site.allowedWorkloadKinds "allowedNfTypes" $site.allowedNfTypes "instanceLimits" $site.instanceLimits "maxNfPods" $site.maxNfPods "hostRef" $site.hostRef "deploymentEligibility" $site.deploymentEligibility "servingCandidate" false) -}}
 {{- end -}}
 {{- $cells := list -}}
 {{- $workloads := list -}}

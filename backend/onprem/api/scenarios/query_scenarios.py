@@ -35,11 +35,13 @@ class ScenarioQueries:
         value = await asyncio.to_thread(self.control.store.display, round_id)
         if value and value.get('directExecution'):
             from backend.onprem.api.scenarios.direct_views import observation_view, scenario_for
+            from backend.onprem.domain.scenarios.lifecycle import round_released
             context = self.control.context
             archived = None
             if after < value.get('intervalsDiscardedThrough', 0):
                 demands = [d['demandId'] for d in value['startupReceipt']['demands'] if scenario is None or
-                           scenario_for(d['serviceId'], context.city_bootstrap.bindings.get(d['ueId'])) == scenario]
+                           scenario_for(d['serviceId'], None if round_released(value) else
+                                        context.city_bootstrap.bindings.get(d['ueId'])) == scenario]
                 archived = await asyncio.to_thread(self.control.store.archived_intervals, value['roundId'],
                                                    after, value['sequence'], limit + 1, demands)
             return observation_view(value, context, after, limit, scenario, archived)

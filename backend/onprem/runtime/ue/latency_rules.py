@@ -1,36 +1,12 @@
-"""Pure desired-state rules of the segmented latency actuator (no I/O).
-
-Input: the live topology (UE scenario position, serving gNB, gNB->UPF mapping,
-UPF tier). Output: per Pod and interface the tc state it must hold. Every Pod
-of a managed role gets a plan for all its managed interfaces, so a segment that
-is no longer wanted is cleared rather than forgotten.
-
-Segment placement (traffic UE -> gNB -> UPF -> central receiver and back):
-
-  segment                    Pod  interface  direction  match
-  access uplink              UE   ueTun0     uplink     root netem (PDU traffic only)
-  access downlink            gNB  eth0       downlink   per UE: dst=UE Pod IP, UDP (UE<->gNB data plane)
-  backhaul uplink            gNB  n3         uplink     per UPF: dst=UPF N3 IP
-  backhaul+tier downlink     UPF  n3         downlink   per gNB: dst=gNB N3 IP
-  tier uplink                UPF  n6         uplink     root netem
-
-Delay, jitter and loss share one netem qdisc per segment. Own handles: root
-netem cafd:, HTB root cafe: (unclassified traffic is sent directly), u32 filters
-at prio 7. Class minor N (stable hash of the peer id, never of its address)
-pairs with netem handle N: and filter 800::N; a filter is deleted and re-added
-on apply because `tc filter replace` does not change an existing u32 match.
-A root qdisc outside this namespace (not a kernel default) is foreign: never
-replaced or deleted, reported as foreign-qdisc.
-"""
 from backend.onprem.domain.city.definitions import distance_m
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import hashlib
 import ipaddress
 import re
 
 from backend.onprem.runtime.ue import latency_model as lm
 
-MANAGED = {'ue': ('ueTun0',), 'gnb': ('eth0', 'n3'), 'upf': ('n3', 'n6')}
+MANAGED = {'ue': ('ueTun0',), 'gnb': ('eth0', 'n3'), 'upf': ('n3', 'n6', 'upfgtp')}
 NETEM_LIMIT = 10000
 HTB_RATE = '10gbit'
 # Handle namespace owned by this feature: only these roots are ever replaced or deleted.
@@ -52,6 +28,7 @@ class UeNode:
     serving_gnb_id: str | None
     serving_upf_id: str | None = None   # observed SMF/kernel assignment, if different from bootstrap
     serving_session_keys: tuple = ()
+    services: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -96,6 +73,7 @@ class ClassRule:
     netem: Netem
     peer: str            # UE id, UPF id or gNB id the class shapes traffic towards
     segment: str
+    source: bool = False
 
 
 @dataclass(frozen=True)
@@ -119,9 +97,14 @@ class PodPlan:
     interfaces: tuple = field(default_factory=tuple)
 
 
-def netem_for(model, delay_ms, loss_fraction=0.0):
+def netem_for(jitter, delay_ms, loss_fraction=0.0):
     delay_us = round(delay_ms * 1000)
-    return Netem(delay_us, round(delay_us * model.jitter_ratio), round(loss_fraction * 100, 4))
+    return Netem(delay_us, round(delay_us * jitter), round(loss_fraction * 100, 4))
+
+
+def backhaul_netem(model, gnb, upf):
+    metres = distance_m(gnb.position, upf.position)
+    return netem_for(model.backhaul_jitter_ratio, lm.backhaul_ms(model, metres), lm.backhaul_loss(model, metres))
 
 
 def _segment(name, pod, dev, direction, netem):
@@ -134,9 +117,10 @@ def desired_state(model, topology):
     gnbs = {g.gnb_id: g for g in topology.gnbs}
     upfs = {u.upf_id: u for u in topology.upfs}
     eth0 = {g.gnb_id: [] for g in topology.gnbs}
-    routes = {g.gnb_id: {g.upf_id} & upfs.keys() for g in topology.gnbs}
+    routes = {g.gnb_id: set() for g in topology.gnbs}
     records = []
     ue_roots = {}
+    applications = {u.upf_id: [] for u in topology.upfs}
     for ue in sorted(topology.ues, key=lambda u: u.ue_id):
         gnb = gnbs.get(ue.serving_gnb_id)
         upf = upfs.get(ue.serving_upf_id or gnb.upf_id) if gnb is not None else None
@@ -155,24 +139,29 @@ def desired_state(model, topology):
             continue
         access_m = distance_m(ue.position, gnb.position)
         backhaul_m = distance_m(gnb.position, upf.position)
-        access = netem_for(model, lm.access_ms(model, access_m), lm.access_loss(model, access_m))
-        backhaul = netem_for(model, lm.backhaul_ms(model, backhaul_m))
-        downlink = netem_for(model, lm.backhaul_ms(model, backhaul_m) + lm.tier_ms(model, upf.tier))
-        tier = netem_for(model, lm.tier_ms(model, upf.tier))
+        access = netem_for(model.access_jitter_ratio, lm.access_ms(model, access_m), lm.access_loss(model, access_m))
+        backhaul = backhaul_netem(model, gnb, upf)
         if ue.pod:
             ue_roots[ue.pod] = access
         eth0[gnb.gnb_id].append((ue, access))
-        records.append(dict(record, reason=None, positionSource='scenario-definition', position=list(ue.position),
-            accessM=round(access_m, 3), backhaulM=round(backhaul_m, 3),
-            oneWayMs=round(lm.one_way_ms(model, access_m, backhaul_m, upf.tier), 4),
-            rttMs=round(lm.rtt_ms(model, access_m, backhaul_m, upf.tier), 4),
-            accessLossPct=round(lm.access_loss(model, access_m) * 100, 4),
-            echoLossPct=round(lm.echo_loss(model, access_m) * 100, 4),
-            segments=[_segment('access-uplink', ue.pod, 'ueTun0', 'uplink', access),
-                      _segment('backhaul-uplink', gnb.pod, 'n3', 'uplink', backhaul),
-                      _segment('tier-uplink', upf.pod, 'n6', 'uplink', tier),
-                      _segment('backhaul-tier-downlink', upf.pod, 'n3', 'downlink', downlink),
-                      _segment('access-downlink', gnb.pod, 'eth0', 'downlink', access)]))
+        for demand, address, site, position in ue.services:
+            service_m = distance_m(upf.position, position)
+            service = netem_for(model.service_jitter_ratio,
+                lm.service_ms(model, service_m) + lm.tier_ms(model, upf.tier), lm.service_loss(model, service_m))
+            applications[upf.upf_id].append((address, None, service, demand))
+            records.append(dict(record, reason=None, demandId=demand, applicationSite=site,
+                positionSource='scenario-definition', position=list(ue.position),
+                accessM=round(access_m, 3), backhaulM=round(backhaul_m, 3), serviceM=round(service_m, 3),
+                oneWayMs=round(lm.one_way_ms(model, access_m, backhaul_m, upf.tier, service_m), 4),
+                rttMs=round(lm.rtt_ms(model, access_m, backhaul_m, upf.tier, service_m), 4),
+                accessLossPct=access.loss_pct, backhaulLossPct=backhaul.loss_pct, serviceLossPct=service.loss_pct,
+                echoLossPct=round(lm.echo_loss(model, access_m, backhaul_m, service_m) * 100, 4),
+                segments=[_segment('access-uplink', ue.pod, 'ueTun0', 'uplink', access),
+                          _segment('backhaul-uplink', gnb.pod, 'n3', 'uplink', backhaul),
+                          _segment('service-uplink', upf.pod, 'n6', 'uplink', service),
+                          _segment('service-downlink', upf.pod, 'upfgtp', 'downlink', service),
+                          _segment('backhaul-downlink', upf.pod, 'n3', 'downlink', backhaul),
+                          _segment('access-downlink', gnb.pod, 'eth0', 'downlink', access)]))
     plans = {}
     for ue in topology.ues:
         if ue.pod:
@@ -188,19 +177,21 @@ def desired_state(model, topology):
             continue
         access_classes = _classes(((ue.pod_ip, UDP, netem, ue.ue_id) for ue, netem in eth0[gnb.gnb_id]),
                                   'access-downlink')
-        backhaul_classes = _classes(((upf.n3_ip, None, netem_for(model, lm.backhaul_ms(
-            model, distance_m(gnb.position, upf.position))), upf.upf_id) for upf in peers), 'backhaul-uplink')
+        backhaul_classes = _classes(((upf.n3_ip, None, backhaul_netem(model, gnb, upf), upf.upf_id)
+                                     for upf in peers), 'backhaul-uplink')
         plans[gnb.pod] = PodPlan(gnb.pod, gnb.container or gnb.gnb_id, 'gnb',
                                  (InterfacePlan('eth0', classes=access_classes), InterfacePlan('n3', classes=backhaul_classes)))
     for upf in sorted(topology.upfs, key=lambda u: u.upf_id):
         if not upf.pod:
             continue
         served = upf_n3[upf.upf_id]
-        down = _classes(((gnb.n3_ip, None, netem_for(model, lm.backhaul_ms(model, distance_m(gnb.position, upf.position))
-                          + lm.tier_ms(model, upf.tier)), gnb.gnb_id) for gnb, _ in served), 'backhaul-tier-downlink')
-        tier = netem_for(model, lm.tier_ms(model, upf.tier)) if served else None
+        down = _classes(((gnb.n3_ip, None, backhaul_netem(model, gnb, upf), gnb.gnb_id)
+                         for gnb, _ in served), 'backhaul-downlink')
+        apps = _classes(applications[upf.upf_id], 'service-uplink')
+        replies = tuple(replace(rule, source=True, segment='service-downlink') for rule in apps)
         plans[upf.pod] = PodPlan(upf.pod, upf.container or upf.upf_id, 'upf', (
-            InterfacePlan('n3', classes=down), InterfacePlan('n6', tier, segment='tier-uplink' if tier else None)))
+            InterfacePlan('n3', classes=down), InterfacePlan('n6', classes=apps),
+            InterfacePlan('upfgtp', classes=replies)))
     return plans, records
 
 
@@ -259,7 +250,7 @@ def root_command(iface):
 def class_commands(dev, rule):
     """tc argv for one class. A u32 filter is deleted and re-added: `filter replace` keeps an existing match."""
     minor = f'{rule.minor:x}'
-    match = ['match', 'ip', 'dst', rule.dst + '/32']
+    match = ['match', 'ip', 'src' if rule.source else 'dst', rule.dst + '/32']
     if rule.proto is not None:
         match += ['match', 'ip', 'protocol', str(rule.proto), '0xff']
     return [
@@ -423,7 +414,7 @@ def _close(observed, netem):
 
 
 def expected_matches(rule):
-    matches = {f'{int(ipaddress.IPv4Address(rule.dst)):08x}/ffffffff at 16'}
+    matches = {f'{int(ipaddress.IPv4Address(rule.dst)):08x}/ffffffff at {12 if rule.source else 16}'}
     if rule.proto is not None:
         matches.add(f'00{rule.proto:02x}0000/00ff0000 at 8')
     return matches

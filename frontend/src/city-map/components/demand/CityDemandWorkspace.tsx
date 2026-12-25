@@ -1,4 +1,4 @@
-import {useEffect,useMemo,useRef,useSyncExternalStore} from 'react'
+import {useEffect,useMemo,useRef,useState,useSyncExternalStore} from 'react'
 import {formatRate} from '../../domain/rateFormat'
 import type {CityDemandRequest} from '../../../services/intent/cityDemand'
 import {availableUes,type DemandSelection} from './DemandEditor'
@@ -6,13 +6,20 @@ import {CityDemandWorkspaceModel,type WorkspaceState} from '../../domain/cityDem
 import {useActiveBootstrapScenario} from '../../../onprem/components/OnpremRuntime/CityBootstrapGate'
 import {resolveDemandLimit,demandLimitMessage,demandLimitReached} from '../../../domain/scenarioLimits'
 import {summarizeReceivers,receiverSummaryText} from '../../domain/startupDisplay'
-import { residentForDemand } from '../../../onprem/services/city/cityPopulation'
 import { useCityDemand } from '../../context/CityDemandContext'
 import { terms, workspaceMessage, slotReasonMessage, serviceName, positionText } from '../../../i18n/terms'
 import { StatusBadge } from '../../../theme/StatusBadge'
 import { operationStatus } from '../../../theme/status'
 import { PulseValue } from '../CityMotion'
+import { IntentNegotiation } from './IntentNegotiation'
+import { IntentUnderstanding } from './IntentUnderstanding'
 import { CatalogState } from './CatalogState'
+import { ManagementGoals } from './ManagementGoals'
+import { objectiveLabels, emptyManagementGoals as defaultGoals } from '../../domain/managementGoals'
+const taskStatus:Record<string,string>={
+  completed:'完成',skipped:'略過',pending:'待執行',running:'執行中',failed:'失敗',blocked:'受阻',canceled:'取消'
+}
+
 export function CityStartupView({state,refresh,resumeApplication,retryProbe,readReceiver,recoverWorkload,runDiscussion,canRunDiscussion=false}: {
   state:WorkspaceState;refresh:()=>void;resumeApplication?:()=>void;retryProbe?:(id:string)=>void;readReceiver?:()=>void;recoverWorkload?:()=>void;runDiscussion?:()=>void;canRunDiscussion?:boolean
 }){
@@ -27,6 +34,13 @@ export function CityStartupView({state,refresh,resumeApplication,retryProbe,read
     </div>
     {execution.demands&&execution.demands.length>0&&<p data-testid="city-receiver-summary"><PulseValue value={receiverSummaryText(receiverSummary)}>{receiverSummaryText(receiverSummary)}</PulseValue></p>}
     {execution.demands?.filter(row=>row.position && row.positionSource).map(row=><div key={row.demandId}>{row.ueId} · {positionText(row.position,row.positionSource)}</div>)}
+    {execution.demands?.map(row=>row.subIntentTasks&&<details className="rounded border p-2" key={row.demandId}>
+      <summary>{row.ueId} · 啟動任務 {Object.values(row.subIntentTasks).filter(t=>['completed','skipped'].includes(t.outcome)).length}/{Object.keys(row.subIntentTasks).length}</summary>
+      <ol>{Object.entries(row.subIntentTasks).map(([name,task])=><li key={name} className="mt-1 break-words">
+        <strong>{taskStatus[task.outcome]??task.outcome}</strong> · {name}
+        {task.dependsOn.length>0&&<div className="text-slate-500">前置任務 {task.dependsOn.join('、')}</div>}
+      </li>)}</ol>
+    </details>)}
     {readiness?<><p>最近一次即時連線檢查 · 觀測 UE {readiness.observedUes}/{readiness.requestedUes}</p>
       <p>UE 註冊{readiness.checks.registered?'已確認':'待確認'} · 即時接收端量測{readiness.checks.receiverWindowFresh?'已回讀':'待回讀'}</p>
       </>:null}
@@ -41,7 +55,7 @@ export function CityStartupView({state,refresh,resumeApplication,retryProbe,read
       ? <button key={row.demandId} type="button" data-testid="city-retry-probe" disabled={state.pending||state.uncertain||state.nativeStopRequested} onClick={()=>retryProbe(row.retryableProbeCommandId!)} className="ml-2 min-h-9 rounded border px-3">重新檢查 {row.ueId} 到接收端的連線</button> : null)}
   </section>
 }
-export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand}:{onSelectDemand?:(s:DemandSelection)=>void;state:WorkspaceState;model:CityDemandWorkspaceModel;onStarted?:()=>void}){
+export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,tab='demand',onGoals,locked=false}:{onSelectDemand?:(s:DemandSelection)=>void;state:WorkspaceState;model:CityDemandWorkspaceModel;onStarted?:()=>void;tab?:'demand'|'goals';onGoals?:()=>void;locked?:boolean}){
   const city=useCityDemand()
   const activeScenarioId=useActiveBootstrapScenario()
   function refresh(){
@@ -49,41 +63,89 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand}:{
     if(!state.catalog && !state.draft && !state.nativeDraft)void model.restoreStart(activeScenarioId??undefined)
     else void model.refresh()
   }
-  const catalog=state.catalog,editable=model.editable()
+  const catalog=state.catalog,editable=!locked&&model.editable()
+  const [editing,setEditing]=useState(false)
+  const [negotiating,setNegotiating]=useState(false)
+  const goals=state.managementGoals??defaultGoals
+  const reconciling=state.uncertain&&!state.launchStage
+  const dirty=!state.draft||state.draft.status==='draft'&&(!state.managementGoals||model.hasUnsavedChanges())
+  async function save(){
+    if(editing){onGoals?.();return}
+    if(!state.managementGoals&&model.editable())model.setManagementGoals(defaultGoals)
+    await model.save()
+  }
   const limit=resolveDemandLimit(catalog?.limits),limitText=demandLimitMessage(state.demands.length,limit),atLimit=demandLimitReached(state.demands.length,limit)
+  const needsPosition=editable && state.demands.some(d=>!d.position)
   const addHint=atLimit?terms.limitReached:catalog&&!availableUes(catalog,state.demands).length?terms.noUnusedUe:undefined
-  return <section data-testid="structured-city-demand-workspace" className="space-y-3 rounded-xl border border-emerald-200 bg-white p-3">
+  return <section data-testid="structured-city-demand-workspace" className="space-y-3 rounded-xl border border-primary-200 bg-white p-3">
     {!catalog && <CatalogState failed={Boolean(state.error)} refresh={refresh} message={state.catalogLoadFailed ? terms.loadFailed : workspaceMessage(state.error)}/>}
     {catalog && state.error && <p role="alert" className="text-xs text-red-700">{state.launchStage && terms[state.launchStage]+' · '}{workspaceMessage(state.error)}</p>}
     {catalog&&<>
+      {locked&&<p role="status" className="text-xs text-slate-600">實驗進行中，以下設定僅供查看。</p>}
+      {needsPosition&&<p role="status" className="text-sm">請在流量設定中為每台 UE 選擇位置，再儲存情境。</p>}
+      {limitText&&<p role="alert" data-testid="city-demand-over-limit" className="text-xs text-red-700">{limitText}</p>}
+      <div role="tabpanel" id="learn-demand-panel" aria-labelledby="learn-demand-tab" hidden={tab!=='demand'} className="space-y-3">
       <div className="flex items-center justify-between gap-3 text-xs">
         <span className="rounded-full bg-slate-100 px-2 py-1">{state.demands.length} {terms.demandCount}</span>
         {limit.max===null&&<span data-testid="city-demand-limit-unknown" className="text-slate-600">{terms.limitUnknown}{limit.reason?' · '+slotReasonMessage(limit.reason):''}</span>}
       </div>
-      {limitText&&<p role="alert" data-testid="city-demand-over-limit" className="text-xs text-red-700">{limitText}</p>}
+      {editable&&!atLimit&&<IntentUnderstanding catalog={catalog} demands={state.demands} onApply={model.replaceDemands}/>}
       {state.demands.length===0&&<p role="status" className="text-sm">{terms.emptyDemand}</p>}
       <div className="demand-list">{state.demands.map(d=>{
         const profile=catalog.catalog.services[d.serviceId]?.trafficProfiles[d.traffic.profileId]
         const rate=d.traffic.loadParameters.targetSendRateBps??profile?.defaultBps
-        const resident=residentForDemand(city?.population,d.ueId)
-        const position=d.position??resident?.position
-        const source=d.position ? (catalog.positionedDemands ? 'demand' : undefined) : resident?.positionSource
+        const action=d.position?'移動':'在地圖定位'
         const ue=catalog.cityDefinition.ueRoster.find(row=>row.ueId===d.ueId)
-        return <button type="button" key={d.demandId} data-testid="structured-service-demand" className="row-pulse"
+        return <div key={d.demandId} className="flex gap-1">
+          <button type="button" data-testid="structured-service-demand" className="row-pulse flex-1"
           onClick={()=>onSelectDemand?.({kind:'edit',id:d.demandId,focus:true})}>
           <strong>{d.ueId}</strong><span>{serviceName(d.serviceId,ue?.serviceIds.indexOf(d.serviceId)??0)}</span>
-          <span>{formatRate(rate)}</span><small>{positionText(position??undefined,source)}</small>
-        </button>
+          <span>{formatRate(rate)}</span><small>{positionText(d.position,catalog.positionedDemands?'demand':undefined)}</small>
+          </button>
+          {editable&&<button type="button" aria-label={action+' '+d.ueId} onClick={()=>onSelectDemand?.({kind:'move',id:d.demandId})}>{action}</button>}
+        </div>
       })}</div>
-      <div className="flex flex-wrap gap-2 text-xs">
+      <div className="learning-actions text-xs">
         <button type="button" title={addHint} disabled={!editable||Boolean(addHint)} onClick={()=>onSelectDemand?.({kind:'place'})} className="min-h-9 rounded border px-3">{terms.addDemand}</button>
-        <button type="button" disabled={state.pending || Boolean(limitText) || (!editable && !(state.uncertain && !state.launchStage && (!state.draft || state.draft.editable)))}
-          onClick={()=>void (state.uncertain ? model.retry() : model.save())} className="min-h-9 rounded border px-3">{state.uncertain && !state.launchStage ? terms.reconcile : terms.save}</button>
-        <button type="button" data-testid="scenario-start" disabled={state.pending || !state.draft || Boolean(limitText) ||
-          (state.uncertain && !state.launchStage) || (!state.launchStage && Boolean(state.draft.nativeExecution.submission) && !model.canRetryStart()) ||
-          (state.draft.status==='draft' && model.hasUnsavedChanges())}
-          onClick={async()=>{if(await model.launch())onStarted?.()}} className="min-h-9 rounded bg-emerald-700 px-4 font-semibold text-white disabled:opacity-40">
+        <button type="button" disabled={state.pending || needsPosition || Boolean(limitText) || (!editable && !(reconciling && (!state.draft || state.draft.editable)))}
+          onClick={async()=>{
+            if(state.uncertain)await model.retry()
+            else await save()
+            const next=model.getSnapshot()
+            if(!next.error&&!next.uncertain&&next.draft)onGoals?.()
+          }} className="min-h-9 rounded bg-primary-600 px-4 font-semibold text-white disabled:opacity-40">{reconciling ? terms.reconcile : '保存並前往 AI 管理目標'}</button>
+        {!editable&&<button type="button" onClick={onGoals} className="min-h-9 rounded border px-3">查看 AI 管理目標</button>}
+      </div>
+      </div>
+      <div role="tabpanel" id="learn-goals-panel" aria-labelledby="learn-goals-tab" hidden={tab!=='goals'} className="space-y-3">
+      <ManagementGoals onDirty={setEditing} demands={state.demands} value={goals} onChange={model.setManagementGoals} disabled={!editable}
+        scope={state.draft?{cityId:state.draft.cityDefinitionRef.cityId,runId:state.draft.scenarioRunId,revision:state.draft.revision,phase:'setup'}:undefined}
+        saved={editable&&!state.launchStage&&!model.hasUnsavedChanges()}/>
+      {editing&&<p role="status" className="text-amber-700">請先套用或還原編輯中的管理目標。</p>}
+      {!editing&&editable&&state.draft&&!model.hasUnsavedChanges()&&<IntentNegotiation
+        catalog={catalog} draft={state.draft} negotiableIds={state.negotiableIds??[]} onBlocked={setNegotiating} onSettled={()=>void model.refresh()}/>}
+      <section className="learning-summary text-xs" aria-label="本次生效設定">
+        <h4 className="font-bold">本次生效設定</h4>
+        <dl>
+          <div><dt>流量需求</dt><dd>{state.demands.length} 項</dd></div>
+          <div><dt>指定目標</dt><dd>{goals.targets.length?goals.targets.length+' 項':'未指定'}</dd></div>
+          <div><dt>管理方向</dt><dd>{objectiveLabels[goals.objective]}</dd></div>
+          <div><dt>自動擴縮資源</dt><dd>{goals.allowScaling?'允許':'不允許'}</dd></div>
+          <div><dt>自動重新連線</dt><dd>{goals.allowReconnect?'允許':'不允許'}</dd></div>
+          <div><dt>決策次數上限</dt><dd>{goals.maxDecisions} 次</dd></div>
+        </dl>
+        <p role="status">{negotiating?'請先確認協商結果。':dirty?'尚有未保存的設定，保存後才能啟動。':'以上為已保存的設定，啟動後生效。'}</p>
+      </section>
+      {state.draft?.status==='frozen'&&!locked&&!state.draft.nativeExecution.submission&&state.error&&
+        <button type="button" disabled={state.pending||state.uncertain} className="text-xs underline" onClick={model.copyUnstarted}>複製到新草稿並清除授權</button>}
+      <div className="learning-actions text-xs">
+        <button type="button" disabled={editing || state.pending || needsPosition || Boolean(limitText) || (!editable && !(reconciling && (!state.draft || state.draft.editable)))}
+          onClick={()=>void (state.uncertain ? model.retry() : save())} className="min-h-9 rounded border px-3">{reconciling ? terms.reconcile : '保存管理目標'}</button>
+        <button type="button" data-testid="scenario-start" disabled={locked || needsPosition || state.pending || !state.draft || Boolean(limitText) || reconciling ||
+          (!state.launchStage && Boolean(state.draft.nativeExecution.submission) && !model.canRetryStart()) || dirty || editing || negotiating}
+          onClick={async()=>{if(await model.launch())onStarted?.()}} className="min-h-9 rounded bg-primary-600 px-4 font-semibold text-white disabled:opacity-40">
           {state.operationRef && !state.admission ? terms.readOperation : state.launchStage && state.error ? (state.uncertain ? terms.reconcile : terms.retry) : terms.start}</button>
+      </div>
       </div>
     </>}
   </section>
@@ -112,11 +174,15 @@ export function useDemandWorkspace(cityRef:CityDemandRequest['cityDefinitionRef'
   const nativeStatus=state.nativeDraft?.nativeExecution.status
   const discussionState=state.nativeDraft?.orchestration?.discussionState
   const executionState=state.nativeDraft?.orchestration?.executionState
+  const submissionActive=state.nativeDraft?.nativeExecution.submission?.status==='active'
   useEffect(()=>{
-    if(!state.nativeDraft||!(['queued','running','partial','unknown'].includes(nativeStatus??'')
+    if(!state.nativeDraft||!(submissionActive||['queued','running','partial','unknown'].includes(nativeStatus??'')
       ||discussionState==='running'||['prepared','authorized','applying','verifying'].includes(executionState??'')))return
-    const timer=setInterval(()=>{if(!model.getSnapshot().pending && !model.getSnapshot().launchStage)void model.pollNative()},3000)
+    const timer=setInterval(()=>{
+      const current=model.getSnapshot()
+      if(!current.pending&&(!current.launchStage||current.nativeDraft?.nativeExecution.submission?.status==='active'))void model.pollNative()
+    },3000)
     return()=>clearInterval(timer)
-  },[model,state.nativeDraft?.scenarioRunId,nativeStatus,discussionState,executionState])
+  },[model,state.nativeDraft?.scenarioRunId,submissionActive,nativeStatus,discussionState,executionState])
   return {state,model}
 }

@@ -60,7 +60,7 @@ spec:
         - name: nssf
           image: {{ .Values.images.nssf }}
           command: [/free5gc/nssf, -c, /etc/cityverse/nssfcfg.yaml]
-          env: [{name: NSSF_NF_INSTANCE_ID, value: "23e12894-5c6a-4fb4-8bd0-010000000006"}]
+          env: [{name: NSSF_NF_INSTANCE_ID, valueFrom: {fieldRef: {fieldPath: metadata.uid}}}]
           securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
           resources: {{ .Values.city.core.nssf.resources | toYaml | nindent 12 }}
           readinessProbe: {tcpSocket: {port: 8000}, periodSeconds: 5}

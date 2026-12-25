@@ -11,6 +11,8 @@ from backend.onprem.core.errors import ApplicationError, ContractError
 from backend.onprem.domain.intents.city_resolution import parse_city_demand_request, parse_service_demands
 from backend.onprem.domain.city.startup import deployed_gnb_cells, selected_gnb
 from backend.onprem.domain.intents.city_resolution import resolve_city_intent, supported_continuity_requirements
+from backend.onprem.domain.scenarios.lifecycle import round_released
+from backend.onprem.domain.scenarios.management_report import project
 
 
 SCHEMA = "cityverse.scenario-demands/v1"
@@ -34,7 +36,9 @@ def _request(source, request_id="workspace-validation"):
 
 class CityDemandWorkspace:
     def __init__(self, repository, authority, *, clock=None, scenario_commands=None,
-                 ai_managed_enabled=None, slot_reader=None):
+                 ai_managed_enabled=None, slot_reader=None, capacity_bps=None, path_reader=None):
+        self.path_reader = path_reader
+        self.capacity_bps = capacity_bps
         self.ai_managed_enabled = ai_managed_enabled or (lambda: False)
         self.slot_reader = slot_reader
         self.repository, self.authority = repository, authority
@@ -110,8 +114,33 @@ class CityDemandWorkspace:
                 pass
         return access
 
-    def catalog(self, city_id):
+    def understand(self, city_id, payload):
+        from backend.onprem.domain.intents.understanding import understand
+        if set(payload) != {"cityDefinitionRef", "text"} or type(payload["text"]) is not str:
+            raise ContractError("Expected a city reference and text")
         source = self.authority.read(city_id)
+        if source["cityDefinitionRef"] != payload["cityDefinitionRef"]:
+            raise ApplicationError(409, "draft.city_version_conflict", "City definition changed")
+        result = understand(payload["text"], self._catalog(source))
+        result["targets"] = {}
+        if result["status"] == "ready":
+            source["serviceDemands"] = result["serviceDemands"]
+            resolved = resolve_city_intent(_request(source), source=source)
+            result["targets"] = {d["demandId"]: (d["resolvedQualityProfile"] or {}).get("targets", [])
+                                 for d in resolved["serviceDemands"]}
+            if resolved["resolutionStatus"] != "ready":
+                question = "服務、品質或連線定義不完整，請確認目前城市的服務目錄。"
+                if ("continuity_measurement_definition_missing" in resolved["reasonCodes"]
+                        and (source.get("continuityProfile") or {}).get("mode") == "observe-only"):
+                    question = "目前城市無法保證嚴格連線保持。如果接受只觀測連線，請明確指定「僅觀測連線狀態」。"
+                result.update(status="clarify", questions=[question],
+                              serviceDemands=[], targets={}, constraints=[])
+        return result
+
+    def catalog(self, city_id):
+        return self._catalog(self.authority.read(city_id))
+
+    def _catalog(self, source):
         return {"schemaVersion": "cityverse.demand-catalog/v1", "positionedDemands": True,
                 "cityDefinitionRef": deepcopy(source["cityDefinitionRef"]),
                 "catalogRef": {"version": source["catalog"]["version"], "digest": source["catalog"]["digest"]},
@@ -123,7 +152,8 @@ class CityDemandWorkspace:
                 "reasonCodes": [] if self.authority.resources else ["execution_pipeline_not_commissioned"]}
 
     def create(self, city_id, payload):
-        _body(payload, {"schemaVersion", "requestId", "cityDefinitionRef", "serviceDemands"})
+        optional = {"managementGoals"} if type(payload) is dict and "managementGoals" in payload else set()
+        _body(payload, {"schemaVersion", "requestId", "cityDefinitionRef", "serviceDemands"} | optional)
         request = parse_city_demand_request({"schemaVersion": "cityverse.city-demand/v1",
             "requestId": payload["requestId"], "cityDefinitionRef": payload["cityDefinitionRef"],
             "scenarioDemandRef": {"scenarioRunId": "draft-validation", "revision": "1"}})
@@ -135,6 +165,8 @@ class CityDemandWorkspace:
             raise ApplicationError(409, "draft.city_version_conflict", "Exact city definition is no longer current")
         source["scenarioDemandRef"] = request["scenarioDemandRef"]
         source["serviceDemands"] = demands
+        if optional:
+            source["managementGoals"] = deepcopy(payload["managementGoals"])
         resolve_city_intent(request, source=source)
         return self.repository.create(payload, source, self._now())
 
@@ -144,14 +176,125 @@ class CityDemandWorkspace:
         return self.repository.get(city_id, run_id, revision)
 
     def update(self, city_id, run_id, payload):
-        _body(payload, {"schemaVersion", "expectedRevision", "serviceDemands"})
+        optional = {"managementGoals"} if type(payload) is dict and "managementGoals" in payload else set()
+        _body(payload, {"schemaVersion", "expectedRevision", "serviceDemands"} | optional)
         revision = _revision(payload["expectedRevision"])
         demands = parse_service_demands(payload["serviceDemands"])
         source = self.repository.source(city_id, run_id, revision)
         self._current_city(city_id, source["cityDefinitionRef"])
         def validate(changed):
+            if optional:
+                changed["managementGoals"] = deepcopy(payload["managementGoals"])
+            elif "managementGoals" in changed:
+                ids = {d["demandId"] for d in changed["serviceDemands"]}
+                goals = changed["managementGoals"]
+                goals["targets"] = [t for t in goals["targets"] if t["demandId"] in ids]
+                goals.update(allowScaling=False, allowReconnect=False)
             resolve_city_intent(_request(changed), source=changed)
         return self.repository.update(city_id, run_id, revision, demands, self._now(), validate)
+
+    def _assessment(self, source, ids, budget, propose=True):
+        from backend.onprem.domain.intents.feasibility import assess
+        from backend.onprem.domain.intents import goal_negotiation
+        demands = source["serviceDemands"]
+        goals = source.get("managementGoals")
+        targeted = goal_negotiation.goal_demands(goals)
+        editable = set(ids) - targeted
+        resolved = resolve_city_intent(_request(source), source=source)
+        result = assess(demands, resolved, self._catalog(source), editable,
+                        capacity_bps=self.capacity_bps, budget_bps=budget, capacity_required=self.path_reader is None)
+        paths = {}
+        if self.path_reader and resolved["resolutionStatus"] == "ready" and demands:
+            paths = self.path_reader(source, resolved)
+            result["paths"] = paths
+            reasons = result["reasons"]
+            blocked = set()
+            for key, path in paths.items():
+                if path["status"] == "negotiate":
+                    blocked.add(key)
+                elif path["status"] == "unknown":
+                    if result["status"] != "infeasible":
+                        result["status"] = "unknown"
+                else:
+                    continue
+                reasons.extend(r for r in path["reasons"] if r not in reasons)
+            if blocked:
+                if result["status"] == "feasible" and blocked.issubset(editable):
+                    changed = [dict(d, qualityLevel="基本") if d["demandId"] in blocked else d for d in demands]
+                    if changed != demands:
+                        proposal = self._assessment(dict(source, serviceDemands=changed), [], budget, propose=False)
+                        if proposal["status"] == "feasible":
+                            result["alternatives"].append(dict(serviceDemands=changed, reason="basic_quality",
+                                                               totalBps=result["requestedBps"], costBps=0, utility=1))
+                else:
+                    result["alternatives"] = []
+                result["status"] = "infeasible"
+        found = goal_negotiation.conflicts(resolved, goals, paths)
+        result["conflicts"] = found
+        if any(c["reason"] == goal_negotiation.OFFERED_REASON for c in found):
+            result["status"] = "infeasible"
+            result["reasons"].append(goal_negotiation.OFFERED_REASON)
+            result["alternatives"] = []
+        if propose and targeted:
+            result["alternatives"] = [a for a in result["alternatives"] if self._assessment(
+                dict(source, serviceDemands=a["serviceDemands"]), [], budget, propose=False)["status"] != "infeasible"]
+            relaxed = goal_negotiation.relax(goals, found)
+            if relaxed:
+                new_goals, impact, utility = relaxed
+                proposal = self._assessment(dict(source, managementGoals=new_goals), [], budget, propose=False)
+                if proposal["status"] != "infeasible":
+                    result["alternatives"].append(dict(
+                        serviceDemands=demands, managementGoals=new_goals, reason="relaxed_targets", impact=impact,
+                        totalBps=result["requestedBps"], costBps=0, utility=utility))
+        for alternative in result["alternatives"]:
+            changed = dict(source, serviceDemands=alternative["serviceDemands"])
+            if "managementGoals" in alternative:
+                changed["managementGoals"] = alternative["managementGoals"]
+            proposed = resolve_city_intent(_request(changed), source=changed)
+            alternative["targets"] = {d["demandId"]: (d["resolvedQualityProfile"] or {}).get("targets", [])
+                                      for d in proposed["serviceDemands"]}
+        return dict(result, negotiableIds=ids)
+
+    def evaluate(self, city_id, run_id, payload):
+        if set(payload) != {"expectedRevision", "negotiableIds", "budgetBps"}:
+            raise ContractError("Expected revision, negotiable demand IDs and optional budget")
+        revision = _revision(payload["expectedRevision"])
+        ids, budget = payload["negotiableIds"], payload["budgetBps"]
+        if budget is not None and (type(budget) is not int or not 0 < budget <= 2**53 - 1 or budget % 1000):
+            raise ContractError("Invalid rate budget")
+        source = self.repository.source(city_id, run_id, revision)
+        self._current_city(city_id, source["cityDefinitionRef"])
+        if (type(ids) is not list or not all(type(key) is str for key in ids)
+                or len(set(ids)) != len(ids) or not set(ids) <= {d["demandId"] for d in source["serviceDemands"]}):
+            raise ContractError("Unknown or repeated negotiable demand")
+        return self._assessment(source, ids, budget)
+
+    def negotiate(self, city_id, run_id, payload):
+        terms = self.evaluate(city_id, run_id, payload)
+        if not terms["alternatives"]:
+            raise ApplicationError(409, "negotiation.no_alternative", "No acceptable rate alternative")
+        return self.repository.offer(city_id, run_id, payload["expectedRevision"], terms, self._now())
+
+    def negotiations(self, city_id, run_id):
+        return {"items": self.repository.history(city_id, run_id, self._now())}
+
+    def settle(self, city_id, run_id, payload):
+        if set(payload) != {"expectedRevision", "offerId", "choice"}:
+            raise ContractError("Expected revision, offer ID and choice")
+        revision = _revision(payload["expectedRevision"])
+        offer_id = _revision(payload["offerId"])
+
+        def validate(source):
+            self._current_city(city_id, source["cityDefinitionRef"])
+            self._check_limits(source)
+
+        return self.repository.settle(city_id, run_id, revision, offer_id, payload["choice"], self._now(), validate)
+
+    def _check_limits(self, source):
+        result = self._assessment(source, [], None, propose=False)
+        if result["status"] == "infeasible":
+            code = result["conflicts"][0]["reason"] if result["conflicts"] else result["reasons"][0]
+            raise ApplicationError(409, code, "Demand exceeds commissioned constraints")
 
     def freeze(self, city_id, run_id, payload):
         _body(payload, {"schemaVersion", "expectedRevision"})
@@ -164,6 +307,7 @@ class CityDemandWorkspace:
             return current
         # Resolve all static inputs before the single CAS transaction freezes
         # both demand revision and exact startup inputs. No native I/O occurs.
+        self._check_limits(source)
         bundle = self._startup_inputs(source)
         return self.repository.freeze(city_id, run_id, revision, self._now(), bundle)
 
@@ -175,6 +319,8 @@ class CityDemandWorkspace:
             from backend.onprem.domain.scenarios.spatial import check_ai_demand_count
             check_ai_demand_count(len(resolved["serviceDemands"]))
         bundle = self.authority.prepare_startup(deepcopy(source))
+        if "managementGoals" in source:
+            bundle["payload"]["managementGoals"] = deepcopy(source["managementGoals"])
         identity = [source["cityDefinitionRef"], source["scenarioDemandRef"]]
         key = json.dumps(identity, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         bundle["payload"]["requestId"] = CITY_START_REQUEST_PREFIX + hashlib.sha256(key.encode("utf-8")).hexdigest()
@@ -190,7 +336,8 @@ class CityDemandWorkspace:
         self._current_city(city_id, request["cityDefinitionRef"])
         return source
 
-    async def start(self, city_id, run_id, payload):
+    async def start(self, city_id, run_id, payload, intent_id=None):
+        """intent_id is the caller-verified admission of a managed experiment, never read from payload."""
         fields = {"schemaVersion", "expectedRevision"}
         retry = isinstance(payload, dict) and "retryCancelledQueueId" in payload
         probe_requested = isinstance(payload, dict) and "retryProbe" in payload
@@ -206,6 +353,9 @@ class CityDemandWorkspace:
         revision = _revision(payload["expectedRevision"])
         draft = await asyncio.to_thread(self.get, city_id, run_id, revision)
         bundle = await asyncio.to_thread(self.repository.startup, city_id, run_id, revision)
+        if self.capacity_bps is not None or (self.path_reader and not probe_requested and not draft["nativeExecution"]["submission"]):
+            source = await asyncio.to_thread(self.repository.source, city_id, run_id, revision, require_frozen=True)
+            await asyncio.to_thread(self._check_limits, source)
         submission = draft["nativeExecution"]["submission"]
         if probe_requested:
             if not submission or submission['status'] != 'active' or submission['roundId'] != run_id or self.scenario_commands is None:
@@ -220,12 +370,73 @@ class CityDemandWorkspace:
             return draft
         if self.scenario_commands is None:
             raise ApplicationError(503, "scenario.runtime_unavailable", "Scenario runtime is unavailable")
-        await self.scenario_commands.start(deepcopy(bundle["payload"]), defer_workspace_start=True)
+        startup = deepcopy(bundle["payload"])
+        if intent_id:
+            startup["intentId"] = intent_id
+        await self.scenario_commands.start(startup, defer_workspace_start=True)
         return await asyncio.to_thread(self.get, city_id, run_id, revision)
 
 from typing import Protocol
 
 from backend.onprem.intents.application.execution import invoke
+
+
+def _managed_state(result, submission, snapshot):
+    """Overlay what this exact managed intent actually ran; None when nothing is linked to it."""
+    identity = (result['intent_id'], result['canonicalIntent']['scenarioDemandRef']['revision'])
+    reasons, report, receipts = list(result['reasonCodes']), None, []
+    status, decision, fulfilment = 'accepted', result['decision'], result['fulfilment']
+    if snapshot:
+        linked = (snapshot.get('managementReport') or {}).get('intentId')
+        if (linked, snapshot['startupReceipt']['scenarioRevision']) != identity:
+            return None
+        released = round_released(snapshot)
+        report = project(snapshot)['managementReport']
+        decisions = snapshot.get('aiDecisions') or []
+        stage = snapshot['stage']
+        if (any((d.get('rollback') or {}).get('status') == 'failed' for d in decisions)
+                or stage == 'failed' and not released):
+            execution = 'recovery_required'
+        elif stage == 'failed':
+            execution = 'failed'
+        elif any(d.get('state') == 'failed' for d in snapshot['startupReceipt']['demands']):
+            execution = 'partial'
+        else:
+            execution = 'succeeded' if stage == 'completed' else 'running'
+        status = 'expired' if released else 'active'
+        if decisions:
+            last = decisions[-1]
+            decision = ('infeasible' if last.get('needsRenegotiation') else
+                        {'deciding': 'planning', 'discussed': 'reviewing', 'failed': 'unknown',
+                         'cancelled': 'unknown'}.get(last.get('phase'), 'feasible'))
+        fulfilment = {'met': 'fulfilled', 'violated': 'not_fulfilled',
+                      'pending': 'not_evaluated'}.get(report['status'], 'unknown')
+        receipts = [{key: value for key, value in d.items() if key != 'taskPlan'}
+                    for d in report['decisions'] if d.get('action') not in (None, 'hold')]
+        if report.get('stopReason'):
+            reasons.append(report['stopReason'])
+        attention = (execution in ('partial', 'failed', 'recovery_required')
+                     or fulfilment == 'not_fulfilled' or report['needsRenegotiation'])
+    else:
+        if not submission or (submission['intentId'], submission['revision']) != identity:
+            return None
+        if submission['state'] == 'cancelled':
+            execution = 'not_started'
+            reasons.append('scenario.startup_cancelled')
+        elif submission['state'] in ('queued', 'dispatching', 'active'):
+            execution = 'authorized'
+        else:
+            execution = 'failed'
+            reasons.append('scenario.startup_blocked')
+        attention = execution == 'failed'
+    value = dict(result, status=status, decision=decision, fulfilment=fulfilment,
+                 execution=dict(status=execution, actionReceipts=receipts),
+                 attentionRequired=attention, reasonCodes=reasons)
+    if report:
+        value['managementReport'] = report
+    if result['status'] == 'released':
+        value.update(status='released', attentionRequired=False)
+    return value
 
 
 class CityDemandSource(Protocol):
@@ -265,4 +476,24 @@ class CityIntentApplicationService:
         canonical = result['canonicalIntent']
         reader = getattr(self.source, 'discussion', None)
         view = await invoke(reader, canonical) if callable(reader) else empty_discussion()
+        execution = getattr(self.source, 'execution', None)
+        if 'managementGoals' in canonical and callable(execution):
+            linked = _managed_state(result, *await invoke(execution, canonical))
+            if linked:
+                result = linked
+            else:
+                view = empty_discussion(canonical['scenarioDemandRef']['scenarioRunId'])
         return dict(result, orchestration=view)
+
+    async def release(self, intent_id):
+        """Release an admission; a managed experiment that is queued or running must be stopped first."""
+        canonical = (await invoke(self.repository.get, intent_id))['canonicalIntent']
+        execution = getattr(self.source, 'execution', None)
+        if 'managementGoals' in canonical and callable(execution):
+            submission, snapshot = await invoke(execution, canonical)
+            live = (not round_released(snapshot) if snapshot else
+                    bool(submission) and submission['state'] in ('queued', 'dispatching', 'active'))
+            if live and (submission or {}).get('intentId') in (None, intent_id):
+                raise ApplicationError(409, 'intent.stop_required',
+                                       '此意圖的實驗仍在排隊或執行中，請先取消排隊或結束回合，再解除意圖')
+        return await invoke(self.repository.release, intent_id)

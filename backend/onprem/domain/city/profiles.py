@@ -70,6 +70,7 @@ class NfLimit(Value):
 
 class NfProfile(Value):
     limits: tuple[NfLimit, ...]
+    max_nf_pods: int | msgspec.UnsetType = msgspec.UNSET
 
 
 class Service(Value):
@@ -309,7 +310,7 @@ class ProfileCatalog:
         raise LookupError("profile reference is not present in the supplied catalog")
 
 
-DIRECTIONAL_RECEIVER_INTERVAL_SECONDS = 5
+DIRECTIONAL_RECEIVER_INTERVAL_SECONDS = 1
 
 
 MIN_TARGET_SEND_BPS = 100_000
@@ -323,8 +324,8 @@ def validate_workload_profile(traffic, offered_bps):
             or not MIN_TARGET_SEND_BPS <= offered_bps <= MAX_TARGET_SEND_BPS):
         raise ValueError("Demand send rate must be a multiple of 1000 bps within the supported range")
     if (traffic.purpose != "workload" or traffic.parallel_flows != 1 or traffic.protocol != "UDP"
-            or traffic.direction not in {"uplink", "downlink"} or not traffic.repeat_workload
+            or traffic.direction not in {"uplink", "downlink", "bidirectional"} or not traffic.repeat_workload
             or traffic.offered_bps % 1000
             or not 1000 <= traffic.offered_bps <= 20_000_000 or traffic.measurement_window_ms % 1000
             or not 1000 <= traffic.measurement_window_ms <= 29000):
-        raise ValueError("Explicit supported single-direction continuous workload profile required")
+        raise ValueError("Explicit supported continuous workload profile required")

@@ -5,6 +5,20 @@ from backend.onprem.api.scenarios.direct_views import current_view
 import asyncio
 from starlette.responses import JSONResponse
 from backend.onprem.api.projections.scenarios import project_submission
+from backend.onprem.core.errors import ApplicationError
+
+
+def _authenticated(request):
+    return 'user' in request.scope or 'auth' in request.scope
+
+
+def _require_preauthorization(request, goals):
+    if (_authenticated(request) and goals and goals.get('allowScaling')
+            and not {'cityverse:operate', 'cityverse:approve'}
+            <= set(getattr(request.scope.get('auth'), 'scopes', ()))):
+        raise ApplicationError(403, 'scenario.preauthorization_required',
+                               '此實驗允許自動調整 NF 副本，啟動者需同時具備操作與核准權限')
+
 
 class ScenarioController:
     def __init__(self, context, *, service, queries):
@@ -119,6 +133,13 @@ class ScenarioController:
         if body and not recover:
             raise ApplicationError(422, 'scenario.reconcile_body_forbidden',
                                    'Expected {} or an explicit recoverWorkload request')
+        coordinator = getattr(self.context, 'round_coordinator', None)
+        if coordinator and _authenticated(request):
+            try:
+                submitted, _ = await asyncio.to_thread(coordinator.direct.store.decision_inputs, round_id)
+            except KeyError:
+                submitted = {}
+            _require_preauthorization(request, submitted.get('managementGoals'))
         result = await self.service.reconcile_startup(round_id)
         result = await self._discussion(request, result, round_id)
         return JSONResponse(result, headers={'Cache-Control': 'no-store'})
@@ -141,13 +162,62 @@ class CityDemandController(IntentController):
         async def action():
             payload = await command_body(request, max_bytes=1024 * 1024,
                                          workspace_demands=method in {'create', 'update'}) if body else None
-            identifiers = ('cityId',) if method in {'create', 'catalog'} else ('cityId', 'runId')
+            identifiers = ('cityId',) if method in {'create', 'catalog', 'understand'} else ('cityId', 'runId')
             args = [required_id(payload.pop(name, None), name) if body else query_id(request, name)
                     for name in identifiers]
             if body:
                 args.append(payload)
+            if method == 'start':
+                return await self._start(request, *args)
             return await invoke(getattr(self.context.city_demand_workspace, method), *args)
         return await self.dispatch(request, action, status=status)
+
+    async def _start(self, request, city_id, run_id, payload):
+        workspace = self.context.city_demand_workspace
+        async with self.context.resource_locks.hold('intent-run:' + run_id, timeout=None):
+            draft = await invoke(workspace.get, city_id, run_id, payload.get('expectedRevision'))
+            _require_preauthorization(request, draft.get('managementGoals'))
+            if 'managementGoals' not in draft:
+                return await invoke(workspace.start, city_id, run_id, payload)
+            intent_id = payload.pop('intentId', None)
+            await self._require_admission(intent_id, draft)
+            return await invoke(workspace.start, city_id, run_id, payload, intent_id)
+
+    async def _require_admission(self, intent_id, draft):
+        if type(intent_id) is not str or not intent_id:
+            raise ApplicationError(409, 'intent.admission_required', '受管實驗必須先受理意圖，再以該意圖啟動')
+        service = self.city_service()
+        intent = await invoke(service.repository.get, intent_id)
+        canonical = intent['canonicalIntent']
+        if intent['status'] != 'accepted' or any(canonical.get(key) != draft[key] for key in (
+                'cityDefinitionRef', 'scenarioDemandRef', 'managementGoals')):
+            raise ApplicationError(409, 'intent.admission_mismatch',
+                                   '意圖已解除、尚未受理，或與目前的實驗版本及管理目標不符，請重新受理')
+        submission, _ = await invoke(service.source.execution, canonical)
+        if (submission and submission['state'] != 'cancelled'
+                and submission['intentId'] not in (None, intent_id)):
+            raise ApplicationError(409, 'intent.run_owned', '此回合已由另一個意圖啟動，請建立新的實驗')
+
+    async def assistant(self, request):
+        async def action():
+            from backend.onprem.agents.experiment_assistant import reply
+            return await reply(self.context, await command_body(request))
+        return await self.dispatch(request, action)
+
+    async def evaluate(self, request):
+        return await self._call(request, 'evaluate', body=True)
+
+    async def negotiate(self, request):
+        return await self._call(request, 'negotiate', body=True, status=201)
+
+    async def negotiations(self, request):
+        return await self._call(request, 'negotiations')
+
+    async def settle(self, request):
+        return await self._call(request, 'settle', body=True)
+
+    async def understand(self, request):
+        return await self._call(request, 'understand', body=True)
 
     async def catalog(self, request):
         return await self._call(request, 'catalog')

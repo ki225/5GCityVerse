@@ -5,7 +5,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 
 from backend.onprem.domain.city.startup import commission_serving_gnb, public_registration
-from backend.onprem.runtime.resources.bootstrap_workloads import BootstrapWorkloads, WORKLOADS, ready_pod
+from backend.onprem.runtime.resources.bootstrap_workloads import BootstrapWorkloads, WORKLOADS, ready_pod, ue_exited
 
 
 def now():
@@ -90,9 +90,14 @@ class CityBootstrap:
         row = self.residents.get(ue, {})
         if row.get('state') == 'registered':
             pod = self.context.kube_cache.get('Pod', row['podName'], uid=row['podUid'])
-            if not pod or pod['metadata'].get('deletionTimestamp') or pod.get('status', {}).get('phase') != 'Running':
+            if (not pod or pod['metadata'].get('deletionTimestamp') or pod.get('status', {}).get('phase') != 'Running'
+                    or ue_exited(pod)):
                 row = dict(row, state='unknown', reason='Registered Pod is no longer running')
         return {'ueId': ue, 'state': 'absent', 'position': None, 'evidenceRef': 'roster:' + ue, **public_registration(row)}
+
+    def resident_state(self, ue):
+        """Recorded registration checked against the cached Pod identity and UE container."""
+        return self._resident(ue)['state']
 
     def snapshot(self):
         c = self.commission
@@ -191,6 +196,9 @@ class CityBootstrap:
             row = dict(state='failed', readyAt=None, reason=f'{target}: {error}')
         self.targets[target] = row
         await self._persist(self.repository.save_target, self.commission.digest, target, row)
+        if recorder := getattr(self.context, 'recorder', None):
+            recorder.add('bootstrap', 'target_' + row['state'], resource=target,
+                         level='error' if row['state'] == 'failed' else 'info')
         self.observed = now()
         if row['state'] == 'failed':
             raise RuntimeError(row['reason'])
@@ -259,6 +267,9 @@ class CityBootstrap:
         except Exception as error:
             row.update(state='failed', reason=f'Resident database write failed: {error}', readyAt=None)
         self.residents[ue] = row
+        if recorder := getattr(self.context, 'recorder', None):
+            recorder.add('ue', 'registration_' + row['state'], ue=ue, resource=row.get('gnbId'),
+                         level='error' if row['state'] == 'failed' else 'info')
         self.observed = now()
 
     async def reattach(self, ue, cell, old_uid):
@@ -267,8 +278,7 @@ class CityBootstrap:
         previous = self.residents.get(ue, {})
         manifest = self._manifest(ue, cell)
         name = manifest['metadata']['name']
-        cells = [*self.commission.compiled['city']['gnbs'],
-                 *getattr(self.context, 'direct_gnb_cells', {}).values()]
+        cells = self.commission.compiled['city']['gnbs']
         pod = self.context.kube_cache.get('Pod', name, uid=old_uid)
         access = (pod or {}).get('metadata', {}).get('annotations', {}).get('cityverse.io/spatial-access')
         endpoint = json.loads(access).get('endpoint') if access else None

@@ -6,8 +6,7 @@
   "oneOf": [
     {"$ref": "#/$defs/CreateDraft"},
     {"$ref": "#/$defs/UpdateDraft"},
-    {"$ref": "#/$defs/FreezeOrStart"},
-    {"$ref": "#/$defs/RetryStart"},
+    {"$ref": "#/$defs/Start"},
     {"$ref": "#/$defs/CityIntentRequest"}
   ],
   "x-routes": {
@@ -51,29 +50,55 @@
       }
     },
     "ServiceDemands": {"type": "array", "maxItems": 1024, "items": {"$ref": "#/$defs/ServiceDemand"}},
+    "ManagementGoals": {
+      "type": "object", "additionalProperties": false,
+      "required": ["targets", "objective", "allowScaling", "allowReconnect", "maxDecisions"],
+      "properties": {
+        "objective": {"enum": ["quality", "cost", "balanced"]},
+        "allowScaling": {"type": "boolean"}, "allowReconnect": {"type": "boolean"},
+        "maxDecisions": {"type": "integer", "minimum": 1, "maximum": 20},
+        "targets": {"type": "array", "maxItems": 1024, "items": {
+          "type": "object", "additionalProperties": false,
+          "required": ["demandId", "metric", "threshold", "priority"],
+          "properties": {
+            "demandId": {"$ref": "#/$defs/Reference"}, "metric": {"enum": ["rtt", "loss", "throughput"]},
+            "threshold": {"type": "number", "minimum": 0}, "limit": {"type": "number", "minimum": 0},
+            "priority": {"type": "integer", "minimum": 1, "maximum": 5}
+          }
+        }}
+      },
+      "if": {"properties": {"allowReconnect": {"const": true}}},
+      "then": {"properties": {"allowScaling": {"const": true}}}
+    },
     "CreateDraft": {
       "type": "object", "additionalProperties": false,
       "required": ["cityId", "schemaVersion", "requestId", "cityDefinitionRef", "serviceDemands"],
       "properties": {"cityId": {"$ref": "#/$defs/Reference"},
         "schemaVersion": {"const": "cityverse.scenario-demands/v1"}, "requestId": {"$ref": "#/$defs/Reference"},
-        "cityDefinitionRef": {"$ref": "#/$defs/CityDefinitionRef"}, "serviceDemands": {"$ref": "#/$defs/ServiceDemands"}
+        "cityDefinitionRef": {"$ref": "#/$defs/CityDefinitionRef"}, "serviceDemands": {"$ref": "#/$defs/ServiceDemands"},
+        "managementGoals": {"$ref": "#/$defs/ManagementGoals"}
       }
     },
     "UpdateDraft": {
       "type": "object", "additionalProperties": false, "required": ["cityId", "runId", "schemaVersion", "expectedRevision", "serviceDemands"],
       "properties": {"cityId": {"$ref": "#/$defs/Reference"}, "runId": {"$ref": "#/$defs/Reference"},
         "schemaVersion": {"const": "cityverse.scenario-demands/v1"}, "expectedRevision": {"$ref": "#/$defs/Reference"},
-        "serviceDemands": {"$ref": "#/$defs/ServiceDemands"}
+        "serviceDemands": {"$ref": "#/$defs/ServiceDemands"}, "managementGoals": {"$ref": "#/$defs/ManagementGoals"}
       }
     },
     "FreezeOrStart": {
       "type": "object", "additionalProperties": false, "required": ["cityId", "runId", "schemaVersion", "expectedRevision"],
       "properties": {"cityId": {"$ref": "#/$defs/Reference"}, "runId": {"$ref": "#/$defs/Reference"}, "schemaVersion": {"const": "cityverse.scenario-demands/v1"}, "expectedRevision": {"$ref": "#/$defs/Reference"}}
     },
-    "Start": {"oneOf": [{"$ref": "#/$defs/FreezeOrStart"}, {"$ref": "#/$defs/RetryStart"}]},
-    "RetryStart": {
-      "type": "object", "additionalProperties": false, "required": ["cityId", "runId", "schemaVersion", "expectedRevision", "retryCancelledQueueId"],
-      "properties": {"cityId": {"$ref": "#/$defs/Reference"}, "runId": {"$ref": "#/$defs/Reference"}, "schemaVersion": {"const": "cityverse.scenario-demands/v1"}, "expectedRevision": {"$ref": "#/$defs/Reference"}, "retryCancelledQueueId": {"$ref": "#/$defs/Reference"}}
+    "Start": {
+      "type": "object", "additionalProperties": false, "required": ["cityId", "runId", "schemaVersion", "expectedRevision"],
+      "not": {"required": ["retryProbe", "retryCancelledQueueId"]},
+      "properties": {
+        "cityId": {"$ref": "#/$defs/Reference"}, "runId": {"$ref": "#/$defs/Reference"},
+        "schemaVersion": {"const": "cityverse.scenario-demands/v1"}, "expectedRevision": {"$ref": "#/$defs/Reference"},
+        "intentId": {"$ref": "#/$defs/Reference"}, "retryCancelledQueueId": {"$ref": "#/$defs/Reference"},
+        "retryProbe": {"type": "string", "pattern": "^probe-[0-9a-f]{64}$"}
+      }
     },
     "CityIntentRequest": {
       "type": "object", "additionalProperties": false, "required": ["schemaVersion", "requestId", "cityDefinitionRef", "scenarioDemandRef"],

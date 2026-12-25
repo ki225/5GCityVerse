@@ -4,6 +4,8 @@ import hashlib
 import json
 import time
 
+from backend.onprem.runtime.scenarios.nf_inventory import nf_costs
+
 
 class CityReads:
     def __init__(self, context, projection, config):
@@ -26,6 +28,10 @@ class CityReads:
         revision = self.config['configRevision']
         infra, _, _ = self.projection.health(self.inventory('Pod', 'Deployment', 'StatefulSet'),
             self.inventory('Node'), self.config, self.namespace, now)
+        sites = nf_costs(self.context, {})['sites']
+        for row in infra:
+            if row['id'] in sites:
+                row['nfCapacity'] = sites[row['id']]
         current = self.context.scenario_service.control.store.current() or {}
         paths, scope, reason = self.projection.paths(current, self.config,
                                                       topology_revision=revision)

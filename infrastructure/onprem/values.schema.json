@@ -264,7 +264,13 @@
                   }
                 },
                 "jitterRatio": {"type": "number", "minimum": 0, "exclusiveMaximum": 1},
-                "accessLossPerKm": {"type": "number", "minimum": 0, "maximum": 1}
+                "accessLossPerKm": {"type": "number", "minimum": 0, "maximum": 1},
+                "serviceMsPerMetre": {"type": "number", "minimum": 0},
+                "backhaulLossPerKm": {"type": "number", "minimum": 0, "maximum": 1},
+                "serviceLossPerKm": {"type": "number", "minimum": 0, "maximum": 1},
+                "accessJitterRatio": {"type": "number", "minimum": 0, "exclusiveMaximum": 1},
+                "backhaulJitterRatio": {"type": "number", "minimum": 0, "exclusiveMaximum": 1},
+                "serviceJitterRatio": {"type": "number", "minimum": 0, "exclusiveMaximum": 1}
               }
             }
           }
@@ -324,6 +330,10 @@
               },
               "replicas": {
                 "const": 1
+              },
+              "coverageRadiusM": {
+                "type": "number",
+                "exclusiveMinimum": 0
               },
               "serviceIds": {
                 "type": "array",
@@ -402,6 +412,19 @@
             },
             "displayBounds": {
               "const": "same-as-city-bounds"
+            }
+          }
+        },
+        "upfs": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["name", "site", "replicas", "n3Host", "n4Address", "n6Host", "uePools"],
+            "properties": {
+              "replicas": { "enum": [0, 1] },
+              "n3Host": { "type": "integer", "minimum": 2, "maximum": 253 },
+              "n6Host": { "type": "integer", "minimum": 2, "maximum": 253 }
             }
           }
         },

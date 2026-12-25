@@ -4,6 +4,8 @@ import os
 from contextlib import asynccontextmanager
 
 from backend.onprem.core.resource_locks import ResourceLocks
+from backend.onprem.governance.registry import AgentRegistry
+from backend.onprem.storage.journals.agents import AgentJournal
 from backend.onprem.runtime.resources.kube_cache import KubeCache, Kubectl
 from backend.onprem.runtime.sources.bootstrap_configuration import (
     CommissionedSlotReader, configured_commission, configured_deployment_sources, configured_observation_sources,
@@ -20,6 +22,9 @@ from backend.onprem.orchestration.city_bootstrap.city_deployment import configur
 from backend.onprem.orchestration.commission.intent_population import ResidentPopulationService
 from backend.onprem.orchestration.composition.intent_service import configured_intent_service
 from backend.onprem.orchestration.observations.topology import TopologyMonitor
+from backend.onprem.orchestration.observations.recorder import Recorder
+from backend.onprem.orchestration.observations.logs import run_logs
+from backend.onprem.storage.journals.logs import LogArchive
 from backend.onprem.orchestration.scenario_runs.service import ScenarioCommands, ScenarioScheduler
 from backend.onprem.intents.application.city_demand_workspace import CityDemandWorkspace
 from backend.onprem.intents.sources.city_demand_source import FrozenCityDemandSource, OperatorCityDemandAuthority
@@ -32,11 +37,17 @@ class ApplicationContext:
         self.city_deployment_configuration = configured_deployment_sources(os.environ, commission)
         self.city_observation_configuration = configured_observation_sources(os.environ)
         self.resource_locks = ResourceLocks()
+        self.agent_registry = AgentRegistry()
+        self.agent_journal = AgentJournal(settings.state_file.with_name('agents.sqlite3'))
         self.kube_cache = KubeCache(Kubectl(commission.context, commission.namespace)) if commission else None
         self.resident_renderer = ResidentPodRenderer(commission) if commission and commission.count else None
         population = settings.ue_state_file.with_suffix('.population.db')
         self.resident_population = ResidentPopulationRepository(population)
         self.scenario_schedule = ScenarioScheduleRepository(RoundDatabase(settings.round_state_file), initialize=False)
+        self.recorder = Recorder(self)
+        self.logs = LogArchive(settings.round_state_file.with_name('observability-logs.sqlite3'))
+        if self.kube_cache:
+            self.kube_cache.observe = self.recorder.resource
         self.city_bootstrap = CityBootstrap(self)
         if self.city_deployment_configuration:
             configured_city_deployment(self)
@@ -51,10 +62,20 @@ class ApplicationContext:
         roster = self.bootstrap_commission.bindings if self.bootstrap_commission else ()
         await asyncio.to_thread(self.resident_population.initialize, [b.resident() for b in roster])
         await asyncio.to_thread(self.scenario_schedule.initialize)
+        await asyncio.to_thread(self.agent_journal.initialize)
+        await asyncio.to_thread(self.logs.initialize)
+        for agent_id in await asyncio.to_thread(self.agent_journal.disabled):
+            self.agent_registry.set_active(agent_id, False)
         await asyncio.to_thread(self.city_demand_workspace.repository.initialize)
         await asyncio.to_thread(self.intent_service.city_intents.repository.initialize)
         stop = asyncio.Event()
         observer = None
+        closing = asyncio.Event()
+        self.recorder.add('system', 'backend_started')
+        recording = asyncio.create_task(self.recorder.run(closing))
+        collecting = asyncio.create_task(run_logs(self, stop))
+        from backend.onprem.orchestration.observations.metrics import collect_usage
+        usage = asyncio.create_task(collect_usage(self, stop)) if self.kube_cache else None
         try:
             if self.kube_cache:
                 self.kube_cache.start()
@@ -66,6 +87,9 @@ class ApplicationContext:
             yield
         finally:
             stop.set()
+            await collecting
+            if usage:
+                await usage
             await self.scenario_scheduler.close()
             if self.round_coordinator:
                 await self.round_coordinator.close()
@@ -74,20 +98,26 @@ class ApplicationContext:
                 await observer
             if self.kube_cache:
                 await self.kube_cache.close()
+            self.recorder.add('system', 'backend_stopped')
+            closing.set()
+            await recording
 
 
 def compose_application(context, *, publisher_factory):
     context.scenario_service = ScenarioCommands(context)
     context.scenario_scheduler = ScenarioScheduler(context)
     context.population_service = ResidentPopulationService(context)
+    from backend.onprem.orchestration.observations.service_planning import draft_paths
     context.city_demand_workspace = CityDemandWorkspace(
         CityDemandRepository(context.settings.round_state_file), OperatorCityDemandAuthority(
             context.bootstrap_commission, context.city_observation_configuration.scenario_resources()
             if context.city_observation_configuration else {}),
         scenario_commands=context.scenario_service,
+        path_reader=(lambda source, resolved: draft_paths(context, source, resolved)) if context.bootstrap_commission else None,
         ai_managed_enabled=lambda: bool(context.intent_service.scenario_iteration_runner.policy),
         slot_reader=CommissionedSlotReader(os.environ))
     context.intent_service = configured_intent_service(context, FrozenCityDemandSource(context.city_demand_workspace))
+    context.city_demand_workspace.capacity_bps = context.intent_service.config.get("capacity_bps")
     context.topology_monitor = TopologyMonitor.from_context(context)
     context.event_publisher = publisher_factory()
     return context

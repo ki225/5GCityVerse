@@ -1,6 +1,8 @@
 """Project individual UE milestones from the resident and demand records."""
 from collections import defaultdict
 import json
+import time
+from backend.onprem.domain.evidence.measurements import receiving_at
 
 from backend.onprem.domain.scenarios.lifecycle import operation_progress, round_released
 
@@ -13,6 +15,7 @@ def project_connections(value, residents, cache, after, limit, *, cells=()):
     rows = []
     errors = []
     ended = value['stage'] == 'completed'
+    now = time.time()
     for ue, demands in groups.items():
         resident = residents.get(ue, {})
         binding = demands[0] if round_released(value) or not resident.get('podUid') else resident
@@ -25,7 +28,7 @@ def project_connections(value, residents, cache, after, limit, *, cells=()):
         pdu = registered and (resident.get('sessionState') == 'active' or any(r.get('pduEstablished') for r in bound))
         started = live and not ended and any(r.get('trafficStarted') and not r.get('trafficStopped') for r in bound)
         def receiving(row):
-            if row.get('podUid') != uid or not row.get('receiverVerified') or row.get('measurementError'):
+            if row.get('podUid') != uid or receiving_at(row, now) is None:
                 return False
             app = cache.get('Pod', row['applicationInstanceId'], uid=row.get('applicationPodUid'))
             return bool(app and not app['metadata'].get('deletionTimestamp') and app.get('status', {}).get('phase') == 'Running')
@@ -54,7 +57,7 @@ def project_connections(value, residents, cache, after, limit, *, cells=()):
     counts.update(allocated=sum(bool(r['podUid']) for r in rows),
                   approvedGnb=sum(bool(r['actualGnbId']) and r['expectedGnbId'] == r['actualGnbId'] for r in rows))
     total = len(rows)
-    ready = bool(total and counts['receiverVerified'] == total)
+    ready = bool(total and counts['receiverVerified'] == counts['registered'] == counts['pduEstablished'] == total)
     # A running round with some failed demands is 'ready'; the failed rows carry status 'failed'.
     status = ('stopped' if ended else 'ready' if ready or value['stage'] == 'running'
               else 'failed' if value['stage'] == 'failed' else 'preparing')

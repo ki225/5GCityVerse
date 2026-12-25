@@ -22,6 +22,10 @@ import {ExecutionTimeline} from '../../onprem/components/OnpremRuntime/results/E
 import {QosTimeline} from '../../onprem/components/OnpremRuntime/results/QosTimeline'
 import {IntentWorkspace} from '../../onprem/components/IntentWorkspace/IntentWorkspace'
 import {watchConnectionProgress,type ConnectionPollState} from '../../onprem/services/progress/ueConnectionProgress'
+import {AgentGovernance} from '../../city-map/components/demand/AgentGovernance'
+import {AgentAssurance} from '../../city-map/components/demand/AgentAssurance'
+import {ExperimentReview,LiveManagement} from './ExperimentManagement'
+import type {ManagementGoalsValue} from '../../city-map/domain/managementGoals'
 import {summarizeReceivers} from '../../city-map/domain/startupDisplay'
 import {mayCancelQueuedSubmission,mayStopCurrentRound} from '../../onprem/services/scenarioStop'
 import {intentEvidence} from '../../onprem/components/IntentWorkspace/intentPresentation'
@@ -29,7 +33,19 @@ import '../../city-map/styles/city-workspace.css'
 import '../../city-map/styles/city-observability.css'
 import { PulseValue, useCityIntro } from '../../city-map/components/CityMotion'
 import '../../city-map/styles/city-motion.css'
-const STEPS = ['全城需求', '情境進度', '結果'] as const;
+import '../../city-map/styles/learning-steps.css'
+const STEPS = ['全城需求', '實驗進行中', '實驗結果'] as const;
+function PanelTabs<T extends string>({label,tabs,value,onChange}:{label:string;tabs:readonly (readonly [T,string])[];value:T;onChange:(id:T)=>void}){
+  return <div role="tablist" aria-label={label} className="learning-tabs" onKeyDown={e=>{
+    const move=e.key==='ArrowRight'?1:e.key==='ArrowLeft'?-1:0
+    if(!move)return
+    e.preventDefault()
+    const next=(tabs.findIndex(([id])=>id===value)+move+tabs.length)%tabs.length
+    onChange(tabs[next][0])
+    ;(e.currentTarget.children[next] as HTMLElement).focus()
+  }}>{tabs.map(([id,text])=><button key={id} type="button" role="tab" id={'learn-'+id+'-tab'} aria-controls={'learn-'+id+'-panel'}
+    aria-selected={value===id} tabIndex={value===id?0:-1} onClick={()=>onChange(id)}>{text}</button>)}</div>
+}
 export function formalJourneyStep(_stage: string | undefined, operationStatus?: string, submitting = false): number {
   if (operationStatus === 'needs_definition') return 2;
   return operationStatus ? 3 : submitting ? 2 : 1;
@@ -47,6 +63,9 @@ function LearningWorkspace(){
   const flow=useScenarioFlow(),adapter=useOnpremScenario()!,formal=useFormalIntent()!
   const bootstrap=useBootstrapReason()
   const [step,setStep]=useState(formal.submission?3:1)
+  const [setupTab,setSetupTab]=useState<'demand'|'goals'>('demand')
+  const [liveTab,setLiveTab]=useState<'network'|'decisions'>('network')
+  const [resultTab,setResultTab]=useState<'ask'|'report'>('report')
   const [selection,setSelection]=useState<DemandSelection>(null)
   useEffect(()=>setSelection(null),[model,step])
   const [host,setHost]=useState<HTMLDivElement|null>(null)
@@ -69,6 +88,7 @@ function LearningWorkspace(){
     if(roundId && roundId!==flow.reference?.roundId)return watchConnectionProgress(roundId,setConnection)
   },[roundId,flow.reference?.roundId])
   const round=sub?roundId:flow.reference?.roundId
+  const running=round && adapter.snapshot?.roundId===round && adapter.snapshot.stage==='running'
   const observed=roundId && roundId!==flow.reference?.roundId?nativeConnection:flow.connection
   const connection=round && observed.progress?.roundId===round ? observed : emptyConnection
   const fresh=!connection.error && adapter.now-connection.receivedAt<=20000
@@ -79,15 +99,33 @@ function LearningWorkspace(){
   const sameDraft=state.draft?.scenarioRunId===native?.scenarioRunId
   const discussion=native?.orchestration??(sameDraft?state.admission?.orchestration:undefined)??scoped.snapshot?.orchestration??intent?.latest_operation?.orchestration
   const summary=summarizeReceivers(native?.nativeExecution.demands)
-  const met=discussion?.observedFulfilment==='met'||(!native && intent && intentEvidence(intent,adapter.now/1000).satisfied)
-  const failed=discussion?.observedFulfilment==='not_met'
+  const assessed=native?.managementReport?.final?.status
+  const met=assessed ? assessed==='met' : discussion?.observedFulfilment==='met'||(!native && intent && intentEvidence(intent,adapter.now/1000).satisfied)
+  const failed=assessed ? assessed==='violated' : discussion?.observedFulfilment==='not_met'
   const stopNative=Boolean(sub && !['completed','cancelled'].includes(sub.status))
   const stopBusy=stopNative?state.nativeStopRequested:flow.stopping
   const retryRelease=stopNative?Boolean(native?.nativeExecution.resumeEndCommandKey || state.nativeStopRequested && state.uncertain || state.stopFailed):flow.cleanupRetryable
   const oldStop=mayStopCurrentRound(flow.reference,adapter.snapshot,adapter.fresh&&!adapter.error&&!adapter.blockingError&&!adapter.uncertain) ||
     !flow.reference && mayCancelQueuedSubmission(flow.queued)
-  useEffect(()=>{if(formal.editDemandRevision)setStep(1)},[formal.editDemandRevision])
   const draft=state.draft
+  const legacyLive=Boolean(flow.reference||flow.queued||flow.pending||flow.uncertain)
+  const live=stopNative||legacyLive
+  const ranLegacy=useRef(false)
+  if(legacyLive)ranLegacy.current=true
+  const finished=!live&&Boolean(sub||formal.submission||ranLegacy.current)
+  const phase=live?'live':finished?'finished':'idle'
+  const stepOpen=[true,live||finished,finished]
+  useEffect(()=>{
+    setStep(phase==='live'?2:phase==='finished'?3:1)
+    if(phase==='finished')setResultTab('report')
+  },[phase])
+  useEffect(()=>{if(draft?.status==='frozen'&&!draft.nativeExecution.submission)setSetupTab('goals')},[draft?.scenarioRunId,draft?.status])
+  useEffect(()=>{if(formal.editDemandRevision){setStep(1);setSetupTab('demand')}},[formal.editDemandRevision])
+  function nextExperiment(goals?:ManagementGoalsValue){
+    if(!model.startNextExperiment(goals))return
+    setSetupTab(goals?'goals':'demand')
+    setStep(1)
+  }
   const completed = [Boolean(draft?.status==='frozen'), Boolean(sub?.status==='completed' || (fresh && connection.progress?.status==='ready')), Boolean(met || failed)]
   const completedBefore = useRef(completed)
   const celebrated = useRef(new Set<string>())
@@ -117,42 +155,71 @@ function LearningWorkspace(){
   return <DrawerProvider value={host}><div className="city-lab-shell bg-slate-50 text-slate-900"><main className="city-layout-main">
     <div data-testid="learning-workspace" className="city-experiment-workspace" data-intro={intro.phase}>
       {intro.phase!=='done' && <div className="city-intro-loader" aria-hidden="true"><i/></div>}
-      <CityNetworkMap planning={step===1} model={model} state={state} selection={selection} onSelectDemand={setSelection} directions={directions} introStart={intro.start} round={state.nativeStopRequested || flow.stopping || connection.progress?.status==='stopped' ? null : round ?? null} progress={fresh?connection.progress:null}/>
+      <CityNetworkMap planning={step===1&&!legacyLive} model={model} state={state} selection={selection} onSelectDemand={setSelection} directions={directions} introStart={intro.start} round={state.nativeStopRequested || flow.stopping || connection.progress?.status==='stopped' ? null : round ?? null} progress={fresh?connection.progress:null}/>
       <section className="city-flow-panel flex min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white" aria-label="三階段城市實驗">
         <header className="city-flow-heading"><h2>城市服務實驗</h2><CityBootstrapBadge/></header>
-        <nav ref={stepTabs} className="city-flow-steps" aria-label="實驗步驟">{STEPS.map((label,i)=><button key={label} onAnimationEnd={e=>{if(e.animationName==='celebrate') e.currentTarget.classList.remove('celebrate')}} type="button" onClick={()=>setStep(i+1)} aria-current={step===i+1?'step':undefined}><span className="city-flow-step-number">{i+1}</span>{label}</button>)}</nav>
+        <nav ref={stepTabs} className="city-flow-steps" aria-label="實驗步驟">{STEPS.map((label,i)=><button key={label} onAnimationEnd={e=>{if(e.animationName==='celebrate') e.currentTarget.classList.remove('celebrate')}} type="button" disabled={!stepOpen[i]&&step!==i+1} onClick={()=>setStep(i+1)} aria-current={step===i+1?'step':undefined}><span className="city-flow-step-number">{i+1}</span>{label}</button>)}</nav>
+        {step===1 && <PanelTabs label="實驗設定" tabs={[['demand','流量設定'],['goals','AI 管理目標']]} value={setupTab} onChange={setSetupTab}/>}
+        {step===2 && <PanelTabs label="實驗進行中" tabs={[['network','網路狀態'],['decisions','AI 決策']]} value={liveTab} onChange={setLiveTab}/>}
+        {step===3 && <PanelTabs label="實驗結果" tabs={[['ask','詢問 AI'],['report','實驗報告']]} value={resultTab} onChange={setResultTab}/>}
         <div className="city-flow-content min-h-0 flex-1 space-y-3 overflow-y-auto">
-          {step===1 && (catalog ? <CityDemandWorkspaceView onSelectDemand={setSelection} model={model} state={state} onStarted={()=>setStep(2)}/>:
+          {step===1 && setupTab==='goals' && !live && <AgentGovernance running={false}/>}
+          {step===1 && (catalog ? <CityDemandWorkspaceView onSelectDemand={setSelection} model={model} state={state} onStarted={()=>setStep(2)}
+            tab={setupTab} onGoals={()=>setSetupTab('goals')} locked={live}/>:
             <CatalogState failed={Boolean(city.catalogError)} refresh={city.refreshCatalog}/>)}
           {step===2 && <>
+            {running&&live&&(native?.managementGoals
+              ? <LiveManagement roundId={round} decisions={liveTab==='decisions'}/>
+              : <><AgentGovernance running/><AgentAssurance roundId={round}/></>)}
+            <div role="tabpanel" id="learn-network-panel" aria-labelledby="learn-network-tab" hidden={liveTab!=='network'} className="space-y-3">
             {sub ? <><CityStartupView state={state} refresh={model.refreshNative}
               resumeApplication={model.hasPendingApplication()?()=>void model.resumePendingStartup():undefined}
               readReceiver={model.hasRetainedReceiver()?()=>void model.readRetainedReceiver():undefined}
               recoverWorkload={model.hasRetainedWorkload()?()=>void model.readRetainedReceiver(true):undefined}
-              retryProbe={id=>void model.resumePendingStartup(id)} runDiscussion={model.runDiscussion} canRunDiscussion={model.canRunDiscussion()}/>
+              retryProbe={native?.managementGoals?undefined:id=>void model.resumePendingStartup(id)}
+              runDiscussion={native?.managementGoals?undefined:model.runDiscussion} canRunDiscussion={model.canRunDiscussion()}/>
               {!['completed','cancelled','blocked','interrupted'].includes(sub.status) && <ScenarioLaunchProgress connection={connection}/>}</> : <ScenarioLaunchProgress/>}
             {!sub&&!flow.reference&&!flow.queued&&!flow.pending && <p>{terms.noScenario}</p>}
             <FormalIntentProgress submission={native&&!intent?null:formal.submission} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} error={formal.error}/>
-            {(sub?stopNative:flow.queued||flow.reference) && <button className="stop-control" data-testid="scenario-stop"
-              disabled={stopNative?state.pending || !(model.canStopNative()||state.nativeStopRequested&&state.uncertain):!oldStop||flow.submitting||flow.stopping||flow.uncertain||(flow.cleanupFailed&&!flow.cleanupRetryable)}
-              onClick={()=>void (stopNative ? state.uncertain?model.retry():model.stopNative() : flow.stop())}>
-              {retryRelease?terms.retryRelease:stopBusy?terms.stopping:terms.stop}</button>}
-            {state.error && <p role="alert">{workspaceMessage(state.error)}</p>}
+            </div>
+            <div role="tabpanel" id="learn-decisions-panel" aria-labelledby="learn-decisions-tab" hidden={liveTab!=='decisions'} className="space-y-3">
+              {round ? <CityDiscussionView view={discussion}/> : finished&&native ? <ExperimentReview draft={native}/>
+                : <p role="status" className="text-sm">回合啟動後顯示 AI 決策。</p>}
+            </div>
           </>}
-          {step===3 && <>
+          {step===3 && finished && <>
+            <div role="tabpanel" id="learn-ask-panel" aria-labelledby="learn-ask-tab" hidden={resultTab!=='ask'} className="space-y-3">
+              {native ? <ExperimentReview draft={native} onNext={nextExperiment}/> : <p role="status" className="text-sm">此紀錄沒有可詢問的實驗資料。</p>}
+            </div>
+            <div role="tabpanel" id="learn-report-panel" aria-labelledby="learn-report-tab" hidden={resultTab!=='report'} className="space-y-3">
             <section className="result-card" data-testid="result-card"><header><h3>{terms.result}</h3>
               <StatusBadge status={met?'running':failed?'error':'unknown'} label={verdictMeta[met?'met':failed?'notMet':'undecided'].label}/></header>
               <dl><div><dt>{terms.measured}</dt><dd>{native?summary.measured+' / '+summary.total:'—'}</dd></div>
                 <div><dt>{terms.rate}</dt><dd><PulseValue value={summary.measured?summary.mbps:undefined}>{summary.measured?summary.mbps.toFixed(2):'—'} <small>Mbps</small></PulseValue></dd></div></dl></section>
             <ExecutionTimeline activity={scope ? entries.filter(e=>e.scope===scope && e.source!==terms.failed) : []} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} disconnected={Boolean(formal.error)}/>
-            <IntentWorkspace/>
+            {native ? <details><summary>查詢其他服務意圖</summary><IntentWorkspace/></details> : <IntentWorkspace/>}
             <QosTimeline adapter={scoped}/>
-            {state.draft?.status==='frozen' && <button disabled={state.pending||state.uncertain} onClick={()=>{model.newScenario();setStep(1)}}>{terms.nextDemand}</button>}
+            {native && resultTab==='report' && <ExperimentReview draft={native}/>}
+            </div>
           </>}
         </div>
+        {(live || step!==1&&state.error) && <div className="learning-actions">
+          {state.error && step!==1 && <p role="alert">{workspaceMessage(state.error)}</p>}
+          {(stopNative||flow.queued||flow.reference) && <button className="stop-control" data-testid="scenario-stop"
+            disabled={stopNative?state.pending || !(model.canStopNative()||state.nativeStopRequested&&state.uncertain):!oldStop||flow.submitting||flow.stopping||flow.uncertain||(flow.cleanupFailed&&!flow.cleanupRetryable)}
+            onClick={()=>void (stopNative ? state.uncertain?model.retry():model.stopNative() : flow.stop())}>
+            {retryRelease?terms.retryRelease:stopBusy?terms.stopping:terms.stop}</button>}
+        </div>}
+        {step===3 && finished && (native||state.draft?.status==='frozen') && <div className="learning-actions">
+          {sub?.status==='completed' && <button type="button" className="experiment-primary-action" disabled={state.pending||state.uncertain} onClick={()=>nextExperiment()}>沿用需求開始下一次實驗</button>}
+          <button type="button" className="min-h-9 rounded border px-3 text-sm" disabled={state.pending||state.uncertain} onClick={()=>{model.newScenario();setSetupTab('demand');setStep(1)}}>{terms.nextDemand}</button>
+        </div>}
         <EventLogDrawer entries={entries} setHost={setHost}>
+          <div>本頁僅保留最近 100 筆動態 · <a target="_blank" rel="noreferrer"
+            href={'/observability/events?range=all'+(scope?'&roundId='+encodeURIComponent(scope):'')}>
+            {scope?'查看本回合完整事件':'查看完整事件'} ↗</a></div>
           <details><summary>{terms.technical}</summary>
-            <CityDiscussionView view={discussion}/>
+            {step!==2 && <CityDiscussionView view={discussion}/>}
             <pre>{JSON.stringify({readiness:state.nativeReadiness,blocker:state.discussionBlocker},null,2)}</pre>
             {intent && <><IntentVerificationSummary intent={intent} now={adapter.now}/><ResourceChangeSummary intent={intent} now={adapter.now}/></>}
             <NetworkDiagnostics adapter={scoped}/>

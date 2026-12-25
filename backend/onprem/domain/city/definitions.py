@@ -47,12 +47,16 @@ class UePopulation(Value):
     application_traffic: Literal["off-until-scenario"]
 
 
+DEFAULT_COVERAGE_RADIUS_M = 6000
+
+
 class Facility(Value):
     id: str
     kind: Literal["central", "distributed", "edge", "gnb"]
     position: Position
     capacity_profile_ref: str | None = None
     allowed_nf_profile_ref: str | None = None
+    coverage_radius_m: float | msgspec.UnsetType = msgspec.UNSET
 
 
 class Bootstrap(Value):

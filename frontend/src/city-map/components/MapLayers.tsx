@@ -45,8 +45,8 @@ export function MapLayers({ links, status, labels, unbound, renderer, children }
   </div>
 }
 
-export function MapLegend({ total, unlocated }: { total?: number; unlocated?: number }) {
-  return <FloatingDetails className="map-legend" summary={<><Icon name="legend"/><span>{terms.legend}</span><span><PulseValue value={total}>{terms.ue} {total ?? '—'}</PulseValue></span><span>{terms.unlocated} {unlocated ?? '—'}</span></>}>
+export function MapLegend({ total, unlocated }: { total: number; unlocated: number }) {
+  return <FloatingDetails className="map-legend" summary={<><Icon name="legend"/><span>{terms.legend}</span><span><PulseValue value={total}>情境 {terms.ue} {total}</PulseValue></span>{unlocated>0 && <span>{terms.unlocated} {unlocated}</span>}</>}>
     <div className="map-legend-key">
       <div className="map-legend-status">{Object.entries(statusMeta).map(([key, meta]) =>
         <span key={key}><i data-status={key} style={{ color: meta.color }}/>{meta.label}</span>)}</div>

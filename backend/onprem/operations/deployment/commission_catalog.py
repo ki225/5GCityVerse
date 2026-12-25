@@ -8,7 +8,7 @@ from backend.onprem.domain.city.profiles import (
     MAX_TARGET_SEND_BPS, MIN_TARGET_SEND_BPS, ProfileCatalog, validate_workload_profile,
 )
 from backend.onprem.domain.city.validation import position_issues
-from backend.onprem.domain.intents.quality_targets import QUALITY_THRESHOLDS, quality_targets
+from backend.onprem.domain.intents.quality_targets import APPLICATION_QUALITY_THRESHOLDS, QUALITY_THRESHOLDS, quality_targets
 from backend.onprem.intents.planning.discussion_contracts import DiscussionBudget
 from backend.onprem.intents.sources.city_demand_source import (
     CATALOG_SCHEMA,
@@ -34,6 +34,37 @@ def save_exact(path, document):
     return path
 
 
+def _workload(ref, producer):
+    direction = {'uplink': 'UL', 'downlink': 'DL', 'bidirectional': 'bidirectional'}[producer.direction]
+    preset = APPLICATION_QUALITY_THRESHOLDS.get(ref)
+    directions = ('UL', 'DL') if direction == 'bidirectional' else (direction,)
+    levels = preset or QUALITY_THRESHOLDS
+    if not preset and direction != 'UL':
+        levels = {name: dict(t, rate_ratios={d: t['rate_ratio'] for d in directions})
+                  for name, t in levels.items()}
+    measured = set(levels['基本'].get('rate_ratios', ('UL',)))
+    if (producer.protocol != 'UDP' or producer.measurement_window_ms != 5000
+            or measured != set(directions)):
+        raise ValueError(f'Traffic workload {ref} does not match the managed receiver targets (UDP, 5 s window)')
+    validate_workload_profile(producer, producer.offered_bps)
+    qualities = {}
+    for name, thresholds in levels.items():
+        targets = quality_targets(thresholds, producer.measurement_window_ms, producer.offered_bps)
+        ratios = thresholds.get('rate_ratios') or {'': thresholds['rate_ratio']}
+        rates = '-'.join(f'rate{key.lower()}{num}of{den}' for key, (num, den) in ratios.items())
+        version = f"receiver-{rates}-rtt{thresholds['rtt_p95_ms']}ms-loss{thresholds['loss_ratio']}-v4"
+        qualities[name] = pinned(dict(version=version, targets=targets))
+    return dict(
+        defaultBps=producer.offered_bps,
+        minBps=MIN_TARGET_SEND_BPS,
+        maxBps=MAX_TARGET_SEND_BPS,
+        supportsTargetSendRate=True,
+        protocol='udp',
+        direction=direction,
+        qualityProfiles=qualities,
+    )
+
+
 def catalog_document(commission, directory):
     city = commission.city
     profiles = ProfileCatalog(commission.source_profiles)
@@ -57,41 +88,31 @@ def catalog_document(commission, directory):
     layout = save_exact(directory / 'scenario-layout.json', template)
 
     (app,) = [r for r in commission.source_profiles if r.kind == 'application']
-    (traffic,) = [r for r in commission.source_profiles if r.kind == 'traffic']
+    traffics = [r for r in commission.source_profiles if r.kind == 'traffic']
     _, app_config = profiles.resolve(app.ref, 'application')
-    _, producer = profiles.resolve(traffic.ref, 'traffic')
-    if (producer.protocol, producer.direction, producer.measurement_window_ms) != ('UDP', 'uplink', 5000):
-        raise ValueError('The managed receiver targets require the commissioned uplink UDP workload with a 5 s window')
-    validate_workload_profile(producer, producer.offered_bps)
-    qualities = {}
-    for name, thresholds in QUALITY_THRESHOLDS.items():
-        targets = quality_targets(thresholds, producer.measurement_window_ms, producer.offered_bps)
-        version = f"receiver-rate{thresholds['rate_ratio'][0]}of{thresholds['rate_ratio'][1]}-rtt{thresholds['rtt_p95_ms']}ms-loss{thresholds['loss_ratio']}-v4"
-        qualities[name] = pinned(dict(version=version, targets=targets))
-    workload = dict(
-        defaultBps=producer.offered_bps,
-        minBps=MIN_TARGET_SEND_BPS,
-        maxBps=MAX_TARGET_SEND_BPS,
-        supportsTargetSendRate=True,
-        protocol='udp',
-        direction='UL',
-    )
+    workloads = {}
+    for traffic in traffics:
+        workloads[traffic.ref] = _workload(traffic.ref, profiles.resolve(traffic.ref, 'traffic')[1])
+    if not workloads:
+        raise ValueError('At least one commissioned traffic workload is required')
+    legacy = next((ref for ref in workloads if ref not in APPLICATION_QUALITY_THRESHOLDS), next(iter(workloads)))
+    qualities = workloads[legacy]['qualityProfiles']
     services, mappings = {}, {}
     for key, item in public['serviceMappings'].items():
         supported = key in app_config.service_ids
         services[key] = dict(
             **item,
             qualityProfiles=qualities if supported else {},
-            trafficProfiles={traffic.ref: workload} if supported else {},
+            trafficProfiles=workloads if supported else {},
         )
         if supported:
             mappings[key] = dict(
                 applicationProfileRef=app.ref,
                 requiredCapabilities=[],
-                trafficProfileRefs={traffic.ref: traffic.ref},
+                trafficProfileRefs={ref: ref for ref in workloads},
                 qualityQos={
                     level: dict(fiveQi=None, maxLatencyTargetId=None, minThroughputTargetId=None)
-                    for level in qualities
+                    for level in QUALITY_THRESHOLDS
                 },
             )
     budget = DiscussionBudget()
@@ -109,7 +130,7 @@ def catalog_document(commission, directory):
     document = dict(
         schemaVersion=CATALOG_SCHEMA,
         cityDefinitionRef=public['cityDefinitionRef'],
-        catalog=pinned(dict(version='managed-iperf3-receiver-v3', services=services)),
+        catalog=pinned(dict(version='managed-iperf3-receiver-v4', services=services)),
         continuityProfile=pinned(
             dict(
                 version='observe-only-v1',

@@ -158,6 +158,10 @@ def rendered_observation_mapping(path, values, *, manifest_digest, namespace):
     selected = values["bootstrap"]["selectedGnbId"]
     expected = [dict(componentId=c["name"], kind=c["kind"], nfType=c["nfType"], count=c["count"])
                 for c in components]
+    slots = {u["name"]: u for u in values["city"].get("upfs", ())}
+    for slot in slots.values():
+        if not slot["replicas"]:
+            expected.append(dict(componentId=slot["name"], kind="nf", nfType="UPF", count=0))
     for gnb_id in (selected, *values["bootstrap"].get("additionalGnbIds", ())):
         expected.append(dict(componentId=gnb_id, kind="ran", nfType=None, count=1))
     result, used = [], set()
@@ -174,6 +178,9 @@ def rendered_observation_mapping(path, values, *, manifest_digest, namespace):
                            and labels.get("cityverse.io/cell-id") == component["componentId"])
             else:
                 matched = role == (component["nfType"].lower() if component["nfType"] else component["componentId"])
+            if matched and component["nfType"] == "UPF":
+                name = component["componentId"] if not component["count"] else values["bootstrap"]["upf"]["name"]
+                matched = doc["kind"] == "Deployment" and doc["metadata"]["name"] == name
             if matched:
                 matches.append(doc)
         require(len(matches) == 1, "rendered component role missing or ambiguous: " + component["componentId"])
@@ -187,6 +194,8 @@ def rendered_observation_mapping(path, values, *, manifest_digest, namespace):
         # gNB is a distinct facility, funded by hostEnvelope.ranReserve, not
         # an NF occupying the central infrastructure site's fixed budget.
         site = None if component["kind"] == "ran" else values["bootstrap"]["centralSiteId"]
+        if key[1] in slots:
+            site = slots[key[1]]["site"]
         if component["kind"] != "ran":
             require(labels.get("cityverse.io/compute-site-id", labels.get("cityverse.io/site")) == site,
                     "rendered component site differs from bootstrap")
@@ -238,7 +247,8 @@ def validate_rendered(path, values):
             "rendered compiled contract differs from external operator authority")
     for site in inventory["sites"]:
         expected = values["city"]["sites"][site["siteId"]]
-        require(site["admissionBudget"] == expected["admissionBudget"]
+        require(site.get("maxNfPods") == expected.get("maxNfPods")
+                and site["admissionBudget"] == expected["admissionBudget"]
                 and site["deploymentEligibility"] == expected["deploymentEligibility"]
                 and site["servingCandidate"] is False,
                 "site inventory differs from trusted capacity/candidate authority")

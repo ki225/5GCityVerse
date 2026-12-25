@@ -1,5 +1,10 @@
 {{- $topology := dict -}}
-{{- $upf := include "cityverse.bootstrapUpf" . | fromJson -}}
+{{- $upfs := (include "cityverse.upfs" . | fromJson).items -}}
+{{- $transport := include "cityverse.bootstrapUpf" . | fromJson -}}
+{{- if .Values.city.upfs -}}
+{{- $transport = list -}}
+{{- range $upf := $upfs -}}{{- $transport = append $transport (omit $upf "replicas") -}}{{- end -}}
+{{- end -}}
 {{- $groups := include "cityverse.serviceGroups" . | fromJson -}}
 {{- range $name, $slice := .Values.city.slices -}}
 {{- $_ := set $topology $name (dict "sst" $slice.sst "sd" $slice.sd "dnn" (default "internet" $slice.dnn) "uePool" $slice.uePool) -}}
@@ -7,7 +12,9 @@
 {{- $native := .Values.nativeRuntime -}}
 {{- $origins := dict -}}
 {{- if $native.enabled -}}
-{{- $_ := set $origins $upf.n4Address (printf "http://%s-evidence.%s.svc.cluster.local:9081" $upf.name .Release.Namespace) -}}
+{{- range $upf := $upfs -}}
+{{- $_ := set $origins $upf.n4Address (printf "http://%s-evidence.%s.svc.cluster.local:9081" $upf.name $.Release.Namespace) -}}
+{{- end -}}
 {{- $origins = mergeOverwrite $origins (deepCopy $native.smf.extraUpfOrigins) -}}
 {{- end -}}
 apiVersion: v1
@@ -42,6 +49,7 @@ data:
       userplaneInformation:
         upNodes:
           ran-access: {type: AN}
+          {{- range $upf := $upfs }}
           {{ $upf.name }}:
             type: UPF
             nodeID: {{ $upf.n4Address }}
@@ -50,21 +58,24 @@ data:
             {{- range $slice := $groups }}
               - sNssai: {sst: {{ $slice.sst }}, sd: {{ $slice.sd | quote }}}
                 dnnUpfInfoList:
-                {{- range $service := $slice.services }}
-                  - {dnn: {{ $service.dnn | quote }}, pools: [{cidr: {{ $service.uePool }}}]}
+                {{- range $id, $service := $slice.services }}
+                  - {dnn: {{ $service.dnn | quote }}, pools: [{cidr: {{ required "city.upfs uePools must cover every service" (index $upf.uePools $id) }}}]}
                 {{- end }}
             {{- end }}
             interfaces:
               - interfaceType: N3
-                endpoints: [{{ $upf.n3Subnet }}.10]
+                endpoints: [{{ $upf.n3Subnet }}.{{ int $upf.n3Host }}]
                 networkInstances:
                 {{- $dnns := list }}
-                {{- range $slice := .Values.city.slices }}
+                {{- range $slice := $.Values.city.slices }}
                 {{- $dnns = append $dnns (default "internet" $slice.dnn) }}
                 {{- end }}
                 {{- $dnns | uniq | toYaml | nindent 18 }}
+          {{- end }}
         links:
+        {{- range $upf := $upfs }}
           - {A: ran-access, B: {{ $upf.name }}}
+        {{- end }}
       locality: area1
       urrPeriod: 10
       urrThreshold: 1000000
@@ -91,7 +102,7 @@ spec:
     metadata:
       labels: {app.kubernetes.io/name: smf, cityverse.io/runtime: kubeadm, cityverse.io/role: core, cityverse.io/site: {{ .Values.city.core.smf.site }}, cityverse.io/compute-site-id: {{ .Values.city.core.smf.site }}}
       annotations:
-        checksum/config: {{ dict "services" $topology "transport" $upf | toJson | sha256sum }}
+        checksum/config: {{ dict "services" $topology "transport" $transport | toJson | sha256sum }}
         {{- if $native.enabled }}
         checksum/native-config: {{ $native.smf | toJson | sha256sum }}
         {{- end }}

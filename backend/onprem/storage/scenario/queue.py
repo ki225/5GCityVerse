@@ -1,6 +1,8 @@
 """Durable scenario submissions and lifecycle records."""
 import json
 
+from backend.onprem.storage.scenario import events
+
 
 class ScenarioScheduleRepository:
     def __init__(self, database, *, initialize=True):
@@ -10,6 +12,10 @@ class ScenarioScheduleRepository:
 
     def initialize(self):
         with self.database.connection() as db:
+            first = not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='observation_events'").fetchone()
+            events.initialize(db)
+            db.execute('CREATE TABLE IF NOT EXISTS round_frames (run TEXT, sequence INTEGER, frame TEXT NOT NULL, '
+                       'PRIMARY KEY(run,sequence))')
             db.execute('CREATE TABLE IF NOT EXISTS scenario_submissions ('
                        'ordinal INTEGER PRIMARY KEY AUTOINCREMENT, queue_id TEXT UNIQUE NOT NULL, '
                        'request_id TEXT NOT NULL, body TEXT NOT NULL, '
@@ -29,6 +35,9 @@ class ScenarioScheduleRepository:
             db.execute('CREATE TABLE IF NOT EXISTS rtt_observations (round_id TEXT NOT NULL, observation TEXT NOT NULL)')
             db.execute('CREATE INDEX IF NOT EXISTS scenario_submission_state_ordinal '
                        'ON scenario_submissions(state,ordinal)')
+            if first:
+                events.migrate_rounds(db)
+
     @staticmethod
     def _receipt(db, row, *, position=...):
         if row is None:
@@ -73,6 +82,9 @@ class ScenarioScheduleRepository:
     def finish_workspace_start(self, queue_id, error=None):
         with self.database.connection() as db:
             if error:
+                row = db.execute('SELECT round_id FROM scenario_submissions WHERE queue_id=?', (queue_id,)).fetchone()
+                if row:
+                    events.emit(db, row[0], 'scenario', 'startup_failed', level='error', operation=queue_id)
                 db.execute("UPDATE scenario_submissions SET error_code=?,state=CASE WHEN state='queued' THEN "
                     "'blocked' ELSE state END WHERE queue_id=? AND state IN ('active','queued')", (error, queue_id))
             db.execute('DELETE FROM scenario_start_work WHERE queue_id=?', (queue_id,))

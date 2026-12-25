@@ -3,10 +3,12 @@ import {resolveDemandLimit} from '../../domain/scenarioLimits'
 import {stopCityScenario,cancelScenarioSubmission,parseScenarioSubmission,retryCityDiscussion,reconcileReceiver} from '../../onprem/services/scenarioFlow'
 import {mayCancelQueuedSubmission,cancelledSubmissionMatches} from '../../onprem/services/scenarioStop'
 import {readDemandCatalog,createDemandDraft,readDemandDraft,saveDemandDraft,freezeDemandDraft,startDemandDraft,readDemandReadiness,submitStructuredCityDemand,readCityAdmission,
-  requestDemands,validateDemandPositions,validateServiceDemands,WorkspaceError,type DemandCatalog,type DemandDraft,type ServiceDemand,type CityAdmission} from '../../services/intent/cityDemandWorkspace'
+  requestDemands,validateDemandPositions,validateServiceDemands,validateManagementGoals,requestManagementGoals,WorkspaceError,type DemandCatalog,type DemandDraft,type ServiceDemand,type CityAdmission} from '../../services/intent/cityDemandWorkspace'
+import type {ManagementGoalsValue} from './managementGoals'
 
 export interface WorkspaceState {
-  catalog: DemandCatalog|null; catalogLoadFailed: boolean; draft: DemandDraft|null; demands:ServiceDemand[]
+  catalog: DemandCatalog|null; catalogLoadFailed: boolean; draft: DemandDraft|null; demands:ServiceDemand[]; negotiableIds?:string[]
+  managementGoals?:ManagementGoalsValue
   stopFailed?:boolean; launchStage?: 'freeze'|'submit'|'start'; pending: boolean; uncertain: boolean; error:string; admission:CityAdmission|null
   operationRef:{intentId:string;operationId:string}|null
   nativeDraft:DemandDraft|null; nativeReadiness:Awaited<ReturnType<typeof readDemandReadiness>>|null; nativeObservedAt:number
@@ -73,7 +75,7 @@ export class CityDemandWorkspaceModel {
       }
       this.startupCatalog=catalog
       this.rememberRun(saved)
-      return {catalog,draft,nativeDraft:draft,discussionBlocker:null,demands:this.localDemands(draft,catalog,this.value.draft?.scenarioRunId===saved?this.value.demands:[])}
+      return {catalog,draft,nativeDraft:draft,discussionBlocker:null,managementGoals:draft.managementGoals,demands:this.localDemands(draft,catalog,this.value.draft?.scenarioRunId===saved?this.value.demands:[])}
     })
   }
   getSnapshot=()=>this.value
@@ -97,7 +99,7 @@ export class CityDemandWorkspaceModel {
   private forgetDraft(runId:string|undefined,catalog:DemandCatalog|null):Partial<WorkspaceState> {
     const patch:Partial<WorkspaceState>={catalog,error:'',uncertain:false}
     if(this.value.draft?.scenarioRunId===runId){
-      Object.assign(patch,{draft:null,demands:[],admission:null,operationRef:null})
+      Object.assign(patch,{draft:null,demands:[],managementGoals:undefined,admission:null,operationRef:null})
     }
     if(this.value.nativeDraft?.scenarioRunId===runId){
       this.stopReadiness()
@@ -128,7 +130,10 @@ export class CityDemandWorkspaceModel {
         return
       }
       this.publish({error:error instanceof WorkspaceError?error.code:'workspace_request_failed',
-        ...(mutation?{uncertain:!definitive}:{}),...(!preserveCatalogOnConflict&&definitive&&error instanceof WorkspaceError&&error.status===409?{catalog:null}:{})})
+        ...(mutation?{uncertain:!definitive}:{}),...(!preserveCatalogOnConflict&&definitive&&error instanceof WorkspaceError&&error.status===409
+          &&!['negotiation.pending','capacity_exceeded','empty_demands','scenario.demand_exceeds_application_slots',
+            'throughput_exceeds_offered','rtt_exceeded','rate_exceeded','loss_exceeded','intent.admission_mismatch',
+            'intent.admission_required','intent.already_admitted','intent.run_owned'].includes(error.code)?{catalog:null}:{})})
     }finally{
       if(epoch===this.epoch){this.abort=null;this.publish({pending:false})}
     }
@@ -149,7 +154,7 @@ export class CityDemandWorkspaceModel {
           throw error
         }
       }
-      return {catalog,...(draft?{draft,demands:this.localDemands(draft,catalog,this.value.demands)}:{})}
+      return {catalog,...(draft?{draft,managementGoals:draft.managementGoals,demands:this.localDemands(draft,catalog,this.value.demands)}:{})}
     })
   }
   private localDemands(draft:DemandDraft, catalog:DemandCatalog, previous:ServiceDemand[]) {
@@ -160,16 +165,24 @@ export class CityDemandWorkspaceModel {
     })
   }
   hasUnsavedChanges=()=>{
-    const {draft,catalog,demands}=this.value
+    const {draft,catalog,demands,managementGoals}=this.value
     if(!draft || !catalog)return true
+    const goals=(value?:ManagementGoalsValue)=>{
+      if(!value)return ''
+      const wire=requestManagementGoals(value)
+      wire.targets.sort((a,b)=>JSON.stringify([a.demandId,a.metric]).localeCompare(JSON.stringify([b.demandId,b.metric])))
+      return JSON.stringify(wire)
+    }
     return JSON.stringify(requestDemands(demands,catalog))!==JSON.stringify(requestDemands(draft.serviceDemands,catalog))
+      || goals(managementGoals)!==goals(draft.managementGoals)
   }
-  editable=()=>Boolean(this.value.catalog?.actionAvailability.create && !this.value.pending && !this.value.uncertain
+  private live=()=>['queued','dispatching','active'].includes(this.value.nativeDraft?.nativeExecution.submission?.status??'')
+  editable=()=>Boolean(!this.live() && this.value.catalog?.actionAvailability.create && !this.value.pending && !this.value.uncertain
     && (!this.value.draft || (this.value.draft.status==='draft'&&this.value.draft.editable)))
   /** One demand takes one receiver slot; the backend catalog states how many exist. */
   demandLimit=()=>resolveDemandLimit(this.value.catalog?.limits)
   overDemandLimit=()=>{const {max}=this.demandLimit();return max!==null&&this.value.demands.length>max}
-  replaceDemands=(demands:ServiceDemand[])=>{
+  replaceDemands=(demands:ServiceDemand[], addedNegotiable:string[]=[])=>{
     if(!this.editable()){this.publish({error:'scenario_demands_not_editable'});return}
     if(demands.length>1024){this.publish({error:'service_demands_limit'});return}
     // Removing demands stays possible while a restored draft is over the limit.
@@ -177,24 +190,72 @@ export class CityDemandWorkspaceModel {
     try {
       validateDemandPositions(demands,this.value.catalog?.bounds)
     } catch (error) {this.publish({error:error instanceof Error ? error.message : 'draft.position_invalid'});return}
-    this.publish({demands:structuredClone(demands),error:''})
+    const negotiableIds=[...(this.value.negotiableIds??[]),...addedNegotiable].filter(id=>demands.some(row=>row.demandId===id))
+    const managementGoals=this.carriedGoals(demands)
+    this.publish({demands:structuredClone(demands),negotiableIds,...(managementGoals?{managementGoals}:{}),error:''})
+  }
+  private carriedGoals(demands:ServiceDemand[]):ManagementGoalsValue|undefined {
+    const {managementGoals:goals,catalog,demands:previous}=this.value
+    if(!goals||!catalog)return goals
+    if(JSON.stringify(requestDemands(demands,catalog))===JSON.stringify(requestDemands(previous,catalog)))return goals
+    const identity=(rows:ServiceDemand[],id:string)=>{
+      const row=rows.find(item=>item.demandId===id)
+      return row&&JSON.stringify([row.ueId,row.serviceId,row.traffic.profileId])
+    }
+    return {...goals,allowScaling:false,allowReconnect:false,
+      targets:goals.targets.filter(target=>identity(demands,target.demandId)===identity(previous,target.demandId))}
+  }
+  setManagementGoals=(value:ManagementGoalsValue)=>{
+    if(!this.editable()){this.publish({error:'scenario_demands_not_editable'});return}
+    try{validateManagementGoals(value,this.value.demands)}
+    catch{this.publish({error:'management_goals_invalid'});return}
+    this.publish({managementGoals:requestManagementGoals(value),error:''})
+  }
+  startNextExperiment=(goals?:ManagementGoalsValue):boolean=>{
+    const previous=this.value.nativeDraft
+    if(previous?.nativeExecution.submission?.status!=='completed')return false
+    return this.copyExperiment(previous,goals)
+  }
+  copyUnstarted=()=>{
+    const current=this.value.draft
+    if(current?.status==='frozen'&&!this.currentExecution()?.submission)this.copyExperiment(current)
+  }
+  private copyExperiment(previous:DemandDraft,goals?:ManagementGoalsValue){
+    const {catalog,draft,demands:local,pending,uncertain}=this.value
+    if(this.live()||pending||uncertain||!catalog?.actionAvailability.create)return false
+    const demands=this.localDemands(previous,catalog,draft?.scenarioRunId===previous.scenarioRunId?local:[])
+    const source=goals??previous.managementGoals
+    const managementGoals=source&&{...source,allowScaling:false,allowReconnect:false}
+    try{
+      validateServiceDemands(demands,catalog)
+      if(managementGoals)validateManagementGoals(managementGoals,demands)
+    }catch(error){this.publish({error:error instanceof Error?error.message:'invalid_service_demands'});return false}
+    this.rememberRun(null)
+    this.retryAction=null
+    this.publish({draft:null,demands,managementGoals:managementGoals&&requestManagementGoals(managementGoals),
+      admission:null,operationRef:null,launchStage:undefined,error:''})
+    return true
   }
   newScenario=()=>{
-    if(this.value.pending||this.value.uncertain)return
+    if(this.live()||this.value.pending||this.value.uncertain)return
     this.rememberRun(null)
-    this.retryAction=null;this.publish({draft:null,demands:[],admission:null,operationRef:null,launchStage:undefined,error:''})
+    this.retryAction=null;this.publish({draft:null,demands:[],managementGoals:undefined,negotiableIds:[],admission:null,operationRef:null,launchStage:undefined,error:''})
   }
   save=async()=>{
-    const {catalog,draft,demands}=this.value
+    const {catalog,draft,demands,managementGoals}=this.value
     if(!catalog||!this.editable()){this.publish({error:'scenario_demands_not_editable'});return}
     if(this.overDemandLimit()){this.publish({error:'service_demands_over_limit'});return}
-    try{validateServiceDemands(demands,catalog)}catch(error){this.publish({error:error instanceof Error?error.message:'invalid_service_demands'});return}
+    try{
+      validateServiceDemands(demands,catalog)
+      if(managementGoals)validateManagementGoals(managementGoals,demands)
+    }catch(error){this.publish({error:error instanceof Error?error.message:'invalid_service_demands'});return}
     const frozen=structuredClone(demands),requestId=crypto.randomUUID()
     const payload=requestDemands(frozen,catalog)
+    const extra:[ManagementGoalsValue?]=managementGoals?[requestManagementGoals(managementGoals)]:[]
     const commit=async()=>this.action(async signal=>{
-      const result=draft?await this.port.save(catalog,draft,payload,signal)
-        :await this.port.create(catalog,payload,requestId,signal)
-      return {draft:result,demands:this.localDemands(result,catalog,demands)}
+      const result=draft?await this.port.save(catalog,draft,payload,signal,...extra)
+        :await this.port.create(catalog,payload,requestId,signal,...extra)
+      return {draft:result,managementGoals:result.managementGoals,demands:this.localDemands(result,catalog,demands)}
     },{mutation:true,retry:commit})
     await commit()
   }
@@ -208,12 +269,12 @@ export class CityDemandWorkspaceModel {
     this.rememberRun(draft.scenarioRunId)
     const reconcile=async()=>this.action(async signal=>{
       const result=await this.port.read(catalog,draft.scenarioRunId,signal)
-      return {draft:result,demands:this.localDemands(result,catalog,demands)}
+      return {draft:result,managementGoals:result.managementGoals,demands:this.localDemands(result,catalog,demands)}
     })
     await this.action(async signal=>{
       const result=await this.port.freeze(catalog,draft,signal)
       if(result.status!=='frozen'||result.editable)throw Error('freeze_not_confirmed')
-      return {draft:result,demands:this.localDemands(result,catalog,demands)}
+      return {draft:result,managementGoals:result.managementGoals,demands:this.localDemands(result,catalog,demands)}
     },{mutation:true,retry:reconcile})
   }
   submit=async()=>{
@@ -233,13 +294,16 @@ export class CityDemandWorkspaceModel {
     return nativeDraft&&nativeDraft.scenarioRunId===draft?.scenarioRunId&&nativeDraft.revision===draft.revision
       ?nativeDraft.nativeExecution:draft?.nativeExecution
   }
+  private managed=()=>Boolean(this.value.nativeDraft?.managementGoals)
   hasRetainedReceiver=()=>{
+    if(this.managed())return false
     const draft=this.value.nativeDraft, sub=draft?.nativeExecution.submission, rows=draft?.nativeExecution.demands
     return Boolean(this.port.reconcileReceiver && sub?.status==='active' && sub.roundId===draft?.scenarioRunId
       && rows?.length && rows.every(row=>(row.reason==='application-or-workload-readback-required'||row.state==='traffic-active')
         && row.pduSessionId && row.trafficRunIds?.length && !row.receiverMeasurement))
   }
   hasRetainedWorkload=()=>{
+    if(this.managed())return false
     const draft=this.value.nativeDraft, sub=draft?.nativeExecution.submission
     return Boolean(this.port.reconcileReceiver && sub?.status==='active' && sub.roundId===draft?.scenarioRunId
       && draft.nativeExecution.workloadRecoveryAvailable===true)
@@ -258,19 +322,23 @@ export class CityDemandWorkspaceModel {
   canRetryStart=()=>Boolean(this.value.catalog&&this.value.draft?.status==='frozen'&&!this.value.pending&&!this.value.uncertain
     && this.currentExecution()?.submission?.status==='cancelled')
   hasPendingApplication=()=>{
+    if(this.managed())return false
     const draft=this.value.nativeDraft, sub=draft?.nativeExecution.submission
     return Boolean(draft?.status==='frozen' && sub?.status==='active' && sub.roundId===draft.scenarioRunId
       && (draft.nativeExecution.preRouteRecoveryAvailable||draft.nativeExecution.demands?.some(row=>row.state==='unknown'
         && row.reason==='prepare-requires-readback'&& row.pduSessionId && row.applicationReady!==true && !row.trafficRunIds?.length)))
   }
+  private managedIntentId(draft:DemandDraft){
+    return draft.managementGoals?this.value.operationRef?.intentId??draft.managementReport?.intentId:undefined
+  }
   resumePendingStartup=async(retryProbe?:string)=>{
     const draft=this.value.nativeDraft, catalog=this.startupCatalog, sub=draft?.nativeExecution.submission
-    if(!draft||!catalog||sub?.status!=='active'||sub.roundId!==draft.scenarioRunId||this.value.pending||this.value.uncertain||this.value.nativeStopRequested)return
+    if(!draft||!catalog||this.managed()||sub?.status!=='active'||sub.roundId!==draft.scenarioRunId||this.value.pending||this.value.uncertain||this.value.nativeStopRequested)return
     const allowed=retryProbe===undefined?this.hasPendingApplication():draft.nativeExecution.demands?.some(row=>
       row.probeRetryAvailable===true && row.retryableProbeCommandId===retryProbe)
     if(!allowed)return
     await this.action(async signal=>{
-      const result=await this.port.start(catalog,draft,signal,undefined,retryProbe)
+      const result=await this.port.start(catalog,draft,signal,undefined,retryProbe,this.managedIntentId(draft))
       const current=result.nativeExecution.submission
       if(!current || current.queueId!==sub.queueId || current.requestId!==sub.requestId || current.roundId!==sub.roundId)
         throw Error('startup_recovery_identity_changed')
@@ -295,7 +363,10 @@ export class CityDemandWorkspaceModel {
       if(this.value.draft?.status==='draft'){
         this.publish({launchStage:'freeze'})
         await this.freeze()
-        if(this.value.error||this.getSnapshot().draft?.status!=='frozen')return false
+        if(this.value.error||this.getSnapshot().draft?.status!=='frozen'){
+          if(!this.value.uncertain)this.publish({launchStage:undefined})
+          return false
+        }
       }
       if(!this.currentExecution()?.submission && !this.value.operationRef){
         this.publish({launchStage:'submit'})
@@ -313,6 +384,10 @@ export class CityDemandWorkspaceModel {
       if(!this.currentExecution()?.submission || this.canRetryStart()){
         this.publish({launchStage:'start'})
         await this.start(this.canRetryStart())
+        if(['intent.admission_mismatch','intent.admission_required'].includes(this.value.error)){
+          this.publish({admission:null,operationRef:null,launchStage:undefined})
+          return false
+        }
       }
       const completed = !this.value.error && !this.value.uncertain &&
         ['queued','active','dispatching','completed'].includes(this.currentExecution()?.submission?.status??'')
@@ -332,7 +407,7 @@ export class CityDemandWorkspaceModel {
     this.stopReadiness()
     this.publish({stopFailed:false,nativeDraft:draft,nativeReadiness:null,nativeObservedAt:0,nativeStopRequested:false,nativeReadinessPending:false,discussionBlocker:null})
     await this.action(async signal=>{
-      const result=await this.port.start(catalog,draft,signal,previousQueue)
+      const result=await this.port.start(catalog,draft,signal,previousQueue,undefined,this.managedIntentId(draft))
       return {draft:result,nativeDraft:result}
     },{mutation:true,retry:this.readNativeProgress})
   }
@@ -346,7 +421,7 @@ export class CityDemandWorkspaceModel {
       const submission=nativeDraft.nativeExecution.submission
       const sameActiveAttempt=submission?.status==='active'&&submission.queueId===previous.nativeExecution.submission?.queueId
       if(!sameActiveAttempt)this.stopReadiness()
-      return {nativeDraft,...(sameActiveAttempt?{}:{nativeReadiness:null,nativeObservedAt:0,nativeReadinessPending:false}),
+      return {nativeDraft,...(submission?{launchStage:undefined}:{}),...(sameActiveAttempt?{}:{nativeReadiness:null,nativeObservedAt:0,nativeReadinessPending:false}),
         ...(['cancelled','completed'].includes(submission?.status??'')?{nativeStopRequested:false,stopFailed:false}:{}),
         ...(this.value.draft?.scenarioRunId===nativeDraft.scenarioRunId?{draft:nativeDraft}:{})}
     },{runId:previous.scenarioRunId})
@@ -379,7 +454,7 @@ export class CityDemandWorkspaceModel {
   }
   canRunDiscussion=()=>{
     const {nativeDraft,pending,uncertain,nativeStopRequested}=this.value
-    if(!nativeDraft)return false
+    if(!nativeDraft||this.managed())return false
     const submission=nativeDraft.nativeExecution.submission
     const discussion=nativeDraft.orchestration
     return Boolean(!pending&&!uncertain&&!nativeStopRequested&&submission?.status==='active'

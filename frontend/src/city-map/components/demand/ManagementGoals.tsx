@@ -1,0 +1,218 @@
+import { useEffect, useLayoutEffect, useState } from 'react'
+import { serviceName } from '../../../i18n/terms'
+import type { ServiceDemand } from '../../../services/intent/cityDemandWorkspace'
+import {
+  formatGoal, metricLabels, metricUnits, objectiveLabels, pendingQuestion, understandGoals, validateGoals,
+  type GoalMetric, type GoalObjective, type GoalTarget, type ManagementGoalsValue, type Statement,
+} from '../../domain/managementGoals'
+import { assistantTextLimit, useExperimentAssistant, type AssistantProposal, type AssistantScope } from '../../../services/intent/experimentAssistant'
+
+const field = 'min-h-9 w-full min-w-0 rounded border px-2'
+const button = 'min-h-9 rounded border px-3 disabled:opacity-40'
+
+export function AssistantLog({ assistant }: { assistant: ReturnType<typeof useExperimentAssistant> }) {
+  return <div className="space-y-2 break-words">
+    <p className="text-slate-600">只有按「詢問 AI」才會把這段問題、近期對話與本次實驗資料交給系統設定的 AI 模型；請勿輸入個人資料。每次最多 {assistantTextLimit} 字，回答僅供參考。</p>
+    {assistant.messages.length > 0 && <div role="log" aria-label="AI 對話" className="max-h-60 space-y-1 overflow-auto rounded border p-2">
+      {assistant.messages.map((row, i) => <p key={i} className="whitespace-pre-wrap">{row.role === 'user' ? '問' : 'AI'}：{row.text}</p>)}
+    </div>}
+    {assistant.busy && <p role="status">AI 回覆中… <button type="button" className="underline" onClick={assistant.cancel}>取消</button></p>}
+    {assistant.error && <p role="alert" className="text-amber-700">{assistant.error}</p>}
+  </div>
+}
+
+function proposalChanges(current: ManagementGoalsValue, proposal: AssistantProposal, name: (demandId: string) => string) {
+  const find = (rows: GoalTarget[], row: GoalTarget) => rows.find(item => item.demandId === row.demandId && item.metric === row.metric)
+  const title = (row: GoalTarget) => `${name(row.demandId)}・${metricLabels[row.metric]}`
+  const describe = (row: GoalTarget) => `${metricUnits[row.metric].comparator} ${formatGoal(row.metric, row.threshold)}、${
+    row.limit === undefined ? '未同意放寬值' : `最差可接受 ${formatGoal(row.metric, row.limit)}`}、優先級 ${row.priority}`
+  return [
+    ...proposal.targets.flatMap(row => {
+      const old = find(current.targets, row)
+      if (!old) return [`新增 ${title(row)}：${describe(row)}`]
+      return describe(old) === describe(row) ? [] : [`修改 ${title(row)}：${describe(old)} → ${describe(row)}`]
+    }),
+    ...current.targets.filter(row => !find(proposal.targets, row)).map(row => `移除 ${title(row)}：${describe(row)}`),
+    ...(current.objective === proposal.objective ? [] : [`整體取向：${objectiveLabels[current.objective]} → ${objectiveLabels[proposal.objective]}`]),
+  ]
+}
+
+export function ManagementGoals({ demands, value, onChange, disabled, onDirty, scope, saved }: {
+  onDirty: (dirty: boolean) => void
+  demands: ServiceDemand[]; value: ManagementGoalsValue; onChange: (v: ManagementGoalsValue) => void; disabled?: boolean
+  scope?: AssistantScope; saved?: boolean
+}) {
+  const [draft, setDraft] = useState(value)
+  const [input, setInput] = useState('')
+  const [pending, setPending] = useState<Statement[]>([])
+  const [history, setHistory] = useState<string[]>([])
+  const [notes, setNotes] = useState<string[]>([])
+  const [problems, setProblems] = useState<string[]>([])
+  const committed = JSON.stringify(value)
+  const demandKey = JSON.stringify(demands.map(row => [row.demandId, row.ueId]))
+
+  const changed = JSON.stringify(draft) !== committed
+  const ready = Boolean(scope && saved && !disabled && !changed && !pending.length)
+  const assistant = useExperimentAssistant(scope, ready, demands)
+
+  function clearChat() {
+    setInput(''); setPending([]); setHistory([]); setNotes([]); setProblems([]); assistant.reset()
+  }
+  useEffect(() => { setDraft(value) }, [committed])
+  useEffect(clearChat, [demandKey])
+
+  const errors = validateGoals(draft, demands)
+  const editing = changed || Boolean(input.trim() || pending.length || problems.length)
+  useLayoutEffect(() => onDirty(editing), [editing, onDirty])
+  const label = (demand: ServiceDemand, i: number) => `${demand.ueId}・${serviceName(demand.serviceId, i)}`
+
+  function send() {
+    const turn = understandGoals(input, demands, draft, pending)
+    setProblems(turn.problems)
+    if (turn.problems.length) return
+    setDraft(turn.value)
+    setPending(turn.pending)
+    setNotes(turn.notes)
+    setHistory(rows => [...rows, input.trim()])
+    setInput('')
+  }
+
+  async function askAssistant() {
+    const text = input
+    if (!await assistant.send(text)) return
+    setInput(current => current === text ? '' : current)
+    setProblems([])
+  }
+  const proposed = assistant.proposal
+  const differences = proposed ? proposalChanges(value, proposed, id => {
+    const at = demands.findIndex(row => row.demandId === id)
+    return at < 0 ? '需求已移除' : label(demands[at], at)
+  }) : []
+
+  function previewProposal() {
+    if (!ready || !proposed) return
+    const next = { ...value, ...proposed }
+    if (validateGoals(next, demands).length) return
+    setDraft(next)
+    setNotes([])
+    setProblems([])
+  }
+
+  const edit = (index: number, patch: Partial<GoalTarget>) =>
+    setDraft({ ...draft, targets: draft.targets.map((row, i) => i === index ? { ...row, ...patch } : row) })
+
+  const free = demands.flatMap(demand => (Object.keys(metricLabels) as GoalMetric[]).map(metric => ({ demandId: demand.demandId, metric })))
+    .find(slot => !draft.targets.some(row => row.demandId === slot.demandId && row.metric === slot.metric))
+
+  const amount = (metric: GoalMetric, n: number | undefined) =>
+    n === undefined || !Number.isFinite(n) ? '' : Number((n / metricUnits[metric].scale).toFixed(6))
+
+  return <section data-testid="management-goals" aria-label="管理目標理解" className="min-w-0 space-y-2 rounded border p-3 text-xs">
+    <h4 className="font-bold">實驗前的管理目標</h4>
+    <fieldset disabled={disabled} className="min-w-0 space-y-2">
+      <label className="block space-y-1">
+        <span>用文字描述各 UE 的目標，可分多次補充（不會修改流量）</span>
+        <textarea className="w-full rounded border p-2" rows={3} maxLength={2000} value={input}
+          placeholder={`${demands[0]?.ueId ?? 'UE 編號'} 延遲低於 50ms，最差 80ms，丟包 1% 以下；成本優先`}
+          onChange={event => setInput(event.target.value)} />
+      </label>
+      <div className="flex flex-wrap gap-2">
+        <button type="button" disabled={!input.trim() || !demands.length} onClick={send} className={button}>本機解析</button>
+        {scope && <button type="button" disabled={!ready || assistant.busy || !input.trim() || input.trim().length > assistantTextLimit}
+          onClick={() => void askAssistant()} className={button}>詢問 AI</button>}
+        <button type="button" onClick={clearChat} className={button}>清除對話</button>
+      </div>
+      {!scope && !disabled && <p className="text-slate-600">保存目前設定後，可選擇詢問 AI。</p>}
+      {scope && <>
+        {input.trim().length > assistantTextLimit && <p role="status" className="text-amber-700">詢問 AI 最多 {assistantTextLimit} 字，目前 {input.trim().length} 字。</p>}
+        {!ready && !disabled && <p className="text-slate-600">詢問 AI 前，請先保存設定、套用或還原表單變更，並回答待補充的問題。</p>}
+        <AssistantLog assistant={assistant} />
+        {proposed && <div className="space-y-1 rounded border p-2 break-words">
+          <p className="font-semibold">AI 建議的差異（尚未採用）</p>
+          {differences.length ? <ul className="list-disc pl-4">{differences.map(row => <li key={row}>{row}</li>)}</ul> : <p>與目前目標相同。</p>}
+          <p className="text-slate-600">預先授權與決策次數上限維持您的設定。</p>
+          {differences.length > 0 && <button type="button" disabled={!ready} onClick={previewProposal} className={button}>帶入表單預覽</button>}
+        </div>}
+      </>}
+      {!demands.length && <p role="status">請先新增服務需求，才能設定目標。</p>}
+      {history.length > 0 && <ol aria-label="已理解的敘述" className="list-decimal break-words pl-4 text-slate-600">{history.map((row, i) => <li key={i}>{row}</li>)}</ol>}
+      {problems.length > 0 && <div role="alert" className="break-words text-amber-700">
+        <p className="font-bold">這次的敘述尚未採用，請修改後重新送出：</p>
+        <ul className="list-disc pl-4">{problems.map(row => <li key={row}>{row}</li>)}</ul>
+      </div>}
+      {pending.length > 0 && <div role="status" className="text-amber-700">
+        <p className="font-bold">還需要您回答：</p>
+        <ul className="list-disc pl-4">{pending.map((row, i) => <li key={i}>{pendingQuestion(row, demands)}
+          <button type="button" className="ml-1 underline" onClick={() => setPending(rows => rows.filter((_, j) => j !== i))}>不需要這項</button></li>)}</ul>
+      </div>}
+
+      <div className="space-y-2">
+        <p className="font-semibold">管理目標 · {draft.targets.length} 項</p>
+        {draft.targets.map((row, i) => <details key={i} className="rounded border p-2" open={i >= value.targets.length || undefined}>
+          <summary className="cursor-pointer break-words py-1">
+            {demands.find(d => d.demandId === row.demandId)?.ueId ?? '需求已移除'} · {metricLabels[row.metric]} {metricUnits[row.metric].comparator} {Number.isFinite(row.threshold) ? formatGoal(row.metric, row.threshold) : '未填'} · 優先級 {row.priority}
+          </summary>
+          <div role="group" aria-label={`第 ${i + 1} 項目標`} className="mt-2 grid grid-cols-2 gap-2">
+          <label className="col-span-2">需求<select className={field} value={row.demandId} onChange={event => edit(i, { demandId: event.target.value })}>
+            {!demands.some(d => d.demandId === row.demandId) && <option value={row.demandId}>需求已移除</option>}
+            {demands.map((d, j) => <option key={d.demandId} value={d.demandId}>{label(d, j)}</option>)}
+          </select></label>
+          <label>指標<select className={field} value={row.metric}
+            onChange={event => edit(i, { metric: event.target.value as GoalMetric, threshold: NaN, limit: undefined })}>
+            {Object.entries(metricLabels).map(([key, text]) => <option key={key} value={key}>{text}</option>)}
+          </select></label>
+          <label>優先級（5 最高）<select className={field} value={row.priority} onChange={event => edit(i, { priority: Number(event.target.value) })}>
+            {[5, 4, 3, 2, 1].map(n => <option key={n} value={n}>{n}</option>)}
+          </select></label>
+          <label>目標 {metricUnits[row.metric].comparator}（{metricUnits[row.metric].unit}）
+            <input className={field} type="number" min={0} step="any" value={amount(row.metric, row.threshold)}
+              onChange={event => edit(i, { threshold: event.target.value === '' ? NaN : Number(event.target.value) * metricUnits[row.metric].scale })} /></label>
+          <label>最差可接受（選填）
+            <input className={field} type="number" min={0} step="any" value={amount(row.metric, row.limit)}
+              onChange={event => edit(i, { limit: event.target.value === '' ? undefined : Number(event.target.value) * metricUnits[row.metric].scale })} /></label>
+          <button type="button" className={`${button} col-span-2`} onClick={() => setDraft({ ...draft, targets: draft.targets.filter((_, j) => j !== i) })}>刪除此目標</button>
+          </div>
+        </details>)}
+        <button type="button" disabled={!free} className={button}
+          onClick={() => free && setDraft({ ...draft, targets: [...draft.targets, { ...free, threshold: NaN, priority: 3 }] })}>新增目標</button>
+      </div>
+
+      <label className="block">整體取向<select className={field} value={draft.objective}
+        onChange={event => setDraft({ ...draft, objective: event.target.value as GoalObjective })}>
+        {Object.entries(objectiveLabels).map(([key, text]) => <option key={key} value={key}>{text}</option>)}
+      </select></label>
+      <label className="block">決策次數上限（1–20）<input className={field} type="number" min={1} max={20} step={1}
+        value={Number.isFinite(draft.maxDecisions) ? draft.maxDecisions : ''}
+        onChange={event => setDraft({ ...draft, maxDecisions: event.target.value === '' ? NaN : Number(event.target.value) })} /></label>
+      <fieldset className="space-y-1">
+        <legend className="font-semibold">預先授權（預設皆不允許）</legend>
+        <label className="flex gap-2"><input type="checkbox" checked={draft.allowScaling}
+          onChange={event => setDraft({ ...draft, allowScaling: event.target.checked, allowReconnect: event.target.checked && draft.allowReconnect })} />允許自動增減 NF 副本</label>
+        <label className="flex gap-2"><input type="checkbox" checked={draft.allowReconnect} disabled={!draft.allowScaling}
+          onChange={event => setDraft({ ...draft, allowReconnect: event.target.checked })} />擴充 UPF 時允許重新連線</label>
+        <p className="text-slate-600">未授權時只觀測網路。即使允許重新連線，代理仍會保護標示「必須保持連線」的需求。</p>
+      </fieldset>
+
+      {(changed || notes.length > 0) && <div className="space-y-1 rounded border p-2 break-words">
+        <p className="font-semibold">預覽（套用前不會生效）</p>
+        {draft.targets.length === 0 && <p>尚未設定任何 UE 目標。</p>}
+        <ul className="list-disc pl-4">{draft.targets.map((row, i) => {
+          const at = demands.findIndex(d => d.demandId === row.demandId)
+          return <li key={i}>{at < 0 ? '需求已移除' : label(demands[at], at)}：{metricLabels[row.metric]} {metricUnits[row.metric].comparator} {Number.isFinite(row.threshold) ? formatGoal(row.metric, row.threshold) : '未填'}
+            ；{row.limit === undefined ? '未同意放寬值' : `最差可接受 ${formatGoal(row.metric, row.limit)}`}；優先級 {row.priority}</li>
+        })}</ul>
+        <p>{objectiveLabels[draft.objective]}；最多 {Number.isFinite(draft.maxDecisions) ? draft.maxDecisions : '未填'} 次決策；
+          {!draft.allowScaling ? '僅讀取觀察' : draft.allowReconnect ? '可增減副本，並可重新連線（嚴格連線保持者除外）' : '可增減副本，不重新連線'}</p>
+        {notes.length > 0 && <><p className="font-semibold">採用的假設</p>
+          <ul className="list-disc pl-4">{notes.map(row => <li key={row}>{row}</li>)}</ul></>}
+      </div>}
+      {errors.length > 0 && <ul role="alert" className="list-disc pl-4 text-red-700">{errors.map(row => <li key={row}>{row}</li>)}</ul>}
+      {changed && <p role="status" className="text-amber-700">有尚未套用的變更。</p>}
+      <div className="flex flex-wrap gap-2">
+        <button type="button" disabled={!changed || Boolean(input.trim()) || errors.length > 0 || pending.length > 0 || problems.length > 0}
+          onClick={() => { onChange(draft); setNotes([]) }} className="min-h-9 rounded bg-primary-600 px-4 font-semibold text-white disabled:opacity-40">套用管理目標</button>
+        <button type="button" disabled={!editing} onClick={() => { setDraft(value); clearChat() }} className={button}>還原</button>
+      </div>
+    </fieldset>
+  </section>
+}

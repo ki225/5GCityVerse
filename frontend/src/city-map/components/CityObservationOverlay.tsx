@@ -1,3 +1,4 @@
+import {residentForDemand} from '../../onprem/services/city/cityPopulation'
 import { useCityDemand } from '../context/CityDemandContext'
 import { residentStatus, statusMeta } from '../../theme/status'
 import { AccessFlow } from './AccessFlow'
@@ -63,7 +64,6 @@ export function CityObservationOverlay({ map, renderer, labels, progress, round,
     return renderer.subscribeFrame(update)
   }, [map, renderer, paths, revision, labels, round, monitor?.showHealth])
   if (!monitor) return null
-  const residents = new Map(city.population?.residents.map(row=>[row.deviceId,row]))
   const choose = (id: string) => { onChoose?.(); monitor.setSelectedId(id); monitor.setPathId(null) }
   return <div ref={root} className="city-observation-overlay" aria-label="城市網路觀測">
     {monitor.showPaths && <AccessFlow directions={directions} renderer={renderer} progress={round ? progress : null}/>}
@@ -83,8 +83,8 @@ export function CityObservationOverlay({ map, renderer, labels, progress, round,
     {(monitor.showHealth || labels) && sites.map(site => {
       const health = spatiallyBound ? monitor.snapshot?.infra.find(s => s.id === site.id) : undefined
       const state = siteState(health, monitor.now, Boolean(monitor.error))
-      const resident = site.layer==='ue' ? residents.get(site.label) : undefined
-      const status = resident ? city.populationError ? 'unknown' : residentStatus[resident.status] : healthStatus[state]
+      const resident = site.layer==='ue' ? residentForDemand(city.population,site.label) : undefined
+      const status = site.layer==='ue' ? city.populationError || !resident ? 'unknown' : residentStatus[resident.status] : healthStatus[state]
       const description = site.label+' · '+statusMeta[status].label
       return <button key={site.id} type="button" className="city-pin" data-pin-id={site.id}
         data-lamp-id={monitor.showHealth ? site.id : undefined} data-health={state} data-status={monitor.showHealth ? status : undefined}

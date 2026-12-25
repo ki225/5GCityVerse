@@ -10,6 +10,7 @@ RTT_METRIC, LOSS_METRIC, RATE_METRIC = 'app_rtt_ms', 'app_probe_loss_ratio', 'ap
 # Objective.metric names judged on the echo probe instead of receiver throughput windows.
 # Reason carried by an 'unknown' prediction that is deliberately not modelled.
 RTT_TARGET_ID, LOSS_TARGET_ID, RATE_TARGET_ID = 'receiver-p95-rtt-ms', 'receiver-probe-loss-ratio', 'receiver-mean-ul-bps'
+RATE_TARGET_IDS = {'UL': RATE_TARGET_ID, 'DL': 'receiver-mean-dl-bps'}
 
 # Tune here only (P2c will derive RTT from the virtual-distance delay model).
 # rate_ratio = (numerator, denominator): received rate must reach send rate * ratio.
@@ -17,6 +18,21 @@ RTT_TARGET_ID, LOSS_TARGET_ID, RATE_TARGET_ID = 'receiver-p95-rtt-ms', 'receiver
 QUALITY_THRESHOLDS = {
     '基本': dict(rate_ratio=(5, 6), rtt_p95_ms=50, loss_ratio=0.03),
     '高品質': dict(rate_ratio=(11, 12), rtt_p95_ms=20, loss_ratio=0.01),
+}
+
+
+def _levels(basic_rtt, basic_loss, basic_rates, high_rtt, high_loss, high_rates):
+    return {'基本': dict(rate_ratios=basic_rates, rtt_p95_ms=basic_rtt, loss_ratio=basic_loss),
+            '高品質': dict(rate_ratios=high_rates, rtt_p95_ms=high_rtt, loss_ratio=high_loss)}
+
+
+APPLICATION_QUALITY_THRESHOLDS = {
+    'web-browsing': _levels(100, 0.03, dict(DL=(4, 5)), 60, 0.01, dict(DL=(9, 10))),
+    'video-streaming': _levels(200, 0.02, dict(DL=(9, 10)), 100, 0.005, dict(DL=(19, 20))),
+    'video-meeting': _levels(80, 0.03, dict(UL=(4, 5), DL=(17, 20)), 50, 0.01, dict(UL=(9, 10), DL=(19, 20))),
+    'online-gaming': _levels(35, 0.02, dict(UL=(17, 20), DL=(9, 10)), 20, 0.005, dict(UL=(9, 10), DL=(19, 20))),
+    'monitoring': _levels(150, 0.02, dict(UL=(9, 10)), 80, 0.01, dict(UL=(19, 20))),
+    'iot-telemetry': _levels(500, 0.05, dict(UL=(3, 4)), 250, 0.02, dict(UL=(9, 10))),
 }
 
 
@@ -47,10 +63,12 @@ def scale_rate_targets(targets, send_bps, reference_bps):
 
 
 def quality_targets(thresholds, window_ms, reference_bps):
-    """The three targets of one quality level at the reference send rate; targetId set is identical across levels."""
+    ratios = thresholds.get('rate_ratios') or {'UL': thresholds['rate_ratio']}
     return [
-        dict(targetId=RATE_TARGET_ID, comparator='gte', direction='UL', measurementDefinitionRef=RATE_DEFINITION,
-             metric=RATE_METRIC, statistic='mean', threshold=rate_threshold(thresholds['rate_ratio'], reference_bps), unit='bps', windowMs=window_ms),
+        *(dict(targetId=RATE_TARGET_IDS[direction], comparator='gte', direction=direction,
+               measurementDefinitionRef=RATE_DEFINITION, metric=RATE_METRIC, statistic='mean',
+               threshold=rate_threshold(ratio, reference_bps), unit='bps', windowMs=window_ms)
+          for direction, ratio in ratios.items()),
         dict(targetId=RTT_TARGET_ID, comparator='lte', direction='round-trip', measurementDefinitionRef=ECHO_DEFINITION,
              metric=RTT_METRIC, statistic='p95', threshold=thresholds['rtt_p95_ms'], unit='ms', windowMs=window_ms),
         dict(targetId=LOSS_TARGET_ID, comparator='lte', direction='round-trip', measurementDefinitionRef=ECHO_DEFINITION,
@@ -62,7 +80,7 @@ def quality_targets(thresholds, window_ms, reference_bps):
 def is_rate_target(target):
     return (target.get('metric') == RATE_METRIC and target.get('unit') == 'bps' and target.get('comparator') == 'gte'
             and target.get('statistic') == 'mean' and target.get('measurementDefinitionRef') == RATE_DEFINITION
-            and target.get('direction') == 'UL')
+            and target.get('direction') in RATE_TARGET_IDS)
 
 
 def is_rtt_target(target):

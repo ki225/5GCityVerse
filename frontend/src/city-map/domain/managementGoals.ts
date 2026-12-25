@@ -1,0 +1,375 @@
+import type { ServiceDemand } from '../../services/intent/cityDemandWorkspace'
+
+export type GoalMetric = 'rtt' | 'loss' | 'throughput'
+export type GoalObjective = 'quality' | 'cost' | 'balanced'
+export type GoalTarget = { demandId: string; metric: GoalMetric; threshold: number; limit?: number; priority: number }
+export type ManagementGoalsValue = {
+  targets: GoalTarget[]; objective: GoalObjective; allowScaling: boolean; allowReconnect: boolean; maxDecisions: number
+}
+
+export const emptyManagementGoals: ManagementGoalsValue = { targets: [], objective: 'balanced', allowScaling: false, allowReconnect: false, maxDecisions: 5 }
+
+export const metricLabels: Record<GoalMetric, string> = { rtt: '往返延遲', loss: '封包遺失率', throughput: '吞吐量' }
+export const objectiveLabels: Record<GoalObjective, string> = { balanced: '品質與成本兼顧', quality: '品質優先', cost: '成本優先' }
+export const metricUnits: Record<GoalMetric, { unit: string; scale: number; comparator: string }> = {
+  rtt: { unit: 'ms', scale: 1, comparator: '≤' }, loss: { unit: '%', scale: 0.01, comparator: '≤' }, throughput: { unit: 'Mbps', scale: 1e6, comparator: '≥' },
+}
+export const formatGoal = (metric: GoalMetric, value: number) =>
+  `${Number((value / metricUnits[metric].scale).toFixed(6))} ${metricUnits[metric].unit}`
+
+export function validateGoals(value: ManagementGoalsValue, demands: ServiceDemand[]): string[] {
+  const errors: string[] = []
+  const seen = new Set<string>()
+  value.targets.forEach((target, i) => {
+    const demand = demands.find(row => row.demandId === target.demandId)
+    const name = `第 ${i + 1} 項目標（${demand?.ueId ?? '需求已移除'}・${metricLabels[target.metric]}）`
+    if (!demand) errors.push(`${name}指向不存在的需求，請刪除或改選。`)
+    const key = JSON.stringify([target.demandId, target.metric])
+    if (seen.has(key)) errors.push(`${name}重複；同一需求的同一指標只能有一項。`)
+    seen.add(key)
+    const valid = (n: number) => Number.isFinite(n) && (target.metric === 'loss' ? n >= 0 && n <= 1 : n > 0)
+    if (!valid(target.threshold)) errors.push(`${name}的目標值無效。`)
+    if (target.limit !== undefined) {
+      if (!valid(target.limit)) errors.push(`${name}的最差可接受值無效。`)
+      else if (target.metric === 'throughput' ? target.limit > target.threshold : target.limit < target.threshold)
+        errors.push(`${name}的最差可接受值不可比目標值更嚴格（應${target.metric === 'throughput' ? '不高於' : '不低於'}目標值）。`)
+    }
+    if (!Number.isInteger(target.priority) || target.priority < 1 || target.priority > 5) errors.push(`${name}的優先級須為 1 到 5 的整數。`)
+  })
+  if (!Number.isInteger(value.maxDecisions) || value.maxDecisions < 1 || value.maxDecisions > 20) errors.push('決策次數上限須為 1 到 20 的整數。')
+  if (value.allowReconnect && !value.allowScaling) errors.push('允許重新連線必須同時允許擴充。')
+  return errors
+}
+
+export type Statement = {
+  ids: string[]; metric?: GoalMetric; num?: number; unit?: string; limit?: number; limitUnit?: string
+  priority?: number; comparator?: 'up' | 'low'; hard?: boolean; group?: boolean
+}
+export type Turn = { value: ManagementGoalsValue; pending: Statement[]; notes: string[]; problems: string[] }
+
+type Kind = 'ue' | 'exceptStart' | 'exceptEnd' | 'noReconnect' | 'noScaling' | 'grant' | 'cost' | 'quality' | 'balanced' | 'decisions'
+  | 'priority' | 'limit' | 'up' | 'low' | 'hard' | 'rtt' | 'loss' | 'throughput' | 'value' | 'all' | 'filler'
+type Token = { kind: Kind; match: RegExpExecArray }
+
+const no = '(?:不(?:要|可以|可|能|得|准|允許|需要|需)?|禁止|避免)'
+const lexicon: Array<[Kind, RegExp]> = ([
+  ['ue', '⟦(\\d+)⟧'],
+  ['noReconnect', `${no}(?:任何)?(?:重新連線|重連|斷線重連|中斷連線|連線中斷|中斷|斷線)|嚴格連線保持|必須保持連線|保持連線(?:不中斷)?`],
+  ['noScaling', `${no}(?:自動)?(?:擴充|擴容|擴展|擴增)(?:資源)?|唯讀|僅觀察|只觀察`],
+  ['grant', '(?:允許|可以|同意|授權)(?:自動)?(?:擴充|擴容|擴展|重新連線|重連)(?:資源)?'],
+  ['balanced', '(?:兼顧|平衡|均衡)(?:成本(?:與|和|及)品質|品質(?:與|和|及)成本)|(?:成本(?:與|和|及)品質|品質(?:與|和|及)成本)(?:兼顧|平衡|均衡|並重)|兼顧|平衡|均衡'],
+  ['cost', '成本(?:優先|最低|為主)|(?:節省|降低|省)(?:網路|部署|營運|資源)?成本|省錢'],
+  ['quality', '(?:服務品質|品質|體驗|效能)(?:優先|為主|最重要)'],
+  ['decisions', '(?:最多|至多|上限)?\\s*(\\d+(?:\\.\\d+)?)\\s*次(?:決策|調整)|(?:決策|調整)(?:次數)?(?:最多|上限|至多|不超過|為)?\\s*(\\d+(?:\\.\\d+)?)\\s*次?'],
+  ['priority', '優先(?:權|級|順序|序|度)?(?:設為|為|是)?\\s*(\\d+)|(最高|最低|高|中|低)(?:度)?優先(?:權|級|度)?|優先(?:權|級|度)?(?:設為|為|是)?(最高|最低|高|中|低)|優先'],
+  ['limit', '(?:最差|最糟|最壞)(?:情況下?)?(?:也)?(?:不(?:可|得|能)?(?:超過|高於|低於|少於)|可接受(?:到)?|容忍(?:到)?)?|(?:最多|最高|最低)(?:可以|可|能)?(?:容忍|接受|放寬)(?:到|至)?|(?:可接受|容忍)(?:的)?(?:上限|下限)|(?:可以|可)?放寬(?:到|至)|底線'],
+  ['up', '不(?:要|可|得|能)?(?:超過|高於|大於)|低於|小於|少於|最多|至多|最高|以下|以內|內|≤|<=|<'],
+  ['low', '不(?:要|可|得|能)?(?:低於|少於|小於)|至少|最少|最低|高於|大於|超過|以上|≥|>=|>'],
+  ['hard', '一定|必須|務必|絕對|硬性'],
+  ['rtt', '(?:往返)?(?:延遲|時延|延時|[Rr][Tt][Tt]|[Ll]atency|[Pp]ing)(?:時間|值)?'],
+  ['loss', '(?:封包)?(?:遺失率|丟包率|掉包率|丟包|掉包|遺失)'],
+  ['throughput', '(下載|下行|上傳|上行)?(?:吞吐量|吞吐|傳輸速率|傳送速率|速率|網速|速度|頻寬|[Tt]hroughput)|(下載|下行|上傳|上行)(?!\\s*(?:延遲|時延|封包|丟包|掉包|遺失))'],
+  ['value', '(百分之|千分之)\\s*(\\d+(?:\\.\\d+)?)|(\\d+(?:\\.\\d+)?|\\.\\d+)\\s*(毫秒|ms|MS|秒|s(?![A-Za-z])|%|[GgMmKk]?(?:bps|BPS)|[GgMmKk][Bb]/s)?'],
+  ['all', '(?:所有|全部|每一?(?:個|台|支)?|各個?)(?:的)?(?:\\s*(?:UE|ue|裝置|設備|服務|需求|使用者))?'],
+  ['exceptStart', '除了|除(?=\\s*⟦)'],
+  ['exceptEnd', '以外|之外|除外|例外|外'],
+  ['filler', '盡可能|盡量|改善|優化|保障|確保|請|幫我|幫|麻煩|我想要|我要|我希望|希望|想要|要求|需要|讓|使|把|將|的|目標|門檻|為|是|要|應該|應|都|也|且|並且|並|而且|同時|另外|還有|以及|和|與|及|、|但是|但|不過|可以|可|盡量|儘量|最好|保持|維持|控制在|控制|達到|達|在|於|設定|設為|設成|改為|改成|調整為|整體|取向|以|其|之|得|喔|啊|吧|謝謝|UE|ue|裝置|設備|[\\s:：()（）「」.]'],
+] as Array<[Kind, string]>).map(([kind, source]) => [kind, new RegExp(source, 'y')])
+
+function lex(clause: string): { tokens: Token[]; residue: string } {
+  const tokens: Token[] = []
+  let residue = '', at = 0
+  while (at < clause.length) {
+    let found = false
+    for (const [kind, pattern] of lexicon) {
+      pattern.lastIndex = at
+      const match = pattern.exec(clause)
+      if (!match) continue
+      if (kind !== 'filler') tokens.push({ kind, match })
+      at = pattern.lastIndex
+      found = true
+      break
+    }
+    if (!found) residue += clause[at++]
+  }
+  return { tokens, residue }
+}
+
+function markUes(text: string, demands: ServiceDemand[]) {
+  const ues = [...new Set(demands.map(row => row.ueId))]
+  let marked = text
+  for (const ue of [...ues].sort((a, b) => b.length - a.length)) {
+    const escaped = ue.normalize('NFKC').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    marked = marked.replace(new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_-])`, 'gi'), `⟦${ues.indexOf(ue)}⟧`)
+  }
+  marked = marked.replace(/(?<![A-Za-z0-9_])ue[\s_-]*0*(\d+)(?![A-Za-z0-9_-])/gi, (raw, digits) => {
+    const matches = ues.filter(ue => ue.match(/\d+$/)?.[0].replace(/^0+(?=\d)/, '') === digits)
+    return matches.length === 1 ? `⟦${ues.indexOf(matches[0])}⟧` : raw
+  })
+  return { marked, ues }
+}
+
+const priorityWords: Record<string, number> = { 最高: 5, 高: 4, 中: 3, 低: 2, 最低: 1 }
+const unique = (list: string[]) => [...new Set(list)]
+const complete = (row: Statement) => row.ids.length > 0 && row.metric !== undefined && (row.num !== undefined || row.limit !== undefined)
+
+function merge(pending: Statement[], fresh: Statement[]) {
+  const used = new Set<Statement>()
+  const rest: Statement[] = []
+  const merged: Statement[] = []
+  for (const old of pending) {
+    const next = fresh.find(row => !used.has(row) && !complete(row)
+      && !(old.metric && row.metric && old.metric !== row.metric)
+      && !(old.ids.length && row.ids.length && old.ids.join() !== row.ids.join())
+      && !(old.num !== undefined && row.num !== undefined)
+      && ((!old.ids.length && row.ids.length) || (!old.metric && row.metric) || (old.num === undefined && row.num !== undefined)))
+    if (!next) { rest.push(old); continue }
+    used.add(next)
+    merged.push({ ...old, ...next, ids: next.ids.length ? next.ids : old.ids })
+  }
+  return [...rest, ...merged, ...fresh.filter(row => !used.has(row))]
+}
+
+function normalize(metric: GoalMetric, num: number, unit: string): number | undefined {
+  if (metric === 'rtt') return /^(ms|毫秒)$/i.test(unit) ? num : /^(s|秒)$/.test(unit) ? num * 1000 : undefined
+  if (metric === 'loss') return unit === '%' || unit === '百分之' ? num / 100 : unit === '千分之' ? num / 1000 : undefined
+  const rate = /^([GgMmKk]?)(bps|BPS|[Bb]\/s)$/.exec(unit)
+  if (!rate) return undefined
+  const scale = { g: 1e9, m: 1e6, k: 1e3, '': 1 }[rate[1].toLowerCase() as 'g' | 'm' | 'k' | '']
+  return Math.round(num * scale * (rate[2] === 'B/s' ? 8 : 1))
+}
+
+export function understandGoals(input: string, demands: ServiceDemand[], value: ManagementGoalsValue, pending: Statement[]): Turn {
+  const problems: string[] = [], notes: string[] = []
+  let recognized = false
+  const fresh: Statement[] = []
+  const next: ManagementGoalsValue = { ...value, targets: value.targets.map(row => ({ ...row })) }
+  const objectives = new Set<GoalObjective>()
+  const { marked, ues } = markUes(input.normalize('NFKC').replace(/(?<=\d),(?=\d{3}(?!\d))/g, ''), demands)
+  const idsOf = (index: number) => demands.filter(row => row.ueId === ues[index]).map(row => row.demandId)
+  const allIds = demands.map(row => row.demandId)
+  const ueName = (id: string) => demands.find(row => row.demandId === id)?.ueId ?? id
+  const show = (text: string) => text.replace(/⟦(\d+)⟧/g, (_, i) => ues[Number(i)]).trim()
+
+  for (const sentence of marked.split(/[。;\n!?]|\.(?=\s|$)/).filter(row => row.trim())) {
+    const unknownUe = sentence.match(/(?<![A-Za-z0-9_])ue[\s_-]*\d[A-Za-z0-9_-]*/gi)
+    if (unknownUe) { problems.push(`目前需求中找不到或無法唯一辨識：${unknownUe.join('、')}。請使用現有 UE 編號。`); continue }
+    const rows: Statement[] = []
+    const excluded: string[] = []
+    let scope: string[] = [], group = false, mentioned = false, settings = false, lastTarget: Statement | undefined
+
+    for (const clause of sentence.split(',').filter(row => row.trim())) {
+      const { tokens, residue } = lex(clause)
+      if (residue.trim()) { problems.push(`看不懂「${show(clause)}」中的「${show(residue)}」，請換個說法或改用下方表單。`); continue }
+      recognized ||= tokens.length > 0
+      const own: Statement[] = []
+      let current: Statement | undefined
+      let comparator: 'up' | 'low' | undefined
+      let limiting = false, scoped = false, scopeUsed = false, hard = false, objective = false
+
+      const skip = new Set<number>()
+      tokens.forEach((token, i) => {
+        if (token.kind !== 'exceptStart' && token.kind !== 'exceptEnd') return
+        if (skip.has(i)) return
+        let found = 0
+        const step = token.kind === 'exceptStart' ? 1 : -1
+        for (let j = i + step; tokens[j]?.kind === 'ue'; j += step) {
+          skip.add(j); found++
+          excluded.push(...idsOf(Number(tokens[j].match[1])))
+        }
+        if (token.kind === 'exceptStart') {
+          let j = i + 1
+          while (tokens[j]?.kind === 'ue') j++
+          if (tokens[j]?.kind === 'exceptEnd') skip.add(j)
+        }
+        if (!found) problems.push(`「${show(clause)}」的例外對象不明確，請用「UE 編號＋除外」說明。`)
+      })
+
+      const add = (row: Statement) => { own.push(row); rows.push(row); scopeUsed = true; return row }
+      tokens.forEach((token, i) => {
+        const { kind, match } = token
+        if (skip.has(i) || kind === 'exceptStart' || kind === 'exceptEnd') return
+        if (kind === 'ue' || kind === 'all') {
+          if (!scoped || scopeUsed) { scope = []; group = false; scoped = true; scopeUsed = false; current = undefined }
+          mentioned = true
+          scope = unique([...scope, ...(kind === 'all' ? allIds : idsOf(Number(match[1])))])
+          group ||= kind === 'all'
+          own.filter(row => !row.ids.length).forEach(row => { row.ids = scope; row.group = group })
+        } else if (kind === 'noReconnect') {
+          next.allowReconnect = false; settings = true
+          notes.push('不重新連線的限制套用於整個實驗。')
+        } else if (kind === 'noScaling') {
+          next.allowScaling = false; next.allowReconnect = false; settings = true
+          notes.push('不允許擴充：管理代理僅能讀取與觀察，不會變更網路。')
+        } else if (kind === 'grant') {
+          settings = true
+          notes.push('文字敘述不會開啟授權；如同意，請自行勾選下方的預先授權。')
+        } else if (kind === 'cost' || kind === 'quality' || kind === 'balanced') {
+          objectives.add(kind); settings = true; objective = true
+        } else if (kind === 'decisions') {
+          const count = Number(match[1] ?? match[2])
+          if (!Number.isInteger(count) || count < 1 || count > 20) problems.push('決策次數上限須為 1 到 20 的整數。')
+          else next.maxDecisions = count
+          settings = true
+        } else if (kind === 'priority') {
+          const word = match[2] ?? match[3]
+          const priority = match[1] ? Number(match[1]) : word ? priorityWords[word] : 5
+          if (priority < 1 || priority > 5) problems.push('優先級須為 1 到 5（5 最高）。')
+          else {
+            add({ ids: scope, group, priority })
+            if (!match[1] && !word) notes.push('僅說「優先」時，採用最高優先級 5。')
+          }
+        } else if (kind === 'limit') {
+          limiting = true; comparator = undefined
+        } else if (kind === 'hard') {
+          hard = true
+        } else if (kind === 'up' || kind === 'low') {
+          if (/不(可|得)/.test(match[0])) hard = true
+          const postfix = /^(以上|以下|以內|內)$/.test(match[0])
+          if (postfix && current) current.comparator = kind
+          else comparator = kind
+        } else if (kind === 'rtt' || kind === 'loss' || kind === 'throughput') {
+          if (kind === 'throughput' && (match[1] ?? match[2])) notes.push('上傳／下載方向以需求既有的流量設定為準，本功能不會修改流量。')
+          if (current && !current.metric) current.metric = kind
+          else if (!(current?.metric === kind && current.num === undefined)) current = add({ ids: scope, group, metric: kind })
+          lastTarget = current
+        } else if (kind === 'value') {
+          const num = match[1] ? Number(match[2]) : Number(match[3])
+          const unit = match[1] ?? match[4]
+          if (!unit && !limiting) problems.push(`「${show(clause)}」的數值缺少單位（例：ms、%、Mbps）。`)
+          if (limiting) {
+            current ??= lastTarget ?? add({ ids: scope, group })
+            if (current.limit !== undefined) problems.push(`「${show(clause)}」有多個最差可接受值。`)
+            current.limit = num; current.limitUnit = unit; limiting = false
+          } else {
+            if (!current || current.num !== undefined) current = add({ ids: scope, group })
+            current.num = num; current.unit = unit; scopeUsed = true
+            if (current.metric) lastTarget = current
+            lastTarget ??= current
+          }
+          if (comparator) current.comparator = comparator
+          comparator = undefined
+        }
+      })
+      for (const preference of own.filter(item => item.priority !== undefined && !item.metric)) {
+        const bound = own.filter(item => item.metric && (!preference.ids.length || item.ids.join() === preference.ids.join()))
+        if (!bound.length) continue
+        for (const target of bound) {
+          if (target.priority !== undefined && preference.priority !== target.priority) problems.push('同一項目標有多個優先級。')
+          target.priority = preference.priority
+        }
+        rows.splice(rows.indexOf(preference), 1)
+      }
+      if (limiting || comparator) problems.push(`「${show(clause)}」缺少數值，請連同數值與單位說明。`)
+      if (hard) {
+        const bound: Statement[] = own.length ? own : lastTarget ? [lastTarget] : []
+        if (bound.length) bound.forEach(row => { row.hard = true })
+        else problems.push(`「${show(clause)}」的硬性要求沒有對應的指標值，請寫在同一句。`)
+      }
+      if (objective && scoped) problems.push('成本／品質取向是整個實驗的設定，無法只套用或排除個別 UE；要區分 UE 請改用優先級（例：UE 編號＋最高優先）。')
+    }
+
+    if (excluded.length) {
+      if (!rows.length) problems.push('例外只能用在 UE 目標或優先級；整體取向與授權無法排除個別 UE。')
+      for (const row of rows) {
+        const base = row.ids.length ? row.ids : allIds
+        row.ids = base.filter(id => !excluded.includes(id))
+        row.group = true
+        if (!row.ids.length) problems.push('排除例外後沒有任何 UE，請重新指定。')
+      }
+      notes.push(`本句排除：${unique(excluded.map(ueName)).join('、')}。`)
+    } else if (mentioned && !rows.length && !settings) rows.push({ ids: scope, group })
+    fresh.push(...rows)
+  }
+
+  if (objectives.size > 1) problems.push('同時指定了多種取向，請擇一；若兩者都重要請說「兼顧成本與品質」。')
+  else if (objectives.size) next.objective = [...objectives][0]
+
+  const waiting: Statement[] = []
+  const written = new Map<string, { group: boolean; signature: string }>()
+  const priorities: Statement[] = []
+  const statements = merge(pending, fresh)
+  for (const source of statements) {
+    const row = { ...source }
+    if (!row.ids.length && allIds.length === 1) { row.ids = allIds; notes.push(`僅有一項需求，套用於 ${ueName(allIds[0])}。`) }
+    if (row.priority !== undefined && row.ids.length && !row.metric && row.num === undefined && row.limit === undefined) { priorities.push(row); continue }
+    if (!row.ids.length || !row.metric || (row.num === undefined && row.limit === undefined)) { waiting.push(row); continue }
+
+    const metric = row.metric, label = metricLabels[metric]
+    if (row.comparator && row.comparator !== (metric === 'throughput' ? 'low' : 'up')) {
+      problems.push(`${label}的目標只能是「${metric === 'throughput' ? '至少' : '不超過'}」某值，請確認比較方向。`); continue
+    }
+    if ((row.num !== undefined && !row.unit) || (row.limit !== undefined && !row.limitUnit && !row.unit && row.num !== undefined)) {
+      problems.push(`${label}的數值缺少單位（${metric === 'rtt' ? 'ms 或秒' : metric === 'loss' ? '% 或千分之' : 'bps、Kbps、Mbps、Gbps'}）。`); continue
+    }
+    const threshold = row.num === undefined ? undefined : normalize(metric, row.num, row.unit!)
+    const limitUnit = row.limitUnit ?? row.unit
+    let limit = row.limit === undefined || !limitUnit ? undefined : normalize(metric, row.limit, limitUnit)
+    if ((row.num !== undefined && threshold === undefined) || (row.limit !== undefined && limit === undefined)) {
+      problems.push(`${label}的單位缺漏或不相符。`); continue
+    }
+    if (row.limit !== undefined && !row.limitUnit) notes.push(`${label}的最差可接受值沿用目標值單位 ${row.unit}。`)
+    if (row.hard) {
+      if (limit !== undefined && limit !== threshold) { problems.push(`${label}同時有硬性要求與不同的最差可接受值，請擇一說明。`); continue }
+      if (threshold !== undefined) { limit = threshold; notes.push(`${label}為硬性要求：最差可接受值等於目標值。`) }
+    }
+    if (threshold !== undefined && !row.comparator) notes.push(`${label}未說明方向，視為${metric === 'throughput' ? '至少' : '不超過'}指定值。`)
+
+    for (const demandId of row.ids) {
+      const demand = demands.find(item => item.demandId === demandId)!
+      const key = JSON.stringify([demandId, metric])
+      const signature = JSON.stringify([threshold, limit, row.priority])
+      const before = written.get(key)
+      if (before && before.signature !== signature) {
+        if (!before.group && row.group) continue
+        if (before.group === Boolean(row.group)) { problems.push(`${demand.ueId} 的${label}在本次敘述中有互相衝突的值。`); continue }
+        notes.push(`${demand.ueId} 的${label}以個別指定值取代群組設定。`)
+      }
+      written.set(key, { group: Boolean(row.group), signature })
+      const existing = next.targets.find(item => item.demandId === demandId && item.metric === metric)
+      if (threshold === undefined) {
+        if (!existing) { if (!waiting.includes(row)) waiting.push(row); continue }
+        if (limit !== undefined) existing.limit = limit
+        if (row.priority !== undefined) existing.priority = row.priority
+      } else if (existing) {
+        if (!before) notes.push(`更新 ${demand.ueId} 的${label}${limit === undefined && existing.limit !== undefined ? '，保留原有最差可接受值' : ''}。`)
+        existing.threshold = threshold
+        if (limit !== undefined) existing.limit = limit
+        if (row.priority !== undefined) existing.priority = row.priority
+      } else {
+        next.targets.push({ demandId, metric, threshold, ...(limit === undefined ? {} : { limit }), priority: row.priority ?? 3 })
+        if (row.priority === undefined && !statements.some(item => !item.metric && item.priority !== undefined && item.ids.includes(demandId))) notes.push('未指定優先級時採用 3（1 最低、5 最高）。')
+      }
+      const sendRate = demand.traffic.loadParameters.targetSendRateBps
+      if (metric === 'throughput' && threshold !== undefined && sendRate !== undefined && threshold > sendRate)
+        notes.push(`${demand.ueId} 的吞吐量目標高於其傳送速率，可能無法達成；本功能不會修改流量。`)
+    }
+  }
+  for (const row of priorities) {
+    const without: string[] = []
+    for (const demandId of row.ids) {
+      const targets = next.targets.filter(item => item.demandId === demandId)
+      if (targets.length) targets.forEach(item => { item.priority = row.priority! })
+      else without.push(demandId)
+    }
+    if (without.length) waiting.push({ ...row, ids: without })
+  }
+  for (const row of next.targets.filter(item => written.has(JSON.stringify([item.demandId, item.metric])))) {
+    for (const error of validateGoals({ ...emptyManagementGoals, targets: [row] }, demands)) problems.push(error.replace('第 1 項目標', '目標'))
+  }
+
+  if (!recognized) problems.push('沒有找到可設定的目標，請說明 UE、指標與數值。')
+  if (problems.length) return { value, pending, notes: [], problems: unique(problems) }
+  const open = waiting.filter(row => row.metric || row.num !== undefined || row.limit !== undefined || row.priority !== undefined
+    || !row.ids.length || !row.ids.every(id => next.targets.some(item => item.demandId === id)))
+  return { value: next, pending: open, notes: unique(notes), problems: [] }
+}
+
+export function pendingQuestion(row: Statement, demands: ServiceDemand[]) {
+  const who = unique(row.ids.map(id => demands.find(item => item.demandId === id)?.ueId ?? id)).join('、')
+  const known = [row.metric && metricLabels[row.metric], row.num !== undefined && `${row.num} ${row.unit ?? ''}`,
+    row.limit !== undefined && `最差 ${row.limit} ${row.limitUnit ?? ''}`, row.priority !== undefined && `優先級 ${row.priority}`].filter(Boolean).join('、')
+  const missing = [!row.ids.length && '哪個 UE', !row.metric && '哪個指標（延遲、丟包率或吞吐量）',
+    row.num === undefined && '目標值與單位'].filter(Boolean).join('、')
+  return `${who ? `${who}：` : ''}${known ? `已知 ${known}。` : ''}請補充${missing}。`
+}

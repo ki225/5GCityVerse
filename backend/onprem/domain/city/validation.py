@@ -120,6 +120,9 @@ def validate_definition(raw: object, catalog: ProfileCatalog) -> ValidationResul
     for index, facility in enumerate(city.facilities):
         path = f"$.facilities[{index}]"
         issues.extend(position_issues(facility.position, city, path + ".position"))
+        radius = facility.coverage_radius_m
+        if radius is not msgspec.UNSET and (facility.kind != "gnb" or not math.isfinite(radius) or radius <= 0):
+            error(path + ".coverageRadiusM", "only gNB facilities accept a positive finite coverage radius in metres")
         if facility.kind != "gnb":
             resolve(facility.capacity_profile_ref, "capacity", path + ".capacityProfileRef")
             resolve(facility.allowed_nf_profile_ref, "nf", path + ".allowedNfProfileRef")
@@ -160,6 +163,9 @@ def validate_definition(raw: object, catalog: ProfileCatalog) -> ValidationResul
                 and records[centrals[0].allowed_nf_profile_ref].kind == "nf"):
             limits = catalog.resolve(centrals[0].allowed_nf_profile_ref, "nf")[1]
             allowed = {limit.nf_type: limit.max_instances for limit in limits.limits}
+            if limits.max_nf_pods is not msgspec.UNSET and sum(
+                    c.count for c in core.components if c.kind == "nf") > limits.max_nf_pods:
+                error("$.bootstrap.coreProfileRef.components", "central NF pod budget exceeded", "capacity-exceeded")
             for nf_type in {c.nf_type for c in core.components if c.kind == "nf"}:
                 count = sum(c.count for c in core.components if c.kind == "nf" and c.nf_type == nf_type)
                 if count > allowed.get(nf_type, 0):
@@ -193,6 +199,8 @@ def _profile_issues(profile: object, path: str, error) -> None:
         resources(profile.cap)
     elif isinstance(profile, NfProfile):
         unique([item.nf_type for item in profile.limits], "limits")
+        if profile.max_nf_pods is not msgspec.UNSET and profile.max_nf_pods < 0:
+            error(path, "NF pod budget must be nonnegative")
         if any(item.max_instances < 0 for item in profile.limits):
             error(path, "instance limits must be nonnegative")
     elif isinstance(profile, IdentityProfile):

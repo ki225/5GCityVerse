@@ -91,6 +91,7 @@ class KubeCache:
         self.version = 0
         self.errors = {}
         self.synced = set()
+        self.observe = None
 
     def _notify(self):
         self.version += 1
@@ -135,6 +136,8 @@ class KubeCache:
         if action == 'BOOKMARK':
             return rv
         key = self._key(kind, obj)
+        if self.observe and action in ('DELETED', 'ADDED', 'MODIFIED'):
+            self.observe(kind, action, self._objects.get(key), obj)
         if action == 'DELETED':
             self._objects.pop(key, None)
         elif action in ('ADDED', 'MODIFIED'):
@@ -152,6 +155,7 @@ class KubeCache:
         scope = '' if kind == 'Node' else '/namespaces/' + quote(self.namespace, safe='')
         route = f'/{group}{scope}/{plural}'
         rv, delay = None, 0.25
+        expired = None
         while True:
             try:
                 if rv is None:
@@ -160,6 +164,13 @@ class KubeCache:
                     rv = listing['metadata']['resourceVersion']
                     self._objects = {k: v for k, v in self._objects.items() if k[0] != kind}
                     self._objects.update(fresh)
+                    if self.observe and expired is not None:
+                        for key in expired.keys() - fresh.keys():
+                            self.observe(kind, 'DELETED', expired[key], expired[key])
+                        for key, obj in fresh.items():
+                            self.observe(kind, 'MODIFIED' if key in expired else 'ADDED', expired.get(key), obj)
+                        self.observe(kind, 'RESUMED', None, None)
+                        expired = None
                     self.synced.add(kind)
                     self.errors.pop(kind, None)
                     self._notify()
@@ -171,6 +182,9 @@ class KubeCache:
                         self.errors.pop(kind, None)
                         delay = 0.25
             except ResourceExpired:
+                if self.observe and expired is None:
+                    expired = {key: obj for key, obj in self._objects.items() if key[0] == kind}
+                    self.observe(kind, 'GAP', None, None)
                 self.synced.discard(kind)
                 rv = None
                 self._objects = {key: obj for key, obj in self._objects.items() if key[0] != kind}

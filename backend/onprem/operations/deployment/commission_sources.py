@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import shlex
 from backend.onprem.core.config_files import require
+from backend.onprem.domain.city.profiles import DIRECTIONAL_RECEIVER_INTERVAL_SECONDS
 from backend.onprem.operations.deployment.commission_catalog import write_catalog
 from backend.onprem.runtime.resources.application_readback import application_echo_container, application_echo_service_ports
 from backend.onprem.runtime.resources.applications import validate_catalog
@@ -10,7 +11,6 @@ from backend.onprem.runtime.resources.applications import validate_catalog
 ECHO_PROBE_PROFILE = dict(port=5301, count=1000, intervalMs=5, responseTimeoutMs=200, lateGraceMs=100)
 
 def application_catalog(c, node, manager, slot_count=None):
-    # One slot per resident UE by default; each slot serves one live iperf3 instance (maxConcurrentFlowsPerInstance=1).
     slot_count = c.count if slot_count is None else slot_count
     require(slot_count >= 1, 'Application slot count must be positive')
     profile, = [r for r in c.source_profiles if r.kind == 'application']
@@ -18,7 +18,7 @@ def application_catalog(c, node, manager, slot_count=None):
     for direction, name, port in [('ul','traffic',5201),('dl','traffic-dl',5203)]:
         listeners[direction] = dict(container=name, port=port)
         containers.append(dict(name=name,image=manager, command=['iperf3','-s','-p',str(port),
-            '--json-stream','--forceflush','-i','5'], env=[dict(name='TMPDIR',value='/dev/shm')],
+            '--json-stream','--forceflush','-i',str(DIRECTIONAL_RECEIVER_INTERVAL_SECONDS)], env=[dict(name='TMPDIR',value='/dev/shm')],
             ports=[dict(containerPort=port,protocol=p) for p in ('TCP','UDP')],
             readinessProbe=dict(tcpSocket=dict(port=port),periodSeconds=5,timeoutSeconds=2),
             securityContext=dict(allowPrivilegeEscalation=False,readOnlyRootFilesystem=True,capabilities=dict(drop=['ALL'])),
@@ -48,22 +48,24 @@ def pin(record):
     return dict(ref=record.ref, version=record.version, digest=record.digest)
 
 
-def write_operator_configuration(commission, origin, directory):
+def write_operator_configuration(commission, origin, directory, mapping):
     template = Path(__file__).resolve().parents[4] / 'infrastructure/onprem/examples/city-20ue/operator/intent-configuration.example.json'
     options = json.loads(template.read_text(encoding='utf-8'))
     config = dict(schema=options['schema'], providers={'qos': {'origin': origin, 'timeout': 5}},
                   policy_catalog=options['policy_catalog'],
                   scenario_ai_iteration={key: value for key, value in options['scenario_ai_iteration'].items()
                     if key in ('maxRounds', 'intervalSeconds', 'decisionTimeoutSeconds', 'actionTimeoutSeconds')})
-    from backend.onprem.domain.intents.managed_actions import scale_rejection
-    components = commission.compiled['compiledCity']['coreComponents']
-    types = {c['name']: str(c.get('nfType') or c['kind']).upper() for c in components}
-    scalable = {name: nf_type for name, nf_type in types.items() if scale_rejection(nf_type) is None}
+    from backend.onprem.governance.managed_actions import scale_rejection
+    scalable = {r['workloadName']: r['nfType'] for r in mapping['workloads']
+                if r['workloadKind'] == 'Deployment' and r['kind'] == 'nf'
+                and (scale_rejection(r['nfType']) is None or (r['nfType'] == 'UPF' and r['count'] == 0))}
     if scalable:
         config['providers']['kubernetes_scale'] = {
             'context': commission.context,
             'namespace': commission.namespace,
             'deployments': scalable,
+            'core_deployments': {r['componentId']: r['workloadName'] for r in mapping['workloads']
+                                 if r['workloadName'] in scalable and r['nfType'] != 'UPF'},
             'min_replicas': 1,
             'max_replicas': 3,
             'ready_timeout_seconds': 120,
@@ -89,7 +91,7 @@ def source_documents(c, mapping, manifest, docs, observed, kube, args, save, pla
     resources = dict(schemaVersion='cityverse.observation-sources/v2',
                      sessions=save('sessions.json', sessions), applications=save('applications.json', apps))
     directory = Path(manifest['path']).parent
-    variables = write_operator_configuration(c, origin, directory)
+    variables = write_operator_configuration(c, origin, directory, mapping)
     variables.update(CITYVERSE_ONPREM_ROUND_STATE_FILE=str(files/'rounds.sqlite3'),
         CITYVERSE_MANAGED_QOS_SOCKET=str(args.state_dir/'managed-qos'/'smf.sock'),
         CITYVERSE_ONPREM_CREDENTIALS_FILE=str(credentials), KUBECONFIG=str(args.kubeconfig),

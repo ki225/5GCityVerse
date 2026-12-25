@@ -6,6 +6,7 @@ export interface WorkloadHealth {
   desiredReplicas: number | null; readyReplicas: number | null
 }
 export interface SiteHealth {
+  nfCapacity?: { maxNfPods: number; usedNfPods: number; freeNfPods: number; cost: number | null }
   id: string; kind: string; health: Health; reason: string; source: string
   desiredReplicas: number | null; readyReplicas: number | null; workloads: WorkloadHealth[]
   observedAt: string | null; validUntil: string | null
@@ -42,6 +43,8 @@ export function parseCityObservation(raw: unknown): CityObservation {
     || new Set(v.infra.map(s => s.id)).size !== v.infra.length || new Set(v.paths.map(p => p.id)).size !== v.paths.length
     || !v.infra.every(s => s && typeof s.id === 'string' && healthStates.includes(s.health) && typeof s.reason === 'string'
       && timestamp(s.observedAt) && timestamp(s.validUntil) && count(s.desiredReplicas) && count(s.readyReplicas)
+      && (s.nfCapacity === undefined || (s.nfCapacity != null && finite(s.nfCapacity.cost)
+        && [s.nfCapacity.maxNfPods, s.nfCapacity.usedNfPods, s.nfCapacity.freeNfPods].every(n => n !== null && count(n))))
       && Array.isArray(s.workloads) && s.workloads.length <= 256 && s.workloads.every(w => w && typeof w.id === 'string'
         && typeof w.function === 'string' && healthStates.includes(w.health) && typeof w.reason === 'string' && count(w.desiredReplicas) && count(w.readyReplicas)))
     || !v.paths.every(p => p && typeof p.id === 'string' && typeof p.profileId === 'string' && typeof p.demandGroupId === 'string'

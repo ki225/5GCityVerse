@@ -35,17 +35,18 @@ class LatencyTierMs(Value):
 
 
 class LatencyModelProfile(Value):
-    """Segmented UE-to-UPF latency actuator switch and overrides.
-
-    Omitted numbers keep DEFAULT_LATENCY_MODEL in backend/onprem/runtime/ue/latency_model.py,
-    the single source of the defaults and of their validation (a > b, monotonic tiers).
-    """
     enabled: bool
     a_ms_per_metre: float | None = None
     b_ms_per_metre: float | None = None
     tier_ms: LatencyTierMs | None = None
     jitter_ratio: float | None = None
     access_loss_per_km: float | None = None
+    service_ms_per_metre: float | None = None
+    backhaul_loss_per_km: float | None = None
+    service_loss_per_km: float | None = None
+    access_jitter_ratio: float | None = None
+    backhaul_jitter_ratio: float | None = None
+    service_jitter_ratio: float | None = None
 
 
 class SiteApplications(Value):
@@ -98,6 +99,11 @@ def parse_runtime(raw):
         raw.pop("gnbTransports")  # single-gNB profiles keep their historical digest
     if raw.get("latencyModel") is None:
         raw.pop("latencyModel", None)  # profiles without it keep their historical digest
+    else:
+        for key in ("serviceMsPerMetre", "backhaulLossPerKm", "serviceLossPerKm",
+                    "accessJitterRatio", "backhaulJitterRatio", "serviceJitterRatio"):
+            if raw["latencyModel"][key] is None:
+                del raw["latencyModel"][key]
     return result, digest(raw)
 
 

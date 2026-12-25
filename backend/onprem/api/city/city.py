@@ -143,15 +143,24 @@ def project_paths(raw, config, *, topology_revision):
         location = dict(position=point)
         if row.get('buildingId'):
             location['buildingId'] = row['buildingId']
+        observed = stamp(row.get('observedAt')) if row.get('pduEstablished') and row['state'] == 'traffic-active' else None
+        window = dict(observedAt=iso(observed) if observed is not None else None,
+                      validUntil=iso(COMMISSION_WINDOW.valid_until(observed)) if observed is not None else None)
         segments = [dict(fromId=location.get('buildingId'), toId=cell, interface='access',
-                         state='configured' if cell else 'unknown', observedAt=None, validUntil=None),
-                    dict(fromId=cell, toId=site, interface='N3', state='configured' if site else 'unknown',
-                         observedAt=None, validUntil=None)]
+                         state='configured' if cell else 'unknown', **window),
+                    dict(fromId=cell, toId=site, interface='N3',
+                         state='configured' if site and cell else 'unknown', **window)]
+        application = None
+        app_site = row.get('applicationSite')
+        if app_site and row.get('applicationReady') and row.get('applicationInstanceId'):
+            application = dict(id=row['applicationInstanceId'], siteId=app_site)
+            segments.append(dict(fromId=site, toId=app_site, interface='N6',
+                                 state='configured' if site else 'unknown', **window))
         paths.append(dict(id=row['demandId'], demandGroupId=row['demandId'], profileId=row['serviceId'],
                           slice=row['serviceId'], state=row['state'], reason=row.get('reason') or row['state'],
                           sourceLocation=location, deviceCount=int(row.get('registered', False)),
                           sessionCount=int(row.get('pduEstablished', False)), requestedUes=1,
-                          segments=segments, application=None, traffic=None))
+                          segments=segments, application=application, traffic=None))
     return paths[:200], scope, 'available' if paths else 'native_path_unavailable'
 
 

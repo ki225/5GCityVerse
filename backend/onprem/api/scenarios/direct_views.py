@@ -1,7 +1,7 @@
 """HTTP views of a city's persisted demand milestones and receiver counters."""
 import time
 
-from backend.onprem.domain.evidence.topology import project_topology
+from backend.onprem.domain.evidence.topology import project_topology, unknown_nodes
 from backend.onprem.domain.scenarios.connection_progress import project_connections
 from backend.onprem.domain.scenarios.demand import SCENARIO_SLICES
 from backend.onprem.domain.scenarios.lifecycle import scenario_lifecycle, round_released
@@ -36,8 +36,7 @@ def current_view(snapshot, context, summary):
     if not snapshot.get('roundId'):
         return result
     bootstrap = context.city_bootstrap
-    commission = context.bootstrap_commission
-    cells = commission.compiled['city']['gnbs'] if commission else ()
+    cells = context.bootstrap_commission.compiled['city']['gnbs'] if context.bootstrap_commission else ()
     progress = project_connections(snapshot, bootstrap.residents, context.kube_cache, 0, 1, cells=cells)
     rows = []
     allocation = dict.fromkeys(snapshot['allocation']['events'], 0)
@@ -72,10 +71,14 @@ def page(rows, key, after, limit):
 
 def observation_view(value, context, after, limit, scenario, archived=None):
     scope = {k: value[k] for k in ('roundId', 'generation')}
+    historical = round_released(value)
     def sample(row):
-        binding = context.city_bootstrap.bindings.get(row['ueId'])
+        binding = None if historical else context.city_bootstrap.bindings.get(row['ueId'])
         name = scenario_for(row['serviceId'], binding)
-        uplink = row['direction'] == 'ul'
+        downlink = row if row['direction'] == 'dl' else row.get('downlink') or {}
+        legs = (row, downlink) if row['direction'] == 'bidirectional' else (row,)
+        packets = sum(s['packets'] for s in legs) if all(s.get('packets') is not None for s in legs) else None
+        lost = sum(s['lostPackets'] for s in legs) if all(s.get('lostPackets') is not None for s in legs) else None
         probe = row.get('applicationProbe') or {}
         count = probe.get('received', 0)
         rtt = probe.get('rttMs') or {}
@@ -83,10 +86,10 @@ def observation_view(value, context, after, limit, scenario, archived=None):
             demandId=row['demandId'], ueId=row['ueId'], nativeJobId=row['nativeJobId'], scenario=name,
             slice=SCENARIO_SLICES[name], stage='traffic-active', source='receiver', quality='observed',
             startedAt=None, finishedAt=None, observedAt=row['observedAt'], sampleCount=max(1, count),
-            receivedUplinkMbps=row['receivedMbps'] if uplink else None,
-            receivedDownlinkMbps=row['receivedMbps'] if not uplink else None,
-            rttMs=rtt.get('mean'), rttP95Ms=rtt.get('p95') if count >= 20 else None, packets=row['packets'], lostPackets=row['lostPackets'],
-            lossPercent=row['receiverInterval'].get('lost_percent'), policyRevision=value['policyRevision'],
+            receivedUplinkMbps=row['receivedMbps'] if row['direction'] != 'dl' else None,
+            receivedDownlinkMbps=downlink.get('receivedMbps'),
+            rttMs=rtt.get('mean'), rttP95Ms=rtt.get('p95') if count >= 20 else None, packets=packets, lostPackets=lost,
+            lossPercent=100 * lost / packets if packets and lost is not None else None, policyRevision=value['policyRevision'],
             comparisonFingerprint=None, targets=None)
     samples = [sample(row) for row in value.get('recentIntervals', [])]
     latest = {s['demandId']: s for s in samples}
@@ -113,8 +116,10 @@ def observation_view(value, context, after, limit, scenario, archived=None):
     observation = dict(schemaVersion='cityverse.round-observability/v1', **scope, observedAt=value['observedAt'],
                        latestQos=list(latest.values()), decisions=decisions, changes=changes, actions=[], agent=None,
                        orchestration=view,
-                       capabilities=dict(podScaling='scale_nf' in catalog, qerPolicy='update_qos' in catalog),
-                       nodeStates=project_topology({'items': context.kube_cache.list('Pod') if context.kube_cache else []}, observed_at=time.time()))
+                       capabilities=dict(podScaling='scale_nf' in catalog, qerPolicy=False),
+                       nodeStates=(value.get('finalNodeStates') or unknown_nodes('no_saved_evidence')) if historical else
+                       project_topology({'items': context.kube_cache.list('Pod') if context.kube_cache else []},
+                                        observed_at=time.time(), demands=value['startupReceipt']['demands']))
     return dict(schemaVersion='cityverse.round-observation-view/v1', **scope, sequence=value['sequence'],
                 observability=observation, measurements=measurements, orchestration=view)
 
@@ -133,7 +138,7 @@ def decision_evidence(snapshot, answer):
         'id', 'action', 'phase', 'reason', 'applied', 'improved', 'readback', 'error', 'comparisons')}]
     answer['toolEvidence'][0].update({k: decision[k] for k in (
         'at', 'endedAt', 'phaseTimings', 'timingSettings', 'failedPhase', 'cancelledPhase',
-        'operationStep', 'timeoutSource') if k in decision})
+        'operationStep', 'timeoutSource', 'impact', 'rollback', 'nfDeployment', 'agentId', 'delegation', 'authorizationReason', 'diagnostic', 'agentReviews', 'memory', 'guidance', 'assurance') if k in decision})
     if decision['action'] == 'update_qos' and result:
         def rates(key):
             return dict(ueCount=1, **{name: dict(min=result[key][direction], max=result[key][direction])

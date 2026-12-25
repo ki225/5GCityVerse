@@ -4,13 +4,14 @@ import ipaddress
 import json
 
 from backend.onprem.core.struct_digest import digest
-from backend.onprem.domain.city.definitions import Position
-from backend.onprem.domain.city.startup import deployed_gnb_cells, distance, selected_gnb
-from backend.onprem.domain.evidence.registration import BINARY, SOCKET
+from backend.onprem.domain.city.profiles import DIRECTIONAL_RECEIVER_INTERVAL_SECONDS
+from backend.onprem.domain.city.startup import deployed_gnb_cells
+from backend.onprem.domain.evidence.registration import BINARY, SOCKET, nssai_authorization_ready
 from backend.onprem.runtime.resources.application_readback import application_manifest
 from backend.onprem.runtime.resources.bootstrap_workloads import ready_pod
 from backend.onprem.runtime.resources.kube_cache import KubectlError
-from backend.onprem.runtime.ue.direct_gnb import serving_topology
+from backend.onprem.runtime.ue.direct_gnb import available_cells
+from backend.onprem.runtime.ue.service_paths import serving_link
 from backend.onprem.runtime.traffic.scenario_job import echo_profile
 
 
@@ -19,15 +20,18 @@ def labels(run, demand):
 
 
 class DemandResources:
-    def __init__(self, context, run, demand, participant, row, config):
+    def __init__(self, context, run, demand, participant, row, config, services=None):
         self.context, self.run, self.demand = context, run, demand
         self.row, self.catalog, self.smf = row, config['applications'], config['sessions']
         self.cache = context.kube_cache
         self.client = self.cache.client
         self.commission = context.bootstrap_commission
-        self.topology = serving_topology(context)
+        self.topology = self.commission.compiled
         self.cells = deployed_gnb_cells(self.topology)
-        self.target = selected_gnb(self.commission.city.definition.bootstrap, self.cells, participant.position)
+        self.position = participant.position
+        self.services = services or {demand.service_id}
+        self.eligible = available_cells(context, self.topology, self.position, self.services)
+        self.target = self.eligible[0] if self.eligible else None
 
     def pod(self):
         r = self.row
@@ -40,9 +44,11 @@ class DemandResources:
         ue = self.demand.ue_id
         resident = self.context.city_bootstrap.residents.get(ue, {})
         policy = self.commission.city.definition.bootstrap
-        cell = self.target
-        if self.demand.service_id not in cell['serviceIds']:
-            raise RuntimeError(f"Target gNB {cell['id']} does not support {self.demand.service_id}")
+        cell = next((c for c in available_cells(self.context, self.topology, self.position, self.services)
+                     if self.target and c['id'] == self.target['id']), None)
+        if not cell:
+            raise RuntimeError('Target gNB is no longer available')
+        self.target = cell
         registered = resident.get('state') == 'registered'
         if not registered and not resident.get('reattachFromUid'):
             raise RuntimeError(f'{ue} has no registered resident')
@@ -60,15 +66,10 @@ class DemandResources:
                 uid = pod['metadata']['uid']
         if policy.access_mode == 'fixed-logical-association' and actual != cell['id']:
             raise RuntimeError(f"{ue} is not registered on its fixed gNB {cell['id']}")
-        city = self.topology['city']
-        links = [link for link in city['n3Links'] if link['direction'] == 'uplink'
-                 and link['sourceId'] == cell['workload']]
-        if not links:
+        link = serving_link(self.topology, cell)
+        if not link:
             raise ValueError(f"No N3 route from {cell['id']}")
-        def rank(link):
-            site = city['sites'][link['computeSiteId']]
-            return distance(Position(*cell['position']), Position(*site['position']))[0], link['targetId']
-        upf = min(links, key=rank)['targetId']
+        upf = link['targetId']
         return dict(podName=name, podUid=uid, registered=registered,
                     expectedGnbId=cell['id'], actualGnbId=actual, upfId=upf)
 
@@ -105,6 +106,31 @@ class DemandResources:
                                      timeout=profile.control_timeout_ms / 1000 + 1)
         return json.loads(raw)
 
+    async def reconnect(self):
+        profile = self.commission.registration
+        binding = next(b for b in self.commission.bindings if b.ue_id == self.demand.ue_id)
+        previous = await self.control('status')
+        if previous['supi'] != binding.supi or previous['registrationState'] != 'registered':
+            raise RuntimeError('UE registration unavailable before UPF change')
+        if previous['sessionState'] == 'absent':
+            return
+        ack = await self.control('reconnect', dict(incarnation=previous['incarnation'],
+                                                   expectedRevision=previous['revision']))
+        if ack.get('accepted') is not True:
+            raise RuntimeError('Native UE rejected reconnect')
+        async with asyncio.timeout((profile.stop_timeout_ms + profile.registration_timeout_ms) / 1000):
+            while True:
+                await asyncio.sleep(.25)
+                try:
+                    state = await self.control('status')
+                except KubectlError:
+                    continue
+                if state['incarnation'] != previous['incarnation']:
+                    break
+        if (state['supi'] != binding.supi or state['sessionState'] != 'absent'
+                or not nssai_authorization_ready(state, services=profile.services(binding.supi))):
+            raise RuntimeError('UE did not re-register on its commissioned slices')
+
     async def select_upf(self):
         # A single commissioned UPF is the SMF's only candidate. For a choice of
         # UPFs, install the native selector for this upcoming PDU before NAS.
@@ -126,6 +152,8 @@ class DemandResources:
         result = await asyncio.to_thread(client.select_session, request)
         for name, spec in self.smf['targets'].items():
             if name == result['name'] or spec.get('native_upf_id') == result['upfId']:
+                if native['sessionState'] == 'absent' and name != planned:
+                    raise RuntimeError(f"SMF selected {name} instead of {planned} for {native['supi']}")
                 return dict(upfId=name)
         raise ValueError(f"Unconfigured serving UPF {result['name']} for {native['supi']}")
 
@@ -160,6 +188,8 @@ class DemandResources:
         if not tun:
             raise RuntimeError(f'No UE interface for PDU address {address}')
         serving = await self._session_target(native) if len(self.smf['targets']) > 1 else {}
+        if serving and serving['upfId'] != self.row['upfId']:
+            raise RuntimeError(f"PDU for {service.id} is on {serving['upfId']}, not {self.row['upfId']}")
         return dict(**serving, pduEstablished=True, reusedPdu=reused, ueIp=address, tun=tun,
                     pduSessionId=native['nextPduSessionId'], sessionKey=dict(ueId=self.demand.ue_id,
                     pduSessionId=native['nextPduSessionId'], generation=native['incarnation']))
@@ -181,6 +211,8 @@ class DemandResources:
             for container in doc['spec']['containers']:
                 probe = container.get('readinessProbe', {})
                 port = listeners.get(container['name'])
+                if port and container['command'][-2:] == ['-i', '5']:
+                    container['command'][-1] = str(DIRECTIONAL_RECEIVER_INTERVAL_SECONDS)
                 if port and probe.get('tcpSocket', {}).get('port') == port:
                     del probe['tcpSocket']
                     script = (f"awk '$2 ~ /:{port:04X}$/ && $4 == \"0A\" {{ok=1}} END {{exit !ok}}' "
@@ -197,6 +229,20 @@ class DemandResources:
                 raise
             obj = json.loads(await self.client.run('get', kind, name, '-o', 'json'))
         return {'application' + kind + 'Uid': obj['metadata']['uid']}
+
+    async def replace_receiver(self):
+        # A dead UE cannot close its iperf session, so this demand's server stays busy.
+        name, uid = self.row['applicationInstanceId'], self.row['applicationPodUid']
+        raw = await self.client.run('get', 'Pod', name, '--ignore-not-found', '-o', 'json')
+        if raw.strip():
+            meta = json.loads(raw)['metadata']
+            owned = labels(self.run, self.demand.demand_id)
+            if meta['uid'] != uid or not owned.items() <= meta.get('labels', {}).items():
+                raise RuntimeError(f'Pod/{name} is not the receiver owned by this round')
+            await self.client.run('delete', '--raw', f'/api/v1/namespaces/{self.cache.namespace}/pods/{name}',
+                                  '-f', '-', document={'preconditions': {'uid': uid}, 'gracePeriodSeconds': 1})
+        await self.cache.wait_for(lambda c: 'Pod' in c.synced and not c.get('Pod', name, uid=uid), 30)
+        return await self.create('Pod')
 
     async def ready(self):
         name, uid = self.row['applicationInstanceId'], self.row['applicationPodUid']
@@ -218,8 +264,11 @@ class DemandResources:
         if template.get('endpoint_interface'):
             networks = json.loads(pod['metadata']['annotations']['k8s.v1.cni.cncf.io/network-status'])
             pod_ip = address = next(n['ips'][0] for n in networks if n.get('interface') == template['endpoint_interface'])
-        listener = template['direction_listeners'][self.row['direction']]
-        return dict(applicationReady=True, applicationSite=pod['metadata'].get('labels', {}).get('cityverse.io/site'),
+        listeners, direction = template['direction_listeners'], self.row['direction']
+        both = direction == 'bidirectional'
+        listener = listeners['ul' if both else direction]
+        downlink = dict(dlPort=listeners['dl']['port'], dlListener=listeners['dl']['container']) if both else {}
+        return dict(**downlink, applicationReady=True, applicationSite=pod['metadata'].get('labels', {}).get('cityverse.io/site'),
                     applicationNode=pod['spec'].get('nodeName'), address=str(ipaddress.IPv4Address(address)), probeAddress=pod_ip,
                     port=listener['port'], listener=listener['container'],
                     echoProfile=echo_profile(template))

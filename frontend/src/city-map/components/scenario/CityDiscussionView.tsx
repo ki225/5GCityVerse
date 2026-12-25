@@ -25,7 +25,7 @@ export function CityDiscussionView({view}:{view:DiscussionView|undefined}){
     </details>
     {view.placements?.some(row=>row.serviceState==='deployed-not-serving')&&<ul data-testid="gnb-not-serving" className="text-amber-800">{view.placements.filter(row=>row.serviceState==='deployed-not-serving').map(row=><li key={row.facilityId}>gNB {row.facilityId}：已部署但目前沒有服務任何 UE（可能是失敗部署的殘留，需人工確認或移除）</li>)}</ul>}
     {view.perUeProgress&&view.perUeProgress.length>0&&<section data-testid="per-ue-progress" aria-label="逐 UE 進度"><p>逐 UE 進度（{view.perUeProgress.filter(row=>row.metAfter===true).length}/{view.perUeProgress.length} 達標）</p>
-      <ul>{view.perUeProgress.map((row,index)=><li key={row.ueRef??index}>{row.ueRef??'未知 UE'} · {mbps(row.beforeBps)} → {mbps(row.afterBps)} Mbps
+      <ul>{view.perUeProgress.map((row,index)=><li key={index}>{row.ueRef??'未知 UE'} {row.direction} · {mbps(row.beforeBps)} → {mbps(row.afterBps)} Mbps
         {row.deltaBps!==null&&<>（{row.deltaBps>=0?'+':''}{mbps(row.deltaBps)}）</>}{row.targetBps!==null&&<> · 目標 {mbps(row.targetBps)} Mbps</>} · {met(row.metBefore)} → {met(row.metAfter)} · {progressLabels[row.status]}</li>)}</ul></section>}
     {view.pauseReason&&<details><summary>停止原因</summary>{view.pauseReason}</details>}
     {view.reasonCodes.length>0&&<details><summary>診斷紀錄</summary>{view.reasonCodes.join("、")}</details>}

@@ -189,6 +189,20 @@ class FrozenCityDemandSource:
         return self.workspace.repository.discussion_view(canonical['cityDefinitionRef']['cityId'],
             ref['scenarioRunId'], ref['revision'])
 
+    def execution(self, canonical):
+        """Latest queued startup (with its server-bound intent) and round snapshot of the demand run."""
+        run = canonical['scenarioDemandRef']['scenarioRunId']
+        with self.workspace.repository.read() as db:
+            queued = db.execute("SELECT state,body FROM scenario_submissions WHERE round_id=? "
+                                "ORDER BY ordinal DESC LIMIT 1", (run,)).fetchone()
+            saved = db.execute('SELECT snapshot FROM rounds WHERE round_id=?', (run,)).fetchone()
+        submission = None
+        if queued:
+            body = json.loads(queued[1])
+            submission = dict(state=queued[0], intentId=body.get('intentId'),
+                              revision=body['cityScenarioDefinition']['scenarioRevision'])
+        return submission, json.loads(saved[0]) if saved else None
+
 from typing import Literal
 
 import msgspec
@@ -251,6 +265,8 @@ def validate_catalog_workloads(catalog, mapping, profiles, city):
         for profile_id, choice in choices.items():
             _, traffic = profiles.resolve(selected.traffic_profile_refs.get(profile_id), "traffic")
             validate_workload_profile(traffic, traffic.offered_bps)
+            if traffic.direction == "bidirectional" and app.max_concurrent_flows_per_instance < 2:
+                raise ValueError("Bidirectional workload requires application concurrency of at least 2")
             if (choice.get("defaultBps") != traffic.offered_bps
                     or str(choice.get("protocol")).lower() != traffic.protocol.lower()
                     or TRAFFIC_DIRECTIONS.get(choice.get("direction")) != traffic.direction
@@ -359,7 +375,8 @@ def compile_startup(source, commission, mapping, template, resources):
             invalid("draft.startup_application_incomplete")
         qos = _qos(service.quality_qos[demand["qualityLevel"]], demand["resolvedQualityProfile"])
         demands.append(ServiceDemand(demand["demandId"], ue_id, service_id,
-                                     service.application_profile_ref, service.required_capabilities, int(rate), qos))
+                                     service.application_profile_ref, service.required_capabilities, int(rate), qos,
+                                     demand["continuityRequirement"]))
         traffic_refs[demand["demandId"]] = profile_ref
         participants[ue_id] = ScenarioUe(ue_id, override, layout) if override is not None else ScenarioUe(ue_id, layout)
     ref = source["scenarioDemandRef"]

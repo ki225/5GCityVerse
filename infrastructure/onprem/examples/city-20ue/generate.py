@@ -147,7 +147,6 @@ def build(ue_count=20, gnb_count=4):
     definition["facilities"] = infra + [{"id": name, "kind": "gnb", "position": {"x": x, "y": y}}
                                         for name, x, y in gnbs]
     definition["bootstrap"]["gnbId"] = gnbs[0][0]
-    # Every gNB is deployed; each UE registers on the deployed gNB nearest to its bootstrapPosition.
     definition["bootstrap"]["accessMode"] = "nearest-deployed-gnb"
     participants, serving = ue_positions(ue_count, gnbs)
     bootstrap_positions = {p["ueId"]: p["position"] for p in participants}
@@ -169,16 +168,28 @@ def build(ue_count=20, gnb_count=4):
                 "residentPod": {"trafficManagerImage": traffic_manager_image(),
                                 **json.loads(json.dumps(RESIDENT_POD_BUDGET))},
             }
-        elif record["ref"] == "core-capabilities":
+        elif record["ref"] == "central-capacity":
             record["version"] = "city-20ue-example-v2"
-            central_upf = next(limit for limit in record["data"]["limits"] if limit["nfType"] == "UPF")
-            central_upf["maxInstances"] = 4
+            record["data"]["cap"] = dict(cpuMillicores=3600, memoryBytes=4096 * 1024**2)
+        elif record["kind"] == "nf":
+            record["version"] = "city-20ue-example-v3"
+            record["data"]["maxNfPods"] = {"edge-capabilities": 1, "upf-capabilities": 2,
+                                            "core-capabilities": 12}[record["ref"]]
+            if record["ref"] == "core-capabilities":
+                for limit in record["data"]["limits"]:
+                    if limit["nfType"] in ("NRF", "AUSF", "UDM", "UDR", "PCF", "NSSF"):
+                        limit["maxInstances"] = 3
+                    elif limit["nfType"] == "UPF":
+                        limit["maxInstances"] = 4
         elif record["kind"] == "connectivity":
+            record["version"] = "city-20ue-example-v2"
             links = []
             for name, _, _ in gnbs:
-                for source, target in ((name, "central"), ("central", name)):
-                    links.append({"fromId": source, "toId": target, "interface": "N3",
-                                  "reachable": True, "declaredDelayMs": 2.5})
+                for site in infra:
+                    delay = {"central": 2.5, "distributed": 1.5, "edge": 0.5}[site["kind"]]
+                    for source, target in ((name, site["id"]), (site["id"], name)):
+                        links.append({"fromId": source, "toId": target, "interface": "N3",
+                                      "reachable": True, "declaredDelayMs": delay})
             record["data"] = {"links": links}
         elif record["kind"] == "core":
             record["data"]["maxRegisteredUes"] = max(100, ue_count)
@@ -189,9 +200,13 @@ def build(ue_count=20, gnb_count=4):
 
     runtime = _load_json(METRE / "runtime.json")
     runtime.pop("nativePair", None)
-    runtime["version"] = "city-20ue-example-v1"
+    runtime["version"] = "city-20ue-example-v2"
+    if ue_count > 126:
+        for service, pool in runtime["servicePools"].items():
+            runtime["servicePools"][service] = pool.split("/")[0] + "/18"
     runtime["siteApplications"] = {k: v for k, v in runtime["siteApplications"].items()
                                    if k in site_ids}
+    runtime["siteApplications"]["central"]["maxInstances"] = ue_count
     base = runtime["ranTransport"]
     # Additional deployed gNBs: unique workload, N2 index (172.22.2.30+i) and N3 host.
     runtime["gnbTransports"] = {name: {"workload": "gnb-" + name.removeprefix("gnb-"),

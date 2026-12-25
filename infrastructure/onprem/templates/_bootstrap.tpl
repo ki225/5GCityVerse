@@ -4,6 +4,17 @@
 {{- mergeOverwrite $profile (deepCopy (default (dict) .Values.bootstrap.upf)) | toJson -}}
 {{- end -}}
 
+{{- define "cityverse.upfs" -}}
+{{- $upfs := .Values.city.upfs -}}
+{{- if not $upfs -}}
+{{- $pools := dict -}}
+{{- range $id, $service := .Values.city.slices -}}{{- $_ := set $pools $id $service.uePool -}}{{- end -}}
+{{- $upf := include "cityverse.bootstrapUpf" . | fromJson -}}
+{{- $upfs = list (merge (dict "site" .Values.bootstrap.centralSiteId "replicas" 1 "n3Host" 10 "n6Host" 10 "uePools" $pools) $upf) -}}
+{{- end -}}
+{{- dict "items" $upfs | toJson -}}
+{{- end -}}
+
 {{/* Multiple DNNs may share one S-NSSAI. Native SMF expects one entry per
      S-NSSAI with a DNN list, not duplicate S-NSSAI objects. */}}
 {{- define "cityverse.serviceGroups" -}}

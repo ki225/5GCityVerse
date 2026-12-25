@@ -17,8 +17,7 @@ class ScenarioControlReads:
         if not value:
             raise ApplicationError(404, 'ROUND_NOT_FOUND', 'Scenario round was not found')
         context = self.context
-        commission = context.bootstrap_commission
-        cells = commission.compiled['city']['gnbs'] if commission else ()
+        cells = context.bootstrap_commission.compiled['city']['gnbs'] if context.bootstrap_commission else ()
         result = project_connections(value, context.city_bootstrap.residents, context.kube_cache, after, limit, cells=cells)
         result['readiness']['populationRevision'] = context.city_bootstrap.revisions.get('populationRevision')
         return result
@@ -46,6 +45,8 @@ class ScenarioCommands:
         if not checked.valid:
             raise ApplicationError(422, 'scenario.definition_invalid',
                                    str(msgspec.to_builtins(checked.errors)))
+        from backend.onprem.domain.scenarios.spatial import check_application_start
+        check_application_start(commission, checked.normalized.scenario.demands)
         demand_ids = {d.demand_id for d in checked.normalized.scenario.demands}
         traffic = body.get('trafficProfileRefs', {})
         if (type(traffic) is not dict or set(traffic) - demand_ids

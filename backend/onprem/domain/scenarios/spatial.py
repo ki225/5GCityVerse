@@ -36,3 +36,30 @@ def check_ai_demand_count(count):
     """AI managed needs at least one receiver demand; the upper bound is the slot count (P0)."""
     if count < 1:
         raise ApplicationError(422, AI_DEMAND_CODE, 'AI managed scenarios need at least one receiver demand')
+
+
+def application_limits(commission, profile_ref):
+    import msgspec
+    from backend.onprem.domain.city.profiles import ApplicationProfile
+    compiled = commission.compiled
+    central = compiled['bootstrap']['centralSiteId']
+    record = next(r for r in commission.source_profiles if r.kind == 'application' and r.ref == profile_ref)
+    profile = msgspec.json.decode(record.payload, type=ApplicationProfile)
+    site = compiled['city']['sites'][central]
+    if (profile.placement != 'central-only' or 'application' not in site['allowedWorkloadKinds']
+            or site['deploymentEligibility'] != 'requires-runtime-admission'):
+        return {}
+    budget = site['admissionBudget']
+    limit = budget['maxApplicationInstances']
+    for cap, request in ((budget['cpuMillicores'], profile.resources.cpu_millicores),
+                         (int(budget['memoryBytes']), profile.resources.memory_bytes)):
+        if request:
+            limit = min(limit, cap // request)
+    return {central: limit} if limit > 0 else {}
+
+
+def check_application_start(commission, demands):
+    central = commission.compiled['bootstrap']['centralSiteId']
+    for ref in {d.application_profile_ref for d in demands}:
+        if len(demands) > application_limits(commission, ref).get(central, 0):
+            raise ApplicationError(422, 'no_application_site', 'Central site cannot admit the requested applications')

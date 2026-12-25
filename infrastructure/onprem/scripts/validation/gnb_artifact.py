@@ -29,7 +29,7 @@ def regular_file(root, relative):
     return path
 
 
-def verify_from_environment(image, gnb_configuration, *, profile=HISTORICAL_GNB, registration_profile=None):
+def verify_from_environment(image, gnb_configuration, *, profile=HISTORICAL_GNB, registration_profile=None, multi_upf=False):
     require(profile in (HISTORICAL_GNB, REGISTRATION_PAIR), "unsupported reviewed artifact profile")
     patches = PATCHES | ({"fru-registration-v1.patch", "fru-membership-v1.patch", "fru-registration-nssai-v1.patch"}
                          if profile == REGISTRATION_PAIR else set())
@@ -48,6 +48,15 @@ def verify_from_environment(image, gnb_configuration, *, profile=HISTORICAL_GNB,
                 'unexpected serving-cell identity patch')
         patches.add(cell_patch)
         recipe.add('backend/onprem/images/patches/'+cell_patch)
+    routing = {
+        "fru-multi-upf.patch": "2411404030ac06581af3544847070a945ad9548298aaeb0cadffb3e1db11371f",
+        "fru-ue-reconnect.patch": "ed5347c9de225d51a66ebad7483dbb5dc7bef876efd63bbb43f6a2953f905c11",
+    }
+    if multi_upf or routing.keys() & receipt["patchesSha256"].keys():
+        require(profile == REGISTRATION_PAIR and routing.items() <= receipt["patchesSha256"].items(),
+                "multi-UPF city requires the routing and reconnect image")
+        patches.update(routing)
+        recipe.update("backend/onprem/images/patches/" + name for name in routing)
     require(receipt["schemaVersion"] == "cityverse.native-image-capability/v1"
             and receipt["sourceRepository"] == "https://github.com/free-ran-ue/free-ran-ue"
             and receipt["sourceCommit"] == SOURCE and receipt["baseManifestDigest"] == BASE
@@ -75,6 +84,9 @@ def verify_from_environment(image, gnb_configuration, *, profile=HISTORICAL_GNB,
                 "artifact source checksum mismatch: " + relative)
     tests = regular_file(root, "tests.log").read_bytes()
     require(b"FAIL" not in tests and b"PASS" in tests, "artifact test evidence failed")
+    if multi_upf:
+        require(b"PASS: TestMultiUPFSameTeid" in tests and b"PASS: TestManagedReconnectBoundToSession" in tests,
+                "missing native UPF routing and reconnect tests")
     if cell_patch in patches:
         require(all(b"PASS: TestServingCellIdentityOnNGAPWire/"+cell in tests
                     for cell in (b"000351",b"000352",b"000353",b"000354")),

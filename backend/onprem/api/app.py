@@ -9,9 +9,13 @@ async def live(_request):
 
 
 def routes(*, network, topology, observations, city_infra, city_observability, population,
-           bootstrap, drafts, scenarios, intents):
+           bootstrap, drafts, scenarios, intents, agents, monitoring):
     return [
         Route('/api/system/live', live, methods=['GET']),
+        Route('/api/observability/events', monitoring.events, methods=['GET']),
+        Route('/api/observability/logs', monitoring.logs, methods=['GET']),
+        Route('/api/observability/metrics', monitoring.metrics, methods=['GET']),
+        Route('/api/observability/experiments', monitoring.experiments, methods=['GET']),
         Route('/api/system/health', network.health, methods=['GET']),
         WebSocketRoute('/api/system/stream', network.websocket_endpoint),
         Route('/api/network/metrics', network.metrics, methods=['GET']),
@@ -43,6 +47,17 @@ def routes(*, network, topology, observations, city_infra, city_observability, p
         Route('/api/scenarios/end', scenarios.cancel, methods=['POST']),
         Route('/api/scenarios/reconcile-startup', scenarios.reconcile_startup, methods=['POST']),
         Route('/api/ai/retry-decision', scenarios.retry_iterations, methods=['POST']),
+        Route('/api/ai/agents', agents.agents, methods=['GET', 'POST']),
+        Route('/api/ai/approval', agents.approval, methods=['GET', 'POST']),
+        Route('/api/ai/network-state', agents.network_state, methods=['GET']),
+        Route('/api/ai/control', agents.control, methods=['POST']),
+        Route('/api/ai/audit', agents.audit, methods=['GET']),
+        Route('/api/intents/assistant', drafts.assistant, methods=['POST']),
+        Route('/api/intents/understand', drafts.understand, methods=['POST']),
+        Route('/api/intents/evaluate', drafts.evaluate, methods=['POST']),
+        Route('/api/intents/negotiate', drafts.negotiate, methods=['POST']),
+        Route('/api/intents/negotiations', drafts.negotiations, methods=['GET']),
+        Route('/api/intents/settle', drafts.settle, methods=['POST']),
         Route('/api/intents/submit', intents.create, methods=['POST']),
         Route('/api/intents/list', intents.list, methods=['GET']),
         Route('/api/intents/get', intents.get, methods=['GET']),
@@ -67,6 +82,7 @@ from backend.onprem.orchestration.composition.bootstrap import ApplicationContex
 from backend.onprem.api.system.websockets import WebSocketPublisher
 from backend.onprem.core.errors import ApplicationError
 from backend.onprem.core.settings import ApiSettings
+from backend.onprem.governance.access import OperatorAccess
 from backend.onprem.api.network.topology import TopologyController
 from backend.onprem.api.city.city import CityProjection
 
@@ -99,17 +115,21 @@ def create_app(*, settings=None, context=None):
     from backend.onprem.api.city.city import CityObservabilityController
     city_observability = CityObservabilityController(context, reader=context.city_observability_reader)
     from backend.onprem.api.intents.intents import IntentController
+    from backend.onprem.api.intents.agents import AgentController
+    from backend.onprem.api.observability import Observability, RequestFailures
     intents = IntentController(context)
     from backend.onprem.api.scenarios.controllers import CityDemandController
     city_demands = CityDemandController(context)
     app = Starlette(debug=False, lifespan=context.application_lifespan, routes=routes(
         network=network, topology=topology, observations=observations, city_infra=city_infra,
         city_observability=city_observability, population=population, bootstrap=ues, drafts=city_demands,
-        scenarios=scenarios, intents=intents),
+        scenarios=scenarios, intents=intents, agents=AgentController(context), monitoring=Observability(context)),
         exception_handlers={**domain_error_handlers(),
             AttachmentDefinitionError: attachment_definition_error_handler,
             ApplicationError: application_error_handler})
     app.state.context = context
+    app.add_middleware(RequestFailures, context=context)
+    app.add_middleware(OperatorAccess, origins=context.settings.cors_origins)
     app.add_middleware(CORSMiddleware,
         allow_origins=list(context.settings.cors_origins), allow_credentials=False,
         allow_methods=["GET", "POST", "OPTIONS"],

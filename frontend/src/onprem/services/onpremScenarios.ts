@@ -171,6 +171,12 @@ export function freshTimestamp(value: string | null | undefined, now = Date.now(
     return Number.isFinite(age) && age >= -1000 && age <= 15000;
 }
 export function acceptScenarioSnapshot(current: ScenarioSnapshot | null, incoming: ScenarioSnapshot): ScenarioSnapshot {
+    // The serial /current poll selects the round. Sequences start over in each round.
+    if (!current || incoming.roundId !== current.roundId)
+        return incoming;
+    // A queue preview and the first persisted snapshot can both use sequence 1.
+    if (current.stage === 'queued' && incoming.stage !== 'queued' && incoming.sequence === current.sequence)
+        return incoming;
     const discussion = incoming.orchestration;
     const currentDiscussion = current?.orchestration;
     if (current && incoming.sequence === current.sequence && incoming.roundId === current.roundId
@@ -189,7 +195,6 @@ export function acceptScenarioSnapshot(current: ScenarioSnapshot | null, incomin
         const progress = incoming.agentRuntime && incoming.agentRuntime.updatedAt > (current.agentRuntime?.updatedAt ?? 0);
         return { ...current, lifecycle: incoming.lifecycle, ...(progress ? { agentRuntime: incoming.agentRuntime } : {}) };
     }
-    // Sequence is monotonic across rounds; an older poll cannot replace a POST result.
     if (current && incoming.sequence === current.sequence && current.roundId === incoming.roundId
         && current.generation === incoming.generation && current.policyRevision === incoming.policyRevision
         && incoming.agentRuntime && incoming.agentRuntime.updatedAt > (current.agentRuntime?.updatedAt ?? 0)) {

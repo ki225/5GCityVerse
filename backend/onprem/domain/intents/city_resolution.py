@@ -407,18 +407,26 @@ def _public_catalog(catalog: Any) -> None:
                 _error("invalid_public_source_type", f"{service_path}.trafficProfiles")
             for profile_id, profile in traffic_profiles.items():
                 _public_scalar(profile_id, "text", f"{service_path}.trafficProfiles")
-                _public_fields(profile, {"protocol", "direction"}, {"minBps", "maxBps", "defaultBps"}, {"supportsTargetSendRate"}, f"{service_path}.trafficProfiles[*]")
-        quality_profiles = service.get("qualityProfiles")
-        if quality_profiles is not None:
-            _public_object(quality_profiles, {"基本", "高品質"}, f"{service_path}.qualityProfiles")
-            for profile in quality_profiles.values():
-                _public_quality(profile, f"{service_path}.qualityProfiles[*]")
+                traffic_path = f"{service_path}.trafficProfiles[*]"
+                if type(profile) is dict and "qualityProfiles" in profile:
+                    profile = dict(profile)
+                    _public_qualities(profile.pop("qualityProfiles"), f"{traffic_path}.qualityProfiles")
+                _public_fields(profile, {"protocol", "direction"}, {"minBps", "maxBps", "defaultBps"}, {"supportsTargetSendRate"}, traffic_path)
+        _public_qualities(service.get("qualityProfiles"), f"{service_path}.qualityProfiles")
+
+
+def _public_qualities(quality_profiles: Any, path: str) -> None:
+    if quality_profiles is None:
+        return
+    _public_object(quality_profiles, {"基本", "高品質"}, path)
+    for profile in quality_profiles.values():
+        _public_quality(profile, f"{path}[*]")
 
 
 def _validate_public_source(source: dict) -> None:
     _public_object(source, {
         "cityDefinitionRef", "scenarioDemandRef", "cityDefinition",
-        "serviceDemands", "catalog", "continuityProfile", "operationProfile",
+        "serviceDemands", "catalog", "continuityProfile", "operationProfile", "managementGoals",
     }, "$")
     _public_city(source.get("cityDefinition"))
     _public_catalog(source.get("catalog"))
@@ -513,9 +521,7 @@ def _operation_complete(profile: Any) -> bool:
 
 
 def supported_continuity_requirements(profile: Any) -> list[str]:
-    """Strict stays the default; observation is advertised only by a valid opt-in."""
-    return [STRICT_CONTINUITY] + ([OBSERVE_CONTINUITY]
-        if _continuity_complete(profile, OBSERVE_CONTINUITY) else [])
+    return [OBSERVE_CONTINUITY] if _continuity_complete(profile, OBSERVE_CONTINUITY) else [STRICT_CONTINUITY]
 
 
 def _city_roster(city: Any, city_id: str) -> dict[str, set[str]]:
@@ -615,7 +621,7 @@ def resolve_city_intent(request: Any, *, source: Any) -> dict[str, Any]:
                                        "Target send rate is outside the catalog range")
         if not traffic_ready:
             missing.append(f"traffic_definition_missing:{demand['demandId']}")
-        quality_profiles = service.get("qualityProfiles")
+        quality_profiles = traffic.get("qualityProfiles") or service.get("qualityProfiles")
         quality_profiles = quality_profiles if type(quality_profiles) is dict else {}
         quality = quality_profiles.get(demand["qualityLevel"])
         quality_ready = _quality_complete(quality)
@@ -628,11 +634,17 @@ def resolve_city_intent(request: Any, *, source: Any) -> dict[str, Any]:
             **deepcopy(demand),
             "serviceMapping": {"slice": deepcopy(service.get("slice")), "dnn": service.get("dnn")},
             "catalogRef": {"version": catalog["version"], "digest": catalog["digest"]},
-            "resolvedTraffic": deepcopy({**traffic, "targetSendRateBps": rate}) if traffic_ready else None,
+            "resolvedTraffic": deepcopy({**{k: v for k, v in traffic.items() if k != "qualityProfiles"},
+                                         "targetSendRateBps": rate}) if traffic_ready else None,
             "resolvedQualityProfile": _quality_at_rate(quality, rate, traffic) if quality_ready else None,
             "resolvedContinuityProfile": deepcopy(continuity) if _continuity_complete(
                 continuity, demand['continuityRequirement']) else None,
         })
+    goals = {}
+    if "managementGoals" in source:
+        from backend.onprem.domain.intents.management_goals import apply_management_goals
+        apply_management_goals(source["managementGoals"], resolved)
+        goals = {"managementGoals": deepcopy(source["managementGoals"])}
     # A content identity is not an authorization token and never grants mutation.
     identity = {"request": requested, "source": source}
     try:
@@ -649,6 +661,7 @@ def resolve_city_intent(request: Any, *, source: Any) -> dict[str, Any]:
         "managementScope": {"kind": "whole-city", "cityId": city["cityId"]},
         "cityDefinition": deepcopy(city),
         "serviceDemands": resolved,
+        **goals,
         "hardConstraints": {
             "allowedNfTypes": ["UPF"], "noPreemption": True,
             "continuityRequirement": (OBSERVE_CONTINUITY if demands and all(

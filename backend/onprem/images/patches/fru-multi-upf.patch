@@ -1,0 +1,284 @@
+diff --git a/gnb/gnb.go b/gnb/gnb.go
+index 29c8f41..ff55922 100644
+--- a/gnb/gnb.go
++++ b/gnb/gnb.go
+@@ -96,7 +96,7 @@ type Gnb struct {
+ 	addressToUe           sync.Map // UDP address -> *(Ran/Xn)Ue
+ 	imsiTodlTeidAndUeType sync.Map // imsi -> dlTeidAndUeType
+ 
+-	gtpChannel  chan []byte
++	gtpChannel  chan uplinkDatagram
+ 	uplink      *orderedUplink
+ 	dataPlaneWG sync.WaitGroup
+ 	uplinkDrops atomic.Uint64
+@@ -475,14 +475,14 @@ func (g *Gnb) connectToUpf() error {
+ 		return fmt.Errorf("error resolving RAN N3 IP address: %v", err)
+ 	}
+ 
+-	conn, err := net.DialUDP("udp", ranAddr, upfAddr)
++	conn, err := net.ListenUDP("udp4", ranAddr)
+ 	if err != nil {
+ 		return fmt.Errorf("error connecting to UPF: %v", err)
+ 	}
+-	g.GtpLog.Debugln("Dial UDP to UPF success")
++	g.GtpLog.Debugln("N3 listener ready")
+ 
+ 	g.n3Conn = conn
+-	g.RanLog.Infof("Connected to UPF: %v, local: %v", upfAddr.String(), conn.LocalAddr().String())
++	g.RanLog.Infof("Bootstrap UPF: %v, local: %v", upfAddr.String(), conn.LocalAddr().String())
+ 	return nil
+ }
+ 
+@@ -582,7 +582,7 @@ func (g *Gnb) releaseN1(ranUe *RanUe) error {
+ func (g *Gnb) startGtpProcessor(ctx context.Context) {
+ 	g.GtpLog.Infoln("Starting GTP processor")
+ 
+-	g.gtpChannel = make(chan []byte)
++	g.gtpChannel = make(chan uplinkDatagram)
+ 
+ 	go forwardGtpPacketToN3Conn(ctx, g.n3Conn, g.gtpChannel, g.GnbLogger)
+ 	g.GtpLog.Debugln("Forward GTP packet to N3 connection started")
+@@ -766,9 +766,13 @@ func (g *Gnb) handleUeDataPlanePacket(ueAddress *net.UDPAddr, buffer []byte) {
+ 
+ 	switch u := ue.(type) {
+ 	case *RanUe:
+-		formatGtpPacketAndWriteToGtpChannel(g.uplink.ctx, u.GetUlTeid(), buffer, g.gtpChannel, g.GnbLogger)
++		teid, peer := u.uplinkTunnel()
++		if peer != nil {
++			formatGtpPacketAndWriteToGtpChannel(g.uplink.ctx, teid, buffer, peer, g.gtpChannel, g.GnbLogger)
++		}
+ 	case *XnUe:
+-		formatGtpPacketAndWriteToGtpChannel(g.uplink.ctx, u.GetUlTeid(), buffer, g.gtpChannel, g.GnbLogger)
++		peer := &net.UDPAddr{IP: net.ParseIP(g.upfN3Ip), Port: g.upfN3Port}
++		formatGtpPacketAndWriteToGtpChannel(g.uplink.ctx, u.GetUlTeid(), buffer, peer, g.gtpChannel, g.GnbLogger)
+ 	}
+ }
+ 
+diff --git a/gnb/gtp.go b/gnb/gtp.go
+index 2844cea..ecded90 100644
+--- a/gnb/gtp.go
++++ b/gnb/gtp.go
+@@ -76,7 +76,7 @@ func (t *TeidGenerator) deFormatFromString(teid string) int64 {
+ }
+ 
+ // get packet with GTP header from gtpChannel and forward to N3 connection
+-func forwardGtpPacketToN3Conn(ctx context.Context, n3Conn *net.UDPConn, gtpChannel chan []byte, gnbLogger *logger.GnbLogger) {
++func forwardGtpPacketToN3Conn(ctx context.Context, n3Conn *net.UDPConn, gtpChannel chan uplinkDatagram, gnbLogger *logger.GnbLogger) {
+ 	for {
+ 		select {
+ 		case <-ctx.Done():
+@@ -86,7 +86,7 @@ func forwardGtpPacketToN3Conn(ctx context.Context, n3Conn *net.UDPConn, gtpChann
+ 			if !ok {
+ 				return
+ 			}
+-			n, err := n3Conn.Write(packet)
++			n, err := n3Conn.WriteToUDP(packet.payload, packet.address)
+ 			if err != nil {
+ 				gnbLogger.GtpLog.Errorf("Error writing GTP packet to N3 connection: %v", err)
+ 				return
+@@ -101,7 +101,7 @@ func forwardGtpPacketToN3Conn(ctx context.Context, n3Conn *net.UDPConn, gtpChann
+ func receiveGtpPacketFromN3Conn(ctx context.Context, n3Conn *net.UDPConn, ranDataPlaneServer *net.UDPConn, gnbLogger *logger.GnbLogger, dlTeidToUe *sync.Map) {
+ 	buffer := make([]byte, 4096)
+ 	for {
+-		n, err := n3Conn.Read(buffer)
++		n, peer, err := n3Conn.ReadFromUDP(buffer)
+ 		if err != nil {
+ 			if errors.Is(err, net.ErrClosed) {
+ 				return
+@@ -113,12 +113,12 @@ func receiveGtpPacketFromN3Conn(ctx context.Context, n3Conn *net.UDPConn, ranDat
+ 
+ 		tmp := make([]byte, n)
+ 		copy(tmp, buffer[:n])
+-		forwardPacketToUe(tmp, ranDataPlaneServer, dlTeidToUe, gnbLogger)
++		forwardPacketToUe(tmp, peer, ranDataPlaneServer, dlTeidToUe, gnbLogger)
+ 	}
+ }
+ 
+ // format GTP packet and write to gtpChannel
+-func formatGtpPacketAndWriteToGtpChannel(ctx context.Context, teid aper.OctetString, packet []byte, gtpChannel chan []byte, gnbLogger *logger.GnbLogger) {
++func formatGtpPacketAndWriteToGtpChannel(ctx context.Context, teid aper.OctetString, packet []byte, peer *net.UDPAddr, gtpChannel chan uplinkDatagram, gnbLogger *logger.GnbLogger) {
+ 	gtpHeader := make([]byte, 12)
+ 
+ 	gtpHeader[0] = 0x32
+@@ -131,7 +131,7 @@ func formatGtpPacketAndWriteToGtpChannel(ctx context.Context, teid aper.OctetStr
+ 	gnbLogger.GtpLog.Tracef("Formatted GTP packet: %+v", gtpPacket)
+ 
+ 	select {
+-	case gtpChannel <- gtpPacket:
++	case gtpChannel <- uplinkDatagram{address: peer, payload: gtpPacket}:
+ 	case <-ctx.Done():
+ 		return
+ 	}
+@@ -140,7 +140,7 @@ func formatGtpPacketAndWriteToGtpChannel(ctx context.Context, teid aper.OctetStr
+ }
+ 
+ // forward packet to UE according to the GTP header's TEID
+-func forwardPacketToUe(gtpPacket []byte, ranDataPlaneServer *net.UDPConn, dlTeidToUe *sync.Map, gnbLogger *logger.GnbLogger) {
++func forwardPacketToUe(gtpPacket []byte, peer *net.UDPAddr, ranDataPlaneServer *net.UDPConn, dlTeidToUe *sync.Map, gnbLogger *logger.GnbLogger) {
+ 	teid, payload, err := parseGtpPacket(gtpPacket)
+ 	if err != nil {
+ 		gnbLogger.GtpLog.Warnf("Error parsing GTP packet: %v", err)
+@@ -156,6 +156,10 @@ func forwardPacketToUe(gtpPacket []byte, ranDataPlaneServer *net.UDPConn, dlTeid
+ 
+ 	switch u := ue.(type) {
+ 	case *RanUe:
++		_, expected := u.uplinkTunnel()
++		if expected == nil || !peer.IP.Equal(expected.IP) || peer.Port != expected.Port {
++			return
++		}
+ 		gnbLogger.GtpLog.Debugf("Loaded UE %s for DL TEID: %s", u.GetMobileIdentityIMSI(), teid)
+ 		dataPlaneAddress := u.GetDataPlaneAddress()
+ 		if dataPlaneAddress == nil {
+@@ -188,6 +192,9 @@ func forwardPacketToUe(gtpPacket []byte, ranDataPlaneServer *net.UDPConn, dlTeid
+ 
+ // parse GTP packet, will return the TEID and payload
+ func parseGtpPacket(gtpPacket []byte) (string, []byte, error) {
++	if len(gtpPacket) < 8 || gtpPacket[1] != 0xff {
++		return "", nil, fmt.Errorf("invalid GTP data packet")
++	}
+ 	basicHeader, headerLength := gtpPacket[:8], 8
+ 
+ 	isNextExtensionHeader, isSequenceNumber, isNPDUNumber := false, false, false
+@@ -205,6 +212,12 @@ func parseGtpPacket(gtpPacket []byte) (string, []byte, error) {
+ 	}
+ 
+ 	if isNextExtensionHeader || isSequenceNumber || isNPDUNumber {
++		if len(gtpPacket) < 12 {
++			return "", nil, fmt.Errorf("short GTP header")
++		}
++		if !isNextExtensionHeader {
++			return hex.EncodeToString(basicHeader[4:]), gtpPacket[12:], nil
++		}
+ 		headerLength += 3
+ 	}
+ 
+@@ -213,11 +226,17 @@ func parseGtpPacket(gtpPacket []byte) (string, []byte, error) {
+ 	}
+ 
+ 	for {
++		if headerLength >= len(gtpPacket) {
++			return "", nil, fmt.Errorf("incomplete GTP extension")
++		}
+ 		switch gtpPacket[headerLength] {
+ 		case constant.NEXT_EXTENSION_HEADER_TYPE_NO_MORE_EXTENSION_HEADERS:
+ 			headerLength += 1
+ 			return hex.EncodeToString(basicHeader[4:]), gtpPacket[headerLength:], nil
+ 		case constant.NEXT_EXTENSION_HEADER_TYPE_PDU_SESSION_CONTAINER:
++			if headerLength+1 >= len(gtpPacket) {
++				return "", nil, fmt.Errorf("incomplete GTP extension")
++			}
+ 			extensionHeaderLength := gtpPacket[headerLength+1]
+ 			headerLength += 2 + int(extensionHeaderLength)*constant.NEXT_EXTENSION_HEADER_TYPE_PDU_SESSION_CONTAINER_LENGTH
+ 		default:
+diff --git a/gnb/multi_upf_test.go b/gnb/multi_upf_test.go
+new file mode 100644
+index 0000000..1728610
+--- /dev/null
++++ b/gnb/multi_upf_test.go
+@@ -0,0 +1,45 @@
++package gnb
++
++import (
++	"context"
++	loggerUtil "github.com/Alonza0314/logger-go/v2/util"
++	"github.com/free-ran-ue/free-ran-ue/v2/logger"
++	"net"
++	"testing"
++	"time"
++)
++
++func TestMultiUPFSameTeid(t *testing.T) {
++	l := logger.NewGnbLogger(loggerUtil.LEVEL_STRING_ERROR, "", true)
++	listen := func() *net.UDPConn {
++		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { c.Close() })
++		return c
++	}
++	n3, a, b := listen(), listen(), listen()
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	q := make(chan uplinkDatagram, 2)
++	go forwardGtpPacketToN3Conn(ctx, n3, q, &l)
++	for i, conn := range []*net.UDPConn{a, b} {
++		ue := new(RanUe)
++		ue.setUplinkTunnel([]byte{0, 0, 0, 1}, conn.LocalAddr().(*net.UDPAddr))
++		id, addr := ue.uplinkTunnel()
++		formatGtpPacketAndWriteToGtpChannel(ctx, id, []byte{byte(i)}, addr, q, &l)
++	}
++	for i, conn := range []*net.UDPConn{a, b} {
++		conn.SetReadDeadline(time.Now().Add(time.Second))
++		buf := make([]byte, 1024)
++		n, err := conn.Read(buf)
++		if err != nil {
++			t.Fatal(err)
++		}
++		id, payload, err := parseGtpPacket(buf[:n])
++		if err != nil || id != "00000001" || len(payload) != 1 || payload[0] != byte(i) {
++			t.Fatalf("incorrect tunnel %v %v %v", id, payload, err)
++		}
++	}
++}
+diff --git a/gnb/ngapDispatcher.go b/gnb/ngapDispatcher.go
+index de5b1b1..4252a18 100644
+--- a/gnb/ngapDispatcher.go
++++ b/gnb/ngapDispatcher.go
+@@ -236,7 +236,15 @@ func (d *ngapDispatcher) pduSessionResourceSetupProcessor(g *Gnb, ngapPdu *ngapT
+ 		switch item.Id.Value {
+ 		case ngapType.ProtocolIEIDPDUSessionAggregateMaximumBitRate:
+ 		case ngapType.ProtocolIEIDULNGUUPTNLInformation:
+-			ranUe.SetUlTeid(item.Value.ULNGUUPTNLInformation.GTPTunnel.GTPTEID.Value)
++			info := item.Value.ULNGUUPTNLInformation
++			if info == nil || info.GTPTunnel == nil {
++				return
++			}
++			t := info.GTPTunnel
++			if t.TransportLayerAddress.Value.BitLength != 32 || len(t.TransportLayerAddress.Value.Bytes) != 4 || len(t.GTPTEID.Value) != 4 {
++				return
++			}
++			ranUe.setUplinkTunnel(t.GTPTEID.Value, &net.UDPAddr{IP: net.IP(t.TransportLayerAddress.Value.Bytes), Port: g.upfN3Port})
+ 		case ngapType.ProtocolIEIDAdditionalULNGUUPTNLInformation:
+ 		case ngapType.ProtocolIEIDPDUSessionType:
+ 		case ngapType.ProtocolIEIDQosFlowSetupRequestList:
+diff --git a/gnb/ranUe.go b/gnb/ranUe.go
+index 77b5ac5..153245b 100644
+--- a/gnb/ranUe.go
++++ b/gnb/ranUe.go
+@@ -57,6 +57,7 @@ type RanUe struct {
+ 	identityMu        sync.Mutex
+ 
+ 	ulTeid aper.OctetString
++	n3Peer *net.UDPAddr
+ 	dlTeid aper.OctetString
+ 
+ 	n1Conn               net.Conn
+@@ -152,7 +153,14 @@ func (r *RanUe) GetMobileIdentityIMSI() (supi string) {
+ }
+ 
+ func (r *RanUe) GetUlTeid() aper.OctetString {
+-	return r.ulTeid
++	teid, _ := r.uplinkTunnel()
++	return teid
++}
++
++func (r *RanUe) uplinkTunnel() (aper.OctetString, *net.UDPAddr) {
++	r.pduMtx.Lock()
++	defer r.pduMtx.Unlock()
++	return r.ulTeid, r.n3Peer
+ }
+ 
+ func (r *RanUe) GetDlTeid() aper.OctetString {
+@@ -184,7 +192,10 @@ func (r *RanUe) SetMobileIdentity5GS(mobileIdentity5GS nasType.MobileIdentity5GS
+ 	r.mobileIdentity5GS = mobileIdentity5GS
+ }
+ 
+-func (r *RanUe) SetUlTeid(ulTeid aper.OctetString) {
++func (r *RanUe) setUplinkTunnel(ulTeid aper.OctetString, peer *net.UDPAddr) {
++	r.pduMtx.Lock()
++	defer r.pduMtx.Unlock()
++	r.n3Peer = peer
+ 	r.ulTeid = ulTeid
+ }
+ 

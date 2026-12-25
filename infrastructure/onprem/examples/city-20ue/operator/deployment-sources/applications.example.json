@@ -427,104 +427,104 @@
   },
   "profileBindings": {
     "central-traffic-0": {
-      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "digest": "3506cacbeba6c7905269ff8e40013de1476f07eb9e188a6a0932688c715c0458",
       "ref": "ue-iperf3-central-v1",
-      "version": "v2"
+      "version": "v3"
     },
     "central-traffic-1": {
-      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "digest": "3506cacbeba6c7905269ff8e40013de1476f07eb9e188a6a0932688c715c0458",
       "ref": "ue-iperf3-central-v1",
-      "version": "v2"
+      "version": "v3"
     },
     "central-traffic-10": {
-      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "digest": "3506cacbeba6c7905269ff8e40013de1476f07eb9e188a6a0932688c715c0458",
       "ref": "ue-iperf3-central-v1",
-      "version": "v2"
+      "version": "v3"
     },
     "central-traffic-11": {
-      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "digest": "3506cacbeba6c7905269ff8e40013de1476f07eb9e188a6a0932688c715c0458",
       "ref": "ue-iperf3-central-v1",
-      "version": "v2"
+      "version": "v3"
     },
     "central-traffic-12": {
-      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "digest": "3506cacbeba6c7905269ff8e40013de1476f07eb9e188a6a0932688c715c0458",
       "ref": "ue-iperf3-central-v1",
-      "version": "v2"
+      "version": "v3"
     },
     "central-traffic-13": {
-      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "digest": "3506cacbeba6c7905269ff8e40013de1476f07eb9e188a6a0932688c715c0458",
       "ref": "ue-iperf3-central-v1",
-      "version": "v2"
+      "version": "v3"
     },
     "central-traffic-14": {
-      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "digest": "3506cacbeba6c7905269ff8e40013de1476f07eb9e188a6a0932688c715c0458",
       "ref": "ue-iperf3-central-v1",
-      "version": "v2"
+      "version": "v3"
     },
     "central-traffic-15": {
-      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "digest": "3506cacbeba6c7905269ff8e40013de1476f07eb9e188a6a0932688c715c0458",
       "ref": "ue-iperf3-central-v1",
-      "version": "v2"
+      "version": "v3"
     },
     "central-traffic-16": {
-      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "digest": "3506cacbeba6c7905269ff8e40013de1476f07eb9e188a6a0932688c715c0458",
       "ref": "ue-iperf3-central-v1",
-      "version": "v2"
+      "version": "v3"
     },
     "central-traffic-17": {
-      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "digest": "3506cacbeba6c7905269ff8e40013de1476f07eb9e188a6a0932688c715c0458",
       "ref": "ue-iperf3-central-v1",
-      "version": "v2"
+      "version": "v3"
     },
     "central-traffic-18": {
-      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "digest": "3506cacbeba6c7905269ff8e40013de1476f07eb9e188a6a0932688c715c0458",
       "ref": "ue-iperf3-central-v1",
-      "version": "v2"
+      "version": "v3"
     },
     "central-traffic-19": {
-      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "digest": "3506cacbeba6c7905269ff8e40013de1476f07eb9e188a6a0932688c715c0458",
       "ref": "ue-iperf3-central-v1",
-      "version": "v2"
+      "version": "v3"
     },
     "central-traffic-2": {
-      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "digest": "3506cacbeba6c7905269ff8e40013de1476f07eb9e188a6a0932688c715c0458",
       "ref": "ue-iperf3-central-v1",
-      "version": "v2"
+      "version": "v3"
     },
     "central-traffic-3": {
-      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "digest": "3506cacbeba6c7905269ff8e40013de1476f07eb9e188a6a0932688c715c0458",
       "ref": "ue-iperf3-central-v1",
-      "version": "v2"
+      "version": "v3"
     },
     "central-traffic-4": {
-      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "digest": "3506cacbeba6c7905269ff8e40013de1476f07eb9e188a6a0932688c715c0458",
       "ref": "ue-iperf3-central-v1",
-      "version": "v2"
+      "version": "v3"
     },
     "central-traffic-5": {
-      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "digest": "3506cacbeba6c7905269ff8e40013de1476f07eb9e188a6a0932688c715c0458",
       "ref": "ue-iperf3-central-v1",
-      "version": "v2"
+      "version": "v3"
     },
     "central-traffic-6": {
-      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "digest": "3506cacbeba6c7905269ff8e40013de1476f07eb9e188a6a0932688c715c0458",
       "ref": "ue-iperf3-central-v1",
-      "version": "v2"
+      "version": "v3"
     },
     "central-traffic-7": {
-      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "digest": "3506cacbeba6c7905269ff8e40013de1476f07eb9e188a6a0932688c715c0458",
       "ref": "ue-iperf3-central-v1",
-      "version": "v2"
+      "version": "v3"
     },
     "central-traffic-8": {
-      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "digest": "3506cacbeba6c7905269ff8e40013de1476f07eb9e188a6a0932688c715c0458",
       "ref": "ue-iperf3-central-v1",
-      "version": "v2"
+      "version": "v3"
     },
     "central-traffic-9": {
-      "digest": "30bcff7c866f3132626f85269c35c27db9fda0627653db417ced4da437274d1e",
+      "digest": "3506cacbeba6c7905269ff8e40013de1476f07eb9e188a6a0932688c715c0458",
       "ref": "ue-iperf3-central-v1",
-      "version": "v2"
+      "version": "v3"
     }
   },
   "managerImage": "docker.io/cityverse/traffic-manager@sha256:96abe80109f4fadb56c188b5edb628753bfa1cfa460f65b7b77de3ec2764c8bd"

@@ -1,10 +1,17 @@
 """Persist direct execution in the submission queue and the round business journal."""
 from datetime import datetime, timezone
 import json
+import math
+import sqlite3
 import time
 from uuid import uuid4
+from backend.onprem.storage.scenario.events import emit, demand_events, decision_events, service_event
 
+from backend.onprem.domain.intents.quality_targets import LOSS_METRIC, RATE_METRIC, RTT_METRIC
 from backend.onprem.domain.scenarios.demand import idle_snapshot
+from backend.onprem.domain.scenarios.management_report import freeze_final, new_report, project, record_baseline
+from backend.onprem.domain.evidence.measurements import receiving_at
+from backend.onprem.core.time_codec import COMMISSION_WINDOW
 from backend.onprem.domain.scenarios.lifecycle import round_released
 
 
@@ -13,7 +20,9 @@ def now():
 
 
 class DirectRounds:
-    def __init__(self, schedule):
+    def __init__(self, schedule, sites=None, capture=None):
+        self.capture = capture
+        self.sites = sites or {}
         self.schedule = schedule
         self.database = schedule.database
 
@@ -29,6 +38,7 @@ class DirectRounds:
             db.execute('INSERT INTO scenario_submissions(queue_id,request_id,body,state,round_id,submitted_at) '
                        "VALUES(?,?,?,'queued',?,?)", (queue, body['requestId'], encoded, run, time.time()))
             db.execute('INSERT INTO scenario_start_work VALUES(?)', (queue,))
+            emit(db, run, 'scenario', 'queued', operation=queue)
             return queue
 
     def cancel_queued(self, queue):
@@ -42,19 +52,24 @@ class DirectRounds:
             if row[4] != 'queued':
                 raise ApplicationError(409, 'SUBMISSION_ALREADY_STARTED', 'End the active round')
             db.execute("UPDATE scenario_submissions SET state='cancelled' WHERE queue_id=?", (queue,))
+            emit(db, row[5], 'scenario', 'cancelled', operation=queue)
             row = db.execute('SELECT * FROM scenario_submissions WHERE queue_id=?', (queue,)).fetchone()
             return self.schedule._receipt(db, row)
 
     @staticmethod
     def network_json(value):
         rows = value['startupReceipt']['demands']
+        current = time.time()
         return json.dumps(dict(stage=value['stage'], generation=value['generation'], observedAt=value['observedAt'],
-            traffic=sorted({d['ueId'] for d in rows if d.get('receiverVerified')})))
+            receivers=[[d['ueId'], closed] for d in rows if (closed := receiving_at(d, current)) is not None]))
 
     def network_status(self):
         with self.database.readonly_connection() as db:
             row = db.execute('SELECT network_json FROM rounds ORDER BY ordinal DESC LIMIT 1').fetchone()
             current = json.loads(row[0]) if row else {}
+            now = time.time()
+            current['traffic'] = sorted({ue for ue, closed in current.pop('receivers', ())
+                                         if COMMISSION_WINDOW.contains_age(now - closed)})
             current['sessions'] = dict(db.execute('SELECT ue_id,pod_uid FROM city_session_bindings'))
             return current
 
@@ -62,7 +77,7 @@ class DirectRounds:
         with self.database.readonly_connection() as db:
             row = db.execute('SELECT snapshot FROM rounds WHERE (? IS NULL OR round_id=?) ORDER BY ordinal DESC LIMIT 1',
                              (run, run)).fetchone()
-        return json.loads(row[0]) if row else None
+        return project(json.loads(row[0])) if row else None
 
     def display(self, run=None):
         with self.database.readonly_connection() as db:
@@ -70,16 +85,16 @@ class DirectRounds:
                              (run, run)).fetchone()
             current = json.loads(row[0]) if row else None
             if current and (run or not round_released(current)):
-                return current
+                return project(current)
             entry = db.execute("SELECT queue_id,body,submitted_at FROM scenario_submissions WHERE state='queued' "
                                "AND (? IS NULL OR round_id=?) ORDER BY ordinal LIMIT 1", (run, run)).fetchone()
         if not entry:
-            return current
+            return project(current)
         body = json.loads(entry[1])
         rows = [dict(demandId=d['demandId'], ueId=d['ueId'], serviceId=d['serviceId'], state='queued')
                 for d in body['cityScenarioDefinition']['demands']]
-        return self.snapshot(body, entry[0], rows, stage='queued',
-                             stamp=datetime.fromtimestamp(entry[2], timezone.utc).isoformat())
+        return project(self.snapshot(body, entry[0], rows, stage='queued',
+                                     stamp=datetime.fromtimestamp(entry[2], timezone.utc).isoformat()))
 
     @staticmethod
     def snapshot(body, queue, rows, stage='starting', stamp=None):
@@ -94,6 +109,8 @@ class DirectRounds:
                                          scenarioRevision=definition['scenarioRevision'], status=stage, demands=rows))
         count = len(definition['participants'])
         value['allocation'].update(baselineUes=count, total=count)
+        if 'managementGoals' in body:
+            value['managementReport'] = new_report(run, definition['scenarioRevision'], body.get('intentId'))
         return value
 
     def archived_intervals(self, run, after, through, limit, demands):
@@ -118,6 +135,59 @@ class DirectRounds:
                              (run,)).fetchone()
         return body, json.loads(rtt[0]) if rtt else None
 
+    def related_outcomes(self, run, *, limit=30):
+        if limit <= 0:
+            return []
+
+        def services(definition):
+            return {d['serviceId'] for d in definition['demands']}
+
+        def finite(value):
+            return type(value) in (int, float) and math.isfinite(value)
+
+        result = []
+        with self.database.readonly_connection() as db:
+            current = db.execute("SELECT r.ordinal,s.body FROM rounds r JOIN scenario_submissions s ON "
+                                 "s.queue_id=json_extract(r.snapshot,'$.queueId') WHERE r.round_id=?",
+                                 (run,)).fetchone()
+            if not current:
+                raise KeyError(run)
+            city = db.execute("SELECT city_id FROM city_demand_runs WHERE run_id=?", (run,)).fetchone()
+            if not city:
+                return []
+            definition = json.loads(current[1])['cityScenarioDefinition']
+            wanted = services(definition)
+            rounds = db.execute(
+                "SELECT r.ordinal,s.body FROM (SELECT ordinal,snapshot FROM rounds WHERE ordinal<? AND released=1 "
+                "ORDER BY ordinal DESC LIMIT 100) r JOIN scenario_submissions s ON "
+                "s.queue_id=json_extract(r.snapshot,'$.queueId') "
+                "JOIN city_demand_runs c ON c.run_id=s.round_id AND c.city_id=? "
+                "WHERE json_extract(s.body,'$.cityScenarioDefinition.configRevision')=? ORDER BY r.ordinal DESC",
+                (current[0], city[0], definition['configRevision'])).fetchall()
+            for ordinal, body in rounds:
+                if services(json.loads(body)['cityScenarioDefinition']) != wanted:
+                    continue
+                decisions = db.execute(
+                    "SELECT d.value FROM rounds r, json_each(r.snapshot,'$.aiDecisions') d WHERE r.ordinal=? "
+                    "AND json_extract(d.value,'$.measurementState')='measured' ORDER BY d.key DESC LIMIT ?",
+                    (ordinal, limit - len(result))).fetchall()
+                for row in decisions:
+                    decision = json.loads(row[0])
+                    changes = {}
+                    for comparison in decision.get('comparisons', {}).values():
+                        if not comparison.get('comparable', comparison.get('sameJob')):
+                            continue
+                        for m in comparison['metrics']:
+                            if (m['metric'] in (RATE_METRIC, RTT_METRIC, LOSS_METRIC)
+                                    and all(finite(m.get(k)) for k in ('before', 'after', 'deltaDeficit'))):
+                                changes[m['metric']] = changes.get(m['metric'], 0) + m['deltaDeficit']
+                    result.append(dict(action=decision.get('action'), outcome=decision.get('outcome'),
+                                       fulfilment=decision.get('fulfilment'), improved=decision.get('improved'),
+                                       deficitChanges=changes))
+                if len(result) >= limit:
+                    break
+        return result
+
     def operation(self, key):
         from backend.onprem.domain.scenarios.decision_results import discussion
         with self.database.readonly_connection() as db:
@@ -132,6 +202,18 @@ class DirectRounds:
                     plan=dict(actions=[d['choice']] if d.get('choice') else []), readback=d.get('readback'),
                     orchestration=discussion(dict(roundId=run, aiDecisions=[d])))
 
+    def _frame(self, db, value, stage):
+        if self.capture:
+            try:
+                frame, stats, nodes = self.capture(value, stage)
+                db.execute('INSERT INTO round_frames VALUES (?,?,?)',
+                           (value['roundId'], value['sequence'], json.dumps(frame, allow_nan=False)))
+                return stats, nodes
+            except (KeyError, ValueError, TypeError, AttributeError, RuntimeError, sqlite3.Error) as error:
+                emit(db, value['roundId'], 'system', 'frame_unavailable', level='warning',
+                     stage=stage, code=type(error).__name__)
+        return dict(sites=[], totalCost=None), None
+
     def begin(self, body, queue, rows):
         definition = body['cityScenarioDefinition']
         run = definition['scenarioRunId']
@@ -144,9 +226,15 @@ class DirectRounds:
             if not submission:
                 return None
             value = self.snapshot(body, queue, rows)
+            for item in rows:
+                targets = body.get('qualityTargets', {}).get(item['demandId'])
+                if targets:
+                    item['observationTargets'] = targets
             db.execute('INSERT INTO rounds(round_id,network_json,snapshot) VALUES(?,?,?)',
                        (run, self.network_json(value), json.dumps(value)))
             db.execute("UPDATE scenario_submissions SET state='active' WHERE queue_id=?", (queue,))
+            self._frame(db, value, 'starting')
+            emit(db, run, 'scenario', 'starting', operation=queue, demands=len(rows))
             return value
 
     def update(self, run, *, demand=None, stage=None, deferred_failures=None, **patch):
@@ -156,13 +244,16 @@ class DirectRounds:
                 raise KeyError(run)
             value = json.loads(row[0])
             if round_released(value) and (stage != 'completed' or value['stage'] == 'completed'):
-                return value
+                return project(value)
             stamp = now()
+            freeze_final(value, stage, time.time())
             receipt = value['startupReceipt']
+            offset = len(value.get('aiEvents', ()))
             updates = {demand: patch} if demand is not None else (deferred_failures or {})
             for demand_id, fields in updates.items():
                 target = next(d for d in receipt['demands'] if d['demandId'] == demand_id)
                 sequence = value['sequence'] + 1
+                demand_events(db, run, target, fields, sequence, self.sites, (value.get('aiDecisions') or [{}])[-1])
                 if 'state' in fields or 'cleanupStatus' in fields:
                     status = fields.get('state') or fields['cleanupStatus']
                     event = dict(id=f'{run}:{sequence}', sequence=sequence, timestamp=stamp, at=stamp,
@@ -173,6 +264,7 @@ class DirectRounds:
                 sample = fields.get('receiverMeasurement')
                 if sample and sample != target.get('receiverMeasurement'):
                     sample = dict(sample, sequence=sequence, observedAt=stamp, demandId=demand_id,
+                                  pduSessionId=target.get("pduSessionId"),
                                   ueId=target['ueId'], serviceId=target['serviceId'])
                     history = value.setdefault('recentIntervals', [])
                     history.append(sample)
@@ -194,6 +286,7 @@ class DirectRounds:
                 value['sequence'] = sequence
                 if sample and sample.get('sequence') == sequence:
                     from backend.onprem.domain.scenarios.decision_results import measure
+                    service_event(db, value, target, sample)
                     measure(value, sample, stamp)
             if demand is None:
                 value['sequence'] += 1
@@ -206,6 +299,16 @@ class DirectRounds:
                     key, raw = baseline
                     value.setdefault('initialInterfaces', {}).setdefault(key, raw)
                 value.update(patch)
+            if stage in ('cleaning', 'completed', 'failed') and 'finalService' not in value:
+                from backend.onprem.orchestration.observations.metrics import summary
+                targets = {r['demandId']: r.get('observationTargets') for r in receipt['demands']}
+                captured = time.time()
+                resources, value['finalNodeStates'] = self._frame(db, value, 'before_cleanup')
+                value['finalService'] = dict(summary(value, targets, captured), **resources, capturedAt=captured)
+            elif stage == 'running' or len(value.get('aiEvents', ())) > offset:
+                milestone = stage or value['aiEvents'][-1]['phase']
+                if milestone in ('running', 'applied', 'measured', 'failed'):
+                    self._frame(db, value, milestone)
             if stage == 'cleaning':
                 from backend.onprem.domain.scenarios.decision_results import record_event
                 for decision in value.get('aiDecisions', []):
@@ -213,9 +316,14 @@ class DirectRounds:
                         value['sequence'] += 1
                         record_event(value, (decision['id'], 'applied', dict(measurementState='round_ended')), stamp)
             if stage:
+                if stage != value['stage']:
+                    emit(db, run, 'scenario', stage, operation=value['queueId'], previous=value['stage'],
+                         level='error' if stage == 'failed' else 'info')
                 value.update(stage=stage, status='ended' if stage == 'completed' else stage)
                 receipt['status'] = {'running': 'complete' if all(d['state'] == 'traffic-active' for d in receipt['demands'])
                                      else 'partial', 'completed': 'ended'}.get(stage, stage)
+            record_baseline(value, time.time())
+            decision_events(db, value, offset, self.sites)
             value['observedAt'] = stamp
             ended = round_released(value)
             db.execute('UPDATE rounds SET snapshot=?, network_json=?, released=? WHERE round_id=?',
@@ -223,4 +331,4 @@ class DirectRounds:
             if ended:
                 db.execute("UPDATE scenario_submissions SET state='completed' WHERE round_id=?", (run,))
                 db.execute('DELETE FROM scenario_start_work WHERE queue_id=?', (value['queueId'],))
-            return value
+            return project(value)
