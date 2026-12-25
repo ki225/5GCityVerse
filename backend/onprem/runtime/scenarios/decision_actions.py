@@ -26,7 +26,7 @@ def scale_options(context, providers):
     components += [(u["name"], "UPF", u["site"]) for u in city.get("upfs", ()) if u["replicas"] == 0]
     for key, nf, slot_site in components:
         core = None if slot_site else city["core"].get(key)
-        name = key if core or slot_site else "free5gc-" + key
+        name = key if core or slot_site else spec.get("core_deployments", {}).get(key, "free5gc-" + key)
         if configured.get(name, configured.get(key)) != nf:
             continue
         site = slot_site or (core["site"] if core else compiled["bootstrap"]["centralSiteId"])

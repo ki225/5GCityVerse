@@ -64,6 +64,8 @@ def write_operator_configuration(commission, origin, directory, mapping):
             'context': commission.context,
             'namespace': commission.namespace,
             'deployments': scalable,
+            'core_deployments': {r['componentId']: r['workloadName'] for r in mapping['workloads']
+                                 if r['workloadName'] in scalable and r['nfType'] != 'UPF'},
             'min_replicas': 1,
             'max_replicas': 3,
             'ready_timeout_seconds': 120,

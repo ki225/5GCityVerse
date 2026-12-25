@@ -113,6 +113,14 @@ class ScaleTest(unittest.IsolatedAsyncioTestCase):
         labels = {"cityverse.io/site": site, "cityverse.io/component": nf}
         self.others.append(dict(spec=dict(replicas=replicas, template=dict(metadata=dict(labels=labels)))))
 
+    async def test_uses_rendered_deployment_name(self):
+        spec = self.actions.config["kubernetes_scale"]
+        spec.update(core_deployments=dict(worker="release-worker"), deployments={"release-worker": "NRF"})
+        compiled = self.actions.context.bootstrap_commission.compiled
+        compiled["city"]["core"] = {}
+        compiled["bootstrap"] = dict(centralSiteId="central")
+        self.assertEqual(scale_options(self.actions.context, self.actions.config), {"release-worker": [2, 3]})
+
     async def test_site_budget_is_shared_with_every_nf(self):
         self.policy["maxNfPods"] = 3
         self.add("upf", 1)
