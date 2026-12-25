@@ -50,7 +50,7 @@ def verify_from_environment(image, gnb_configuration, *, profile=HISTORICAL_GNB,
         recipe.add('backend/onprem/images/patches/'+cell_patch)
     routing = {
         "fru-multi-upf.patch": "2411404030ac06581af3544847070a945ad9548298aaeb0cadffb3e1db11371f",
-        "fru-ue-reconnect.patch": "8bfdbb39a72a2438aaa45b2044e106f66bc089297ea97beb967223ea23da613a",
+        "fru-ue-reconnect.patch": "ed5347c9de225d51a66ebad7483dbb5dc7bef876efd63bbb43f6a2953f905c11",
     }
     if multi_upf or routing.keys() & receipt["patchesSha256"].keys():
         require(profile == REGISTRATION_PAIR and routing.items() <= receipt["patchesSha256"].items(),

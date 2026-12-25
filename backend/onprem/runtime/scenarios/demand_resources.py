@@ -230,6 +230,20 @@ class DemandResources:
             obj = json.loads(await self.client.run('get', kind, name, '-o', 'json'))
         return {'application' + kind + 'Uid': obj['metadata']['uid']}
 
+    async def replace_receiver(self):
+        # A dead UE cannot close its iperf session, so this demand's server stays busy.
+        name, uid = self.row['applicationInstanceId'], self.row['applicationPodUid']
+        raw = await self.client.run('get', 'Pod', name, '--ignore-not-found', '-o', 'json')
+        if raw.strip():
+            meta = json.loads(raw)['metadata']
+            owned = labels(self.run, self.demand.demand_id)
+            if meta['uid'] != uid or not owned.items() <= meta.get('labels', {}).items():
+                raise RuntimeError(f'Pod/{name} is not the receiver owned by this round')
+            await self.client.run('delete', '--raw', f'/api/v1/namespaces/{self.cache.namespace}/pods/{name}',
+                                  '-f', '-', document={'preconditions': {'uid': uid}, 'gracePeriodSeconds': 1})
+        await self.cache.wait_for(lambda c: 'Pod' in c.synced and not c.get('Pod', name, uid=uid), 30)
+        return await self.create('Pod')
+
     async def ready(self):
         name, uid = self.row['applicationInstanceId'], self.row['applicationPodUid']
         async def wait(predicate, seconds, detail):

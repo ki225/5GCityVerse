@@ -155,3 +155,16 @@ index b427992..7f77025 100644
 +		t.Fatal("replay accepted")
 +	}
 +}
+diff --git a/ue/ue.go b/ue/ue.go
+--- a/ue/ue.go
++++ b/ue/ue.go
+@@ -822,8 +822,7 @@ func (u *Ue) cleanUpTunnelDevice() error {
+ 		return nil
+ 	}
+
+-	close(u.readFromTun)
+-	close(u.readFromRan)
++	// Reader goroutines send on these channels and may still be running: never close them here.
+
+ 	if err := bringDownUeTunnelDevice(u.ueTunnelDeviceName); err != nil {
+ 		return fmt.Errorf("error bring down ue tunnel device: %+v", err)

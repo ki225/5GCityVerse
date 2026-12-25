@@ -16,6 +16,12 @@ def owned_by(obj, uid):
                for ref in obj['metadata'].get('ownerReferences', []))
 
 
+def ue_exited(pod):
+    # restartPolicy is Never, while the sidecar keeps the Pod phase Running.
+    return any(c['name'] == 'ue' and 'terminated' in c.get('state', {})
+               for c in (pod or {}).get('status', {}).get('containerStatuses', ()))
+
+
 def ready_pod(cache, kind, name, uid, *, pod_uid=None):
     obj = cache.get(kind, name, uid=uid)
     if not obj or obj['metadata'].get('deletionTimestamp'):
@@ -144,7 +150,7 @@ class BootstrapWorkloads:
         raw = await self.client.run('get', 'Pod', name, '--ignore-not-found', '-o', 'json')
         previous = json.loads(raw) if raw.strip() else {}
         meta = previous.get('metadata', {})
-        terminal = previous.get('status', {}).get('phase') in ('Failed', 'Succeeded')
+        terminal = previous.get('status', {}).get('phase') in ('Failed', 'Succeeded') or ue_exited(previous)
         replace = replace_uid and meta.get('uid') == replace_uid
         if recover and previous:
             # Adopt a healthy matching replacement; replace a stuck or wrong-cell Pod.
@@ -160,7 +166,7 @@ class BootstrapWorkloads:
             with operation_step(f'ue-pod-delete {name}/{uid}'):
                 if not meta.get('deletionTimestamp'):
                     options = {'preconditions': {'uid': uid}}
-                    if replace_uid or recover:
+                    if replace_uid or recover or ue_exited(previous):
                         grace = min(grace, (profile.control_timeout_ms + profile.stop_timeout_ms + 999) // 1000)
                         options['gracePeriodSeconds'] = grace
                     await self.client.run('delete', '--raw', f'/api/v1/namespaces/{self.cache.namespace}/pods/{name}',
