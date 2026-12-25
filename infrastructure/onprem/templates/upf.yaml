@@ -1,5 +1,8 @@
-{{- $slice := include "cityverse.bootstrapUpf" . | fromJson }}
-{{- $_ := set $slice "site" .Values.bootstrap.centralSiteId }}
+{{- range $slice := (include "cityverse.upfs" . | fromJson).items }}
+{{- $transport := omit $slice "replicas" }}
+{{- if not $.Values.city.upfs }}
+{{- $transport = omit $transport "n3Host" "n6Host" "uePools" }}
+{{- end }}
 {{- $name := trimPrefix "upf-" $slice.name }}
 {{- $labels := dict "app.kubernetes.io/name" $slice.name "cityverse.io/runtime" "kubeadm" "cityverse.io/role" "upf" "cityverse.io/component" "upf" }}
 ---
@@ -20,10 +23,10 @@ data:
     gtpu:
       forwarder: gtp5g
       ifList:
-        - {addr: {{ $slice.n3Subnet }}.10, type: N3}
+        - {addr: {{ $slice.n3Subnet }}.{{ int $slice.n3Host }}, type: N3}
     dnnList:
-    {{- range $service := .Values.city.slices }}
-      - {dnn: {{ default "internet" $service.dnn | quote }}, cidr: {{ $service.uePool }}, natifname: n6}
+    {{- range $id, $service := $.Values.city.slices }}
+      - {dnn: {{ default "internet" $service.dnn | quote }}, cidr: {{ required "city.upfs uePools must cover every service" (index $slice.uePools $id) }}, natifname: n6}
     {{- end }}
     logger: {enable: true, level: info, reportCaller: false}
 ---
@@ -34,7 +37,7 @@ metadata:
   namespace: {{ $.Release.Namespace }}
   labels: {cityverse.io/site: {{ $slice.site }}, cityverse.io/compute-site-id: {{ $slice.site }}}
 spec:
-  replicas: 1
+  replicas: {{ int $slice.replicas }}
   strategy: {type: Recreate}
   selector:
     matchLabels: {{ $labels | toYaml | nindent 6 }}
@@ -45,11 +48,11 @@ spec:
         cityverse.io/site: {{ $slice.site }}
         cityverse.io/compute-site-id: {{ $slice.site }}
       annotations:
-        checksum/config: {{ dict "services" .Values.city.slices "transport" $slice | toJson | sha256sum }}
+        checksum/config: {{ dict "services" $.Values.city.slices "transport" $transport | toJson | sha256sum }}
         {{- if $.Values.nativeRuntime.enabled }}
         checksum/native-collector: {{ $.Values.nativeRuntime.upfEvidence | toJson | sha256sum }}
         {{- end }}
-        k8s.v1.cni.cncf.io/networks: {{ list (dict "name" $slice.n3Network "interface" "n3" "ips" (list (printf "%s.10/24" $slice.n3Subnet))) (dict "name" "n4" "interface" "n4" "ips" (list (printf "%s/24" $slice.n4Address))) (dict "name" $slice.n6Network "interface" "n6" "ips" (list (printf "%s.10/24" $slice.n6Subnet))) | toJson | quote }}
+        k8s.v1.cni.cncf.io/networks: {{ list (dict "name" $slice.n3Network "interface" "n3" "ips" (list (printf "%s.%d/24" $slice.n3Subnet (int $slice.n3Host)))) (dict "name" "n4" "interface" "n4" "ips" (list (printf "%s/24" $slice.n4Address))) (dict "name" $slice.n6Network "interface" "n6" "ips" (list (printf "%s.%d/24" $slice.n6Subnet (int $slice.n6Host)))) | toJson | quote }}
     spec:
       automountServiceAccountToken: false
       nodeSelector:
@@ -65,9 +68,10 @@ spec:
             - |
               echo 1 > /proc/sys/net/ipv4/ip_forward
               iptables -C FORWARD -j ACCEPT 2>/dev/null || iptables -A FORWARD -j ACCEPT
-              {{- range $service := .Values.city.slices }}
-              iptables -t nat -C POSTROUTING -s {{ $service.uePool }} -o n6 -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s {{ $service.uePool }} -o n6 -j MASQUERADE
-              ip rule show | grep -Fq 'from {{ $service.uePool }} lookup 1200' || ip rule add from {{ $service.uePool }} table 1200
+              {{- range $id, $service := $.Values.city.slices }}
+              {{- $pool := index $slice.uePools $id }}
+              iptables -t nat -C POSTROUTING -s {{ $pool }} -o n6 -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s {{ $pool }} -o n6 -j MASQUERADE
+              ip rule show | grep -Fq 'from {{ $pool }} lookup 1200' || ip rule add from {{ $pool }} table 1200
               {{- end }}
               ip route replace {{ $slice.n6Subnet }}.0/24 dev n6 table 1200
               ip route replace default via {{ $slice.n6Subnet }}.1 dev n6 table 1200
@@ -117,4 +121,5 @@ metadata: {name: upf-{{ $name }}-evidence, namespace: {{ $.Release.Namespace }}}
 spec:
   selector: {{ $labels | toYaml | nindent 4 }}
   ports: [{name: upf-evidence, port: 9081, targetPort: 9081, protocol: TCP}]
+{{- end }}
 {{- end }}

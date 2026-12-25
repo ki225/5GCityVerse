@@ -23,7 +23,7 @@ def output(*argv):
 def n6_plan(documents):
     nads = {}
     assigned = set()
-    sources = set()
+    sources = []
     for doc in documents:
         if not doc:
             continue
@@ -40,11 +40,13 @@ def n6_plan(documents):
                 addr = ipaddress.ip_interface(raw)
                 assigned.add(addr.ip)
                 if attachment.get('interface') == 'n6' and doc['kind'] in ('Pod','Deployment'):
-                    sources.add((attachment['name'], addr))
-    require(len(nads) == 1 and len(sources) == 1, 'Expected one rendered shared-UPF N6 source')
-    name, upf = sources.pop()
-    require(name in nads and upf.version == 4 and upf.network.prefixlen == 24,
+                    sources.append((attachment['name'], addr))
+    require(len(nads) == 1 and sources, 'Expected rendered shared-UPF N6 sources')
+    name, upf = next(((name, ip) for name, ip in sources if int(ip.ip) % 256 == 10), (None, None))
+    require(name in nads and upf.version == 4 and upf.network.prefixlen == 24
+            and all(other == name and addr.network == upf.network for other, addr in sources),
             'UPF does not belong to the rendered shared N6 attachment')
+    require(len({addr.ip for _, addr in sources}) == len(sources), 'UPF N6 addresses must be distinct')
     gateway, anchor = upf.network.network_address + 1, upf.network.broadcast_address - 1
     require(gateway not in assigned and anchor not in assigned, 'Reserved N6 host address used by a workload')
     return str(upf.ip), str(gateway), str(anchor)

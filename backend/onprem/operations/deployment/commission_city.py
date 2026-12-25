@@ -147,6 +147,10 @@ def partition(documents, mapping):
         key = doc['kind'], doc['metadata']['name']
         if key in workloads:
             row = workloads.pop(key)
+            if row.get('nfType') == 'UPF' and row.get('count') == 0:
+                require(key[0] == 'Deployment' and doc['spec']['replicas'] == 0, 'Expected dormant UPF')
+                retained.append(doc)
+                continue
             creates.append(dict(kind=key[0], name=key[1], siteId=row['siteId'],
                                 bootstrapTarget=row['componentId'],
                                 bootstrapKind='ran' if row['kind'] == 'ran' else 'core'))
