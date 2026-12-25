@@ -31,6 +31,9 @@ class CityDemandRepository(Journal):
                        "run_id TEXT NOT NULL, revision TEXT NOT NULL, source_json TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(run_id,revision))")
             db.execute("CREATE TABLE IF NOT EXISTS city_demand_startup_inputs ("
                        "run_id TEXT PRIMARY KEY, revision TEXT NOT NULL, bundle_json TEXT NOT NULL)")
+            db.execute("CREATE TABLE IF NOT EXISTS city_demand_offers ("
+                       "offer_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, revision TEXT NOT NULL, terms_json TEXT NOT NULL, "
+                       "status TEXT NOT NULL, choice INTEGER, result_revision TEXT, created_at TEXT NOT NULL, settled_at TEXT)")
 
     @staticmethod
     def _run(db, city_id, run_id):
@@ -201,19 +204,80 @@ class CityDemandRepository(Journal):
 
     def update(self, city_id, run_id, expected_revision, demands, now, validate):
         with self.write() as db:
-            row = self._run(db, city_id, run_id)
-            if row["state"] != "draft" or self._native_started(db, run_id):
-                fail(409, "draft.frozen", "Started or frozen scenario demands cannot be edited")
-            if expected_revision != str(row["head_revision"]):
-                fail(409, "draft.version_conflict", "Scenario demand revision changed")
-            source = self._source(db, row, expected_revision)
-            source["serviceDemands"] = deepcopy(demands)
-            revision = str(row["head_revision"] + 1)
-            source["scenarioDemandRef"]["revision"] = revision
-            validate(source)
-            self._write_version(db, run_id, revision, source, now)
-            db.execute("UPDATE city_demand_runs SET head_revision=?,updated_at=? WHERE run_id=?",
-                       (int(revision), now, run_id))
+            row = self._editable(db, city_id, run_id, expected_revision)
+            self._revise(db, row, demands, now, validate)
+            return self._view(db, self._run(db, city_id, run_id))
+
+    def _editable(self, db, city_id, run_id, expected_revision):
+        row = self._run(db, city_id, run_id)
+        if row["state"] != "draft" or self._native_started(db, run_id):
+            fail(409, "draft.frozen", "Started or frozen scenario demands cannot be edited")
+        if expected_revision != str(row["head_revision"]):
+            fail(409, "draft.version_conflict", "Scenario demand revision changed")
+        return row
+
+    def _revise(self, db, row, demands, now, validate):
+        run_id = row["run_id"]
+        source = self._source(db, row, str(row["head_revision"]))
+        source["serviceDemands"] = deepcopy(demands)
+        revision = str(row["head_revision"] + 1)
+        source["scenarioDemandRef"]["revision"] = revision
+        validate(source)
+        self._write_version(db, run_id, revision, source, now)
+        db.execute("UPDATE city_demand_runs SET head_revision=?,updated_at=? WHERE run_id=?",
+                   (int(revision), now, run_id))
+        self._supersede(db, run_id, now)
+        return revision
+
+    @staticmethod
+    def _supersede(db, run_id, now):
+        db.execute("UPDATE city_demand_offers SET status='superseded',settled_at=? "
+                   "WHERE run_id=? AND status='pending'", (now, run_id))
+
+    @staticmethod
+    def _offer_view(row):
+        return {"offerId": row["offer_id"], "revision": row["revision"], "terms": json.loads(row["terms_json"]),
+                "status": row["status"], "choice": row["choice"], "resultRevision": row["result_revision"],
+                "createdAt": row["created_at"], "settledAt": row["settled_at"]}
+
+    def offer(self, city_id, run_id, revision, terms, now):
+        offer_id = "offer-" + str(uuid4())
+        with self.write() as db:
+            self._editable(db, city_id, run_id, revision)
+            self._supersede(db, run_id, now)
+            db.execute("INSERT INTO city_demand_offers VALUES(?,?,?,?,?,?,?,?,?)",
+                       (offer_id, run_id, revision, encoded(terms), "pending", None, None, now, None))
+            return self._offer_view(db.execute("SELECT * FROM city_demand_offers WHERE offer_id=?",
+                                               (offer_id,)).fetchone())
+
+    def history(self, city_id, run_id):
+        with self.read() as db:
+            self._run(db, city_id, run_id)
+            rows = db.execute("SELECT * FROM city_demand_offers WHERE run_id=? ORDER BY rowid DESC LIMIT 50",
+                              (run_id,)).fetchall()
+            return [self._offer_view(row) for row in rows]
+
+    def settle(self, city_id, run_id, revision, offer_id, index, now, validate):
+        with self.write() as db:
+            row = self._editable(db, city_id, run_id, revision)
+            offer = db.execute("SELECT * FROM city_demand_offers WHERE offer_id=? AND run_id=?",
+                               (offer_id, run_id)).fetchone()
+            if offer is None:
+                fail(404, "negotiation.not_found", "Offer not found")
+            if offer["status"] != "pending" or offer["revision"] != revision:
+                fail(409, "negotiation.not_pending", "Offer is no longer pending")
+            status, result_revision = "rejected", None
+            if index is not None:
+                alternatives = json.loads(offer["terms_json"])["alternatives"]
+                if type(index) is not int or not 0 <= index < len(alternatives):
+                    fail(422, "negotiation.invalid_choice", "Offer alternative does not exist")
+                status = "accepted"
+            db.execute("UPDATE city_demand_offers SET status=?,choice=?,settled_at=? WHERE offer_id=?",
+                       (status, index, now, offer_id))
+            if index is not None:
+                result_revision = self._revise(db, row, alternatives[index]["serviceDemands"], now, validate)
+                db.execute("UPDATE city_demand_offers SET result_revision=? WHERE offer_id=?",
+                           (result_revision, offer_id))
             return self._view(db, self._run(db, city_id, run_id))
 
     def freeze(self, city_id, run_id, expected_revision, now, startup_bundle):
@@ -222,6 +286,9 @@ class CityDemandRepository(Journal):
             if expected_revision != str(row["head_revision"]):
                 fail(409, "draft.version_conflict", "Scenario demand revision changed")
             if row["state"] != "frozen":
+                if db.execute("SELECT 1 FROM city_demand_offers WHERE run_id=? AND status='pending'",
+                              (run_id,)).fetchone():
+                    fail(409, "negotiation.pending", "Pending offer must be settled before freeze")
                 text = encoded(startup_bundle)
                 db.execute("INSERT INTO city_demand_startup_inputs VALUES(?,?,?)",
                            (run_id, expected_revision, text))
