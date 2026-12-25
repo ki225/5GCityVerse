@@ -130,6 +130,38 @@ def record_event(snapshot, item, stamp):
     snapshot.setdefault("aiEvents", []).append(event)
 
 
+def nf_impact(d, results):
+    readback = d.get("readback") or {}
+    costs = d.get("nfDeployment") or {}
+    before_cost = readback.get("totalCostBefore", costs.get("totalCost"))
+    after_cost = readback.get("totalCostAfter")
+    if "totalCostAfter" not in readback:
+        options = (costs.get("options") or {}).get(readback.get("deployment"), ())
+        after_cost = next((o.get("totalCost") for o in options
+                           if o.get("replicas") == readback.get("readyReplicas")), None)
+    metrics = [m for r in results for m in r["metrics"]]
+
+    def ratio(key):
+        if not metrics or any(m[key] is None for m in metrics) or any(not r["metrics"] for r in results):
+            return None
+        return sum(all(m[key] for m in r["metrics"]) for r in results) / len(results)
+
+    before, after = ratio("metBefore"), ratio("metAfter")
+    rollback = True
+    if before is None or after is None or not all(r.get("comparable", r["sameJob"]) for r in results):
+        reason = "incomparable"
+    elif any(m["deltaDeficit"] < 0 for m in metrics):
+        reason = "qos_regression"
+    elif after > before:
+        rollback, reason = False, "qos_improved"
+    elif before_cost is not None and after_cost is not None and after_cost < before_cost:
+        rollback, reason = False, "cost_reduced"
+    else:
+        reason = "no_benefit"
+    return dict(beforeCost=before_cost, afterCost=after_cost, beforeMetRatio=before,
+                afterMetRatio=after, rollbackRequired=rollback, reason=reason)
+
+
 def measure(snapshot, sample, stamp):
     demand = sample["demandId"]
     for d in reversed(snapshot.get("aiDecisions", ())):
@@ -150,9 +182,9 @@ def measure(snapshot, sample, stamp):
             break
         if sample.get("direction") == "bidirectional" and (sample.get("downlink") or {}).get("windowOpenedAt", 0) < d["appliedAt"]:
             break
-        window = sample.get("receiverWindow")
-        if (window and any(is_rate_target(t) and t.get("windowMs") == 5000 for t in targets)
-                and window["closedAt"] - window["seconds"] < d["appliedAt"]):
+        windows = [leg.get("receiverWindow") for leg in (sample, sample.get("downlink") or {})]
+        if (any(is_rate_target(t) and t.get("windowMs") == 5000 for t in targets)
+                and any(w and w["closedAt"] - w["seconds"] < d["appliedAt"] for w in windows)):
             break
         probe = sample.get("applicationProbe") or {}
         if (any(is_rtt_target(t) or is_loss_target(t) for t in targets)
@@ -160,9 +192,26 @@ def measure(snapshot, sample, stamp):
             break
         before = d["baseline"].get(demand, {})
         before_matches = echo_matches(before, before.get("applicationProbe") or {})
+        nf = "nfDeployment" in d
+        same_job = bool(
+            before.get("nativeJobId")
+            and before["nativeJobId"] == sample.get("nativeJobId")
+            and before.get("jobStartedAt") == sample.get("jobStartedAt")
+        )
+        readback = d.get("readback") or {}
+        comparable = same_job
+        if nf and sample["ueId"] in (readback.get("previousUpfs") or {}):
+            replacement = (readback.get("replacementJobs") or {}).get(demand)
+            comparable = bool(before.get("nativeJobId") and replacement and not same_job
+                              and sample.get("nativeJobId") == replacement)
+        if nf and sample.get("direction") == "bidirectional":
+            comparable = comparable and all(
+                (leg.get("downlink") or {}).get("nativeJobId") == str(leg.get("nativeJobId")) + "-dl"
+                for leg in (before, sample))
+        wrong_job = nf and not comparable
         comparison = []
         for target in targets:
-            old, new = metric(target, before), metric(target, sample)
+            old, new = metric(target, before), None if wrong_job else metric(target, sample)
             if (is_rtt_target(target) or is_loss_target(target)) and not before_matches:
                 old = None
 
@@ -181,17 +230,11 @@ def measure(snapshot, sample, stamp):
                 )
             )
         lost_all = probe.get("sent", 0) > 0 and probe.get("received") == 0 and probe.get("lossRatio") == 1
-        if any(m["after"] is None and not (m["metric"] == "app_rtt_ms" and lost_all) for m in comparison):
+        if not wrong_job and any(
+                m["after"] is None and not (m["metric"] == "app_rtt_ms" and lost_all) for m in comparison):
             break
-        d.setdefault("comparisons", {})[demand] = dict(
-            ue=sample["ueId"],
-            metrics=comparison,
-            sameJob=bool(
-                before.get("nativeJobId")
-                and before["nativeJobId"] == sample.get("nativeJobId")
-                and before.get("jobStartedAt") == sample.get("jobStartedAt")
-            ),
-        )
+        d.setdefault("comparisons", {})[demand] = dict(ue=sample["ueId"], metrics=comparison, sameJob=same_job,
+                                                       comparable=comparable)
         d["afterSampleIds"].append(f"{snapshot['roundId']}:{sample['sequence']}")
         if set(d["comparisons"]) == set(d["targets"]):
             metrics = [m for r in d["comparisons"].values() for m in r["metrics"]]
@@ -202,6 +245,10 @@ def measure(snapshot, sample, stamp):
             elif changes and None not in changes:
                 improved = any(v > 0 for v in changes)
             met = [m["metAfter"] for m in metrics]
+            extra = {}
+            if nf:
+                impact = extra["impact"] = nf_impact(d, d["comparisons"].values())
+                improved = None if impact["reason"] == "incomparable" else not impact["rollbackRequired"]
             snapshot["sequence"] += 1
             record_event(
                 snapshot,
@@ -219,6 +266,7 @@ def measure(snapshot, sample, stamp):
                         else "incomparable",
                         measuredAt=stamp,
                         comparisons=d["comparisons"],
+                        **extra,
                     ),
                 ),
                 stamp,

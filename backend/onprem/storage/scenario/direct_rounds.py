@@ -166,7 +166,7 @@ class DirectRounds:
                     decision = json.loads(row[0])
                     changes = {}
                     for comparison in decision.get('comparisons', {}).values():
-                        if not comparison.get('sameJob'):
+                        if not comparison.get('comparable', comparison.get('sameJob')):
                             continue
                         for m in comparison['metrics']:
                             if (m['metric'] in (RATE_METRIC, RTT_METRIC, LOSS_METRIC)
