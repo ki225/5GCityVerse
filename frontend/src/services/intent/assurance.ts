@@ -1,5 +1,6 @@
 import { api, withQuery } from '../apiPaths'
 import { workspaceRequest } from './cityDemandWorkspace'
+import { parseAssuranceDemands, parseManagementReport } from './managementReport'
 
 export type Mode = 'automatic' | 'manual'
 
@@ -25,24 +26,14 @@ export async function readAssurance(roundId: string, signal?: AbortSignal) {
   const value = object(await workspaceRequest(withQuery(api.networkState, { roundId }), { signal }))
   if (value.roundId !== roundId) invalid()
   const assurance = object(value.assurance), metadata = object(value.metadata), capacity = object(metadata.capacity)
+  const report = parseManagementReport(value.managementReport)
   return {
     mode: one(value.mode, modes),
     status: one(assurance.status, statuses),
     needsRenegotiation: flag(assurance.needsRenegotiation),
-    demands: entries(assurance.demands, row => ({
-      status: one(row.status, statuses),
-      reasons: texts(row.reasons),
-      breaches: count(row.consecutiveBreaches),
-      ageSeconds: nullable(row.evidence, evidence => nonnegative(object(evidence).ageSeconds)),
-      values: row.evidence === null ? [] : array(object(row.evidence).values).map(entry => {
-        const metric = object(entry)
-        return {
-          id: text(metric.targetId), metric: text(metric.metric), unit: text(metric.unit),
-          threshold: nonnegative(metric.threshold), comparator: one(metric.comparator, ['lte', 'gte']),
-          value: nullable(metric.value, nonnegative), met: nullable(metric.met, flag),
-        }
-      }),
-    })),
+    demands: parseAssuranceDemands(assurance.demands),
+    managementReport: report?.roundId === roundId ? report : undefined,
+    managementReportInvalid: value.managementReport != null && report?.roundId !== roundId,
     metrics: entries(metadata.metrics, row => ({ status: one(row.status, freshness), ageSeconds: nullable(row.ageSeconds, nonnegative) })),
     resources: Object.entries(object(metadata.resources)).map(([kind, status]) => ({ kind: text(kind), status: one(status, freshness) })),
     nodeStatus: one(capacity.status, freshness),
