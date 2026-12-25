@@ -4,6 +4,29 @@ from __future__ import annotations
 
 from typing import Any
 from backend.onprem.core.errors import LocalKubernetesError
+from backend.onprem.core.time_codec import COMMISSION_WINDOW, seconds
+
+
+def receiver_time(sample):
+    interval = sample.get("receiverWindow") or sample.get("receiverInterval") or {}
+    return seconds(interval.get("closedAt", sample.get("sampledAt", sample.get("observedAt"))), measurement=True)
+
+
+def receiver_matches(row, sample):
+    return not row.get("measurementError") and all(
+        row.get(k) is None or row[k] == sample.get(field)
+        for k, field in (("jobId", "nativeJobId"), ("jobStartedAt", "jobStartedAt"), ("direction", "direction"))
+    ) and (sample.get("pduSessionId") is None or sample["pduSessionId"] == row.get("pduSessionId"))
+
+
+def receiving_at(row, now):
+    sample = row.get("receiverMeasurement") or {}
+    closed = receiver_time(sample)
+    if (row.get("receiverVerified") and not row.get("trafficStopped") and receiver_matches(row, sample)
+            and closed is not None and COMMISSION_WINDOW.contains_age(now - closed)
+            and sample.get("receivedBytes", 0) > 0):
+        return closed
+    return None
 
 def daily_observation_summary(observation: dict[str, Any]) -> dict[str, Any]:
     """Summarize the recorded state of the configured slices."""

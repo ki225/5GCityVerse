@@ -6,6 +6,7 @@ from backend.onprem.agents.experience import guidance, summarize
 from backend.onprem.agents.reviews import reviews
 from backend.onprem.core.time_codec import COMMISSION_MAX_AGE_SECONDS, FUTURE_SKEW_SECONDS, seconds
 from backend.onprem.domain.city.startup import deployed_gnb_cells
+from backend.onprem.domain.evidence.measurements import receiver_matches, receiver_time
 from backend.onprem.domain.scenarios.assurance import assurance
 from backend.onprem.runtime.ue.direct_gnb import serving_topology
 from backend.onprem.runtime.ue.gnb_deployment import ready
@@ -117,9 +118,9 @@ def network_state(context, body, current, latest_rtt, *, now=None):
                             measurementFailed=bool(row.get("measurementError")),
                             **{k: row.get(k) for k in _ROW_FIELDS})
         sample = sample or {}
-        observed = (sample.get("receiverInterval") or {}).get("closedAt") or sample.get("sampledAt") or sample.get("observedAt")
+        observed = receiver_time(sample)
         metrics[key] = _freshness(observed, now, COMMISSION_MAX_AGE_SECONDS)
-        if row.get("measurementError") or (row.get("jobId") and sample.get("nativeJobId") != row["jobId"]):
+        if not receiver_matches(row, sample):
             metrics[key]["status"] = "unknown"
     cache = context.kube_cache
     return dict(
@@ -129,6 +130,6 @@ def network_state(context, body, current, latest_rtt, *, now=None):
         roundId=current.get("roundId"), sequence=current.get("sequence"),
         metadata=dict(
             generatedAt=now, maxAgeSeconds=COMMISSION_MAX_AGE_SECONDS, metrics=metrics,
-            latestRtt=_freshness((latest_rtt or {}).get("observedAt"), now, COMMISSION_MAX_AGE_SECONDS),
+            latestRtt=_freshness((latest_rtt or {}).get("windowEnd", (latest_rtt or {}).get("observedAt")), now, COMMISSION_MAX_AGE_SECONDS),
             resources={kind: _source(cache, kind) for kind in _KINDS},
             topology=_topology(context), capacity=_nodes(cache)))

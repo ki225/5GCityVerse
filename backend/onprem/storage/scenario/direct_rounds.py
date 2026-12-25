@@ -7,6 +7,8 @@ from uuid import uuid4
 
 from backend.onprem.domain.intents.quality_targets import LOSS_METRIC, RATE_METRIC, RTT_METRIC
 from backend.onprem.domain.scenarios.demand import idle_snapshot
+from backend.onprem.domain.evidence.measurements import receiving_at
+from backend.onprem.core.time_codec import COMMISSION_WINDOW
 from backend.onprem.domain.scenarios.lifecycle import round_released
 
 
@@ -50,13 +52,17 @@ class DirectRounds:
     @staticmethod
     def network_json(value):
         rows = value['startupReceipt']['demands']
+        current = time.time()
         return json.dumps(dict(stage=value['stage'], generation=value['generation'], observedAt=value['observedAt'],
-            traffic=sorted({d['ueId'] for d in rows if d.get('receiverVerified')})))
+            receivers=[[d['ueId'], closed] for d in rows if (closed := receiving_at(d, current)) is not None]))
 
     def network_status(self):
         with self.database.readonly_connection() as db:
             row = db.execute('SELECT network_json FROM rounds ORDER BY ordinal DESC LIMIT 1').fetchone()
             current = json.loads(row[0]) if row else {}
+            now = time.time()
+            current['traffic'] = sorted({ue for ue, closed in current.pop('receivers', ())
+                                         if COMMISSION_WINDOW.contains_age(now - closed)})
             current['sessions'] = dict(db.execute('SELECT ue_id,pod_uid FROM city_session_bindings'))
             return current
 

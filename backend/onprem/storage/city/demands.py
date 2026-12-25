@@ -2,6 +2,9 @@
 from copy import deepcopy
 import hashlib
 import json
+import time
+from backend.onprem.domain.evidence.measurements import receiving_at, receiver_time, receiver_matches
+from backend.onprem.core.time_codec import COMMISSION_WINDOW
 from uuid import uuid4
 
 from backend.onprem.core.errors import ApplicationError
@@ -156,16 +159,25 @@ class CityDemandRepository(Journal):
         if stored is not None:
             snapshot = json.loads(stored[0])
             receipt = snapshot.get("startupReceipt") or {}
+            now = time.time()
             result["demands"] = [{k: d[k] for k in (
                 "demandId", "ueId", "state", "step", "reason", "position", "positionSource",
                 "expectedGnbId", "actualGnbId", "pduSessionId", "applicationReady", "trafficRunIds", "subIntentTasks",
                 "receiverMeasurement", "measurementError", "cleanupStatus", "cleanupError") if d.get(k) is not None}
                 | {**({"registrationObserved": True} if d.get("registered") else {}),
-                   "receiverTrafficObserved": d.get("receiverVerified", False)}
+                   "receiverTrafficObserved": receiving_at(d, now) is not None}
                 for d in receipt["demands"]]
             from backend.onprem.domain.scenarios.lifecycle import round_released
             if not round_released(snapshot):
+                for item, row in zip(result["demands"], receipt.get("demands", ())):
+                    sample = item.get("receiverMeasurement") or {}
+                    closed = receiver_time(sample)
+                    if closed is None or not COMMISSION_WINDOW.contains_age(now - closed) or not receiver_matches(row, sample):
+                        item.pop("receiverMeasurement", None)
                 result["manualEndAvailable"] = True
+            else:
+                for item in result["demands"]:
+                    item["receiverTrafficObserved"] = bool((item.get("receiverMeasurement") or {}).get("receivedBytes"))
             result["status"] = {"starting": "running", "cleaning": "running"}.get(snapshot["stage"], snapshot["stage"])
         return result
 
