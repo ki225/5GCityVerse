@@ -19,7 +19,7 @@ class DecisionTest(unittest.IsolatedAsyncioTestCase):
             scenarioRunId="run", configRevision="c", scenarioRevision="s", demands=[demand], participants=[]))
         row = dict(demand, state="traffic-active", pduEstablished=True, trafficStarted=True, pduSessionId=1)
         self.current = DirectRounds.snapshot(self.body, "queue", [row], stage="running")
-        store = SimpleNamespace(current=lambda run: self.current, decision_inputs=lambda run: (self.body, None))
+        store = SimpleNamespace(current=lambda run: self.current, related_outcomes=lambda run: [], decision_inputs=lambda run: (self.body, None))
         self.direct = SimpleNamespace(store=store, stopping=set(), save=self.save)
         self.client = SimpleNamespace(model="offline", structured=AsyncMock(side_effect=self.reply))
         self.context = SimpleNamespace(

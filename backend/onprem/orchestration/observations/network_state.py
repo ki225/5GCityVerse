@@ -1,6 +1,9 @@
+import asyncio
 import math
 import time
 
+from backend.onprem.agents.experience import guidance, summarize
+from backend.onprem.agents.reviews import reviews
 from backend.onprem.core.time_codec import COMMISSION_MAX_AGE_SECONDS, FUTURE_SKEW_SECONDS, seconds
 from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.domain.scenarios.assurance import assurance
@@ -86,6 +89,16 @@ def _interval(sample):
             continue
         value[key] = {name: (sample.get(key) or {}).get(name) for name in ("bits_per_second", "start", "end", "seconds", "closedAt")}
     return dict(value, applicationProbe=_probe(sample.get("applicationProbe")))
+
+
+async def decision_context(context, body, current, latest_rtt):
+    store = context.round_coordinator.direct.store
+    outcomes = await asyncio.to_thread(store.related_outcomes, current["roundId"])
+    state = network_state(context, body, current, latest_rtt)
+    state["memory"] = summarize(outcomes)
+    state["agentReviews"] = reviews(context.agent_registry, state)
+    state["guidance"] = guidance(state)
+    return state
 
 
 def network_state(context, body, current, latest_rtt, *, now=None):

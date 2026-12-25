@@ -1,7 +1,7 @@
 from starlette.responses import JSONResponse
 
 from backend.onprem.api.common.http_boundary import command_body, query_id, required_id
-from backend.onprem.orchestration.observations.network_state import network_state
+from backend.onprem.orchestration.observations.network_state import decision_context
 from backend.onprem.core.errors import ApplicationError
 from backend.onprem.intents.application.execution import invoke
 
@@ -39,7 +39,7 @@ class AgentController:
         if not current or current['stage'] != 'running':
             raise ApplicationError(409, 'agent.not_running', 'Network state requires a running round')
         body, rtt = await invoke(store.decision_inputs, run)
-        return JSONResponse(network_state(self.context, body, current, rtt), headers={'Cache-Control': 'no-store'})
+        return JSONResponse(await decision_context(self.context, body, current, rtt), headers={'Cache-Control': 'no-store'})
 
     async def control(self, request):
         body = await command_body(request)

@@ -14,9 +14,8 @@ from backend.onprem.domain.intents.contracts import closed
 from backend.onprem.governance.authorization import ActionAuthorization
 from backend.onprem.governance.managed_actions import scale_rejection
 from backend.onprem.domain.intents.proposal_schema import validate
-from backend.onprem.orchestration.observations.network_state import network_state
+from backend.onprem.orchestration.observations.network_state import decision_context
 from backend.onprem.agents.delegation import Delegation
-from backend.onprem.agents.reviews import reviews
 from backend.onprem.runtime.scenarios.decision_actions import action_catalog
 from backend.onprem.runtime.ue.direct_gnb import candidates, serving_topology
 
@@ -151,9 +150,8 @@ class DirectDecisionRunner:
                 self.authorization.require_planner()
                 body, latest_rtt = await asyncio.to_thread(direct.store.decision_inputs, run)
                 targets = body.get("qualityTargets", {})
-                data = network_state(self.context, body, current, latest_rtt)
+                data = await decision_context(self.context, body, current, latest_rtt)
                 demands = data["demands"]
-                data["agentReviews"] = reviews(self.context.agent_registry, data)
                 data["previousDecisions"] = [
                     {k: d.get(k) for k in ("choice", "applied", "improved", "errorCode", "comparisons")}
                     for d in current.get("aiDecisions", [])[-5:]
@@ -193,7 +191,9 @@ class DirectDecisionRunner:
                         roles,
                         "qos_policy",
                     )
-                    await event("discussed", discussion=notes, agentReviews=data["agentReviews"], provenance=list(provenance))
+                    await event("discussed", discussion=notes, agentReviews=data["agentReviews"],
+                                memory=data["memory"], guidance=data["guidance"], assurance=data["assurance"],
+                                provenance=list(provenance))
                     phase = "decision"
                     plan = await ask(
                         client,
@@ -203,6 +203,8 @@ class DirectDecisionRunner:
                         "When a target is missed and a change can address it, select that change. "
                         "Maintain requested service and traffic. Stop or remove only an unwanted workload. "
                         "Consider offered rate, receiver rate, loss, RTT, past effects and disruption. "
+                        "Use measured outcomes as context only. Explain any repeated regression. "
+                        "For sustained breaches recommend renegotiation without silently lowering any target. "
                         "Explain your choice in Traditional Chinese.",
                         schema,
                         "capacity_deployment",
