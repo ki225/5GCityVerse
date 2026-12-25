@@ -98,12 +98,16 @@ def events(output, since):
 
 
 def usable(value, sender):
-    return (value.get('sender') is sender and not value.get('omitted')
+    return (all(type(value.get(k)) in (int, float) and math.isfinite(value[k])
+                for k in ('start', 'end', 'seconds', 'bits_per_second'))
+            and value.get('sender') is sender and not value.get('omitted')
             and value['end'] > value['start'] >= 0 and value['seconds'] > 0
-            and value['bytes'] > 0 and math.isfinite(value['bits_per_second'])
-            and value['bits_per_second'] > 0 and (sender or
+            and type(value.get('bytes')) is int and value['bytes'] >= 0
+            and value['bits_per_second'] >= 0
+            and (value['bytes'] > 0) == (value['bits_per_second'] > 0) and (sender or
                 (type(value.get('packets')) is int and type(value.get('lost_packets')) is int
-                 and 0 <= value['lost_packets'] < value['packets'])))
+                 and 0 <= value['lost_packets'] <= value['packets']
+                 and (value['bytes'] > 0) == (value['lost_packets'] < value['packets']))))
 
 
 def latest_counter(output, sender, since=0):
@@ -119,9 +123,17 @@ def latest_counter(output, sender, since=0):
             break
         if kind != 'interval':
             continue
-        value = event['data']['sum']
-        if usable(value, sender):
-            return dict(value, closedAt=stamp) if stamp else value
+        data = event.get('data')
+        value = data.get('sum') if isinstance(data, dict) else None
+        if not isinstance(value, dict):
+            return None
+        if value.get('sender') is not sender or value.get('omitted'):
+            continue
+        if not usable(value, sender):
+            return None
+        if not sender:
+            value['lost_percent'] = 100 * value['lost_packets'] / value['packets'] if value['packets'] else None
+        return dict(value, closedAt=stamp) if stamp else value
     if ended is not None:
         raise IperfEnded('iperf ended: ' + ended)
     return None
@@ -274,7 +286,9 @@ class ScenarioJob:
                             await asyncio.sleep(.5)
                         continue
                     if sample:
-                        break
+                        if sample['receivedBytes'] > 0:
+                            break
+                        last_error = 'receiver interval has zero throughput'
                     await asyncio.sleep(.5)
         except TimeoutError:
             raise TimeoutError(f"No valid receiver interval for job {self.row['jobId']} within 30s: "

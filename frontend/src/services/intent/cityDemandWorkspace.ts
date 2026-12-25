@@ -248,12 +248,12 @@ function parseNativeExecution(value:Record<string,any>, bounds?:MetreBounds):Nat
       let receiverMeasurement: NonNullable<NativeExecution['demands']>[number]['receiverMeasurement']
       let receiverMeasurementInvalid:true|undefined
       if(sample!==undefined){
-        // One malformed or zero-rate row must not void the other UEs' measurements.
-        if(!object(sample)||row.receiverTrafficObserved!==true||!string(sample.nativeJobId)
-          ||!row.trafficRunIds?.includes(sample.nativeJobId)||!number(sample.receivedMbps)||sample.receivedMbps<=0
-          ||!number(sample.seconds)||sample.seconds<=0||!number(sample.receivedBytes)||!Number.isSafeInteger(sample.receivedBytes)||sample.receivedBytes<=0
-          ||!number(sample.packets)||!Number.isSafeInteger(sample.packets)||!Number.isSafeInteger(sample.lostPackets)
-          ||sample.lostPackets<0||sample.lostPackets>=sample.packets)receiverMeasurementInvalid=true
+        if(!object(sample)||!string(sample.nativeJobId)||!row.trafficRunIds?.includes(sample.nativeJobId)
+          ||!number(sample.seconds)||!count(sample.receivedBytes)||!count(sample.packets)||!count(sample.lostPackets)
+          ||!(sample.receivedMbps===0||number(sample.receivedMbps))
+          ||(sample.receivedBytes>0&&row.receiverTrafficObserved!==true)
+          ||(sample.receivedBytes>0)!==(sample.receivedMbps>0)||sample.lostPackets>sample.packets
+          ||(sample.receivedBytes>0)!==(sample.lostPackets<sample.packets))receiverMeasurementInvalid=true
         else receiverMeasurement={nativeJobId:sample.nativeJobId,receivedBytes:sample.receivedBytes,receivedMbps:sample.receivedMbps,
           packets:sample.packets,lostPackets:sample.lostPackets,seconds:sample.seconds}
       }
