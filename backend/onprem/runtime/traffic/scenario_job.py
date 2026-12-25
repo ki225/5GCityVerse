@@ -83,8 +83,7 @@ class IperfEnded(RuntimeError):
         self.client_ended = client_ended
 
 
-def latest_counter(output, sender, since=0):
-    ended = None
+def events(output, since):
     for line in reversed(output.splitlines()):
         try:
             stamp = None
@@ -94,10 +93,22 @@ def latest_counter(output, sender, since=0):
             event = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(event, dict):
-            continue
-        if stamp is not None and stamp < since:
-            continue
+        if isinstance(event, dict) and (stamp is None or stamp >= since):
+            yield stamp, event
+
+
+def usable(value, sender):
+    return (value.get('sender') is sender and not value.get('omitted')
+            and value['end'] > value['start'] >= 0 and value['seconds'] > 0
+            and value['bytes'] > 0 and math.isfinite(value['bits_per_second'])
+            and value['bits_per_second'] > 0 and (sender or
+                (type(value.get('packets')) is int and type(value.get('lost_packets')) is int
+                 and 0 <= value['lost_packets'] < value['packets'])))
+
+
+def latest_counter(output, sender, since=0):
+    ended = None
+    for stamp, event in events(output, since):
         kind = event.get('event')
         if kind in ('end', 'error'):
             if kind == 'error':
@@ -109,15 +120,41 @@ def latest_counter(output, sender, since=0):
         if kind != 'interval':
             continue
         value = event['data']['sum']
-        if (value.get('sender') is sender and not value.get('omitted')
-                and value['end'] > value['start'] >= 0 and value['seconds'] > 0
-                and value['bytes'] > 0 and math.isfinite(value['bits_per_second'])
-                and value['bits_per_second'] > 0 and (sender or
-                    (type(value.get('packets')) is int and type(value.get('lost_packets')) is int
-                     and 0 <= value['lost_packets'] < value['packets']))):
+        if usable(value, sender):
             return dict(value, closedAt=stamp) if stamp else value
     if ended is not None:
         raise IperfEnded('iperf ended: ' + ended)
+    return None
+
+
+def receiver_window(output, since):
+    if not since:
+        return None
+    rows = []
+    try:
+        for stamp, event in events(output, since):
+            kind = event.get('event')
+            if kind in ('start', 'end', 'error'):
+                return None
+            if kind != 'interval':
+                continue
+            value = event['data']['sum']
+            if not stamp or not usable(value, False) or abs(value['end'] - value['start'] - value['seconds']) > .05:
+                return None
+            if rows:
+                later, closed = rows[-1]
+                if abs(later['start'] - value['end']) > .05 or abs(closed - stamp - later['seconds']) > .5:
+                    return None
+            rows.append((value, stamp))
+            seconds = sum(row['seconds'] for row, _ in rows)
+            if seconds > 5.05:
+                return None
+            if seconds >= 4.95:
+                total = sum(row['bytes'] for row, _ in rows)
+                return dict(bytes=total, bits_per_second=total * 8 / seconds, seconds=seconds,
+                            start=value['start'], end=rows[0][0]['end'], closedAt=rows[0][1])
+    except (KeyError, TypeError):
+        return None
     return None
 
 
@@ -196,11 +233,13 @@ class ScenarioJob:
             errors.append('server: ' + str(error))
         if errors:
             raise IperfEnded(' | '.join(errors), client_ended=client_ended)
+        window = receiver_window(server, r.get('jobStartedAt')) if uplink else None
         client, server = client_counter, server_counter
         sender, receiver = (client, server) if uplink else (server, client)
         if not receiver or (receiver.get('closedAt') and receiver['closedAt'] < r.get('jobStartedAt', 0)):
             return None
-        return dict(nativeJobId=r['jobId'], jobStartedAt=r.get('jobStartedAt'), direction=r['direction'], receivedBytes=receiver['bytes'],
+        return dict({'receiverWindow': window} if window else {}, nativeJobId=r['jobId'],
+                    jobStartedAt=r.get('jobStartedAt'), direction=r['direction'], receivedBytes=receiver['bytes'],
                     receivedMbps=receiver['bits_per_second'] / 1e6, seconds=receiver['seconds'],
                     packets=receiver.get('packets'), lostPackets=receiver.get('lost_packets'),
                     receiverInterval=receiver, senderInterval=sender, sampledAt=started, applicationProbe=echo,
