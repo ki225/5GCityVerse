@@ -59,6 +59,14 @@ export function bootstrapReason(code: string) {
 }
 
 const workspaceMessages:Record<string,string>={
+  'management_goals_invalid':'管理目標無效，請確認指標、數值及允許的範圍。',
+  'scenario.preauthorization_required':'自動調整資源需要操作及核准權限，請改用唯讀觀察或由具備權限的操作員啟動。',
+  'unsupported_measurement':'此流量無法量測指定的指標，請修改目標。',
+  'throughput_exceeds_offered':'吞吐量目標超過發送速率，請先評估可接受的目標。',
+  'rtt_exceeded':'預估往返延遲超過目標，請先評估替代方案。',
+  'rate_exceeded':'預估吞吐量未達目標，請先評估替代方案。',
+  'loss_exceeded':'預估封包遺失率超過目標，請先評估替代方案。',
+  'negotiation.expired':'方案已過期，請重新評估。',
   'negotiation.pending':'目前有待決定的方案，請先接受、拒絕或提出反方案。',
   'capacity_exceeded':'要求速率超過部署容量，請調整需求或先協商速率。',
   'empty_demands':'請先新增服務需求。',
@@ -75,6 +83,11 @@ const workspaceMessages:Record<string,string>={
   traffic_rate_not_editable:'此流量類型不允許修改發送速率。',
   service_not_entitled:'所選 UE 未被授權使用此服務。',
   unknown_outcome_retry_exact_request:'前次寫入結果未知，請使用原請求核對，不可建立新請求。',
+  'intent.admission_required':'請先受理本次實驗的管理目標。',
+  'intent.admission_mismatch':'意圖已解除或版本不符，請重新受理。',
+  'intent.already_admitted':'此版本已受理，請回原頁面啟動或先解除既有意圖。',
+  'intent.run_owned':'另一個意圖已啟動此回合，請建立新實驗。',
+  'intent.stop_required':'請先取消排隊或結束回合，再解除意圖。',
   admission_not_ready:'需求尚未受理', startup_not_confirmed:'尚未確認啟動結果',
   workspace_request_failed:terms.failed,
   'draft.definition_incomplete':'系統品質或連線保持定義尚未完整，需求仍保留為可編輯草稿。',

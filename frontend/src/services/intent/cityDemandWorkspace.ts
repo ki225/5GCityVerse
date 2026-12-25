@@ -6,6 +6,8 @@ import { validateCityDemandRequest, type CityDemandRequest } from './cityDemand'
 import {parseScenarioSubmission,parseScenarioReadiness,type ScenarioSubmission} from '../../onprem/services/scenarioFlow'
 import {parseDiscussion,type DiscussionView} from './discussion'
 import type {DemandLimits} from '../../domain/scenarioLimits'
+import {parseManagementReport, type ManagementReport} from './managementReport'
+import type {ManagementGoalsValue} from '../../city-map/domain/managementGoals'
 
 export type QualityLevel = '基本' | '高品質'
 export type ContinuityRequirement = '嚴格連線保持' | '僅觀測連線狀態'
@@ -38,6 +40,8 @@ export interface DemandDraft {
   scenarioDemandRef: CityDemandRequest['scenarioDemandRef']
   catalogRef: {version: string; digest: string}
   status: 'draft' | 'frozen'; editable: boolean; serviceDemands: ServiceDemand[]
+  managementReport?: ManagementReport
+  managementGoals?: ManagementGoalsValue
   reasonCodes: string[]; nativeExecution: NativeExecution
   orchestration?: DiscussionView
 }
@@ -188,6 +192,40 @@ export function validateServiceDemands(value: unknown, catalog: DemandCatalog): 
     if (!number(rate) || (profile.supportsTargetSendRate && (rate<profile.minBps! || rate>profile.maxBps!))) invalid('traffic_rate_out_of_catalog_range')
   }
 }
+export function validateManagementGoals(value:unknown, demands:ServiceDemand[]): asserts value is ManagementGoalsValue {
+  if(!keys(value,['targets','objective','allowScaling','allowReconnect','maxDecisions'])) invalid('management_goals_invalid')
+  const goals=value as Record<string,any>
+  if(!Array.isArray(goals.targets) || !['quality','cost','balanced'].includes(goals.objective)
+    || typeof goals.allowScaling!=='boolean' || typeof goals.allowReconnect!=='boolean' || (goals.allowReconnect && !goals.allowScaling)
+    || !Number.isInteger(goals.maxDecisions) || goals.maxDecisions<1 || goals.maxDecisions>20) invalid('management_goals_invalid')
+  const ids=new Set(demands.map(row=>row.demandId)), seen=new Set<string>()
+  for(const target of goals.targets) {
+    if(!keys(target,['demandId','metric','threshold','limit','priority']) || !ids.has(target.demandId)
+      || !['rtt','loss','throughput'].includes(target.metric)
+      || !Number.isInteger(target.priority) || target.priority<1 || target.priority>5) invalid('management_goals_invalid')
+    const {demandId,metric,threshold,limit}=target
+    const valid=(n:unknown)=>metric==='throughput' ? number(n) && Number.isInteger(n)
+      : metric==='loss' ? typeof n==='number' && n>=0 && n<=1 : number(n)
+    const key=JSON.stringify([demandId,metric])
+    if(seen.has(key) || !valid(threshold)
+      || (limit!==undefined && (!valid(limit) || (metric==='throughput' ? limit>threshold : limit<threshold)))) invalid('management_goals_invalid')
+    seen.add(key)
+  }
+}
+export function requestManagementGoals({targets,objective,allowScaling,allowReconnect,maxDecisions}:ManagementGoalsValue):ManagementGoalsValue {
+  return {targets:targets.map(({demandId,metric,threshold,limit,priority})=>
+    ({demandId,metric,threshold,...(limit===undefined?{}:{limit}),priority})),objective,allowScaling,allowReconnect,maxDecisions}
+}
+function parseManagementGoals(value:unknown, demands:ServiceDemand[]):ManagementGoalsValue|undefined {
+  if(value===undefined||value===null) return undefined
+  const goals=object(value) && Array.isArray(value.targets) ? {...value,targets:value.targets.map((target:unknown)=>{
+    if(!object(target) || target.limit!==null) return target
+    const {limit:_,...rest}=target
+    return rest
+  })} : value
+  validateManagementGoals(goals,demands)
+  return requestManagementGoals(goals)
+}
 export function parseDemandDraft(value: unknown, catalog: DemandCatalog, expectedRun?:string): DemandDraft {
   if (!object(value) || value.schemaVersion!=='cityverse.scenario-demands/v1') invalid()
   cityRef(value.cityDefinitionRef)
@@ -208,7 +246,10 @@ export function parseDemandDraft(value: unknown, catalog: DemandCatalog, expecte
       ...(position===undefined?{}:{position})}
   })
   validateServiceDemands(rows,catalog)
-  return {schemaVersion:value.schemaVersion,scenarioRunId:value.scenarioRunId,revision:value.revision,
+  const managementGoals=parseManagementGoals(value.managementGoals,rows)
+  const report=parseManagementReport(value.managementReport)
+  const matching=report?.roundId===value.scenarioRunId&&report?.revision===value.revision
+  return {...(matching?{managementReport:report}:{}),...(managementGoals?{managementGoals}:{}),schemaVersion:value.schemaVersion,scenarioRunId:value.scenarioRunId,revision:value.revision,
     cityDefinitionRef:{...value.cityDefinitionRef},scenarioDemandRef:{scenarioRunId:value.scenarioRunId,revision:value.revision},catalogRef:{...value.catalogRef},
     status:value.status,editable:value.editable,serviceDemands:structuredClone(rows),
     reasonCodes:[...value.reasonCodes],nativeExecution:parseNativeExecution(value.nativeExecution,catalog.bounds),
@@ -290,7 +331,7 @@ function parseNativeExecution(value:Record<string,any>, bounds?:MetreBounds):Nat
 export function parseCityAdmission(value: unknown, expected?: {requestId?:string;intentId?:string;operationId?:string}): CityAdmission {
   if (!object(value) || value.schemaVersion!=='cityverse.intent-admission/v1' || !string(value.intent_id) || !value.intent_id.startsWith('cdi-')
     || !string(value.operation_id) || !value.operation_id.startsWith('cdo-') || !Number.isSafeInteger(value.revision) || value.revision<1
-    || !string(value.requestId) || !['accepted','needs_definition','active','expired','cancelled'].includes(value.status)
+    || !string(value.requestId) || !['accepted','needs_definition','active','expired','cancelled','released'].includes(value.status)
     || !['awaiting_observation','planning','reviewing','feasible','infeasible','unknown'].includes(value.decision)
     || !object(value.execution) || !['not_started','authorized','running','partial','succeeded','failed','recovery_required'].includes(value.execution.status)
     || !['not_evaluated','fulfilled','not_fulfilled','unknown','not_applicable'].includes(value.fulfilment)
@@ -306,7 +347,9 @@ export class WorkspaceError extends Error {
   constructor(readonly status:number,readonly code:string){super(code)}
 }
 const publicErrorCodes=new Set([
-  'negotiation.pending','capacity_exceeded','empty_demands',
+  'intent.admission_required','intent.admission_mismatch','intent.already_admitted','intent.run_owned','intent.stop_required',
+  'negotiation.pending','negotiation.expired','management_goals_invalid','unsupported_measurement',
+  'scenario.preauthorization_required','throughput_exceeds_offered','rtt_exceeded','rate_exceeded','loss_exceeded','capacity_exceeded','empty_demands',
   'control_not_steady','authentication_required','EVIDENCE_UNAVAILABLE','EVIDENCE_CONFLICT','MANUAL_INTERVENTION_REQUIRED',
   'draft.position_invalid','draft.position_out_of_bounds','draft.position_conflict','principal_owner_mismatch','scenario_revision_conflict',
   'draft.not_found','draft.revision_not_found','draft.stored_definition_invalid','draft.catalog_version_conflict',
@@ -352,18 +395,23 @@ export async function workspaceRequest(path:string, options:RequestInit={}, time
 }
 export const readDemandCatalog=async(ref:CityDemandRequest['cityDefinitionRef'],signal?:AbortSignal)=>
   parseDemandCatalog(await workspaceRequest(withQuery(api.demandCatalog,{cityId:ref.cityId}),{signal}),ref)
-export const createDemandDraft=async(catalog:DemandCatalog,demands:ServiceDemand[],requestId:string,signal?:AbortSignal)=>{
+const goalsBody=(goals:ManagementGoalsValue|undefined,demands:ServiceDemand[])=>{
+  if(!goals) return {}
+  validateManagementGoals(goals,demands)
+  return {managementGoals:requestManagementGoals(goals)}
+}
+export const createDemandDraft=async(catalog:DemandCatalog,demands:ServiceDemand[],requestId:string,signal?:AbortSignal,managementGoals?:ManagementGoalsValue)=>{
   validateServiceDemands(demands,catalog)
   return parseDemandDraft(await workspaceRequest(api.createDraft,{method:'POST',signal,
-    headers:{'Idempotency-Key':requestId},body:JSON.stringify({cityId:catalog.cityDefinitionRef.cityId,schemaVersion:'cityverse.scenario-demands/v1',requestId,cityDefinitionRef:catalog.cityDefinitionRef,serviceDemands:requestDemands(demands,catalog)})}),catalog)
+    headers:{'Idempotency-Key':requestId},body:JSON.stringify({cityId:catalog.cityDefinitionRef.cityId,schemaVersion:'cityverse.scenario-demands/v1',requestId,cityDefinitionRef:catalog.cityDefinitionRef,serviceDemands:requestDemands(demands,catalog),...goalsBody(managementGoals,demands)})}),catalog)
 }
 export const readDemandDraft=async(catalog:DemandCatalog,runId:string,signal?:AbortSignal)=>
   parseDemandDraft(await workspaceRequest(withQuery(api.draft,{cityId:catalog.cityDefinitionRef.cityId,runId}),{signal}),catalog,runId)
-export const saveDemandDraft=async(catalog:DemandCatalog,draft:DemandDraft,demands:ServiceDemand[],signal?:AbortSignal)=>{
+export const saveDemandDraft=async(catalog:DemandCatalog,draft:DemandDraft,demands:ServiceDemand[],signal?:AbortSignal,managementGoals?:ManagementGoalsValue)=>{
   if(!draft.editable || draft.status!=='draft') invalid('scenario_demands_frozen')
   validateServiceDemands(demands,catalog)
   return parseDemandDraft(await workspaceRequest(api.updateDraft,{method:'POST',signal,
-    body:JSON.stringify({cityId:catalog.cityDefinitionRef.cityId,runId:draft.scenarioRunId,schemaVersion:'cityverse.scenario-demands/v1',expectedRevision:draft.revision,serviceDemands:requestDemands(demands,catalog)})}),catalog,draft.scenarioRunId)
+    body:JSON.stringify({cityId:catalog.cityDefinitionRef.cityId,runId:draft.scenarioRunId,schemaVersion:'cityverse.scenario-demands/v1',expectedRevision:draft.revision,serviceDemands:requestDemands(demands,catalog),...goalsBody(managementGoals,demands)})}),catalog,draft.scenarioRunId)
 }
 export const freezeDemandDraft=async(catalog:DemandCatalog,draft:DemandDraft,signal?:AbortSignal)=>{
   try {
@@ -379,11 +427,11 @@ export const freezeDemandDraft=async(catalog:DemandCatalog,draft:DemandDraft,sig
     return observed
   }
 }
-export const startDemandDraft=async(catalog:DemandCatalog,draft:DemandDraft,signal?:AbortSignal,retryCancelledQueueId?:string,retryProbe?:string)=>{
+export const startDemandDraft=async(catalog:DemandCatalog,draft:DemandDraft,signal?:AbortSignal,retryCancelledQueueId?:string,retryProbe?:string,intentId?:string)=>{
   if(draft.status!=='frozen')invalid('frozen_demands_required')
   const result=parseDemandDraft(await workspaceRequest(api.start,{method:'POST',signal,
     body:JSON.stringify({cityId:catalog.cityDefinitionRef.cityId,runId:draft.scenarioRunId,schemaVersion:'cityverse.scenario-demands/v1',expectedRevision:draft.revision,
-      ...(retryCancelledQueueId?{retryCancelledQueueId}:{}),...(retryProbe?{retryProbe}:{})})},null),catalog,draft.scenarioRunId)
+      ...(intentId?{intentId}:{}),...(retryCancelledQueueId?{retryCancelledQueueId}:{}),...(retryProbe?{retryProbe}:{})})},null),catalog,draft.scenarioRunId)
   if(result.status!=='frozen'||result.revision!==draft.revision||!result.nativeExecution.submission)invalid()
   return result
 }
