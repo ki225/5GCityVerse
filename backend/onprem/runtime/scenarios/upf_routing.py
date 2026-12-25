@@ -6,6 +6,7 @@ import msgspec
 
 from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.domain.intents.city_resolution import OBSERVE_CONTINUITY
+from backend.onprem.domain.scenarios.assurance import assurance
 from backend.onprem.runtime.scenarios.demand_resources import DemandResources
 from backend.onprem.runtime.traffic.scenario_job import ScenarioJob
 from backend.onprem.runtime.ue.scenario_latency import ScenarioLatency
@@ -27,6 +28,15 @@ async def reroute(context, run, body, deployment, *, restore=None):
         if not current or current['stage'] != 'running' or (run in direct.stopping and restore is None and not recovering):
             raise RuntimeError('Rerouting requires a running round')
         rows = {r['demandId']: r for r in current['startupReceipt']['demands'] if r['ueId'] == ue}
+        if restore is None and not recovering:
+            decision = (current.get('aiDecisions') or [{}])[-1]
+            options = decision.get('nfDeployment', {}).get('options', {}).get(deployment, [])
+            planned = {key for change in options if change['replicas'] == 1 for key in change.get('projectedPaths', {})}
+            if not planned.intersection(rows):
+                return []
+            latest = assurance(current, body['qualityTargets'])['demands']
+            if not any(latest[key]['status'] == 'violated' for key in planned.intersection(rows)):
+                return []
         services = {d.service_id for d in demands[ue]}
         return [DemandResources(context, run, d, participants[ue], rows[d.demand_id], config, services)
                 for d in demands[ue] if d.demand_id in rows]

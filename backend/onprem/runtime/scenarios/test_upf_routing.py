@@ -26,7 +26,14 @@ class RerouteTest(IsolatedAsyncioTestCase):
         async def save(run, demand, **patch):
             next(r for r in self.rows if r['demandId'] == demand).update(patch)
 
-        store = SimpleNamespace(current=lambda run: dict(stage='running', startupReceipt=dict(demands=self.rows)))
+        self.planned = dict(da={}, db={})
+        self.latest = dict(da=dict(status='violated'), db=dict(status='violated'))
+        self.body['qualityTargets'] = {}
+        self.enterContext(patch(MODULE + 'assurance', return_value=dict(demands=self.latest)))
+        option = dict(replicas=1, projectedPaths=self.planned)
+        decision = dict(nfDeployment=dict(options=dict(new=[option])))
+        store = SimpleNamespace(current=lambda run: dict(stage='running', startupReceipt=dict(demands=self.rows),
+                                                         aiDecisions=[decision]))
         self.direct = SimpleNamespace(store=store, stopping=set(), save=save, monitor=Mock(),
                                       stop_monitor=AsyncMock())
         self.context = SimpleNamespace(
@@ -85,6 +92,15 @@ class RerouteTest(IsolatedAsyncioTestCase):
         self.latency.reconcile.assert_any_await([dict(pod='old')])
         self.assertEqual(dict(a='new'), await self.reroute(restore=dict(a='old')))
         self.assertEqual(['old', 'new'], [r['upfId'] for r in self.rows])
+
+    async def test_skips_unplanned_or_recovered_sessions(self):
+        self.planned.pop('da')
+        self.latest['db']['status'] = 'met'
+        self.assertEqual({}, await self.reroute())
+        self.latest['db']['status'] = 'unknown'
+        self.assertEqual({}, await self.reroute())
+        self.assertEqual([], self.connected)
+        self.assert_on('old')
 
     async def test_leaves_strict_continuity_ue(self):
         self.body['cityScenarioDefinition']['demands'][0]['continuityRequirement'] = None
