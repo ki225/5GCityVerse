@@ -4,7 +4,7 @@ import re
 from starlette.responses import JSONResponse
 
 _LOCAL_HOST = re.compile(r'(localhost|127(\.\d{1,3}){3}|\[::1\])(:\d{1,5})?', re.IGNORECASE)
-_APPROVALS = ('/api/ai/approval', '/api/ai/agents')
+_APPROVALS = ('/api/ai/approval', '/api/ai/agents', '/api/ai/control')
 
 
 def _loopback_peer(client):

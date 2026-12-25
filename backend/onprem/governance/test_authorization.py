@@ -83,6 +83,14 @@ class AuthorizationTest(unittest.IsolatedAsyncioTestCase):
         await self.auth.respond("run", "key", True)
         await self.declined("policy.authorization_stale", task)
 
+    async def test_takeover_invalidates_outstanding_proposals(self):
+        task = await self.start()
+        self.auth.revoke("run")
+        await self.declined("approval.rejected", task)
+        self.current.update(agentMode="manual", aiDecisions=[dict(trigger="automatic")])
+        await self.declined("policy.manual_control", self.auth.authorize(
+            "run", "key", self.body, self.choice, self.catalog, self.event))
+
     async def test_rejected(self):
         task = await self.start()
         await self.auth.respond("run", "key", False)

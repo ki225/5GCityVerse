@@ -115,6 +115,8 @@ class NativeRoundCoordinator:
         async def automatic():
             try:
                 current = await asyncio.to_thread(self.direct.store.current, run)
+                if current.get('agentMode') == 'manual':
+                    return
                 count = current.get('automaticDecisions', 0)
                 while count < runner.max_rounds and run not in self.direct.stopping:
                     task = self._start_decision(run, runner, 'automatic')
@@ -128,6 +130,29 @@ class NativeRoundCoordinator:
             finally:
                 self._decision_schedules.pop(run, None)
         self._decision_schedules[run] = asyncio.create_task(automatic())
+
+    async def control(self, run, mode):
+        from backend.onprem.core.errors import ApplicationError
+        if mode not in ('automatic', 'manual'):
+            raise ApplicationError(400, 'agent.invalid_mode', 'Expected automatic or manual')
+        async with self._lock:
+            current = await asyncio.to_thread(self.direct.store.current, run)
+            if not current or current['stage'] != 'running' or run in self.direct.stopping:
+                raise ApplicationError(409, 'agent.not_running', 'Control requires a running round')
+            if mode != current.get('agentMode', 'automatic'):
+                await self.direct.save(run, agentMode=mode, agentControlRevision=current.get('agentControlRevision', 0)+1)
+                runner = self.context.intent_service.scenario_iteration_runner
+                runner.authorization.revoke(run)
+                if mode == 'manual':
+                    schedule = self._decision_schedules.get(run)
+                    if schedule:
+                        schedule.cancel()
+                        await asyncio.gather(schedule, return_exceptions=True)
+                else:
+                    self._schedule_startup_ai(run)
+                await asyncio.to_thread(self.context.agent_journal.record, 'control_changed', 'planner',
+                                        run=run, reason=mode)
+        return dict(roundId=run, mode=mode)
 
     async def stop_decisions(self, run):
         tasks = [t for t in (self._decision_schedules.get(run), self._decision_tasks.get(run)) if t]

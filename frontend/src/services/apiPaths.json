@@ -39,6 +39,7 @@
   "negotiateIntent": "/api/intents/negotiate",
   "negotiations": "/api/intents/negotiations",
   "settleIntent": "/api/intents/settle",
+  "agentControl": "/api/ai/control",
   "agentAudit": "/api/ai/audit",
   "submit": "/api/intents/submit",
   "list": "/api/intents/list",

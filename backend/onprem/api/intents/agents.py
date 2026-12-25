@@ -41,6 +41,15 @@ class AgentController:
         body, rtt = await invoke(store.decision_inputs, run)
         return JSONResponse(network_state(self.context, body, current, rtt), headers={'Cache-Control': 'no-store'})
 
+    async def control(self, request):
+        body = await command_body(request)
+        if set(body) != {'roundId', 'mode'}:
+            raise ApplicationError(400, 'agent.invalid_control', 'Expected roundId and mode')
+        if not self.context.round_coordinator:
+            raise ApplicationError(503, 'agent.unavailable', 'Round controller unavailable')
+        result = await self.context.round_coordinator.control(required_id(body['roundId'], 'roundId'), body['mode'])
+        return JSONResponse(result, headers={'Cache-Control': 'no-store'})
+
     async def approval(self, request):
         authorization = self.context.intent_service.scenario_iteration_runner.authorization
         if request.method == 'POST':

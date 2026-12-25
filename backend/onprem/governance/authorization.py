@@ -51,6 +51,12 @@ class ActionAuthorization:
         if current["roundId"] != run:
             raise ApplicationError(409, "policy.stale_run", "The scenario round changed")
         rows = {r["demandId"]: r for r in current["startupReceipt"]["demands"]}
+        if current.get("agentMode") == "manual":
+            active = (current.get("aiDecisions") or [{}])[-1]
+            if active.get("trigger") != "manual":
+                raise ApplicationError(409, "policy.manual_control", "Automatic decisions are paused")
+            grant.update(requiresApproval=True, reason="manual_control")
+        grant["controlRevision"] = current.get("agentControlRevision", 0)
         keys = grant["affectedDemands"]
         deployment = None
         if choice["kind"] == "scale_nf":
@@ -125,6 +131,11 @@ class ActionAuthorization:
         now = time.time()
         return [self._public(record) for future, record in self._pending.values()
                 if not future.done() and record["expiresAt"] > now and run in (None, record["roundId"])]
+
+    def revoke(self, run):
+        for future, record in self._pending.values():
+            if record["roundId"] == run and not future.done():
+                future.set_result(False)
 
     async def respond(self, run, key, approved):
         if type(approved) is not bool:
