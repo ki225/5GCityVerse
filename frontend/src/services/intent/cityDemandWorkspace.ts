@@ -26,7 +26,7 @@ export interface DemandCatalog {
   catalogRef: {version: string; digest: string}
   cityDefinition: {cityId: string; ueRoster: Array<{ueId: string; serviceIds: string[]}>}
   catalog: {version: string; digest: string; services: Record<string, {trafficProfiles: Record<string, TrafficChoice>}>}
-  actionAvailability: {create: boolean; execute: false}
+  actionAvailability: {create: boolean; execute: boolean}
   continuityRequirements?: ContinuityRequirement[]
   limits?: DemandLimits
   reasonCodes: string[]
@@ -95,7 +95,7 @@ export function parseDemandCatalog(value: unknown, expected: CityDemandRequest['
     || JSON.stringify(value.qualityLevels)!==JSON.stringify(['基本','高品質']) || value.defaultQualityLevel!=='基本'
     || !(JSON.stringify(value.continuityRequirements)===JSON.stringify(['嚴格連線保持'])
       || JSON.stringify(value.continuityRequirements)===JSON.stringify(['嚴格連線保持','僅觀測連線狀態']))
-    || !object(value.actionAvailability) || typeof value.actionAvailability.create!=='boolean' || value.actionAvailability.execute!==false
+    || !object(value.actionAvailability) || typeof value.actionAvailability.create!=='boolean' || typeof value.actionAvailability.execute!=='boolean'
     || !strings(value.reasonCodes)) invalid()
   if(value.positionedDemands!==undefined && typeof value.positionedDemands!=='boolean') invalid()
   if(value.accessMode!==undefined && value.accessMode!=='fixed-logical-association' && value.accessMode!=='nearest-deployed-gnb') invalid()
@@ -131,7 +131,7 @@ export function parseDemandCatalog(value: unknown, expected: CityDemandRequest['
     ...(value.positionedDemands===undefined?{}:{positionedDemands:value.positionedDemands}),
     ...(value.accessMode===undefined?{}:{accessMode:value.accessMode}),...(value.fixedGnbId===undefined?{}:{fixedGnbId:value.fixedGnbId}),
     catalog:{version:catalog.version,digest:catalog.digest,services},
-    actionAvailability:{create:value.actionAvailability.create,execute:false},
+    actionAvailability:{create:value.actionAvailability.create,execute:value.actionAvailability.execute},
     continuityRequirements:[...value.continuityRequirements],...(limits?{limits}:{}),reasonCodes:[...value.reasonCodes]}
 }
 export function validatePosition(point:unknown, bounds?:MetreBounds) {
