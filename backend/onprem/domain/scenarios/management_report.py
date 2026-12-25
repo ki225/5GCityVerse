@@ -1,0 +1,85 @@
+"""Measured before/after report of one versioned management-goal round.
+
+The round stores only ``baseline`` and ``final``; decisions and live status are projected on read.
+"""
+import time
+
+from backend.onprem.domain.scenarios.assurance import assurance
+
+_DECISIONS = 20
+
+
+def new_report(run, revision, intent_id=None):
+    return dict(intentId=intent_id, roundId=run, revision=revision, baseline=None, final=None)
+
+
+def _assurance(snapshot, now):
+    targets = {row["demandId"]: row.get("observationTargets") or []
+               for row in snapshot["startupReceipt"]["demands"]}
+    return assurance(snapshot, targets, now=now)
+
+
+def record_baseline(snapshot, now):
+    report = snapshot.get("managementReport")
+    if (not report or report["baseline"] or snapshot["stage"] != "running"
+            or any("baseline" in d for d in snapshot.get("aiDecisions", ()))):
+        return
+    result = _assurance(snapshot, now)
+    if result["demands"] and all(d.get("targets") and all(t["status"] != "unknown" for t in d["targets"])
+                                 for d in result["demands"].values()):
+        report["baseline"] = result
+
+
+def freeze_final(snapshot, stage, now):
+    report = snapshot.get("managementReport")
+    if not report or report["final"] or stage not in ("cleaning", "completed", "failed"):
+        return
+    report["final"] = _assurance(
+        snapshot if snapshot["stage"] == "running" else dict(snapshot, stage=stage), now)
+
+
+def _present(fields):
+    return {key: value for key, value in fields.items() if value is not None}
+
+
+def _change(row):
+    choice, receipt = row.get("choice") or {}, row.get("readback") or {}
+    name, count = choice.get("deployment"), choice.get("replicas")
+    if (choice.get("kind") != "scale_nf" or not name
+            or (receipt.get("deployment"), receipt.get("readyReplicas")) != (name, count)):
+        return None
+    options = ((row.get("nfDeployment") or {}).get("options") or {}).get(name, ())
+    option = next((o for o in options if o.get("replicas") == count), {})
+    return _present(dict(
+        deployment=name, nfType=option.get("nfType"), siteId=option.get("siteId"),
+        previousReplicas=receipt.get("previousReplicas"), replicas=count,
+        estimatedCostDelta=option.get("deltaCost"),
+        costBefore=receipt.get("totalCostBefore"), costAfter=receipt.get("totalCostAfter")))
+
+
+def _decision(row):
+    impact, diagnostic = row.get("impact") or {}, row.get("diagnostic") or {}
+    return _present(dict(
+        id=row["id"], phase=row["phase"], action=row.get("action"), reason=row.get("reason"),
+        outcome=row.get("outcome"), rollback=(row.get("rollback") or {}).get("status"),
+        errorCode=row.get("errorCode"), failedPhase=row.get("failedPhase") or row.get("cancelledPhase"),
+        compensation=diagnostic.get("status") if diagnostic.get("deployment") else None,
+        demandIds=sorted(row.get("targets") or ()) or None, change=_change(row),
+        impact=_present({k: impact.get(k) for k in ("beforeMetRatio", "afterMetRatio", "reason")}) or None,
+        taskPlan=row.get("taskPlan")))
+
+
+def project(snapshot, *, now=None):
+    if not snapshot or "managementReport" not in snapshot:
+        return snapshot
+    report, stage = snapshot["managementReport"], snapshot["stage"]
+    current = report["final"]
+    if current is None and stage == "running":
+        current = _assurance(snapshot, time.time() if now is None else now)
+    decisions = snapshot.get("aiDecisions", [])
+    return dict(snapshot, managementReport=dict(
+        report, stopReason=snapshot.get("managementStop"),
+        decisions=[_decision(row) for row in decisions[-_DECISIONS:]],
+        status=current["status"] if current else "pending" if stage in ("queued", "starting") else "unknown",
+        needsRenegotiation=bool(current and current["needsRenegotiation"]
+                                or decisions and decisions[-1].get("needsRenegotiation"))))

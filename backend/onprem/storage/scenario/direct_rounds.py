@@ -9,6 +9,7 @@ from backend.onprem.storage.scenario.events import emit, demand_events, decision
 
 from backend.onprem.domain.intents.quality_targets import LOSS_METRIC, RATE_METRIC, RTT_METRIC
 from backend.onprem.domain.scenarios.demand import idle_snapshot
+from backend.onprem.domain.scenarios.management_report import freeze_final, new_report, project, record_baseline
 from backend.onprem.domain.evidence.measurements import receiving_at
 from backend.onprem.core.time_codec import COMMISSION_WINDOW
 from backend.onprem.domain.scenarios.lifecycle import round_released
@@ -76,7 +77,7 @@ class DirectRounds:
         with self.database.readonly_connection() as db:
             row = db.execute('SELECT snapshot FROM rounds WHERE (? IS NULL OR round_id=?) ORDER BY ordinal DESC LIMIT 1',
                              (run, run)).fetchone()
-        return json.loads(row[0]) if row else None
+        return project(json.loads(row[0])) if row else None
 
     def display(self, run=None):
         with self.database.readonly_connection() as db:
@@ -84,16 +85,16 @@ class DirectRounds:
                              (run, run)).fetchone()
             current = json.loads(row[0]) if row else None
             if current and (run or not round_released(current)):
-                return current
+                return project(current)
             entry = db.execute("SELECT queue_id,body,submitted_at FROM scenario_submissions WHERE state='queued' "
                                "AND (? IS NULL OR round_id=?) ORDER BY ordinal LIMIT 1", (run, run)).fetchone()
         if not entry:
-            return current
+            return project(current)
         body = json.loads(entry[1])
         rows = [dict(demandId=d['demandId'], ueId=d['ueId'], serviceId=d['serviceId'], state='queued')
                 for d in body['cityScenarioDefinition']['demands']]
-        return self.snapshot(body, entry[0], rows, stage='queued',
-                             stamp=datetime.fromtimestamp(entry[2], timezone.utc).isoformat())
+        return project(self.snapshot(body, entry[0], rows, stage='queued',
+                                     stamp=datetime.fromtimestamp(entry[2], timezone.utc).isoformat()))
 
     @staticmethod
     def snapshot(body, queue, rows, stage='starting', stamp=None):
@@ -108,6 +109,8 @@ class DirectRounds:
                                          scenarioRevision=definition['scenarioRevision'], status=stage, demands=rows))
         count = len(definition['participants'])
         value['allocation'].update(baselineUes=count, total=count)
+        if 'managementGoals' in body:
+            value['managementReport'] = new_report(run, definition['scenarioRevision'], body.get('intentId'))
         return value
 
     def archived_intervals(self, run, after, through, limit, demands):
@@ -241,8 +244,9 @@ class DirectRounds:
                 raise KeyError(run)
             value = json.loads(row[0])
             if round_released(value) and (stage != 'completed' or value['stage'] == 'completed'):
-                return value
+                return project(value)
             stamp = now()
+            freeze_final(value, stage, time.time())
             receipt = value['startupReceipt']
             offset = len(value.get('aiEvents', ()))
             updates = {demand: patch} if demand is not None else (deferred_failures or {})
@@ -318,6 +322,7 @@ class DirectRounds:
                 value.update(stage=stage, status='ended' if stage == 'completed' else stage)
                 receipt['status'] = {'running': 'complete' if all(d['state'] == 'traffic-active' for d in receipt['demands'])
                                      else 'partial', 'completed': 'ended'}.get(stage, stage)
+            record_baseline(value, time.time())
             decision_events(db, value, offset, self.sites)
             value['observedAt'] = stamp
             ended = round_released(value)
@@ -326,4 +331,4 @@ class DirectRounds:
             if ended:
                 db.execute("UPDATE scenario_submissions SET state='completed' WHERE round_id=?", (run,))
                 db.execute('DELETE FROM scenario_start_work WHERE queue_id=?', (value['queueId'],))
-            return value
+            return project(value)

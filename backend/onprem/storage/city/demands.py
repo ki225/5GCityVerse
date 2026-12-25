@@ -92,7 +92,29 @@ class CityDemandRepository(Journal):
         if "managementGoals" in source:
             result["managementGoals"] = source["managementGoals"]
         result['orchestration'] = self._discussion_view(db, row, source['scenarioDemandRef']['revision'])
+        if "managementGoals" in source:
+            report = self._management_report(db, row["run_id"], revision, result["nativeExecution"])
+            if report:
+                result["managementReport"] = report
         return result
+
+    @staticmethod
+    def _management_report(db, run_id, revision, execution):
+        from backend.onprem.domain.scenarios.management_report import new_report, project
+        saved = db.execute('SELECT snapshot FROM rounds WHERE round_id=?', (run_id,)).fetchone()
+        if saved:
+            snapshot = json.loads(saved[0])
+            if snapshot['startupReceipt']['scenarioRevision'] != revision:
+                return None
+        elif execution['submission']:
+            stage = 'queued' if execution['status'] == 'queued' else 'unavailable'
+            queue = execution['submission']['queueId']
+            body = db.execute('SELECT body FROM scenario_submissions WHERE queue_id=?', (queue,)).fetchone()
+            intent_id = json.loads(body[0]).get('intentId')
+            snapshot = dict(stage=stage, managementReport=new_report(run_id, revision, intent_id))
+        else:
+            return None
+        return project(snapshot).get('managementReport')
 
     def intent_source(self, city_id, run_id, revision):
         with self.read() as db:
