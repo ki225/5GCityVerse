@@ -150,7 +150,8 @@ class CityDemandWorkspace:
                 "reasonCodes": [] if self.authority.resources else ["execution_pipeline_not_commissioned"]}
 
     def create(self, city_id, payload):
-        _body(payload, {"schemaVersion", "requestId", "cityDefinitionRef", "serviceDemands"})
+        optional = {"managementGoals"} if type(payload) is dict and "managementGoals" in payload else set()
+        _body(payload, {"schemaVersion", "requestId", "cityDefinitionRef", "serviceDemands"} | optional)
         request = parse_city_demand_request({"schemaVersion": "cityverse.city-demand/v1",
             "requestId": payload["requestId"], "cityDefinitionRef": payload["cityDefinitionRef"],
             "scenarioDemandRef": {"scenarioRunId": "draft-validation", "revision": "1"}})
@@ -162,6 +163,8 @@ class CityDemandWorkspace:
             raise ApplicationError(409, "draft.city_version_conflict", "Exact city definition is no longer current")
         source["scenarioDemandRef"] = request["scenarioDemandRef"]
         source["serviceDemands"] = demands
+        if optional:
+            source["managementGoals"] = deepcopy(payload["managementGoals"])
         resolve_city_intent(request, source=source)
         return self.repository.create(payload, source, self._now())
 
@@ -171,12 +174,20 @@ class CityDemandWorkspace:
         return self.repository.get(city_id, run_id, revision)
 
     def update(self, city_id, run_id, payload):
-        _body(payload, {"schemaVersion", "expectedRevision", "serviceDemands"})
+        optional = {"managementGoals"} if type(payload) is dict and "managementGoals" in payload else set()
+        _body(payload, {"schemaVersion", "expectedRevision", "serviceDemands"} | optional)
         revision = _revision(payload["expectedRevision"])
         demands = parse_service_demands(payload["serviceDemands"])
         source = self.repository.source(city_id, run_id, revision)
         self._current_city(city_id, source["cityDefinitionRef"])
         def validate(changed):
+            if optional:
+                changed["managementGoals"] = deepcopy(payload["managementGoals"])
+            elif "managementGoals" in changed:
+                ids = {d["demandId"] for d in changed["serviceDemands"]}
+                goals = changed["managementGoals"]
+                goals["targets"] = [t for t in goals["targets"] if t["demandId"] in ids]
+                goals.update(allowScaling=False, allowReconnect=False)
             resolve_city_intent(_request(changed), source=changed)
         return self.repository.update(city_id, run_id, revision, demands, self._now(), validate)
 
@@ -281,6 +292,8 @@ class CityDemandWorkspace:
             from backend.onprem.domain.scenarios.spatial import check_ai_demand_count
             check_ai_demand_count(len(resolved["serviceDemands"]))
         bundle = self.authority.prepare_startup(deepcopy(source))
+        if "managementGoals" in source:
+            bundle["payload"]["managementGoals"] = deepcopy(source["managementGoals"])
         identity = [source["cityDefinitionRef"], source["scenarioDemandRef"]]
         key = json.dumps(identity, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         bundle["payload"]["requestId"] = CITY_START_REQUEST_PREFIX + hashlib.sha256(key.encode("utf-8")).hexdigest()

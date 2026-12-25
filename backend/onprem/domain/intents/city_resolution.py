@@ -426,7 +426,7 @@ def _public_qualities(quality_profiles: Any, path: str) -> None:
 def _validate_public_source(source: dict) -> None:
     _public_object(source, {
         "cityDefinitionRef", "scenarioDemandRef", "cityDefinition",
-        "serviceDemands", "catalog", "continuityProfile", "operationProfile",
+        "serviceDemands", "catalog", "continuityProfile", "operationProfile", "managementGoals",
     }, "$")
     _public_city(source.get("cityDefinition"))
     _public_catalog(source.get("catalog"))
@@ -640,6 +640,11 @@ def resolve_city_intent(request: Any, *, source: Any) -> dict[str, Any]:
             "resolvedContinuityProfile": deepcopy(continuity) if _continuity_complete(
                 continuity, demand['continuityRequirement']) else None,
         })
+    goals = {}
+    if "managementGoals" in source:
+        from backend.onprem.domain.intents.management_goals import apply_management_goals
+        apply_management_goals(source["managementGoals"], resolved)
+        goals = {"managementGoals": deepcopy(source["managementGoals"])}
     # A content identity is not an authorization token and never grants mutation.
     identity = {"request": requested, "source": source}
     try:
@@ -656,6 +661,7 @@ def resolve_city_intent(request: Any, *, source: Any) -> dict[str, Any]:
         "managementScope": {"kind": "whole-city", "cityId": city["cityId"]},
         "cityDefinition": deepcopy(city),
         "serviceDemands": resolved,
+        **goals,
         "hardConstraints": {
             "allowedNfTypes": ["UPF"], "noPreemption": True,
             "continuityRequirement": (OBSERVE_CONTINUITY if demands and all(

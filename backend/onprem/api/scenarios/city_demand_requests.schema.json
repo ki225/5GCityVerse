@@ -51,19 +51,40 @@
       }
     },
     "ServiceDemands": {"type": "array", "maxItems": 1024, "items": {"$ref": "#/$defs/ServiceDemand"}},
+    "ManagementGoals": {
+      "type": "object", "additionalProperties": false,
+      "required": ["targets", "objective", "allowScaling", "allowReconnect", "maxDecisions"],
+      "properties": {
+        "objective": {"enum": ["quality", "cost", "balanced"]},
+        "allowScaling": {"type": "boolean"}, "allowReconnect": {"type": "boolean"},
+        "maxDecisions": {"type": "integer", "minimum": 1, "maximum": 20},
+        "targets": {"type": "array", "maxItems": 1024, "items": {
+          "type": "object", "additionalProperties": false,
+          "required": ["demandId", "metric", "threshold", "priority"],
+          "properties": {
+            "demandId": {"$ref": "#/$defs/Reference"}, "metric": {"enum": ["rtt", "loss", "throughput"]},
+            "threshold": {"type": "number", "minimum": 0}, "limit": {"type": "number", "minimum": 0},
+            "priority": {"type": "integer", "minimum": 1, "maximum": 5}
+          }
+        }}
+      },
+      "if": {"properties": {"allowReconnect": {"const": true}}},
+      "then": {"properties": {"allowScaling": {"const": true}}}
+    },
     "CreateDraft": {
       "type": "object", "additionalProperties": false,
       "required": ["cityId", "schemaVersion", "requestId", "cityDefinitionRef", "serviceDemands"],
       "properties": {"cityId": {"$ref": "#/$defs/Reference"},
         "schemaVersion": {"const": "cityverse.scenario-demands/v1"}, "requestId": {"$ref": "#/$defs/Reference"},
-        "cityDefinitionRef": {"$ref": "#/$defs/CityDefinitionRef"}, "serviceDemands": {"$ref": "#/$defs/ServiceDemands"}
+        "cityDefinitionRef": {"$ref": "#/$defs/CityDefinitionRef"}, "serviceDemands": {"$ref": "#/$defs/ServiceDemands"},
+        "managementGoals": {"$ref": "#/$defs/ManagementGoals"}
       }
     },
     "UpdateDraft": {
       "type": "object", "additionalProperties": false, "required": ["cityId", "runId", "schemaVersion", "expectedRevision", "serviceDemands"],
       "properties": {"cityId": {"$ref": "#/$defs/Reference"}, "runId": {"$ref": "#/$defs/Reference"},
         "schemaVersion": {"const": "cityverse.scenario-demands/v1"}, "expectedRevision": {"$ref": "#/$defs/Reference"},
-        "serviceDemands": {"$ref": "#/$defs/ServiceDemands"}
+        "serviceDemands": {"$ref": "#/$defs/ServiceDemands"}, "managementGoals": {"$ref": "#/$defs/ManagementGoals"}
       }
     },
     "FreezeOrStart": {

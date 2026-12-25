@@ -81,6 +81,8 @@ class CityDemandRepository(Journal):
             "reasonCodes": reasons,
             "nativeExecution": self._native_execution(db, row, revision),
         }
+        if "managementGoals" in source:
+            result["managementGoals"] = source["managementGoals"]
         result['orchestration'] = self._discussion_view(db, row, source['scenarioDemandRef']['revision'])
         return result
 
