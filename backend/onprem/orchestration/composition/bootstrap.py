@@ -22,6 +22,7 @@ from backend.onprem.orchestration.city_bootstrap.city_deployment import configur
 from backend.onprem.orchestration.commission.intent_population import ResidentPopulationService
 from backend.onprem.orchestration.composition.intent_service import configured_intent_service
 from backend.onprem.orchestration.observations.topology import TopologyMonitor
+from backend.onprem.orchestration.observations.recorder import Recorder
 from backend.onprem.orchestration.scenario_runs.service import ScenarioCommands, ScenarioScheduler
 from backend.onprem.intents.application.city_demand_workspace import CityDemandWorkspace
 from backend.onprem.intents.sources.city_demand_source import FrozenCityDemandSource, OperatorCityDemandAuthority
@@ -41,6 +42,9 @@ class ApplicationContext:
         population = settings.ue_state_file.with_suffix('.population.db')
         self.resident_population = ResidentPopulationRepository(population)
         self.scenario_schedule = ScenarioScheduleRepository(RoundDatabase(settings.round_state_file), initialize=False)
+        self.recorder = Recorder(self)
+        if self.kube_cache:
+            self.kube_cache.observe = self.recorder.resource
         self.city_bootstrap = CityBootstrap(self)
         if self.city_deployment_configuration:
             configured_city_deployment(self)
@@ -62,6 +66,9 @@ class ApplicationContext:
         await asyncio.to_thread(self.intent_service.city_intents.repository.initialize)
         stop = asyncio.Event()
         observer = None
+        closing = asyncio.Event()
+        self.recorder.add('system', 'backend_started')
+        recording = asyncio.create_task(self.recorder.run(closing))
         try:
             if self.kube_cache:
                 self.kube_cache.start()
@@ -81,6 +88,9 @@ class ApplicationContext:
                 await observer
             if self.kube_cache:
                 await self.kube_cache.close()
+            self.recorder.add('system', 'backend_stopped')
+            closing.set()
+            await recording
 
 
 def compose_application(context, *, publisher_factory):

@@ -191,6 +191,9 @@ class CityBootstrap:
             row = dict(state='failed', readyAt=None, reason=f'{target}: {error}')
         self.targets[target] = row
         await self._persist(self.repository.save_target, self.commission.digest, target, row)
+        if recorder := getattr(self.context, 'recorder', None):
+            recorder.add('bootstrap', 'target_' + row['state'], resource=target,
+                         level='error' if row['state'] == 'failed' else 'info')
         self.observed = now()
         if row['state'] == 'failed':
             raise RuntimeError(row['reason'])
@@ -259,6 +262,9 @@ class CityBootstrap:
         except Exception as error:
             row.update(state='failed', reason=f'Resident database write failed: {error}', readyAt=None)
         self.residents[ue] = row
+        if recorder := getattr(self.context, 'recorder', None):
+            recorder.add('ue', 'registration_' + row['state'], ue=ue, resource=row.get('gnbId'),
+                         level='error' if row['state'] == 'failed' else 'info')
         self.observed = now()
 
     async def reattach(self, ue, cell, old_uid):

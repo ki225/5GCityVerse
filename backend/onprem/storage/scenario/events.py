@@ -3,6 +3,8 @@ import time
 
 
 def initialize(db):
+    db.execute('CREATE TABLE IF NOT EXISTS audit_cursor (last_id INTEGER NOT NULL)')
+    db.execute('INSERT INTO audit_cursor SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM audit_cursor)')
     db.execute("""CREATE TABLE IF NOT EXISTS observation_events (
         id INTEGER PRIMARY KEY, at REAL NOT NULL, roundId TEXT, source TEXT NOT NULL,
         kind TEXT NOT NULL, level TEXT NOT NULL, ueId TEXT, resource TEXT, site TEXT,

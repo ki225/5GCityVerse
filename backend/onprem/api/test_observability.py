@@ -55,6 +55,19 @@ class ObservabilityTest(ApiCase):
         self.assertGreater(first['events'][0]['id'], second['events'][0]['id'])
         self.assertIsNone(second['next'])
 
+    async def test_kube_status_and_audit_are_deduplicated(self):
+        self.begin()
+        recorder = self.context.recorder
+        pod = dict(kind='Pod', metadata=dict(name='gnb-2'), status=dict(phase='Running'))
+        changed = dict(pod, status=dict(phase='Running', containerStatuses=[dict(restartCount=1)]))
+        recorder.resource('Pod', 'MODIFIED', pod, changed)
+        recorder.resource('Pod', 'MODIFIED', changed, changed)
+        self.context.agent_journal.record('permission_allowed', 'planner', run='trial')
+        recorder.flush()
+        recorder.flush()
+        self.assertEqual(len((await self.read(resource='gnb-2'))['items']), 1)
+        self.assertEqual(len((await self.read(roundId='trial', source='ai'))['items']), 1)
+
     async def test_event_transaction(self):
         self.begin()
         with self.assertRaises(RuntimeError), self.store.database.connection() as db:

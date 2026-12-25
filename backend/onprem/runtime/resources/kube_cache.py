@@ -91,6 +91,7 @@ class KubeCache:
         self.version = 0
         self.errors = {}
         self.synced = set()
+        self.observe = None
 
     def _notify(self):
         self.version += 1
@@ -135,6 +136,8 @@ class KubeCache:
         if action == 'BOOKMARK':
             return rv
         key = self._key(kind, obj)
+        if self.observe and action in ('DELETED', 'ADDED', 'MODIFIED'):
+            self.observe(kind, action, self._objects.get(key), obj)
         if action == 'DELETED':
             self._objects.pop(key, None)
         elif action in ('ADDED', 'MODIFIED'):
