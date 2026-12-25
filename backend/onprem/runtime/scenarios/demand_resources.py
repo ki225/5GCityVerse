@@ -6,7 +6,7 @@ import json
 from backend.onprem.core.struct_digest import digest
 from backend.onprem.domain.city.profiles import DIRECTIONAL_RECEIVER_INTERVAL_SECONDS
 from backend.onprem.domain.city.startup import deployed_gnb_cells
-from backend.onprem.domain.evidence.registration import BINARY, SOCKET
+from backend.onprem.domain.evidence.registration import BINARY, SOCKET, nssai_authorization_ready
 from backend.onprem.runtime.resources.application_readback import application_manifest
 from backend.onprem.runtime.resources.bootstrap_workloads import ready_pod
 from backend.onprem.runtime.resources.kube_cache import KubectlError
@@ -105,6 +105,31 @@ class DemandResources:
                                      str(profile.control_timeout_ms), document=document,
                                      timeout=profile.control_timeout_ms / 1000 + 1)
         return json.loads(raw)
+
+    async def reconnect(self):
+        profile = self.commission.registration
+        binding = next(b for b in self.commission.bindings if b.ue_id == self.demand.ue_id)
+        previous = await self.control('status')
+        if previous['supi'] != binding.supi or previous['registrationState'] != 'registered':
+            raise RuntimeError('UE registration unavailable before UPF change')
+        if previous['sessionState'] == 'absent':
+            return
+        ack = await self.control('reconnect', dict(incarnation=previous['incarnation'],
+                                                   expectedRevision=previous['revision']))
+        if ack.get('accepted') is not True:
+            raise RuntimeError('Native UE rejected reconnect')
+        async with asyncio.timeout((profile.stop_timeout_ms + profile.registration_timeout_ms) / 1000):
+            while True:
+                await asyncio.sleep(.25)
+                try:
+                    state = await self.control('status')
+                except KubectlError:
+                    continue
+                if state['incarnation'] != previous['incarnation']:
+                    break
+        if (state['supi'] != binding.supi or state['sessionState'] != 'absent'
+                or not nssai_authorization_ready(state, services=profile.services(binding.supi))):
+            raise RuntimeError('UE did not re-register on its commissioned slices')
 
     async def select_upf(self):
         # A single commissioned UPF is the SMF's only candidate. For a choice of

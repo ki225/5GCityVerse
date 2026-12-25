@@ -1,0 +1,157 @@
+diff --git a/cmd/ue_managed.go b/cmd/ue_managed.go
+index 8227e91..80fbf8f 100644
+--- a/cmd/ue_managed.go
++++ b/cmd/ue_managed.go
+@@ -30,7 +30,7 @@ func init() {
+ 	}
+ 	rootCmd.AddCommand(managed)
+ 	managed.Flags().Bool("validate-config", false, "validate explicit mode without opening a socket or registering")
+-	control := &cobra.Command{Use: "ue-control status|activate", Args: cobra.ExactArgs(1), RunE: runUEControl}
++	control := &cobra.Command{Use: "ue-control status|activate|reconnect", Args: cobra.ExactArgs(1), RunE: runUEControl}
+ 	control.Flags().String("socket", "", "private UE control socket")
+ 	control.MarkFlagRequired("socket")
+ 	control.Flags().Int64("timeout-ms", 0, "explicit transport budget")
+@@ -102,19 +102,33 @@ func runManagedUE(cmd *cobra.Command, _ []string) error {
+ 	if err != nil {
+ 		return fmt.Errorf("native registration failed: %w", err)
+ 	}
+-	server, listener, err := ue.ServeManaged(socket, managed.ManagedState, ctlTimeout)
++	reconnect := make(chan struct{}, 1)
++	server, listener, err := ue.ServeManaged(socket, managed.ManagedState, ctlTimeout, reconnect)
+ 	if err != nil {
+ 		return err
+ 	} // Do not falsely report rollback/deregistration.
+ 	signals := make(chan os.Signal, 1)
+ 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+ 	defer signal.Stop(signals)
+-	<-signals
++	restart := false
++	select {
++	case <-signals:
++	case <-reconnect:
++		restart = true
++	}
+ 	ctx, cancel := context.WithTimeout(context.Background(), ctlTimeout)
+ 	defer cancel()
+ 	server.Shutdown(ctx)
+ 	listener.Close()
+-	return managed.Stop(stopTimeout)
++	if err := managed.Stop(stopTimeout); err != nil || !restart {
++		return err
++	}
++	select {
++	case <-signals:
++		return nil
++	default:
++	}
++	return syscall.Exec("/proc/self/exe", os.Args, os.Environ())
+ }
+ 
+ func runUEControl(cmd *cobra.Command, args []string) error {
+@@ -124,7 +138,7 @@ func runUEControl(cmd *cobra.Command, args []string) error {
+ 		return err
+ 	}
+ 	var body []byte
+-	if args[0] == "activate" {
++	if args[0] == "activate" || args[0] == "reconnect" {
+ 		body, err = io.ReadAll(io.LimitReader(cmd.InOrStdin(), 8193))
+ 		if err != nil || len(body) > 8192 {
+ 			return fmt.Errorf("invalid activation payload")
+diff --git a/ue/managed_http.go b/ue/managed_http.go
+index 98ac91d..8a64ee1 100644
+--- a/ue/managed_http.go
++++ b/ue/managed_http.go
+@@ -91,7 +91,7 @@ func secureSocketPath(path string, existing bool) error {
+ 
+ func ValidateManagedSocket(path string) error { return secureSocketPath(path, false) }
+ 
+-func ServeManaged(path string, state *ManagedState, timeout time.Duration) (*http.Server, net.Listener, error) {
++func ServeManaged(path string, state *ManagedState, timeout time.Duration, reconnect ...chan<- struct{}) (*http.Server, net.Listener, error) {
+ 	if timeout <= 0 || timeout > 24*time.Hour {
+ 		return nil, nil, fmt.Errorf("explicit control timeout required")
+ 	}
+@@ -115,6 +115,33 @@ func ServeManaged(path string, state *ManagedState, timeout time.Duration) (*htt
+ 		w.Header().Set("Content-Type", "application/json")
+ 		json.NewEncoder(w).Encode(state.Snapshot())
+ 	})
++	if len(reconnect) == 1 {
++		mux.HandleFunc("/v1/reconnect", func(w http.ResponseWriter, r *http.Request) {
++			var request struct {
++				Incarnation      string `json:"incarnation"`
++				ExpectedRevision uint64 `json:"expectedRevision"`
++			}
++			if r.Method != "POST" || json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&request) != nil {
++				http.Error(w, "invalid reconnect", 400)
++				return
++			}
++			state.mu.Lock()
++			defer state.mu.Unlock()
++			s := &state.snapshot
++			if s.RegistrationState != "registered" || (s.SessionState != "active" && s.SessionState != "failed") || s.Incarnation != request.Incarnation || s.Revision != request.ExpectedRevision {
++				http.Error(w, "stale session", 409)
++				return
++			}
++			select {
++			case reconnect[0] <- struct{}{}:
++				s.RegistrationState = "stopping"
++				s.Revision++
++				json.NewEncoder(w).Encode(map[string]bool{"accepted": true})
++			default:
++				http.Error(w, "busy", 409)
++			}
++		})
++	}
+ 	mux.HandleFunc("/v1/activate", func(w http.ResponseWriter, r *http.Request) {
+ 		if r.Method != "POST" {
+ 			http.Error(w, "method", 405)
+@@ -155,6 +182,8 @@ func ManagedControlRequest(path, operation string, body []byte, timeout time.Dur
+ 		if _, err := decodeActivation(body); err != nil {
+ 			return nil, err
+ 		}
++	} else if operation == "reconnect" {
++		method = "POST"
+ 	} else if operation != "status" {
+ 		return nil, fmt.Errorf("unsupported control operation")
+ 	}
+diff --git a/ue/managed_test.go b/ue/managed_test.go
+index b427992..7f77025 100644
+--- a/ue/managed_test.go
++++ b/ue/managed_test.go
+@@ -360,3 +360,37 @@ func TestManagedSnapshotCannotChangeAuthorization(t *testing.T) {
+ 		t.Fatal("unknown registration activated")
+ 	}
+ }
++
++func TestManagedReconnectBoundToSession(t *testing.T) {
++	state, err := newManagedState("imsi-208930000000001", allowedServices)
++	if err != nil {
++		t.Fatal(err)
++	}
++	state.snapshot.RegistrationState = "registered"
++	state.snapshot.SessionState = "active"
++	path := filepath.Join(t.TempDir(), "ue.sock")
++	if err = os.Chmod(filepath.Dir(path), 0700); err != nil {
++		t.Fatal(err)
++	}
++	reconnect := make(chan struct{}, 1)
++	server, listener, err := ServeManaged(path, state, time.Second, reconnect)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer server.Close()
++	defer listener.Close()
++	if _, err = ManagedControlRequest(path, "reconnect", []byte("{}"), time.Second); err == nil {
++		t.Fatal("stale request accepted")
++	}
++	snapshot := state.Snapshot()
++	body, _ := json.Marshal(map[string]interface{}{"incarnation": snapshot.Incarnation, "expectedRevision": snapshot.Revision})
++	if _, err = ManagedControlRequest(path, "reconnect", body, time.Second); err != nil {
++		t.Fatal(err)
++	}
++	if len(reconnect) != 1 {
++		t.Fatal("missing reconnect")
++	}
++	if _, err = ManagedControlRequest(path, "reconnect", body, time.Second); err == nil {
++		t.Fatal("replay accepted")
++	}
++}
