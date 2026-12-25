@@ -7,6 +7,11 @@ export interface Alternative {
   targets: Record<string, QualityTarget[]>
 }
 export interface Assessment {
+  paths?: Record<string, {
+    status: 'maintain' | 'adjust' | 'negotiate' | 'unknown'; reasons:string[]
+    gnbId:string|null; applicationSite:string|null; deploy:boolean
+    minimumRttMs:number|null; bestRttMs:number|null; echoLossRatio:number|null
+  }>
   status: 'feasible' | 'infeasible' | 'unknown'; reasons: string[]; requestedBps: number | null; capacityBps: number | null
   shortfallBps: number | null; demandCount: number; slotLimit: number | null; alternatives: Alternative[]
 }
@@ -29,6 +34,10 @@ function parseAssessment(value: unknown, catalog: DemandCatalog): Assessment {
   if (!object(value) || !['feasible', 'infeasible', 'unknown'].includes(value.status) || !texts(value.reasons)
     || ![value.requestedBps, value.capacityBps, value.shortfallBps, value.slotLimit].every(optional)
     || !amount(value.demandCount) || !Array.isArray(value.alternatives) || value.alternatives.length > 16) invalid()
+  if (value.paths !== undefined && (!object(value.paths) || !Object.values(value.paths).every(p =>
+    object(p) && ['maintain','adjust','negotiate','unknown'].includes(p.status) && texts(p.reasons)
+    && (p.gnbId===null || text(p.gnbId)) && (p.applicationSite===null || text(p.applicationSite))
+    && typeof p.deploy==='boolean' && [p.minimumRttMs,p.bestRttMs,p.echoLossRatio].every(optional)))) invalid()
   for (const option of value.alternatives) {
     if (!object(option) || ![option.totalBps, option.costBps, option.utility].every(amount) || !text(option.reason)
       || !object(option.targets)

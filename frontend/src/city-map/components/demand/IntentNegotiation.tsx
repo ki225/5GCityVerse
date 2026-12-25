@@ -8,8 +8,12 @@ interface Props { catalog: DemandCatalog; draft: DemandDraft; negotiableIds: str
 
 const statusLabels = { feasible: '可行', infeasible: '不可行', unknown: '無法確認' }
 const offerLabels = { pending: '待決定', accepted: '已接受', rejected: '已拒絕', superseded: '已被取代' }
-const alternativeLabels: Record<string, string> = { fewest_changes: '最少變更', proportional_concession: '按比例讓步' }
+const alternativeLabels: Record<string, string> = { fewest_changes: '最少變更', proportional_concession: '按比例讓步', basic_quality: '改採基本品質' }
+const pathLabels = { maintain:'維持現況', adjust:'調整後可達', negotiate:'需協商', unknown:'待確認' }
 const reasonLabels: Record<string, string> = {
+  no_coverage:'無可用基地台覆蓋', no_application_site:'沒有符合部署條件的站點', inventory_unknown:'尚未取得最新部署狀態',
+  position_unknown:'缺少 UE 位置', latency_model_disabled:'距離模型未啟用', session_conflict:'同一 UE 需共用切片及 DNN',
+  rtt_exceeded:'預估來回延遲過高', rate_exceeded:'預估接收速率不足', loss_exceeded:'預估探測丟包率過高',
   unknown_ue: '找不到 UE', service_not_entitled: 'UE 未獲授權使用服務', unknown_service: '找不到服務',
   unknown_traffic_profile: '找不到流量類型', continuity_requirement_unsupported: '不支援所選連線保持要求',
   service_mapping_missing: '缺少服務網路對應', quality_definition_missing: '缺少品質定義',
@@ -98,7 +102,17 @@ function Panel({ catalog, draft, negotiableIds, onSettled }: Props) {
 
   const summary = (assessment: Assessment) => <div className="space-y-1">
     <p className="font-semibold">結果 · {statusLabels[assessment.status]}</p>
-    <p>要求速率 {rateText(assessment.requestedBps)}，容量上限 {rateText(assessment.capacityBps)}，缺口 {rateText(assessment.shortfallBps)}，需求 {assessment.demandCount} 項／名額 {assessment.slotLimit ?? '未知'}</p>
+    <p>要求總速率 {rateText(assessment.requestedBps)}，需求 {assessment.demandCount} 項／名額 {assessment.slotLimit ?? '未知'}</p>
+    {assessment.capacityBps!==null && <p>容量上限 {rateText(assessment.capacityBps)}</p>}
+    {assessment.shortfallBps!==null && <p>速率缺口 {rateText(assessment.shortfallBps)}</p>}
+    {Object.entries(assessment.paths??{}).map(([id,p])=><div className="rounded border p-2" key={id}>
+      <strong>{label(id)} · {pathLabels[p.status]}</strong>
+      {p.gnbId && <p>{p.deploy?'需部署 ':''}{p.gnbId} → {p.applicationSite}</p>}
+      {p.minimumRttMs!==null && <p>現有路徑最低預估 RTT {p.minimumRttMs.toFixed(2)} ms</p>}
+      {p.bestRttMs!==null && p.bestRttMs!==p.minimumRttMs && <p>含候選站最低預估 RTT {p.bestRttMs.toFixed(2)} ms</p>}
+      {p.echoLossRatio!==null && <p>預估探測丟包率 {(p.echoLossRatio*100).toFixed(2)}%</p>}
+      {p.reasons.map(code=><p key={code}>{reasonLabels[code]??code}</p>)}
+    </div>)}
     {assessment.reasons.length > 0 && <ul className="list-disc pl-4">{assessment.reasons.map(code => <li key={code}>{reasonLabels[code] ?? code}</li>)}</ul>}
     <p className="text-amber-700">KPI 顯示目標門檻，實際達成情況須由執行後量測確認。</p>
   </div>
@@ -106,15 +120,17 @@ function Panel({ catalog, draft, negotiableIds, onSettled }: Props) {
   const alternative = (option: Alternative, i: number, offerId?: string) => {
     const changes = option.serviceDemands.flatMap(row => {
       const before = draft.serviceDemands.find(item => item.demandId === row.demandId)
-      return before && rateOf(before) !== rateOf(row) ? [{ id: row.demandId, from: rateOf(before), to: rateOf(row) }] : []
+      if (!before) return []
+      if (before.qualityLevel!==row.qualityLevel) return [{id:row.demandId, from:before.qualityLevel, to:row.qualityLevel}]
+      return rateOf(before) !== rateOf(row) ? [{ id: row.demandId, from: formatRate(rateOf(before)), to: formatRate(rateOf(row)) }] : []
     })
     return <article key={i} className="space-y-1 rounded border p-2 break-all">
       <p className="font-semibold">方案 {i + 1} · {alternativeLabels[option.reason] ?? option.reason}</p>
       <p>總速率 {formatRate(option.totalBps)}，代價（調降） {formatRate(option.costBps)}，效用（平均保留速率） {(option.utility * 100).toFixed(1)}%</p>
       <ul className="list-disc pl-4">{changes.map(change => <li key={change.id}>
-        {label(change.id)} · {formatRate(change.from)} → {formatRate(change.to)}
+        {label(change.id)} · {change.from} → {change.to}
         <ul className="pl-3">{(option.targets[change.id] ?? []).map(t => <li key={t.targetId}>
-          調整後 {t.metric}（{t.statistic}） {t.comparator === 'gte' ? '≥' : '≤'} {t.threshold} {t.unit}
+          調整後 {t.direction} {t.metric}（{t.statistic}） {t.comparator === 'gte' ? '≥' : '≤'} {t.threshold} {t.unit}
         </li>)}</ul>
       </li>)}</ul>
       {offerId && <button type="button" disabled={busy} onClick={() => void settle(offerId, i)} className="min-h-9 rounded bg-emerald-700 px-4 font-semibold text-white disabled:opacity-40">接受方案 {i + 1}</button>}
@@ -124,7 +140,7 @@ function Panel({ catalog, draft, negotiableIds, onSettled }: Props) {
   return <section data-testid="intent-negotiation" aria-label="需求協商" className="space-y-2 rounded border p-3 text-xs">
     <h4 className="font-bold">可行性評估與協商</h4>
     <fieldset disabled={busy} className="space-y-1">
-      <legend>勾選可調降速率的流量，未勾選者為硬性需求</legend>
+      <legend>勾選可協商速率或品質的流量，未勾選者為硬性需求</legend>
       {draft.serviceDemands.map(row => <label key={row.demandId} className="flex items-center gap-2 break-all">
         <input type="checkbox" disabled={!editable(row)} checked={ids.includes(row.demandId)}
           onChange={event => setSelected(event.target.checked ? [...selected, row.demandId] : selected.filter(id => id !== row.demandId))} />
@@ -134,7 +150,7 @@ function Panel({ catalog, draft, negotiableIds, onSettled }: Props) {
         <span>總速率上限 (Mbps，選填，以 0.001 為單位)</span>
         <input type="number" min="0.001" step="0.001" className="w-full rounded border p-2" value={input} onChange={event => setInput(event.target.value)} />
       </label>
-      <p>此上限為您設定的評估條件，不代表保證容量。</p>
+      <p>雙向流量分別計入上下行速率。協商方案須經您接受才會變更需求。</p>
     </fieldset>
     {budgetBps === undefined && <p role="alert" className="text-red-700">上限須為正數，且為 0.001 Mbps 的整數倍。</p>}
     <div className="flex flex-wrap gap-2">
