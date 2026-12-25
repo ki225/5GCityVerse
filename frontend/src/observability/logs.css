@@ -1,4 +1,6 @@
 .obs-log { display:flex; flex-direction:column; gap:12px; font-size:13px; }
+.obs-log-bar[role=group] { overflow:auto; max-height:132px; padding:2px; }
+.obs-log-bar[role=group] button { overflow-wrap:anywhere; max-width:100%; }
 .obs-log-bar { display:flex; flex-wrap:wrap; align-items:center; gap:8px; color:#47597a; }
 .obs-log :is(.obs-log-bar,.obs-log-error) button { min-height:32px; padding:0 10px; color:#14264a; background:#fff; border:1px solid #c5d0de; border-radius:8px; }
 .obs-log-bar button[aria-pressed="true"] { color:#0f766e; background:#e6f4f2; border-color:#0f766e; font-weight:700; }
