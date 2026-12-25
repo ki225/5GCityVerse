@@ -18,7 +18,7 @@ from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.domain.intents.managed_actions import scale_rejection
 from backend.onprem.domain.intents.quality_targets import rate_direction
 from backend.onprem.domain.scenarios.continuity import ContinuityConflict, interrupts, protected_ues
-from backend.onprem.orchestration.managed_rounds.action_candidates import AMBR_HEADROOM, MIN_RESTRICT_KBPS
+from backend.onprem.core.decision_settings import AMBR_CEILING_KBPS, AMBR_HEADROOM, MIN_RESTRICT_KBPS, SCALE_DEFAULTS
 from backend.onprem.runtime.resources.ambr_overrides import overrides_for
 from backend.onprem.runtime.resources.kube_cache import KubectlError, KubectlTimeout
 from backend.onprem.runtime.resources.nf_scaling import owns_replica
@@ -161,12 +161,10 @@ def action_catalog(context, config):
 UDP_PAYLOAD, UDP_HEADER = 1200, 28
 # One echo probe packet (payload 28 + IP/UDP 28 bytes) per intervalMs, in each direction.
 ECHO_PACKET_BYTES = 56
-AMBR_CEILING_KBPS = 500000
 
 
 def minimum_ambr(row, rows):
-    """Lowest session AMBR (decimal kbps) that does not throttle the demands sharing this UE's PDU session: the larger of the
-    offered uplink / downlink with headers, plus the echo probe traffic, with 25% burst headroom."""
+    """Calculate the session AMBR including probes, headers and burst headroom."""
     offered = {"UL": 0, "DL": 0}
     echo = 0
     for peer in rows:
@@ -214,12 +212,11 @@ class DecisionActions:
 
     async def scale(self, action, run=None):
         spec = self.config["kubernetes_scale"]
-        # The action names the core component (or its NF type); the Deployment is the one the commission recorded for it.
         component, count = action["deployment"], action["replicas"]
         entry = spec["deployments"].get(component)
-        if not isinstance(entry, dict) or not entry.get("deployment") or type(count) is not int or not spec.get("min_replicas", 1) <= count <= spec.get(
-            "max_replicas", 3
-        ):
+        low = spec.get("min_replicas", SCALE_DEFAULTS["min_replicas"])
+        high = spec.get("max_replicas", SCALE_DEFAULTS["max_replicas"])
+        if not isinstance(entry, dict) or not entry.get("deployment") or type(count) is not int or not low <= count <= high:
             raise ActionRejected("Invalid Deployment or replica count")
         name = entry["deployment"]
         refusal = scale_rejection(entry.get("nfType"))
@@ -278,8 +275,7 @@ class DecisionActions:
                 )
 
             with operation_step(f"deployment-ready {name}"):
-                await self.cache.wait_for(converged, spec.get("ready_timeout_seconds", 120))
-            # Read back what the Deployment reports, not the requested count.
+                await self.cache.wait_for(converged, spec.get("ready_timeout_seconds", SCALE_DEFAULTS["ready_timeout_seconds"]))
             obj = self.cache.get("Deployment", name) or {}
             status = obj.get("status") or {}
             meta = obj.get("metadata") or {}

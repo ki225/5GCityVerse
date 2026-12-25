@@ -5,15 +5,14 @@ import asyncio
 import time
 from datetime import datetime, timezone
 
+from backend.onprem.core.decision_settings import ITERATION_DEFAULTS
 from backend.onprem.core.errors import ApplicationError
 from backend.onprem.orchestration.system_state.state import (
     CITY_STATES, SCHEMA, STALE_AFTER_SECONDS, derive, fingerprint)
 
 
-# A registered UE Pod that is being replaced (reattach) makes the city read partial until the new Pod is Ready, which
-# takes longer than a cache hiccup: while a round is live the last ready city is held for the length of an action.
 CITY_HOLD_SECONDS = 20
-ROUND_CITY_HOLD_SECONDS = 180
+ROUND_CITY_HOLD_SECONDS = ITERATION_DEFAULTS["actionTimeoutSeconds"]
 
 
 class SystemState:
@@ -37,7 +36,7 @@ class SystemState:
     def _timeouts(self):
         runner = self._runner()
         policy = getattr(runner, 'policy', None) or {}
-        return policy.get('decisionTimeoutSeconds', 150) + policy.get('actionTimeoutSeconds', 180)
+        return sum(policy.get(k, ITERATION_DEFAULTS[k]) for k in ("decisionTimeoutSeconds", "actionTimeoutSeconds"))
 
     def _collect(self):
         coordinator = self.coordinator
@@ -54,15 +53,15 @@ class SystemState:
         return workspace.repository.latest_editable(city['cityId'])
 
     def _hold_city(self, city, live=False):
-        """A city that was ready a moment ago and merely reads as absent/partial (cache relist, kubectl timeout under
-        load) keeps its last known snapshot, marked stale; a city that is starting, failed or blocked, or whose
-        absence outlasts CITY_HOLD_SECONDS (ROUND_CITY_HOLD_SECONDS while a round is live), is reported as is."""
+        """Keep a recent ready snapshot during short observation gaps."""
         now = time.monotonic()
         if city.get('state') == 'ready':
             self._last_city = (now, city)
             return city, False
         last = self._last_city
-        if last and city.get('state') in ('partial', 'absent') and now - last[0] <= (ROUND_CITY_HOLD_SECONDS if live else CITY_HOLD_SECONDS):
+        policy = getattr(self._runner(), 'policy', None) or {}
+        limit = policy.get('actionTimeoutSeconds', ROUND_CITY_HOLD_SECONDS) if live else CITY_HOLD_SECONDS
+        if last and city.get('state') in ('partial', 'absent') and now - last[0] <= limit:
             return last[1], True
         return city, False
 

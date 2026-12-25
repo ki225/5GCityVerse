@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import shlex
 from backend.onprem.core.config_files import require
+from backend.onprem.core.decision_settings import iteration_settings, scale_settings, validate_providers
 from backend.onprem.operations.deployment.commission_catalog import write_catalog
 from backend.onprem.runtime.resources.application_readback import application_echo_container, application_echo_service_ports
 from backend.onprem.runtime.resources.applications import validate_catalog
@@ -48,28 +49,26 @@ def pin(record):
     return dict(ref=record.ref, version=record.version, digest=record.digest)
 
 
-def scale_provider(commission, workloads):
-    """The kubernetes_scale provider: each scalable core component with the Deployment name the render gave it, or None."""
+def scale_provider(commission, workloads, options=None):
+    """Bind scalable components to rendered Deployments."""
     from backend.onprem.domain.intents.managed_actions import scale_rejection
-    # The Deployment name is read from the rendered-observation mapping (the render's controller matched to the component
-    # by its role label, validated one-to-one at admission), never derived from the component name.
     scalable = {w['componentId']: dict(nfType=str(w.get('nfType') or w['kind']).upper(), deployment=w['workloadName'])
                 for w in workloads if w['workloadKind'] == 'Deployment' and w['kind'] != 'ran'
                 and scale_rejection(w.get('nfType') or w['kind']) is None}
     return {'context': commission.context, 'namespace': commission.namespace, 'deployments': scalable,
-            'min_replicas': 1, 'max_replicas': 3, 'ready_timeout_seconds': 120} if scalable else None
+            **scale_settings({} if options is None else options)} if scalable else None
 
 
 def write_operator_configuration(commission, origin, directory, workloads):
     template = Path(__file__).resolve().parents[4] / 'infrastructure/onprem/examples/city-20ue/operator/intent-configuration.example.json'
     options = json.loads(template.read_text(encoding='utf-8'))
-    config = dict(schema=options['schema'], providers={'qos': {'origin': origin, 'timeout': 5}},
+    providers = options['providers']
+    validate_providers(providers)
+    timeout = providers['qos']['timeout']
+    config = dict(schema=options['schema'], providers={'qos': {'origin': origin, 'timeout': timeout}},
                   policy_catalog=options['policy_catalog'],
-                  scenario_ai_iteration={key: value for key, value in options['scenario_ai_iteration'].items()
-                    if key in ('maxRounds', 'intervalSeconds', 'decisionTimeoutSeconds', 'actionTimeoutSeconds',
-                               'negotiationMaxToolCalls', 'negotiationMaxToolRounds', 'negotiationTimeoutSeconds',
-                               'negotiationTokenBudget')})
-    scale = scale_provider(commission, workloads)
+                  scenario_ai_iteration=iteration_settings(options['scenario_ai_iteration']))
+    scale = scale_provider(commission, workloads, providers.get('kubernetes_scale'))
     if scale:
         config['providers']['kubernetes_scale'] = scale
     intent = directory / 'intent-configuration.json'

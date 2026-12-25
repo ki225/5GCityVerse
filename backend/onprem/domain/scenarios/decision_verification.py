@@ -1,6 +1,6 @@
 """Verify data-plane changes and peer service levels."""
 
-from backend.onprem.domain.intents.quality_targets import rate_direction
+from backend.onprem.domain.intents.quality_targets import RATE_METRIC, rate_direction
 
 
 def receiver_matches(row, demand):
@@ -26,7 +26,7 @@ def data_plane_effect(decision, comparisons):
             "reattach_ue", "steer_session", "place_application", "reestablish_sessions", "start_service_flows", "update_qos"):
         return None
     metrics = comparisons.get(choice.get("demandId"), {}).get("metrics", ())
-    rate = next((m for m in metrics if m["metric"] == "app_received_bps"), None)
+    rate = next((m for m in metrics if m["metric"] == RATE_METRIC), None)
     if not rate or rate["after"] is None:
         return None
     if kind != "update_qos":

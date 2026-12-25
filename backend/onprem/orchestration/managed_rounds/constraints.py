@@ -2,6 +2,8 @@
 from math import ceil, isfinite
 import time
 
+from backend.onprem.core.decision_settings import ITERATION_DEFAULTS
+from backend.onprem.domain.scenarios.round_verdict import CONFIRM_EVALUATIONS
 from backend.onprem.domain.intents.quality_targets import is_rate_target, rate_direction
 from backend.onprem.orchestration.managed_rounds.action_candidates import (
     MIN_RESTRICT_KBPS, MIN_SLOT_DECISIONS, OVERLOAD, QOS_RESTRICT_COOLDOWN, RESTRICT_FRACTIONS, gnb_of, may_have_run, restrict_verdict,
@@ -205,12 +207,12 @@ def _recent_changes(history, demands):
     return changes
 
 
-def _switch_guard(candidate, demands, changes, now):
+def _switch_guard(candidate, demands, changes, now, interval=ITERATION_DEFAULTS["intervalSeconds"]):
     params = candidate["params"]
     resource = _resource(candidate["kind"], params, demands)
     if resource not in changes or (candidate["kind"] == "steer_session" and candidate["expected"].get("leavesDrainingSlot")):
         return None
-    if now - changes[resource] < 60:
+    if now - changes[resource] < interval * CONFIRM_EVALUATIONS:
         return "resource_cooldown"
     if resource[0] in ("path", "session"):
         ue = demands.get(params.get("demandId"), {}).get("ueId")
@@ -221,12 +223,12 @@ def _switch_guard(candidate, demands, changes, now):
             return "awaiting_stable_verdict"
 
 
-def switch_rejection(candidate, demands, history, verdict):
+def switch_rejection(candidate, demands, history, verdict, *, interval=ITERATION_DEFAULTS["intervalSeconds"]):
     current = {k: dict(d, roundVerdict=verdict.get(k)) for k, d in demands.items()}
-    return _switch_guard(candidate, current, _recent_changes(history, current), time.time())
+    return _switch_guard(candidate, current, _recent_changes(history, current), time.time(), interval)
 
 
-def constrain(demands, gnb_load, history, pool):
+def constrain(demands, gnb_load, history, pool, *, interval=ITERATION_DEFAULTS["intervalSeconds"]):
     """Keep candidate IDs and executable parameters intact, including H and the existing catalog gates."""
     history = history or ()
     if history and history[-1].get("phase") == "deciding":
@@ -237,7 +239,7 @@ def constrain(demands, gnb_load, history, pool):
     changes, now = _recent_changes(history, demands), time.time()
     kept, excluded = [], []
     for candidate in pool:
-        if reason := _switch_guard(candidate, demands, changes, now):
+        if reason := _switch_guard(candidate, demands, changes, now, interval):
             params = candidate["params"]
             excluded.append(dict(kind=candidate["kind"], scope=candidate.get("ueId") or params.get("slot") or params.get("deployment"),
                                  reason=reason))

@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, fields
 from functools import cached_property
 
 from backend.onprem.core import agent_gateway
+from backend.onprem.core.decision_settings import MIN_RTT_GAIN
 from backend.onprem.domain.city.priority import PRIORITY_RANK, rank
 from backend.onprem.domain.intents.contracts import closed
 from backend.onprem.domain.intents.knowledge import decision_rules
@@ -329,7 +330,7 @@ TOOLS = {
                       "the budget check, used = measured CPU for reading only; siteMemoryBytes; siteRequestsUnknown set means the "
                       "requests could not be summed and the site refuses new load), the last error and the UEs a not yet deployed slot would "
                       "help: RTT target missed and modelRttMsWithApp (the UE's application moved to the slot's site, which "
-                      "steer_session does together with the session) at least 10% below the current modelRttMs; with a UPF "
+                      f"steer_session does together with the session) at least {MIN_RTT_GAIN * 100:g}% below the current modelRttMs; with a UPF "
                       "capacity every slot (and sharedUpfs, the shared UPF) also shows capacityMbps, utilization, overloaded "
                       "(the tc verdict decides when there is one), bottleneck and each UE's load; use it "
                       "before proposing deploy_upf, steer_session or drain_upf.",

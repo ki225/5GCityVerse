@@ -2,6 +2,11 @@
 
 from math import ceil
 
+from backend.onprem.core.decision_settings import (
+    AMBR_CEILING_KBPS, AMBR_HEADROOM, DEFAULT_SESSION_AMBR_KBPS, DRAIN_COOLDOWN, HOST_PRESSURE_LIMIT,
+    MIN_RESTRICT_KBPS, MIN_RTT_GAIN, MIN_SLOT_DECISIONS, PLACEMENT_COOLDOWN, POLICED_PERCENT,
+    QOS_RESTRICT_COOLDOWN, REATTACH_COOLDOWN, RESTRICT_FRACTIONS, SCALE_COOLDOWN, UPF_TARGET_MAX,
+)
 from backend.onprem.domain.intents.city_resolution import STRICT_CONTINUITY
 from backend.onprem.domain.intents.quality_targets import rate_direction
 from backend.onprem.domain.city.priority import PRIORITY_RANK, rank
@@ -16,23 +21,10 @@ NEVER_OFFERED = {
 }
 OVERLOAD = 1.0
 UPF_OVERLOAD = OVERLOAD
-UPF_TARGET_MAX = 0.8
-REATTACH_COOLDOWN = 2  # Count attempted moves, including uncertain writes.
-PLACEMENT_COOLDOWN = 2
-MIN_RTT_GAIN = 0.10
-HOST_PRESSURE_LIMIT = 20.0
-DRAIN_COOLDOWN = 2
-MIN_SLOT_DECISIONS = 3
 UPF_KINDS = ("deploy_upf", "steer_session", "drain_upf")
 REREGISTER_KINDS = ("reattach_ue", "steer_session", "reestablish_sessions")
 DRAINABLE_SLOT_STATES = ("accepting", "draining")
-POLICED_PERCENT = 2.0
 QOS_LEVELS = (1, 2)
-AMBR_HEADROOM = 1.25
-RESTRICT_FRACTIONS = (0.75, 0.5)
-MIN_RESTRICT_KBPS = 1000
-DEFAULT_SESSION_AMBR_KBPS = 100000
-QOS_RESTRICT_COOLDOWN = 2
 
 
 def priority_name(value):
@@ -270,7 +262,7 @@ def restrict_candidates(demands, history, gnb_load, session, demand_id, floor):
     return result, []
 
 
-def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_facilities=(), ambr_ceiling_kbps=500000,
+def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_facilities=(), ambr_ceiling_kbps=AMBR_CEILING_KBPS,
                      upf=None):
     """Build admissible actions and exclusions, with hold first."""
     gnb_load = gnb_load or {}
@@ -287,8 +279,8 @@ def build_candidates(demands, catalog, history=(), gnb_load=None, deployable_fac
             excluded.append(dict(kind="scale_nf", scope="all", reason="no saturated, ready NF with verified capacity or spare replica to recover"))
         for component, facts in scaling.items():
             blocked = facts["blocked"]
-            if any(c["deployment"] == component for c in recent_choices(history[-2:], "scale_nf", 2)):
-                blocked = "scale attempted in one of the last two decisions"
+            if any(c["deployment"] == component for c in recent_choices(history[-SCALE_COOLDOWN:], "scale_nf", SCALE_COOLDOWN)):
+                blocked = f"scale attempted in one of the last {SCALE_COOLDOWN} decisions"
             if blocked:
                 excluded.append(dict(kind="scale_nf", scope=component, reason=blocked))
             elif facts.get("recovery"):

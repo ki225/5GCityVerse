@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import sys
 
+from backend.onprem.core.decision_settings import iteration_settings, validate_providers
+
 EXAMPLE = "infrastructure/onprem/examples/city-20ue"
 
 FIXED = {
@@ -83,16 +85,12 @@ def _intent_configuration(value):
         return problem
     if not isinstance(document, dict) or document.get("schema") != "cityverse.intent-configuration/v1":
         return "schema must be 'cityverse.intent-configuration/v1'"
-    missing = []
-    iteration = document.get("scenario_ai_iteration")
-    if not isinstance(iteration, dict):
-        missing.append("scenario_ai_iteration")
-    else:
-        for field, default, upper in (("maxRounds", 5, 1000), ("intervalSeconds", 30, 86400)):
-            value = iteration.get(field, default)
-            if type(value) is not int or not 1 <= value <= upper:
-                missing.append(f"scenario_ai_iteration.{field} must be an integer from 1 to {upper}")
-    return "missing " + "; ".join(missing) if missing else None
+    try:
+        iteration_settings(document.get("scenario_ai_iteration"))
+        validate_providers(document.get("providers", {}))
+    except ValueError as error:
+        return str(error)
+    return None
 
 
 def _nonempty(value):

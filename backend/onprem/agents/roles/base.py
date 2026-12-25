@@ -1,8 +1,4 @@
-"""A negotiation role: who the agent is, what it may read, what it may propose and how it answers each phase.
-
-A Role holds no protocol logic (that is orchestration/managed_rounds/negotiation.py) and imports nothing from orchestration.
-`tools` is the only source of tool permissions and PHASE_TOOLS narrows it per phase: round_tools.call_tool refuses the rest.
-"""
+"""Define negotiation roles and phase-specific permissions."""
 from dataclasses import dataclass, field
 from typing import Callable, Mapping
 

@@ -1,4 +1,5 @@
 """Scale stateless NFs by one, reclaiming only confirmed additions from this round."""
+from backend.onprem.core.decision_settings import SCALE_COOLDOWN, SCALE_DEFAULTS
 from backend.onprem.domain.intents.managed_actions import scale_rejection
 from backend.onprem.runtime.observability.control_plane_verdict import (
     ERROR_WARN, MIN_PERIODS, SLOW_BUSY, THROTTLE_BUSY, UTIL_BUSY,
@@ -79,13 +80,13 @@ def scale_options(cache, spec, compiled, core, budget, pressure_limit, history=(
         site = site_of(template)
         limits = (compiled["city"]["sites"].get(site) or {}).get("instanceLimits", {})
         if recovery:
-            if (count <= max(1, spec.get("min_replicas", 1)) or len(history) < 3
-                    or any((d.get("choice") or {}).get("deployment") == component for d in history[-2:])
+            if (count <= max(1, spec.get("min_replicas", SCALE_DEFAULTS["min_replicas"])) or len(history) < 3
+                    or any((d.get("choice") or {}).get("deployment") == component for d in history[-SCALE_COOLDOWN:])
                     or not owns_replica(history, component, entry["deployment"], obj)
                     or not all(_healthy(sample, nf, count, pressure_limit) for sample in
                                [history[-2].get("coreObservations") or {}, history[-1].get("coreObservations") or {}, core])):
                 continue
-        elif count >= min(spec.get("max_replicas", 3), limits.get(nf, 0)):
+        elif count >= min(spec.get("max_replicas", SCALE_DEFAULTS["max_replicas"]), limits.get(nf, 0)):
             continue
         try:
             cpu, memory = spec_requests(template["spec"])

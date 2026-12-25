@@ -5,6 +5,7 @@ import json
 import logging
 from math import inf
 
+from backend.onprem.core.decision_settings import CHANGE_RATIO, MEASURE_DEADLINE_SECONDS, MIN_SIDE_SAMPLES
 from backend.onprem.domain.scenarios.decision_impact import decision_impact, violation_windows
 from backend.onprem.domain.scenarios.decision_recovery import handoff
 from backend.onprem.domain.scenarios.decision_verification import (
@@ -20,13 +21,9 @@ from backend.onprem.domain.intents.quality_targets import (
 )
 
 
-MIN_SIDE_SAMPLES = 3
 MIN_AFTER_RATE_SAMPLES = MIN_SIDE_SAMPLES
 MIN_AFTER_PROBES = MIN_SIDE_SAMPLES
 MIN_BEFORE_SAMPLES = MIN_SIDE_SAMPLES
-
-
-CHANGE_RATIO = 0.10
 
 
 def significant(before, after, noise=0, met_before=None, met_after=None):
@@ -50,7 +47,7 @@ def direction(m):
         if m.get("significant"):
             return "worse"
         before, after = m.get("before"), m.get("after")
-        if m.get("metAfter") is False and before is not None and after is not None                 and abs(after - before) >= abs(before) * CHANGE_RATIO / 2:
+        if m.get("metAfter") is False and before is not None and after is not None and abs(after - before) >= abs(before) * CHANGE_RATIO / 2:
             return "worse"
     return None
 
@@ -233,12 +230,9 @@ def _after_rows(snapshot, decision, demand, sample):
     return result
 
 
-MEASURE_DEADLINE_SECONDS = 180
-
-
 def measure_deadline(decision):
     interval = (decision.get("timingSettings") or {}).get("intervalSeconds") or 0
-    return max(MEASURE_DEADLINE_SECONDS, 3 * interval)
+    return max(MEASURE_DEADLINE_SECONDS, MIN_SIDE_SAMPLES * interval)
 
 
 def pending_demands(d):

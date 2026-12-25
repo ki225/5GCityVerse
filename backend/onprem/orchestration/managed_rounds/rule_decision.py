@@ -1,4 +1,5 @@
 """Select an offline baseline action."""
+from backend.onprem.core.decision_settings import UPF_TARGET_MAX
 from backend.onprem.domain.city.priority import rank
 from backend.onprem.orchestration.managed_rounds.action_candidates import (HOLD_ID, MIN_RTT_GAIN, MIN_SLOT_DECISIONS,
                                                                            OVERLOAD, UPF_OVERLOAD, rtt_missed, running)
@@ -64,7 +65,7 @@ def rule_decision(demands, candidates, gnb_load):
         e = best["expected"]
         ues = ", ".join(sorted({b["ueId"] for b in e["beneficiaries"]}))
         reason = (f"規則:{e['overloadedUpf']} 使用率 {e['utilizationNow']:g} 過載,與它共用的 UE 未達標,且沒有已部署可用的 UPF 槽位;"
-                  f"在 {e['site']} 啟用 {e['slot']},{ues} 可搬入且不超過 0.8(候選 {best['id']});之後的輪次再 steer_session。")
+                  f"在 {e['site']} 啟用 {e['slot']},{ues} 可搬入且不超過 {UPF_TARGET_MAX:g}(候選 {best['id']});之後的輪次再 steer_session。")
         return dict(reason=reason, candidateId=best["id"]), "relief_deploy"
 
     steers = [c for c in candidates if c["kind"] == "steer_session" and c.get("ueId") in missed and c["expected"].get("toSlot")
@@ -75,7 +76,7 @@ def rule_decision(demands, candidates, gnb_load):
         best = min(steers, key=lambda c: (c["expected"]["modelRttMs"] / c["expected"]["modelRttMsNow"], c["ueId"]))
         e = best["expected"]
         reason = (f"規則:{best['ueId']} 的 RTT 未達標,已部署的 {e['upf']} 模型 RTT {e['modelRttMs']:g} ms,"
-                  f"低於目前 {e['upfNow']} 的 {e['modelRttMsNow']:g} ms 至少 10%,把它的 PDU session 導過去(候選 {best['id']})。")
+                  f"低於目前 {e['upfNow']} 的 {e['modelRttMsNow']:g} ms 至少 {MIN_RTT_GAIN * 100:g}%,把它的 PDU session 導過去(候選 {best['id']})。")
         return dict(reason=reason, candidateId=best["id"]), "steer"
     usable = any(c["kind"] == "steer_session" and c["expected"].get("toSlot") and has(c, "latency") for c in candidates)
     deploys = [] if usable else [c for c in candidates if c["kind"] == "deploy_upf" and c["expected"].get("beneficiaries")
@@ -86,7 +87,7 @@ def rule_decision(demands, candidates, gnb_load):
                                            c["params"]["slot"]))
         e = best["expected"]
         ues = ", ".join(sorted({b["ueId"] for b in e["beneficiaries"]}))
-        reason = (f"規則:{ues} 的 RTT 未達標,且沒有已部署可用的 UPF 槽位;在 {e['site']} 啟用 {e['slot']} 並把應用一併搬到該 site,可讓模型 RTT 低至少 10%"
+        reason = (f"規則:{ues} 的 RTT 未達標,且沒有已部署可用的 UPF 槽位;在 {e['site']} 啟用 {e['slot']} 並把應用一併搬到該 site,可讓模型 RTT 低至少 {MIN_RTT_GAIN * 100:g}%"
                   f"(候選 {best['id']});之後的輪次再 steer_session。")
         return dict(reason=reason, candidateId=best["id"]), "deploy"
     drains = [c for c in candidates if c["kind"] == "drain_upf" and c["expected"].get("sessions") == 0

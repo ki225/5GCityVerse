@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from backend.onprem.agents.model.model_client import OpenAIClient, OpenAIError
 from backend.onprem.agents.tools.round_tools import RoundView
 from backend.onprem.core import agent_gateway
+from backend.onprem.core.decision_settings import ITERATION_DEFAULTS
 from backend.onprem.orchestration.managed_rounds.negotiation import HOLD_ID, NegotiationFailed, PROTOCOL
 from scripts.experiments.mock_model import mock_client
 from scripts.experiments.offline_agents import Session
@@ -108,7 +109,9 @@ def main():
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--managed-model", action="store_true", help="Opt in to real provider requests on the supplied snapshots")
-    for flag, default in (("tokens", 64000), ("calls", 8), ("rounds", 4), ("seconds", 300)):
+    for flag, field in (("tokens", "negotiationTokenBudget"), ("calls", "negotiationMaxToolCalls"),
+                        ("rounds", "negotiationMaxToolRounds"), ("seconds", "negotiationTimeoutSeconds")):
+        default = ITERATION_DEFAULTS[field]
         parser.add_argument("--" + flag, type=int, default=default)
     args = parser.parse_args()
     manifest = json.loads(args.manifest.read_text(encoding="utf8"))

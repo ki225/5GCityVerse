@@ -1,15 +1,18 @@
 """Track the shared negotiation budget."""
 import json
+from decimal import Decimal
 
 from backend.onprem.core import agent_gateway
+from backend.onprem.core.decision_settings import ITERATION_DEFAULTS
 from backend.onprem.orchestration.managed_rounds.negotiation import NegotiationFailed
 
 
 class RoundBudget:
-    def __init__(self, record, tokens, calls, rounds):
+    def __init__(self, record, tokens, calls, rounds, reserve_ratio=ITERATION_DEFAULTS["reviewReserveRatio"]):
         self.tokens, self.calls, self.rounds = tokens, calls, rounds
+        reserve = int(tokens * Decimal(str(reserve_ratio)))
         self.ledger = record["budget"] = dict(tokenLimit=tokens, toolCallLimit=calls, toolRoundLimit=rounds,
-                                               reviewReserveTokens=tokens // 4, spentTokens=0, toolCalls=0, toolRounds=0,
+                                               reviewReserveTokens=reserve, spentTokens=0, toolCalls=0, toolRounds=0,
                                                duplicateQueries=0, cacheHits=0, refusedTools=0)
         self.pending = {}
         self.cost = 0

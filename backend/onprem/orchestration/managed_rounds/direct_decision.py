@@ -13,6 +13,10 @@ import httpx
 from backend.onprem.agents.tools.round_tools import RoundView
 from backend.onprem.runtime.scenarios import decision_readback
 from backend.onprem.core import agent_gateway, agent_telemetry
+from backend.onprem.core.decision_settings import (
+    CHANGE_RATIO, ITERATION_DEFAULTS, MIN_RTT_GAIN, NOISE_MIN_SAMPLES, iteration_settings, validate_providers,
+)
+from backend.onprem.domain.scenarios.round_verdict import DEADBAND_RATIO, LOSS_TRIM_MIN_PROBES
 from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.domain.intents.intent_report import still_degraded
 from backend.onprem.domain.intents.proposal_schema import validate
@@ -98,8 +102,8 @@ SAMPLE_POLL_SECONDS = 2
 
 UPF_SLOT_KINDS = ("deploy_upf", "drain_upf")
 UPF_ACTION_KINDS = ("deploy_upf", "steer_session", "drain_upf")
-DEFAULT_ACTION_TIMEOUT = 180
-DEFAULT_UPF_ACTION_TIMEOUT = 300
+DEFAULT_ACTION_TIMEOUT = ITERATION_DEFAULTS["actionTimeoutSeconds"]
+DEFAULT_UPF_ACTION_TIMEOUT = ITERATION_DEFAULTS["upfActionTimeoutSeconds"]
 
 
 def action_timeout(policy, kind):
@@ -112,7 +116,7 @@ CANDIDATE_NOTE = (
     "candidates lists every change allowed this round; choose one by its id (H holds). Each carries its parameters, "
     "the expected effect from the latency / cell-capacity model and the core observations, and its cost. Deterministic "
     "rules reject overloaded cells and destinations over the UE's RTT target. Equal cell load is allowed for "
-    "an observed RTT miss with at least 10% modeled improvement. A "
+    f"an observed RTT miss with at least {MIN_RTT_GAIN * 100:g}% modeled improvement. A "
     "UE moved by a recent decision is not moved again, and changes that stop requested service are never offered. "
     "excludedCandidates says what was ruled out and why. The chosen candidate is re-checked against the newest round "
     "state before it runs; if it no longer holds, the round holds instead."
@@ -131,13 +135,13 @@ PRIORITY_NOTE = (
 QOS_NOTE = (
     f"demands[].windowQos is the QoS of each demand over its last {WINDOW_SAMPLES} samples, the same window the round "
     "verdict uses, not a single sample. metrics[].value: rate and rtt_p95 are medians over the window, loss is total "
-    "lost over total sent after leaving out the single worst probe when the window has 4 or more probes; noise is the window's own "
+    f"lost over total sent after leaving out the single worst probe when the window has {LOSS_TRIM_MIN_PROBES} or more probes; noise is the window's own "
     "scatter (RTT: median absolute deviation of the per-sample p95; loss: half the range after leaving out the worst probe; "
-    "0 with fewer than 3 samples), and a change counts as real only when it is larger than 10% of the before value and the "
+    f"0 with fewer than {NOISE_MIN_SAMPLES} samples). Changes must exceed {CHANGE_RATIO * 100:g}% of the before value and the "
     "noise, or when the metric crossed its target line; sampleCount, windowFrom and windowTo bound it; met is against the target. A single spike "
     "does not move these values. stale=true means the demand stopped reporting (metrics empty); value null means no "
     "usable sample. demands[].roundVerdict is the round verdict of that demand, computed from the same samples at the same "
-    "instant as windowQos (confirmed over consecutive evaluations with a 10% dead band): state met / not_met / undecided and "
+    f"instant as windowQos (confirmed over consecutive evaluations with a {DEADBAND_RATIO * 100:g}% dead band): state met / not_met / undecided and "
     "failedMetrics. It is the authority on whether a demand meets its targets (windowQos[].met is the plain threshold of "
     "the window alone). Never say all targets are met while any roundVerdict.state is not_met."
 )
@@ -250,8 +254,10 @@ async def request_with_retry(call, deadline, attempts, label):
 class DirectDecisionRunner:
     def __init__(self, context, config):
         self.context = context
-        self.policy = config.get("scenario_ai_iteration") or {}
+        options = config.get("scenario_ai_iteration", {})
+        self.policy = iteration_settings(options)
         self.providers = config.get("providers", {})
+        validate_providers(self.providers)
         self.negotiating = {}
 
     @property
@@ -260,14 +266,11 @@ class DirectDecisionRunner:
 
     @property
     def interval(self):
-        return self.policy.get(
-            "intervalSeconds",
-            self.policy.get("measurementProtocol", {}).get("minimum_evaluation_seconds", 30),
-        )
+        return self.policy["intervalSeconds"]
 
     @property
     def max_rounds(self):
-        return self.policy.get("maxRounds", 5)
+        return self.policy["maxRounds"]
 
     async def run(self, *, scenario_run_id, trigger="manual"):
         with agent_telemetry.decision_round() as root:
@@ -278,10 +281,7 @@ class DirectDecisionRunner:
         decision_id = "dai-" + uuid4().hex
         provenance = []
         timings = {name: None for name in ("execution", "measure")}
-        model_budget = self.policy.get("decisionTimeoutSeconds", 150)
-        action_budget = self.policy.get("actionTimeoutSeconds", 180)
-        settings = dict(intervalSeconds=self.interval, decisionTimeoutSeconds=model_budget,
-                        actionTimeoutSeconds=action_budget)
+        settings = self.policy.copy()
         deadline = None
         kind = None
         policy = DEFAULT_DECISION_POLICY
@@ -336,7 +336,7 @@ class DirectDecisionRunner:
                     active = [d["demandId"] for d in current["startupReceipt"]["demands"]
                               if d.get("trafficStarted") and d.get("state") != "failed"]
                     short = sample_shortfalls(current, active)
-                    if not short or time.monotonic() - waited >= model_budget:
+                    if not short or time.monotonic() - waited >= settings["decisionTimeoutSeconds"]:
                         break
                     await asyncio.sleep(SAMPLE_POLL_SECONDS)
                     current = await asyncio.to_thread(direct.store.current, run)
@@ -480,7 +480,7 @@ class DirectDecisionRunner:
                     pool = [c for c in pool if c["kind"] == "hold" or c["params"].get("demandId") == affected
                             or affected in (c["params"].get("protects") or ())]
                 original_pool = pool
-                pool, blocked, feasibility = constrain(demands, data["gnbLoad"], history, pool)
+                pool, blocked, feasibility = constrain(demands, data["gnbLoad"], history, pool, interval=self.interval)
                 excluded.extend(blocked)
                 by_id = {c["id"]: c for c in pool}
                 assessment = assess(demands, pool, history, feasibility)
@@ -505,14 +505,11 @@ class DirectDecisionRunner:
                                  excluded=copy.deepcopy(excluded), upf_slots=copy.deepcopy(slot_view),
                                  upf_sites=copy.deepcopy(upf_facts["sites"]), upf_load=copy.deepcopy(upf_rows),
                                  notes={k: data[k] for k in ("qosNote", "accessNote", "coreNote", "candidateNote", "rateBounds")})
-                max_calls = self.policy.get("negotiationMaxToolCalls", 8)
-                max_rounds = self.policy.get("negotiationMaxToolRounds", 4)
-                token_budget = self.policy.get("negotiationTokenBudget", 64000)
-                if type(token_budget) is not int or token_budget <= 0:
-                    raise ValueError("negotiationTokenBudget must be a positive integer")
-                settings["negotiationTokenBudget"] = token_budget
+                max_calls = settings["negotiationMaxToolCalls"]
+                max_rounds = settings["negotiationMaxToolRounds"]
+                token_budget = settings["negotiationTokenBudget"]
                 record = new_record(view)
-                budget = RoundBudget(record, token_budget, max_calls, max_rounds)
+                budget = RoundBudget(record, token_budget, max_calls, max_rounds, settings["reviewReserveRatio"])
 
                 async def refresh(source, subject, keys):
                     if source == "smf":
@@ -596,7 +593,7 @@ class DirectDecisionRunner:
                 ended = dict(outcome="ok", errorClass=None, errorCode=None)
                 try:
                     try:
-                        async with asyncio.timeout(self.policy.get("negotiationTimeoutSeconds", 300)) as deadline:
+                        async with asyncio.timeout(settings["negotiationTimeoutSeconds"]) as deadline:
                             self.negotiating[decision_id] = record
                             try:
                                 async with negotiation_checkpoints(direct.store, run, decision_id) as checkpoint:
@@ -674,7 +671,7 @@ class DirectDecisionRunner:
                                     reason="派發前原目標已恢復或退化證據不足。", skipReason="recovery_not_confirmed")
                         return
                     fresh_verdict = verdict_view(refreshed)
-                    changed = switch_rejection(chosen, demands, at_dispatch.get("aiDecisions", ()), fresh_verdict)
+                    changed = switch_rejection(chosen, demands, at_dispatch.get("aiDecisions", ()), fresh_verdict, interval=self.interval)
                     if changed:
                         await event("completed", action="hold", choice=dict(kind="hold"), outcome="hold",
                                     reason="受影響的資源仍在冷卻，或量測判定尚未穩定。", skipReason=changed,

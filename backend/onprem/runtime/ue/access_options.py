@@ -3,6 +3,7 @@ import logging
 from dataclasses import replace
 from types import SimpleNamespace
 
+from backend.onprem.core.decision_settings import UPF_TARGET_MAX
 from backend.onprem.domain.city.definitions import distance_m
 from backend.onprem.domain.intents.quality_targets import rate_direction
 from backend.onprem.runtime.observability.link_verdict import CONGESTED, NOT_CONGESTED, UNKNOWN, classify, explain
@@ -416,7 +417,7 @@ def access_note(compiled, kinds=None):
                    "queues of the UPF counted over the last 30 s; overloaded follows them: congested = overloaded, "
                    "not_congested = not overloaded however high the offered rate is, otherwise the offered rate decides. "
                    "A steer_session or deploy_upf with expected.purpose relief moves one lower-priority, small UE off an "
-                   "overloaded UPF to a UPF that stays at or below 0.8 after the move, one UE per decision.")
+                   f"overloaded UPF to a UPF that stays at or below {UPF_TARGET_MAX:g} after the move, one UE per decision.")
     if kinds is not None and {'deploy_upf', 'steer_session', 'drain_upf'} & set(kinds):
         upf = (" demands[].accessOptions.upfOptions lists the shared UPF and every UPF slot with the model RTT through it "
                "(deployed: the UPF runs; accepting: it takes sessions; sessions: UEs on it). modelRttMs keeps the application "

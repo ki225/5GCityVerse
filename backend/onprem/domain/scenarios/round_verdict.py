@@ -3,6 +3,7 @@
 import time
 from itertools import islice
 
+from backend.onprem.core.decision_settings import NOISE_MIN_SAMPLES, WINDOW_SAMPLES
 from backend.onprem.domain.intents.quality_targets import is_loss_target, is_rate_target, is_rtt_target, rate_direction, target_met
 from backend.onprem.domain.scenarios.decision_results import (
     MIN_SIDE_SAMPLES, loss_counts, loss_ratio, metric, probe_p95, sent_echoes, started_since, valid_reading,
@@ -12,7 +13,6 @@ from backend.onprem.domain.scenarios.decision_verification import receiver_match
 STALE_SECONDS = 30
 PROBE_SECONDS = 90
 MIN_ECHOES = 20
-WINDOW_SAMPLES = 5
 CONFIRM_EVALUATIONS = 2
 HYSTERESIS_POSITIONS = 120
 DEADBAND_RATIO = 0.10
@@ -57,9 +57,6 @@ def _aggregate(target, rows):
     if all(counts):
         return sum(lost for lost, _ in counts) / sum(sent for _, sent in counts)
     return sum(loss_ratio(p) for p in probes) / len(probes)
-
-
-NOISE_MIN_SAMPLES = 3
 
 
 def _noise(target, rows):

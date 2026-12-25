@@ -17,6 +17,7 @@ import urllib.error
 import urllib.request
 
 from backend.onprem.core import agent_gateway, agent_telemetry
+from backend.onprem.core.decision_settings import ITERATION_DEFAULTS
 from backend.onprem.runtime.clients.http_transport import NoRedirect
 
 ALLOWED_MODEL = "gpt-5.5"
@@ -202,9 +203,9 @@ class OpenAIClient:
             return self._structured_result(raw, schema, digest)
 
     async def structured_with_tools(self, prompt, instructions, *, name, schema, tools, call_tool,
-                                    max_tool_rounds=4, max_tool_calls=8, before_request=None):
-        """The tool loop below (_structured_with_tools: (answer, meta)); a failure carries what the call had used by then:
-        `usage` (None while no response had arrived, e.g. a transport error) and `requests`."""
+                                    max_tool_rounds=ITERATION_DEFAULTS["negotiationMaxToolRounds"],
+                                    max_tool_calls=ITERATION_DEFAULTS["negotiationMaxToolCalls"], before_request=None):
+        """Track usage for the tool loop."""
         state = {}
         try:
             return await self._structured_with_tools(prompt, instructions, name=name, schema=schema, tools=tools,
@@ -218,14 +219,7 @@ class OpenAIClient:
 
     async def _structured_with_tools(self, prompt, instructions, *, name, schema, tools, call_tool,
                                      max_tool_rounds, max_tool_calls, state, before_request):
-        """Responses API function calling, then a strict json_schema final answer: (answer, meta).
-
-        tools: [{"type":"function","name":..,"description":..,"parameters":{..},"strict":True}]. call_tool(name, args) -> dict
-        runs synchronously and cheaply (a pure read). meta is the usual structured() metadata plus toolCalls=[{name,
-        arguments, ms, resultBytes, error, callId}], usage={input_tokens, output_tokens} summed over the requests, and requests=n.
-        After max_tool_rounds tool rounds or max_tool_calls calls the next request carries tool_choice "none". With
-        store=false every request carries the whole history: the prompt, all earlier output items (reasoning included)
-        and the function_call_output items."""
+        """Run tool calls and return a structured answer."""
         import httpx
         from backend.onprem.domain.intents.proposal_schema import strict_schema
         from backend.onprem.domain.intents.contracts import compact_json_digest as schema_hash

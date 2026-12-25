@@ -1,6 +1,7 @@
 """Assess traffic and service quality separately."""
 from datetime import datetime
 
+from backend.onprem.core.decision_settings import ROAD_MAX_AGE_SECONDS
 from backend.onprem.core.errors import ApplicationError
 from backend.onprem.domain.intents.intent_report import child_report
 from backend.onprem.domain.scenarios.round_verdict import demand_samples, demand_verdict, observation_time
@@ -29,9 +30,9 @@ def validate(request):
 
 def road_answer(request, observed, now):
     data = request.get("observation")
-    if observed is None or not 0 <= now - observed <= 300:
+    if observed is None or not 0 <= now - observed <= ROAD_MAX_AGE_SECONDS:
         return dict(status="insufficient_evidence", reasonCode="missing_road_data" if data is None else "invalid_window",
-                    congested=None, cause=None, answer="缺少最近五分鐘的道路觀測，無法確認壅塞狀態或原因。")
+                    congested=None, cause=None, answer=f"缺少最近 {ROAD_MAX_AGE_SECONDS} 秒的道路觀測，無法確認壅塞狀態或原因。")
     congested = data["speedKmh"] < data["congestedBelowKmh"]
     result = "低於門檻，判為壅塞" if congested else "未低於門檻，未判為壅塞"
     return dict(status="answered", source="operator", evidence=data, congested=congested, cause=None,

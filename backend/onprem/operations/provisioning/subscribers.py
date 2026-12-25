@@ -18,6 +18,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
+from backend.onprem.core.decision_settings import SESSION_AMBR_MBPS
 from backend.onprem.core.settings import BASE_IMSI, SLICES
 def credentials(path: Path):
     groups = json.loads(path.read_text(encoding="utf-8"))
@@ -33,17 +34,18 @@ def subscriber(index: int, groups: list[dict]):
     if not 0 <= index < 1000:
         raise ValueError("Subscriber index out of range")
     credential = groups[index // 250]
+    ambr = f"{SESSION_AMBR_MBPS} Mbps"
     snssais = [{"sst": value["sst"], "sd": value["sd"]} for value in SLICES.values()]
     dnn = {"sscModes": {"defaultSscMode": "SSC_MODE_1", "allowedSscModes": ["SSC_MODE_1"]},
            "pduSessionTypes": {"defaultSessionType": "IPV4", "allowedSessionTypes": ["IPV4"]},
-           "sessionAmbr": {"uplink": "100 Mbps", "downlink": "100 Mbps"},
+           "sessionAmbr": {"uplink": ambr, "downlink": ambr},
            "5gQosProfile": {"5qi": 9, "arp": {"priorityLevel": 8, "preemptCap": "NOT_PREEMPT", "preemptVuln": "NOT_PREEMPTABLE"}}}
     return {"plmnID": "20893", "ueId": f"imsi-{BASE_IMSI + index}",
             "AuthenticationSubscription": {"authenticationManagementField": "8000", "authenticationMethod": "5G_AKA",
                 "opc": {"opcValue": credential["opc"]}, "permanentKey": {"permanentKeyValue": credential["key"]}, "sequenceNumber": "000000000000"},
             "AccessAndMobilitySubscriptionData": {"gpsis": [f"msisdn-8869{index:08d}"],
                 "nssai": {"defaultSingleNssais": [snssais[0]], "singleNssais": snssais},
-                "subscribedUeAmbr": {"uplink": "100 Mbps", "downlink": "100 Mbps"}},
+                "subscribedUeAmbr": {"uplink": ambr, "downlink": ambr}},
             "SessionManagementSubscriptionData": [{"singleNssai": snssai, "dnnConfigurations": {"internet": deepcopy(dnn)}} for snssai in snssais],
             "SmfSelectionSubscriptionData": {"subscribedSnssaiInfos": {f"{snssai['sst']:02d}{snssai['sd']}": {"dnnInfos": [{"dnn": "internet"}]} for snssai in snssais}},
             "AmPolicyData": {"subscCats": ["5GCityVerse-onprem"]},
