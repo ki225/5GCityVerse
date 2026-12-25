@@ -117,7 +117,7 @@ def desired_state(model, topology):
     gnbs = {g.gnb_id: g for g in topology.gnbs}
     upfs = {u.upf_id: u for u in topology.upfs}
     eth0 = {g.gnb_id: [] for g in topology.gnbs}
-    routes = {g.gnb_id: {g.upf_id} & upfs.keys() for g in topology.gnbs}
+    routes = {g.gnb_id: set() for g in topology.gnbs}
     records = []
     ue_roots = {}
     applications = {u.upf_id: [] for u in topology.upfs}

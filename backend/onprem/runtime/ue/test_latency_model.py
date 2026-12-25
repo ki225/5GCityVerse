@@ -1,6 +1,9 @@
 import unittest
+from types import SimpleNamespace
 
 from backend.onprem.runtime.ue import latency_model as lm
+from backend.onprem.runtime.ue import latency_rules as rules
+from backend.onprem.runtime.ue.latency_reconcile import build_topology
 from infrastructure.onprem.city_compiler.deployment.runtime_profile import compiled_latency_model, parse_runtime
 
 NEW_KEYS = dict(serviceMsPerMetre=0.001, backhaulLossPerKm=0.02, serviceLossPerKm=0.03,
@@ -40,6 +43,27 @@ class LatencyModelTest(unittest.TestCase):
         for key in NEW_KEYS:
             with self.subTest(key), self.assertRaises(ValueError):
                 lm.model_from_config({key: -1})
+
+    def test_multi_upf_gnb_shapes_only_serving_peers(self):
+        links = []
+        for name, address in (('p', '192.0.2.5'), ('q', '192.0.2.6')):
+            links += [dict(direction='uplink', sourceId='w', targetId=name, computeSiteId='c', peerIp=address),
+                      dict(direction='downlink', sourceId=name, targetId='w', computeSiteId='c', peerIp='192.0.2.4')]
+        compiled = dict(bootstrap=dict(selectedGnbId='g'), city=dict(
+            gnbs=[dict(id='g', workload='w', position=[0, 0], networkIndex=1)], n3Links=links,
+            sites=dict(c=dict(position=[100, 0], tier='central'))))
+        pods = dict(items=[dict(metadata=dict(name='gnb', labels={'app.kubernetes.io/name': 'w'}),
+                                status=dict(phase='Running'))])
+        topology = build_topology(SimpleNamespace(compiled=compiled, bindings=()), pods, {})
+        self.assertIsNone(topology.gnbs[0].upf_id)
+
+        def peers(*ues):
+            plans, _ = rules.desired_state(lm.DEFAULT_LATENCY_MODEL,
+                                           rules.Topology(ues, topology.gnbs, topology.upfs))
+            return [c.peer for c in plans['gnb'].interfaces[1].classes]
+
+        self.assertEqual(peers(), [])
+        self.assertEqual(peers(rules.UeNode('u', 'ue', '192.0.2.3', (0, 0), 'g', 'q')), ['q'])
 
     def test_profile_keys_and_digest(self):
         base = dict(enabled=True)
