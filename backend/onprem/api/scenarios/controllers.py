@@ -141,13 +141,16 @@ class CityDemandController(IntentController):
         async def action():
             payload = await command_body(request, max_bytes=1024 * 1024,
                                          workspace_demands=method in {'create', 'update'}) if body else None
-            identifiers = ('cityId',) if method in {'create', 'catalog'} else ('cityId', 'runId')
+            identifiers = ('cityId',) if method in {'create', 'catalog', 'understand'} else ('cityId', 'runId')
             args = [required_id(payload.pop(name, None), name) if body else query_id(request, name)
                     for name in identifiers]
             if body:
                 args.append(payload)
             return await invoke(getattr(self.context.city_demand_workspace, method), *args)
         return await self.dispatch(request, action, status=status)
+
+    async def understand(self, request):
+        return await self._call(request, 'understand', body=True)
 
     async def catalog(self, request):
         return await self._call(request, 'catalog')

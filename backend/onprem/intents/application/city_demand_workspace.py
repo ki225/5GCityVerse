@@ -110,8 +110,33 @@ class CityDemandWorkspace:
                 pass
         return access
 
-    def catalog(self, city_id):
+    def understand(self, city_id, payload):
+        from backend.onprem.domain.intents.understanding import understand
+        if set(payload) != {"cityDefinitionRef", "text"} or type(payload["text"]) is not str:
+            raise ContractError("Expected a city reference and text")
         source = self.authority.read(city_id)
+        if source["cityDefinitionRef"] != payload["cityDefinitionRef"]:
+            raise ApplicationError(409, "draft.city_version_conflict", "City definition changed")
+        result = understand(payload["text"], self._catalog(source))
+        result["targets"] = {}
+        if result["status"] == "ready":
+            source["serviceDemands"] = result["serviceDemands"]
+            resolved = resolve_city_intent(_request(source), source=source)
+            result["targets"] = {d["demandId"]: (d["resolvedQualityProfile"] or {}).get("targets", [])
+                                 for d in resolved["serviceDemands"]}
+            if resolved["resolutionStatus"] != "ready":
+                question = "服務、品質或連線定義不完整，請確認目前城市的服務目錄。"
+                if ("continuity_measurement_definition_missing" in resolved["reasonCodes"]
+                        and (source.get("continuityProfile") or {}).get("mode") == "observe-only"):
+                    question = "目前城市無法保證嚴格連線保持。如果接受只觀測連線，請明確指定「僅觀測連線狀態」。"
+                result.update(status="clarify", questions=[question],
+                              serviceDemands=[], targets={}, constraints=[])
+        return result
+
+    def catalog(self, city_id):
+        return self._catalog(self.authority.read(city_id))
+
+    def _catalog(self, source):
         return {"schemaVersion": "cityverse.demand-catalog/v1", "positionedDemands": True,
                 "cityDefinitionRef": deepcopy(source["cityDefinitionRef"]),
                 "catalogRef": {"version": source["catalog"]["version"], "digest": source["catalog"]["digest"]},

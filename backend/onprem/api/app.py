@@ -47,6 +47,7 @@ def routes(*, network, topology, observations, city_infra, city_observability, p
         Route('/api/ai/approval', agents.approval, methods=['GET', 'POST']),
         Route('/api/ai/network-state', agents.network_state, methods=['GET']),
         Route('/api/ai/audit', agents.audit, methods=['GET']),
+        Route('/api/intents/understand', drafts.understand, methods=['POST']),
         Route('/api/intents/submit', intents.create, methods=['POST']),
         Route('/api/intents/list', intents.list, methods=['GET']),
         Route('/api/intents/get', intents.get, methods=['GET']),
