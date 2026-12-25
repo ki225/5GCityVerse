@@ -686,6 +686,20 @@
           "interface": "N3",
           "reachable": true,
           "declaredDelayMs": 2.5
+        },
+        {
+          "fromId": "gnb-reserve",
+          "toId": "central",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 2.5
+        },
+        {
+          "fromId": "central",
+          "toId": "gnb-reserve",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 2.5
         }
       ]
     }
