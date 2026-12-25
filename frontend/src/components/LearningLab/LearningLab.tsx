@@ -160,6 +160,9 @@ function LearningWorkspace(){
           </>}
         </div>
         <EventLogDrawer entries={entries} setHost={setHost}>
+          <div>本頁僅保留最近 100 筆動態 · <a target="_blank" rel="noreferrer"
+            href={'/observability/events?range=all'+(scope?'&roundId='+encodeURIComponent(scope):'')}>
+            {scope?'查看本回合完整事件':'查看完整事件'} ↗</a></div>
           <details><summary>{terms.technical}</summary>
             <CityDiscussionView view={discussion}/>
             <pre>{JSON.stringify({readiness:state.nativeReadiness,blocker:state.discussionBlocker},null,2)}</pre>
