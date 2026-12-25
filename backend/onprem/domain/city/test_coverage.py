@@ -57,6 +57,17 @@ class DeclarationTest(unittest.TestCase):
                                        for p in documents['profiles']))
         return validate_definition(documents['city']['definition'], catalog)
 
+    def test_nf_budget_includes_bootstrap_and_rejects_negative(self):
+        documents = self.build(4, 2)
+        data = next(p['data'] for p in documents['profiles'] if p['ref'] == 'core-capabilities')
+        for n in (-1, 0, 8):
+            data['maxNfPods'] = n
+            self.assertFalse(self.validate(documents).valid)
+        data['maxNfPods'] = 9
+        self.assertTrue(self.validate(documents).valid)
+        del data['maxNfPods']
+        self.assertTrue(self.validate(documents).valid)
+
     def test_radius_must_be_positive_finite_and_on_gnb(self):
         documents = self.build(4, 2)
         facilities = documents['city']['definition']['facilities']

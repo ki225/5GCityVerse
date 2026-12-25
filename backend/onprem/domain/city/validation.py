@@ -163,6 +163,9 @@ def validate_definition(raw: object, catalog: ProfileCatalog) -> ValidationResul
                 and records[centrals[0].allowed_nf_profile_ref].kind == "nf"):
             limits = catalog.resolve(centrals[0].allowed_nf_profile_ref, "nf")[1]
             allowed = {limit.nf_type: limit.max_instances for limit in limits.limits}
+            if limits.max_nf_pods is not msgspec.UNSET and sum(
+                    c.count for c in core.components if c.kind == "nf") > limits.max_nf_pods:
+                error("$.bootstrap.coreProfileRef.components", "central NF pod budget exceeded", "capacity-exceeded")
             for nf_type in {c.nf_type for c in core.components if c.kind == "nf"}:
                 count = sum(c.count for c in core.components if c.kind == "nf" and c.nf_type == nf_type)
                 if count > allowed.get(nf_type, 0):
@@ -196,6 +199,8 @@ def _profile_issues(profile: object, path: str, error) -> None:
         resources(profile.cap)
     elif isinstance(profile, NfProfile):
         unique([item.nf_type for item in profile.limits], "limits")
+        if profile.max_nf_pods is not msgspec.UNSET and profile.max_nf_pods < 0:
+            error(path, "NF pod budget must be nonnegative")
         if any(item.max_instances < 0 for item in profile.limits):
             error(path, "instance limits must be nonnegative")
     elif isinstance(profile, IdentityProfile):

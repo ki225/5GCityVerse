@@ -35,7 +35,7 @@
   {
     "ref": "core-capabilities",
     "kind": "nf",
-    "version": "city-20ue-example-v2",
+    "version": "city-20ue-example-v3",
     "data": {
       "limits": [
         {
@@ -44,19 +44,19 @@
         },
         {
           "nfType": "AUSF",
-          "maxInstances": 1
+          "maxInstances": 3
         },
         {
           "nfType": "UDM",
-          "maxInstances": 1
+          "maxInstances": 3
         },
         {
           "nfType": "UDR",
-          "maxInstances": 1
+          "maxInstances": 3
         },
         {
           "nfType": "NRF",
-          "maxInstances": 1
+          "maxInstances": 3
         },
         {
           "nfType": "SMF",
@@ -68,39 +68,42 @@
         },
         {
           "nfType": "PCF",
-          "maxInstances": 1
+          "maxInstances": 3
         },
         {
           "nfType": "NSSF",
-          "maxInstances": 1
+          "maxInstances": 3
         }
-      ]
+      ],
+      "maxNfPods": 12
     }
   },
   {
     "ref": "upf-capabilities",
     "kind": "nf",
-    "version": "city-20ue-example-v1",
+    "version": "city-20ue-example-v3",
     "data": {
       "limits": [
         {
           "nfType": "UPF",
           "maxInstances": 2
         }
-      ]
+      ],
+      "maxNfPods": 2
     }
   },
   {
     "ref": "edge-capabilities",
     "kind": "nf",
-    "version": "city-20ue-example-v1",
+    "version": "city-20ue-example-v3",
     "data": {
       "limits": [
         {
           "nfType": "UPF",
           "maxInstances": 1
         }
-      ]
+      ],
+      "maxNfPods": 1
     }
   },
   {

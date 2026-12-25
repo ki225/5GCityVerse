@@ -168,10 +168,16 @@ def build(ue_count=20, gnb_count=4):
                 "residentPod": {"trafficManagerImage": traffic_manager_image(),
                                 **json.loads(json.dumps(RESIDENT_POD_BUDGET))},
             }
-        elif record["ref"] == "core-capabilities":
-            record["version"] = "city-20ue-example-v2"
-            central_upf = next(limit for limit in record["data"]["limits"] if limit["nfType"] == "UPF")
-            central_upf["maxInstances"] = 4
+        elif record["kind"] == "nf":
+            record["version"] = "city-20ue-example-v3"
+            record["data"]["maxNfPods"] = {"edge-capabilities": 1, "upf-capabilities": 2,
+                                            "core-capabilities": 12}[record["ref"]]
+            if record["ref"] == "core-capabilities":
+                for limit in record["data"]["limits"]:
+                    if limit["nfType"] in ("NRF", "AUSF", "UDM", "UDR", "PCF", "NSSF"):
+                        limit["maxInstances"] = 3
+                    elif limit["nfType"] == "UPF":
+                        limit["maxInstances"] = 4
         elif record["kind"] == "connectivity":
             links = []
             for name, _, _ in gnbs:

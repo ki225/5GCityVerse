@@ -70,6 +70,7 @@ class NfLimit(Value):
 
 class NfProfile(Value):
     limits: tuple[NfLimit, ...]
+    max_nf_pods: int | msgspec.UnsetType = msgspec.UNSET
 
 
 class Service(Value):

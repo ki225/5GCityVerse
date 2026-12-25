@@ -71,6 +71,7 @@ def compile_city(definition, records, runtime, base):
         compiled_sites[facility.id] = {"tier": facility.kind,
             "position": [facility.position.x, facility.position.y], "allowedNfTypes": sorted(limits),
             "allowedWorkloadKinds": sorted(limits) + (["application"] if app.allowed else []),
+            "maxNfPods": sum(limits.values()) if nf.max_nf_pods is msgspec.UNSET else nf.max_nf_pods,
             "instanceLimits": limits, "hostRef": city.deployment.host_ref,
             "deploymentEligibility": "blocked-zero-capacity" if not cap.cpu_millicores or not cap.memory_bytes else "requires-runtime-admission",
             "admissionBudget": {"cpuMillicores": cap.cpu_millicores, "memoryBytes": str(cap.memory_bytes),
