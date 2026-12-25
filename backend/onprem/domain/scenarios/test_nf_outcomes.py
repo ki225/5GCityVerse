@@ -1,7 +1,7 @@
 import unittest
 
 from backend.onprem.domain.intents.quality_targets import QUALITY_THRESHOLDS, quality_targets
-from backend.onprem.domain.scenarios.decision_results import measure
+from backend.onprem.domain.scenarios.decision_results import discussion, measure
 
 TARGETS = quality_targets(QUALITY_THRESHOLDS["基本"], 1000, 1_200_000)
 STAMP = "1970-01-01T00:16:35Z"
@@ -45,6 +45,18 @@ class NfOutcomeTest(unittest.TestCase):
                 (good, bad, .5, "qos_regression", False)):
             with self.subTest(reason=reason, cost=cost):
                 self.check(decide(before, after, cost), reason, improved)
+
+    def test_discussion_distinguishes_execution_from_rollback(self):
+        d = decide(sample(), sample(), 2.0)
+        for status, state, result in (("success", "succeeded", "met"), ("failed", "failed", "unknown")):
+            row = dict(d, choice=dict(kind="scale_nf"), applied=True, rollback=dict(status=status))
+            view = discussion(dict(roundId="r", aiDecisions=[row]))
+            self.assertTrue(view["operationApplied"])
+            self.assertEqual(view["nfImpact"]["rollback"], status)
+            self.assertEqual(view["executionState"], state)
+            self.assertEqual(view["observedFulfilment"], result)
+            if status == "failed":
+                self.assertTrue(view["attentionRequired"])
 
     def test_impact_values(self):
         impact = decide(sample(bps=1), sample(), 2.0)["impact"]

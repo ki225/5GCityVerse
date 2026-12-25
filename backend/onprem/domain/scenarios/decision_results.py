@@ -351,10 +351,8 @@ def discussion(snapshot):
         rollback = (d.get("rollback") or {}).get("status")
         view["nfImpact"] = dict(d["impact"], rollback=rollback, deployment=d["readback"]["deployment"])
         if rollback == "failed":
-            view.update(executionState="failed", attentionRequired=True)
+            view.update(executionState="failed", attentionRequired=True, observedFulfilment="unknown")
             view["operations"][0]["state"] = "failed"
-        elif rollback == "success":
-            view.update(operationApplied=False)
     if kind == "update_qos" and d.get("applied"):
         q = d["readback"]
         comparison = None
