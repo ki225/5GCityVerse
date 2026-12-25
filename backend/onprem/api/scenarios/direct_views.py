@@ -75,7 +75,7 @@ def observation_view(value, context, after, limit, scenario, archived=None):
     def sample(row):
         binding = context.city_bootstrap.bindings.get(row['ueId'])
         name = scenario_for(row['serviceId'], binding)
-        uplink = row['direction'] == 'ul'
+        downlink = row if row['direction'] == 'dl' else row.get('downlink') or {}
         probe = row.get('applicationProbe') or {}
         count = probe.get('received', 0)
         rtt = probe.get('rttMs') or {}
@@ -83,8 +83,8 @@ def observation_view(value, context, after, limit, scenario, archived=None):
             demandId=row['demandId'], ueId=row['ueId'], nativeJobId=row['nativeJobId'], scenario=name,
             slice=SCENARIO_SLICES[name], stage='traffic-active', source='receiver', quality='observed',
             startedAt=None, finishedAt=None, observedAt=row['observedAt'], sampleCount=max(1, count),
-            receivedUplinkMbps=row['receivedMbps'] if uplink else None,
-            receivedDownlinkMbps=row['receivedMbps'] if not uplink else None,
+            receivedUplinkMbps=row['receivedMbps'] if row['direction'] != 'dl' else None,
+            receivedDownlinkMbps=downlink.get('receivedMbps'),
             rttMs=rtt.get('mean'), rttP95Ms=rtt.get('p95') if count >= 20 else None, packets=row['packets'], lostPackets=row['lostPackets'],
             lossPercent=(row.get('receiverWindow') or row['receiverInterval']).get('lost_percent'), policyRevision=value['policyRevision'],
             comparisonFingerprint=None, targets=None)

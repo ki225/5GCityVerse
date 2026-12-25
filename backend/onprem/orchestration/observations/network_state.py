@@ -90,6 +90,8 @@ def _interval(sample):
         if not sample.get(key):
             continue
         value[key] = {name: (sample.get(key) or {}).get(name) for name in ("bits_per_second", "start", "end", "seconds", "closedAt")}
+    if sample.get("downlink"):
+        value["downlink"] = _interval(sample["downlink"])
     return dict(value, applicationProbe=_probe(sample.get("applicationProbe")))
 
 

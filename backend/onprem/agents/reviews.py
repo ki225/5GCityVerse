@@ -51,7 +51,7 @@ def _qos(snapshot):
                 codes.append("value_missing")
             elif not target_met(target, value):
                 codes.append("target_not_met")
-            rows.append(dict(metric=_text(target.get("metric")), value=value, threshold=threshold))
+            rows.append(dict(metric=_text(target.get("metric")), direction=_text(target.get("direction")), value=value, threshold=threshold))
         yield _item(key, codes, targets=rows[:8])
 
 
@@ -114,7 +114,11 @@ def _core(snapshot):
             codes.append("pdu_missing")
         rate = None
         if not problem:
-            rate = _number((demand["latestInterval"].get("receiverInterval") or {}).get("bits_per_second"))
+            latest = demand["latestInterval"]
+            legs = [latest, latest.get("downlink") or {}] if latest.get("direction") == "bidirectional" else [latest]
+            rates = [_number((s.get("receiverWindow") or s.get("receiverInterval") or {}).get("bits_per_second"))
+                     for s in legs]
+            rate = min(rates) if None not in rates else None
             if rate is None:
                 codes.append("value_missing")
             elif rate <= 0:

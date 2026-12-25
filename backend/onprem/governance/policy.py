@@ -85,10 +85,12 @@ def evaluate(registry, catalog, body, current, action, *, allowed_actions=None, 
 
     if kind == "update_qos":
         targets = body.get("qualityTargets", {})
-        required = sum(max((t["threshold"] for t in targets.get(key, []) if is_rate_target(t)), default=0)
-                       for key in affected)
-        if action["uplinkKbps"] * 1000 < required:
-            _decline(409, "shared_rate_conflict", "The rate would violate an affected service target")
+        for direction, field in (("UL", "uplinkKbps"), ("DL", "downlinkKbps")):
+            required = sum(max((t["threshold"] for t in targets.get(key, [])
+                                if is_rate_target(t) and t["direction"] == direction), default=0)
+                           for key in affected)
+            if action[field] * 1000 < required:
+                _decline(409, "shared_rate_conflict", "The rate would violate an affected service target")
     if kind == "start_service_flows" and rows[target].get("trafficStarted"):
         _decline(409, "already_active", "Traffic is already active")
     for previous in reversed(current.get("aiDecisions", [])):

@@ -17,9 +17,18 @@ from backend.onprem.domain.intents.quality_targets import (
 
 def metric(target, report):
     echo = report.get("applicationProbe") or {}
-    if is_rate_target(target) and report.get("direction") == "ul":
+    if is_rate_target(target):
+        direction = target["direction"].lower()
+        if report.get("direction") == "bidirectional":
+            if direction == "dl":
+                report = report.get("downlink") or {}
+        elif report.get("direction") != direction:
+            return None
         if target.get("windowMs") == 5000:
-            return (report.get("receiverWindow") or {}).get("bits_per_second")
+            window = report.get("receiverWindow") or {}
+            if abs(window.get("seconds", 0) - 5) <= .05:
+                return window.get("bits_per_second")
+            return None
         return (report.get("receiverInterval") or {}).get("bits_per_second")
     if is_rtt_target(target):
         return (echo.get("rttMs") or {}).get("p95")
@@ -28,8 +37,8 @@ def metric(target, report):
 
 
 def echo_matches(report, probe):
-    if report.get("direction") != "ul":
-        return True
+    if report.get("direction") == "bidirectional" and not echo_matches(report.get("downlink") or {}, probe):
+        return False
     interval = report.get("receiverWindow") or report.get("receiverInterval") or {}
     try:
         closed = interval["closedAt"]
@@ -139,6 +148,8 @@ def measure(snapshot, sample, stamp):
         closed, now = receiver_time(sample), seconds(stamp, measurement=True)
         if closed is None or now is None or not COMMISSION_WINDOW.contains_age(now - closed):
             break
+        if sample.get("direction") == "bidirectional" and (sample.get("downlink") or {}).get("windowOpenedAt", 0) < d["appliedAt"]:
+            break
         window = sample.get("receiverWindow")
         if (window and any(is_rate_target(t) and t.get("windowMs") == 5000 for t in targets)
                 and window["closedAt"] - window["seconds"] < d["appliedAt"]):
@@ -160,7 +171,7 @@ def measure(snapshot, sample, stamp):
 
             comparison.append(
                 dict(
-                    metric=target["metric"],
+                    metric=target["metric"], direction=target.get("direction"),
                     target=target["threshold"],
                     before=old,
                     after=new,

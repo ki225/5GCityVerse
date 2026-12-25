@@ -2,6 +2,7 @@ import math
 import time
 
 from backend.onprem.core.time_codec import COMMISSION_MAX_AGE_SECONDS, COMMISSION_WINDOW, seconds
+from backend.onprem.domain.evidence.measurements import receiver_time
 from backend.onprem.domain.intents.quality_targets import is_loss_target, is_rate_target, is_rtt_target, target_met
 from backend.onprem.domain.scenarios.decision_results import echo_matches, metric
 
@@ -17,8 +18,7 @@ def _window(sample, row, now):
     if not isinstance(interval, dict):
         return None, "evidence_malformed"
     start, end = interval.get("start"), interval.get("end")
-    closed = (interval.get("closedAt") if sample.get("direction") == "ul"
-              else seconds(sample.get("sampledAt"), measurement=True))
+    closed = receiver_time(sample)
     started = sample.get("jobStartedAt")
     if not (_number(start) and _number(end) and _number(closed) and end > start and type(sample.get("sequence")) is int):
         return None, "evidence_malformed"
@@ -64,7 +64,7 @@ def _judge(window, targets):
         valid = _number(value) and (not is_loss_target(target) or value <= 1)
         if is_rtt_target(target) and window["probe"].get("received") == 0:
             valid = False
-        values.append(dict(targetId=target["targetId"], metric=target["metric"], threshold=target["threshold"],
+        values.append(dict(targetId=target["targetId"], direction=target.get("direction"), metric=target["metric"], threshold=target["threshold"],
                            comparator=target["comparator"], unit=target["unit"], statistic=target["statistic"],
                            value=value if valid else None,
                            met=target_met(target, value) if valid else None))

@@ -98,6 +98,23 @@ class AssuranceTest(unittest.TestCase):
             measure(snapshot, dict(after, ueId="u", windowOpenedAt=993), "1970-01-01T00:16:35Z")
             self.assertEqual("comparisons" in decision, compared)
 
+    def test_bidirectional_requires_both_receivers_and_independent_targets(self):
+        ul = sample(3)
+        dl = dict(sample(3, bps=0), direction="dl", nativeJobId="j1-dl")
+        ul.update(direction="bidirectional", downlink=dl)
+        row = dict(demandId="d1", state="traffic-active", jobId="j1", jobStartedAt=900, direction="bidirectional")
+        data = dict(stage="running", startupReceipt=dict(demands=[row]), recentIntervals=[ul])
+        rate = dict(TARGETS["d1"][0], direction="DL", targetId="receiver-mean-dl-bps")
+        targets = dict(d1=[*TARGETS["d1"], rate])
+        self.check(assurance(data, targets, now=996), "violated", "target_missed", 1)
+        dl["receiverInterval"]["bits_per_second"] = 1_100_000
+        self.check(assurance(data, targets, now=996), "met")
+        dl["receiverInterval"]["closedAt"] -= 3
+        self.check(assurance(data, targets, now=996), "unknown", "evidence_malformed")
+        dl["receiverInterval"]["closedAt"] += 3
+        dl["nativeJobId"] = "other"
+        self.check(assurance(data, targets, now=996), "unknown", "evidence_malformed")
+
     def test_pending_and_empty(self):
         self.check(run([], stage="starting"), "pending", "awaiting_service")
         self.assertEqual(assurance({}, {}, now=1)["status"], "unknown")
