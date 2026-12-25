@@ -95,6 +95,7 @@ export function parseDemandCatalog(value: unknown, expected: CityDemandRequest['
     || !object(catalog.services) || Object.keys(catalog.services).length>1024
     || JSON.stringify(value.qualityLevels)!==JSON.stringify(['基本','高品質']) || value.defaultQualityLevel!=='基本'
     || !(JSON.stringify(value.continuityRequirements)===JSON.stringify(['嚴格連線保持'])
+      || JSON.stringify(value.continuityRequirements)===JSON.stringify(['僅觀測連線狀態'])
       || JSON.stringify(value.continuityRequirements)===JSON.stringify(['嚴格連線保持','僅觀測連線狀態']))
     || !object(value.actionAvailability) || typeof value.actionAvailability.create!=='boolean' || typeof value.actionAvailability.execute!=='boolean'
     || !strings(value.reasonCodes)) invalid()
@@ -171,7 +172,7 @@ export function validateServiceDemands(value: unknown, catalog: DemandCatalog): 
     if (!keys(d,['position','demandId','ueId','serviceId','traffic','qualityLevel','continuityRequirement']) || !string(d.demandId)
       || ids.has(d.demandId) || !string(d.ueId) || !string(d.serviceId)
       || !['基本','高品質'].includes(d.qualityLevel)
-      || !(catalog.continuityRequirements??['嚴格連線保持']).includes(d.continuityRequirement)
+      || (d.continuityRequirement!=='嚴格連線保持' && !catalog.continuityRequirements?.includes(d.continuityRequirement))
       || !keys(d.traffic,['profileId','loadParameters']) || !string(d.traffic.profileId)
       || !keys(d.traffic.loadParameters,['targetSendRateBps'])) invalid('invalid_service_demands')
     ids.add(d.demandId)

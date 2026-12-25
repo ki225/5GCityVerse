@@ -521,9 +521,7 @@ def _operation_complete(profile: Any) -> bool:
 
 
 def supported_continuity_requirements(profile: Any) -> list[str]:
-    """Strict stays the default; observation is advertised only by a valid opt-in."""
-    return [STRICT_CONTINUITY] + ([OBSERVE_CONTINUITY]
-        if _continuity_complete(profile, OBSERVE_CONTINUITY) else [])
+    return [OBSERVE_CONTINUITY] if _continuity_complete(profile, OBSERVE_CONTINUITY) else [STRICT_CONTINUITY]
 
 
 def _city_roster(city: Any, city_id: str) -> dict[str, set[str]]:
