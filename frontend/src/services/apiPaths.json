@@ -34,6 +34,7 @@
   "agents": "/api/ai/agents",
   "approval": "/api/ai/approval",
   "networkState": "/api/ai/network-state",
+  "experimentAssistant": "/api/intents/assistant",
   "understandIntent": "/api/intents/understand",
   "evaluateIntent": "/api/intents/evaluate",
   "negotiateIntent": "/api/intents/negotiate",
