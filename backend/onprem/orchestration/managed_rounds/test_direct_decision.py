@@ -47,6 +47,32 @@ class DecisionTest(unittest.IsolatedAsyncioTestCase):
             data = dict(choice=dict(scale_nf=dict(deployment="worker", replicas=2)), reason="capacity")
         return data, dict(response_id=name)
 
+    async def test_effect_timeout_rolls_back_and_success_is_kept(self):
+        record_event(self.current, ("test", "deciding", {}), "2026-01-01T00:00:00+00:00")
+        receipt = dict(deploymentUid="uid", totalCostBefore=1, totalCostAfter=2)
+        entry = self.current["aiDecisions"][-1]
+        entry.update(phase="applied", appliedAt=0, readback=receipt, measurementState="awaiting_interval")
+        with patch.object(DecisionActions, "undo", return_value={}) as undo:
+            self.assertEqual(await self.runner.verify_effect("run", "test", self.body), "hold")
+            undo.assert_awaited_once_with("run", self.body, receipt)
+            self.assertEqual(entry["outcome"], "rolled_back")
+            self.assertEqual(entry["impact"]["reason"], "measurement_timeout")
+            del entry["rollback"]
+            entry["impact"] = dict(rollbackRequired=False)
+            await self.runner.verify_effect("run", "test", self.body)
+            self.assertEqual(undo.await_count, 1)
+
+    async def test_no_benefit_recovery_and_guarded_rollback_failure(self):
+        record_event(self.current, ("test", "deciding", {}), "2026-01-01T00:00:00+00:00")
+        entry = self.current["aiDecisions"][-1]
+        entry.update(phase="measured", appliedAt=0, readback=dict(deploymentUid="uid"), measurementState="measured",
+                     impact=dict(rollbackRequired=True, reason="no_benefit"))
+        with patch.object(DecisionActions, "undo", side_effect=RuntimeError):
+            self.assertEqual(await self.runner.run(scenario_run_id="run"), "hold")
+        self.assertEqual(entry["outcome"], "rollback_failed")
+        self.assertEqual(entry["rollback"]["status"], "failed")
+        self.client.structured.assert_not_awaited()
+
     async def test_no_permitted_replica_change_skips_model_and_write(self):
         with patch.object(self.runner.authorization, "_scale_options", return_value={}):
             self.assertEqual(await self.runner.run(scenario_run_id="run"), "hold")

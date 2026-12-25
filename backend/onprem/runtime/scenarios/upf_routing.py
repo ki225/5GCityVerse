@@ -24,7 +24,7 @@ async def reroute(context, run, body, deployment, *, restore=None):
 
     async def load(ue):
         current = await asyncio.to_thread(direct.store.current, run)
-        if not current or current['stage'] != 'running' or run in direct.stopping:
+        if not current or current['stage'] != 'running' or (run in direct.stopping and restore is None and not recovering):
             raise RuntimeError('Rerouting requires a running round')
         rows = {r['demandId']: r for r in current['startupReceipt']['demands'] if r['ueId'] == ue}
         services = {d.service_id for d in demands[ue]}
@@ -101,6 +101,7 @@ async def reroute(context, run, body, deployment, *, restore=None):
             direct.monitor(run, ops.row)
 
     changed = {}
+    recovering = False
 
     async def rollback():
         errors = []
@@ -129,6 +130,7 @@ async def reroute(context, run, body, deployment, *, restore=None):
                     changed[ue] = group[0].row['upfId']
                     await move(group, upf)
     except (Exception, asyncio.CancelledError) as error:
+        recovering = True
         failure = error
         task = asyncio.create_task(rollback())
         while not task.done():

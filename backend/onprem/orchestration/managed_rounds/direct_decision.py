@@ -15,7 +15,7 @@ from backend.onprem.domain.intents.proposal_schema import validate
 from backend.onprem.orchestration.observations.network_state import decision_context
 from backend.onprem.orchestration.observations.service_planning import deployment_plan
 from backend.onprem.agents.delegation import Delegation
-from backend.onprem.runtime.scenarios.decision_actions import action_catalog
+from backend.onprem.runtime.scenarios.decision_actions import DecisionActions, action_catalog
 
 LOG = logging.getLogger("uvicorn.error.scenario_ai")
 ROLES = ("capacity_deployment", "qos_policy", "session_continuity")
@@ -52,6 +52,63 @@ class DirectDecisionRunner:
     @property
     def max_rounds(self):
         return self.policy.get("maxRounds", 5)
+
+    async def verify_effect(self, run, key, body):
+        direct = self.context.round_coordinator.direct
+
+        async def current():
+            snapshot = await asyncio.to_thread(direct.store.current, run)
+            if not snapshot or snapshot.get("stage") != "running" or snapshot["roundId"] != run:
+                raise RuntimeError("Round is no longer running")
+            decision = snapshot["aiDecisions"][-1]
+            if decision["id"] != key or decision.get("rollback"):
+                raise RuntimeError("NF change has been superseded")
+            return decision
+
+        decision = await current()
+        deadline = decision["appliedAt"] + max(20, self.interval)
+        cancelled = None
+        try:
+            while (decision.get("measurementState") == "awaiting_interval"
+                   and time.time() < deadline and run not in direct.stopping):
+                await asyncio.sleep(.5)
+                decision = await current()
+        except asyncio.CancelledError as error:
+            cancelled = error
+        impact = decision.get("impact")
+        if impact and not impact["rollbackRequired"]:
+            return
+        receipt = decision["readback"]
+        if not impact:
+            impact = dict(beforeCost=receipt.get("totalCostBefore"), afterCost=receipt.get("totalCostAfter"),
+                          beforeMetRatio=None, afterMetRatio=None, rollbackRequired=True,
+                          reason="interrupted" if cancelled or run in direct.stopping else "measurement_timeout")
+
+        async def compensate():
+            actions = DecisionActions(self.context, self.providers, recheck=current)
+            try:
+                async with asyncio.timeout(self.policy.get("actionTimeoutSeconds", 180)):
+                    result = await actions.undo(run, body, receipt)
+                rollback = dict(status="success", readback=result)
+            except Exception as error:
+                rollback = dict(status="failed", errorType=type(error).__name__,
+                                diagnostic=getattr(error, "safe_evidence", {}))
+                LOG.warning("NF rollback failed for %s: %s", key, type(error).__name__)
+            await direct.save(run, decisionEvent=(key, "measured", dict(
+                measurementState=decision.get("measurementState") if decision.get("impact") else "incomplete",
+                impact=impact, rollback=rollback, improved=decision.get("improved"),
+                outcome="rolled_back" if rollback["status"] == "success" else "rollback_failed")))
+
+        task = asyncio.create_task(compensate())
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as error:
+                cancelled = error
+        task.result()
+        if cancelled:
+            raise cancelled
+        return "hold"
 
     async def run(self, *, scenario_run_id, trigger="manual"):
         run = scenario_run_id
@@ -118,6 +175,12 @@ class DirectDecisionRunner:
                 return
             if trigger != "manual" and current.get("agentMode") == "manual":
                 return
+            previous = (current.get("aiDecisions") or [{}])[-1]
+            if (previous.get("readback", {}) and previous["readback"].get("deploymentUid")
+                    and not previous.get("rollback") and (previous.get("phase") == "applied"
+                    or (previous.get("impact") or {}).get("rollbackRequired"))):
+                body, _ = await asyncio.to_thread(direct.store.decision_inputs, run)
+                return await self.verify_effect(run, previous["id"], body)
             phase = "input"
             try:
                 await event("deciding", trigger=trigger)
@@ -249,7 +312,12 @@ class DirectDecisionRunner:
                     else "no_active_demand",
                 )
                 await outcome("execution_applied")
+                if result.get("deploymentUid"):
+                    phase = "measure"
+                    return await self.verify_effect(run, key, body)
             except asyncio.CancelledError as error:
+                if phase == "measure":
+                    raise
                 await outcome("execution_cancelled")
                 await event("cancelled", outcome="cancelled", errorCode="scenario.ai_cancelled",
                             operationStep=getattr(error, "operation_step", None), cancelledPhase=phase,

@@ -135,7 +135,7 @@ def decision_evidence(snapshot, answer):
         'id', 'action', 'phase', 'reason', 'applied', 'improved', 'readback', 'error', 'comparisons')}]
     answer['toolEvidence'][0].update({k: decision[k] for k in (
         'at', 'endedAt', 'phaseTimings', 'timingSettings', 'failedPhase', 'cancelledPhase',
-        'operationStep', 'timeoutSource', 'agentId', 'delegation', 'authorizationReason', 'diagnostic', 'agentReviews', 'memory', 'guidance', 'assurance') if k in decision})
+        'operationStep', 'timeoutSource', 'impact', 'rollback', 'nfDeployment', 'agentId', 'delegation', 'authorizationReason', 'diagnostic', 'agentReviews', 'memory', 'guidance', 'assurance') if k in decision})
     if decision['action'] == 'update_qos' and result:
         def rates(key):
             return dict(ueCount=1, **{name: dict(min=result[key][direction], max=result[key][direction])
