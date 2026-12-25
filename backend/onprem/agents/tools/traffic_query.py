@@ -3,7 +3,7 @@ import time
 
 from backend.onprem.agents.roles import APPLICATION_ROLES
 from backend.onprem.core import agent_gateway
-from backend.onprem.domain.intents.knowledge import references
+from backend.onprem.domain.intents.knowledge import decision_rules
 from backend.onprem.domain.intents.traffic_query import network_quality, road_answer
 
 
@@ -28,6 +28,6 @@ def dispatch(request, observed, snapshot, targets, demand):
     application = delegate("road_congestion", "roadObservation", road_answer,
                            {"observation": request.get("observation")}, observed, captured)
     network = delegate("verify_bearer", "targetGap", network_quality, snapshot, targets, request["demandId"], demand)
-    return dict(assignments=assignments, references=references(links=True),
+    return dict(assignments=assignments, rules=decision_rules(),
                 application=application or dict(status="unavailable", answer="沒有可查詢路況的角色。"),
                 network=network or dict(measurementState="undecided", reasonCodes=["no_authorized_role"]))

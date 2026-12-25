@@ -127,7 +127,7 @@ _REASONS = {
 
 
 def _decision_view(record, message, answer):
-    """Render v2 decisions from verified facts. A v1 transcript retains its original text."""
+    """Render verified decisions."""
     role, phase = message.get('agent'), message.get('phase')
     abstained = (record.get('abstentions') or {}).get(role) or {}
     if abstained.get('phase') == phase:
@@ -139,7 +139,7 @@ def _decision_view(record, message, answer):
         proposals = ((record.get('proposals') or {}).get(role) if phase == 'propose'
                      else ((record.get('revisions') or {}).get(role) or {}).get('proposals'))
         return dict(proposals=[dict(candidateId=p.get('candidateId'),
-                                    rationale=f"引用 {len(p.get('evidenceIds') or [])} 筆證據，影響 {len(p.get('affectedUeIds') or [])} 個 UE",
+                                    rationale=f"共 {len(p.get('evidenceIds') or [])} 筆證據，影響 {len(p.get('affectedUeIds') or [])} 個 UE",
                                     expectedEffect='、'.join(p.get('targetIds') or []) or p.get('operationGoal', ''))
                                for p in proposals or []])
     from backend.onprem.api.scenarios.decision_history import review_rows
@@ -148,24 +148,25 @@ def _decision_view(record, message, answer):
 
 
 def agent_trace(d, live=None):
-    """Only public role outputs and tool receipts. Never poll prompts, arguments or raw provider responses."""
+    """Project public decision steps and tool receipts."""
     def excerpt(text):
         text = str(text)
         return text if len(text) <= 480 else text[:479] + '…'
 
     steps = []
     record = live or d.get('negotiation') or {}
+    structured = record.get('protocol') == 'brief-propose-review-revise-arbitrate/v2'
     for m in (record.get('messages') or [])[-8:]:
         if not isinstance(m, dict):
             continue
         answer = m.get('answer') if isinstance(m.get('answer'), dict) else {}
-        if record.get('protocol') == 'brief-propose-review-revise-arbitrate/v2' and (answer or m.get('error')):
+        if structured and (answer or m.get('error')):
             answer = _decision_view(record, m, answer)
         step = {k: m[k] for k in ('agent', 'phase', 'error', 'seconds', 'requests', 'model') if k in m}
         if step.get('error'):
             step['error'] = 'failed'
         step['running'] = bool(live and not m.get('attempts') and not m.get('error'))
-        step['summary'] = excerpt(answer.get('summary') or answer.get('note') or '')
+        step['summary'] = excerpt(answer.get('summary') or '') if structured else ''
         calls = m.get('toolCalls') or []
         step['toolCount'] = len(calls)
         step['tools'] = [dict(name=t.get('name'), ms=t.get('ms'), failed=bool(t.get('error')),
@@ -175,6 +176,8 @@ def agent_trace(d, live=None):
                             ('proposals', ('candidateId', 'rationale', 'expectedEffect')),
                             ('reviews', ('candidateId', 'verdict', 'reason', 'reasonCode'))):
             if answer.get(group):
+                if not structured:
+                    keys = [k for k in keys if k not in ('rationale', 'expectedEffect', 'reason')]
                 step[group] = [{k: excerpt(item[k]) for k in keys if k in item}
                                for item in answer[group][:20] if isinstance(item, dict)]
         steps.append(step)

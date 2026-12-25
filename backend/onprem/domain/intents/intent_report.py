@@ -1,4 +1,4 @@
-"""Project receiver fulfilment separately from the intent handling lifecycle (TS 28.312 sections 4.7 and 6.2)."""
+"""Project receiver fulfilment separately from the intent handling lifecycle."""
 
 from backend.onprem.domain.intents.quality_targets import target_met
 from backend.onprem.domain.scenarios.decision_results import MIN_SIDE_SAMPLES, valid_reading

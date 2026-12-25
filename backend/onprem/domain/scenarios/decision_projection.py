@@ -2,7 +2,7 @@
 
 _RECEIPTS = {
     "messages": {"agent", "phase", "startedAt", "seconds", "toolCalls", "attempts", "usage", "requests", "error",
-                 "snapshotVersion", "capturedAt", "model", "consultedReferences", "callId"},
+                 "snapshotVersion", "capturedAt", "model", "consultedRules", "callId"},
     "toolCalls": {"name", "callId", "ms", "resultBytes", "error"},
     "attempts": {"attempt", "seconds", "usage", "requests", "usageIncomplete", "error"},
     "usage": {"input_tokens", "output_tokens", "cached_tokens"},

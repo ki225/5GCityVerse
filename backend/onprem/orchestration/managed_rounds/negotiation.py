@@ -337,9 +337,8 @@ async def negotiate(view, ask, record, *, review_all=False, refresh=None, checkp
                         result = round_tools.call_tool(view, role, name, args, ctx)
                         if not result.get("error"):
                             cache[key] = deepcopy(result), gate.id
-            if name == "get_notes" and result.get("topic") == "standards":
-                message["consultedReferences"] = [{k: r[k] for k in ("id", "document", "version", "clause")}
-                                                   for r in result["references"]]
+            if name == "get_notes" and result.get("topic") == "rules":
+                message["consultedRules"] = list(result["rules"])
             # Visible while the next model request is in flight. The adapter supplies the final receipts.
             message["toolCalls"].append(dict(name=name, ms=round((time.monotonic()-started)*1000, 1),
                                              error=bool(result.get("error")) if isinstance(result, dict) else False))
