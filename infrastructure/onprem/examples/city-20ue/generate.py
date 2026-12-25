@@ -192,6 +192,7 @@ def build(ue_count=20, gnb_count=4):
     runtime["version"] = "city-20ue-example-v1"
     runtime["siteApplications"] = {k: v for k, v in runtime["siteApplications"].items()
                                    if k in site_ids}
+    runtime["siteApplications"]["central"]["maxInstances"] = ue_count
     base = runtime["ranTransport"]
     # Additional deployed gNBs: unique workload, N2 index (172.22.2.30+i) and N3 host.
     runtime["gnbTransports"] = {name: {"workload": "gnb-" + name.removeprefix("gnb-"),

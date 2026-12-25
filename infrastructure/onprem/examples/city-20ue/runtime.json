@@ -29,7 +29,7 @@
   "siteApplications": {
     "central": {
       "allowed": true,
-      "maxInstances": 2
+      "maxInstances": 20
     },
     "distributed-north": {
       "allowed": false,
