@@ -1,4 +1,5 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
+import { ObservabilityWorkspace, TopNavigation, useAppRoute } from './observability/Workspace';
 import { getFree5gcStatus, getMetrics, getRuntimeStatus } from './services/api';
 import { connectWebSocket } from './services/websocket';
 import { useAppStore } from './store/appStore';
@@ -7,7 +8,7 @@ import { OnpremScenarioProvider } from './onprem/components/OnpremRuntime/Scenar
 import { CityBootstrapGate } from './onprem/components/OnpremRuntime/CityBootstrapGate';
 import { CityDemandProvider } from './city-map/context/CityDemandContext';
 import { FormalIntentProvider } from './city-map/context/FormalIntentContext';
-export default function App() {
+function City() {
     const wsConnected = useAppStore((state) => state.wsConnected);
     useEffect(() => {
         let cleanup: (() => void) | undefined;
@@ -59,9 +60,22 @@ export default function App() {
             window.clearInterval(timer);
         };
     }, [wsConnected]);
-    return <CityDemandProvider><FormalIntentProvider><div className="city-app-shell">
-    <CityBootstrapGate><OnpremScenarioProvider>
-      <LearningLab/>
-    </OnpremScenarioProvider></CityBootstrapGate>
-  </div></FormalIntentProvider></CityDemandProvider>;
+    return <CityDemandProvider><FormalIntentProvider><CityBootstrapGate><OnpremScenarioProvider>
+        <LearningLab/>
+    </OnpremScenarioProvider></CityBootstrapGate></FormalIntentProvider></CityDemandProvider>;
+}
+
+export default function App() {
+    const [route, navigate] = useAppRoute();
+    const cityVisited = useRef(false);
+    cityVisited.current ||= route.view === null;
+    return <div className="city-app-shell">
+    <TopNavigation route={route} navigate={navigate}/>
+    <div className="obs-stage">
+      {cityVisited.current && <div className="obs-city" data-active={route.view === null}>
+        <City/>
+      </div>}
+      {route.view && <ObservabilityWorkspace view={route.view} filters={route.filters} navigate={navigate}/>}
+    </div>
+  </div>;
 }

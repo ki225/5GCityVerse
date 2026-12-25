@@ -1,0 +1,122 @@
+import { useEffect, useState, type ComponentType, type MouseEvent } from 'react';
+import './workspace.css';
+
+const VIEW_LABELS = { overview: '總覽', events: '事件', logs: '日誌', metrics: '指標', experiments: '實驗歷史' } as const;
+const RANGE_LABELS = { '15m': '最近 15 分鐘', '1h': '最近 1 小時', '24h': '最近 24 小時', all: '全部' } as const;
+const DEFAULT_RANGE = '1h';
+
+export type ObservabilityView = keyof typeof VIEW_LABELS;
+export type ObservabilityRange = keyof typeof RANGE_LABELS;
+export type ObservabilityFilters = { roundId: string; range: ObservabilityRange };
+export type ObservabilityViewProps = { filters: ObservabilityFilters };
+export type AppRoute = { view: ObservabilityView | null; filters: ObservabilityFilters };
+export type Navigate = (href: string) => void;
+
+function Placeholder(_props: ObservabilityViewProps) {
+    return <p className="obs-empty">此檢視尚未建置。</p>;
+}
+
+const VIEWS: Record<ObservabilityView, ComponentType<ObservabilityViewProps>> = {
+    overview: Placeholder,
+    events: Placeholder,
+    logs: Placeholder,
+    metrics: Placeholder,
+    experiments: Placeholder,
+};
+
+const has = (object: object, key: string) => Object.prototype.hasOwnProperty.call(object, key);
+
+function readRoute(): AppRoute {
+    const path = window.location.pathname.replace(/\/+$/, '');
+    const query = new URLSearchParams(window.location.search);
+    const range = query.get('range') ?? '';
+    const section = /^\/observability(?:\/([^/]+))?$/.exec(path);
+    const name = section ? section[1] ?? 'overview' : '';
+    const view = path === '/experiments' ? 'experiments'
+        : !section ? null
+        : name !== 'experiments' && has(VIEW_LABELS, name) ? name as ObservabilityView : 'overview';
+    return {
+        view,
+        filters: {
+            roundId: query.get('roundId') ?? '',
+            range: has(RANGE_LABELS, range) ? range as ObservabilityRange : DEFAULT_RANGE,
+        },
+    };
+}
+
+function hrefFor(view: ObservabilityView | null, { roundId, range }: ObservabilityFilters): string {
+    const path = view === null ? '/' : view === 'experiments' ? '/experiments' : `/observability/${view}`;
+    const query = new URLSearchParams();
+    if (roundId) query.set('roundId', roundId);
+    if (range !== DEFAULT_RANGE) query.set('range', range);
+    const search = query.toString();
+    return search ? `${path}?${search}` : path;
+}
+
+export function useAppRoute(): [AppRoute, Navigate] {
+    const [route, setRoute] = useState(readRoute);
+    useEffect(() => {
+        const sync = () => setRoute(readRoute());
+        window.addEventListener('popstate', sync);
+        return () => window.removeEventListener('popstate', sync);
+    }, []);
+    const navigate: Navigate = (href) => {
+        window.history.pushState(window.history.state, '', href);
+        setRoute(readRoute());
+    };
+    return [route, navigate];
+}
+
+type LinkProps = { href: string; current: boolean; navigate: Navigate; children: string };
+
+function RouteLink({ href, current, navigate, children }: LinkProps) {
+    function follow(event: MouseEvent) {
+        if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        if (href !== window.location.pathname + window.location.search) navigate(href);
+    }
+    return <a href={href} aria-current={current ? 'page' : undefined} onClick={follow}>{children}</a>;
+}
+
+export function TopNavigation({ route: { view, filters }, navigate }: { route: AppRoute; navigate: Navigate }) {
+    const observing = view !== null && view !== 'experiments';
+    return <nav className="obs-topnav" aria-label="主要導覽">
+        <RouteLink href={hrefFor(null, filters)} current={view === null} navigate={navigate}>城市模擬</RouteLink>
+        <RouteLink href={hrefFor('overview', filters)} current={observing} navigate={navigate}>系統觀測</RouteLink>
+        <RouteLink href={hrefFor('experiments', filters)} current={view === 'experiments'} navigate={navigate}>實驗歷史</RouteLink>
+    </nav>;
+}
+
+export function ObservabilityWorkspace({ view, filters, navigate }: {
+    view: ObservabilityView;
+    filters: ObservabilityFilters;
+    navigate: Navigate;
+}) {
+    const View = VIEWS[view];
+    const apply = (next: Partial<ObservabilityFilters>) => {
+        const href = hrefFor(view, { ...filters, ...next });
+        if (href !== window.location.pathname + window.location.search) navigate(href);
+    };
+    return <div className="obs-workspace">
+        {view !== 'experiments' && <nav className="obs-sidebar" aria-label="系統觀測">
+            {(['overview', 'events', 'logs', 'metrics'] as const).map((item) =>
+                <RouteLink key={item} href={hrefFor(item, filters)} current={view === item} navigate={navigate}>{VIEW_LABELS[item]}</RouteLink>)}
+        </nav>}
+        <main className="obs-main">
+            <header className="obs-header">
+                <h1>{VIEW_LABELS[view]}</h1>
+                <form className="obs-filters" onSubmit={(event) => {
+                    event.preventDefault();
+                    apply({ roundId: String(new FormData(event.currentTarget).get('roundId') ?? '').trim() });
+                }}>
+                    <label>回合 ID<input key={filters.roundId} name="roundId" defaultValue={filters.roundId} placeholder="全部回合" autoComplete="off" spellCheck={false}/></label>
+                    <label>時間範圍<select value={filters.range} onChange={(event) => apply({ range: event.target.value as ObservabilityRange })}>
+                        {Object.entries(RANGE_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+                    </select></label>
+                    <button type="submit">套用</button>
+                </form>
+            </header>
+            <View key={JSON.stringify([view, filters])} filters={filters}/>
+        </main>
+    </div>;
+}

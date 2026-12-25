@@ -1,0 +1,33 @@
+.obs-topnav { display:flex; flex-shrink:0; gap:4px; padding:0 20px; overflow-x:auto; background:#fff; border-bottom:1px solid #dce3ec; }
+.obs-topnav a { padding:11px 14px; font-size:14px; font-weight:600; white-space:nowrap; color:#47597a; border-bottom:3px solid transparent; }
+.obs-topnav a[aria-current="page"] { color:#0f766e; border-bottom-color:#0f766e; }
+
+.obs-stage { position:relative; display:flex; flex:1; flex-direction:column; min-height:0; }
+.obs-city { position:absolute; inset:0; display:flex; flex-direction:column; }
+.obs-city[data-active="false"] { visibility:hidden; }
+
+.obs-workspace { display:flex; flex:1; min-height:0; color:#14264a; background:#f5f7fa; }
+.obs-sidebar { display:flex; flex-shrink:0; flex-direction:column; gap:4px; width:184px; padding:16px 10px; overflow-y:auto; background:#fff; border-right:1px solid #dce3ec; }
+.obs-sidebar a { padding:9px 12px; font-size:14px; white-space:nowrap; color:#47597a; border-radius:8px; }
+.obs-sidebar a:hover { background:#f0f4f8; }
+.obs-sidebar a[aria-current="page"] { color:#0f766e; background:#e6f4f2; font-weight:700; }
+
+.obs-main { flex:1; min-width:0; padding:16px 20px; overflow:auto; }
+.obs-header { display:flex; flex-wrap:wrap; align-items:flex-end; justify-content:space-between; gap:12px; margin-bottom:16px; }
+.obs-header h1 { margin:0; font-size:20px; font-weight:700; }
+.obs-filters { display:flex; flex-wrap:wrap; align-items:flex-end; gap:8px; }
+.obs-filters label { display:flex; flex-direction:column; gap:4px; font-size:12px; color:#47597a; }
+.obs-filters :is(input,select,button) { height:36px; padding:0 10px; font-size:13px; color:#14264a; background:#fff; border:1px solid #c5d0de; border-radius:8px; }
+.obs-filters button { color:#fff; background:#0f766e; border-color:#0f766e; font-weight:600; }
+.obs-empty { padding:32px 16px; text-align:center; font-size:14px; color:#47597a; background:#fff; border:1px dashed #c5d0de; border-radius:10px; }
+
+:is(.obs-topnav,.obs-workspace) :is(a,button,input,select):focus-visible { outline:2px solid #0f766e; outline-offset:-2px; }
+.obs-filters button:focus-visible { outline-offset:2px; }
+
+@media (max-width:720px) {
+  .obs-topnav { padding:0 8px; }
+  .obs-workspace { flex-direction:column; }
+  .obs-sidebar { flex-direction:row; width:auto; padding:8px; overflow-x:auto; border-right:0; border-bottom:1px solid #dce3ec; }
+  .obs-main { padding:12px; }
+  .obs-filters, .obs-filters label { width:100%; }
+}
