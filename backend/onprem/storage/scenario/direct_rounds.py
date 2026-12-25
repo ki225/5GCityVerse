@@ -18,8 +18,8 @@ def now():
 
 
 class DirectRounds:
-    def __init__(self, schedule, sites=None, resource_reader=None):
-        self.resource_reader = resource_reader
+    def __init__(self, schedule, sites=None, capture=None):
+        self.capture = capture
         self.sites = sites or {}
         self.schedule = schedule
         self.database = schedule.database
@@ -198,6 +198,14 @@ class DirectRounds:
                     plan=dict(actions=[d['choice']] if d.get('choice') else []), readback=d.get('readback'),
                     orchestration=discussion(dict(roundId=run, aiDecisions=[d])))
 
+    def _frame(self, db, value, stage):
+        if self.capture:
+            frame, stats, nodes = self.capture(value, stage)
+            db.execute('INSERT INTO round_frames VALUES (?,?,?)',
+                       (value['roundId'], value['sequence'], json.dumps(frame)))
+            return stats, nodes
+        return dict(sites=[], totalCost=None), None
+
     def begin(self, body, queue, rows):
         definition = body['cityScenarioDefinition']
         run = definition['scenarioRunId']
@@ -217,6 +225,7 @@ class DirectRounds:
             db.execute('INSERT INTO rounds(round_id,network_json,snapshot) VALUES(?,?,?)',
                        (run, self.network_json(value), json.dumps(value)))
             db.execute("UPDATE scenario_submissions SET state='active' WHERE queue_id=?", (queue,))
+            self._frame(db, value, 'starting')
             emit(db, run, 'scenario', 'starting', operation=queue, demands=len(rows))
             return value
 
@@ -285,8 +294,12 @@ class DirectRounds:
                 from backend.onprem.orchestration.observations.metrics import summary
                 targets = {r['demandId']: r.get('observationTargets') for r in receipt['demands']}
                 captured = time.time()
-                resources = self.resource_reader() if self.resource_reader else dict(sites=[], totalCost=None)
+                resources, value['finalNodeStates'] = self._frame(db, value, 'before_cleanup')
                 value['finalService'] = dict(summary(value, targets, captured), **resources, capturedAt=captured)
+            elif stage == 'running' or len(value.get('aiEvents', ())) > offset:
+                milestone = stage or value['aiEvents'][-1]['phase']
+                if milestone in ('running', 'applied', 'measured', 'failed'):
+                    self._frame(db, value, milestone)
             if stage == 'cleaning':
                 from backend.onprem.domain.scenarios.decision_results import record_event
                 for decision in value.get('aiDecisions', []):

@@ -83,3 +83,26 @@ def series(db, run, since, demand):
         FROM legs GROUP BY bucket ORDER BY bucket
     """, (run, demand, demand, since, since))
     return [dict(row) for row in rows]
+
+def capture(context, snapshot, stage):
+    from backend.onprem.domain.evidence.topology import project_topology
+    now = time.time()
+    commission = context.bootstrap_commission
+    city = commission.compiled['city'] if commission else {}
+    stats = resources(context)
+    cache = context.kube_cache
+    rows = snapshot['startupReceipt']['demands']
+    nodes = None
+    if cache and 'Pod' in cache.synced and 'Pod' not in cache.errors:
+        nodes = project_topology(dict(items=cache.list('Pod')), observed_at=now, demands=rows)
+    occupancy = {r['id']: r for r in stats['sites']}
+    placements = {s['name']: s['site'] for s in city.get('upfs', ())}
+    frame = dict(at=now, stage=stage, cells=[
+        dict(id=g['id'], position=g['position']) for g in city.get('gnbs', []) if g.get('position')],
+        sites=[dict(id=key, tier=s['tier'], position=s['position'], maxNfPods=s.get('maxNfPods'),
+                    usedNfPods=occupancy.get(key, {}).get('usedNfPods'))
+               for key, s in city.get('sites', {}).items() if s.get('position')],
+        routes=[dict(ueId=r['ueId'], gnb=r.get('actualGnbId'), upf=r.get('upfId'),
+                     site=placements.get(r.get('upfId')), applicationSite=r.get('applicationSite'))
+                for r in rows if r.get('pduEstablished')])
+    return frame, stats, nodes

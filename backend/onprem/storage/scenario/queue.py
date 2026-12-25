@@ -13,6 +13,8 @@ class ScenarioScheduleRepository:
     def initialize(self):
         with self.database.connection() as db:
             events.initialize(db)
+            db.execute('CREATE TABLE IF NOT EXISTS round_frames (run TEXT, sequence INTEGER, frame TEXT NOT NULL, '
+                       'PRIMARY KEY(run,sequence))')
             db.execute('CREATE TABLE IF NOT EXISTS scenario_submissions ('
                        'ordinal INTEGER PRIMARY KEY AUTOINCREMENT, queue_id TEXT UNIQUE NOT NULL, '
                        'request_id TEXT NOT NULL, body TEXT NOT NULL, '
