@@ -22,37 +22,31 @@ def targets(rtt=50, loss=0.03, ratio=(5, 6)):
     return quality_targets(dict(rate_ratio=ratio, rtt_p95_ms=rtt, loss_ratio=loss), 5000, 1_200_000)
 
 
-def evaluate(active, planned=(), sites=('central', 'edge'), wanted=None, *, enabled=True, **options):
-    return evaluate_path(topology(enabled), Position(0, 0), list(active), list(planned), list(sites),
+def evaluate(active, site='central', wanted=None, *, enabled=True, **options):
+    return evaluate_path(topology(enabled), Position(0, 0), list(active), site,
                          targets() if wanted is None else wanted, 1_200_000, **options)
 
 
 class ServicePathTest(unittest.TestCase):
     def test_maintain_uses_nearest_linked_upf(self):
         result = evaluate([cell('a', 100)])
-        self.assertEqual((result['status'], result['gnbId'], result['applicationSite'], result['deploy']),
-                         ('maintain', 'a', 'central', False))
-        self.assertAlmostEqual(result['minimumRttMs'], 2 * (0.2 + 0.05 + 0.5 + 0.0))
+        self.assertEqual((result['status'], result['gnbId'], result['applicationSite']),
+                         ('maintain', 'a', 'central'))
+        self.assertAlmostEqual(result['minimumRttMs'], 2 * (0.2 + 0.05 + 0.5 + 5.0))
         self.assertEqual(result['reasons'], [])
 
-    def test_adjust_site_then_planned_cell(self):
-        result = evaluate([cell('a', 100)], wanted=targets(rtt=2))
-        self.assertEqual((result['status'], result['applicationSite'], result['reasons']),
-                         ('adjust', 'edge', ['rtt_exceeded']))
-        result = evaluate([], [cell('p', 100)])
-        self.assertEqual((result['status'], result['gnbId'], result['deploy'], result['reasons']),
-                         ('adjust', 'p', True, ['no_coverage']))
-        self.assertIsNone(result['minimumRttMs'])
-        self.assertIsNotNone(result['bestRttMs'])
+    def test_association_only_uses_configured_coverage(self):
+        result = evaluate([cell('a', 100)], registered_gnb='b')
+        self.assertEqual((result['status'], result['gnbId']), ('adjust', 'a'))
+        self.assertEqual(evaluate([])['reasons'], ['no_coverage'])
+        self.assertEqual(evaluate([cell('a', 100)], site=None)['reasons'], ['no_application_site'])
 
-    def test_negotiate_and_reattach_restriction(self):
+    def test_negotiate_does_not_invent_a_new_site(self):
         result = evaluate([cell('a', 100)], wanted=targets(rtt=0.1), max_rate_kbps=500)
-        self.assertEqual((result['status'], result['reasons'], result['deploy']),
-                         ('negotiate', ['rate_exceeded', 'rtt_exceeded'], False))
-        result = evaluate([cell('a', 100)], [cell('p', 0)], current_gnb='gone', allow_reattach=False)
-        self.assertEqual((result['status'], result['reasons'], result['gnbId']),
-                         ('negotiate', ['no_coverage'], None))
-        self.assertEqual(evaluate([cell('a', 100)], sites=())['reasons'], ['no_application_site'])
+        self.assertEqual((result['status'], result['reasons']), ('negotiate', ['rate_exceeded', 'rtt_exceeded']))
+        self.assertEqual(result['applicationSite'], 'central')
+        result = evaluate([cell('a', 100)], current_gnb='gone')
+        self.assertEqual(result['reasons'], ['no_coverage'])
 
     def test_loss(self):
         result = evaluate([cell('a', 5000)], wanted=targets(loss=0.001))
@@ -62,7 +56,7 @@ class ServicePathTest(unittest.TestCase):
     def test_disabled_model_is_unknown(self):
         result = evaluate([cell('a', 100)], enabled=False)
         self.assertEqual((result['status'], result['reasons']), ('unknown', ['latency_model_disabled']))
-        self.assertEqual((result['minimumRttMs'], result['bestRttMs'], result['echoLossRatio']), (None, None, None))
+        self.assertEqual((result['minimumRttMs'], result['selectedRttMs'], result['echoLossRatio']), (None, None, None))
 
 
 if __name__ == '__main__':

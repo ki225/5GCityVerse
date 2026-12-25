@@ -15,7 +15,6 @@ from backend.onprem.intents.application.city_demand_workspace import CityDemandW
 from backend.onprem.intents.sources.city_demand_source import OperatorCityDemandAuthority, StartupMapping, compile_startup
 from backend.onprem.operations.deployment.commission_catalog import catalog_document
 from backend.onprem.orchestration.observations.service_planning import draft_paths
-from backend.onprem.runtime.ue.gnb_deployment import planned_cells
 from infrastructure.onprem.city_compiler.compiler import compile_city
 from infrastructure.onprem.city_compiler.input import load
 
@@ -48,8 +47,7 @@ class PlanningTest(TestCase):
                      status=dict(phase='Running', conditions=[dict(type='Ready', status='True')]))
                 for name in labels + [values['bootstrap']['upf']['name']]]
         self.cache = SimpleNamespace(synced={'Pod'}, errors={}, list=lambda *args: pods)
-        context = SimpleNamespace(bootstrap_commission=self.commission, kube_cache=self.cache,
-                                  direct_gnb_cells=planned_cells(values))
+        context = SimpleNamespace(bootstrap_commission=self.commission, kube_cache=self.cache)
         self.workspace = context.city_demand_workspace = CityDemandWorkspace(
             None, authority, slot_reader=lambda: bindings, path_reader=lambda s, r: draft_paths(context, s, r))
 
@@ -63,9 +61,11 @@ class PlanningTest(TestCase):
         self.assertEqual(result['paths']['d']['status'], 'maintain')
         self.assertAlmostEqual(result['paths']['d']['minimumRttMs'], 13.2)
         demand = self.source['serviceDemands'][0]
-        demand['position'] = dict(x=19000, y=19000)
+        demand['position'] = dict(x=12000, y=18000)
         plan = self.assess()['paths']['d']
-        self.assertEqual((plan['status'], plan['deploy'], plan['gnbId']), ('adjust', True, 'gnb-reserve'))
+        self.assertEqual((plan['status'], plan['gnbId']), ('adjust', 'gnb-2'))
+        demand['position'] = dict(x=19000, y=19000)
+        self.assertEqual(self.assess()['reasons'], ['no_coverage'])
         demand['position'] = dict(x=0, y=0)
         self.assertEqual(self.assess()['reasons'], ['no_coverage'])
         self.cache.errors['Pod'] = 'offline'

@@ -5,7 +5,6 @@ import time
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
-from backend.onprem.runtime.ue.direct_gnb import serving_topology
 from dataclasses import replace
 
 from backend.onprem.runtime.ue import latency_rules as rules
@@ -73,7 +72,7 @@ class ScenarioLatency:
         positions = {r['ueId']: (r['position']['x'], r['position']['y']) for r in rows}
         if inventory is None:
             inventory = {'items': self.context.kube_cache.list('Pod')}
-        city = SimpleNamespace(compiled=serving_topology(self.context), bindings=self.context.bootstrap_commission.bindings)
+        city = SimpleNamespace(compiled=self.context.bootstrap_commission.compiled, bindings=self.context.bootstrap_commission.bindings)
         topo = build_topology(city, inventory, positions)
         selected, services = {}, {}
         for row in rows:

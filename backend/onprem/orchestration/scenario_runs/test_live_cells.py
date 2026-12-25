@@ -7,7 +7,7 @@ from backend.onprem.orchestration.scenario_runs.service import ScenarioControlRe
 
 
 class LiveCellProjectionTest(unittest.IsolatedAsyncioTestCase):
-    async def test_progress_resolves_a_dynamically_deployed_cell(self):
+    async def test_progress_ignores_gnb_outside_frozen_configuration(self):
         gnb_pod = {'metadata': {'uid': 'g', 'labels': {'app.kubernetes.io/name': 'live-gnb'}},
                    'status': {'phase': 'Running', 'conditions': [{'type': 'Ready', 'status': 'True'}]}}
         ue_pod = {'metadata': {'annotations': {'cityverse.io/spatial-access': json.dumps({'endpoint': 'live-gnb'})}},
@@ -26,7 +26,7 @@ class LiveCellProjectionTest(unittest.IsolatedAsyncioTestCase):
         reads = ScenarioControlReads(context)
         with patch.object(reads.store, 'display', return_value=value):
             result = await reads.progress('r')
-        self.assertEqual('gnb-2', result['ues'][0]['actualGnbId'])
+        self.assertIsNone(result['ues'][0]['actualGnbId'])
 
 
 if __name__ == '__main__':

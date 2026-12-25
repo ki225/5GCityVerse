@@ -11,6 +11,7 @@ const offerLabels = { pending: '待決定', accepted: '已接受', rejected: '�
 const alternativeLabels: Record<string, string> = { fewest_changes: '最少變更', proportional_concession: '按比例讓步', basic_quality: '改採基本品質' }
 const pathLabels = { maintain:'維持現況', adjust:'調整後可達', negotiate:'需協商', unknown:'待確認' }
 const reasonLabels: Record<string, string> = {
+  automatic_association:'服務啟動時依 UE 位置自動選站',
   no_coverage:'無可用基地台覆蓋', no_application_site:'沒有符合部署條件的站點', inventory_unknown:'尚未取得最新部署狀態',
   position_unknown:'缺少 UE 位置', latency_model_disabled:'距離模型未啟用', session_conflict:'同一 UE 需共用切片及 DNN',
   rtt_exceeded:'預估來回延遲過高', rate_exceeded:'預估接收速率不足', loss_exceeded:'預估探測丟包率過高',
@@ -107,9 +108,9 @@ function Panel({ catalog, draft, negotiableIds, onSettled }: Props) {
     {assessment.shortfallBps!==null && <p>速率缺口 {rateText(assessment.shortfallBps)}</p>}
     {Object.entries(assessment.paths??{}).map(([id,p])=><div className="rounded border p-2" key={id}>
       <strong>{label(id)} · {pathLabels[p.status]}</strong>
-      {p.gnbId && <p>{p.deploy?'需部署 ':''}{p.gnbId} → {p.applicationSite}</p>}
+      {p.gnbId && <p>{p.gnbId} → {p.applicationSite}</p>}
       {p.minimumRttMs!==null && <p>現有路徑最低預估 RTT {p.minimumRttMs.toFixed(2)} ms</p>}
-      {p.bestRttMs!==null && p.bestRttMs!==p.minimumRttMs && <p>含候選站最低預估 RTT {p.bestRttMs.toFixed(2)} ms</p>}
+      {p.selectedRttMs!==null && p.selectedRttMs!==p.minimumRttMs && <p>所選路徑預估 RTT {p.selectedRttMs.toFixed(2)} ms</p>}
       {p.echoLossRatio!==null && <p>預估探測丟包率 {(p.echoLossRatio*100).toFixed(2)}%</p>}
       {p.reasons.map(code=><p key={code}>{reasonLabels[code]??code}</p>)}
     </div>)}

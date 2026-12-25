@@ -9,7 +9,6 @@ from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.domain.evidence.measurements import receiver_matches, receiver_time
 from backend.onprem.domain.scenarios.assurance import assurance
 from backend.onprem.orchestration.observations.service_planning import service_plans
-from backend.onprem.runtime.ue.direct_gnb import serving_topology
 from backend.onprem.runtime.ue.gnb_deployment import ready
 
 MAX_NODES = 50
@@ -56,7 +55,7 @@ def _topology(context):
     commission = getattr(context, "bootstrap_commission", None)
     if commission is None or context.kube_cache is None:
         return dict(status="unknown", gnbs=None, sites=None)
-    city = serving_topology(context)
+    city = commission.compiled
     live = {p["metadata"].get("labels", {}).get("app.kubernetes.io/name")
             for p in context.kube_cache.list("Pod", {"cityverse.io/component": "gnb"}) if ready(p)}
     source = _source(context.kube_cache, "Pod")

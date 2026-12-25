@@ -267,8 +267,7 @@ class CityBootstrap:
         previous = self.residents.get(ue, {})
         manifest = self._manifest(ue, cell)
         name = manifest['metadata']['name']
-        cells = [*self.commission.compiled['city']['gnbs'],
-                 *getattr(self.context, 'direct_gnb_cells', {}).values()]
+        cells = self.commission.compiled['city']['gnbs']
         pod = self.context.kube_cache.get('Pod', name, uid=old_uid)
         access = (pod or {}).get('metadata', {}).get('annotations', {}).get('cityverse.io/spatial-access')
         endpoint = json.loads(access).get('endpoint') if access else None

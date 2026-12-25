@@ -11,7 +11,7 @@ from backend.onprem.domain.scenarios.lifecycle import round_released
 from backend.onprem.storage.core.connection import OperationalError, SQLITE_BUSY, SQLITE_LOCKED
 from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.intents.planning import scenario_tasks
-from backend.onprem.runtime.scenarios.demand_resources import DemandResources, NoCoverage, labels
+from backend.onprem.runtime.scenarios.demand_resources import DemandResources, labels
 from backend.onprem.runtime.traffic.scenario_job import ScenarioJob, echo_profile
 from backend.onprem.runtime.ue.scenario_latency import ScenarioLatency
 from backend.onprem.storage.scenario.direct_rounds import DirectRounds
@@ -37,7 +37,7 @@ class CityScenarioExecution:
             await task
             raise
 
-    async def execute(self, body, queue, *, reconcile=False, retry_failed=False, deployed=None):
+    async def execute(self, body, queue, *, reconcile=False, retry_failed=False):
         definition = msgspec.convert(body['cityScenarioDefinition'], type=ScenarioDefinition)
         participants = {u.ue_id: u for u in definition.participants}
         run = definition.scenario_run_id
@@ -73,8 +73,6 @@ class CityScenarioExecution:
 
         async def worker(demand):
             row = by_id[demand.demand_id]
-            if deployed and deployed not in row.get('coverageCandidates', ()):
-                return
             if current['stage'] == 'running' and row['state'] != 'failed':
                 return
             if row['state'] == 'failed' and not retry_failed:
@@ -128,7 +126,7 @@ class CityScenarioExecution:
                     ops = DemandResources(self.context, run, demand, participants[demand.ue_id], row, config,
                                           services[demand.ue_id])
                     if not ops.target:
-                        raise NoCoverage(demand.ue_id, ops.planned)
+                        raise RuntimeError(f'{demand.ue_id} has no ready gNB in range supporting the requested services')
                     job = ScenarioJob(self.context.kube_cache, row)
                     target = ops.target['id']
                     completed = row.get('completedSteps', ())
@@ -159,7 +157,7 @@ class CityScenarioExecution:
                     traffic, _, _ = self.coordinator.city_workload_policy(definition, demand, body)
                     direction = {'uplink': 'ul', 'downlink': 'dl', 'bidirectional': 'bidirectional'}[traffic.direction]
                     await save(direction=direction,
-                               offeredBps=demand.traffic_bps, expectedGnbId=target, coverageCandidates=[])
+                               offeredBps=demand.traffic_bps, expectedGnbId=target)
                     await native('placement', ops.placement)
                     if row['expectedGnbId'] != row.get('actualGnbId'):
                         step = 'reattach'
@@ -199,8 +197,7 @@ class CityScenarioExecution:
             except Exception as error:
                 detail = ' '.join([getattr(error, 'operation_step', ''), str(error) or type(error).__name__,
                                    *getattr(error, '__notes__', ())]).strip()
-                failure = dict(coverageCandidates=error.facilities if isinstance(error, NoCoverage) else [],
-                               state='failed', step=step, receiverVerified=False, reason=f'{step}: {detail}',
+                failure = dict(state='failed', step=step, receiverVerified=False, reason=f'{step}: {detail}',
                                subIntentTasks=scenario_tasks.stop(row['subIntentTasks'], step,
                                                                   canceled=run in self.stopping))
                 try:
@@ -213,7 +210,7 @@ class CityScenarioExecution:
 
         await asyncio.gather(*(worker(demand) for demand in definition.demands))
         stage = 'running' if current['stage'] == 'running' or any(
-            r['state'] == 'traffic-active' or r.get('coverageCandidates') for r in rows) else 'failed'
+            r['state'] == 'traffic-active' for r in rows) else 'failed'
         errors = [r['reason'] for r in rows if r.get('state') == 'failed']
         while True:
             try:

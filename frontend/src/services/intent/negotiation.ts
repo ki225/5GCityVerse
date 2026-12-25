@@ -9,8 +9,8 @@ export interface Alternative {
 export interface Assessment {
   paths?: Record<string, {
     status: 'maintain' | 'adjust' | 'negotiate' | 'unknown'; reasons:string[]
-    gnbId:string|null; applicationSite:string|null; deploy:boolean
-    minimumRttMs:number|null; bestRttMs:number|null; echoLossRatio:number|null
+    gnbId:string|null; applicationSite:string|null
+    minimumRttMs:number|null; selectedRttMs:number|null; echoLossRatio:number|null
   }>
   status: 'feasible' | 'infeasible' | 'unknown'; reasons: string[]; requestedBps: number | null; capacityBps: number | null
   shortfallBps: number | null; demandCount: number; slotLimit: number | null; alternatives: Alternative[]
@@ -37,7 +37,7 @@ function parseAssessment(value: unknown, catalog: DemandCatalog): Assessment {
   if (value.paths !== undefined && (!object(value.paths) || !Object.values(value.paths).every(p =>
     object(p) && ['maintain','adjust','negotiate','unknown'].includes(p.status) && texts(p.reasons)
     && (p.gnbId===null || text(p.gnbId)) && (p.applicationSite===null || text(p.applicationSite))
-    && typeof p.deploy==='boolean' && [p.minimumRttMs,p.bestRttMs,p.echoLossRatio].every(optional)))) invalid()
+    && [p.minimumRttMs,p.selectedRttMs,p.echoLossRatio].every(optional)))) invalid()
   for (const option of value.alternatives) {
     if (!object(option) || ![option.totalBps, option.costBps, option.utility].every(amount) || !text(option.reason)
       || !object(option.targets)
