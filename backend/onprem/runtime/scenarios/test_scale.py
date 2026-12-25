@@ -16,6 +16,8 @@ class ScaleTest(unittest.IsolatedAsyncioTestCase):
         self.write_error = None
         cache = SimpleNamespace(client=SimpleNamespace(run=self.run_kubectl), get=self.get, wait_for=self.wait_for)
         cache.synced, cache.errors = {"Deployment"}, {}
+        self.others = []
+        cache.list = lambda kind: [self.get(), *self.others]
         self.labels = {"cityverse.io/site": "central", "nf": "nrf"}
         self.policy = dict(allowedNfTypes=["NRF"], instanceLimits={"NRF": 3},
                            deploymentEligibility="requires-runtime-admission")
@@ -98,6 +100,59 @@ class ScaleTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await self.scale()
         self.assertEqual(self.writes, [])
+
+    def options(self):
+        return scale_options(self.actions.context, self.actions.config).get("worker", [])
+
+    def add(self, nf, replicas, site="central"):
+        labels = {"cityverse.io/site": site, "cityverse.io/component": nf}
+        self.others.append(dict(spec=dict(replicas=replicas, template=dict(metadata=dict(labels=labels)))))
+
+    async def test_site_budget_is_shared_with_every_nf(self):
+        self.policy["maxNfPods"] = 3
+        self.add("upf", 1)
+        self.assertEqual(self.options(), [2])
+        self.add("amf", 1)
+        self.assertEqual(self.options(), [])
+        with self.assertRaises(ValueError):
+            await self.scale()
+        self.assertEqual(self.writes, [])
+
+    async def test_default_budget_and_type_cap_shared_across_deployments(self):
+        self.add("nrf", 1)
+        self.assertEqual(self.options(), [2])
+        self.policy["instanceLimits"] = {"NRF": 3, "UPF": 1}
+        self.add("upf", 2)
+        self.assertEqual(self.options(), [])
+
+    async def test_reductions_and_restore_from_zero(self):
+        self.change(3)
+        self.policy["maxNfPods"] = 0
+        self.assertEqual(self.options(), [1, 2])
+        self.change(0)
+        self.assertEqual(self.options(), [])
+        del self.policy["maxNfPods"]
+        self.assertEqual(self.options(), [1, 2, 3])
+
+    async def test_last_critical_replica_is_retained(self):
+        self.assertNotIn(0, self.options())
+        self.policy["instanceLimits"]["NRF"] = 1
+        self.actions.context.bootstrap_commission.compiled["city"]["sites"]["edge"] = {}
+        self.add("nrf", 1, "edge")
+        self.assertEqual(self.options(), [])
+
+    async def test_bad_inventory_offers_nothing(self):
+        for nf, replicas, site in (("upf", None, "central"), ("upf", -1, "central"), ("upf", 1, "unknown")):
+            self.others.clear()
+            self.add(nf, replicas, site)
+            self.assertEqual(self.options(), [])
+        self.others.clear()
+        for bad in (None, "3", -1):
+            self.policy["maxNfPods"] = bad
+            self.assertEqual(self.options(), [])
+        del self.policy["maxNfPods"]
+        self.actions.cache.synced.clear()
+        self.assertEqual(self.options(), [])
 
     async def test_success(self):
         self.assertEqual((await self.scale())["previousReplicas"], 1)

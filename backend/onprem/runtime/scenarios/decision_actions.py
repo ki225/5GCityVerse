@@ -5,16 +5,20 @@ import json
 
 from backend.onprem.core.operation_step import operation_step
 from backend.onprem.governance.managed_actions import scale_rejection
+from backend.onprem.runtime.scenarios.nf_inventory import nf_replicas, nf_role
 
 
 def scale_options(context, providers):
     commission = getattr(context, "bootstrap_commission", None)
     cache = context.kube_cache
     spec = providers.get("kubernetes_scale") or {}
-    if not commission or not spec or not cache or "Deployment" not in cache.synced or "Deployment" in cache.errors:
+    if not commission or not spec:
         return {}
     compiled = commission.compiled
     city = compiled["city"]
+    used = nf_replicas(cache, city["sites"])
+    if used is None:
+        return {}
     configured = spec.get("deployments", {})
     options = {}
     for component in compiled["compiledCity"]["coreComponents"]:
@@ -34,16 +38,22 @@ def scale_options(context, providers):
         if not obj or obj["metadata"].get("deletionTimestamp"):
             continue
         labels = obj["spec"]["template"]["metadata"].get("labels", {})
-        role = labels.get("nf") or labels.get("cityverse.io/component")
-        if not role and labels.get("cityverse.io/role") == "core":
-            role = labels.get("app.kubernetes.io/name")
-        if (obj["metadata"].get("name", name) != name or labels.get("cityverse.io/role") in ("ran", "ue")
-                or role != nf.lower() or labels.get("cityverse.io/compute-site-id", labels.get("cityverse.io/site")) != site
-                or labels.get("cityverse.io/site", site) != site or "cityverse.io/cell-id" in labels):
+        if (obj["metadata"].get("name", name) != name or nf_role(labels) != nf.lower()
+                or labels.get("cityverse.io/compute-site-id", labels.get("cityverse.io/site")) != site
+                or labels.get("cityverse.io/site", site) != site):
             continue
-        upper = min(policy["instanceLimits"].get(nf, 0), spec.get("max_replicas", 3))
+        limits = policy.get("instanceLimits")
+        if not isinstance(limits, dict) or any(type(n) is not int or n < 0 for n in limits.values()):
+            continue
+        budget = policy.get("maxNfPods", sum(limits.values()))
+        if type(budget) is not int or budget < 0:
+            continue
+        current = obj["spec"]["replicas"]
+        upper = min(limits.get(nf, 0) - used[site][nf] + current,
+                    budget - used[site].total() + current,
+                    spec.get("max_replicas", 3))
         lower = max(1, spec.get("min_replicas", 1))
-        counts = [n for n in range(lower, upper + 1) if n != obj["spec"]["replicas"]]
+        counts = [n for n in range(lower, max(upper + 1, current)) if n != current]
         if counts:
             options[name] = counts
     return options
@@ -67,9 +77,10 @@ class DecisionActions:
     async def scale(self, action):
         spec = self.config["kubernetes_scale"]
         name, count = action["deployment"], action["replicas"]
-        if type(count) is not int or count not in scale_options(self.context, self.config).get(name, ()):
-            raise ValueError("Invalid Deployment or replica count")
-        async with self.context.resource_locks.hold("deployment:" + name):
+        async with self.context.resource_locks.hold("nf-capacity"):
+            if type(count) is not int or count not in scale_options(self.context, self.config).get(name, ()):
+                raise ValueError("Invalid Deployment or replica count")
+
             async def observe():
                 return json.loads(await self.cache.client.run("get", "deployment", name, "-o", "json"))
 
