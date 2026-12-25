@@ -9,7 +9,8 @@ def initialize(db):
         id INTEGER PRIMARY KEY, at REAL NOT NULL, roundId TEXT, source TEXT NOT NULL,
         kind TEXT NOT NULL, level TEXT NOT NULL, ueId TEXT, resource TEXT, site TEXT,
         operation TEXT, detail TEXT NOT NULL)""")
-    db.execute('CREATE INDEX IF NOT EXISTS event_round ON observation_events(roundId,id)')
+    db.execute('CREATE INDEX IF NOT EXISTS event_round ON observation_events(roundId,at,id)')
+    db.execute('CREATE INDEX IF NOT EXISTS event_time ON observation_events(at,id)')
     db.execute('CREATE INDEX IF NOT EXISTS event_source ON observation_events(source,id)')
 
 
@@ -21,8 +22,11 @@ def emit(db, run, source, kind, *, level='info', ue=None, resource=None, site=No
 
 
 def read_events(db, filters, since, before, limit, until=None):
-    conditions = ['at >= ?', 'id < ?']
-    args = [since, before]
+    conditions = ['at >= ?']
+    args = [since]
+    if before != 2**63 - 1:
+        conditions.append('(at,id) < (SELECT at,id FROM observation_events WHERE id=?)')
+        args.append(before)
     if until is not None:
         conditions.append('at <= ?')
         args.append(until)
@@ -35,7 +39,7 @@ def read_events(db, filters, since, before, limit, until=None):
             kind,source,level,roundId,ueId,resource,site,operation,detail)),lower(?)) > 0""")
         args.append(filters['q'])
     rows = db.execute('SELECT * FROM observation_events WHERE ' + ' AND '.join(conditions)
-                      + ' ORDER BY id DESC LIMIT ?', [*args, limit + 1])
+                      + ' ORDER BY at DESC,id DESC LIMIT ?', [*args, limit + 1])
     return [dict(row, detail=json.loads(row['detail'])) for row in rows]
 
 
@@ -92,3 +96,18 @@ def service_event(db, snapshot, row, sample):
     emit(db, snapshot['roundId'], 'qos', 'sla_' + status, ue=row['ueId'], resource=row.get('upfId'),
          level='warning' if status == 'violated' else 'info', demandId=key, before=previous, after=status,
          sequence=sample['sequence'])
+
+def migrate_rounds(db):
+    from backend.onprem.core.time_codec import seconds
+    for run, raw in db.execute('SELECT round_id,snapshot FROM rounds ORDER BY ordinal'):
+        value = json.loads(raw)
+        records = [*value.get('progressEvents', ()), *value.get('aiEvents', ())]
+        for entry in sorted(records, key=lambda e: e['sequence']):
+            at = seconds(entry.get('at') or entry.get('timestamp'), measurement=True)
+            kind = entry.get('phase') or entry.get('status')
+            if at is None or not kind:
+                continue
+            emit(db, run, 'ai' if entry.get('callId') else 'scenario', kind, at=at,
+                 level=entry.get('level', 'error' if kind in ('failed', 'blocked') else 'info'),
+                 ue=entry.get('deviceId'), operation=entry.get('callId'), sequence=entry['sequence'],
+                 demandId=entry.get('demandId'), action=entry.get('tool'), legacy=True)

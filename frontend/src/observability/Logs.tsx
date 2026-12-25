@@ -136,7 +136,8 @@ export default function Logs({ filters: { roundId, range } }: ObservabilityViewP
             do {
                 if (cursor !== null) params.set('before', String(cursor));
                 const next: Page = await fetchPage(params.toString(), controller.signal);
-                if (next.next !== null && cursor !== null && next.next >= cursor) throw new Error('分頁游標未前進');
+                if (next.next !== null && (next.next === cursor || next.items[next.items.length - 1]?.id !== next.next))
+                    throw new Error('分頁游標未前進');
                 rows.push(...next.items);
                 cursor = next.next;
                 setExported(rows.length);

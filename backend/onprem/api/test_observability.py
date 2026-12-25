@@ -110,6 +110,25 @@ class ObservabilityTest(ApiCase):
         self.assertEqual(observation_view(snapshot, self.context, 0, 10, None)['observability']['nodeStates'][0]['status'],
                          'unknown')
 
+    async def test_old_round_import_and_delayed_arrival_order(self):
+        self.begin()
+        self.store.update('trial', demand='d', state='connected')
+        self.store.update('trial', decisionEvent=('op', 'deciding', {}))
+        with self.store.database.connection() as db:
+            db.execute('DROP TABLE observation_events')
+        self.store.schedule.initialize()
+        self.store.schedule.initialize()
+        old = (await self.read(roundId='trial'))['items']
+        self.assertEqual([e['kind'] for e in old], ['deciding', 'connected'])
+        with self.store.database.connection() as db:
+            for stamp in (5, 3, 4):
+                emit(db, 'late', 'system', 'status', at=stamp)
+        cursor = {}
+        for stamp in (5, 4, 3):
+            result = await self.read(roundId='late', limit=1, **cursor)
+            self.assertEqual(result['items'][0]['at'], stamp)
+            cursor = dict(before=result['next'])
+
     async def test_event_transaction(self):
         self.begin()
         with self.assertRaises(RuntimeError), self.store.database.connection() as db:
@@ -127,7 +146,11 @@ class ObservabilityTest(ApiCase):
         logs.put('pod/amf', 'Authorization: ' + 'omitted', now)
         logs.put('pod/ue', 'earlier', now - 100)
         logs.flush()
-        self.store.update('trial', stage='completed')
+        from datetime import datetime, timezone
+        from unittest.mock import patch
+        ended = datetime.fromtimestamp(now + 1, timezone.utc).isoformat()
+        with patch('backend.onprem.storage.scenario.direct_rounds.now', return_value=ended):
+            self.store.update('trial', stage='completed')
         logs.put('pod/ue', 'newer', now + 30)
         logs.flush()
         result = await self.read('logs', roundId='trial', source=['pod/ue', 'pod/amf'])

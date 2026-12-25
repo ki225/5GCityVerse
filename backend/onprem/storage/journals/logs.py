@@ -70,8 +70,11 @@ class LogArchive(logging.Handler):
             self.dropped += len(batch) if 'batch' in locals() else 0
 
     def search(self, filters, sources, since, until, before, limit):
-        where = ['at BETWEEN ? AND ?', 'id < ?']
-        args = [since, until, before]
+        where = ['at BETWEEN ? AND ?']
+        args = [since, until]
+        if before != 2**63 - 1:
+            where.append('(at,id) < (SELECT at,id FROM logs WHERE id=?)')
+            args.append(before)
         if sources:
             where.append('source IN (' + ','.join('?' for _ in sources) + ')')
             args.extend(sources)
@@ -84,5 +87,5 @@ class LogArchive(logging.Handler):
         with self.journal.read() as db:
             names = [r[0] for r in db.execute('SELECT DISTINCT source FROM logs ORDER BY source')]
             rows = db.execute('SELECT id,at,source,level,text,previous FROM logs WHERE ' + ' AND '.join(where)
-                              + ' ORDER BY id DESC LIMIT ?', [*args, limit + 1])
+                              + ' ORDER BY at DESC,id DESC LIMIT ?', [*args, limit + 1])
             return [dict(r, previous=bool(r['previous']), roundId=filters.get('roundId')) for r in rows], names

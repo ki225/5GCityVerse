@@ -12,6 +12,7 @@ class ScenarioScheduleRepository:
 
     def initialize(self):
         with self.database.connection() as db:
+            first = not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='observation_events'").fetchone()
             events.initialize(db)
             db.execute('CREATE TABLE IF NOT EXISTS round_frames (run TEXT, sequence INTEGER, frame TEXT NOT NULL, '
                        'PRIMARY KEY(run,sequence))')
@@ -34,6 +35,9 @@ class ScenarioScheduleRepository:
             db.execute('CREATE TABLE IF NOT EXISTS rtt_observations (round_id TEXT NOT NULL, observation TEXT NOT NULL)')
             db.execute('CREATE INDEX IF NOT EXISTS scenario_submission_state_ordinal '
                        'ON scenario_submissions(state,ordinal)')
+            if first:
+                events.migrate_rounds(db)
+
     @staticmethod
     def _receipt(db, row, *, position=...):
         if row is None:
