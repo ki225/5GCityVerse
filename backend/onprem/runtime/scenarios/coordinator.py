@@ -2,6 +2,7 @@
 import asyncio
 import logging
 from backend.onprem.domain.scenarios.lifecycle import round_released
+from backend.onprem.intents.planning import scenario_tasks
 
 
 class NativeRoundCoordinator:
@@ -147,7 +148,9 @@ class NativeRoundCoordinator:
                         reason = f'Startup recovery: {str(error) or type(error).__name__}'
                         logging.getLogger(__name__).warning('Round %s: %s', run, reason)
                         failures = {row['demandId']: dict(state='failed', step='recovery', reason=reason,
-                            receiverVerified=False) for row in current['startupReceipt']['demands']}
+                            receiverVerified=False, subIntentTasks=scenario_tasks.stop(
+                                row.get('subIntentTasks') or scenario_tasks.plan(row.get('completedSteps', ())),
+                                'recovery')) for row in current['startupReceipt']['demands']}
                         current = await self.direct.save(run, stage='failed', errors=[reason],
                             executionOutcome='failed', deferred_failures=failures)
                     await asyncio.to_thread(self.schedule.finish_workspace_start, current['queueId'])

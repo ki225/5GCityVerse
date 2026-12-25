@@ -10,6 +10,7 @@ from backend.onprem.core.struct_digest import digest
 from backend.onprem.domain.scenarios.lifecycle import round_released
 from backend.onprem.storage.core.connection import OperationalError, SQLITE_BUSY, SQLITE_LOCKED
 from backend.onprem.domain.city.scenario import ScenarioDefinition
+from backend.onprem.intents.planning import scenario_tasks
 from backend.onprem.runtime.scenarios.demand_resources import DemandResources, labels
 from backend.onprem.runtime.traffic.scenario_job import ScenarioJob, echo_profile
 from backend.onprem.runtime.ue.scenario_latency import ScenarioLatency
@@ -56,7 +57,8 @@ class CityScenarioExecution:
             initial.append(dict(demandId=demand.demand_id, ueId=demand.ue_id,
                 **participants[demand.ue_id].public_position(), serviceId=demand.service_id, jobId=token, state='waiting',
                 slotId=pool.pop() if pool else None, applicationInstanceId='app-' + token,
-                registered=False, pduEstablished=False, trafficStarted=False, receiverVerified=False))
+                registered=False, pduEstablished=False, trafficStarted=False, receiverVerified=False,
+                subIntentTasks=scenario_tasks.plan()))
         current = await asyncio.to_thread(self.store.begin, body, queue, initial)
         if not current or round_released(current) or current['stage'] == 'cleaning':
             return current
@@ -73,9 +75,18 @@ class CityScenarioExecution:
             if row['state'] == 'failed' and not retry_failed:
                 return
             step = 'placement'
+            row['subIntentTasks'] = scenario_tasks.plan(row.get('completedSteps', ()), row.get('subIntentTasks'))
             async def save(**patch):
-                await self.save(run, demand.demand_id, **patch)
+                try:
+                    await self.save(run, demand.demand_id, **patch)
+                except asyncio.CancelledError:
+                    row.update(patch)
+                    raise
                 row.update(patch)
+
+            async def skip(label):
+                if row['subIntentTasks'][label]['outcome'] not in scenario_tasks.SATISFIED:
+                    await save(subIntentTasks=scenario_tasks.mark(row['subIntentTasks'], label, 'skipped'))
 
             async def native(label, operation):
                 nonlocal step
@@ -84,8 +95,10 @@ class CityScenarioExecution:
                 repeat_selection = label == 'pdu-selection' and 'session-active' not in completed
                 if reconcile and label in completed and not repeat_selection and label not in ('traffic-active', 'traffic-started'):
                     return
+                pending = dict(subIntentTasks=scenario_tasks.start(row['subIntentTasks'], label))
                 if label == 'traffic-started':
-                    await save(trafficLaunchPending=True)
+                    pending['trafficLaunchPending'] = True
+                await save(**pending)
                 attempts = 1 if label in ('traffic-active', 'reattach') else 3
                 for attempt in range(attempts):
                     if run in self.stopping:
@@ -99,6 +112,7 @@ class CityScenarioExecution:
                         await save(step=label, state='retrying', reason=f'{label}: {str(exc) or type(exc).__name__}')
                         await asyncio.sleep(2)
                 await save(step=label, state=label, reason=None, completedSteps=list(dict.fromkeys([*completed, label])),
+                           subIntentTasks=scenario_tasks.mark(row['subIntentTasks'], label, 'completed'),
                            **(result or {}))
 
             try:
@@ -146,6 +160,8 @@ class CityScenarioExecution:
                         except (Exception, asyncio.CancelledError):
                             await save(**ops.resident_readback())
                             raise
+                    else:
+                        await skip('reattach')
                     await native('pdu-selection', ops.select_upf)
                     await native('session-active', ops.session)
                     for kind in ('Pod', 'Service'):
@@ -159,14 +175,24 @@ class CityScenarioExecution:
                             from datetime import datetime, timezone
                             return dict(latencyApplied=True, latencyAppliedAt=datetime.now(timezone.utc).isoformat())
                         await native('latency-applied', shape)
+                    else:
+                        await skip('latency-applied')
                     await native('probe-verified', ops.probe)
                     await native('traffic-started', job.start)
                     await native('traffic-active', job.first_interval)
                     self.monitor(run, row)
+            except asyncio.CancelledError:
+                try:
+                    await save(subIntentTasks=scenario_tasks.stop(row['subIntentTasks'], step, canceled=True))
+                except Exception as write_error:
+                    LOG.warning('Could not save canceled demand %s/%s: %s', run, demand.demand_id, write_error)
+                raise
             except Exception as error:
                 detail = ' '.join([getattr(error, 'operation_step', ''), str(error) or type(error).__name__,
                                    *getattr(error, '__notes__', ())]).strip()
-                failure = dict(state='failed', step=step, receiverVerified=False, reason=f'{step}: {detail}')
+                failure = dict(state='failed', step=step, receiverVerified=False, reason=f'{step}: {detail}',
+                               subIntentTasks=scenario_tasks.stop(row['subIntentTasks'], step,
+                                                                  canceled=run in self.stopping))
                 try:
                     await save(**failure)
                 except Exception as write_error:
