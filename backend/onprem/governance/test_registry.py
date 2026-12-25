@@ -3,7 +3,7 @@ import json
 import unittest
 from pathlib import Path
 
-from backend.onprem.agents.registry import AgentRegistry
+from backend.onprem.governance.registry import AgentRegistry
 
 
 def native_actions():

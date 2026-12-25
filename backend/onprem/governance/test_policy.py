@@ -1,7 +1,7 @@
 import unittest
 
-from backend.onprem.agents.policy import _FIELDS, evaluate
-from backend.onprem.agents.registry import AgentRegistry
+from backend.onprem.governance.policy import ACTION_FIELDS, evaluate
+from backend.onprem.governance.registry import AgentRegistry
 from backend.onprem.core.errors import ApplicationError
 from backend.onprem.domain.intents.city_resolution import OBSERVE_CONTINUITY
 from backend.onprem.storage.scenario.direct_rounds import DirectRounds
@@ -10,7 +10,7 @@ from backend.onprem.storage.scenario.direct_rounds import DirectRounds
 class PolicyTest(unittest.TestCase):
     def setUp(self):
         self.registry = AgentRegistry()
-        self.catalog = dict.fromkeys(_FIELDS, "provider")
+        self.catalog = dict.fromkeys(ACTION_FIELDS, "provider")
         demands = [dict(demandId=d, ueId=u) for d, u in (("d1", "u1"), ("d2", "u1"), ("d3", "u2"))]
         self.body = dict(
             requestId="request",

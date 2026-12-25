@@ -55,7 +55,7 @@ def write_operator_configuration(commission, origin, directory):
                   policy_catalog=options['policy_catalog'],
                   scenario_ai_iteration={key: value for key, value in options['scenario_ai_iteration'].items()
                     if key in ('maxRounds', 'intervalSeconds', 'decisionTimeoutSeconds', 'actionTimeoutSeconds')})
-    from backend.onprem.domain.intents.managed_actions import scale_rejection
+    from backend.onprem.governance.managed_actions import scale_rejection
     components = commission.compiled['compiledCity']['coreComponents']
     types = {c['name']: str(c.get('nfType') or c['kind']).upper() for c in components}
     scalable = {name: nf_type for name, nf_type in types.items() if scale_rejection(nf_type) is None}

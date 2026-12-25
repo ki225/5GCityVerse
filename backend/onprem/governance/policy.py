@@ -1,7 +1,7 @@
 from backend.onprem.core.errors import ApplicationError
 from backend.onprem.domain.intents.city_resolution import OBSERVE_CONTINUITY
 
-_FIELDS = {
+ACTION_FIELDS = {
     "start_service_flows": {"demandId": str},
     "stop_service_flows": {"demandId": str},
     "remove_application": {"demandId": str},
@@ -24,9 +24,9 @@ def _decline(status, reason, detail):
 def evaluate(registry, catalog, body, current, action, *, allowed_actions=None, allowed_ues=None,
              max_rate_kbps=None):
     kind = action.get("kind") if type(action) is dict else None
-    if type(kind) is not str or kind not in _FIELDS:
+    if type(kind) is not str or kind not in ACTION_FIELDS:
         _decline(403, "unknown_action", "The action is not recognized")
-    fields = _FIELDS[kind]
+    fields = ACTION_FIELDS[kind]
     if set(action) != {"kind", *fields} or any(
         type(action[name]) is not expected or (expected is str and not action[name])
         or (expected is int and action[name] < 1)

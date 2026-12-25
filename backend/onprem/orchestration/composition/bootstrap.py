@@ -4,6 +4,8 @@ import os
 from contextlib import asynccontextmanager
 
 from backend.onprem.core.resource_locks import ResourceLocks
+from backend.onprem.governance.registry import AgentRegistry
+from backend.onprem.storage.journals.agents import AgentJournal
 from backend.onprem.runtime.resources.kube_cache import KubeCache, Kubectl
 from backend.onprem.runtime.sources.bootstrap_configuration import (
     CommissionedSlotReader, configured_commission, configured_deployment_sources, configured_observation_sources,
@@ -32,6 +34,8 @@ class ApplicationContext:
         self.city_deployment_configuration = configured_deployment_sources(os.environ, commission)
         self.city_observation_configuration = configured_observation_sources(os.environ)
         self.resource_locks = ResourceLocks()
+        self.agent_registry = AgentRegistry()
+        self.agent_journal = AgentJournal(settings.state_file.with_name('agents.sqlite3'))
         self.kube_cache = KubeCache(Kubectl(commission.context, commission.namespace)) if commission else None
         self.resident_renderer = ResidentPodRenderer(commission) if commission and commission.count else None
         population = settings.ue_state_file.with_suffix('.population.db')
@@ -51,6 +55,9 @@ class ApplicationContext:
         roster = self.bootstrap_commission.bindings if self.bootstrap_commission else ()
         await asyncio.to_thread(self.resident_population.initialize, [b.resident() for b in roster])
         await asyncio.to_thread(self.scenario_schedule.initialize)
+        await asyncio.to_thread(self.agent_journal.initialize)
+        for agent_id in await asyncio.to_thread(self.agent_journal.disabled):
+            self.agent_registry.set_active(agent_id, False)
         await asyncio.to_thread(self.city_demand_workspace.repository.initialize)
         await asyncio.to_thread(self.intent_service.city_intents.repository.initialize)
         stop = asyncio.Event()

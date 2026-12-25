@@ -52,11 +52,11 @@ class AgentRegistry:
             active=agent_id not in self._disabled,
         )
 
-    def discover(self, capability=None, domain=None):
+    def discover(self, capability=None, domain=None, *, include_disabled=False):
         return [
             self._public(agent_id)
             for agent_id, agent in _AGENTS.items()
-            if agent_id not in self._disabled
+            if (include_disabled or agent_id not in self._disabled)
             and (capability is None or capability in agent.capabilities)
             and (domain is None or domain == agent.domain)
         ]
