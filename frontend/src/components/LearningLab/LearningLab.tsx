@@ -22,6 +22,7 @@ import {ExecutionTimeline} from '../../onprem/components/OnpremRuntime/results/E
 import {QosTimeline} from '../../onprem/components/OnpremRuntime/results/QosTimeline'
 import {IntentWorkspace} from '../../onprem/components/IntentWorkspace/IntentWorkspace'
 import {watchConnectionProgress,type ConnectionPollState} from '../../onprem/services/progress/ueConnectionProgress'
+import {AgentGovernance} from '../../city-map/components/demand/AgentGovernance'
 import {summarizeReceivers} from '../../city-map/domain/startupDisplay'
 import {mayCancelQueuedSubmission,mayStopCurrentRound} from '../../onprem/services/scenarioStop'
 import {intentEvidence} from '../../onprem/components/IntentWorkspace/intentPresentation'
@@ -122,6 +123,7 @@ function LearningWorkspace(){
         <header className="city-flow-heading"><h2>城市服務實驗</h2><CityBootstrapBadge/></header>
         <nav ref={stepTabs} className="city-flow-steps" aria-label="實驗步驟">{STEPS.map((label,i)=><button key={label} onAnimationEnd={e=>{if(e.animationName==='celebrate') e.currentTarget.classList.remove('celebrate')}} type="button" onClick={()=>setStep(i+1)} aria-current={step===i+1?'step':undefined}><span className="city-flow-step-number">{i+1}</span>{label}</button>)}</nav>
         <div className="city-flow-content min-h-0 flex-1 space-y-3 overflow-y-auto">
+          <AgentGovernance running={native?.nativeExecution.status==='running' || sub?.status==='active'}/>
           {step===1 && (catalog ? <CityDemandWorkspaceView onSelectDemand={setSelection} model={model} state={state} onStarted={()=>setStep(2)}/>:
             <CatalogState failed={Boolean(city.catalogError)} refresh={city.refreshCatalog}/>)}
           {step===2 && <>
