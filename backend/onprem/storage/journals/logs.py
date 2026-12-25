@@ -7,6 +7,8 @@ from queue import Queue, Full
 
 from backend.onprem.storage.core.connection import Journal
 
+RETENTION = 7 * 86400
+
 PRIVATE = re.compile(r'(?i)authorization|bearer|password|passwd|token|secret|credential|cookie|api[_ -]?key|'
                      r'private.key|sk-[a-z0-9-]{12,}|https?://[^/\s]*@|[?&]\w+=|'
                      r'\b(?:op[c]?|ki?|sqn|rand|autn|xres|kseaf|kamf|kausf|knas\w*)\b["\s]*[:=]|'
@@ -41,7 +43,8 @@ class LogArchive(logging.Handler):
                 id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, source TEXT NOT NULL,
                 level TEXT NOT NULL, text TEXT NOT NULL, previous INTEGER NOT NULL, origin TEXT UNIQUE)""")
             db.execute('CREATE INDEX IF NOT EXISTS log_time ON logs(at)')
-            db.execute('CREATE INDEX IF NOT EXISTS log_source ON logs(source,id)')
+            db.execute('CREATE INDEX IF NOT EXISTS log_source ON logs(source,at)')
+            db.execute('DELETE FROM logs WHERE at < ?', (time.time() - RETENTION,))
 
     def emit(self, record):
         if record.name.endswith('.access'):
@@ -84,12 +87,13 @@ class LogArchive(logging.Handler):
         with self.journal.write() as db:
             db.executemany("""INSERT INTO logs(at,source,level,text,previous,origin) VALUES(?,?,?,?,?,?)
                 ON CONFLICT(origin) DO UPDATE SET previous=1 WHERE excluded.previous AND NOT logs.previous""", self.batch)
-            db.execute('DELETE FROM logs WHERE at < ?', (time.time() - 7 * 86400,))
+            db.execute('DELETE FROM logs WHERE at < ?', (time.time() - RETENTION,))
             db.execute('DELETE FROM logs WHERE (at,id) <= (SELECT at,id FROM logs ORDER BY at DESC,id DESC LIMIT 1 OFFSET 100000)')
 
     def search(self, filters, sources, since, until, before, limit):
         where = ['at BETWEEN ? AND ?']
-        args = [since, until]
+        cutoff = time.time() - RETENTION
+        args = [max(since, cutoff), until]
         if before != 2**63 - 1:
             where.append('(at,id) < (SELECT at,id FROM logs WHERE id=?)')
             args.append(before)
@@ -103,7 +107,7 @@ class LogArchive(logging.Handler):
             where.append('level=?')
             args.append(filters['level'])
         with self.journal.read() as db:
-            names = [r[0] for r in db.execute('SELECT DISTINCT source FROM logs ORDER BY source')]
+            names = [r[0] for r in db.execute('SELECT DISTINCT source FROM logs WHERE at >= ? ORDER BY source', (cutoff,))]
             rows = db.execute('SELECT id,at,source,level,text,previous FROM logs WHERE ' + ' AND '.join(where)
                               + ' ORDER BY at DESC,id DESC LIMIT ?', [*args, limit + 1])
             return [dict(r, previous=bool(r['previous']), roundId=filters.get('roundId')) for r in rows], names

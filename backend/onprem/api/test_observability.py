@@ -245,6 +245,22 @@ class ObservabilityTest(ApiCase):
         self.assertEqual(len((await self.read('logs', source='pod/ue', level='warning', at=now))['items']), 1)
         self.assertEqual((await self.client.get('/api/observability/logs?at=nan')).status_code, 400)
 
+    async def test_quiet_logs_age_out_without_new_writes(self):
+        import time
+        from unittest.mock import patch
+        logs = self.app.state.context.logs
+        now = time.time()
+        logs.put('pod/expired', 'old', now - 6 * 86400)
+        logs.put('pod/recent', 'current', now)
+        logs.flush()
+        with patch('backend.onprem.storage.journals.logs.time.time', return_value=now + 2 * 86400):
+            rows, sources = logs.search({}, ['pod/expired', 'pod/recent'], 0, now + 1, 2**63 - 1, 10)
+            self.assertEqual([r['text'] for r in rows], ['current'])
+            self.assertNotIn('pod/expired', sources)
+            logs.initialize()
+            with logs.journal.read() as db:
+                self.assertIsNone(db.execute("SELECT id FROM logs WHERE source='pod/expired'").fetchone())
+
     async def test_log_flush_retry_and_checkpoint(self):
         import sqlite3
         import time
