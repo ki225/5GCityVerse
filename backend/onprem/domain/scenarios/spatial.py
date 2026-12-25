@@ -45,21 +45,17 @@ def application_limits(commission, profile_ref):
     central = compiled['bootstrap']['centralSiteId']
     record = next(r for r in commission.source_profiles if r.kind == 'application' and r.ref == profile_ref)
     profile = msgspec.json.decode(record.payload, type=ApplicationProfile)
-    movable = profile.placement == commission.city.definition.application_services.placement == 'allowed-sites'
-    limits = {}
-    for name, site in compiled['city']['sites'].items():
-        if (name != central and not movable or 'application' not in site['allowedWorkloadKinds']
-                or site['deploymentEligibility'] != 'requires-runtime-admission'):
-            continue
-        budget = site['admissionBudget']
-        limit = budget['maxApplicationInstances']
-        for cap, request in ((budget['cpuMillicores'], profile.resources.cpu_millicores),
-                             (int(budget['memoryBytes']), profile.resources.memory_bytes)):
-            if request:
-                limit = min(limit, cap // request)
-        if limit > 0:
-            limits[name] = limit
-    return limits
+    site = compiled['city']['sites'][central]
+    if (profile.placement != 'central-only' or 'application' not in site['allowedWorkloadKinds']
+            or site['deploymentEligibility'] != 'requires-runtime-admission'):
+        return {}
+    budget = site['admissionBudget']
+    limit = budget['maxApplicationInstances']
+    for cap, request in ((budget['cpuMillicores'], profile.resources.cpu_millicores),
+                         (int(budget['memoryBytes']), profile.resources.memory_bytes)):
+        if request:
+            limit = min(limit, cap // request)
+    return {central: limit} if limit > 0 else {}
 
 
 def check_application_start(commission, demands):

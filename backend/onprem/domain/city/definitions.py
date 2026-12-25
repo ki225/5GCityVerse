@@ -113,7 +113,7 @@ class AiIteration(Value):
 
 class ApplicationServices(Value):
     preparation: Literal["on-scenario-demand"]
-    placement: Literal["central-only", "allowed-sites"]
+    placement: Literal["central-only"]
     instance_sharing: Literal["scenario-run-exclusive"]
     cleanup_on_manual_end: Literal["automatic-after-results-saved"]
     profile_catalog_ref: str
