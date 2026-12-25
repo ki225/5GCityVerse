@@ -9,7 +9,7 @@ async def live(_request):
 
 
 def routes(*, network, topology, observations, city_infra, city_observability, population,
-           bootstrap, drafts, scenarios, intents):
+           bootstrap, drafts, scenarios, intents, agents):
     return [
         Route('/api/system/live', live, methods=['GET']),
         Route('/api/system/health', network.health, methods=['GET']),
@@ -43,6 +43,8 @@ def routes(*, network, topology, observations, city_infra, city_observability, p
         Route('/api/scenarios/end', scenarios.cancel, methods=['POST']),
         Route('/api/scenarios/reconcile-startup', scenarios.reconcile_startup, methods=['POST']),
         Route('/api/ai/retry-decision', scenarios.retry_iterations, methods=['POST']),
+        Route('/api/ai/agents', agents.agents, methods=['GET', 'POST']),
+        Route('/api/ai/audit', agents.audit, methods=['GET']),
         Route('/api/intents/submit', intents.create, methods=['POST']),
         Route('/api/intents/list', intents.list, methods=['GET']),
         Route('/api/intents/get', intents.get, methods=['GET']),
@@ -99,13 +101,14 @@ def create_app(*, settings=None, context=None):
     from backend.onprem.api.city.city import CityObservabilityController
     city_observability = CityObservabilityController(context, reader=context.city_observability_reader)
     from backend.onprem.api.intents.intents import IntentController
+    from backend.onprem.api.intents.agents import AgentController
     intents = IntentController(context)
     from backend.onprem.api.scenarios.controllers import CityDemandController
     city_demands = CityDemandController(context)
     app = Starlette(debug=False, lifespan=context.application_lifespan, routes=routes(
         network=network, topology=topology, observations=observations, city_infra=city_infra,
         city_observability=city_observability, population=population, bootstrap=ues, drafts=city_demands,
-        scenarios=scenarios, intents=intents),
+        scenarios=scenarios, intents=intents, agents=AgentController(context)),
         exception_handlers={**domain_error_handlers(),
             AttachmentDefinitionError: attachment_definition_error_handler,
             ApplicationError: application_error_handler})
