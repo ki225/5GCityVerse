@@ -34,14 +34,40 @@ def original_interface(dev, raw):
     return rules.InterfacePlan(dev, classes=tuple(classes))
 
 
+def latency_status(context, current, inventory):
+    commission = getattr(context, 'bootstrap_commission', None)
+    if commission is None or not commission.count:
+        return None
+    try:
+        model, enabled = load_latency_model(commission.compiled)
+    except ValueError as error:
+        return dict(enabled=None, reason=str(error)[:200])
+    rows = [r for r in current.get('startupReceipt', {}).get('demands', ())
+            if r.get('latencyApplied') and not r.get('latencyReleased')]
+    ues, pods = [], {}
+    if rows and enabled:
+        _, ues = ScenarioLatency(context, None, None).plans(rows, inventory)
+        uids = {p['metadata']['name']: p['metadata'].get('uid') for p in inventory['items']}
+        for row in rows:
+            for target in row['latencyTargets']:
+                pod = pods.setdefault(target['pod'], dict(pod=target['pod'], role=target['role'],
+                    container=target['container'], applied=True, reason=None))
+                if uids.get(target['pod']) != target['uid']:
+                    pod.update(applied=False, reason='pod_uid_mismatch')
+    return dict(enabled=enabled, model=model.as_config(),
+                reconciledAt=max((r.get('latencyAppliedAt') for r in rows if r.get('latencyAppliedAt')), default=None),
+                ues=ues, pods=list(pods.values()))
+
+
 class ScenarioLatency:
     def __init__(self, context, store, run):
         self.context, self.store, self.run = context, store, run
         self.model, self.enabled = load_latency_model(context.bootstrap_commission.compiled)
 
-    def plans(self, rows):
+    def plans(self, rows, inventory=None):
         positions = {r['ueId']: (r['position']['x'], r['position']['y']) for r in rows}
-        inventory = {'items': self.context.kube_cache.list('Pod')}
+        if inventory is None:
+            inventory = {'items': self.context.kube_cache.list('Pod')}
         city = SimpleNamespace(compiled=serving_topology(self.context), bindings=self.context.bootstrap_commission.bindings)
         topo = build_topology(city, inventory, positions)
         selected = {r['ueId']: r for r in rows}

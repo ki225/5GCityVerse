@@ -34,34 +34,7 @@ class TopologyController:
             except (ValueError, KeyError, OverflowError):
                 return JSONResponse({'error':'INVALID_TOPOLOGY_QUERY'}, status_code=400)
         data = await asyncio.to_thread(self.context.topology_monitor.snapshot, **args)
-        data = dict(data, latency=await asyncio.to_thread(self._latency))
         return JSONResponse(data, headers={'Cache-Control':'no-store'})
-
-    def _latency(self):
-        """Segmented latency actuator: model, per-UE theoretical RTT/segments and per-Pod rules of the last reconcile."""
-        commission = getattr(self.context, 'bootstrap_commission', None)
-        if commission is None or not commission.count:
-            return None
-        from backend.onprem.runtime.ue.latency_model import load_latency_model
-        try:
-            model, enabled = load_latency_model(commission.compiled)
-        except ValueError as error:
-            return dict(enabled=None, reason=str(error)[:200])
-        value = self.context.scenario_service.control.store.current() or {}
-        rows = [r for r in value.get('startupReceipt', {}).get('demands', ())
-                if r.get('latencyApplied') and not r.get('latencyReleased')]
-        ues, pods = [], {}
-        if rows and enabled:
-            from backend.onprem.runtime.ue.scenario_latency import ScenarioLatency
-            latency = ScenarioLatency(self.context, self.context.scenario_service.control.store, value['roundId'])
-            _, ues = latency.plans(rows)
-            for row in rows:
-                for target in row['latencyTargets']:
-                    pods[target['pod']] = dict(pod=target['pod'], role=target['role'],
-                        container=target['container'], applied=True, reason=None)
-        return dict(enabled=enabled, model=model.as_config(),
-                    reconciledAt=max((r.get('latencyAppliedAt') for r in rows if r.get('latencyAppliedAt')), default=None),
-                    ues=ues, pods=list(pods.values()))
 
 
 def action_logs(snapshot, *, cycle=None, action_id=None,
