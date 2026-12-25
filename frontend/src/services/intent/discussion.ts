@@ -58,6 +58,10 @@ export interface DiscussionView {
   usage: Record<string, number | boolean | string | null>
   modelProvenance?: Array<{responseId:string;role:DomainRole;phase:string;requestedModel:string|null;reportedModel:string|null}>
   qosReadbacks?: DiscussionQosReadback[]
+  nfImpact?: {
+    deployment: string; reason: string; rollback: 'success' | 'failed' | null; rollbackRequired: boolean
+    beforeCost: number | null; afterCost: number | null; beforeMetRatio: number | null; afterMetRatio: number | null
+  }
 }
 const object = (value: unknown): value is Record<string, any> => value !== null && typeof value === 'object' && !Array.isArray(value)
 const id = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_.:/-]{1,256}$/.test(value)
@@ -179,6 +183,11 @@ export function parseDiscussion(value: unknown): DiscussionView {
       || !rows(value.attempts,64) || !object(value.usage) || !object(value.roleDefinitions)
       || !rows(value.roleDefinitions.agents,3) || !rows(value.toolTrace,256)) fail()
   const execution=parseExecution(value)
+  const effect=value.nfImpact
+  if(effect!==undefined && (!object(effect) || !id(effect.deployment) || !id(effect.reason)
+    || ![null,'success','failed'].includes(effect.rollback) || typeof effect.rollbackRequired!=='boolean'
+    || ![effect.beforeCost,effect.afterCost].every(n=>n===null||bounded(n,Number.MAX_SAFE_INTEGER))
+    || ![effect.beforeMetRatio,effect.afterMetRatio].every(n=>n===null||bounded(n,1)))) fail()
   const messages = value.messages.map((row: Record<string, any>) => {
     if (!['capacity_deployment','qos_policy','session_continuity'].includes(row.senderRole)
         || !nullableId(row.messageId) || !nullableId(row.phase) || !nullableId(row.roundId)
@@ -263,6 +272,7 @@ export function parseDiscussion(value: unknown): DiscussionView {
     attempt:value.attempt,authorityRevision:value.authorityRevision,discussionState:value.discussionState,decisionState:value.decisionState,phase:value.phase,
     structuralResourceFeasibility:value.structuralResourceFeasibility,predictedServiceFeasibility:value.predictedServiceFeasibility,
     ...execution,attentionRequired:value.attentionRequired,
+    ...(effect?{nfImpact:effect}:{}),
     reasonCodes:[...value.reasonCodes],pauseReason:value.pauseReason,binding,messages,candidates,guards,attempts,roleDefinitions,toolTrace,usage,
     ...(value.perUeProgress===undefined?{}:{perUeProgress:parseUeProgress(value.perUeProgress)}),
     ...(value.placements===undefined?{}:{placements:parsePlacements(value.placements)}),
