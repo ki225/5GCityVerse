@@ -6,6 +6,7 @@ import os
 import socket
 import stat
 import time
+from datetime import datetime, timezone
 from uuid import uuid4
 
 import msgspec
@@ -217,7 +218,7 @@ class DecisionActions:
                             targets = latency.targets(r)
                             await save(r, latencyTargets=targets, latencyReleased=False, latencyApplied=False)
                             await latency.reconcile(targets)
-                            await save(r, latencyApplied=True)
+                            await save(r, latencyApplied=True, latencyAppliedAt=datetime.now(timezone.utc).isoformat())
                 job = ScenarioJob(self.cache, r)
                 await save(r, trafficLaunchPending=True)
                 with operation_step("traffic-started"):
@@ -251,6 +252,9 @@ class DecisionActions:
                 await save(row, resumeTraffic=bool(restart and site))
                 if restart:
                     await stop(row)
+                if row.get("latencyTargets") and not row.get("latencyReleased"):
+                    await save(row, latencyReleased=True, latencyApplied=False)
+                    await ScenarioLatency(self.context, direct.store, run).reconcile(row["latencyTargets"])
                 with operation_step("application-remove"):
                     await self.remove_application(run, row)
                 await save(

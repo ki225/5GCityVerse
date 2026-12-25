@@ -23,13 +23,14 @@ def original_interface(dev, raw):
     classes = []
     for minor, parameters in observed['classes'].items():
         matches = observed['filters'].get(minor, set())
-        dst = next((m.split('/')[0] for m in matches if m.endswith('/ffffffff at 16')), None)
+        source = any(m.endswith('/ffffffff at 12') for m in matches)
+        dst = next((m.split('/')[0] for m in matches if m.endswith('/ffffffff at 12' if source else '/ffffffff at 16')), None)
         protocol = next((m.split('/')[0] for m in matches if m.endswith('/00ff0000 at 8')), None)
         if dst is None:
             raise RuntimeError(f'tc {dev}: existing class {minor:x} has no destination filter')
         rule = rules.ClassRule(minor, str(ipaddress.IPv4Address(int(dst, 16))),
             int(protocol, 16) >> 16 if protocol else None,
-            rules.Netem(round(parameters[0]), round(parameters[1]), parameters[2]), '', '')
+            rules.Netem(round(parameters[0]), round(parameters[1]), parameters[2]), '', '', source)
         if matches != rules.expected_matches(rule):
             raise RuntimeError(f'tc {dev}: unsupported existing filter on class {minor:x}')
         classes.append(rule)
@@ -74,8 +75,16 @@ class ScenarioLatency:
             inventory = {'items': self.context.kube_cache.list('Pod')}
         city = SimpleNamespace(compiled=serving_topology(self.context), bindings=self.context.bootstrap_commission.bindings)
         topo = build_topology(city, inventory, positions)
-        selected = {r['ueId']: r for r in rows}
-        ues = tuple(replace(u, serving_upf_id=selected[u.ue_id]['upfId']) for u in topo.ues if u.ue_id in selected)
+        selected, services = {}, {}
+        for row in rows:
+            ue = row['ueId']
+            if selected.setdefault(ue, row['upfId']) != row['upfId']:
+                raise ValueError('Conflicting serving UPFs for ' + ue)
+            site = row['applicationSite']
+            point = city.compiled['city']['sites'][site]['position']
+            services.setdefault(ue, []).append((row['demandId'], row['address'], site, tuple(point)))
+        ues = tuple(replace(u, serving_upf_id=selected[u.ue_id], services=tuple(services[u.ue_id]))
+                    for u in topo.ues if u.ue_id in selected)
         cells = {u.serving_gnb_id for u in ues}
         upfs = {u.serving_upf_id for u in ues}
         scoped = rules.Topology(ues, tuple(g for g in topo.gnbs if g.gnb_id in cells),
