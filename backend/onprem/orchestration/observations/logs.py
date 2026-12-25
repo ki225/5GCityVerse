@@ -1,6 +1,8 @@
 import asyncio
 import logging
 import time
+import sqlite3
+from datetime import datetime, timezone
 from contextlib import suppress
 
 from backend.onprem.core.time_codec import seconds
@@ -28,7 +30,12 @@ def containers(cache):
 async def stream(cache, archive, key, name, running, previous):
     uid, container, restarts = key
     source = name + '/' + container
-    args = ['logs', name, '-c', container, '--timestamps=true', '--tail=500']
+    args = ['logs', name, '-c', container, '--timestamps=true']
+    since = await asyncio.to_thread(archive.checkpoint, uid, container, restarts - previous)
+    if since is None:
+        args.append('--tail=500')
+    else:
+        args.append('--since-time=' + datetime.fromtimestamp(since - 1, timezone.utc).isoformat())
     if previous:
         args.append('--previous')
     elif running:
@@ -47,6 +54,7 @@ async def stream(cache, archive, key, name, running, previous):
                 index = index + 1 if stamp == last else 0
                 last = stamp
                 origin = f'{uid}/{container}/{restarts - previous}/{stamp}/{index}'
+                archive.failures.discard(sanitize(source))
                 archive.put(source, body, at, previous, origin)
             if await proc.wait():
                 raise RuntimeError('log stream unavailable')
@@ -58,8 +66,10 @@ async def stream(cache, archive, key, name, running, previous):
 async def collect(cache, archive, key, name, running):
     source = sanitize(name + '/' + key[1])
     if key[2]:
-        with suppress(OSError, RuntimeError, ValueError):
+        try:
             await stream(cache, archive, key, name, running, True)
+        except (OSError, RuntimeError, ValueError, sqlite3.Error):
+            archive.put(source, 'previous container log unavailable', time.time(), level='warning')
     delay = 2
     while True:
         try:
@@ -67,7 +77,7 @@ async def collect(cache, archive, key, name, running):
             archive.failures.discard(source)
             if not running:
                 return
-        except (OSError, RuntimeError, ValueError):
+        except (OSError, RuntimeError, ValueError, sqlite3.Error):
             archive.failures.add(source)
         await asyncio.sleep(delay)
         delay = min(delay * 2, 30)

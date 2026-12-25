@@ -2,6 +2,7 @@ import logging
 import re
 import sqlite3
 import time
+from threading import Lock
 from queue import Queue, Full
 
 from backend.onprem.storage.core.connection import Journal
@@ -30,6 +31,9 @@ class LogArchive(logging.Handler):
         self.dropped = 0
         self.failures = set()
         self.active = set()
+        self.batch = []
+        self.write_lock = Lock()
+        self.unavailable = False
 
     def initialize(self):
         with self.journal.write(mode='create') as db:
@@ -56,18 +60,32 @@ class LogArchive(logging.Handler):
         except Full:
             self.dropped += 1
 
+    def checkpoint(self, uid, container, restart):
+        prefix = f'{uid}/{container}/{restart}'
+        with self.journal.read() as db:
+            row = db.execute('SELECT at FROM logs WHERE origin>=? AND origin<? ORDER BY origin DESC LIMIT 1',
+                             (prefix + '/', prefix + '0')).fetchone()
+        return row['at'] if row else None
+
     def flush(self):
-        if self.pending.empty():
-            return
-        try:
-            with self.journal.write() as db:
-                batch = [self.pending.get_nowait() for _ in range(self.pending.qsize())]
-                db.executemany("""INSERT INTO logs(at,source,level,text,previous,origin) VALUES(?,?,?,?,?,?)
-                    ON CONFLICT(origin) DO UPDATE SET previous=MAX(previous,excluded.previous)""", batch)
-                db.execute('DELETE FROM logs WHERE id <= (SELECT id FROM logs ORDER BY id DESC LIMIT 1 OFFSET 100000)')
-                db.execute('DELETE FROM logs WHERE at < ?', (time.time() - 7 * 86400,))
-        except (sqlite3.Error, OSError):
-            self.dropped += len(batch) if 'batch' in locals() else 0
+        with self.write_lock:
+            if not self.batch:
+                self.batch = [self.pending.get_nowait() for _ in range(self.pending.qsize())]
+            if not self.batch:
+                return
+            try:
+                self._write_batch()
+                self.batch.clear()
+                self.unavailable = False
+            except (sqlite3.Error, OSError):
+                self.unavailable = True
+
+    def _write_batch(self):
+        with self.journal.write() as db:
+            db.executemany("""INSERT INTO logs(at,source,level,text,previous,origin) VALUES(?,?,?,?,?,?)
+                ON CONFLICT(origin) DO UPDATE SET previous=1 WHERE excluded.previous AND NOT logs.previous""", self.batch)
+            db.execute('DELETE FROM logs WHERE at < ?', (time.time() - 7 * 86400,))
+            db.execute('DELETE FROM logs WHERE (at,id) <= (SELECT at,id FROM logs ORDER BY at DESC,id DESC LIMIT 1 OFFSET 100000)')
 
     def search(self, filters, sources, since, until, before, limit):
         where = ['at BETWEEN ? AND ?']

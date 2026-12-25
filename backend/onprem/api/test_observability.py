@@ -221,6 +221,21 @@ class ObservabilityTest(ApiCase):
         self.assertEqual(len((await self.read('logs', source='pod/ue', level='warning', at=now))['items']), 1)
         self.assertEqual((await self.client.get('/api/observability/logs?at=nan')).status_code, 400)
 
+    async def test_log_flush_retry_and_checkpoint(self):
+        import sqlite3
+        import time
+        from unittest.mock import patch
+        logs = self.app.state.context.logs
+        now = time.time()
+        logs.put('pod/ue', 'ready', now, origin='uid/ue/1/stamp/0')
+        with patch.object(logs.journal, 'write', side_effect=sqlite3.OperationalError):
+            logs.flush()
+            self.assertTrue(logs.unavailable)
+        logs.flush()
+        self.assertFalse(logs.unavailable)
+        self.assertEqual(logs.checkpoint('uid', 'ue', 1), now)
+        self.assertIsNone(logs.checkpoint('uid', 'ue', 2))
+
     async def test_native_container_stream(self):
         from contextlib import asynccontextmanager
         from types import SimpleNamespace

@@ -89,6 +89,8 @@ class Observability:
 
         items, names = await asyncio.to_thread(read)
         status = 'backend' if not self.context.kube_cache else f'backend + {len(archive.active)} containers'
+        if archive.unavailable:
+            status += ' | archive write failed'
         if archive.failures or archive.dropped:
             status += f' | unavailable {len(archive.failures)} | dropped {archive.dropped}'
         return reply(dict(page(items, limit), sources=sorted(set(names) | archive.active), collector=status))
