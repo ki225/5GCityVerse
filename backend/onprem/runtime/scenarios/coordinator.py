@@ -156,7 +156,7 @@ class NativeRoundCoordinator:
                     return await self.direct.end(run, failed_startup=True)
                 if current['stage'] == 'running':
                     for d in current.get('aiDecisions', []):
-                        if d['phase'] in ('deciding', 'discussed', 'applying'):
+                        if d['phase'] in ('deciding', 'discussed', 'awaiting_approval', 'applying'):
                             await self.direct.save(run, decisionEvent=(d['id'], 'cancelled',
                                 dict(errorCode='scenario.ai_process_restarted', outcome='interrupted')))
                     self._schedule_startup_ai(run)

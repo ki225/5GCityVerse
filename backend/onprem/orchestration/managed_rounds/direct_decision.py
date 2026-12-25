@@ -11,6 +11,8 @@ import httpx
 
 from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.domain.intents.contracts import closed
+from backend.onprem.governance.authorization import ActionAuthorization
+from backend.onprem.governance.managed_actions import scale_rejection
 from backend.onprem.domain.intents.proposal_schema import validate
 from backend.onprem.runtime.scenarios.decision_actions import DecisionActions, action_catalog
 from backend.onprem.runtime.ue.direct_gnb import candidates, serving_topology
@@ -32,7 +34,7 @@ def decision_schema(catalog, demands, city, scale, facilities):
             fields["facility"] = options(sorted(facilities))
         elif kind == "scale_nf":
             fields.update(
-                deployment=options(sorted(scale["deployments"])),
+                deployment=options(sorted(k for k, v in scale["deployments"].items() if scale_rejection(v) is None)),
                 replicas={
                     "type": "integer",
                     "minimum": scale.get("min_replicas", 1),
@@ -80,12 +82,13 @@ def workload_view(cache):
 class DirectDecisionRunner:
     def __init__(self, context, config):
         self.context = context
+        self.authorization = ActionAuthorization(context, config)
         self.policy = config.get("scenario_ai_iteration") or {}
         self.providers = config.get("providers", {})
 
     @property
     def catalog(self):
-        return action_catalog(self.context, self.providers)
+        return self.authorization.catalog(action_catalog(self.context, self.providers))
 
     @property
     def interval(self):
@@ -110,6 +113,7 @@ class DirectDecisionRunner:
                         actionTimeoutSeconds=action_budget)
         deadline = None
         kind = None
+        grant = None
 
         @contextmanager
         def timed(name):
@@ -124,7 +128,16 @@ class DirectDecisionRunner:
             return await direct.save(run, decisionEvent=(key, phase, dict(fields, phaseTimings=timings.copy(),
                                                                          timingSettings=settings.copy())))
 
+        async def outcome(status):
+            if grant:
+                try:
+                    await asyncio.to_thread(self.context.agent_journal.record, status, grant["agentId"],
+                                            run=run, decision=key, action=kind)
+                except Exception:
+                    LOG.error("decision audit unavailable for %s", key)
+
         async def ask(client, name, prompt, instructions, schema, role):
+            self.authorization.require_planner()
             LOG.info("scenario_model_request round=%s phase=%s model=%s", run, name, client.model)
             with timed(name):
                 settings["modelPhaseTimeoutSeconds"] = getattr(client, "timeout", 45)
@@ -154,6 +167,7 @@ class DirectDecisionRunner:
             phase = "input"
             try:
                 await event("deciding", trigger=trigger)
+                self.authorization.require_planner()
                 body, latest_rtt = await asyncio.to_thread(direct.store.decision_inputs, run)
                 definition = body["cityScenarioDefinition"]
                 rows = current["startupReceipt"]["demands"]
@@ -248,21 +262,10 @@ class DirectDecisionRunner:
                 if kind == "hold":
                     await event("completed", **plan, action=kind, outcome="hold", provenance=provenance)
                     return
-                selected = (
-                    [choice["demandId"]]
-                    if "demandId" in choice
-                    else [k for k, d in demands.items() if d["trafficStarted"]]
-                )
-                if kind in ("update_qos", "reattach_ue", "reestablish_sessions"):
-                    member = demands[choice["demandId"]]
-                    selected = [
-                        key
-                        for key, other in demands.items()
-                        if other["ueId"] == member["ueId"]
-                        and (key == choice["demandId"] or other["trafficStarted"])
-                        and (kind != "update_qos" or other["pduSessionId"] == member["pduSessionId"])
-                    ]
-                at_dispatch = await asyncio.to_thread(direct.store.current, run)
+                phase = "authorization"
+                grant, at_dispatch = await self.authorization.authorize(
+                    run, key, body, choice, lambda: self.catalog, event)
+                selected = grant["affectedDemands"]
                 baseline = {
                     s["demandId"]: s
                     for s in at_dispatch.get("recentIntervals", [])
@@ -273,6 +276,8 @@ class DirectDecisionRunner:
                     **plan,
                     action=kind,
                     provenance=provenance,
+                    agentId=grant["agentId"],
+                    authorizationReason=grant["reason"],
                     baseline=baseline,
                     targets={k: targets.get(k, []) for k in selected},
                     beforeSampleIds=[f"{run}:{s['sequence']}" for s in baseline.values()],
@@ -280,6 +285,11 @@ class DirectDecisionRunner:
                 phase = "execution"
                 with timed(phase):
                     async with asyncio.timeout(action_budget) as deadline:
+                        current = await asyncio.to_thread(direct.store.current, run)
+                        self.authorization.recheck(run, body, current, choice, lambda: self.catalog, grant)
+                        validate(dict(choice={kind: parameters}, reason=plan["reason"]), decision_schema(
+                            self.catalog, demands, serving_topology(self.context),
+                            self.providers.get("kubernetes_scale", {}), candidates(self.context)))
                         result = await DecisionActions(self.context, self.providers).execute(run, body, choice)
                 await event(
                     "applied",
@@ -293,12 +303,15 @@ class DirectDecisionRunner:
                     if selected
                     else "no_active_demand",
                 )
+                await outcome("execution_applied")
             except asyncio.CancelledError as error:
+                await outcome("execution_cancelled")
                 await event("cancelled", outcome="cancelled", errorCode="scenario.ai_cancelled",
                             operationStep=getattr(error, "operation_step", None), cancelledPhase=phase,
                             diagnostic={"notes": getattr(error, "__notes__", [])})
                 raise
             except Exception as error:
+                await outcome("execution_failed")
                 code = getattr(error, "code", None) or f"scenario.ai_{phase}_{type(error).__name__}"
                 detail = str(error) or type(error).__name__
                 cause = error.__cause__

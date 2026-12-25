@@ -11,6 +11,7 @@ from uuid import uuid4
 import msgspec
 
 from backend.onprem.core.operation_step import operation_step
+from backend.onprem.governance.managed_actions import scale_rejection
 from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.runtime.scenarios.demand_resources import DemandResources, labels
@@ -33,7 +34,7 @@ def action_catalog(context, config):
         catalog["deploy_gnb"] = "kubernetes"
     if len(deployed_gnb_cells(serving_topology(context))) > 1:
         catalog["reattach_ue"] = "ue-control"
-    if config.get("kubernetes_scale", {}).get("deployments"):
+    if any(scale_rejection(nf) is None for nf in config.get("kubernetes_scale", {}).get("deployments", {}).values()):
         catalog["scale_nf"] = "kubernetes_scale"
     socket_path = os.environ.get("CITYVERSE_MANAGED_QOS_SOCKET")
     try:
@@ -81,7 +82,7 @@ class DecisionActions:
     async def scale(self, action):
         spec = self.config["kubernetes_scale"]
         name, count = action["deployment"], action["replicas"]
-        if name not in spec["deployments"] or not spec.get("min_replicas", 1) <= count <= spec.get(
+        if scale_rejection(spec["deployments"].get(name)) or not spec.get("min_replicas", 1) <= count <= spec.get(
             "max_replicas", 3
         ):
             raise ValueError("Invalid Deployment or replica count")

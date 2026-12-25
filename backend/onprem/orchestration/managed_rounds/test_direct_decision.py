@@ -1,0 +1,78 @@
+import asyncio
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+from backend.onprem.core.resource_locks import ResourceLocks
+from backend.onprem.domain.scenarios.decision_results import discussion, record_event
+from backend.onprem.governance.registry import AgentRegistry
+from backend.onprem.orchestration.managed_rounds import direct_decision as decisions
+from backend.onprem.storage.scenario.direct_rounds import DirectRounds
+
+
+class DecisionTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.waiting = asyncio.Event()
+        demand = dict(demandId="d", ueId="u")
+        self.body = dict(requestId="request", cityScenarioDefinitionDigest="digest", cityScenarioDefinition=dict(
+            scenarioRunId="run", configRevision="c", scenarioRevision="s", demands=[demand], participants=[]))
+        row = dict(demand, state="traffic-active", pduEstablished=True, trafficStarted=True, pduSessionId=1)
+        self.current = DirectRounds.snapshot(self.body, "queue", [row], stage="running")
+        store = SimpleNamespace(current=lambda run: self.current, decision_inputs=lambda run: (self.body, None))
+        self.direct = SimpleNamespace(store=store, stopping=set(), save=self.save)
+        self.client = SimpleNamespace(model="offline", structured=AsyncMock(side_effect=self.reply))
+        self.context = SimpleNamespace(
+            agent_registry=AgentRegistry(), agent_journal=Mock(), resource_locks=ResourceLocks(),
+            intent_discussion_model=SimpleNamespace(client=self.client),
+            kube_cache=SimpleNamespace(list=lambda kind: [], synced=set(), errors={}),
+            round_coordinator=SimpleNamespace(direct=self.direct))
+        self.runner = decisions.DirectDecisionRunner(self.context, dict(
+            providers=dict(kubernetes_scale=dict(deployments={"worker": "NRF"}))))
+        self.enterContext(patch.object(decisions, "action_catalog", return_value={"scale_nf": "kubernetes"}))
+        self.enterContext(patch.object(decisions, "serving_topology", return_value={}))
+        self.enterContext(patch.object(decisions, "candidates", return_value=[]))
+        self.execute = self.enterContext(patch.object(decisions.DecisionActions, "execute", return_value={}))
+
+    async def save(self, run, decisionEvent):
+        record_event(self.current, decisionEvent, "2026-01-01T00:00:00+00:00")
+        if decisionEvent[1] == "awaiting_approval":
+            self.waiting.set()
+
+    async def reply(self, prompt, instructions, *, name, schema):
+        if name == "discussion":
+            data = {role: dict(assessment="unknown", reason="sample") for role in decisions.ROLES}
+        else:
+            data = dict(choice=dict(scale_nf=dict(deployment="worker", replicas=2)), reason="capacity")
+        return data, dict(response_id=name)
+
+    async def test_operator_decision(self):
+        for mode in ("reject", "revoke", "stop", "approve"):
+            with self.subTest(mode=mode):
+                self.waiting.clear()
+                self.direct.stopping.clear()
+                self.context.agent_registry.set_active("resource", True)
+                task = asyncio.create_task(self.runner.run(scenario_run_id="run"))
+                await asyncio.wait_for(self.waiting.wait(), 2)
+                pending, = self.runner.authorization.pending()
+                self.assertFalse(discussion(self.current)["executionAllowed"])
+                self.execute.assert_not_awaited()
+                if mode == "revoke":
+                    self.context.agent_registry.set_active("resource", False)
+                if mode == "stop":
+                    self.direct.stopping.add("run")
+                await self.runner.authorization.respond("run", pending["decisionId"], mode != "reject")
+                await task
+                self.assertEqual(discussion(self.current)["executionAllowed"], mode == "approve")
+                self.assertEqual(self.execute.await_count, int(mode == "approve"))
+
+    async def test_expiry(self):
+        self.runner.authorization.config["approval_timeout_seconds"] = 0.02
+        await self.runner.run(scenario_run_id="run")
+        self.assertEqual(self.current["aiDecisions"][-1]["errorCode"], "approval.timeout")
+        self.execute.assert_not_awaited()
+
+    async def test_disabled_planner(self):
+        self.context.agent_registry.set_active("planner", False)
+        await self.runner.run(scenario_run_id="run")
+        self.client.structured.assert_not_awaited()
+        self.execute.assert_not_awaited()

@@ -239,7 +239,7 @@ def discussion(snapshot):
         "cancelled": "unknown",
     }.get(phase, "pending")
     view.update(
-        executionAllowed=True,
+        executionAllowed=phase in ("applying", "applied", "measured", "completed"),
         managedPlan=dict(proposalId=d["id"], operationId=d["id"]),
         executionState={"in-flight": "applying", "pending": "prepared"}.get(state, state),
         operations=[dict(operationId=d["id"], state=state)],
