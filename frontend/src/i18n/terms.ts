@@ -107,7 +107,7 @@ export function workspaceMessage(code: string) {
 
 const serviceNames:Record<string,string>={web:'網頁瀏覽',web_browsing:'網頁瀏覽',video:'影音串流',video_streaming:'影音串流',realtime_control:'即時控制',connected_traffic:'聯網交通',factory_iot:'工廠物聯網',embb:'行動寬頻',urllc:'低延遲通訊',mmtc:'大量裝置通訊'}
 export function serviceName(id:string,index:number){
-  return serviceNames[id] ?? (/[^\x00-\x7f]/.test(id)?id:`服務 ${index+1}`)
+  return id==='v2x'?'聯網交通':serviceNames[id] ?? (/[^\x00-\x7f]/.test(id)?id:`服務 ${index+1}`)
 }
 const trafficNames:Record<string,string>={
   'web-browsing':'網頁瀏覽','video-streaming':'影音串流','video-meeting':'視訊會議',

@@ -16,7 +16,12 @@ _SERVICE_NAMES = {
     "video": ("影音串流", "video streaming"), "video_streaming": ("影音串流", "video streaming"),
     "realtime_control": ("即時控制", "realtime control", "real-time control"),
     "connected_traffic": ("聯網交通", "connected traffic"), "factory_iot": ("工廠物聯網", "factory iot"),
-    "embb": ("行動寬頻",), "urllc": ("低延遲通訊",), "mmtc": ("大量裝置通訊",),
+    "embb": ("行動寬頻",), "urllc": ("低延遲通訊",), "mmtc": ("大量裝置通訊",), "v2x": ("聯網交通",),
+}
+_APPLICATION_NAMES = {
+    "web-browsing": ("網頁瀏覽", "web browsing"), "video-streaming": ("影音串流", "video streaming"),
+    "video-meeting": ("視訊會議", "video meeting"), "online-gaming": ("線上遊戲", "online gaming"),
+    "monitoring": ("影像監控",), "iot-telemetry": ("感測器回報", "iot telemetry"),
 }
 _QUALITY = {"高品質": ("高品質", "high quality", "high-quality"),
             "基本": ("基本品質", "基本", "basic quality", "basic")}
@@ -90,7 +95,8 @@ def _flow(clause, catalog):
     text, preferences = _take(text, _PREFERENCE)
     taken = {alias.casefold() for aliases in names.values() for alias in aliases}
     profile_ids = {key for row in services.values() for key in (row.get("trafficProfiles") or {})}
-    text, profile_names = _take(text, {key: (key,) for key in profile_ids if key.casefold() not in taken})
+    text, profile_names = _take(text, {key: (key, *_APPLICATION_NAMES.get(key, ()))
+                                       for key in profile_ids if key.casefold() not in taken})
     text, directions = _take(text, _DIRECTIONS)
     text, protocols = _take(text, _PROTOCOLS)
     text = _FILLER_ZH.sub(" ", _FILLER_EN.sub(" ", text))
