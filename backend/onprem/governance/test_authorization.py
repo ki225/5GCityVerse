@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from backend.onprem.governance.policy import ACTION_FIELDS
+from backend.onprem.governance.managed_actions import ACTION_FIELDS
 from backend.onprem.governance.registry import AgentRegistry
 from backend.onprem.core.errors import ApplicationError
 from backend.onprem.governance.authorization import ActionAuthorization
@@ -100,6 +100,16 @@ class AuthorizationTest(unittest.IsolatedAsyncioTestCase):
         await self.auth.respond("run", "key", True)
         grant, _ = await task
         self.assertEqual(grant["reason"], "verification_pending")
+
+    def test_planner_choices_obey_scope_and_limits(self):
+        self.config["agent_policy"] = dict(allowed_ues=["u1"], max_rate_kbps=12)
+        demands = {"d1": dict(ueId="u1"), "d2": dict(ueId="u2")}
+        schema = self.auth.choices(["update_qos", "deploy_gnb"], demands, {}, ["f"])
+        hold, qos = schema["anyOf"]
+        fields = qos["properties"]["update_qos"]["properties"]
+        self.assertEqual(fields["demandId"]["enum"], ["d1"])
+        self.assertEqual(fields["uplinkKbps"]["maximum"], 12)
+        self.assertEqual(fields["downlinkKbps"]["maximum"], 12)
 
     async def test_rejected(self):
         task = await self.start()

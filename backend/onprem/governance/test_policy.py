@@ -1,6 +1,7 @@
 import unittest
 
-from backend.onprem.governance.policy import ACTION_FIELDS, evaluate
+from backend.onprem.governance.policy import evaluate
+from backend.onprem.governance.managed_actions import ACTION_FIELDS
 from backend.onprem.governance.registry import AgentRegistry
 from backend.onprem.core.errors import ApplicationError
 from backend.onprem.domain.intents.city_resolution import OBSERVE_CONTINUITY

@@ -1,4 +1,4 @@
-from backend.onprem.governance.policy import ACTION_FIELDS
+from backend.onprem.governance.managed_actions import ACTION_FIELDS
 
 
 def summarize(outcomes):

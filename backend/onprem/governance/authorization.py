@@ -2,7 +2,8 @@ import asyncio
 import math
 import time
 
-from backend.onprem.governance.policy import ACTION_FIELDS, evaluate
+from backend.onprem.governance.policy import evaluate
+from backend.onprem.governance.managed_actions import ACTION_FIELDS, choices
 from backend.onprem.core.errors import ApplicationError
 
 _BINDINGS = ("podUid", "applicationPodUid", "applicationServiceUid", "actualGnbId", "jobId", "jobStartedAt",
@@ -41,6 +42,11 @@ class ActionAuthorization:
         actions = {kind for agent in self.context.agent_registry.discover() for kind in agent["capabilities"]}
         return {kind: provider for kind, provider in providers.items()
                 if kind in actions and kind in limits.get("allowed_actions", ACTION_FIELDS)}
+
+    def choices(self, catalog, demands, city, facilities):
+        limits, _ = self._settings()
+        scale = self.config.get("providers", {}).get("kubernetes_scale", {})
+        return choices(catalog, demands, city, scale, facilities, limits)
 
     def _grant(self, run, body, current, choice, catalog):
         limits, _ = self._settings()

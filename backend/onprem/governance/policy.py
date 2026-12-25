@@ -1,18 +1,8 @@
 from backend.onprem.core.errors import ApplicationError
 from backend.onprem.domain.intents.city_resolution import OBSERVE_CONTINUITY
 from backend.onprem.domain.intents.quality_targets import is_rate_target
+from backend.onprem.governance.managed_actions import ACTION_FIELDS
 
-ACTION_FIELDS = {
-    "start_service_flows": {"demandId": str},
-    "stop_service_flows": {"demandId": str},
-    "remove_application": {"demandId": str},
-    "reestablish_sessions": {"demandId": str},
-    "reattach_ue": {"demandId": str, "gnb": str},
-    "place_application": {"demandId": str, "site": str},
-    "update_qos": {"demandId": str, "uplinkKbps": int, "downlinkKbps": int},
-    "deploy_gnb": {"facility": str},
-    "scale_nf": {"deployment": str, "replicas": int},
-}
 _UE_WIDE = ("reattach_ue", "reestablish_sessions")
 _DISRUPTIVE = ("stop_service_flows", "remove_application", "place_application", *_UE_WIDE)
 _INFRASTRUCTURE = ("deploy_gnb", "scale_nf")

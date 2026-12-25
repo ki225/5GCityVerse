@@ -9,10 +9,8 @@ from uuid import uuid4
 
 import httpx
 
-from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.domain.intents.contracts import closed
 from backend.onprem.governance.authorization import ActionAuthorization
-from backend.onprem.governance.managed_actions import scale_rejection
 from backend.onprem.domain.intents.proposal_schema import validate
 from backend.onprem.orchestration.observations.network_state import decision_context
 from backend.onprem.agents.delegation import Delegation
@@ -28,34 +26,6 @@ def options(values):
     return {"type": "string", "enum": list(values)}
 
 
-def decision_schema(catalog, demands, city, scale, facilities):
-    branches = [closed({"hold": closed({})})]
-    for kind in catalog:
-        fields = {}
-        if kind == "deploy_gnb":
-            fields["facility"] = options(sorted(facilities))
-        elif kind == "scale_nf":
-            fields.update(
-                deployment=options(sorted(k for k, v in scale["deployments"].items() if scale_rejection(v) is None)),
-                replicas={
-                    "type": "integer",
-                    "minimum": scale.get("min_replicas", 1),
-                    "maximum": scale.get("max_replicas", 3),
-                },
-            )
-        else:
-            fields["demandId"] = options(demands)
-            if kind == "reattach_ue":
-                fields["gnb"] = options(c["id"] for c in deployed_gnb_cells(city))
-            if kind == "place_application":
-                fields["site"] = options(sorted(city["city"]["sites"]))
-            if kind == "update_qos":
-                rate = {"type": "integer", "minimum": 1, "maximum": 500000}
-                fields.update(uplinkKbps=rate, downlinkKbps=rate)
-        branches.append(closed({kind: closed(fields)}))
-    return closed({"reason": TEXT, "choice": {"anyOf": branches}})
-
-
 class DirectDecisionRunner:
     def __init__(self, context, config):
         self.context = context
@@ -67,6 +37,11 @@ class DirectDecisionRunner:
     @property
     def catalog(self):
         return self.authorization.catalog(action_catalog(self.context, self.providers))
+
+    def decision_schema(self, demands):
+        choices = self.authorization.choices(
+            self.catalog, demands, serving_topology(self.context), candidates(self.context))
+        return closed({"reason": TEXT, "choice": choices})
 
     @property
     def interval(self):
@@ -171,14 +146,7 @@ class DirectDecisionRunner:
                         for role in ROLES
                     }
                 )
-                catalog = self.catalog
-                schema = decision_schema(
-                    catalog,
-                    demands,
-                    serving_topology(self.context),
-                    self.providers.get("kubernetes_scale", {}),
-                    candidates(self.context),
-                )
+                schema = self.decision_schema(demands)
                 async with asyncio.timeout(model_budget) as deadline:
                     notes = await ask(
                         client,
@@ -240,9 +208,7 @@ class DirectDecisionRunner:
                 async def recheck():
                     fresh = await asyncio.to_thread(direct.store.current, run)
                     self.authorization.recheck(run, body, fresh, choice, lambda: self.catalog, grant)
-                    validate(dict(choice={kind: parameters}, reason=plan["reason"]), decision_schema(
-                        self.catalog, demands, serving_topology(self.context),
-                        self.providers.get("kubernetes_scale", {}), candidates(self.context)))
+                    validate(dict(choice={kind: parameters}, reason=plan["reason"]), self.decision_schema(demands))
 
                 with timed(phase):
                     async with asyncio.timeout(action_budget) as deadline:
