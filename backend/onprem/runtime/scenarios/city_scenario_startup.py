@@ -26,6 +26,7 @@ class CityScenarioExecution:
         self.context = coordinator.context
         self.store = DirectRounds(coordinator.schedule)
         self.monitors = {}
+        self.checked_interfaces = {}
         self.stopping = set()
 
     async def save(self, run, demand=None, **patch):
@@ -231,11 +232,21 @@ class CityScenarioExecution:
                 except (OSError, ValueError, KeyError, RuntimeError) as error:
                     LOG.warning('Round %s demand %s echo profile: %s', run, row['demandId'], error)
             job = ScenarioJob(self.context.kube_cache, row)
+            latency = ScenarioLatency(self.context, self.store, run) if row.get('latencyTargets') else None
+            verify_at = 0
             previous = (row.get('receiverMeasurement') or {}).get('receiverInterval', {}).get('end')
             missed = 0
             while True:
                 await asyncio.sleep(5)
                 try:
+                    if latency and asyncio.get_running_loop().time() >= verify_at:
+                        try:
+                            verified = await latency.verify(row, self.checked_interfaces)
+                        except Exception:
+                            await self.save(run, row['demandId'], latencyApplied=False)
+                            raise
+                        await self.save(run, row['demandId'], **verified)
+                        verify_at = asyncio.get_running_loop().time() + 15
                     result = await job.sample(probe=True)
                     if result is None or result['receiverInterval']['end'] == previous:
                         if missed == 1:
@@ -261,6 +272,7 @@ class CityScenarioExecution:
             await asyncio.gather(task, return_exceptions=True)
 
     async def close_monitors(self, run=None):
+        self.checked_interfaces.clear()
         tasks = [self.monitors.pop(k) for k in list(self.monitors) if run is None or k[0] == run]
         for task in tasks:
             task.cancel()

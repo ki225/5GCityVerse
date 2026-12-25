@@ -1,6 +1,8 @@
 """Recompute each shared interface from the run's persisted participating UEs."""
 import asyncio
 import ipaddress
+import time
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from backend.onprem.runtime.ue.direct_gnb import serving_topology
@@ -43,7 +45,7 @@ def latency_status(context, current, inventory):
     except ValueError as error:
         return dict(enabled=None, reason=str(error)[:200])
     rows = [r for r in current.get('startupReceipt', {}).get('demands', ())
-            if r.get('latencyApplied') and not r.get('latencyReleased')]
+            if r.get('latencyTargets') and not r.get('latencyReleased')]
     ues, pods = [], {}
     if rows and enabled:
         _, ues = ScenarioLatency(context, None, None).plans(rows, inventory)
@@ -54,6 +56,8 @@ def latency_status(context, current, inventory):
                     container=target['container'], applied=True, reason=None))
                 if uids.get(target['pod']) != target['uid']:
                     pod.update(applied=False, reason='pod_uid_mismatch')
+                elif not row.get('latencyApplied'):
+                    pod.update(applied=False, reason='unverified')
     return dict(enabled=enabled, model=model.as_config(),
                 reconciledAt=max((r.get('latencyAppliedAt') for r in rows if r.get('latencyAppliedAt')), default=None),
                 ues=ues, pods=list(pods.values()))
@@ -88,10 +92,26 @@ class ScenarioLatency:
                      role=plan.role, container=plan.container, dev=i.dev)
                 for plan in plans.values() for i in plan.interfaces if i.mode != 'clear']
 
-    async def reconcile(self, targets):
+    async def verify(self, row, checked):
+        cache = self.context.kube_cache
+        if not cache.get('Pod', row['podName'], uid=row['podUid']):
+            raise RuntimeError('UE Pod disappeared')
+        targets = self.targets(row)
+        changed = targets != row['latencyTargets']
+        if changed:
+            await asyncio.to_thread(self.store.update, self.run, demand=row['demandId'],
+                                    latencyTargets=targets, latencyApplied=False)
+            row.update(latencyTargets=targets, latencyApplied=False)
+        await self.reconcile(targets, checked=None if changed else checked)
+        return dict(latencyApplied=True, latencyAppliedAt=datetime.now(timezone.utc).isoformat())
+
+    async def reconcile(self, targets, *, checked=None):
         async def interface(target):
             pod, dev = target['pod'], target['dev']
             async with self.context.resource_locks.hold(f'iface:{pod}:{dev}'):
+                key = target['uid'] + '/' + dev
+                if checked is not None and time.monotonic() - checked.get(key, -float('inf')) < 15:
+                    return
                 value = await asyncio.to_thread(self.store.current, self.run)
                 rows = [r for r in value['startupReceipt']['demands'] if r.get('latencyTargets') and
                         not r.get('latencyReleased')]
@@ -107,7 +127,6 @@ class ScenarioLatency:
                 part = replace(plan, interfaces=tuple(i for i in plan.interfaces if i.dev == dev))
                 argv = ('exec', pod, '-c', part.container, '--', 'sh', '-c')
                 raw = await cache.client.run(*argv, rules.read_script(part), timeout=5)
-                key = target['uid'] + '/' + dev
                 baseline = value.get('initialInterfaces', {}).get(key)
                 used = any(any(t['uid'] == target['uid'] and t['dev'] == dev for t in r['latencyTargets'])
                            for r in rows)
@@ -120,6 +139,8 @@ class ScenarioLatency:
                     return
                 original = original_interface(dev, baseline)
                 desired, = part.interfaces
+                if used and desired.mode == 'clear':
+                    raise RuntimeError(f'Missing active latency plan for {pod}/{dev}')
                 if not used:
                     desired = original
                 elif desired.classes and original.classes:
@@ -132,6 +153,8 @@ class ScenarioLatency:
                     synced, reason = rules.compare(part, rules.parse_readback(raw))
                     if not synced:
                         raise RuntimeError(f'tc {pod}/{dev}: {reason}')
+                if checked is not None:
+                    checked[key] = time.monotonic()
         results = await asyncio.gather(*(interface(t) for t in targets), return_exceptions=True)
         for result in results:
             if isinstance(result, BaseException):
