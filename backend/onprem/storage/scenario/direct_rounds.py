@@ -4,6 +4,7 @@ import json
 import math
 import time
 from uuid import uuid4
+from backend.onprem.storage.scenario.events import emit
 
 from backend.onprem.domain.intents.quality_targets import LOSS_METRIC, RATE_METRIC, RTT_METRIC
 from backend.onprem.domain.scenarios.demand import idle_snapshot
@@ -33,6 +34,7 @@ class DirectRounds:
             db.execute('INSERT INTO scenario_submissions(queue_id,request_id,body,state,round_id,submitted_at) '
                        "VALUES(?,?,?,'queued',?,?)", (queue, body['requestId'], encoded, run, time.time()))
             db.execute('INSERT INTO scenario_start_work VALUES(?)', (queue,))
+            emit(db, run, 'scenario', 'queued', operation=queue)
             return queue
 
     def cancel_queued(self, queue):
@@ -46,6 +48,7 @@ class DirectRounds:
             if row[4] != 'queued':
                 raise ApplicationError(409, 'SUBMISSION_ALREADY_STARTED', 'End the active round')
             db.execute("UPDATE scenario_submissions SET state='cancelled' WHERE queue_id=?", (queue,))
+            emit(db, row[5], 'scenario', 'cancelled', operation=queue)
             row = db.execute('SELECT * FROM scenario_submissions WHERE queue_id=?', (queue,)).fetchone()
             return self.schedule._receipt(db, row)
 
@@ -208,6 +211,7 @@ class DirectRounds:
             db.execute('INSERT INTO rounds(round_id,network_json,snapshot) VALUES(?,?,?)',
                        (run, self.network_json(value), json.dumps(value)))
             db.execute("UPDATE scenario_submissions SET state='active' WHERE queue_id=?", (queue,))
+            emit(db, run, 'scenario', 'starting', operation=queue, demands=len(rows))
             return value
 
     def update(self, run, *, demand=None, stage=None, deferred_failures=None, **patch):
@@ -275,6 +279,9 @@ class DirectRounds:
                         value['sequence'] += 1
                         record_event(value, (decision['id'], 'applied', dict(measurementState='round_ended')), stamp)
             if stage:
+                if stage != value['stage']:
+                    emit(db, run, 'scenario', stage, operation=value['queueId'], previous=value['stage'],
+                         level='error' if stage == 'failed' else 'info')
                 value.update(stage=stage, status='ended' if stage == 'completed' else stage)
                 receipt['status'] = {'running': 'complete' if all(d['state'] == 'traffic-active' for d in receipt['demands'])
                                      else 'partial', 'completed': 'ended'}.get(stage, stage)

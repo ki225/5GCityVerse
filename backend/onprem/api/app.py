@@ -9,9 +9,10 @@ async def live(_request):
 
 
 def routes(*, network, topology, observations, city_infra, city_observability, population,
-           bootstrap, drafts, scenarios, intents, agents):
+           bootstrap, drafts, scenarios, intents, agents, monitoring):
     return [
         Route('/api/system/live', live, methods=['GET']),
+        Route('/api/observability/events', monitoring.events, methods=['GET']),
         Route('/api/system/health', network.health, methods=['GET']),
         WebSocketRoute('/api/system/stream', network.websocket_endpoint),
         Route('/api/network/metrics', network.metrics, methods=['GET']),
@@ -111,13 +112,14 @@ def create_app(*, settings=None, context=None):
     city_observability = CityObservabilityController(context, reader=context.city_observability_reader)
     from backend.onprem.api.intents.intents import IntentController
     from backend.onprem.api.intents.agents import AgentController
+    from backend.onprem.api.observability import Observability
     intents = IntentController(context)
     from backend.onprem.api.scenarios.controllers import CityDemandController
     city_demands = CityDemandController(context)
     app = Starlette(debug=False, lifespan=context.application_lifespan, routes=routes(
         network=network, topology=topology, observations=observations, city_infra=city_infra,
         city_observability=city_observability, population=population, bootstrap=ues, drafts=city_demands,
-        scenarios=scenarios, intents=intents, agents=AgentController(context)),
+        scenarios=scenarios, intents=intents, agents=AgentController(context), monitoring=Observability(context)),
         exception_handlers={**domain_error_handlers(),
             AttachmentDefinitionError: attachment_definition_error_handler,
             ApplicationError: application_error_handler})

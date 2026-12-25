@@ -10,6 +10,7 @@ from uuid import uuid4
 from backend.onprem.core.errors import ApplicationError
 from backend.onprem.storage.core.connection import Journal
 from backend.onprem.storage.core.codec import dumps
+from backend.onprem.storage.scenario import events
 
 
 def encoded(value):
@@ -26,6 +27,7 @@ class CityDemandRepository(Journal):
 
     def initialize(self):
         with self.write(mode='create', row=False, begin=None) as db:
+            events.initialize(db)
             db.execute("CREATE TABLE IF NOT EXISTS city_demand_runs ("
                        "run_id TEXT PRIMARY KEY, city_id TEXT NOT NULL, "
                        "head_revision INTEGER NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL, "
@@ -186,6 +188,7 @@ class CityDemandRepository(Journal):
         text = encoded(source)
         db.execute("INSERT INTO city_demand_versions VALUES(?,?,?,?)",
                    (run_id, revision, text, now))
+        events.emit(db, run_id, 'user', 'draft_saved', revision=revision)
 
     def create(self, request, source, now):
         city_id = request["cityDefinitionRef"]["cityId"]
@@ -306,6 +309,7 @@ class CityDemandRepository(Journal):
                            (run_id, expected_revision, text))
                 db.execute("UPDATE city_demand_runs SET state='frozen',frozen_at=?,updated_at=? WHERE run_id=?",
                            (now, now, run_id))
+                events.emit(db, run_id, 'user', 'draft_frozen', revision=expected_revision)
             return self._view(db, self._run(db, city_id, run_id))
 
 from backend.onprem.core.errors import IntentNotFound

@@ -1,0 +1,39 @@
+from backend.onprem.api.intents.test_agents import ApiCase
+from backend.onprem.storage.scenario.direct_rounds import DirectRounds
+from backend.onprem.storage.scenario.events import emit
+
+
+class ObservabilityTest(ApiCase):
+    def begin(self, run='trial'):
+        self.context = self.app.state.context
+        self.store = DirectRounds(self.context.scenario_schedule)
+        demand = dict(ueId='ue-1', serviceId='embb', demandId='d')
+        body = dict(requestId='req', cityScenarioDefinitionDigest='digest', cityScenarioDefinition=dict(
+            scenarioRunId=run, participants=[], demands=[demand], scenarioRevision='1', configRevision='2'))
+        self.store.begin(body, self.store.enqueue(body), [dict(demand, state='waiting')])
+        self.store.update(run, stage='running')
+
+    async def read(self, path='events', **filters):
+        response = await self.client.get('/api/observability/' + path, params=filters)
+        self.assertEqual(response.status_code, 200, response.text[:200])
+        return response.json()
+
+    async def test_event_pages_survive_reopening_and_ignore_interleaved_rounds(self):
+        self.begin()
+        self.store.update('trial', stage='completed')
+        self.begin('other')
+        first = await self.read(roundId='trial', source='scenario', limit=2)
+        second = await self.read(roundId='trial', source='scenario', before=first['next'], limit=2)
+        self.assertEqual([r['kind'] for r in first['items'] + second['items']],
+                         ['completed', 'running', 'starting', 'queued'])
+        self.assertIsNone(second['next'])
+        self.assertEqual(len((await self.read(q='QUEUED'))['items']), 2)
+        for param in ('before=-1', 'range=2s', 'limit=501', 'q=a&q=b'):
+            self.assertEqual((await self.client.get('/api/observability/events?' + param)).status_code, 400)
+
+    async def test_event_transaction(self):
+        self.begin()
+        with self.assertRaises(RuntimeError), self.store.database.connection() as db:
+            emit(db, 'trial', 'nf', 'incomplete')
+            raise RuntimeError()
+        self.assertFalse((await self.read(source='nf'))['items'])
