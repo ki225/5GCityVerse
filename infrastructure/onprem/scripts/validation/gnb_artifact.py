@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 
 from oci_artifact import inspect_oci, require, sha
-from artifact_profiles import HISTORICAL_GNB, PAIR_PROFILES
+from artifact_profiles import HISTORICAL_GNB, LEGACY_UL_TNL_PATCH, PAIR_PROFILES, UL_TNL_PATCH
 
 CAPABILITY = "cityverse.free-ran-gnb.snssai-list/v1"
 SOURCE = "f5f7848585d69dabe2e2023de388833bb80e6581"
@@ -52,7 +52,9 @@ def verify_from_environment(image, gnb_configuration, *, profile=HISTORICAL_GNB,
     patches = PATCHES | ({"fru-registration-v1.patch", "fru-membership-v1.patch", "fru-registration-nssai-v1.patch"}
                          if pair else set()) | {name for name, _ in profile.pinned_patches}
     for name, digest in profile.pinned_patches:
-        require(receipt.get("patchesSha256", {}).get(name) == digest, "unexpected pinned patch identity: " + name)
+        actual = receipt.get("patchesSha256", {}).get(name)
+        legacy = (name, digest) == UL_TNL_PATCH and (name, actual) == LEGACY_UL_TNL_PATCH
+        require(actual == digest or legacy, "unexpected pinned patch identity: " + name)
     recipe = {"backend/onprem/images/" + profile.builder + "/" + name
               for name in ("build.py", "capability_checks.py")}
     recipe |= {"backend/onprem/images/oci_overlay.py"} | {"backend/onprem/images/patches/" + p for p in patches}

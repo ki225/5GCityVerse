@@ -29,8 +29,8 @@ index 29c8f41..117d582 100644
  
 -	conn, err := net.DialUDP("udp", ranAddr, upfAddr)
 +	// The N3 socket is not bound to a peer: each PDU session sends uplink to
-+	// the UPF endpoint of its own UL NG-U UP TNL Information (TS 38.413
-+	// 8.2.1.2), and downlink may arrive from any UPF.
++	// the UPF endpoint in its own UL NG-U UP TNL Information.
++	// Downlink may arrive from any UPF.
 +	conn, err := net.ListenUDP("udp", ranAddr)
  	if err != nil {
 -		return fmt.Errorf("error connecting to UPF: %v", err)
@@ -229,7 +229,7 @@ index 0000000..dec1d29
 +	ip   net.IP
 +}
 +
-+// ulEndpoint holds the current ulTunnel of a UE; TS 38.413 section 8.2.1.2.
++// ulEndpoint holds the current ulTunnel of a UE.
 +type ulEndpoint struct {
 +	tunnel atomic.Pointer[ulTunnel]
 +}
@@ -304,7 +304,7 @@ index 0000000..dec1d29
 +}
 +
 +// ulIPv4FromTransportLayerAddress returns the IPv4 address of a Transport Layer
-+// Address IE (TS 38.414: 32 bits IPv4, 128 bits IPv6, 160 bits IPv4 then IPv6).
++// Address IE (32 bits IPv4, 128 bits IPv6, 160 bits IPv4 then IPv6).
 +// It returns nil when no usable IPv4 address is present.
 +func ulIPv4FromTransportLayerAddress(addr ngapType.TransportLayerAddress) net.IP {
 +	if addr.Value.BitLength != 32 && addr.Value.BitLength != 160 {

@@ -9,7 +9,6 @@ class ArtifactProfile:
     archive: str
     capability_patch: str
     capabilities: tuple[str, ...]
-    # Exact extra patches this profile accepts beyond the recipe base: (name, pinned sha256).
     pinned_patches: tuple[tuple[str, str], ...] = ()
 
 
@@ -19,7 +18,8 @@ DEFERRED = "cityverse.free-ran-gnb.deferred-pdu/v1"
 MEMBERSHIP = "cityverse.ran-membership/v1"
 NSSAI_AUTHORIZATION = "cityverse.ue-nssai-authorization/v1"
 PER_SESSION_UL_TNL = "cityverse.free-ran-gnb.per-session-ul-tnl/v1"
-UL_TNL_PATCH = ("fru-gnb-per-session-ul-tnl.patch", "045aafaea00b228160c2903825f96fe62ddbd44f0252102c9e1adfd7f0cdcc94")
+UL_TNL_PATCH = ("fru-gnb-per-session-ul-tnl.patch", "5e334e55be26cbecbd3b3807106e6abca2de404fbfade03c72cce07206c9129a")
+LEGACY_UL_TNL_PATCH = (UL_TNL_PATCH[0], "045aafaea00b228160c2903825f96fe62ddbd44f0252102c9e1adfd7f0cdcc94")
 PAIR_VERSION = "cityverse.native-pair/registration-v1"
 HISTORICAL_GNB = ArtifactProfile("gnb", "fru-gnb-image", "free-ran-ue-service-slices.oci.tar",
     "fru-gnb-service-slices.patch", (MULTISLICE,))
