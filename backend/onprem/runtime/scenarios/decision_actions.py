@@ -5,7 +5,7 @@ import json
 
 from backend.onprem.core.operation_step import operation_step
 from backend.onprem.governance.managed_actions import scale_rejection
-from backend.onprem.runtime.scenarios.nf_inventory import nf_costs, nf_replicas, nf_role, require_idle_upf
+from backend.onprem.runtime.scenarios.nf_inventory import nf_costs, nf_replicas, nf_role, require_idle_upf, resource_headroom
 
 
 def scale_options(context, providers):
@@ -18,6 +18,10 @@ def scale_options(context, providers):
     city = compiled["city"]
     used = nf_replicas(cache, city["sites"])
     if used is None:
+        return {}
+    try:
+        headroom = resource_headroom(compiled, cache, used)
+    except (ValueError, TypeError, KeyError):
         return {}
     configured = spec.get("deployments", {})
     options = {}
@@ -53,6 +57,8 @@ def scale_options(context, providers):
         upper = min(limits.get(nf, 0) - used[site][nf] + current,
                     budget - used[site].total() + current,
                     spec.get("max_replicas", 3))
+        if headroom is not None:
+            upper = min(upper, current + headroom.get((site, nf), 0))
         lower = max(1, spec.get("min_replicas", 1))
         if slot_site:
             counts = [1 - current] if current == 1 or (current == 0 and upper >= 1) else []

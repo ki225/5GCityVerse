@@ -2,6 +2,7 @@ import asyncio
 import json
 from collections import Counter
 
+from backend.onprem.domain.capacity.pod_requests import pod_spec_requests
 from backend.onprem.domain.evidence.registration import BINARY, SOCKET
 from backend.onprem.governance.managed_actions import SCALABLE_NF_TYPES, STATEFUL_NF_TYPES
 from backend.onprem.runtime.resources.upf_control import NativeSmfUpfClient
@@ -61,6 +62,39 @@ def nf_replicas(cache, sites):
         except (AttributeError, KeyError, TypeError):
             return None
     return counts
+
+
+def resource_headroom(compiled, cache, counts):
+    city = compiled["city"]
+    envelope = city.get("hostEnvelope")
+    if not envelope:
+        return None
+    if "Pod" not in cache.synced or "Pod" in cache.errors:
+        return {}
+    components = compiled["compiledCity"]["coreComponents"]
+    units = {c["nfType"]: c["resources"] for c in components if c["kind"] == "nf"}
+    central = compiled["bootstrap"]["centralSiteId"]
+    budgets = {site: dict(row["admissionBudget"]) for site, row in city["sites"].items()}
+    host = dict(envelope)
+    for metric in ("cpuMillicores", "memoryBytes"):
+        host[metric] = int(host[metric]) - sum(int(envelope[k][metric])
+                                               for k in ("systemReserve", "ranReserve", "ueReserve"))
+        for site, budget in budgets.items():
+            charge = sum(int(units[nf][metric]) * n for nf, n in counts[site].items())
+            if site == central:
+                charge += sum(int(c["resources"][metric]) * c["count"] for c in components if c["kind"] != "nf")
+            budget[metric] = int(budget[metric]) - charge
+            host[metric] -= charge
+    for pod in cache.list("Pod"):
+        labels = pod["metadata"].get("labels", {})
+        if "cityverse.io/application-target" in labels:
+            request = pod_spec_requests(pod["spec"])
+            for metric, amount in (("cpuMillicores", request.cpu_millicores), ("memoryBytes", request.memory_bytes)):
+                budgets[labels["cityverse.io/site"]][metric] -= amount
+                host[metric] -= amount
+    return {(site, nf): min((budget[k] if envelope["allowOvercommit"] else min(host[k], budget[k])) // int(v)
+                            for k, v in request.items() if int(v) > 0)
+            for site, budget in budgets.items() for nf, request in units.items() if any(request.values())}
 
 
 def nf_costs(context, options):

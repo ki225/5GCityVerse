@@ -121,6 +121,21 @@ class ScaleTest(unittest.IsolatedAsyncioTestCase):
         compiled["bootstrap"] = dict(centralSiteId="central")
         self.assertEqual(scale_options(self.actions.context, self.actions.config), {"release-worker": [2, 3]})
 
+    async def test_site_and_host_request_limits(self):
+        compiled = self.actions.context.bootstrap_commission.compiled
+        compiled['bootstrap'] = dict(centralSiteId='central')
+        unit = dict(cpuMillicores=100, memoryBytes=256)
+        compiled['compiledCity']['coreComponents'][0].update(resources=unit)
+        compiled['city']['hostEnvelope'] = dict(cpuMillicores=600, memoryBytes=2048, allowOvercommit=False,
+                                                systemReserve=unit, ranReserve=unit, ueReserve=unit)
+        self.policy['admissionBudget'] = dict(cpuMillicores=300, memoryBytes="512")
+        self.assertEqual(self.options(), [])
+        self.actions.cache.synced.add('Pod')
+        self.actions.cache.list = lambda kind: [self.get()] if kind == "Deployment" else []
+        self.assertEqual(self.options(), [2])
+        compiled['city']['hostEnvelope']['cpuMillicores'] = 490
+        self.assertEqual(self.options(), [])
+
     async def test_site_budget_is_shared_with_every_nf(self):
         self.policy["maxNfPods"] = 3
         self.add("upf", 1)
