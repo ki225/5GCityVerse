@@ -87,25 +87,79 @@ class DecisionActions:
         ):
             raise ValueError("Invalid Deployment or replica count")
         async with self.context.resource_locks.hold("deployment:" + name):
-            await self.cache.client.run("scale", "deployment", name, "--replicas=" + str(count))
+            async def observe():
+                return json.loads(await self.cache.client.run("get", "deployment", name, "-o", "json"))
 
-            def converged(cache):
-                obj = cache.get("Deployment", name)
-                if not obj:
-                    return False
-                status = obj.get("status", {})
-                return (
-                    obj["spec"]["replicas"] == count
-                    and status.get("observedGeneration", 0) >= obj["metadata"]["generation"]
-                    and all(
-                        status.get(key, 0) == count
-                        for key in ("replicas", "updatedReplicas", "readyReplicas")
-                    )
+            async def resize(obj, replicas):
+                await self.cache.client.run(
+                    "scale",
+                    "deployment",
+                    name,
+                    "--replicas=" + str(replicas),
+                    "--current-replicas=" + str(obj["spec"]["replicas"]),
+                    "--resource-version=" + obj["metadata"]["resourceVersion"],
                 )
 
-            with operation_step(f"deployment-ready {name}"):
-                await self.cache.wait_for(converged, spec.get("ready_timeout_seconds", 120))
-            return dict(deployment=name, readyReplicas=count)
+            async def ready(replicas, generation):
+                def converged(cache):
+                    obj = cache.get("Deployment", name, uid=uid)
+                    if not obj:
+                        return False
+                    status = obj.get("status", {})
+                    return (
+                        obj["spec"]["replicas"] == replicas
+                        and obj["metadata"]["generation"] >= generation
+                        and status.get("observedGeneration", 0) >= obj["metadata"]["generation"]
+                        and all(
+                            status.get(key, 0) == replicas
+                            for key in ("replicas", "updatedReplicas", "readyReplicas")
+                        )
+                    )
+
+                with operation_step(f"deployment-ready {name}"):
+                    await self.cache.wait_for(converged, spec.get("ready_timeout_seconds", 120))
+
+            async def finish(task):
+                cancelled = None
+                while not task.done():
+                    try:
+                        await asyncio.wait([task])
+                    except asyncio.CancelledError as error:
+                        cancelled = error
+                return cancelled
+
+            async def restore():
+                try:
+                    current = await observe()
+                except Exception:
+                    return "unknown"
+                meta = current["metadata"]
+                if (meta["uid"], meta["generation"], current["spec"]["replicas"]) != (uid, owned, count):
+                    return "skipped"
+                await resize(current, previous)
+                await ready(previous, owned + 1)
+                return "success"
+
+            write = previous = None
+            try:
+                before = await observe()
+                previous, uid = before["spec"]["replicas"], before["metadata"]["uid"]
+                owned = before["metadata"]["generation"] + (count != previous)
+                write = asyncio.create_task(resize(before, count))
+                if cancelled := await finish(write):
+                    raise cancelled
+                write.result()
+                await ready(count, owned)
+            except (Exception, asyncio.CancelledError) as error:
+                failure = error
+                status = "skipped" if write is None or count == previous else "unknown"
+                if write and not write.cancelled() and not write.exception() and count != previous:
+                    compensation = asyncio.create_task(restore())
+                    failure = await finish(compensation) or error
+                    status = "failure" if compensation.cancelled() or compensation.exception() else compensation.result()
+                failure.safe_evidence = dict(status=status, deployment=name, previousReplicas=previous)
+                raise failure
+            return dict(deployment=name, readyReplicas=count, previousReplicas=previous)
 
     async def execute(self, run, body, action):
         kind = action["kind"]

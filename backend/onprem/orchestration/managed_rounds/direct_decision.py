@@ -260,7 +260,7 @@ class DirectDecisionRunner:
                 await outcome("execution_cancelled")
                 await event("cancelled", outcome="cancelled", errorCode="scenario.ai_cancelled",
                             operationStep=getattr(error, "operation_step", None), cancelledPhase=phase,
-                            diagnostic={"notes": getattr(error, "__notes__", [])})
+                            diagnostic=getattr(error, "safe_evidence", {}))
                 raise
             except Exception as error:
                 await outcome("execution_failed")
@@ -289,7 +289,7 @@ class DirectDecisionRunner:
                     operationStep=step,
                     timeoutSource=source,
                     provenance=provenance,
-                    diagnostic=getattr(error, "safe_evidence", {}),
+                    diagnostic=getattr(error, "safe_evidence", getattr(cause, "safe_evidence", {})),
                 )
                 LOG.warning(
                     "scenario_decision_failed round=%s phase=%s code=%s detail=%s",
