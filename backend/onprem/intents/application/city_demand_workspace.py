@@ -191,12 +191,17 @@ class CityDemandWorkspace:
             resolve_city_intent(_request(changed), source=changed)
         return self.repository.update(city_id, run_id, revision, demands, self._now(), validate)
 
-    def _assessment(self, source, ids, budget):
+    def _assessment(self, source, ids, budget, propose=True):
         from backend.onprem.domain.intents.feasibility import assess
+        from backend.onprem.domain.intents import goal_negotiation
         demands = source["serviceDemands"]
+        goals = source.get("managementGoals")
+        targeted = goal_negotiation.goal_demands(goals)
+        editable = set(ids) - targeted
         resolved = resolve_city_intent(_request(source), source=source)
-        result = assess(demands, resolved, self._catalog(source), set(ids),
+        result = assess(demands, resolved, self._catalog(source), editable,
                         capacity_bps=self.capacity_bps, budget_bps=budget, capacity_required=self.path_reader is None)
+        paths = {}
         if self.path_reader and resolved["resolutionStatus"] == "ready" and demands:
             paths = self.path_reader(source, resolved)
             result["paths"] = paths
@@ -212,18 +217,37 @@ class CityDemandWorkspace:
                     continue
                 reasons.extend(r for r in path["reasons"] if r not in reasons)
             if blocked:
-                if result["status"] == "feasible" and blocked.issubset(ids):
+                if result["status"] == "feasible" and blocked.issubset(editable):
                     changed = [dict(d, qualityLevel="基本") if d["demandId"] in blocked else d for d in demands]
                     if changed != demands:
-                        proposal = self._assessment(dict(source, serviceDemands=changed), [], budget)
+                        proposal = self._assessment(dict(source, serviceDemands=changed), [], budget, propose=False)
                         if proposal["status"] == "feasible":
                             result["alternatives"].append(dict(serviceDemands=changed, reason="basic_quality",
                                                                totalBps=result["requestedBps"], costBps=0, utility=1))
                 else:
                     result["alternatives"] = []
                 result["status"] = "infeasible"
+        found = goal_negotiation.conflicts(resolved, goals, paths)
+        result["conflicts"] = found
+        if any(c["reason"] == goal_negotiation.OFFERED_REASON for c in found):
+            result["status"] = "infeasible"
+            result["reasons"].append(goal_negotiation.OFFERED_REASON)
+            result["alternatives"] = []
+        if propose and targeted:
+            result["alternatives"] = [a for a in result["alternatives"] if self._assessment(
+                dict(source, serviceDemands=a["serviceDemands"]), [], budget, propose=False)["status"] != "infeasible"]
+            relaxed = goal_negotiation.relax(goals, found)
+            if relaxed:
+                new_goals, impact, utility = relaxed
+                proposal = self._assessment(dict(source, managementGoals=new_goals), [], budget, propose=False)
+                if proposal["status"] != "infeasible":
+                    result["alternatives"].append(dict(
+                        serviceDemands=demands, managementGoals=new_goals, reason="relaxed_targets", impact=impact,
+                        totalBps=result["requestedBps"], costBps=0, utility=utility))
         for alternative in result["alternatives"]:
             changed = dict(source, serviceDemands=alternative["serviceDemands"])
+            if "managementGoals" in alternative:
+                changed["managementGoals"] = alternative["managementGoals"]
             proposed = resolve_city_intent(_request(changed), source=changed)
             alternative["targets"] = {d["demandId"]: (d["resolvedQualityProfile"] or {}).get("targets", [])
                                       for d in proposed["serviceDemands"]}
@@ -250,7 +274,7 @@ class CityDemandWorkspace:
         return self.repository.offer(city_id, run_id, payload["expectedRevision"], terms, self._now())
 
     def negotiations(self, city_id, run_id):
-        return {"items": self.repository.history(city_id, run_id)}
+        return {"items": self.repository.history(city_id, run_id, self._now())}
 
     def settle(self, city_id, run_id, payload):
         if set(payload) != {"expectedRevision", "offerId", "choice"}:
@@ -265,9 +289,10 @@ class CityDemandWorkspace:
         return self.repository.settle(city_id, run_id, revision, offer_id, payload["choice"], self._now(), validate)
 
     def _check_limits(self, source):
-        result = self._assessment(source, [], None)
+        result = self._assessment(source, [], None, propose=False)
         if result["status"] == "infeasible":
-            raise ApplicationError(409, result["reasons"][0], "Demand exceeds commissioned constraints")
+            code = result["conflicts"][0]["reason"] if result["conflicts"] else result["reasons"][0]
+            raise ApplicationError(409, code, "Demand exceeds commissioned constraints")
 
     def freeze(self, city_id, run_id, payload):
         _body(payload, {"schemaVersion", "expectedRevision"})

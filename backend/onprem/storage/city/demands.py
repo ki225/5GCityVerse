@@ -1,5 +1,6 @@
 """Persist owner-scoped city demand revisions and their intent admission journal."""
 from copy import deepcopy
+from datetime import datetime, timedelta
 import hashlib
 import json
 import time
@@ -11,6 +12,13 @@ from backend.onprem.core.errors import ApplicationError
 from backend.onprem.storage.core.connection import Journal
 from backend.onprem.storage.core.codec import dumps
 from backend.onprem.storage.scenario import events
+
+
+OFFER_LIFETIME = timedelta(minutes=10)
+
+
+def _instant(text):
+    return datetime.fromisoformat(text.replace("Z", "+00:00"))
 
 
 def encoded(value):
@@ -253,12 +261,15 @@ class CityDemandRepository(Journal):
 
     @staticmethod
     def _offer_view(row):
-        return {"offerId": row["offer_id"], "revision": row["revision"], "terms": json.loads(row["terms_json"]),
+        terms = json.loads(row["terms_json"])
+        return {"offerId": row["offer_id"], "revision": row["revision"], "terms": terms,
                 "status": row["status"], "choice": row["choice"], "resultRevision": row["result_revision"],
-                "createdAt": row["created_at"], "settledAt": row["settled_at"]}
+                "createdAt": row["created_at"], "settledAt": row["settled_at"], "expiresAt": terms.get("expiresAt")}
 
     def offer(self, city_id, run_id, revision, terms, now):
         offer_id = "offer-" + str(uuid4())
+        expires = _instant(now) + OFFER_LIFETIME
+        terms = dict(terms, expiresAt=expires.isoformat().replace("+00:00", "Z"))
         with self.write() as db:
             self._editable(db, city_id, run_id, revision)
             self._supersede(db, run_id, now)
@@ -267,12 +278,16 @@ class CityDemandRepository(Journal):
             return self._offer_view(db.execute("SELECT * FROM city_demand_offers WHERE offer_id=?",
                                                (offer_id,)).fetchone())
 
-    def history(self, city_id, run_id):
+    def history(self, city_id, run_id, now=None):
         with self.read() as db:
             self._run(db, city_id, run_id)
             rows = db.execute("SELECT * FROM city_demand_offers WHERE run_id=? ORDER BY rowid DESC LIMIT 50",
                               (run_id,)).fetchall()
-            return [self._offer_view(row) for row in rows]
+            offers = [self._offer_view(row) for row in rows]
+            for offer in offers:
+                if now and offer["status"] == "pending" and offer["expiresAt"] and _instant(now) >= _instant(offer["expiresAt"]):
+                    offer.update(status="expired", settledAt=offer["expiresAt"])
+            return offers
 
     def settle(self, city_id, run_id, revision, offer_id, index, now, validate):
         with self.write() as db:
@@ -283,19 +298,32 @@ class CityDemandRepository(Journal):
                 fail(404, "negotiation.not_found", "Offer not found")
             if offer["status"] != "pending" or offer["revision"] != revision:
                 fail(409, "negotiation.not_pending", "Offer is no longer pending")
-            status, result_revision = "rejected", None
-            if index is not None:
-                alternatives = json.loads(offer["terms_json"])["alternatives"]
+            terms = json.loads(offer["terms_json"])
+            expired = "expiresAt" in terms and _instant(now) >= _instant(terms["expiresAt"])
+            status, result_revision = "expired" if expired else "rejected", None
+            if index is not None and not expired:
+                alternatives = terms["alternatives"]
                 if type(index) is not int or not 0 <= index < len(alternatives):
                     fail(422, "negotiation.invalid_choice", "Offer alternative does not exist")
                 status = "accepted"
             db.execute("UPDATE city_demand_offers SET status=?,choice=?,settled_at=? WHERE offer_id=?",
-                       (status, index, now, offer_id))
-            if index is not None:
-                result_revision = self._revise(db, row, alternatives[index]["serviceDemands"], now, validate)
+                       (status, index if status == "accepted" else None, now, offer_id))
+            if status == "accepted":
+                chosen = alternatives[index]
+
+                def apply(source):
+                    if "managementGoals" in chosen:
+                        source["managementGoals"] = deepcopy(chosen["managementGoals"])
+                    validate(source)
+
+                result_revision = self._revise(db, row, chosen["serviceDemands"], now, apply)
                 db.execute("UPDATE city_demand_offers SET result_revision=? WHERE offer_id=?",
                            (result_revision, offer_id))
-            return self._view(db, self._run(db, city_id, run_id))
+            view = self._view(db, self._run(db, city_id, run_id))
+        # Raised after commit so the expired offer no longer blocks freeze.
+        if expired and index is not None:
+            fail(409, "negotiation.expired", "Offer expired; request a new one")
+        return view
 
     def freeze(self, city_id, run_id, expected_revision, now, startup_bundle):
         with self.write() as db:
@@ -303,6 +331,8 @@ class CityDemandRepository(Journal):
             if expected_revision != str(row["head_revision"]):
                 fail(409, "draft.version_conflict", "Scenario demand revision changed")
             if row["state"] != "frozen":
+                db.execute("UPDATE city_demand_offers SET status='expired',settled_at=? WHERE run_id=? AND status='pending' "
+                           "AND julianday(json_extract(terms_json,'$.expiresAt'))<=julianday(?)", (now, run_id, now))
                 if db.execute("SELECT 1 FROM city_demand_offers WHERE run_id=? AND status='pending'",
                               (run_id,)).fetchone():
                     fail(409, "negotiation.pending", "Pending offer must be settled before freeze")
