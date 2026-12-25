@@ -34,9 +34,12 @@ def choices(catalog, demands, city, scale, facilities, limits):
     branches = [closed({"hold": closed({})})]
     allowed = limits.get("allowed_ues")
     ids = [key for key, demand in demands.items() if allowed is None or demand["ueId"] in allowed]
+    active = [key for key in ids if demands[key].get("state") != "failed"]
+    facilities = set(facilities).intersection(
+        name for key in ids for name in demands[key].get("deployableGnbIds", facilities))
     rate = {"type": "integer", "minimum": 1, "maximum": min(500000, limits.get("max_rate_kbps", 500000))}
     fields = dict(
-        demandId={"type": "string", "enum": ids},
+        demandId={"type": "string", "enum": active},
         facility={"type": "string", "enum": sorted(facilities)},
         deployment={"type": "string", "enum": sorted(name for name, nf in scale.get("deployments", {}).items()
                                                        if scale_rejection(nf) is None)},
@@ -48,6 +51,16 @@ def choices(catalog, demands, city, scale, facilities, limits):
     if "place_application" in catalog:
         fields["site"] = {"type": "string", "enum": sorted(city["city"]["sites"])}
     for kind in catalog:
+        if kind == "reattach_ue":
+            for key in active:
+                d = demands[key]
+                targets = [g for g in d.get("eligibleGnbIds", fields["gnb"]["enum"]) if g != d.get("actualGnbId")]
+                if targets:
+                    branches.append(closed({kind: closed(dict(demandId=dict(type="string", enum=[key]),
+                                                             gnb=dict(type="string", enum=targets)))}))
+            continue
+        if not active and kind != "deploy_gnb":
+            continue
         params = {name: fields[name] for name in ACTION_FIELDS[kind]}
         if "demandId" not in params and len(ids) != len(demands):
             continue

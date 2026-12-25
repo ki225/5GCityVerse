@@ -11,7 +11,7 @@ from backend.onprem.domain.scenarios.lifecycle import round_released
 from backend.onprem.storage.core.connection import OperationalError, SQLITE_BUSY, SQLITE_LOCKED
 from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.intents.planning import scenario_tasks
-from backend.onprem.runtime.scenarios.demand_resources import DemandResources, labels
+from backend.onprem.runtime.scenarios.demand_resources import DemandResources, NoCoverage, labels
 from backend.onprem.runtime.traffic.scenario_job import ScenarioJob, echo_profile
 from backend.onprem.runtime.ue.scenario_latency import ScenarioLatency
 from backend.onprem.storage.scenario.direct_rounds import DirectRounds
@@ -37,7 +37,7 @@ class CityScenarioExecution:
             await task
             raise
 
-    async def execute(self, body, queue, *, reconcile=False, retry_failed=False):
+    async def execute(self, body, queue, *, reconcile=False, retry_failed=False, deployed=None):
         definition = msgspec.convert(body['cityScenarioDefinition'], type=ScenarioDefinition)
         participants = {u.ue_id: u for u in definition.participants}
         run = definition.scenario_run_id
@@ -51,8 +51,10 @@ class CityScenarioExecution:
         slots = defaultdict(list)
         for slot, pin in sorted(catalog['profileBindings'].items(), reverse=True):
             slots[pin['ref']].append(slot)
+        services = defaultdict(set)
         initial = []
         for demand in definition.demands:
+            services[demand.ue_id].add(demand.service_id)
             pool = slots[demand.application_profile_ref]
             token = digest([run, demand.demand_id])[:40]
             initial.append(dict(demandId=demand.demand_id, ueId=demand.ue_id,
@@ -71,6 +73,8 @@ class CityScenarioExecution:
 
         async def worker(demand):
             row = by_id[demand.demand_id]
+            if deployed and deployed not in row.get('coverageCandidates', ()):
+                return
             if current['stage'] == 'running' and row['state'] != 'failed':
                 return
             if row['state'] == 'failed' and not retry_failed:
@@ -121,7 +125,10 @@ class CityScenarioExecution:
                     if setup_error:
                         step = 'configuration'
                         raise RuntimeError(setup_error)
-                    ops = DemandResources(self.context, run, demand, participants[demand.ue_id], row, config)
+                    ops = DemandResources(self.context, run, demand, participants[demand.ue_id], row, config,
+                                          services[demand.ue_id])
+                    if not ops.target:
+                        raise NoCoverage(demand.ue_id, ops.planned)
                     job = ScenarioJob(self.context.kube_cache, row)
                     target = ops.target['id']
                     completed = row.get('completedSteps', ())
@@ -151,7 +158,7 @@ class CityScenarioExecution:
                     step = 'traffic-profile'
                     traffic, _, _ = self.coordinator.city_workload_policy(definition, demand, body)
                     await save(direction='ul' if traffic.direction == 'uplink' else 'dl',
-                               offeredBps=demand.traffic_bps, expectedGnbId=target)
+                               offeredBps=demand.traffic_bps, expectedGnbId=target, coverageCandidates=[])
                     await native('placement', ops.placement)
                     if row['expectedGnbId'] != row.get('actualGnbId'):
                         step = 'reattach'
@@ -191,7 +198,8 @@ class CityScenarioExecution:
             except Exception as error:
                 detail = ' '.join([getattr(error, 'operation_step', ''), str(error) or type(error).__name__,
                                    *getattr(error, '__notes__', ())]).strip()
-                failure = dict(state='failed', step=step, receiverVerified=False, reason=f'{step}: {detail}',
+                failure = dict(coverageCandidates=error.facilities if isinstance(error, NoCoverage) else [],
+                               state='failed', step=step, receiverVerified=False, reason=f'{step}: {detail}',
                                subIntentTasks=scenario_tasks.stop(row['subIntentTasks'], step,
                                                                   canceled=run in self.stopping))
                 try:
@@ -203,7 +211,8 @@ class CityScenarioExecution:
                     deferred_failures[demand.demand_id] = failure
 
         await asyncio.gather(*(worker(demand) for demand in definition.demands))
-        stage = 'running' if current['stage'] == 'running' or any(r['state'] == 'traffic-active' for r in rows) else 'failed'
+        stage = 'running' if current['stage'] == 'running' or any(
+            r['state'] == 'traffic-active' or r.get('coverageCandidates') for r in rows) else 'failed'
         errors = [r['reason'] for r in rows if r.get('state') == 'failed']
         while True:
             try:

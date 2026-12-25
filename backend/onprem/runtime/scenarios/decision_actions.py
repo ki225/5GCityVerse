@@ -170,7 +170,14 @@ class DecisionActions:
     async def execute(self, run, body, action):
         kind = action["kind"]
         if kind == "deploy_gnb":
-            return await deploy(self.context, run, action["facility"], self.recheck)
+            facility = action["facility"]
+            direct = self.context.round_coordinator.direct
+            result = await deploy(self.context, run, facility, self.recheck)
+            current = await asyncio.to_thread(direct.store.current, run)
+            if current["stage"] == "running" and run not in direct.stopping and any(
+                    facility in r.get("coverageCandidates", ()) for r in current["startupReceipt"]["demands"]):
+                await direct.execute(body, current["queueId"], reconcile=True, retry_failed=True, deployed=facility)
+            return result
         if kind == "scale_nf":
             return await self.scale(action)
         direct = self.context.round_coordinator.direct
@@ -190,7 +197,8 @@ class DecisionActions:
             await self.recheck()
 
             def resources(r):
-                return DemandResources(self.context, run, demands[r["demandId"]], participant, r, config)
+                return DemandResources(self.context, run, demands[r["demandId"]], participant, r, config,
+                                       {demands[k].service_id for k in rows})
 
             async def save(r, **fields):
                 await direct.save(run, r["demandId"], **fields)
@@ -278,8 +286,8 @@ class DecisionActions:
                         await start(row)
             elif kind in ("reattach_ue", "reestablish_sessions"):
                 destination = action.get("gnb") or row.get("actualGnbId") or row["expectedGnbId"]
-                ops.target = next(c for c in ops.cells if c["id"] == destination)
-                if any(demands[k].service_id not in ops.target["serviceIds"] for k in rows):
+                ops.target = next((c for c in ops.eligible if c["id"] == destination), None)
+                if not ops.target:
                     raise ValueError("Target gNB cannot serve every demand for " + ue)
                 if kind == "reattach_ue" and row.get("actualGnbId") == destination:
                     raise ValueError("UE already uses the requested gNB")

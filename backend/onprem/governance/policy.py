@@ -55,7 +55,8 @@ def evaluate(registry, catalog, body, current, action, *, allowed_actions=None, 
                     or (kind in _UE_WIDE and row.get("pduEstablished")))
 
     if kind in _INFRASTRUCTURE:
-        affected = [key for key in demands if live(key)]
+        affected = [key for key in demands if live(key) or (
+            kind == "deploy_gnb" and action["facility"] in rows[key].get("coverageCandidates", ()))]
         ues = {d["ueId"] for d in demands.values()}
     else:
         target = action["demandId"]

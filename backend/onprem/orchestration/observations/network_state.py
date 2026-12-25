@@ -5,10 +5,11 @@ import time
 from backend.onprem.agents.experience import guidance, summarize
 from backend.onprem.agents.reviews import reviews
 from backend.onprem.core.time_codec import COMMISSION_MAX_AGE_SECONDS, FUTURE_SKEW_SECONDS, seconds
+from backend.onprem.domain.city.definitions import Position
 from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.domain.evidence.measurements import receiver_matches, receiver_time
 from backend.onprem.domain.scenarios.assurance import assurance
-from backend.onprem.runtime.ue.direct_gnb import serving_topology
+from backend.onprem.runtime.ue.direct_gnb import available_cells, serving_topology
 from backend.onprem.runtime.ue.gnb_deployment import ready
 
 MAX_NODES = 50
@@ -110,13 +111,24 @@ def network_state(context, body, current, latest_rtt, *, now=None):
     targets = body.get("qualityTargets", {})
     latest = {m["demandId"]: m for m in current.get("recentIntervals", [])}
     demands, metrics = {}, {}
-    for demand in body["cityScenarioDefinition"]["demands"]:
+    definition = body["cityScenarioDefinition"]
+    topology = serving_topology(context) if getattr(context, "bootstrap_commission", None) else None
+    options = {}
+    for demand in definition["demands"]:
         key = demand["demandId"]
         row = rows[key]
         sample = latest.get(key) or row.get("receiverMeasurement")
         demands[key] = dict(demand, qualityTargets=targets.get(key, []), latestInterval=_interval(sample),
                             measurementFailed=bool(row.get("measurementError")),
                             **{k: row.get(k) for k in _ROW_FIELDS})
+        if topology and row.get("position"):
+            ue = row["ueId"]
+            if ue not in options:
+                services = {d["serviceId"] for d in definition["demands"] if d["ueId"] == ue}
+                active, planned = available_cells(context, topology, Position(**row["position"]), services)
+                options[ue] = dict(eligibleGnbIds=[c["id"] for c in active],
+                                   deployableGnbIds=[c["id"] for c in planned])
+            demands[key].update(options[ue])
         sample = sample or {}
         observed = receiver_time(sample)
         metrics[key] = _freshness(observed, now, COMMISSION_MAX_AGE_SECONDS)

@@ -6,12 +6,12 @@ import json
 from backend.onprem.core.struct_digest import digest
 from backend.onprem.domain.city.definitions import Position
 from backend.onprem.domain.city.profiles import DIRECTIONAL_RECEIVER_INTERVAL_SECONDS
-from backend.onprem.domain.city.startup import deployed_gnb_cells, distance, selected_gnb
+from backend.onprem.domain.city.startup import deployed_gnb_cells, distance
 from backend.onprem.domain.evidence.registration import BINARY, SOCKET
 from backend.onprem.runtime.resources.application_readback import application_manifest
 from backend.onprem.runtime.resources.bootstrap_workloads import ready_pod
 from backend.onprem.runtime.resources.kube_cache import KubectlError
-from backend.onprem.runtime.ue.direct_gnb import serving_topology
+from backend.onprem.runtime.ue.direct_gnb import available_cells, serving_topology
 from backend.onprem.runtime.traffic.scenario_job import echo_profile
 
 
@@ -19,8 +19,14 @@ def labels(run, demand):
     return {'cityverse.io/scenario-run': digest(run)[:40], 'cityverse.io/demand': digest(demand)[:40]}
 
 
+class NoCoverage(RuntimeError):
+    def __init__(self, ue, planned):
+        self.facilities = [cell['id'] for cell in planned]
+        super().__init__(f'{ue} has no ready gNB in range supporting the requested services')
+
+
 class DemandResources:
-    def __init__(self, context, run, demand, participant, row, config):
+    def __init__(self, context, run, demand, participant, row, config, services=None):
         self.context, self.run, self.demand = context, run, demand
         self.row, self.catalog, self.smf = row, config['applications'], config['sessions']
         self.cache = context.kube_cache
@@ -28,7 +34,10 @@ class DemandResources:
         self.commission = context.bootstrap_commission
         self.topology = serving_topology(context)
         self.cells = deployed_gnb_cells(self.topology)
-        self.target = selected_gnb(self.commission.city.definition.bootstrap, self.cells, participant.position)
+        self.position = participant.position
+        self.services = services or {demand.service_id}
+        self.eligible, self.planned = available_cells(context, self.topology, self.position, self.services)
+        self.target = self.eligible[0] if self.eligible else None
 
     def pod(self):
         r = self.row
@@ -42,8 +51,8 @@ class DemandResources:
         resident = self.context.city_bootstrap.residents.get(ue, {})
         policy = self.commission.city.definition.bootstrap
         cell = self.target
-        if self.demand.service_id not in cell['serviceIds']:
-            raise RuntimeError(f"Target gNB {cell['id']} does not support {self.demand.service_id}")
+        if cell not in available_cells(self.context, self.topology, self.position, self.services)[0]:
+            raise RuntimeError('Target gNB is no longer available')
         registered = resident.get('state') == 'registered'
         if not registered and not resident.get('reattachFromUid'):
             raise RuntimeError(f'{ue} has no registered resident')

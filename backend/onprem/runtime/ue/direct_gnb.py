@@ -2,6 +2,7 @@
 
 import json
 
+from backend.onprem.domain.city.startup import deployed_gnb_cells, eligible_cells
 from backend.onprem.runtime.resources.kube_cache import KubectlError
 from backend.onprem.runtime.ue.gnb_deployment import FACILITY, manifests, ready, with_cells
 
@@ -22,6 +23,24 @@ def serving_topology(context):
     }
     extra = [c for c in cells.values() if c["workload"] in live]
     return with_cells(compiled, extra) if extra else compiled
+
+
+def available_cells(context, topology, position, services):
+    cache = context.kube_cache
+    if not cache or "Pod" not in cache.synced or "Pod" in cache.errors:
+        return [], []
+    policy = context.bootstrap_commission.city.definition.bootstrap
+    pods = cache.list("Pod")
+    live = {p["metadata"].get("labels", {}).get("app.kubernetes.io/name") for p in pods if ready(p)}
+    routes = {link["sourceId"] for link in topology["city"]["n3Links"]
+              if link["direction"] == "uplink" and link["targetId"] in live}
+    accessible = live & routes
+    active = [c for c in deployed_gnb_cells(topology) if c["workload"] in accessible]
+    reserved = {p["metadata"].get("labels", {}).get("app.kubernetes.io/name") for p in pods}
+    planned = [c for c in candidates(context).values() if c["workload"] not in reserved
+               and topology["bootstrap"]["upf"]["name"] in live]
+    return (eligible_cells(policy, active, position, services),
+            eligible_cells(policy, planned, position, services))
 
 
 async def deploy(context, run, facility, recheck):
