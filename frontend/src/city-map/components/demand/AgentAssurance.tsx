@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { formatRate } from '../../domain/rateFormat'
 import { retryCityDiscussion } from '../../../onprem/services/scenarioFlow'
 import { readAssurance, setAgentMode, type Assurance, type Mode } from '../../../services/intent/assurance'
+import { WorkspaceError } from '../../../services/intent/cityDemandWorkspace'
 
 const labels: Record<string, string> = {
   app_received_bps: '平均接收速率', app_rtt_ms: '往返時間 P95', app_probe_loss_ratio: '探測遺失率',
@@ -35,14 +36,9 @@ export function AgentAssurance(props: Props) {
   return <Panel key={props.roundId} {...props} />
 }
 
-function Panel({ roundId, onRenegotiate }: Props) {
-  const [open, setOpen] = useState(false)
+export function useRoundAssurance(roundId: string, intervalMs: number, reload = 0) {
   const [data, setData] = useState<Assurance>()
   const [loadFailed, setLoadFailed] = useState(false)
-  const [actionFailed, setActionFailed] = useState(false)
-  const [decision, setDecision] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [reload, setReload] = useState(0)
 
   useEffect(() => {
     const abort = new AbortController()
@@ -53,16 +49,31 @@ function Panel({ roundId, onRenegotiate }: Props) {
       try {
         const value = await readAssurance(roundId, abort.signal)
         if (!abort.signal.aborted) { setData(value); setLoadFailed(false) }
-      } catch {
-        if (!abort.signal.aborted) setLoadFailed(true)
+      } catch (error) {
+        if (abort.signal.aborted) return
+        // The round may end between the /current poll and this request.
+        if (error instanceof WorkspaceError && error.status === 409 && error.code === 'agent.not_running') {
+          setData(undefined)
+          setLoadFailed(false)
+        } else setLoadFailed(true)
       } finally { loading = false }
     }
     const refresh = () => void load()
     refresh()
-    const timer = setInterval(refresh, open ? 5000 : 15000)
+    const timer = setInterval(refresh, intervalMs)
     document.addEventListener('visibilitychange', refresh)
     return () => { abort.abort(); clearInterval(timer); document.removeEventListener('visibilitychange', refresh) }
-  }, [roundId, open, reload])
+  }, [roundId, intervalMs, reload])
+  return { data, setData, loadFailed }
+}
+
+function Panel({ roundId, onRenegotiate }: Props) {
+  const [open, setOpen] = useState(false)
+  const [actionFailed, setActionFailed] = useState(false)
+  const [decision, setDecision] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [reload, setReload] = useState(0)
+  const { data, setData, loadFailed } = useRoundAssurance(roundId, open ? 5000 : 15000, reload)
 
   async function requestDecision() {
     setBusy(true)

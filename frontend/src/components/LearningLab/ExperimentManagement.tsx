@@ -1,10 +1,9 @@
-import { useEffect, useState } from 'react'
-import { AgentEvidence, ResourceEvidence } from '../../city-map/components/demand/AgentAssurance'
+import { useState } from 'react'
+import { AgentEvidence, ResourceEvidence, useRoundAssurance } from '../../city-map/components/demand/AgentAssurance'
 import { formatRate } from '../../city-map/domain/rateFormat'
 import { formatGoal, metricLabels, metricUnits, type GoalMetric, type ManagementGoalsValue } from '../../city-map/domain/managementGoals'
 import { serviceName } from '../../i18n/terms'
 import { AssistantLog } from '../../city-map/components/demand/ManagementGoals'
-import { readAssurance, type Assurance } from '../../services/intent/assurance'
 import { useExperimentAssistant } from '../../services/intent/experimentAssistant'
 import type { DemandDraft } from '../../services/intent/cityDemandWorkspace'
 import type { AssuranceDemand, ManagementDecision, ManagementReport, TaskPlan } from '../../services/intent/managementReport'
@@ -120,28 +119,7 @@ export function LiveManagement(props: { roundId: string; decisions: boolean }) {
 }
 
 function Live({ roundId, decisions }: { roundId: string; decisions: boolean }) {
-  const [data, setData] = useState<Assurance>()
-  const [failed, setFailed] = useState(false)
-
-  useEffect(() => {
-    const abort = new AbortController()
-    let loading = false
-    async function load() {
-      if (loading || document.visibilityState !== 'visible') return
-      loading = true
-      try {
-        const value = await readAssurance(roundId, abort.signal)
-        if (!abort.signal.aborted) { setData(value); setFailed(false) }
-      } catch {
-        if (!abort.signal.aborted) setFailed(true)
-      } finally { loading = false }
-    }
-    const refresh = () => void load()
-    refresh()
-    const timer = setInterval(refresh, 5000)
-    document.addEventListener('visibilitychange', refresh)
-    return () => { abort.abort(); clearInterval(timer); document.removeEventListener('visibilitychange', refresh) }
-  }, [roundId])
+  const { data, loadFailed: failed } = useRoundAssurance(roundId, 5000)
 
   const report = data?.managementReport
   return <section data-testid="live-management" aria-label={decisions ? '代理決策' : '即時品質'} className={card}>

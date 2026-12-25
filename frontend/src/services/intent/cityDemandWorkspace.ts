@@ -347,6 +347,7 @@ export class WorkspaceError extends Error {
   constructor(readonly status:number,readonly code:string){super(code)}
 }
 const publicErrorCodes=new Set([
+  'agent.not_running',
   'intent.admission_required','intent.admission_mismatch','intent.already_admitted','intent.run_owned','intent.stop_required',
   'negotiation.pending','negotiation.expired','management_goals_invalid','unsupported_measurement',
   'scenario.preauthorization_required','throughput_exceeds_offered','rtt_exceeded','rate_exceeded','loss_exceeded','capacity_exceeded','empty_demands',

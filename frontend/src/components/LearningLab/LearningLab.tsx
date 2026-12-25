@@ -88,6 +88,7 @@ function LearningWorkspace(){
     if(roundId && roundId!==flow.reference?.roundId)return watchConnectionProgress(roundId,setConnection)
   },[roundId,flow.reference?.roundId])
   const round=sub?roundId:flow.reference?.roundId
+  const running=round && adapter.snapshot?.roundId===round && adapter.snapshot.stage==='running'
   const observed=roundId && roundId!==flow.reference?.roundId?nativeConnection:flow.connection
   const connection=round && observed.progress?.roundId===round ? observed : emptyConnection
   const fresh=!connection.error && adapter.now-connection.receivedAt<=20000
@@ -167,7 +168,7 @@ function LearningWorkspace(){
             tab={setupTab} onGoals={()=>setSetupTab('goals')} locked={live}/>:
             <CatalogState failed={Boolean(city.catalogError)} refresh={city.refreshCatalog}/>)}
           {step===2 && <>
-            {round&&live&&(native?.managementGoals
+            {running&&live&&(native?.managementGoals
               ? <LiveManagement roundId={round} decisions={liveTab==='decisions'}/>
               : <><AgentGovernance running/><AgentAssurance roundId={round}/></>)}
             <div role="tabpanel" id="learn-network-panel" aria-labelledby="learn-network-tab" hidden={liveTab!=='network'} className="space-y-3">
@@ -196,7 +197,7 @@ function LearningWorkspace(){
               <dl><div><dt>{terms.measured}</dt><dd>{native?summary.measured+' / '+summary.total:'—'}</dd></div>
                 <div><dt>{terms.rate}</dt><dd><PulseValue value={summary.measured?summary.mbps:undefined}>{summary.measured?summary.mbps.toFixed(2):'—'} <small>Mbps</small></PulseValue></dd></div></dl></section>
             <ExecutionTimeline activity={scope ? entries.filter(e=>e.scope===scope && e.source!==terms.failed) : []} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} disconnected={Boolean(formal.error)}/>
-            <IntentWorkspace/>
+            {native ? <details><summary>查詢其他服務意圖</summary><IntentWorkspace/></details> : <IntentWorkspace/>}
             <QosTimeline adapter={scoped}/>
             {native && resultTab==='report' && <ExperimentReview draft={native}/>}
             </div>

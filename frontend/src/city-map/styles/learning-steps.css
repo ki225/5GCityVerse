@@ -1,4 +1,4 @@
-.city-flow-panel .city-flow-content { overflow-wrap:anywhere; }
+.city-flow-panel .city-flow-content { overflow-wrap:anywhere; scroll-padding-bottom:68px; }
 .city-flow-panel .learning-tabs { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); flex-shrink:0; gap:4px; padding:6px 12px; border-bottom:1px solid var(--experiment-border); background:#fff; }
 .city-flow-panel .learning-tabs button { min-height:40px; border-radius:8px; font-size:13px; color:var(--experiment-muted); }
 .city-flow-panel .learning-tabs button[aria-selected="true"] { background:#edf7f4; color:#0f766e; font-weight:700; }
@@ -11,4 +11,7 @@
 @media(max-width:599px) {
   .city-flow-panel .city-flow-content .learning-actions { bottom:-12px; }
   .city-flow-panel .learning-actions button { flex:1 1 auto; }
+}
+@media(max-height:600px) {
+  .city-flow-panel .city-flow-content .learning-actions { position:static; }
 }

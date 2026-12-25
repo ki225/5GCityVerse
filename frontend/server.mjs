@@ -31,7 +31,8 @@ export function createFrontendServer({ directory = fileURLToPath(new URL('./dist
       }
       const isCapability = capabilityRequest(request.method, request.url)
       let deadline
-      const upstream = transport.request(new URL(request.url, target), { method: request.method, headers: { ...request.headers, host: target.host } }, result => {
+      // Five-second polls can coincide with the ASGI server closing idle connections.
+      const upstream = transport.request(new URL(request.url, target), { agent: false, method: request.method, headers: { ...request.headers, host: target.host, connection: 'close' } }, result => {
         response.writeHead(result.statusCode ?? 502, result.headers); result.pipe(response)
       })
       if (isCapability) deadline = setTimeout(() => {

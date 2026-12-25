@@ -140,29 +140,36 @@ function Panel({ catalog, draft, negotiableIds, onSettled, onBlocked }: Props) {
 
   const goalText = (metric: GoalMetric, value: number) => `${metricUnits[metric].comparator} ${formatGoal(metric, value)}`
 
-  const summary = (assessment: Assessment) => <div className="space-y-1">
-    <p className="font-semibold">結果 · {statusLabels[assessment.status]}</p>
-    {!!assessment.conflicts?.length && <div className="rounded border border-red-300 p-2">
-      <p className="font-semibold">未達成的目標（衝突）</p>
-      <ul aria-label="未達成的目標" className="list-disc pl-4 break-all">{assessment.conflicts.map(c => <li key={`${c.demandId}:${c.metric}`}>
-        {label(c.demandId)} · {metricLabels[c.metric]}：要求 {goalText(c.metric, c.required)}，
-        目前可達 {c.available === null ? '無法取得' : formatGoal(c.metric, c.available)}；原因：{reasonLabels[c.reason] ?? c.reason}
-      </li>)}</ul>
-    </div>}
-    <p>要求總速率 {rateText(assessment.requestedBps)}，需求 {assessment.demandCount} 項／名額 {assessment.slotLimit ?? '未知'}</p>
-    {assessment.capacityBps!==null && <p>容量上限 {rateText(assessment.capacityBps)}</p>}
-    {assessment.shortfallBps!==null && <p>速率缺口 {rateText(assessment.shortfallBps)}</p>}
-    {Object.entries(assessment.paths??{}).map(([id,p])=><div className="rounded border p-2" key={id}>
-      <strong>{label(id)} · {pathLabels[p.status]}</strong>
-      {p.gnbId && <p>{p.gnbId} → {p.applicationSite}</p>}
-      {p.minimumRttMs!==null && <p>現有路徑最低預估 RTT {p.minimumRttMs.toFixed(2)} ms</p>}
-      {p.selectedRttMs!==null && p.selectedRttMs!==p.minimumRttMs && <p>所選路徑預估 RTT {p.selectedRttMs.toFixed(2)} ms</p>}
-      {p.echoLossRatio!==null && <p>預估探測丟包率 {(p.echoLossRatio*100).toFixed(2)}%</p>}
-      {p.reasons.map(code=><p key={code}>{reasonLabels[code]??code}</p>)}
-    </div>)}
-    {assessment.reasons.length > 0 && <ul className="list-disc pl-4">{assessment.reasons.map(code => <li key={code}>{reasonLabels[code] ?? code}</li>)}</ul>}
-    <p className="text-amber-700">KPI 顯示目標門檻，實際達成情況須由執行後量測確認。</p>
-  </div>
+  const summary = (assessment: Assessment) => {
+    const conflicts = assessment.conflicts ?? []
+    const paths = Object.entries(assessment.paths ?? {})
+    const details = new Set([...conflicts.map(c => c.reason), ...paths.flatMap(([, path]) => path.reasons)])
+    const remaining = assessment.reasons.filter(code => !details.has(code))
+    return <div className="space-y-1">
+      <p className="font-semibold">結果 · {statusLabels[assessment.status]}</p>
+      {conflicts.length > 0 && <div className="rounded border border-red-300 p-2">
+        <p className="font-semibold">未達成的目標（衝突）</p>
+        <ul aria-label="未達成的目標" className="list-disc pl-4 break-all">{conflicts.map(c => <li key={`${c.demandId}:${c.metric}`}>
+          {label(c.demandId)} · {metricLabels[c.metric]}：要求 {goalText(c.metric, c.required)}，
+          目前可達 {c.available === null ? '無法取得' : formatGoal(c.metric, c.available)}；原因：{reasonLabels[c.reason] ?? c.reason}
+        </li>)}</ul>
+      </div>}
+      <p>要求總速率 {rateText(assessment.requestedBps)}，需求 {assessment.demandCount} 項／名額 {assessment.slotLimit ?? '未知'}</p>
+      {assessment.capacityBps!==null && <p>容量上限 {rateText(assessment.capacityBps)}</p>}
+      {assessment.shortfallBps!==null && <p>速率缺口 {rateText(assessment.shortfallBps)}</p>}
+      {paths.map(([id,p])=><div className="rounded border p-2" key={id}>
+        <strong>{label(id)} · {pathLabels[p.status]}</strong>
+        {p.gnbId && <p>{p.gnbId} → {p.applicationSite}</p>}
+        {p.minimumRttMs!==null && <p>現有路徑最低預估 RTT {p.minimumRttMs.toFixed(2)} ms</p>}
+        {p.selectedRttMs!==null && p.selectedRttMs!==p.minimumRttMs && <p>所選路徑預估 RTT {p.selectedRttMs.toFixed(2)} ms</p>}
+        {p.echoLossRatio!==null && <p>預估探測丟包率 {(p.echoLossRatio*100).toFixed(2)}%</p>}
+        {p.reasons.filter(code => !conflicts.some(c => c.demandId === id && c.reason === code))
+          .map(code => <p key={code}>{reasonLabels[code] ?? code}</p>)}
+      </div>)}
+      {remaining.length > 0 && <ul className="list-disc pl-4">{remaining.map(code => <li key={code}>{reasonLabels[code] ?? code}</li>)}</ul>}
+      <p className="text-amber-700">KPI 顯示目標門檻，實際達成情況須由執行後量測確認。</p>
+    </div>
+  }
 
   const faithful = (option: Alternative) => {
     const relaxed = option.reason === 'relaxed_targets'
@@ -218,11 +225,11 @@ function Panel({ catalog, draft, negotiableIds, onSettled, onBlocked }: Props) {
   return <section data-testid="intent-negotiation" aria-label="需求協商" className="space-y-2 rounded border p-3 text-xs">
     <h4 className="font-bold">可行性評估與協商</h4>
     <fieldset disabled={busy} className="space-y-1">
-      <legend>勾選可協商速率或品質的流量，未勾選者為硬性需求</legend>
+      <legend>勾選可調降速率的流量。管理目標僅能在已設定的最差可接受值內協商。</legend>
       {draft.serviceDemands.map(row => <label key={row.demandId} className="flex items-center gap-2 break-all">
         <input type="checkbox" disabled={!editable(row)} checked={ids.includes(row.demandId)}
           onChange={event => { setEvaluation(old => old && { key: '' }); setSelected(event.target.checked ? [...selected, row.demandId] : selected.filter(id => id !== row.demandId)) }} />
-        <span>{label(row.demandId)}（{formatRate(rateOf(row))}） · {targeted(row) ? '硬性（由管理目標控管）' : !editable(row) ? '硬性（不可調整）' : ids.includes(row.demandId) ? '可協商' : '硬性'}</span>
+        <span>{label(row.demandId)}（{formatRate(rateOf(row))}） · {targeted(row) ? '速率固定，依管理目標評估' : !editable(row) ? '硬性（不可調整）' : ids.includes(row.demandId) ? '可協商' : '硬性'}</span>
       </label>)}
       <label className="block space-y-1">
         <span>總速率上限 (Mbps，選填，以 0.001 為單位)</span>
