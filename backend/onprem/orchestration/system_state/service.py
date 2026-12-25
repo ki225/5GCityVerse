@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from backend.onprem.core.decision_settings import ITERATION_DEFAULTS
 from backend.onprem.core.errors import ApplicationError
 from backend.onprem.orchestration.system_state.state import (
-    CITY_STATES, SCHEMA, STALE_AFTER_SECONDS, derive, fingerprint)
+    CITY_STATES, SCHEMA, STALE_AFTER_SECONDS, derive, fingerprint, orphan_timeout)
 
 
 CITY_HOLD_SECONDS = 20
@@ -32,11 +32,6 @@ class SystemState:
     def _runner(self):
         service = getattr(self.context, 'intent_service', None)
         return getattr(service, 'scenario_iteration_runner', None)
-
-    def _timeouts(self):
-        runner = self._runner()
-        policy = getattr(runner, 'policy', None) or {}
-        return sum(policy.get(k, ITERATION_DEFAULTS[k]) for k in ("decisionTimeoutSeconds", "actionTimeoutSeconds"))
 
     def _collect(self):
         coordinator = self.coordinator
@@ -78,8 +73,9 @@ class SystemState:
         def current_state(snapshot, entries, *, check_orphan=True):
             active_run = (snapshot or {}).get('roundId')
             alive = bool(coordinator and active_run and coordinator.ai_alive(active_run))
+            policy = getattr(runner, 'policy', None) or {}
             return derive(city, snapshot, entries, ai_alive=alive, max_cycles=getattr(runner, 'max_rounds', None),
-                          orphan_after=self._timeouts() * 1.5 if check_orphan else float('inf'), editable_draft=draft)
+                          orphan_after=orphan_timeout(policy) if check_orphan else float('inf'), editable_draft=draft)
 
         value = current_state(snapshot, entries)
         if value.pop('orphaned') and coordinator is not None:

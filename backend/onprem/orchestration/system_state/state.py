@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+from backend.onprem.core.decision_settings import ITERATION_DEFAULTS
+
 SCHEMA = 'cityverse.system-state/v1'
 STALE_AFTER_SECONDS = 10
 USER_ACTION_GATE = 'ai-iteration-stopped'
@@ -47,7 +49,12 @@ def lock_reason(state, cycle, maximum):
     return f'AI 迴圈進行中{where},完成後可編輯'
 
 
-def derive(city, snapshot, entries, *, ai_alive=False, max_cycles=None, now=None, orphan_after=495, editable_draft=None):
+def orphan_timeout(policy):
+    limits = ("decisionTimeoutSeconds", "actionTimeoutSeconds")
+    return 1.5 * sum(policy.get(key, ITERATION_DEFAULTS[key]) for key in limits)
+
+
+def derive(city, snapshot, entries, *, ai_alive=False, max_cycles=None, now=None, orphan_after=None, editable_draft=None):
     now = now if now is not None else datetime.now(timezone.utc).timestamp()
     snapshot = snapshot or {}
     stage = snapshot.get('stage')
@@ -60,7 +67,8 @@ def derive(city, snapshot, entries, *, ai_alive=False, max_cycles=None, now=None
     cycle = snapshot.get('automaticDecisions', 0)
     error, orphaned = None, False
     if stage == 'running' and snapshot.get('editWindow') != 'open' and not ai_alive and (phase in ACTIVE_PHASES or awaiting):
-        orphaned = _age(last.get('at'), now) > orphan_after
+        limit = orphan_timeout(ITERATION_DEFAULTS) if orphan_after is None else orphan_after
+        orphaned = _age(last.get('at'), now) > limit
     window_open = snapshot.get('editWindow') == 'open' or orphaned
     if orphaned:
         error = dict(code='ai_lock_orphaned', scope='ai', retryable=True, at=now)
