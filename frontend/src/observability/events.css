@@ -4,7 +4,9 @@
 .obs-ev-bar button:disabled { opacity:.45; cursor:default; }
 .obs-ev-spacer { flex:1; }
 .obs-ev-error { margin:0; padding:8px 12px; color:#b42318; background:#fef3f2; border:1px solid #fecdca; border-radius:8px; }
-.obs-ev-scroll { overflow-x:auto; background:#fff; border:1px solid #dce3ec; border-radius:10px; }
+.obs-ev-scroll { overflow:auto; max-height:65vh; background:#fff; border:1px solid #dce3ec; border-radius:10px; }
+.obs-ev thead th { position:sticky; top:0; background:#f8fafc; z-index:1; }
+.obs-ev tr td:nth-child(5) { max-width:280px; overflow-wrap:anywhere; }
 .obs-ev table { width:100%; border-collapse:collapse; }
 .obs-ev :is(th,td) { padding:7px 10px; text-align:left; vertical-align:top; border-bottom:1px solid #e8edf3; }
 .obs-ev th { font-size:12px; white-space:nowrap; color:#47597a; }

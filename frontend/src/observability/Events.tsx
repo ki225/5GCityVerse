@@ -31,7 +31,7 @@ const OPTIONS: Partial<Record<Field, Record<string, string>>> = { source: SOURCE
 const COLUMNS = ['id', 'at', 'roundId', 'level', 'source', 'kind', 'ueId', 'resource', 'site', 'operation', 'detail'] as const;
 
 const text = (value: unknown) => typeof value === 'string' ? value : JSON.stringify(value);
-const time = (at: number) => new Date(at * 1000).toLocaleString('zh-TW', { hour12: false });
+const time = (at: number) => new Date(at * 1000).toLocaleString('zh-TW', { hour12: false }) + '.' + String(Math.floor(at * 1000) % 1000).padStart(3, '0');
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 async function fetchPage(query: string, signal: AbortSignal): Promise<Page> {
@@ -237,7 +237,9 @@ export default function Events({ filters: { roundId, range } }: ObservabilityVie
                                 <td className="obs-ev-summary">{change === undefined ? '—' : text(change)}</td>
                             </tr>
                             {expanded && <tr className="obs-ev-detail"><td colSpan={6}>
-                                <p>事件 #{row.id} · 回合 {row.roundId ?? '—'} · <a href={logsHref(row)} onClick={openLogs}>查看前後 60 秒日誌</a></p>
+                                <p>事件 #{row.id} · 回合 {row.roundId ?? '—'} · <a href={logsHref(row)} onClick={openLogs}>查看前後 60 秒日誌</a>
+                                    {row.roundId && <> · <a href={'/experiments?' + new URLSearchParams({roundId:row.roundId})} onClick={openLogs}>實驗詳情</a></>}
+                                </p>
                                 {change !== undefined && <><h2>變更／摘要</h2><pre>{typeof change === 'string' ? change : JSON.stringify(change, null, 2)}</pre></>}
                                 <h2>詳細資料</h2>
                                 <pre>{JSON.stringify(row.detail, null, 2)}</pre>
