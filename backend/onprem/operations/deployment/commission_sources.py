@@ -11,7 +11,6 @@ from backend.onprem.runtime.resources.applications import validate_catalog
 ECHO_PROBE_PROFILE = dict(port=5301, count=1000, intervalMs=5, responseTimeoutMs=200, lateGraceMs=100)
 
 def application_catalog(c, node, manager, slot_count=None):
-    # One slot per resident UE by default; each slot serves one live iperf3 instance (maxConcurrentFlowsPerInstance=1).
     slot_count = c.count if slot_count is None else slot_count
     require(slot_count >= 1, 'Application slot count must be positive')
     profile, = [r for r in c.source_profiles if r.kind == 'application']
