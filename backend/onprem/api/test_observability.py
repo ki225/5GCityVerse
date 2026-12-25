@@ -156,6 +156,41 @@ class ObservabilityTest(ApiCase):
         event, = (await self.read(q='frame_unavailable'))['items']
         self.assertEqual(event['detail']['code'], 'ValueError')
 
+    async def test_watch_gap_and_resync(self):
+        import asyncio
+        import json
+        from backend.onprem.runtime.resources.kube_cache import KubeCache, ResourceExpired
+        self.begin()
+        completed = asyncio.Event()
+        class Client:
+            namespace = 'test'
+            calls = 0
+
+            async def run(self, *args):
+                self.calls += 1
+                item = dict(metadata=dict(name='worker', uid='u', namespace=self.namespace))
+                return json.dumps(dict(metadata=dict(resourceVersion=str(self.calls)),
+                                       items=[item] if self.calls == 1 else []))
+
+            async def watch(self, url):
+                if self.calls == 1:
+                    raise ResourceExpired()
+                completed.set()
+                await asyncio.sleep(5)
+                yield {}
+
+        cache = KubeCache(Client())
+        cache.observe = self.context.recorder.resource
+        task = asyncio.create_task(cache._follow('Pod'))
+        try:
+            await asyncio.wait_for(completed.wait(), 3)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.context.recorder.flush()
+        rows = (await self.read(source='kubernetes'))['items']
+        self.assertEqual([r['kind'] for r in rows], ['watch_resumed', 'pod_deleted', 'watch_gap'])
+
     async def test_event_transaction(self):
         self.begin()
         with self.assertRaises(RuntimeError), self.store.database.connection() as db:

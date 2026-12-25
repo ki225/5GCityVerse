@@ -9,9 +9,9 @@ from backend.onprem.core.time_codec import seconds
 from backend.onprem.storage.scenario.events import emit
 
 
-def resource_status(obj):
+def resource_status(kind, obj):
     status = obj.get('status', {})
-    if obj.get('kind') == 'Deployment':
+    if kind == 'Deployment':
         return dict(desired=obj.get('spec', {}).get('replicas'), ready=status.get('readyReplicas', 0))
     containers = status.get('containerStatuses', [])
     return dict(phase=status.get('phase'), ready=any(c.get('type') == 'Ready' and c.get('status') == 'True'
@@ -38,8 +38,12 @@ class Recorder:
     def resource(self, kind, action, old, obj):
         if kind not in ('Deployment', 'Pod'):
             return
-        before = resource_status(old) if old else None
-        after = None if action == 'DELETED' else resource_status(obj)
+        if action in ('GAP', 'RESUMED'):
+            self.add('kubernetes', 'watch_' + action.lower(), resource=kind,
+                     level='warning' if action == 'GAP' else 'info')
+            return
+        before = resource_status(kind, old) if old else None
+        after = None if action == 'DELETED' else resource_status(kind, obj)
         if before == after:
             return
         meta = obj['metadata']
