@@ -139,3 +139,58 @@ class Observability:
                             demands=[dict(id=r['demandId'], ueId=r['ueId']) for r in demands])
 
         return reply(await asyncio.to_thread(read))
+
+    async def experiments(self, request):
+        import json
+        from backend.onprem.core.time_codec import seconds
+
+        filters, span, before, limit = arguments(request, ('frame',))
+        run = filters.get('roundId')
+
+        def project(row):
+            value = json.loads(row['snapshot'])
+            receipt = value['startupReceipt']
+            demands = receipt['demands']
+            final = value.get('finalService', {})
+            item = dict(id=row['ordinal'], roundId=value['roundId'], startedAt=row['submitted_at'],
+                        observedAt=seconds(value['observedAt']), stage=value['stage'],
+                        participants=len({d['ueId'] for d in demands}), demands=len(demands),
+                        decisions=value.get('decisionCount', len(value.get('aiDecisions', ()))),
+                        configRevision=receipt.get('configRevision'), met=final.get('met'),
+                        evaluated=final.get('evaluated'), totalCost=final.get('totalCost'))
+            return item, value
+
+        def read():
+            with self.database.readonly_connection() as db:
+                db.row_factory = sqlite3.Row
+                if 'frame' in filters:
+                    seq = positive(filters['frame'], 2**63-1)
+                    row = db.execute('SELECT frame FROM round_frames WHERE run=? AND sequence=?', (run, seq)).fetchone()
+                    if not row:
+                        raise ApplicationError(404, 'frame_missing', 'Unknown frame')
+                    return json.loads(row[0])
+                since = start_time(db, None, span) if not run else 0
+                rows = db.execute("""SELECT r.ordinal,r.snapshot,s.submitted_at FROM rounds r
+                    JOIN scenario_submissions s ON s.queue_id=json_extract(r.snapshot,'$.queueId')
+                    WHERE (? IS NULL OR r.round_id=?) AND r.ordinal<? AND
+                      (r.released=0 OR (julianday(json_extract(r.snapshot,'$.observedAt'))-2440587.5)*86400>=?)
+                    ORDER BY r.ordinal DESC LIMIT ?""", (run, run, before, since, limit + 1))
+                if not run:
+                    return page([project(row)[0] for row in rows], limit)
+                row = rows.fetchone()
+                if not row:
+                    raise ApplicationError(404, 'round_missing', 'Unknown round')
+                item, value = project(row)
+                receipt = value['startupReceipt']
+                frames = [dict(r) for r in db.execute("""SELECT sequence, json_extract(frame,'$.at') at,
+                    json_extract(frame,'$.stage') stage FROM round_frames WHERE run=? ORDER BY sequence""", (run,))]
+                demands = [dict(id=d['demandId'], ueId=d['ueId'], serviceId=d['serviceId'], state=d.get('state'),
+                                gnb=d.get('actualGnbId'), upf=d.get('upfId')) for d in receipt['demands']]
+                decisions = [dict(operation=d['id'], at=d['at'], action=d.get('action'), phase=d['phase'],
+                                  deployment=(d.get('choice') or {}).get('deployment'), outcome=d.get('outcome'),
+                                  rollback=(d.get('rollback') or {}).get('status')) for d in value.get('aiDecisions', ())]
+                return dict(round=item, frames=frames, demands=demands, decisions=decisions,
+                            digest=value['cityScenarioDefinitionDigest'], scenarioRevision=receipt['scenarioRevision'],
+                            cleanup=value.get('cleanupStatus'))
+
+        return reply(await asyncio.to_thread(read))

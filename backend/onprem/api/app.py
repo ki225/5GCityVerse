@@ -15,6 +15,7 @@ def routes(*, network, topology, observations, city_infra, city_observability, p
         Route('/api/observability/events', monitoring.events, methods=['GET']),
         Route('/api/observability/logs', monitoring.logs, methods=['GET']),
         Route('/api/observability/metrics', monitoring.metrics, methods=['GET']),
+        Route('/api/observability/experiments', monitoring.experiments, methods=['GET']),
         Route('/api/system/health', network.health, methods=['GET']),
         WebSocketRoute('/api/system/stream', network.websocket_endpoint),
         Route('/api/network/metrics', network.metrics, methods=['GET']),

@@ -84,6 +84,32 @@ class ObservabilityTest(ApiCase):
         self.assertEqual([sample[k] for k in ('ul', 'dl', 'rtt', 'p95', 'loss', 'jitter')], [4, 7, 10, 12, 1, 2])
         self.assertEqual((await self.read('metrics', roundId='trial', demandId='missing'))['series'], [])
 
+    async def test_historical_frame_is_pinned_and_scoped(self):
+        self.begin()
+        self.store.capture = lambda value, stage: (
+            dict(at=20, stage=stage, sites=[dict(id='original')], cells=[], routes=[]),
+            dict(sites=[], totalCost=.75), [dict(mapNodeId='amf', status='running')])
+        self.store.update('trial', stage='cleaning')
+        self.store.update('trial', stage='completed')
+        self.begin('other')
+        listing = await self.read('experiments', limit=1)
+        self.assertEqual(listing['items'][0]['roundId'], 'other')
+        detail = await self.read('experiments', roundId='trial')
+        self.assertEqual(detail['round']['totalCost'], .75)
+        seq = detail['frames'][0]['sequence']
+        frame = await self.read('experiments', roundId='trial', frame=seq)
+        self.assertEqual(frame['sites'][0]['id'], 'original')
+        self.assertEqual((await self.client.get('/api/observability/experiments',
+                          params=dict(roundId='other', frame=seq))).status_code, 404)
+        from backend.onprem.api.scenarios.direct_views import observation_view
+        self.context.kube_cache = None
+        snapshot = self.store.display('trial')
+        self.assertEqual(observation_view(snapshot, self.context, 0, 10, None)['observability']['nodeStates'][0]['status'],
+                         'running')
+        del snapshot['finalNodeStates']
+        self.assertEqual(observation_view(snapshot, self.context, 0, 10, None)['observability']['nodeStates'][0]['status'],
+                         'unknown')
+
     async def test_event_transaction(self):
         self.begin()
         with self.assertRaises(RuntimeError), self.store.database.connection() as db:
