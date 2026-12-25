@@ -144,9 +144,8 @@ def build(ue_count=20, gnb_count=4):
     # The north/south distributed sites and four edge sites have distinct map positions.
     infra = [f for f in definition["facilities"] if f["kind"] != "gnb" and f["id"] != "distributed"]
     site_ids = {f["id"] for f in infra}
-    declared = [*gnbs, ("gnb-reserve", 19000, 19000)]
     definition["facilities"] = infra + [{"id": name, "kind": "gnb", "position": {"x": x, "y": y}}
-                                        for name, x, y in declared]
+                                        for name, x, y in gnbs]
     definition["bootstrap"]["gnbId"] = gnbs[0][0]
     definition["bootstrap"]["accessMode"] = "nearest-deployed-gnb"
     participants, serving = ue_positions(ue_count, gnbs)
@@ -175,7 +174,7 @@ def build(ue_count=20, gnb_count=4):
             central_upf["maxInstances"] = 4
         elif record["kind"] == "connectivity":
             links = []
-            for name, _, _ in declared:
+            for name, _, _ in gnbs:
                 for source, target in ((name, "central"), ("central", name)):
                     links.append({"fromId": source, "toId": target, "interface": "N3",
                                   "reachable": True, "declaredDelayMs": 2.5})

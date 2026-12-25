@@ -178,14 +178,6 @@
           "x": 12000,
           "y": 6000
         }
-      },
-      {
-        "id": "gnb-reserve",
-        "kind": "gnb",
-        "position": {
-          "x": 19000,
-          "y": 19000
-        }
       }
     ],
     "connectivityProfileRef": "declared-transport",

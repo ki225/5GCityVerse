@@ -76,7 +76,7 @@ class DeclarationTest(unittest.TestCase):
         base = load(CHART / 'values.yaml')
         base['bootstrap']['upf'] = load(CHART / 'profiles' / 'shared-upf.yaml')
         city = compile_city(definition, documents['profiles'], runtime, base)['city']
-        expected = {'gnb-1': 6000, 'gnb-2': 6000, 'gnb-3': 2500, 'gnb-reserve': 6000}
+        expected = {'gnb-1': 6000, 'gnb-2': 6000, 'gnb-3': 2500}
         self.assertEqual(expected, {g['id']: g['coverageRadiusM'] for g in city['gnbs']})
         self.assertEqual(expected, {g['cellId']: g['coverageRadiusM'] for g in declared_cells(city)})
 
