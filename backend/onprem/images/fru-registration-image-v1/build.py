@@ -34,6 +34,7 @@ PATCHES = {
     'fru-membership-v1.patch': 'be3dbe0a3a8c88337ef71ac17f79dc50df38c9e070265f8432569d20cf672809',
     'fru-registration-nssai-v1.patch': '5931c5dfb3ec550dacd4d13b0bea99fc30374a3f42d4322a199b92deb4a1dca6',
     'fru-gnb-serving-cell.patch': 'c14ca2e5b67b811b468cc99ee35baf124189b61bc12f32c4180a8c9748abf30b',
+    'fru-multi-upf.patch': '2411404030ac06581af3544847070a945ad9548298aaeb0cadffb3e1db11371f',
 }
 
 
