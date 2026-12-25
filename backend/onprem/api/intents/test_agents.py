@@ -9,7 +9,7 @@ from backend.onprem.api.app import create_app
 from backend.onprem.core.settings import ApiSettings
 
 
-class AgentApiTest(unittest.IsolatedAsyncioTestCase):
+class ApiCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.settings = ApiSettings(root / 'state.json', root / 'ue.db', root / 'round.db',
@@ -21,6 +21,8 @@ class AgentApiTest(unittest.IsolatedAsyncioTestCase):
         self.client = await self.enterAsyncContext(httpx.AsyncClient(transport=transport,
                                                                     base_url='http://localhost:8000'))
 
+
+class AgentApiTest(ApiCase):
     async def test_approval_contract(self):
         path = '/api/ai/approval'
         self.assertEqual((await self.client.get(path)).json(), {'pending': []})

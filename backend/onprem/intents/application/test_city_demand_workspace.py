@@ -12,6 +12,28 @@ from backend.onprem.storage.core.connection import RoundDatabase
 from backend.onprem.storage.scenario.queue import ScenarioScheduleRepository
 
 
+def city_source():
+    ref = dict(cityId="city", revision="1")
+    pin = dict(version="v1", digest="test")
+    quality = {level: dict(pin, targets=quality_targets(t, 5000, 1_200_000))
+               for level, t in QUALITY_THRESHOLDS.items()}
+    profile = dict(defaultBps=1_200_000, minBps=1000, maxBps=20_000_000,
+                   protocol="udp", direction="UL", supportsTargetSendRate=True)
+    service = dict(trafficProfiles=dict(flow=profile), qualityProfiles=quality, dnn="test", slice=dict(sst=1))
+    limits = dict.fromkeys(("decisionDeadlineMs", "modelTimeoutMs", "maxDiscussionRounds", "maxCandidates",
+                           "maxMessages", "maxPayloadBytes", "maxTokens", "maxToolReads", "maxActions"), 1)
+    source = dict(
+        cityDefinitionRef=ref, scenarioDemandRef=dict(scenarioRunId="catalog", revision="1"),
+        cityDefinition=dict(cityId="city", sites=[], hosts=[], ueRoster=[dict(ueId="ue-1", serviceIds=["video"])]),
+        catalog=dict(pin, services=dict(video=service)), serviceDemands=[],
+        continuityProfile=dict(pin, mode="observe-only", measurementDefinitionRef="cityverse.continuity-observation/v1"),
+        operationProfile=dict(pin, limits=limits))
+    authority = Mock(commission=None, resources={})
+    authority.read.side_effect = lambda city: deepcopy(source)
+    authority.city.return_value = source
+    return source, authority
+
+
 class WorkspaceTest(unittest.TestCase):
     def setUp(self):
         directory = self.enterContext(TemporaryDirectory())
@@ -19,24 +41,8 @@ class WorkspaceTest(unittest.TestCase):
         ScenarioScheduleRepository(RoundDatabase(path))
         repo = CityDemandRepository(path)
         repo.initialize()
-        self.ref = dict(cityId="city", revision="1")
-        pin = dict(version="v1", digest="test")
-        quality = {level: dict(pin, targets=quality_targets(t, 5000, 1_200_000))
-                   for level, t in QUALITY_THRESHOLDS.items()}
-        profile = dict(defaultBps=1_200_000, minBps=1000, maxBps=20_000_000,
-                       protocol="udp", direction="UL", supportsTargetSendRate=True)
-        service = dict(trafficProfiles=dict(flow=profile), qualityProfiles=quality, dnn="test", slice=dict(sst=1))
-        limits = dict.fromkeys(("decisionDeadlineMs", "modelTimeoutMs", "maxDiscussionRounds", "maxCandidates",
-                               "maxMessages", "maxPayloadBytes", "maxTokens", "maxToolReads", "maxActions"), 1)
-        self.source = dict(
-            cityDefinitionRef=self.ref, scenarioDemandRef=dict(scenarioRunId="catalog", revision="1"),
-            cityDefinition=dict(cityId="city", sites=[], hosts=[], ueRoster=[dict(ueId="ue-1", serviceIds=["video"])]),
-            catalog=dict(pin, services=dict(video=service)), serviceDemands=[],
-            continuityProfile=dict(pin, mode="observe-only", measurementDefinitionRef="cityverse.continuity-observation/v1"),
-            operationProfile=dict(pin, limits=limits))
-        authority = Mock(commission=None, resources={})
-        authority.read.side_effect = lambda city: deepcopy(self.source)
-        authority.city.return_value = self.source
+        self.source, authority = city_source()
+        self.ref = self.source["cityDefinitionRef"]
         self.workspace = CityDemandWorkspace(repo, authority)
 
     def understand(self, text):
