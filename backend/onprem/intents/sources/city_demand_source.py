@@ -359,7 +359,8 @@ def compile_startup(source, commission, mapping, template, resources):
             invalid("draft.startup_application_incomplete")
         qos = _qos(service.quality_qos[demand["qualityLevel"]], demand["resolvedQualityProfile"])
         demands.append(ServiceDemand(demand["demandId"], ue_id, service_id,
-                                     service.application_profile_ref, service.required_capabilities, int(rate), qos))
+                                     service.application_profile_ref, service.required_capabilities, int(rate), qos,
+                                     demand["continuityRequirement"]))
         traffic_refs[demand["demandId"]] = profile_ref
         participants[ue_id] = ScenarioUe(ue_id, override, layout) if override is not None else ScenarioUe(ue_id, layout)
     ref = source["scenarioDemandRef"]

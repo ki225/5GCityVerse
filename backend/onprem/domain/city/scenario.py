@@ -27,7 +27,7 @@ class QosDemand(Value):
     five_qi: int | None
 
 
-class ServiceDemand(Value):
+class ServiceDemand(Value, omit_defaults=True):
     demand_id: str
     ue_id: str
     service_id: str
@@ -35,6 +35,7 @@ class ServiceDemand(Value):
     required_capabilities: tuple[str, ...]
     traffic_bps: int
     qos: QosDemand
+    continuity_requirement: str | None = None
 
 
 class ScenarioDefinition(Value):
