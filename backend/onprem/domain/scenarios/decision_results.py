@@ -301,13 +301,13 @@ def discussion(snapshot):
         comparison = None
         demand = d["choice"]["demandId"]
         rows = d.get("comparisons", {}).get(demand, {}).get("metrics", [])
-        rate = next((m for m in rows if m["metric"] == "app_received_bps"), None)
+        rates = [dict(metric="dl_throughput" if m.get("direction") == "DL" else "ul_throughput",
+                      beforeBps=m["before"], afterBps=m["after"]) for m in rows
+                 if m["metric"] == "app_received_bps" and m["before"] is not None and m["after"] is not None]
         baseline = d["baseline"].get(demand) or {}
         if (
             d.get("comparisons", {}).get(demand, {}).get("sameJob")
-            and rate
-            and rate["before"] is not None
-            and rate["after"] is not None
+            and rates
             and baseline.get("observedAt")
         ):
             comparison = dict(
@@ -315,7 +315,7 @@ def discussion(snapshot):
                 observationId=d["afterSampleIds"][0],
                 observedAt=datetime.fromisoformat(d["measuredAt"]).timestamp(),
                 baselineClosedAt=datetime.fromisoformat(baseline["observedAt"]).timestamp(),
-                rates=[dict(metric="ul_throughput", beforeBps=rate["before"], afterBps=rate["after"])],
+                rates=rates,
             )
         view["qosReadbacks"] = [dict(q, operationId=d["id"], receiverComparison=comparison)]
     view["perUeProgress"] = []
@@ -326,7 +326,7 @@ def discussion(snapshot):
             delta = m["after"] - m["before"] if m["before"] is not None and m["after"] is not None else None
             view["perUeProgress"].append(
                 dict(
-                    ueRef=result["ue"],
+                    ueRef=result["ue"], direction=m.get("direction") or "UL",
                     beforeBps=m["before"],
                     afterBps=m["after"],
                     targetBps=m["target"],

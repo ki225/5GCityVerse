@@ -16,6 +16,7 @@ export interface DiscussionQosReadback {
 /** A gNB a failed deploy_gnb left behind; the system refuses to remove it automatically. */
 export interface OrphanedGnb { facilityId: string; workload: string; createdKinds: string[]; manualRemovalRequired: true }
 export interface UeProgress {
+  direction?: 'UL' | 'DL'
   ueRef: string | null; status: 'improved' | 'worse' | 'unchanged' | 'incomparable'
   targetBps: number | null; beforeBps: number | null; afterBps: number | null; deltaBps: number | null
   metBefore: boolean | null; metAfter: boolean | null
@@ -145,13 +146,14 @@ function parseExecution(value: Record<string, any>): Pick<DiscussionView,
 const nullableRate = (value: unknown) => value === null || bounded(value, 1e13)
 const nullableFlag = (value: unknown) => value === null || typeof value === 'boolean'
 function parseUeProgress(value: unknown): UeProgress[] {
-  if (!rows(value,256)) fail()
+  if (!rows(value,512)) fail()
   return value.map(row => {
     if (!(row.ueRef === null || id(row.ueRef)) || !['improved','worse','unchanged','incomparable'].includes(row.status)
       || !nullableRate(row.targetBps) || !nullableRate(row.beforeBps) || !nullableRate(row.afterBps)
       || !(row.deltaBps === null || (typeof row.deltaBps === 'number' && Number.isFinite(row.deltaBps)))
       || !nullableFlag(row.metBefore) || !nullableFlag(row.metAfter)) fail()
-    return {ueRef:row.ueRef,status:row.status as UeProgress['status'],targetBps:row.targetBps,beforeBps:row.beforeBps,
+    if(row.direction!==undefined && row.direction!=='UL' && row.direction!=='DL')fail()
+    return {ueRef:row.ueRef,direction:row.direction,status:row.status as UeProgress['status'],targetBps:row.targetBps,beforeBps:row.beforeBps,
       afterBps:row.afterBps,deltaBps:row.deltaBps,metBefore:row.metBefore,metAfter:row.metAfter}
   })
 }
