@@ -91,6 +91,16 @@ class AuthorizationTest(unittest.IsolatedAsyncioTestCase):
         await self.declined("policy.manual_control", self.auth.authorize(
             "run", "key", self.body, self.choice, self.catalog, self.event))
 
+    async def test_outstanding_measurement_can_complete_during_approval(self):
+        self.current["startupReceipt"]["demands"][1]["pduSessionId"] = 2
+        previous = dict(measurementState="awaiting_interval", targets=dict(d1=[]))
+        self.current["aiDecisions"] = [previous]
+        task = await self.start()
+        previous["measurementState"] = "measured"
+        await self.auth.respond("run", "key", True)
+        grant, _ = await task
+        self.assertEqual(grant["reason"], "verification_pending")
+
     async def test_rejected(self):
         task = await self.start()
         await self.auth.respond("run", "key", False)

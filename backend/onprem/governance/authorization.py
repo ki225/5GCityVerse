@@ -69,7 +69,10 @@ class ActionAuthorization:
                     bindings={k: {name: rows[k].get(name) for name in _BINDINGS} for k in keys})
 
     def recheck(self, run, body, current, choice, catalog, grant):
-        if self._grant(run, body, current, choice, catalog) != grant:
+        fresh = self._grant(run, body, current, choice, catalog)
+        if grant["reason"] == "verification_pending" and fresh["reason"] == "allowed":
+            fresh.update(reason=grant["reason"], requiresApproval=True)
+        if fresh != grant:
             raise ApplicationError(409, "policy.authorization_stale", "The authorized resources changed")
 
     async def authorize(self, run, key, body, choice, catalog, event):
