@@ -631,7 +631,7 @@
   {
     "ref": "declared-transport",
     "kind": "connectivity",
-    "version": "city-20ue-example-v1",
+    "version": "city-20ue-example-v2",
     "data": {
       "links": [
         {
@@ -649,6 +649,90 @@
           "declaredDelayMs": 2.5
         },
         {
+          "fromId": "gnb-1",
+          "toId": "distributed-north",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 1.5
+        },
+        {
+          "fromId": "distributed-north",
+          "toId": "gnb-1",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 1.5
+        },
+        {
+          "fromId": "gnb-1",
+          "toId": "distributed-south",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 1.5
+        },
+        {
+          "fromId": "distributed-south",
+          "toId": "gnb-1",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 1.5
+        },
+        {
+          "fromId": "gnb-1",
+          "toId": "edge-nw",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "edge-nw",
+          "toId": "gnb-1",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "gnb-1",
+          "toId": "edge-ne",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "edge-ne",
+          "toId": "gnb-1",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "gnb-1",
+          "toId": "edge-sw",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "edge-sw",
+          "toId": "gnb-1",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "gnb-1",
+          "toId": "edge-se",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "edge-se",
+          "toId": "gnb-1",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
           "fromId": "gnb-2",
           "toId": "central",
           "interface": "N3",
@@ -661,6 +745,90 @@
           "interface": "N3",
           "reachable": true,
           "declaredDelayMs": 2.5
+        },
+        {
+          "fromId": "gnb-2",
+          "toId": "distributed-north",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 1.5
+        },
+        {
+          "fromId": "distributed-north",
+          "toId": "gnb-2",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 1.5
+        },
+        {
+          "fromId": "gnb-2",
+          "toId": "distributed-south",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 1.5
+        },
+        {
+          "fromId": "distributed-south",
+          "toId": "gnb-2",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 1.5
+        },
+        {
+          "fromId": "gnb-2",
+          "toId": "edge-nw",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "edge-nw",
+          "toId": "gnb-2",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "gnb-2",
+          "toId": "edge-ne",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "edge-ne",
+          "toId": "gnb-2",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "gnb-2",
+          "toId": "edge-sw",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "edge-sw",
+          "toId": "gnb-2",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "gnb-2",
+          "toId": "edge-se",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "edge-se",
+          "toId": "gnb-2",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
         },
         {
           "fromId": "gnb-3",
@@ -677,6 +845,90 @@
           "declaredDelayMs": 2.5
         },
         {
+          "fromId": "gnb-3",
+          "toId": "distributed-north",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 1.5
+        },
+        {
+          "fromId": "distributed-north",
+          "toId": "gnb-3",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 1.5
+        },
+        {
+          "fromId": "gnb-3",
+          "toId": "distributed-south",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 1.5
+        },
+        {
+          "fromId": "distributed-south",
+          "toId": "gnb-3",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 1.5
+        },
+        {
+          "fromId": "gnb-3",
+          "toId": "edge-nw",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "edge-nw",
+          "toId": "gnb-3",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "gnb-3",
+          "toId": "edge-ne",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "edge-ne",
+          "toId": "gnb-3",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "gnb-3",
+          "toId": "edge-sw",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "edge-sw",
+          "toId": "gnb-3",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "gnb-3",
+          "toId": "edge-se",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "edge-se",
+          "toId": "gnb-3",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
           "fromId": "gnb-4",
           "toId": "central",
           "interface": "N3",
@@ -689,6 +941,90 @@
           "interface": "N3",
           "reachable": true,
           "declaredDelayMs": 2.5
+        },
+        {
+          "fromId": "gnb-4",
+          "toId": "distributed-north",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 1.5
+        },
+        {
+          "fromId": "distributed-north",
+          "toId": "gnb-4",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 1.5
+        },
+        {
+          "fromId": "gnb-4",
+          "toId": "distributed-south",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 1.5
+        },
+        {
+          "fromId": "distributed-south",
+          "toId": "gnb-4",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 1.5
+        },
+        {
+          "fromId": "gnb-4",
+          "toId": "edge-nw",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "edge-nw",
+          "toId": "gnb-4",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "gnb-4",
+          "toId": "edge-ne",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "edge-ne",
+          "toId": "gnb-4",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "gnb-4",
+          "toId": "edge-sw",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "edge-sw",
+          "toId": "gnb-4",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "gnb-4",
+          "toId": "edge-se",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
+        },
+        {
+          "fromId": "edge-se",
+          "toId": "gnb-4",
+          "interface": "N3",
+          "reachable": true,
+          "declaredDelayMs": 0.5
         }
       ]
     }

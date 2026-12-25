@@ -179,11 +179,14 @@ def build(ue_count=20, gnb_count=4):
                     elif limit["nfType"] == "UPF":
                         limit["maxInstances"] = 4
         elif record["kind"] == "connectivity":
+            record["version"] = "city-20ue-example-v2"
             links = []
             for name, _, _ in gnbs:
-                for source, target in ((name, "central"), ("central", name)):
-                    links.append({"fromId": source, "toId": target, "interface": "N3",
-                                  "reachable": True, "declaredDelayMs": 2.5})
+                for site in infra:
+                    delay = {"central": 2.5, "distributed": 1.5, "edge": 0.5}[site["kind"]]
+                    for source, target in ((name, site["id"]), (site["id"], name)):
+                        links.append({"fromId": source, "toId": target, "interface": "N3",
+                                      "reachable": True, "declaredDelayMs": delay})
             record["data"] = {"links": links}
         elif record["kind"] == "core":
             record["data"]["maxRegisteredUes"] = max(100, ue_count)
@@ -194,7 +197,10 @@ def build(ue_count=20, gnb_count=4):
 
     runtime = _load_json(METRE / "runtime.json")
     runtime.pop("nativePair", None)
-    runtime["version"] = "city-20ue-example-v1"
+    runtime["version"] = "city-20ue-example-v2"
+    if ue_count > 126:
+        for service, pool in runtime["servicePools"].items():
+            runtime["servicePools"][service] = pool.split("/")[0] + "/18"
     runtime["siteApplications"] = {k: v for k, v in runtime["siteApplications"].items()
                                    if k in site_ids}
     runtime["siteApplications"]["central"]["maxInstances"] = ue_count

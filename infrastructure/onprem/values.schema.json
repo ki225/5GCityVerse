@@ -415,6 +415,19 @@
             }
           }
         },
+        "upfs": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": ["name", "site", "replicas", "n3Host", "n4Address", "n6Host", "uePools"],
+            "properties": {
+              "replicas": { "enum": [0, 1] },
+              "n3Host": { "type": "integer", "minimum": 2, "maximum": 253 },
+              "n6Host": { "type": "integer", "minimum": 2, "maximum": 253 }
+            }
+          }
+        },
         "n3Links": {
           "type": "array",
           "minItems": 2

@@ -2,6 +2,7 @@
 from copy import deepcopy
 from decimal import Decimal
 import hashlib
+from ipaddress import IPv4Address, IPv4Network
 import re
 
 import msgspec
@@ -114,20 +115,50 @@ def compile_city(definition, records, runtime, base):
         master = networks.get(name)
         require(isinstance(master, str) and bool(master.strip()) and master == master.strip(),
                 "explicit nonempty transport master mapping required: " + name)
-    for gnb_id in (selected, *additional):
-        ran = transports[gnb_id]
-        for source, target, direction in ((gnb_id, central, "uplink"), (central, gnb_id, "downlink")):
-            found = [l for l in connectivity if (l.from_id, l.to_id, l.interface) == (source, target, "N3")]
-            require(len(found) == 1 and found[0].reachable, "bootstrap requires both explicit reachable N3 directions in connectivity profile")
-            delay = Decimal(str(found[0].declared_delay_ms)) * 1000
-            require(delay == delay.to_integral_value(), "declared delay must be exactly representable in microseconds")
-            up = direction == "uplink"
-            links.append({"sourceId": ran.workload if up else transport["name"],
-                "targetId": transport["name"] if up else ran.workload,
-                "plane": "N3", "interface": "n3", "direction": direction,
-                "peerIp": transport["n3Subnet"] + "." + ("10" if up else str(ran.n3_host)),
-                "delayUs": int(delay), "computeSiteId": central, "tier": "central", "cellId": gnb_id,
-                "model": "declared-connectivity/v1"})
+    routes = {}
+    for link in connectivity:
+        if link.interface == "N3":
+            pair = (link.from_id, link.to_id)
+            require(pair not in routes, "duplicate N3 direction")
+            if link.reachable:
+                routes[pair] = link
+    peers = {site: [g for g in transports if (g, site) in routes and (site, g) in routes]
+             for site in compiled_sites}
+    require(len(peers[central]) == len(transports), "bootstrap requires both explicit reachable N3 directions in connectivity profile")
+    upfs = [dict(transport, site=central, replicas=1, n3Host=10, n6Host=10)]
+    reserved = {t.n3_host for t in transports.values()} | {10, int(IPv4Address(transport["n4Address"])) % 256}
+    hosts = iter(h for h in range(30, 254) if h not in reserved)
+    for site, policy in sorted(compiled_sites.items()):
+        if not peers[site] or policy["deploymentEligibility"] != "requires-runtime-admission":
+            continue
+        count = min(policy["instanceLimits"].get("UPF", 0), policy["maxNfPods"])
+        for ordinal in range(1 + (site == central), count + 1):
+            host = next(hosts, None)
+            require(host is not None, "UPF slots exceed available transport addresses")
+            name = label(f"upf-{site}-{ordinal}", "UPF slot")
+            require(len(name) <= 54, "UPF evidence service name too long")
+            upfs.append(dict(transport, name=name, site=site, replicas=0, n3Host=host, n6Host=host,
+                             n4Address=transport["n4Address"].rsplit(".", 1)[0] + "." + str(host)))
+    bits = (len(upfs) - 1).bit_length()
+    for name, service in compiled_services.items():
+        pool = IPv4Network(service["uePool"])
+        require(pool.num_addresses >> bits >= max(4, city.ues.count + 2), "UE pool too small for independent UPF pools")
+        for upf, subnet in zip(upfs, pool.subnets(prefixlen_diff=bits)):
+            upf.setdefault("uePools", {})[name] = str(subnet)
+    for upf in upfs:
+        site = upf["site"]
+        for gnb_id in peers[site]:
+            ran = transports[gnb_id]
+            for up in (True, False):
+                link = routes[gnb_id, site] if up else routes[site, gnb_id]
+                delay = Decimal(str(link.declared_delay_ms)) * 1000
+                require(delay == delay.to_integral_value(), "declared delay must be exactly representable in microseconds")
+                links.append({"sourceId": ran.workload if up else upf["name"],
+                    "targetId": upf["name"] if up else ran.workload,
+                    "plane": "N3", "interface": "n3", "direction": "uplink" if up else "downlink",
+                    "peerIp": upf["n3Subnet"] + "." + str(upf["n3Host"] if up else ran.n3_host),
+                    "delayUs": int(delay), "computeSiteId": site, "tier": compiled_sites[site]["tier"], "cellId": gnb_id,
+                    "model": "declared-connectivity/v1"})
     envelope = msgspec.to_builtins(adapter.host_envelope)
     # Decimal strings survive Helm's JSON float decoding even beyond 2**53.
     # The v1 runtime profile remains MiB; this conversion is exact, never rounded.
@@ -149,7 +180,7 @@ def compile_city(definition, records, runtime, base):
         transport_delay["latencyModel"] = compiled_latency_model(adapter.latency_model)
     values["city"].update(schemaVersion="cityverse.city-infra/v2", coordinates=msgspec.to_builtins(city.coordinates),
         sites=compiled_sites, gnbs=cells, slices=compiled_services, hostEnvelope=envelope,
-        transportDelay=transport_delay, n3Links=links)
+        transportDelay=transport_delay, n3Links=links, upfs=upfs)
     values["bootstrap"].update(centralSiteId=central, selectedGnbId=selected)
     values["bootstrap"].pop("additionalGnbIds", None)
     values["bootstrap"].pop("gnbConfigurations", None)

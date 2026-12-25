@@ -68,6 +68,22 @@ class DeclarationTest(unittest.TestCase):
         del data['maxNfPods']
         self.assertTrue(self.validate(documents).valid)
 
+    def test_upf_slots_are_disjoint_and_require_both_n3_directions(self):
+        documents = self.build(4, 2)
+        links = next(p for p in documents['profiles'] if p['kind'] == 'connectivity')['data']['links']
+        links[:] = [l for l in links if l['fromId'] != 'edge-ne']
+        base = load(CHART / 'values.yaml')
+        base['bootstrap']['upf'] = load(CHART / 'profiles' / 'shared-upf.yaml')
+        city = compile_city(documents['city']['definition'], documents['profiles'], documents['runtime'], base)['city']
+        self.assertEqual(len(city['upfs']), 11)
+        self.assertEqual(sum(u['replicas'] for u in city['upfs']), 1)
+        self.assertEqual(len(city['n3Links']), 44)
+        self.assertNotIn('edge-ne', {u['site'] for u in city['upfs']})
+        for field in ('n3Host', 'n4Address', 'n6Host'):
+            self.assertEqual(len(set(u[field] for u in city['upfs'])), 11)
+        for service in city['slices']:
+            self.assertEqual(len({u['uePools'][service] for u in city['upfs']}), 11)
+
     def test_radius_must_be_positive_finite_and_on_gnb(self):
         documents = self.build(4, 2)
         facilities = documents['city']['definition']['facilities']
