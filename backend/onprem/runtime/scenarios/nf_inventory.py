@@ -61,3 +61,46 @@ def nf_replicas(cache, sites):
         except (AttributeError, KeyError, TypeError):
             return None
     return counts
+
+
+def nf_costs(context, options):
+    unknown = dict(status="unknown", totalCost=None, sites={}, options={})
+    commission = getattr(context, "bootstrap_commission", None)
+    cache = context.kube_cache
+    if not commission:
+        return unknown
+    policies = commission.compiled["city"]["sites"]
+    used = nf_replicas(cache, policies)
+    if used is None:
+        return unknown
+    sites, total = {}, 0
+    for site, policy in policies.items():
+        limit, count = policy.get("maxNfPods"), used[site].total()
+        if type(limit) is not int or limit < 0:
+            return unknown
+        cost = count / limit if limit else None
+        if cost is not None and total is not None:
+            total += cost
+        elif not limit and count:
+            total = None
+        sites[site] = dict(tier=policy.get("tier"), maxNfPods=limit, usedNfPods=count,
+                           freeNfPods=max(0, limit - count), cost=None if cost is None else round(cost, 6))
+    priced = {}
+    for name, counts in options.items():
+        try:
+            obj = cache.get("Deployment", name)
+            labels = obj["spec"]["template"]["metadata"]["labels"]
+            site = labels.get("cityverse.io/compute-site-id", labels.get("cityverse.io/site"))
+            nf = nf_role(labels).upper()
+            current, limit = obj["spec"]["replicas"], sites[site]["maxNfPods"]
+            priced[name] = []
+            for replicas in counts:
+                delta = (replicas - current) / limit if limit else None
+                priced[name].append(dict(
+                    replicas=replicas, siteId=site, nfType=nf,
+                    deltaCost=None if delta is None else round(delta, 6),
+                    totalCost=None if delta is None or total is None else round(total + delta, 6)))
+        except (AttributeError, KeyError, TypeError):
+            return unknown
+    return dict(status="known", totalCost=None if total is None else round(total, 6),
+                sites=sites, options=priced)
