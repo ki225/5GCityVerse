@@ -10,6 +10,7 @@ from uuid import uuid4
 import httpx
 
 from backend.onprem.domain.intents.contracts import closed
+from backend.onprem.domain.scenarios.assurance import assurance
 from backend.onprem.governance.authorization import ActionAuthorization
 from backend.onprem.domain.intents.proposal_schema import validate
 from backend.onprem.orchestration.observations.network_state import decision_context
@@ -274,6 +275,15 @@ class DirectDecisionRunner:
                 grant, at_dispatch = await self.authorization.authorize(
                     run, key, body, choice, lambda: self.catalog, event)
                 selected = grant["affectedDemands"]
+                latest = assurance(at_dispatch, targets)
+                if targets and selected and (
+                    any(latest["demands"][k]["status"] not in ("met", "violated") for k in selected)
+                    or (latest["status"] == "met" and parameters["replicas"] > grant["deployment"][2])
+                ):
+                    await event("completed", action="hold", choice=dict(kind="hold"), outcome="hold",
+                                reason="核准後的最新量測不足以支持原提案，維持現有 NF Pod。",
+                                assurance=latest, provenance=provenance)
+                    return "hold"
                 baseline = {
                     s["demandId"]: s
                     for s in at_dispatch.get("recentIntervals", [])

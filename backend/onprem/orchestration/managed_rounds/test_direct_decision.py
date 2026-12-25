@@ -115,6 +115,21 @@ class DecisionTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self.current["aiDecisions"][-1]["delegation"]["state"], "completed")
 
+    async def test_expired_baseline_after_approval_keeps_deployment(self):
+        from backend.onprem.domain.scenarios.test_nf_outcomes import TARGETS, sample
+
+        self.body["qualityTargets"] = {"d": TARGETS}
+        self.current["startupReceipt"]["demands"][0].update(jobId="j1", jobStartedAt=900)
+        self.current["recentIntervals"] = [dict(sample(bps=1), demandId="d", ueId="u")]
+        task = asyncio.create_task(self.runner.run(scenario_run_id="run"))
+        await asyncio.wait_for(self.waiting.wait(), 2)
+        pending, = self.runner.authorization.pending()
+        await self.runner.authorization.respond("run", pending["decisionId"], True)
+        self.assertEqual(await task, "hold")
+        decision = self.current["aiDecisions"][-1]
+        self.assertEqual(decision["assurance"]["demands"]["d"]["reasons"], ["evidence_stale"])
+        self.execute.assert_not_awaited()
+
     async def test_expiry(self):
         self.runner.authorization.config["approval_timeout_seconds"] = 0.02
         await self.runner.run(scenario_run_id="run")
