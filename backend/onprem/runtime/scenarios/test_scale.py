@@ -2,6 +2,7 @@ import asyncio
 import json
 import unittest
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from backend.onprem.core.resource_locks import ResourceLocks
 from backend.onprem.runtime.scenarios.decision_actions import DecisionActions
@@ -15,7 +16,8 @@ class ScaleTest(unittest.IsolatedAsyncioTestCase):
         self.write_error = None
         cache = SimpleNamespace(client=SimpleNamespace(run=self.run_kubectl), get=self.get, wait_for=self.wait_for)
         context = SimpleNamespace(kube_cache=cache, resource_locks=ResourceLocks())
-        self.actions = DecisionActions(context, dict(kubernetes_scale=dict(deployments={"worker": "NRF"})))
+        self.actions = DecisionActions(context, dict(kubernetes_scale=dict(deployments={"worker": "NRF"})),
+                                       recheck=AsyncMock(), deployment=("u", 5, 1))
 
     def get(self, *args, **kwargs):
         status = dict.fromkeys(("replicas", "updatedReplicas", "readyReplicas"), self.replicas)
@@ -56,6 +58,18 @@ class ScaleTest(unittest.IsolatedAsyncioTestCase):
             await self.scale()
         self.assertEqual(caught.exception.safe_evidence["status"], status)
         self.assertEqual(self.writes, writes)
+
+    async def test_replaced_since_approval(self):
+        self.change(3)
+        with self.assertRaises(RuntimeError):
+            await self.scale()
+        self.assertEqual(self.writes, [])
+
+    async def test_revoked_while_waiting(self):
+        self.actions.recheck.side_effect = PermissionError
+        with self.assertRaises(PermissionError):
+            await self.scale()
+        self.assertEqual(self.writes, [])
 
     async def test_success(self):
         self.assertEqual((await self.scale())["previousReplicas"], 1)

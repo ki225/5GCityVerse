@@ -74,7 +74,9 @@ async def session_rates(row, supi, action):
 
 
 class DecisionActions:
-    def __init__(self, context, config):
+    def __init__(self, context, config, *, recheck, deployment=None):
+        self.recheck = recheck
+        self.deployment = deployment
         self.context = context
         self.config = config
         self.cache = context.kube_cache
@@ -144,6 +146,9 @@ class DecisionActions:
             try:
                 before = await observe()
                 previous, uid = before["spec"]["replicas"], before["metadata"]["uid"]
+                await self.recheck()
+                if (uid, before["metadata"]["generation"], previous) != self.deployment:
+                    raise RuntimeError("Deployment changed since approval")
                 owned = before["metadata"]["generation"] + (count != previous)
                 write = asyncio.create_task(resize(before, count))
                 if cancelled := await finish(write):
@@ -164,7 +169,7 @@ class DecisionActions:
     async def execute(self, run, body, action):
         kind = action["kind"]
         if kind == "deploy_gnb":
-            return await deploy(self.context, run, action["facility"])
+            return await deploy(self.context, run, action["facility"], self.recheck)
         if kind == "scale_nf":
             return await self.scale(action)
         direct = self.context.round_coordinator.direct
@@ -180,6 +185,8 @@ class DecisionActions:
             rows = {r["demandId"]: r for r in current["startupReceipt"]["demands"] if r["ueId"] == ue}
             row = rows[demand.demand_id]
             config = await asyncio.to_thread(self.context.city_observation_configuration.scenario_resources)
+
+            await self.recheck()
 
             def resources(r):
                 return DemandResources(self.context, run, demands[r["demandId"]], participant, r, config)

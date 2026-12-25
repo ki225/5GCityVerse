@@ -25,7 +25,9 @@ class DecisionTest(unittest.IsolatedAsyncioTestCase):
         self.context = SimpleNamespace(
             agent_registry=AgentRegistry(), agent_journal=Mock(), resource_locks=ResourceLocks(),
             intent_discussion_model=SimpleNamespace(client=self.client),
-            kube_cache=SimpleNamespace(list=lambda kind: [], synced=set(), errors={}),
+            kube_cache=SimpleNamespace(list=lambda kind: [], synced={"Deployment"}, errors={},
+                                       get=lambda *args: dict(metadata=dict(uid="x", generation=1),
+                                                              spec=dict(replicas=1))),
             round_coordinator=SimpleNamespace(direct=self.direct))
         self.runner = decisions.DirectDecisionRunner(self.context, dict(
             providers=dict(kubernetes_scale=dict(deployments={"worker": "NRF"}))))

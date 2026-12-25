@@ -5,7 +5,8 @@ import time
 from backend.onprem.governance.policy import ACTION_FIELDS, evaluate
 from backend.onprem.core.errors import ApplicationError
 
-_BINDINGS = ("podUid", "applicationPodUid", "jobId", "pduSessionId")
+_BINDINGS = ("podUid", "applicationPodUid", "applicationServiceUid", "actualGnbId", "jobId", "jobStartedAt",
+             "pduSessionId", "trafficStarted", "pduEstablished", "resumeTraffic")
 _LIMITS = {
     "allowed_actions": lambda v: type(v) is list and all(type(x) is str and x in ACTION_FIELDS for x in v),
     "allowed_ues": lambda v: type(v) is list and all(type(x) is str and x for x in v),
@@ -50,8 +51,15 @@ class ActionAuthorization:
         if current["roundId"] != run:
             raise ApplicationError(409, "policy.stale_run", "The scenario round changed")
         rows = {r["demandId"]: r for r in current["startupReceipt"]["demands"]}
-        keys = {*grant["affectedDemands"], *([choice["demandId"]] if "demandId" in choice else [])}
-        return dict(grant, choice=dict(choice),
+        keys = grant["affectedDemands"]
+        deployment = None
+        if choice["kind"] == "scale_nf":
+            cache = self.context.kube_cache
+            item = cache.get("Deployment", choice["deployment"])
+            if not item or "Deployment" not in cache.synced or "Deployment" in cache.errors:
+                raise ApplicationError(409, "policy.target_unknown", "Deployment is not synchronized")
+            deployment = (item["metadata"]["uid"], item["metadata"]["generation"], item["spec"]["replicas"])
+        return dict(grant, choice=dict(choice), deployment=deployment,
                     bindings={k: {name: rows[k].get(name) for name in _BINDINGS} for k in keys})
 
     def recheck(self, run, body, current, choice, catalog, grant):

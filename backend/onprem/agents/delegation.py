@@ -46,7 +46,8 @@ class Delegation:
             await send("accepted")
             await check()
             failure = "escalated"
-            result = await DecisionActions(self.context, self.providers).execute(run, body, choice)
+            actions = DecisionActions(self.context, self.providers, recheck=check, deployment=grant.get("deployment"))
+            result = await actions.execute(run, body, choice)
         except asyncio.CancelledError:
             await close("cancelled")
             raise

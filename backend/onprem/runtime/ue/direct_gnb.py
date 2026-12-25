@@ -24,11 +24,12 @@ def serving_topology(context):
     return with_cells(compiled, extra) if extra else compiled
 
 
-async def deploy(context, run, facility):
+async def deploy(context, run, facility, recheck):
     cell = candidates(context)[facility]
     work = cell["workload"]
     cache = context.kube_cache
     async with context.resource_locks.hold("gnb:" + facility):
+        await recheck()
         templates = context.direct_gnb_templates
         docs = manifests(context.bootstrap_commission, cell, templates)
         for doc in docs:
