@@ -49,7 +49,7 @@ export interface NativeExecution {
   status: 'not_started'|'queued'|'running'|'partial'|'failed'|'completed'|'unknown'|'cancelled'|'blocked'
   operationRef?: {kind:'scenario_startup';operationId:string}|null
   submission?: ScenarioSubmission|null
-  demands?: Array<{demandId:string;ueId:string;position?:ServiceDemand['position'];positionSource?:'demand'|'bootstrap';state:string;reason?:string;registrationObserved?:true;pduSessionId?:number;applicationReady?:boolean;probeRetryAvailable?:true;retryableProbeCommandId?:string;trafficRunIds?:string[];receiverTrafficObserved?:boolean;receiverMeasurementInvalid?:true;receiverMeasurement?:{nativeJobId:string;receivedBytes:number;receivedMbps:number;packets:number;lostPackets:number;seconds:number}}>
+  demands?: Array<{demandId:string;ueId:string;subIntentTasks?:Record<string,{outcome:string;dependsOn:string[]}>;position?:ServiceDemand['position'];positionSource?:'demand'|'bootstrap';state:string;reason?:string;registrationObserved?:true;pduSessionId?:number;applicationReady?:boolean;probeRetryAvailable?:true;retryableProbeCommandId?:string;trafficRunIds?:string[];receiverTrafficObserved?:boolean;receiverMeasurementInvalid?:true;receiverMeasurement?:{nativeJobId:string;receivedBytes:number;receivedMbps:number;packets:number;lostPackets:number;seconds:number}}>
   qualityVerified?: false
 }
 export interface CityAdmission {
@@ -239,6 +239,8 @@ function parseNativeExecution(value:Record<string,any>, bounds?:MetreBounds):Nat
         ||(row.receiverTrafficObserved!==undefined&&typeof row.receiverTrafficObserved!=='boolean')
         ||(row.trafficRunIds!==undefined&&(!Array.isArray(row.trafficRunIds)||!row.trafficRunIds.every(string))))invalid()
       const sample=row.receiverMeasurement
+      if(row.subIntentTasks!==undefined&&(!object(row.subIntentTasks)||Object.values(row.subIntentTasks).some(task=>
+        !object(task)||!string(task.outcome)||!Array.isArray(task.dependsOn)||!task.dependsOn.every(string))))invalid()
       if(row.probeRetryAvailable!==undefined || row.retryableProbeCommandId!==undefined){
         if(row.probeRetryAvailable!==true || typeof row.retryableProbeCommandId!=='string'
           || !/^probe-[a-f0-9]{64}$/.test(row.retryableProbeCommandId))invalid()
@@ -258,7 +260,7 @@ function parseNativeExecution(value:Record<string,any>, bounds?:MetreBounds):Nat
       if(row.positionSource!==undefined && !['demand','bootstrap'].includes(row.positionSource))invalid()
       if(row.position!==undefined)validatePosition(row.position,bounds)
       return {...(row.positionSource===undefined?{}:{positionSource:row.positionSource}),...(row.position===undefined?{}:{position:{...row.position}}),demandId:row.demandId,ueId:row.ueId,state:row.state,reason:row.reason,
-        probeRetryAvailable:row.probeRetryAvailable,retryableProbeCommandId:row.retryableProbeCommandId,
+        subIntentTasks:row.subIntentTasks,probeRetryAvailable:row.probeRetryAvailable,retryableProbeCommandId:row.retryableProbeCommandId,
         registrationObserved:row.registrationObserved,pduSessionId:row.pduSessionId,applicationReady:row.applicationReady,trafficRunIds:row.trafficRunIds,
         receiverTrafficObserved:row.receiverTrafficObserved,receiverMeasurement,...(receiverMeasurementInvalid?{receiverMeasurementInvalid}:{})}
     })

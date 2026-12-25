@@ -158,7 +158,7 @@ class CityDemandRepository(Journal):
             receipt = snapshot.get("startupReceipt") or {}
             result["demands"] = [{k: d[k] for k in (
                 "demandId", "ueId", "state", "step", "reason", "position", "positionSource",
-                "expectedGnbId", "actualGnbId", "pduSessionId", "applicationReady", "trafficRunIds",
+                "expectedGnbId", "actualGnbId", "pduSessionId", "applicationReady", "trafficRunIds", "subIntentTasks",
                 "receiverMeasurement", "measurementError", "cleanupStatus", "cleanupError") if d.get(k) is not None}
                 | {**({"registrationObserved": True} if d.get("registered") else {}),
                    "receiverTrafficObserved": d.get("receiverVerified", False)}

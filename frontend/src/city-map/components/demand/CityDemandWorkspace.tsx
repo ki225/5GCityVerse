@@ -15,6 +15,10 @@ import { PulseValue } from '../CityMotion'
 import { IntentNegotiation } from './IntentNegotiation'
 import { IntentUnderstanding } from './IntentUnderstanding'
 import { CatalogState } from './CatalogState'
+const taskStatus:Record<string,string>={
+  completed:'完成',skipped:'略過',pending:'待執行',running:'執行中',failed:'失敗',blocked:'受阻',canceled:'取消'
+}
+
 export function CityStartupView({state,refresh,resumeApplication,retryProbe,readReceiver,recoverWorkload,runDiscussion,canRunDiscussion=false}: {
   state:WorkspaceState;refresh:()=>void;resumeApplication?:()=>void;retryProbe?:(id:string)=>void;readReceiver?:()=>void;recoverWorkload?:()=>void;runDiscussion?:()=>void;canRunDiscussion?:boolean
 }){
@@ -29,6 +33,13 @@ export function CityStartupView({state,refresh,resumeApplication,retryProbe,read
     </div>
     {execution.demands&&execution.demands.length>0&&<p data-testid="city-receiver-summary"><PulseValue value={receiverSummaryText(receiverSummary)}>{receiverSummaryText(receiverSummary)}</PulseValue></p>}
     {execution.demands?.filter(row=>row.position && row.positionSource).map(row=><div key={row.demandId}>{row.ueId} · {positionText(row.position,row.positionSource)}</div>)}
+    {execution.demands?.map(row=>row.subIntentTasks&&<details className="rounded border p-2" key={row.demandId}>
+      <summary>{row.ueId} · 啟動任務 {Object.values(row.subIntentTasks).filter(t=>['completed','skipped'].includes(t.outcome)).length}/{Object.keys(row.subIntentTasks).length}</summary>
+      <ol>{Object.entries(row.subIntentTasks).map(([name,task])=><li key={name} className="mt-1 break-words">
+        <strong>{taskStatus[task.outcome]??task.outcome}</strong> · {name}
+        {task.dependsOn.length>0&&<div className="text-slate-500">前置任務 {task.dependsOn.join('、')}</div>}
+      </li>)}</ol>
+    </details>)}
     {readiness?<><p>最近一次即時連線檢查 · 觀測 UE {readiness.observedUes}/{readiness.requestedUes}</p>
       <p>UE 註冊{readiness.checks.registered?'已確認':'待確認'} · 即時接收端量測{readiness.checks.receiverWindowFresh?'已回讀':'待回讀'}</p>
       </>:null}
