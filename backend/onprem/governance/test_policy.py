@@ -63,6 +63,27 @@ class PolicyTest(unittest.TestCase):
         wire = dict(msgspec.to_builtins(row), continuityRequirement=OBSERVE_CONTINUITY)
         self.assertEqual(msgspec.convert(wire, type=ServiceDemand).continuity_requirement, OBSERVE_CONTINUITY)
 
+    def test_shared_rate_floor(self):
+        from backend.onprem.domain.intents.quality_targets import QUALITY_THRESHOLDS, quality_targets
+        targets = quality_targets(QUALITY_THRESHOLDS["基本"], 5000, 7200)
+        self.body["qualityTargets"] = dict(d1=targets, d2=targets)
+        self.declined(409, "shared_rate_conflict")
+        self.current["startupReceipt"]["demands"][1]["pduSessionId"] = 2
+        self.assertFalse(self.run_policy()["requiresApproval"])
+
+    def test_unverified_change_needs_review(self):
+        self.current["aiDecisions"] = [dict(measurementState="awaiting_interval", targets={"d2": []})]
+        self.assertEqual(self.run_policy()["reason"], "verification_pending")
+        self.declined(409, "already_active", "start_service_flows", dict(demandId="d1"))
+
+    def test_replacement_closes_only_overlapping_windows(self):
+        from backend.onprem.domain.scenarios.decision_results import record_event
+        pending = [dict(id=key, targets={key: []}, measurementState="awaiting_interval") for key in ("d1", "d2")]
+        self.current["aiDecisions"] = [*pending, dict(id="new", at="now", cycle=2, targets={"d1": []})]
+        record_event(self.current, ("new", "applied", dict(applied=True)), "now")
+        self.assertEqual(pending[0]["measurementState"], "superseded")
+        self.assertEqual(pending[1]["measurementState"], "awaiting_interval")
+
     def test_inactive_session(self):
         self.current["startupReceipt"]["demands"][0]["pduEstablished"] = False
         self.declined(409, "no_session")

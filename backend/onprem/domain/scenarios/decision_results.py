@@ -47,6 +47,13 @@ def record_event(snapshot, item, stamp):
         )
         del decisions[:-1000]
     d = next(row for row in reversed(decisions) if row["id"] == key)
+    if phase == "applied" and fields.get("applied"):
+        for prior in decisions:
+            if prior is d or prior.get("measurementState") != "awaiting_interval":
+                continue
+            unresolved = set(prior.get("targets", {})) - set(prior.get("comparisons", {}))
+            if unresolved.intersection(d.get("targets", {})):
+                prior.update(measurementState="superseded", supersededBy=key, endedAt=stamp)
     d.update(fields, phase=phase)
     timings = d.get("phaseTimings")
     measurement = d.get("measurementState")

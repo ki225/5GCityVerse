@@ -1,5 +1,6 @@
 from backend.onprem.core.errors import ApplicationError
 from backend.onprem.domain.intents.city_resolution import OBSERVE_CONTINUITY
+from backend.onprem.domain.intents.quality_targets import is_rate_target
 
 ACTION_FIELDS = {
     "start_service_flows": {"demandId": str},
@@ -91,6 +92,21 @@ def evaluate(registry, catalog, body, current, action, *, allowed_actions=None, 
             live(key) and demands[key].get("continuityRequirement") != OBSERVE_CONTINUITY for key in affected):
         _decline(403, "continuity_protected", "The action would interrupt a protected connection")
 
+    if kind == "update_qos":
+        targets = body.get("qualityTargets", {})
+        required = sum(max((t["threshold"] for t in targets.get(key, []) if is_rate_target(t)), default=0)
+                       for key in affected)
+        if action["uplinkKbps"] * 1000 < required:
+            _decline(409, "shared_rate_conflict", "The rate would violate an affected service target")
+    if kind == "start_service_flows" and rows[target].get("trafficStarted"):
+        _decline(409, "already_active", "Traffic is already active")
+    for previous in reversed(current.get("aiDecisions", [])):
+        if previous.get("measurementState") != "awaiting_interval":
+            continue
+        unresolved = set(previous.get("targets", {})) - set(previous.get("comparisons", {}))
+        if unresolved.intersection(affected):
+            return dict(agentId=agent_id, requiresApproval=True, affectedDemands=affected,
+                        reason="verification_pending")
     reason = ("infrastructure_change" if kind in _INFRASTRUCTURE
               else "disruptive_action" if kind in _DISRUPTIVE
               else "shared_effect" if len(affected) > 1 else "allowed")
