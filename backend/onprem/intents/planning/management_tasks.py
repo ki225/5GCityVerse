@@ -49,7 +49,8 @@ def _finish(plan, tasks, summary=None):
 
 
 def build_plan(registry, *, scenario_run_id, scenario_revision, demands, assurance, agent_reviews,
-               nf_deployment, eligible, action_authorized, previous=None, intent_id=None):
+               nf_deployment, eligible, action_authorized, previous=None, intent_id=None,
+               objectives=(), config_revision=None):
     prefix = f'{scenario_run_id}@{scenario_revision}'
     same = bool(previous and previous['scenarioRunId'] == scenario_run_id
                 and previous['scenarioRevision'] == scenario_revision
@@ -81,6 +82,10 @@ def build_plan(registry, *, scenario_run_id, scenario_revision, demands, assuran
             violations.append('unverified')
         elif status == 'met' and can_save:
             violations.append('cost')
+        explicit = [g for g in objectives if g['demandId'] == key]
+        affected = [dict(metric=g['metric'], priority=g['priority']) for g in explicit
+                    if not verified or g['metric'] in violations]
+        affected.sort(key=lambda g: -g['priority'])
         items = {domain: [i for i in messages.get(domain, {}).get('evidence', {}).get('items', ())
                           if i['id'] == key or (domain == 'resource' and i.get('kind') != 'Demand')]
                  for domain in _DOMAINS}
@@ -89,7 +94,8 @@ def build_plan(registry, *, scenario_run_id, scenario_revision, demands, assuran
         required = [d for d in _DOMAINS if d in flagged or any(d in _REVIEWS[v] for v in violations)]
         inputs = dict(targets=demand.get('qualityTargets', []), status=status,
                       sequence=evidence.get('sequence'), observedAt=evidence.get('observedAt'),
-                      values=evidence.get('values'), bindings=[demand.get(k) for k in _BINDINGS])
+                      values=evidence.get('values'), bindings=[demand.get(k) for k in _BINDINGS],
+                      objectives=explicit, configRevision=config_revision)
 
         observe = f'{prefix}/{key}/observe'
         task = _task(registry, 'observation', (), demand=key, capability='observe_network')
@@ -106,16 +112,19 @@ def build_plan(registry, *, scenario_run_id, scenario_revision, demands, assuran
             task = _task(registry, 'review', (observe,), demand=key, domain=domain)
             message = messages.get(domain)
             if task['status'] == 'pending':
-                if message:
+                if tasks[observe]['status'] == 'blocked':
+                    task.update(status='blocked', reason='prerequisite_blocked')
+                elif message:
                     mine = [i for i in items[domain] if i['id'] == key]
                     task.update(status='completed',
                                 assessment=(mine[0] if mine else message)['assessment'])
                 else:
                     task.update(status='blocked', reason='review_missing')
-            if task['status'] == 'blocked':
+            if task['status'] == 'blocked' and task['reason'] != 'prerequisite_blocked':
                 blockers.add(f"{task['reason']}:{task['agentId'] or domain}")
             revision = registry.revision(task['agentId']) if task['agentId'] else None
-            unchanged = reuse(review_id, task, [inputs, items[domain], revision],
+            unchanged = reuse(review_id, task, [inputs, items[domain], revision, task.get('assessment'),
+                                                tasks[observe]['inputDigest']],
                               verified and task.get('assessment') != 'unknown') and unchanged
             ids.append(review_id)
 
@@ -127,8 +136,13 @@ def build_plan(registry, *, scenario_run_id, scenario_revision, demands, assuran
             targetIds=[dict(targetId=t['targetId'], direction=t.get('direction'))
                        for t in demand.get('qualityTargets', [])],
             evidenceStatus=status, evidenceSequence=evidence.get('sequence'),
-            violations=violations, taskIds=ids))
+            violations=violations, taskIds=ids, goals=affected,
+            priority=affected[0]['priority'] if affected else None))
 
+    subintents.sort(key=lambda s: ('unverified' not in s['violations'],
+                                   not set(s['violations']) & set(_VIOLATIONS.values()),
+                                   -(s['priority'] or 0)))
+    uncertain = bool(unverified(demands, assurance))
     planner = f'{prefix}/plan'
     tasks[planner] = _task(registry, 'planner', leaves, capability='plan_actions')
     if tasks[planner]['status'] == 'blocked':
@@ -141,18 +155,20 @@ def build_plan(registry, *, scenario_run_id, scenario_revision, demands, assuran
             blockers.add(f"{scale['reason']}:{scale['agentId'] or 'scale_nf'}")
         if not action_authorized:
             blockers.add('not_authorized')
-        if blockers:
-            scale.update(status='blocked', reason=scale['reason'] or 'prerequisite_blocked')
-        tasks[f'{prefix}/scale_nf'] = scale
         verify = _task(registry, 'verification', (f'{prefix}/scale_nf',), capability='observe_network')
-        if blockers:
+        if verify['status'] == 'blocked':
+            blockers.add(f"{verify['reason']}:{verify['agentId'] or 'observe_network'}")
+        if blockers or uncertain:
+            scale.update(status='blocked', reason=scale['reason'] or 'prerequisite_blocked')
             verify.update(status='blocked', reason=verify['reason'] or 'prerequisite_blocked')
+        tasks[f'{prefix}/scale_nf'] = scale
         tasks[f'{prefix}/verify'] = verify
 
-    allowed = candidate and not blockers
+    allowed = candidate and not blockers and not uncertain
     summary = (f'已拆解 {len(subintents)} 項需求，重新規劃 {len(replanned)} 項、沿用 {len(reused)} 項工作。'
                + ('可評估 NF 副本調整。' if allowed
                   else '必要的代理或授權無法使用，暫停 NF 副本調整。' if blockers
+                  else '部分需求缺少有效量測，暫不調整 NF 副本。' if uncertain
                   else '目前沒有可執行的 NF 副本調整。'))
     plan = dict(
         schemaVersion='cityverse.management-plan/v1', scenarioRunId=scenario_run_id,
@@ -183,9 +199,15 @@ def bound_changes(goals, options, *, demands, assurance, decisions):
     if not goals['allowScaling'] or unverified(demands, assurance):
         return {}
     tried = set(failed_choices(decisions))
+    last = decisions[-1] if decisions else {}
+    choice = last.get('choice') or {}
+    settled = (choice.get('deployment') if last.get('applied') and not last.get('rollback')
+               and choice.get('kind') == 'scale_nf'
+               and all(assurance['demands'][k]['status'] == 'met' for k in demands) else None)
     result = {}
     for name, changes in options.items():
         kept = [c for c in changes if c.get('deltaCost') is not None and (name, c['replicas']) not in tried
+                and (name != settled or c['deltaCost'] >= 0)
                 and (goals['allowReconnect'] or c['nfType'] != 'UPF' or not c['replicas'])]
         if goals['objective'] != 'quality':
             step = min((c['deltaCost'] for c in kept if c['deltaCost'] > 0), default=0)

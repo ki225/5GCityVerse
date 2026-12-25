@@ -224,6 +224,8 @@ class DirectDecisionRunner:
                         scenario_revision=body["cityScenarioDefinition"]["scenarioRevision"], demands=demands,
                         assurance=data["assurance"], agent_reviews=data["agentReviews"], nf_deployment=costs,
                         eligible=eligible, action_authorized="scale_nf" in self.catalog,
+                        objectives=goals["targets"],
+                        config_revision=body["cityScenarioDefinition"].get("configRevision"),
                         previous=next((d["taskPlan"] for d in reversed(history) if d.get("taskPlan")), None))
                     if not goals["allowScaling"]:
                         held = "管理目標未允許調整 NF 副本，維持現有部署。"
@@ -237,6 +239,8 @@ class DirectDecisionRunner:
                     data["management"] = dict(
                         {k: goals[k] for k in ("objective", "targets", "allowScaling", "allowReconnect")},
                         failedChanges=management_tasks.failed_choices(history)[-10:],
+                        subintents=[{k: s[k] for k in ("demandId", "priority", "goals", "violations", "targetIds")}
+                                    for s in tasks["subintents"]],
                         recovery={k: dict(incident=(v.get("incident") or {}).get("state"),
                                           consecutiveBreaches=v.get("consecutiveBreaches"),
                                           consecutiveMet=v.get("consecutiveMet"),
@@ -314,7 +318,8 @@ class DirectDecisionRunner:
                         "For sustained breaches recommend renegotiation without silently lowering any target. "
                         "Explain your choice in Traditional Chinese."
                         + ("" if goals is None else
-                           " Follow management.objective and target priority (5 is highest). A target limit is the "
+                           " Follow management.objective and target priority (5 is highest). Address "
+                           "management.subintents in listed order. A target limit is the "
                            "worst acceptable bound, not a new target. Never degrade a met target or retry a "
                            "failedChanges entry. Use recovery evidence; hold when the cause is unknown."),
                         schema,
