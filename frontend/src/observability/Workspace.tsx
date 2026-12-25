@@ -1,6 +1,7 @@
 import { useEffect, useState, type ComponentType, type MouseEvent } from 'react';
 import './workspace.css';
 import Events from './Events';
+import Logs from './Logs';
 
 const VIEW_LABELS = { overview: '總覽', events: '事件', logs: '日誌', metrics: '指標', experiments: '實驗歷史' } as const;
 const RANGE_LABELS = { '15m': '最近 15 分鐘', '1h': '最近 1 小時', '24h': '最近 24 小時', all: '全部' } as const;
@@ -20,7 +21,7 @@ function Placeholder(_props: ObservabilityViewProps) {
 const VIEWS: Record<ObservabilityView, ComponentType<ObservabilityViewProps>> = {
     overview: Placeholder,
     events: Events,
-    logs: Placeholder,
+    logs: Logs,
     metrics: Placeholder,
     experiments: Placeholder,
 };
@@ -97,7 +98,7 @@ export function ObservabilityWorkspace({ view, filters, navigate }: {
     const apply = (next: Partial<ObservabilityFilters>) => {
         const target = new URL(hrefFor(view, { ...filters, ...next }), window.location.origin);
         for (const [key, value] of new URLSearchParams(window.location.search)) {
-            if (!['range', 'roundId', 'at', 'before'].includes(key)) target.searchParams.set(key, value);
+            if (!['range', 'roundId', 'at', 'before'].includes(key)) target.searchParams.append(key, value);
         }
         const href = target.pathname + target.search;
         if (href !== window.location.pathname + window.location.search) navigate(href);
