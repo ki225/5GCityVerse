@@ -5,6 +5,7 @@ import json
 
 from backend.onprem.core.struct_digest import digest
 from backend.onprem.domain.city.definitions import Position
+from backend.onprem.domain.city.profiles import DIRECTIONAL_RECEIVER_INTERVAL_SECONDS
 from backend.onprem.domain.city.startup import deployed_gnb_cells, distance, selected_gnb
 from backend.onprem.domain.evidence.registration import BINARY, SOCKET
 from backend.onprem.runtime.resources.application_readback import application_manifest
@@ -181,6 +182,8 @@ class DemandResources:
             for container in doc['spec']['containers']:
                 probe = container.get('readinessProbe', {})
                 port = listeners.get(container['name'])
+                if port and container['command'][-2:] == ['-i', '5']:
+                    container['command'][-1] = str(DIRECTIONAL_RECEIVER_INTERVAL_SECONDS)
                 if port and probe.get('tcpSocket', {}).get('port') == port:
                     del probe['tcpSocket']
                     script = (f"awk '$2 ~ /:{port:04X}$/ && $4 == \"0A\" {{ok=1}} END {{exit !ok}}' "

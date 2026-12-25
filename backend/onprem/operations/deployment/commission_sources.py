@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import shlex
 from backend.onprem.core.config_files import require
+from backend.onprem.domain.city.profiles import DIRECTIONAL_RECEIVER_INTERVAL_SECONDS
 from backend.onprem.operations.deployment.commission_catalog import write_catalog
 from backend.onprem.runtime.resources.application_readback import application_echo_container, application_echo_service_ports
 from backend.onprem.runtime.resources.applications import validate_catalog
@@ -18,7 +19,7 @@ def application_catalog(c, node, manager, slot_count=None):
     for direction, name, port in [('ul','traffic',5201),('dl','traffic-dl',5203)]:
         listeners[direction] = dict(container=name, port=port)
         containers.append(dict(name=name,image=manager, command=['iperf3','-s','-p',str(port),
-            '--json-stream','--forceflush','-i','1'], env=[dict(name='TMPDIR',value='/dev/shm')],
+            '--json-stream','--forceflush','-i',str(DIRECTIONAL_RECEIVER_INTERVAL_SECONDS)], env=[dict(name='TMPDIR',value='/dev/shm')],
             ports=[dict(containerPort=port,protocol=p) for p in ('TCP','UDP')],
             readinessProbe=dict(tcpSocket=dict(port=port),periodSeconds=5,timeoutSeconds=2),
             securityContext=dict(allowPrivilegeEscalation=False,readOnlyRootFilesystem=True,capabilities=dict(drop=['ALL'])),

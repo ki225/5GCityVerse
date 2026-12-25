@@ -309,7 +309,7 @@ class ProfileCatalog:
         raise LookupError("profile reference is not present in the supplied catalog")
 
 
-DIRECTIONAL_RECEIVER_INTERVAL_SECONDS = 5
+DIRECTIONAL_RECEIVER_INTERVAL_SECONDS = 1
 
 
 MIN_TARGET_SEND_BPS = 100_000

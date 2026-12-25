@@ -66,7 +66,7 @@ def validate_catalog(templates, slots):
                 listener = next(v for v in listeners.values() if v['container'] == container['name'])
                 expected_command = ['iperf3', '-s', '-p', str(listener['port']), '--json-stream',
                                     '--forceflush', '-i', str(DIRECTIONAL_RECEIVER_INTERVAL_SECONDS)]
-                if (container.get('command') != expected_command
+                if (container.get('command') not in (expected_command, expected_command[:-1] + ['5'])
                         or container.get('args')
                         or any(not any(p.get('port') == listener['port'] and p.get('targetPort') == listener['port']
                             and p.get('protocol') == protocol for p in template['service']['spec']['ports']) for protocol in ('TCP', 'UDP'))):
