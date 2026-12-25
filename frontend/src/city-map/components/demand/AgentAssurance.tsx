@@ -1,8 +1,10 @@
 import { useEffect, useState } from 'react'
+import { formatRate } from '../../domain/rateFormat'
 import { retryCityDiscussion } from '../../../onprem/services/scenarioFlow'
 import { readAssurance, setAgentMode, type Assurance, type Mode } from '../../../services/intent/assurance'
 
 const labels: Record<string, string> = {
+  app_received_bps: '平均接收速率', app_rtt_ms: '往返時間 P95', app_probe_loss_ratio: '探測遺失率',
   met: '達標', violated: '未達標', unknown: '無法判定', pending: '等待中',
   feasible: '可行', infeasible: '不可行', fresh: '最新', stale: '過期',
   qos: '品質代理', resource: '資源代理', ran: '無線接取代理', core: '核心網代理',
@@ -21,6 +23,8 @@ const labels: Record<string, string> = {
   pdu_not_established: 'PDU 工作階段未建立', pdu_missing: '缺少 PDU 工作階段', continuity_lost: '傳輸中斷',
   session_changed: 'PDU 工作階段已變更', no_demands: '沒有需求',
 }
+const display = (value: number | null, unit: string) => value === null ? '無資料'
+  : unit === 'bps' ? formatRate(value) : unit === 'ratio' ? (100 * value).toFixed(2) + '%' : value.toFixed(2) + ' ' + unit
 const label = (code: string) => labels[code] ?? code
 const reasons = (codes: string[]) => codes.map(label).join('、')
 const seconds = (value: number | null) => value === null ? '時間不明' : `${Math.round(value)} 秒前`
@@ -100,10 +104,13 @@ function Panel({ roundId, onRenegotiate }: Props) {
       </div>}
       <section aria-label="需求達標狀態">
         <h4 className="font-bold">需求達標狀態</h4>
-        {data.demands.map(row => <p key={row.id} className="break-all">
-          {row.id} · {label(row.status)} · 連續違反 {row.breaches} 次 · 證據 {row.ageSeconds === null ? '無' : seconds(row.ageSeconds)}
-          {row.reasons.length > 0 && ` · ${reasons(row.reasons)}`}
-        </p>)}
+        {data.demands.map(row => <details key={row.id} className="break-all">
+          <summary>{row.id} · {label(row.status)} · 連續違反 {row.breaches} 次 · 量測 {row.ageSeconds === null ? '無' : seconds(row.ageSeconds)}</summary>
+          {row.reasons.length > 0 && <p>{reasons(row.reasons)}</p>}
+          {row.values.map(m => <p key={m.id} className={m.met === false ? 'text-amber-800' : ''}>
+            {label(m.metric)} {display(m.value, m.unit)} · 目標 {m.comparator === 'gte' ? '≥' : '≤'} {display(m.threshold, m.unit)}
+          </p>)}
+        </details>)}
       </section>
       <section aria-label="資源新鮮度">
         <h4 className="font-bold">資源新鮮度</h4>

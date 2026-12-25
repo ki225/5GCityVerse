@@ -63,7 +63,9 @@ def _judge(window, targets):
         valid = _number(value) and (not is_loss_target(target) or value <= 1)
         if is_rtt_target(target) and window["probe"].get("received") == 0:
             valid = False
-        values.append(dict(targetId=target.get("targetId"), value=value if valid else None,
+        values.append(dict(targetId=target["targetId"], metric=target["metric"], threshold=target["threshold"],
+                           comparator=target["comparator"], unit=target["unit"], statistic=target["statistic"],
+                           value=value if valid else None,
                            met=target_met(target, value) if valid else None))
     met = [v["met"] for v in values]
     return "violated" if False in met else "met" if all(met) else "unknown", values

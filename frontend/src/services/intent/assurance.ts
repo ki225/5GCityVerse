@@ -16,7 +16,7 @@ const texts = (v: unknown) => array(v).map(text)
 const flag = (v: unknown) => typeof v === 'boolean' ? v : invalid()
 const count = (v: unknown) => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : invalid()
 const nullable = <T>(v: unknown, read: (value: unknown) => T) => v === null || v === undefined ? null : read(v)
-const age = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : invalid()
+const nonnegative = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : invalid()
 const one = <T extends string>(v: unknown, values: readonly T[]) => values.includes(v as T) ? v as T : invalid()
 const entries = <T>(v: unknown, read: (row: Record<string, unknown>) => T) =>
   Object.entries(object(v)).map(([id, row]) => ({ id: text(id), ...read(object(row)) }))
@@ -33,9 +33,17 @@ export async function readAssurance(roundId: string, signal?: AbortSignal) {
       status: one(row.status, statuses),
       reasons: texts(row.reasons),
       breaches: count(row.consecutiveBreaches),
-      ageSeconds: nullable(row.evidence, evidence => age(object(evidence).ageSeconds)),
+      ageSeconds: nullable(row.evidence, evidence => nonnegative(object(evidence).ageSeconds)),
+      values: row.evidence === null ? [] : array(object(row.evidence).values).map(entry => {
+        const metric = object(entry)
+        return {
+          id: text(metric.targetId), metric: text(metric.metric), unit: text(metric.unit),
+          threshold: nonnegative(metric.threshold), comparator: one(metric.comparator, ['lte', 'gte']),
+          value: nullable(metric.value, nonnegative), met: nullable(metric.met, flag),
+        }
+      }),
     })),
-    metrics: entries(metadata.metrics, row => ({ status: one(row.status, freshness), ageSeconds: nullable(row.ageSeconds, age) })),
+    metrics: entries(metadata.metrics, row => ({ status: one(row.status, freshness), ageSeconds: nullable(row.ageSeconds, nonnegative) })),
     resources: Object.entries(object(metadata.resources)).map(([kind, status]) => ({ kind: text(kind), status: one(status, freshness) })),
     nodeStatus: one(capacity.status, freshness),
     nodesTruncated: flag(capacity.truncated),

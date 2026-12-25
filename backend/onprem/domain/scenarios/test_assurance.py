@@ -45,6 +45,9 @@ class AssuranceTest(unittest.TestCase):
         result = run([sample(n, bps=1) for n in (1, 2, 3)])
         self.check(result, "violated", "target_missed", 3)
         self.assertTrue(result["needsRenegotiation"])
+        value = result["demands"]["d1"]["evidence"]["values"][0]
+        self.assertEqual((value["metric"], value["threshold"], value["value"], value["met"]),
+                         ("app_received_bps", 1_000_000, 1, False))
 
     def test_recovery_ends_breaches(self):
         result = run([sample(1, bps=1), sample(2, bps=1), sample(3)])
