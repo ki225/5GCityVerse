@@ -117,7 +117,7 @@ export function IntentUnderstanding({ catalog, demands, onApply }: {
           <dl>{[
             ['UE', row.ueId],
             ['服務', `${serviceName(row.serviceId, i)}（${row.serviceId}）`],
-            ['流量類型', `${profile ? trafficName(profile.protocol, profile.direction, i) : ''}（${row.traffic.profileId}）`],
+            ['流量類型', profile ? trafficName(profile.protocol, profile.direction, i, row.traffic.profileId) : row.traffic.profileId],
             ['傳送速率', formatRate(row.traffic.loadParameters.targetSendRateBps ?? profile?.defaultBps)],
             ['服務品質', row.qualityLevel],
             ['連線保持', continuityLabels[row.continuityRequirement]],

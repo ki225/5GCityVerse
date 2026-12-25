@@ -109,9 +109,13 @@ const serviceNames:Record<string,string>={web:'網頁瀏覽',web_browsing:'網�
 export function serviceName(id:string,index:number){
   return serviceNames[id] ?? (/[^\x00-\x7f]/.test(id)?id:`服務 ${index+1}`)
 }
-export function trafficName(protocol:string,direction:string,index:number){
+const trafficNames:Record<string,string>={
+  'web-browsing':'網頁瀏覽','video-streaming':'影音串流','video-meeting':'視訊會議',
+  'online-gaming':'線上遊戲',monitoring:'影像監控','iot-telemetry':'感測器回報','ue-udp-ul-1200k-5s-v1':'一般上傳'
+}
+export function trafficName(protocol:string,direction:string,index:number,id=''){
   const directions:Record<string,string>={dl:'下載',downlink:'下載',ul:'上傳',uplink:'上傳',bidirectional:'雙向'}
-  return [terms.trafficType+' '+(index+1),directions[direction.toLowerCase()],['tcp','udp'].includes(protocol.toLowerCase())?protocol.toUpperCase():''].filter(Boolean).join(' · ')
+  return [trafficNames[id]??terms.trafficType+' '+(index+1),directions[direction.toLowerCase()],['tcp','udp'].includes(protocol.toLowerCase())?protocol.toUpperCase():''].filter(Boolean).join(' · ')
 }
 
 export const sceneryNames = {

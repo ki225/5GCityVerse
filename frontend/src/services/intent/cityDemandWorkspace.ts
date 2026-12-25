@@ -15,7 +15,8 @@ export interface ServiceDemand {
   traffic: { profileId: string; loadParameters: { targetSendRateBps?: number } }
   qualityLevel: QualityLevel; continuityRequirement: ContinuityRequirement
 }
-export interface TrafficChoice { supportsTargetSendRate: boolean; minBps?: number; maxBps?: number; defaultBps?: number; protocol: string; direction: string }
+interface Target { metric:string; threshold:number; direction:string }
+export interface TrafficChoice { supportsTargetSendRate: boolean; minBps?: number; maxBps?: number; defaultBps?: number; protocol: string; direction: string; targets?:Partial<Record<QualityLevel,Target[]>> }
 export interface DemandCatalog {
   positionedDemands?: boolean
   accessMode?: 'fixed-logical-association' | 'nearest-deployed-gnb'
@@ -120,7 +121,12 @@ export function parseDemandCatalog(value: unknown, expected: CityDemandRequest['
         || (raw.defaultBps!==undefined && !number(raw.defaultBps))
         || (raw.supportsTargetSendRate && (!number(raw.minBps) || !number(raw.maxBps) || raw.minBps>raw.maxBps))
         || (raw.supportsTargetSendRate && raw.defaultBps!==undefined && (raw.defaultBps<raw.minBps || raw.defaultBps>raw.maxBps))) invalid()
-      trafficProfiles[profileId]={supportsTargetSendRate:raw.supportsTargetSendRate,protocol:raw.protocol,direction:raw.direction,
+      const targets:TrafficChoice['targets']={}
+      for (const level of ['基本','高品質'] as const) {
+        const rows=(raw.qualityProfiles??service.qualityProfiles)?.[level]?.targets
+        if (Array.isArray(rows)) targets[level]=rows.filter(t=>string(t?.metric)&&string(t.direction)&&Number.isFinite(t.threshold))
+      }
+      trafficProfiles[profileId]={supportsTargetSendRate:raw.supportsTargetSendRate,protocol:raw.protocol,direction:raw.direction,targets,
         ...(raw.minBps===undefined?{}:{minBps:raw.minBps}),...(raw.maxBps===undefined?{}:{maxBps:raw.maxBps}),...(raw.defaultBps===undefined?{}:{defaultBps:raw.defaultBps})}
     }
     services[id]={trafficProfiles}
