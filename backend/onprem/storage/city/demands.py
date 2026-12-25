@@ -390,8 +390,30 @@ class CityIntentRepository(Journal):
                       execution=dict(status='not_started', actionReceipts=[]), fulfilment='not_evaluated',
                       attentionRequired=True, reasonCodes=canonical['reasonCodes'])
         with self.write() as db:
+            if 'managementGoals' in canonical:
+                previous = self._managed_owner(db, request['requestId'], canonical)
+                if previous:
+                    return previous
             db.execute('INSERT INTO city_intents VALUES(?,?,?)', (intent_id, operation_id, encoded(result)))
         return result
+
+    @staticmethod
+    def _managed_owner(db, request_id, canonical):
+        """One unreleased managed intent per exact demand revision; a retry of its request gets it back."""
+        rows = db.execute("SELECT value FROM city_intents WHERE "
+                          "json_extract(value,'$.canonicalIntent.scenarioDemandRef.scenarioRunId')=?",
+                          (canonical['scenarioDemandRef']['scenarioRunId'],)).fetchall()
+        owners = [value for value in (json.loads(row[0]) for row in rows)
+                  if value['status'] != 'released' and 'managementGoals' in value['canonicalIntent']
+                  and all(value['canonicalIntent'][key] == canonical[key]
+                          for key in ('cityDefinitionRef', 'scenarioDemandRef'))]
+        for value in owners:
+            if value['requestId'] == request_id:
+                return value
+        if owners:
+            fail(409, 'intent.already_admitted',
+                 f"此實驗版本已受理意圖 {owners[0]['intent_id']}，請沿用原要求，或先解除該意圖")
+        return None
 
     def release(self, intent_id):
         with self.write() as db:

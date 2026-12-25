@@ -11,6 +11,8 @@ from backend.onprem.core.errors import ApplicationError, ContractError
 from backend.onprem.domain.intents.city_resolution import parse_city_demand_request, parse_service_demands
 from backend.onprem.domain.city.startup import deployed_gnb_cells, selected_gnb
 from backend.onprem.domain.intents.city_resolution import resolve_city_intent, supported_continuity_requirements
+from backend.onprem.domain.scenarios.lifecycle import round_released
+from backend.onprem.domain.scenarios.management_report import project
 
 
 SCHEMA = "cityverse.scenario-demands/v1"
@@ -334,7 +336,8 @@ class CityDemandWorkspace:
         self._current_city(city_id, request["cityDefinitionRef"])
         return source
 
-    async def start(self, city_id, run_id, payload):
+    async def start(self, city_id, run_id, payload, intent_id=None):
+        """intent_id is the caller-verified admission of a managed experiment, never read from payload."""
         fields = {"schemaVersion", "expectedRevision"}
         retry = isinstance(payload, dict) and "retryCancelledQueueId" in payload
         probe_requested = isinstance(payload, dict) and "retryProbe" in payload
@@ -367,12 +370,73 @@ class CityDemandWorkspace:
             return draft
         if self.scenario_commands is None:
             raise ApplicationError(503, "scenario.runtime_unavailable", "Scenario runtime is unavailable")
-        await self.scenario_commands.start(deepcopy(bundle["payload"]), defer_workspace_start=True)
+        startup = deepcopy(bundle["payload"])
+        if intent_id:
+            startup["intentId"] = intent_id
+        await self.scenario_commands.start(startup, defer_workspace_start=True)
         return await asyncio.to_thread(self.get, city_id, run_id, revision)
 
 from typing import Protocol
 
 from backend.onprem.intents.application.execution import invoke
+
+
+def _managed_state(result, submission, snapshot):
+    """Overlay what this exact managed intent actually ran; None when nothing is linked to it."""
+    identity = (result['intent_id'], result['canonicalIntent']['scenarioDemandRef']['revision'])
+    reasons, report, receipts = list(result['reasonCodes']), None, []
+    status, decision, fulfilment = 'accepted', result['decision'], result['fulfilment']
+    if snapshot:
+        linked = (snapshot.get('managementReport') or {}).get('intentId')
+        if (linked, snapshot['startupReceipt']['scenarioRevision']) != identity:
+            return None
+        released = round_released(snapshot)
+        report = project(snapshot)['managementReport']
+        decisions = snapshot.get('aiDecisions') or []
+        stage = snapshot['stage']
+        if (any((d.get('rollback') or {}).get('status') == 'failed' for d in decisions)
+                or stage == 'failed' and not released):
+            execution = 'recovery_required'
+        elif stage == 'failed':
+            execution = 'failed'
+        elif any(d.get('state') == 'failed' for d in snapshot['startupReceipt']['demands']):
+            execution = 'partial'
+        else:
+            execution = 'succeeded' if stage == 'completed' else 'running'
+        status = 'expired' if released else 'active'
+        if decisions:
+            last = decisions[-1]
+            decision = ('infeasible' if last.get('needsRenegotiation') else
+                        {'deciding': 'planning', 'discussed': 'reviewing', 'failed': 'unknown',
+                         'cancelled': 'unknown'}.get(last.get('phase'), 'feasible'))
+        fulfilment = {'met': 'fulfilled', 'violated': 'not_fulfilled',
+                      'pending': 'not_evaluated'}.get(report['status'], 'unknown')
+        receipts = [{key: value for key, value in d.items() if key != 'taskPlan'}
+                    for d in report['decisions'] if d.get('action') not in (None, 'hold')]
+        if report.get('stopReason'):
+            reasons.append(report['stopReason'])
+        attention = (execution in ('partial', 'failed', 'recovery_required')
+                     or fulfilment == 'not_fulfilled' or report['needsRenegotiation'])
+    else:
+        if not submission or (submission['intentId'], submission['revision']) != identity:
+            return None
+        if submission['state'] == 'cancelled':
+            execution = 'not_started'
+            reasons.append('scenario.startup_cancelled')
+        elif submission['state'] in ('queued', 'dispatching', 'active'):
+            execution = 'authorized'
+        else:
+            execution = 'failed'
+            reasons.append('scenario.startup_blocked')
+        attention = execution == 'failed'
+    value = dict(result, status=status, decision=decision, fulfilment=fulfilment,
+                 execution=dict(status=execution, actionReceipts=receipts),
+                 attentionRequired=attention, reasonCodes=reasons)
+    if report:
+        value['managementReport'] = report
+    if result['status'] == 'released':
+        value.update(status='released', attentionRequired=False)
+    return value
 
 
 class CityDemandSource(Protocol):
@@ -412,4 +476,24 @@ class CityIntentApplicationService:
         canonical = result['canonicalIntent']
         reader = getattr(self.source, 'discussion', None)
         view = await invoke(reader, canonical) if callable(reader) else empty_discussion()
+        execution = getattr(self.source, 'execution', None)
+        if 'managementGoals' in canonical and callable(execution):
+            linked = _managed_state(result, *await invoke(execution, canonical))
+            if linked:
+                result = linked
+            else:
+                view = empty_discussion(canonical['scenarioDemandRef']['scenarioRunId'])
         return dict(result, orchestration=view)
+
+    async def release(self, intent_id):
+        """Release an admission; a managed experiment that is queued or running must be stopped first."""
+        canonical = (await invoke(self.repository.get, intent_id))['canonicalIntent']
+        execution = getattr(self.source, 'execution', None)
+        if 'managementGoals' in canonical and callable(execution):
+            submission, snapshot = await invoke(execution, canonical)
+            live = (not round_released(snapshot) if snapshot else
+                    bool(submission) and submission['state'] in ('queued', 'dispatching', 'active'))
+            if live and (submission or {}).get('intentId') in (None, intent_id):
+                raise ApplicationError(409, 'intent.stop_required',
+                                       '此意圖的實驗仍在排隊或執行中，請先取消排隊或結束回合，再解除意圖')
+        return await invoke(self.repository.release, intent_id)

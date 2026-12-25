@@ -189,6 +189,20 @@ class FrozenCityDemandSource:
         return self.workspace.repository.discussion_view(canonical['cityDefinitionRef']['cityId'],
             ref['scenarioRunId'], ref['revision'])
 
+    def execution(self, canonical):
+        """Latest queued startup (with its server-bound intent) and round snapshot of the demand run."""
+        run = canonical['scenarioDemandRef']['scenarioRunId']
+        with self.workspace.repository.read() as db:
+            queued = db.execute("SELECT state,body FROM scenario_submissions WHERE round_id=? "
+                                "ORDER BY ordinal DESC LIMIT 1", (run,)).fetchone()
+            saved = db.execute('SELECT snapshot FROM rounds WHERE round_id=?', (run,)).fetchone()
+        submission = None
+        if queued:
+            body = json.loads(queued[1])
+            submission = dict(state=queued[0], intentId=body.get('intentId'),
+                              revision=body['cityScenarioDefinition']['scenarioRevision'])
+        return submission, json.loads(saved[0]) if saved else None
+
 from typing import Literal
 
 import msgspec
