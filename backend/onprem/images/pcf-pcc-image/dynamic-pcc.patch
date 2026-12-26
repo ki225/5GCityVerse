@@ -12,7 +12,7 @@ index eaabd12..d53764c 100644
  
  // NewUeAMPolicyData returns created UeAMPolicyData data and insert this data to Ue.AMPolicyData with assolId as key
 diff --git a/internal/sbi/api_policyauthorization.go b/internal/sbi/api_policyauthorization.go
-index df54ae1..79cc9e6 100644
+index df54ae1..989d0a7 100644
 --- a/internal/sbi/api_policyauthorization.go
 +++ b/internal/sbi/api_policyauthorization.go
 @@ -10,7 +10,10 @@
@@ -26,23 +26,30 @@ index df54ae1..79cc9e6 100644
  
  	"github.com/gin-gonic/gin"
  
-@@ -272,7 +275,21 @@ func (s *Server) HTTPModAppSession(c *gin.Context) {
+@@ -272,7 +275,28 @@ func (s *Server) HTTPModAppSession(c *gin.Context) {
  		return
  	}
  
 -	err = openapi.Deserialize(&appSessionContextUpdateData, requestBody, "application/json")
 +	if strings.HasPrefix(c.Params.ByName("appSessionId"), "cv-") {
 +		// TS 29.514 §4.2.3.2 and §5.6.2.43: the changes are nested under ascReqData.
++		// The typed decode only checks names and types; the untyped one keeps the
++		// difference between null and omitted that JSON Merge Patch needs.
 +		var patch models.AppSessionContextUpdateDataPatch
++		var raw struct {
++			AscReqData map[string]any `json:"ascReqData"`
++		}
 +		decoder := json.NewDecoder(bytes.NewReader(requestBody))
 +		decoder.DisallowUnknownFields()
-+		if c.ContentType() != "application/merge-patch+json" || !json.Valid(requestBody) || decoder.Decode(&patch) != nil || patch.AscReqData == nil {
++		if c.ContentType() != "application/merge-patch+json" || !json.Valid(requestBody) ||
++			decoder.Decode(&patch) != nil || patch.AscReqData == nil || json.Unmarshal(requestBody, &raw) != nil {
 +			rsp := util.GetProblemDetail("expected a media update under ascReqData", util.ERROR_REQUEST_PARAMETERS)
 +			c.Set(sbi.IN_PB_DETAILS_CTX_STR, rsp.Cause)
 +			c.JSON(int(rsp.Status), rsp)
 +			return
 +		}
-+		appSessionContextUpdateData = *patch.AscReqData
++		s.Processor().PatchCityAppSession(c, c.Params.ByName("appSessionId"), raw.AscReqData)
++		return
 +	} else {
 +		err = openapi.Deserialize(&appSessionContextUpdateData, requestBody, "application/json")
 +	}
@@ -499,10 +506,10 @@ index 0000000..9811388
 +}
 diff --git a/internal/sbi/processor/cityverse_af.go b/internal/sbi/processor/cityverse_af.go
 new file mode 100644
-index 0000000..8566353
+index 0000000..ac3601b
 --- /dev/null
 +++ b/internal/sbi/processor/cityverse_af.go
-@@ -0,0 +1,950 @@
+@@ -0,0 +1,1019 @@
 +package processor
 +
 +import (
@@ -889,12 +896,12 @@ index 0000000..8566353
 +	return nil, cityNotFound()
 +}
 +
-+// patchCityAppSession handles the modification of service information, TS 29.514
-+// §4.2.3. Local: medComponents replaces the whole component and only bit rates
-+// may differ.
-+func (p *Processor) patchCityAppSession(c *gin.Context, id string, update models.AppSessionContextUpdateData) {
++// PatchCityAppSession handles the modification of service information, TS 29.514
++// §4.2.3. patch is the ascReqData member of the JSON Merge Patch document. Local:
++// only media component 1 may be patched and only bit rates may differ.
++func (p *Processor) PatchCityAppSession(c *gin.Context, id string, patch map[string]any) {
 +	cityMu.Lock()
-+	appCtx, problem := p.patchCityLocked(id, update)
++	appCtx, problem := p.patchCityLocked(id, patch)
 +	cityMu.Unlock()
 +	if problem != nil {
 +		cityFail(c, problem)
@@ -903,7 +910,7 @@ index 0000000..8566353
 +	c.JSON(http.StatusOK, appCtx)
 +}
 +
-+func (p *Processor) patchCityLocked(id string, update models.AppSessionContextUpdateData,
++func (p *Processor) patchCityLocked(id string, patch map[string]any,
 +) (*models.AppSessionContext, *models.ProblemDetails) {
 +	sm, session := p.cityFindLocked(id)
 +	if session == nil {
@@ -916,26 +923,11 @@ index 0000000..8566353
 +		return nil, cityConflict(session)
 +	}
 +	old := session.appCtx.AscReqData
-+	rest := update
-+	rest.AfAppId, rest.MedComponents = "", nil
-+	if !reflect.DeepEqual(rest, models.AppSessionContextUpdateData{}) ||
-+		(update.AfAppId != "" && update.AfAppId != old.AfAppId) ||
-+		len(update.MedComponents) != 1 || update.MedComponents["1"] == nil {
-+		return nil, cityRefused("only the complete media component 1 may be modified")
++	next, problem := cityPatched(old, patch)
++	if problem != nil {
++		return nil, problem
 +	}
-+	// MediaComponentRm and MediaComponent share their JSON form; cityDecision
-+	// refuses everything it does not support.
-+	var comp models.MediaComponent
-+	encoded, err := json.Marshal(update.MedComponents["1"])
-+	if err == nil {
-+		err = json.Unmarshal(encoded, &comp)
-+	}
-+	if err != nil {
-+		return nil, cityProblem(http.StatusBadRequest, util.ERROR_REQUEST_PARAMETERS, "invalid media component")
-+	}
-+	next := *old
-+	next.MedComponents = map[string]models.MediaComponent{"1": comp}
-+	if cityAppID(&next) != cityAppID(old) || !citySameFlows(old.MedComponents["1"], comp) {
++	if cityAppID(next) != cityAppID(old) || !citySameFlows(old.MedComponents["1"], next.MedComponents["1"]) {
 +		return nil, cityRefused("the application and the flows cannot change")
 +	}
 +
@@ -950,8 +942,8 @@ index 0000000..8566353
 +		remain := *sm.RemainGbrDL + heldDL
 +		shadow.RemainGbrDL = &remain
 +	}
-+	decision, err := cityDecision(&next, &shadow)
-+	result := &models.AppSessionContext{AscReqData: &next, AscRespData: session.appCtx.AscRespData}
++	decision, err := cityDecision(next, &shadow)
++	result := &models.AppSessionContext{AscReqData: next, AscRespData: session.appCtx.AscRespData}
 +	// A retry without a change is not sent: the SMF cannot take an empty change.
 +	if errors.Is(err, errCityUnchanged) || (err == nil && len(decision.QosDecs) != 0 &&
 +		reflect.DeepEqual(decision, session.applied)) {
@@ -967,6 +959,90 @@ index 0000000..8566353
 +	session.prevCtx, session.prevApplied = session.appCtx, session.applied
 +	session.appCtx, session.applied = result, decision
 +	return result, nil
++}
++
++// cityPatched returns a copy of old with patch applied; old is not changed. The
++// caller still has to authorize the result.
++func cityPatched(old *models.AppSessionContextReqData, patch map[string]any,
++) (*models.AppSessionContextReqData, *models.ProblemDetails) {
++	invalid := func(detail string) *models.ProblemDetails {
++		return cityProblem(http.StatusBadRequest, util.ERROR_REQUEST_PARAMETERS, detail)
++	}
++	// Local: no other top-level member is supported, not even as null.
++	for name := range patch {
++		if name != "afAppId" && name != "medComponents" {
++			return nil, cityRefused("only media component 1 may be modified")
++		}
++	}
++	comps, _ := patch["medComponents"].(map[string]any)
++	comp, _ := comps["1"].(map[string]any)
++	if len(comps) != 1 || comp == nil {
++		return nil, cityRefused("only media component 1 may be modified, not removed")
++	}
++	// medCompN is mandatory in MediaComponentRm, TS 29.514 table 5.6.2.26-1, and
++	// fNum in each updated MediaSubComponentRm.
++	if comp["medCompN"] != float64(1) {
++		return nil, invalid("medCompN 1 is required")
++	}
++	subs, _ := comp["medSubComps"].(map[string]any)
++	for _, value := range subs {
++		if sub, ok := value.(map[string]any); ok && sub["fNum"] == nil {
++			return nil, invalid("each media subcomponent update needs its fNum")
++		}
++	}
++
++	var target, merged map[string]any
++	next := &models.AppSessionContextReqData{}
++	encoded, err := json.Marshal(old)
++	if err == nil {
++		err = json.Unmarshal(encoded, &target)
++	}
++	if err == nil {
++		merged, _ = cityMergePatch(target, patch).(map[string]any)
++		encoded, err = json.Marshal(merged)
++	}
++	if err == nil {
++		err = json.Unmarshal(encoded, next)
++	}
++	// Local: Go matches member names ignoring case and omits empty values when
++	// encoding. Refuse a result that the typed context does not keep exactly.
++	var kept map[string]any
++	if err == nil {
++		encoded, err = json.Marshal(next)
++	}
++	if err == nil {
++		err = json.Unmarshal(encoded, &kept)
++	}
++	if err != nil || !reflect.DeepEqual(kept, merged) {
++		return nil, invalid("invalid media component")
++	}
++	// Local: the request-level application identifier cannot change or be removed.
++	if _, present := patch["afAppId"]; present && next.AfAppId != old.AfAppId {
++		return nil, cityRefused("the application and the flows cannot change")
++	}
++	return next, nil
++}
++
++// cityMergePatch is MergePatch of RFC 7396 §2 on decoded JSON: null removes a
++// member, objects merge and every other value, arrays included, replaces. It
++// may change target.
++func cityMergePatch(target, patch any) any {
++	members, ok := patch.(map[string]any)
++	if !ok {
++		return patch
++	}
++	result, ok := target.(map[string]any)
++	if !ok {
++		result = map[string]any{}
++	}
++	for name, value := range members {
++		if value == nil {
++			delete(result, name)
++		} else {
++			result[name] = cityMergePatch(result[name], value)
++		}
++	}
++	return result
 +}
 +
 +func cityAppID(req *models.AppSessionContextReqData) string {
@@ -1454,7 +1530,7 @@ index 0000000..8566353
 +	cityFail(c, cityRefused("event subscriptions are not supported"))
 +}
 diff --git a/internal/sbi/processor/policyauthorization.go b/internal/sbi/processor/policyauthorization.go
-index 82a6ae6..d87b246 100644
+index 82a6ae6..0abc816 100644
 --- a/internal/sbi/processor/policyauthorization.go
 +++ b/internal/sbi/processor/policyauthorization.go
 @@ -139,6 +139,11 @@ func (p *Processor) HandlePostAppSessionsContext(
@@ -1491,14 +1567,8 @@ index 82a6ae6..d87b246 100644
  	logger.PolicyAuthLog.Infof("Handle Get AppSessions, AppSessionId[%s]", appSessionId)
  
  	pcfSelf := p.Context()
-@@ -536,8 +549,22 @@ func (p *Processor) HandleModAppSessionContext(
- 	appSessionId string,
- 	appSessionContextUpdateData models.AppSessionContextUpdateData,
+@@ -538,6 +551,16 @@ func (p *Processor) HandleModAppSessionContext(
  ) {
-+	if strings.HasPrefix(appSessionId, cityIDPrefix) {
-+		p.patchCityAppSession(c, appSessionId, appSessionContextUpdateData)
-+		return
-+	}
  	logger.PolicyAuthLog.Infof("Handle Modify AppSessions, AppSessionId[%s]", appSessionId)
  
 +	// A CityVerse application is only accepted at creation.
@@ -1514,7 +1584,7 @@ index 82a6ae6..d87b246 100644
  	pcfSelf := p.Context()
  	var appSession *pcf_context.AppSessionData
  	if val, ok := pcfSelf.AppSessionPool.Load(appSessionId); ok {
-@@ -848,6 +875,10 @@ func (p *Processor) HandleDeleteEventsSubscContext(
+@@ -848,6 +871,10 @@ func (p *Processor) HandleDeleteEventsSubscContext(
  	c *gin.Context,
  	appSessionId string,
  ) {
@@ -1525,7 +1595,7 @@ index 82a6ae6..d87b246 100644
  	logger.PolicyAuthLog.Tracef("Handle Del AppSessions Events Subsc, AppSessionId[%s]", appSessionId)
  
  	pcfSelf := p.Context()
-@@ -896,6 +927,10 @@ func (p *Processor) HandleUpdateEventsSubscContext(
+@@ -896,6 +923,10 @@ func (p *Processor) HandleUpdateEventsSubscContext(
  	appSessionId string,
  	eventsSubscReqData models.PcfPolicyAuthorizationEventsSubscReqData,
  ) {
