@@ -1464,10 +1464,10 @@ index aead13e..b784e15 100644
  	for _, res := range ReleaseTunnel(smContext) {
 diff --git a/internal/sbi/processor/policy_read.go b/internal/sbi/processor/policy_read.go
 new file mode 100644
-index 0000000..4306a1b
+index 0000000..1c739df
 --- /dev/null
 +++ b/internal/sbi/processor/policy_read.go
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,213 @@
 +package processor
 +
 +import (
@@ -1563,6 +1563,9 @@ index 0000000..4306a1b
 +	update := PolicyUpdate{State: "none"}
 +	if txn := policyTxnOf(sm); txn != nil {
 +		update = txn.PolicyUpdate
++		if txn.reporting {
++			update.State = PolicyUpdatePending
++		}
 +	}
 +	qers, pdrs, errNative := readPolicyNative(sm, scope, origins)
 +	authorized := effectiveSessionLimit(sm)
@@ -1678,12 +1681,126 @@ index 0000000..4306a1b
 +	return len(state.PDRs)+len(state.QERs) != 0 || rate == nil ||
 +		*rate != SessionQerRates{UL: state.AMBRCapUL, DL: state.AMBRCapDL}
 +}
+diff --git a/internal/sbi/processor/policy_report.go b/internal/sbi/processor/policy_report.go
+new file mode 100644
+index 0000000..919c74a
+--- /dev/null
++++ b/internal/sbi/processor/policy_report.go
+@@ -0,0 +1,108 @@
++package processor
++
++import (
++	"context"
++	"maps"
++	"slices"
++	"strings"
++	"time"
++
++	"github.com/free5gc/openapi/models"
++	"github.com/free5gc/openapi/pcf/SMPolicyControl"
++	smf_context "github.com/free5gc/smf/internal/context"
++	"github.com/free5gc/smf/internal/logger"
++	sbi_metrics "github.com/free5gc/util/metrics/sbi"
++)
++
++// TS 29.512 §4.2.4.15: ACTIVE for a failed change of an installed rule, INACTIVE for a failed new rule.
++func policyRuleReports(sm *smf_context.SMContext, decision *models.SmPolicyDecision,
++	code models.PcfSmPolicyControlFailureCode,
++) []models.RuleReport {
++	affected := map[string]models.RuleStatus{}
++	for id, rule := range sm.PCCRules {
++		if !strings.HasPrefix(id, "cv-") || rule == nil || rule.PccRule == nil {
++			continue
++		}
++		if _, changed := decision.QosDecs[rule.RefQosDataID()]; changed {
++			affected[id] = models.RuleStatus_ACTIVE
++		}
++	}
++	for id, rule := range decision.PccRules {
++		if !strings.HasPrefix(id, "cv-") {
++			continue
++		}
++		switch {
++		case rule == nil:
++			delete(affected, id)
++		case sm.PCCRules[id] != nil:
++			affected[id] = models.RuleStatus_ACTIVE
++		default:
++			affected[id] = models.RuleStatus_INACTIVE
++		}
++	}
++
++	ordered := slices.Sorted(maps.Keys(affected))
++	var reports []models.RuleReport
++	for _, status := range []models.RuleStatus{models.RuleStatus_ACTIVE, models.RuleStatus_INACTIVE} {
++		var ids []string
++		for _, id := range ordered {
++			if affected[id] == status {
++				ids = append(ids, id)
++			}
++		}
++		if len(ids) != 0 {
++			reports = append(reports, models.RuleReport{PccRuleIds: ids, RuleStatus: status, FailureCode: code})
++		}
++	}
++	return reports
++}
++
++// TS 29.512 §4.2.4.15: report failed allocation against the original SM Policy Association.
++func reportPolicyFailureLocked(sm *smf_context.SMContext, txn *policyTxn) {
++	reports := policyRuleReports(sm, txn.decision, models.PcfSmPolicyControlFailureCode_RES_ALLO_FAIL)
++	if len(reports) == 0 {
++		return
++	}
++	if txn.State != PolicyUpdateRolledBack {
++		for i := range reports {
++			reports[i].RuleStatus = models.RuleStatus_INACTIVE
++		}
++	}
++	policyID, apiPrefix := sm.SMPolicyID, ""
++	for _, service := range sm.SelectedPCFProfile.NfServices {
++		if service.ServiceName == models.ServiceName_NPCF_SMPOLICYCONTROL {
++			apiPrefix = service.ApiPrefix
++		}
++	}
++	// Do not accept a newer revision before the PCF reconciles this one.
++	txn.reporting = true
++	go func() {
++		ok := policyID != "" && apiPrefix != "" && sendPolicyFailureReport(apiPrefix, policyID, reports)
++		sm.SMLock.Lock()
++		defer sm.SMLock.Unlock()
++		txn.reporting = false
++		if !ok && policyTxnOf(sm) == txn {
++			txn.State, txn.Reason = PolicyUpdateFailed, "n7_report_failed"
++			logger.PduSessLog.Warnln("PCF did not confirm the PCC rule failure report")
++		}
++	}()
++}
++
++func sendPolicyFailureReport(apiPrefix, policyID string, reports []models.RuleReport) bool {
++	tokenCtx, _, err := smf_context.GetSelf().
++		GetTokenCtx(models.ServiceName_NPCF_SMPOLICYCONTROL, models.NrfNfManagementNfType_PCF)
++	if err != nil {
++		return false
++	}
++	ctx, cancel := context.WithTimeout(tokenCtx, 10*time.Second)
++	defer cancel()
++	configuration := SMPolicyControl.NewConfiguration()
++	configuration.SetBasePath(apiPrefix)
++	configuration.SetMetrics(sbi_metrics.SbiMetricHook)
++	_, err = SMPolicyControl.NewAPIClient(configuration).IndividualSMPolicyDocumentApi.UpdateSMPolicy(ctx,
++		&SMPolicyControl.UpdateSMPolicyRequest{
++			SmPolicyId:                &policyID,
++			SmPolicyUpdateContextData: &models.SmPolicyUpdateContextData{RuleReports: reports},
++		})
++	return err == nil
++}
 diff --git a/internal/sbi/processor/policy_update.go b/internal/sbi/processor/policy_update.go
 new file mode 100644
-index 0000000..cd03c40
+index 0000000..40dabf9
 --- /dev/null
 +++ b/internal/sbi/processor/policy_update.go
-@@ -0,0 +1,657 @@
+@@ -0,0 +1,659 @@
 +package processor
 +
 +import (
@@ -1753,6 +1870,7 @@ index 0000000..cd03c40
 +	restore, freeQFIs func()
 +	removal           bool
 +	sends             int
++	reporting         bool
 +}
 +
 +// *SMContext -> *policyTxn. Fields are guarded by that session's SMLock.
@@ -1772,7 +1890,7 @@ index 0000000..cd03c40
 +// policyBlockedLocked reports an unfinished or unrecoverable update.
 +func policyBlockedLocked(sm *smf_context.SMContext) bool {
 +	txn := policyTxnOf(sm)
-+	return txn != nil && (txn.State == PolicyUpdatePending || txn.State == PolicyUpdateFailed)
++	return txn != nil && (txn.reporting || txn.State == PolicyUpdatePending || txn.State == PolicyUpdateFailed)
 +}
 +
 +// isPolicyDelta selects the decisions handled here; all others keep the old path.
@@ -2264,9 +2382,10 @@ index 0000000..cd03c40
 +		txn.delta.Rollback()
 +		txn.State, txn.Reason = PolicyUpdateRolledBack, reason
 +		sm.StopT3591()
-+		return
++	} else {
++		failPolicyLocked(sm, txn, reason)
 +	}
-+	failPolicyLocked(sm, txn, reason)
++	reportPolicyFailureLocked(sm, txn)
 +}
 +
 +func failPolicyLocked(sm *smf_context.SMContext, txn *policyTxn, reason string) {
