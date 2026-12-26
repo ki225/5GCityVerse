@@ -1655,10 +1655,10 @@ index 0000000..9dfc6a3
 +}
 diff --git a/internal/sbi/processor/policy_delivery.go b/internal/sbi/processor/policy_delivery.go
 new file mode 100644
-index 0000000..a9e816f
+index 0000000..0c35cfa
 --- /dev/null
 +++ b/internal/sbi/processor/policy_delivery.go
-@@ -0,0 +1,214 @@
+@@ -0,0 +1,213 @@
 +package processor
 +
 +import (
@@ -1716,7 +1716,7 @@ index 0000000..a9e816f
 +		var report policyReport
 +		if json.Unmarshal(raw, &report) != nil || report.ID == "" {
 +			logger.PduSessLog.Warnln("invalid stored N7 failure report")
-+		} else {
++		} else if !report.Failed {
 +			go deliverPolicyReport(ctx, report, nil, nil, true)
 +		}
 +	}
@@ -1740,7 +1740,7 @@ index 0000000..a9e816f
 +	}
 +	// Do not accept a newer revision before the PCF reconciles this one.
 +	txn.reporting = true
-+	go deliverPolicyReport(policyDeliveryCtx, report, sm, txn, savePolicyReport(report))
++	go deliverPolicyReport(policyDeliveryCtx, report, sm, txn, false)
 +}
 +
 +func failPolicyReportLocked(sm *smf_context.SMContext, txn *policyTxn) {
@@ -1751,7 +1751,7 @@ index 0000000..a9e816f
 +	logger.PduSessLog.Warnln("PCF did not confirm the rule failure report")
 +}
 +
-+// savePolicyReport is true if the report may be sent: stored, or no store is configured.
++// savePolicyReport is true if stored, or no store is configured; it may block on fsync, so never call it under SMLock.
 +func savePolicyReport(report policyReport) bool {
 +	if os.Getenv("SMF_SESSION_QER_STATE_DIR") == "" {
 +		return true
@@ -1767,11 +1767,10 @@ index 0000000..a9e816f
 +func deliverPolicyReport(ctx context.Context, report policyReport,
 +	sm *smf_context.SMContext, txn *policyTxn, saved bool,
 +) {
++	// Stored before the first send, even during shutdown; a storage error does not hold back the report.
++	saved = saved || savePolicyReport(report)
 +	outcome := reportRetry
 +	for delay := time.Second; ctx.Err() == nil; delay = min(2*delay, time.Minute) {
-+		if !saved {
-+			saved = savePolicyReport(report)
-+		}
 +		if outcome == reportRetry {
 +			if stalePolicyReport(report) {
 +				outcome = reportDone
@@ -1779,48 +1778,48 @@ index 0000000..a9e816f
 +				outcome = sendPolicyReport(ctx, report)
 +			}
 +		}
-+		if outcome == reportRetry {
-+			select {
-+			case <-ctx.Done():
-+				return
-+			case <-time.After(delay):
-+				continue
-+			}
++		if outcome != reportRetry && settlePolicyReport(report, outcome) {
++			break
 +		}
-+		if outcome == reportFailed {
-+			report.Failed = true
-+			if !savePolicyReport(report) {
-+				select {
-+				case <-ctx.Done():
-+					return
-+				case <-time.After(delay):
-+					continue
-+				}
-+			}
-+		} else if os.Getenv("SMF_SESSION_QER_STATE_DIR") != "" && smf_context.IntentDeleteReport(report.ID) != nil {
-+			logger.PduSessLog.Warnln("cannot delete the delivered N7 failure report")
-+			select {
-+			case <-ctx.Done():
-+				return
-+			case <-time.After(delay):
-+				continue
-+			}
-+		}
-+		if sm == nil {
-+			if outcome == reportFailed {
-+				logger.PduSessLog.Warnln("PCF rejected a stored rule failure report")
-+			}
++		select {
++		case <-ctx.Done():
 +			return
++		case <-time.After(delay):
 +		}
-+		sm.SMLock.Lock()
-+		defer sm.SMLock.Unlock()
++		if outcome == reportRetry && !saved {
++			saved = savePolicyReport(report)
++		}
++	}
++	// An unsettled report keeps txn.reporting set, which holds back the next revision.
++	if ctx.Err() != nil {
++		return
++	}
++	if sm == nil {
 +		if outcome == reportFailed {
-+			failPolicyReportLocked(sm, txn)
-+		} else {
-+			txn.reporting = false
++			logger.PduSessLog.Warnln("PCF rejected a stored rule failure report")
 +		}
 +		return
 +	}
++	sm.SMLock.Lock()
++	defer sm.SMLock.Unlock()
++	if outcome == reportFailed {
++		failPolicyReportLocked(sm, txn)
++	} else {
++		txn.reporting = false
++	}
++}
++
++// settlePolicyReport marks a rejected report or deletes a delivered one; false means try again.
++func settlePolicyReport(report policyReport, outcome reportOutcome) bool {
++	if outcome == reportFailed {
++		report.Failed = true
++		return savePolicyReport(report)
++	}
++	if os.Getenv("SMF_SESSION_QER_STATE_DIR") != "" && smf_context.IntentDeleteReport(report.ID) != nil {
++		logger.PduSessLog.Warnln("cannot delete the delivered N7 failure report")
++		return false
++	}
++	return true
 +}
 +
 +// A session released in this run, or a changed association, needs no report. Sessions
