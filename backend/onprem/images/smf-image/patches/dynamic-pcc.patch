@@ -1683,18 +1683,21 @@ index 0000000..1c739df
 +}
 diff --git a/internal/sbi/processor/policy_report.go b/internal/sbi/processor/policy_report.go
 new file mode 100644
-index 0000000..919c74a
+index 0000000..7935af7
 --- /dev/null
 +++ b/internal/sbi/processor/policy_report.go
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,142 @@
 +package processor
 +
 +import (
 +	"context"
 +	"maps"
++	"net/http"
 +	"slices"
 +	"strings"
 +	"time"
++
++	"github.com/gin-gonic/gin"
 +
 +	"github.com/free5gc/openapi/models"
 +	"github.com/free5gc/openapi/pcf/SMPolicyControl"
@@ -1795,9 +1798,40 @@ index 0000000..919c74a
 +		})
 +	return err == nil
 +}
++
++// TS 29.512 §§4.2.3.2, 4.2.3.16: report rejection of the entire shared QoS flow in the response.
++func rejectPolicyRules(c *gin.Context, sm *smf_context.SMContext, decision *models.SmPolicyDecision, cause, detail string) {
++	code := models.PcfSmPolicyControlFailureCode_RES_ALLO_FAIL
++	if cause == "PCC_RULE_EVENT" {
++		code = models.PcfSmPolicyControlFailureCode_UNSUCC_QOS_VAL
++		for _, rule := range decision.PccRules {
++			if rule == nil {
++				continue
++			}
++			if len(rule.FlowInfos) == 0 {
++				code = models.PcfSmPolicyControlFailureCode_MISS_FLOW_INFO
++				break
++			}
++			if len(rule.RefQosData) != 1 || (decision.QosDecs[rule.RefQosData[0]] == nil && sm.QosDatas[rule.RefQosData[0]] == nil) {
++				code = models.PcfSmPolicyControlFailureCode_UNKNOWN_REF_ID
++				break
++			}
++		}
++	}
++	reports := policyRuleReports(sm, decision, code)
++	if len(reports) == 0 {
++		rejectPolicy(c, http.StatusBadRequest, "UNSUPPORTED_POLICY_DECISION", detail)
++		return
++	}
++	c.Set(sbi_metrics.IN_PB_DETAILS_CTX_STR, cause)
++	c.JSON(http.StatusBadRequest, models.ErrorReport{
++		Error:       &models.ProblemDetails{Status: http.StatusBadRequest, Cause: cause, Detail: detail},
++		RuleReports: reports,
++	})
++}
 diff --git a/internal/sbi/processor/policy_update.go b/internal/sbi/processor/policy_update.go
 new file mode 100644
-index 0000000..40dabf9
+index 0000000..f4021fa
 --- /dev/null
 +++ b/internal/sbi/processor/policy_update.go
 @@ -0,0 +1,659 @@
@@ -2178,7 +2212,7 @@ index 0000000..40dabf9
 +		return
 +	}
 +	if err := preflightPolicyLocked(sm, decision); err != nil {
-+		rejectPolicy(c, http.StatusBadRequest, "UNSUPPORTED_POLICY_DECISION", err.Error())
++		rejectPolicyRules(c, sm, decision, "PCC_RULE_EVENT", err.Error())
 +		return
 +	}
 +
@@ -2219,7 +2253,7 @@ index 0000000..40dabf9
 +		txn.delta.Rollback()
 +		txn.State, txn.Reason = PolicyUpdateRolledBack, code
 +		policyUpdates.Store(sm, txn)
-+		rejectPolicy(c, http.StatusInternalServerError, "SYSTEM_FAILURE", detail)
++		rejectPolicyRules(c, sm, decision, "PCC_QOS_FLOW_EVENT", detail)
 +	}
 +
 +	if err := sm.ApplySessionRules(decision); err != nil {
@@ -2257,7 +2291,7 @@ index 0000000..40dabf9
 +			txn.delta.Rollback()
 +			txn.State, txn.Reason = PolicyUpdateRolledBack, "n4_rolled_back"
 +			policyUpdates.Store(sm, txn)
-+			rejectPolicy(c, http.StatusInternalServerError, "SYSTEM_FAILURE", err.Error())
++			rejectPolicyRules(c, sm, decision, "PCC_QOS_FLOW_EVENT", "UPF did not accept the policy")
 +			return
 +		}
 +		fail("n4_failed", err.Error())
