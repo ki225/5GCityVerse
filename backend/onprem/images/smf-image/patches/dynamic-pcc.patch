@@ -763,7 +763,7 @@ index 0000000..00f7427
 +}
 diff --git a/internal/context/policy_n4.go b/internal/context/policy_n4.go
 new file mode 100644
-index 0000000..7f678c5
+index 0000000..40e61b5
 --- /dev/null
 +++ b/internal/context/policy_n4.go
 @@ -0,0 +1,402 @@
@@ -784,7 +784,7 @@ index 0000000..7f678c5
 +// N4 rules of the "cv-" PCC rules of one PDU session.
 +//
 +// Local restrictions and mechanisms (not 3GPP): at most one UPLINK and one
-+// DOWNLINK rule, one FlowInfo each, both using the same QoS data; one UPF; an
++// DOWNLINK rule, one FlowInfo each, sharing QoS data or not; one UPF; an
 +// installed rule may only change its bit rates. Each rule has one PDR derived
 +// from the default path PDR of its direction, sharing that PDR's FAR and URRs.
 +// The default PDRs, FARs and default QER are never changed.
@@ -893,7 +893,7 @@ index 0000000..7f678c5
 +	}
 +	ueIP := netip.AddrFrom4([4]byte(ip4))
 +
-+	qosID := ""
++	used := map[string]bool{}
 +	directions := map[models.FlowDirection]bool{}
 +	for id, rule := range next.PCCRules {
 +		if !strings.HasPrefix(id, cvRulePrefix) {
@@ -910,10 +910,10 @@ index 0000000..7f678c5
 +		if strings.Fields(info.FlowDescription)[7] == "assigned" {
 +			return fmt.Errorf("PCC rule %s: the UE address must be explicit", id)
 +		}
-+		if directions[info.FlowDirection] || (qosID != "" && qosID != ref) {
-+			return errors.New("only one rule per direction, all with the same QoS data, is supported")
++		if directions[info.FlowDirection] {
++			return errors.New("only one rule per direction is supported")
 +		}
-+		directions[info.FlowDirection], qosID = true, ref
++		directions[info.FlowDirection], used[ref] = true, true
 +
 +		mbr, _, err := dynamicQERRates(next.QosDatas[ref])
 +		if err != nil {
@@ -948,7 +948,7 @@ index 0000000..7f678c5
 +		}
 +	}
 +	for id, qos := range decided {
-+		if qos != nil && id != qosID {
++		if qos != nil && !used[id] {
 +			return fmt.Errorf("QoS data %s is not used by a dynamic PCC rule", id)
 +		}
 +	}
@@ -956,9 +956,9 @@ index 0000000..7f678c5
 +}
 +
 +// ApplyDynamicPccRules records a checked decision without creating data paths.
-+// Both directions use one QoS data and therefore one QFI. 5QI and ARP differ
-+// from the default flow, so a dedicated QoS flow is used (TS 23.503
-+// §6.1.3.2.4). QFIs are only freed by FinishDynamicN4.
++// Each QoS data has its own QFI. 5QI and ARP differ from the default flow, so
++// a dedicated QoS flow is used (TS 23.503 §6.1.3.2.4). QFIs are only freed by
++// FinishDynamicN4.
 +func (c *SMContext) ApplyDynamicPccRules(decision *models.SmPolicyDecision) error {
 +	for id, qos := range decision.QosDecs {
 +		if qos != nil {
@@ -1493,6 +1493,169 @@ index aead13e..02b5598 100644
  	smContext.SetState(smf_context.PFCPModification)
  
  	for _, res := range ReleaseTunnel(smContext) {
+diff --git a/internal/sbi/processor/policy_partial.go b/internal/sbi/processor/policy_partial.go
+new file mode 100644
+index 0000000..b362dc2
+--- /dev/null
++++ b/internal/sbi/processor/policy_partial.go
+@@ -0,0 +1,157 @@
++package processor
++
++import (
++	"maps"
++	"reflect"
++	"slices"
++	"strings"
++
++	"github.com/free5gc/openapi/models"
++	smf_context "github.com/free5gc/smf/internal/context"
++)
++
++// TS 29.512 §§4.2.3.2, 4.2.3.16: keep the valid PCC and session rules and report the failed ones; nil, nil means full failure.
++func partialPolicyLocked(sm *smf_context.SMContext, decision *models.SmPolicyDecision) (
++	*models.SmPolicyDecision, []models.PartialSuccessReport,
++) {
++	// Removals are not partially applied.
++	refs := map[string][]string{} // cv rule id -> old and new QoS data ids
++	for id, rule := range decision.PccRules {
++		if rule == nil || !strings.HasPrefix(id, "cv-") {
++			return nil, nil
++		}
++		refs[id] = slices.Clone(rule.RefQosData)
++	}
++	for _, rule := range decision.SessRules {
++		if rule == nil {
++			return nil, nil
++		}
++	}
++	// Only a change of existing QoS data ties its rules together.
++	changed := func(ref string) bool {
++		old, next := sm.QosDatas[ref], decision.QosDecs[ref]
++		return old != nil && next != nil && !reflect.DeepEqual(old, next)
++	}
++	used := map[string]bool{}
++	for id, rule := range sm.PCCRules {
++		if !strings.HasPrefix(id, "cv-") {
++			continue
++		}
++		ref := rule.RefQosDataID()
++		used[ref] = true
++		if _, updated := refs[id]; updated || changed(ref) {
++			refs[id] = append(refs[id], ref)
++		}
++	}
++	for _, ids := range refs {
++		for _, ref := range ids {
++			used[ref] = true
++		}
++	}
++	// Unused QoS data has no rule to report, so it must not be dropped silently.
++	for ref, qos := range decision.QosDecs {
++		if qos == nil || !used[ref] {
++			return nil, nil
++		}
++	}
++
++	// Rules connected by changed QoS data succeed or fail together.
++	var groups [][]string
++	for _, id := range slices.Sorted(maps.Keys(refs)) {
++		group := []string{id}
++		groups = slices.DeleteFunc(groups, func(other []string) bool {
++			shared := slices.ContainsFunc(other, func(member string) bool {
++				return slices.ContainsFunc(refs[member], func(ref string) bool {
++					return changed(ref) && slices.Contains(refs[id], ref)
++				})
++			})
++			if shared {
++				group = append(group, other...)
++			}
++			return shared
++		})
++		slices.Sort(group)
++		groups = append(groups, group)
++	}
++	slices.SortFunc(groups, slices.Compare[[]string])
++
++	// Conflicts between groups are resolved in favour of the lower pccRuleId.
++	accepted := *decision
++	accepted.PccRules = map[string]*models.PccRule{}
++	accepted.QosDecs = map[string]*models.QosData{}
++	var rejected []string
++	kept := false
++	// TS 29.512 §§4.2.3.20, 4.2.4.21: session rules fail separately only if their errors can be reported.
++	failedSess := map[string]*models.SessionRule{}
++	if sessionRuleErrors(sm) {
++		accepted.SessRules = map[string]*models.SessionRule{}
++		for _, id := range slices.Sorted(maps.Keys(decision.SessRules)) {
++			next := accepted
++			next.SessRules = maps.Clone(accepted.SessRules)
++			next.SessRules[id] = decision.SessRules[id]
++			if preflightPolicyLocked(sm, &next) != nil {
++				failedSess[id] = decision.SessRules[id]
++				continue
++			}
++			accepted, kept = next, true
++		}
++	}
++	for _, group := range groups {
++		next := accepted
++		next.PccRules, next.QosDecs = maps.Clone(accepted.PccRules), maps.Clone(accepted.QosDecs)
++		for _, id := range group {
++			if rule := decision.PccRules[id]; rule != nil {
++				next.PccRules[id] = rule
++			}
++			for _, ref := range refs[id] {
++				if qos := decision.QosDecs[ref]; qos != nil {
++					next.QosDecs[ref] = qos
++				}
++			}
++		}
++		if preflightPolicyLocked(sm, &next) != nil {
++			rejected = append(rejected, group...)
++			continue
++		}
++		accepted, kept = next, true
++	}
++	if !kept || len(rejected)+len(failedSess) == 0 {
++		return nil, nil
++	}
++
++	slices.Sort(rejected)
++	var reports []models.RuleReport
++	for _, id := range rejected {
++		status := models.RuleStatus_INACTIVE
++		if sm.PCCRules[id] != nil {
++			status = models.RuleStatus_ACTIVE
++		}
++		code := models.PcfSmPolicyControlFailureCode_UNSUCC_QOS_VAL
++		if rule := decision.PccRules[id]; rule != nil {
++			if len(rule.FlowInfos) == 0 {
++				code = models.PcfSmPolicyControlFailureCode_MISS_FLOW_INFO
++			} else if len(rule.RefQosData) != 1 ||
++				(decision.QosDecs[rule.RefQosData[0]] == nil && sm.QosDatas[rule.RefQosData[0]] == nil) {
++				code = models.PcfSmPolicyControlFailureCode_UNKNOWN_REF_ID
++			}
++		}
++		i := slices.IndexFunc(reports, func(r models.RuleReport) bool {
++			return r.RuleStatus == status && r.FailureCode == code
++		})
++		if i < 0 {
++			reports = append(reports, models.RuleReport{PccRuleIds: []string{id}, RuleStatus: status, FailureCode: code})
++		} else {
++			reports[i].PccRuleIds = append(reports[i].PccRuleIds, id)
++		}
++	}
++	// TS 29.512 §4.2.3.16: failureCause depends on rule error handling support.
++	cause := models.PcfSmPolicyControlFailureCause_PCC_RULE_EVENT
++	if sessionRuleErrors(sm) {
++		cause = models.PcfSmPolicyControlFailureCause_RULE_PERMANENT_ERROR
++	}
++	return &accepted, []models.PartialSuccessReport{{
++		FailureCause: cause, RuleReports: reports,
++		SessRuleReports: sessionFailureReports(sm, &models.SmPolicyDecision{SessRules: failedSess},
++			models.SessionRuleFailureCode_UNSUCC_QOS_VAL),
++	}}
++}
 diff --git a/internal/sbi/processor/policy_read.go b/internal/sbi/processor/policy_read.go
 new file mode 100644
 index 0000000..1c739df
@@ -1957,10 +2120,10 @@ index 0000000..99792cc
 +}
 diff --git a/internal/sbi/processor/policy_update.go b/internal/sbi/processor/policy_update.go
 new file mode 100644
-index 0000000..13737dd
+index 0000000..eca6b05
 --- /dev/null
 +++ b/internal/sbi/processor/policy_update.go
-@@ -0,0 +1,659 @@
+@@ -0,0 +1,668 @@
 +package processor
 +
 +import (
@@ -2337,9 +2500,14 @@ index 0000000..13737dd
 +		rejectPolicy(c, http.StatusConflict, "SESSION_NOT_MODIFIABLE", err.Error())
 +		return
 +	}
++	var partial []models.PartialSuccessReport
 +	if err := preflightPolicyLocked(sm, decision); err != nil {
-+		rejectPolicyRules(c, sm, decision, "PCC_RULE_EVENT", err.Error())
-+		return
++		subset, reports := partialPolicyLocked(sm, decision)
++		if subset == nil {
++			rejectPolicyRules(c, sm, decision, "PCC_RULE_EVENT", err.Error())
++			return
++		}
++		decision, partial = subset, reports
 +	}
 +
 +	if sm.DynamicN4 == nil {
@@ -2429,6 +2597,10 @@ index 0000000..13737dd
 +		txn.State = PolicyUpdateApplied
 +	} else {
 +		p.startPolicyModificationLocked(sm, txn)
++	}
++	if len(partial) > 0 {
++		c.JSON(http.StatusOK, partial)
++		return
 +	}
 +	c.Status(http.StatusNoContent)
 +}
