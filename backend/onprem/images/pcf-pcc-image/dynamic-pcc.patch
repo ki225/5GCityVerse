@@ -485,10 +485,10 @@ index 0000000..703ceda
 +}
 diff --git a/internal/sbi/processor/cityverse_af.go b/internal/sbi/processor/cityverse_af.go
 new file mode 100644
-index 0000000..92c7d0d
+index 0000000..1b05f0d
 --- /dev/null
 +++ b/internal/sbi/processor/cityverse_af.go
-@@ -0,0 +1,678 @@
+@@ -0,0 +1,742 @@
 +package processor
 +
 +import (
@@ -566,6 +566,11 @@ index 0000000..92c7d0d
 +	busy    bool // an SM policy update notification is in flight
 +	// uncertain: the SMF may or may not have applied the last notification.
 +	uncertain bool
++	// TS 29.512 §4.2.4.15: retain the previous decision for a failed modification.
++	prevCtx        *models.AppSessionContext
++	prevApplied    *models.SmPolicyDecision
++	holdUL, holdDL float64 // GBR reserved while the notification outcome is unknown
++	reported       models.RuleStatus
 +}
 +
 +var (
@@ -914,6 +919,7 @@ index 0000000..92c7d0d
 +	if problem := p.cityApplyLocked(sm, session, decision); problem != nil {
 +		return nil, problem
 +	}
++	session.prevCtx, session.prevApplied = session.appCtx, session.applied
 +	session.appCtx, session.applied = result, decision
 +	return result, nil
 +}
@@ -976,8 +982,10 @@ index 0000000..92c7d0d
 +		current := sm.PolicyDecision.SessRules[ruleID]
 +		changes = changes || current == nil || !reflect.DeepEqual(current.AuthSessAmbr, rule.AuthSessAmbr)
 +	}
-+	if changes {
-+		if problem := p.cityApplyLocked(sm, session, &delta); problem != nil && citySessions[sm] == session {
++	// applied is nil once the SMF reported the rules INACTIVE (TS 29.512 §4.2.4.15).
++	if changes && session.applied != nil {
++		if problem := p.cityApplyLocked(sm, session, &delta); problem != nil && citySessions[sm] == session &&
++			session.applied != nil {
 +			return problem
 +		}
 +	}
@@ -1015,9 +1023,22 @@ index 0000000..92c7d0d
 +	cityMu.Lock()
 +	session.busy = false
 +
++	// A rule report overrides the answer to the notification (TS 29.512 §4.2.4.15).
++	if status := session.reported; status != "" {
++		session.reported = ""
++		cityAddGbr(sm, holdUL, holdDL)
++		session.uncertain = false
++		if status == models.RuleStatus_INACTIVE && p.cityCurrentLocked(sm, session) {
++			cityDeactivateLocked(sm, session)
++		}
++		return cityProblem(http.StatusForbidden, util.REQUESTED_SERVICE_TEMPORARILY_NOT_AUTHORIZED,
++			"the SMF reported a resource allocation failure")
++	}
 +	if problem != nil {
 +		if unknown {
 +			session.uncertain = true
++			session.holdUL, session.holdDL = holdUL, holdDL
++			session.prevCtx, session.prevApplied = nil, nil
 +		} else {
 +			cityAddGbr(sm, holdUL, holdDL)
 +		}
@@ -1029,10 +1050,54 @@ index 0000000..92c7d0d
 +		return cityProblem(http.StatusInternalServerError, util.PDU_SESSION_NOT_AVAILABLE,
 +			"the PDU session was released")
 +	}
-+	// A failed rule report may have removed the QoS data while waiting.
++	// The QoS data may have been removed while waiting.
 +	nowUL, nowDL := cityGbr(sm.PolicyDecision.QosDecs[cityQosID])
 +	cityAddGbr(sm, nowUL-newUL+holdUL, nowDL-newDL+holdDL)
++	cityCommit(sm, delta)
++	return nil
++}
 +
++// TS 29.512 §4.2.4.15: reconcile the shared QoS flow once per failed decision.
++func cityReportLocked(sm *pcf_context.UeSmPolicyData, status models.RuleStatus) {
++	session := citySessions[sm]
++	switch {
++	case session == nil || len(session.removal.PccRules) == 0:
++		return
++	case session.busy:
++		if session.reported != models.RuleStatus_INACTIVE {
++			session.reported = status
++		}
++		return
++	case status == models.RuleStatus_INACTIVE:
++		cityDeactivateLocked(sm, session)
++	case !session.uncertain && session.prevApplied != nil:
++		nowUL, nowDL := cityGbr(sm.PolicyDecision.QosDecs[cityQosID])
++		oldUL, oldDL := cityGbr(session.prevApplied.QosDecs[cityQosID])
++		cityAddGbr(sm, nowUL-oldUL, nowDL-oldDL)
++		cityCommit(sm, session.prevApplied)
++		session.appCtx, session.applied = session.prevCtx, session.prevApplied
++		session.prevCtx, session.prevApplied = nil, nil
++	}
++	cityAddGbr(sm, session.holdUL, session.holdDL)
++	session.holdUL, session.holdDL = 0, 0
++	session.uncertain = false
++	if !session.created {
++		delete(citySessions, sm)
++	}
++}
++
++// TS 29.512 §4.2.4.15: release the inactive flow without requesting another removal.
++func cityDeactivateLocked(sm *pcf_context.UeSmPolicyData, session *citySession) {
++	uplink, downlink := cityGbr(sm.PolicyDecision.QosDecs[cityQosID])
++	cityAddGbr(sm, uplink, downlink)
++	cityCommit(sm, &models.SmPolicyDecision{
++		PccRules: map[string]*models.PccRule{cityUplink: nil, cityDownlink: nil},
++		QosDecs:  map[string]*models.QosData{cityQosID: nil},
++	})
++	session.applied, session.prevCtx, session.prevApplied = nil, nil, nil
++}
++
++func cityCommit(sm *pcf_context.UeSmPolicyData, delta *models.SmPolicyDecision) {
 +	// Copy on write: readers of the previous decision keep unchanged maps.
 +	decision := *sm.PolicyDecision
 +	decision.PccRules = cityMerge(decision.PccRules, delta.PccRules, func(r models.PccRule) *models.PccRule {
@@ -1044,7 +1109,6 @@ index 0000000..92c7d0d
 +	decision.SessRules = cityMerge(decision.SessRules, delta.SessRules,
 +		func(r models.SessionRule) *models.SessionRule { return cityCopySessionRule(&r) })
 +	sm.PolicyDecision = &decision
-+	return nil
 +}
 +
 +// cityMerge applies a map delta; a null entry removes (TS 29.512 §4.2.3).
@@ -1251,18 +1315,22 @@ index 82a6ae6..d87b246 100644
  
  	pcfSelf := p.Context()
 diff --git a/internal/sbi/processor/smpolicy.go b/internal/sbi/processor/smpolicy.go
-index fa4c51a..2520b65 100644
+index fa4c51a..1b33591 100644
 --- a/internal/sbi/processor/smpolicy.go
 +++ b/internal/sbi/processor/smpolicy.go
-@@ -5,6 +5,7 @@ import (
+@@ -3,8 +3,11 @@ package processor
+ import (
+ 	"fmt"
  	"net/http"
++	"reflect"
++	"slices"
  	"strconv"
  	"strings"
 +	"sync"
  
  	"github.com/gin-gonic/gin"
  	"go.mongodb.org/mongo-driver/bson"
-@@ -110,10 +111,15 @@ func (p *Processor) HandleCreateSmPolicyRequest(
+@@ -110,10 +113,15 @@ func (p *Processor) HandleCreateSmPolicyRequest(
  	if ue.Pei == "" {
  		ue.Pei = request.Pei
  	}
@@ -1279,7 +1347,7 @@ index fa4c51a..2520b65 100644
  	// Policy Decision
  	decision := models.SmPolicyDecision{
  		SessRules:     make(map[string]*models.SessionRule),
-@@ -487,6 +493,9 @@ func (p *Processor) HandleCreateSmPolicyRequest(
+@@ -487,6 +495,9 @@ func (p *Processor) HandleCreateSmPolicyRequest(
  	locationHeader := util.GetResourceUri(models.ServiceName_NPCF_SMPOLICYCONTROL, smPolicyID)
  	c.Header("Location", locationHeader)
  	logger.SmPolicyLog.Tracef("SMPolicy PduSessionId[%d] Create", request.PduSessionId)
@@ -1289,7 +1357,7 @@ index fa4c51a..2520b65 100644
  	c.JSON(http.StatusCreated, decision)
  }
  
-@@ -552,7 +561,12 @@ func (p *Processor) HandleDeleteSmPolicyContextRequest(
+@@ -552,7 +563,12 @@ func (p *Processor) HandleDeleteSmPolicyContextRequest(
  	}
  
  	// Unsubscrice UDR
@@ -1302,13 +1370,17 @@ index fa4c51a..2520b65 100644
  	logger.SmPolicyLog.Tracef("SMPolicy smPolicyID[%s] DELETE", smPolicyId)
  
  	// Release related App Session
-@@ -599,11 +613,13 @@ func (p *Processor) HandleGetSmPolicyContextRequest(
- 		c.JSON(int(problemDetail.Status), problemDetail)
- 		return
- 	}
+@@ -592,7 +608,9 @@ func (p *Processor) HandleGetSmPolicyContextRequest(
+ 	logger.SmPolicyLog.Traceln("Handle GET SM Policy Request")
+ 
+ 	ue := p.Context().PCFUeFindByPolicyId(smPolicyId)
 +	cityMu.Lock()
- 	smPolicyData := ue.SmPolicyData[smPolicyId]
- 	response := &models.SmPolicyControl{
+ 	if ue == nil || ue.SmPolicyData[smPolicyId] == nil {
++		cityMu.Unlock()
+ 		problemDetail := util.GetProblemDetail("smPolicyID not found in PCF", util.CONTEXT_NOT_FOUND)
+ 		logger.SmPolicyLog.Warn(problemDetail.Detail)
+ 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
+@@ -604,6 +622,7 @@ func (p *Processor) HandleGetSmPolicyContextRequest(
  		Policy:  smPolicyData.PolicyDecision,
  		Context: smPolicyData.PolicyContext,
  	}
@@ -1316,17 +1388,17 @@ index fa4c51a..2520b65 100644
  	logger.SmPolicyLog.Tracef("SMPolicy smPolicyID[%s] GET", smPolicyId)
  	c.JSON(http.StatusOK, response)
  }
-@@ -625,6 +641,9 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
- 		c.JSON(int(problemDetail.Status), problemDetail)
- 		return
- 	}
+@@ -618,6 +637,9 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
+ 	logger.SmPolicyLog.Traceln("Handle updateSmPolicyContext")
+ 
+ 	ue := p.Context().PCFUeFindByPolicyId(smPolicyId)
 +	cityMu.Lock()
 +	unlock := sync.OnceFunc(cityMu.Unlock)
 +	defer unlock()
- 	smPolicy := ue.SmPolicyData[smPolicyId]
- 	smPolicyDecision := smPolicy.PolicyDecision
- 	smPolicyContext := smPolicy.PolicyContext
-@@ -875,6 +894,7 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
+ 	if ue == nil || ue.SmPolicyData[smPolicyId] == nil {
+ 		problemDetail := util.GetProblemDetail("smPolicyID not found in PCF", util.CONTEXT_NOT_FOUND)
+ 		logger.SmPolicyLog.Warn(problemDetail.Detail)
+@@ -875,6 +897,7 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
  			authQos.Var5qi = request.SubsDefQos.Var5qi
  			authQos.Arp = request.SubsDefQos.Arp
  			authQos.PriorityLevel = request.SubsDefQos.PriorityLevel
@@ -1334,7 +1406,7 @@ index fa4c51a..2520b65 100644
  			logger.SmPolicyLog.Tracef("SM Policy Update(%s) Successfully", trigger)
  		case models.PolicyControlRequestTrigger_SE_AMBR_CH: // Session Ambr Change (subsclause 4.2.4.4 in TS29512) (always)
  			if request.SubsSessAmbr == nil {
-@@ -889,6 +909,7 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
+@@ -889,6 +912,7 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
  				smPolicyDecision.SessRules[sessRuleId] = tmp
  			}
  			*smPolicyDecision.SessRules[sessRuleId].AuthSessAmbr = *request.SubsSessAmbr
@@ -1342,11 +1414,48 @@ index fa4c51a..2520b65 100644
  			logger.SmPolicyLog.Tracef("SM Policy Update(%s) Successfully", trigger)
  		case models.PolicyControlRequestTrigger_QOS_NOTIF:
  			// SMF notify PCF when receiving from RAN that QoS can/can't be guaranteed (subsclause 4.2.4.20 in TS29512) (always)
-@@ -982,6 +1003,7 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
+@@ -962,7 +986,23 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
+ 	}
+ 
+ 	var successRules, failRules []models.RuleReport
++	var cityStatus models.RuleStatus
+ 	for _, rule := range request.RuleReports {
++		// TS 29.512 §4.2.4.15: ACTIVE with a failureCode retains the old policy.
++		ids := slices.DeleteFunc(slices.Clone(rule.PccRuleIds), func(id string) bool {
++			return id == cityUplink || id == cityDownlink
++		})
++		if len(ids) != len(rule.PccRuleIds) {
++			if rule.RuleStatus == models.RuleStatus_INACTIVE && rule.FailureCode != "" {
++				cityStatus = models.RuleStatus_INACTIVE
++			} else if rule.RuleStatus == models.RuleStatus_ACTIVE && rule.FailureCode != "" && cityStatus == "" {
++				cityStatus = models.RuleStatus_ACTIVE
++			}
++			if len(ids) == 0 {
++				continue
++			}
++			rule.PccRuleIds = ids
++		}
+ 		if rule.RuleStatus == models.RuleStatus_ACTIVE {
+ 			successRules = append(successRules, rule)
+ 		} else {
+@@ -982,6 +1022,20 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
  		}
  		afEventsNotification.EvNotifs = append(afEventsNotification.EvNotifs, afNotif)
  	}
++	// After the ordinary rules, since this replaces the decision.
++	if cityStatus != "" {
++		cityReportLocked(smPolicy, cityStatus)
++		smPolicyDecision = smPolicy.PolicyDecision
++	}
 +	unlock()
++	// TS 29.512 §4.2.4.1: return an empty decision when there is no new policy.
++	rest := request
++	rest.RuleReports = nil
++	if len(request.RuleReports) != 0 && successRules == nil && failRules == nil &&
++		reflect.DeepEqual(rest, models.SmPolicyUpdateContextData{}) {
++		c.JSON(http.StatusOK, models.SmPolicyDecision{})
++		return
++	}
  	if afEventsNotification.EvNotifs != nil {
  		p.sendSmPolicyRelatedAppSessionNotification(
  			smPolicy, afEventsNotification, request.AccuUsageReports, successRules, failRules)
