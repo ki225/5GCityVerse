@@ -172,7 +172,7 @@ def _ue_matches(ue, smf):
 def _applied(ops, checkpoint, qos, five_qi, rejected, smf, native):
     """Does the readback equal exactly what was asked, on SMF/UPF and on the UE?"""
     ue = native.get('qos') or {}
-    if smf['state'] != 'applied' or not _confirmed(smf) or ue.get('rejected', 0) != rejected:
+    if smf['state'] not in ('applied', 'rolled_back') or not _confirmed(smf) or ue.get('rejected', 0) != rejected:
         return False
     if not _ue_matches(ue, smf):
         return False
@@ -269,6 +269,28 @@ async def _adopt(checkpoint, save):
     return expected
 
 
+async def _restore_checkpoint(ops, checkpoint, session, previous, after, save):
+    # TS 29.512 §4.2.4.15: confirm the retained policy before undoing a local checkpoint.
+    try:
+        await _native(ops, checkpoint['identity'])
+        smf = await _smf(ops, checkpoint['epoch'])
+        if smf['state'] != 'rolled_back' or smf['revision'] <= after or smf['upfVerified'] is not True:
+            return False
+        if not previous['request']:  # Failed POST: the resource stays, so the retry must PATCH it.
+            baseline = checkpoint['baseline']
+            if (smf['rules'] or _qers(smf) != baseline['nativeQers']
+                    or smf['sessionAmbrKbps'] != baseline['sessionAmbrKbps']):
+                return False
+            previous = dict(qos=None, request=checkpoint['request'])
+        if not await _pcf_matches(session, previous['request']):
+            return False
+        await save(dict(checkpoint, **previous))
+    except Exception:
+        return False
+    checkpoint.update(previous)
+    return True
+
+
 async def apply(ops, checkpoint, qos, notif_uri, save):
     """Create (first call) or modify the AF session, then verify. Return the UI-safe report.
 
@@ -277,6 +299,7 @@ async def apply(ops, checkpoint, qos, notif_uri, save):
     """
     body, five_qi = _request(ops, qos, notif_uri)
     session, confirmed = checkpoint['appSessionId'], False
+    previous = after = None
     try:
         if checkpoint['posted'] and not session:  # An unknown create is recovered, never repeated.
             session, confirmed = await _adopt(checkpoint, save), True
@@ -285,7 +308,6 @@ async def apply(ops, checkpoint, qos, notif_uri, save):
         native = await _native(ops, checkpoint['identity'])
         before = await _smf(ops, checkpoint['epoch'])
         rejected = (native.get('qos') or {}).get('rejected', 0)
-        after = None
         if not session or qos != checkpoint['qos']:  # An identical request is only re-verified.
             if before['state'] in ('pending', 'failed'):
                 raise PccError('Session has a pending or failed policy update')
@@ -313,6 +335,7 @@ async def apply(ops, checkpoint, qos, notif_uri, save):
                 response = None  # No answer: the write may have succeeded. Only GET decides.
             if response is not None and 400 <= response.status_code < 500:  # Rejected: nothing changed.
                 checkpoint.update(previous, posted=bool(session))
+                after = None
                 await save(checkpoint)
                 raise PccError(f"PCF refused the application session {write['method']} (HTTP {response.status_code})")
             if not session:  # Also for 201: the server-supplied Location is never followed.
@@ -324,6 +347,8 @@ async def apply(ops, checkpoint, qos, notif_uri, save):
         smf, native = await _settle(
             ops, checkpoint, lambda s, n: _applied(ops, checkpoint, qos, five_qi, rejected, s, n), after)
     except PccError as error:
+        if session and after is not None and await _restore_checkpoint(ops, checkpoint, session, previous, after, save):
+            confirmed = False
         error.report['pcfConfirmed'] = confirmed
         raise
     except Exception as error:
