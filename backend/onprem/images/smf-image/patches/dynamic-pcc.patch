@@ -20,6 +20,77 @@ index c4a7050..8c5b124 100644
  				newQER.GateStatus = &pfcpType.GateStatus{
  					ULGate: pfcpType.GateOpen,
  					DLGate: pfcpType.GateOpen,
+diff --git a/internal/context/intent_control.go b/internal/context/intent_control.go
+index b9c4eeb..1719655 100644
+--- a/internal/context/intent_control.go
++++ b/internal/context/intent_control.go
+@@ -11,6 +11,7 @@ import (
+ 	"path/filepath"
+ 	"regexp"
+ 	"sort"
++	"strings"
+ 	"sync"
+ 	"time"
+ 
+@@ -92,7 +93,9 @@ func intentRead(kind, key string, value interface{}) error {
+ 	if err != nil {
+ 		return err
+ 	}
+-	p := filepath.Join(dir, kind+"-"+IntentDigest(key)+".json")
++	return intentReadFile(filepath.Join(dir, kind+"-"+IntentDigest(key)+".json"), value)
++}
++func intentReadFile(p string, value interface{}) error {
+ 	s, err := os.Lstat(p)
+ 	if err != nil {
+ 		return err
+@@ -144,6 +147,47 @@ func intentSave(kind, key string, value interface{}) error {
+ 	defer d.Close()
+ 	return d.Sync()
+ }
++func IntentSaveReport(id string, value interface{}) error {
++	return intentSave("n7report", id, value)
++}
++
++func IntentDeleteReport(id string) error {
++	dir, err := IntentStateDir()
++	if err != nil {
++		return err
++	}
++	err = os.Remove(filepath.Join(dir, "n7report-"+IntentDigest(id)+".json"))
++	if os.IsNotExist(err) {
++		return nil
++	}
++	return err
++}
++
++// IntentReports returns every readable record, and an error if any could not be read.
++func IntentReports() ([]json.RawMessage, error) {
++	dir, err := IntentStateDir()
++	if err != nil {
++		return nil, err
++	}
++	entries, err := os.ReadDir(dir)
++	if err != nil {
++		return nil, err
++	}
++	var records []json.RawMessage
++	for _, entry := range entries {
++		if !strings.HasPrefix(entry.Name(), "n7report-") {
++			continue
++		}
++		var raw json.RawMessage
++		if e := intentReadFile(filepath.Join(dir, entry.Name()), &raw); e != nil {
++			err = e
++			continue
++		}
++		records = append(records, raw)
++	}
++	return records, err
++}
++
+ func IntentUPFStateLocked(target string) (IntentUPFState, error) {
+ 	s := IntentUPFState{Target: target, Accepting: true}
+ 	err := intentRead("upf", target, &s)
 diff --git a/internal/context/ngap_handler.go b/internal/context/ngap_handler.go
 index 5100ba4..0c5265d 100644
 --- a/internal/context/ngap_handler.go
@@ -1582,6 +1653,226 @@ index 0000000..9dfc6a3
 +	p.startPolicyModificationLocked(sm, &next)
 +	return true
 +}
+diff --git a/internal/sbi/processor/policy_delivery.go b/internal/sbi/processor/policy_delivery.go
+new file mode 100644
+index 0000000..a9e816f
+--- /dev/null
++++ b/internal/sbi/processor/policy_delivery.go
+@@ -0,0 +1,214 @@
++package processor
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"os"
++	"time"
++
++	"github.com/google/uuid"
++
++	"github.com/free5gc/openapi"
++	"github.com/free5gc/openapi/models"
++	"github.com/free5gc/openapi/pcf/SMPolicyControl"
++	smf_context "github.com/free5gc/smf/internal/context"
++	"github.com/free5gc/smf/internal/logger"
++	sbi_metrics "github.com/free5gc/util/metrics/sbi"
++)
++
++// Local outbox of N7 failure reports: at-least-once delivery, no credentials stored.
++type policyReport struct {
++	ID        string
++	Boot      string
++	Ref       string
++	PolicyID  string
++	APIPrefix string
++	Dynamic   bool
++	// Failed records were rejected for good; they are kept for the operator and never resent.
++	Failed bool
++	Update models.SmPolicyUpdateContextData
++}
++
++type reportOutcome int
++
++const (
++	reportDone reportOutcome = iota
++	reportRetry
++	reportFailed
++)
++
++// Set once at startup, before any report is queued.
++var policyDeliveryCtx = context.Background()
++
++// StartPolicyDelivery resumes the reports left over from a previous run.
++func StartPolicyDelivery(ctx context.Context) {
++	policyDeliveryCtx = ctx
++	if os.Getenv("SMF_SESSION_QER_STATE_DIR") == "" {
++		return
++	}
++	records, err := smf_context.IntentReports()
++	if err != nil {
++		logger.PduSessLog.Warnln("some stored N7 failure reports cannot be read")
++	}
++	for _, raw := range records {
++		var report policyReport
++		if json.Unmarshal(raw, &report) != nil || report.ID == "" {
++			logger.PduSessLog.Warnln("invalid stored N7 failure report")
++		} else {
++			go deliverPolicyReport(ctx, report, nil, nil, true)
++		}
++	}
++}
++
++// TS 29.512 §§4.2.4.15, 4.2.4.21: report PCC and session rule failures; persistent retry is local.
++// The caller holds SMLock and does not modify update afterwards.
++func queuePolicyReportLocked(sm *smf_context.SMContext, txn *policyTxn, update models.SmPolicyUpdateContextData) {
++	report := policyReport{
++		ID: uuid.NewString(), Boot: smf_context.IntentBootEpoch, Ref: sm.Ref,
++		PolicyID: sm.SMPolicyID, Dynamic: sm.DynamicN4 != nil, Update: update,
++	}
++	for _, service := range sm.SelectedPCFProfile.NfServices {
++		if service.ServiceName == models.ServiceName_NPCF_SMPOLICYCONTROL {
++			report.APIPrefix = service.ApiPrefix
++		}
++	}
++	if report.PolicyID == "" || report.APIPrefix == "" {
++		failPolicyReportLocked(sm, txn)
++		return
++	}
++	// Do not accept a newer revision before the PCF reconciles this one.
++	txn.reporting = true
++	go deliverPolicyReport(policyDeliveryCtx, report, sm, txn, savePolicyReport(report))
++}
++
++func failPolicyReportLocked(sm *smf_context.SMContext, txn *policyTxn) {
++	txn.reporting = false
++	if policyTxnOf(sm) == txn {
++		txn.State, txn.Reason = PolicyUpdateFailed, "n7_report_failed"
++	}
++	logger.PduSessLog.Warnln("PCF did not confirm the rule failure report")
++}
++
++// savePolicyReport is true if the report may be sent: stored, or no store is configured.
++func savePolicyReport(report policyReport) bool {
++	if os.Getenv("SMF_SESSION_QER_STATE_DIR") == "" {
++		return true
++	}
++	if smf_context.IntentSaveReport(report.ID, report) != nil {
++		logger.PduSessLog.Warnln("cannot store the N7 failure report")
++		return false
++	}
++	return true
++}
++
++// sm and txn are nil for a report of a previous run.
++func deliverPolicyReport(ctx context.Context, report policyReport,
++	sm *smf_context.SMContext, txn *policyTxn, saved bool,
++) {
++	outcome := reportRetry
++	for delay := time.Second; ctx.Err() == nil; delay = min(2*delay, time.Minute) {
++		if !saved {
++			saved = savePolicyReport(report)
++		}
++		if outcome == reportRetry {
++			if stalePolicyReport(report) {
++				outcome = reportDone
++			} else {
++				outcome = sendPolicyReport(ctx, report)
++			}
++		}
++		if outcome == reportRetry {
++			select {
++			case <-ctx.Done():
++				return
++			case <-time.After(delay):
++				continue
++			}
++		}
++		if outcome == reportFailed {
++			report.Failed = true
++			if !savePolicyReport(report) {
++				select {
++				case <-ctx.Done():
++					return
++				case <-time.After(delay):
++					continue
++				}
++			}
++		} else if os.Getenv("SMF_SESSION_QER_STATE_DIR") != "" && smf_context.IntentDeleteReport(report.ID) != nil {
++			logger.PduSessLog.Warnln("cannot delete the delivered N7 failure report")
++			select {
++			case <-ctx.Done():
++				return
++			case <-time.After(delay):
++				continue
++			}
++		}
++		if sm == nil {
++			if outcome == reportFailed {
++				logger.PduSessLog.Warnln("PCF rejected a stored rule failure report")
++			}
++			return
++		}
++		sm.SMLock.Lock()
++		defer sm.SMLock.Unlock()
++		if outcome == reportFailed {
++			failPolicyReportLocked(sm, txn)
++		} else {
++			txn.reporting = false
++		}
++		return
++	}
++}
++
++// A session released in this run, or a changed association, needs no report. Sessions
++// of a previous run are unknown here, so the PCF decides.
++func stalePolicyReport(report policyReport) bool {
++	sm := smf_context.GetSMContextByRef(report.Ref)
++	if sm == nil {
++		return report.Boot == smf_context.IntentBootEpoch
++	}
++	sm.SMLock.Lock()
++	defer sm.SMLock.Unlock()
++	return sm.SMPolicyID != report.PolicyID
++}
++
++func sendPolicyReport(shutdown context.Context, report policyReport) reportOutcome {
++	tokenCtx, _, err := smf_context.GetSelf().
++		GetTokenCtx(models.ServiceName_NPCF_SMPOLICYCONTROL, models.NrfNfManagementNfType_PCF)
++	if err != nil {
++		return reportRetry
++	}
++	ctx, cancel := context.WithTimeout(tokenCtx, 10*time.Second)
++	defer cancel()
++	defer context.AfterFunc(shutdown, cancel)()
++	configuration := SMPolicyControl.NewConfiguration()
++	configuration.SetBasePath(report.APIPrefix)
++	configuration.SetMetrics(sbi_metrics.SbiMetricHook)
++	if report.Dynamic {
++		// Local: lets the PCF refuse a report for a reused smPolicyId.
++		configuration.AddDefaultHeader("X-CityVerse-SM-Context", report.Ref)
++	}
++	_, err = SMPolicyControl.NewAPIClient(configuration).IndividualSMPolicyDocumentApi.UpdateSMPolicy(ctx,
++		&SMPolicyControl.UpdateSMPolicyRequest{
++			SmPolicyId:                &report.PolicyID,
++			SmPolicyUpdateContextData: &report.Update,
++		})
++	if err == nil {
++		return reportDone
++	}
++	var apiError openapi.GenericOpenAPIError
++	if !errors.As(err, &apiError) {
++		return reportRetry
++	}
++	switch status := apiError.ErrorStatus; {
++	// 404: the association no longer exists.
++	case status >= 200 && status < 300, status == 404 && report.Boot != smf_context.IntentBootEpoch:
++		return reportDone
++	case status == 401, status == 408, status == 429, status >= 500:
++		return reportRetry
++	default:
++		return reportFailed
++	}
++}
 diff --git a/internal/sbi/processor/policy_partial.go b/internal/sbi/processor/policy_partial.go
 new file mode 100644
 index 0000000..b362dc2
@@ -1966,26 +2257,22 @@ index 0000000..1c739df
 +}
 diff --git a/internal/sbi/processor/policy_report.go b/internal/sbi/processor/policy_report.go
 new file mode 100644
-index 0000000..9b6d33c
+index 0000000..e4e1313
 --- /dev/null
 +++ b/internal/sbi/processor/policy_report.go
-@@ -0,0 +1,156 @@
+@@ -0,0 +1,116 @@
 +package processor
 +
 +import (
-+	"context"
 +	"maps"
 +	"net/http"
 +	"slices"
 +	"strings"
-+	"time"
 +
 +	"github.com/gin-gonic/gin"
 +
 +	"github.com/free5gc/openapi/models"
-+	"github.com/free5gc/openapi/pcf/SMPolicyControl"
 +	smf_context "github.com/free5gc/smf/internal/context"
-+	"github.com/free5gc/smf/internal/logger"
 +	sbi_metrics "github.com/free5gc/util/metrics/sbi"
 +)
 +
@@ -2048,43 +2335,7 @@ index 0000000..9b6d33c
 +		}
 +	}
 +	update := models.SmPolicyUpdateContextData{RuleReports: reports, SessRuleReports: sessions}
-+	policyID, apiPrefix := sm.SMPolicyID, ""
-+	for _, service := range sm.SelectedPCFProfile.NfServices {
-+		if service.ServiceName == models.ServiceName_NPCF_SMPOLICYCONTROL {
-+			apiPrefix = service.ApiPrefix
-+		}
-+	}
-+	// Do not accept a newer revision before the PCF reconciles this one.
-+	txn.reporting = true
-+	go func() {
-+		ok := policyID != "" && apiPrefix != "" && sendPolicyFailureReport(apiPrefix, policyID, update)
-+		sm.SMLock.Lock()
-+		defer sm.SMLock.Unlock()
-+		txn.reporting = false
-+		if !ok && policyTxnOf(sm) == txn {
-+			txn.State, txn.Reason = PolicyUpdateFailed, "n7_report_failed"
-+			logger.PduSessLog.Warnln("PCF did not confirm the PCC rule failure report")
-+		}
-+	}()
-+}
-+
-+func sendPolicyFailureReport(apiPrefix, policyID string, update models.SmPolicyUpdateContextData) bool {
-+	tokenCtx, _, err := smf_context.GetSelf().
-+		GetTokenCtx(models.ServiceName_NPCF_SMPOLICYCONTROL, models.NrfNfManagementNfType_PCF)
-+	if err != nil {
-+		return false
-+	}
-+	ctx, cancel := context.WithTimeout(tokenCtx, 10*time.Second)
-+	defer cancel()
-+	configuration := SMPolicyControl.NewConfiguration()
-+	configuration.SetBasePath(apiPrefix)
-+	configuration.SetMetrics(sbi_metrics.SbiMetricHook)
-+	_, err = SMPolicyControl.NewAPIClient(configuration).IndividualSMPolicyDocumentApi.UpdateSMPolicy(ctx,
-+		&SMPolicyControl.UpdateSMPolicyRequest{
-+			SmPolicyId:                &policyID,
-+			SmPolicyUpdateContextData: &update,
-+		})
-+	return err == nil
++	queuePolicyReportLocked(sm, txn, update)
 +}
 +
 +// TS 29.512 §§4.2.3.2, 4.2.3.16: report rejection of the entire shared QoS flow in the response.
@@ -2930,3 +3181,15 @@ index e0bd68e..6a5978f 100644
  	smf_context.RemoveSMContext(smContext.Ref)
  }
  
+diff --git a/internal/sbi/server.go b/internal/sbi/server.go
+index d8c3a15..e88362a 100644
+--- a/internal/sbi/server.go
++++ b/internal/sbi/server.go
+@@ -128,6 +128,7 @@ func (s *Server) Run(traceCtx context.Context, wg *sync.WaitGroup) error {
+ 	if err != nil {
+ 		return err
+ 	}
++	processor.StartPolicyDelivery(s.CancelContext())
+ 
+ 	wg.Add(1)
+ 	go s.startServer(wg)
