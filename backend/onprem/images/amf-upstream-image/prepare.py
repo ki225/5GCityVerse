@@ -14,6 +14,7 @@ PR242 = "4203de52da3cd0170bb63c3c1899a0f230883b5f"
 CAS_SHA256 = "34ccdeebf197727bd7246de084836a8cf149c088ae950e13f94598c718cc45e4"
 MEMBERSHIP_SHA256 = "ccf99b8d3b1ee46783572e5166801014dadcf377bbdd281590ad2982a906f1f4"
 OAM_EMPTY_ARRAY_SHA256 = "7ce029ddc1696d303cf30a5967094915dd1690f4b2470481e5cbb587e835b456"
+SM_CONTEXT_SHA256 = "bfdc6dd10622af7ac700cc846ad273b4219f484dc5638281976faed321ae803e"
 
 
 def main():
@@ -34,6 +35,13 @@ def main():
     oam_patch = here.parent / "patches/amf-oam-empty-array.patch"
     if hashlib.sha256(oam_patch.read_bytes()).hexdigest() != OAM_EMPTY_ARRAY_SHA256:
         raise ValueError("OAM empty-array patch checksum mismatch")
+    image_patches = [membership_patch, oam_patch]
+    # Local packaging choice: --legacy keeps the pinned AMF's content, so it omits this fix.
+    if not args.legacy:
+        sm_context_patch = here.parent / "patches/amf-create-sm-context.patch"
+        if hashlib.sha256(sm_context_patch.read_bytes()).hexdigest() != SM_CONTEXT_SHA256:
+            raise ValueError("Create SM Context patch checksum mismatch")
+        image_patches.append(sm_context_patch)
     def git(*argv):
         return subprocess.check_output(["git", "-C", str(args.source_repo), *argv])
     if git("rev-parse", "--verify", COMMIT + "^{commit}").decode().strip() != COMMIT:
@@ -56,7 +64,7 @@ def main():
     # Upstream generated OpenAPI names changed; adapt test enums only, no production edits.
     test = source / "internal/gmm/common/cityverse_stale_remove_test.go"
     test.write_text(test.read_text().replace("AccessType__3_GPP_ACCESS", "AccessType_3_GPP_ACCESS"))
-    for image_patch in (membership_patch, oam_patch):
+    for image_patch in image_patches:
         subprocess.run(["git", "apply", "--check", str(image_patch)], cwd=source, check=True)
         subprocess.run(["git", "apply", str(image_patch)], cwd=source, check=True)
     # TS 29.500 §5.4: a multipart body part is referenced by its Content-ID, so
@@ -96,6 +104,8 @@ def main():
                    moduleCacheSha256={str(p.relative_to(cache)): hashlib.sha256(p.read_bytes()).hexdigest()
                                       for p in sorted(cache.rglob("*")) if p.is_file()},
                    built=False, deployed=False)
+    if not args.legacy:
+        receipt["createSmContextPatchSha256"] = SM_CONTEXT_SHA256
     (out / "source-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
     print(json.dumps(receipt, indent=2))
 

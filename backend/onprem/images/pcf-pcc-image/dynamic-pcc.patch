@@ -51,10 +51,10 @@ index df54ae1..79cc9e6 100644
  		rsp := models.ProblemDetails{
 diff --git a/internal/sbi/processor/cityverse.go b/internal/sbi/processor/cityverse.go
 new file mode 100644
-index 0000000..703ceda
+index 0000000..9811388
 --- /dev/null
 +++ b/internal/sbi/processor/cityverse.go
-@@ -0,0 +1,428 @@
+@@ -0,0 +1,442 @@
 +package processor
 +
 +import (
@@ -79,6 +79,7 @@ index 0000000..703ceda
 +
 +const (
 +	cityQosID    = "cv-media"
++	cityTcID     = "cv-gate"
 +	cityUplink   = "cv-ul"
 +	cityDownlink = "cv-dl"
 +
@@ -309,9 +310,15 @@ index 0000000..703ceda
 +	// PccRule (TS 29.512 §5.6.2.6) and FlowInformation (§5.6.2.14). One rule per
 +	// leg. The flow description is downlink oriented for both directions; the UP
 +	// function swaps source and destination for uplink (TS 29.244 §5.2.1A.2A).
++	// TS 29.512 §4.2.6.2.1: a new dynamic PCC rule has exactly one refTcData, with
++	// its traffContDecs entry unless already provisioned. Local: one gate, always
++	// open, shared by both legs.
 +	decision := &models.SmPolicyDecision{
 +		PccRules: map[string]*models.PccRule{},
 +		QosDecs:  map[string]*models.QosData{cityQosID: qos},
++		TraffContDecs: map[string]*models.TrafficControlData{
++			cityTcID: {TcId: cityTcID, FlowStatus: models.FlowStatus_ENABLED},
++		},
 +	}
 +	for direction, endpoint := range servers {
 +		id, precedence := cityUplink, cityUplinkPrecedence
@@ -322,6 +329,7 @@ index 0000000..703ceda
 +			PccRuleId:  id,
 +			Precedence: precedence,
 +			RefQosData: []string{cityQosID},
++			RefTcData:  []string{cityTcID},
 +			FlowInfos: []models.FlowInformation{{
 +				FlowDescription: fmt.Sprintf("permit out 17 from %s %d to %s",
 +					endpoint.Addr(), endpoint.Port(), ueIP),
@@ -450,8 +458,8 @@ index 0000000..703ceda
 +}
 +
 +// cityRemoval returns the delta that revokes applied: a null map entry removes a
-+// PCC rule or QoS data (TS 29.512 §5.6.2.4), and the session rule returns in
-+// full to its current value. Call it BEFORE applied is merged into
++// PCC rule, QoS data or traffic control data (TS 29.512 §5.6.2.4), and the
++// session rule returns in full to its current value. Call it BEFORE applied is merged into
 +// sm.PolicyDecision and keep the result with the AF session.
 +func cityRemoval(applied *models.SmPolicyDecision, sm *pcf_context.UeSmPolicyData,
 +) (*models.SmPolicyDecision, error) {
@@ -471,6 +479,12 @@ index 0000000..703ceda
 +			removal.QosDecs[id] = nil
 +		}
 +	}
++	if len(applied.TraffContDecs) != 0 {
++		removal.TraffContDecs = map[string]*models.TrafficControlData{}
++		for id := range applied.TraffContDecs {
++			removal.TraffContDecs[id] = nil
++		}
++	}
 +	for id := range applied.SessRules {
 +		original := sm.PolicyDecision.SessRules[id]
 +		if original == nil {
@@ -485,10 +499,10 @@ index 0000000..703ceda
 +}
 diff --git a/internal/sbi/processor/cityverse_af.go b/internal/sbi/processor/cityverse_af.go
 new file mode 100644
-index 0000000..94627c0
+index 0000000..8566353
 --- /dev/null
 +++ b/internal/sbi/processor/cityverse_af.go
-@@ -0,0 +1,935 @@
+@@ -0,0 +1,950 @@
 +package processor
 +
 +import (
@@ -1007,12 +1021,16 @@ index 0000000..94627c0
 +	delta.SessRules = maps.Clone(delta.SessRules)
 +	// Only what is installed is removed, which may be a subset after a partial success.
 +	delta.PccRules, delta.QosDecs = maps.Clone(delta.PccRules), maps.Clone(delta.QosDecs)
++	delta.TraffContDecs = maps.Clone(delta.TraffContDecs)
++	maps.DeleteFunc(delta.TraffContDecs, func(id string, _ *models.TrafficControlData) bool {
++		return sm.PolicyDecision.TraffContDecs[id] == nil
++	})
 +	maps.DeleteFunc(delta.PccRules, func(id string, _ *models.PccRule) bool { return sm.PolicyDecision.PccRules[id] == nil })
 +	maps.DeleteFunc(delta.QosDecs, func(id string, _ *models.QosData) bool { return sm.PolicyDecision.QosDecs[id] == nil })
 +
 +	// The subscription may meanwhile have replaced the authorized Session-AMBR.
 +	// The SMF cannot take an empty change, so nothing is sent then.
-+	changes := len(delta.PccRules)+len(delta.QosDecs) != 0
++	changes := len(delta.PccRules)+len(delta.QosDecs)+len(delta.TraffContDecs) != 0
 +	for ruleID, rule := range delta.SessRules {
 +		current := sm.PolicyDecision.SessRules[ruleID]
 +		changes = changes || current == nil || !reflect.DeepEqual(current.AuthSessAmbr, rule.AuthSessAmbr)
@@ -1151,7 +1169,9 @@ index 0000000..94627c0
 +			}
 +		}
 +	}
-+	accepted := &models.SmPolicyDecision{PccRules: maps.Clone(delta.PccRules), QosDecs: delta.QosDecs}
++	accepted := &models.SmPolicyDecision{
++		PccRules: maps.Clone(delta.PccRules), QosDecs: delta.QosDecs, TraffContDecs: delta.TraffContDecs,
++	}
 +	named, succeeded := false, false
 +	for id := range delta.PccRules {
 +		status, ok := failed[id]
@@ -1171,11 +1191,12 @@ index 0000000..94627c0
 +	}
 +	rules := cityMerge(sm.PolicyDecision.PccRules, accepted.PccRules,
 +		func(r models.PccRule) *models.PccRule { return &r })
-+	// The two legs share one QoS data.
++	// The two legs share one QoS data and one traffic control data.
 +	if rules[cityUplink] == nil && rules[cityDownlink] == nil {
 +		accepted.QosDecs = map[string]*models.QosData{cityQosID: nil}
++		accepted.TraffContDecs = map[string]*models.TrafficControlData{cityTcID: nil}
 +	} else if !succeeded || delta.QosDecs[cityQosID] == nil {
-+		accepted.QosDecs = nil
++		accepted.QosDecs, accepted.TraffContDecs = nil, nil
 +	}
 +	return accepted
 +}
@@ -1194,6 +1215,9 @@ index 0000000..94627c0
 +	return &models.SmPolicyDecision{
 +		PccRules: rules,
 +		QosDecs:  map[string]*models.QosData{cityQosID: sm.PolicyDecision.QosDecs[cityQosID]},
++		TraffContDecs: map[string]*models.TrafficControlData{
++			cityTcID: sm.PolicyDecision.TraffContDecs[cityTcID],
++		},
 +	}
 +}
 +
@@ -1269,6 +1293,9 @@ index 0000000..94627c0
 +	cityCommit(sm, &models.SmPolicyDecision{
 +		PccRules: map[string]*models.PccRule{cityUplink: nil, cityDownlink: nil},
 +		QosDecs:  map[string]*models.QosData{cityQosID: nil},
++		TraffContDecs: map[string]*models.TrafficControlData{
++			cityTcID: nil,
++		},
 +	})
 +	session.applied, session.prevCtx, session.prevApplied = nil, nil, nil
 +}
@@ -1282,6 +1309,8 @@ index 0000000..94627c0
 +	decision.QosDecs = cityMerge(decision.QosDecs, delta.QosDecs, func(q models.QosData) *models.QosData {
 +		return &q
 +	})
++	decision.TraffContDecs = cityMerge(decision.TraffContDecs, delta.TraffContDecs,
++		func(t models.TrafficControlData) *models.TrafficControlData { return &t })
 +	decision.SessRules = cityMerge(decision.SessRules, delta.SessRules,
 +		func(r models.SessionRule) *models.SessionRule { return cityCopySessionRule(&r) })
 +	sm.PolicyDecision = &decision
@@ -1508,7 +1537,7 @@ index 82a6ae6..d87b246 100644
  
  	pcfSelf := p.Context()
 diff --git a/internal/sbi/processor/smpolicy.go b/internal/sbi/processor/smpolicy.go
-index fa4c51a..ae51469 100644
+index fa4c51a..298e2b7 100644
 --- a/internal/sbi/processor/smpolicy.go
 +++ b/internal/sbi/processor/smpolicy.go
 @@ -3,8 +3,11 @@ package processor
@@ -1606,7 +1635,7 @@ index fa4c51a..ae51469 100644
  	if ue == nil || ue.SmPolicyData[smPolicyId] == nil {
  		problemDetail := util.GetProblemDetail("smPolicyID not found in PCF", util.CONTEXT_NOT_FOUND)
  		logger.SmPolicyLog.Warn(problemDetail.Detail)
-@@ -628,6 +654,11 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
+@@ -628,8 +654,28 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
  	smPolicy := ue.SmPolicyData[smPolicyId]
  	smPolicyDecision := smPolicy.PolicyDecision
  	smPolicyContext := smPolicy.PolicyContext
@@ -1617,8 +1646,25 @@ index fa4c51a..ae51469 100644
 +	}
  	errCause := ""
  
++	// TS 29.512 V18.12 §4.2.4.17 (pp76-77): UE delete/modify targets a rule created by
++	// UE-initiated resource modification; refused traffic mappings get 403
++	// ERROR_TRAFFIC_MAPPING_INFO_REJECTED with no provisioning in the same response.
++	// Local policy: the UE may not change the AF-installed flows. Checked before any trigger applies.
++	if req := request.UeInitResReq; req != nil &&
++		slices.Contains(request.RepPolicyCtrlReqTriggers, models.PolicyControlRequestTrigger_RES_MO_RE) &&
++		req.RuleOp != models.RuleOperation_CREATE_PCC_RULE &&
++		(req.PccRuleId == cityUplink || req.PccRuleId == cityDownlink) {
++		problemDetail := util.GetProblemDetail("PCC rule is AF-managed", util.ERROR_TRAFFIC_MAPPING_INFO_REJECTED)
++		logger.SmPolicyLog.Warn(problemDetail.Detail)
++		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
++		c.JSON(int(problemDetail.Status), problemDetail)
++		return
++	}
++
  	// For App Session Notification
-@@ -875,6 +906,7 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
+ 	afEventsNotification := models.PcfPolicyAuthorizationEventsNotification{}
+ 	for _, trigger := range request.RepPolicyCtrlReqTriggers {
+@@ -875,6 +921,7 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
  			authQos.Var5qi = request.SubsDefQos.Var5qi
  			authQos.Arp = request.SubsDefQos.Arp
  			authQos.PriorityLevel = request.SubsDefQos.PriorityLevel
@@ -1626,7 +1672,7 @@ index fa4c51a..ae51469 100644
  			logger.SmPolicyLog.Tracef("SM Policy Update(%s) Successfully", trigger)
  		case models.PolicyControlRequestTrigger_SE_AMBR_CH: // Session Ambr Change (subsclause 4.2.4.4 in TS29512) (always)
  			if request.SubsSessAmbr == nil {
-@@ -889,6 +921,7 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
+@@ -889,6 +936,7 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
  				smPolicyDecision.SessRules[sessRuleId] = tmp
  			}
  			*smPolicyDecision.SessRules[sessRuleId].AuthSessAmbr = *request.SubsSessAmbr
@@ -1634,7 +1680,7 @@ index fa4c51a..ae51469 100644
  			logger.SmPolicyLog.Tracef("SM Policy Update(%s) Successfully", trigger)
  		case models.PolicyControlRequestTrigger_QOS_NOTIF:
  			// SMF notify PCF when receiving from RAN that QoS can/can't be guaranteed (subsclause 4.2.4.20 in TS29512) (always)
-@@ -962,7 +995,23 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
+@@ -962,7 +1010,23 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
  	}
  
  	var successRules, failRules []models.RuleReport
@@ -1658,7 +1704,7 @@ index fa4c51a..ae51469 100644
  		if rule.RuleStatus == models.RuleStatus_ACTIVE {
  			successRules = append(successRules, rule)
  		} else {
-@@ -982,6 +1031,40 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
+@@ -982,6 +1046,40 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
  		}
  		afEventsNotification.EvNotifs = append(afEventsNotification.EvNotifs, afNotif)
  	}

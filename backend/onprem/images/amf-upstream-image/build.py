@@ -45,14 +45,18 @@ def main():
                     "--provenance=false",
                     "--tag", tag, str(args.context)], check=True)
     image = json.loads(subprocess.check_output(["docker", "image", "inspect", tag]))[0]
-    (args.context / "build-receipt.json").write_text(json.dumps(dict(
+    build_receipt = dict(
         imageTag=tag, dockerImageId=image["Id"], repoDigests=image.get("RepoDigests", []),
         runtimeBaseDockerImageId=BASE_ID, sourceCommit=receipt["sourceCommit"],
         capabilities=receipt['capabilities'], membershipPatchSha256=receipt['membershipPatchSha256'],
         oamEmptyArrayPatchSha256=receipt['oamEmptyArrayPatchSha256'],
         membershipRaceTestsPassed=True,
         oamEmptyArrayTestsPassed=True,
-        deployed=False, pushed=False), indent=2) + "\n")
+        deployed=False, pushed=False)
+    # Legacy and older source receipts lack this key.
+    if "createSmContextPatchSha256" in receipt:
+        build_receipt["createSmContextPatchSha256"] = receipt["createSmContextPatchSha256"]
+    (args.context / "build-receipt.json").write_text(json.dumps(build_receipt, indent=2) + "\n")
 
 
 if __name__ == "__main__":
