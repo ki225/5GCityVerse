@@ -1170,10 +1170,19 @@ index 0000000..7f678c5
 +	c.DynamicN4 = nil
 +}
 diff --git a/internal/context/sm_context.go b/internal/context/sm_context.go
-index decaf60..6d14053 100644
+index decaf60..c97866c 100644
 --- a/internal/context/sm_context.go
 +++ b/internal/context/sm_context.go
-@@ -182,6 +182,7 @@ type SMContext struct {
+@@ -144,6 +144,8 @@ type SMContext struct {
+ 	DnnConfiguration models.DnnConfiguration
+ 
+ 	SMPolicyID string
++	// TS 29.512 §5.8: SessionRuleErrorHandling was negotiated with the PCF.
++	SessionRuleErrorHandling bool
+ 
+ 	// Handover related
+ 	DLForwardingType         DLForwardingType
+@@ -182,6 +184,7 @@ type SMContext struct {
  	TrafficControlDatas map[string]*TrafficControlData
  	ChargingData        map[string]*models.ChargingData
  	QosDatas            map[string]*models.QosData
@@ -1181,7 +1190,7 @@ index decaf60..6d14053 100644
  
  	UpPathChgEarlyNotification map[string]*EventExposureNotification // Key: Uri+NotifId
  	UpPathChgLateNotification  map[string]*EventExposureNotification // Key: Uri+NotifId
-@@ -435,6 +436,7 @@ func RemoveSMContext(ref string) {
+@@ -435,6 +438,7 @@ func RemoveSMContext(ref string) {
  	for _, pfcpSessionContext := range smContext.PFCPContext {
  		seidSMContextMap.Delete(pfcpSessionContext.LocalSEID)
  	}
@@ -1258,6 +1267,20 @@ index 1c7c77c..530a6e7 100644
  		return
  	}
  
+diff --git a/internal/sbi/consumer/pcf_service.go b/internal/sbi/consumer/pcf_service.go
+index f22ffa0..06aa056 100644
+--- a/internal/sbi/consumer/pcf_service.go
++++ b/internal/sbi/consumer/pcf_service.go
+@@ -89,7 +89,8 @@ func (s *npcfService) SendSMPolicyAssociationCreate(smContext *smf_context.SMCon
+ 		Mcc: smContext.ServingNetwork.Mcc,
+ 		Mnc: smContext.ServingNetwork.Mnc,
+ 	}
+-	smPolicyData.SuppFeat = "F"
++	// TS 29.512 §5.8: features 1-4 and SessionRuleErrorHandling (17).
++	smPolicyData.SuppFeat = "1000F"
+ 
+ 	ctx, _, err := smf_context.GetSelf().
+ 		GetTokenCtx(models.ServiceName_NPCF_SMPOLICYCONTROL, models.NrfNfManagementNfType_PCF)
 diff --git a/internal/sbi/managed_qos.go b/internal/sbi/managed_qos.go
 index e6715c6..56e58d0 100644
 --- a/internal/sbi/managed_qos.go
@@ -1381,10 +1404,18 @@ index 05f7e8f..a015cf4 100644
  	if err != nil {
  		return SessionQerView{}, err
 diff --git a/internal/sbi/processor/pdu_session.go b/internal/sbi/processor/pdu_session.go
-index aead13e..b784e15 100644
+index aead13e..02b5598 100644
 --- a/internal/sbi/processor/pdu_session.go
 +++ b/internal/sbi/processor/pdu_session.go
-@@ -481,6 +481,21 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
+@@ -242,6 +242,7 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
+ 		return
+ 	}
+ 	smContext.SMPolicyID = smPolicyID
++	smContext.SessionRuleErrorHandling = negotiatedSessionRuleErrors(smPolicyDecision)
+ 
+ 	// PDU　session create is a charging event
+ 	logger.PduSessLog.Infof("CHF Selection for SMContext SUPI[%s] PDUSessionID[%d]\n",
+@@ -481,6 +482,21 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
  				p.RemoveSMContextFromAllNF(smContext, true)
  			}
  		case nas.MsgTypePDUSessionModificationRequest:
@@ -1406,7 +1437,7 @@ index aead13e..b784e15 100644
  			if rsp, errHandleReq := p.
  				HandlePDUSessionModificationRequest(smContext, m.PDUSessionModificationRequest); errHandleReq != nil {
  				if buf, err = smf_context.BuildGSMPDUSessionModificationReject(smContext); err != nil {
-@@ -509,7 +524,14 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
+@@ -509,7 +525,14 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
  			c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
  			return
  		case nas.MsgTypePDUSessionModificationComplete:
@@ -1422,7 +1453,7 @@ index aead13e..b784e15 100644
  		case nas.MsgTypePDUSessionModificationReject:
  			smContext.StopT3591()
  		}
-@@ -706,10 +728,17 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
+@@ -706,10 +729,17 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
  			smContext.Log.Errorf("Handle PDUSessionResourceSetupResponseTransfer failed: %+v", err)
  		}
  	case models.N2SmInfoType_PDU_RES_MOD_RSP:
@@ -1440,7 +1471,7 @@ index aead13e..b784e15 100644
  	case models.N2SmInfoType_PDU_RES_MOD_IND:
  		// This handler only processes changes in the number of tunnels:
  		// 1. Single tunnel to dual tunnels (1->2)
-@@ -1118,6 +1147,13 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
+@@ -1118,6 +1148,13 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
  		case smf_context.SessionUpdateSuccess:
  			smContext.Log.Traceln("In case SessionUpdateSuccess")
  			smContext.SetState(smf_context.Active)
@@ -1454,7 +1485,7 @@ index aead13e..b784e15 100644
  			c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
  		case smf_context.SessionUpdateFailed:
  			smContext.Log.Traceln("In case SessionUpdateFailed")
-@@ -1385,6 +1421,7 @@ func (p *Processor) HandlePDUSessionSMContextLocalRelease(
+@@ -1385,6 +1422,7 @@ func (p *Processor) HandlePDUSessionSMContextLocalRelease(
  }
  
  func releaseSession(smContext *smf_context.SMContext) smf_context.PFCPSessionResponseStatus {
@@ -1683,10 +1714,10 @@ index 0000000..1c739df
 +}
 diff --git a/internal/sbi/processor/policy_report.go b/internal/sbi/processor/policy_report.go
 new file mode 100644
-index 0000000..7935af7
+index 0000000..9b6d33c
 --- /dev/null
 +++ b/internal/sbi/processor/policy_report.go
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,156 @@
 +package processor
 +
 +import (
@@ -1752,14 +1783,19 @@ index 0000000..7935af7
 +// TS 29.512 §4.2.4.15: report failed allocation against the original SM Policy Association.
 +func reportPolicyFailureLocked(sm *smf_context.SMContext, txn *policyTxn) {
 +	reports := policyRuleReports(sm, txn.decision, models.PcfSmPolicyControlFailureCode_RES_ALLO_FAIL)
-+	if len(reports) == 0 {
++	sessions := sessionFailureReports(sm, txn.decision, models.SessionRuleFailureCode_SESSION_RESOURCE_ALLOCATION_FAILURE)
++	if len(reports)+len(sessions) == 0 {
 +		return
 +	}
 +	if txn.State != PolicyUpdateRolledBack {
++		for i := range sessions {
++			sessions[i].RuleStatus = models.RuleStatus_INACTIVE
++		}
 +		for i := range reports {
 +			reports[i].RuleStatus = models.RuleStatus_INACTIVE
 +		}
 +	}
++	update := models.SmPolicyUpdateContextData{RuleReports: reports, SessRuleReports: sessions}
 +	policyID, apiPrefix := sm.SMPolicyID, ""
 +	for _, service := range sm.SelectedPCFProfile.NfServices {
 +		if service.ServiceName == models.ServiceName_NPCF_SMPOLICYCONTROL {
@@ -1769,7 +1805,7 @@ index 0000000..7935af7
 +	// Do not accept a newer revision before the PCF reconciles this one.
 +	txn.reporting = true
 +	go func() {
-+		ok := policyID != "" && apiPrefix != "" && sendPolicyFailureReport(apiPrefix, policyID, reports)
++		ok := policyID != "" && apiPrefix != "" && sendPolicyFailureReport(apiPrefix, policyID, update)
 +		sm.SMLock.Lock()
 +		defer sm.SMLock.Unlock()
 +		txn.reporting = false
@@ -1780,7 +1816,7 @@ index 0000000..7935af7
 +	}()
 +}
 +
-+func sendPolicyFailureReport(apiPrefix, policyID string, reports []models.RuleReport) bool {
++func sendPolicyFailureReport(apiPrefix, policyID string, update models.SmPolicyUpdateContextData) bool {
 +	tokenCtx, _, err := smf_context.GetSelf().
 +		GetTokenCtx(models.ServiceName_NPCF_SMPOLICYCONTROL, models.NrfNfManagementNfType_PCF)
 +	if err != nil {
@@ -1794,7 +1830,7 @@ index 0000000..7935af7
 +	_, err = SMPolicyControl.NewAPIClient(configuration).IndividualSMPolicyDocumentApi.UpdateSMPolicy(ctx,
 +		&SMPolicyControl.UpdateSMPolicyRequest{
 +			SmPolicyId:                &policyID,
-+			SmPolicyUpdateContextData: &models.SmPolicyUpdateContextData{RuleReports: reports},
++			SmPolicyUpdateContextData: &update,
 +		})
 +	return err == nil
 +}
@@ -1820,18 +1856,108 @@ index 0000000..7935af7
 +	}
 +	reports := policyRuleReports(sm, decision, code)
 +	if len(reports) == 0 {
-+		rejectPolicy(c, http.StatusBadRequest, "UNSUPPORTED_POLICY_DECISION", detail)
++		rejectSessionPolicy(c, sm, decision, cause != "PCC_RULE_EVENT", detail)
 +		return
++	}
++	sessionCode := models.SessionRuleFailureCode_UNSUCC_QOS_VAL
++	if sessionRuleErrors(sm) {
++		if cause == "PCC_RULE_EVENT" {
++			cause = "RULE_PERMANENT_ERROR"
++		} else {
++			cause = "RULE_TEMPORARY_ERROR"
++			sessionCode = models.SessionRuleFailureCode_SESSION_RESOURCE_ALLOCATION_FAILURE
++		}
 +	}
 +	c.Set(sbi_metrics.IN_PB_DETAILS_CTX_STR, cause)
 +	c.JSON(http.StatusBadRequest, models.ErrorReport{
 +		Error:       &models.ProblemDetails{Status: http.StatusBadRequest, Cause: cause, Detail: detail},
-+		RuleReports: reports,
++		RuleReports: reports, SessRuleReports: sessionFailureReports(sm, decision, sessionCode),
++	})
++}
+diff --git a/internal/sbi/processor/policy_session.go b/internal/sbi/processor/policy_session.go
+new file mode 100644
+index 0000000..99792cc
+--- /dev/null
++++ b/internal/sbi/processor/policy_session.go
+@@ -0,0 +1,75 @@
++package processor
++
++import (
++	"maps"
++	"net/http"
++	"slices"
++
++	"github.com/gin-gonic/gin"
++
++	"github.com/free5gc/openapi"
++	"github.com/free5gc/openapi/models"
++	smf_context "github.com/free5gc/smf/internal/context"
++	sbi_metrics "github.com/free5gc/util/metrics/sbi"
++)
++
++// TS 29.512 §§4.2.2.1, 5.8: the PCF's suppFeat carries the negotiated features.
++func negotiatedSessionRuleErrors(decision *models.SmPolicyDecision) bool {
++	if decision == nil {
++		return false
++	}
++	features, err := openapi.NewSupportedFeature(decision.SuppFeat)
++	return err == nil && features.GetFeature(17)
++}
++
++func sessionRuleErrors(sm *smf_context.SMContext) bool {
++	return sm != nil && sm.SessionRuleErrorHandling
++}
++
++// TS 29.512 §§4.2.3.20, 4.2.4.21: ACTIVE for an installed session rule, INACTIVE for a new one.
++func sessionFailureReports(sm *smf_context.SMContext, decision *models.SmPolicyDecision,
++	code models.SessionRuleFailureCode,
++) []models.SessionRuleReport {
++	if !sessionRuleErrors(sm) || decision == nil {
++		return nil
++	}
++	ids := map[models.RuleStatus][]string{}
++	for _, id := range slices.Sorted(maps.Keys(decision.SessRules)) {
++		status := models.RuleStatus_INACTIVE
++		if sm.SessionRules[id] != nil {
++			status = models.RuleStatus_ACTIVE
++		}
++		ids[status] = append(ids[status], id)
++	}
++	var reports []models.SessionRuleReport
++	for _, status := range []models.RuleStatus{models.RuleStatus_ACTIVE, models.RuleStatus_INACTIVE} {
++		if len(ids[status]) != 0 {
++			reports = append(reports, models.SessionRuleReport{
++				RuleIds: ids[status], RuleStatus: status, SessRuleFailureCode: code,
++			})
++		}
++	}
++	return reports
++}
++
++// TS 29.512 §4.2.3.2: report rejected session rules in the UpdateNotify response.
++func rejectSessionPolicy(c *gin.Context, sm *smf_context.SMContext, decision *models.SmPolicyDecision,
++	temporary bool, detail string,
++) {
++	status, cause, fallback := http.StatusBadRequest, "RULE_PERMANENT_ERROR", "UNSUPPORTED_POLICY_DECISION"
++	code := models.SessionRuleFailureCode_UNSUCC_QOS_VAL
++	if temporary {
++		status, cause, fallback = http.StatusInternalServerError, "RULE_TEMPORARY_ERROR", "SYSTEM_FAILURE"
++		code = models.SessionRuleFailureCode_SESSION_RESOURCE_ALLOCATION_FAILURE
++	}
++	reports := sessionFailureReports(sm, decision, code)
++	if len(reports) == 0 {
++		rejectPolicy(c, int32(status), fallback, detail)
++		return
++	}
++	c.Set(sbi_metrics.IN_PB_DETAILS_CTX_STR, cause)
++	c.JSON(http.StatusBadRequest, models.ErrorReport{
++		Error:           &models.ProblemDetails{Status: http.StatusBadRequest, Cause: cause, Detail: detail},
++		SessRuleReports: reports,
 +	})
 +}
 diff --git a/internal/sbi/processor/policy_update.go b/internal/sbi/processor/policy_update.go
 new file mode 100644
-index 0000000..f4021fa
+index 0000000..13737dd
 --- /dev/null
 +++ b/internal/sbi/processor/policy_update.go
 @@ -0,0 +1,659 @@
@@ -1900,7 +2026,7 @@ index 0000000..f4021fa
 +	PolicyUpdate
 +	delta    *smf_context.PolicyDelta
 +	decision *models.SmPolicyDecision
-+	// Set only for PCC creation or rate modification, which can be compensated.
++	// Restore the selected session rule and PCC rules together.
 +	restore, freeQFIs func()
 +	removal           bool
 +	sends             int
@@ -2239,7 +2365,7 @@ index 0000000..f4021fa
 +		txn.removal = txn.removal || qos == nil
 +	}
 +	// TS 29.512 §4.2.4.15: removals are never restored.
-+	if !txn.removal && len(decision.PccRules)+len(decision.QosDecs) != 0 {
++	if !txn.removal {
 +		txn.restore, txn.freeQFIs = sm.SaveDynamicPolicy()
 +	}
 +	// failBeforeN4 restores SMF state only, as neither the UPF nor its peers saw the change.
@@ -2258,7 +2384,7 @@ index 0000000..f4021fa
 +
 +	if err := sm.ApplySessionRules(decision); err != nil {
 +		rule.SessionRule = oldSessionRule
-+		rejectPolicy(c, http.StatusBadRequest, "UNSUPPORTED_POLICY_DECISION", err.Error())
++		rejectSessionPolicy(c, sm, decision, false, err.Error())
 +		return
 +	}
 +	if err := sm.ApplyDynamicPccRules(decision); err != nil {
@@ -2282,7 +2408,7 @@ index 0000000..f4021fa
 +			delta.Rollback()
 +			txn.State, txn.Reason = PolicyUpdateRolledBack, "n4_rolled_back"
 +			policyUpdates.Store(sm, txn)
-+			rejectPolicy(c, http.StatusInternalServerError, "SYSTEM_FAILURE", err.Error())
++			rejectSessionPolicy(c, sm, decision, true, err.Error())
 +			return
 +		}
 +		logger.PduSessLog.Warnf("policy update N4 error: %v", err)
@@ -2393,7 +2519,7 @@ index 0000000..f4021fa
 +// TS 29.512 §4.2.4.15: restore the old rates or remove the failed installation on N4.
 +func compensatePolicyLocked(sm *smf_context.SMContext, txn *policyTxn) bool {
 +	txn.restore()
-+	if _, err := applyDynamicN4Locked(sm, txn.decision); err != nil {
++	if _, err := applyPolicyN4Locked(sm, txn.decision); err != nil {
 +		logger.PduSessLog.Warnf("policy compensation N4 error: %v", err)
 +		return false
 +	}
