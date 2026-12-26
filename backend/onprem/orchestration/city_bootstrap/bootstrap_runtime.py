@@ -1,11 +1,16 @@
 """Direct bootstrap of the rendered city and its commissioned residents."""
 import asyncio
 import json
+import logging
 from collections import defaultdict
 from datetime import datetime, timezone
+from http.client import HTTPException
 
-from backend.onprem.domain.city.startup import commission_serving_gnb, public_registration
-from backend.onprem.runtime.resources.bootstrap_workloads import BootstrapWorkloads, WORKLOADS, ready_pod, ue_exited
+from backend.onprem.domain.city.startup import commission_serving_gnb, public_registration, with_sessions
+from backend.onprem.domain.evidence.registration import ue_exited
+from backend.onprem.runtime.resources.bootstrap_workloads import BootstrapWorkloads, WORKLOADS, owned_by, ready_pod
+from backend.onprem.runtime.resources.upf_control import NativeSmfUpfClient
+from backend.onprem.storage.core.connection import OperationalError, SQLITE_BUSY, SQLITE_LOCKED
 
 
 def now():
@@ -21,6 +26,7 @@ class CityBootstrap:
         self.residents = {}
         self.documents = defaultdict(list)
         self.ran = set()
+        self.born = (None, {})
         self.components = {}
         self.bindings = {}
         self.revisions = dict(populationRevision=0, allocationRevision=0)
@@ -93,16 +99,95 @@ class CityBootstrap:
             if (not pod or pod['metadata'].get('deletionTimestamp') or pod.get('status', {}).get('phase') != 'Running'
                     or ue_exited(pod)):
                 row = dict(row, state='unknown', reason='Registered Pod is no longer running')
+            elif self._replaced(row.get('servingGnbId'), row.get('readyAt')):
+                row = dict(row, state='unknown', readyAt=None, reason='AMF or serving gNB was replaced or restarted')
         return {'ueId': ue, 'state': 'absent', 'position': None, 'evidenceRef': 'roster:' + ue, **public_registration(row)}
+
+    def _replaced(self, gnb_id, since):
+        """True only if every live Pod of the AMF, or of the serving gNB, was created or restarted after `since`."""
+        if not since:
+            return False
+        version = self.context.kube_cache.version
+        cached_version, ages = self.born
+        if cached_version != version:
+            ages = {}
+            self.born = (version, ages)  # Callers on other threads keep their own version's dict.
+        cell = next((c for c in self.commission.compiled['city']['gnbs'] if c['id'] == gnb_id), None)
+        for target, fallback in (('amf', None), (gnb_id, cell and cell['workload'])):
+            doc = next((d for d in self.documents.get(target, ()) if d['kind'] in WORKLOADS), None)
+            kind, name = (doc['kind'], doc['metadata']['name']) if doc else ('Deployment', fallback)
+            if not name:
+                continue
+            if (kind, name) not in ages:
+                ages[kind, name] = self._oldest_pod(kind, name, 'amf' if target == 'amf' else name)
+            born = ages[kind, name]
+            if born and born > datetime.fromisoformat(since):
+                return True
+        return False
+
+    def _oldest_pod(self, kind, name, container):
+        """Start of the workload's oldest live cached Pod or restarted `container`; None proves nothing."""
+        cache = self.context.kube_cache
+        workload = cache.get(kind, name)
+        if not workload:
+            return None
+        if kind == 'Pod':
+            pods = [workload]
+        else:
+            uid = workload['metadata']['uid']
+            owners = ([rs['metadata']['uid'] for rs in cache.list('ReplicaSet') if owned_by(rs, uid)]
+                      if kind == 'Deployment' else [uid])
+            pods = [p for p in cache.list('Pod') if any(owned_by(p, owner) for owner in owners)]
+        ages = []
+        for pod in pods:
+            status = pod.get('status', {})
+            if pod['metadata'].get('deletionTimestamp') or status.get('phase') in ('Failed', 'Succeeded'):
+                continue
+            # Local choice: a restarted main container counts as a new instance, even in the same Pod.
+            started = next((c.get('state', {}).get('running', {}).get('startedAt')
+                            for c in status.get('containerStatuses', ())
+                            if c['name'] == container and c.get('restartCount', 0) > 0), None)
+            age = started or pod['metadata'].get('creationTimestamp')
+            if not age:
+                return None  # One replica of unknown age could predate `since`.
+            ages.append(datetime.fromisoformat(age))
+        return min(ages, default=None)
+
+    def current_residents(self):
+        return {ue: self._resident(ue) for ue in self.residents}
 
     def resident_state(self, ue):
         """Recorded registration checked against the cached Pod identity and UE container."""
         return self._resident(ue)['state']
 
-    def snapshot(self):
+    def session_census(self):
+        """Read the SMF even when no current Pod claims a session: its predecessor may have left one."""
+        if not self.bindings:
+            return None
+        try:
+            origin = self.context.city_observation_configuration.sessions['smfOrigin']
+            return NativeSmfUpfClient(origin, timeout=1).session_inventory()
+        except (AttributeError, KeyError, TypeError, ValueError, OSError, HTTPException) as error:
+            logging.getLogger(__name__).debug('bootstrap.session_census_unavailable code=%s', type(error).__name__)
+            return None
+
+    def live_demands(self, value):
+        """Blocking: demand IDs whose own PDU Session the SMF lists now, released rounds included; None without evidence."""
+        rows = [r for r in (value.get('startupReceipt') or {}).get('demands', ())
+                if r.get('pduEstablished') and r.get('podUid') and r.get('pduSessionId') and r['ueId'] in self.bindings]
+        census = self.session_census() if rows else None
+        if census is None:
+            return None
+        # Local choice: match the demand's own (SUPI, PDU Session ID); another session of the UE proves nothing.
+        return {r['demandId'] for r in rows
+                if (self.bindings[r['ueId']][1].supi, str(r['pduSessionId'])) in census}
+
+    def snapshot(self, sessions=None, census=None):
+        """`sessions` is the binding journal and `census` the SMF one; callers read both off the event loop."""
         c = self.commission
         targets = [self._target(key) for key in self.documents]
-        rows = [self._resident(ue) for ue in self.bindings]
+        rows, residuals = with_sessions([self._resident(ue) for ue in self.bindings], sessions or {}, census,
+                                        {ue: binding.supi for ue, (_, binding) in self.bindings.items()})
         infra = bool(targets) and all(t['state'] == 'ready' for t in targets)
         counts = {state + 'Ues': sum(r['state'] == state for r in rows)
                   for state in ('absent', 'registered', 'failed', 'pending', 'unknown')}
@@ -140,20 +225,34 @@ class CityBootstrap:
             scenarioAdmission=dict(self.admission), protocolEvidenceComplete=complete,
             evidenceScope='full-bootstrap' if complete else 'infrastructure-only',
             pduSessionCount=0, existingPduSessionCount=sum(r.get('sessionState') == 'active' for r in rows),
+            residualPduSessions=residuals,
             applicationJobCount=0, applicationServerCount=0, targets=targets, perUe=rows,
             evidenceRefs=[t['evidenceRef'] for t in targets if t['state'] == 'ready'])
 
+    async def session_evidence(self):
+        service = getattr(self.context, 'scenario_service', None)
+        try:
+            bindings = (await asyncio.to_thread(service.control.store.network_status))['sessions'] if service else {}
+        except OperationalError as error:
+            # Local choice: enrichment is optional. The low byte is the primary result code of an extended code.
+            if getattr(error, 'sqlite_errorcode', 0) & 255 not in (SQLITE_BUSY, SQLITE_LOCKED):
+                raise
+            logging.getLogger(__name__).warning(
+                'bootstrap.session_journal_locked; no PDU Session census taken, showing registration receipts')
+            return {}, None
+        return bindings, await asyncio.to_thread(self.session_census)
+
     async def status(self):
-        result = self.snapshot()
+        result = self.snapshot(*await self.session_evidence())
         self.completed = result['state'] == 'ready'
         return result
 
     async def start(self, ue_ids=None):
         selection = frozenset(ue_ids) if ue_ids is not None else None
         if not self.workloads:
-            return self.snapshot(), 503
+            return self.snapshot(*await self.session_evidence()), 503
         if selection and selection - self.bindings.keys():
-            return dict(self.snapshot(), message='Unknown UE IDs: ' + ', '.join(sorted(selection - self.bindings.keys()))), 400
+            return dict(self.snapshot(*await self.session_evidence()), message='Unknown UE IDs: ' + ', '.join(sorted(selection - self.bindings.keys()))), 400
         self.completed = False
         if selection:
             for ue in ue_ids:
@@ -167,7 +266,7 @@ class CityBootstrap:
             self.stage, self.error = 'core', None
             self.targets.clear()
             self.infrastructure_task = asyncio.create_task(self._execute_infrastructure())
-        return self.snapshot(), 202
+        return self.snapshot(*await self.session_evidence()), 202
 
     @property
     def infrastructure_task_running(self):
@@ -274,6 +373,8 @@ class CityBootstrap:
 
     async def reattach(self, ue, cell, old_uid):
         """Called under the scenario worker's UE lock, including on retry after replacement."""
+        # Local mechanism: replace the UE Pod (not defined by 3GPP, and not a handover). The new UE then
+        # performs registration per 3GPP TS 23.502 §4.2.2.2.2; the old PDU Session is not carried over.
         _, binding = self.bindings[ue]
         previous = self.residents.get(ue, {})
         manifest = self._manifest(ue, cell)
@@ -346,8 +447,31 @@ class CityBootstrap:
             except Exception as failure:
                 interrupted.add_note(str(failure))
                 raise interrupted from failure
+            # Local policy: a timeout whose recovery reached the intended replacement is a success.
+            if (interrupted is error and isinstance(error, TimeoutError) and not asyncio.current_task().cancelling()
+                    and repaired['servingGnbId'] == cell['id'] and repaired['podUid'] != old_uid):
+                return repaired
             interrupted.add_note(f"UE recovered on {repaired['servingGnbId']} Pod/{name}/{repaired['podUid']}")
             raise interrupted
+
+    def _stale_uid(self, previous, cell, manifest):
+        """UID of a UE Pod to replace because its AMF or gNB was replaced or restarted, else None."""
+        pod = self.context.kube_cache.get('Pod', manifest['metadata']['name'])
+        if not pod:
+            return None
+        meta, key = pod['metadata'], 'cityverse.io/spatial-access'
+        since = previous.get('readyAt')
+        if ((since and meta['uid'] != previous.get('podUid'))
+                or meta.get('annotations', {}).get(key) != manifest['metadata']['annotations'][key]
+                # A failed attempt leaves no readyAt: the UE Pod's own age bounds its registration.
+                or not self._replaced(cell['id'], since or meta.get('creationTimestamp'))):
+            return None
+        if any(self._target(target)['state'] != 'ready' for target in ('amf', cell['id'])):
+            raise RuntimeError(f"AMF or {cell['id']} was replaced and is not verified ready; "
+                               'start the infrastructure first')
+        # Local mechanism: replace the UE Pod on the same cell (not a handover); the new UE then performs
+        # registration per 3GPP TS 23.502 §4.2.2.2.2.
+        return meta['uid']
 
     async def _register(self, ue):
         _, binding = self.bindings[ue]
@@ -361,9 +485,10 @@ class CityBootstrap:
                     cell = (next(c for c in self.commission.compiled['city']['gnbs'] if c['id'] == target)
                             if target else commission_serving_gnb(self.commission, ue))
                     row.update(targetGnbId=cell['id'])
+                    manifest = self._manifest(ue, cell)
+                    replace_uid = previous.get('reattachFromUid') or self._stale_uid(previous, cell, manifest)
                     details = await self.workloads.registration(
-                        self._manifest(ue, cell), binding, self.commission.registration,
-                        replace_uid=previous.get('reattachFromUid'))
+                        manifest, binding, self.commission.registration, replace_uid=replace_uid)
                     row.update(details, state='registered', readyAt=now(), servingGnbId=cell['id'],
                                sliceAuthorizationVerified=True)
                 except Exception as error:

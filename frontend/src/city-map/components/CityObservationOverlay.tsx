@@ -1,6 +1,7 @@
 import {residentForDemand} from '../../onprem/services/city/cityPopulation'
 import { useCityDemand } from '../context/CityDemandContext'
 import { residentStatus, statusMeta } from '../../theme/status'
+import { terms } from '../../i18n/terms'
 import { AccessFlow } from './AccessFlow'
 import type { ConnectionProgress } from '../../onprem/services/progress/ueConnectionProgress'
 import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react'
@@ -85,9 +86,9 @@ export function CityObservationOverlay({ map, renderer, labels, progress, round,
       const state = siteState(health, monitor.now, Boolean(monitor.error))
       const resident = site.layer==='ue' ? residentForDemand(city.population,site.label) : undefined
       const status = site.layer==='ue' ? city.populationError || !resident ? 'unknown' : residentStatus[resident.status] : healthStatus[state]
-      const description = site.label+' · '+statusMeta[status].label
+      const description = site.label+' · '+(resident && !city.populationError ? terms[resident.status] : statusMeta[status].label)
       return <button key={site.id} type="button" className="city-pin" data-pin-id={site.id}
-        data-lamp-id={monitor.showHealth ? site.id : undefined} data-health={state} data-status={monitor.showHealth ? status : undefined}
+        data-lamp-id={monitor.showHealth ? site.id : undefined} data-health={site.layer==='ue' ? undefined : state} data-status={monitor.showHealth ? status : undefined}
         style={{color:monitor.showHealth ? statusMeta[status].color : undefined}}
         onClick={() => choose(site.id)} title={description} aria-label={description}>
         {monitor.showHealth && <i className="pin-dot"/>}

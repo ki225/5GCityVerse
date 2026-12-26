@@ -3,7 +3,7 @@
 
 init_city_infrastructure() {
   local cmd answer
-  local -a imports commission
+  local -a imports commission pcf=() amf=()
   # ---------------------------------------------------------------- images
   stage images
   if [[ -n $SMF_ARCHIVE ]]; then
@@ -14,9 +14,18 @@ init_city_infrastructure() {
     docker save -o "$WORK/managed-smf.tar" cityverse/smf:managed-session-qos
     chown "$OWNER" "$WORK/managed-smf.tar"
   fi
+  # Opt-in only: without --pcf-archive the stock PCF stays selected.
+  if [[ -n $PCF_ARCHIVE ]]; then
+    install -o "$OWNER" -m 600 "$PCF_ARCHIVE" "$WORK/managed-pcf.tar"
+    pcf=(--managed-pcf-archive "$WORK/managed-pcf.tar")
+  fi
+  if [[ -n $AMF_ARCHIVE ]]; then
+    install -o "$OWNER" -m 600 "$AMF_ARCHIVE" "$WORK/managed-amf.tar"
+    amf=(--managed-amf-archive "$WORK/managed-amf.tar")
+  fi
   as_owner "$PY" infrastructure/onprem/scripts/build-images.py values \
     --native-pair-dir "$GNB_DIR" --require-serving-cell-identity \
-    --managed-smf-archive "$WORK/managed-smf.tar" \
+    --managed-smf-archive "$WORK/managed-smf.tar" "${pcf[@]}" "${amf[@]}" \
     --traffic-manager-archive "$TM_ARCHIVE" \
     --hostname "$NODE" --output "$WORK/values.yaml" >"$WORK/build-images.out" 2>&1 \
     || { cat "$WORK/build-images.out" >&2; die "image values generation failed"; }

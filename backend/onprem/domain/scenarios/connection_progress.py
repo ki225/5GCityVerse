@@ -3,11 +3,13 @@ from collections import defaultdict
 import json
 import time
 from backend.onprem.domain.evidence.measurements import receiving_at
+from backend.onprem.domain.evidence.registration import ue_exited
 
 from backend.onprem.domain.scenarios.lifecycle import operation_progress, round_released
 
 
-def project_connections(value, residents, cache, after, limit, *, cells=()):
+def project_connections(value, residents, cache, after, limit, *, cells=(), live_demands=None):
+    """`live_demands` is the demand IDs the SMF still holds a session for; None keeps the recorded milestones."""
     cell_ids = {c['workload']: c['id'] for c in cells}
     groups = defaultdict(list)
     for demand in (value.get('startupReceipt') or {}).get('demands', []):
@@ -22,10 +24,12 @@ def project_connections(value, residents, cache, after, limit, *, cells=()):
         name = binding.get('podName') or resident.get('podName')
         uid = binding.get('podUid') or resident.get('podUid')
         pod = cache.get('Pod', name, uid=uid) if cache and name and uid else None
-        live = bool(pod and not pod['metadata'].get('deletionTimestamp') and pod.get('status', {}).get('phase') == 'Running')
+        live = bool(pod and not pod['metadata'].get('deletionTimestamp')
+                    and pod.get('status', {}).get('phase') == 'Running' and not ue_exited(pod))
         registered = live and resident.get('state') == 'registered' and uid == resident.get('podUid')
         bound = [r for r in demands if r.get('podUid') == uid]
-        pdu = registered and (resident.get('sessionState') == 'active' or any(r.get('pduEstablished') for r in bound))
+        pdu = registered and (any(r['demandId'] in live_demands for r in bound) if live_demands is not None else
+                              resident.get('sessionState') == 'active' or any(r.get('pduEstablished') for r in bound))
         started = live and not ended and any(r.get('trafficStarted') and not r.get('trafficStopped') for r in bound)
         def receiving(row):
             if row.get('podUid') != uid or receiving_at(row, now) is None:
@@ -58,15 +62,15 @@ def project_connections(value, residents, cache, after, limit, *, cells=()):
                   approvedGnb=sum(bool(r['actualGnbId']) and r['expectedGnbId'] == r['actualGnbId'] for r in rows))
     total = len(rows)
     ready = bool(total and counts['receiverVerified'] == counts['registered'] == counts['pduEstablished'] == total)
-    # A running round with some failed demands is 'ready'; the failed rows carry status 'failed'.
-    status = ('stopped' if ended else 'ready' if ready or value['stage'] == 'running'
-              else 'failed' if value['stage'] == 'failed' else 'preparing')
+    status = ('stopped' if ended else 'failed' if value['stage'] == 'failed' else 'ready' if ready
+              else 'blocked' if errors else 'preparing')
     binding = dict(roundId=value['roundId'], generation=value['generation'], requestId=value['requestId'], scenarioId=value['roundId'])
     checks = dict(nativeFresh=bool(total and counts['allocated'] == total), registered=counts['registered'] == total,
                   pduEstablished=counts['pduEstablished'] == total, approvedGnb=counts['approvedGnb'] == total,
                   trafficJobsStarted=counts['trafficStarted'] == total, receiverWindowFresh=ready)
-    state = operation_progress('succeeded' if ready or ended else 'failed' if status == 'failed' else 'running',
-                               value['stage'])
+    # A round that ran to completion after an execution failure did not succeed.
+    failed = status == 'failed' or (ended and value.get('executionOutcome') == 'failed')
+    state = operation_progress('failed' if failed else 'succeeded' if ready or ended else 'running', value['stage'])
     readiness = dict(schemaVersion='cityverse.scenario-readiness/v1', **binding, binding=binding, populationRevision=None,
                      requestedUes=total, observedUes=counts['registered'], ready=ready,
                      status='ready' if ready else 'not_ready', checks=checks, blockers=errors[:32],

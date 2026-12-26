@@ -7,7 +7,7 @@ import {parseScenarioSubmission,parseScenarioReadiness,type ScenarioSubmission} 
 import {parseDiscussion,type DiscussionView} from './discussion'
 import type {DemandLimits} from '../../domain/scenarioLimits'
 import {parseManagementReport, type ManagementReport} from './managementReport'
-import type {ManagementGoalsValue} from '../../city-map/domain/managementGoals'
+import {qosPolicyErrors,sessionAmbrAllowed,validSessionAmbrRate,type ManagementGoalsValue} from '../../city-map/domain/managementGoals'
 
 export type QualityLevel = '基本' | '高品質'
 export type ContinuityRequirement = '嚴格連線保持' | '僅觀測連線狀態'
@@ -57,7 +57,7 @@ export interface NativeExecution {
   status: 'not_started'|'queued'|'running'|'partial'|'failed'|'completed'|'unknown'|'cancelled'|'blocked'
   operationRef?: {kind:'scenario_startup';operationId:string}|null
   submission?: ScenarioSubmission|null
-  demands?: Array<{demandId:string;ueId:string;subIntentTasks?:Record<string,{outcome:string;dependsOn:string[]}>;position?:ServiceDemand['position'];positionSource?:'demand'|'bootstrap';state:string;reason?:string;registrationObserved?:true;pduSessionId?:number;applicationReady?:boolean;probeRetryAvailable?:true;retryableProbeCommandId?:string;trafficRunIds?:string[];receiverTrafficObserved?:boolean;receiverMeasurementInvalid?:true;receiverMeasurement?:Receiver & {downlink?:Receiver}}>
+  demands?: Array<{demandId:string;ueId:string;subIntentTasks?:Record<string,{outcome:string;dependsOn:string[]}>;position?:ServiceDemand['position'];positionSource?:'demand'|'bootstrap';previousGnbId?:string;expectedGnbId?:string;actualGnbId?:string;reattachStarted?:true;state:string;reason?:string;registrationObserved?:true;pduSessionId?:number;applicationReady?:boolean;probeRetryAvailable?:true;retryableProbeCommandId?:string;trafficRunIds?:string[];receiverTrafficObserved?:boolean;receiverMeasurementInvalid?:true;receiverMeasurement?:Receiver & {downlink?:Receiver}}>
   qualityVerified?: false
 }
 export interface CityAdmission {
@@ -89,8 +89,9 @@ function parseLimits(value:unknown):DemandLimits|undefined {
   const source=value.slotSource, reason=value.slotReasonCode
   if(!(source===undefined||source===null||source==='commissioned'||source==='city-definition')
     ||!(reason===undefined||reason===null||(typeof reason==='string'&&/^[a-z_]{1,64}$/.test(reason)))) invalid()
+  if(!(value.dynamicPcc===undefined||typeof value.dynamicPcc==='boolean')) invalid()
   return {applicationSlotsByProfile:slots===null?null:{...slots},maxDemands:value.maxDemands,aiManagedMaxDemands:value.aiManagedMaxDemands,
-    ...(source?{slotSource:source}:{}),...(reason?{slotReasonCode:reason}:{})}
+    ...(source?{slotSource:source}:{}),...(reason?{slotReasonCode:reason}:{}),...(value.dynamicPcc===undefined?{}:{dynamicPcc:value.dynamicPcc})}
 }
 export function parseDemandCatalog(value: unknown, expected: CityDemandRequest['cityDefinitionRef']): DemandCatalog {
   if (!object(value) || value.schemaVersion !== 'cityverse.demand-catalog/v1') invalid()
@@ -193,8 +194,17 @@ export function validateServiceDemands(value: unknown, catalog: DemandCatalog): 
   }
 }
 export function validateManagementGoals(value:unknown, demands:ServiceDemand[]): asserts value is ManagementGoalsValue {
-  if(!keys(value,['targets','objective','allowScaling','allowReconnect','maxDecisions'])) invalid('management_goals_invalid')
+  if(!keys(value,['targets','objective','allowScaling','allowReconnect','maxDecisions','sessionAmbrKbps','qosPolicy'])) invalid('management_goals_invalid')
   const goals=value as Record<string,any>
+  // TS 23.503 §6.3.1、§6.4: 政策授權欄位；封閉鍵值與組合限制是本機策略。
+  const policy=goals.qosPolicy
+  if(policy!==undefined && (!keys(policy,['profile','maxKbps','allowGbr','gbrKbps','trigger']) || typeof policy.profile!=='string'
+    || typeof policy.trigger!=='string' || !keys(policy.maxKbps,['ul','dl']) || (policy.gbrKbps!==undefined && !keys(policy.gbrKbps,['ul','dl']))
+    || qosPolicyErrors(goals as ManagementGoalsValue,demands.length).length)) invalid('management_goals_invalid')
+  // TS 23.501 §5.7.2.6 (Aggregate Bit Rates): 上下行 Session-AMBR 分別指定；範圍與單一需求限制為本機策略。
+  const ambr=goals.sessionAmbrKbps
+  if(ambr!==undefined && (!keys(ambr,['uplink','downlink']) || !validSessionAmbrRate(ambr.uplink) || !validSessionAmbrRate(ambr.downlink)
+    || !sessionAmbrAllowed(goals as ManagementGoalsValue,demands.length))) invalid('management_goals_invalid')
   if(!Array.isArray(goals.targets) || !['quality','cost','balanced'].includes(goals.objective)
     || typeof goals.allowScaling!=='boolean' || typeof goals.allowReconnect!=='boolean' || (goals.allowReconnect && !goals.allowScaling)
     || !Number.isInteger(goals.maxDecisions) || goals.maxDecisions<1 || goals.maxDecisions>20) invalid('management_goals_invalid')
@@ -212,13 +222,15 @@ export function validateManagementGoals(value:unknown, demands:ServiceDemand[]):
     seen.add(key)
   }
 }
-export function requestManagementGoals({targets,objective,allowScaling,allowReconnect,maxDecisions}:ManagementGoalsValue):ManagementGoalsValue {
-  return {targets:targets.map(({demandId,metric,threshold,limit,priority})=>
+export function requestManagementGoals({targets,objective,allowScaling,allowReconnect,maxDecisions,sessionAmbrKbps,qosPolicy}:ManagementGoalsValue):ManagementGoalsValue {
+  return {...(qosPolicy?{qosPolicy:{profile:qosPolicy.profile,maxKbps:{ul:qosPolicy.maxKbps.ul,dl:qosPolicy.maxKbps.dl},allowGbr:qosPolicy.allowGbr,
+    ...(qosPolicy.gbrKbps?{gbrKbps:{ul:qosPolicy.gbrKbps.ul,dl:qosPolicy.gbrKbps.dl}}:{}),trigger:qosPolicy.trigger}}:{}),...(sessionAmbrKbps?{sessionAmbrKbps:{uplink:sessionAmbrKbps.uplink,downlink:sessionAmbrKbps.downlink}}:{}),targets:targets.map(({demandId,metric,threshold,limit,priority})=>
     ({demandId,metric,threshold,...(limit===undefined?{}:{limit}),priority})),objective,allowScaling,allowReconnect,maxDecisions}
 }
 function parseManagementGoals(value:unknown, demands:ServiceDemand[]):ManagementGoalsValue|undefined {
   if(value===undefined||value===null) return undefined
-  const goals=object(value) && Array.isArray(value.targets) ? {...value,targets:value.targets.map((target:unknown)=>{
+  const goals=object(value) && Array.isArray(value.targets) ? {...value,sessionAmbrKbps:value.sessionAmbrKbps??undefined,
+    qosPolicy:object(value.qosPolicy)?{...value.qosPolicy,gbrKbps:value.qosPolicy.gbrKbps??undefined}:value.qosPolicy??undefined,targets:value.targets.map((target:unknown)=>{
     if(!object(target) || target.limit!==null) return target
     const {limit:_,...rest}=target
     return rest
@@ -319,7 +331,9 @@ function parseNativeExecution(value:Record<string,any>, bounds?:MetreBounds):Nat
       }
       if(row.positionSource!==undefined && !['demand','bootstrap'].includes(row.positionSource))invalid()
       if(row.position!==undefined)validatePosition(row.position,bounds)
-      return {...(row.positionSource===undefined?{}:{positionSource:row.positionSource}),...(row.position===undefined?{}:{position:{...row.position}}),demandId:row.demandId,ueId:row.ueId,state:row.state,reason:row.reason,
+      if([row.previousGnbId,row.expectedGnbId,row.actualGnbId].some(id=>id!==undefined&&!string(id))
+        ||(row.reattachStarted!==undefined&&row.reattachStarted!==true))invalid()
+      return {previousGnbId:row.previousGnbId,expectedGnbId:row.expectedGnbId,actualGnbId:row.actualGnbId,reattachStarted:row.reattachStarted,...(row.positionSource===undefined?{}:{positionSource:row.positionSource}),...(row.position===undefined?{}:{position:{...row.position}}),demandId:row.demandId,ueId:row.ueId,state:row.state,reason:row.reason,
         subIntentTasks:row.subIntentTasks,probeRetryAvailable:row.probeRetryAvailable,retryableProbeCommandId:row.retryableProbeCommandId,
         registrationObserved:row.registrationObserved,pduSessionId:row.pduSessionId,applicationReady:row.applicationReady,trafficRunIds:row.trafficRunIds,
         receiverTrafficObserved:row.receiverTrafficObserved,receiverMeasurement,...(receiverMeasurementInvalid?{receiverMeasurementInvalid}:{})}
@@ -350,8 +364,8 @@ const publicErrorCodes=new Set([
   'agent.not_running',
   'intent.admission_required','intent.admission_mismatch','intent.already_admitted','intent.run_owned','intent.stop_required',
   'negotiation.pending','negotiation.expired','management_goals_invalid','unsupported_measurement',
-  'scenario.preauthorization_required','throughput_exceeds_offered','rtt_exceeded','rate_exceeded','loss_exceeded','capacity_exceeded','empty_demands',
-  'control_not_steady','authentication_required','EVIDENCE_UNAVAILABLE','EVIDENCE_CONFLICT','MANUAL_INTERVENTION_REQUIRED',
+  'scenario.preauthorization_required','throughput_exceeds_offered','rtt_exceeded','rate_exceeded','loss_exceeded','capacity_exceeded','empty_demands','no_coverage',
+  'SUBMISSION_ALREADY_STARTED','control_not_steady','authentication_required','EVIDENCE_UNAVAILABLE','EVIDENCE_CONFLICT','MANUAL_INTERVENTION_REQUIRED',
   'draft.position_invalid','draft.position_out_of_bounds','draft.position_conflict','principal_owner_mismatch','scenario_revision_conflict',
   'draft.not_found','draft.revision_not_found','draft.stored_definition_invalid','draft.catalog_version_conflict',
   'draft.profile_version_conflict','draft.request_conflict','draft.not_frozen','draft.version_conflict','draft.frozen',

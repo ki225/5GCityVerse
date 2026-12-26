@@ -4,7 +4,7 @@ import { parseActionSummary, type ActionSummary } from './actionEvidence'
 import {parseDiscussion,type DiscussionView,type DomainRole} from '../../../services/intent/discussion'
 
 export type QosSample = {
-  id: string; sequence: number; roundId: string; generation: number; scenario: ScenarioGroup; slice: string; stage: string | null
+  id: string; sequence: number; demandId?: string; roundId: string; generation: number; scenario: ScenarioGroup; slice: string; stage: string | null
   startedAt: string | null; finishedAt: string | null; observedAt: string | null
   receivedUplinkMbps: number | null; receivedDownlinkMbps: number | null; rttMs: number | null; rttP95Ms: number | null
   lossPercent: number | null; packets: number | null; lostPackets: number | null; sampleCount: number

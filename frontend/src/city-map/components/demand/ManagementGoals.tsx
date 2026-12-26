@@ -2,7 +2,8 @@ import { useEffect, useLayoutEffect, useState } from 'react'
 import { serviceName } from '../../../i18n/terms'
 import type { ServiceDemand } from '../../../services/intent/cityDemandWorkspace'
 import {
-  formatGoal, metricLabels, metricUnits, objectiveLabels, pendingQuestion, understandGoals, validateGoals,
+  formatGoal, metricLabels, metricUnits, objectiveLabels, pendingQuestion, sessionAmbrAllowed, sessionAmbrRange, understandGoals, validateGoals,
+  qosPolicySummary, qosProfiles, qosRateMax, qosTriggers, type QosPolicy,
   type GoalMetric, type GoalObjective, type GoalTarget, type ManagementGoalsValue, type Statement,
 } from '../../domain/managementGoals'
 import { assistantTextLimit, useExperimentAssistant, type AssistantProposal, type AssistantScope } from '../../../services/intent/experimentAssistant'
@@ -37,8 +38,10 @@ function proposalChanges(current: ManagementGoalsValue, proposal: AssistantPropo
   ]
 }
 
-export function ManagementGoals({ demands, value, onChange, disabled, onDirty, scope, saved }: {
+export function ManagementGoals({ demands, value, onChange, disabled, onDirty, scope, saved, trafficDirection, pccAvailable }: {
   onDirty: (dirty: boolean) => void
+  trafficDirection?: string
+  pccAvailable: boolean
   demands: ServiceDemand[]; value: ManagementGoalsValue; onChange: (v: ManagementGoalsValue) => void; disabled?: boolean
   scope?: AssistantScope; saved?: boolean
 }) {
@@ -61,7 +64,25 @@ export function ManagementGoals({ demands, value, onChange, disabled, onDirty, s
   useEffect(() => { setDraft(value) }, [committed])
   useEffect(clearChat, [demandKey])
 
-  const errors = validateGoals(draft, demands)
+  const bidirectional = trafficDirection === 'bidirectional'
+  const errors = validateGoals(draft, demands, bidirectional)
+  const policy = draft.qosPolicy
+  const policyAllowed = demands.length === 1 && !draft.allowScaling && !draft.allowReconnect && !draft.sessionAmbrKbps
+  const setPolicy = (patch: Partial<QosPolicy>) => setDraft({ ...draft, qosPolicy: { ...policy!, ...patch } })
+  // 換設定檔即撤回 GBR 同意，須重新勾選（本機策略）。
+  const pickProfile = (profile: QosPolicy['profile']) => setPolicy({ profile, allowGbr: false, gbrKbps: undefined })
+  const legs = ([['ul', '上行'], ['dl', '下行']] as const).filter(([leg]) => bidirectional || trafficDirection === leg.toUpperCase())
+  const rateInputs = (key: 'maxKbps' | 'gbrKbps', title: string) => <div className="grid grid-cols-2 gap-2">
+    {legs.map(([direction, text]) => <label key={direction}>{text}{title}（kbps）
+      <input className={field} type="number" min={1} max={qosRateMax[key]} step={1}
+        value={Number.isFinite(policy![key]![direction]) ? policy![key]![direction] : ''}
+        onChange={event => {
+          const rate = event.target.valueAsNumber
+          // The saved rate pair has a fixed shape. Only active legs are sent to the PCF.
+          setPolicy({ [key]: bidirectional ? { ...policy![key]!, [direction]: rate } : { ul: rate, dl: rate } })
+        }} /></label>)}
+  </div>
+  const offeredKbps = (demands[0]?.traffic.loadParameters.targetSendRateBps ?? 0) / 1000
   const editing = changed || Boolean(input.trim() || pending.length || problems.length)
   useLayoutEffect(() => onDirty(editing), [editing, onDirty])
   const label = (demand: ServiceDemand, i: number) => `${demand.ueId}・${serviceName(demand.serviceId, i)}`
@@ -92,7 +113,7 @@ export function ManagementGoals({ demands, value, onChange, disabled, onDirty, s
   function previewProposal() {
     if (!ready || !proposed) return
     const next = { ...value, ...proposed }
-    if (validateGoals(next, demands).length) return
+    if (validateGoals(next, demands, bidirectional).length) return
     setDraft(next)
     setNotes([])
     setProblems([])
@@ -186,13 +207,59 @@ export function ManagementGoals({ demands, value, onChange, disabled, onDirty, s
         onChange={event => setDraft({ ...draft, maxDecisions: event.target.value === '' ? NaN : Number(event.target.value) })} /></label>
       <fieldset className="space-y-1">
         <legend className="font-semibold">預先授權（預設皆不允許）</legend>
-        <label className="flex gap-2"><input type="checkbox" checked={draft.allowScaling}
+        <label className="flex gap-2"><input type="checkbox" checked={draft.allowScaling} disabled={Boolean(draft.sessionAmbrKbps || policy) && !draft.allowScaling}
           onChange={event => setDraft({ ...draft, allowScaling: event.target.checked, allowReconnect: event.target.checked && draft.allowReconnect })} />允許自動增減 NF 副本</label>
         <label className="flex gap-2"><input type="checkbox" checked={draft.allowReconnect} disabled={!draft.allowScaling}
           onChange={event => setDraft({ ...draft, allowReconnect: event.target.checked })} />擴充 UPF 時允許重新連線</label>
-        <p className="text-slate-600">未授權時只觀測網路。即使允許重新連線，代理仍會保護標示「必須保持連線」的需求。</p>
+        <p className="text-slate-600">未授權擴充、未啟用速率上限實驗也未授權 PCF QoS 政策時，只觀測網路。即使允許重新連線，代理仍會保護標示「必須保持連線」的需求。</p>
+      </fieldset>
+      {/* TS 23.501 §5.7.2.6 (Aggregate Bit Rates): non-GBR 共用 Session-AMBR。TS 28.312 §4.2.2、§4.2.3: 管理目標。主動勾選與 SMF 本機介面是本機策略。 */}
+      <fieldset className="space-y-1">
+        <legend className="font-semibold">單一 UE 速率上限實驗（預設不啟用）</legend>
+        <label className="flex gap-2"><input type="checkbox" checked={Boolean(draft.sessionAmbrKbps)}
+          disabled={!draft.sessionAmbrKbps && (Boolean(policy) || !sessionAmbrAllowed(draft, demands.length))}
+          onChange={event => setDraft({ ...draft, sessionAmbrKbps: event.target.checked ? { uplink: NaN, downlink: NaN } : undefined })} />啟用 UPF QER 限速實驗</label>
+        <p className="text-slate-600">僅限單一需求，不可與自動擴充或重新連線並用。由 SMF 本機介面調整 UPF QER，該 PDU Session 內所有 non-GBR 流量共用此上限，清理時回復原值。未變更 PCF、UE 或基地台的設定，不保證吞吐量。</p>
+        {draft.sessionAmbrKbps && <div className="grid grid-cols-2 gap-2">
+          {([['uplink', '上行'], ['downlink', '下行']] as const).map(([direction, text]) => <label key={direction}>{text}上限（kbps）
+            <input className={field} type="number" min={sessionAmbrRange.min} max={sessionAmbrRange.max} step={1}
+              value={Number.isFinite(draft.sessionAmbrKbps![direction]) ? draft.sessionAmbrKbps![direction] : ''}
+              onChange={event => setDraft({ ...draft, sessionAmbrKbps: { ...draft.sessionAmbrKbps!, [direction]: event.target.value === '' ? NaN : Number(event.target.value) } })} /></label>)}
+        </div>}
       </fieldset>
 
+      {/* TS 29.514 §4.2.2: AF 提出請求；TS 23.503 §6.1.3: 由 PCF 決定政策。主動授權、單次嘗試與觸發條件是本機策略。 */}
+      <fieldset className="space-y-1">
+        <legend className="font-semibold">PCF 動態 QoS 政策（預設不授權）</legend>
+        <label className="flex gap-2"><input type="checkbox" checked={Boolean(policy)} disabled={!policy && (!policyAllowed || !pccAvailable)}
+          onChange={event => setDraft({ ...draft, qosPolicy: event.target.checked
+            ? { profile: 'data', maxKbps: { ul: NaN, dl: NaN }, allowGbr: false, trigger: 'afterBaseline' } : undefined })} />授權一次 PCF QoS 政策嘗試</label>
+        <p className="text-slate-600">上方的目標是您在本機的需求，本身不會變更網路。勾選後，系統才可向 PCF 提出一次政策請求，由 PCF 決定是否授權。限單一需求，不可與自動擴充、重新連線或直接 QER 限速並用。PCF 接受不代表已生效，也不保證吞吐量；清理時要求撤銷。</p>
+        {/* 依部署是否開通動態 PCC（N5，TS 29.514 §4.2）停用新授權是本機策略；後端啟動前仍會拒絕。 */}
+        {!pccAvailable && <p role="status" className="text-amber-700">本部署未開通動態 PCC（或無法確認），無法新增授權。{policy ? '請取消勾選並套用，否則啟動會被拒絕。' : ''}</p>}
+        {policy && <>
+          <label className="block">QoS 設定檔<select className={field} value={policy.profile} onChange={event => pickProfile(event.target.value as QosPolicy['profile'])}>
+            {Object.entries(qosProfiles).map(([key, row]) => <option key={key} value={key} disabled={!bidirectional && (row.gbr || key === 'session')}>
+              {row.label}（{key === 'session' ? '不建立專屬 Flow' : `5QI ${row.fiveQi}`}{row.gbr ? '・GBR' : ''}）</option>)}
+          </select></label>
+          {!bidirectional && <p className="text-slate-600">GBR 設定檔與 Session-AMBR 需要雙向流量。單向流量只會要求實際傳輸方向的速率。</p>}
+          <label className="block">套用時機<select className={field} value={policy.trigger} onChange={event => setPolicy({ trigger: event.target.value as QosPolicy['trigger'] })}>
+            {Object.entries(qosTriggers).map(([key, text]) => <option key={key} value={key}>{text}</option>)}
+          </select></label>
+          {rateInputs('maxKbps', policy.profile === 'session' ? ' Session-AMBR' : '最大速率')}
+          {qosProfiles[policy.profile].gbr && <>
+            {/* TS 23.501 §5.7.2.5: GFBR/MFBR。另行同意是本機策略。 */}
+            <label className="flex gap-2"><input type="checkbox" checked={policy.allowGbr}
+              onChange={event => setPolicy({ allowGbr: event.target.checked, gbrKbps: event.target.checked ? { ul: NaN, dl: NaN } : undefined })} />另行同意要求保證位元速率（GBR）</label>
+            {policy.gbrKbps && rateInputs('gbrKbps', '保證速率')}
+            <p className="text-slate-600">模擬 RAN 不預留 GBR 資源，授權值不是實際速率保證。</p>
+          </>}
+        </>}
+      </fieldset>
+
+      {(draft.sessionAmbrKbps && Object.values(draft.sessionAmbrKbps).some(rate => rate < offeredKbps)
+        || policy && Object.values(policy.maxKbps).some(rate => rate < offeredKbps)) &&
+        <p role="status" className="text-amber-700">至少一個方向的上限低於設定的發送速率（{offeredKbps} kbps）。該方向可能丟包，RTT 探測也可能逾時。</p>}
       {(changed || notes.length > 0) && <div className="space-y-1 rounded border p-2 break-words">
         <p className="font-semibold">預覽（套用前不會生效）</p>
         {draft.targets.length === 0 && <p>尚未設定任何 UE 目標。</p>}
@@ -202,7 +269,9 @@ export function ManagementGoals({ demands, value, onChange, disabled, onDirty, s
             ；{row.limit === undefined ? '未同意放寬值' : `最差可接受 ${formatGoal(row.metric, row.limit)}`}；優先級 {row.priority}</li>
         })}</ul>
         <p>{objectiveLabels[draft.objective]}；最多 {Number.isFinite(draft.maxDecisions) ? draft.maxDecisions : '未填'} 次決策；
-          {!draft.allowScaling ? '僅讀取觀察' : draft.allowReconnect ? '可增減副本，並可重新連線（嚴格連線保持者除外）' : '可增減副本，不重新連線'}</p>
+          {draft.sessionAmbrKbps ? `不擴充、不重新連線；UPF QER 上行 ${Number.isFinite(draft.sessionAmbrKbps.uplink) ? draft.sessionAmbrKbps.uplink : '未填'}／下行 ${Number.isFinite(draft.sessionAmbrKbps.downlink) ? draft.sessionAmbrKbps.downlink : '未填'} kbps（non-GBR 共用，清理回復原值）`
+            : policy ? `不擴充、不重新連線，授權向 PCF 請求「${qosPolicySummary(policy, trafficDirection)}」`
+            : !draft.allowScaling ? '僅讀取觀察' : draft.allowReconnect ? '可增減副本，並可重新連線（嚴格連線保持者除外）' : '可增減副本，不重新連線'}</p>
         {notes.length > 0 && <><p className="font-semibold">採用的假設</p>
           <ul className="list-disc pl-4">{notes.map(row => <li key={row}>{row}</li>)}</ul></>}
       </div>}

@@ -1,7 +1,9 @@
 from copy import deepcopy
 from collections.abc import Mapping
 import asyncio
+import logging
 from backend.onprem.core.errors import ApplicationError
+from backend.onprem.storage.core.connection import OperationalError, SQLITE_BUSY, SQLITE_LOCKED
 
 
 def public_topology_revision(value):
@@ -47,6 +49,12 @@ async def with_runtime_discussion(context, value, *, run_id=None):
         except ApplicationError as error:
             if error.status != 404:
                 raise
+        except OperationalError as error:
+            # Local choice: the discussion is optional, so lock contention must not fail the primary payload.
+            # The low byte is the primary result code of an extended code.
+            if getattr(error, 'sqlite_errorcode', 0) & 255 not in (SQLITE_BUSY, SQLITE_LOCKED):
+                raise
+            logging.getLogger(__name__).warning('scenario.discussion_read_locked run_id=%r', run_id)
         else:
             return dict(value, orchestration=discussion)
     return value

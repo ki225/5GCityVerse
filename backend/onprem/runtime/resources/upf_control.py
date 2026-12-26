@@ -15,6 +15,23 @@ class NativeSmfUpfClient:
         self.origin, self.timeout = origin.rstrip('/'), timeout
         self.opener = opener or build_opener(ProxyHandler({}), _NoRedirect())
 
+    def session_inventory(self):
+        """{(SUPI, PDU Session ID as decimal string)} of every SM context; raises unless the census is complete."""
+        with self.opener.open(self.origin + '/nsmf-oam/v1/sm-contexts', timeout=self.timeout) as response:
+            body = response.read(1_048_577)
+        if len(body) > 1_048_576:
+            raise ValueError('SM context inventory exceeds bound')
+        value = json.loads(body)
+        rows = value['Contexts']
+        # Local contract of the CityVerse SMF extension, not a 3GPP service operation.
+        if (value['SchemaVersion'] != 'cityverse.smf-oam/v2' or value['InventoryComplete'] is not True
+                or value['Consistency'] != 'atomic-membership-and-projection' or type(rows) is not list
+                or type(value['Count']) is not int or value['Count'] != len(rows)
+                or any(type(row['Supi']) is not str or not row['Supi'] or type(row['PDUSessionID']) is not str
+                       or not row['PDUSessionID'].isdecimal() for row in rows)):
+            raise ValueError('Incomplete or malformed SM context inventory')
+        return {(row['Supi'], row['PDUSessionID']) for row in rows}
+
     def select_session(self, payload):
         request = Request(self.origin + '/nsmf-oam/v1/session-selection', method='POST',
                           headers={'Content-Type': 'application/json'}, data=json.dumps(payload).encode())

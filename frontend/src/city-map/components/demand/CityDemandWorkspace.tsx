@@ -15,7 +15,7 @@ import { IntentNegotiation } from './IntentNegotiation'
 import { IntentUnderstanding } from './IntentUnderstanding'
 import { CatalogState } from './CatalogState'
 import { ManagementGoals } from './ManagementGoals'
-import { objectiveLabels, emptyManagementGoals as defaultGoals } from '../../domain/managementGoals'
+import { objectiveLabels, qosPolicySummary, emptyManagementGoals as defaultGoals } from '../../domain/managementGoals'
 const taskStatus:Record<string,string>={
   completed:'完成',skipped:'略過',pending:'待執行',running:'執行中',failed:'失敗',blocked:'受阻',canceled:'取消'
 }
@@ -30,10 +30,14 @@ export function CityStartupView({state,refresh,resumeApplication,retryProbe,read
   const receiverSummary=summarizeReceivers(execution.demands)
   return <section data-testid="city-startup-result" className="space-y-2 rounded border p-3 text-xs" aria-label="城市情境啟動與實際連線">
     <div className="flex items-center justify-between gap-2"><h4 className="font-bold">情境啟動</h4>
-      <StatusBadge status={execution.status==='running'?'running':operationStatus(execution.status)}/>
+      <StatusBadge status={execution.status==='running' && receiverSummary.measured>0 && receiverSummary.measured===receiverSummary.total?'running':operationStatus(execution.status)}/>
     </div>
     {execution.demands&&execution.demands.length>0&&<p data-testid="city-receiver-summary"><PulseValue value={receiverSummaryText(receiverSummary)}>{receiverSummaryText(receiverSummary)}</PulseValue></p>}
     {execution.demands?.filter(row=>row.position && row.positionSource).map(row=><div key={row.demandId}>{row.ueId} · {positionText(row.position,row.positionSource)}</div>)}
+    {execution.demands?.filter(row=>row.previousGnbId).map(row=><p key={row.demandId} data-testid="city-gnb-change">{row.ueId} · 原服務 gNB {row.previousGnbId} · 目標 {row.expectedGnbId??'—'} · 實際 {row.actualGnbId??'未確認'} · {
+      row.reattachStarted
+        ? row.actualGnbId&&row.actualGnbId!==row.previousGnbId ? '已重新註冊到另一座 gNB（非換手），原有 PDU 工作階段不保留' : '已嘗試重新註冊（非換手），PDU 可能已中斷，未確認切換'
+        : '未執行跨站重新註冊'}</p>)}
     {execution.demands?.map(row=>row.subIntentTasks&&<details className="rounded border p-2" key={row.demandId}>
       <summary>{row.ueId} · 啟動任務 {Object.values(row.subIntentTasks).filter(t=>['completed','skipped'].includes(t.outcome)).length}/{Object.keys(row.subIntentTasks).length}</summary>
       <ol>{Object.entries(row.subIntentTasks).map(([name,task])=><li key={name} className="mt-1 break-words">
@@ -67,6 +71,8 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,ta
   const [editing,setEditing]=useState(false)
   const [negotiating,setNegotiating]=useState(false)
   const goals=state.managementGoals??defaultGoals
+  const demand=state.demands.length===1?state.demands[0]:undefined
+  const trafficDirection=demand && catalog?.catalog.services[demand.serviceId]?.trafficProfiles[demand.traffic.profileId]?.direction
   const reconciling=state.uncertain&&!state.launchStage
   const dirty=!state.draft||state.draft.status==='draft'&&(!state.managementGoals||model.hasUnsavedChanges())
   async function save(){
@@ -118,7 +124,7 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,ta
       </div>
       </div>
       <div role="tabpanel" id="learn-goals-panel" aria-labelledby="learn-goals-tab" hidden={tab!=='goals'} className="space-y-3">
-      <ManagementGoals onDirty={setEditing} demands={state.demands} value={goals} onChange={model.setManagementGoals} disabled={!editable}
+      <ManagementGoals onDirty={setEditing} demands={state.demands} trafficDirection={trafficDirection} value={goals} onChange={model.setManagementGoals} disabled={!editable} pccAvailable={catalog.limits?.dynamicPcc===true}
         scope={state.draft?{cityId:state.draft.cityDefinitionRef.cityId,runId:state.draft.scenarioRunId,revision:state.draft.revision,phase:'setup'}:undefined}
         saved={editable&&!state.launchStage&&!model.hasUnsavedChanges()}/>
       {editing&&<p role="status" className="text-amber-700">請先套用或還原編輯中的管理目標。</p>}
@@ -133,11 +139,14 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,ta
           <div><dt>自動擴縮資源</dt><dd>{goals.allowScaling?'允許':'不允許'}</dd></div>
           <div><dt>自動重新連線</dt><dd>{goals.allowReconnect?'允許':'不允許'}</dd></div>
           <div><dt>決策次數上限</dt><dd>{goals.maxDecisions} 次</dd></div>
+          <div><dt>速率上限實驗</dt><dd>{goals.sessionAmbrKbps?`上行 ${goals.sessionAmbrKbps.uplink}／下行 ${goals.sessionAmbrKbps.downlink} kbps（non-GBR 共用）`:'未啟用'}</dd></div>
+          <div><dt className="shrink-0">PCF QoS 政策</dt><dd className="min-w-0 text-right">{goals.qosPolicy ? qosPolicySummary(goals.qosPolicy, trafficDirection) : '未授權'}</dd></div>
         </dl>
         <p role="status">{negotiating?'請先確認協商結果。':dirty?'尚有未保存的設定，保存後才能啟動。':'以上為已保存的設定，啟動後生效。'}</p>
       </section>
       {state.draft?.status==='frozen'&&!locked&&!state.draft.nativeExecution.submission&&state.error&&
         <button type="button" disabled={state.pending||state.uncertain} className="text-xs underline" onClick={model.copyUnstarted}>複製到新草稿並清除授權</button>}
+      <p data-testid="city-reattach-notice" className="text-xs text-amber-700">若位置使 UE 改由另一座 gNB 服務，啟動時會重建 UE 並重新註冊，PDU 工作階段與傳輸會中斷（不是換手）。要求嚴格連線保持的需求會被阻擋。</p>
       <div className="learning-actions text-xs">
         <button type="button" disabled={editing || state.pending || needsPosition || Boolean(limitText) || (!editable && !(reconciling && (!state.draft || state.draft.editable)))}
           onClick={()=>void (state.uncertain ? model.retry() : save())} className="min-h-9 rounded border px-3">{reconciling ? terms.reconcile : '保存管理目標'}</button>

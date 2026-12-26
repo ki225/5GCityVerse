@@ -70,7 +70,8 @@ class DirectRounds:
             now = time.time()
             current['traffic'] = sorted({ue for ue, closed in current.pop('receivers', ())
                                          if COMMISSION_WINDOW.contains_age(now - closed)})
-            current['sessions'] = dict(db.execute('SELECT ue_id,pod_uid FROM city_session_bindings'))
+            current['sessions'] = {ue: (pod, session) for ue, pod, session in
+                                   db.execute('SELECT ue_id,pod_uid,session_id FROM city_session_bindings')}
             return current
 
     def current(self, run=None):
@@ -110,7 +111,8 @@ class DirectRounds:
         count = len(definition['participants'])
         value['allocation'].update(baselineUes=count, total=count)
         if 'managementGoals' in body:
-            value['managementReport'] = new_report(run, definition['scenarioRevision'], body.get('intentId'))
+            value['managementReport'] = new_report(run, definition['scenarioRevision'], body.get('intentId'),
+                                                   body['managementGoals'])
         return value
 
     def archived_intervals(self, run, after, through, limit, demands):
@@ -237,12 +239,31 @@ class DirectRounds:
             emit(db, run, 'scenario', 'starting', operation=queue, demands=len(rows))
             return value
 
+    def pcc_checkpoint(self, run, demand):
+        """Private PCC cleanup state of one demand; never part of a round snapshot or any API view."""
+        with self.database.readonly_connection() as db:
+            row = db.execute('SELECT checkpoint FROM pcc_checkpoints WHERE round_id=? AND demand_id=?',
+                             (run, demand)).fetchone()
+        return json.loads(row[0]) if row else None
+
     def update(self, run, *, demand=None, stage=None, deferred_failures=None, **patch):
         with self.database.connection() as db:
             row = db.execute('SELECT snapshot FROM rounds WHERE round_id=?', (run,)).fetchone()
             if not row:
                 raise KeyError(run)
             value = json.loads(row[0])
+            if 'pccCheckpoint' in patch:
+                if all(d['demandId'] != demand for d in value['startupReceipt']['demands']):
+                    raise KeyError(demand)
+                checkpoint = patch.pop('pccCheckpoint')
+                if checkpoint is None:
+                    db.execute('DELETE FROM pcc_checkpoints WHERE round_id=? AND demand_id=?', (run, demand))
+                else:
+                    db.execute('INSERT OR REPLACE INTO pcc_checkpoints VALUES(?,?,?)',
+                               (run, demand, json.dumps(checkpoint, allow_nan=False)))
+                # A checkpoint-only write must not refresh the row's observation time.
+                if not patch and stage is None:
+                    return project(value)
             if round_released(value) and (stage != 'completed' or value['stage'] == 'completed'):
                 return project(value)
             stamp = now()
@@ -290,6 +311,12 @@ class DirectRounds:
                     measure(value, sample, stamp)
             if demand is None:
                 value['sequence'] += 1
+                ambr = patch.pop('sessionAmbr', None)
+                if ambr:
+                    value['managementReport']['sessionAmbr'] = ambr
+                qos = patch.pop('qosPolicy', None)
+                if qos:
+                    value['managementReport']['qosPolicy'] = qos
                 event = patch.pop('decisionEvent', None)
                 if event:
                     from backend.onprem.domain.scenarios.decision_results import record_event

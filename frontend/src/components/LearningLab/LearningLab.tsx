@@ -27,6 +27,7 @@ import {AgentAssurance} from '../../city-map/components/demand/AgentAssurance'
 import {ExperimentReview,LiveManagement} from './ExperimentManagement'
 import type {ManagementGoalsValue} from '../../city-map/domain/managementGoals'
 import {summarizeReceivers} from '../../city-map/domain/startupDisplay'
+import type {AssuranceSnapshot} from '../../services/intent/managementReport'
 import {mayCancelQueuedSubmission,mayStopCurrentRound} from '../../onprem/services/scenarioStop'
 import {intentEvidence} from '../../onprem/components/IntentWorkspace/intentPresentation'
 import '../../city-map/styles/city-workspace.css'
@@ -35,6 +36,21 @@ import { PulseValue, useCityIntro } from '../../city-map/components/CityMotion'
 import '../../city-map/styles/city-motion.css'
 import '../../city-map/styles/learning-steps.css'
 const STEPS = ['全城需求', '實驗進行中', '實驗結果'] as const;
+
+// Cleanup can append another receiver sample after the verdict, even after PCC removal.
+// Count a direction once if more than one target refers to the same observation.
+function finalReceivers({demands}: AssuranceSnapshot) {
+  let measured = 0, bps = 0
+  for (const demand of demands) {
+    const rates = new Map(demand.values.filter(v => v.metric === 'app_received_bps' && v.unit === 'bps')
+      .map(v => [v.direction, v.value]))
+    if (!rates.size || [...rates.values()].includes(null)) continue
+    measured++
+    for (const rate of rates.values()) bps += rate ?? 0
+  }
+  return {measured, total: demands.length, mbps: bps / 1e6}
+}
+
 function PanelTabs<T extends string>({label,tabs,value,onChange}:{label:string;tabs:readonly (readonly [T,string])[];value:T;onChange:(id:T)=>void}){
   return <div role="tablist" aria-label={label} className="learning-tabs" onKeyDown={e=>{
     const move=e.key==='ArrowRight'?1:e.key==='ArrowLeft'?-1:0
@@ -98,8 +114,9 @@ function LearningWorkspace(){
   const intent=native && formal.active?.scenario_binding?.roundId!==scope ? null:formal.active
   const sameDraft=state.draft?.scenarioRunId===native?.scenarioRunId
   const discussion=native?.orchestration??(sameDraft?state.admission?.orchestration:undefined)??scoped.snapshot?.orchestration??intent?.latest_operation?.orchestration
-  const summary=summarizeReceivers(native?.nativeExecution.demands)
-  const assessed=native?.managementReport?.final?.status
+  const final=native?.managementReport?.final
+  const summary=final ? finalReceivers(final) : summarizeReceivers(native?.nativeExecution.demands)
+  const assessed=final?.status
   const met=assessed ? assessed==='met' : discussion?.observedFulfilment==='met'||(!native && intent && intentEvidence(intent,adapter.now/1000).satisfied)
   const failed=assessed ? assessed==='violated' : discussion?.observedFulfilment==='not_met'
   const stopNative=Boolean(sub && !['completed','cancelled'].includes(sub.status))
@@ -194,12 +211,12 @@ function LearningWorkspace(){
             <div role="tabpanel" id="learn-report-panel" aria-labelledby="learn-report-tab" hidden={resultTab!=='report'} className="space-y-3">
             <section className="result-card" data-testid="result-card"><header><h3>{terms.result}</h3>
               <StatusBadge status={met?'running':failed?'error':'unknown'} label={verdictMeta[met?'met':failed?'notMet':'undecided'].label}/></header>
-              <dl><div><dt>{terms.measured}</dt><dd>{native?summary.measured+' / '+summary.total:'—'}</dd></div>
-                <div><dt>{terms.rate}</dt><dd><PulseValue value={summary.measured?summary.mbps:undefined}>{summary.measured?summary.mbps.toFixed(2):'—'} <small>Mbps</small></PulseValue></dd></div></dl></section>
+              <dl><div><dt>{final?'有定案速率的需求':terms.measured}</dt><dd>{native?summary.measured+' / '+summary.total:'—'}</dd></div>
+                <div><dt>{final?'定案合計接收速率':terms.rate}</dt><dd><PulseValue value={summary.measured?summary.mbps:undefined}>{summary.measured?summary.mbps.toFixed(2):'—'} <small>Mbps</small></PulseValue></dd></div></dl></section>
             <ExecutionTimeline activity={scope ? entries.filter(e=>e.scope===scope && e.source!==terms.failed) : []} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} disconnected={Boolean(formal.error)}/>
             {native ? <details><summary>查詢其他服務意圖</summary><IntentWorkspace/></details> : <IntentWorkspace/>}
             <QosTimeline adapter={scoped}/>
-            {native && resultTab==='report' && <ExperimentReview draft={native}/>}
+            {native && resultTab==='report' && <ExperimentReview draft={native} samples={scoped.observation?.samples}/>}
             </div>
           </>}
         </div>

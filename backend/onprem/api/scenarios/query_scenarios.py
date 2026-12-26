@@ -132,7 +132,10 @@ class ScenarioQueries:
             raise ApplicationError(400, 'INVALID_SCENARIO_VIEW', 'view must be full or summary')
         from backend.onprem.api.scenarios.direct_views import current_view
         value = await asyncio.to_thread(self.control.store.display)
-        return current_view(value or idle_snapshot(), self.context, view == 'summary')
+        value = value or idle_snapshot()
+        live_demands = (await asyncio.to_thread(self.context.city_bootstrap.live_demands, value)
+                        if value.get('roundId') else None)
+        return current_view(value, self.context, view == 'summary', live_demands)
 
     async def service_capabilities(self):
         from backend.onprem.domain.scenarios.service_requirements import ServiceRequirementCompiler

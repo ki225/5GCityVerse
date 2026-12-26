@@ -70,6 +70,7 @@ const workspaceMessages:Record<string,string>={
   'negotiation.pending':'目前有待決定的方案，請先接受、拒絕或提出反方案。',
   'capacity_exceeded':'要求速率超過部署容量，請調整需求或先協商速率。',
   'empty_demands':'請先新增服務需求。',
+  no_coverage:'有 UE 位於基地台涵蓋範圍外。請在地圖上移動 UE，保存後再啟動。',
   EVIDENCE_UNAVAILABLE:'稍後重試', EVIDENCE_CONFLICT:'資料已變更，請重新讀取',
   MANUAL_INTERVENTION_REQUIRED:'需人工處理：證據不一致',
   'draft.position_invalid':'需求位置無效',
@@ -134,23 +135,8 @@ export function trafficName(protocol:string,direction:string,index:number,id='')
 export const sceneryNames = {
   street: '區域道路',
   harbor: '港口水域',
-  hospital: '都會醫院',
-  school: '社區學校',
-  arena: '演唱會場',
-  warehouse: '物流倉庫',
-  factory: '智慧工廠',
-  station: '都會交通站',
-  rail: '車站軌道',
-  train: '列車',
-  ship: '貨櫃船',
-  crane: '港口吊車',
-  office: '車站周邊辦公樓',
-  tree: '行道樹',
-  home: '住宅',
-  shop: '商業大樓',
   avenue: '幹道',
 } as const
-export const districtNames = ['住宅·醫療', '演唱會·商業', '工業·港口', '交通·車站'] as const
 
 export function positionText(point?:{x:number;y:number}, source?:'demand'|'bootstrap') {
   const label=source==='demand'?'已指定位置':source==='bootstrap'?'原固定位置':''

@@ -43,18 +43,6 @@ export function facade(context: PaintContext, b: Bounds, height: number, floors 
     polygon(context.ctx, [p.project({ x: x + w, y: y0 }, z), p.project({ x: x + w, y: y1 }, z), p.project({ x: x + w, y: y1 }, z1), p.project({ x: x + w, y: y0 }, z1)], '#8bb4ba')
   }
 }
-export function shadow(context: PaintContext, b: Bounds) {
-  tile(context, b.x + .12, b.y + .12, b.width, b.height, '#64765a22', .008)
-}
-export function gable(context: PaintContext, b: Bounds, height: number, rise: number) {
-  const p = context.projection, { x, y, width: w, height: d } = b
-  const a = p.project({ x, y }, height), b1 = p.project({ x: x + w, y }, height)
-  const c = p.project({ x: x + w, y: y + d }, height), d1 = p.project({ x, y: y + d }, height)
-  const ridgeA = p.project({ x, y: y + d / 2 }, height + rise), ridgeB = p.project({ x: x + w, y: y + d / 2 }, height + rise)
-  polygon(context.ctx, [b1, c, ridgeB], '#e5d9bc')
-  polygon(context.ctx, [a, b1, ridgeB, ridgeA], '#e0aa78')
-  polygon(context.ctx, [ridgeA, ridgeB, c, d1], '#c58156')
-}
 export function textAt(context: PaintContext, text: string, x: number, y: number, color = '#24443b', size = 11) {
   if (context.showLabels === false) return
   const ctx = context.ctx

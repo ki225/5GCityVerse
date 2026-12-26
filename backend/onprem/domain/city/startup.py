@@ -1,6 +1,7 @@
 """Plan serving gNB assignments and qualify startup attempts against observed evidence."""
 
 
+from collections import defaultdict
 from decimal import Decimal, localcontext
 from fractions import Fraction
 
@@ -37,6 +38,53 @@ def deployed_gnb_cells(compiled):
 def public_registration(row):
     return {key: value for key, value in row.items()
             if key not in ('reattachFromUid', 'targetGnbId', 'servingGnbId')}
+
+
+def with_sessions(rows, bindings, census=None, supis=None):
+    """Registration rows with PDU Session state, and unmatched SMF contexts for this roster.
+
+    `bindings` is the scenario journal (UE ID -> (Pod UID, PDU Session ID)), `census` the SMF's
+    {(SUPI, PDU Session ID)} or None when unavailable, and `supis` maps UE ID -> SUPI.
+    Local choice: journal and registration receipt are past observations, so a census overrides them;
+    without one they are kept and `sessionEvidence` names the source. Only a registered row can be active.
+    User Plane activation is not consulted: a PDU Session can be established with it deactivated
+    (3GPP TS 23.501 §5.6.8).
+    """
+    by_owner = defaultdict(set)
+    for owner, session_id in census or ():
+        by_owner[owner].add(session_id)
+    residuals = [] if census is not None else None
+    result = []
+    for row in rows:
+        row = dict(row)
+        ue = row['ueId']
+        ids = by_owner[supis[ue]] if census is not None else set()
+        bound = bindings.get(ue)
+        journal = bool(row.get('podUid')) and bound is not None and bound[0] == row['podUid']
+        if row['state'] != 'registered':
+            row.pop('sessionState', None)
+        elif census is not None and (journal or row.get('sessionState') == 'active'):
+            claimed = bound[1] if journal else row.get('registrationPduSessionId')
+            if claimed is None:
+                # Older active receipts lack an ID. Do not guess among multiple contexts.
+                present = bool(ids)
+                if len(ids) > 1:
+                    row['residualPduSessionsUnknown'] = True
+                ids.clear()
+            else:
+                present = str(claimed) in ids
+                ids.discard(str(claimed))
+            row.update(sessionState='active' if present else 'absent', sessionEvidence='smf-sm-context-inventory')
+        elif journal:
+            row.update(sessionState='active', sessionEvidence='scenario-session-binding')
+        elif row.get('sessionState'):
+            row['sessionEvidence'] = 'registration-receipt'
+        if residuals is not None:
+            residuals.extend(dict(ueId=ue, pduSessionId=i) for i in sorted(ids))
+        result.append(row)
+    if not residuals and any(r.get('residualPduSessionsUnknown') for r in result):
+        residuals = None
+    return result, residuals
 
 
 def selected_gnb(bootstrap, deployed, position):
