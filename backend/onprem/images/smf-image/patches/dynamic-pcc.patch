@@ -1471,7 +1471,7 @@ index 27d94c9..1a96562 100644
  	// Wait till the state becomes Active again
  	// TODO: implement waiting in concurrent architecture
 diff --git a/internal/sbi/processor/oam_qer.go b/internal/sbi/processor/oam_qer.go
-index 1fe18b3..d54dbb6 100644
+index 1fe18b3..e17adb7 100644
 --- a/internal/sbi/processor/oam_qer.go
 +++ b/internal/sbi/processor/oam_qer.go
 @@ -37,6 +37,9 @@ func pfcpQERUpdateAccepted(upf *smf_context.UPF, smContext *smf_context.SMContex
@@ -1484,7 +1484,7 @@ index 1fe18b3..d54dbb6 100644
  	rsp, ok := rcvMsg.PfcpMessage.Body.(pfcp.PFCPSessionModificationResponse)
  	if !ok {
  		return fmt.Errorf("unexpected PFCP response body %T", rcvMsg.PfcpMessage.Body)
-@@ -86,8 +89,8 @@ func actuateSMContextQER(smContext *smf_context.SMContext, supi string, dnn stri
+@@ -86,13 +89,22 @@ func actuateSMContextQER(smContext *smf_context.SMContext, supi string, dnn stri
  	if smContext.Supi != supi {
  		return qerActuationResult{SMContextRef: smContext.Ref, Status: "skipped"}
  	}
@@ -1495,18 +1495,20 @@ index 1fe18b3..d54dbb6 100644
  	}
  	return actuateSMContextQERLocked(smContext, dnn, sst, sd, uplinkMBRKbps, downlinkMBRKbps)
  }
-@@ -116,6 +119,11 @@ func actuateSMContextQERLocked(smContext *smf_context.SMContext, dnn string, sst
- 		result.Error = fmt.Sprintf("SM context state is %s", smContext.State())
- 		return result
- 	}
+ 
+ func actuateSMContextQERLocked(smContext *smf_context.SMContext, dnn string, sst int32, sd string, uplinkMBRKbps, downlinkMBRKbps uint64) qerActuationResult {
 +	// Local rule: no direct rate write over a pending or failed policy update.
 +	if policyBlockedLocked(smContext) {
-+		result.Error = "PCF policy update is pending or failed"
-+		return result
++		return qerActuationResult{SMContextRef: smContext.Ref, Status: "failed", Error: "PCF policy update is pending or failed"}
 +	}
++	return writeSMContextQERLocked(smContext, dnn, sst, sd, uplinkMBRKbps, downlinkMBRKbps)
++}
++
++// writeSMContextQERLocked skips the policy guard; only the policy's own N4 writes may call it directly.
++func writeSMContextQERLocked(smContext *smf_context.SMContext, dnn string, sst int32, sd string, uplinkMBRKbps, downlinkMBRKbps uint64) qerActuationResult {
+ 	result := qerActuationResult{SMContextRef: smContext.Ref, Status: "failed"}
  
- 	updates := make([]qerRollback, 0, len(smContext.AMBRQerMap))
- 	seen := make(map[string]struct{})
+ 	if smf_context.GetSMContextByRef(smContext.Ref) != smContext {
 diff --git a/internal/sbi/processor/oam_session_qer.go b/internal/sbi/processor/oam_session_qer.go
 index 05f7e8f..a015cf4 100644
 --- a/internal/sbi/processor/oam_session_qer.go
@@ -2459,10 +2461,10 @@ index 0000000..99792cc
 +}
 diff --git a/internal/sbi/processor/policy_update.go b/internal/sbi/processor/policy_update.go
 new file mode 100644
-index 0000000..c9c9aa9
+index 0000000..f7d5afc
 --- /dev/null
 +++ b/internal/sbi/processor/policy_update.go
-@@ -0,0 +1,704 @@
+@@ -0,0 +1,707 @@
 +package processor
 +
 +import (
@@ -2794,8 +2796,10 @@ index 0000000..c9c9aa9
 +}
 +
 +// applyPolicyN4Locked installs the applied policy on the UPF and succeeds only
-+// on PFCP acceptance.
-+func applyPolicyN4Locked(sm *smf_context.SMContext, decision *models.SmPolicyDecision) (accepted bool, err error) {
++// on PFCP acceptance. force rewrites an AMBR QER even if its local value already matches.
++func applyPolicyN4Locked(
++	sm *smf_context.SMContext, decision *models.SmPolicyDecision, force bool,
++) (accepted bool, err error) {
 +	if len(decision.PccRules)+len(decision.QosDecs) != 0 {
 +		return applyDynamicN4Locked(sm, decision)
 +	}
@@ -2813,10 +2817,10 @@ index 0000000..c9c9aa9
 +		if qer == nil || qer.MBR == nil {
 +			return false, errors.New("AMBR QER is unavailable")
 +		}
-+		if len(decision.SessRules) == 0 || (qer.MBR.ULMBR == rate.UL && qer.MBR.DLMBR == rate.DL) {
++		if len(decision.SessRules) == 0 || (!force && qer.MBR.ULMBR == rate.UL && qer.MBR.DLMBR == rate.DL) {
 +			continue
 +		}
-+		result := actuateSMContextQERLocked(sm, "", 0, "", rate.UL, rate.DL)
++		result := writeSMContextQERLocked(sm, "", 0, "", rate.UL, rate.DL)
 +		if result.Status == "rolled_back" {
 +			return false, errPolicyN4RolledBack
 +		}
@@ -2911,7 +2915,7 @@ index 0000000..c9c9aa9
 +		txn.NASRequired, txn.NGAPRequired = delta.NAS != nil, delta.NGAP != nil
 +	}
 +
-+	txn.N4Accepted, err = applyPolicyN4Locked(sm, decision)
++	txn.N4Accepted, err = applyPolicyN4Locked(sm, decision, false)
 +	if err != nil {
 +		if errors.Is(err, errPolicyN4RolledBack) {
 +			rule.SessionRule = oldSessionRule
@@ -3033,7 +3037,8 @@ index 0000000..c9c9aa9
 +// TS 29.512 §4.2.4.15: restore the old rates or remove the failed installation on N4.
 +func compensatePolicyLocked(sm *smf_context.SMContext, txn *policyTxn) bool {
 +	txn.restore()
-+	if _, err := applyPolicyN4Locked(sm, txn.decision); err != nil {
++	// Forced: after a failed PFCP rollback the local QER value does not prove the UPF has it.
++	if _, err := applyPolicyN4Locked(sm, txn.decision, true); err != nil {
 +		logger.PduSessLog.Warnf("policy compensation N4 error: %v", err)
 +		return false
 +	}
