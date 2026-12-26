@@ -1495,7 +1495,7 @@ index 82a6ae6..d87b246 100644
  
  	pcfSelf := p.Context()
 diff --git a/internal/sbi/processor/smpolicy.go b/internal/sbi/processor/smpolicy.go
-index fa4c51a..4ce30db 100644
+index fa4c51a..ae51469 100644
 --- a/internal/sbi/processor/smpolicy.go
 +++ b/internal/sbi/processor/smpolicy.go
 @@ -3,8 +3,11 @@ package processor
@@ -1593,7 +1593,19 @@ index fa4c51a..4ce30db 100644
  	if ue == nil || ue.SmPolicyData[smPolicyId] == nil {
  		problemDetail := util.GetProblemDetail("smPolicyID not found in PCF", util.CONTEXT_NOT_FOUND)
  		logger.SmPolicyLog.Warn(problemDetail.Detail)
-@@ -875,6 +901,7 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
+@@ -628,6 +654,11 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
+ 	smPolicy := ue.SmPolicyData[smPolicyId]
+ 	smPolicyDecision := smPolicy.PolicyDecision
+ 	smPolicyContext := smPolicy.PolicyContext
++	if ref := c.GetHeader("X-CityVerse-SM-Context"); ref != "" &&
++		(smPolicyContext == nil || !strings.HasSuffix(smPolicyContext.NotificationUri, "/sm-policies/"+ref)) {
++		c.JSON(http.StatusNotFound, util.GetProblemDetail("SM context changed", util.CONTEXT_NOT_FOUND))
++		return
++	}
+ 	errCause := ""
+ 
+ 	// For App Session Notification
+@@ -875,6 +906,7 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
  			authQos.Var5qi = request.SubsDefQos.Var5qi
  			authQos.Arp = request.SubsDefQos.Arp
  			authQos.PriorityLevel = request.SubsDefQos.PriorityLevel
@@ -1601,7 +1613,7 @@ index fa4c51a..4ce30db 100644
  			logger.SmPolicyLog.Tracef("SM Policy Update(%s) Successfully", trigger)
  		case models.PolicyControlRequestTrigger_SE_AMBR_CH: // Session Ambr Change (subsclause 4.2.4.4 in TS29512) (always)
  			if request.SubsSessAmbr == nil {
-@@ -889,6 +916,7 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
+@@ -889,6 +921,7 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
  				smPolicyDecision.SessRules[sessRuleId] = tmp
  			}
  			*smPolicyDecision.SessRules[sessRuleId].AuthSessAmbr = *request.SubsSessAmbr
@@ -1609,7 +1621,7 @@ index fa4c51a..4ce30db 100644
  			logger.SmPolicyLog.Tracef("SM Policy Update(%s) Successfully", trigger)
  		case models.PolicyControlRequestTrigger_QOS_NOTIF:
  			// SMF notify PCF when receiving from RAN that QoS can/can't be guaranteed (subsclause 4.2.4.20 in TS29512) (always)
-@@ -962,7 +990,23 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
+@@ -962,7 +995,23 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
  	}
  
  	var successRules, failRules []models.RuleReport
@@ -1633,7 +1645,7 @@ index fa4c51a..4ce30db 100644
  		if rule.RuleStatus == models.RuleStatus_ACTIVE {
  			successRules = append(successRules, rule)
  		} else {
-@@ -982,6 +1026,40 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
+@@ -982,6 +1031,40 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
  		}
  		afEventsNotification.EvNotifs = append(afEventsNotification.EvNotifs, afNotif)
  	}
