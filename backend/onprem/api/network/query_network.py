@@ -12,7 +12,7 @@ class NetworkQueries:
     def observed_status(self):
         bootstrap = self.context.city_bootstrap
         current = self.context.scenario_service.control.store.network_status()
-        report = bootstrap.snapshot(current['sessions'], bootstrap.session_census(current['sessions']))
+        report = bootstrap.snapshot(current['sessions'], bootstrap.session_census())
         active = current.get('stage') in ('starting','running','cleaning')
         sessions = {r['ueId'] for r in report['perUe'] if r.get('sessionState') == 'active'}
         traffic = set(current.get('traffic', ())) if active else set()
@@ -24,6 +24,7 @@ class NetworkQueries:
                   for s in SLICES}
         return dict(status=report['state'], requested=len(rows), registered=report['registeredUes'],
             pduEstablished=len(sessions), trafficVerified=len(traffic), perUe=rows, slices=slices,
+            residualPduSessions=report['residualPduSessions'],
             observedAt=current.get('observedAt') if active else bootstrap.observed,
             generation=current.get('generation', 0), infrastructureReady=report['infrastructureReady'],
             evidenceSources=['kube-cache', 'resident-registration'], ranHealth=None,

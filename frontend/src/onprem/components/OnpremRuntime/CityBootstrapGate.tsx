@@ -183,6 +183,12 @@ export function CityBootstrapGate({ children }: {
     const label = observed && activeScenarioId ? '情境運行中'
         : observed && facts.networkReady && !facts.infraOnly ? `${status?.registeredUes} UE 已註冊`
         : `網路：${statusMeta[network].label}`;
+    const residuals = observed && observation.status.infrastructureReady && !facts.infraOnly
+        ? observation.status.residualPduSessions : undefined;
+    const ambiguous = residuals !== undefined && Array.isArray(observation?.status.perUe)
+        ? observation.status.perUe.filter(r => r?.residualPduSessionsUnknown === true && typeof r.ueId === 'string').map(r => r.ueId) : [];
+    const warning = residuals === null ? '殘留未知' : residuals?.length
+        ? `疑似殘留 ${residuals.length}${ambiguous.length ? ' · 部分未知' : ''}` : '';
     const currentIndex = status?.stage ? STAGES.indexOf(status.stage) : -1;
     // Counts are shown only from an observation that passed bootstrapFacts.
     const census = observed && !activeScenarioId && (facts.canResume || facts.reason === 'bootstrap-incomplete') ? observation.status : null;
@@ -203,7 +209,9 @@ export function CityBootstrapGate({ children }: {
         : targets.length
             ? `「繼續註冊」會重試 ${targets.length} 個 UE${unknown ? `，其中 ${unknown} 個註冊狀態未知` : ''}。`
             : '「繼續註冊」會先恢復基礎網路，完成後再按一次註冊 UE。';
-    const control = <FloatingDetails className="city-bootstrap-control" summary={<StatusBadge status={network} label={label}/>}>
+    const control = <FloatingDetails className="city-bootstrap-control" summary={<StatusBadge
+        status={residuals?.length ? 'error' : residuals === null ? 'unknown' : network}
+        label={warning ? `${label} · ${warning}` : label}/>}>
       <div className="city-bootstrap-detail">
         <ol aria-label="啟動階段">
           {STAGES.map((stage, index) => {
@@ -218,6 +226,12 @@ export function CityBootstrapGate({ children }: {
           })}
         </ol>
         <p role="status">{checking ? terms.loading : activeScenarioId && observed ? '情境使用中' : reason}</p>
+        {ambiguous.length ? <p role="status">{ambiguous.join('、')} 的註冊紀錄缺少 Session ID，無法判定哪些連線殘留。</p>
+          : residuals === null && <p role="status">無法核對 SMF 與 UE 的連線紀錄，殘留狀態未知。</p>}
+        {!!residuals?.length && <p role="alert" className="max-h-32 overflow-auto text-amber-900">
+          SMF 有 {residuals.length} 條 PDU Session 未對應目前的 UE 連線紀錄，疑似殘留。
+          {residuals.map(r => <span className="block" key={`${r.ueId}:${r.pduSessionId}`}>{r.ueId} · Session {r.pduSessionId}</span>)}
+        </p>}
         {incomplete && <p>已註冊 {census?.registeredUes ?? 0} / {expected} UE</p>}
         {hint && <p>{hint}</p>}
         {notice && <p role="alert">{notice}</p>}

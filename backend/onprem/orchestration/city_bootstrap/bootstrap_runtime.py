@@ -160,11 +160,9 @@ class CityBootstrap:
         """Recorded registration checked against the cached Pod identity and UE container."""
         return self._resident(ue)['state']
 
-    def session_census(self, bindings):
-        """Blocking SMF read for `snapshot`; None if nothing claims a session or the evidence is unusable."""
-        if not any(row.get('state') == 'registered' and (row.get('sessionState') == 'active'
-                   or (row.get('podUid') and bindings.get(ue, (None,))[0] == row['podUid']))
-                   for ue, row in list(self.residents.items())):
+    def session_census(self):
+        """Read the SMF even when no current Pod claims a session: its predecessor may have left one."""
+        if not self.bindings:
             return None
         try:
             origin = self.context.city_observation_configuration.sessions['smfOrigin']
@@ -177,7 +175,7 @@ class CityBootstrap:
         """Blocking: demand IDs whose own PDU Session the SMF lists now, released rounds included; None without evidence."""
         rows = [r for r in (value.get('startupReceipt') or {}).get('demands', ())
                 if r.get('pduEstablished') and r.get('podUid') and r.get('pduSessionId') and r['ueId'] in self.bindings]
-        census = self.session_census({r['ueId']: (r['podUid'], r['pduSessionId']) for r in rows}) if rows else None
+        census = self.session_census() if rows else None
         if census is None:
             return None
         # Local choice: match the demand's own (SUPI, PDU Session ID); another session of the UE proves nothing.
@@ -188,8 +186,8 @@ class CityBootstrap:
         """`sessions` is the binding journal and `census` the SMF one; callers read both off the event loop."""
         c = self.commission
         targets = [self._target(key) for key in self.documents]
-        rows = with_sessions([self._resident(ue) for ue in self.bindings], sessions or {}, census,
-                             {ue: binding.supi for ue, (_, binding) in self.bindings.items()})
+        rows, residuals = with_sessions([self._resident(ue) for ue in self.bindings], sessions or {}, census,
+                                        {ue: binding.supi for ue, (_, binding) in self.bindings.items()})
         infra = bool(targets) and all(t['state'] == 'ready' for t in targets)
         counts = {state + 'Ues': sum(r['state'] == state for r in rows)
                   for state in ('absent', 'registered', 'failed', 'pending', 'unknown')}
@@ -227,6 +225,7 @@ class CityBootstrap:
             scenarioAdmission=dict(self.admission), protocolEvidenceComplete=complete,
             evidenceScope='full-bootstrap' if complete else 'infrastructure-only',
             pduSessionCount=0, existingPduSessionCount=sum(r.get('sessionState') == 'active' for r in rows),
+            residualPduSessions=residuals,
             applicationJobCount=0, applicationServerCount=0, targets=targets, perUe=rows,
             evidenceRefs=[t['evidenceRef'] for t in targets if t['state'] == 'ready'])
 
@@ -241,7 +240,7 @@ class CityBootstrap:
             logging.getLogger(__name__).warning(
                 'bootstrap.session_journal_locked; no PDU Session census taken, showing registration receipts')
             return {}, None
-        return bindings, await asyncio.to_thread(self.session_census, bindings)
+        return bindings, await asyncio.to_thread(self.session_census)
 
     async def status(self):
         result = self.snapshot(*await self.session_evidence())

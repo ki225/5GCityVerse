@@ -15,12 +15,13 @@ export interface BootstrapStatus {
   mode?: 'registration-only' | 'infrastructure-only'; registrationStage?: 'complete' | 'incomplete' | 'not-applicable'
   expectedUes?: number; registeredUes?: number; pendingUes?: number; unknownUes?: number; failedUes?: number; absentUes?: number
   pduSessionCount?: number | null; applicationJobCount?: number; applicationServerCount?: number
+  residualPduSessions?: Array<{ueId:string; pduSessionId:string}> | null
   infrastructureReady?: boolean
   protocolEvidenceComplete?: boolean; evidenceScope?: 'infrastructure-only' | 'full-bootstrap'
   populationRevision?: number; allocationRevision?: number
   aiAdjustmentEligible?: false; applicationTrafficEligible?: false; gateReason?: string
   activeScenarioId?: string
-  perUe?: Array<{ueId:string;state:string;position:null;evidenceRef:string}>
+  perUe?: Array<{ueId:string;state:string;position:null;evidenceRef:string;residualPduSessionsUnknown?:boolean}>
   targets?: Array<{targetId:string;state:string;evidenceRef:string}>; evidenceRefs?: string[]
 }
 export type BootstrapObservation = { status: BootstrapStatus; catalog: CityAccessCatalog; requestStartedAt: number; receivedAt: number; activeScenarioId?: string }
@@ -42,7 +43,13 @@ export function parseBootstrapStatus(value: unknown): BootstrapStatus {
   if (!s || !['absent','starting','ready','failed','partial','unknown','pending','blocked'].includes(s.state)
     || !(s.stage === null || ['core','gnb','ue','bootstrap'].includes(s.stage)) || typeof s.retryable !== 'boolean'
     || (s.message !== undefined && typeof s.message !== 'string')) throw new BootstrapRequestError('Bootstrap API: unsupported response')
-  return structuredClone(s)
+  const result = structuredClone(s)
+  // An unreadable SMF observation must not revoke an otherwise valid bootstrap.
+  const sessions = result.residualPduSessions
+  if (!Array.isArray(sessions) || !sessions.every(r => text(r?.ueId) && text(r.pduSessionId)
+      && /^\d+$/.test(r.pduSessionId) && Array.isArray(s.perUe) && s.perUe.some(ue => ue?.ueId === r.ueId)))
+    result.residualPduSessions = null
+  return result
 }
 export async function requestBootstrapStatus(method: 'GET' | 'POST' = 'GET', signal?: AbortSignal, ueIds: string[] = []): Promise<BootstrapStatus> {
   // Fetch Standard §5.4 (new Request): a GET with a non-null body throws TypeError.

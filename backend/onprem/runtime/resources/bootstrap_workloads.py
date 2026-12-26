@@ -212,6 +212,7 @@ class BootstrapWorkloads:
                     if not ready_pod(self.cache, 'Pod', name, pod['metadata']['uid']):
                         raise RuntimeError(f'Pod/{name} changed during NAS registration')
                     return dict(podName=name, podUid=pod['metadata']['uid'], allowedNssai=row['allowedNssai'],
+                                registrationPduSessionId=row.get('nextPduSessionId') if row.get('sessionState') == 'active' else None,
                                 sessionState=row.get('sessionState'), evidenceRef=f'ue-control:{name}:{row["revision"]}')
                 reason = f'NAS {state}: {row.get("reason", "")}'
                 if state != 'registering':
