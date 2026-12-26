@@ -1381,7 +1381,7 @@ index 05f7e8f..a015cf4 100644
  	if err != nil {
  		return SessionQerView{}, err
 diff --git a/internal/sbi/processor/pdu_session.go b/internal/sbi/processor/pdu_session.go
-index aead13e..8e02a77 100644
+index aead13e..b784e15 100644
 --- a/internal/sbi/processor/pdu_session.go
 +++ b/internal/sbi/processor/pdu_session.go
 @@ -481,6 +481,21 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
@@ -1440,7 +1440,21 @@ index aead13e..8e02a77 100644
  	case models.N2SmInfoType_PDU_RES_MOD_IND:
  		// This handler only processes changes in the number of tunnels:
  		// 1. Single tunnel to dual tunnels (1->2)
-@@ -1385,6 +1414,7 @@ func (p *Processor) HandlePDUSessionSMContextLocalRelease(
+@@ -1118,6 +1147,13 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
+ 		case smf_context.SessionUpdateSuccess:
+ 			smContext.Log.Traceln("In case SessionUpdateSuccess")
+ 			smContext.SetState(smf_context.Active)
++			// TS 29.512 §4.2.4.15: resume a deferred removal when access is restored.
++			if smContextUpdateData.N2SmInfoType == models.N2SmInfoType_PDU_RES_SETUP_RSP && err == nil {
++				if txn := policyTxnOf(smContext); txn != nil && txn.removal && txn.State == PolicyUpdatePending && smContext.T3591 == nil {
++					txn.Reason = ""
++					p.startPolicyModificationLocked(smContext, txn)
++				}
++			}
+ 			c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
+ 		case smf_context.SessionUpdateFailed:
+ 			smContext.Log.Traceln("In case SessionUpdateFailed")
+@@ -1385,6 +1421,7 @@ func (p *Processor) HandlePDUSessionSMContextLocalRelease(
  }
  
  func releaseSession(smContext *smf_context.SMContext) smf_context.PFCPSessionResponseStatus {
@@ -1666,10 +1680,10 @@ index 0000000..4306a1b
 +}
 diff --git a/internal/sbi/processor/policy_update.go b/internal/sbi/processor/policy_update.go
 new file mode 100644
-index 0000000..7cb3774
+index 0000000..cd03c40
 --- /dev/null
 +++ b/internal/sbi/processor/policy_update.go
-@@ -0,0 +1,649 @@
+@@ -0,0 +1,657 @@
 +package processor
 +
 +import (
@@ -2238,6 +2252,14 @@ index 0000000..7cb3774
 +// recoverPolicyLocked handles a failure after N4 success. peersUnchanged means
 +// that neither the UE nor the NG-RAN can have applied the change.
 +func recoverPolicyLocked(sm *smf_context.SMContext, txn *policyTxn, reason string, peersUnchanged bool) {
++	// TS 29.512 §4.2.4.15: keep the N4 removal and retry only the missing UE/RAN procedure.
++	if txn.removal {
++		if reason == "t3591_expired" || strings.HasPrefix(reason, "ue_rejected") {
++			sm.StopT3591()
++			txn.Reason = reason
++		}
++		return
++	}
 +	if txn.restore != nil && compensatePolicyLocked(sm, txn) && peersUnchanged {
 +		txn.delta.Rollback()
 +		txn.State, txn.Reason = PolicyUpdateRolledBack, reason
