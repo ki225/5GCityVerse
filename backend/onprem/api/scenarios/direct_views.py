@@ -20,7 +20,7 @@ def public_receipt(receipt):
     ])
 
 
-def current_view(snapshot, context, summary):
+def current_view(snapshot, context, summary, live_demands=None):
     stage = snapshot['stage']
     life = scenario_lifecycle(snapshot, {})
     can_start = stage == 'idle' or round_released(snapshot)
@@ -45,7 +45,7 @@ def current_view(snapshot, context, summary):
     result['startupReceipt'] = public_receipt(snapshot['startupReceipt'])
     bootstrap = context.city_bootstrap
     cells = context.bootstrap_commission.compiled['city']['gnbs'] if context.bootstrap_commission else ()
-    progress = project_connections(snapshot, bootstrap.residents, context.kube_cache, 0, 1, cells=cells)
+    progress = project_connections(snapshot, bootstrap.current_residents(), context.kube_cache, 0, 1, cells=cells, live_demands=live_demands)
     rows = []
     allocation = dict.fromkeys(snapshot['allocation']['events'], 0)
     for row in progress['ues']:

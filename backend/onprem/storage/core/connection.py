@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from pathlib import Path
 import sqlite3
+from threading import Lock
 
 
 # Exception types and flags callers need without importing sqlite3 themselves.
@@ -100,6 +101,8 @@ class Journal:
 class RoundDatabase:
     def __init__(self, path):
         self.path = Path(path)
+        # Local choice: queue in-process writers here; SQLite's busy wait polls unordered and can starve one.
+        self._writer = Lock()
 
     @contextmanager
     def readonly_connection(self, *, snapshot=True):
@@ -108,7 +111,7 @@ class RoundDatabase:
 
     @contextmanager
     def connection(self):
-        with open_db(self.path, mode='create', timeout=10, synchronous='FULL') as db:
+        with self._writer, open_db(self.path, mode='create', timeout=10, synchronous='FULL') as db:
             try:
                 db.execute('BEGIN IMMEDIATE')
                 yield db

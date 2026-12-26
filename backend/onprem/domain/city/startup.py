@@ -39,6 +39,36 @@ def public_registration(row):
             if key not in ('reattachFromUid', 'targetGnbId', 'servingGnbId')}
 
 
+def with_sessions(rows, bindings, census=None, supis=None):
+    """Copies of registration rows with their PDU Session state.
+
+    `bindings` is the scenario journal (UE ID -> (Pod UID, PDU Session ID)), `census` the SMF's
+    {(SUPI, PDU Session ID)} or None when unavailable, and `supis` maps UE ID -> SUPI.
+    Local choice: journal and registration receipt are past observations, so a census overrides them;
+    without one they are kept and `sessionEvidence` names the source. Only a registered row can be active.
+    User Plane activation is not consulted: a PDU Session can be established with it deactivated
+    (3GPP TS 23.501 §5.6.8).
+    """
+    result = []
+    for row in rows:
+        row = dict(row)
+        bound = bindings.get(row['ueId'])
+        journal = bool(row.get('podUid')) and bound is not None and bound[0] == row['podUid']
+        if row['state'] != 'registered':
+            row.pop('sessionState', None)
+        elif census is not None and (journal or row.get('sessionState') == 'active'):
+            supi = supis[row['ueId']]
+            present = ((supi, str(bound[1])) in census if journal
+                       else any(owner == supi for owner, _ in census))
+            row.update(sessionState='active' if present else 'absent', sessionEvidence='smf-sm-context-inventory')
+        elif journal:
+            row.update(sessionState='active', sessionEvidence='scenario-session-binding')
+        elif row.get('sessionState'):
+            row['sessionEvidence'] = 'registration-receipt'
+        result.append(row)
+    return result
+
+
 def selected_gnb(bootstrap, deployed, position):
     if bootstrap.access_mode == 'fixed-logical-association':
         return next(row for row in deployed if row['id'] == bootstrap.gnb_id)

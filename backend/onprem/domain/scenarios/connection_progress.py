@@ -8,7 +8,8 @@ from backend.onprem.domain.evidence.registration import ue_exited
 from backend.onprem.domain.scenarios.lifecycle import operation_progress, round_released
 
 
-def project_connections(value, residents, cache, after, limit, *, cells=()):
+def project_connections(value, residents, cache, after, limit, *, cells=(), live_demands=None):
+    """`live_demands` is the demand IDs the SMF still holds a session for; None keeps the recorded milestones."""
     cell_ids = {c['workload']: c['id'] for c in cells}
     groups = defaultdict(list)
     for demand in (value.get('startupReceipt') or {}).get('demands', []):
@@ -27,7 +28,8 @@ def project_connections(value, residents, cache, after, limit, *, cells=()):
                     and pod.get('status', {}).get('phase') == 'Running' and not ue_exited(pod))
         registered = live and resident.get('state') == 'registered' and uid == resident.get('podUid')
         bound = [r for r in demands if r.get('podUid') == uid]
-        pdu = registered and (resident.get('sessionState') == 'active' or any(r.get('pduEstablished') for r in bound))
+        pdu = registered and (any(r['demandId'] in live_demands for r in bound) if live_demands is not None else
+                              resident.get('sessionState') == 'active' or any(r.get('pduEstablished') for r in bound))
         started = live and not ended and any(r.get('trafficStarted') and not r.get('trafficStopped') for r in bound)
         def receiving(row):
             if row.get('podUid') != uid or receiving_at(row, now) is None:
@@ -66,8 +68,9 @@ def project_connections(value, residents, cache, after, limit, *, cells=()):
     checks = dict(nativeFresh=bool(total and counts['allocated'] == total), registered=counts['registered'] == total,
                   pduEstablished=counts['pduEstablished'] == total, approvedGnb=counts['approvedGnb'] == total,
                   trafficJobsStarted=counts['trafficStarted'] == total, receiverWindowFresh=ready)
-    state = operation_progress('succeeded' if ready or ended else 'failed' if status == 'failed' else 'running',
-                               value['stage'])
+    # A round that ran to completion after an execution failure did not succeed.
+    failed = status == 'failed' or (ended and value.get('executionOutcome') == 'failed')
+    state = operation_progress('failed' if failed else 'succeeded' if ready or ended else 'running', value['stage'])
     readiness = dict(schemaVersion='cityverse.scenario-readiness/v1', **binding, binding=binding, populationRevision=None,
                      requestedUes=total, observedUes=counts['registered'], ready=ready,
                      status='ready' if ready else 'not_ready', checks=checks, blockers=errors[:32],

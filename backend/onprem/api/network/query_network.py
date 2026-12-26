@@ -1,4 +1,5 @@
 """Read network status from bootstrap results, the Kubernetes watch and direct rounds."""
+import asyncio
 from backend.onprem.core.settings import SLICES
 from backend.onprem.core.time_codec import epoch_millis
 from backend.onprem.api.network.daily_observation_projection import public_daily_observation
@@ -10,13 +11,10 @@ class NetworkQueries:
 
     def observed_status(self):
         bootstrap = self.context.city_bootstrap
-        report = bootstrap.snapshot()
         current = self.context.scenario_service.control.store.network_status()
+        report = bootstrap.snapshot(current['sessions'], bootstrap.session_census(current['sessions']))
         active = current.get('stage') in ('starting','running','cleaning')
-        bindings = current['sessions']
-        sessions = {r['ueId'] for r in report['perUe'] if r['state'] == 'registered' and
-                    (r.get('sessionState') == 'active' or
-                     (r.get('podUid') and bindings.get(r['ueId']) == r['podUid']))}
+        sessions = {r['ueId'] for r in report['perUe'] if r.get('sessionState') == 'active'}
         traffic = set(current.get('traffic', ())) if active else set()
         rows = [dict(row, deviceId=row['ueId'], slice=bootstrap.bindings[row['ueId']][1].native_access_slice,
                      registered=row['state'] == 'registered', pduEstablished=row['ueId'] in sessions,
@@ -43,7 +41,7 @@ class NetworkQueries:
             persistence=dict(type='sqlite', path=str(self.context.resident_population.path)))
 
     async def snapshot(self, *, include_daily=True):
-        ue = self.observed_status()
+        ue = await asyncio.to_thread(self.observed_status)
         metrics = dict(registeredUeCount=ue['registered'], pduSessionCount=ue['pduEstablished'],
             trafficVerified=ue['trafficVerified'], throughputMbps=None, latencyMs=None,
             timestamp=epoch_millis(), dataSource='resident-registration')

@@ -461,7 +461,12 @@ class CityScenarioExecution:
         errors = [e for e in await asyncio.gather(*(clean(row) for row in rows)) if e]
         if errors:
             return await self.save(run, cleanupStatus='blocked', errors=errors)
+        # Verified cleanup never turns a startup or demand failure into a pass. Row reasons outlive
+        # the round errors that a blocked cleanup attempt overwrites.
+        failures = [r.get('reason') or f"{r['demandId']} failed" for r in rows if r.get('state') == 'failed']
+        failed = failed_startup or current.get('executionOutcome') == 'failed' or bool(failures)
         return await self.save(run, stage='failed' if failed_startup else 'completed', cleanupStatus='verified',
                                releaseProof=dict(networkContinuity='unproven'),
-                               errors=current.get('errors', []) if failed_startup else [],
-                               executionOutcome='passed' if any(r['receiverVerified'] for r in rows) else 'failed')
+                               errors=failures or (current.get('errors', []) if failed else []),
+                               executionOutcome='passed' if not failed and any(r['receiverVerified'] for r in rows)
+                               else 'failed')

@@ -70,7 +70,8 @@ class DirectRounds:
             now = time.time()
             current['traffic'] = sorted({ue for ue, closed in current.pop('receivers', ())
                                          if COMMISSION_WINDOW.contains_age(now - closed)})
-            current['sessions'] = dict(db.execute('SELECT ue_id,pod_uid FROM city_session_bindings'))
+            current['sessions'] = {ue: (pod, session) for ue, pod, session in
+                                   db.execute('SELECT ue_id,pod_uid,session_id FROM city_session_bindings')}
             return current
 
     def current(self, run=None):
