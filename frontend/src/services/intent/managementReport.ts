@@ -22,6 +22,16 @@ function parseDiagnosis(value: unknown) {
   }
 }
 
+function parseValue(entry: unknown) {
+  const metric = object(entry)
+  return {
+    id: text(metric.targetId), metric: text(metric.metric), unit: text(metric.unit),
+    direction: nullable(metric.direction, text),
+    threshold: nonnegative(metric.threshold), comparator: one(metric.comparator, ['lte', 'gte']),
+    value: nullable(metric.value, nonnegative), met: nullable(metric.met, flag),
+  }
+}
+
 export function parseAssuranceDemands(value: unknown) {
   return Object.entries(object(value)).map(([id, raw]) => {
     const row = object(raw)
@@ -31,15 +41,9 @@ export function parseAssuranceDemands(value: unknown) {
       reasons: texts(row.reasons),
       breaches: count(row.consecutiveBreaches),
       ageSeconds: nullable(row.evidence, evidence => nonnegative(object(evidence).ageSeconds)),
-      values: row.evidence === null ? [] : array(object(row.evidence).values).map(entry => {
-        const metric = object(entry)
-        return {
-          id: text(metric.targetId), metric: text(metric.metric), unit: text(metric.unit),
-          direction: nullable(metric.direction, text),
-          threshold: nonnegative(metric.threshold), comparator: one(metric.comparator, ['lte', 'gte']),
-          value: nullable(metric.value, nonnegative), met: nullable(metric.met, flag),
-        }
-      }),
+      sequence: nullable(row.evidence, evidence => nullable(object(evidence).sequence, count)),
+      observedAt: nullable(row.evidence, evidence => nullable(object(evidence).observedAt, nonnegative)),
+      values: row.evidence === null ? [] : array(object(row.evidence).values).map(parseValue),
       targets: array(row.targets ?? []).map(entry => {
         const target = object(entry)
         return { id: text(target.targetId), metric: text(target.metric), incident: nullable(target.incident, text),
@@ -103,7 +107,75 @@ export interface ManagementDecision {
   change?: ReturnType<typeof parseChange>; impact?: ReturnType<typeof parseImpact>
 }
 
+// TS 23.501 §5.7.2.6 (Aggregate Bit Rates); TS 28.312 §4.2.2、§4.2.3。狀態值與讀回欄位是本機回報契約。
+function parseSessionAmbr(value: unknown) {
+  const row = object(value)
+  const rates = (v: unknown) => {
+    const pair = object(v)
+    return { uplink: nonnegative(pair.uplink), downlink: nonnegative(pair.downlink) }
+  }
+  return { status: one(row.status, ['pending', 'verified', 'restored', 'failed', 'blocked'] as const), requested: rates(row.requested),
+    before: nullable(row.before, rates), readback: nullable(row.readback, rates), restored: nullable(row.restored, rates) }
+}
+
+// TS 23.501 §5.7.1、§5.7.2 (QoS Flow 與位元速率)。以下欄位是本機 SMF/UE/UPF 讀回的回報契約，非 3GPP 資料型別。
+function parseQosReadback(value: unknown) {
+  const row = object(value)
+  const rates = (v: unknown) => { const pair = object(v); return { ul: nonnegative(pair.ul), dl: nonnegative(pair.dl) } }
+  const ue = object(row.ue ?? {})
+  return {
+    reason: nullable(row.reason, text), verified: flag(row.verified), pcfConfirmed: nullable(row.pcfConfirmed, flag),
+    state: nullable(row.state, text), revision: nullable(row.revision, count),
+    n1Required: nullable(row.n1Required, flag), n1Confirmed: nullable(row.n1Confirmed, flag),
+    n2Required: nullable(row.n2Required, flag), n2Confirmed: nullable(row.n2Confirmed, flag),
+    n4Accepted: nullable(row.n4Accepted, flag), upfVerified: nullable(row.upfVerified, flag),
+    sessionAmbr: nullable(row.sessionAmbrKbps, rates), upfAmbr: nullable(row.upfAmbrKbps, rates),
+    rules: array(row.rules ?? []).map(entry => {
+      const rule = object(entry)
+      return { qfi: nullable(rule.qfi, count), fiveQi: nullable(rule.fiveQi, count), direction: nullable(rule.direction, text),
+        arp: nullable(rule.arp, count), precedence: nullable(rule.precedence, count),
+        maxKbps: nullable(rule.maxKbps, rates), gbrKbps: nullable(rule.gbrKbps, rates) }
+    }),
+    ueAmbr: nullable(ue.sessionAmbr, v => { const pair = object(v); return { ul: nonnegative(pair.uplinkKbps), dl: nonnegative(pair.downlinkKbps) } }),
+    ueFlows: array(ue.flows ?? []).map(entry => { const f = object(entry); return { qfi: count(f.qfi), fiveQi: nullable(f.fiveQi, count) } }),
+    uplinkPackets: nullable(ue.uplinkPackets, v => Object.entries(object(v)).map(([qfi, n]) => ({ qfi, packets: count(n) }))),
+  }
+}
+export type QosReadback = ReturnType<typeof parseQosReadback>
+
+function parseQosPolicy(value: unknown) {
+  const row = object(value), requested = object(row.requested)
+  const rates = (v: unknown) => { const pair = object(v); return { ul: nonnegative(pair.ul), dl: nonnegative(pair.dl) } }
+  return {
+    status: one(row.status, ['pending', 'skipped', 'applying', 'applied', 'failed', 'restored', 'terminated', 'restore_failed'] as const),
+    direction: nullable(row.direction, text),
+    requested: { profile: text(requested.profile), trigger: text(requested.trigger), allowGbr: flag(requested.allowGbr),
+      maxKbps: rates(requested.maxKbps), gbrKbps: nullable(requested.gbrKbps, rates) },
+    reason: nullable(row.reason, text), uncertain: row.uncertain === true,
+    applied: nullable(row.applied, parseQosReadback), restored: nullable(row.restored, parseQosReadback),
+    failure: nullable(row.failure, parseQosReadback), restoreFailure: nullable(row.restoreFailure, parseQosReadback),
+    observation: nullable(row.observation, v => {
+      const seen = object(v)
+      const leg = (v: unknown) => { const s = object(v); return { receivedMbps: nullable(s.receivedMbps, nonnegative),
+        seconds: nullable(s.seconds, nonnegative), targetSeconds: nullable(s.targetSeconds, nonnegative),
+        packets: nullable(s.packets, count), lostPackets: nullable(s.lostPackets, count) } }
+      return { status: text(seen.status), reason: nullable(seen.reason, text),
+        evidenceSequence: nullable(seen.evidence, e => nullable(object(e).sequence, count)),
+        values: nullable(seen.evidence, e => array(object(e).values).map(parseValue)) ?? [],
+        window: nullable(seen.window, v => { const w = object(v); return { sequence: count(w.sequence), ul: nullable(w.ul, leg), dl: nullable(w.dl, leg),
+          rttP95Ms: nullable(w.rttP95Ms, nonnegative), probeLossRatio: nullable(w.probeLossRatio, nonnegative) } }),
+        readback: nullable(seen.readback, entry => {
+        const read = object(entry)
+        return { state: nullable(read.state, text), upfVerified: nullable(read.upfVerified, flag),
+          uplinkPackets: nullable(read.uplinkPackets, p => Object.entries(object(p)).map(([qfi, n]) => ({ qfi, packets: count(n) }))) }
+      }) }
+    }),
+  }
+}
+
 export interface ManagementReport {
+  qosPolicy?: ReturnType<typeof parseQosPolicy>; qosPolicyInvalid?: true
+  sessionAmbr?: ReturnType<typeof parseSessionAmbr>; sessionAmbrInvalid?: true
   roundId: string; revision: string; intentId?: string
   baseline: AssuranceSnapshot | null; final: AssuranceSnapshot | null
   decisions: ManagementDecision[]
@@ -129,7 +201,12 @@ export function parseManagementReport(value: unknown): ManagementReport | undefi
   try {
     const row = object(value)
     const stopReason = prose(row.stopReason)
+    let ambr: Pick<ManagementReport, 'sessionAmbr' | 'sessionAmbrInvalid'> = {}
+    try { if (row.sessionAmbr != null) ambr = { sessionAmbr: parseSessionAmbr(row.sessionAmbr) } } catch { ambr = { sessionAmbrInvalid: true } }
+    let qos: Pick<ManagementReport, 'qosPolicy' | 'qosPolicyInvalid'> = {}
+    try { if (row.qosPolicy != null) qos = { qosPolicy: parseQosPolicy(row.qosPolicy) } } catch { qos = { qosPolicyInvalid: true } }
     return {
+      ...ambr, ...qos,
       ...(stopReason && { stopReason }),
       roundId: text(row.roundId), revision: text(row.revision), intentId: nullable(row.intentId, text) ?? undefined,
       baseline: nullable(row.baseline, parseSnapshot), final: nullable(row.final, parseSnapshot),

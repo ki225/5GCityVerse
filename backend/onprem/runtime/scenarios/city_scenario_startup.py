@@ -1,16 +1,19 @@
 """Run one task per demand and persist each native step before advancing."""
 import asyncio
 import logging
+import os
 from collections import defaultdict
 from functools import partial
 
 import msgspec
 
 from backend.onprem.core.struct_digest import digest
+from backend.onprem.domain.intents.city_resolution import OBSERVE_CONTINUITY
 from backend.onprem.domain.scenarios.lifecycle import round_released
 from backend.onprem.storage.core.connection import OperationalError, SQLITE_BUSY, SQLITE_LOCKED
 from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.intents.planning import scenario_tasks
+from backend.onprem.runtime.scenarios import pcc, session_ambr
 from backend.onprem.runtime.scenarios.demand_resources import DemandResources, labels
 from backend.onprem.runtime.traffic.scenario_job import ScenarioJob, echo_profile
 from backend.onprem.runtime.ue.scenario_latency import ScenarioLatency
@@ -52,6 +55,9 @@ class CityScenarioExecution:
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as error:
             config, catalog = {}, {'profileBindings': {}}
             setup_error = str(error) or type(error).__name__
+        # Local policy: an authorised PCC trial (TS 29.514 §4.2.2 N5) never runs silently without its PCF.
+        if (body.get('managementGoals') or {}).get('qosPolicy') and not os.environ.get('CITYVERSE_PCF_ORIGIN'):
+            setup_error = setup_error or 'Dynamic PCC is not commissioned'
         slots = defaultdict(list)
         for slot, pin in sorted(catalog['profileBindings'].items(), reverse=True):
             slots[pin['ref']].append(slot)
@@ -150,6 +156,8 @@ class CityScenarioExecution:
                                 raise RuntimeError(f'Saved {kind} incarnation {uid} is missing')
                     if row.get('receiverVerified') and row['state'] == 'traffic-active':
                         if reconcile:
+                            step = 'session-ambr'
+                            await session_ambr.apply(self, run, ops, row)
                             await native('traffic-started', job.start)
                             await native('traffic-active', job.first_interval)
                         self.monitor(run, row)
@@ -165,6 +173,18 @@ class CityScenarioExecution:
                     await native('placement', ops.placement)
                     if row['expectedGnbId'] != row.get('actualGnbId'):
                         step = 'reattach'
+                        # FRU has no Xn handover (3GPP TS 23.502 §4.9.1.2; TS 38.300 §9.2.3.2.1) or
+                        # N2 handover (TS 23.502 §4.9.1.3). Local policy: never replace the UE Pod when any
+                        # of its demands requires more than observation, since that breaks the connection.
+                        if any(d.ue_id == demand.ue_id and d.continuity_requirement != OBSERVE_CONTINUITY
+                               for d in definition.demands):
+                            raise RuntimeError('嚴格連線保持：跨站需重新註冊（不支援換手），已阻擋')
+                        # One replacement affects every demand of this UE.
+                        for other in rows:
+                            if other['ueId'] == demand.ue_id:
+                                patch = dict(previousGnbId=row.get('previousGnbId'), reattachStarted=True)
+                                await self.save(run, other['demandId'], **patch)
+                                other.update(patch)
                         await save(step=step, state=step, reason=None, actualGnbId=None, registered=False)
                         try:
                             await native(step, ops.reattach)
@@ -189,6 +209,8 @@ class CityScenarioExecution:
                     else:
                         await skip('latency-applied')
                     await native('probe-verified', ops.probe)
+                    step = 'session-ambr'
+                    await session_ambr.apply(self, run, ops, row)
                     await native('traffic-started', job.start)
                     await native('traffic-active', job.first_interval)
                     self.monitor(run, row)
@@ -216,6 +238,15 @@ class CityScenarioExecution:
         stage = 'running' if current['stage'] == 'running' or any(
             r['state'] == 'traffic-active' for r in rows) else 'failed'
         errors = [r['reason'] for r in rows if r.get('state') == 'failed']
+        if stage == 'failed':
+            # A failed round stays unreleased until ended; do not leave its cap installed meanwhile.
+            for row in rows:
+                if row.get('ambrSessionRef'):
+                    try:
+                        async with self.context.resource_locks.hold('ue:' + row['ueId'], timeout=None):
+                            await session_ambr.restore(self, run, row)
+                    except Exception as error:
+                        LOG.warning('Round %s Session-AMBR restore: %s', run, error)
         while True:
             try:
                 return await self.save(run, stage=stage, errors=errors, deferred_failures=deferred_failures,
@@ -294,6 +325,56 @@ class CityScenarioExecution:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
+    async def demand_ops(self, run, body, row):
+        """DemandResources of one already started row, rebuilt from the submitted definition."""
+        definition = msgspec.convert(body['cityScenarioDefinition'], type=ScenarioDefinition)
+        demand = next(d for d in definition.demands if d.demand_id == row['demandId'])
+        participant = next(u for u in definition.participants if u.ue_id == demand.ue_id)
+        config = await asyncio.to_thread(self.context.city_observation_configuration.scenario_resources)
+        ops = DemandResources(self.context, run, demand, participant, row, config)
+        await ops.cache.wait_for(lambda c: 'Pod' in c.synced, 15)
+        return ops
+
+    async def revoke_qos(self, run, row):
+        """Remove the demand's PCC authorisation while its PDU session still exists.
+
+        TS 29.514 §4.2.4 (delete) with the TS 23.502 §4.3.3.2 PDU Session Modification it triggers; keeping
+        the Pod and traffic until the baseline is proven is local policy. The caller holds 'ue:<id>'.
+        """
+        demand = row['demandId']
+        checkpoint = await asyncio.to_thread(self.store.pcc_checkpoint, run, demand)
+        if not checkpoint:
+            await self.coordinator.pcc_callback.close((run, demand))
+            return
+        current = await asyncio.to_thread(self.store.current, run)
+        report = dict(current['managementReport']['qosPolicy'])
+        report.pop('restoreFailure', None)
+
+        async def save(value):
+            await self.save(run, demand, pccCheckpoint=value)
+
+        if not checkpoint['posted'] and not checkpoint['appSessionId']:
+            # A capture alone, or a rejected POST, created nothing to revoke.
+            if report['status'] == 'applying':
+                await self.save(run, qosPolicy=dict(report, status='pending'))
+            await save(None)
+            await self.coordinator.pcc_callback.close((run, demand))
+            return
+
+        try:
+            body, _ = await asyncio.to_thread(self.store.decision_inputs, run)
+            restored = await pcc.revoke(await self.demand_ops(run, body, row), checkpoint, save)
+        except Exception as error:
+            failure = error.report if isinstance(error, pcc.PccError) else dict(
+                status='failed', reason='qos_restore_error', verified=False)
+            await self.save(run, qosPolicy=dict(report, status='restore_failed', restoreFailure=failure))
+            raise RuntimeError(f"PCC removal is unproven: {failure['reason']}") from None
+        # Report first: a crash in between only repeats the idempotent revoke.
+        status = {'terminated': 'terminated', 'unchanged': 'skipped', 'revoked': 'restored'}[restored['status']]
+        await self.save(run, qosPolicy=dict(report, status=status, restored=restored, uncertain=False))
+        await save(None)
+        await self.coordinator.pcc_callback.close((run, demand))
+
     async def end(self, run, *, failed_startup=False):
         self.stopping.add(run)
         try:
@@ -322,6 +403,14 @@ class CityScenarioExecution:
                 return
             try:
                 async with self.context.resource_locks.hold('ue:' + row['ueId'], timeout=None):
+                    # Restore first; an unproven restore blocks release but not the rest of cleanup.
+                    ambr_error = None
+                    try:
+                        await session_ambr.restore(self, run, row)
+                    except Exception as error:
+                        ambr_error = str(error) or type(error).__name__
+                    # Unlike the QER cap, an unproven PCC removal keeps the traffic and PDU session.
+                    await self.revoke_qos(run, row)
                     if row.get('podName') and row.get('podUid'):
                         job = ScenarioJob(cache, row)
                         if row.get('trafficLaunchPending') or (row.get('trafficStarted') and not row.get('trafficStopped')):
@@ -362,6 +451,8 @@ class CityScenarioExecution:
                     await latency.reconcile(row.get('latencyTargets', []))
                     if row.get('podName') and self.context.city_bootstrap.resident_state(row['ueId']) != 'registered':
                         raise RuntimeError(f"{row['ueId']} UE is not registered on a live Pod; recovery is unproven")
+                    if ambr_error:
+                        raise RuntimeError(f'Session-AMBR restore is unproven: {ambr_error}')
                     await self.save(run, demand, cleanupStatus='verified', slotReleased=True, cleanupError=None)
             except Exception as error:
                 await self.save(run, demand, cleanupStatus='blocked', cleanupError=str(error) or type(error).__name__)

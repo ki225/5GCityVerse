@@ -6,7 +6,8 @@
 #   make && ./scripts/setup.sh [--yes]
 # Images default to ~/cityverse-images (written by `make`). Override with
 #   [--gnb-artifact-dir DIR] [--traffic-manager-archive FILE]
-#   [--webconsole-credentials FILE] [--smf-archive FILE]
+#   [--webconsole-credentials FILE] [--smf-archive FILE] [--pcf-archive FILE]
+#   [--amf-archive FILE]   (required with --pcf-archive; `make image-pcc` writes both)
 #
 # Standalone operations: ./scripts/setup.sh [--onprem] --check|--start [options]
 # Use --yes for unattended commissioning. The server brings up core and RAN,
@@ -14,7 +15,7 @@
 set -euo pipefail
 umask 077
 
-usage() { sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
+usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 if [[ ${1:-} == --onprem ]]; then shift; fi
@@ -34,7 +35,7 @@ _home=$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)
 IMG_DIR=${CITYVERSE_IMAGES_DIR:-$_home/cityverse-images}
 NODE_BIN='' GNB_DIR=$IMG_DIR/ue TM_ARCHIVE=$IMG_DIR/traffic-manager.oci.tar
 WEB_CREDS=${CITYVERSE_ONPREM_WEBCONSOLE_CREDENTIALS_FILE:-$IMG_DIR/webconsole-login.json}
-SMF_ARCHIVE=$IMG_DIR/managed-smf.tar ASSUME_YES=0
+SMF_ARCHIVE=$IMG_DIR/managed-smf.tar PCF_ARCHIVE='' AMF_ARCHIVE='' ASSUME_YES=0
 KUBECONFIG_PATH=/etc/kubernetes/admin.conf PY='' TIMEOUT_MIN=240 INTERVAL=1
 FRONTEND_PORT=5173 BACKEND_PORT=8000
 while [[ $# -gt 0 ]]; do
@@ -43,6 +44,8 @@ while [[ $# -gt 0 ]]; do
     --traffic-manager-archive) TM_ARCHIVE=$2; shift 2;;
     --webconsole-credentials) WEB_CREDS=$2; shift 2;;
     --smf-archive) SMF_ARCHIVE=$2; shift 2;;          # reuse a verified archive instead of docker build
+    --pcf-archive) PCF_ARCHIVE=${2:?--pcf-archive needs a file}; shift 2;;  # docker save cityverse/pcf:dynamic-pcc
+    --amf-archive) AMF_ARCHIVE=${2:?--amf-archive needs a file}; shift 2;;  # docker save of the N1 Content-ID fixed AMF
     --python) PY=$2; shift 2;;
     --node-bin-dir) NODE_BIN=$2; shift 2;;            # Linux node/npm 22.12+; default: newest ~/.nvm install
     --kubeconfig) KUBECONFIG_PATH=$2; shift 2;;
@@ -98,6 +101,10 @@ assert isinstance(d,dict) and all(isinstance(d.get(k),str) and d[k] for k in ('u
 PY
 [[ -n $SMF_ARCHIVE ]] && { [[ -f $SMF_ARCHIVE ]] || die "--smf-archive not found"; }
 [[ -n $SMF_ARCHIVE ]] || command -v docker >/dev/null || die "docker is needed to build the managed SMF (or pass --smf-archive)"
+[[ -z $PCF_ARCHIVE || -f $PCF_ARCHIVE ]] || die "--pcf-archive not found"
+[[ -z $AMF_ARCHIVE || -f $AMF_ARCHIVE ]] || die "--amf-archive not found"
+# Local policy (not a 3GPP requirement): dynamic PCC is only deployed with the N1 Content-ID fixed AMF.
+[[ -z $PCF_ARCHIVE || -n $AMF_ARCHIVE ]] || die "--pcf-archive requires --amf-archive"
 [[ -x $NODE_BIN/node && -x $NODE_BIN/npm ]] || die "Linux node/npm not found (use --node-bin-dir; Windows executables are unsupported)"
 "$NODE_BIN/node" -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=12)?0:1)' \
   || die "node 22.12+ required, found $("$NODE_BIN/node" -v)"

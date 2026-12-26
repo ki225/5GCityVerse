@@ -93,13 +93,14 @@ class CityDemandRepository(Journal):
             result["managementGoals"] = source["managementGoals"]
         result['orchestration'] = self._discussion_view(db, row, source['scenarioDemandRef']['revision'])
         if "managementGoals" in source:
-            report = self._management_report(db, row["run_id"], revision, result["nativeExecution"])
+            report = self._management_report(db, row["run_id"], revision, result["nativeExecution"],
+                                             source["managementGoals"])
             if report:
                 result["managementReport"] = report
         return result
 
     @staticmethod
-    def _management_report(db, run_id, revision, execution):
+    def _management_report(db, run_id, revision, execution, goals):
         from backend.onprem.domain.scenarios.management_report import new_report, project
         saved = db.execute('SELECT snapshot FROM rounds WHERE round_id=?', (run_id,)).fetchone()
         if saved:
@@ -111,7 +112,7 @@ class CityDemandRepository(Journal):
             queue = execution['submission']['queueId']
             body = db.execute('SELECT body FROM scenario_submissions WHERE queue_id=?', (queue,)).fetchone()
             intent_id = json.loads(body[0]).get('intentId')
-            snapshot = dict(stage=stage, managementReport=new_report(run_id, revision, intent_id))
+            snapshot = dict(stage=stage, managementReport=new_report(run_id, revision, intent_id, goals))
         else:
             return None
         return project(snapshot).get('managementReport')
@@ -196,7 +197,7 @@ class CityDemandRepository(Journal):
             now = time.time()
             result["demands"] = [{k: d[k] for k in (
                 "demandId", "ueId", "state", "step", "reason", "position", "positionSource",
-                "expectedGnbId", "actualGnbId", "pduSessionId", "applicationReady", "trafficRunIds", "subIntentTasks",
+                "expectedGnbId", "actualGnbId", "previousGnbId", "reattachStarted", "pduSessionId", "applicationReady", "trafficRunIds", "subIntentTasks",
                 "receiverMeasurement", "measurementError", "cleanupStatus", "cleanupError") if d.get(k) is not None}
                 | {**({"registrationObserved": True} if d.get("registered") else {}),
                    "receiverTrafficObserved": receiving_at(d, now) is not None}

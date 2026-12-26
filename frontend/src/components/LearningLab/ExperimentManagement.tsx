@@ -1,12 +1,14 @@
 import { useState } from 'react'
 import { AgentEvidence, ResourceEvidence, useRoundAssurance } from '../../city-map/components/demand/AgentAssurance'
 import { formatRate } from '../../city-map/domain/rateFormat'
-import { formatGoal, metricLabels, metricUnits, type GoalMetric, type ManagementGoalsValue } from '../../city-map/domain/managementGoals'
-import { serviceName } from '../../i18n/terms'
+import { formatGoal, metricLabels, metricUnits, hasKey, qosProfiles, qosTriggers, qosRateText as pairText, type GoalMetric, type ManagementGoalsValue } from '../../city-map/domain/managementGoals'
+import { serviceName, trafficName } from '../../i18n/terms'
+import { displayTime, observationTime } from '../../onprem/components/OnpremRuntime/results/QosTimeline'
+import type { QosSample } from '../../onprem/services/evidence/roundObservability'
 import { AssistantLog } from '../../city-map/components/demand/ManagementGoals'
 import { useExperimentAssistant } from '../../services/intent/experimentAssistant'
 import type { DemandDraft } from '../../services/intent/cityDemandWorkspace'
-import type { AssuranceDemand, ManagementDecision, ManagementReport, TaskPlan } from '../../services/intent/managementReport'
+import type { AssuranceDemand, ManagementDecision, ManagementReport, QosReadback, TaskPlan } from '../../services/intent/managementReport'
 
 const goalMetrics: Record<string, GoalMetric> = { app_rtt_ms: 'rtt', app_probe_loss_ratio: 'loss', app_received_bps: 'throughput' }
 const labels: Record<string, string> = {
@@ -34,13 +36,21 @@ const labels: Record<string, string> = {
 }
 const label = (code: string) => labels[code] ?? code
 const stopLabels: Record<string, string> = {
+  manual_stop: '使用者手動停止實驗',
+  session_ambr_unchanged: 'Session-AMBR 已符合設定，未向 PCF 送出請求',
   goals_met: '目標均達標，回合完成', observation_only: '未授權擴充，僅觀察後結束', no_action: '兩次確認未達標但均選擇不調整',
   budget_exhausted: '已達決策次數上限', baseline_timeout: '逾時仍沒有可用的基準量測', runner_unavailable: '決策代理無法使用',
   evidence_timeout: '未取得下一次有效量測，已停止決策', recovery_unconfirmed: '量測尚未證實服務已穩定恢復', verification_failed: '未能確認調整效果或回復結果',
   apply_ambiguous: '調整結果不明，已停止後續操作', decision_failed: '連續兩次決策失敗', rollback_failed: 'NF 副本回復失敗', internal_error: '系統內部錯誤',
+  qos_not_triggered: '基準已達標，未向 PCF 請求政策', qos_interrupted: '先前的政策嘗試中斷，未重送', qos_failed: 'PCF 政策套用未能驗證',
+  qos_observed: '政策讀回後已取得一次量測', pdu_session_terminated: 'PDU Session 已終止',
 }
-const stopText = (report: ManagementReport) => report.stopReason
-  ? `回合停止原因：${stopLabels[report.stopReason] ?? report.stopReason}` : '沒有記錄自動停止原因。'
+function stopText(report: ManagementReport) {
+  if (!report.stopReason) return '沒有記錄自動停止原因。'
+  if (report.stopReason === 'observation_only' && report.sessionAmbr)
+    return '回合停止原因：限速實驗觀測結束，未授權自動擴充。'
+  return `回合停止原因：${stopLabels[report.stopReason] ?? report.stopReason}`
+}
 const compensationLabels: Record<string, string> = { success: '已回復原副本數', failure: '回復失敗', skipped: '未執行回復', unknown: '回復結果不明' }
 const percent = (value: number) => `${Number((value * 100).toFixed(1))}%`
 const index = (value: number) => Number(value.toFixed(3))
@@ -114,6 +124,121 @@ function Decisions({ rows, name }: { rows: ManagementDecision[]; name: Name }) {
   </>
 }
 
+const ambrLabels = { pending: '等待中，尚未確認套用', verified: '設定讀回相符', restored: '已回復原值', failed: '失敗', blocked: '受阻' }
+type Rates = { uplink: number; downlink: number } | null | undefined
+const sameRates = (a: Rates, b: Rates) => Boolean(a && b && a.uplink === b.uplink && a.downlink === b.downlink)
+
+// TS 23.501 §5.7.2.6 (Aggregate Bit Rates); TS 28.312 §4.2.2、§4.2.3。成功狀態須有相符讀值是本機顯示策略。
+function SessionAmbr({ report, requested }: { report: ManagementReport; requested?: Rates }) {
+  const ambr = report.sessionAmbr
+  if (report.sessionAmbrInvalid) return <p role="alert" className="text-red-700">UPF QER 限速紀錄格式無法辨識。</p>
+  if (!ambr) return requested ? <p className="text-amber-700">本報告沒有 UPF QER 限速紀錄，無法確認是否套用。</p> : null
+  const unproven = (ambr.status === 'verified' && !sameRates(ambr.readback, ambr.requested))
+    || (ambr.status === 'restored' && !sameRates(ambr.restored, ambr.before))
+  const rows: Array<[string, Rates]> = [['要求上限', ambr.requested], ['套用前', ambr.before], ['套用後讀回', ambr.readback], ['回復後讀回', ambr.restored]]
+  return <div data-testid="session-ambr" className="rounded border p-2">
+    <p className={`font-semibold ${ambr.status === 'failed' ? 'text-red-700' : unproven || ambr.status === 'blocked' ? 'text-amber-700' : ''}`}>
+      UPF QER 限速 · {unproven ? `回報「${ambrLabels[ambr.status]}」但缺少相符讀值，無法確認` : ambrLabels[ambr.status]}</p>
+    {rows.map(([title, rates]) => <p key={title}>{title}：{rates ? `上行 ${rates.uplink}／下行 ${rates.downlink} kbps` : '沒有紀錄'}</p>)}
+    <p className="text-slate-600">該 PDU Session 的 non-GBR 流量共用。讀值僅代表設定，不代表實際吞吐量。</p>
+  </div>
+}
+
+const qosStatusLabels = { pending: '等待中，尚未請求', skipped: '未套用', applying: '請求中，尚未驗證', applied: '套用時讀回相符',
+  failed: '失敗', restored: '已撤銷並讀回基準', terminated: 'PDU Session 已終止，無法驗證還原', restore_failed: '撤銷未能證實' }
+const qosReasons: Record<string, string> = { baseline_met: '基準量測已達標', qos_internal_error: '系統內部錯誤',
+  session_ambr_unchanged: '要求的 Session-AMBR 與目前相同，無須變更',
+  invalid_af_request: '無法依本輪的流量端點和速率建立政策請求',
+  'Policy was not verified on SMF, UE and UPF in time': '未能在期限內核對 SMF、UE 和 UPF 的政策狀態',
+  'SMF did not apply the policy update': 'SMF 未完成政策更新',
+  'Application session creation is unconfirmed; PCF state is unknown': '無法確認 PCF 是否已建立應用工作階段',
+  'PCF readback does not confirm the application session': 'PCF 讀回與請求不符',
+  'Session has no clean, verified policy baseline': '無法確認此連線的政策基準',
+  'PDU session changed; nothing is written to the new session': '原 PDU Session 已變更，未寫入新連線',
+  qos_restore_error: '撤銷時發生系統錯誤', evidence_timeout: '逾時沒有政策套用後的有效量測', partial_evidence: '部分指標缺測' }
+const confirmText = (required: boolean | null, confirmed: boolean | null) =>
+  required === false ? '不需要' : confirmed === true ? '已確認' : confirmed === false ? '未確認' : '沒有紀錄'
+const yesNo = (v: boolean | null, yes: string, no: string) => v === null ? '沒有紀錄' : v ? yes : no
+const packetText = (rows: Array<{ qfi: string; packets: number }> | null) =>
+  rows?.length ? rows.map(row => `QFI ${row.qfi}：${row.packets}`).join('、') : '沒有紀錄'
+
+function Readback({ title, row, removal = false }: { title: string; row: QosReadback; removal?: boolean }) {
+  return <div>
+    <p className="font-semibold">{title}{row.reason && `：${qosReasons[row.reason] ?? row.reason}`}</p>
+    <p>PCF {yesNo(row.pcfConfirmed, removal ? '已確認移除應用工作階段' : '已讀回相符的應用工作階段', '未確認')}</p>
+    <p>SMF：狀態 {row.state ?? '沒有紀錄'}{row.revision !== null && `（版本 ${row.revision}）`}；N1 {confirmText(row.n1Required, row.n1Confirmed)}；N2 {confirmText(row.n2Required, row.n2Confirmed)}；N4 {yesNo(row.n4Accepted, '已接受', '無接受紀錄')}</p>
+    <p>UPF：{yesNo(row.upfVerified, '讀回相符', '讀回未相符')}；Session-AMBR 授權 {pairText(row.sessionAmbr)}；UPF 讀值 {pairText(row.upfAmbr)}</p>
+    {row.rules.map((rule, i) => <p key={i}>規則優先序 {rule.precedence ?? '—'}・QFI {rule.qfi ?? '—'}・5QI {rule.fiveQi ?? '—'}・ARP {rule.arp ?? '—'}・最大 {pairText(rule.maxKbps, rule.direction)}{rule.gbrKbps && (rule.gbrKbps.ul > 0 || rule.gbrKbps.dl > 0) && `・GFBR ${pairText(rule.gbrKbps, rule.direction)}`}</p>)}
+    <p>UE：Session-AMBR {pairText(row.ueAmbr)}；QoS Flow {row.ueFlows.length ? row.ueFlows.map(f => `QFI ${f.qfi}（5QI ${f.fiveQi ?? '—'}）`).join('、') : '沒有紀錄'}；此 PDU Session 累計上行封包 {packetText(row.uplinkPackets)}</p>
+  </div>
+}
+
+type Observation = NonNullable<NonNullable<ManagementReport['qosPolicy']>['observation']>
+
+// 本機顯示策略（非 3GPP）：只呈現政策生效後採用的接收窗口；缺測不視為達標。
+function PolicyWindow({ seen, finalSequence }: { seen: Observation; finalSequence?: number | null }) {
+  const { window, values } = seen
+  const sequence = window?.sequence ?? seen.evidenceSequence
+  const missing = values.filter(v => v.value === null)
+  const leg = (title: string, row: NonNullable<Observation['window']>['ul']) => row && <p>{title}接收 {row.receivedMbps === null ? '無資料' : formatRate(row.receivedMbps * 1e6)}
+    {row.seconds !== null && `（量測 ${Number(row.seconds.toFixed(2))} 秒${row.targetSeconds !== null && Math.abs(row.seconds - row.targetSeconds) > 0.05 ? `，與 ${row.targetSeconds} 秒判定窗口不符，僅供參考` : ''}）`}
+    ・封包遺失 {row.lostPackets === null || row.packets === null ? '無資料' : `${row.lostPackets}/${row.packets}`}</p>
+  return <div>
+    <p className="font-semibold">套用後量測：{label(seen.status)}{seen.reason && `（${qosReasons[seen.reason] ?? seen.reason}）`}{sequence != null && ` · 窗口序號 ${sequence}`}</p>
+    {!window && values.length > 0 && <>
+      <p className="text-slate-600">此回合只保存判定指標，未保存完整窗口明細。</p>
+      {values.map(v => <p key={v.id}>{label(v.metric)}{v.direction && v.direction !== 'round-trip' && ` ${label(v.direction.toUpperCase())}`} {amount(v.value, v.unit)}</p>)}
+    </>}
+    {window && <>
+      {leg('上行', window.ul)}
+      {leg('下行', window.dl)}
+      <p>RTT P95 {window.rttP95Ms === null ? '缺測' : amount(window.rttP95Ms, 'ms')}；探測遺失率 {window.probeLossRatio === null ? '缺測' : amount(window.probeLossRatio, 'ratio')}</p>
+    </>}
+    {missing.length > 0 && <p className="text-amber-700">證據不足，無法判定的目標包括{missing.map(v => `${label(v.metric)}${v.direction && v.direction !== 'round-trip' ? ` ${label(v.direction.toUpperCase())}` : ''}`).join('、')}。</p>}
+    {sequence != null && finalSequence !== undefined && finalSequence !== sequence
+      && <p className="text-slate-600">總表採回合定案時的窗口（{finalSequence === null ? '無可用窗口' : `序號 ${finalSequence}`}），不限政策生效後，數值與判定可能不同。</p>}
+  </div>
+}
+
+// TS 29.514 §4.2.2/§4.2.4 (建立／刪除 AF 應用工作階段)、TS 23.502 §4.3.3.2。需有相符讀回才顯示成功是本機顯示策略。
+export function QosPolicyReport({ report, requested }: { report: ManagementReport; requested?: unknown }) {
+  const qos = report.qosPolicy
+  if (report.qosPolicyInvalid) return <p role="alert" className="text-red-700">PCF QoS 政策紀錄格式無法辨識。</p>
+  if (!qos) return requested ? <p className="text-amber-700">本報告沒有 PCF QoS 政策紀錄，無法確認是否套用。</p> : null
+  const proven = (row: QosReadback | null) => row?.verified === true && row.pcfConfirmed === true
+    && row.upfVerified === true && row.n4Accepted === true
+    && row.ueFlows.length > 0 && row.ueAmbr != null && row.sessionAmbr != null
+    && row.ueAmbr.ul === row.sessionAmbr.ul && row.ueAmbr.dl === row.sessionAmbr.dl
+    && (row.n1Required === false || row.n1Confirmed === true)
+    && (row.n2Required === false || row.n2Confirmed === true)
+  const unproven = (qos.status === 'applied' && !proven(qos.applied)) || (qos.status === 'restored' && !proven(qos.restored))
+  const { requested: ask, observation } = qos
+  const profile = hasKey(qosProfiles, ask.profile) ? qosProfiles[ask.profile] : null
+  return <div data-testid="qos-policy" className="space-y-1 rounded border p-2">
+    <p className={`font-semibold ${qos.status === 'failed' || qos.status === 'restore_failed' ? 'text-red-700' : unproven || qos.status === 'terminated' ? 'text-amber-700' : ''}`}>
+      PCF QoS 政策 · {unproven ? `回報「${qosStatusLabels[qos.status]}」但缺少相符讀值，無法確認`
+        : report.final && qos.status === 'pending' ? '實驗已結束，未送出請求' : qosStatusLabels[qos.status]}</p>
+    <p>已授權{profile?.label ?? ask.profile}{ask.profile !== 'session' && `（5QI ${profile?.fiveQi ?? '—'}）`}・{qosTriggers[ask.trigger as keyof typeof qosTriggers] ?? ask.trigger}・最大 {pairText(ask.maxKbps, qos.direction)}{ask.gbrKbps && `・GFBR ${pairText(ask.gbrKbps)}`}</p>
+    {qos.reason && <p>原因：{qosReasons[qos.reason] ?? qos.reason}</p>}
+    {qos.uncertain && <p className="text-amber-700">PCF 端可能仍有應用工作階段，套用結果不明。</p>}
+    {qos.failure && <Readback title="套用失敗" row={qos.failure} />}
+    {qos.applied && <Readback title="套用時讀回" row={qos.applied} />}
+    {qos.restoreFailure && <Readback removal title="撤銷失敗" row={qos.restoreFailure} />}
+    {qos.status === 'terminated'
+      ? <p>{qos.restored?.pcfConfirmed ? 'PCF 已確認移除應用工作階段。' : '尚無 PCF 移除確認。'}原連線已結束，無法讀回原 PDU Session 的基準。</p>
+      : qos.restored && <Readback removal title="撤銷後讀回" row={qos.restored} />}
+    {report.final && qos.status !== 'skipped' && !observation?.values.length &&
+      <p className="text-amber-700">沒有政策生效後的有效量測，套用前的基準僅供參考。
+        {(report.final.status === 'met' || report.final.status === 'violated') &&
+          `此舊回合保存的「${label(report.final.status)}」無法用來判定政策效果。`}</p>}
+    {observation && <>
+      <PolicyWindow seen={observation} finalSequence={report.final ? report.final.demands[0]?.sequence ?? null : undefined} />
+      <p>{observation.readback ? `量測時 SMF ${observation.readback.state ?? '沒有紀錄'}，UPF ${yesNo(observation.readback.upfVerified, '讀回相符', '讀回未相符')}，此 PDU Session 累計上行封包 ${packetText(observation.readback.uplinkPackets)}` : '沒有附帶讀回'}</p>
+    </>}
+    <p className="text-slate-600">讀回僅代表設定，不保證吞吐量或因果。</p>
+  </div>
+}
+
 export function LiveManagement(props: { roundId: string; decisions: boolean }) {
   return <Live key={props.roundId} {...props} />
 }
@@ -125,8 +250,11 @@ function Live({ roundId, decisions }: { roundId: string; decisions: boolean }) {
   return <section data-testid="live-management" aria-label={decisions ? '代理決策' : '即時品質'} className={card}>
     <h4 className="font-bold">{decisions ? '代理決策' : '即時品質與診斷'}{data && ` · ${label(data.status)}`}</h4>
     {failed && <p role="alert" className="text-red-700">資料讀取失敗，顯示內容可能不是最新。</p>}
-    {!data && !failed && <p>讀取中。</p>}
+    {data === null && <p>回合已停止，即時監測已結束。</p>}
+    {data === undefined && !failed && <p>讀取中。</p>}
     {data?.needsRenegotiation && <p className="text-amber-700">有需求持續未達標，回合結束後可查看報告並重新協商。</p>}
+    {report && <SessionAmbr report={report} />}
+    {report && <QosPolicyReport report={report} />}
     {data && !decisions && <>
       {data.demands.length === 0 && <p>尚無需求量測。</p>}
       {data.demands.map(row => <div key={row.id} className="rounded border p-2">
@@ -152,7 +280,9 @@ type Props = { draft: DemandDraft; onNext?: (goals?: ManagementGoalsValue) => vo
 function demandName(draft: DemandDraft): Name {
   return id => {
     const at = draft.serviceDemands.findIndex(row => row.demandId === id)
-    return at < 0 ? id : `${draft.serviceDemands[at].ueId}・${serviceName(draft.serviceDemands[at].serviceId, at)}`
+    if (at < 0) return id
+    const demand = draft.serviceDemands[at]
+    return `${demand.ueId}・${serviceName(demand.serviceId, at)}・${trafficName('', '', at, demand.traffic.profileId)}`
   }
 }
 
@@ -175,33 +305,36 @@ function compare(report: ManagementReport, goals: ManagementGoalsValue | undefin
 }
 
 function gap({ spec, after }: { spec: AssuranceDemand['values'][number]; after: number | null }) {
-  if (after === null) return '最後沒有可用量測'
+  if (after === null) return '本報告沒有可用量測'
   const short = spec.comparator === 'gte' ? spec.threshold - after : after - spec.threshold
   return short > 0 ? `與目標相差 ${amount(short, spec.unit)}` : '符合目標值'
 }
 
 function recommendations(report: ManagementReport, name: Name) {
-  if (!report.final) return ['沒有最後量測，下一輪請先確認服務啟動與量測正常，再判斷是否調整資源。']
+  if (!report.final) return ['沒有最終評估，下一輪請先確認服務啟動與量測正常，再判斷是否調整資源。']
   const of = (status: string) => report.final!.demands.filter(row => row.status === status).map(row => name(row.id)).join('、')
   const violated = of('violated'), unclear = [of('unknown'), of('pending')].filter(Boolean).join('、')
   const kept = report.decisions.some(row => row.change && !row.rollback)
   const tried = report.decisions.some(row => row.action === 'scale_nf')
   return [
-    violated && (kept ? `${violated} 調整資源後仍未達標；建議先核對各項診斷，或重新協商目標值。`
+    violated && (report.qosPolicy ? `${violated} 仍未達標；本輪走 PCF QoS 政策路徑，請先核對政策狀態與各項診斷。`
+      : kept ?`${violated} 調整資源後仍未達標；建議先核對各項診斷，或重新協商目標值。`
       : tried ? `${violated} 未達標，且嘗試的資源調整未確認保留；請先核對決策紀錄中的失敗或回復原因。`
       : `${violated} 未達標且本輪沒有調整資源；可核對診斷後，自行決定是否授權擴充。擴充不保證改善。`),
     unclear && `${unclear} 無法判定；下一輪請先確保量測完整。`,
-    !violated && !unclear && '最後量測均達標；可沿用目前流量與目標再驗證一次。',
+    !violated && !unclear && '本報告採用的量測均達標；可沿用目前流量與目標再驗證一次。',
     report.decisions.some(row => row.rollback === 'failed' || row.compensation === 'failure' || row.compensation === 'unknown')
       && '本輪有回復失敗或結果不明的紀錄，開始下一輪前請先核對網路資源狀態。',
+    (report.qosPolicy?.status === 'restore_failed' || report.qosPolicy?.uncertain && report.qosPolicy.status === 'failed')
+      && 'PCF QoS 政策的撤銷或套用結果不明，開始下一輪前請先核對網路政策狀態。',
   ].filter((row): row is string => Boolean(row))
 }
 
-export function ExperimentReview({ draft, onNext }: Props) {
+export function ExperimentReview({ draft, onNext, samples }: Props & { samples?: QosSample[] }) {
   const report = draft.managementReport
   if (!report) return <section data-testid="experiment-review" className={card}><p>尚無實驗量測報告，無法回顧本輪結果。</p></section>
   return onNext ? <Questions key={`${report.roundId}/${report.revision}`} draft={draft} report={report} onNext={onNext} />
-    : <Report draft={draft} report={report} />
+    : <Report draft={draft} report={report} samples={samples} />
 }
 
 function Stale({ draft, report }: { draft: DemandDraft; report: ManagementReport }) {
@@ -209,7 +342,35 @@ function Stale({ draft, report }: { draft: DemandDraft; report: ManagementReport
     : <p role="alert" className="text-amber-700">此報告屬於另一版需求，內容可能與目前草稿不一致。</p>
 }
 
-function Report({ draft, report }: { draft: DemandDraft; report: ManagementReport }) {
+function AdoptedWindow({ row, roundId, samples = [] }: { row: AssuranceDemand; roundId: string; samples?: QosSample[] }) {
+  if (row.sequence === null) return null
+  const sequence = row.sequence
+  const round = samples.filter(s => s.roundId === roundId).sort((a, b) => observationTime(a.observedAt) - observationTime(b.observedAt))
+  const own = round.filter(s => s.demandId === row.id)
+  const used = own.find(s => s.sequence === sequence)
+  const newer = own.filter(s => s.sequence > sequence).pop()
+  const at = row.observedAt === null ? '時間未記錄' : `${displayTime(row.observedAt)} UTC+8`
+  // The report stores the receiver window close time and its age when evaluation froze.
+  const evaluatedAt = row.observedAt !== null && row.ageSeconds !== null ? row.observedAt + row.ageSeconds : null
+  const receivedAt = observationTime(newer?.observedAt)
+  const later = evaluatedAt !== null && receivedAt > evaluatedAt * 1000 + 1
+  const sameSecond = later && Math.floor(receivedAt / 1000) === Math.floor(evaluatedAt)
+  const title = (s: QosSample) => {
+    const index = round.filter(o => o.scenario === s.scenario).indexOf(s) + 1
+    return `W${index}（${displayTime(s.observedAt, s === newer && sameSecond)} UTC+8 · 序號 ${s.sequence}）`
+  }
+  return <>
+    <p>本次判定採用 {used ? title(used) : `序號 ${sequence} · 接收端量測時間 ${at}`}。</p>
+    {newer && <p className="text-amber-700">
+      {later && <>報告約於 {displayTime(evaluatedAt, sameSecond)} UTC+8 定案。</>}
+      {title(newer)}{later ? '在定案後才收到，因此' : ''}未納入本次判定。
+      {newer.rttMs === null && newer.rttP95Ms === null ? '該窗口沒有 RTT 探測結果。' :
+        newer.rttP95Ms === null && row.values.some(v => v.metric === 'app_rtt_ms') ? '該窗口沒有 RTT P95。' : null}
+    </p>}
+  </>
+}
+
+function Report({ draft, report, samples }: { draft: DemandDraft; report: ManagementReport; samples?: QosSample[] }) {
   const name = demandName(draft)
   return <section data-testid="experiment-review" aria-label="實驗量測報告" className={card}>
     <h4 className="font-bold">實驗量測報告 · {label(report.status)}</h4>
@@ -217,9 +378,12 @@ function Report({ draft, report }: { draft: DemandDraft; report: ManagementRepor
     <p>{stopText(report)}</p>
     {report.needsRenegotiation && <p className="text-amber-700">有需求持續未達標，需要重新協商。</p>}
     {!report.baseline && <p>沒有調整前量測，無法比較前後差異。</p>}
-    {!report.final && <p>沒有最後量測，無法判定最終結果。</p>}
+    {!report.final && <p>沒有最終評估，無法判定結果。</p>}
+    <SessionAmbr report={report} requested={draft.managementGoals?.sessionAmbrKbps} />
+    <QosPolicyReport report={report} requested={draft.managementGoals?.qosPolicy} />
     <div className="max-h-96 space-y-2 overflow-auto">{compare(report, draft.managementGoals).map(demand => <div key={demand.id} className="rounded border p-2">
       <p className="font-semibold">{name(demand.id)} · {label(demand.after?.status ?? 'unknown')}</p>
+      {demand.after && <AdoptedWindow row={demand.after} roundId={report.roundId} samples={samples} />}
       {demand.after && demand.after.reasons.length > 0 && <p>{demand.after.reasons.map(label).join('、')}</p>}
       {demand.rows.map(row => <div key={row.targetId} className={row.met === false ? 'text-amber-800' : ''}>
         <p>{label(row.spec.metric)}{row.spec.direction && row.spec.direction !== 'round-trip' && ` ${label(row.spec.direction.toUpperCase())}`}：{amount(row.before, row.spec.unit)} → {amount(row.after, row.spec.unit)}</p>
@@ -277,10 +441,10 @@ function answer(topic: Topic | undefined, report: ManagementReport, name: Name):
       scales.length ? '若當時不擴充，結果會如何並沒有量測，無法推定。' : '本輪沒有擴充紀錄；擴充後的效果同樣沒有量測依據。']
   }
   if (topic === 'gap') {
-    if (!report.final) return ['沒有最後量測，無法判定哪些需求未達標。', stopText(report)]
+    if (!report.final) return ['沒有最終評估，無法判定哪些需求未達標。', stopText(report)]
     const rows = report.final.demands.filter(row => row.status !== 'met')
     return [...(rows.length ? rows.map(row => `${name(row.id)}：${label(row.status)}；${row.diagnosis.map(item => item.summary).join('、')
-      || row.reasons.map(label).join('、') || '沒有診斷紀錄'}`) : ['最後量測的需求均達標。']), stopText(report)]
+      || row.reasons.map(label).join('、') || '沒有診斷紀錄'}`) : ['本報告評估的需求均達標。']), stopText(report)]
   }
   if (topic === 'next') return recommendations(report, name)
   return ['我只能依本輪報告回答擴充原因、受影響需求、成本與不擴充、未達標原因及下一輪建議，請換個問法。']
@@ -322,6 +486,8 @@ function Questions({ draft, report, onNext }: { draft: DemandDraft; report: Mana
     <h4 className="font-bold">實驗後問答</h4>
     <p className="text-slate-600">快速問答僅依本輪報告在瀏覽器內整理，不呼叫 AI 模型。</p>
     <Stale draft={draft} report={report} />
+    <SessionAmbr report={report} requested={draft.managementGoals?.sessionAmbrKbps} />
+    <QosPolicyReport report={report} requested={draft.managementGoals?.qosPolicy} />
     <div className="flex flex-wrap gap-2">{questions.map(([topic, text]) =>
       <button key={topic} type="button" className={button} onClick={() => ask(text, topic)}>{text}</button>)}</div>
     <div role="log" aria-label="問答紀錄" className="max-h-72 space-y-2 overflow-auto">{history.map((row, i) => <div key={i} className="rounded border p-2">
@@ -335,12 +501,12 @@ function Questions({ draft, report, onNext }: { draft: DemandDraft; report: Mana
     </form>
     {!ready && <p className="text-slate-600">回合完成且報告與目前需求版本一致時，才能詢問 AI。</p>}
     <AssistantLog assistant={assistant} />
-    <p>下一輪草稿沿用原有流量與管理目標；擴充與重新連線授權會清除，須由您重新同意。</p>
+    <p>下一輪草稿沿用原有流量與管理目標；擴充、重新連線授權、UPF QER 限速實驗與 PCF QoS 政策授權會清除，須由您重新同意。</p>
     <button type="button" className="min-h-9 rounded bg-primary-600 px-4 font-semibold text-white"
       onClick={() => next([])}>建立下一輪草稿</button>
     {options.length > 0 && <fieldset className="space-y-2 rounded border p-2">
       <legend className="font-semibold">可選：放寬未達標的目標（依優先級排列）</legend>
-      <p>僅列出最後量測仍在您設定的最差可接受值內者；依單次最後量測，不代表下一輪一定達標。</p>
+      <p>僅列出本次評估仍在您設定的最差可接受值內的需求。下一輪的量測結果可能不同。</p>
       {options.map(({ goal, threshold, key }) => <label key={key} className="flex items-start gap-2">
         <input type="checkbox" checked={chosen.includes(key)} onChange={event => setChosen(rows => event.target.checked ? [...rows, key] : rows.filter(row => row !== key))} />
         <span>優先級 {goal.priority}・{name(goal.demandId)}・{metricLabels[goal.metric]}：目標 {formatGoal(goal.metric, goal.threshold)} → {formatGoal(goal.metric, threshold)}（最差可接受 {formatGoal(goal.metric, goal.limit!)}）</span>

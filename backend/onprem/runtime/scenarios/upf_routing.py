@@ -8,7 +8,7 @@ import msgspec
 from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.domain.intents.city_resolution import OBSERVE_CONTINUITY
 from backend.onprem.domain.scenarios.assurance import assurance
-from backend.onprem.runtime.resources.bootstrap_workloads import ue_exited
+from backend.onprem.domain.evidence.registration import ue_exited
 from backend.onprem.runtime.scenarios.demand_resources import DemandResources
 from backend.onprem.runtime.traffic.scenario_job import ScenarioJob
 from backend.onprem.runtime.ue.scenario_latency import ScenarioLatency

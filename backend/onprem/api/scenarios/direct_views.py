@@ -13,6 +13,13 @@ def scenario_for(slice_name, fallback=None):
     return next((name for name, value in SCENARIO_SLICES.items() if value == slice_name), 'web_browsing')
 
 
+def public_receipt(receipt):
+    """The SMF context reference belongs to recovery, not to the browser."""
+    return dict(receipt, demands=[
+        {k: v for k, v in row.items() if k != 'ambrSessionRef'} for row in receipt['demands']
+    ])
+
+
 def current_view(snapshot, context, summary):
     stage = snapshot['stage']
     life = scenario_lifecycle(snapshot, {})
@@ -35,6 +42,7 @@ def current_view(snapshot, context, summary):
         result['viewSchema'] = 'cityverse.round-summary/v1'
     if not snapshot.get('roundId'):
         return result
+    result['startupReceipt'] = public_receipt(snapshot['startupReceipt'])
     bootstrap = context.city_bootstrap
     cells = context.bootstrap_commission.compiled['city']['gnbs'] if context.bootstrap_commission else ()
     progress = project_connections(snapshot, bootstrap.residents, context.kube_cache, 0, 1, cells=cells)

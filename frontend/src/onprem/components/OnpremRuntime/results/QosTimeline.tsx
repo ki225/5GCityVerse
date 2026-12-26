@@ -1,5 +1,5 @@
 import {demandNames} from '../../../../domain/scenarios'
-import {terms, actionLabels} from '../../../../i18n/terms'
+import {terms, actionLabels, serviceName} from '../../../../i18n/terms'
 import { useState } from 'react';
 import { colors } from '../../../../theme/colors';
 import { SCENARIO_EVENTS, type ScenarioGroup } from '../../../services/onpremScenarios';
@@ -42,8 +42,12 @@ const format = (n: number | null | undefined) => n == null ? '—' : n.toLocaleS
 const measured = (s: QosSample | null, key: QosMetric): number | null => s?.quality === 'observed'
     && (key !== 'rttMs' || !s.rtt || s.rtt.status === 'observed') ? s[key] : null;
 const metricTime = (s: QosSample, key: QosMetric) => observationTime(key === 'rttMs' && s.rtt ? s.rtt.finishedAt : s.observedAt);
-const displayTime = (at: string | null | undefined) => Number.isFinite(observationTime(at))
-    ? new Intl.DateTimeFormat('zh-TW', { timeZone: 'Asia/Taipei', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).format(new Date(observationTime(at))) : '—';
+export function displayTime(at: string | number | null | undefined, milliseconds = false) {
+    const time = new Date(observationTime(at));
+    if (!Number.isFinite(time.getTime())) return '—';
+    const stamp = new Intl.DateTimeFormat('zh-TW', { timeZone: 'Asia/Taipei', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).format(time);
+    return milliseconds ? stamp + '.' + String(time.getMilliseconds()).padStart(3, '0') : stamp;
+}
 function WindowTrack({ samples, decisions, selected, select, selectDecision }: {
     samples: QosSample[];
     decisions: RoundDecision[];
@@ -171,7 +175,12 @@ export function QosTimeline({ adapter }: {
     return <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-3" data-testid="qos-timeline" data-chart-view={view}>
     <header className="flex flex-wrap items-center justify-between gap-2">
       <h3 className="text-sm font-bold">{'QoS 量測比較'}</h3>
-      <label className="text-[10px] text-slate-500">{'情境'} <select aria-label={'曲線情境'} value={scenario} onChange={(e) => adapter.selectScenario?.(e.target.value as ScenarioGroup)} className="rounded border border-slate-200 p-1 text-slate-800">{(['web_browsing', ...SCENARIO_EVENTS] as ScenarioGroup[]).map((group) => <option key={group} value={group}>{demandNames[group]}</option>)}</select></label>
+      <label className="text-[10px] text-slate-500">服務 <select aria-label="曲線情境" value={scenario} onChange={(e) => adapter.selectScenario?.(e.target.value as ScenarioGroup)} className="rounded border border-slate-200 p-1 text-slate-800">
+        {(['web_browsing', ...SCENARIO_EVENTS] as ScenarioGroup[]).map((group, i) => {
+          const sample = adapter.observation?.samples.find(s => s.scenario === group && s.demandId)
+          return <option key={group} value={group}>{sample ? serviceName(sample.slice, i) : demandNames[group]}</option>
+        })}
+      </select></label>
     </header>
     {!samples.length ? <p className="py-8 text-center text-xs text-slate-500" data-testid="qos-timeline-empty">{terms.noWindows}</p> : <>
       <div className="flex flex-wrap items-center justify-between gap-2"><div className="inline-flex rounded-lg bg-slate-100 p-1" role="group" aria-label={'QoS 圖表呈現'}>

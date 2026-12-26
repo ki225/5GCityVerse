@@ -96,6 +96,12 @@ def source_documents(c, mapping, manifest, docs, observed, kube, args, save, pla
         CITYVERSE_MANAGED_QOS_SOCKET=str(args.state_dir/'managed-qos'/'smf.sock'),
         CITYVERSE_ONPREM_CREDENTIALS_FILE=str(credentials), KUBECONFIG=str(args.kubeconfig),
         CITYVERSE_GNB_ARTIFACT_DIR=str(args.gnb_artifact))
+    # Local policy: only the CityVerse dynamic-PCC PCF image serves the N5 flow of pcc.py (TS 29.514 §4.2);
+    # other PCF images keep the previous mode. SBI is h2c on the observed ClusterIP (TS 29.500 §5.2.1).
+    if any(box['image'].startswith('docker.io/cityverse/pcf:dynamic-pcc@sha256:')
+           for doc in docs if doc['kind'] == 'Deployment' for box in doc['spec']['template']['spec']['containers']):
+        variables['CITYVERSE_PCF_ORIGIN'] = ('http://'
+            + observed['Service', 'cityverse-free5gc-pcf-service']['spec']['clusterIP'] + ':8080')
     with (directory/'operator.env').open('x', encoding='utf-8') as stream:
         for key, value in variables.items():
             stream.write('export ' + key + '=' + shlex.quote(str(value)) + '\n')

@@ -5,7 +5,7 @@ from copy import deepcopy
 
 from backend.onprem.core.operation_step import operation_step
 from backend.onprem.domain.evidence.sessions import sctp_associations
-from backend.onprem.domain.evidence.registration import BINARY, CAPABILITY, SOCKET, nssai_authorization_ready
+from backend.onprem.domain.evidence.registration import BINARY, CAPABILITY, SOCKET, nssai_authorization_ready, ue_exited
 from backend.onprem.runtime.resources.kube_cache import KubectlError
 
 WORKLOADS = {'Pod', 'StatefulSet', 'Deployment'}
@@ -14,12 +14,6 @@ WORKLOADS = {'Pod', 'StatefulSet', 'Deployment'}
 def owned_by(obj, uid):
     return any(ref.get('controller') and ref['uid'] == uid
                for ref in obj['metadata'].get('ownerReferences', []))
-
-
-def ue_exited(pod):
-    # restartPolicy is Never, while the sidecar keeps the Pod phase Running.
-    return any(c['name'] == 'ue' and 'terminated' in c.get('state', {})
-               for c in (pod or {}).get('status', {}).get('containerStatuses', ()))
 
 
 def ready_pod(cache, kind, name, uid, *, pod_uid=None):

@@ -70,7 +70,9 @@ class DemandResources:
         if not link:
             raise ValueError(f"No N3 route from {cell['id']}")
         upf = link['targetId']
-        return dict(podName=name, podUid=uid, registered=registered,
+        # Local review record: keep the first serving gNB; a retry may no longer have the original Pod.
+        previous = self.row.get('previousGnbId') or (actual if registered else resident.get('servingGnbId'))
+        return dict(podName=name, podUid=uid, registered=registered, previousGnbId=previous,
                     expectedGnbId=cell['id'], actualGnbId=actual, upfId=upf)
 
     def serving_gnb(self, pod):
@@ -168,6 +170,7 @@ class DemandResources:
             raise RuntimeError(f"{self.demand.ue_id} registration is {native['registrationState']}")
         reused = native['sessionState'] == 'active'
         if native['sessionState'] == 'absent':
+            # 3GPP TS 23.502 §4.3.2.2.1: UE-requested PDU Session Establishment.
             await self.control('activate', dict(supi=identity.supi, incarnation=native['incarnation'],
                 operationId=self.row.get('sessionOperationId') or 'pdu-' + self.row['jobId'], expectedRevision=native['revision'],
                 expectedPduSessionId=native['nextPduSessionId'], timeoutMilliseconds=profile.activation_timeout_ms,
@@ -274,6 +277,7 @@ class DemandResources:
                     echoProfile=echo_profile(template))
 
     async def probe(self):
+        # Local verification only (as are the traffic tests): ping is not a 3GPP procedure or continuity proof.
         await self.client.run('exec', self.row['podName'], '-c', 'ue', '--', 'ping', '-n', '-c', '1',
                               '-W', '3', '-I', self.row['tun'], self.row['probeAddress'], timeout=5)
         return dict(probeVerified=True)

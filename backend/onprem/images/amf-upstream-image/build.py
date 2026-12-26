@@ -7,7 +7,7 @@ import subprocess
 
 BASE = "cityverse/amf:02675d94-cas-34ccdeeb"
 BASE_ID = "sha256:bde181663d8226ca3a97445b6a03ce28da946b929da45242ce299c81386f0cce"
-TAG = "cityverse/amf:d2020abc-cas-membership-v1-oam-array"
+TAG = "cityverse/amf:d2020abc-cas-membership-v1-oam-array-n1-id"
 
 
 def main():
@@ -20,6 +20,8 @@ def main():
     receipt = json.loads((args.context / "source-receipt.json").read_text())
     if receipt["sourceCommit"] != "d2020abc0a0853907ffe635ae4d1749400f07b0f":
         raise ValueError("Unexpected source commit")
+    # prepare.py --legacy records no N1 fix; that build keeps the previous tag.
+    tag = TAG if receipt["n1ContentIdSourceFix"] else TAG.removesuffix("-n1-id")
     source = args.context / "source"
     actual = {str(p.relative_to(source)): hashlib.sha256(p.read_bytes()).hexdigest()
               for p in sorted(source.rglob("*")) if p.is_file() and ".git" not in p.relative_to(source).parts}
@@ -39,10 +41,12 @@ def main():
             raise ValueError("Prepared Docker recipe differs: " + name)
     subprocess.run(["docker", "buildx", "build", "--builder", "default", "--load", "--progress", "plain",
                     "--network", "host", "--build-arg", "RUNTIME_IMAGE=" + BASE,
-                    "--tag", TAG, str(args.context)], check=True)
-    image = json.loads(subprocess.check_output(["docker", "image", "inspect", TAG]))[0]
+                    # `docker save` must hold one image manifest, not an attestation index.
+                    "--provenance=false",
+                    "--tag", tag, str(args.context)], check=True)
+    image = json.loads(subprocess.check_output(["docker", "image", "inspect", tag]))[0]
     (args.context / "build-receipt.json").write_text(json.dumps(dict(
-        imageTag=TAG, dockerImageId=image["Id"], repoDigests=image.get("RepoDigests", []),
+        imageTag=tag, dockerImageId=image["Id"], repoDigests=image.get("RepoDigests", []),
         runtimeBaseDockerImageId=BASE_ID, sourceCommit=receipt["sourceCommit"],
         capabilities=receipt['capabilities'], membershipPatchSha256=receipt['membershipPatchSha256'],
         oamEmptyArrayPatchSha256=receipt['oamEmptyArrayPatchSha256'],

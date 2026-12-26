@@ -69,12 +69,12 @@ export interface ConnectionPollState { progress: ConnectionProgress | null; logs
 /** One in-flight request. Rescan the bounded native tail so rotation cannot hide new events. */
 export function watchConnectionProgress(roundId: string, publish: (state: ConnectionPollState) => void, fetcher = getConnectionProgress) {
  const abort = new AbortController()
- let busy = false, nextCursor = 0
+ let timer: ReturnType<typeof setTimeout> | undefined, nextCursor = 0
  let state: ConnectionPollState = {progress:null,logs:[],receivedAt:0,fetching:false,error:false,more:false}
  const emit = (patch: Partial<ConnectionPollState>) => { if (!abort.signal.aborted) { state = {...state,...patch}; publish(state) } }
  const poll = async () => {
-  if (busy || abort.signal.aborted) return
-  busy = true; emit({fetching:true}); let cursor = nextCursor
+  if (abort.signal.aborted) return
+  emit({fetching:true}); let cursor = nextCursor
   try {
    // Drain bounded pages; continue next tick if the server has more history.
    for (let page = 0; page < 5; page++) {
@@ -95,9 +95,13 @@ export function watchConnectionProgress(roundId: string, publish: (state: Connec
     if (!result.logs.hasMore) break
    }
   } catch { emit({error:true}) }
-  finally { busy = false; emit({fetching:false}) }
+  finally {
+   emit({fetching:false})
+   const seconds = state.progress?.refreshAfterSeconds
+   const delay = seconds && Number.isFinite(seconds) ? Math.min(10, Math.max(1, seconds)) : 10
+   if (!abort.signal.aborted && state.progress?.status !== 'stopped') timer = setTimeout(poll, delay * 1000)
+  }
  }
- const timer = setInterval(() => void poll(), 10000)
  void poll()
- return () => { abort.abort(); clearInterval(timer) }
+ return () => { abort.abort(); clearTimeout(timer) }
 }

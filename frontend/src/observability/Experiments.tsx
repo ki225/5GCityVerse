@@ -1,6 +1,8 @@
 import { useEffect, useState, type MouseEvent, type ReactNode } from 'react';
 import { sessionHeaders } from '../services/browserSession';
 import { WorkspaceError, workspaceRequest } from '../services/intent/cityDemandWorkspace';
+import { parseManagementReport } from '../services/intent/managementReport';
+import { QosPolicyReport } from '../components/LearningLab/ExperimentManagement';
 import type { ObservabilityViewProps } from './Workspace';
 import './experiments.css';
 
@@ -21,6 +23,7 @@ type Row = {
 type Page = { items: Row[]; next: number | null };
 type Detail = {
     round: Row;
+    managementReport?: unknown;
     digest: string;
     scenarioRevision: string;
     cleanup: string | null;
@@ -92,6 +95,7 @@ function Round({ roundId, range }: ObservabilityViewProps['filters']) {
     const { data, error, refresh } = useExperiments<Detail>(new URLSearchParams({ roundId }).toString(),
         (detail) => !!detail?.round && [detail.demands, detail.decisions].every(Array.isArray));
     const scope = new URLSearchParams({ roundId, range: 'all' });
+    const report = parseManagementReport(data?.managementReport);
 
     return <section className="obs-exp">
         <nav className="obs-exp-bar" aria-label="回合相關頁面">
@@ -120,11 +124,16 @@ function Round({ roundId, range }: ObservabilityViewProps['filters']) {
 
             <h2>需求</h2>
             {!data.demands.length ? <p className="obs-empty">此回合沒有需求。</p>
-                : <Table label="需求" columns={['需求', 'UE', '服務', '狀態', '基地台', 'UPF']} rows={data.demands.map((demand) => ({
+                : <Table label="需求" columns={['需求', 'UE', '服務', '回合內狀態', '基地台', 'UPF']} rows={data.demands.map((demand) => ({
                     key: demand.id,
                     cells: [demand.id, demand.ueId, demand.serviceId, demand.state, value(demand.gnb), value(demand.upf)],
                 }))}/>}
 
+            {data.managementReport != null && <section>
+                <h2>QoS 政策紀錄</h2>
+                {report?.roundId === roundId ? <QosPolicyReport report={report}/>
+                    : <p role="alert">無法核對此回合的政策紀錄。</p>}
+            </section>}
             <h2>行動紀錄</h2>
             {!data.decisions.length ? <p className="obs-empty">此回合沒有行動紀錄。</p>
                 : <Table label="行動紀錄" columns={['時間', '操作', '行動', '階段', '部署', '結果', '回復']}

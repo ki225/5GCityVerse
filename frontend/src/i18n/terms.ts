@@ -134,23 +134,8 @@ export function trafficName(protocol:string,direction:string,index:number,id='')
 export const sceneryNames = {
   street: '區域道路',
   harbor: '港口水域',
-  hospital: '都會醫院',
-  school: '社區學校',
-  arena: '演唱會場',
-  warehouse: '物流倉庫',
-  factory: '智慧工廠',
-  station: '都會交通站',
-  rail: '車站軌道',
-  train: '列車',
-  ship: '貨櫃船',
-  crane: '港口吊車',
-  office: '車站周邊辦公樓',
-  tree: '行道樹',
-  home: '住宅',
-  shop: '商業大樓',
   avenue: '幹道',
 } as const
-export const districtNames = ['住宅·醫療', '演唱會·商業', '工業·港口', '交通·車站'] as const
 
 export function positionText(point?:{x:number;y:number}, source?:'demand'|'bootstrap') {
   const label=source==='demand'?'已指定位置':source==='bootstrap'?'原固定位置':''

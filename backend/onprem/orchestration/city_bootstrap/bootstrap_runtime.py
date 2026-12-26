@@ -5,7 +5,8 @@ from collections import defaultdict
 from datetime import datetime, timezone
 
 from backend.onprem.domain.city.startup import commission_serving_gnb, public_registration
-from backend.onprem.runtime.resources.bootstrap_workloads import BootstrapWorkloads, WORKLOADS, ready_pod, ue_exited
+from backend.onprem.domain.evidence.registration import ue_exited
+from backend.onprem.runtime.resources.bootstrap_workloads import BootstrapWorkloads, WORKLOADS, ready_pod
 
 
 def now():
@@ -274,6 +275,8 @@ class CityBootstrap:
 
     async def reattach(self, ue, cell, old_uid):
         """Called under the scenario worker's UE lock, including on retry after replacement."""
+        # Local mechanism: replace the UE Pod (not defined by 3GPP, and not a handover). The new UE then
+        # performs registration per 3GPP TS 23.502 §4.2.2.2.2; the old PDU Session is not carried over.
         _, binding = self.bindings[ue]
         previous = self.residents.get(ue, {})
         manifest = self._manifest(ue, cell)

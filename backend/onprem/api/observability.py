@@ -145,6 +145,7 @@ class Observability:
     async def experiments(self, request):
         import json
         from backend.onprem.core.time_codec import seconds
+        from backend.onprem.domain.scenarios.management_report import project as management_report
 
         filters, span, before, limit = arguments(request, ('frame',))
         run = filters.get('roundId')
@@ -191,9 +192,13 @@ class Observability:
                 decisions = [dict(operation=d['id'], at=d['at'], action=d.get('action'), phase=d['phase'],
                                   deployment=(d.get('choice') or {}).get('deployment'), outcome=d.get('outcome'),
                                   rollback=(d.get('rollback') or {}).get('status')) for d in value.get('aiDecisions', ())]
-                return dict(round=item, frames=frames, demands=demands, decisions=decisions,
-                            digest=value['cityScenarioDefinitionDigest'], scenarioRevision=receipt['scenarioRevision'],
-                            cleanup=value.get('cleanupStatus'))
+                detail = dict(round=item, frames=frames, demands=demands, decisions=decisions,
+                              digest=value['cityScenarioDefinitionDigest'], scenarioRevision=receipt['scenarioRevision'],
+                              cleanup=value.get('cleanupStatus'))
+                # Reuse the UI projection, never the private AF checkpoint or the raw snapshot.
+                if (value.get('managementReport') or {}).get('qosPolicy'):
+                    detail['managementReport'] = management_report(value)['managementReport']
+                return detail
 
         return reply(await asyncio.to_thread(read))
 

@@ -1,7 +1,7 @@
 """Serve scenario commands and their city demand workspace."""
 from __future__ import annotations
 from backend.onprem.api.common.http_boundary import command_body, query_id, required_id
-from backend.onprem.api.scenarios.direct_views import current_view
+from backend.onprem.api.scenarios.direct_views import current_view, public_receipt
 import asyncio
 from starlette.responses import JSONResponse
 from backend.onprem.api.projections.scenarios import project_submission
@@ -13,11 +13,12 @@ def _authenticated(request):
 
 
 def _require_preauthorization(request, goals):
-    if (_authenticated(request) and goals and goals.get('allowScaling')
+    if (_authenticated(request) and goals
+            and (goals.get('allowScaling') or goals.get('sessionAmbrKbps') or goals.get('qosPolicy'))
             and not {'cityverse:operate', 'cityverse:approve'}
             <= set(getattr(request.scope.get('auth'), 'scopes', ()))):
         raise ApplicationError(403, 'scenario.preauthorization_required',
-                               '此實驗允許自動調整 NF 副本，啟動者需同時具備操作與核准權限')
+                               '此實驗會調整 NF 副本、UPF QER 或 QoS 政策，啟動者需同時具備操作與核准權限')
 
 
 class ScenarioController:
@@ -120,6 +121,8 @@ class ScenarioController:
         result = await self.service.cancel(round_id)
         result = await self._discussion(request, result, round_id)
         result.pop('initialInterfaces', None)
+        if isinstance(result, dict) and result.get('startupReceipt'):
+            result['startupReceipt'] = public_receipt(result['startupReceipt'])
         if isinstance(result, dict) and (result.get('schemaVersion') == 'cityverse.city-scenario-runtime/v1'
                                          or result.get('phase') == 'complete'):
             return JSONResponse(result, status_code=202, headers={'Cache-Control': 'no-store'})
@@ -142,6 +145,8 @@ class ScenarioController:
             _require_preauthorization(request, submitted.get('managementGoals'))
         result = await self.service.reconcile_startup(round_id)
         result = await self._discussion(request, result, round_id)
+        if result.get('result'):
+            result['result'] = public_receipt(result['result'])
         return JSONResponse(result, headers={'Cache-Control': 'no-store'})
 
     async def retry_iterations(self, request):

@@ -21,6 +21,8 @@ def main():
     parser.add_argument("--source-repo", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--module-cache", type=Path, help="Optional public Go download cache; copy exact go.mod versions only")
+    parser.add_argument("--legacy", action="store_true",
+                        help="Omit the N1 Content-ID fix (the AMF pinned in value.yaml)")
     args = parser.parse_args()
     here = Path(__file__).resolve().parent
     patch = here.parent / "patches/amf-stale-context-map.patch"
@@ -57,6 +59,15 @@ def main():
     for image_patch in (membership_patch, oam_patch):
         subprocess.run(["git", "apply", "--check", str(image_patch)], cwd=source, check=True)
         subprocess.run(["git", "apply", str(image_patch)], cwd=source, check=True)
+    # TS 29.500 §5.4: a multipart body part is referenced by its Content-ID, so
+    # the JSON reference must match the "N1Msg" header sent by smf_service.go.
+    if not args.legacy:
+        handler = source / "internal/gmm/handler.go"
+        code = handler.read_bytes()
+        wrong = b'ContentId: "N1SmMsg",'
+        if code.count(wrong) != 1:
+            raise ValueError("Expected exactly one N1SmMsg Content-ID reference")
+        handler.write_bytes(code.replace(wrong, b'ContentId: "N1Msg",'))
     for name in ("Dockerfile", "Dockerfile.dockerignore"):
         shutil.copyfile(here / name, out / name)
     cache = out / "modules-cache"
@@ -76,6 +87,7 @@ def main():
                    casPatchSha256=CAS_SHA256, testOnlyAdaptation="AccessType enum rename",
                    membershipPatchSha256=MEMBERSHIP_SHA256,
                    oamEmptyArrayPatchSha256=OAM_EMPTY_ARRAY_SHA256,
+                   n1ContentIdSourceFix=None if args.legacy else "N1SmMsg -> N1Msg",
                    capabilities=['cityverse.amf-membership/v1'],
                    recipeSha256={name: hashlib.sha256((here/name).read_bytes()).hexdigest()
                                  for name in ("Dockerfile", "Dockerfile.dockerignore", "prepare.py", "build.py")},
