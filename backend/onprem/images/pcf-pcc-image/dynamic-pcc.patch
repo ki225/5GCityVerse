@@ -485,10 +485,10 @@ index 0000000..703ceda
 +}
 diff --git a/internal/sbi/processor/cityverse_af.go b/internal/sbi/processor/cityverse_af.go
 new file mode 100644
-index 0000000..2775084
+index 0000000..94627c0
 --- /dev/null
 +++ b/internal/sbi/processor/cityverse_af.go
-@@ -0,0 +1,922 @@
+@@ -0,0 +1,935 @@
 +package processor
 +
 +import (
@@ -554,6 +554,16 @@ index 0000000..2775084
 +	},
 +	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 +}
++
++// Local: h2c SMF callbacks without the SDK client's 10 s timeout; the request context bounds them.
++var citySMFClient = func() *http.Client {
++	protocols := new(http.Protocols)
++	protocols.SetUnencryptedHTTP2(true)
++	return &http.Client{
++		Transport:     &http.Transport{Protocols: protocols},
++		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
++	}
++}()
 +
 +type citySession struct {
 +	id, supi, smPolicyID string
@@ -1316,6 +1326,9 @@ index 0000000..2775084
 +	// TS 29.512 §4.2.3.2. Check the actual status: the generated v1.2.3
 +	// callback client returns nil error for unlisted statuses such as 409.
 +	cfg := SMPolicyControl.NewConfiguration()
++	if strings.HasPrefix(uri, "http://") {
++		cfg.SetHTTPClient(citySMFClient) // https keeps the SDK client and its TLS settings
++	}
 +	headers := map[string]string{"Content-Type": "application/json", "Accept": "application/json, application/problem+json"}
 +	req, err := openapi.PrepareRequest(ctx, cfg, uri+"/update", http.MethodPost, notification, headers, nil, nil, "", "", nil)
 +	if err != nil {
