@@ -364,7 +364,7 @@ const publicErrorCodes=new Set([
   'agent.not_running',
   'intent.admission_required','intent.admission_mismatch','intent.already_admitted','intent.run_owned','intent.stop_required',
   'negotiation.pending','negotiation.expired','management_goals_invalid','unsupported_measurement',
-  'scenario.preauthorization_required','throughput_exceeds_offered','rtt_exceeded','rate_exceeded','loss_exceeded','capacity_exceeded','empty_demands',
+  'scenario.preauthorization_required','throughput_exceeds_offered','rtt_exceeded','rate_exceeded','loss_exceeded','capacity_exceeded','empty_demands','no_coverage',
   'control_not_steady','authentication_required','EVIDENCE_UNAVAILABLE','EVIDENCE_CONFLICT','MANUAL_INTERVENTION_REQUIRED',
   'draft.position_invalid','draft.position_out_of_bounds','draft.position_conflict','principal_owner_mismatch','scenario_revision_conflict',
   'draft.not_found','draft.revision_not_found','draft.stored_definition_invalid','draft.catalog_version_conflict',

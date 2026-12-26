@@ -131,7 +131,8 @@ export class CityDemandWorkspaceModel {
       }
       this.publish({error:error instanceof WorkspaceError?error.code:'workspace_request_failed',
         ...(mutation?{uncertain:!definitive}:{}),...(!preserveCatalogOnConflict&&definitive&&error instanceof WorkspaceError&&error.status===409
-          &&!['negotiation.pending','capacity_exceeded','empty_demands','scenario.demand_exceeds_application_slots',
+          // Local UI policy: the user fixes these by editing the draft, so keep the editor on screen.
+          &&!['negotiation.pending','capacity_exceeded','empty_demands','no_coverage','scenario.demand_exceeds_application_slots',
             'throughput_exceeds_offered','rtt_exceeded','rate_exceeded','loss_exceeded','intent.admission_mismatch',
             'intent.admission_required','intent.already_admitted','intent.run_owned'].includes(error.code)?{catalog:null}:{})})
     }finally{

@@ -65,7 +65,7 @@ export function qosPolicyErrors(value: ManagementGoalsValue, demandCount: number
   for (const [key, text] of [['maxKbps', '最大速率'], ['gbrKbps', '保證速率']] as const) {
     const rates = policy[key]
     if (rates && ![rates.ul, rates.dl].every(n => Number.isInteger(n) && n >= 1 && n <= qosRateMax[key]))
-      errors.push(`上下行${text}須為 1 到 ${qosRateMax[key]} 的整數（kbps）。`)
+      errors.push(`${text}須為 1 到 ${qosRateMax[key]} 的整數（kbps）。`)
     // TS 24.501 §9.11.4.12、§9.11.4.14。NAS 速率欄位為 16 位元，這裡最高可填 100 Mbps。
     else if (rates && (gbr || policy.profile === 'session') && [rates.ul, rates.dl].some(n => n > 65535 && n % 4 !== 0))
       errors.push(`${text}超過 65535 kbps 時，請填入 4 的倍數，才能以 NAS 精確傳送。`)

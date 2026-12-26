@@ -15,6 +15,7 @@ export interface BootstrapStatus {
   mode?: 'registration-only' | 'infrastructure-only'; registrationStage?: 'complete' | 'incomplete' | 'not-applicable'
   expectedUes?: number; registeredUes?: number; pendingUes?: number; unknownUes?: number; failedUes?: number; absentUes?: number
   pduSessionCount?: number | null; applicationJobCount?: number; applicationServerCount?: number
+  infrastructureReady?: boolean
   protocolEvidenceComplete?: boolean; evidenceScope?: 'infrastructure-only' | 'full-bootstrap'
   populationRevision?: number; allocationRevision?: number
   aiAdjustmentEligible?: false; applicationTrafficEligible?: false; gateReason?: string
@@ -43,10 +44,14 @@ export function parseBootstrapStatus(value: unknown): BootstrapStatus {
     || (s.message !== undefined && typeof s.message !== 'string')) throw new BootstrapRequestError('Bootstrap API: unsupported response')
   return structuredClone(s)
 }
-export async function requestBootstrapStatus(method: 'GET' | 'POST' = 'GET', signal?: AbortSignal): Promise<BootstrapStatus> {
+export async function requestBootstrapStatus(method: 'GET' | 'POST' = 'GET', signal?: AbortSignal, ueIds: string[] = []): Promise<BootstrapStatus> {
+  // Fetch Standard §5.4 (new Request): a GET with a non-null body throws TypeError.
+  const batch = method === 'POST' && ueIds.length > 0
   const response = await fetch(apiBaseUrl() + (method === 'POST' ? api.startBootstrap : api.bootstrapStatus), {
-    // A city-wide start uses zero bytes. A JSON object selects batch registration.
-    method, cache:'no-store', headers:sessionHeaders(), signal,
+    // Local API contract: a city-wide start uses zero bytes. A JSON object selects batch registration.
+    method, cache:'no-store', signal,
+    headers:batch ? {...sessionHeaders(),'Content-Type':'application/json'} : sessionHeaders(),
+    ...(batch ? {body:JSON.stringify({ueIds})} : {}),
   })
   const status = parseBootstrapStatus(await response.json().catch(()=>null))
   if (!response.ok) throw new BootstrapRequestError(status.error?.detail || status.message || 'HTTP ' + response.status,status)
@@ -73,6 +78,21 @@ async function readRetainedScenario(status: BootstrapStatus, signal?: AbortSigna
       && typeof current.roundId === 'string' && /^[A-Za-z0-9_.:-]{1,128}$/.test(current.roundId)
       ? current.roundId : null
   } catch { return null }
+}
+/** Local policy: only an explicit user click registers these, and only once every
+ * infrastructure target is ready. Pending and registered UEs are never resubmitted. */
+export function resumableUeIds(status: BootstrapStatus): string[] {
+  if (status.infrastructureReady !== true || !Array.isArray(status.perUe) || status.perUe.length !== status.expectedUes) return []
+  return status.perUe.filter(r=>text(r?.ueId) && ['absent','failed','unknown'].includes(r.state)).map(r=>r.ueId)
+}
+/** Local policy: bootstrap status does not report a running scenario on this backend,
+ * so the click path reads the scenario itself. An unreadable scenario throws. */
+export async function scenarioHoldsResources(): Promise<boolean> {
+  const reply = await fetch(apiBaseUrl() + api.current + '?view=summary', {cache:'no-store', headers:sessionHeaders()})
+  if (!reply.ok) throw new BootstrapRequestError('HTTP ' + reply.status)
+  const current = await reply.json()
+  return !(['idle','completed'].includes(current?.stage)
+    || (current?.stage === 'failed' && current.cleanupStatus === 'verified'))
 }
 /** Server status() validates the commissioned census. GET clocks record the
  * request ordering, not an expiration time for an accepted observation.
@@ -118,6 +138,6 @@ export function bootstrapFacts(observation: BootstrapObservation | null, now = D
       && s.targets.every(r=>r.state==='ready') && (infraOnly || s.registrationStage==='complete')
   return {networkReady,infraOnly,canRequestScenario:networkReady && !infraOnly
       && s.scenarioAdmission?.configured===true && s.scenarioAdmission.reasonCode===null,
-    canResume:!networkReady && s.retryable && ['partial','pending','unknown'].includes(s.state),
+    canResume:!networkReady && s.retryable && ['partial','pending','unknown','failed'].includes(s.state),
     reason:infraOnly?'no-ues':networkReady?'await-scenario-demand':'bootstrap-incomplete'}
 }
