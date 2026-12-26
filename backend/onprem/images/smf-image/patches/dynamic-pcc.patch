@@ -763,10 +763,10 @@ index 0000000..00f7427
 +}
 diff --git a/internal/context/policy_n4.go b/internal/context/policy_n4.go
 new file mode 100644
-index 0000000..5d291fe
+index 0000000..7f678c5
 --- /dev/null
 +++ b/internal/context/policy_n4.go
-@@ -0,0 +1,382 @@
+@@ -0,0 +1,402 @@
 +package context
 +
 +import (
@@ -990,6 +990,26 @@ index 0000000..5d291fe
 +		}
 +	}
 +	return nil
++}
++
++// TS 29.512 §4.2.4.15: retain the previous policy until resource allocation completes.
++func (c *SMContext) SaveDynamicPolicy() (restore, freeQFIs func()) {
++	pccRules, qosDatas := maps.Clone(c.PCCRules), maps.Clone(c.QosDatas)
++	flows, qfis := maps.Clone(c.AdditonalQosFlows), maps.Clone(c.qosDataToQFI)
++	rule := c.SelectedSessionRule()
++	sessionRule := rule.SessionRule
++	restore = func() {
++		c.PCCRules, c.QosDatas, c.AdditonalQosFlows = pccRules, qosDatas, flows
++		rule.SessionRule = sessionRule
++	}
++	freeQFIs = func() {
++		for id := range c.qosDataToQFI {
++			if _, saved := qfis[id]; !saved {
++				c.RemoveQFI(id)
++			}
++		}
++	}
++	return restore, freeQFIs
 +}
 +
 +// PrepareDynamicN4 builds the PFCP changes for the applied policy. ambr is the
@@ -1646,10 +1666,10 @@ index 0000000..4306a1b
 +}
 diff --git a/internal/sbi/processor/policy_update.go b/internal/sbi/processor/policy_update.go
 new file mode 100644
-index 0000000..39bb4a3
+index 0000000..7cb3774
 --- /dev/null
 +++ b/internal/sbi/processor/policy_update.go
-@@ -0,0 +1,580 @@
+@@ -0,0 +1,649 @@
 +package processor
 +
 +import (
@@ -1667,6 +1687,7 @@ index 0000000..39bb4a3
 +	"github.com/gin-gonic/gin"
 +
 +	"github.com/free5gc/nas/nasMessage"
++	"github.com/free5gc/openapi"
 +	"github.com/free5gc/openapi/models"
 +	"github.com/free5gc/pfcp"
 +	"github.com/free5gc/pfcp/pfcpType"
@@ -1685,7 +1706,7 @@ index 0000000..39bb4a3
 +//
 +// Local restrictions and mechanisms (not 3GPP): only "cv-" PCC rules or a
 +// Session-AMBR-only change, single UPF IPv4, one update per session at a time,
-+// and a session whose update failed must be released and established again.
++// and a session with unresolved peer state must be re-established.
 +
 +type PolicyUpdateState string
 +
@@ -1712,7 +1733,12 @@ index 0000000..39bb4a3
 +
 +type policyTxn struct {
 +	PolicyUpdate
-+	delta *smf_context.PolicyDelta
++	delta    *smf_context.PolicyDelta
++	decision *models.SmPolicyDecision
++	// Set only for PCC creation or rate modification, which can be compensated.
++	restore, freeQFIs func()
++	removal           bool
++	sends             int
 +}
 +
 +// *SMContext -> *policyTxn. Fields are guarded by that session's SMLock.
@@ -2039,20 +2065,43 @@ index 0000000..39bb4a3
 +		rejectPolicy(c, http.StatusInternalServerError, "SYSTEM_FAILURE", detail)
 +	}
 +
-+	// The policy state changes in place; after it, there is no reliable way back,
-+	// so every later failure is final, except a restored Session-AMBR.
++	txn.decision = decision
++	for _, pcc := range decision.PccRules {
++		txn.removal = txn.removal || pcc == nil
++	}
++	for _, qos := range decision.QosDecs {
++		txn.removal = txn.removal || qos == nil
++	}
++	// TS 29.512 §4.2.4.15: removals are never restored.
++	if !txn.removal && len(decision.PccRules)+len(decision.QosDecs) != 0 {
++		txn.restore, txn.freeQFIs = sm.SaveDynamicPolicy()
++	}
++	// failBeforeN4 restores SMF state only, as neither the UPF nor its peers saw the change.
++	failBeforeN4 := func(code, detail string) {
++		if txn.restore == nil {
++			fail(code, detail)
++			return
++		}
++		txn.restore()
++		txn.freeQFIs()
++		txn.delta.Rollback()
++		txn.State, txn.Reason = PolicyUpdateRolledBack, code
++		policyUpdates.Store(sm, txn)
++		rejectPolicy(c, http.StatusInternalServerError, "SYSTEM_FAILURE", detail)
++	}
++
 +	if err := sm.ApplySessionRules(decision); err != nil {
 +		rule.SessionRule = oldSessionRule
 +		rejectPolicy(c, http.StatusBadRequest, "UNSUPPORTED_POLICY_DECISION", err.Error())
 +		return
 +	}
 +	if err := sm.ApplyDynamicPccRules(decision); err != nil {
-+		fail("pcc_apply_failed", "applying the PCC rules failed")
++		failBeforeN4("pcc_apply_failed", "applying the PCC rules failed")
 +		return
 +	}
 +	delta, err := sm.BuildPolicyModification(before)
 +	if err != nil {
-+		fail("modification_build_failed", "building the modification failed")
++		failBeforeN4("modification_build_failed", "building the modification failed")
 +		return
 +	}
 +	txn.delta = delta
@@ -2071,6 +2120,14 @@ index 0000000..39bb4a3
 +			return
 +		}
 +		logger.PduSessLog.Warnf("policy update N4 error: %v", err)
++		// TS 29.512 §4.2.4.15: rolled back only if the UPF accepts the compensation.
++		if txn.restore != nil && compensatePolicyLocked(sm, txn) {
++			txn.delta.Rollback()
++			txn.State, txn.Reason = PolicyUpdateRolledBack, "n4_rolled_back"
++			policyUpdates.Store(sm, txn)
++			rejectPolicy(c, http.StatusInternalServerError, "SYSTEM_FAILURE", err.Error())
++			return
++		}
 +		fail("n4_failed", err.Error())
 +		return
 +	}
@@ -2101,10 +2158,9 @@ index 0000000..39bb4a3
 +		if policyTxnOf(sm) == txn && txn.State == PolicyUpdatePending {
 +			// This goroutine ends the timer; no Stop needed.
 +			sm.T3591 = nil
-+			failPolicyLocked(sm, txn, "t3591_expired")
++			recoverPolicyLocked(sm, txn, "t3591_expired", false)
 +		}
 +	})
-+	// Waits for SMLock, which the caller still holds.
 +	go p.sendPolicyModification(sm, txn)
 +}
 +
@@ -2144,21 +2200,51 @@ index 0000000..39bb4a3
 +		}
 +	}
 +	supi, apiPrefix := sm.Supi, sm.CommunicationClientApiPrefix
++	txn.sends++
 +	sm.SMLock.Unlock()
 +
++	notSent := true
 +	ctx, _, err := smf_context.GetSelf().GetTokenCtx(models.ServiceName_NAMF_COMM, models.NrfNfManagementNfType_AMF)
 +	if err == nil {
 +		rsp, errTransfer := p.Consumer().N1N2MessageTransfer(ctx, supi, request, apiPrefix)
 +		if errTransfer == nil && rsp != nil && rsp.Cause == models.N1N2MessageTransferCause_N1_N2_TRANSFER_INITIATED {
 +			return
 +		}
++		var apiError openapi.GenericOpenAPIError
++		notSent = (errors.As(errTransfer, &apiError) && apiError.ErrorStatus >= 400 && apiError.ErrorStatus < 500) ||
++			(errTransfer == nil && rsp != nil && rsp.Cause == models.N1N2MessageTransferCause_N1_MSG_NOT_TRANSFERRED)
 +	}
 +
 +	sm.SMLock.Lock()
 +	defer sm.SMLock.Unlock()
 +	if policyTxnOf(sm) == txn && txn.State == PolicyUpdatePending {
-+		failPolicyLocked(sm, txn, "n1n2_transfer_not_initiated")
++		// An earlier transmission may have been delivered.
++		recoverPolicyLocked(sm, txn, "n1n2_transfer_not_initiated",
++			notSent && txn.sends == 1 && !txn.NASConfirmed && !txn.NGAPConfirmed)
 +	}
++}
++
++// TS 29.512 §4.2.4.15: restore the old rates or remove the failed installation on N4.
++func compensatePolicyLocked(sm *smf_context.SMContext, txn *policyTxn) bool {
++	txn.restore()
++	if _, err := applyDynamicN4Locked(sm, txn.decision); err != nil {
++		logger.PduSessLog.Warnf("policy compensation N4 error: %v", err)
++		return false
++	}
++	txn.freeQFIs()
++	return true
++}
++
++// recoverPolicyLocked handles a failure after N4 success. peersUnchanged means
++// that neither the UE nor the NG-RAN can have applied the change.
++func recoverPolicyLocked(sm *smf_context.SMContext, txn *policyTxn, reason string, peersUnchanged bool) {
++	if txn.restore != nil && compensatePolicyLocked(sm, txn) && peersUnchanged {
++		txn.delta.Rollback()
++		txn.State, txn.Reason = PolicyUpdateRolledBack, reason
++		sm.StopT3591()
++		return
++	}
++	failPolicyLocked(sm, txn, reason)
 +}
 +
 +func failPolicyLocked(sm *smf_context.SMContext, txn *policyTxn, reason string) {
@@ -2187,11 +2273,12 @@ index 0000000..39bb4a3
 +		return false
 +	}
 +	txn := policyTxnOf(sm)
-+	if txn.State != PolicyUpdatePending || pti != 0 || !txn.NASRequired {
++	if txn.State != PolicyUpdatePending || pti != 0 || !txn.NASRequired || txn.NASConfirmed {
 +		return true
 +	}
 +	if rejected {
-+		failPolicyLocked(sm, txn, fmt.Sprintf("ue_rejected_5gsm_cause_%d", cause))
++		// A RAN that was also asked to modify may already have done so.
++		recoverPolicyLocked(sm, txn, fmt.Sprintf("ue_rejected_5gsm_cause_%d", cause), !txn.NGAPRequired)
 +		return true
 +	}
 +	txn.NASConfirmed = true
@@ -2206,16 +2293,18 @@ index 0000000..39bb4a3
 +		return false
 +	}
 +	txn := policyTxnOf(sm)
-+	if txn.State != PolicyUpdatePending || !txn.NGAPRequired {
++	if txn.State != PolicyUpdatePending || !txn.NGAPRequired || txn.NGAPConfirmed {
 +		return true
 +	}
 +	if unsuccessful {
-+		failPolicyLocked(sm, txn, "ngran_rejected")
++		// The NG-RAN delivers no NAS for a failed modification, TS 38.413 §8.2.3.
++		recoverPolicyLocked(sm, txn, "ngran_rejected", txn.sends <= 1 && !txn.NASConfirmed && !txn.NGAPConfirmed)
 +		return true
 +	}
 +	if err := txn.delta.CheckModifyResponse(transfer); err != nil {
 +		logger.PduSessLog.Warnf("policy update N2 response: %v", err)
-+		failPolicyLocked(sm, txn, "ngran_response_failed")
++		// A response may have applied part of the request, so it is never safe.
++		recoverPolicyLocked(sm, txn, "ngran_response_failed", false)
 +		return true
 +	}
 +	txn.NGAPConfirmed = true
