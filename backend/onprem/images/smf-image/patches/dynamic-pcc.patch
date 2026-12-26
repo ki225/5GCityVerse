@@ -72,10 +72,10 @@ index 93de0d4..af49a30 100644
  // Forwarding Action Rule. 7.5.2.3-1
 diff --git a/internal/context/policy_delta.go b/internal/context/policy_delta.go
 new file mode 100644
-index 0000000..00f7427
+index 0000000..1606ae4
 --- /dev/null
 +++ b/internal/context/policy_delta.go
-@@ -0,0 +1,685 @@
+@@ -0,0 +1,733 @@
 +package context
 +
 +import (
@@ -144,6 +144,7 @@ index 0000000..00f7427
 +	sm         *SMContext
 +	newRuleIDs map[string]uint8
 +	removed    []string
++	after      map[string]policyRule
 +}
 +
 +func (c *SMContext) capturePolicyRules() map[string]policyRule {
@@ -413,7 +414,7 @@ index 0000000..00f7427
 +		return nil, errors.New("no policy snapshot")
 +	}
 +	after := c.capturePolicyRules()
-+	d := &PolicyDelta{sm: c, newRuleIDs: map[string]uint8{}}
++	d := &PolicyDelta{sm: c, newRuleIDs: map[string]uint8{}, after: after}
 +	defer func() {
 +		if err != nil || delta == nil {
 +			d.Rollback()
@@ -723,6 +724,53 @@ index 0000000..00f7427
 +		d.sm.QoSRuleIDGenerator.FreeID(int64(ruleID))
 +	}
 +	d.sm = nil
++}
++
++// Reverse builds the modification from failed back to the restored policy for the
++// confirmed layers only, TS 23.502 §4.3.3.2. On success it consumes d and owns
++// the identifiers of new QoS rules the UE has; otherwise d is left unchanged.
++// Call under SMLock, before d is committed or rolled back.
++func (d *PolicyDelta) Reverse(failed *PolicySnapshot, n1, n2 bool) (*PolicyDelta, error) {
++	if d == nil || d.sm == nil || failed == nil || (!n1 && !n2) {
++		return nil, nil
++	}
++	c := d.sm
++	before := *failed
++	before.rules = maps.Clone(failed.rules)
++	// New rules are uncommitted, so PolicySnapshot omitted them.
++	for id := range d.newRuleIDs {
++		before.rules[id] = d.after[id]
++	}
++	var added map[string]uint8
++	if n1 {
++		added = d.newRuleIDs
++	}
++	// Listed only while building, so that the UE is told to delete them.
++	maps.Copy(c.PCCRuleIDToQoSRuleID, added)
++	reverse, err := c.BuildPolicyModification(&before)
++	for id := range added {
++		delete(c.PCCRuleIDToQoSRuleID, id)
++	}
++	if err != nil || reverse == nil {
++		return nil, err
++	}
++	if !n1 {
++		reverse.NAS = nil
++	}
++	if !n2 {
++		reverse.NGAP = nil
++	}
++	if reverse.NAS == nil && reverse.NGAP == nil {
++		reverse.Rollback()
++		return nil, nil
++	}
++	// Commit and Rollback of reverse now free these identifiers.
++	maps.Copy(reverse.newRuleIDs, added)
++	if n1 {
++		d.newRuleIDs = nil
++	}
++	d.Rollback()
++	return reverse, nil
 +}
 +
 +// CheckModifyResponse fails unless the NG-RAN accepted every added or modified
@@ -1493,6 +1541,47 @@ index aead13e..02b5598 100644
  	smContext.SetState(smf_context.PFCPModification)
  
  	for _, res := range ReleaseTunnel(smContext) {
+diff --git a/internal/sbi/processor/policy_compensate.go b/internal/sbi/processor/policy_compensate.go
+new file mode 100644
+index 0000000..9dfc6a3
+--- /dev/null
++++ b/internal/sbi/processor/policy_compensate.go
+@@ -0,0 +1,35 @@
++package processor
++
++import (
++	smf_context "github.com/free5gc/smf/internal/context"
++	"github.com/free5gc/smf/internal/logger"
++)
++
++// compensatePeersLocked undoes a partially confirmed modification on the peers
++// that confirmed it (TS 29.512 §4.2.4.15), after the N4 rollback succeeded. It
++// returns true while that recovery is pending. Call under SMLock.
++func (p *Processor) compensatePeersLocked(
++	sm *smf_context.SMContext, txn *policyTxn, reason string, failed *smf_context.PolicySnapshot,
++) bool {
++	if txn.reversing || txn.removal {
++		return false
++	}
++	// N1: TS 24.501 §6.3.2; N2: TS 23.502 §4.3.3.2.
++	delta, err := txn.delta.Reverse(failed,
++		txn.NASRequired && txn.NASConfirmed, txn.NGAPRequired && txn.NGAPConfirmed)
++	if err != nil {
++		logger.PduSessLog.Warnf("policy compensation build error: %v", err)
++	}
++	if delta == nil {
++		return false
++	}
++	sm.StopT3591()
++	// A new pointer makes the forward timer and in-flight transfer stale.
++	next := *txn
++	next.delta, next.reversing, next.Reason, next.sends, next.ueRejected = delta, true, reason, 0, ""
++	next.NASRequired, next.NGAPRequired = delta.NAS != nil, delta.NGAP != nil
++	next.NASConfirmed, next.NGAPConfirmed = false, false
++	policyUpdates.Store(sm, &next)
++	p.startPolicyModificationLocked(sm, &next)
++	return true
++}
 diff --git a/internal/sbi/processor/policy_partial.go b/internal/sbi/processor/policy_partial.go
 new file mode 100644
 index 0000000..b362dc2
@@ -2120,10 +2209,10 @@ index 0000000..99792cc
 +}
 diff --git a/internal/sbi/processor/policy_update.go b/internal/sbi/processor/policy_update.go
 new file mode 100644
-index 0000000..eca6b05
+index 0000000..c9c9aa9
 --- /dev/null
 +++ b/internal/sbi/processor/policy_update.go
-@@ -0,0 +1,668 @@
+@@ -0,0 +1,704 @@
 +package processor
 +
 +import (
@@ -2194,6 +2283,9 @@ index 0000000..eca6b05
 +	removal           bool
 +	sends             int
 +	reporting         bool
++	processor         *Processor
++	reversing         bool   // delta undoes the change on the peers that confirmed it
++	ueRejected        string // reason held while the NG-RAN response is outstanding
 +}
 +
 +// *SMContext -> *policyTxn. Fields are guarded by that session's SMLock.
@@ -2518,7 +2610,7 @@ index 0000000..eca6b05
 +	before := sm.PolicySnapshot()
 +	rule := sm.SelectedSessionRule()
 +	oldSessionRule := rule.SessionRule
-+	txn := &policyTxn{PolicyUpdate: PolicyUpdate{State: PolicyUpdatePending, Revision: policyRevision.Add(1)}}
++	txn := &policyTxn{PolicyUpdate: PolicyUpdate{State: PolicyUpdatePending, Revision: policyRevision.Add(1)}, processor: p}
 +	fail := func(code, detail string) {
 +		policyUpdates.Store(sm, txn)
 +		failPolicyLocked(sm, txn, code)
@@ -2633,7 +2725,7 @@ index 0000000..eca6b05
 +// held during the request.
 +func (p *Processor) sendPolicyModification(sm *smf_context.SMContext, txn *policyTxn) {
 +	sm.SMLock.Lock()
-+	if policyTxnOf(sm) != txn || txn.State != PolicyUpdatePending {
++	if policyTxnOf(sm) != txn || txn.State != PolicyUpdatePending || txn.ueRejected != "" {
 +		sm.SMLock.Unlock()
 +		return
 +	}
@@ -2681,7 +2773,7 @@ index 0000000..eca6b05
 +
 +	sm.SMLock.Lock()
 +	defer sm.SMLock.Unlock()
-+	if policyTxnOf(sm) == txn && txn.State == PolicyUpdatePending {
++	if policyTxnOf(sm) == txn && txn.State == PolicyUpdatePending && txn.ueRejected == "" {
 +		// An earlier transmission may have been delivered.
 +		recoverPolicyLocked(sm, txn, "n1n2_transfer_not_initiated",
 +			notSent && txn.sends == 1 && !txn.NASConfirmed && !txn.NGAPConfirmed)
@@ -2710,11 +2802,24 @@ index 0000000..eca6b05
 +		}
 +		return
 +	}
-+	if txn.restore != nil && compensatePolicyLocked(sm, txn) && peersUnchanged {
++	var failed *smf_context.PolicySnapshot
++	restored := false
++	// A failed reversal is final; N4 is already restored.
++	if !txn.reversing && txn.restore != nil {
++		failed = sm.PolicySnapshot()
++		restored = compensatePolicyLocked(sm, txn)
++	}
++	// An NG-RAN rejection of a retransmission does not tell what an earlier one did.
++	rejected := strings.HasPrefix(reason, "ue_rejected") || (reason == "ngran_rejected" && txn.sends <= 1)
++	switch {
++	case restored && peersUnchanged:
 +		txn.delta.Rollback()
 +		txn.State, txn.Reason = PolicyUpdateRolledBack, reason
 +		sm.StopT3591()
-+	} else {
++	case restored && rejected && txn.processor != nil &&
++		txn.processor.compensatePeersLocked(sm, txn, reason, failed):
++		return
++	default:
 +		failPolicyLocked(sm, txn, reason)
 +	}
 +	reportPolicyFailureLocked(sm, txn)
@@ -2734,8 +2839,14 @@ index 0000000..eca6b05
 +		return
 +	}
 +	txn.delta.Commit()
-+	txn.State = PolicyUpdateApplied
 +	sm.StopT3591()
++	if txn.reversing {
++		// TS 29.512 §4.2.4.15: report the original failure once the peers are restored.
++		txn.State = PolicyUpdateRolledBack
++		reportPolicyFailureLocked(sm, txn)
++		return
++	}
++	txn.State = PolicyUpdateApplied
 +}
 +
 +// policyNASResponseLocked consumes PDU Session Modification Complete (TS 24.501
@@ -2746,12 +2857,18 @@ index 0000000..eca6b05
 +		return false
 +	}
 +	txn := policyTxnOf(sm)
-+	if txn.State != PolicyUpdatePending || pti != 0 || !txn.NASRequired || txn.NASConfirmed {
++	if txn.State != PolicyUpdatePending || pti != 0 || !txn.NASRequired || txn.NASConfirmed || txn.ueRejected != "" {
 +		return true
 +	}
 +	if rejected {
++		reason := fmt.Sprintf("ue_rejected_5gsm_cause_%d", cause)
++		// TS 23.502 §4.3.3.2: the NG-RAN outcome is needed before anything can be undone.
++		if !txn.removal && !txn.reversing && txn.NGAPRequired && !txn.NGAPConfirmed {
++			txn.ueRejected = reason
++			return true
++		}
 +		// A RAN that was also asked to modify may already have done so.
-+		recoverPolicyLocked(sm, txn, fmt.Sprintf("ue_rejected_5gsm_cause_%d", cause), !txn.NGAPRequired)
++		recoverPolicyLocked(sm, txn, reason, !txn.NGAPRequired)
 +		return true
 +	}
 +	txn.NASConfirmed = true
@@ -2771,7 +2888,11 @@ index 0000000..eca6b05
 +	}
 +	if unsuccessful {
 +		// The NG-RAN delivers no NAS for a failed modification, TS 38.413 §8.2.3.
-+		recoverPolicyLocked(sm, txn, "ngran_rejected", txn.sends <= 1 && !txn.NASConfirmed && !txn.NGAPConfirmed)
++		reason := "ngran_rejected"
++		if txn.ueRejected != "" {
++			reason = txn.ueRejected
++		}
++		recoverPolicyLocked(sm, txn, reason, txn.sends <= 1 && !txn.NASConfirmed && !txn.NGAPConfirmed)
 +		return true
 +	}
 +	if err := txn.delta.CheckModifyResponse(transfer); err != nil {
@@ -2781,6 +2902,10 @@ index 0000000..eca6b05
 +		return true
 +	}
 +	txn.NGAPConfirmed = true
++	if txn.ueRejected != "" {
++		recoverPolicyLocked(sm, txn, txn.ueRejected, false)
++		return true
++	}
 +	commitPolicyLocked(sm, txn)
 +	return true
 +}
