@@ -519,15 +519,40 @@ export class CityDemandWorkspaceModel {
       ??this.roundCommandKey(submission.roundId??submission.queueId,'city-demand-stop-command')
     this.stopReadiness()
     this.publish({stopFailed:false,nativeStopRequested:true,nativeReadiness:null,nativeObservedAt:0,nativeReadinessPending:false})
-    await this.action(async()=>{
-      // A reserved round ID is not an active round: withdrawal owns queued work.
-      if(mayCancelQueuedSubmission(submission)){
-        const receipt=parseScenarioSubmission(await this.port.cancel(submission.queueId))
-        if(!cancelledSubmissionMatches(submission,receipt))throw Error('submission_cancellation_unconfirmed')
+    const draft=this.value.nativeDraft!,catalog=this.startupCatalog
+    await this.action(async signal=>{
+      // The shown status can lag the server: re-read the same submission before choosing withdraw or end.
+      const reread=async()=>{
+        if(!catalog)return
+        try{
+          const {nativeExecution}=await this.port.read(catalog,draft.scenarioRunId,signal)
+          const fresh=nativeExecution.submission
+          if(fresh&&fresh.queueId===submission.queueId&&fresh.requestId===submission.requestId
+            &&(submission.roundId===null||fresh.roundId===submission.roundId))
+            return {fresh,key:nativeExecution.resumeEndCommandKey??commandKey}
+        }catch{signal.throwIfAborted()}
       }
-      else await this.port.stop(submission.roundId!,commandKey)
+      // True when the matched round was ended or is already terminal.
+      const settle=async(current:Awaited<ReturnType<typeof reread>>)=>{
+        const status=current?.fresh.status
+        if(status==='completed'||status==='cancelled')return true
+        if(status!=='active'||!current!.fresh.roundId)return false
+        await this.port.stop(current!.fresh.roundId,current!.key)
+        return true
+      }
+      // A reserved round ID is not an active round: withdrawal owns queued work.
+      if(!mayCancelQueuedSubmission(submission))await this.port.stop(submission.roundId!,commandKey)
+      else if(!await settle(await reread())){
+        try{
+          const receipt=parseScenarioSubmission(await this.port.cancel(submission.queueId))
+          if(!cancelledSubmissionMatches(submission,receipt))throw Error('submission_cancellation_unconfirmed')
+        }catch(error){
+          // The round started between the read and the withdrawal: one re-read, no further retries.
+          if(!(error instanceof WorkspaceError&&error.code==='SUBMISSION_ALREADY_STARTED')||!await settle(await reread()))throw error
+        }
+      }
       return {nativeStopRequested:true}
-    },{mutation:true,retry:this.readNativeProgress,runId:this.value.nativeDraft?.scenarioRunId})
+    },{mutation:true,retry:this.readNativeProgress,runId:draft.scenarioRunId})
     // A definitive rejection has no effect to reconcile; an unknown outcome must never be re-dispatched.
     if(this.value.error&&!this.value.uncertain)this.publish({nativeStopRequested:false,stopFailed:true})
     if(!this.value.error)await this.readNativeProgress()

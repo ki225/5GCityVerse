@@ -23,6 +23,10 @@ from backend.onprem.storage.scenario.direct_rounds import DirectRounds
 LOG = logging.getLogger(__name__)
 
 
+class _Stopped(Exception):
+    """A step was never attempted because the round is ending."""
+
+
 class CityScenarioExecution:
     def __init__(self, coordinator):
         self.coordinator = coordinator
@@ -115,7 +119,8 @@ class CityScenarioExecution:
                 attempts = 1 if label in ('traffic-active', 'reattach') else 3
                 for attempt in range(attempts):
                     if run in self.stopping:
-                        raise RuntimeError('Round is ending')
+                        # After a failed attempt the stop must not hide that failure.
+                        raise (RuntimeError if attempt else _Stopped)('Round is ending')
                     try:
                         result = await operation()
                         break
@@ -220,6 +225,16 @@ class CityScenarioExecution:
                 except Exception as write_error:
                     LOG.warning('Could not save canceled demand %s/%s: %s', run, demand.demand_id, write_error)
                 raise
+            except _Stopped:
+                cancelled = dict(state='cancelled', step=step, receiverVerified=False, reason=None,
+                                 subIntentTasks=scenario_tasks.stop(row['subIntentTasks'], step, canceled=True))
+                try:
+                    await save(**cancelled)
+                except Exception as write_error:
+                    LOG.warning('Deferring canceled demand %s/%s to round finalization: %s',
+                                run, demand.demand_id, write_error)
+                    row.update(cancelled)
+                    deferred_failures[demand.demand_id] = cancelled
             except Exception as error:
                 detail = ' '.join([getattr(error, 'operation_step', ''), str(error) or type(error).__name__,
                                    *getattr(error, '__notes__', ())]).strip()
@@ -238,6 +253,8 @@ class CityScenarioExecution:
         stage = 'running' if current['stage'] == 'running' or any(
             r['state'] == 'traffic-active' for r in rows) else 'failed'
         errors = [r['reason'] for r in rows if r.get('state') == 'failed']
+        if stage == 'failed' and not errors and any(r.get('state') == 'cancelled' for r in rows):
+            stage = 'cleaning'  # A stopped startup is not a failure; end() is waiting to clean it.
         if stage == 'failed':
             # A failed round stays unreleased until ended; do not leave its cap installed meanwhile.
             for row in rows:
@@ -468,5 +485,6 @@ class CityScenarioExecution:
         return await self.save(run, stage='failed' if failed_startup else 'completed', cleanupStatus='verified',
                                releaseProof=dict(networkContinuity='unproven'),
                                errors=failures or (current.get('errors', []) if failed else []),
-                               executionOutcome='passed' if not failed and any(r['receiverVerified'] for r in rows)
-                               else 'failed')
+                               executionOutcome='failed' if failed
+                               else 'cancelled' if any(r.get('state') == 'cancelled' for r in rows)
+                               else 'passed' if any(r['receiverVerified'] for r in rows) else 'failed')
