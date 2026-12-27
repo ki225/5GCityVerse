@@ -215,7 +215,7 @@ function LearningWorkspace(){
                 <div><dt>{final?'定案合計接收速率':terms.rate}</dt><dd><PulseValue value={summary.measured?summary.mbps:undefined}>{summary.measured?summary.mbps.toFixed(2):'—'} <small>Mbps</small></PulseValue></dd></div></dl></section>
             <ExecutionTimeline activity={scope ? entries.filter(e=>e.scope===scope && e.source!==terms.failed) : []} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} disconnected={Boolean(formal.error)}/>
             {native ? <details><summary>查詢其他服務意圖</summary><IntentWorkspace/></details> : <IntentWorkspace/>}
-            <QosTimeline adapter={scoped}/>
+            <QosTimeline adapter={scoped} report={native?.managementReport}/>
             {native && resultTab==='report' && <ExperimentReview draft={native} samples={scoped.observation?.samples}/>}
             </div>
           </>}

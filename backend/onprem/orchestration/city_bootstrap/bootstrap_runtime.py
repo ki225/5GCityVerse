@@ -29,6 +29,7 @@ class CityBootstrap:
         self.born = (None, {})
         self.components = {}
         self.bindings = {}
+        self.establishing = {}
         self.revisions = dict(populationRevision=0, allocationRevision=0)
         self.infrastructure_task = self.workloads = None
         self.ue_tasks = {}
@@ -172,22 +173,24 @@ class CityBootstrap:
             return None
 
     def live_demands(self, value):
-        """Blocking: demand IDs whose own PDU Session the SMF lists now, released rounds included; None without evidence."""
+        """Blocking: SMF-confirmed demand IDs, including released rounds. None on census failure."""
         rows = [r for r in (value.get('startupReceipt') or {}).get('demands', ())
                 if r.get('pduEstablished') and r.get('podUid') and r.get('pduSessionId') and r['ueId'] in self.bindings]
-        census = self.session_census() if rows else None
+        if not rows:
+            return set()
+        census = self.session_census()
         if census is None:
             return None
         # Local choice: match the demand's own (SUPI, PDU Session ID); another session of the UE proves nothing.
         return {r['demandId'] for r in rows
                 if (self.bindings[r['ueId']][1].supi, str(r['pduSessionId'])) in census}
 
-    def snapshot(self, sessions=None, census=None):
+    def snapshot(self, sessions=None, census=None, establishing=None):
         """`sessions` is the binding journal and `census` the SMF one; callers read both off the event loop."""
         c = self.commission
         targets = [self._target(key) for key in self.documents]
         rows, residuals = with_sessions([self._resident(ue) for ue in self.bindings], sessions or {}, census,
-                                        {ue: binding.supi for ue, (_, binding) in self.bindings.items()})
+                                        {ue: binding.supi for ue, (_, binding) in self.bindings.items()}, establishing)
         infra = bool(targets) and all(t['state'] == 'ready' for t in targets)
         counts = {state + 'Ues': sum(r['state'] == state for r in rows)
                   for state in ('absent', 'registered', 'failed', 'pending', 'unknown')}
@@ -224,23 +227,31 @@ class CityBootstrap:
             aiAdjustmentEligible=False, applicationTrafficEligible=False,
             scenarioAdmission=dict(self.admission), protocolEvidenceComplete=complete,
             evidenceScope='full-bootstrap' if complete else 'infrastructure-only',
-            pduSessionCount=0, existingPduSessionCount=sum(r.get('sessionState') == 'active' for r in rows),
+            pduSessionCount=0, existingPduSessionCount=None if census is None and rows else
+                sum(r.get('sessionState') == 'active' for r in rows),
             residualPduSessions=residuals,
             applicationJobCount=0, applicationServerCount=0, targets=targets, perUe=rows,
             evidenceRefs=[t['evidenceRef'] for t in targets if t['state'] == 'ready'])
 
-    async def session_evidence(self):
+    def network_evidence(self):
         service = getattr(self.context, 'scenario_service', None)
+        census = self.session_census()
+        # Capture in-flight IDs before reading the journal so a concurrent commit is visible in at least one.
+        establishing = self.establishing.copy()
+        network = service.control.store.network_status() if service else {}
+        return network, census, establishing
+
+    async def session_evidence(self):
         try:
-            bindings = (await asyncio.to_thread(service.control.store.network_status))['sessions'] if service else {}
+            network, census, establishing = await asyncio.to_thread(self.network_evidence)
         except OperationalError as error:
             # Local choice: enrichment is optional. The low byte is the primary result code of an extended code.
             if getattr(error, 'sqlite_errorcode', 0) & 255 not in (SQLITE_BUSY, SQLITE_LOCKED):
                 raise
             logging.getLogger(__name__).warning(
-                'bootstrap.session_journal_locked; no PDU Session census taken, showing registration receipts')
-            return {}, None
-        return bindings, await asyncio.to_thread(self.session_census)
+                'bootstrap.session_journal_locked; live PDU Session state unknown')
+            return {}, None, {}
+        return network.get('sessions', {}), census, establishing
 
     async def status(self):
         result = self.snapshot(*await self.session_evidence())

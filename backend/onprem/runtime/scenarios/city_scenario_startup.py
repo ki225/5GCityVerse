@@ -199,7 +199,8 @@ class CityScenarioExecution:
                     else:
                         await skip('reattach')
                     await native('pdu-selection', ops.select_upf)
-                    await native('session-active', ops.session)
+                    with ops.session_binding() as establish:
+                        await native('session-active', establish)
                     for kind in ('Pod', 'Service'):
                         await native('application-' + kind.lower(), partial(ops.create, kind))
                     await native('application-ready', ops.ready)

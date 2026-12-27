@@ -110,7 +110,8 @@ async def reroute(context, run, body, deployment, *, restore=None):
             await save(ops.row, jobId=job, sessionOperationId='pdu-' + job, upfId=upf, pduEstablished=False)
         await group[0].select_upf()
         for ops in group:
-            await save(ops.row, **await ops.session())
+            with ops.session_binding() as establish:
+                await save(ops.row, **await establish())
         if latency.enabled:
             targets = []
             for ops in group:

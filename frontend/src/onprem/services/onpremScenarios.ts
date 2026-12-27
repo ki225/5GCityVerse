@@ -79,6 +79,7 @@ export type ReceiverMeasurement = UeBinding & {
     rttMs: number | null;
 };
 export type ScenarioSnapshot = {
+    directExecution?: boolean;
     releaseProof?: {networkContinuity?: 'proven' | 'unproven'};
     orchestration?: DiscussionView;
     nativeSessionBindings?: NativeSessionBindings;
@@ -177,6 +178,12 @@ export function acceptScenarioSnapshot(current: ScenarioSnapshot | null, incomin
     // A queue preview and the first persisted snapshot can both use sequence 1.
     if (current.stage === 'queued' && incoming.stage !== 'queued' && incoming.sequence === current.sequence)
         return incoming;
+    // The SMF census can change between polls without advancing the persisted round.
+    if (incoming.directExecution && current.directExecution && incoming.sequence === current.sequence
+        && incoming.generation === current.generation && incoming.policyRevision === current.policyRevision
+        && incoming.counts.pduEstablished !== current.counts.pduEstablished) {
+        current = { ...current, counts: incoming.counts, trafficCounts: incoming.trafficCounts, perUe: incoming.perUe };
+    }
     const discussion = incoming.orchestration;
     const currentDiscussion = current?.orchestration;
     if (current && incoming.sequence === current.sequence && incoming.roundId === current.roundId

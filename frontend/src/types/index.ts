@@ -54,7 +54,7 @@ export interface NetworkMetrics {
     ueransimActivePods?: number;
     staleRegistrations?: number;
     gtpPacketsPerSec: number;
-    pduSessionCount: number;
+    pduSessionCount: number | null;
     latencyMs: number;
     throughputMbps: number;
     uplinkMbps?: number;

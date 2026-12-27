@@ -21,7 +21,7 @@ export interface BootstrapStatus {
   populationRevision?: number; allocationRevision?: number
   aiAdjustmentEligible?: false; applicationTrafficEligible?: false; gateReason?: string
   activeScenarioId?: string
-  perUe?: Array<{ueId:string;state:string;position:null;evidenceRef:string;residualPduSessionsUnknown?:boolean}>
+  perUe?: Array<{ueId:string;state:string;position:null;evidenceRef:string;residualPduSessionsUnknown?:boolean;pendingPduSessionId?:string}>
   targets?: Array<{targetId:string;state:string;evidenceRef:string}>; evidenceRefs?: string[]
 }
 export type BootstrapObservation = { status: BootstrapStatus; catalog: CityAccessCatalog; requestStartedAt: number; receivedAt: number; activeScenarioId?: string }

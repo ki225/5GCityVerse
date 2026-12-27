@@ -1,4 +1,5 @@
 """HTTP views of a city's persisted demand milestones and receiver counters."""
+import json
 import time
 
 from backend.onprem.domain.evidence.topology import project_topology, unknown_nodes
@@ -90,6 +91,7 @@ def observation_view(value, context, after, limit, scenario, archived=None):
         probe = row.get('applicationProbe') or {}
         count = probe.get('received', 0)
         rtt = probe.get('rttMs') or {}
+        job = [row.get(k) for k in ('demandId', 'nativeJobId', 'jobStartedAt', 'direction', 'pduSessionId')]
         return dict(**scope, id=f"{value['roundId']}:{row['sequence']}", sequence=row['sequence'],
             demandId=row['demandId'], ueId=row['ueId'], nativeJobId=row['nativeJobId'], scenario=name,
             slice=SCENARIO_SLICES[name], stage='traffic-active', source='receiver', quality='observed',
@@ -98,7 +100,8 @@ def observation_view(value, context, after, limit, scenario, archived=None):
             receivedDownlinkMbps=downlink.get('receivedMbps'),
             rttMs=rtt.get('mean'), rttP95Ms=rtt.get('p95') if count >= 20 else None, packets=packets, lostPackets=lost,
             lossPercent=100 * lost / packets if packets and lost is not None else None, policyRevision=value['policyRevision'],
-            comparisonFingerprint=None, targets=None)
+            # Local comparison scope: never compute a delta across jobs, directions or sessions.
+            comparisonFingerprint=None if any(v in (None, '') for v in job) else json.dumps(job), targets=None)
     samples = [sample(row) for row in value.get('recentIntervals', [])]
     latest = {s['demandId']: s for s in samples}
     selected = [sample(row) for row in archived] if archived is not None else [

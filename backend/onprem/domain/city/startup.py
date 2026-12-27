@@ -40,13 +40,13 @@ def public_registration(row):
             if key not in ('reattachFromUid', 'targetGnbId', 'servingGnbId')}
 
 
-def with_sessions(rows, bindings, census=None, supis=None):
+def with_sessions(rows, bindings, census=None, supis=None, establishing=None):
     """Registration rows with PDU Session state, and unmatched SMF contexts for this roster.
 
     `bindings` is the scenario journal (UE ID -> (Pod UID, PDU Session ID)), `census` the SMF's
     {(SUPI, PDU Session ID)} or None when unavailable, and `supis` maps UE ID -> SUPI.
-    Local choice: journal and registration receipt are past observations, so a census overrides them;
-    without one they are kept and `sessionEvidence` names the source. Only a registered row can be active.
+    Local choice: a journal entry or registration receipt needs current SMF confirmation.
+    An in-flight (Pod UID, PDU Session ID) is pending until its binding is written.
     User Plane activation is not consulted: a PDU Session can be established with it deactivated
     (3GPP TS 23.501 §5.6.8).
     """
@@ -63,7 +63,9 @@ def with_sessions(rows, bindings, census=None, supis=None):
         journal = bool(row.get('podUid')) and bound is not None and bound[0] == row['podUid']
         if row['state'] != 'registered':
             row.pop('sessionState', None)
-        elif census is not None and (journal or row.get('sessionState') == 'active'):
+        elif census is None:
+            row.update(sessionState='unknown', sessionEvidence='smf-unavailable')
+        elif journal or row.get('sessionState') == 'active':
             claimed = bound[1] if journal else row.get('registrationPduSessionId')
             if claimed is None:
                 # Older active receipts lack an ID. Do not guess among multiple contexts.
@@ -75,11 +77,16 @@ def with_sessions(rows, bindings, census=None, supis=None):
                 present = str(claimed) in ids
                 ids.discard(str(claimed))
             row.update(sessionState='active' if present else 'absent', sessionEvidence='smf-sm-context-inventory')
-        elif journal:
-            row.update(sessionState='active', sessionEvidence='scenario-session-binding')
         elif row.get('sessionState'):
             row['sessionEvidence'] = 'registration-receipt'
         if residuals is not None:
+            pending = establishing and establishing.get(ue)
+            if (pending and row['state'] == 'registered' and pending[0] == row.get('podUid')
+                    and pending[1] in ids):
+                row['pendingPduSessionId'] = pending[1]
+                if row.get('sessionState') != 'active':
+                    row.update(sessionState='pending', sessionEvidence='smf-sm-context-inventory')
+                ids.remove(pending[1])
             residuals.extend(dict(ueId=ue, pduSessionId=i) for i in sorted(ids))
         result.append(row)
     if not residuals and any(r.get('residualPduSessionsUnknown') for r in result):

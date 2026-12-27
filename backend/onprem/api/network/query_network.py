@@ -11,19 +11,21 @@ class NetworkQueries:
 
     def observed_status(self):
         bootstrap = self.context.city_bootstrap
-        current = self.context.scenario_service.control.store.network_status()
-        report = bootstrap.snapshot(current['sessions'], bootstrap.session_census())
+        current, census, establishing = bootstrap.network_evidence()
+        report = bootstrap.snapshot(current.get('sessions'), census, establishing)
         active = current.get('stage') in ('starting','running','cleaning')
-        sessions = {r['ueId'] for r in report['perUe'] if r.get('sessionState') == 'active'}
+        # Without an SMF census the journal and receipts are history, so live session counts are unknown.
+        known = report['existingPduSessionCount'] is not None
         traffic = set(current.get('traffic', ())) if active else set()
         rows = [dict(row, deviceId=row['ueId'], slice=bootstrap.bindings[row['ueId']][1].native_access_slice,
-                     registered=row['state'] == 'registered', pduEstablished=row['ueId'] in sessions,
+                     registered=row['state'] == 'registered',
+                     pduEstablished=row.get('sessionState') == 'active' if known else None,
                      trafficVerified=row['ueId'] in traffic) for row in report['perUe']]
         slices = {s: dict(registered=sum(r['slice'] == s and r['registered'] for r in rows),
-                          pduEstablished=sum(r['slice'] == s and r['pduEstablished'] for r in rows))
+                          pduEstablished=sum(r['slice'] == s and r['pduEstablished'] for r in rows) if known else None)
                   for s in SLICES}
         return dict(status=report['state'], requested=len(rows), registered=report['registeredUes'],
-            pduEstablished=len(sessions), trafficVerified=len(traffic), perUe=rows, slices=slices,
+            pduEstablished=report['existingPduSessionCount'], trafficVerified=len(traffic), perUe=rows, slices=slices,
             residualPduSessions=report['residualPduSessions'],
             observedAt=current.get('observedAt') if active else bootstrap.observed,
             generation=current.get('generation', 0), infrastructureReady=report['infrastructureReady'],

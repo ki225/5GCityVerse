@@ -9,7 +9,7 @@ from backend.onprem.domain.scenarios.lifecycle import operation_progress, round_
 
 
 def project_connections(value, residents, cache, after, limit, *, cells=(), live_demands=None):
-    """`live_demands` is the demand IDs the SMF still holds a session for; None keeps the recorded milestones."""
+    """`live_demands` is the demand IDs the SMF still holds a session for; None means the SMF inventory is unavailable."""
     cell_ids = {c['workload']: c['id'] for c in cells}
     groups = defaultdict(list)
     for demand in (value.get('startupReceipt') or {}).get('demands', []):
@@ -28,8 +28,8 @@ def project_connections(value, residents, cache, after, limit, *, cells=(), live
                     and pod.get('status', {}).get('phase') == 'Running' and not ue_exited(pod))
         registered = live and resident.get('state') == 'registered' and uid == resident.get('podUid')
         bound = [r for r in demands if r.get('podUid') == uid]
-        pdu = registered and (any(r['demandId'] in live_demands for r in bound) if live_demands is not None else
-                              resident.get('sessionState') == 'active' or any(r.get('pduEstablished') for r in bound))
+        # Registration and session management are separate (TS 23.502 §4.2.2.2.2, §4.3.2.2.1).
+        pdu = registered and (None if live_demands is None else any(r['demandId'] in live_demands for r in bound))
         started = live and not ended and any(r.get('trafficStarted') and not r.get('trafficStopped') for r in bound)
         def receiving(row):
             if row.get('podUid') != uid or receiving_at(row, now) is None:
@@ -50,7 +50,7 @@ def project_connections(value, residents, cache, after, limit, *, cells=(), live
                 pass
             if not cells:
                 actual = next((r['actualGnbId'] for r in demands if r.get('actualGnbId')), None)
-        status = ('failed' if failure else 'ready' if receiver else 'traffic_started' if started else
+        status = ('failed' if failure else 'ready' if receiver and pdu else 'traffic_started' if started else
                   'pdu_established' if pdu else 'registered' if registered else 'waiting')
         rows.append(dict(deviceId=ue, groupId=demands[0]['demandId'], profileId=demands[0]['serviceId'], podName=name if live else None,
                          podUid=uid if live else None, expectedGnbId=expected, actualGnbId=actual,
@@ -58,6 +58,8 @@ def project_connections(value, residents, cache, after, limit, *, cells=(), live
                          observedAt=max((r.get('observedAt') or value['observedAt']) for r in demands),
                          status=status, logs=[]))
     counts = {k: sum(bool(r[k]) for r in rows) for k in ('registered','pduEstablished','trafficStarted','receiverVerified')}
+    if any(r['pduEstablished'] is None for r in rows):
+        counts['pduEstablished'] = None
     counts.update(allocated=sum(bool(r['podUid']) for r in rows),
                   approvedGnb=sum(bool(r['actualGnbId']) and r['expectedGnbId'] == r['actualGnbId'] for r in rows))
     total = len(rows)
