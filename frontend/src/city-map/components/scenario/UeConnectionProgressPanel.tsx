@@ -17,7 +17,8 @@ export function UeConnectionProgressPanel({roundId, startedAt = 0}: {roundId:str
  },[roundId])
  return <UeConnectionProgressView state={state.progress && state.progress.roundId !== roundId ? {progress:null,logs:[],receivedAt:0,fetching:true,error:false,more:false} : state} now={now} startedAt={startedAt}/>
 }
-export function UeConnectionProgressView({state,now,startedAt = 0,cleanupInLog = false,stopRequested = false}: {state:ConnectionPollState;now:number;startedAt?:number;cleanupInLog?:boolean;stopRequested?:boolean}) {
+/** Local display policy shared by every startup indicator, so one observation yields one badge. */
+export function describeConnection(state:ConnectionPollState,now:number,stopRequested = false) {
  const data = state.progress
  const age = state.receivedAt ? Math.max(0,Math.floor((now-state.receivedAt)/1000)) : null
  const stale = state.error || (age !== null && age > 20)
@@ -26,7 +27,6 @@ export function UeConnectionProgressView({state,now,startedAt = 0,cleanupInLog =
  // Cleanup has its own lifecycle: execution failure remains historical truth,
  // while waiting for release proof is normal cleanup progress, not a new failure.
  const cleanup = data ? parseOperationProgress(data.cleanupProgress) : null
- const elapsed = startedAt > 0 ? Math.max(0,Math.floor((now-startedAt)/1000)) : null
  const blocked = operation?.status === 'needs_input' || operation?.status === 'failed' || data?.status === 'failed'
  const failed = data?.status === 'failed' || operation?.status === 'failed' || data?.error?.code === 'ue_registration_failed'
  const finished = data?.status === 'ready' || data?.status === 'stopped'
@@ -37,10 +37,19 @@ export function UeConnectionProgressView({state,now,startedAt = 0,cleanupInLog =
  // Cleanup stops traffic jobs one by one, so launch counters would look like a regression.
  const cleanupBlocked = data?.cleanupStatus === 'blocked' || cleanup?.status === 'failed' || cleanup?.status === 'needs_input'
  const stopping = stopRequested || data?.stage === 'cleaning' || data?.status === 'stopping' || cleanupBlocked
+ const status: NetworkStatus = failed || cleanupBlocked ? 'error' : stale ? 'unknown'
+  : data?.status === 'stopped' ? 'ended' : stopping ? 'stopping' : !data ? 'unknown'
+  : waitingForObservation ? 'deploying' : blocked || data.status === 'blocked' ? 'error' : data.status === 'ready' ? 'running' : 'deploying'
+ return {data,stale,operation,explicitProgress,cleanup,blocked,failed,finished,waitingForObservation,cleanupBlocked,stopping,status}
+}
+const cleanupBlockedTitle = '資源回收受阻，尚未確認釋放'
+export function UeConnectionProgressView({state,now,startedAt = 0,cleanupInLog = false,stopRequested = false,status:sharedStatus}: {state:ConnectionPollState;now:number;startedAt?:number;cleanupInLog?:boolean;stopRequested?:boolean;status?:NetworkStatus}) {
+ const {data,stale,operation,explicitProgress,cleanup,blocked,failed,finished,waitingForObservation,cleanupBlocked,stopping,status} = describeConnection(state,now,stopRequested)
+ const elapsed = startedAt > 0 ? Math.max(0,Math.floor((now-startedAt)/1000)) : null
  const showLaunch = !stopping && data?.status !== 'stopped'
  const title = data?.error?.code === 'ue_registration_failed' ? 'UE 註冊失敗，情境尚未啟動'
-  : data?.status === 'failed' || operation?.status === 'failed' ? '情境連線失敗'
-  : cleanupBlocked ? '資源回收受阻，尚未確認釋放'
+  : failed ? '情境連線失敗'
+  : cleanupBlocked ? cleanupBlockedTitle
   : state.error ? '接入進度暫時無法更新，保留上次紀錄' : stale ? '接入狀態已過期，等待更新'
   : stopping && data?.status !== 'stopped' ? '等待情境資源回收確認'
   : !data ? '正在建立情境連線，等待首次進度…'
@@ -55,12 +64,10 @@ export function UeConnectionProgressView({state,now,startedAt = 0,cleanupInLog =
   {label:'建立通道', key:'pduEstablished'}, {label:'啟動流量', key:'trafficStarted'}, {label:'確認接收', key:'receiverVerified'},
  ] as const
  const activeStep = data && data.requestedUes > 0 ? steps.findIndex(step => data.counts[step.key] === null || data.counts[step.key]! < data.requestedUes) : -1
- const status: NetworkStatus = failed || cleanupBlocked ? 'error' : stale ? 'unknown'
-  : data?.status === 'stopped' ? 'ended' : stopping ? 'stopping' : !data ? 'unknown'
-  : waitingForObservation ? 'deploying' : blocked || data.status === 'blocked' ? 'error' : data.status === 'ready' ? 'running' : 'deploying'
  return <section data-testid="scenario-readiness" aria-label="UE 即時連線進度" className="experiment-connection">
   <div role={blocked || cleanupBlocked ? 'alert' : 'status'} aria-live="polite">
-   <div className="experiment-launch-heading">{!blocked && !cleanupBlocked && !finished && <span className="experiment-spinner" aria-hidden="true"/>}<h3>{title}</h3><StatusBadge status={status}/></div>
+   <div className="experiment-launch-heading">{!blocked && !cleanupBlocked && !finished && <span className="experiment-spinner" aria-hidden="true"/>}<h3>{title}</h3><StatusBadge status={sharedStatus ?? status}/></div>
+   {cleanupBlocked && failed && <p className="experiment-error-summary">{cleanupBlockedTitle}</p>}
    {data && <p className="experiment-launch-subtitle">{showLaunch && (stages[data.stage] ?? stages[explicitProgress?.phase ?? ''] ?? '確認連線與流量') + ' · '}{data.requestedUes} 個 UE</p>}
   </div>
   {showLaunch && <>

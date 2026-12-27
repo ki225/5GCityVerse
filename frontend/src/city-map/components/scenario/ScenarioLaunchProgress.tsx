@@ -3,9 +3,10 @@ import { useScenarioFlow } from '../../../onprem/components/OnpremRuntime/Scenar
 import { UeConnectionProgressView } from './UeConnectionProgressPanel'
 import type {ConnectionPollState} from '../../../onprem/services/progress/ueConnectionProgress'
 import { terms } from '../../../i18n/terms'
+import type { NetworkStatus } from '../../../theme/status'
 import { useEffect, useRef } from 'react'
 
-export function ScenarioLaunchProgress({connection,stopRequested}:{connection?:ConnectionPollState;stopRequested?:boolean} = {}) {
+export function ScenarioLaunchProgress({connection,stopRequested,status}:{connection?:ConnectionPollState;stopRequested?:boolean;status?:NetworkStatus} = {}) {
  const flow = useScenarioFlow(), adapter = useOnpremScenario()!
  const panel = useRef<HTMLElement>(null)
  useEffect(() => {
@@ -14,7 +15,7 @@ export function ScenarioLaunchProgress({connection,stopRequested}:{connection?:C
    panel.current?.focus({preventScroll:true})
   }
  },[flow.startedAt])
- if(connection)return <section className="experiment-launch" data-testid="scenario-launch-progress"><UeConnectionProgressView state={connection} now={adapter.now} stopRequested={stopRequested}/></section>
+ if(connection)return <section className="experiment-launch" data-testid="scenario-launch-progress"><UeConnectionProgressView state={connection} now={adapter.now} stopRequested={stopRequested} status={status}/></section>
  if (!flow.reference && !flow.pending && !flow.uncertain && !flow.queued) return null
  const allocation = adapter.snapshot && flow.reference && adapter.snapshot.roundId === flow.reference.roundId
   ? adapter.snapshot.actions.find(action => action.kind === 'ue_allocation') as {requestedAt?: unknown} | undefined : undefined

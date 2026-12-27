@@ -93,6 +93,7 @@ function Panel({ roundId, onRenegotiate }: Props) {
   }
 
   const manual = data?.mode === 'manual'
+  const name = assuranceName(data)
 
   return <details data-testid="agent-assurance" className="space-y-2 rounded border p-3 text-xs" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary className="font-bold">閉環保證{data && <span role="status" className="ml-2">{label(data.status)} · {manual ? '手動接管' : '自動閉環'}{data.needsRenegotiation && ' · 需要重新協商'}</span>}</summary>
@@ -113,25 +114,36 @@ function Panel({ roundId, onRenegotiate }: Props) {
       <section aria-label="需求達標狀態">
         <h4 className="font-bold">需求達標狀態</h4>
         {data.demands.map(row => <details key={row.id} className="break-all">
-          <summary>{row.id} · {label(row.status)} · 連續違反 {row.breaches} 次 · 量測 {row.ageSeconds === null ? '無' : seconds(row.ageSeconds)}</summary>
+          <summary>{name(row.id)} · {label(row.status)} · 連續違反 {row.breaches} 次 · 量測 {row.ageSeconds === null ? '無' : seconds(row.ageSeconds)}</summary>
           {row.reasons.length > 0 && <p>{reasons(row.reasons)}</p>}
           {row.values.map(m => <p key={m.id} className={m.met === false ? 'text-amber-800' : ''}>
             {label(m.metric)} {display(m.value, m.unit)} · 目標 {m.comparator === 'gte' ? '≥' : '≤'} {display(m.threshold, m.unit)}
           </p>)}
         </details>)}
       </section>
-      <ResourceEvidence data={data} />
-      <AgentEvidence data={data} />
+      <ResourceEvidence data={data} name={name} />
+      <AgentEvidence data={data} name={name} />
     </>}
   </details>
 }
 
-export function ResourceEvidence({ data }: { data: Assurance }) {
+// Agent evidence can also identify a workload by its human-readable name.
+export function assuranceName(data: Assurance | null | undefined) {
+  return (id: string) => {
+    const index = data?.demands.findIndex(row => row.id === id) ?? -1
+    if (index >= 0) return `需求 ${index + 1}`
+    return /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id) ? '未命名需求' : id
+  }
+}
+
+type EvidenceProps = { data: Assurance; name: (id: string) => string }
+
+export function ResourceEvidence({ data, name }: EvidenceProps) {
   return <>
     <section aria-label="資源新鮮度">
       <h4 className="font-bold">資源新鮮度</h4>
       <p>{data.resources.map(row => `${row.kind} ${label(row.status)}`).join(' · ')}</p>
-      {data.metrics.map(row => <p key={row.id} className="break-all">{row.id} 指標 {label(row.status)} · {seconds(row.ageSeconds)}</p>)}
+      {data.metrics.map(row => <p key={row.id} className="break-all">{name(row.id)} 指標 {label(row.status)} · {seconds(row.ageSeconds)}</p>)}
     </section>
     <section aria-label="節點配置">
       <h4 className="font-bold">節點配置 · {label(data.nodeStatus)}</h4>
@@ -144,7 +156,7 @@ export function ResourceEvidence({ data }: { data: Assurance }) {
   </>
 }
 
-export function AgentEvidence({ data }: { data: Assurance }) {
+export function AgentEvidence({ data, name }: EvidenceProps) {
   return <>
     <section aria-label="代理審查">
       <h4 className="font-bold">代理審查</h4>
@@ -153,7 +165,7 @@ export function AgentEvidence({ data }: { data: Assurance }) {
         <summary>{label(review.sender)} · {label(review.assessment)}{review.reasons.length > 0 && ` · ${reasons(review.reasons)}`}</summary>
         <p>共 {review.total} 項證據，顯示 {review.items.length} 項</p>
         <ul className="max-h-48 overflow-auto">{review.items.map((item, index) => <li key={index} className="break-all">
-          {item.id ?? '整體'} · {label(item.assessment)}{item.reasons.length > 0 && ` · ${reasons(item.reasons)}`}
+          {item.id ? name(item.id) : '整體'} · {label(item.assessment)}{item.reasons.length > 0 && ` · ${reasons(item.reasons)}`}
         </li>)}</ul>
       </details>)}
     </section>

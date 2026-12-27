@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { AgentEvidence, ResourceEvidence, useRoundAssurance } from '../../city-map/components/demand/AgentAssurance'
+import { AgentEvidence, ResourceEvidence, assuranceName, useRoundAssurance } from '../../city-map/components/demand/AgentAssurance'
 import { formatRate } from '../../city-map/domain/rateFormat'
 import { formatGoal, metricLabels, metricUnits, hasKey, qosProfiles, qosTriggers, qosRateText as pairText, type GoalMetric, type ManagementGoalsValue } from '../../city-map/domain/managementGoals'
 import { serviceName, trafficName } from '../../i18n/terms'
@@ -239,14 +239,17 @@ export function QosPolicyReport({ report, requested }: { report: ManagementRepor
   </div>
 }
 
-export function LiveManagement(props: { roundId: string; decisions: boolean }) {
+type LiveProps = { roundId: string; decisions: boolean; draft?: DemandDraft | null }
+
+export function LiveManagement(props: LiveProps) {
   return <Live key={props.roundId} {...props} />
 }
 
-function Live({ roundId, decisions }: { roundId: string; decisions: boolean }) {
+function Live({ roundId, decisions, draft }: LiveProps) {
   const { data, loadFailed: failed } = useRoundAssurance(roundId, 5000)
 
   const report = data?.managementReport
+  const name = demandName(draft, assuranceName(data))
   return <section data-testid="live-management" aria-label={decisions ? '代理決策' : '即時品質'} className={card}>
     <h4 className="font-bold">{decisions ? '代理決策' : '即時品質與診斷'}{data && ` · ${label(data.status)}`}</h4>
     {failed && <p role="alert" className="text-red-700">資料讀取失敗，顯示內容可能不是最新。</p>}
@@ -258,29 +261,30 @@ function Live({ roundId, decisions }: { roundId: string; decisions: boolean }) {
     {data && !decisions && <>
       {data.demands.length === 0 && <p>尚無需求量測。</p>}
       {data.demands.map(row => <div key={row.id} className="rounded border p-2">
-        <p className="font-semibold">{row.id} · {label(row.status)} · {row.ageSeconds === null ? '尚無量測' : `${Math.round(row.ageSeconds)} 秒前量測`}</p>
+        <p className="font-semibold">{name(row.id)} · {label(row.status)} · {row.ageSeconds === null ? '尚無量測' : `${Math.round(row.ageSeconds)} 秒前量測`}</p>
         {row.reasons.length > 0 && <p>{row.reasons.map(label).join('、')}</p>}
         {row.values.map(m => <p key={m.id} className={m.met === false ? 'text-amber-800' : ''}>
           {label(m.metric)}{m.direction && m.direction !== 'round-trip' && ` ${label(m.direction.toUpperCase())}`} {amount(m.value, m.unit)} · 目標 {m.comparator === 'gte' ? '≥' : '≤'} {amount(m.threshold, m.unit)}
         </p>)}
         <Diagnoses row={row} />
       </div>)}
-      <details className="space-y-2"><summary>資源狀態與節點配置</summary><ResourceEvidence data={data} /></details>
+      <details className="space-y-2"><summary>資源狀態與節點配置</summary><ResourceEvidence data={data} name={name} /></details>
     </>}
     {data && decisions && <>
-      <details className="space-y-2"><summary>各代理的審查依據與歷史成效</summary><AgentEvidence data={data} /></details>
+      <details className="space-y-2"><summary>各代理的審查依據與歷史成效</summary><AgentEvidence data={data} name={name} /></details>
       {data.managementReportInvalid && <p role="alert" className="text-red-700">決策紀錄格式無法辨識。</p>}
-      {!data.managementReportInvalid && <Decisions rows={report?.decisions ?? []} name={id => id} />}
+      {!data.managementReportInvalid && <Decisions rows={report?.decisions ?? []} name={name} />}
     </>}
   </section>
 }
 
 type Props = { draft: DemandDraft; onNext?: (goals?: ManagementGoalsValue) => void }
 
-function demandName(draft: DemandDraft): Name {
+function demandName(draft: DemandDraft | null | undefined, fallback: Name = id => id): Name {
+  if (!draft) return fallback
   return id => {
     const at = draft.serviceDemands.findIndex(row => row.demandId === id)
-    if (at < 0) return id
+    if (at < 0) return fallback(id)
     const demand = draft.serviceDemands[at]
     return `${demand.ueId}・${serviceName(demand.serviceId, at)}・${trafficName('', '', at, demand.traffic.profileId)}`
   }

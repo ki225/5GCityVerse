@@ -7,8 +7,8 @@ import { bootstrapReason, terms } from '../../../i18n/terms'
 
 const BootstrapReason = createContext('')
 export const useBootstrapReason = () => useContext(BootstrapReason)
-const BootstrapControl = createContext<ReactNode>(null)
-export const CityBootstrapBadge = () => useContext(BootstrapControl)
+const BootstrapControl = createContext<(roundInUse: boolean) => ReactNode>(() => null)
+export const CityBootstrapBadge = ({ roundInUse = false }: { roundInUse?: boolean }) => useContext(BootstrapControl)(roundInUse)
 const bootstrapStates: Record<BootstrapStatus['state'], NetworkStatus> = {
     absent:'idle', starting:'deploying', pending:'deploying', partial:'deploying',
     ready:'running', failed:'error', blocked:'error', unknown:'unknown',
@@ -211,7 +211,8 @@ export function CityBootstrapGate({ children }: {
         : targets.length
             ? `「繼續註冊」會重試 ${targets.length} 個 UE${unknown ? `，其中 ${unknown} 個註冊狀態未知` : ''}。`
             : '「繼續註冊」會先恢復基礎網路，完成後再按一次註冊 UE。';
-    const control = <FloatingDetails className="city-bootstrap-control" summary={<StatusBadge
+    // Registration-only observations do not know about the live round. Keep their census and warnings.
+    const control = (roundInUse: boolean) => <FloatingDetails className="city-bootstrap-control" summary={<StatusBadge
         status={residuals?.length ? 'error' : residuals === null ? 'unknown' : network}
         label={warning ? `${label} · ${warning}` : label}/>}>
       <div className="city-bootstrap-detail">
@@ -227,7 +228,8 @@ export function CityBootstrapGate({ children }: {
               return <li key={stage}><StatusDot status={state}/><span>{stageLabel(stage)}</span></li>;
           })}
         </ol>
-        <p role="status">{checking ? terms.loading : activeScenarioId && observed ? '情境使用中' : reason}</p>
+        <p role="status">{roundInUse || (activeScenarioId && observed) ? '情境使用中' : checking ? terms.loading : reason}</p>
+        {roundInUse && problem && <p role="alert">{problem}</p>}
         {ambiguous.length ? <p role="status">{ambiguous.join('、')} 的註冊紀錄缺少 Session ID，無法判定哪些連線殘留。</p>
           : residuals === null && <p role="status">無法核對 SMF 與 UE 的連線紀錄，殘留狀態未知。</p>}
         {!!establishing.length && <p role="status">
@@ -238,11 +240,11 @@ export function CityBootstrapGate({ children }: {
           {residuals.map(r => <span className="block" key={`${r.ueId}:${r.pduSessionId}`}>{r.ueId} · Session {r.pduSessionId}</span>)}
         </p>}
         {incomplete && <p>已註冊 {census?.registeredUes ?? 0} / {expected} UE</p>}
-        {hint && <p>{hint}</p>}
+        {hint && !roundInUse && <p>{hint}</p>}
         {notice && <p role="alert">{notice}</p>}
         <div className="flex flex-wrap gap-2">
           <button type="button" onClick={refresh} disabled={checking}>{terms.refresh}</button>
-          {canClick && !problem && <button type="button" onClick={()=>void start()} disabled={submitting || checking}>
+          {canClick && !roundInUse && !problem && <button type="button" onClick={()=>void start()} disabled={submitting || checking}>
             {submitting ? '送出中' : '繼續註冊'}
           </button>}
         </div>

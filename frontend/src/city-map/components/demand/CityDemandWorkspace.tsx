@@ -9,7 +9,8 @@ import {summarizeReceivers,receiverSummaryText} from '../../domain/startupDispla
 import { useCityDemand } from '../../context/CityDemandContext'
 import { terms, workspaceMessage, slotReasonMessage, serviceName, positionText } from '../../../i18n/terms'
 import { StatusBadge } from '../../../theme/StatusBadge'
-import { operationStatus } from '../../../theme/status'
+import { operationStatus, type NetworkStatus } from '../../../theme/status'
+import type { NativeExecution } from '../../../services/intent/cityDemandWorkspace'
 import { PulseValue } from '../CityMotion'
 import { IntentNegotiation } from './IntentNegotiation'
 import { IntentUnderstanding } from './IntentUnderstanding'
@@ -20,8 +21,12 @@ const taskStatus:Record<string,string>={
   completed:'完成',skipped:'略過',pending:'待執行',running:'執行中',failed:'失敗',blocked:'受阻',canceled:'取消'
 }
 
-export function CityStartupView({state,refresh,resumeApplication,retryProbe,readReceiver,recoverWorkload,runDiscussion,canRunDiscussion=false}: {
-  state:WorkspaceState;refresh:()=>void;resumeApplication?:()=>void;retryProbe?:(id:string)=>void;readReceiver?:()=>void;recoverWorkload?:()=>void;runDiscussion?:()=>void;canRunDiscussion?:boolean
+export function executionStatus(execution:NativeExecution):NetworkStatus {
+  const summary=summarizeReceivers(execution.demands)
+  return execution.status==='running' && summary.measured>0 && summary.measured===summary.total?'running':operationStatus(execution.status)
+}
+export function CityStartupView({state,status,refresh,resumeApplication,retryProbe,readReceiver,recoverWorkload,runDiscussion,canRunDiscussion=false}: {
+  state:WorkspaceState;status?:NetworkStatus;refresh:()=>void;resumeApplication?:()=>void;retryProbe?:(id:string)=>void;readReceiver?:()=>void;recoverWorkload?:()=>void;runDiscussion?:()=>void;canRunDiscussion?:boolean
 }){
   const draft=state.nativeDraft
   if(!draft)return null
@@ -30,7 +35,7 @@ export function CityStartupView({state,refresh,resumeApplication,retryProbe,read
   const receiverSummary=summarizeReceivers(execution.demands)
   return <section data-testid="city-startup-result" className="space-y-2 rounded border p-3 text-xs" aria-label="城市情境啟動與實際連線">
     <div className="flex items-center justify-between gap-2"><h4 className="font-bold">情境啟動</h4>
-      <StatusBadge status={execution.status==='running' && receiverSummary.measured>0 && receiverSummary.measured===receiverSummary.total?'running':operationStatus(execution.status)}/>
+      <StatusBadge status={status??executionStatus(execution)}/>
     </div>
     {execution.demands&&execution.demands.length>0&&<p data-testid="city-receiver-summary"><PulseValue value={receiverSummaryText(receiverSummary)}>{receiverSummaryText(receiverSummary)}</PulseValue></p>}
     {execution.demands?.filter(row=>row.position && row.positionSource).map(row=><div key={row.demandId}>{row.ueId} · {positionText(row.position,row.positionSource)}</div>)}

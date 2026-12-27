@@ -3,8 +3,9 @@ import {useEffect,useMemo,useRef,useState} from 'react'
 import {FormalIntentProgress} from './FormalIntentProgress'
 import type {DemandSelection} from '../../city-map/components/demand/DemandEditor'
 import {CityNetworkMap} from '../../city-map/CityNetworkMap'
-import {CityDemandWorkspaceView,CityStartupView,useDemandWorkspace} from '../../city-map/components/demand/CityDemandWorkspace'
+import {CityDemandWorkspaceView,CityStartupView,executionStatus,useDemandWorkspace} from '../../city-map/components/demand/CityDemandWorkspace'
 import {ScenarioLaunchProgress} from '../../city-map/components/scenario/ScenarioLaunchProgress'
+import {describeConnection} from '../../city-map/components/scenario/UeConnectionProgressPanel'
 import {EventLogDrawer,DrawerProvider,useEventEntries} from '../../city-map/components/scenario/EventLogDrawer'
 import {useCityDemand} from '../../city-map/context/CityDemandContext'
 import {useFormalIntent} from '../../city-map/context/FormalIntentContext'
@@ -113,6 +114,16 @@ function LearningWorkspace(){
   const scoped=currentRound?adapter:{...adapter,snapshot:null,observation:undefined,fresh:false}
   const stopping=state.nativeStopRequested || scoped.snapshot?.stage==='cleaning' || connection.progress?.stage==='cleaning'
   const showStartup=sub?.status!=='active' || (!stopping && connection.progress?.status!=='stopped')
+  const showConnection=Boolean(sub && !['completed','cancelled','blocked','interrupted'].includes(sub.status))
+  // Both badges use this round's connection progress after the first poll, preserving execution failures.
+  const execution=showStartup && showConnection && native ? executionStatus(native.nativeExecution) : undefined
+  const startupStatus=execution && execution!=='error' && connection.progress
+    ? describeConnection(connection,adapter.now,stopping).status : execution
+  // Round evidence for the header: the server snapshot, else this draft's active submission.
+  const snapshot=adapter.snapshot
+  const released=snapshot && (['idle','completed'].includes(snapshot.stage) || snapshot.stage==='failed' && snapshot.cleanupStatus==='verified')
+  const roundInUse=Boolean(adapter.fresh && snapshot?.roundId && !released
+    || roundId && connection.progress?.status!=='stopped' && !(released && snapshot.roundId===roundId))
   const intent=native && formal.active?.scenario_binding?.roundId!==scope ? null:formal.active
   const sameDraft=state.draft?.scenarioRunId===native?.scenarioRunId
   const discussion=native?.orchestration??(sameDraft?state.admission?.orchestration:undefined)??scoped.snapshot?.orchestration??intent?.latest_operation?.orchestration
@@ -176,7 +187,7 @@ function LearningWorkspace(){
       {intro.phase!=='done' && <div className="city-intro-loader" aria-hidden="true"><i/></div>}
       <CityNetworkMap planning={step===1&&!legacyLive} model={model} state={state} selection={selection} onSelectDemand={setSelection} directions={directions} introStart={intro.start} round={state.nativeStopRequested || flow.stopping || connection.progress?.status==='stopped' ? null : round ?? null} progress={fresh?connection.progress:null}/>
       <section className="city-flow-panel flex min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white" aria-label="三階段城市實驗">
-        <header className="city-flow-heading"><h2>城市服務實驗</h2><CityBootstrapBadge/></header>
+        <header className="city-flow-heading"><h2>城市服務實驗</h2><CityBootstrapBadge roundInUse={roundInUse}/></header>
         <nav ref={stepTabs} className="city-flow-steps" aria-label="實驗步驟">{STEPS.map((label,i)=><button key={label} onAnimationEnd={e=>{if(e.animationName==='celebrate') e.currentTarget.classList.remove('celebrate')}} type="button" disabled={!stepOpen[i]&&step!==i+1} onClick={()=>setStep(i+1)} aria-current={step===i+1?'step':undefined}><span className="city-flow-step-number">{i+1}</span>{label}</button>)}</nav>
         {step===1 && <PanelTabs label="實驗設定" tabs={[['demand','流量設定'],['goals','AI 管理目標']]} value={setupTab} onChange={setSetupTab}/>}
         {step===2 && <PanelTabs label="實驗進行中" tabs={[['network','網路狀態'],['decisions','AI 決策']]} value={liveTab} onChange={setLiveTab}/>}
@@ -188,16 +199,16 @@ function LearningWorkspace(){
             <CatalogState failed={Boolean(city.catalogError)} refresh={city.refreshCatalog}/>)}
           {step===2 && <>
             {running&&live&&(native?.managementGoals
-              ? <LiveManagement roundId={round} decisions={liveTab==='decisions'}/>
+              ? <LiveManagement roundId={round} draft={native} decisions={liveTab==='decisions'}/>
               : <><AgentGovernance running/><AgentAssurance roundId={round}/></>)}
             <div role="tabpanel" id="learn-network-panel" aria-labelledby="learn-network-tab" hidden={liveTab!=='network'} className="space-y-3">
-            {sub ? <>{showStartup && <CityStartupView state={state} refresh={model.refreshNative}
+            {sub ? <>{showStartup && <CityStartupView state={state} status={startupStatus} refresh={model.refreshNative}
               resumeApplication={model.hasPendingApplication()?()=>void model.resumePendingStartup():undefined}
               readReceiver={model.hasRetainedReceiver()?()=>void model.readRetainedReceiver():undefined}
               recoverWorkload={model.hasRetainedWorkload()?()=>void model.readRetainedReceiver(true):undefined}
               retryProbe={native?.managementGoals?undefined:id=>void model.resumePendingStartup(id)}
               runDiscussion={native?.managementGoals?undefined:model.runDiscussion} canRunDiscussion={model.canRunDiscussion()}/>}
-              {!['completed','cancelled','blocked','interrupted'].includes(sub.status) && <ScenarioLaunchProgress connection={connection} stopRequested={stopping}/>}</> : <ScenarioLaunchProgress/>}
+              {showConnection && <ScenarioLaunchProgress connection={connection} stopRequested={stopping} status={startupStatus}/>}</> : <ScenarioLaunchProgress/>}
             {!sub&&!flow.reference&&!flow.queued&&!flow.pending && <p>{terms.noScenario}</p>}
             <FormalIntentProgress submission={native&&!intent?null:formal.submission} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} error={formal.error}/>
             </div>
