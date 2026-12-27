@@ -32,8 +32,6 @@
 .city-legend { display:flex; align-items:center; flex-wrap:wrap; gap:10px 15px; padding:14px 22px; border-top:1px solid var(--color-primary-100); color:var(--color-primary-500); font-size:10px; }
 .city-legend>span { display:flex; align-items:center; gap:5px; }
 .city-legend i { width:5px; height:5px; border-radius:50%; display:inline-block; }
-.legend-resident { background:var(--color-slate-500); }.legend-concert { background:var(--color-red-400); }.legend-medical { background:var(--color-red-500); }.legend-iot { background:var(--color-primary-500); }.legend-vehicle { background:var(--color-slate-400); }
-.city-legend-sites { margin-left:auto; }
 .city-render-stats { display:flex; flex-wrap:wrap; gap:15px; padding:10px 22px; border-top:1px solid var(--color-primary-100); background:var(--color-slate-100); color:var(--color-slate-400); font-size:9px; font-variant-numeric:tabular-nums; }
 .city-sidebar { display:flex; flex-direction:column; gap:13px; }
 .city-panel { padding:18px; border:1px solid var(--line); border-radius:10px; background:var(--color-slate-50); }
@@ -103,5 +101,5 @@
 .city-infra-warning { padding:10px; background:var(--color-red-100); color:var(--color-slate-500); font-size:11px; border-radius:7px; line-height:1.6; }.city-infra-warning p { font-size:10px; margin:6px 0 0; }
 @media(min-width:1700px) { .city-lab { max-width:1800px; margin:auto; } }
 @media(max-width:1050px) { .city-lab { padding:24px 20px; }.city-workspace { grid-template-columns:minmax(0,1fr) 245px; gap:14px; }.city-panel { padding:14px; }.city-map-surface { height:520px; }.city-tag { display:none; } }
-@media(max-width:760px) { .city-lab { padding:20px 12px; }.city-lab h1 { font-size:22px; }.city-header { align-items:start; }.city-local { font-size:9px; padding:7px 9px; }.city-workspace { grid-template-columns:1fr; }.city-sidebar { display:grid; grid-template-columns:1fr 1fr; gap:12px; }.city-map-surface { height:480px; }.city-summary>div { padding-left:10px; }.city-summary strong { font-size:17px; }.city-summary span { font-size:9px; }.city-legend-sites { margin-left:0; } }
+@media(max-width:760px) { .city-lab { padding:20px 12px; }.city-lab h1 { font-size:22px; }.city-header { align-items:start; }.city-local { font-size:9px; padding:7px 9px; }.city-workspace { grid-template-columns:1fr; }.city-sidebar { display:grid; grid-template-columns:1fr 1fr; gap:12px; }.city-map-surface { height:480px; }.city-summary>div { padding-left:10px; }.city-summary strong { font-size:17px; }.city-summary span { font-size:9px; }}
 @media(max-width:440px) { .city-sidebar { grid-template-columns:1fr; }.city-local { display:none; }.city-map-surface { height:400px; }.city-board-header { padding:16px 14px 0; }.city-board-header p { font-size:10px; }.city-summary strong { font-size:14px; } }

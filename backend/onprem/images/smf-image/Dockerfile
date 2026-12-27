@@ -42,10 +42,12 @@ COPY managed/processor/*.go /src/internal/sbi/processor/
 COPY managed/*.go /src/internal/sbi/
 COPY patches/managed-qos.patch /tmp/managed-qos.patch
 COPY patches/direct-session-selection.patch /tmp/direct-session-selection.patch
-RUN sed -i 's/\r$//' /tmp/direct-session-selection.patch /tmp/managed-qos.patch \
+COPY patches/dynamic-pcc.patch /tmp/dynamic-pcc.patch
+RUN sed -i 's/\r$//' /tmp/direct-session-selection.patch /tmp/managed-qos.patch /tmp/dynamic-pcc.patch \
     && git apply /tmp/managed-qos.patch \
     && git apply /tmp/direct-session-selection.patch \
-    && go test -mod=mod -p 1 ./internal/sbi/... -count=1 \
+    && git apply /tmp/dynamic-pcc.patch \
+    && go test -mod=mod -p 1 ./internal/context ./internal/pfcp/message ./internal/sbi/... -count=1 \
     && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/smf ./cmd/main.go
 
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab

@@ -18,7 +18,9 @@ class ScenarioControlReads:
             raise ApplicationError(404, 'ROUND_NOT_FOUND', 'Scenario round was not found')
         context = self.context
         cells = context.bootstrap_commission.compiled['city']['gnbs'] if context.bootstrap_commission else ()
-        result = project_connections(value, context.city_bootstrap.residents, context.kube_cache, after, limit, cells=cells)
+        live_demands = await asyncio.to_thread(context.city_bootstrap.live_demands, value)
+        result = project_connections(value, context.city_bootstrap.current_residents(), context.kube_cache, after, limit,
+                                     cells=cells, live_demands=live_demands)
         result['readiness']['populationRevision'] = context.city_bootstrap.revisions.get('populationRevision')
         return result
 

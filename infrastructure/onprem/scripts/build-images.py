@@ -145,9 +145,32 @@ def import_command(archive, ref):
     return shlex.join(['sudo', 'python3', str(script), str(archive), ref])
 
 
+def docker_save_digest(path, tag):
+    """Verify the one manifest a `docker save` archive holds for tag; return (archive, digest)."""
+    archive = Path(path).resolve(strict=True)
+    with tarfile.open(archive) as image:
+        index = json.load(image.extractfile('index.json'))
+        rows = [row for row in index['manifests']
+                if row.get('annotations', {}).get('io.containerd.image.name') == tag]
+        if len(rows) != 1 or not re.fullmatch(r'sha256:[0-9a-f]{64}', rows[0]['digest']):
+            fail('expected one OCI manifest for ' + tag, 2)
+        digest = rows[0]['digest']
+        content = image.extractfile('blobs/sha256/' + digest.split(':')[1]).read()
+        if 'sha256:' + hashlib.sha256(content).hexdigest() != digest or not json.loads(content).get('layers'):
+            fail('archive manifest is invalid for ' + tag, 2)
+    return archive, digest
+
+
 def cmd_values(args):
     if args.require_serving_cell_identity and not args.native_pair_dir:
         fail('--require-serving-cell-identity requires --native-pair-dir', 2)
+    # Local policy (not a 3GPP requirement): dynamic PCC is only deployed with the N1 Content-ID fixed AMF.
+    if args.managed_pcf_archive is not None and args.managed_amf_archive is None:
+        fail('--managed-pcf-archive requires --managed-amf-archive', 2)
+    # TS 23.502 §4.3.3.2: the local PCC deployment needs a matching SMF and both
+    # ends of the simulated N1/N2 modification procedure.
+    if args.managed_pcf_archive is not None and (not args.managed_smf_archive or not args.native_pair_dir):
+        fail('--managed-pcf-archive requires --managed-smf-archive and --native-pair-dir', 2)
     overlay, commands, seen = {}, [], 0
     if args.traffic_manager_archive:
         archive = Path(args.traffic_manager_archive).resolve(strict=True)
@@ -166,21 +189,23 @@ def cmd_values(args):
         merge(overlay, nest('images.traffic', ref))
         commands.append(import_command(archive, ref))
     if args.managed_smf_archive:
-        archive = Path(args.managed_smf_archive).resolve(strict=True)
-        tag = 'docker.io/cityverse/smf:managed-session-qos'
-        with tarfile.open(archive) as image:
-            index = json.load(image.extractfile('index.json'))
-            rows = [row for row in index['manifests']
-                    if row.get('annotations', {}).get('io.containerd.image.name') == tag]
-            if len(rows) != 1 or not re.fullmatch(r'sha256:[0-9a-f]{64}', rows[0]['digest']):
-                fail('expected one OCI manifest for ' + tag, 2)
-            digest = rows[0]['digest']
-            content = image.extractfile('blobs/sha256/' + digest.split(':')[1]).read()
-            if 'sha256:' + hashlib.sha256(content).hexdigest() != digest or not json.loads(content).get('layers'):
-                fail('managed SMF archive manifest is invalid', 2)
+        archive, digest = docker_save_digest(args.managed_smf_archive,
+                                             'docker.io/cityverse/smf:managed-session-qos')
         ref = 'docker.io/cityverse/smf@' + digest
         merge(overlay, nest('images.smf', ref))
         commands.append(import_command(archive, ref))
+    if args.managed_pcf_archive is not None:
+        archive, digest = docker_save_digest(args.managed_pcf_archive, 'docker.io/cityverse/pcf:dynamic-pcc')
+        # The free5GC subchart takes name and tag separately and renders name:tag.
+        merge(overlay, nest('free5gc.free5gc-pcf.pcf.image',
+                            {'name': 'docker.io/cityverse/pcf', 'tag': 'dynamic-pcc@' + digest}))
+        commands.append(import_command(archive, 'docker.io/cityverse/pcf@' + digest))
+    if args.managed_amf_archive is not None:
+        tag = 'd2020abc-cas-membership-v1-oam-array-n1-id'
+        archive, digest = docker_save_digest(args.managed_amf_archive, 'docker.io/cityverse/amf:' + tag)
+        merge(overlay, nest('free5gc.free5gc-amf.amf.image',
+                            {'name': 'docker.io/cityverse/amf', 'tag': tag + '@' + digest}))
+        commands.append(import_command(archive, 'docker.io/cityverse/amf@' + digest))
     for name, entry in load().items():
         if entry['kind'] != 'built' or not entry.get('receipt'):
             continue
@@ -206,6 +231,10 @@ def cmd_values(args):
                 fail('expected the registration pair receipt with NSSAI authorization', 2)
             if args.require_serving_cell_identity and receipt.get('patchesSha256',{}).get('fru-gnb-serving-cell.patch') != 'c14ca2e5b67b811b468cc99ee35baf124189b61bc12f32c4180a8c9748abf30b':
                 fail('Build the current registration pair to obtain distinct NGAP cell identities', 2)
+            if args.managed_pcf_archive is not None:
+                patch = ROOT / 'backend/onprem/images/patches/fru-dynamic-qos.patch'
+                if receipt.get('patchesSha256', {}).get(patch.name) != hashlib.sha256(patch.read_bytes()).hexdigest():
+                    fail('Dynamic PCC requires a current gNB/UE pair. Rebuild with make image-ue in a fresh BUILD directory.', 2)
             merge(overlay, nest('images.gnb', ref))
         if entry.get('chartValue'):
             merge(overlay, nest(entry['chartValue'], ref))
@@ -257,6 +286,8 @@ def main():
     p.add_argument('--output')
     p.add_argument('--hostname', help='Kubernetes node hostname; include the default Ubuntu overlay for it')
     p.add_argument('--managed-smf-archive', help='OCI archive from docker save cityverse/smf:managed-session-qos')
+    p.add_argument('--managed-pcf-archive', help='OCI archive from docker save cityverse/pcf:dynamic-pcc; omit to keep the stock PCF')
+    p.add_argument('--managed-amf-archive', help='OCI archive from docker save of the N1 Content-ID fixed AMF; required with --managed-pcf-archive')
     p.add_argument('--traffic-manager-archive', help='OCI archive from the source-built patched traffic manager')
     args = parser.parse_args()
     if args.command == 'list':

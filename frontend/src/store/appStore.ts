@@ -145,7 +145,7 @@ function normalizeMetrics(metrics: Partial<NetworkMetrics> | undefined): Network
     upfPodCount: Number(merged.upfPodCount || 0),
     amfPodCount: Number(merged.amfPodCount || 0),
     gtpPacketsPerSec: Number(merged.gtpPacketsPerSec || 0),
-    pduSessionCount: Number(merged.pduSessionCount || 0),
+    pduSessionCount: merged.pduSessionCount === null ? null : Number(merged.pduSessionCount || 0),
     latencyMs: Number(merged.latencyMs || 0),
     throughputMbps: Number(merged.throughputMbps || 0),
     timestamp: Number(merged.timestamp || Date.now()),

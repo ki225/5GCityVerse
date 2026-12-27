@@ -5,7 +5,82 @@ export type GoalObjective = 'quality' | 'cost' | 'balanced'
 export type GoalTarget = { demandId: string; metric: GoalMetric; threshold: number; limit?: number; priority: number }
 export type ManagementGoalsValue = {
   targets: GoalTarget[]; objective: GoalObjective; allowScaling: boolean; allowReconnect: boolean; maxDecisions: number
+  // TS 23.501 §5.7.2.6 (Aggregate Bit Rates): Session-AMBR 由該 PDU Session 的所有 non-GBR QoS Flow 共用。
+  // TS 28.312 §4.2.2、§4.2.3: 意圖管理目標。此欄位與其啟用方式為本機實驗契約，非規範定義。
+  sessionAmbrKbps?: { uplink: number; downlink: number }
+  qosPolicy?: QosPolicy
 }
+
+// 使用者明確授權一次 PCF 政策嘗試：PCC rule（TS 23.503 §6.3.1）或 Session-AMBR（TS 23.503 §6.4）。
+// 欄位名稱、設定檔名稱與觸發條件是本機契約。5QI 對應與 GBR 資源類型見 TS 23.501 §5.7.4、Table 5.7.4-1。
+export const qosProfiles = {
+  data: { label: '一般數據', fiveQi: 9, gbr: false }, interactive: { label: '互動', fiveQi: 7, gbr: false },
+  voice: { label: '語音', fiveQi: 1, gbr: true }, conference: { label: '視訊會議', fiveQi: 2, gbr: true },
+  gaming: { label: '即時遊戲', fiveQi: 3, gbr: true }, stream: { label: '緩衝串流', fiveQi: 4, gbr: true },
+  // TS 23.501 §5.7.2.6: 只調整 Session-AMBR，不建立專屬 QoS Flow。
+  session: { label: '僅調整 Session-AMBR', fiveQi: 9, gbr: false },
+}
+export const qosTriggers = { afterBaseline: '取得基準量測後套用', onViolation: '僅在基準未達標時套用' }
+export type QosRates = { ul: number; dl: number }
+export type QosPolicy = {
+  profile: keyof typeof qosProfiles; maxKbps: QosRates; allowGbr: boolean; gbrKbps?: QosRates; trigger: keyof typeof qosTriggers
+}
+// 本機策略：速率上限。
+export const qosRateMax = { maxKbps: 100_000, gbrKbps: 20_000 }
+
+export function qosRateText(pair: QosRates | null, direction?: string | null) {
+  if (!pair) return '沒有紀錄'
+  const ul = `上行 ${Number.isFinite(pair.ul) ? pair.ul : '未填'}`
+  const dl = `下行 ${Number.isFinite(pair.dl) ? pair.dl : '未填'}`
+  switch (direction?.toUpperCase()) {
+    case 'UL': case 'UPLINK': return `${ul} kbps`
+    case 'DL': case 'DOWNLINK': return `${dl} kbps`
+    default: return `${ul}／${dl} kbps`
+  }
+}
+
+export function qosPolicySummary(policy: QosPolicy, direction?: string) {
+  const rates = `最大${qosRateText(policy.maxKbps, direction)}`
+  const gfbr = policy.gbrKbps ? `・GFBR ${qosRateText(policy.gbrKbps)}` : ''
+  return `${qosProfiles[policy.profile].label}・${qosTriggers[policy.trigger]}・${rates}${gfbr}`
+}
+
+export const hasKey = <T extends object>(table: T, key: PropertyKey): key is keyof T => Object.prototype.hasOwnProperty.call(table, key)
+
+/** 與後端相同的限制。單一需求與互斥是本機策略；bidirectional 僅在呼叫端知道流量方向時傳入。 */
+export function qosPolicyErrors(value: ManagementGoalsValue, demandCount: number, bidirectional?: boolean): string[] {
+  const policy = value.qosPolicy
+  if (!policy) return []
+  if (!hasKey(qosProfiles, policy.profile)) return ['QoS 設定檔無效。']
+  const errors: string[] = []
+  const { gbr } = qosProfiles[policy.profile]
+  if (!hasKey(qosTriggers, policy.trigger)) errors.push('QoS 政策觸發條件無效。')
+  if (demandCount !== 1 || value.allowScaling || value.allowReconnect || value.sessionAmbrKbps)
+    errors.push('PCF QoS 政策限單一需求，且不可與自動擴充、重新連線或直接 QER 限速並用。')
+  if (bidirectional === false && (gbr || policy.profile === 'session'))
+    errors.push('GBR 設定檔與 Session-AMBR 需要雙向流量。')
+  // TS 23.501 §5.7.2.5: GFBR/MFBR 只適用 GBR QoS Flow；需另行同意是本機策略。
+  if (policy.allowGbr !== gbr || (policy.gbrKbps !== undefined) !== gbr)
+    errors.push(gbr ? '此設定檔需要保證位元速率，請勾選 GBR 同意並填寫數值。' : '此設定檔不可設定 GBR。')
+  for (const [key, text] of [['maxKbps', '最大速率'], ['gbrKbps', '保證速率']] as const) {
+    const rates = policy[key]
+    if (rates && ![rates.ul, rates.dl].every(n => Number.isInteger(n) && n >= 1 && n <= qosRateMax[key]))
+      errors.push(`${text}須為 1 到 ${qosRateMax[key]} 的整數（kbps）。`)
+    // TS 24.501 §9.11.4.12、§9.11.4.14。NAS 速率欄位為 16 位元，這裡最高可填 100 Mbps。
+    else if (rates && (gbr || policy.profile === 'session') && [rates.ul, rates.dl].some(n => n > 65535 && n % 4 !== 0))
+      errors.push(`${text}超過 65535 kbps 時，請填入 4 的倍數，才能以 NAS 精確傳送。`)
+  }
+  if (policy.gbrKbps && (policy.gbrKbps.ul > policy.maxKbps.ul || policy.gbrKbps.dl > policy.maxKbps.dl))
+    errors.push('保證速率不可高於同方向的最大速率。')
+  return errors
+}
+
+// 以下範圍與組合限制是本機策略，非 3GPP 規範。
+export const sessionAmbrRange = { min: 100, max: 100_000 }
+export const validSessionAmbrRate = (n: unknown) =>
+  typeof n === 'number' && Number.isInteger(n) && n >= sessionAmbrRange.min && n <= sessionAmbrRange.max
+export const sessionAmbrAllowed = (value: Pick<ManagementGoalsValue, 'allowScaling' | 'allowReconnect'>, demandCount: number) =>
+  demandCount === 1 && !value.allowScaling && !value.allowReconnect
 
 export const emptyManagementGoals: ManagementGoalsValue = { targets: [], objective: 'balanced', allowScaling: false, allowReconnect: false, maxDecisions: 5 }
 
@@ -17,8 +92,8 @@ export const metricUnits: Record<GoalMetric, { unit: string; scale: number; comp
 export const formatGoal = (metric: GoalMetric, value: number) =>
   `${Number((value / metricUnits[metric].scale).toFixed(6))} ${metricUnits[metric].unit}`
 
-export function validateGoals(value: ManagementGoalsValue, demands: ServiceDemand[]): string[] {
-  const errors: string[] = []
+export function validateGoals(value: ManagementGoalsValue, demands: ServiceDemand[], bidirectional?: boolean): string[] {
+  const errors: string[] = qosPolicyErrors(value, demands.length, bidirectional)
   const seen = new Set<string>()
   value.targets.forEach((target, i) => {
     const demand = demands.find(row => row.demandId === target.demandId)
@@ -38,6 +113,13 @@ export function validateGoals(value: ManagementGoalsValue, demands: ServiceDeman
   })
   if (!Number.isInteger(value.maxDecisions) || value.maxDecisions < 1 || value.maxDecisions > 20) errors.push('決策次數上限須為 1 到 20 的整數。')
   if (value.allowReconnect && !value.allowScaling) errors.push('允許重新連線必須同時允許擴充。')
+  const ambr = value.sessionAmbrKbps
+  if (ambr) {
+    if (!sessionAmbrAllowed(value, demands.length)) errors.push('速率上限實驗限單一需求，且不可同時允許自動擴充或重新連線。')
+    for (const [direction, text] of [['uplink', '上行'], ['downlink', '下行']] as const)
+      if (!validSessionAmbrRate(ambr[direction]))
+        errors.push(`${text}速率上限須為 ${sessionAmbrRange.min} 到 ${sessionAmbrRange.max} 的整數（kbps）。`)
+  }
   return errors
 }
 

@@ -27,6 +27,9 @@ class ScenarioScheduleRepository:
             db.execute('CREATE TABLE IF NOT EXISTS rounds (ordinal INTEGER PRIMARY KEY AUTOINCREMENT, '
                        'round_id TEXT UNIQUE NOT NULL, network_json TEXT NOT NULL, '
                        'snapshot TEXT NOT NULL, released INTEGER NOT NULL DEFAULT 0)')
+            # Private PCC cleanup state (holds SUPI and addresses): kept outside every round snapshot.
+            db.execute('CREATE TABLE IF NOT EXISTS pcc_checkpoints (round_id TEXT NOT NULL, demand_id TEXT NOT NULL, '
+                       'checkpoint TEXT NOT NULL, PRIMARY KEY(round_id,demand_id))')
             db.execute('CREATE TABLE IF NOT EXISTS city_session_bindings (ue_id TEXT PRIMARY KEY, '
                        'pod_uid TEXT NOT NULL, session_id INTEGER NOT NULL, observed_at TEXT NOT NULL)')
             db.execute('CREATE TABLE IF NOT EXISTS intent_traffic_window_archive ('

@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react'
 import { formatRate } from '../../domain/rateFormat'
 import { retryCityDiscussion } from '../../../onprem/services/scenarioFlow'
 import { readAssurance, setAgentMode, type Assurance, type Mode } from '../../../services/intent/assurance'
-import { WorkspaceError } from '../../../services/intent/cityDemandWorkspace'
 
 const labels: Record<string, string> = {
   app_received_bps: '平均接收速率', app_rtt_ms: '往返時間 P95', app_probe_loss_ratio: '探測遺失率',
@@ -37,10 +36,12 @@ export function AgentAssurance(props: Props) {
 }
 
 export function useRoundAssurance(roundId: string, intervalMs: number, reload = 0) {
-  const [data, setData] = useState<Assurance>()
+  const [data, setData] = useState<Assurance | null>()
   const [loadFailed, setLoadFailed] = useState(false)
+  const ended = data === null
 
   useEffect(() => {
+    if (ended) return
     const abort = new AbortController()
     let loading = false
     async function load() {
@@ -49,13 +50,8 @@ export function useRoundAssurance(roundId: string, intervalMs: number, reload = 
       try {
         const value = await readAssurance(roundId, abort.signal)
         if (!abort.signal.aborted) { setData(value); setLoadFailed(false) }
-      } catch (error) {
-        if (abort.signal.aborted) return
-        // The round may end between the /current poll and this request.
-        if (error instanceof WorkspaceError && error.status === 409 && error.code === 'agent.not_running') {
-          setData(undefined)
-          setLoadFailed(false)
-        } else setLoadFailed(true)
+      } catch {
+        if (!abort.signal.aborted) setLoadFailed(true)
       } finally { loading = false }
     }
     const refresh = () => void load()
@@ -63,7 +59,7 @@ export function useRoundAssurance(roundId: string, intervalMs: number, reload = 
     const timer = setInterval(refresh, intervalMs)
     document.addEventListener('visibilitychange', refresh)
     return () => { abort.abort(); clearInterval(timer); document.removeEventListener('visibilitychange', refresh) }
-  }, [roundId, intervalMs, reload])
+  }, [roundId, intervalMs, reload, ended])
   return { data, setData, loadFailed }
 }
 
@@ -97,12 +93,14 @@ function Panel({ roundId, onRenegotiate }: Props) {
   }
 
   const manual = data?.mode === 'manual'
+  const name = assuranceName(data)
 
   return <details data-testid="agent-assurance" className="space-y-2 rounded border p-3 text-xs" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary className="font-bold">閉環保證{data && <span role="status" className="ml-2">{label(data.status)} · {manual ? '手動接管' : '自動閉環'}{data.needsRenegotiation && ' · 需要重新協商'}</span>}</summary>
     {loadFailed && <p role="alert" className="text-red-700">保證資料讀取失敗，顯示內容可能不是最新。</p>}
     {actionFailed && <p role="alert" className="text-red-700">模式切換結果未確認，請核對最新狀態後再操作。</p>}
-    {!data && !loadFailed && <p>讀取中。</p>}
+    {data === null && <p>回合已停止，即時監測已結束。</p>}
+    {data === undefined && !loadFailed && <p>讀取中。</p>}
     <p>手動接管會停止之後的自動決策並拒絕待核准項目，已在執行的原生操作仍可能完成，也可以手動重試。</p>
     <button type="button" disabled={busy || !data || loadFailed} onClick={() => void control(manual ? 'automatic' : 'manual')} className="min-h-9 rounded border px-3">{manual ? '恢復自動' : '手動接管'}</button>
     {manual && <button type="button" disabled={busy || loadFailed} onClick={() => void requestDecision()} className="ml-2 min-h-9 rounded border px-3">要求單次決策</button>}
@@ -116,25 +114,36 @@ function Panel({ roundId, onRenegotiate }: Props) {
       <section aria-label="需求達標狀態">
         <h4 className="font-bold">需求達標狀態</h4>
         {data.demands.map(row => <details key={row.id} className="break-all">
-          <summary>{row.id} · {label(row.status)} · 連續違反 {row.breaches} 次 · 量測 {row.ageSeconds === null ? '無' : seconds(row.ageSeconds)}</summary>
+          <summary>{name(row.id)} · {label(row.status)} · 連續違反 {row.breaches} 次 · 量測 {row.ageSeconds === null ? '無' : seconds(row.ageSeconds)}</summary>
           {row.reasons.length > 0 && <p>{reasons(row.reasons)}</p>}
           {row.values.map(m => <p key={m.id} className={m.met === false ? 'text-amber-800' : ''}>
             {label(m.metric)} {display(m.value, m.unit)} · 目標 {m.comparator === 'gte' ? '≥' : '≤'} {display(m.threshold, m.unit)}
           </p>)}
         </details>)}
       </section>
-      <ResourceEvidence data={data} />
-      <AgentEvidence data={data} />
+      <ResourceEvidence data={data} name={name} />
+      <AgentEvidence data={data} name={name} />
     </>}
   </details>
 }
 
-export function ResourceEvidence({ data }: { data: Assurance }) {
+// Agent evidence can also identify a workload by its human-readable name.
+export function assuranceName(data: Assurance | null | undefined) {
+  return (id: string) => {
+    const index = data?.demands.findIndex(row => row.id === id) ?? -1
+    if (index >= 0) return `需求 ${index + 1}`
+    return /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id) ? '未命名需求' : id
+  }
+}
+
+type EvidenceProps = { data: Assurance; name: (id: string) => string }
+
+export function ResourceEvidence({ data, name }: EvidenceProps) {
   return <>
     <section aria-label="資源新鮮度">
       <h4 className="font-bold">資源新鮮度</h4>
       <p>{data.resources.map(row => `${row.kind} ${label(row.status)}`).join(' · ')}</p>
-      {data.metrics.map(row => <p key={row.id} className="break-all">{row.id} 指標 {label(row.status)} · {seconds(row.ageSeconds)}</p>)}
+      {data.metrics.map(row => <p key={row.id} className="break-all">{name(row.id)} 指標 {label(row.status)} · {seconds(row.ageSeconds)}</p>)}
     </section>
     <section aria-label="節點配置">
       <h4 className="font-bold">節點配置 · {label(data.nodeStatus)}</h4>
@@ -147,7 +156,7 @@ export function ResourceEvidence({ data }: { data: Assurance }) {
   </>
 }
 
-export function AgentEvidence({ data }: { data: Assurance }) {
+export function AgentEvidence({ data, name }: EvidenceProps) {
   return <>
     <section aria-label="代理審查">
       <h4 className="font-bold">代理審查</h4>
@@ -156,7 +165,7 @@ export function AgentEvidence({ data }: { data: Assurance }) {
         <summary>{label(review.sender)} · {label(review.assessment)}{review.reasons.length > 0 && ` · ${reasons(review.reasons)}`}</summary>
         <p>共 {review.total} 項證據，顯示 {review.items.length} 項</p>
         <ul className="max-h-48 overflow-auto">{review.items.map((item, index) => <li key={index} className="break-all">
-          {item.id ?? '整體'} · {label(item.assessment)}{item.reasons.length > 0 && ` · ${reasons(item.reasons)}`}
+          {item.id ? name(item.id) : '整體'} · {label(item.assessment)}{item.reasons.length > 0 && ` · ${reasons(item.reasons)}`}
         </li>)}</ul>
       </details>)}
     </section>

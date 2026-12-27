@@ -131,7 +131,8 @@ export class CityDemandWorkspaceModel {
       }
       this.publish({error:error instanceof WorkspaceError?error.code:'workspace_request_failed',
         ...(mutation?{uncertain:!definitive}:{}),...(!preserveCatalogOnConflict&&definitive&&error instanceof WorkspaceError&&error.status===409
-          &&!['negotiation.pending','capacity_exceeded','empty_demands','scenario.demand_exceeds_application_slots',
+          // Local UI policy: the user fixes these by editing the draft, so keep the editor on screen.
+          &&!['negotiation.pending','capacity_exceeded','empty_demands','no_coverage','scenario.demand_exceeds_application_slots',
             'throughput_exceeds_offered','rtt_exceeded','rate_exceeded','loss_exceeded','intent.admission_mismatch',
             'intent.admission_required','intent.already_admitted','intent.run_owned'].includes(error.code)?{catalog:null}:{})})
     }finally{
@@ -202,7 +203,7 @@ export class CityDemandWorkspaceModel {
       const row=rows.find(item=>item.demandId===id)
       return row&&JSON.stringify([row.ueId,row.serviceId,row.traffic.profileId])
     }
-    return {...goals,allowScaling:false,allowReconnect:false,
+    return {...goals,allowScaling:false,allowReconnect:false,sessionAmbrKbps:undefined,qosPolicy:undefined,
       targets:goals.targets.filter(target=>identity(demands,target.demandId)===identity(previous,target.demandId))}
   }
   setManagementGoals=(value:ManagementGoalsValue)=>{
@@ -225,7 +226,8 @@ export class CityDemandWorkspaceModel {
     if(this.live()||pending||uncertain||!catalog?.actionAvailability.create)return false
     const demands=this.localDemands(previous,catalog,draft?.scenarioRunId===previous.scenarioRunId?local:[])
     const source=goals??previous.managementGoals
-    const managementGoals=source&&{...source,allowScaling:false,allowReconnect:false}
+    // 本機策略：授權、速率上限實驗與 PCF 政策不隨需求沿用，下一輪須重新勾選。
+    const managementGoals=source&&{...source,allowScaling:false,allowReconnect:false,sessionAmbrKbps:undefined,qosPolicy:undefined}
     try{
       validateServiceDemands(demands,catalog)
       if(managementGoals)validateManagementGoals(managementGoals,demands)
@@ -517,15 +519,40 @@ export class CityDemandWorkspaceModel {
       ??this.roundCommandKey(submission.roundId??submission.queueId,'city-demand-stop-command')
     this.stopReadiness()
     this.publish({stopFailed:false,nativeStopRequested:true,nativeReadiness:null,nativeObservedAt:0,nativeReadinessPending:false})
-    await this.action(async()=>{
-      // A reserved round ID is not an active round: withdrawal owns queued work.
-      if(mayCancelQueuedSubmission(submission)){
-        const receipt=parseScenarioSubmission(await this.port.cancel(submission.queueId))
-        if(!cancelledSubmissionMatches(submission,receipt))throw Error('submission_cancellation_unconfirmed')
+    const draft=this.value.nativeDraft!,catalog=this.startupCatalog
+    await this.action(async signal=>{
+      // The shown status can lag the server: re-read the same submission before choosing withdraw or end.
+      const reread=async()=>{
+        if(!catalog)return
+        try{
+          const {nativeExecution}=await this.port.read(catalog,draft.scenarioRunId,signal)
+          const fresh=nativeExecution.submission
+          if(fresh&&fresh.queueId===submission.queueId&&fresh.requestId===submission.requestId
+            &&(submission.roundId===null||fresh.roundId===submission.roundId))
+            return {fresh,key:nativeExecution.resumeEndCommandKey??commandKey}
+        }catch{signal.throwIfAborted()}
       }
-      else await this.port.stop(submission.roundId!,commandKey)
+      // True when the matched round was ended or is already terminal.
+      const settle=async(current:Awaited<ReturnType<typeof reread>>)=>{
+        const status=current?.fresh.status
+        if(status==='completed'||status==='cancelled')return true
+        if(status!=='active'||!current!.fresh.roundId)return false
+        await this.port.stop(current!.fresh.roundId,current!.key)
+        return true
+      }
+      // A reserved round ID is not an active round: withdrawal owns queued work.
+      if(!mayCancelQueuedSubmission(submission))await this.port.stop(submission.roundId!,commandKey)
+      else if(!await settle(await reread())){
+        try{
+          const receipt=parseScenarioSubmission(await this.port.cancel(submission.queueId))
+          if(!cancelledSubmissionMatches(submission,receipt))throw Error('submission_cancellation_unconfirmed')
+        }catch(error){
+          // The round started between the read and the withdrawal: one re-read, no further retries.
+          if(!(error instanceof WorkspaceError&&error.code==='SUBMISSION_ALREADY_STARTED')||!await settle(await reread()))throw error
+        }
+      }
       return {nativeStopRequested:true}
-    },{mutation:true,retry:this.readNativeProgress,runId:this.value.nativeDraft?.scenarioRunId})
+    },{mutation:true,retry:this.readNativeProgress,runId:draft.scenarioRunId})
     // A definitive rejection has no effect to reconcile; an unknown outcome must never be re-dispatched.
     if(this.value.error&&!this.value.uncertain)this.publish({nativeStopRequested:false,stopFailed:true})
     if(!this.value.error)await this.readNativeProgress()

@@ -2,6 +2,7 @@
 
 The round stores only ``baseline`` and ``final``; decisions and live status are projected on read.
 """
+from copy import deepcopy
 import time
 
 from backend.onprem.domain.scenarios.assurance import assurance
@@ -9,8 +10,15 @@ from backend.onprem.domain.scenarios.assurance import assurance
 _DECISIONS = 20
 
 
-def new_report(run, revision, intent_id=None):
-    return dict(intentId=intent_id, roundId=run, revision=revision, baseline=None, final=None)
+def new_report(run, revision, intent_id=None, goals=None):
+    report = dict(intentId=intent_id, roundId=run, revision=revision, baseline=None, final=None)
+    if goals and "sessionAmbrKbps" in goals:
+        # SMF/QER readback state of the cap (TS 23.501 §5.7.2.6), separate from the KPI verdict.
+        report["sessionAmbr"] = dict(status="pending", requested=dict(goals["sessionAmbrKbps"]))
+    if goals and "qosPolicy" in goals:
+        # PCC rule / Session-AMBR trial state (TS 23.503 §6.3.1, §6.4); "pending" claims nothing applied.
+        report["qosPolicy"] = dict(status="pending", requested=deepcopy(goals["qosPolicy"]))
+    return report
 
 
 def _assurance(snapshot, now):
@@ -34,6 +42,12 @@ def freeze_final(snapshot, stage, now):
     report = snapshot.get("managementReport")
     if not report or report["final"] or stage not in ("cleaning", "completed", "failed"):
         return
+    policy = report.get("qosPolicy") or {}
+    if (policy.get("status") not in (None, "skipped")
+            and not (policy.get("observation") or {}).get("evidence")):
+        # Local reporting: an interrupted trial cannot reuse a pre-policy
+        # success. Its original baseline and raw samples remain available.
+        snapshot = dict(snapshot, recentIntervals=[])
     report["final"] = _assurance(
         snapshot if snapshot["stage"] == "running" else dict(snapshot, stage=stage), now)
 
@@ -86,6 +100,9 @@ def project(snapshot, *, now=None):
     if not snapshot or "managementReport" not in snapshot:
         return snapshot
     report, stage = snapshot["managementReport"], snapshot["stage"]
+    rows = (snapshot.get("startupReceipt") or {}).get("demands") or ()
+    if report.get("qosPolicy") and len(rows) == 1:
+        report = dict(report, qosPolicy=dict(report["qosPolicy"], direction=rows[0].get("direction")))
     current = report["final"]
     if current is None and stage == "running":
         current = _assurance(snapshot, time.time() if now is None else now)

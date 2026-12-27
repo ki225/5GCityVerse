@@ -8,6 +8,8 @@ export interface DemandLimits {
   slotSource?: 'commissioned' | 'city-definition' | null
   /** Why the limit is unknown (or why the commissioned slots were not used); absent on older backends. */
   slotReasonCode?: string | null
+  /** Whether dynamic PCC is commissioned (local policy gate for TS 29.514 §4.2 N5); absent means unknown. */
+  dynamicPcc?: boolean
 }
 /** `max` is null when the capacity is unknown: nothing is invented and adding is not blocked
  * (the backend answers 422 on submit if the real capacity is exceeded). */

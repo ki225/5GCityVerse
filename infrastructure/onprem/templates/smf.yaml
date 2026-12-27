@@ -80,7 +80,8 @@ data:
       urrPeriod: 10
       urrThreshold: 1000000
       requestedUnit: 1000
-      t3591: {enable: true, expireTime: 16s, maxRetryTimes: 3}
+      # TS 24.501 §6.3.2.5, Table 10.3.2 — four retransmissions, abort at the fifth expiry.
+      t3591: {enable: true, expireTime: 16s, maxRetryTimes: 4}
       t3592: {enable: true, expireTime: 16s, maxRetryTimes: 3}
     logger: {enable: true, level: info, reportCaller: false}
   uerouting.yaml: |

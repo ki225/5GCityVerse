@@ -12,6 +12,12 @@ SOCKET = '/run/fru-control/ue.sock'
 BINARY = '/free-ran-ue/free-ran-ue'
 
 
+def ue_exited(pod):
+    # restartPolicy is Never, while the traffic sidecar keeps the Pod Running.
+    return any(c['name'] == 'ue' and 'terminated' in c.get('state', {})
+               for c in (pod or {}).get('status', {}).get('containerStatuses', ()))
+
+
 @dataclass(frozen=True, order=True)
 class AuthorizedService:
     dnn: str

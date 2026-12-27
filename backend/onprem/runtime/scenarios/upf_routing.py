@@ -8,7 +8,7 @@ import msgspec
 from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.domain.intents.city_resolution import OBSERVE_CONTINUITY
 from backend.onprem.domain.scenarios.assurance import assurance
-from backend.onprem.runtime.resources.bootstrap_workloads import ue_exited
+from backend.onprem.domain.evidence.registration import ue_exited
 from backend.onprem.runtime.scenarios.demand_resources import DemandResources
 from backend.onprem.runtime.traffic.scenario_job import ScenarioJob
 from backend.onprem.runtime.ue.scenario_latency import ScenarioLatency
@@ -110,7 +110,8 @@ async def reroute(context, run, body, deployment, *, restore=None):
             await save(ops.row, jobId=job, sessionOperationId='pdu-' + job, upfId=upf, pduEstablished=False)
         await group[0].select_upf()
         for ops in group:
-            await save(ops.row, **await ops.session())
+            with ops.session_binding() as establish:
+                await save(ops.row, **await establish())
         if latency.enabled:
             targets = []
             for ops in group:

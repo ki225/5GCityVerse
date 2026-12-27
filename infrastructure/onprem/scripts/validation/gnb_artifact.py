@@ -52,6 +52,8 @@ def verify_from_environment(image, gnb_configuration, *, profile=HISTORICAL_GNB,
         "fru-multi-upf.patch": "2411404030ac06581af3544847070a945ad9548298aaeb0cadffb3e1db11371f",
         "fru-ue-reconnect.patch": "ed5347c9de225d51a66ebad7483dbb5dc7bef876efd63bbb43f6a2953f905c11",
     }
+    if "fru-dynamic-qos.patch" in receipt["patchesSha256"]:
+        routing["fru-dynamic-qos.patch"] = "d30c0c21ff2f7939cf36ed3d267cb959db369e0ff697c874a7047906c3888770"
     if multi_upf or routing.keys() & receipt["patchesSha256"].keys():
         require(profile == REGISTRATION_PAIR and routing.items() <= receipt["patchesSha256"].items(),
                 "multi-UPF city requires the routing and reconnect image")

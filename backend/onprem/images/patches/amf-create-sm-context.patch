@@ -1,0 +1,32 @@
+diff --git a/internal/sbi/consumer/smf_service.go b/internal/sbi/consumer/smf_service.go
+index 50a9eff..4875f36 100644
+--- a/internal/sbi/consumer/smf_service.go
++++ b/internal/sbi/consumer/smf_service.go
+@@ -1,6 +1,7 @@
+ package consumer
+ 
+ import (
++	"errors"
+ 	"fmt"
+ 	"net/url"
+ 	"strconv"
+@@ -178,8 +179,19 @@ func (s *nsmfService) SendCreateSmContextRequest(ue *amf_context.AmfUe, smContex
+ 	if err != nil {
+ 		return "", nil, nil, err
+ 	}
++	// Nsmf_PDUSession_CreateSMContext Request (TS 23.502 §4.3.2.2.1 step 3).
+ 	postSmContextReponse, localErr := client.SMContextsCollectionApi.
+ 		PostSmContexts(ctx, &postSmContextsRequest)
++	// Local transport choice, not spec behavior: golang.org/x/net/http2 returns this unexported error
++	// only before assigning a stream to a connection's first request, so nothing was sent and one
++	// resend of the same request is safe. No other failure is retried.
++	var urlErr *url.Error
++	if errors.As(localErr, &urlErr) && urlErr.Op == "Post" &&
++		urlErr.Err.Error() == "http2: client conn could not be established" &&
++		ctx.Err() == nil && postSmContextReponse == nil {
++		postSmContextReponse, localErr = client.SMContextsCollectionApi.
++			PostSmContexts(ctx, &postSmContextsRequest)
++	}
+ 	if localErr == nil {
+ 		location := postSmContextReponse.Location
+ 

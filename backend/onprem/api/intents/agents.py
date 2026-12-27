@@ -37,6 +37,11 @@ class AgentController:
             raise ApplicationError(503, 'agent.observation_unavailable', 'Network observer unavailable')
         store = coordinator.direct.store
         current = await invoke(store.current, run)
+        # The live panel can poll after the round has left the running stage.
+        # Keep strict reads and unknown round IDs on the original error path.
+        if current and current['stage'] in ('cleaning', 'completed', 'failed') and request.query_params.get('poll') == 'true':
+            return JSONResponse(dict(roundId=run, stage=current['stage'], live=False),
+                                headers={'Cache-Control': 'no-store'})
         if not current or current['stage'] != 'running':
             raise ApplicationError(409, 'agent.not_running', 'Network state requires a running round')
         body, rtt = await invoke(store.decision_inputs, run)

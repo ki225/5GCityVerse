@@ -9,7 +9,11 @@
 !patches/session-ambr-authorization.patch
 !patches/path-cache-concurrency.patch
 !patches/managed-qos.patch
+!patches/direct-session-selection.patch
+!patches/dynamic-pcc.patch
 !managed/
 !managed/*.go
+!managed/context/
+!managed/context/*.go
 !managed/processor/
 !managed/processor/*.go

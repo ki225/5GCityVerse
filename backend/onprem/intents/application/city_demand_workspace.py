@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import asyncio
 import hashlib
 import json
+import os
 import re
 
 from backend.onprem.domain.intents.contracts import CITY_START_REQUEST_PREFIX
@@ -63,12 +64,15 @@ class CityDemandWorkspace:
         slotSource: "commissioned" (deployment file) or "city-definition" (UE count of the current city).
         slotReasonCode: why the commissioned slots were not used, or why maxDemands is None.
         aiManagedMaxDemands: equals maxDemands when AI managed is on, else None.
+        dynamicPcc: whether commissioning set a PCF origin for N5 (TS 29.514 §4.2); the address is never exposed.
+        Gating the UI on it is local policy and does not claim the PCF is reachable or would authorise.
         """
         slots, source, reason = self._slots()
         total = sum(slots.values()) if slots is not None else None
         return {"applicationSlotsByProfile": slots, "maxDemands": total,
                 "aiManagedMaxDemands": total if self.ai_managed_enabled() else None,
-                "slotSource": source, "slotReasonCode": reason}
+                "slotSource": source, "slotReasonCode": reason,
+                "dynamicPcc": bool(os.environ.get("CITYVERSE_PCF_ORIGIN"))}
 
     def _city_slots(self):
         """One slot per city UE on the commissioned application profile (the commission_sources rule)."""
@@ -190,6 +194,9 @@ class CityDemandWorkspace:
                 goals = changed["managementGoals"]
                 goals["targets"] = [t for t in goals["targets"] if t["demandId"] in ids]
                 goals.update(allowScaling=False, allowReconnect=False)
+                # Local policy: a write authorisation covers only the demands it was given for.
+                goals.pop('sessionAmbrKbps', None)
+                goals.pop('qosPolicy', None)
             resolve_city_intent(_request(changed), source=changed)
         return self.repository.update(city_id, run_id, revision, demands, self._now(), validate)
 

@@ -57,6 +57,15 @@
         "objective": {"enum": ["quality", "cost", "balanced"]},
         "allowScaling": {"type": "boolean"}, "allowReconnect": {"type": "boolean"},
         "maxDecisions": {"type": "integer", "minimum": 1, "maximum": 20},
+        "sessionAmbrKbps": {
+          "$comment": "Opt-in UPF QER cap, TS 23.501 section 5.7.2 Aggregate Bit Rates; bounds are local policy.",
+          "type": "object", "additionalProperties": false, "required": ["uplink", "downlink"],
+          "properties": {
+            "uplink": {"type": "integer", "minimum": 100, "maximum": 100000},
+            "downlink": {"type": "integer", "minimum": 100, "maximum": 100000}
+          }
+        },
+        "qosPolicy": {"$ref": "#/$defs/QosPolicy"},
         "targets": {"type": "array", "maxItems": 1024, "items": {
           "type": "object", "additionalProperties": false,
           "required": ["demandId", "metric", "threshold", "priority"],
@@ -68,7 +77,37 @@
         }}
       },
       "if": {"properties": {"allowReconnect": {"const": true}}},
-      "then": {"properties": {"allowScaling": {"const": true}}}
+      "then": {"properties": {"allowScaling": {"const": true}}},
+      "dependentSchemas": {"qosPolicy": {
+        "properties": {"allowScaling": {"const": false}, "allowReconnect": {"const": false}},
+        "not": {"required": ["sessionAmbrKbps"]}
+      }}
+    },
+    "QosPolicy": {
+      "$comment": "Explicit opt-in PCC trial, TS 23.501 sections 5.7.4, 5.7.2.5, 5.7.2.6; TS 23.503 sections 6.3.1, 6.4. Bounds are local policy; gbrKbps <= maxKbps, one demand and direction are runtime checks.",
+      "type": "object", "additionalProperties": false, "required": ["profile", "maxKbps", "allowGbr", "trigger"],
+      "properties": {
+        "profile": {"enum": ["data", "interactive", "voice", "conference", "gaming", "stream", "session"]},
+        "maxKbps": {
+          "type": "object", "additionalProperties": false, "required": ["ul", "dl"],
+          "properties": {
+            "ul": {"type": "integer", "minimum": 1, "maximum": 100000},
+            "dl": {"type": "integer", "minimum": 1, "maximum": 100000}
+          }
+        },
+        "allowGbr": {"type": "boolean"},
+        "gbrKbps": {
+          "type": "object", "additionalProperties": false, "required": ["ul", "dl"],
+          "properties": {
+            "ul": {"type": "integer", "minimum": 1, "maximum": 20000},
+            "dl": {"type": "integer", "minimum": 1, "maximum": 20000}
+          }
+        },
+        "trigger": {"enum": ["afterBaseline", "onViolation"]}
+      },
+      "if": {"properties": {"profile": {"enum": ["voice", "conference", "gaming", "stream"]}}},
+      "then": {"required": ["gbrKbps"], "properties": {"allowGbr": {"const": true}}},
+      "else": {"not": {"required": ["gbrKbps"]}, "properties": {"allowGbr": {"const": false}}}
     },
     "CreateDraft": {
       "type": "object", "additionalProperties": false,

@@ -88,12 +88,8 @@ export class CityObject {
   }
 }
 
-export type BuildingType = 'house' | 'school' | 'hospital' | 'shop' | 'arena' | 'factory' | 'warehouse' | 'station'
-export class Building extends CityObject {
-  constructor(readonly buildingType: BuildingType, config: ObjectConfig) { super(`building:${buildingType}`, 'landscape', config) }
-}
 export class Landscape extends CityObject {
-  constructor(type: 'road' | 'water' | 'tree' | 'park', config: ObjectConfig) { super(type, 'landscape', config) }
+  constructor(type: 'road' | 'water', config: ObjectConfig) { super(type, 'landscape', config) }
 }
 export class Gnb extends CityObject {
   constructor(config: ObjectConfig) { super('gnb', 'network', { width: 0.16, depth: 0.16, height: 0.65, ...config }) }
@@ -322,8 +318,7 @@ export class CityMap {
   ordered(layer: MapLayer): readonly CityObject[] {
     let result = this.sorted.get(layer)
     if (!result) {
-      const ground = (item: CityObject) => ['road', 'water', 'park'].includes(item.kind) ? 0 : 1
-      result = [...this.items.values()].filter(item => item.layer === layer).sort((a, b) => ground(a) - ground(b) || a.position.x + a.position.y - b.position.x - b.position.y)
+      result = [...this.items.values()].filter(item => item.layer === layer).sort((a, b) => a.position.x + a.position.y - b.position.x - b.position.y)
       this.sorted.set(layer, result)
     }
     return result

@@ -1,4 +1,5 @@
 """HTTP views of a city's persisted demand milestones and receiver counters."""
+import json
 import time
 
 from backend.onprem.domain.evidence.topology import project_topology, unknown_nodes
@@ -13,7 +14,14 @@ def scenario_for(slice_name, fallback=None):
     return next((name for name, value in SCENARIO_SLICES.items() if value == slice_name), 'web_browsing')
 
 
-def current_view(snapshot, context, summary):
+def public_receipt(receipt):
+    """The SMF context reference belongs to recovery, not to the browser."""
+    return dict(receipt, demands=[
+        {k: v for k, v in row.items() if k != 'ambrSessionRef'} for row in receipt['demands']
+    ])
+
+
+def current_view(snapshot, context, summary, live_demands=None):
     stage = snapshot['stage']
     life = scenario_lifecycle(snapshot, {})
     can_start = stage == 'idle' or round_released(snapshot)
@@ -35,9 +43,10 @@ def current_view(snapshot, context, summary):
         result['viewSchema'] = 'cityverse.round-summary/v1'
     if not snapshot.get('roundId'):
         return result
+    result['startupReceipt'] = public_receipt(snapshot['startupReceipt'])
     bootstrap = context.city_bootstrap
     cells = context.bootstrap_commission.compiled['city']['gnbs'] if context.bootstrap_commission else ()
-    progress = project_connections(snapshot, bootstrap.residents, context.kube_cache, 0, 1, cells=cells)
+    progress = project_connections(snapshot, bootstrap.current_residents(), context.kube_cache, 0, 1, cells=cells, live_demands=live_demands)
     rows = []
     allocation = dict.fromkeys(snapshot['allocation']['events'], 0)
     for row in progress['ues']:
@@ -82,6 +91,7 @@ def observation_view(value, context, after, limit, scenario, archived=None):
         probe = row.get('applicationProbe') or {}
         count = probe.get('received', 0)
         rtt = probe.get('rttMs') or {}
+        job = [row.get(k) for k in ('demandId', 'nativeJobId', 'jobStartedAt', 'direction', 'pduSessionId')]
         return dict(**scope, id=f"{value['roundId']}:{row['sequence']}", sequence=row['sequence'],
             demandId=row['demandId'], ueId=row['ueId'], nativeJobId=row['nativeJobId'], scenario=name,
             slice=SCENARIO_SLICES[name], stage='traffic-active', source='receiver', quality='observed',
@@ -90,7 +100,8 @@ def observation_view(value, context, after, limit, scenario, archived=None):
             receivedDownlinkMbps=downlink.get('receivedMbps'),
             rttMs=rtt.get('mean'), rttP95Ms=rtt.get('p95') if count >= 20 else None, packets=packets, lostPackets=lost,
             lossPercent=100 * lost / packets if packets and lost is not None else None, policyRevision=value['policyRevision'],
-            comparisonFingerprint=None, targets=None)
+            # Local comparison scope: never compute a delta across jobs, directions or sessions.
+            comparisonFingerprint=None if any(v in (None, '') for v in job) else json.dumps(job), targets=None)
     samples = [sample(row) for row in value.get('recentIntervals', [])]
     latest = {s['demandId']: s for s in samples}
     selected = [sample(row) for row in archived] if archived is not None else [

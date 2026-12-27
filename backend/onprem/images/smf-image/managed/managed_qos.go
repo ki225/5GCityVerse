@@ -59,13 +59,19 @@ func startManagedQos() {
 				if err != nil {
 					return
 				}
-				serveManagedQos(conn, processor.DirectSessionRates)
+				serveManagedQosWire(conn, processor.DirectSessionRates)
 			}
 		}()
 	})
 }
 
 func serveManagedQos(conn *net.UnixConn, apply func(processor.SessionQerRequest) (map[string]interface{}, error)) {
+	serveManagedQosWire(conn, func(request processor.DirectQerRequest) (map[string]interface{}, error) {
+		return apply(request.SessionQerRequest)
+	})
+}
+
+func serveManagedQosWire(conn *net.UnixConn, apply func(processor.DirectQerRequest) (map[string]interface{}, error)) {
 	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(5 * time.Second))
 	body := make([]byte, 65536)
@@ -73,8 +79,8 @@ func serveManagedQos(conn *net.UnixConn, apply func(processor.SessionQerRequest)
 	if err != nil || flags&(syscall.MSG_TRUNC|syscall.MSG_CTRUNC) != 0 {
 		return
 	}
-	var request processor.SessionQerRequest
-	if json.Unmarshal(body[:n], &request) != nil || request.Phase != "direct" {
+	var request processor.DirectQerRequest
+	if json.Unmarshal(body[:n], &request) != nil || (request.Phase != "direct" && request.Phase != "read") {
 		return
 	}
 	reply, err := apply(request)

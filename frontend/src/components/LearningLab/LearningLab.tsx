@@ -3,8 +3,9 @@ import {useEffect,useMemo,useRef,useState} from 'react'
 import {FormalIntentProgress} from './FormalIntentProgress'
 import type {DemandSelection} from '../../city-map/components/demand/DemandEditor'
 import {CityNetworkMap} from '../../city-map/CityNetworkMap'
-import {CityDemandWorkspaceView,CityStartupView,useDemandWorkspace} from '../../city-map/components/demand/CityDemandWorkspace'
+import {CityDemandWorkspaceView,CityStartupView,executionStatus,useDemandWorkspace} from '../../city-map/components/demand/CityDemandWorkspace'
 import {ScenarioLaunchProgress} from '../../city-map/components/scenario/ScenarioLaunchProgress'
+import {describeConnection} from '../../city-map/components/scenario/UeConnectionProgressPanel'
 import {EventLogDrawer,DrawerProvider,useEventEntries} from '../../city-map/components/scenario/EventLogDrawer'
 import {useCityDemand} from '../../city-map/context/CityDemandContext'
 import {useFormalIntent} from '../../city-map/context/FormalIntentContext'
@@ -27,6 +28,7 @@ import {AgentAssurance} from '../../city-map/components/demand/AgentAssurance'
 import {ExperimentReview,LiveManagement} from './ExperimentManagement'
 import type {ManagementGoalsValue} from '../../city-map/domain/managementGoals'
 import {summarizeReceivers} from '../../city-map/domain/startupDisplay'
+import type {AssuranceSnapshot} from '../../services/intent/managementReport'
 import {mayCancelQueuedSubmission,mayStopCurrentRound} from '../../onprem/services/scenarioStop'
 import {intentEvidence} from '../../onprem/components/IntentWorkspace/intentPresentation'
 import '../../city-map/styles/city-workspace.css'
@@ -35,6 +37,21 @@ import { PulseValue, useCityIntro } from '../../city-map/components/CityMotion'
 import '../../city-map/styles/city-motion.css'
 import '../../city-map/styles/learning-steps.css'
 const STEPS = ['全城需求', '實驗進行中', '實驗結果'] as const;
+
+// Cleanup can append another receiver sample after the verdict, even after PCC removal.
+// Count a direction once if more than one target refers to the same observation.
+function finalReceivers({demands}: AssuranceSnapshot) {
+  let measured = 0, bps = 0
+  for (const demand of demands) {
+    const rates = new Map(demand.values.filter(v => v.metric === 'app_received_bps' && v.unit === 'bps')
+      .map(v => [v.direction, v.value]))
+    if (!rates.size || [...rates.values()].includes(null)) continue
+    measured++
+    for (const rate of rates.values()) bps += rate ?? 0
+  }
+  return {measured, total: demands.length, mbps: bps / 1e6}
+}
+
 function PanelTabs<T extends string>({label,tabs,value,onChange}:{label:string;tabs:readonly (readonly [T,string])[];value:T;onChange:(id:T)=>void}){
   return <div role="tablist" aria-label={label} className="learning-tabs" onKeyDown={e=>{
     const move=e.key==='ArrowRight'?1:e.key==='ArrowLeft'?-1:0
@@ -95,11 +112,27 @@ function LearningWorkspace(){
   const scope=native?.scenarioRunId??flow.reference?.roundId
   const currentRound=!!adapter.snapshot && (sub ? sub.roundId===adapter.snapshot.roundId && sub.requestId===adapter.snapshot.requestId : flow.sameRound || Boolean(formal.submission && formal.submission.traffic_request_id===adapter.snapshot.requestId))
   const scoped=currentRound?adapter:{...adapter,snapshot:null,observation:undefined,fresh:false}
+  const stopping=state.nativeStopRequested || scoped.snapshot?.stage==='cleaning' || connection.progress?.stage==='cleaning'
+  const showStartup=sub?.status!=='active' || (!stopping && connection.progress?.status!=='stopped')
+  const showConnection=Boolean(sub && !['completed','cancelled','blocked','interrupted'].includes(sub.status))
+  // Both badges use this round's connection progress after the first poll, preserving execution failures.
+  const execution=showStartup && showConnection && native ? executionStatus(native.nativeExecution) : undefined
+  const observation=describeConnection(connection,adapter.now,stopping)
+  const startupStatus=execution && execution!=='error' && connection.progress ? observation.status : execution
+  // The receiver summary shares the progress panel's count and freshness; ended rounds keep their saved samples.
+  const receiverProgress=showConnection ? {verified:observation.stale ? null : observation.data?.counts.receiverVerified??null,
+    requested:observation.data?.requestedUes??0} : undefined
+  // Round evidence for the header: the server snapshot, else this draft's active submission.
+  const snapshot=adapter.snapshot
+  const released=snapshot && (['idle','completed'].includes(snapshot.stage) || snapshot.stage==='failed' && snapshot.cleanupStatus==='verified')
+  const roundInUse=Boolean(adapter.fresh && snapshot?.roundId && !released
+    || roundId && connection.progress?.status!=='stopped' && !(released && snapshot.roundId===roundId))
   const intent=native && formal.active?.scenario_binding?.roundId!==scope ? null:formal.active
   const sameDraft=state.draft?.scenarioRunId===native?.scenarioRunId
   const discussion=native?.orchestration??(sameDraft?state.admission?.orchestration:undefined)??scoped.snapshot?.orchestration??intent?.latest_operation?.orchestration
-  const summary=summarizeReceivers(native?.nativeExecution.demands)
-  const assessed=native?.managementReport?.final?.status
+  const final=native?.managementReport?.final
+  const summary=final ? finalReceivers(final) : summarizeReceivers(native?.nativeExecution.demands)
+  const assessed=final?.status
   const met=assessed ? assessed==='met' : discussion?.observedFulfilment==='met'||(!native && intent && intentEvidence(intent,adapter.now/1000).satisfied)
   const failed=assessed ? assessed==='violated' : discussion?.observedFulfilment==='not_met'
   const stopNative=Boolean(sub && !['completed','cancelled'].includes(sub.status))
@@ -157,7 +190,7 @@ function LearningWorkspace(){
       {intro.phase!=='done' && <div className="city-intro-loader" aria-hidden="true"><i/></div>}
       <CityNetworkMap planning={step===1&&!legacyLive} model={model} state={state} selection={selection} onSelectDemand={setSelection} directions={directions} introStart={intro.start} round={state.nativeStopRequested || flow.stopping || connection.progress?.status==='stopped' ? null : round ?? null} progress={fresh?connection.progress:null}/>
       <section className="city-flow-panel flex min-h-0 min-w-0 flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white" aria-label="三階段城市實驗">
-        <header className="city-flow-heading"><h2>城市服務實驗</h2><CityBootstrapBadge/></header>
+        <header className="city-flow-heading"><h2>城市服務實驗</h2><CityBootstrapBadge roundInUse={roundInUse}/></header>
         <nav ref={stepTabs} className="city-flow-steps" aria-label="實驗步驟">{STEPS.map((label,i)=><button key={label} onAnimationEnd={e=>{if(e.animationName==='celebrate') e.currentTarget.classList.remove('celebrate')}} type="button" disabled={!stepOpen[i]&&step!==i+1} onClick={()=>setStep(i+1)} aria-current={step===i+1?'step':undefined}><span className="city-flow-step-number">{i+1}</span>{label}</button>)}</nav>
         {step===1 && <PanelTabs label="實驗設定" tabs={[['demand','流量設定'],['goals','AI 管理目標']]} value={setupTab} onChange={setSetupTab}/>}
         {step===2 && <PanelTabs label="實驗進行中" tabs={[['network','網路狀態'],['decisions','AI 決策']]} value={liveTab} onChange={setLiveTab}/>}
@@ -169,16 +202,16 @@ function LearningWorkspace(){
             <CatalogState failed={Boolean(city.catalogError)} refresh={city.refreshCatalog}/>)}
           {step===2 && <>
             {running&&live&&(native?.managementGoals
-              ? <LiveManagement roundId={round} decisions={liveTab==='decisions'}/>
+              ? <LiveManagement roundId={round} draft={native} decisions={liveTab==='decisions'}/>
               : <><AgentGovernance running/><AgentAssurance roundId={round}/></>)}
             <div role="tabpanel" id="learn-network-panel" aria-labelledby="learn-network-tab" hidden={liveTab!=='network'} className="space-y-3">
-            {sub ? <><CityStartupView state={state} refresh={model.refreshNative}
+            {sub ? <>{showStartup && <CityStartupView state={state} status={startupStatus} receiverProgress={receiverProgress} refresh={model.refreshNative}
               resumeApplication={model.hasPendingApplication()?()=>void model.resumePendingStartup():undefined}
               readReceiver={model.hasRetainedReceiver()?()=>void model.readRetainedReceiver():undefined}
               recoverWorkload={model.hasRetainedWorkload()?()=>void model.readRetainedReceiver(true):undefined}
               retryProbe={native?.managementGoals?undefined:id=>void model.resumePendingStartup(id)}
-              runDiscussion={native?.managementGoals?undefined:model.runDiscussion} canRunDiscussion={model.canRunDiscussion()}/>
-              {!['completed','cancelled','blocked','interrupted'].includes(sub.status) && <ScenarioLaunchProgress connection={connection}/>}</> : <ScenarioLaunchProgress/>}
+              runDiscussion={native?.managementGoals?undefined:model.runDiscussion} canRunDiscussion={model.canRunDiscussion()}/>}
+              {showConnection && <ScenarioLaunchProgress connection={connection} stopRequested={stopping} status={startupStatus}/>}</> : <ScenarioLaunchProgress/>}
             {!sub&&!flow.reference&&!flow.queued&&!flow.pending && <p>{terms.noScenario}</p>}
             <FormalIntentProgress submission={native&&!intent?null:formal.submission} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} error={formal.error}/>
             </div>
@@ -194,12 +227,12 @@ function LearningWorkspace(){
             <div role="tabpanel" id="learn-report-panel" aria-labelledby="learn-report-tab" hidden={resultTab!=='report'} className="space-y-3">
             <section className="result-card" data-testid="result-card"><header><h3>{terms.result}</h3>
               <StatusBadge status={met?'running':failed?'error':'unknown'} label={verdictMeta[met?'met':failed?'notMet':'undecided'].label}/></header>
-              <dl><div><dt>{terms.measured}</dt><dd>{native?summary.measured+' / '+summary.total:'—'}</dd></div>
-                <div><dt>{terms.rate}</dt><dd><PulseValue value={summary.measured?summary.mbps:undefined}>{summary.measured?summary.mbps.toFixed(2):'—'} <small>Mbps</small></PulseValue></dd></div></dl></section>
+              <dl><div><dt>{final?'有定案速率的需求':terms.measured}</dt><dd>{native?summary.measured+' / '+summary.total:'—'}</dd></div>
+                <div><dt>{final?'定案合計接收速率':terms.rate}</dt><dd><PulseValue value={summary.measured?summary.mbps:undefined}>{summary.measured?summary.mbps.toFixed(2):'—'} <small>Mbps</small></PulseValue></dd></div></dl></section>
             <ExecutionTimeline activity={scope ? entries.filter(e=>e.scope===scope && e.source!==terms.failed) : []} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} disconnected={Boolean(formal.error)}/>
             {native ? <details><summary>查詢其他服務意圖</summary><IntentWorkspace/></details> : <IntentWorkspace/>}
-            <QosTimeline adapter={scoped}/>
-            {native && resultTab==='report' && <ExperimentReview draft={native}/>}
+            <QosTimeline adapter={scoped} report={native?.managementReport}/>
+            {native && resultTab==='report' && <ExperimentReview draft={native} samples={scoped.observation?.samples}/>}
             </div>
           </>}
         </div>

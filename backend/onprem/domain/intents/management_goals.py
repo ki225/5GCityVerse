@@ -2,10 +2,12 @@ from backend.onprem.domain.intents.city_resolution import (
     MAX_SERVICE_DEMANDS, _fail, _number, _object,
 )
 from backend.onprem.domain.intents.quality_targets import is_loss_target, is_rate_target, is_rtt_target
+from backend.onprem.domain.scenarios.n5_app_session import GBR_FIVE_QI, PROFILE_5QI
 
 
 _METRICS = {"rtt": is_rtt_target, "loss": is_loss_target, "throughput": is_rate_target}
 _OBJECTIVES = ("quality", "cost", "balanced")
+_QOS_TRIGGERS = ("afterBaseline", "onViolation")
 
 
 def _value(metric, value, path):
@@ -19,9 +21,44 @@ def _value(metric, value, path):
         _fail("invalid_target_value", path)
 
 
+def _qos_policy(goals, demand_ids, path):
+    """Explicit user consent to one PCC rule (TS 23.503 §6.3.1) or Session-AMBR (TS 23.503 §6.4) trial.
+
+    The closed key set, rate ceilings, triggers, single-demand and exclusivity rules are local policy.
+    """
+    policy = _object(goals["qosPolicy"], {"profile", "maxKbps", "allowGbr", "trigger"}, {"gbrKbps"}, path)
+    profile = policy["profile"]
+    if type(profile) is not str or profile not in PROFILE_5QI:
+        _fail("invalid_qos_profile", f"{path}.profile")
+    if type(policy["trigger"]) is not str or policy["trigger"] not in _QOS_TRIGGERS:
+        _fail("invalid_qos_trigger", f"{path}.trigger")
+    gbr = GBR_FIVE_QI[PROFILE_5QI[profile]]
+    # GFBR/MFBR apply to GBR QoS Flows only (TS 23.501 §5.7.2.5): consent must match the profile.
+    if policy["allowGbr"] is not gbr or ("gbrKbps" in policy) is not gbr:
+        _fail("qos_gbr_consent_mismatch", f"{path}.allowGbr")
+    rates = {}
+    for key, ceiling in (("maxKbps", 100000), ("gbrKbps", 20000)):
+        if key in policy:
+            rates[key] = _object(policy[key], {"ul", "dl"}, set(), f"{path}.{key}")
+            for direction, rate in rates[key].items():
+                if type(rate) is not int or not 1 <= rate <= ceiling:
+                    _fail("invalid_qos_rate", f"{path}.{key}.{direction}")
+                # TS 24.501 §9.11.4.12, §9.11.4.14: NAS MFBR/GFBR and Session-AMBR have
+                # 16-bit values. Within the local 100 Mbps limit, 1 or 4 kbps units suffice.
+                if (gbr or profile == "session") and rate > 65535 and rate % 4:
+                    _fail("qos_rate_not_representable", f"{path}.{key}.{direction}")
+    if gbr and any(rates["gbrKbps"][d] > rates["maxKbps"][d] for d in ("ul", "dl")):
+        _fail("qos_gbr_exceeds_maximum", f"{path}.gbrKbps")
+    if len(demand_ids) != 1:
+        _fail("qos_policy_requires_single_demand", path)
+    if goals["allowScaling"] or goals["allowReconnect"] or "sessionAmbrKbps" in goals:
+        _fail("qos_policy_excludes_other_changes", path)
+
+
 def validate_management_goals(value, demand_ids):
     path = "$.managementGoals"
-    goals = _object(value, {"targets", "objective", "allowScaling", "allowReconnect", "maxDecisions"}, set(), path)
+    goals = _object(value, {"targets", "objective", "allowScaling", "allowReconnect", "maxDecisions"},
+                    {"sessionAmbrKbps", "qosPolicy"}, path)
     if type(goals["objective"]) is not str or goals["objective"] not in _OBJECTIVES:
         _fail("invalid_objective", f"{path}.objective")
     for key in ("allowScaling", "allowReconnect"):
@@ -31,6 +68,22 @@ def validate_management_goals(value, demand_ids):
         _fail("reconnect_requires_scaling", f"{path}.allowReconnect")
     if type(goals["maxDecisions"]) is not int or not 1 <= goals["maxDecisions"] <= 20:
         _fail("invalid_max_decisions", f"{path}.maxDecisions")
+    if "sessionAmbrKbps" in goals:
+        # Opt-in UPF QER cap (TS 23.501 §5.7.2.6 Aggregate Bit Rates, Non-GBR only; intent per
+        # TS 28.312 §4.2.2/4.2.3). The range and the restrictions below are local policy.
+        rates_path = f"{path}.sessionAmbrKbps"
+        rates = _object(goals["sessionAmbrKbps"], {"uplink", "downlink"}, set(), rates_path)
+        for direction, rate in rates.items():
+            if type(rate) is not int or not 100 <= rate <= 100000:
+                _fail("invalid_session_ambr", f"{rates_path}.{direction}")
+        # One demand means one UE and one PDU session, so no other demand can share the cap.
+        if len(demand_ids) != 1:
+            _fail("session_ambr_requires_single_demand", rates_path)
+        # Rerouting or reconnecting would replace the session while it is capped.
+        if goals["allowScaling"] or goals["allowReconnect"]:
+            _fail("session_ambr_excludes_scaling_and_reconnect", rates_path)
+    if "qosPolicy" in goals:
+        _qos_policy(goals, demand_ids, f"{path}.qosPolicy")
     targets = goals["targets"]
     if type(targets) is not list or len(targets) > MAX_SERVICE_DEMANDS:
         _fail("array_required", f"{path}.targets")
@@ -59,6 +112,12 @@ def validate_management_goals(value, demand_ids):
 def apply_management_goals(goals, demands):
     by_id = {demand["demandId"]: demand for demand in demands}
     validate_management_goals(goals, by_id)
+    policy = goals.get("qosPolicy")
+    # Local policy (matches pcc.py): GBR and the session limit need both directions. An unresolved
+    # direction is refused rather than accepted and then never applied.
+    if (policy and (policy["allowGbr"] or policy["profile"] == "session")
+            and any((d.get("resolvedTraffic") or {}).get("direction") != "bidirectional" for d in demands)):
+        _fail("qos_policy_requires_bidirectional", "$.managementGoals.qosPolicy.profile")
     for index, goal in enumerate(goals["targets"]):
         profile = by_id[goal["demandId"]]["resolvedQualityProfile"] or {}
         matches = [t for t in profile.get("targets", ()) if _METRICS[goal["metric"]](t)]

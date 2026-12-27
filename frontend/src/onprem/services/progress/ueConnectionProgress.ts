@@ -13,8 +13,9 @@ export interface UeConnectionRow {
 export interface ConnectionProgress {
  operationProgress?: unknown;
  cleanupProgress?: unknown;
+ cleanupStatus?: string | null;
  schemaVersion: 'cityverse.ue-connection-progress/v1'; roundId: string; generation: number | null; sequence: number;
- stage: string; status: 'preparing' | 'retrying' | 'blocked' | 'failed' | 'ready' | 'stopped';
+ stage: string; status: 'preparing' | 'retrying' | 'blocked' | 'failed' | 'ready' | 'stopping' | 'stopped';
  observedAt: ConnectionTimestamp; updatedAt: ConnectionTimestamp; refreshAfterSeconds: number; requestedUes: number;
  counts: Record<'allocated' | 'registered' | 'pduEstablished' | 'approvedGnb' | 'trafficStarted' | 'receiverVerified', number | null>;
  error: {code: string; detail: string} | null; ues: UeConnectionRow[]; logSourceError?: string | null; logRetention?: string;
@@ -28,7 +29,7 @@ const logValid = (log: ConnectionLog) => log && safeText(log.id, 256) && safeTex
 export function parseConnectionProgress(value: ConnectionProgress, roundId: string): ConnectionProgress {
  const countKeys = ['allocated','registered','pduEstablished','approvedGnb','trafficStarted','receiverVerified'] as const
  if (!value || value.schemaVersion !== 'cityverse.ue-connection-progress/v1' || value.roundId !== roundId
-  || !['preparing','retrying','blocked','failed','ready','stopped'].includes(value.status) || !safeText(value.stage, 128)
+  || !['preparing','retrying','blocked','failed','ready','stopping','stopped'].includes(value.status) || !safeText(value.stage, 128)
   || !Number.isSafeInteger(value.requestedUes) || value.requestedUes < 0 || value.requestedUes > 10000
   || !timestamp(value.observedAt) || !timestamp(value.updatedAt) || !Number.isSafeInteger(value.sequence)
   || (value.generation !== null && (!Number.isSafeInteger(value.generation) || value.generation < 0))
@@ -69,12 +70,12 @@ export interface ConnectionPollState { progress: ConnectionProgress | null; logs
 /** One in-flight request. Rescan the bounded native tail so rotation cannot hide new events. */
 export function watchConnectionProgress(roundId: string, publish: (state: ConnectionPollState) => void, fetcher = getConnectionProgress) {
  const abort = new AbortController()
- let busy = false, nextCursor = 0
+ let timer: ReturnType<typeof setTimeout> | undefined, nextCursor = 0
  let state: ConnectionPollState = {progress:null,logs:[],receivedAt:0,fetching:false,error:false,more:false}
  const emit = (patch: Partial<ConnectionPollState>) => { if (!abort.signal.aborted) { state = {...state,...patch}; publish(state) } }
  const poll = async () => {
-  if (busy || abort.signal.aborted) return
-  busy = true; emit({fetching:true}); let cursor = nextCursor
+  if (abort.signal.aborted) return
+  emit({fetching:true}); let cursor = nextCursor
   try {
    // Drain bounded pages; continue next tick if the server has more history.
    for (let page = 0; page < 5; page++) {
@@ -95,9 +96,13 @@ export function watchConnectionProgress(roundId: string, publish: (state: Connec
     if (!result.logs.hasMore) break
    }
   } catch { emit({error:true}) }
-  finally { busy = false; emit({fetching:false}) }
+  finally {
+   emit({fetching:false})
+   const seconds = state.progress?.refreshAfterSeconds
+   const delay = seconds && Number.isFinite(seconds) ? Math.min(10, Math.max(1, seconds)) : 10
+   if (!abort.signal.aborted && state.progress?.status !== 'stopped') timer = setTimeout(poll, delay * 1000)
+  }
  }
- const timer = setInterval(() => void poll(), 10000)
  void poll()
- return () => { abort.abort(); clearInterval(timer) }
+ return () => { abort.abort(); clearTimeout(timer) }
 }

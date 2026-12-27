@@ -17,7 +17,9 @@ class CityReads:
 
     def inventory(self, *kinds):
         cache = self.context.kube_cache
-        return {'items': [row for kind in kinds for row in cache.list(kind)]}
+        # Typed Kubernetes lists omit kind on individual items. Preserve the
+        # cache key when combining them without mutating shared objects.
+        return {'items': [dict(row, kind=kind) for kind in kinds for row in cache.list(kind)]}
 
     def infrastructure(self):
         return self.projection.infrastructure(self.inventory('Pod'), self.config, self.namespace,
@@ -26,8 +28,12 @@ class CityReads:
     def observability(self):
         now = time.time()
         revision = self.config['configRevision']
-        infra, _, _ = self.projection.health(self.inventory('Pod', 'Deployment', 'StatefulSet'),
-            self.inventory('Node'), self.config, self.namespace, now)
+        kinds = ('Pod', 'Deployment', 'StatefulSet')
+        if self.context.kube_cache.synced.issuperset(kinds):
+            infra, _, _ = self.projection.health(self.inventory(*kinds),
+                self.inventory('Node'), self.config, self.namespace, now)
+        else:
+            infra = self.projection.unknown_health(self.config)
         sites = nf_costs(self.context, {})['sites']
         for row in infra:
             if row['id'] in sites:

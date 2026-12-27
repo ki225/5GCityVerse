@@ -23,8 +23,9 @@ const entries = <T>(v: unknown, read: (row: Record<string, unknown>) => T) =>
   Object.entries(object(v)).map(([id, row]) => ({ id: text(id), ...read(object(row)) }))
 
 export async function readAssurance(roundId: string, signal?: AbortSignal) {
-  const value = object(await workspaceRequest(withQuery(api.networkState, { roundId }), { signal }))
+  const value = object(await workspaceRequest(withQuery(api.networkState, { roundId, poll: true }), { signal }))
   if (value.roundId !== roundId) invalid()
+  if (value.live === false && ['cleaning', 'completed', 'failed'].includes(String(value.stage))) return null
   const assurance = object(value.assurance), metadata = object(value.metadata), capacity = object(metadata.capacity)
   const report = parseManagementReport(value.managementReport)
   return {
@@ -62,7 +63,7 @@ export async function readAssurance(roundId: string, signal?: AbortSignal) {
   }
 }
 
-export type Assurance = Awaited<ReturnType<typeof readAssurance>>
+export type Assurance = NonNullable<Awaited<ReturnType<typeof readAssurance>>>
 
 export async function setAgentMode(roundId: string, mode: Mode) {
   const value = object(await workspaceRequest(api.agentControl, { method: 'POST', body: JSON.stringify({ roundId, mode }) }))

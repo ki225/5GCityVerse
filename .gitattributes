@@ -1,3 +1,5 @@
 *.sh text eol=lf
 Makefile text eol=lf
 backend/onprem/images/patches/*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof
+backend/onprem/images/pcf-pcc-image/dynamic-pcc.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof
+backend/onprem/images/smf-image/patches/dynamic-pcc.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof

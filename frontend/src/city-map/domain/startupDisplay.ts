@@ -17,7 +17,7 @@ export function noMeasurementReason(row: Row): string {
   return '尚未啟動流量'
 }
 
-/** Per-UE: every UE that has a measurement counts, however many others are still missing one. */
+/** Counts demand rows, not UEs (one UE may have several); each measured row counts even if others are missing. */
 export function summarizeReceivers(rows: Row[] | undefined): ReceiverSummary {
   const summary: ReceiverSummary = { measured: 0, total: rows?.length ?? 0, mbps: 0, packets: 0, lostPackets: 0, unknownLoss: 0, missing: [] }
   for (const row of rows ?? []) {
@@ -35,10 +35,17 @@ export function summarizeReceivers(rows: Row[] | undefined): ReceiverSummary {
   return summary
 }
 
-export function receiverSummaryText(summary: ReceiverSummary): string {
-  if (summary.measured === 0) return `接收端量測 0/${summary.total} 個 UE：尚無量測`
-  return `接收端量測 ${summary.measured}/${summary.total} 個 UE 已有量測 · 合計${terms.receiverRate} ${summary.mbps.toFixed(3)} Mbps · `
+/** `live` is the current round's per-UE confirmation; `verified: null` means unknown.
+ * Local display policy: its counts replace the per-demand sample counts, which poll separately and can lag. */
+export function receiverSummaryText(summary: ReceiverSummary, live?: { verified: number | null; requested: number }): string {
+  const readings = `合計${terms.receiverRate} ${summary.mbps.toFixed(3)} Mbps · `
     + (summary.packets === 0 ? '丟包未知'
       : (summary.lostPackets === 0 ? '零丟包' : `丟包 ${summary.lostPackets.toLocaleString()}/${summary.packets.toLocaleString()} 包`)
-        + (summary.unknownLoss ? `（${summary.unknownLoss} 個 UE 丟包未知）` : ''))
+        + (summary.unknownLoss ? `（${summary.unknownLoss} 項需求丟包未知）` : ''))
+  if (!live) return summary.measured === 0 ? `接收端量測 0/${summary.total} 項需求：尚無量測`
+    : `接收端量測 ${summary.measured}/${summary.total} 項需求已有量測 · ${readings}`
+  const head = live.verified === null ? '接收端量測：確認狀態待更新'
+    : `接收端量測 ${live.verified}/${live.requested} 個 UE 已確認接收`
+  if (summary.measured === 0) return `${head} · 量測數值等待更新`
+  return `${head}${summary.missing.length ? ' · 部分量測等待更新' : ''} · 最近量測${readings}`
 }

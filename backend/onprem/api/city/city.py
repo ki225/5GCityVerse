@@ -146,7 +146,8 @@ def project_paths(raw, config, *, topology_revision):
         observed = stamp(row.get('observedAt')) if row.get('pduEstablished') and row['state'] == 'traffic-active' else None
         window = dict(observedAt=iso(observed) if observed is not None else None,
                       validUntil=iso(COMMISSION_WINDOW.valid_until(observed)) if observed is not None else None)
-        segments = [dict(fromId=location.get('buildingId'), toId=cell, interface='access',
+        source = 'resident/' + row['ueId'] if row.get('ueId') else location.get('buildingId')
+        segments = [dict(fromId=source, toId=cell, interface='access',
                          state='configured' if cell else 'unknown', **window),
                     dict(fromId=cell, toId=site, interface='N3',
                          state='configured' if site and cell else 'unknown', **window)]

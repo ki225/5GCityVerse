@@ -1,5 +1,5 @@
 import { createContext, useContext, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { activeBootstrapScenario, BootstrapRequestError, bootstrapFacts, readBootstrapObservation, requestBootstrapStatus, type BootstrapObservation, type BootstrapStage, type BootstrapStatus } from '../../services/city/onpremBootstrap';
+import { activeBootstrapScenario, BootstrapRequestError, bootstrapFacts, readBootstrapObservation, requestBootstrapStatus, resumableUeIds, scenarioHoldsResources, type BootstrapObservation, type BootstrapStage, type BootstrapStatus } from '../../services/city/onpremBootstrap';
 import { FloatingDetails } from '../../../city-map/components/CityMotion'
 import { statusMeta, type NetworkStatus } from '../../../theme/status'
 import { StatusBadge, StatusDot } from '../../../theme/StatusBadge'
@@ -7,8 +7,8 @@ import { bootstrapReason, terms } from '../../../i18n/terms'
 
 const BootstrapReason = createContext('')
 export const useBootstrapReason = () => useContext(BootstrapReason)
-const BootstrapControl = createContext<ReactNode>(null)
-export const CityBootstrapBadge = () => useContext(BootstrapControl)
+const BootstrapControl = createContext<(roundInUse: boolean) => ReactNode>(() => null)
+export const CityBootstrapBadge = ({ roundInUse = false }: { roundInUse?: boolean }) => useContext(BootstrapControl)(roundInUse)
 const bootstrapStates: Record<BootstrapStatus['state'], NetworkStatus> = {
     absent:'idle', starting:'deploying', pending:'deploying', partial:'deploying',
     ready:'running', failed:'error', blocked:'error', unknown:'unknown',
@@ -44,6 +44,8 @@ export function CityBootstrapGate({ children }: {
     const [problem, setProblem] = useState('');
     const [checking, setChecking] = useState(true);
     const [submitting, setSubmitting] = useState(false);
+    // Kept apart from `problem`, which the next status poll clears.
+    const [notice, setNotice] = useState('');
     const [observation, setObservation] = useState<BootstrapObservation | null>(null);
     const [attempt, setAttempt] = useState(0);
     const [, setAdmissionNow] = useState(Date.now());
@@ -54,6 +56,7 @@ export function CityBootstrapGate({ children }: {
     const refresh = useCallback(() => {
         previousScope.current = null; scopeChanged.current = false; setObservation(null);
         setProblem('');
+        setNotice('');
         setChecking(true);
         lastProgress.current = { key: '', at: Date.now() };
         setAttempt((current) => current + 1);
@@ -136,14 +139,20 @@ export function CityBootstrapGate({ children }: {
         return () => clearInterval(timer);
     }, []);
     async function start() {
-        if (submitting || !bootstrapFacts(observation).canResume || problem || checking)
+        if (submitting || !observation || !bootstrapFacts(observation).canResume || observation.activeScenarioId || problem || checking)
             return;
         setSubmitting(true);
         setProblem('');
+        setNotice('');
         try {
+            // Without a configured scenario runtime no scenario can be running.
+            if (observation.status.scenarioAdmission?.configured === true && await scenarioHoldsResources()) {
+                setNotice('情境尚未結束，請先停止情境再繼續註冊');
+                return;
+            }
             // A progressing bootstrap may span many individually bounded native
             // operations. The independent GET poll continues to show progress.
-            const next = await requestBootstrapStatus('POST');
+            const next = await requestBootstrapStatus('POST', undefined, resumableUeIds(observation.status));
             setStatus(next);
             refresh();
         }
@@ -174,14 +183,46 @@ export function CityBootstrapGate({ children }: {
     const label = observed && activeScenarioId ? '情境運行中'
         : observed && facts.networkReady && !facts.infraOnly ? `${status?.registeredUes} UE 已註冊`
         : `網路：${statusMeta[network].label}`;
+    const residuals = observed && observation.status.infrastructureReady && !facts.infraOnly
+        ? observation.status.residualPduSessions : undefined;
+    const ambiguous = residuals !== undefined && Array.isArray(observation?.status.perUe)
+        ? observation.status.perUe.filter(r => r?.residualPduSessionsUnknown === true && typeof r.ueId === 'string').map(r => r.ueId) : [];
+    const establishing = residuals && Array.isArray(observation?.status.perUe)
+        ? observation.status.perUe.filter(r => typeof r?.pendingPduSessionId === 'string' && /^\d+$/.test(r.pendingPduSessionId)) : [];
+    const releasing = residuals !== undefined && Array.isArray(observation?.status.perUe)
+        ? observation.status.perUe.filter(r => typeof r?.releasingPduSessionId === 'string' && /^\d+$/.test(r.releasingPduSessionId)) : [];
+    const warning = residuals === null ? '殘留未知' : residuals?.length
+        ? `疑似殘留 ${residuals.length}${ambiguous.length ? ' · 部分未知' : ''}` : '';
     const currentIndex = status?.stage ? STAGES.indexOf(status.stage) : -1;
-    const reason = problem || (infrastructureUnavailable ? '缺少網路設定' : bootstrapReason(facts.reason));
-    const control = <FloatingDetails className="city-bootstrap-control" summary={<StatusBadge status={network} label={label}/>}>
+    // Counts are shown only from an observation that passed bootstrapFacts.
+    const census = observed && !activeScenarioId && (facts.canResume || facts.reason === 'bootstrap-incomplete') ? observation.status : null;
+    const reason = problem || (infrastructureUnavailable ? '缺少網路設定'
+        : census?.infrastructureReady === false ? '基礎網路未就緒' : bootstrapReason(facts.reason));
+    // Local policy: a settled registration-only gap names no active stage, but infrastructure readiness is still known.
+    const onlyRegistrationLeft = census?.infrastructureReady === true && census.state !== 'starting'
+        && census.mode === 'registration-only' && census.registrationStage === 'incomplete';
+    const ueState: NetworkStatus = census?.failedUes ? 'error' : census?.unknownUes || census?.pendingUes ? 'unknown' : 'idle';
+    const expected = census?.expectedUes ?? 0;
+    const incomplete = expected > 0 && (census?.registeredUes ?? 0) < expected;
+    const targets = census ? resumableUeIds(census) : [];
+    const unknown = census?.perUe?.filter(r => r.state === 'unknown').length ?? 0;
+    // With infrastructure ready and only pending UEs left, a click has nothing valid to send.
+    const canClick = facts.canResume && !activeScenarioId
+        && !(census?.infrastructureReady === true && !targets.length && (census.pendingUes ?? 0) > 0);
+    const hint = !incomplete || !canClick ? ''
+        : targets.length
+            ? `「繼續註冊」會重試 ${targets.length} 個 UE${unknown ? `，其中 ${unknown} 個註冊狀態未知` : ''}。`
+            : '「繼續註冊」會先恢復基礎網路，完成後再按一次註冊 UE。';
+    // Registration-only observations do not know about the live round. Keep their census and warnings.
+    const control = (roundInUse: boolean) => <FloatingDetails className="city-bootstrap-control" summary={<StatusBadge
+        status={residuals?.length ? 'error' : residuals === null ? 'unknown' : network}
+        label={warning ? `${label} · ${warning}` : label}/>}>
       <div className="city-bootstrap-detail">
         <ol aria-label="啟動階段">
           {STAGES.map((stage, index) => {
               const active = currentIndex === index;
-              const state: NetworkStatus = !observed || activeScenarioId || network === 'unknown' ? 'unknown'
+              const state: NetworkStatus = onlyRegistrationLeft ? stage === 'ue' ? ueState : 'running'
+                  : !observed || activeScenarioId || network === 'unknown' ? 'unknown'
                   : facts.networkReady ? stage === 'ue' && facts.infraOnly ? 'idle' : 'running'
                   : status?.state === 'absent' ? 'idle'
                   : currentIndex < 0 ? 'unknown'
@@ -189,10 +230,26 @@ export function CityBootstrapGate({ children }: {
               return <li key={stage}><StatusDot status={state}/><span>{stageLabel(stage)}</span></li>;
           })}
         </ol>
-        <p role="status">{checking ? terms.loading : activeScenarioId && observed ? '情境使用中' : reason}</p>
+        <p role="status">{roundInUse || (activeScenarioId && observed) ? '情境使用中' : checking ? terms.loading : reason}</p>
+        {roundInUse && problem && <p role="alert">{problem}</p>}
+        {ambiguous.length ? <p role="status">{ambiguous.join('、')} 的註冊紀錄缺少 Session ID，無法判定哪些連線殘留。</p>
+          : residuals === null && <p role="status">無法核對 SMF 與 UE 的連線紀錄，殘留狀態未知。</p>}
+        {!!establishing.length && <p role="status">
+          {establishing.map(r => `${r.ueId} · Session ${r.pendingPduSessionId}`).join('、')} 的 PDU Session 建立中，連線紀錄尚未寫入，待核對。
+        </p>}
+        {!!releasing.length && <p role="status">
+          {releasing.map(r => `${r.ueId} · Session ${r.releasingPduSessionId}`).join('、')} 的舊 UE 正在替換，PDU Session 釋放中，等待釋放確認。
+        </p>}
+        {!!residuals?.length && <p role="alert" className="max-h-32 overflow-auto text-amber-900">
+          SMF 有 {residuals.length} 條 PDU Session 未對應目前的 UE 連線紀錄，疑似殘留。
+          {residuals.map(r => <span className="block" key={`${r.ueId}:${r.pduSessionId}`}>{r.ueId} · Session {r.pduSessionId}</span>)}
+        </p>}
+        {incomplete && <p>已註冊 {census?.registeredUes ?? 0} / {expected} UE</p>}
+        {hint && !roundInUse && <p>{hint}</p>}
+        {notice && <p role="alert">{notice}</p>}
         <div className="flex flex-wrap gap-2">
           <button type="button" onClick={refresh} disabled={checking}>{terms.refresh}</button>
-          {facts.canResume && !problem && <button type="button" onClick={()=>void start()} disabled={submitting || checking}>
+          {canClick && !roundInUse && !problem && <button type="button" onClick={()=>void start()} disabled={submitting || checking}>
             {submitting ? '送出中' : '繼續註冊'}
           </button>}
         </div>

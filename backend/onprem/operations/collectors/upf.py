@@ -489,6 +489,42 @@ class KernelReader:
                 "qers": sorted((decode_qer(row[4:]) for row in qer), key=lambda item: (item["seid"], item["id"]))}
 
 
+def _extra_flow_pdrs_proven(rules, ul, dl, qers):
+    """True only if every extra PDR is provably another QoS flow of one PDU connection.
+
+    TS 29.244 §5.4.2 and §5.4.4: a PDR may reference several QERs (shared
+    Session-AMBR plus one per flow); §5.2.1A.2A: SDF filters separate PDRs that
+    share a tunnel. The acceptance rule itself is local policy, not normative:
+    one FAR/TEID/UPF address/UE IP per direction and, where a direction has
+    several PDRs, exactly one QFI-marked QER each, with distinct IDs and QFIs.
+    """
+    if not ul or not dl or len(ul) + len(dl) != len(rules) or len({rule["ip"] for rule in rules}) != 1:
+        return False
+    references = defaultdict(set)
+    for rule in rules:
+        ids = rule.get("qerIds", [])
+        if len(set(ids)) != len(ids) or any(qer not in qers for qer in ids):
+            return False
+        for qer in ids:
+            references[qer].add(rule["id"])
+    # Require complete, reciprocal kernel evidence, including the shared AMBR QER.
+    if any(sorted(qers[qer]["pdrIds"]) != sorted(pdr_ids) for qer, pdr_ids in references.items()):
+        return False
+    for direction in (ul, dl):
+        if len({(rule["farId"], rule["ulTeid"], rule.get("upfAddress"), rule["ip"]) for rule in direction}) != 1:
+            return False
+        if len(direction) == 1:
+            continue
+        # Local SMF convention: the shared Session-AMBR QER carries no QFI (read as 0).
+        flows = [[qer for qer in rule.get("qerIds", []) if qers[qer]["qfi"]] for rule in direction]
+        if any(len(flow) != 1 or not 1 <= qers[flow[0]]["qfi"] <= 63 for flow in flows):
+            return False
+        if any(len(set(values)) != len(direction) for values in (
+                [flow[0] for flow in flows], [qers[flow[0]]["qfi"] for flow in flows])):
+            return False
+    return True
+
+
 def join_rules(snapshot, upf, interface_index, observed_at):
     pdrs, fars = snapshot["pdrs"], snapshot["fars"]
     for rules in (pdrs, fars):
@@ -507,7 +543,9 @@ def join_rules(snapshot, upf, interface_index, observed_at):
         ul = [rule for rule in rules if rule["ulTeid"]]
         dl = [rule for rule in rules if not rule["ulTeid"] and rule["ip"]]
         reason = None
-        if len(ips) != 1 or len(ul) != 1 or len(dl) != 1:
+        # A session stays one row however many QoS-flow PDRs it has.
+        if len(ips) != 1 or not (len(ul) == len(dl) == 1 and len(rules) == 2 or _extra_flow_pdrs_proven(
+                rules, ul, dl, {row["id"]: row for row in snapshot.get("qers", []) if row["seid"] == seid})):
             reason = "incomplete_or_ambiguous_pdr_pair"
         else:
             uplink_far = far_by_id.get((seid, ul[0]["farId"]))
@@ -671,8 +709,8 @@ class UpfCollector:
                             epoch=candidate['epoch'], errors=[])
                     if self.policy_evidence:
                         # Exact references in one stable kernel snapshot, NOT proof
-                        # that a packet matched a PDR. Extra-PDR ambiguity above is
-                        # retained. The future consumer must independently fence
+                        # that a packet matched a PDR. Unproven extra-PDR ambiguity
+                        # stays residual. The future consumer must independently fence
                         # this selfreported UID against live Kubernetes Pod UIDs.
                         candidate['policyEvidence'].update(available=True, observedAt=observed,
                             epoch=candidate['epoch'], netns=before['netns'], interfaceIndex=before['interfaceIndex'],

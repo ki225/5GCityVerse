@@ -3,9 +3,10 @@ import { useScenarioFlow } from '../../../onprem/components/OnpremRuntime/Scenar
 import { UeConnectionProgressView } from './UeConnectionProgressPanel'
 import type {ConnectionPollState} from '../../../onprem/services/progress/ueConnectionProgress'
 import { terms } from '../../../i18n/terms'
+import type { NetworkStatus } from '../../../theme/status'
 import { useEffect, useRef } from 'react'
 
-export function ScenarioLaunchProgress({connection}:{connection?:ConnectionPollState} = {}) {
+export function ScenarioLaunchProgress({connection,stopRequested,status}:{connection?:ConnectionPollState;stopRequested?:boolean;status?:NetworkStatus} = {}) {
  const flow = useScenarioFlow(), adapter = useOnpremScenario()!
  const panel = useRef<HTMLElement>(null)
  useEffect(() => {
@@ -14,7 +15,7 @@ export function ScenarioLaunchProgress({connection}:{connection?:ConnectionPollS
    panel.current?.focus({preventScroll:true})
   }
  },[flow.startedAt])
- if(connection)return <section className="experiment-launch" data-testid="scenario-launch-progress"><UeConnectionProgressView state={connection} now={adapter.now}/></section>
+ if(connection)return <section className="experiment-launch" data-testid="scenario-launch-progress"><UeConnectionProgressView state={connection} now={adapter.now} stopRequested={stopRequested} status={status}/></section>
  if (!flow.reference && !flow.pending && !flow.uncertain && !flow.queued) return null
  const allocation = adapter.snapshot && flow.reference && adapter.snapshot.roundId === flow.reference.roundId
   ? adapter.snapshot.actions.find(action => action.kind === 'ue_allocation') as {requestedAt?: unknown} | undefined : undefined
@@ -26,7 +27,7 @@ export function ScenarioLaunchProgress({connection}:{connection?:ConnectionPollS
  return <section ref={panel} tabIndex={-1} className="experiment-launch" data-testid="scenario-launch-progress" aria-label="情境啟動進度">
   {flow.uncertain || !flow.reference ? <div className="experiment-launch-pending" role={submissionStopped ? 'alert' : 'status'} aria-live="polite">
    <div className="experiment-launch-heading">{!submissionStopped && <span className="experiment-spinner" aria-hidden="true"/>}<h3>{submissionStopped ? flow.queued?.status === 'cancelled' ? '情境已取消' : '情境啟動異常' : flow.uncertain ? '正在確認提交結果' : flow.queued ? '已送出，等待啟動' : '正在送出情境'}</h3><span className="experiment-elapsed">{submissionStopped ? '本次等待' : '經過時間'} {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</span></div>
-  </div> : <UeConnectionProgressView state={!flow.connection.progress || flow.connection.progress.roundId === flow.reference.roundId ? flow.connection : {progress:null, logs:[], receivedAt:0, fetching:true, error:false, more:false}} now={adapter.now} startedAt={startedAt} cleanupInLog={Boolean(flow.stopLog && flow.stopLog.key === flow.reference.roundId)}/>}
+  </div> : <UeConnectionProgressView state={!flow.connection.progress || flow.connection.progress.roundId === flow.reference.roundId ? flow.connection : {progress:null, logs:[], receivedAt:0, fetching:true, error:false, more:false}} now={adapter.now} startedAt={startedAt} stopRequested={flow.stopping} cleanupInLog={Boolean(flow.stopLog && flow.stopLog.key === flow.reference.roundId)}/>}
   {flow.error && !flow.uncertain && <p role="alert" className="experiment-launch-error">{terms.failed}</p>}
  </section>
 }

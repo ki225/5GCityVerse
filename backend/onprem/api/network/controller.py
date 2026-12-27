@@ -29,8 +29,9 @@ class NetworkController:
         await websocket.accept()
         self.context.event_publisher.connections[websocket] = session_id
         try:
-            await websocket.send_json({"type": "runtime_status", "payload": await asyncio.to_thread(self.context.network_queries.runtime_status)})
-            await websocket.send_json({"type": "ue_status", "payload": self.context.network_queries.observed_status()})
+            runtime = await asyncio.to_thread(self.context.network_queries.runtime_status)
+            await websocket.send_json({"type": "runtime_status", "payload": runtime})
+            await websocket.send_json({"type": "ue_status", "payload": runtime["ue"]})
             while True:
                 # API Gateway clients can send keepalive messages; accept and ignore them.
                 await websocket.receive_text()

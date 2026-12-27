@@ -1,0 +1,2069 @@
+diff --git a/gnb/gnb.go b/gnb/gnb.go
+index ff55922..e779128 100644
+--- a/gnb/gnb.go
++++ b/gnb/gnb.go
+@@ -651,6 +651,10 @@ func (g *Gnb) handleRanConnection(ctx context.Context, ranUe *RanUe) {
+ 		}
+ 		g.RanLog.Infof("Closed UE connection from: %v", ranUe.GetN1Conn().RemoteAddr())
+ 		g.removeRanMembership(ranUe)
++		if ranUe.qos.Load() != nil {
++			g.GtpLog.Infof("Released UE packets per QFI: ranUeNgapId=%d uplink=%v downlink=%v rateDropped uplink=%d downlink=%d",
++				ranUe.GetRanUeId(), ranUe.qfiCounts(&ranUe.ulPackets), ranUe.qfiCounts(&ranUe.dlPackets), ranUe.ulRateDrops.Load(), ranUe.dlRateDrops.Load())
++		}
+ 		ranUe.Release(g.ranUeNgapIdGenerator, g.teidGenerator)
+ 	}()
+ 
+@@ -767,9 +771,27 @@ func (g *Gnb) handleUeDataPlanePacket(ueAddress *net.UDPAddr, buffer []byte) {
+ 	switch u := ue.(type) {
+ 	case *RanUe:
+ 		teid, peer := u.uplinkTunnel()
+-		if peer != nil {
+-			formatGtpPacketAndWriteToGtpChannel(g.uplink.ctx, teid, buffer, peer, g.gtpChannel, g.GnbLogger)
++		if peer == nil {
++			return
++		}
++		// Local link framing 0x00 0x51 QFI; an IP packet never starts with 0x00.
++		counted, marked := uint8(setupQFI), false
++		if len(buffer) >= 3 && buffer[0] == 0x00 && buffer[1] == uplinkQFIMarker {
++			counted, marked = buffer[2], true
++			buffer = buffer[3:]
++		}
++		admitted, first := u.observeQFI(&u.ulPackets, counted)
++		if marked && !admitted {
++			g.GtpLog.Debugf("Dropping uplink packet of non-admitted QFI %d", counted)
++			return
++		}
++		if first {
++			g.GtpLog.Infof("First uplink packet of QFI %d, ranUeNgapId=%d ulTeid=%x", counted, u.GetRanUeId(), []byte(teid))
++		}
++		if !u.police(true, counted, len(buffer)) {
++			return
+ 		}
++		formatGtpPacketAndWriteToGtpChannel(g.uplink.ctx, teid, buffer, peer, g.gtpChannel, g.GnbLogger, counted)
+ 	case *XnUe:
+ 		peer := &net.UDPAddr{IP: net.ParseIP(g.upfN3Ip), Port: g.upfN3Port}
+ 		formatGtpPacketAndWriteToGtpChannel(g.uplink.ctx, u.GetUlTeid(), buffer, peer, g.gtpChannel, g.GnbLogger)
+@@ -966,26 +988,44 @@ func (g *Gnb) processUePduSessionModifyIndication(ranUe *RanUe) error {
+ func (g *Gnb) processUeDeRegistration(ranUe *RanUe) error {
+ 	g.RanLog.Infoln("Waiting for UE to deregister")
+ 
+-	// receive ue deregistration request from UE and send to AMF
+-	ueDeRegistrationRequest := make([]byte, 1024)
+-	n, err := ranUe.GetN1Conn().Read(ueDeRegistrationRequest)
+-	if err != nil {
+-		return fmt.Errorf("error reading from UE connection: %v", err)
+-	}
+-	g.RanLog.Tracef("Received %d bytes of UE deregistration request from UE: %+v", n, ueDeRegistrationRequest[:n])
+-	g.RanLog.Tracef("Received %d bytes of UE deregistration request from UE", n)
++	// This is the only N1 reader after establishment: it relays framed PDU
++	// session modification replies until the unframed deregistration request.
++	managed := g.deferredPdu && ranUe.pduWasCompleted()
++	buffer := make([]byte, 1024)
++	var pending []byte // TCP may split or coalesce messages
++	for {
++		packet, framed, rest, complete := splitUplinkN1(pending, managed)
++		if !complete {
++			n, err := ranUe.GetN1Conn().Read(buffer)
++			if err != nil {
++				return fmt.Errorf("error reading from UE connection: %v", err)
++			}
++			pending = append(pending, buffer[:n]...)
++			continue
++		}
++		g.RanLog.Tracef("Received %d bytes of NAS from UE", len(packet))
++		if !framed {
++			// Set before the AMF can answer, so the accept is sent unframed.
++			ranUe.deregistering.Store(true)
++		}
+ 
+-	uplinkNasTransport, err := getUplinkNasTransport(g.gnbId, ranUe.GetAmfUeId(), ranUe.GetRanUeId(), g.plmnId, g.tai, ueDeRegistrationRequest[:n])
+-	if err != nil {
+-		return fmt.Errorf("error get uplink nas transport: %v", err)
+-	}
+-	g.NgapLog.Tracef("Get uplink NAS transport: %+v", uplinkNasTransport)
++		uplinkNasTransport, err := getUplinkNasTransport(g.gnbId, ranUe.GetAmfUeId(), ranUe.GetRanUeId(), g.plmnId, g.tai, packet)
++		if err != nil {
++			return fmt.Errorf("error get uplink nas transport: %v", err)
++		}
++		g.NgapLog.Tracef("Get uplink NAS transport: %+v", uplinkNasTransport)
+ 
+-	n, err = g.n2Conn.Write(uplinkNasTransport)
+-	if err != nil {
+-		return fmt.Errorf("error send uplink nas transport to AMF: %v", err)
++		n, err := g.n2Conn.Write(uplinkNasTransport)
++		if err != nil {
++			return fmt.Errorf("error send uplink nas transport to AMF: %v", err)
++		}
++		g.NgapLog.Tracef("Sent %d bytes of uplink NAS transport to AMF", n)
++		if !framed {
++			break
++		}
++		g.NgapLog.Infoln("Relayed UE PDU session modification reply to AMF")
++		pending = rest
+ 	}
+-	g.NgapLog.Tracef("Sent %d bytes of uplink NAS transport to AMF", n)
+ 	g.NgapLog.Debugln("Send UE deregistration request to AMF")
+ 
+ 	// wait dispatcher to receive ue deregistration accept from AMF
+diff --git a/gnb/gtp.go b/gnb/gtp.go
+index ecded90..7e9dca3 100644
+--- a/gnb/gtp.go
++++ b/gnb/gtp.go
+@@ -117,16 +117,25 @@ func receiveGtpPacketFromN3Conn(ctx context.Context, n3Conn *net.UDPConn, ranDat
+ 	}
+ }
+ 
+-// format GTP packet and write to gtpChannel
+-func formatGtpPacketAndWriteToGtpChannel(ctx context.Context, teid aper.OctetString, packet []byte, peer *net.UDPAddr, gtpChannel chan uplinkDatagram, gnbLogger *logger.GnbLogger) {
++// format GTP packet and write to gtpChannel; a negative qfi adds no extension
++func formatGtpPacketAndWriteToGtpChannel(ctx context.Context, teid aper.OctetString, packet []byte, peer *net.UDPAddr, gtpChannel chan uplinkDatagram, gnbLogger *logger.GnbLogger, flow ...uint8) {
+ 	gtpHeader := make([]byte, 12)
+ 
+ 	gtpHeader[0] = 0x32
+ 	gtpHeader[1] = 0xff
+-	binary.BigEndian.PutUint16(gtpHeader[2:], uint16(len(packet)+4))
+ 	copy(gtpHeader[4:], teid)
+ 	gtpHeader[8], gtpHeader[9], gtpHeader[10], gtpHeader[11] = 0x00, 0x00, 0x00, 0x00
+ 
++	if len(flow) == 1 {
++		qfi := flow[0]
++		// PDU Session Container extension header, TS 29.281 §5.2.2, carrying
++		// UL PDU SESSION INFORMATION (PDU type 1), TS 38.415 §5.5.2.2.
++		gtpHeader[0] |= constant.IS_NEXT_EXTENSION_HEADER
++		gtpHeader[11] = constant.NEXT_EXTENSION_HEADER_TYPE_PDU_SESSION_CONTAINER
++		gtpHeader = append(gtpHeader, 0x01, 0x10, byte(qfi)&0x3f, constant.NEXT_EXTENSION_HEADER_TYPE_NO_MORE_EXTENSION_HEADERS)
++	}
++	binary.BigEndian.PutUint16(gtpHeader[2:], uint16(len(gtpHeader)-8+len(packet)))
++
+ 	gtpPacket := append(gtpHeader, packet...)
+ 	gnbLogger.GtpLog.Tracef("Formatted GTP packet: %+v", gtpPacket)
+ 
+@@ -141,7 +150,7 @@ func formatGtpPacketAndWriteToGtpChannel(ctx context.Context, teid aper.OctetStr
+ 
+ // forward packet to UE according to the GTP header's TEID
+ func forwardPacketToUe(gtpPacket []byte, peer *net.UDPAddr, ranDataPlaneServer *net.UDPConn, dlTeidToUe *sync.Map, gnbLogger *logger.GnbLogger) {
+-	teid, payload, err := parseGtpPacket(gtpPacket)
++	teid, qfi, payload, err := parseGtpPacketWithQFI(gtpPacket)
+ 	if err != nil {
+ 		gnbLogger.GtpLog.Warnf("Error parsing GTP packet: %v", err)
+ 		return
+@@ -161,11 +170,28 @@ func forwardPacketToUe(gtpPacket []byte, peer *net.UDPAddr, ranDataPlaneServer *
+ 			return
+ 		}
+ 		gnbLogger.GtpLog.Debugf("Loaded UE %s for DL TEID: %s", u.GetMobileIdentityIMSI(), teid)
++		// A packet without PDU Session Container is treated as the default flow.
++		flow := uint8(setupQFI)
++		if qfi >= 0 {
++			flow = uint8(qfi)
++			admitted, first := u.observeQFI(&u.dlPackets, flow)
++			// A QFI that is not admitted has no resource to be carried on.
++			if !admitted && u.qos.Load() != nil {
++				gnbLogger.GtpLog.Debugf("Dropping downlink packet of non-admitted QFI %d, ranUeNgapId=%d", qfi, u.GetRanUeId())
++				return
++			}
++			if first {
++				gnbLogger.GtpLog.Infof("First downlink packet of QFI %d, ranUeNgapId=%d dlTeid=%s", qfi, u.GetRanUeId(), teid)
++			}
++		}
+ 		dataPlaneAddress := u.GetDataPlaneAddress()
+ 		if dataPlaneAddress == nil {
+ 			gnbLogger.GtpLog.Warnf("RAN UE %s data plane address not set yet, dropping packet", u.GetMobileIdentityIMSI())
+ 			return
+ 		}
++		if !u.police(false, flow, len(payload)) {
++			return
++		}
+ 		n, err := ranDataPlaneServer.WriteToUDP(payload, dataPlaneAddress)
+ 		if err != nil {
+ 			gnbLogger.GtpLog.Warnf("Error writing GTP packet to RAN UE: %v", err)
+@@ -190,10 +216,16 @@ func forwardPacketToUe(gtpPacket []byte, peer *net.UDPAddr, ranDataPlaneServer *
+ 	}
+ }
+ 
+-// parse GTP packet, will return the TEID and payload
+-func parseGtpPacket(gtpPacket []byte) (string, []byte, error) {
++// parse GTP packet, will return the TEID, the downlink QFI (-1 if absent) and payload
++func parseGtpPacket(packet []byte) (string, []byte, error) {
++	id, _, payload, err := parseGtpPacketWithQFI(packet)
++	return id, payload, err
++}
++
++func parseGtpPacketWithQFI(gtpPacket []byte) (string, int, []byte, error) {
++	qfi := -1
+ 	if len(gtpPacket) < 8 || gtpPacket[1] != 0xff {
+-		return "", nil, fmt.Errorf("invalid GTP data packet")
++		return "", qfi, nil, fmt.Errorf("invalid GTP data packet")
+ 	}
+ 	basicHeader, headerLength := gtpPacket[:8], 8
+ 
+@@ -213,34 +245,43 @@ func parseGtpPacket(gtpPacket []byte) (string, []byte, error) {
+ 
+ 	if isNextExtensionHeader || isSequenceNumber || isNPDUNumber {
+ 		if len(gtpPacket) < 12 {
+-			return "", nil, fmt.Errorf("short GTP header")
++			return "", qfi, nil, fmt.Errorf("short GTP header")
+ 		}
+ 		if !isNextExtensionHeader {
+-			return hex.EncodeToString(basicHeader[4:]), gtpPacket[12:], nil
++			return hex.EncodeToString(basicHeader[4:]), qfi, gtpPacket[12:], nil
+ 		}
+ 		headerLength += 3
+ 	}
+ 
+ 	if !isNextExtensionHeader {
+-		return hex.EncodeToString(basicHeader[4:]), gtpPacket[headerLength:], nil
++		return hex.EncodeToString(basicHeader[4:]), qfi, gtpPacket[headerLength:], nil
+ 	}
+ 
+ 	for {
+ 		if headerLength >= len(gtpPacket) {
+-			return "", nil, fmt.Errorf("incomplete GTP extension")
++			return "", qfi, nil, fmt.Errorf("incomplete GTP extension")
+ 		}
+ 		switch gtpPacket[headerLength] {
+ 		case constant.NEXT_EXTENSION_HEADER_TYPE_NO_MORE_EXTENSION_HEADERS:
+ 			headerLength += 1
+-			return hex.EncodeToString(basicHeader[4:]), gtpPacket[headerLength:], nil
++			return hex.EncodeToString(basicHeader[4:]), qfi, gtpPacket[headerLength:], nil
+ 		case constant.NEXT_EXTENSION_HEADER_TYPE_PDU_SESSION_CONTAINER:
+ 			if headerLength+1 >= len(gtpPacket) {
+-				return "", nil, fmt.Errorf("incomplete GTP extension")
++				return "", qfi, nil, fmt.Errorf("incomplete GTP extension")
++			}
++			// The length counts 4 octet units (TS 29.281 §5.2.2), so the next
++			// type octet is that far from this one.
++			length := int(gtpPacket[headerLength+1]) * 4
++			if length == 0 || headerLength+length >= len(gtpPacket) {
++				return "", qfi, nil, fmt.Errorf("incomplete GTP extension")
++			}
++			// DL PDU SESSION INFORMATION (PDU type 0), TS 38.415 §5.5.2.1.
++			if gtpPacket[headerLength+2]>>4 == 0 {
++				qfi = int(gtpPacket[headerLength+3] & 0x3f)
+ 			}
+-			extensionHeaderLength := gtpPacket[headerLength+1]
+-			headerLength += 2 + int(extensionHeaderLength)*constant.NEXT_EXTENSION_HEADER_TYPE_PDU_SESSION_CONTAINER_LENGTH
++			headerLength += length
+ 		default:
+-			return "", nil, fmt.Errorf("unknown GTP extension header type: %d", gtpPacket[headerLength])
++			return "", qfi, nil, fmt.Errorf("unknown GTP extension header type: %d", gtpPacket[headerLength])
+ 		}
+ 	}
+ }
+diff --git a/gnb/ngapBuilder.go b/gnb/ngapBuilder.go
+index 1554bff..b27802c 100644
+--- a/gnb/ngapBuilder.go
++++ b/gnb/ngapBuilder.go
+@@ -436,6 +436,57 @@ func getPduSessionResourceSetupResponse(amfUeNgapId, ranUeNgapId, pduSessionId i
+ 	return ngap.Encoder(pduSessionResourceSetupResponse)
+ }
+ 
++// buildPduSessionResourceModifyResponse builds TS 38.413 §9.2.1.6.
++func buildPduSessionResourceModifyResponse(amfUeNgapId, ranUeNgapId int64, modified []ngapType.PDUSessionResourceModifyItemModRes, failed []ngapType.PDUSessionResourceFailedToModifyItemModRes) ngapType.NGAPPDU {
++	pdu := ngapType.NGAPPDU{}
++
++	pdu.Present = ngapType.NGAPPDUPresentSuccessfulOutcome
++	pdu.SuccessfulOutcome = new(ngapType.SuccessfulOutcome)
++
++	successfulOutcome := pdu.SuccessfulOutcome
++	successfulOutcome.ProcedureCode.Value = ngapType.ProcedureCodePDUSessionResourceModify
++	successfulOutcome.Criticality.Value = ngapType.CriticalityPresentReject
++
++	successfulOutcome.Value.Present = ngapType.SuccessfulOutcomePresentPDUSessionResourceModifyResponse
++	successfulOutcome.Value.PDUSessionResourceModifyResponse = new(ngapType.PDUSessionResourceModifyResponse)
++
++	ies := &successfulOutcome.Value.PDUSessionResourceModifyResponse.ProtocolIEs
++
++	ie := ngapType.PDUSessionResourceModifyResponseIEs{}
++	ie.Id.Value = ngapType.ProtocolIEIDAMFUENGAPID
++	ie.Criticality.Value = ngapType.CriticalityPresentIgnore
++	ie.Value.Present = ngapType.PDUSessionResourceModifyResponseIEsPresentAMFUENGAPID
++	ie.Value.AMFUENGAPID = &ngapType.AMFUENGAPID{Value: amfUeNgapId}
++	ies.List = append(ies.List, ie)
++
++	ie = ngapType.PDUSessionResourceModifyResponseIEs{}
++	ie.Id.Value = ngapType.ProtocolIEIDRANUENGAPID
++	ie.Criticality.Value = ngapType.CriticalityPresentIgnore
++	ie.Value.Present = ngapType.PDUSessionResourceModifyResponseIEsPresentRANUENGAPID
++	ie.Value.RANUENGAPID = &ngapType.RANUENGAPID{Value: ranUeNgapId}
++	ies.List = append(ies.List, ie)
++
++	if len(modified) > 0 {
++		ie = ngapType.PDUSessionResourceModifyResponseIEs{}
++		ie.Id.Value = ngapType.ProtocolIEIDPDUSessionResourceModifyListModRes
++		ie.Criticality.Value = ngapType.CriticalityPresentIgnore
++		ie.Value.Present = ngapType.PDUSessionResourceModifyResponseIEsPresentPDUSessionResourceModifyListModRes
++		ie.Value.PDUSessionResourceModifyListModRes = &ngapType.PDUSessionResourceModifyListModRes{List: modified}
++		ies.List = append(ies.List, ie)
++	}
++
++	if len(failed) > 0 {
++		ie = ngapType.PDUSessionResourceModifyResponseIEs{}
++		ie.Id.Value = ngapType.ProtocolIEIDPDUSessionResourceFailedToModifyListModRes
++		ie.Criticality.Value = ngapType.CriticalityPresentIgnore
++		ie.Value.Present = ngapType.PDUSessionResourceModifyResponseIEsPresentPDUSessionResourceFailedToModifyListModRes
++		ie.Value.PDUSessionResourceFailedToModifyListModRes = &ngapType.PDUSessionResourceFailedToModifyListModRes{List: failed}
++		ies.List = append(ies.List, ie)
++	}
++
++	return pdu
++}
++
+ func buildNgapUeContextReleaseCompleteMessage(gnbID []byte, amfUeNgapId, ranUeNgapId int64, pduSessionIdList []int64, plmnId ngapType.PLMNIdentity, tai ngapType.TAI) ngapType.NGAPPDU {
+ 	pdu := ngapType.NGAPPDU{}
+ 
+diff --git a/gnb/ngapDispatcher.go b/gnb/ngapDispatcher.go
+index 4252a18..6a85662 100644
+--- a/gnb/ngapDispatcher.go
++++ b/gnb/ngapDispatcher.go
+@@ -16,7 +16,8 @@ type ngapDispatcher struct{}
+ 
+ func (d *ngapDispatcher) start(g *Gnb) {
+ 	g.NgapLog.Infoln("NGAP dispatcher started")
+-	ngapBuffer := make([]byte, 1024)
++	// Modification requests with several flows and NAS exceed 1 KiB.
++	ngapBuffer := make([]byte, 65535)
+ 	for {
+ 		n, err := g.n2Conn.Read(ngapBuffer)
+ 		if err != nil {
+@@ -65,6 +66,9 @@ func (d *ngapDispatcher) initiatingMessageProcessor(g *Gnb, ngapPdu *ngapType.NG
+ 	case ngapType.ProcedureCodePDUSessionResourceSetup:
+ 		g.NgapLog.Debugln("Processing NGAP PDU Session Resource Setup")
+ 		d.pduSessionResourceSetupProcessor(g, ngapPdu, ngapRaw)
++	case ngapType.ProcedureCodePDUSessionResourceModify:
++		g.NgapLog.Debugln("Processing NGAP PDU Session Resource Modify")
++		d.pduSessionResourceModifyProcessor(g, ngapPdu)
+ 	case ngapType.ProcedureCodeUEContextRelease:
+ 		g.NgapLog.Debugln("Processing NGAP UE Context Release")
+ 		d.ueContextReleaseProcessor(g, ngapPdu)
+@@ -88,10 +92,13 @@ func (d *ngapDispatcher) downLinkNASTransportProcessor(g *Gnb, ngapPdu *ngapType
+ 		downLinkNASTransportMessage []byte
+ 		amfUeNgapId                 int64
+ 		ranUeNgapId                 int64
++		ueAmbr                      *ngapType.UEAggregateMaximumBitRate
+ 	)
+ 
+ 	for _, ie := range ngapPdu.InitiatingMessage.Value.DownlinkNASTransport.ProtocolIEs.List {
+ 		switch ie.Id.Value {
++		case ngapType.ProtocolIEIDUEAggregateMaximumBitRate: // TS 38.413 §8.6.2
++			ueAmbr = ie.Value.UEAggregateMaximumBitRate
+ 		case ngapType.ProtocolIEIDAMFUENGAPID:
+ 			amfUeNgapId = ie.Value.AMFUENGAPID.Value
+ 		case ngapType.ProtocolIEIDRANUENGAPID:
+@@ -119,12 +126,13 @@ func (d *ngapDispatcher) downLinkNASTransportProcessor(g *Gnb, ngapPdu *ngapType
+ 		return
+ 	}
+ 
+-	n, err := ranUe.GetN1Conn().Write(downLinkNASTransportMessage)
+-	if err != nil {
++	ranUe.setUeAmbr(ueAmbr)
++
++	if err := ranUe.writeDownlinkNas(downLinkNASTransportMessage, g.deferredPdu); err != nil {
+ 		g.NgapLog.Errorf("Error send downlink NAS transport message to UE: %v", err)
+ 		return
+ 	}
+-	g.NgapLog.Tracef("Sent %d bytes of downlink NAS transport message to UE", n)
++	g.NgapLog.Tracef("Sent %d bytes of downlink NAS transport message to UE", len(downLinkNASTransportMessage))
+ 	g.NgapLog.Debugf("Send downlink NAS transport message to UE %s", ranUe.GetMobileIdentityIMSI())
+ }
+ 
+@@ -133,10 +141,13 @@ func (d *ngapDispatcher) initialContextSetupProcessor(g *Gnb, ngapPdu *ngapType.
+ 		nasPdu      []byte
+ 		amfUeNgapId int64
+ 		ranUeNgapId int64
++		ueAmbr      *ngapType.UEAggregateMaximumBitRate
+ 	)
+ 
+ 	for _, ie := range ngapPdu.InitiatingMessage.Value.InitialContextSetupRequest.ProtocolIEs.List {
+ 		switch ie.Id.Value {
++		case ngapType.ProtocolIEIDUEAggregateMaximumBitRate: // TS 38.413 §8.3.1
++			ueAmbr = ie.Value.UEAggregateMaximumBitRate
+ 		case ngapType.ProtocolIEIDAMFUENGAPID:
+ 			amfUeNgapId = ie.Value.AMFUENGAPID.Value
+ 		case ngapType.ProtocolIEIDRANUENGAPID:
+@@ -164,6 +175,8 @@ func (d *ngapDispatcher) initialContextSetupProcessor(g *Gnb, ngapPdu *ngapType.
+ 		return
+ 	}
+ 
++	ranUe.setUeAmbr(ueAmbr)
++
+ 	initialContextSetupResponse, err := getNgapInitialContextSetupResponse(amfUeNgapId, ranUeNgapId)
+ 	if err != nil {
+ 		g.NgapLog.Errorf("Error get initial context setup response: %v", err)
+@@ -194,6 +207,7 @@ func (d *ngapDispatcher) pduSessionResourceSetupProcessor(g *Gnb, ngapPdu *ngapT
+ 		amfUeNgapId int64
+ 		ranUeNgapId int64
+ 		err         error
++		ueAmbr      *ngapType.UEAggregateMaximumBitRate
+ 
+ 		pduSessionResourceSetupRequestTransfer *ngapType.PDUSessionResourceSetupRequestTransfer
+ 	)
+@@ -216,7 +230,8 @@ func (d *ngapDispatcher) pduSessionResourceSetupProcessor(g *Gnb, ngapPdu *ngapT
+ 				}
+ 				g.NgapLog.Tracef("Get PDU Session Resource Setup Request Transfer: %+v", pduSessionResourceSetupRequestTransfer)
+ 			}
+-		case ngapType.ProtocolIEIDUEAggregateMaximumBitRate:
++		case ngapType.ProtocolIEIDUEAggregateMaximumBitRate: // TS 38.413 §8.2.1
++			ueAmbr = ie.Value.UEAggregateMaximumBitRate
+ 		}
+ 	}
+ 
+@@ -232,9 +247,12 @@ func (d *ngapDispatcher) pduSessionResourceSetupProcessor(g *Gnb, ngapPdu *ngapT
+ 		return
+ 	}
+ 
++	var setupAmbr *ngapType.PDUSessionAggregateMaximumBitRate
++	var setupFlows *ngapType.QosFlowSetupRequestList
+ 	for _, item := range pduSessionResourceSetupRequestTransfer.ProtocolIEs.List {
+ 		switch item.Id.Value {
+ 		case ngapType.ProtocolIEIDPDUSessionAggregateMaximumBitRate:
++			setupAmbr = item.Value.PDUSessionAggregateMaximumBitRate
+ 		case ngapType.ProtocolIEIDULNGUUPTNLInformation:
+ 			info := item.Value.ULNGUUPTNLInformation
+ 			if info == nil || info.GTPTunnel == nil {
+@@ -248,8 +266,19 @@ func (d *ngapDispatcher) pduSessionResourceSetupProcessor(g *Gnb, ngapPdu *ngapT
+ 		case ngapType.ProtocolIEIDAdditionalULNGUUPTNLInformation:
+ 		case ngapType.ProtocolIEIDPDUSessionType:
+ 		case ngapType.ProtocolIEIDQosFlowSetupRequestList:
++			setupFlows = item.Value.QosFlowSetupRequestList
+ 		}
+ 	}
++	// Usable for modification only once the NAS accept is delivered.
++	ranUe.setUeAmbr(ueAmbr)
++	ranUe.qos.Store(newSetupQoS(setupFlows, setupAmbr))
++
++	// Correlation and rate limits for E2E checks, without any subscriber identity.
++	ulLimit, ulLimited := nonGBRLimit(setupAmbr, ranUe.ueAmbr.Load(), true)
++	dlLimit, dlLimited := nonGBRLimit(setupAmbr, ranUe.ueAmbr.Load(), false)
++	ulTeid, _ := ranUe.uplinkTunnel()
++	g.NgapLog.Infof("PDU session setup: ranUeNgapId=%d dlTeid=%x ulTeid=%x ueAmbrSignalled=%t nonGbrLimit uplink=%d(%t) downlink=%d(%t) bit/s",
++		ranUeNgapId, []byte(ranUe.GetDlTeid()), []byte(ulTeid), ranUe.ueAmbr.Load() != nil, ulLimit, ulLimited, dlLimit, dlLimited)
+ 
+ 	var qosFlowPerTNLInformationItem ngapType.QosFlowPerTNLInformationItem
+ 	if ranUe.IsNrdcActivated() {
+diff --git a/gnb/police.go b/gnb/police.go
+new file mode 100644
+index 0000000..98b1fce
+--- /dev/null
++++ b/gnb/police.go
+@@ -0,0 +1,79 @@
++package gnb
++
++import (
++	"github.com/free-ran-ue/free-ran-ue/v2/model"
++	"github.com/free5gc/ngap/ngapType"
++)
++
++// setUeAmbr records a received UE Aggregate Maximum Bit Rate (TS 38.413
++// §9.3.1.58); an absent IE keeps the previous value.
++func (r *RanUe) setUeAmbr(ambr *ngapType.UEAggregateMaximumBitRate) {
++	if ambr != nil {
++		value := *ambr
++		r.ueAmbr.Store(&value)
++	}
++}
++
++// nonGBRLimit is the aggregate limit in bit/s of the Non-GBR flows. With the one
++// PDU session of this simulator it is the smaller of the UE-AMBR and that
++// Session-AMBR (TS 23.501 §5.7.2.6; TS 38.413 §9.3.1.102). If only one of them
++// was signalled it is used alone, which without a UE-AMBR is a local single
++// session fallback. ok is false when neither was signalled: no limit.
++func nonGBRLimit(session *ngapType.PDUSessionAggregateMaximumBitRate, ue *ngapType.UEAggregateMaximumBitRate, uplink bool) (limit uint64, ok bool) {
++	apply := func(rate int64) {
++		value := uint64(max(rate, 0))
++		if !ok || value < limit {
++			limit, ok = value, true
++		}
++	}
++	if session != nil {
++		if uplink {
++			apply(session.PDUSessionAggregateMaximumBitRateUL.Value)
++		} else {
++			apply(session.PDUSessionAggregateMaximumBitRateDL.Value)
++		}
++	}
++	if ue != nil {
++		if uplink {
++			apply(ue.UEAggregateMaximumBitRateUL.Value)
++		} else {
++			apply(ue.UEAggregateMaximumBitRateDL.Value)
++		}
++	}
++	return limit, ok
++}
++
++// police reports whether an IP packet of this many bytes may cross the simulated
++// link. A GBR flow is limited to its own MFBR and stays outside the AMBR, all
++// Non-GBR flows share the aggregate limit (TS 23.501 §5.7.1.8, §5.7.2.5,
++// §5.7.2.6; TS 38.413 §9.3.1.10). Before PDU session setup nothing is limited.
++func (r *RanUe) police(uplink bool, qfi uint8, bytes int) bool {
++	state := r.qos.Load()
++	if state == nil {
++		return true
++	}
++	aggregate, flow, drops := &r.dlAmbr, &r.dlMfbr[qfi&0x3f], &r.dlRateDrops
++	if uplink {
++		aggregate, flow, drops = &r.ulAmbr, &r.ulMfbr[qfi&0x3f], &r.ulRateDrops
++	}
++
++	var bucket *model.TokenBucket
++	var limit uint64
++	parameters := state.flows[qfi]
++	if rates := parameters.GBRQosInformation; rates != nil &&
++		(parameters.QosCharacteristics.Dynamic5QI != nil || model.IsGBR5QI(fiveQIOf(parameters))) {
++		bucket = flow
++		if uplink {
++			limit = uint64(max(rates.MaximumFlowBitRateUL.Value, 0))
++		} else {
++			limit = uint64(max(rates.MaximumFlowBitRateDL.Value, 0))
++		}
++	} else if value, ok := nonGBRLimit(state.ambr, r.ueAmbr.Load(), uplink); ok {
++		bucket, limit = aggregate, value
++	}
++	if bucket == nil || bucket.Allow(limit, bytes) {
++		return true
++	}
++	drops.Add(1)
++	return false
++}
+diff --git a/gnb/qos.go b/gnb/qos.go
+new file mode 100644
+index 0000000..069ec22
+--- /dev/null
++++ b/gnb/qos.go
+@@ -0,0 +1,430 @@
++package gnb
++
++import (
++	"bytes"
++	"encoding/binary"
++	"fmt"
++	"maps"
++	"slices"
++	"sync/atomic"
++	"time"
++
++	"github.com/free-ran-ue/free-ran-ue/v2/constant"
++	"github.com/free-ran-ue/free-ran-ue/v2/model"
++	"github.com/free5gc/aper"
++	"github.com/free5gc/ngap"
++	"github.com/free5gc/ngap/ngapType"
++)
++
++// Local mechanisms of this simulated radio link (not 3GPP): after PDU session
++// establishment of a managed (deferred lifecycle) UE, NAS on the N1 TCP stream
++// is framed as "CVSM" + uint16 big endian length + NAS in both directions, and
++// an uplink user datagram of a non-default flow starts with 0x00 0x51 QFI.
++const (
++	n1FrameMagic    = "CVSM"
++	n1FrameHeader   = 6
++	uplinkQFIMarker = 0x51
++
++	// The setup response of this gNB accepts exactly this QoS flow, which is
++	// therefore the default flow of the session.
++	setupQFI = 1
++)
++
++// gnbQoS is the admitted QoS state of the single PDU session. It is immutable
++// once published. Admission is simulated: there is no radio scheduler, so AMBR
++// and MFBR are only policed on the simulated link (police.go) and no GFBR or
++// other air interface resource is reserved or guaranteed.
++type gnbQoS struct {
++	flows map[uint8]ngapType.QosFlowLevelQosParameters
++	ambr  *ngapType.PDUSessionAggregateMaximumBitRate
++}
++
++func newSetupQoS(flows *ngapType.QosFlowSetupRequestList, ambr *ngapType.PDUSessionAggregateMaximumBitRate) *gnbQoS {
++	// A zero value means the parameters of the accepted flow were not signalled.
++	state := &gnbQoS{flows: map[uint8]ngapType.QosFlowLevelQosParameters{setupQFI: {}}, ambr: ambr}
++	if flows != nil {
++		for _, item := range flows.List {
++			if item.QosFlowIdentifier.Value == setupQFI {
++				state.flows[setupQFI] = item.QosFlowLevelQosParameters
++			}
++		}
++	}
++	return state
++}
++
++func radioCause(value aper.Enumerated) *ngapType.Cause {
++	return &ngapType.Cause{Present: ngapType.CausePresentRadioNetwork, RadioNetwork: &ngapType.CauseRadioNetwork{Value: value}}
++}
++
++func fiveQIOf(p ngapType.QosFlowLevelQosParameters) int64 {
++	if d := p.QosCharacteristics.NonDynamic5QI; d != nil {
++		return d.FiveQI.Value
++	}
++	if d := p.QosCharacteristics.Dynamic5QI; d != nil && d.FiveQI != nil {
++		return d.FiveQI.Value
++	}
++	return 0
++}
++
++// admitFlow validates one added or modified flow (TS 38.413 §8.2.3.2) against
++// the standardized 5QI values of TS 23.501 §5.7.4. A GBR flow needs flow bit
++// rates (TS 23.501 §5.7.2.5); a modification without them keeps the old ones.
++func admitFlow(p *ngapType.QosFlowLevelQosParameters, old ngapType.QosFlowLevelQosParameters, exists bool) (ngapType.QosFlowLevelQosParameters, *ngapType.Cause) {
++	invalid := radioCause(ngapType.CauseRadioNetworkPresentInvalidQosCombination)
++	if p == nil {
++		if exists {
++			return old, nil
++		}
++		return old, invalid
++	}
++	next := *p
++	gbr := false
++	switch c := next.QosCharacteristics; {
++	case c.Present == ngapType.QosCharacteristicsPresentNonDynamic5QI && c.NonDynamic5QI != nil:
++		switch value := c.NonDynamic5QI.FiveQI.Value; {
++		case model.IsGBR5QI(value):
++			gbr = true
++		case slices.Contains([]int64{5, 6, 7, 8, 9, 10, 69, 70, 79, 80}, value):
++		default:
++			return old, radioCause(ngapType.CauseRadioNetworkPresentNotSupported5QIValue)
++		}
++	case c.Present == ngapType.QosCharacteristicsPresentDynamic5QI && c.Dynamic5QI != nil:
++		gbr = next.GBRQosInformation != nil || old.GBRQosInformation != nil
++	default:
++		return old, invalid
++	}
++	if arp := next.AllocationAndRetentionPriority.PriorityLevelARP.Value; arp < 1 || arp > 15 {
++		return old, invalid
++	}
++	if !gbr {
++		next.GBRQosInformation = nil
++		return next, nil
++	}
++	if next.GBRQosInformation == nil {
++		next.GBRQosInformation = old.GBRQosInformation
++	}
++	rates := next.GBRQosInformation
++	if rates == nil || rates.GuaranteedFlowBitRateDL.Value > rates.MaximumFlowBitRateDL.Value ||
++		rates.GuaranteedFlowBitRateUL.Value > rates.MaximumFlowBitRateUL.Value {
++		return old, invalid
++	}
++	return next, nil
++}
++
++type qosModification struct {
++	next     *gnbQoS
++	accepted []uint8
++	released []uint8
++	failed   []ngapType.QosFlowWithCauseItem
++}
++
++// planModification builds a candidate state from a Modify Request Transfer
++// (TS 38.413 §9.3.4.3). A non-nil cause fails the whole PDU session resource
++// and leaves old untouched.
++func planModification(old *gnbQoS, raw []byte) (*qosModification, *ngapType.Cause) {
++	var transfer ngapType.PDUSessionResourceModifyRequestTransfer
++	if err := aper.UnmarshalWithParams(raw, &transfer, "valueExt"); err != nil {
++		return nil, &ngapType.Cause{Present: ngapType.CausePresentProtocol, Protocol: &ngapType.CauseProtocol{Value: ngapType.CauseProtocolPresentAbstractSyntaxErrorFalselyConstructedMessage}}
++	}
++
++	var add []ngapType.QosFlowAddOrModifyRequestItem
++	var release []ngapType.QosFlowWithCauseItem
++	var ambr *ngapType.PDUSessionAggregateMaximumBitRate
++	for _, ie := range transfer.ProtocolIEs.List {
++		value := ie.Value
++		if value.ULNGUUPTNLModifyList != nil || value.AdditionalULNGUUPTNLInformation != nil {
++			// Local limitation: N3 tunnel modification is not implemented.
++			return nil, radioCause(ngapType.CauseRadioNetworkPresentUnspecified)
++		}
++		if value.PDUSessionAggregateMaximumBitRate != nil {
++			ambr = value.PDUSessionAggregateMaximumBitRate
++		}
++		if value.QosFlowAddOrModifyRequestList != nil {
++			add = value.QosFlowAddOrModifyRequestList.List
++		}
++		if value.QosFlowToReleaseList != nil {
++			release = value.QosFlowToReleaseList.List
++		}
++	}
++
++	// Repeated QFIs fail the session resource, TS 38.413 §8.2.3.4.
++	seen := map[int64]bool{}
++	duplicate := func(qfi int64) bool {
++		found := seen[qfi]
++		seen[qfi] = true
++		return found
++	}
++	multiple := radioCause(ngapType.CauseRadioNetworkPresentMultipleQosFlowIDInstances)
++
++	plan := &qosModification{next: &gnbQoS{flows: maps.Clone(old.flows), ambr: old.ambr}}
++	if ambr != nil {
++		// Session-AMBR, TS 23.501 §5.7.2.6.
++		plan.next.ambr = ambr
++	}
++	for _, item := range release {
++		qfi := item.QosFlowIdentifier.Value
++		if duplicate(qfi) {
++			return nil, multiple
++		}
++		if qfi == setupQFI {
++			// Local limitation: the default flow is fixed at establishment.
++			return nil, radioCause(ngapType.CauseRadioNetworkPresentUnspecified)
++		}
++		delete(plan.next.flows, uint8(qfi))
++		plan.released = append(plan.released, uint8(qfi))
++	}
++	for _, item := range add {
++		qfi := item.QosFlowIdentifier.Value
++		if duplicate(qfi) {
++			return nil, multiple
++		}
++		previous, exists := plan.next.flows[uint8(qfi)]
++		parameters, cause := admitFlow(item.QosFlowLevelQosParameters, previous, exists)
++		if cause != nil {
++			plan.failed = append(plan.failed, ngapType.QosFlowWithCauseItem{QosFlowIdentifier: item.QosFlowIdentifier, Cause: *cause})
++			continue
++		}
++		plan.next.flows[uint8(qfi)] = parameters
++		plan.accepted = append(plan.accepted, uint8(qfi))
++	}
++	// Nothing requested could be applied: fail the session so its NAS is withheld.
++	if len(plan.failed) > 0 && len(plan.accepted) == 0 && len(plan.released) == 0 && ambr == nil {
++		return nil, &plan.failed[0].Cause
++	}
++	return plan, nil
++}
++
++// responseTransfer encodes TS 38.413 §9.3.4.4.
++func (m *qosModification) responseTransfer() ([]byte, error) {
++	transfer := ngapType.PDUSessionResourceModifyResponseTransfer{}
++	if len(m.accepted) > 0 {
++		list := &ngapType.QosFlowAddOrModifyResponseList{}
++		for _, qfi := range m.accepted {
++			list.List = append(list.List, ngapType.QosFlowAddOrModifyResponseItem{QosFlowIdentifier: ngapType.QosFlowIdentifier{Value: int64(qfi)}})
++		}
++		transfer.QosFlowAddOrModifyResponseList = list
++	}
++	if len(m.failed) > 0 {
++		transfer.QosFlowFailedToAddOrModifyList = &ngapType.QosFlowListWithCause{List: m.failed}
++	}
++	return aper.MarshalWithParams(transfer, "valueExt")
++}
++
++// writeDownlinkNas delivers NAS to the UE, framed once a managed UE has an
++// established PDU session. A deregistering UE gets the unframed accept.
++func (r *RanUe) writeDownlinkNas(packet []byte, deferred bool) error {
++	framed := deferred && r.pduWasCompleted()
++	r.n1WriteMu.Lock()
++	defer r.n1WriteMu.Unlock()
++	if framed && !r.deregistering.Load() {
++		if len(packet) > 0xffff {
++			return fmt.Errorf("NAS PDU too long for N1 frame: %d", len(packet))
++		}
++		packet = append(binary.BigEndian.AppendUint16([]byte(n1FrameMagic), uint16(len(packet))), packet...)
++	}
++	if err := r.n1Conn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
++		return err
++	}
++	defer r.n1Conn.SetWriteDeadline(time.Time{})
++	_, err := r.n1Conn.Write(packet)
++	return err
++}
++
++// splitUplinkN1 takes one message off the N1 stream. Anything unframed is
++// returned whole (NAS starts with its protocol discriminator, never "C").
++func splitUplinkN1(pending []byte, managed bool) (packet []byte, framed bool, rest []byte, complete bool) {
++	magic := []byte(n1FrameMagic)
++	if len(pending) == 0 {
++		return nil, false, pending, false
++	}
++	if managed && bytes.HasPrefix(pending, magic) {
++		if len(pending) < n1FrameHeader {
++			return nil, true, pending, false
++		}
++		end := n1FrameHeader + int(binary.BigEndian.Uint16(pending[4:n1FrameHeader]))
++		if len(pending) < end {
++			return nil, true, pending, false
++		}
++		return pending[n1FrameHeader:end], true, pending[end:], true
++	}
++	if managed && bytes.HasPrefix(magic, pending) {
++		return nil, false, pending, false
++	}
++	return pending, false, nil, true
++}
++
++// pduSessionResourceModifyProcessor implements the NG-RAN side of TS 38.413
++// §8.2.3 within the procedure of TS 23.502 §4.3.3.2.
++func (d *ngapDispatcher) pduSessionResourceModifyProcessor(g *Gnb, ngapPdu *ngapType.NGAPPDU) {
++	request := ngapPdu.InitiatingMessage.Value.PDUSessionResourceModifyRequest
++	if request == nil {
++		g.NgapLog.Errorln("Error pdu session resource modify: empty request")
++		return
++	}
++	amfUeNgapId, ranUeNgapId := int64(-1), int64(-1)
++	var items []ngapType.PDUSessionResourceModifyItemModReq
++	for _, ie := range request.ProtocolIEs.List {
++		switch {
++		case ie.Value.AMFUENGAPID != nil:
++			amfUeNgapId = ie.Value.AMFUENGAPID.Value
++		case ie.Value.RANUENGAPID != nil:
++			ranUeNgapId = ie.Value.RANUENGAPID.Value
++		case ie.Value.PDUSessionResourceModifyListModReq != nil:
++			items = ie.Value.PDUSessionResourceModifyListModReq.List
++		}
++	}
++	if amfUeNgapId < 0 || ranUeNgapId < 0 || len(items) == 0 {
++		g.NgapLog.Errorln("Error pdu session resource modify: missing mandatory IE")
++		return
++	}
++
++	// Local simplification: an unknown UE association is answered by failing
++	// every listed resource.
++	var ranUe *RanUe
++	var ueCause *ngapType.Cause
++	if value, exists := g.ranUeConns.Load(ranUeNgapId); !exists {
++		ueCause = radioCause(ngapType.CauseRadioNetworkPresentUnknownLocalUENGAPID)
++	} else if ranUe = value.(*RanUe); ranUe.GetAmfUeId() != amfUeNgapId {
++		ueCause = radioCause(ngapType.CauseRadioNetworkPresentInconsistentRemoteUENGAPID)
++	}
++
++	count := map[int64]int{}
++	for _, item := range items {
++		count[item.PDUSessionID.Value]++
++	}
++
++	var modified []ngapType.PDUSessionResourceModifyItemModRes
++	var failed []ngapType.PDUSessionResourceFailedToModifyItemModRes
++	handled := map[int64]bool{}
++	for _, item := range items {
++		id := item.PDUSessionID.Value
++		if handled[id] {
++			continue
++		}
++		handled[id] = true
++
++		var transfer []byte
++		cause := ueCause
++		switch {
++		case cause != nil:
++		case count[id] > 1: // TS 38.413 §8.2.3.4
++			cause = radioCause(ngapType.CauseRadioNetworkPresentMultiplePDUSessionIDInstances)
++		case id != constant.PDU_SESSION_ID || !ranUe.pduWasCompleted() || ranUe.qos.Load() == nil:
++			cause = radioCause(ngapType.CauseRadioNetworkPresentUnknownPDUSessionID)
++		default:
++			transfer, cause = g.modifyPduSession(ranUe, item)
++		}
++
++		if cause == nil {
++			modified = append(modified, ngapType.PDUSessionResourceModifyItemModRes{PDUSessionID: item.PDUSessionID, PDUSessionResourceModifyResponseTransfer: transfer})
++			continue
++		}
++		unsuccessful, err := aper.MarshalWithParams(ngapType.PDUSessionResourceModifyUnsuccessfulTransfer{Cause: *cause}, "valueExt")
++		if err != nil {
++			g.NgapLog.Errorf("Error marshal pdu session resource modify unsuccessful transfer: %v", err)
++			return
++		}
++		g.NgapLog.Warnf("PDU session resource modify failed: pduSessionId=%d cause=%s", id, causeText(cause))
++		failed = append(failed, ngapType.PDUSessionResourceFailedToModifyItemModRes{PDUSessionID: item.PDUSessionID, PDUSessionResourceModifyUnsuccessfulTransfer: unsuccessful})
++	}
++
++	response, err := ngap.Encoder(buildPduSessionResourceModifyResponse(amfUeNgapId, ranUeNgapId, modified, failed))
++	if err != nil {
++		g.NgapLog.Errorf("Error get pdu session resource modify response: %v", err)
++		return
++	}
++	if _, err := g.n2Conn.Write(response); err != nil {
++		g.NgapLog.Errorf("Error send pdu session resource modify response to AMF: %v", err)
++		return
++	}
++	g.NgapLog.Infof("Sent PDU session resource modify response: modified=%d failed=%d", len(modified), len(failed))
++}
++
++func causeText(c *ngapType.Cause) string {
++	switch {
++	case c.RadioNetwork != nil:
++		return fmt.Sprintf("radioNetwork/%d", c.RadioNetwork.Value)
++	case c.Protocol != nil:
++		return fmt.Sprintf("protocol/%d", c.Protocol.Value)
++	default:
++		return fmt.Sprintf("choice/%d", c.Present)
++	}
++}
++
++// modifyPduSession applies one item and returns its response transfer, or the
++// cause of failure with the previous state still installed.
++func (g *Gnb) modifyPduSession(ranUe *RanUe, item ngapType.PDUSessionResourceModifyItemModReq) ([]byte, *ngapType.Cause) {
++	ranUe.qosMu.Lock()
++	defer ranUe.qosMu.Unlock()
++
++	unspecified := radioCause(ngapType.CauseRadioNetworkPresentUnspecified)
++	old := ranUe.qos.Load()
++	plan, cause := planModification(old, item.PDUSessionResourceModifyRequestTransfer)
++	if cause != nil {
++		return nil, cause
++	}
++	// NAS can only be delivered to a managed UE that is not deregistering.
++	if item.NASPDU != nil && (!g.deferredPdu || ranUe.deregistering.Load()) {
++		g.NgapLog.Warnln("Cannot deliver PDU session modification NAS to this UE")
++		return nil, unspecified
++	}
++	transfer, err := plan.responseTransfer()
++	if err != nil {
++		g.NgapLog.Errorf("Error marshal pdu session resource modify response transfer: %v", err)
++		return nil, unspecified
++	}
++
++	// Installed before the UE learns of it, so its first packet is admitted.
++	ranUe.qos.Store(plan.next)
++	// NAS is passed on only for a successful resource, TS 38.413 §8.2.3.2.
++	if item.NASPDU != nil {
++		if err := ranUe.writeDownlinkNas(item.NASPDU.Value, g.deferredPdu); err != nil {
++			ranUe.qos.Store(old)
++			g.NgapLog.Errorf("Error send pdu session resource modify NASPDU to UE: %v", err)
++			return nil, unspecified
++		}
++	}
++
++	var failedQFIs []int64
++	for _, f := range plan.failed {
++		failedQFIs = append(failedQFIs, f.QosFlowIdentifier.Value)
++	}
++	ambr := "none"
++	if a := plan.next.ambr; a != nil {
++		ambr = fmt.Sprintf("DL=%d UL=%d bit/s", a.PDUSessionAggregateMaximumBitRateDL.Value, a.PDUSessionAggregateMaximumBitRateUL.Value)
++	}
++	var flows []string
++	for _, qfi := range slices.Sorted(maps.Keys(plan.next.flows)) {
++		p := plan.next.flows[qfi]
++		text := fmt.Sprintf("qfi=%d 5qi=%d arp=%d", qfi, fiveQIOf(p), p.AllocationAndRetentionPriority.PriorityLevelARP.Value)
++		if r := p.GBRQosInformation; r != nil {
++			text += fmt.Sprintf(" gfbr=%d/%d mfbr=%d/%d", r.GuaranteedFlowBitRateDL.Value, r.GuaranteedFlowBitRateUL.Value, r.MaximumFlowBitRateDL.Value, r.MaximumFlowBitRateUL.Value)
++		}
++		flows = append(flows, text)
++	}
++	g.NgapLog.Infof("PDU session resource modified: ranUeNgapId=%d pduSessionId=%d addedOrModified=%v released=%v failed=%v sessionAmbr=%s flows=%q (simulated admission; AMBR/MFBR policed on the simulated link, GFBR not reserved, no radio scheduler)",
++		ranUe.GetRanUeId(), item.PDUSessionID.Value, plan.accepted, plan.released, failedQFIs, ambr, flows)
++	return transfer, nil
++}
++
++// observeQFI counts a packet of an admitted flow and reports the first one.
++func (r *RanUe) observeQFI(counters *[64]atomic.Uint64, qfi uint8) (admitted, first bool) {
++	state := r.qos.Load()
++	if state == nil {
++		return false, false
++	}
++	if _, ok := state.flows[qfi]; !ok {
++		return false, false
++	}
++	return true, counters[qfi&0x3f].Add(1) == 1
++}
++
++func (r *RanUe) qfiCounts(counters *[64]atomic.Uint64) map[int]uint64 {
++	result := map[int]uint64{}
++	for qfi := range counters {
++		if n := counters[qfi].Load(); n != 0 {
++			result[qfi] = n
++		}
++	}
++	return result
++}
+diff --git a/gnb/ranUe.go b/gnb/ranUe.go
+index 153245b..1837e5b 100644
+--- a/gnb/ranUe.go
++++ b/gnb/ranUe.go
+@@ -5,11 +5,14 @@ import (
+ 	"net"
+ 	"strings"
+ 	"sync"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/free-ran-ue/free-ran-ue/v2/constant"
++	"github.com/free-ran-ue/free-ran-ue/v2/model"
+ 	"github.com/free5gc/aper"
+ 	"github.com/free5gc/nas/nasType"
++	"github.com/free5gc/ngap/ngapType"
+ )
+ 
+ type RanUeNgapIdGenerator struct {
+@@ -74,6 +77,22 @@ type RanUe struct {
+ 
+ 	nrdcIndicator    bool
+ 	nrdcIndicatorMtx sync.Mutex
++
++	qos           atomic.Pointer[gnbQoS]
++	qosMu         sync.Mutex // serializes modifications
++	n1WriteMu     sync.Mutex
++	deregistering atomic.Bool
++	ulPackets     [64]atomic.Uint64 // per QFI
++	dlPackets     [64]atomic.Uint64
++
++	// Rate policing of the simulated link, see police.go.
++	ueAmbr      atomic.Pointer[ngapType.UEAggregateMaximumBitRate]
++	ulAmbr      model.TokenBucket
++	dlAmbr      model.TokenBucket
++	ulMfbr      [64]model.TokenBucket // per QFI
++	dlMfbr      [64]model.TokenBucket
++	ulRateDrops atomic.Uint64
++	dlRateDrops atomic.Uint64
+ }
+ 
+ func NewRanUe(n1Conn net.Conn, ranUeNgapIdGenerator *RanUeNgapIdGenerator) *RanUe {
+diff --git a/model/ratelimit.go b/model/ratelimit.go
+new file mode 100644
+index 0000000..2a805d7
+--- /dev/null
++++ b/model/ratelimit.go
+@@ -0,0 +1,57 @@
++package model
++
++import (
++	"sync"
++	"time"
++)
++
++// Burst depth of the policer below. Local mechanism, not 3GPP: 100 ms of the
++// configured rate, never less than the largest packet the data plane reads.
++const (
++	burstSeconds  = 0.1
++	minBurstBytes = 4096
++)
++
++// IsGBR5QI reports whether a standardized 5QI has the GBR or delay-critical GBR
++// resource type (TS 23.501 §5.7.4, Table 5.7.4-1).
++func IsGBR5QI(fiveQI int64) bool {
++	switch fiveQI {
++	case 1, 2, 3, 4, 65, 66, 67, 71, 72, 73, 74, 76, 82, 83, 84, 85, 86, 87, 88, 89, 90:
++		return true
++	}
++	return false
++}
++
++// TokenBucket polices IP packet bytes without ever blocking: a packet that does
++// not fit is to be dropped. Local mechanism, not 3GPP. The zero value is ready.
++type TokenBucket struct {
++	mu     sync.Mutex
++	tokens float64 // bytes
++	last   time.Time
++}
++
++// Allow takes the rate on every call, so a changed rate applies to the next
++// packet. A rate of zero admits nothing.
++func (b *TokenBucket) Allow(bitsPerSecond uint64, bytes int) bool {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++
++	now := time.Now()
++	rate := float64(bitsPerSecond) / 8 // bytes per second
++	burst := 0.0
++	if rate > 0 {
++		burst = max(rate*burstSeconds, minBurstBytes)
++	}
++	if b.last.IsZero() {
++		b.tokens = burst
++	} else {
++		b.tokens = min(burst, b.tokens+now.Sub(b.last).Seconds()*rate)
++	}
++	b.last = now
++
++	if float64(bytes) > b.tokens {
++		return false
++	}
++	b.tokens -= float64(bytes)
++	return true
++}
+diff --git a/ue/managed_state.go b/ue/managed_state.go
+index f0f617c..31bd49f 100644
+--- a/ue/managed_state.go
++++ b/ue/managed_state.go
+@@ -3,8 +3,8 @@ package ue
+ import (
+ 	"crypto/rand"
+ 	"encoding/hex"
+-	"github.com/free-ran-ue/free-ran-ue/v2/constant"
+ 	"fmt"
++	"github.com/free-ran-ue/free-ran-ue/v2/constant"
+ 	"github.com/free-ran-ue/free-ran-ue/v2/model"
+ 	"regexp"
+ 	"sort"
+@@ -50,15 +50,15 @@ func ValidateManagedServices(supi string, services []model.ManagedService) error
+ }
+ 
+ type ActivationRequest struct {
+-	SUPI                string `json:"supi"`
+-	Incarnation         string `json:"incarnation"`
+-	OperationID         string `json:"operationId"`
+-	ExpectedRevision    uint64 `json:"expectedRevision"`
+-	ExpectedPDUSessionID int `json:"expectedPduSessionId"`
+-	DNN                 string `json:"dnn"`
+-	SST                 int32  `json:"sst"`
+-	SD                  string `json:"sd"`
+-	TimeoutMilliseconds int64  `json:"timeoutMilliseconds"`
++	SUPI                 string `json:"supi"`
++	Incarnation          string `json:"incarnation"`
++	OperationID          string `json:"operationId"`
++	ExpectedRevision     uint64 `json:"expectedRevision"`
++	ExpectedPDUSessionID int    `json:"expectedPduSessionId"`
++	DNN                  string `json:"dnn"`
++	SST                  int32  `json:"sst"`
++	SD                   string `json:"sd"`
++	TimeoutMilliseconds  int64  `json:"timeoutMilliseconds"`
+ }
+ 
+ type ManagedSnapshot struct {
+@@ -82,6 +82,7 @@ type ManagedSnapshot struct {
+ 	RequestedNSSAI             []ManagedSNSSAI        `json:"requestedNssai"`
+ 	AllowedNSSAI               []ManagedSNSSAI        `json:"allowedNssai"`
+ 	SliceAuthorizationVerified bool                   `json:"sliceAuthorizationVerified"`
++	QoS                        *ManagedQoS            `json:"qos,omitempty"`
+ }
+ 
+ // Process-owned state. Losing this process changes its random incarnation;
+@@ -93,6 +94,7 @@ type ManagedState struct {
+ 	request  *ActivationRequest
+ 	activate func(ActivationRequest) (string, error)
+ 	health   func() error
++	qos      *ueQoS
+ }
+ 
+ func newManagedState(supi string, services []model.ManagedService) (*ManagedState, error) {
+@@ -170,6 +172,7 @@ func (m *ManagedState) copySnapshot() ManagedSnapshot {
+ 	s.AuthorizedServices = append([]model.ManagedService(nil), s.AuthorizedServices...)
+ 	s.RequestedNSSAI = append([]ManagedSNSSAI{}, s.RequestedNSSAI...)
+ 	s.AllowedNSSAI = append([]ManagedSNSSAI{}, s.AllowedNSSAI...)
++	s.QoS = m.qos.report()
+ 	return s
+ }
+ 
+diff --git a/ue/managed_ue.go b/ue/managed_ue.go
+index d511561..5e24480 100644
+--- a/ue/managed_ue.go
++++ b/ue/managed_ue.go
+@@ -38,6 +38,8 @@ func (u *Ue) RegisterOnly(timeout time.Duration, services []model.ManagedService
+ 		return nil, fmt.Errorf("existing managed registration cannot be replaced")
+ 	}
+ 	u.managedRegistration = state
++	u.qos = &ueQoS{}
++	state.qos = u.qos
+ 	if u.ranControlPlaneConn == nil {
+ 		u.ranControlPlaneConn, err = net.DialTimeout("tcp", net.JoinHostPort(u.ranControlPlaneIp, fmt.Sprint(u.ranControlPlanePort)), timeout)
+ 		if err != nil {
+diff --git a/ue/nas.go b/ue/nas.go
+index bc71b98..87eb456 100644
+--- a/ue/nas.go
++++ b/ue/nas.go
+@@ -170,6 +170,8 @@ func nasEncode(nasMessage *nas.Message, securityContextAvailable bool, newSecuri
+ 
+ 	msgSecurityHeader := []byte{nasMessage.SecurityHeader.ProtocolDiscriminator, nasMessage.SecurityHeader.SecurityHeaderType}
+ 	payload = append(msgSecurityHeader, payload[:]...)
++	// TS 24.501 §4.4.3.1: consume the uplink NAS COUNT once per protected message.
++	ue.ulCount.AddOne()
+ 
+ 	return payload, nil
+ }
+@@ -418,9 +420,11 @@ func buildUlNasTransportMessage(nasMessageContainer []byte, pduSessionId uint8,
+ 	ulNasTransport.PduSessionID2Value = new(nasType.PduSessionID2Value)
+ 	ulNasTransport.PduSessionID2Value.SetIei(nasMessage.ULNASTransportPduSessionID2ValueType)
+ 	ulNasTransport.PduSessionID2Value.SetPduSessionID2Value(pduSessionId)
+-	ulNasTransport.RequestType = new(nasType.RequestType)
+-	ulNasTransport.RequestType.SetIei(nasMessage.ULNASTransportRequestTypeType)
+-	ulNasTransport.RequestType.SetRequestTypeValue(requestType)
++	if requestType != 0 {
++		ulNasTransport.RequestType = new(nasType.RequestType)
++		ulNasTransport.RequestType.SetIei(nasMessage.ULNASTransportRequestTypeType)
++		ulNasTransport.RequestType.SetRequestTypeValue(requestType)
++	}
+ 
+ 	if dnn != "" {
+ 		ulNasTransport.DNN = new(nasType.DNN)
+diff --git a/ue/qos.go b/ue/qos.go
+new file mode 100755
+index 0000000..4f944a3
+--- /dev/null
++++ b/ue/qos.go
+@@ -0,0 +1,783 @@
++package ue
++
++import (
++	"bytes"
++	"encoding/binary"
++	"fmt"
++	"maps"
++	"math"
++	"slices"
++	"strconv"
++	"sync/atomic"
++	"time"
++
++	"github.com/free-ran-ue/free-ran-ue/v2/constant"
++	"github.com/free-ran-ue/free-ran-ue/v2/model"
++	"github.com/free5gc/nas"
++	"github.com/free5gc/nas/nasMessage"
++	"github.com/free5gc/nas/nasType"
++	"github.com/free5gc/nas/security"
++)
++
++// Local mechanisms (not 3GPP): the gNB->UE control frame "CVSM" + uint16 length
++// + NAS on the NAS TCP stream, and the UE->gNB datagram header 0x00 0x51 QFI.
++const (
++	qosFrameMagic   = "CVSM"
++	qosUplinkMarker = 0x51
++
++	maxQoSRules   = 64
++	maxQoSFilters = 16
++)
++
++// 5GSM cause values, TS 24.501 §9.11.4.2.
++const (
++	causeInvalidPDUSessionID  uint8 = 43
++	causeSemanticFilter       uint8 = 44
++	causeSyntaxFilter         uint8 = 45
++	causePTIMismatch          uint8 = 47
++	causeSemanticQoSOperation uint8 = 83
++	causeSyntaxQoSOperation   uint8 = 84
++	causeProtocolError        uint8 = 111
++)
++
++type qosError struct {
++	cause  uint8
++	reason string
++}
++
++func (e *qosError) Error() string { return fmt.Sprintf("5GSM cause %d: %s", e.cause, e.reason) }
++
++func qosFail(cause uint8, reason string) error { return &qosError{cause, reason} }
++
++// qosFilter is a compiled packet filter. A zero mask matches any address.
++type qosFilter struct {
++	id                          uint8
++	direction                   nasType.PacketFilterDirection
++	protocol                    uint8
++	hasProtocol                 bool
++	remoteIP, remoteMask        uint32
++	localIP, localMask          uint32
++	remoteLow, remoteHigh       uint16
++	localLow, localHigh         uint16
++	hasRemotePort, hasLocalPort bool
++}
++
++type qosRule struct {
++	id, qfi, precedence uint8
++	isDefault           bool
++	filters             []qosFilter // never mutated after publication
++}
++
++// qosTable is immutable once published.
++type qosTable struct {
++	rules      map[uint8]qosRule
++	ordered    []qosRule
++	flows      map[uint8]uint8     // QFI -> 5QI, 0 when not signalled
++	rates      map[uint8]flowRates // only flows with signalled GFBR/MFBR
++	defaultQFI uint8
++	ambr       *ManagedSessionAMBR
++}
++
++type ManagedQoSRule struct {
++	ID         uint8 `json:"id"`
++	QFI        uint8 `json:"qfi"`
++	Precedence uint8 `json:"precedence"`
++	Default    bool  `json:"default"`
++	FiveQI     uint8 `json:"fiveQi,omitempty"`
++}
++
++// flowRates holds the GFBR and MFBR of a GBR QoS flow (TS 23.501 §5.7.2.5,
++// TS 24.501 §9.11.4.12) in kbit/s; zero when not signalled.
++type flowRates struct {
++	gfbrUL, gfbrDL, mfbrUL, mfbrDL uint64
++}
++
++type ManagedQoSFlow struct {
++	QFI              uint8  `json:"qfi"`
++	FiveQI           uint8  `json:"fiveQi,omitempty"`
++	GFBRUplinkKbps   uint64 `json:"gfbrUplinkKbps,omitempty"`
++	GFBRDownlinkKbps uint64 `json:"gfbrDownlinkKbps,omitempty"`
++	MFBRUplinkKbps   uint64 `json:"mfbrUplinkKbps,omitempty"`
++	MFBRDownlinkKbps uint64 `json:"mfbrDownlinkKbps,omitempty"`
++}
++
++type ManagedSessionAMBR struct {
++	DownlinkKbps uint64 `json:"downlinkKbps"`
++	UplinkKbps   uint64 `json:"uplinkKbps"`
++}
++
++type ManagedQoS struct {
++	DefaultQFI      uint8               `json:"defaultQfi"`
++	Rules           []ManagedQoSRule    `json:"rules"`
++	Flows           []ManagedQoSFlow    `json:"flows"`
++	SessionAMBR     *ManagedSessionAMBR `json:"sessionAmbr,omitempty"`
++	Accepted        uint64              `json:"accepted"`
++	Rejected        uint64              `json:"rejected"`
++	LastRejectCause uint8               `json:"lastRejectCause,omitempty"`
++	UplinkPackets   map[string]uint64   `json:"uplinkPackets"`
++	// Uplink packets dropped by the Session-AMBR policer.
++	UplinkRateDropped uint64 `json:"uplinkRateDropped"`
++}
++
++// ueQoS is shared by the NAS loop (single writer), the uplink loop and status.
++type ueQoS struct {
++	table      atomic.Pointer[qosTable]
++	accepted   atomic.Uint64
++	rejected   atomic.Uint64
++	lastReject atomic.Uint32
++	packets    [64]atomic.Uint64
++
++	ambr        model.TokenBucket // uplink Session-AMBR of the single PDU session
++	rateDropped atomic.Uint64
++}
++
++// report stays nil until a modification was answered or the policer dropped a
++// packet, keeping status compatible.
++func (q *ueQoS) report() *ManagedQoS {
++	if q == nil {
++		return nil
++	}
++	accepted, rejected := q.accepted.Load(), q.rejected.Load()
++	dropped := q.rateDropped.Load()
++	if accepted+rejected == 0 && dropped == 0 {
++		return nil
++	}
++	result := &ManagedQoS{Rules: []ManagedQoSRule{}, Flows: []ManagedQoSFlow{}, Accepted: accepted, Rejected: rejected,
++		LastRejectCause: uint8(q.lastReject.Load()), UplinkPackets: map[string]uint64{}, UplinkRateDropped: dropped}
++	for qfi := range q.packets {
++		if n := q.packets[qfi].Load(); n != 0 {
++			result.UplinkPackets[strconv.Itoa(qfi)] = n
++		}
++	}
++	table := q.table.Load()
++	if table == nil {
++		return result
++	}
++	result.DefaultQFI = table.defaultQFI
++	if table.ambr != nil {
++		ambr := *table.ambr
++		result.SessionAMBR = &ambr
++	}
++	for _, r := range table.ordered {
++		result.Rules = append(result.Rules, ManagedQoSRule{r.id, r.qfi, r.precedence, r.isDefault, table.flows[r.qfi]})
++	}
++	for _, qfi := range slices.Sorted(maps.Keys(table.flows)) {
++		r := table.rates[qfi]
++		result.Flows = append(result.Flows, ManagedQoSFlow{qfi, table.flows[qfi], r.gfbrUL, r.gfbrDL, r.mfbrUL, r.mfbrDL})
++	}
++	return result
++}
++
++// mark selects the uplink QFI by increasing rule precedence value
++// (TS 23.501 §5.7.1.4, §5.7.1.5). Unmatched packets stay on the default flow.
++// Non-GBR traffic of the session is limited to the uplink Session-AMBR
++// (TS 23.501 §5.7.1.8, §5.7.2.6); nil means the packet is to be dropped.
++func (q *ueQoS) mark(packet []byte) []byte {
++	if q == nil {
++		return packet
++	}
++	table := q.table.Load()
++	if table == nil {
++		return packet
++	}
++	qfi := table.classify(packet)
++	// GBR flows are not part of any AMBR (TS 23.501 §5.7.2.6). The length is the
++	// IP packet alone, without the local 3 octet marker.
++	if table.ambr != nil && !table.isGBR(qfi) && !q.ambr.Allow(kbpsToBps(table.ambr.UplinkKbps), len(packet)) {
++		q.rateDropped.Add(1)
++		return nil
++	}
++	q.packets[qfi&0x3f].Add(1)
++	if qfi == table.defaultQFI {
++		return packet
++	}
++	return append([]byte{0x00, qosUplinkMarker, qfi}, packet...)
++}
++
++// isGBR reports a GBR flow by its standardized 5QI, or by signalled flow bit
++// rates for other 5QIs (TS 23.501 §5.7.2.5).
++func (t *qosTable) isGBR(qfi uint8) bool {
++	_, hasRates := t.rates[qfi]
++	return hasRates || model.IsGBR5QI(int64(t.flows[qfi]))
++}
++
++func kbpsToBps(kbps uint64) uint64 {
++	if kbps > math.MaxUint64/1000 {
++		return math.MaxUint64
++	}
++	return kbps * 1000
++}
++
++func (t *qosTable) classify(packet []byte) uint8 {
++	if len(packet) < 20 || packet[0]>>4 != 4 {
++		return t.defaultQFI
++	}
++	header := int(packet[0]&0x0f) * 4
++	if header < 20 || len(packet) < header {
++		return t.defaultQFI
++	}
++	protocol := packet[9]
++	source, destination := binary.BigEndian.Uint32(packet[12:16]), binary.BigEndian.Uint32(packet[16:20])
++	// Only TCP/UDP first fragments carry ports; others never match a port filter.
++	var sourcePort, destinationPort uint16
++	hasPorts := (protocol == 6 || protocol == 17) && binary.BigEndian.Uint16(packet[6:8])&0x1fff == 0 && len(packet) >= header+4
++	if hasPorts {
++		sourcePort = binary.BigEndian.Uint16(packet[header:])
++		destinationPort = binary.BigEndian.Uint16(packet[header+2:])
++	}
++	for i := range t.ordered {
++		for j := range t.ordered[i].filters {
++			f := &t.ordered[i].filters[j]
++			if f.direction == nasType.PacketFilterDirectionDownlink ||
++				f.hasProtocol && f.protocol != protocol ||
++				destination&f.remoteMask != f.remoteIP&f.remoteMask ||
++				source&f.localMask != f.localIP&f.localMask ||
++				f.hasRemotePort && (!hasPorts || destinationPort < f.remoteLow || destinationPort > f.remoteHigh) ||
++				f.hasLocalPort && (!hasPorts || sourcePort < f.localLow || sourcePort > f.localHigh) {
++				continue
++			}
++			return t.ordered[i].qfi
++		}
++	}
++	return t.defaultQFI
++}
++
++func compileFilter(source nasType.PacketFilter) (qosFilter, error) {
++	f := qosFilter{id: source.Identifier, direction: source.Direction}
++	if f.direction < nasType.PacketFilterDirectionDownlink || f.direction > nasType.PacketFilterDirectionBidirectional || len(source.Components) == 0 {
++		return f, qosFail(causeSyntaxFilter, "invalid filter direction or empty filter")
++	}
++	var hasRemote, hasLocal, matchAll bool
++	duplicate := false
++	for _, component := range source.Components {
++		switch c := component.(type) {
++		case *nasType.PacketFilterMatchAll:
++			matchAll = true
++		case *nasType.PacketFilterIPv4RemoteAddress:
++			duplicate = duplicate || hasRemote
++			hasRemote = true
++			f.remoteIP, f.remoteMask = binary.BigEndian.Uint32(c.Address), binary.BigEndian.Uint32(c.Mask)
++		case *nasType.PacketFilterIPv4LocalAddress:
++			duplicate = duplicate || hasLocal
++			hasLocal = true
++			f.localIP, f.localMask = binary.BigEndian.Uint32(c.Address), binary.BigEndian.Uint32(c.Mask)
++		case *nasType.PacketFilterProtocolIdentifier:
++			duplicate = duplicate || f.hasProtocol
++			f.hasProtocol, f.protocol = true, c.Value
++		case *nasType.PacketFilterSingleRemotePort:
++			duplicate = duplicate || f.hasRemotePort
++			f.hasRemotePort, f.remoteLow, f.remoteHigh = true, c.Value, c.Value
++		case *nasType.PacketFilterRemotePortRange:
++			duplicate = duplicate || f.hasRemotePort
++			f.hasRemotePort, f.remoteLow, f.remoteHigh = true, c.LowLimit, c.HighLimit
++		case *nasType.PacketFilterSingleLocalPort:
++			duplicate = duplicate || f.hasLocalPort
++			f.hasLocalPort, f.localLow, f.localHigh = true, c.Value, c.Value
++		case *nasType.PacketFilterLocalPortRange:
++			duplicate = duplicate || f.hasLocalPort
++			f.hasLocalPort, f.localLow, f.localHigh = true, c.LowLimit, c.HighLimit
++		default:
++			return f, qosFail(causeSemanticFilter, "unsupported packet filter component")
++		}
++	}
++	if duplicate || matchAll && len(source.Components) != 1 || f.remoteLow > f.remoteHigh || f.localLow > f.localHigh {
++		return f, qosFail(causeSyntaxFilter, "conflicting packet filter components")
++	}
++	return f, nil
++}
++
++// applyRules decodes Authorized QoS rules, TS 24.501 §9.11.4.13. Each rule is
++// bounded by its own length because delete/modify may omit precedence and QFI.
++func (t *qosTable) applyRules(raw []byte) error {
++	syntax := qosFail(causeSyntaxQoSOperation, "malformed QoS rule")
++	for len(raw) > 0 {
++		if len(raw) < 4 {
++			return syntax
++		}
++		length := int(binary.BigEndian.Uint16(raw[1:3]))
++		if length < 1 || len(raw) < 3+length || raw[0] == 0 {
++			return syntax
++		}
++		id, content := raw[0], raw[3:3+length]
++		raw = raw[3+length:]
++		operation := nasType.QoSRuleOperationCode(content[0] >> 5)
++		isDefault := content[0]&0x10 != 0
++		count := int(content[0] & 0x0f)
++		if operation < nasType.OperationCodeCreateNewQoSRule || operation > nasType.OperationCodeModifyExistingQoSRuleWithoutModifyingPacketFilters {
++			return syntax
++		}
++		end := 1
++		if operation == nasType.OperationCodeModifyExistingQoSRuleAndDeletePacketFilters {
++			end += count
++		} else {
++			for i := 0; i < count; i++ {
++				if len(content) < end+2 {
++					return syntax
++				}
++				end += 2 + int(content[end+1])
++			}
++		}
++		tail := len(content) - end
++		if tail != 0 && tail != 2 {
++			return syntax
++		}
++		noFilters := operation == nasType.OperationCodeDeleteExistingQoSRule || operation == nasType.OperationCodeModifyExistingQoSRuleWithoutModifyingPacketFilters
++		if noFilters != (count == 0) || operation == nasType.OperationCodeCreateNewQoSRule && tail != 2 {
++			return syntax
++		}
++		old, exists := t.rules[id]
++		if operation == nasType.OperationCodeDeleteExistingQoSRule {
++			// Deleting an absent rule is not an error, TS 24.501 §6.3.2.4.
++			if old.isDefault {
++				return qosFail(causeSemanticQoSOperation, "default QoS rule cannot be deleted")
++			}
++			delete(t.rules, id)
++			continue
++		}
++		wire := append([]byte{id, 0, 0}, content...)
++		if tail == 0 {
++			wire = append(wire, 0, 0) // padding for the upstream decoder only
++		}
++		binary.BigEndian.PutUint16(wire[1:3], uint16(len(wire)-3))
++		var decoded nasType.QoSRules
++		if err := decoded.UnmarshalBinary(wire); err != nil || len(decoded) != 1 {
++			return qosFail(causeSyntaxFilter, "malformed or unknown packet filter")
++		}
++		next := old
++		if operation == nasType.OperationCodeCreateNewQoSRule {
++			// Creating an existing identifier replaces it, TS 24.501 §6.3.2.4.
++			next = qosRule{id: id, isDefault: isDefault}
++			if old.isDefault && !isDefault {
++				return qosFail(causeSemanticQoSOperation, "default QoS rule cannot be demoted")
++			}
++		} else if !exists || isDefault != old.isDefault {
++			return qosFail(causeSemanticQoSOperation, "modify of absent rule or changed default indication")
++		}
++		if tail == 2 {
++			next.precedence, next.qfi = decoded[0].Precedence, decoded[0].QFI
++		}
++		var filters []qosFilter
++		if operation == nasType.OperationCodeModifyExistingQoSRuleAndAddPacketFilters ||
++			operation == nasType.OperationCodeModifyExistingQoSRuleAndDeletePacketFilters ||
++			operation == nasType.OperationCodeModifyExistingQoSRuleWithoutModifyingPacketFilters {
++			filters = slices.Clone(old.filters)
++		}
++		seen := map[uint8]bool{}
++		for _, f := range filters {
++			seen[f.id] = true
++		}
++		for _, source := range decoded[0].PacketFilterList {
++			if operation == nasType.OperationCodeModifyExistingQoSRuleAndDeletePacketFilters {
++				filters = slices.DeleteFunc(filters, func(f qosFilter) bool { return f.id == source.Identifier })
++				continue
++			}
++			f, err := compileFilter(source)
++			if err != nil {
++				return err
++			}
++			if seen[f.id] {
++				return qosFail(causeSyntaxFilter, "duplicate packet filter identifier")
++			}
++			seen[f.id] = true
++			filters = append(filters, f)
++		}
++		if len(filters) == 0 || len(filters) > maxQoSFilters || next.qfi == 0 {
++			return qosFail(causeSemanticQoSOperation, "rule without packet filters or QFI, or too many filters")
++		}
++		next.filters = filters
++		t.rules[id] = next
++	}
++	return nil
++}
++
++// applyFlows decodes Authorized QoS flow descriptions, TS 24.501 §9.11.4.12.
++// Parameters are length-checked here: the upstream decoder panics on unknown ones.
++func (t *qosTable) applyFlows(raw []byte) error {
++	syntax := qosFail(causeSyntaxQoSOperation, "malformed QoS flow description")
++	for len(raw) > 0 {
++		if len(raw) < 3 {
++			return syntax
++		}
++		qfi, operation := raw[0]&0x3f, nasType.QoSFlowOperationCode(raw[1]>>5)
++		replace, count := raw[2]&0x40 != 0, int(raw[2]&0x3f)
++		raw = raw[3:]
++		var fiveQI uint8
++		var rates flowRates
++		hasRates := false
++		for i := 0; i < count; i++ {
++			if len(raw) < 2 || len(raw) < 2+int(raw[1]) {
++				return syntax
++			}
++			if nasType.QoSFlowParameterIdentifier(raw[0]) == nasType.ParameterIdentifier5QI {
++				if raw[1] != 1 || raw[2] == 0 {
++					return syntax
++				}
++				fiveQI = raw[2]
++			}
++			var target *uint64
++			switch nasType.QoSFlowParameterIdentifier(raw[0]) {
++			case nasType.ParameterIdentifierGFBRUplink:
++				target = &rates.gfbrUL
++			case nasType.ParameterIdentifierGFBRDownlink:
++				target = &rates.gfbrDL
++			case nasType.ParameterIdentifierMFBRUplink:
++				target = &rates.mfbrUL
++			case nasType.ParameterIdentifierMFBRDownlink:
++				target = &rates.mfbrDL
++			}
++			if target != nil {
++				if raw[1] != 3 {
++					return syntax
++				}
++				// Unit 0 means the value is not used, TS 24.501 §9.11.4.12.
++				if raw[2] != 0 {
++					value, ok := nasKbps(raw[2], raw[3:5])
++					if !ok {
++						return syntax
++					}
++					*target, hasRates = value, true
++				}
++			}
++			raw = raw[2+int(raw[1]):]
++		}
++		if qfi == 0 {
++			return syntax
++		}
++		old, exists := t.flows[qfi]
++		switch operation {
++		case nasType.OperationCodeCreateNewQoSFlowDescription:
++			t.flows[qfi] = fiveQI
++			delete(t.rates, qfi)
++			if hasRates {
++				t.rates[qfi] = rates
++			}
++		case nasType.OperationCodeDeleteExistingQoSFlowDescription:
++			delete(t.flows, qfi)
++			delete(t.rates, qfi)
++		case nasType.OperationCodeModifyExistingQoSFlowDescription:
++			if !exists {
++				return qosFail(causeSemanticQoSOperation, "modify of absent QoS flow description")
++			}
++			if fiveQI == 0 && !replace {
++				fiveQI = old
++			}
++			t.flows[qfi] = fiveQI
++			// Without the replace bit the parameters extend the stored ones.
++			if previous, had := t.rates[qfi]; had && !replace {
++				if rates.gfbrUL == 0 {
++					rates.gfbrUL = previous.gfbrUL
++				}
++				if rates.gfbrDL == 0 {
++					rates.gfbrDL = previous.gfbrDL
++				}
++				if rates.mfbrUL == 0 {
++					rates.mfbrUL = previous.mfbrUL
++				}
++				if rates.mfbrDL == 0 {
++					rates.mfbrDL = previous.mfbrDL
++				}
++				hasRates = true
++			}
++			delete(t.rates, qfi)
++			if hasRates {
++				t.rates[qfi] = rates
++			}
++		default:
++			return syntax
++		}
++	}
++	return nil
++}
++
++// nasKbps decodes a unit and 16 bit value pair of Session-AMBR or of a flow bit
++// rate (TS 24.501 §9.11.4.14, §9.11.4.12): unit 1 is 1 Kbps, each step is x4 and
++// every fifth step restarts at the next x1000 magnitude. 65535 of unit 25 still
++// fits in uint64.
++func nasKbps(unit uint8, raw []byte) (uint64, bool) {
++	if unit < 1 || unit > 25 {
++		return 0, false
++	}
++	result := uint64(binary.BigEndian.Uint16(raw)) << (2 * ((unit - 1) % 5))
++	for i := uint8(0); i < (unit-1)/5; i++ {
++		result *= 1000
++	}
++	return result, true
++}
++
++// decodeAMBR reads Session-AMBR, TS 24.501 §9.11.4.14.
++func decodeAMBR(value nasType.SessionAMBR) (*ManagedSessionAMBR, error) {
++	rate := func(unit uint8, raw []byte) (uint64, error) {
++		result, ok := nasKbps(unit, raw)
++		if !ok {
++			return 0, qosFail(causeSyntaxQoSOperation, "unsupported Session-AMBR unit")
++		}
++		return result, nil
++	}
++	downlink, err := rate(value.Octet[0], value.Octet[1:3])
++	if err != nil {
++		return nil, err
++	}
++	uplink, err := rate(value.Octet[3], value.Octet[4:6])
++	if err != nil {
++		return nil, err
++	}
++	return &ManagedSessionAMBR{downlink, uplink}, nil
++}
++
++// next builds and validates a whole candidate table; old is never modified, so
++// any error leaves the installed QoS untouched.
++func (old *qosTable) next(rules, flows []byte, ambr *nasType.SessionAMBR) (*qosTable, error) {
++	t := &qosTable{rules: map[uint8]qosRule{}, flows: map[uint8]uint8{}, rates: map[uint8]flowRates{}}
++	if old != nil {
++		maps.Copy(t.rules, old.rules)
++		maps.Copy(t.flows, old.flows)
++		maps.Copy(t.rates, old.rates)
++		t.defaultQFI, t.ambr = old.defaultQFI, old.ambr
++	}
++	if err := t.applyRules(rules); err != nil {
++		return nil, err
++	}
++	if err := t.applyFlows(flows); err != nil {
++		return nil, err
++	}
++	if ambr != nil {
++		value, err := decodeAMBR(*ambr)
++		if err != nil {
++			return nil, err
++		}
++		t.ambr = value
++	}
++	if len(t.rules) > maxQoSRules {
++		return nil, qosFail(causeSemanticQoSOperation, "too many QoS rules")
++	}
++	defaults, precedences := 0, map[uint8]bool{}
++	for _, id := range slices.Sorted(maps.Keys(t.rules)) {
++		r := t.rules[id]
++		if precedences[r.precedence] {
++			return nil, qosFail(causeSemanticQoSOperation, "duplicate QoS rule precedence")
++		}
++		precedences[r.precedence] = true
++		if r.isDefault {
++			defaults++
++			// Local limitation: the default QFI is fixed at establishment.
++			if old != nil && r.qfi != old.defaultQFI {
++				return nil, qosFail(causeSemanticQoSOperation, "default QFI change unsupported")
++			}
++			t.defaultQFI = r.qfi
++		}
++		t.ordered = append(t.ordered, r)
++	}
++	if defaults != 1 {
++		return nil, qosFail(causeSemanticQoSOperation, "exactly one default QoS rule required")
++	}
++	slices.SortFunc(t.ordered, func(a, b qosRule) int { return int(a.precedence) - int(b.precedence) })
++	return t, nil
++}
++
++// install records the QoS of the establishment accept as the modification base.
++func (q *ueQoS) install(accept *nasMessage.PDUSessionEstablishmentAccept) error {
++	var flows []byte
++	if accept.AuthorizedQosFlowDescriptions != nil {
++		flows = accept.AuthorizedQosFlowDescriptions.GetQoSFlowDescriptions()
++	}
++	table, err := (*qosTable)(nil).next(accept.AuthorizedQosRules.GetQosRule(), flows, &accept.SessionAMBR)
++	if err != nil {
++		return err
++	}
++	q.table.Store(table)
++	return nil
++}
++
++// splitRanMessage takes one message off the NAS TCP stream. complete is false
++// when more bytes are needed; an unrecognised prefix is returned whole.
++func splitRanMessage(pending []byte) (frame []byte, nasFrame bool, rest []byte, complete bool) {
++	if bytes.HasPrefix(pending, []byte(qosFrameMagic)) {
++		if len(pending) < 6 {
++			return nil, true, pending, false
++		}
++		end := 6 + int(binary.BigEndian.Uint16(pending[4:6]))
++		if len(pending) < end {
++			return nil, true, pending, false
++		}
++		return pending[6:end], true, pending[end:], true
++	}
++	tunnel := []byte(constant.UE_TUNNEL_UPDATE)
++	if bytes.HasPrefix(pending, tunnel) {
++		return tunnel, false, pending[len(tunnel):], true
++	}
++	if bytes.HasPrefix([]byte(qosFrameMagic), pending) || bytes.HasPrefix(tunnel, pending) {
++		return nil, false, pending, false
++	}
++	return pending, false, nil, true
++}
++
++// decodeModificationTransport accepts only integrity protected, non-replayed
++// DL NAS (TS 24.501 §4.4.3.2, §4.4.4.2) and restores the NAS COUNT otherwise.
++func (u *Ue) decodeModificationTransport(raw []byte) (*nas.Message, error) {
++	if len(raw) < 10 || u.integrityAlgorithm == security.AlgIntegrity128NIA0 {
++		return nil, fmt.Errorf("short or unprotected NAS")
++	}
++	header := nas.GetSecurityHeaderType(raw) & 0x0f
++	if header != nas.SecurityHeaderTypeIntegrityProtected && header != nas.SecurityHeaderTypeIntegrityProtectedAndCiphered {
++		return nil, fmt.Errorf("unexpected security header type %d", header)
++	}
++	if raw[6] == u.dlCount.SQN() {
++		return nil, fmt.Errorf("replayed NAS sequence number")
++	}
++	count := u.dlCount
++	// nasDecode deciphers in place.
++	message, err := nasDecode(u, header, slices.Clone(raw))
++	if err != nil {
++		u.dlCount = count
++		return nil, err
++	}
++	return message, nil
++}
++
++// handleModificationCommand runs the UE side of the network-requested PDU
++// session modification procedure, TS 24.501 §6.3.2. Called only by the NAS loop.
++func (u *Ue) handleModificationCommand(raw []byte) {
++	message, err := u.decodeModificationTransport(raw)
++	if err != nil {
++		u.NasLog.Warnf("Discard NAS from RAN: %v", err)
++		return
++	}
++	if message.GmmMessage == nil || message.GmmHeader.GetMessageType() != nas.MsgTypeDLNASTransport ||
++		message.DLNASTransport.GetPayloadContainerType() != nasMessage.PayloadContainerTypeN1SMInfo {
++		u.NasLog.Warnln("Ignore NAS that is not a DL NAS transport of 5GSM information")
++		return
++	}
++	content := message.DLNASTransport.GetPayloadContainerContents()
++	if len(content) < 4 || content[0] != nasMessage.Epd5GSSessionManagementMessage || content[3] != nas.MsgTypePDUSessionModificationCommand {
++		u.NasLog.Warnln("Ignore unsupported 5GSM message")
++		return
++	}
++	sessionID, pti := content[1], content[2]
++	// A reserved PTI is ignored, TS 24.501 §7.3.1.
++	if pti == 0xff {
++		u.NasLog.Warnln("Ignore modification command with reserved PTI")
++		return
++	}
++
++	old := u.qos.table.Load()
++	var table *qosTable
++	switch {
++	case sessionID != constant.PDU_SESSION_ID: // TS 24.501 §7.3.2
++		err = qosFail(causeInvalidPDUSessionID, "invalid PDU session identity")
++	case pti != 0: // this UE never requests a modification, TS 24.501 §7.3.1
++		err = qosFail(causePTIMismatch, "PTI mismatch")
++	case old == nil:
++		err = qosFail(causeSemanticQoSOperation, "establishment QoS unavailable")
++	default:
++		table, err = decodeModification(old, content)
++	}
++
++	var reply []byte
++	var cause uint8
++	if err == nil {
++		reply, err = buildModificationReply(sessionID, pti, 0)
++	}
++	if err != nil {
++		cause = causeProtocolError
++		if failure, ok := err.(*qosError); ok {
++			cause = failure.cause
++		}
++		u.NasLog.Warnf("Reject PDU session modification: %v", err)
++		table = nil
++		if reply, err = buildModificationReply(sessionID, pti, cause); err != nil {
++			u.NasLog.Errorf("Build modification reject: %v", err)
++			return
++		}
++	}
++
++	// Rules are active before the network learns of success; rolled back on send failure.
++	if table != nil {
++		u.qos.table.Store(table)
++	}
++	if err := u.sendModificationReply(reply, sessionID); err != nil {
++		if table != nil {
++			u.qos.table.Store(old)
++		}
++		u.NasLog.Errorf("Send modification reply: %v", err)
++		return
++	}
++	if cause == 0 {
++		u.qos.accepted.Add(1)
++		u.PduLog.Infoln("PDU session modification complete")
++	} else {
++		u.qos.lastReject.Store(uint32(cause))
++		u.qos.rejected.Add(1)
++	}
++}
++
++func decodeModification(old *qosTable, content []byte) (*qosTable, error) {
++	message := new(nas.Message)
++	payload := slices.Clone(content)
++	if err := message.PlainNasDecode(&payload); err != nil {
++		return nil, qosFail(causeProtocolError, "undecodable modification command: "+err.Error())
++	}
++	command := message.PDUSessionModificationCommand
++	var rules, flows []byte
++	if command.AuthorizedQosRules != nil {
++		rules = command.AuthorizedQosRules.GetQosRule()
++	}
++	if command.AuthorizedQosFlowDescriptions != nil {
++		flows = command.AuthorizedQosFlowDescriptions.GetQoSFlowDescriptions()
++	}
++	return old.next(rules, flows, command.SessionAMBR)
++}
++
++// buildModificationReply builds Modification Complete when cause is zero
++// (TS 24.501 §8.3.10), otherwise Command Reject (§8.3.11).
++func buildModificationReply(sessionID, pti, cause uint8) ([]byte, error) {
++	m := nas.NewMessage()
++	m.GsmMessage = nas.NewGsmMessage()
++	if cause == 0 {
++		complete := nasMessage.NewPDUSessionModificationComplete(0)
++		complete.ExtendedProtocolDiscriminator.SetExtendedProtocolDiscriminator(nasMessage.Epd5GSSessionManagementMessage)
++		complete.PDUSessionID.SetPDUSessionID(sessionID)
++		complete.PTI.SetPTI(pti)
++		complete.PDUSESSIONMODIFICATIONCOMPLETEMessageIdentity.SetMessageType(nas.MsgTypePDUSessionModificationComplete)
++		m.GsmHeader.SetMessageType(nas.MsgTypePDUSessionModificationComplete)
++		m.GsmMessage.PDUSessionModificationComplete = complete
++	} else {
++		reject := nasMessage.NewPDUSessionModificationCommandReject(0)
++		reject.ExtendedProtocolDiscriminator.SetExtendedProtocolDiscriminator(nasMessage.Epd5GSSessionManagementMessage)
++		reject.PDUSessionID.SetPDUSessionID(sessionID)
++		reject.PTI.SetPTI(pti)
++		reject.PDUSESSIONMODIFICATIONCOMMANDREJECTMessageIdentity.SetMessageType(nas.MsgTypePDUSessionModificationCommandReject)
++		reject.Cause5GSM.SetCauseValue(cause)
++		m.GsmHeader.SetMessageType(nas.MsgTypePDUSessionModificationCommandReject)
++		m.GsmMessage.PDUSessionModificationCommandReject = reject
++	}
++	buffer := new(bytes.Buffer)
++	if err := m.GsmMessageEncode(buffer); err != nil {
++		return nil, err
++	}
++	return buffer.Bytes(), nil
++}
++
++// sendModificationReply wraps the 5GSM reply in a protected UL NAS transport
++// without request type, DNN or S-NSSAI (TS 24.501 §5.4.5.2).
++func (u *Ue) sendModificationReply(reply []byte, sessionID uint8) error {
++	transport, err := getUlNasTransportMessage(reply, sessionID, 0, "", nil)
++	if err != nil {
++		return err
++	}
++	encoded, err := encodeNasPduWithSecurity(transport, nas.SecurityHeaderTypeIntegrityProtectedAndCiphered, u, true, false)
++	if err != nil {
++		return err
++	}
++	if err := u.ranControlPlaneConn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
++		return err
++	}
++	defer u.ranControlPlaneConn.SetWriteDeadline(time.Time{})
++	// Local N1 framing (not 3GPP): lets the gNB tell this reply from a
++	// deregistration request and read it exactly.
++	if len(encoded) > 0xffff {
++		return fmt.Errorf("NAS reply too long for N1 frame: %d", len(encoded))
++	}
++	frame := binary.BigEndian.AppendUint16([]byte(qosFrameMagic), uint16(len(encoded)))
++	_, err = u.ranControlPlaneConn.Write(append(frame, encoded...))
++	return err
++}
+diff --git a/ue/ue.go b/ue/ue.go
+index 1b35333..006e810 100644
+--- a/ue/ue.go
++++ b/ue/ue.go
+@@ -72,6 +72,7 @@ type nrdc struct {
+ 
+ type Ue struct {
+ 	managedRegistration *ManagedState
++	qos                 *ueQoS // managed mode only
+ 	ranControlPlaneIp   string
+ 	ranDataPlaneIp      string
+ 	localDataPlaneIp    string
+@@ -636,6 +637,26 @@ func (u *Ue) processUeDeregistration() error {
+ 	if err != nil {
+ 		return fmt.Errorf("error read ue deregistration accept: %+v", err)
+ 	}
++	// A modification command may cross the deregistration request: drop its local
++	// frame, the 5GSM procedure is moot once the UE is deregistering.
++	for u.managedRegistration != nil {
++		_, nasFrame, rest, complete := splitRanMessage(ueDeRegistrationAcceptRaw[:n])
++		if nasFrame && complete {
++			n = copy(ueDeRegistrationAcceptRaw, rest)
++		} else if complete {
++			break
++		}
++		if n == 0 || !complete {
++			if n == len(ueDeRegistrationAcceptRaw) {
++				return fmt.Errorf("oversized RAN message before ue deregistration accept")
++			}
++			more, err := u.ranControlPlaneConn.Read(ueDeRegistrationAcceptRaw[n:])
++			if err != nil {
++				return fmt.Errorf("error read ue deregistration accept: %+v", err)
++			}
++			n += more
++		}
++	}
+ 	u.NasLog.Tracef("Received %d bytes of UE deregistration accept from RAN", n)
+ 
+ 	ueDeRegistrationAccept, err := nasDecode(u, nas.GetSecurityHeaderType(ueDeRegistrationAcceptRaw[:n]), ueDeRegistrationAcceptRaw[:n])
+@@ -670,6 +691,12 @@ func (u *Ue) extractUeInformationFromNasPduSessionEstablishmentAccept(nasPduSess
+ 		u.pduSessionEstablishmentAccept.qosRule = pduSessionEstablishmentAccept.AuthorizedQosRules.GetQosRule()
+ 		u.nrdc.specifiedFlow = append(u.nrdc.specifiedFlow, util.GetQosRule(u.pduSessionEstablishmentAccept.qosRule, u.UeLogger)...)
+ 		u.PduLog.Infof("PDU session QoS rule: %+v", u.nrdc.specifiedFlow)
++		if u.qos != nil {
++			// Establishment stays usable; later modifications are rejected.
++			if err := u.qos.install(pduSessionEstablishmentAccept); err != nil {
++				u.PduLog.Warnf("Establishment QoS not usable for modification: %v", err)
++			}
++		}
+ 
+ 		u.pduSessionEstablishmentAccept.dnn = pduSessionEstablishmentAccept.GetDNN()
+ 		u.PduLog.Infof("PDU session DNN: %s", u.pduSessionEstablishmentAccept.dnn)
+@@ -693,6 +720,7 @@ func (u *Ue) waitForRanMessage(ctx context.Context, wg *sync.WaitGroup) {
+ 	wg.Add(1)
+ 
+ 	buffer := make([]byte, 1024)
++	var pending []byte // TCP may split or coalesce RAN messages
+ 	for {
+ 		if err := u.ranControlPlaneConn.SetReadDeadline(time.Now().Add(1 * time.Second)); err != nil {
+ 			u.RanLog.Errorf("Error set read deadline: %+v", err)
+@@ -716,11 +744,21 @@ func (u *Ue) waitForRanMessage(ctx context.Context, wg *sync.WaitGroup) {
+ 				u.RanLog.Warnf("Error read from ran control plane: %+v", err)
+ 			}
+ 
+-			switch string(buffer[:n]) {
+-			case constant.UE_TUNNEL_UPDATE:
+-				go u.updateDataPlane()
+-			default:
+-				u.RanLog.Warnf("Received unknown message from RAN: %+v", buffer[:n])
++			pending = append(pending, buffer[:n]...)
++			for len(pending) > 0 {
++				frame, nasFrame, rest, complete := splitRanMessage(pending)
++				if !complete {
++					break
++				}
++				pending = rest
++				switch {
++				case nasFrame && u.qos != nil:
++					u.handleModificationCommand(frame)
++				case !nasFrame && string(frame) == constant.UE_TUNNEL_UPDATE:
++					go u.updateDataPlane()
++				default:
++					u.RanLog.Warnf("Received unknown message from RAN: %+v", frame)
++				}
+ 			}
+ 		}
+ 	}
+@@ -843,14 +881,18 @@ func (u *Ue) handleDataPlane(ctx context.Context, wg *sync.WaitGroup) {
+ 			goto HANDLE_DATA_PLANE_FINISH
+ 		case buffer := <-u.readFromTun:
+ 			if !u.isNrdcEnabled() {
+-				n, err := u.ranDataPlaneConn.Write(buffer)
++				out := u.qos.mark(buffer)
++				if out == nil {
++					continue // over the uplink Session-AMBR
++				}
++				n, err := u.ranDataPlaneConn.Write(out)
+ 				if err != nil {
+ 					if errors.Is(err, net.ErrClosed) {
+ 						goto HANDLE_DATA_PLANE_FINISH
+ 					}
+ 					u.RanLog.Warnf("Error sent to ran data plane: %+v", err)
+ 				}
+-				u.RanLog.Tracef("Sent %d bytes of data to RAN: %+v", n, buffer[:n])
++				u.RanLog.Tracef("Sent %d bytes of data to RAN: %+v", n, out[:n])
+ 			} else {
+ 				if util.IsIpInSpecifiedFlow(buffer, u.nrdc.specifiedFlow) {
+ 					n, err := u.dcRanDataPlaneConn.Write(buffer)

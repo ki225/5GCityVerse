@@ -1,11 +1,51 @@
 """Run direct scenario startup, monitoring, recovery and automatic decisions."""
 import asyncio
 import logging
+import os
 import time
+from backend.onprem.domain.evidence.measurements import receiver_time
+from backend.onprem.domain.intents.quality_targets import is_rate_target
 from backend.onprem.domain.scenarios.assurance import WINDOWS, assurance
+from backend.onprem.domain.scenarios.decision_results import echo_matches
 from backend.onprem.domain.scenarios.lifecycle import round_released
 from backend.onprem.domain.scenarios.management_report import unsafe_stop
 from backend.onprem.intents.planning import management_tasks, scenario_tasks
+from backend.onprem.runtime.scenarios import pcc
+from backend.onprem.runtime.scenarios.pcc_callback import PccCallback
+
+
+def _measured_after(sample, since):
+    """Return the sample when every receiver leg's window began after `since`, else None.
+
+    Local policy: an application probe that is missing, mismatched or began earlier is removed, never counted.
+    """
+    closed = receiver_time(sample)  # None unless both legs of a bidirectional sample agree.
+    legs = (sample, sample.get('downlink') or {}) if sample.get('direction') == 'bidirectional' else (sample,)
+    for leg in legs:
+        interval = leg.get('receiverWindow') or leg.get('receiverInterval') or {}
+        start, end = interval.get('start'), interval.get('end')
+        if None in (closed, start, end) or closed - (end - start) < since:
+            return None
+    probe = sample.get('applicationProbe') or {}
+    usable = echo_matches(sample, probe) and probe['windowStart'] >= since
+    return sample if usable else dict(sample, applicationProbe=None)
+
+
+def _window_reading(sample, targets):
+    """Measured values of the adopted window; a local report contract, not a 3GPP data type."""
+    requested = {target['direction']: target['windowMs'] / 1000 for target in targets if is_rate_target(target)}
+
+    def leg(row, direction):
+        if not row:
+            return None
+        interval = row.get('receiverWindow') or row.get('receiverInterval') or {}
+        return dict(receivedMbps=row.get('receivedMbps'), packets=row.get('packets'),
+                    lostPackets=row.get('lostPackets'), seconds=interval.get('seconds', row.get('seconds')),
+                    targetSeconds=requested.get(direction))
+    direction, probe = sample.get('direction'), sample.get('applicationProbe') or {}
+    return dict(sequence=sample['sequence'], ul=leg(sample if direction != 'dl' else None, 'UL'),
+                dl=leg(sample if direction == 'dl' else sample.get('downlink'), 'DL'),
+                rttP95Ms=(probe.get('rttMs') or {}).get('p95'), probeLossRatio=probe.get('lossRatio'))
 
 
 class NativeRoundCoordinator:
@@ -13,6 +53,7 @@ class NativeRoundCoordinator:
     BASELINE_POLL = 1
     OBSERVATION_SECONDS = 30
     CLEANUP_RETRY = 10
+    QOS_EVIDENCE_TIMEOUT = 90
 
     def __init__(self, context):
         self.context = context
@@ -20,6 +61,7 @@ class NativeRoundCoordinator:
         self._lock = asyncio.Lock()
         self._decision_tasks = {}
         self._decision_schedules = {}
+        self.pcc_callback = PccCallback()
 
     def city_workload_policy(self, definition, demand, request):
         from backend.onprem.domain.city.profiles import ProfileCatalog
@@ -103,6 +145,10 @@ class NativeRoundCoordinator:
         self.direct.stopping.add(round_id)
         try:
             async with self._lock:
+                current = await asyncio.to_thread(self.direct.store.current, round_id)
+                if (current and current['stage'] == 'running' and not current.get('managementStop')
+                        and (current.get('managementReport') or {}).get('qosPolicy')):
+                    await self.direct.save(round_id, managementStop='manual_stop')
                 return await self.direct.end(round_id)
         finally:
             self.direct.stopping.discard(round_id)
@@ -173,6 +219,8 @@ class NativeRoundCoordinator:
             current = await load()
         if not current:
             return None
+        if goals.get('qosPolicy'):
+            return await self._run_qos(run, body, current, load)
         if not goals.get('allowScaling'):
             await asyncio.sleep(runner.interval if runner else self.OBSERVATION_SECONDS)
             return 'observation_only'
@@ -254,6 +302,149 @@ class NativeRoundCoordinator:
             if not (unsafe_stop(current.get('aiDecisions', [])) or failures >= 2
                     or current.get('automaticDecisions', 0) >= cap or attempts >= cap):
                 await asyncio.sleep(runner.interval)
+        return None
+
+    async def _run_qos(self, run, body, current, load):
+        """Turn the user's explicit management goal into one bounded AF request; the PCF decides.
+
+        Local automation, not an LLM decision: no agent can call N5. TS 29.514 §4.2.2 (AF provisioning),
+        TS 23.503 §6.1.3 (PCF policy decision). The triggers and single attempt are local policy.
+        _stop_experiment then ends the round, whose cleanup revokes from the private checkpoint.
+        """
+        report = current['managementReport']['qosPolicy']
+        row = current['startupReceipt']['demands'][0]  # The goals validation admits one demand.
+        if report['status'] == 'skipped':
+            return 'session_ambr_unchanged' if report.get('reason') == 'session_ambr_unchanged' else 'qos_not_triggered'
+        if (report['status'] != 'pending'
+                or await asyncio.to_thread(self.direct.store.pcc_checkpoint, run, row['demandId'])):
+            return 'qos_interrupted'  # Never resend an earlier attempt.
+        if (report['requested']['trigger'] == 'onViolation'
+                and current['managementReport']['baseline']['status'] != 'violated'):
+            await self.direct.save(run, qosPolicy=dict(report, status='skipped', reason='baseline_met'))
+            return 'qos_not_triggered'
+        async with self.context.resource_locks.hold('ue:' + row['ueId'], timeout=None):
+            current = await load()
+            if not current:
+                return None
+            task = asyncio.create_task(self._apply_qos(run, body, current['startupReceipt']['demands'][0], report))
+            try:
+                applied = await asyncio.shield(task)
+            except asyncio.CancelledError:
+                # Bounded by pcc: finish so the session id is persisted before cleanup revokes it.
+                await asyncio.wait([task])
+                raise
+        if not applied:
+            return 'qos_failed'
+        if applied == 'session_ambr_unchanged':
+            return applied
+        checkpoint, ops, since = applied
+        observed = await self._observe_qos(run, body, row['demandId'], since, load)
+        current = await load()
+        if not current:
+            return None
+        report = current['managementReport']['qosPolicy']
+        # KPI evidence is separate from the control/user plane readback that 'applied' stands for.
+        result, window = observed or (None, None)
+        partial = result and any(v['value'] is None for v in result['evidence']['values'])
+        observation = dict(status=result['status'] if result else 'unknown',
+                           reason='evidence_timeout' if not result else 'partial_evidence' if partial else None,
+                           evidence=result['evidence'] if result else None,
+                           window=_window_reading(window, body['qualityTargets'][row['demandId']]) if window else None)
+        try:
+            native = await pcc._native(ops, checkpoint['identity'])
+            smf = await pcc._smf(ops, checkpoint['epoch'])
+            observation['readback'] = dict(uplinkPackets=(native.get('qos') or {}).get('uplinkPackets'),
+                                           state=smf.get('state'), upfVerified=smf.get('upfVerified'))
+        except Exception as error:
+            logging.getLogger(__name__).warning('Round %s PCC readback: %s', run, type(error).__name__)
+            observation['readback'] = None
+        await self.direct.save(run, qosPolicy=dict(report, observation=observation))
+        return 'qos_observed' if observed else 'evidence_timeout'
+
+    async def _apply_qos(self, run, body, row, report):
+        """Under the UE lock, return (checkpoint, ops, time), the skip reason, or None on failure."""
+        execution, demand_id = self.direct, row['demandId']
+
+        async def save(checkpoint):
+            await execution.save(run, demand_id, pccCheckpoint=checkpoint)
+
+        try:
+            if not os.environ.get('CITYVERSE_PCF_ORIGIN'):
+                raise pcc.PccError('Dynamic PCC is not commissioned')
+            if not (row.get('state') == 'traffic-active' and not row.get('trafficStopped')
+                    and row.get('pduEstablished') and row.get('pduSessionId') and row.get('sessionKey')):
+                raise pcc.PccError('No active PDU session for this demand')
+            policy = report['requested']
+            # Local policy: request rates only for directions that carry traffic.
+            directions = ('ul', 'dl') if row['direction'] == 'bidirectional' else (row['direction'],)
+            qos = dict(profile=policy['profile'], allowGbr=policy['allowGbr'],
+                       **{key: {d: policy[key][d] for d in directions}
+                          for key in ('maxKbps', 'gbrKbps') if key in policy})
+            ops = await execution.demand_ops(run, body, row)
+            checkpoint = await pcc.capture(ops)
+            # Local: compare numeric kbps, not BitRate strings ("100 Mbps" and "100000 Kbps").
+            # No change to Session-AMBR means no PDU Session Modification (TS 23.502 §4.3.3.2).
+            if qos['profile'] == 'session' and qos['maxKbps'] == checkpoint['baseline']['sessionAmbrKbps']:
+                await execution.save(run, qosPolicy=dict(report, status='skipped', reason='session_ambr_unchanged'))
+                return 'session_ambr_unchanged'
+            notif_uri = await self._listen_pcc(run, demand_id, row['ueId'], ops.cache)
+            await save(checkpoint)
+            report = dict(report, status='applying')
+            await execution.save(run, qosPolicy=report)
+            applied = await pcc.apply(ops, checkpoint, qos, notif_uri, save)
+            since = time.time()
+            await execution.save(run, qosPolicy=dict(report, status='applied', applied=applied))
+            return checkpoint, ops, since
+        except Exception as error:
+            logging.getLogger(__name__).warning('Round %s PCC apply: %s', run, type(error).__name__)
+            failure = error.report if isinstance(error, pcc.PccError) else dict(
+                status='failed', reason='qos_internal_error', verified=False)
+            # `posted` means the PCF may hold a session although success was never proven.
+            checkpoint = await asyncio.to_thread(execution.store.pcc_checkpoint, run, demand_id)
+            await execution.save(run, qosPolicy=dict(report, status='failed', failure=failure,
+                                                     uncertain=bool(checkpoint and checkpoint['posted'])))
+            return None
+
+    async def _listen_pcc(self, run, demand_id, ue_id, cache):
+        """AF notification endpoint of this demand's application session (TS 29.514 §4.2.5.3)."""
+        store = self.direct.store
+
+        async def session_id():
+            checkpoint = await asyncio.to_thread(store.pcc_checkpoint, run, demand_id)
+            return checkpoint and checkpoint['appSessionId']
+
+        async def terminated():
+            # Under the UE lock so an in-flight apply cannot overwrite the mark.
+            async with self.context.resource_locks.hold('ue:' + ue_id, timeout=None):
+                checkpoint = await asyncio.to_thread(store.pcc_checkpoint, run, demand_id)
+                if not checkpoint:
+                    return
+                await self.direct.save(run, demand_id, pccCheckpoint=dict(checkpoint, terminated=True))
+            # Local policy: the authorised PDU session is gone, so the trial ends; a new session is not adopted.
+            await self._stop_experiment(run, 'pdu_session_terminated')
+
+        return await self.pcc_callback.start((run, demand_id), cache, session_id, terminated)
+
+    async def _observe_qos(self, run, body, demand_id, since, load):
+        """Return (judgement, window) from receiver windows that started after the policy was verified.
+
+        Local policy, not 3GPP: take a window with every target measured; otherwise only a violation
+        repeated over two consecutive distinct windows ends the wait early. Missing is never met.
+        """
+        deadline = time.monotonic() + self.QOS_EVIDENCE_TIMEOUT
+        while current := await load():
+            fresh = [m for s in current.get('recentIntervals', ())
+                     if s.get('demandId') == demand_id and (m := _measured_after(s, since))]
+            result = assurance(dict(current, recentIntervals=fresh),
+                               body.get('qualityTargets', {}))['demands'].get(demand_id)
+            if fresh and result and result['status'] in ('met', 'violated'):
+                # assurance() breaks the chain on overlapping windows, so the two are distinct.
+                if (all(v['value'] is not None for v in result['evidence']['values'])
+                        or result['consecutiveBreaches'] >= 2):
+                    return result, next(s for s in fresh if s.get('sequence') == result['evidence']['sequence'])
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(self.BASELINE_POLL)
         return None
 
     async def _stop_experiment(self, run, reason):
@@ -388,4 +579,5 @@ class NativeRoundCoordinator:
     async def close(self):
         for run in set(self._decision_tasks) | set(self._decision_schedules):
             await self.stop_decisions(run)
+        await self.pcc_callback.shutdown()
         await self.direct.close_monitors()

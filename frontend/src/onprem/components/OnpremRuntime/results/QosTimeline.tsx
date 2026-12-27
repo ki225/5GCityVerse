@@ -1,10 +1,11 @@
 import {demandNames} from '../../../../domain/scenarios'
-import {terms, actionLabels} from '../../../../i18n/terms'
+import {terms, actionLabels, serviceName} from '../../../../i18n/terms'
 import { useState } from 'react';
 import { colors } from '../../../../theme/colors';
 import { SCENARIO_EVENTS, type ScenarioGroup } from '../../../services/onpremScenarios';
 import { comparableQos, type QosMetric, type QosSample, type RoundDecision } from '../../../services/evidence/roundObservability';
 import type { ScenarioAdapter } from '../ScenarioContext';
+import type { ManagementReport } from '../../../../services/intent/managementReport';
 export const observationTime = (at: string | number | null | undefined) => typeof at === 'number' ? (at < 1e12 ? at * 1000 : at) : at ? Date.parse(at) : NaN;
 export function measurementSegments(samples: QosSample[], key: keyof QosSample): QosSample[][] {
     const segments: QosSample[][] = [];
@@ -42,8 +43,12 @@ const format = (n: number | null | undefined) => n == null ? '—' : n.toLocaleS
 const measured = (s: QosSample | null, key: QosMetric): number | null => s?.quality === 'observed'
     && (key !== 'rttMs' || !s.rtt || s.rtt.status === 'observed') ? s[key] : null;
 const metricTime = (s: QosSample, key: QosMetric) => observationTime(key === 'rttMs' && s.rtt ? s.rtt.finishedAt : s.observedAt);
-const displayTime = (at: string | null | undefined) => Number.isFinite(observationTime(at))
-    ? new Intl.DateTimeFormat('zh-TW', { timeZone: 'Asia/Taipei', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).format(new Date(observationTime(at))) : '—';
+export function displayTime(at: string | number | null | undefined, milliseconds = false) {
+    const time = new Date(observationTime(at));
+    if (!Number.isFinite(time.getTime())) return '—';
+    const stamp = new Intl.DateTimeFormat('zh-TW', { timeZone: 'Asia/Taipei', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).format(time);
+    return milliseconds ? stamp + '.' + String(time.getMilliseconds()).padStart(3, '0') : stamp;
+}
 function WindowTrack({ samples, decisions, selected, select, selectDecision }: {
     samples: QosSample[];
     decisions: RoundDecision[];
@@ -111,7 +116,7 @@ function MetricHistory({ metric, samples, selected, select }: {
 }) {
     const [hovered, setHovered] = useState<string | null>(null);
     const valid = samples.filter((s) => measured(s, metric.key) !== null && Number.isFinite(metricTime(s, metric.key)));
-    const detail = valid.find((s) => s.id === hovered) ?? valid.find((s) => s.id === selected.id) ?? valid.slice(-1)[0];
+    const detail = valid.find((s) => s.id === hovered) ?? valid.find((s) => s.id === selected.id);
     if (!valid.length)
         return <div className="rounded-lg border border-dashed border-slate-200 p-3 text-xs text-slate-500" data-testid={`qos-unmeasured-${metric.key}`}><b>{metric.label}</b> · {'此指標未量測'}</div>;
     const times = samples.flatMap((s) => [observationTime(s.startedAt), observationTime(s.finishedAt), metricTime(s, metric.key)]).filter(Number.isFinite);
@@ -143,25 +148,40 @@ function MetricHistory({ metric, samples, selected, select }: {
     <p className="min-h-8 text-[10px] text-slate-600" data-testid={`qos-point-detail-${metric.key}`}><b style={{ color: metric.color }}>{detail ? format(detail[metric.key]) : '—'} {metric.unit}</b> · {detail ? displayTime(detail.observedAt) + ' UTC+8' : '—'}</p>
   </article>;
 }
-export function QosTimeline({ adapter }: {
+export function QosTimeline({ adapter, report }: {
     adapter: ScenarioAdapter;
+    report?: ManagementReport;
 }) {
     const [relative, setRelative] = useState<'baseline' | 'previous'>('baseline');
     const [view, setView] = useState<'comparison' | 'timeline'>('comparison');
     const scenario = adapter.selectedScenario ?? 'web_browsing';
     const samples = (adapter.observation?.samples ?? []).filter((s) => s.scenario === scenario).sort((a, b) => observationTime(a.observedAt) - observationTime(b.observedAt));
-    const selected = samples.find((s) => s.id === adapter.selectedSampleId) ?? samples.slice(-1)[0] ?? null;
-    const previous = selected ? samples.filter((s) => s.sequence < selected.sequence && s.quality === 'observed').slice(-1)[0] ?? null : null;
-    const baseline = samples.find((s) => s.stage === 'measuring_baseline' && s.quality === 'observed') ?? null;
+    // Matched at render time: cached samples can predate the frozen report. Sample stage is only the no-report fallback.
+    const baselines = new Map(report?.baseline?.demands.map(d => [d.id, d.sequence]));
+    const finals = new Map(report?.final?.demands.map(d => [d.id, d.sequence]));
+    const isBaseline = (s: QosSample) => report?.roundId === s.roundId
+        ? s.demandId != null && baselines.get(s.demandId) === s.sequence : s.stage === 'measuring_baseline';
+    const finalSequence = (s: QosSample) => report?.roundId === s.roundId && s.demandId != null ? finals.get(s.demandId) : null;
+    const isFinal = (s: QosSample) => finalSequence(s) === s.sequence;
+    const isLater = (s: QosSample) => s.sequence > (finalSequence(s) ?? Infinity);
+    const selected = samples.find((s) => s.id === adapter.selectedSampleId) ?? samples.filter(isFinal).slice(-1)[0] ?? samples.slice(-1)[0] ?? null;
+    const sameDemand = samples.filter((s) => s.demandId === selected?.demandId);
+    const previous = selected ? sameDemand.filter((s) => s.sequence < selected.sequence && s.quality === 'observed').slice(-1)[0] ?? null : null;
+    const baseline = sameDemand.find((s) => isBaseline(s) && s.quality === 'observed') ?? null;
     const ids = new Set(samples.map((s) => s.id));
     const decisions = (adapter.observation?.data?.decisions ?? []).filter((d) => d.scenario === scenario || (!d.scenario && [...(d.beforeSampleIds ?? []), ...(d.afterSampleIds ?? [])].some((id) => ids.has(id))));
     const selectedDecision = decisions.find((d) => d.id === adapter.selectedDecisionId);
-    const actionBefore = samples.find((s) => selectedDecision?.beforeSampleIds?.includes(s.id)) ?? null;
+    const actionBefore = sameDemand.find((s) => selectedDecision?.beforeSampleIds?.includes(s.id)) ?? null;
     const before = relative === 'baseline' ? baseline : actionBefore ?? previous;
     const comparable = comparableQos(before, selected);
     const select = (s: QosSample) => { adapter.selectSample?.(s.id); adapter.selectDecision?.(null); };
     const selectDecision = (d: RoundDecision) => { adapter.selectDecision?.(d.id); setRelative('previous'); const s = samples.find((s) => d.afterSampleIds?.includes(s.id)) ?? samples.find((s) => d.beforeSampleIds?.includes(s.id)); adapter.selectSample?.(s?.id ?? null); };
-    const stage = (s: QosSample) => s.stage === 'measuring_baseline' ? '基準量測' : s.stage === 'measuring_result' ? '結果量測' : '量測';
+    const stage = (s: QosSample) => {
+        if (isFinal(s)) return isBaseline(s) ? '基準／定案量測' : '定案量測';
+        if (isBaseline(s)) return '基準量測';
+        if (isLater(s)) return '後續量測（未納入定案）';
+        return s.stage === 'measuring_result' ? '結果量測' : '量測';
+    };
     const metrics: Metric[] = [
         { key: 'receivedUplinkMbps', label: '接收 UL', unit: 'Mbps', color: '#059669' },
         { key: 'receivedDownlinkMbps', label: '接收 DL', unit: 'Mbps', color: colors.primary[600] },
@@ -171,7 +191,12 @@ export function QosTimeline({ adapter }: {
     return <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-3" data-testid="qos-timeline" data-chart-view={view}>
     <header className="flex flex-wrap items-center justify-between gap-2">
       <h3 className="text-sm font-bold">{'QoS 量測比較'}</h3>
-      <label className="text-[10px] text-slate-500">{'情境'} <select aria-label={'曲線情境'} value={scenario} onChange={(e) => adapter.selectScenario?.(e.target.value as ScenarioGroup)} className="rounded border border-slate-200 p-1 text-slate-800">{(['web_browsing', ...SCENARIO_EVENTS] as ScenarioGroup[]).map((group) => <option key={group} value={group}>{demandNames[group]}</option>)}</select></label>
+      <label className="text-[10px] text-slate-500">服務 <select aria-label="曲線情境" value={scenario} onChange={(e) => adapter.selectScenario?.(e.target.value as ScenarioGroup)} className="rounded border border-slate-200 p-1 text-slate-800">
+        {(['web_browsing', ...SCENARIO_EVENTS] as ScenarioGroup[]).map((group, i) => {
+          const sample = adapter.observation?.samples.find(s => s.scenario === group && s.demandId)
+          return <option key={group} value={group}>{sample ? serviceName(sample.slice, i) : demandNames[group]}</option>
+        })}
+      </select></label>
     </header>
     {!samples.length ? <p className="py-8 text-center text-xs text-slate-500" data-testid="qos-timeline-empty">{terms.noWindows}</p> : <>
       <div className="flex flex-wrap items-center justify-between gap-2"><div className="inline-flex rounded-lg bg-slate-100 p-1" role="group" aria-label={'QoS 圖表呈現'}>
@@ -179,7 +204,7 @@ export function QosTimeline({ adapter }: {
       </div><span className="text-[10px] text-slate-500">{samples.filter((s) => s.quality === 'observed').length} {'個有效量測窗口'} · {'歷史資料'}</span></div>
       <div className="rounded-lg border border-primary-100 bg-primary-50/50 p-2">
         <div className="flex flex-wrap items-center justify-between gap-2"><b className="text-[10px] text-slate-600">{'選擇量測窗口'}</b><label className="text-[10px] text-slate-500">{'比較基準'} <select aria-label={'比較基準'} className="rounded border border-slate-200 bg-white p-1 text-slate-800" value={relative} onChange={(e) => setRelative(e.target.value as typeof relative)}><option value="baseline">{'原始基準'}</option><option value="previous">{'上一次量測'}</option></select></label></div>
-        <div className="mt-2 flex flex-wrap gap-2">{samples.map((s, i) => <button key={s.id} type="button" onClick={() => select(s)} aria-pressed={s.id === selected?.id} data-testid="qos-window-select" data-sample-id={s.id} className={`min-h-10 rounded-lg border px-3 py-2 text-left text-[10px] ${s.id === selected?.id ? 'border-primary-400 bg-white text-primary-900 ring-1 ring-primary-200' : 'border-slate-200 bg-white/70 text-slate-600'}`}><span className="font-semibold">W{i + 1}. {stage(s)}</span><br /><span className="font-mono tabular-nums">{displayTime(s.observedAt)} UTC+8</span>{s.quality !== 'observed' && <span> · {'缺測'}</span>}</button>)}</div>
+        <div className="mt-2 flex flex-wrap gap-2">{samples.map((s, i) => <button key={s.id} type="button" onClick={() => select(s)} aria-pressed={s.id === selected?.id} data-testid="qos-window-select" data-sample-id={s.id} className={`min-h-10 rounded-lg border px-3 py-2 text-left text-[10px] ${s.id === selected?.id ? 'border-primary-400 bg-white text-primary-900 ring-1 ring-primary-200' : 'border-slate-200 bg-white/70 text-slate-600'}`}><span className="font-semibold">W{i + 1}. {stage(s)}</span><br /><span className="font-mono tabular-nums">{displayTime(s.observedAt)} UTC+8</span>{s.quality !== 'observed' && <span> · {'缺測'}</span>}{measured(s, 'rttMs') === null && <span> · {'缺 RTT'}</span>}</button>)}</div>
       </div>
       <WindowTrack samples={samples} decisions={decisions} selected={selected} select={select} selectDecision={selectDecision}/>
       {selected && <>

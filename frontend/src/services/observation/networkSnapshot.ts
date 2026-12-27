@@ -49,7 +49,6 @@ function interpolateMetrics(from: NetworkMetrics, to: NetworkMetrics, t: number)
     ...to,
     upfCpuPercent: lerp(finiteNumber(from.upfCpuPercent), finiteNumber(to.upfCpuPercent), t),
     gtpPacketsPerSec: lerp(finiteNumber(from.gtpPacketsPerSec), finiteNumber(to.gtpPacketsPerSec), t),
-    pduSessionCount: Math.round(lerp(finiteNumber(from.pduSessionCount), finiteNumber(to.pduSessionCount), t)),
     latencyMs: lerp(finiteNumber(from.latencyMs), finiteNumber(to.latencyMs), t),
     throughputMbps: lerp(finiteNumber(from.throughputMbps), finiteNumber(to.throughputMbps), t),
     uplinkMbps: lerp(finiteNumber(from.uplinkMbps), finiteNumber(to.uplinkMbps), t),
