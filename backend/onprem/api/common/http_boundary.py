@@ -33,12 +33,12 @@ def query_id(request, name):
     return required_id(values[0] if len(values) == 1 else None, name)
 
 
-async def command_body(request, *, max_bytes=65536, workspace_demands=False):
+async def command_body(request, *, max_bytes=65536, workspace_demands=False, **limits):
     from backend.onprem.core.errors import ApplicationError
     from backend.onprem.domain.intents.city_resolution import decode_city_demand_json
     try:
         value = decode_city_demand_json(await bounded_request_body(request, max_bytes=max_bytes),
-                                        workspace_demands=workspace_demands)
+                                        workspace_demands=workspace_demands, **limits)
         if not isinstance(value, dict):
             raise ValueError
         return value

@@ -90,7 +90,8 @@ def decision_events(db, snapshot, offset, sites):
         choice = row.get('inputSummary') or {}
         receipt = fields.get('readback') or {}
         rollback = (fields.get('rollback') or {}).get('status')
-        kind = 'rollback_' + rollback if rollback else row['phase']
+        kind = ('rollback_' + rollback if rollback else
+                'rollback_pending' if fields.get('rollbackPending') else row['phase'])
         emit(db, snapshot['roundId'], 'nf' if receipt.get('deployment') or rollback else 'ai', kind,
              operation=row['callId'], resource=choice.get('deployment') or receipt.get('deployment'),
              level='error' if kind in ('failed', 'rollback_failed') else 'info',

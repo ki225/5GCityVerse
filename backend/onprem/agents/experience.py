@@ -11,8 +11,12 @@ def summarize(outcomes):
         row = actions.setdefault(action, dict(action=action, samples=0, improved=0, regressed=0, met=0))
         row["samples"] += 1
         row["met"] += record["fulfilment"] == "met"
+        if "costReduced" in record:
+            row.setdefault("costReduced", 0)
         if any(delta < 0 for delta in changes):
             row["regressed"] += 1
+        elif record.get("costReduced"):
+            row["costReduced"] += 1
         elif record["improved"] is True and any(delta > 0 for delta in changes):
             row["improved"] += 1
     return sorted(actions.values(), key=lambda r: (r["improved"] - r["regressed"]) / (r["samples"] + 2),

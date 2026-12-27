@@ -5,17 +5,19 @@ from uuid import uuid4
 
 import msgspec
 
+from backend.onprem.core.errors import ApplicationError
 from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.domain.intents.city_resolution import OBSERVE_CONTINUITY
-from backend.onprem.domain.scenarios.assurance import assurance
+from backend.onprem.domain.scenarios.assurance import WINDOWS, assurance
 from backend.onprem.domain.evidence.registration import ue_exited
+from backend.onprem.runtime.resources.kube_cache import KubectlError, failure_category
 from backend.onprem.runtime.scenarios.demand_resources import DemandResources
 from backend.onprem.runtime.traffic.scenario_job import ScenarioJob
 from backend.onprem.runtime.ue.scenario_latency import ScenarioLatency
-from backend.onprem.runtime.ue.service_paths import evaluate_path
+from backend.onprem.runtime.ue.service_paths import evaluate_path, rtt_breaches
 
 
-async def reroute(context, run, body, deployment, *, restore=None):
+async def reroute(context, run, body, deployment, *, restore=None, control_revision=None):
     direct = context.round_coordinator.direct
     definition = msgspec.convert(body['cityScenarioDefinition'], type=ScenarioDefinition)
     participants = {u.ue_id: u for u in definition.participants}
@@ -37,7 +39,7 @@ async def reroute(context, run, body, deployment, *, restore=None):
             if not planned.intersection(rows):
                 return []
             latest = assurance(current, body['qualityTargets'])['demands']
-            if not any(latest[key]['status'] == 'violated' for key in planned.intersection(rows)):
+            if not any(rtt_breaches(latest[key]) >= WINDOWS for key in planned.intersection(rows)):
                 return []
         services = {d.service_id for d in demands[ue]}
         return [DemandResources(context, run, d, participants[ue], rows[d.demand_id], config, services)
@@ -47,17 +49,22 @@ async def reroute(context, run, body, deployment, *, restore=None):
         rows = [ops.row for ops in group]
         running = (len(rows) == len(demands[ue]) and all(r['state'] == 'traffic-active' for r in rows)
                    and len({(r.get('actualGnbId'), r.get('upfId')) for r in rows}) == 1)
+        returned = False
         if restore is None:
             if (not running or rows[0]['upfId'] == deployment
                     or any(d.continuity_requirement != OBSERVE_CONTINUITY for d in demands[ue])):
                 return None
-        elif not running or rows[0]['upfId'] != deployment:
-            raise RuntimeError(f'{ue} is not running on {deployment}')
+        else:
+            # An interrupted undo may have brought this UE back already; only proven rows count.
+            returned = (running and rows[0]['upfId'] == restore[ue]
+                        and all(r.get('receiverVerified') for r in rows))
+            if not returned and (not running or rows[0]['upfId'] != deployment):
+                raise RuntimeError(f'{ue} is not running on {deployment}')
         cell = next((c for c in group[0].eligible if c['id'] == rows[0]['actualGnbId']), None)
         if restore is not None:
             if not cell or ('readyUpfs' in cell and restore[ue] not in cell['readyUpfs']):
                 raise RuntimeError(f'{ue} has no ready return path')
-            return restore[ue]
+            return None if returned else restore[ue]
         if not cell:
             return None
         for ops in group:
@@ -79,7 +86,11 @@ async def reroute(context, run, body, deployment, *, restore=None):
             'get', 'pod', row['podName'], '--ignore-not-found', '-o', 'json') or 'null')
         return not pod or pod['metadata']['uid'] != row['podUid'] or ue_exited(pod)
 
+    step = 'precheck'  # Fixed labels only: the one diagnostic a failed move may expose.
+
     async def move(group, upf):
+        nonlocal step
+        step = 'stop-traffic'
         old = []
         for ops in group:
             row = ops.row
@@ -91,6 +102,7 @@ async def reroute(context, run, body, deployment, *, restore=None):
                        workloadReports=[], measurementError=None, jobStartedAt=None, trafficRunIds=[],
                        latencyTargets=[], latencyApplied=False, latencyAppliedAt=None)
         await latency.reconcile(old)
+        step = 'ue-reconnect'
         if (recovering or restore is not None) and await exited(group[0].row):
             # reconnect needs a live control socket; replace the dead UE on the same gNB.
             cell = next((c for c in group[0].eligible if c['id'] == group[0].row['actualGnbId']), None)
@@ -108,10 +120,13 @@ async def reroute(context, run, body, deployment, *, restore=None):
         for ops in group:
             job = uuid4().hex
             await save(ops.row, jobId=job, sessionOperationId='pdu-' + job, upfId=upf, pduEstablished=False)
+        step = 'select-upf'
         await group[0].select_upf()
+        step = 'pdu-session'
         for ops in group:
             with ops.session_binding() as establish:
                 await save(ops.row, **await establish())
+        step = 'latency'
         if latency.enabled:
             targets = []
             for ops in group:
@@ -122,6 +137,7 @@ async def reroute(context, run, body, deployment, *, restore=None):
             for ops in group:
                 await save(ops.row, latencyApplied=True,
                            latencyAppliedAt=datetime.now(timezone.utc).isoformat())
+        step = 'traffic-start'
         for ops in group:
             job = ScenarioJob(context.kube_cache, ops.row)
             await save(ops.row, **await ops.probe())
@@ -134,6 +150,11 @@ async def reroute(context, run, body, deployment, *, restore=None):
     changed = {}
     recovering = False
 
+    def reason(error):
+        if isinstance(error, KubectlError):
+            return failure_category(error)
+        return str(error) or type(error).__name__
+
     async def rollback():
         errors = []
         for ue, previous in reversed(changed.items()):
@@ -145,31 +166,40 @@ async def reroute(context, run, body, deployment, *, restore=None):
                     except Exception as error:
                         for ops in group:
                             await save(ops.row, state='failed', step='reroute', receiverVerified=False,
-                                       reason=f'reroute rollback: {str(error) or type(error).__name__}')
+                                       reason=f'reroute rollback: {reason(error)}')
                         raise
             except Exception as error:
-                errors.append(f'{ue}: {str(error) or type(error).__name__}')
+                errors.append(f'{ue}: {reason(error)}')
         if errors:
             raise RuntimeError('Reroute rollback failed: ' + '; '.join(errors))
 
     try:
         for ue in demands if restore is None else restore:
             async with context.resource_locks.hold('ue:' + ue, timeout=None):
+                step = 'precheck'
                 group = await load(ue)
                 upf = plan(ue, group)
                 if upf:
+                    if restore is None and control_revision is not None:
+                        # A control switch voids the grant for further moves; rollback and restore stay allowed.
+                        latest = await asyncio.to_thread(direct.store.current, run)
+                        if latest.get('agentControlRevision', 0) != control_revision:
+                            raise ApplicationError(409, 'policy.authorization_stale', 'Agent control changed')
                     changed[ue] = group[0].row['upfId']
                     await move(group, upf)
     except (Exception, asyncio.CancelledError) as error:
         recovering = True
         failure = error
+        evidence = dict(step=step, category=failure_category(error))  # Read before rollback moves on.
         task = asyncio.create_task(rollback())
         while not task.done():
             try:
                 await asyncio.wait([task])
             except asyncio.CancelledError as cancelled:
                 failure = cancelled
-        if task.exception():
-            raise task.exception() from failure
+        problem = task.exception()
+        (problem or failure).reroute_evidence = dict(evidence, routesRestored=problem is None)
+        if problem:
+            raise problem from failure
         raise failure
     return changed

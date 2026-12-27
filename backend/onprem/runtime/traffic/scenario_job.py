@@ -81,6 +81,31 @@ exit 1
 '''
 
 
+# One NUL-terminated frame per job id, so both directions share one exec without mixing their status.
+READ = r'''
+for id in "$@"; do
+    d=/tmp/cityverse-job-$id
+    if [ -f "$d/done" ]; then echo "iperf process exited"; fi
+    if [ -f "$d/last" ]; then cat "$d/last" || exit 1; fi
+    if [ -f "$d/error" ]; then cat "$d/error" || exit 1; fi
+    printf '\0'
+done
+'''
+
+# The echo probe and the status read share one exec. A failed probe leaves its frame empty; its stderr is dropped.
+# The sleep spans echo_matches' late edge (closedAt up to ~.7s past a 5.3s probe window) before reading.
+PROBE_READ = r'''
+first=$1 tun=$2 ip=$3 address=$4 profile=$5
+shift 5
+set -- "$first" "$@"
+if out=$(/usr/local/bin/cityverse-traffic-manager --round-probe "$tun" "$ip" "$address" "$profile" 2>/dev/null); then
+    printf '%s' "$out"
+fi
+printf '\0'
+sleep .8
+''' + READ
+
+
 class IperfEnded(RuntimeError):
     def __init__(self, message, *, client_ended=True):
         super().__init__(message)
@@ -185,14 +210,23 @@ def echo_profile(template):
             if key in profile}
 
 
+def stalled_jobs(sample):
+    # Local policy: a launch stall needs an observed zero-packet receiver AND no sender progress.
+    # A sender with bytes means real loss; a missing receiver report proves nothing.
+    return [leg['nativeJobId'] for leg in (sample, sample.get('downlink')) if leg
+            and not leg['receivedBytes'] and leg['receiverInterval'].get('packets') == 0
+            and not (leg.get('senderInterval') or {}).get('bytes')]
+
+
 class ScenarioJob:
     def __init__(self, cache, row):
         self.cache, self.client, self.row = cache, cache.client, row
+        self.flowed = set()  # Jobs that ever reported bytes, including in samples missing another report.
 
-    def client_exec(self, script, *args, job=None):
+    def client_exec(self, script, *args, job=None, timeout=6):
         r = self.row
         return self.client.run('exec', r['podName'], '-c', 'traffic', '--', 'sh', '-c',
-                               script, 'scenario-job', job or r['jobId'], *args, timeout=6)
+                               script, 'scenario-job', job or r['jobId'], *args, timeout=timeout)
 
     def legs(self):
         r = self.row
@@ -225,20 +259,27 @@ class ScenarioJob:
         return dict(trafficStarted=True, trafficLaunchPending=False, jobStartedAt=started,
                     trafficRunIds=[job for _, job, _, _ in legs])
 
-    async def echo(self):
+    async def client_status(self, probe):
+        """Echo result (None when not probed) and the NUL-framed client status of every leg."""
         r = self.row
-        if not r.get('echoProfile'):
-            return None
+        jobs = [job for _, job, _, _ in self.legs()[1:]]  # The first job id is $1 already.
+        if not probe or not r.get('echoProfile'):
+            return None, await self.client_exec(READ, *jobs)
         try:
-            raw = await self.client.run('exec', r['podName'], '-c', 'traffic', '--',
-                '/usr/local/bin/cityverse-traffic-manager', '--round-probe', r['tun'], r['ueIp'],
-                r['address'], json.dumps(r['echoProfile']), timeout=12)
-            probe = json.loads(raw)
-            if not isinstance(probe, dict) or not isinstance(probe.get('lossRatio'), (int, float)):
-                raise ValueError('Invalid application echo result')
-            return probe
-        except (RuntimeError, ValueError, TimeoutError) as error:
-            return {'error': str(error)[:300]}
+            raw = await self.client_exec(PROBE_READ, r['tun'], r['ueIp'], r['address'],
+                                         json.dumps(r['echoProfile']), *jobs, timeout=12)
+        except (RuntimeError, TimeoutError):
+            # The receivers stay usable without an echo result; read them alone, without probing again.
+            return {'error': 'Application echo exec failed'}, await self.client_exec(READ, *jobs)
+        frame, _, status = raw.partition('\0')
+        try:
+            echo = json.loads(frame)
+            loss = echo.get('lossRatio') if isinstance(echo, dict) else None
+            if type(loss) not in (int, float) or not 0 <= loss <= 1:  # The range also rejects NaN and infinity.
+                raise ValueError
+        except ValueError:
+            echo = {'error': 'Application echo probe failed'}
+        return echo, status
 
     async def sample(self, *, probe=False):
         r = self.row
@@ -246,20 +287,20 @@ class ScenarioJob:
             raise RuntimeError('UE Pod disappeared')
         if not self.cache.get('Pod', r['applicationInstanceId'], uid=r['applicationPodUid']):
             raise RuntimeError('Application Pod disappeared')
-        echo = await self.echo() if probe else None
+        echo, status = await self.client_status(probe)
         started = time.time()
         legs = self.legs()
-        outputs = await asyncio.gather(*(call for _, job, _, listener in legs for call in (
-            self.client_exec('d=/tmp/cityverse-job-$1; '
-                             'if [ -f "$d/done" ]; then echo "iperf process exited"; fi; '
-                             'if [ -f "$d/last" ]; then cat "$d/last"; fi; '
-                             'if [ -f "$d/error" ]; then cat "$d/error"; fi', job=job),
-            self.client.run('logs', r['applicationInstanceId'], '-c', listener, '--tail=16',
-                            '--timestamps=true', timeout=6))))
+        # Server logs are read only after the probe has closed, so they cover its window.
+        servers = await asyncio.gather(
+            *(self.client.run('logs', r['applicationInstanceId'], '-c', listener, '--tail=16',
+                              '--timestamps=true', timeout=6) for _, _, _, listener in legs))
+        *clients, rest = status.split('\0')
+        if rest or len(clients) != len(legs):
+            raise RuntimeError('Invalid iperf client status framing')
         samples, errors, client_ended = [], [], False
-        for index, (direction, job, _, _) in enumerate(legs):
+        for (direction, job, _, _), client, server in zip(legs, clients, servers):
             try:
-                samples.append(self.measure(direction, job, *outputs[index * 2:index * 2 + 2], echo, started))
+                samples.append(self.measure(direction, job, client, server, echo, started))
             except IperfEnded as error:
                 errors.append((direction + ' ' if len(legs) > 1 else '') + str(error))
                 client_ended = client_ended or error.client_ended
@@ -295,11 +336,23 @@ class ScenarioJob:
         except IperfEnded as error:
             server_counter = None
             errors.append('server: ' + str(error))
+        if any(counter and counter['bytes'] for counter in (client_counter, server_counter)):
+            self.flowed.add(job)
         if errors:
             raise IperfEnded(' | '.join(errors), client_ended=client_ended)
-        ended = (echo or {}).get('windowEnd')
-        window = receiver_window(server if uplink else client, r.get('jobStartedAt'),
-                                 ended + 1 if ended else None, counts=True)
+        output, since = server if uplink else client, r.get('jobStartedAt')
+        window = receiver_window(output, since, counts=True)
+        end = echo.get('windowEnd') if echo else None
+        if since and isinstance(end, (int, float)):
+            # Local choice: of the logged windows echo_matches accepts, take the least endpoint skew; else keep the latest.
+            # The stamp filter only skips re-parsing for windows echo_matches would reject on closedAt.
+            matches = [w for stamp, _ in events(output, since)
+                       if stamp and abs(stamp - end) <= 1
+                       and (w := receiver_window(output, since, stamp, counts=True))
+                       and echo_matches({'receiverWindow': w}, echo)]
+            window = min(matches, default=window, key=lambda w: max(
+                abs(w['closedAt'] - echo['windowEnd']),
+                abs(w['closedAt'] - w['seconds'] - echo['windowStart'])))
         client, server = client_counter, server_counter
         sender, receiver = (client, server) if uplink else (server, client)
         if not receiver or (receiver.get('closedAt') and receiver['closedAt'] < r.get('jobStartedAt', 0)):
@@ -317,6 +370,7 @@ class ScenarioJob:
         restarted = {}
         restart = False
         restart_error = ''
+        stalled_since, retry = {}, None
         try:
             async with asyncio.timeout(30):
                 while True:
@@ -339,6 +393,7 @@ class ScenarioJob:
                         last_error = str(error)
                         # Older receiver Pods can still emit probe-only end events.
                         restart = error.client_ended
+                        stalled_since = {}
                         if not restart:
                             await asyncio.sleep(.5)
                         continue
@@ -346,19 +401,41 @@ class ScenarioJob:
                         if received(sample):
                             break
                         last_error = 'receiver interval has zero throughput'
+                    # Each job needs its own uninterrupted stall; alternating directions do not add up.
+                    now = time.monotonic()
+                    stalled_since = {job: stalled_since.get(job, now)
+                                     for job in (stalled_jobs(sample) if sample else []) if job not in self.flowed}
+                    jobs = [job for job, since in stalled_since.items() if now - since >= 10]
+                    # Local policy: one relaunch attempt after 10s of stall, inside the same 30s limit.
+                    # It acts at once on the sample just read, so there is no delay for traffic to start in.
+                    if jobs and not retry:
+                        retry = dict(reason='stalled_startup', jobIds=jobs, at=time.time(), relaunched=False)
+                        try:
+                            await self.stop(jobs)
+                            restarted = await self.start()  # A leg still running is not relaunched.
+                        except (RuntimeError, TimeoutError) as error:
+                            restart_error = f'; stalled relaunch: {str(error) or type(error).__name__}'
+                        else:
+                            self.row.update(restarted)
+                            retry['relaunched'] = True
+                        continue
                     await asyncio.sleep(.5)
         except TimeoutError:
+            attempted = (f"; stalled iperf relaunch attempted once ({', '.join(retry['jobIds'])}), "
+                         f"{'relaunched' if retry['relaunched'] else 'not completed'}") if retry else ''
             raise TimeoutError(f"No valid receiver interval for job {self.row['jobId']} within 30s: "
-                               f"{last_error}{restart_error}") from None
+                               f"{last_error}{restart_error}{attempted}") from None
 
-        return dict(restarted, receiverVerified=True, receiverMeasurement=sample, workloadReports=[sample])
+        return dict(restarted, receiverVerified=True, receiverMeasurement=sample, workloadReports=[sample],
+                    **({'trafficStartupRetry': retry} if retry else {}))
 
-    async def stop(self):
+    async def stop(self, jobs=None):
         r = self.row
         pod = json.loads(await self.client.run('get', 'pod', r['podName'], '--ignore-not-found',
                                                '-o', 'json') or 'null')
         if pod and pod['metadata']['uid'] == r['podUid'] and pod.get('status', {}).get('phase') == 'Running':
-            results = await asyncio.gather(*(self.client_exec(STOP, job=job) for _, job, _, _ in self.legs()),
+            results = await asyncio.gather(*(self.client_exec(STOP, job=job)
+                                             for job in jobs or [leg[1] for leg in self.legs()]),
                                            return_exceptions=True)
             for result in results:
                 if isinstance(result, BaseException):

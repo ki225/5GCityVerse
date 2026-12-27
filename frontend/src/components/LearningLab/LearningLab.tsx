@@ -25,7 +25,7 @@ import {IntentWorkspace} from '../../onprem/components/IntentWorkspace/IntentWor
 import {watchConnectionProgress,type ConnectionPollState} from '../../onprem/services/progress/ueConnectionProgress'
 import {AgentGovernance} from '../../city-map/components/demand/AgentGovernance'
 import {AgentAssurance} from '../../city-map/components/demand/AgentAssurance'
-import {ExperimentReview,LiveManagement} from './ExperimentManagement'
+import {ExperimentReview,goalWithheld,LiveManagement,NfRestore,unfinishedNote} from './ExperimentManagement'
 import type {ManagementGoalsValue} from '../../city-map/domain/managementGoals'
 import {summarizeReceivers} from '../../city-map/domain/startupDisplay'
 import type {AssuranceSnapshot} from '../../services/intent/managementReport'
@@ -133,7 +133,12 @@ function LearningWorkspace(){
   const final=native?.managementReport?.final
   const summary=final ? finalReceivers(final) : summarizeReceivers(native?.nativeExecution.demands)
   const assessed=final?.status
-  const met=assessed ? assessed==='met' : discussion?.observedFulfilment==='met'||(!native && intent && intentEvidence(intent,adapter.now/1000).satisfied)
+  // 本機顯示策略（非 3GPP）：AI 管理回合只由定案量測判定目標成功，沒有定案量測不預設成功。
+  const managed=Boolean(native?.managementGoals)
+  // 本機顯示策略（非 3GPP）：本回合執行失敗（含僅部分需求完成）時，任何量測來源都不顯示為目標成功。
+  const executionFailed=scoped.snapshot?.executionOutcome==='failed'
+  const withheld=executionFailed ? '回合執行失敗或未全部完成' : managed&&final ? goalWithheld(native?.managementReport) : null
+  const met=!withheld && (managed ? assessed==='met' : assessed ? assessed==='met' : discussion?.observedFulfilment==='met'||(!native && intent && intentEvidence(intent,adapter.now/1000).satisfied))
   const failed=assessed ? assessed==='violated' : discussion?.observedFulfilment==='not_met'
   const stopNative=Boolean(sub && !['completed','cancelled'].includes(sub.status))
   const stopBusy=stopNative?state.nativeStopRequested:flow.stopping
@@ -201,6 +206,7 @@ function LearningWorkspace(){
             tab={setupTab} onGoals={()=>setSetupTab('goals')} locked={live}/>:
             <CatalogState failed={Boolean(city.catalogError)} refresh={city.refreshCatalog}/>)}
           {step===2 && <>
+            {live&&native?.managementReport&&<NfRestore report={native.managementReport}/>}
             {running&&live&&(native?.managementGoals
               ? <LiveManagement roundId={round} draft={native} decisions={liveTab==='decisions'}/>
               : <><AgentGovernance running/><AgentAssurance roundId={round}/></>)}
@@ -227,6 +233,8 @@ function LearningWorkspace(){
             <div role="tabpanel" id="learn-report-panel" aria-labelledby="learn-report-tab" hidden={resultTab!=='report'} className="space-y-3">
             <section className="result-card" data-testid="result-card"><header><h3>{terms.result}</h3>
               <StatusBadge status={met?'running':failed?'error':'unknown'} label={verdictMeta[met?'met':failed?'notMet':'undecided'].label}/></header>
+              {withheld && assessed==='met' && <p className="text-xs text-amber-700">量測雖達標，但{withheld}，不判定為目標成功。</p>}
+              {unfinishedNote(native?.managementReport) && <p className="text-xs text-amber-700">{unfinishedNote(native?.managementReport)}</p>}
               <dl><div><dt>{final?'有定案速率的需求':terms.measured}</dt><dd>{native?summary.measured+' / '+summary.total:'—'}</dd></div>
                 <div><dt>{final?'定案合計接收速率':terms.rate}</dt><dd><PulseValue value={summary.measured?summary.mbps:undefined}>{summary.measured?summary.mbps.toFixed(2):'—'} <small>Mbps</small></PulseValue></dd></div></dl></section>
             <ExecutionTimeline activity={scope ? entries.filter(e=>e.scope===scope && e.source!==terms.failed) : []} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} disconnected={Boolean(formal.error)}/>

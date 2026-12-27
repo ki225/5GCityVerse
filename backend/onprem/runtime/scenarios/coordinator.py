@@ -12,6 +12,7 @@ from backend.onprem.domain.scenarios.management_report import unsafe_stop
 from backend.onprem.intents.planning import management_tasks, scenario_tasks
 from backend.onprem.runtime.scenarios import pcc
 from backend.onprem.runtime.scenarios.pcc_callback import PccCallback
+from backend.onprem.runtime.ue.service_paths import rtt_breaches
 
 
 def _measured_after(sample, since):
@@ -213,6 +214,10 @@ class NativeRoundCoordinator:
             baseline = (current.get('managementReport') or {}).get('baseline')
             if baseline and baseline.get('status') in ('met', 'violated'):
                 break
+            # Local policy: a baseline needs every demand, and a failed startup never reports one.
+            if any(row.get('state') == 'failed'
+                   for row in (current.get('startupReceipt') or {}).get('demands', ())):
+                return 'demand_startup_failed'
             if time.monotonic() >= deadline:
                 return 'baseline_timeout'
             await asyncio.sleep(self.BASELINE_POLL)
@@ -256,6 +261,21 @@ class NativeRoundCoordinator:
                         return 'evidence_timeout'
                     await asyncio.sleep(self.BASELINE_POLL)
                     continue
+            # Local policy: wait (bounded) for a usable latest window of every demand, and for a fresh RTT
+            # miss to reach WINDOWS, before a model decision is spent on it.
+            ready_by = time.monotonic() + self.BASELINE_TIMEOUT
+            while current:
+                states = assurance(current, body.get('qualityTargets', {}))['demands']
+                missing = management_tasks.unverified(states, dict(demands=states))
+                transient = any(0 < rtt_breaches(d) < WINDOWS for d in states.values())
+                if not (missing or transient) or time.monotonic() >= ready_by:
+                    break
+                await asyncio.sleep(self.BASELINE_POLL)
+                current = await load()
+            if not current:
+                return None
+            if missing:
+                return 'evidence_timeout'
             task = self._start_decision(run, runner, 'automatic')
             if not task:
                 await asyncio.sleep(self.BASELINE_POLL)
@@ -272,8 +292,12 @@ class NativeRoundCoordinator:
                 return None
             last = (current.get('aiDecisions') or [{}])[-1]
             failures = failures + 1 if errored or last.get('phase') in ('failed', 'cancelled') else 0
+            # Local policy: pod images do not change within a round, so retrying cannot clear a mismatch.
+            if last.get('phase') == 'completed' and last.get('errorCode') == 'policy.measurement_image_mismatch':
+                return 'measurement_image_mismatch'
             result = None
-            if last.get('phase') == 'completed' and last.get('outcome') == 'hold':
+            # A hold that carries an errorCode is a stale recheck, not a verdict: try again within the cap.
+            if last.get('phase') == 'completed' and last.get('outcome') == 'hold' and not last.get('errorCode'):
                 result = assurance(current, body.get('qualityTargets', {}))
             if result and result['status'] != 'violated' and (result['status'] == 'met' or any(
                     d['incident']['state'] == 'recovering' for d in result['demands'].values())):
@@ -559,7 +583,8 @@ class NativeRoundCoordinator:
                 if (current['stage'] in ('failed', 'cleaning') and current.get('executionOutcome') == 'failed'
                         and current.get('cleanupStatus') != 'verified'):
                     return await self.direct.end(run, failed_startup=True)
-                if current['stage'] == 'cleaning' and current.get('managementStop'):
+                # A manually ended experiment has no managementStop but may still owe an NF restore.
+                if current['stage'] == 'cleaning' and (current.get('managementStop') or await self._experiment(run)):
                     return await self.direct.end(run)
                 if current['stage'] == 'running':
                     for d in current.get('aiDecisions', []):

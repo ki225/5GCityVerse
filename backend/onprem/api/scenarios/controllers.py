@@ -160,13 +160,16 @@ class ScenarioController:
 
 from backend.onprem.api.intents.intents import IntentController
 from backend.onprem.intents.application.execution import invoke
+from backend.onprem.domain.intents.understanding import MAX_TEXT_LENGTH
 
 
 class CityDemandController(IntentController):
     async def _call(self, request, method, *, body=False, status=200):
         async def action():
+            # understand() owns the prose bound; other commands keep the default string limit.
+            limits = {'max_text_length': MAX_TEXT_LENGTH} if method == 'understand' else {}
             payload = await command_body(request, max_bytes=1024 * 1024,
-                                         workspace_demands=method in {'create', 'update'}) if body else None
+                                         workspace_demands=method in {'create', 'update'}, **limits) if body else None
             identifiers = ('cityId',) if method in {'create', 'catalog', 'understand'} else ('cityId', 'runId')
             args = [required_id(payload.pop(name, None), name) if body else query_id(request, name)
                     for name in identifiers]

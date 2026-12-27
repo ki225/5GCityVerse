@@ -138,6 +138,7 @@ class DirectRounds:
         return body, json.loads(rtt[0]) if rtt else None
 
     def related_outcomes(self, run, *, limit=30):
+        from backend.onprem.domain.scenarios.decision_results import idle_upf_retired
         if limit <= 0:
             return []
 
@@ -175,17 +176,47 @@ class DirectRounds:
                     (ordinal, limit - len(result))).fetchall()
                 for row in decisions:
                     decision = json.loads(row[0])
+                    scaling = decision.get('action') == 'scale_nf'
+                    comparisons = decision.get('comparisons', {})
                     changes = {}
-                    for comparison in decision.get('comparisons', {}).values():
+                    # Local choice: a scale counts as positive only if every target was comparably measured.
+                    # Records without stored targets cannot prove that, so they earn no positive credit.
+                    targets = (decision.get('targets') or {}) if scaling else {}
+                    complete = bool(targets) and set(targets) == set(comparisons)
+                    for demand, comparison in comparisons.items():
                         if not comparison.get('comparable', comparison.get('sameJob')):
+                            complete = False
                             continue
-                        for m in comparison['metrics']:
-                            if (m['metric'] in (RATE_METRIC, RTT_METRIC, LOSS_METRIC)
+                        # The writer (decision_results.measure) emits one metric per target, in target order.
+                        expected = [(t['metric'], t.get('direction'), t['threshold'])
+                                    for t in targets.get(demand) or ()]
+                        complete = complete and bool(expected) and expected == [
+                            (m['metric'], m.get('direction'), m.get('target')) for m in comparison['metrics']]
+                        for index, m in enumerate(comparison['metrics']):
+                            if not (m['metric'] in (RATE_METRIC, RTT_METRIC, LOSS_METRIC)
                                     and all(finite(m.get(k)) for k in ('before', 'after', 'deltaDeficit'))):
+                                complete = False
+                            elif scaling:
+                                # One key per demand and target: opposite signs must never cancel out.
+                                changes[f"{demand}:{index}:{m['metric']}"] = m['deltaDeficit']
+                            else:
                                 changes[m['metric']] = changes.get(m['metric'], 0) + m['deltaDeficit']
-                    result.append(dict(action=decision.get('action'), outcome=decision.get('outcome'),
-                                       fulfilment=decision.get('fulfilment'), improved=decision.get('improved'),
-                                       deficitChanges=changes))
+                    item = dict(action=decision.get('action'), outcome=decision.get('outcome'),
+                                fulfilment=decision.get('fulfilment'), improved=decision.get('improved'),
+                                deficitChanges=changes)
+                    if scaling:
+                        impact = decision.get('impact') or {}
+                        confirmed = (complete and item['outcome'] == 'improved'
+                                     and impact.get('rollbackRequired') is False and not decision.get('rollback'))
+                        # Older records credited QoS for retiring a slot that moved no UE; only cost can count.
+                        idle = idle_upf_retired(decision)
+                        reason = impact.get('reason')
+                        before, after = impact.get('beforeCost'), impact.get('afterCost')
+                        item['improved'] = confirmed and reason == 'qos_improved' and not idle
+                        item['costReduced'] = bool(
+                            confirmed and (reason == 'cost_reduced' or reason == 'qos_improved' and idle)
+                            and finite(before) and finite(after) and after < before)
+                    result.append(item)
                 if len(result) >= limit:
                     break
         return result

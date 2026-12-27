@@ -56,7 +56,13 @@ $(UE_DIR)/build-receipt.json:
 	  --input go="$(GO_BIN)" --input module_cache="$(GO_MODCACHE)"
 
 image-traffic: $(TM_ARCHIVE)
-$(TM_ARCHIVE):
+TM_DIR := backend/onprem/traffic_manager
+# batch_contracts.py supplies constants baked into the embedded worker scripts.
+$(TM_ARCHIVE): $(filter-out %_test.go,$(wildcard $(TM_DIR)/*.go)) $(wildcard $(TM_DIR)/go.mod \
+    $(TM_DIR)/go.sum $(TM_DIR)/Dockerfile $(TM_DIR)/*.py $(TM_DIR)/patches/*.patch \
+    backend/onprem/runtime/traffic/worker.py backend/onprem/runtime/traffic/worker_process.py \
+    backend/onprem/domain/scenarios/batch_contracts.py \
+    backend/onprem/images/amf-upstream-image/export_oci.py)
 	@[ -n "$(IPERF3_SOURCE)" ] || { echo "IPERF3_SOURCE is required"; exit 1; }
 	mkdir -p "$(BUILD)"
 	$(PYTHON) backend/onprem/traffic_manager/build.py --iperf3-source "$(IPERF3_SOURCE)"

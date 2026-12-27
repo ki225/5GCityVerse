@@ -2,11 +2,13 @@ from collections import defaultdict
 
 from backend.onprem.domain.city.definitions import Position
 from backend.onprem.domain.intents.city_resolution import OBSERVE_CONTINUITY
+from backend.onprem.domain.intents.quality_targets import RTT_METRIC
+from backend.onprem.domain.scenarios.assurance import WINDOWS
 from backend.onprem.runtime.scenarios.nf_inventory import nf_costs
 from backend.onprem.domain.city.startup import deployed_gnb_cells, selected_gnb
 from backend.onprem.domain.scenarios.spatial import application_limits
-from backend.onprem.runtime.ue.direct_gnb import available_cells
-from backend.onprem.runtime.ue.service_paths import evaluate_path
+from backend.onprem.runtime.ue.direct_gnb import available_cells, ready_upfs
+from backend.onprem.runtime.ue.service_paths import evaluate_path, rtt_breaches
 
 
 def service_plans(context, demands):
@@ -69,6 +71,43 @@ def draft_paths(context, source, resolved):
     return {key: entry['path'] for key, entry in service_plans(context, demands).items()}
 
 
+def _route_gains(context, topology, cells, demands, assurance, protected, name):
+    """Nominal gains for UEs that reroute() would really move to slot `name` once it is ready."""
+    sessions = getattr(getattr(context, 'city_observation_configuration', None), 'sessions', None)
+    ready = ready_upfs(topology['city'].get('upfs', ()), context.kube_cache.list('Pod'))
+    if sessions is not None:
+        if name not in sessions['targets']:
+            return {}
+        ready = [upf for upf in ready if upf in sessions['targets']]
+    gains = {}
+    for ue in {d['ueId'] for d in demands.values()} - protected:
+        group = {key: d for key, d in demands.items() if d['ueId'] == ue}
+        if len({(d.get('actualGnbId'), d.get('upfId')) for d in group.values()}) != 1:
+            continue
+        found = {}
+        for key, d in group.items():
+            cell = cells.get(d.get('actualGnbId'))
+            before = d.get('path', {}).get('selectedRttMs')
+            if not cell or before is None or cell['id'] not in d.get('eligibleGnbIds', ()):
+                break
+            after = evaluate_path(topology, Position(**d['position']), [dict(cell, readyUpfs=ready + [name])],
+                                  d['applicationSite'], d['qualityTargets'], d['offeredBps'])
+            if (after['selectedUpfId'] != name or after['selectedRttMs'] is None
+                    or after['selectedRttMs'] >= before):
+                break
+            state = assurance['demands'].get(key, {})
+            if rtt_breaches(state) >= WINDOWS:
+                measured = max((t for t in state['targets'] if t['metric'] == RTT_METRIC),
+                               key=lambda t: t['consecutiveBreaches'])
+                found[key] = dict(beforeRttMs=before, afterRttMs=after['selectedRttMs'],
+                                  measuredP95RttMs=measured['value'], thresholdMs=measured['threshold'],
+                                  consecutiveBreaches=measured['consecutiveBreaches'],
+                                  remainingLimits=after['reasons'])
+        else:
+            gains.update(found)
+    return gains
+
+
 def deployment_plan(context, demands, assurance, options):
     costs = nf_costs(context, options)
     if costs['status'] != 'known':
@@ -80,9 +119,14 @@ def deployment_plan(context, demands, assurance, options):
     serving = {d.get('upfId') for d in demands.values()}
     used_sites = set()
     eligible = {}
+    missed = {t['metric'] for s in assurance.get('demands', {}).values() for t in s.get('targets', ())
+              if t['status'] == 'violated'}
     for name, changes in sorted(costs['options'].items()):
         for change in changes:
             if change['deltaCost'] is None or (assurance.get('status') == 'met' and change['deltaCost'] >= 0):
+                continue
+            # Local policy: more control-plane replicas do not shorten a user-plane path.
+            if missed == {RTT_METRIC} and change['nfType'] != 'UPF' and change['deltaCost'] > 0:
                 continue
             if change['nfType'] == 'UPF':
                 if name in serving:
@@ -91,18 +135,7 @@ def deployment_plan(context, demands, assurance, options):
                     site = change['siteId']
                     if site in used_sites:
                         continue
-                    gains = {}
-                    for key, d in demands.items():
-                        cell = cells.get(d.get('actualGnbId'))
-                        before = d.get('path', {}).get('selectedRttMs')
-                        if (not cell or before is None or d['ueId'] in protected
-                                or assurance['demands'].get(key, {}).get('status') != 'violated'):
-                            continue
-                        after = evaluate_path(topology, Position(**d['position']), [cell], d['applicationSite'],
-                                              d['qualityTargets'], d['offeredBps'], current_upf=name)
-                        if after['selectedRttMs'] is not None and after['selectedRttMs'] < before:
-                            gains[key] = dict(beforeRttMs=before, afterRttMs=after['selectedRttMs'],
-                                              remainingLimits=after['reasons'])
+                    gains = _route_gains(context, topology, cells, demands, assurance, protected, name)
                     if not gains:
                         continue
                     change['projectedPaths'] = gains

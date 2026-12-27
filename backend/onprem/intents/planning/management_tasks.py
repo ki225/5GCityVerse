@@ -246,6 +246,12 @@ def decide(plan, registry, kind):
                    '決定調整 NF 副本，執行中。')
 
 
+def withhold(plan):
+    skipped = dict(status='skipped', reason='hold')
+    return _finish(plan, _set(plan, {'scale_nf': skipped, 'verify': skipped}),
+                   '送出前量測已過期或不再支持原提案，未調整 NF 副本。')
+
+
 def propose(plan):
     return _finish(plan, _set(plan, {'plan': dict(status='completed')}), '已提出 NF 副本調整，等待授權。')
 

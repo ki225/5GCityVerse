@@ -101,7 +101,37 @@ function parseImpact(value: unknown) {
     reason: nullable(row.reason, text) }
 }
 
+// 本機回報契約（非 3GPP 資料型別）：回合內的決策前後量測。
+function parseMeasured(value: unknown) {
+  return array(value).map(entry => {
+    const row = object(entry)
+    return { demandId: text(row.demandId), comparable: flag(row.comparable), metrics: array(row.metrics).map(item => {
+      const metric = object(item)
+      return { metric: text(metric.metric), direction: nullable(metric.direction, text), target: nonnegative(metric.target),
+        before: nullable(metric.before, nonnegative), after: nullable(metric.after, nonnegative),
+        metBefore: nullable(metric.metBefore, flag), metAfter: nullable(metric.metAfter, flag) }
+    }) }
+  })
+}
+
+// 本機回報契約（非 3GPP 資料型別）：實驗清理時的 NF 副本還原結果。
+const parseRestores = (value: unknown) => array(value).map(entry => {
+  const row = object(entry)
+  return { deployment: text(row.deployment), replicas: count(row.replicas),
+    status: one(row.status, ['restored', 'blocked'] as const), reason: prose(row.reason) }
+})
+
+// 本機回報契約（非 3GPP 資料型別）：回復失敗的固定分類代碼，不含原始錯誤訊息。
+function parseRollbackFailure(value: unknown) {
+  const row = object(value)
+  return { step: text(row.step), category: text(row.category),
+    routesRestored: row.routesRestored === true, retried: row.retried === true }
+}
+
 export interface ManagementDecision {
+  rollbackFailure?: ReturnType<typeof parseRollbackFailure>
+  source?: 'model' | 'guard' | 'unflagged'; manualApproval?: boolean; measured?: ReturnType<typeof parseMeasured>
+  movedUes?: string[]; rollbackReplicas?: number; rollbackPending?: true; rollbackRetried?: true
   id: string; phase: string; action?: string; reason?: string; outcome?: string; rollback?: string; taskPlan?: TaskPlan
   errorCode?: string; failedPhase?: string; compensation?: string; demandIds?: string[]
   change?: ReturnType<typeof parseChange>; impact?: ReturnType<typeof parseImpact>
@@ -179,6 +209,8 @@ export interface ManagementReport {
   roundId: string; revision: string; intentId?: string
   baseline: AssuranceSnapshot | null; final: AssuranceSnapshot | null
   decisions: ManagementDecision[]
+  nfRestore?: ReturnType<typeof parseRestores>; nfRestoreInvalid?: true
+  cleanup?: 'pending' | 'blocked' | 'ended'
   status: string; needsRenegotiation: boolean; stopReason?: string
 }
 
@@ -190,7 +222,15 @@ function parseDecision(value: unknown): ManagementDecision {
   const action = prose(row.action), reason = prose(row.reason), outcome = prose(row.outcome), rollback = prose(row.rollback)
   const errorCode = prose(row.errorCode), failedPhase = prose(row.failedPhase), compensation = prose(row.compensation)
   const demandIds = optional(row.demandIds, texts), change = optional(row.change, parseChange), impact = optional(row.impact, parseImpact)
-  return { id: text(row.id), phase: text(row.phase), ...(action && { action }), ...(reason && { reason }),
+  const source = optional(row.source, v => one(v, ['model', 'guard', 'unflagged'] as const)), measured = optional(row.measured, parseMeasured)
+  const movedUes = optional(row.movedUes, texts), rollbackReplicas = optional(row.rollbackReplicas, count)
+  const rollbackFailure = optional(row.rollbackFailure, parseRollbackFailure)
+  return { ...(rollbackFailure && { rollbackFailure }), ...(source && { source }), ...(row.manualApproval === true && { manualApproval: true }), ...(measured && { measured }),
+    ...(row.rollbackPending === true && { rollbackPending: true as const }),
+    // 本機回報契約（非 3GPP 資料型別）：回復在暫時性錯誤後重試一次才成功。
+    ...(row.rollbackRetried === true && { rollbackRetried: true as const }),
+    ...(movedUes && { movedUes }), ...(rollbackReplicas !== undefined && { rollbackReplicas }),
+    id: text(row.id), phase: text(row.phase), ...(action && { action }),...(reason && { reason }),
     ...(outcome && { outcome }), ...(rollback && { rollback }), ...(taskPlan && { taskPlan }),
     ...(errorCode && { errorCode }), ...(failedPhase && { failedPhase }), ...(compensation && { compensation }),
     ...(demandIds && { demandIds }), ...(change && { change }), ...(impact && { impact }) }
@@ -205,8 +245,11 @@ export function parseManagementReport(value: unknown): ManagementReport | undefi
     try { if (row.sessionAmbr != null) ambr = { sessionAmbr: parseSessionAmbr(row.sessionAmbr) } } catch { ambr = { sessionAmbrInvalid: true } }
     let qos: Pick<ManagementReport, 'qosPolicy' | 'qosPolicyInvalid'> = {}
     try { if (row.qosPolicy != null) qos = { qosPolicy: parseQosPolicy(row.qosPolicy) } } catch { qos = { qosPolicyInvalid: true } }
+    let restore: Pick<ManagementReport, 'nfRestore' | 'nfRestoreInvalid'> = {}
+    try { if (row.nfRestore != null) restore = { nfRestore: parseRestores(row.nfRestore) } } catch { restore = { nfRestoreInvalid: true } }
     return {
-      ...ambr, ...qos,
+      ...ambr, ...qos, ...restore,
+      cleanup: (['pending', 'blocked', 'ended'] as const).find(v => v === row.cleanup),
       ...(stopReason && { stopReason }),
       roundId: text(row.roundId), revision: text(row.revision), intentId: nullable(row.intentId, text) ?? undefined,
       baseline: nullable(row.baseline, parseSnapshot), final: nullable(row.final, parseSnapshot),

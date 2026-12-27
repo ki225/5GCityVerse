@@ -6,6 +6,7 @@ from copy import deepcopy
 import time
 
 from backend.onprem.domain.scenarios.assurance import assurance
+from backend.onprem.domain.scenarios.decision_results import comparisons
 
 _DECISIONS = 20
 
@@ -84,16 +85,65 @@ def _change(row):
         costBefore=receipt.get("totalCostBefore"), costAfter=receipt.get("totalCostAfter")))
 
 
+def _source(row):
+    """Who chose the recorded action; absent when the record cannot show it."""
+    if row.get("decisionSource") in ("model", "guard"):
+        return row["decisionSource"]
+    provenance = row.get("provenance")
+    if not row.get("action") or not isinstance(provenance, list):
+        return None
+    if not provenance:
+        return "guard" if row["action"] == "hold" else None  # No model was asked.
+    if not any(_map(p).get("phase") == "decision" for p in provenance):
+        return None
+    # An older guard override kept the model's provenance, so an unflagged hold cannot be attributed.
+    return "unflagged" if row["action"] == "hold" else "model"
+
+
+def _map(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _measured(row):
+    keys = ("metric", "direction", "target", "before", "after", "metBefore", "metAfter")
+    found = []
+    for demand, result in _map(comparisons(row)).items():
+        metrics = _map(result).get("metrics")
+        if isinstance(metrics, list):
+            found.append(dict(demandId=demand, comparable=result.get("comparable") is True,
+                              metrics=[{key: _map(metric).get(key) for key in keys} for metric in metrics]))
+    return found or None
+
+
 def _decision(row):
     impact, diagnostic = row.get("impact") or {}, row.get("diagnostic") or {}
+    moved = _map(_map(row.get("readback")).get("previousUpfs"))
+    undone = _map(_map(row.get("rollback")).get("readback"))
+    failed = _map(_map(row.get("rollback")).get("diagnostic"))
     return _present(dict(
+        rollbackFailure=_present({k: failed.get(k) for k in ("step", "category", "routesRestored", "retried")})
+        if failed.get("step") else None,
+        source=_source(row), manualApproval=True if row.get("approval") else None, measured=_measured(row),
+        movedUes=sorted(moved) or None,
+        rollbackPending=True if row.get("rollbackPending") and not row.get("rollback") else None, rollbackReplicas=undone.get("readyReplicas"),
+        rollbackRetried=True if undone.get("retried") is True else None,
         id=row["id"], phase=row["phase"], action=row.get("action"), reason=row.get("reason"),
         outcome=row.get("outcome"), rollback=(row.get("rollback") or {}).get("status"),
         errorCode=row.get("errorCode"), failedPhase=row.get("failedPhase") or row.get("cancelledPhase"),
-        compensation=diagnostic.get("status") if diagnostic.get("deployment") else None,
+        # A guard hold wrote nothing, so it has no failure handling to report.
+        compensation=diagnostic.get("status")
+        if diagnostic.get("deployment") and row.get("decisionSource") != "guard" else None,
         demandIds=sorted(row.get("targets") or ()) or None, change=_change(row),
         impact=_present({k: impact.get(k) for k in ("beforeMetRatio", "afterMetRatio", "reason")}) or None,
         taskPlan=row.get("taskPlan")))
+
+
+def _cleanup(snapshot):
+    """Where round cleanup stands, so a missing NF restore record is not read as final too early."""
+    stage, status = snapshot["stage"], snapshot.get("cleanupStatus")
+    if stage == "cleaning" or stage == "failed" and status in ("pending", "blocked"):
+        return "blocked" if status == "blocked" else "pending"
+    return "ended" if stage in ("completed", "failed") else None
 
 
 def project(snapshot, *, now=None):
@@ -108,7 +158,8 @@ def project(snapshot, *, now=None):
         current = _assurance(snapshot, time.time() if now is None else now)
     decisions = snapshot.get("aiDecisions", [])
     return dict(snapshot, managementReport=dict(
-        report, stopReason=snapshot.get("managementStop")
+        report, **_present(dict(nfRestore=snapshot.get("nfRestore"), cleanup=_cleanup(snapshot))),
+        stopReason=snapshot.get("managementStop")
         or (unsafe_stop(decisions) if stage in ("cleaning", "completed", "failed") else None),
         decisions=[_decision(row) for row in decisions[-_DECISIONS:]],
         status=current["status"] if current else "pending" if stage in ("queued", "starting") else "unknown",

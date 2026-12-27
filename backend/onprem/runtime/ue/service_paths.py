@@ -1,8 +1,14 @@
 import math
 
 from backend.onprem.domain.city.definitions import distance_m
-from backend.onprem.domain.intents.quality_targets import is_loss_target, is_rate_target, is_rtt_target, target_met
+from backend.onprem.domain.intents.quality_targets import (
+    RTT_METRIC, is_loss_target, is_rate_target, is_rtt_target, target_met)
 from backend.onprem.runtime.ue.latency_model import echo_loss, load_latency_model, rtt_ms
+
+
+def rtt_breaches(state):
+    """Consecutive fresh measured windows, up to the latest, that missed an RTT target (assurance demand state)."""
+    return max((t['consecutiveBreaches'] for t in state.get('targets', ()) if t['metric'] == RTT_METRIC), default=0)
 
 
 def _uplinks(topology, cell):

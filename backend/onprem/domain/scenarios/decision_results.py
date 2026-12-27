@@ -50,6 +50,13 @@ def echo_matches(report, probe):
         return False
 
 
+def comparisons(d):
+    """Before/after rows a decision may be credited with; none once verification was cut off."""
+    if (d.get("impact") or {}).get("reason") in ("interrupted", "measurement_timeout"):
+        return {}
+    return d.get("comparisons") or {}
+
+
 def record_event(snapshot, item, stamp):
     run = snapshot["roundId"]
     decisions = snapshot.setdefault("aiDecisions", [])
@@ -74,6 +81,17 @@ def record_event(snapshot, item, stamp):
         )
         del decisions[:-1000]
     d = next(row for row in reversed(decisions) if row["id"] == key)
+    if fields.get("rollbackPending"):
+        # Decided in the storage transaction, so no sample can land between this check and the freeze.
+        kept = d.get("impact")
+        if kept and not kept["rollbackRequired"]:
+            return
+        phase = d["phase"]
+        if kept:  # A measurement that completed first stands.
+            fields = dict(rollbackPending=True)
+        else:
+            d.pop("fulfilment", None)
+            fields = dict(fields, measurementState="incomplete", comparisons={}, afterSampleIds=[], improved=None)
     if phase == "applied" and fields.get("applied"):
         for prior in decisions:
             if prior is d or prior.get("measurementState") != "awaiting_interval":
@@ -88,7 +106,7 @@ def record_event(snapshot, item, stamp):
         phase == "applied" and measurement in ("round_ended", "receiver_stopped", "no_active_demand")
     )
     if timings is not None and phase in ("applied", "measured") and measurement in (
-        "awaiting_interval", "measured", "round_ended"
+        "awaiting_interval", "measured", "round_ended", "incomplete"
     ):
         timing = dict(startedAt=d["appliedAt"])
         if finished:
@@ -130,16 +148,32 @@ def record_event(snapshot, item, stamp):
     snapshot.setdefault("aiEvents", []).append(event)
 
 
+def _scale_option(d):
+    readback = d.get("readback") or {}
+    options = ((d.get("nfDeployment") or {}).get("options") or {}).get(readback.get("deployment"), ())
+    return next((o for o in options if o.get("replicas") == readback.get("readyReplicas")), {})
+
+
+def idle_upf_retired(d):
+    """Retiring a UPF slot that moved no UE cannot be what changed anyone's QoS; only its cost counts."""
+    readback = d.get("readback") or {}
+    return (_scale_option(d).get("nfType") == "UPF" and readback.get("readyReplicas") == 0
+            and not readback.get("previousUpfs"))
+
+
 def nf_impact(d, results):
     readback = d.get("readback") or {}
     costs = d.get("nfDeployment") or {}
     before_cost = readback.get("totalCostBefore", costs.get("totalCost"))
-    after_cost = readback.get("totalCostAfter")
-    if "totalCostAfter" not in readback:
-        options = (costs.get("options") or {}).get(readback.get("deployment"), ())
-        after_cost = next((o.get("totalCost") for o in options
-                           if o.get("replicas") == readback.get("readyReplicas")), None)
+    option = _scale_option(d)
+    after_cost = readback["totalCostAfter"] if "totalCostAfter" in readback else option.get("totalCost")
     metrics = [m for r in results for m in r["metrics"]]
+    # A path trial can only take QoS credit from a demand whose UE really moved and newly meets its targets.
+    moved = readback.get("previousUpfs") or {}
+    path_proven = not option.get("projectedPaths") or any(
+        r["ue"] in moved and r["metrics"] and not all(m["metBefore"] for m in r["metrics"])
+        and all(m["metAfter"] for m in r["metrics"]) for r in results)
+    idle_retired = idle_upf_retired(d)
 
     def ratio(key):
         if not metrics or any(m[key] is None for m in metrics) or any(not r["metrics"] for r in results):
@@ -152,7 +186,7 @@ def nf_impact(d, results):
         reason = "incomparable"
     elif any(m["deltaDeficit"] < 0 for m in metrics):
         reason = "qos_regression"
-    elif after > before:
+    elif after > before and path_proven and not idle_retired:
         rollback, reason = False, "qos_improved"
     elif before_cost is not None and after_cost is not None and after_cost < before_cost:
         rollback, reason = False, "cost_reduced"
@@ -169,7 +203,7 @@ def measure(snapshot, sample, stamp):
             continue
         if (
             d["phase"] != "applied"
-            or d.get("measurementState") in ("receiver_stopped", "round_ended")
+            or d.get("measurementState") in ("receiver_stopped", "round_ended", "incomplete")
             or demand in d.get("comparisons", {})
         ):
             break
@@ -357,13 +391,13 @@ def discussion(snapshot):
         q = d["readback"]
         comparison = None
         demand = d["choice"]["demandId"]
-        rows = d.get("comparisons", {}).get(demand, {}).get("metrics", [])
+        rows = comparisons(d).get(demand, {}).get("metrics", [])
         rates = [dict(metric="dl_throughput" if m.get("direction") == "DL" else "ul_throughput",
                       beforeBps=m["before"], afterBps=m["after"]) for m in rows
                  if m["metric"] == "app_received_bps" and m["before"] is not None and m["after"] is not None]
         baseline = d["baseline"].get(demand) or {}
         if (
-            d.get("comparisons", {}).get(demand, {}).get("sameJob")
+            comparisons(d).get(demand, {}).get("sameJob")
             and rates
             and baseline.get("observedAt")
         ):
@@ -376,7 +410,7 @@ def discussion(snapshot):
             )
         view["qosReadbacks"] = [dict(q, operationId=d["id"], receiverComparison=comparison)]
     view["perUeProgress"] = []
-    for result in d.get("comparisons", {}).values():
+    for result in comparisons(d).values():
         for m in result["metrics"]:
             if m["metric"] != "app_received_bps":
                 continue

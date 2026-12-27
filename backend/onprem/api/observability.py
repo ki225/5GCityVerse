@@ -196,8 +196,11 @@ class Observability:
                               digest=value['cityScenarioDefinitionDigest'], scenarioRevision=receipt['scenarioRevision'],
                               cleanup=value.get('cleanupStatus'))
                 # Reuse the UI projection, never the private AF checkpoint or the raw snapshot.
-                if (value.get('managementReport') or {}).get('qosPolicy'):
-                    detail['managementReport'] = management_report(value)['managementReport']
+                if value.get('managementReport'):
+                    try:
+                        detail['managementReport'] = management_report(value)['managementReport']
+                    except (AttributeError, KeyError, TypeError, ValueError):
+                        detail['managementReport'] = {}  # Partial legacy record: the UI says it cannot verify it.
                 return detail
 
         return reply(await asyncio.to_thread(read))

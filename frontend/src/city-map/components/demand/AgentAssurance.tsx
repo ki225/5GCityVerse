@@ -173,7 +173,7 @@ export function AgentEvidence({ data, name }: EvidenceProps) {
       <h4 className="font-bold">過往量測成效</h4>
       {data.memory.length === 0 && <p>尚無紀錄。</p>}
       {data.memory.map(row => <p key={row.action} className="break-all">
-        {row.action} · 樣本 {row.samples} · 改善 {row.improved} · 退步 {row.regressed} · 達標 {row.met}
+        {row.action} · 樣本 {row.samples} · 品質改善 {row.improved}{row.costReduced !== undefined && ` · 僅降成本 ${row.costReduced}`} · 品質退步 {row.regressed} · 達標 {row.met}
       </p>)}
     </section>
   </>

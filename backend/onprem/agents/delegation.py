@@ -46,12 +46,15 @@ class Delegation:
             await send("accepted")
             await check()
             failure = "escalated"
-            actions = DecisionActions(self.context, self.providers, recheck=check, deployment=grant.get("deployment"))
+            actions = DecisionActions(self.context, self.providers, recheck=check, deployment=grant.get("deployment"),
+                                      control_revision=grant.get("controlRevision"))
             result = await actions.execute(run, body, choice)
         except asyncio.CancelledError:
             await close("cancelled")
             raise
-        except Exception:
+        except Exception as error:
+            if failure == "rejected":  # Never reached the executor.
+                error.safe_evidence = dict(status="skipped", deployment=choice.get("deployment"), written=False)
             await close(failure)
             raise
         await close("completed")

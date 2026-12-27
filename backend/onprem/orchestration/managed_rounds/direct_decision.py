@@ -9,18 +9,32 @@ from uuid import uuid4
 
 import httpx
 
+from backend.onprem.core.errors import ApplicationError
 from backend.onprem.domain.intents.contracts import closed
-from backend.onprem.domain.scenarios.assurance import assurance
+from backend.onprem.domain.scenarios.assurance import WINDOWS, assurance
+from backend.onprem.domain.scenarios.decision_results import comparisons
 from backend.onprem.governance.authorization import ActionAuthorization
 from backend.onprem.domain.intents.proposal_schema import validate
 from backend.onprem.intents.planning import management_tasks
 from backend.onprem.orchestration.observations.network_state import decision_context
 from backend.onprem.orchestration.observations.service_planning import deployment_plan
 from backend.onprem.agents.delegation import Delegation
+from backend.onprem.runtime.ue.service_paths import rtt_breaches
 from backend.onprem.runtime.scenarios.decision_actions import DecisionActions, action_catalog
 
 LOG = logging.getLogger("uvicorn.error.scenario_ai")
 ROLES = ("capacity_deployment", "qos_policy", "session_continuity")
+WORDING = (
+    " In every reason, name a demand by its ueId, never by its demandId or a shortened ID. "
+    "Receiver packet loss (application data packets) and app_probe_loss_ratio (UDP echo probe) "
+    "are different metrics: say which one you mean and never merge or compare them."
+)
+MEMORY_SCOPE = (
+    " memory counts are contextual samples from earlier rounds with the same city, configuration and "
+    "service set, across different demands and goals. One action count may mix change directions and "
+    "never proves a current effect. improved is measured QoS only; costReduced is a retained cost "
+    "reduction without QoS credit, and its absence means not recorded."
+)
 TEXT = {"type": "string", "minLength": 1, "maxLength": 1500}
 
 
@@ -55,6 +69,29 @@ class DirectDecisionRunner:
     def max_rounds(self):
         return self.policy.get("maxRounds", 5)
 
+    def _image_mismatch(self, demands, snapshot):
+        """Why RTT evidence cannot authorize a change, or None (local policy)."""
+        cache = getattr(self.context, "kube_cache", None)
+
+        def pinned(name, uid, container):
+            pod = cache.get("Pod", name, uid=uid) if cache and name and uid else None
+            image = next((c.get("image", "") for c in pod.get("spec", {}).get("containers", ())
+                          if c.get("name") == container), "") if pod else ""
+            # Only digest pins are comparable; tags, unpinned or unobserved images prove nothing.
+            return image.partition("@sha256:")[2]
+
+        found = set()
+        for row in (snapshot.get("startupReceipt") or {}).get("demands", ()):
+            if row.get("demandId") not in demands or not row.get("trafficStarted"):
+                continue
+            ue = pinned(row.get("podName"), row.get("podUid"), "traffic")
+            app = pinned(row.get("applicationInstanceId"), row.get("applicationPodUid"), "application-echo")
+            if ue and app and ue != app:
+                found.add(demands[row["demandId"]]["ueId"])
+        if found:
+            return (f"{'、'.join(sorted(found))} 的流量工具版本與其應用服務不一致，RTT 量測窗可能無法對齊；"
+                    "僅持續觀察，未寫入任何 NF 副本。請讓該 UE 與應用服務使用相同版本後重新執行實驗。")
+
     async def verify_effect(self, run, key, body):
         direct = self.context.round_coordinator.direct
 
@@ -77,11 +114,15 @@ class DirectDecisionRunner:
                 decision = await current()
         except asyncio.CancelledError as error:
             cancelled = error
+
+        async def keep(kept):
+            if kept.get("taskPlan"):
+                await direct.save(run, decisionEvent=(key, "measured", dict(
+                    taskPlan=management_tasks.verify(kept["taskPlan"], passed=True))))
+
         impact = decision.get("impact")
         if impact and not impact["rollbackRequired"]:
-            if decision.get("taskPlan"):
-                await direct.save(run, decisionEvent=(key, "measured", dict(
-                    taskPlan=management_tasks.verify(decision["taskPlan"], passed=True))))
+            await keep(decision)
             return
         receipt = decision["readback"]
         if not impact:
@@ -90,24 +131,37 @@ class DirectDecisionRunner:
                           reason="interrupted" if cancelled or run in direct.stopping else "measurement_timeout")
 
         async def compensate():
+            resumed = bool(decision.get("rollbackPending"))
+            # Persisted before the undo: samples taken while it runs are never compared or credited.
+            snapshot = await direct.save(run, decisionEvent=(key, decision["phase"], dict(
+                rollbackPending=True, impact=impact)))
+            frozen = next(d for d in snapshot["aiDecisions"] if d["id"] == key)
+            final = frozen.get("impact") or impact
+            if not final["rollbackRequired"]:
+                await keep(frozen)
+                return False
             actions = DecisionActions(self.context, self.providers, recheck=current)
             try:
                 async with asyncio.timeout(self.policy.get("actionTimeoutSeconds", 180)):
-                    result = await actions.undo(run, body, receipt)
+                    result = await actions.undo(run, body, receipt, resumed=resumed)
                 rollback = dict(status="success", readback=result)
             except Exception as error:
-                rollback = dict(status="failed", errorType=type(error).__name__,
-                                diagnostic=getattr(error, "safe_evidence", {}))
-                LOG.warning("NF rollback failed for %s: %s", key, type(error).__name__)
+                # An expired deadline surfaces as TimeoutError; the evidence sits on the cancellation it wraps.
+                diagnostic = getattr(error, "safe_evidence", getattr(error.__cause__, "safe_evidence", {}))
+                rollback = dict(status="failed", errorType=type(error).__name__, diagnostic=diagnostic)
+                LOG.warning("NF rollback failed for %s: %s step=%s category=%s routesRestored=%s retried=%s",
+                            key, type(error).__name__, diagnostic.get("step"), diagnostic.get("category"),
+                            diagnostic.get("routesRestored"), diagnostic.get("retried", False))
             report = {}
-            if decision.get("taskPlan"):
+            if frozen.get("taskPlan"):
                 report["taskPlan"] = management_tasks.verify(
-                    decision["taskPlan"], passed=False, rollback=rollback["status"])
+                    frozen["taskPlan"], passed=False, rollback=rollback["status"])
             await direct.save(run, decisionEvent=(key, "measured", dict(
                 report,
-                measurementState=decision.get("measurementState") if decision.get("impact") else "incomplete",
-                impact=impact, rollback=rollback, improved=decision.get("improved"),
+                measurementState=frozen.get("measurementState"),
+                impact=final, rollback=rollback, improved=frozen.get("improved"),
                 outcome="rolled_back" if rollback["status"] == "success" else "rollback_failed")))
+            return True
 
         task = asyncio.create_task(compensate())
         while not task.done():
@@ -115,10 +169,10 @@ class DirectDecisionRunner:
                 await asyncio.shield(task)
             except asyncio.CancelledError as error:
                 cancelled = error
-        task.result()
+        undone = task.result()
         if cancelled:
             raise cancelled
-        return "hold"
+        return "hold" if undone else None
 
     async def run(self, *, scenario_run_id, trigger="manual"):
         run = scenario_run_id
@@ -207,7 +261,8 @@ class DirectDecisionRunner:
                 data = await decision_context(self.context, body, current, latest_rtt)
                 demands = data["demands"]
                 data["previousDecisions"] = [
-                    {k: d.get(k) for k in ("choice", "applied", "improved", "errorCode", "comparisons")}
+                    dict({k: d.get(k) for k in ("choice", "applied", "improved", "errorCode")},
+                         comparisons=comparisons(d))
                     for d in current.get("aiDecisions", [])[-5:]
                 ]
                 costs, eligible = deployment_plan(self.context, demands, data["assurance"], self.authorization._scale_options())
@@ -256,10 +311,17 @@ class DirectDecisionRunner:
                 can_save = any(c["deltaCost"] is not None and c["deltaCost"] < 0
                                for group in costs["options"].values() for c in group)
                 reason = None
-                if not unmet and not can_save:
+                uncredited = {}  # An errorCode keeps an evidence-only hold from counting as a hold verdict.
+                mismatch = goals is not None and self._image_mismatch(demands, current)
+                if mismatch:
+                    reason = mismatch
+                    uncredited = dict(errorCode="policy.measurement_image_mismatch", applied=False)
+                elif not unmet and not can_save:
                     reason = "各項服務量測均已達標，維持現有 NF Pod。"
                 elif held:
                     reason = held
+                    if goals["allowScaling"] and management_tasks.unverified(demands, data["assurance"]):
+                        uncredited = dict(errorCode="policy.stale_evidence", applied=False)
                 elif unreachable and not can_route:
                     reason = "固定拓撲下有需求無法達標，調整 NF 副本無法縮短路徑，請協商服務要求。"
                 elif no_change:
@@ -269,7 +331,8 @@ class DirectDecisionRunner:
                         tasks = management_tasks.decide(tasks, self.context.agent_registry, "hold")
                     await event("completed", choice=dict(kind="hold"), action="hold", outcome="hold",
                                 reason=reason, needsRenegotiation=unreachable or data["assurance"]["needsRenegotiation"],
-                                assurance=data["assurance"], agentReviews=data["agentReviews"], provenance=[])
+                                assurance=data["assurance"], agentReviews=data["agentReviews"], provenance=[],
+                                decisionSource="guard", **uncredited)
                     return "hold"
                 from backend.onprem.agents.model.model_client import OpenAIClient
 
@@ -294,7 +357,7 @@ class DirectDecisionRunner:
                         "Assess capacity, QoS and session continuity from these measurements and targets. "
                         "Reconcile independent agentReviews. Report disagreements and missing reviews. "
                         "Treat stale or unknown evidence as unverified. Distinguish allocatable from free capacity. "
-                        "State concrete observations or missing metrics for each perspective.",
+                        "State concrete observations or missing metrics for each perspective." + MEMORY_SCOPE + WORDING,
                         roles,
                         "qos_policy",
                     )
@@ -312,16 +375,26 @@ class DirectDecisionRunner:
                         "with a temporary reconnect. Strict continuity UEs stay on their current UPF. "
                         "Minimize totalCost (sum of NF occupancy fractions). Prefer the cheapest option "
                         "that meets missed targets. If all targets are met, only consider removing idle capacity. "
-                        "Choose hold unless evidence links a missed target to a remediable NF condition. "
+                        "Choose hold unless evidence links a missed target to a remediable NF condition, "
+                        "with one exception: a listed change with projectedPaths is a bounded path trial for a "
+                        "persistent measured RTT miss and may be chosen although the cause is unknown. It is not "
+                        "a diagnosis. beforeRttMs and afterRttMs are nominal model estimates; measuredP95RttMs is "
+                        "observed; never add or compare them as if equivalent, and do not claim a cause or an "
+                        "improvement before the post-change measurement. The change is rolled back unless more "
+                        "demands meet all targets, so weigh remainingLimits against the reconnect disruption, "
+                        "and state these uncertainties in your reason. "
                         "Consider offered rate, receiver rate, loss, RTT, past effects and disruption. "
                         "Use measured outcomes as context only. Explain any repeated regression. "
                         "For sustained breaches recommend renegotiation without silently lowering any target. "
                         "Explain your choice in Traditional Chinese."
+                        + MEMORY_SCOPE
+                        + WORDING
                         + ("" if goals is None else
                            " Follow management.objective and target priority (5 is highest). Address "
                            "management.subintents in listed order. A target limit is the "
                            "worst acceptable bound, not a new target. Never degrade a met target or retry a "
-                           "failedChanges entry. Use recovery evidence; hold when the cause is unknown."),
+                           "failedChanges entry. Use recovery evidence; hold when the cause is unknown, "
+                           "except for a projectedPaths trial."),
                         schema,
                         "capacity_deployment",
                     )
@@ -331,7 +404,8 @@ class DirectDecisionRunner:
                 if kind == "hold":
                     if tasks:
                         tasks = management_tasks.decide(tasks, self.context.agent_registry, kind)
-                    await event("completed", **plan, action=kind, outcome="hold", provenance=provenance)
+                    await event("completed", **plan, action=kind, outcome="hold", provenance=provenance,
+                                decisionSource="model")
                     return "hold"
                 phase = "authorization"
                 if tasks:
@@ -339,16 +413,40 @@ class DirectDecisionRunner:
                 grant, at_dispatch = await self.authorization.authorize(
                     run, key, body, choice, lambda: self.catalog, event)
                 selected = grant["affectedDemands"]
-                latest = assurance(at_dispatch, targets)
-                if targets and selected and (
-                    any(latest["demands"][k]["status"] not in ("met", "violated") for k in selected)
-                    or (latest["status"] == "met" and parameters["replicas"] > grant["deployment"][2])
-                ):
+                trial = {k for c in costs["options"].get(parameters["deployment"], ())
+                         if c["replicas"] == parameters["replicas"] for k in c.get("projectedPaths", ())}
+
+                def all_met_lost(latest):
+                    # Local policy: a choice made while every demand met its targets is void once that stops.
+                    return data["assurance"]["status"] == "met" and latest["status"] != "met"
+
+                def evidence(snapshot):
+                    """Latest assurance, and whether it still supports the authorized change (local policy)."""
+                    latest = assurance(snapshot, targets)
+                    states = latest["demands"]
+                    path_unsupported = trial and (
+                        (goals is not None and not goals["allowReconnect"])
+                        or not any(rtt_breaches(states.get(k, {})) >= WINDOWS for k in trial))
+                    incomplete = goals is not None and management_tasks.unverified(demands, latest)
+                    selected_unsupported = targets and selected and (
+                        any(states[k]["status"] not in ("met", "violated") for k in selected)
+                        or (latest["status"] == "met" and parameters["replicas"] > grant["deployment"][2]))
+                    return latest, not (path_unsupported or incomplete or selected_unsupported or all_met_lost(latest))
+
+                latest, supported = evidence(at_dispatch)
+                mismatch = goals is not None and self._image_mismatch(demands, at_dispatch)
+                if mismatch or not supported:
                     if tasks:
                         tasks = management_tasks.decide(tasks, self.context.agent_registry, "hold")
+                    # An errorCode makes the coordinator re-evaluate instead of counting this as a hold verdict.
+                    code = "policy.measurement_image_mismatch" if mismatch else "policy.evidence_stale"
                     await event("completed", action="hold", choice=dict(kind="hold"), outcome="hold",
-                                reason="核准後的最新量測不足以支持原提案，維持現有 NF Pod。",
-                                assurance=latest, provenance=provenance)
+                                reason=mismatch or (
+                                    "提案時各項量測均達標，但派送前的最新量測已有未達標或無法判定；"
+                                    "未寫入任何 NF 副本，之後以新量測重新評估。" if all_met_lost(latest)
+                                    else "核准後的最新量測不足以支持原提案，維持現有 NF Pod。"),
+                                assurance=latest, provenance=provenance, decisionSource="guard",
+                                errorCode=code, applied=False)
                     return "hold"
                 baseline = {
                     s["demandId"]: s
@@ -362,9 +460,11 @@ class DirectDecisionRunner:
                     **plan,
                     action=kind,
                     provenance=provenance,
+                    decisionSource="model",
                     agentId=grant["agentId"],
                     authorizationReason=grant["reason"],
                     nfDeployment=costs,
+                    deploymentBefore=list(grant["deployment"]),  # Lets cleanup recover an unreceipted write.
                     baseline=baseline,
                     targets={k: targets.get(k, []) for k in selected},
                     beforeSampleIds=[f"{run}:{s['sequence']}" for s in baseline.values()],
@@ -374,6 +474,11 @@ class DirectDecisionRunner:
                 async def recheck():
                     fresh = await asyncio.to_thread(direct.store.current, run)
                     self.authorization.recheck(run, body, fresh, choice, lambda: self.catalog, grant)
+                    if goals is not None and (mismatch := self._image_mismatch(demands, fresh)):
+                        raise ApplicationError(409, "policy.measurement_image_mismatch", mismatch)
+                    if not evidence(fresh)[1]:
+                        raise ApplicationError(409, "policy.evidence_stale",
+                                               "The latest measurements no longer support the change")
                     validate(dict(choice={kind: parameters}, reason=plan["reason"]), self.decision_schema(demands, eligible))
 
                 with timed(phase):
@@ -407,6 +512,21 @@ class DirectDecisionRunner:
                             diagnostic=getattr(error, "safe_evidence", {}))
                 raise
             except Exception as error:
+                evidence_now = getattr(error, "safe_evidence", {})
+                unwritten = (phase == "execution" and evidence_now.get("written") is False
+                             or phase == "authorization")  # Precedes executor dispatch, so nothing was written.
+                if unwritten and getattr(error, "code", None) in (
+                        "policy.stale_evidence", "policy.evidence_stale", "policy.measurement_image_mismatch"):
+                    # Local policy: a stale recheck before any write is a guard hold, not a failed execution.
+                    if tasks:
+                        tasks = management_tasks.withhold(tasks)
+                    await event("completed", action="hold", choice=dict(kind="hold"), outcome="hold",
+                                reason=str(error) if error.code == "policy.measurement_image_mismatch" else
+                                "送出變更前的最新量測已過期或不再支持原提案，未寫入任何 NF 副本；"
+                                "之後以新量測重新評估。",
+                                applied=False, errorCode=error.code, diagnostic=evidence_now,
+                                provenance=provenance, decisionSource="guard")
+                    return "hold"
                 await outcome("execution_failed")
                 code = getattr(error, "code", None) or f"scenario.ai_{phase}_{type(error).__name__}"
                 detail = str(error) or type(error).__name__

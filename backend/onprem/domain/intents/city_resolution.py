@@ -46,11 +46,11 @@ def _position_objects(rows):
     return points
 
 
-def _bounded_json(value: Any, max_bytes: int, *, points=()) -> None:
+def _bounded_json(value: Any, max_bytes: int, *, points=(), max_text_length=MAX_REFERENCE_LENGTH) -> None:
     """Reject non-JSON Python values before serializing a bounded shallow tree."""
     remaining = MAX_JSON_NODES
 
-    def visit(item: Any, depth: int, coordinate=False) -> None:
+    def visit(item: Any, depth: int, coordinate=False, max_length=MAX_REFERENCE_LENGTH) -> None:
         nonlocal remaining
         remaining -= 1
         if remaining < 0 or depth > MAX_JSON_DEPTH:
@@ -63,14 +63,16 @@ def _bounded_json(value: Any, max_bytes: int, *, points=()) -> None:
                 if type(key) is not str:
                     _fail("invalid_json_type", "$")
                 visit(key, depth + 1)
-                visit(child, depth + 1, id(item) in points)
+                # Only the root "text" field is free prose; every identifier keeps the reference bound.
+                visit(child, depth + 1, id(item) in points,
+                      max_text_length if depth == 0 and key == "text" else MAX_REFERENCE_LENGTH)
         elif kind is list:
             if len(item) > MAX_SERVICE_DEMANDS:
                 _fail("collection_limit_exceeded", "$")
             for child in item:
                 visit(child, depth + 1)
         elif kind is str:
-            if len(item) > MAX_REFERENCE_LENGTH:
+            if len(item) > max_length:
                 _fail("string_limit_exceeded", "$")
             try:
                 item.encode("utf-8")
@@ -91,7 +93,8 @@ def _bounded_json(value: Any, max_bytes: int, *, points=()) -> None:
         _fail("payload_limit_exceeded", "$")
 
 
-def decode_city_demand_json(raw: str | bytes, *, workspace_demands=False) -> Any:
+def decode_city_demand_json(raw: str | bytes, *, workspace_demands=False,
+                            max_text_length=MAX_REFERENCE_LENGTH) -> Any:
     """Decode raw JSON before a framework can discard duplicate object keys.
 
     Call the appropriate shape parser afterwards. Transport must additionally
@@ -144,7 +147,7 @@ def decode_city_demand_json(raw: str | bytes, *, workspace_demands=False) -> Any
         raise ApplicationError(400, "draft.position_invalid", "Demand position requires unique x and y keys")
     if duplicates:
         _fail("duplicate_json_key", "$")
-    _bounded_json(value, MAX_DEMANDS_BYTES, points=points)
+    _bounded_json(value, MAX_DEMANDS_BYTES, points=points, max_text_length=max_text_length)
     return value
 
 

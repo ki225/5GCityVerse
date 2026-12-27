@@ -2,7 +2,7 @@ import { useEffect, useState, type MouseEvent, type ReactNode } from 'react';
 import { sessionHeaders } from '../services/browserSession';
 import { WorkspaceError, workspaceRequest } from '../services/intent/cityDemandWorkspace';
 import { parseManagementReport } from '../services/intent/managementReport';
-import { QosPolicyReport } from '../components/LearningLab/ExperimentManagement';
+import { Decisions, NfRestore, QosPolicyReport, stopText } from '../components/LearningLab/ExperimentManagement';
 import type { ObservabilityViewProps } from './Workspace';
 import './experiments.css';
 
@@ -115,7 +115,7 @@ function Round({ roundId, range }: ObservabilityViewProps['filters']) {
                 ['需求', value(data.round.demands)],
                 ['決策', value(data.round.decisions)],
                 ['達標／已評估', met(data.round)],
-                ['總成本', value(data.round.totalCost)],
+                ['總成本（正規化指標，非金額）', value(data.round.totalCost)],
                 ['設定版本', data.round.configRevision],
                 ['情境版本', data.scenarioRevision],
                 ['摘要雜湊', data.digest],
@@ -130,9 +130,20 @@ function Round({ roundId, range }: ObservabilityViewProps['filters']) {
                 }))}/>}
 
             {data.managementReport != null && <section>
-                <h2>QoS 政策紀錄</h2>
-                {report?.roundId === roundId ? <QosPolicyReport report={report}/>
-                    : <p role="alert">無法核對此回合的政策紀錄。</p>}
+                <h2>實驗管理紀錄</h2>
+                {report?.roundId === roundId ? <>
+                    {/* 本機顯示策略（非 3GPP）：僅已結束回合呈現停止原因與最終評估；兩者分開列，不推論因果或整輪成功。 */}
+                    {(data.round.stage === 'completed' || data.round.stage === 'failed') && <>
+                        <p>{stopText(report)}</p>
+                        <p>{!report.final ? '沒有最終評估，無法判定結果。'
+                            : `最終評估：${report.final.status === 'met' ? '達標' : report.final.status === 'violated' ? '未達標' : '無法判定'}`}</p>
+                        {report.decisions.length > 0 && <p>決策理由與前後比較各自依其量測窗口，可能與最終評估不同。</p>}
+                    </>}
+                    <QosPolicyReport report={report}/>
+                    <NfRestore report={report}/>
+                    <Decisions rows={report.decisions} ids={data.demands.map((demand) => demand.id)}
+                        name={(id) => data.demands.find((demand) => demand.id === id)?.ueId ?? id}/>
+                </> : <p role="alert">無法核對此回合的管理紀錄。</p>}
             </section>}
             <h2>行動紀錄</h2>
             {!data.decisions.length ? <p className="obs-empty">此回合沒有行動紀錄。</p>
@@ -160,7 +171,7 @@ function List({ range }: ObservabilityViewProps['filters']) {
     return <section className="obs-exp">
         <Status loaded={!!data} error={error} refresh={refresh}/>
         {data && (!data.items.length ? <p className="obs-empty">此時間範圍沒有實驗紀錄。</p>
-            : <Table label="實驗清單" columns={['開始時間', '回合', '階段', '參與者', '需求', '決策', '達標／已評估', '總成本', '設定版本']}
+            : <Table label="實驗清單" columns={['開始時間', '回合', '階段', '參與者', '需求', '決策', '達標／已評估', '總成本（非金額）', '設定版本']}
                 rows={data.items.map((row) => ({
                     key: row.id,
                     cells: [

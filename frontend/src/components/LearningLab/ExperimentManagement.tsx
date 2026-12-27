@@ -12,7 +12,7 @@ import type { AssuranceDemand, ManagementDecision, ManagementReport, QosReadback
 
 const goalMetrics: Record<string, GoalMetric> = { app_rtt_ms: 'rtt', app_probe_loss_ratio: 'loss', app_received_bps: 'throughput' }
 const labels: Record<string, string> = {
-  app_received_bps: '平均接收速率', app_rtt_ms: '往返時間 P95', app_probe_loss_ratio: '探測遺失率',
+  app_received_bps: '平均接收速率', app_rtt_ms: '往返時間 P95', app_probe_loss_ratio: 'UDP Echo 探測遺失率',
   met: '達標', violated: '未達標', unknown: '無法判定', pending: '等待中', unverified: '未驗證',
   feasible: '可行', infeasible: '不可行',
   qos: '品質代理', resource: '資源代理', ran: '無線接取代理', core: '核心網代理',
@@ -20,23 +20,28 @@ const labels: Record<string, string> = {
   completed: '完成', running: '執行中', in_progress: '進行中', blocked: '受阻', failed: '失敗', canceled: '已取消', cancelled: '已取消', skipped: '略過',
   deciding: '決策中', discussed: '已討論', awaiting_approval: '等待核准', applying: '套用中', applied: '已套用', measured: '已量測',
   hold: '維持現況（不擴充）', scale_nf: '調整 NF 副本', update_qos: '調整 QoS',
-  improved: '有改善', 'no-improvement': '無改善', incomparable: '無法比較', rolled_back: '已回復', rollback_failed: '回復失敗', success: '成功',
-  rtt: '延遲未達標', loss: '遺失率未達標', throughput: '吞吐量未達標', cost: '可能節省成本',
+  improved: '比較結果通過', 'no-improvement': '比較結果未通過', incomparable: '無法比較', rolled_back: '已回復', rollback_failed: '回復失敗', success: '成功',
+  rtt: '延遲未達標', loss: 'UDP Echo 探測遺失率未達標', throughput: '吞吐量未達標', cost: '可能節省成本',
   agent_disabled: '代理已停用', agent_missing: '缺少代理', review_missing: '缺少審查', prerequisite_blocked: '前置條件受阻',
   not_authorized: '未授權', no_measurement: '沒有量測', effect_rejected: '效果未通過驗證',
   no_targets: '沒有品質目標', evidence_missing: '缺少量測證據', evidence_stale: '量測證據過期', evidence_partial: '量測區間不完整',
   round_not_running: '回合未在執行', service_not_active: '服務未啟用', measurement_error: '量測錯誤', metric_unavailable: '指標無法取得',
   target_missed: '未達品質目標', awaiting_service: '等待服務啟動',
+  evidence_malformed: '量測資料格式異常', wrong_job: '量測不屬於目前流量工作', session_changed: 'PDU 工作階段已變更',
+  job_changed: '流量工作已更換', window_overlap: '量測區間重疊', observation_gap: '量測區間不連續',
   offeredBps: '設定送出速率', senderBps: '傳送端速率', receiverBps: '接收端速率', thresholdBps: '目標速率', threshold: '目標值',
-  value: '量測值', packets: '封包數', lostPackets: '遺失封包', sent: '探測送出', received: '探測回應', observedAt: '觀測時間',
+  value: '量測值', packets: '應用資料封包數', lostPackets: '遺失的應用資料封包', sent: '探測送出', received: '探測回應', observedAt: '觀測時間',
   UL: '上行', DL: '下行', direction: '方向', unit: '單位', reasons: '原因',
   input: '讀取輸入', discussion: '協商', decision: '決策', authorization: '授權', execution: '執行', measure: '量測',
-  qos_improved: '達標需求比例提升', qos_regression: '品質退步', cost_reduced: '成本指標下降', no_benefit: '沒有量測到效益',
+  qos_improved: '套用後樣本的達標需求比例較高',qos_regression: '品質退步', cost_reduced: '成本指標下降', no_benefit: '沒有量測到效益',
   interrupted: '驗證遭中斷', measurement_timeout: '驗證量測逾時',
 }
 const label = (code: string) => labels[code] ?? code
+// 本機顯示策略（非 3GPP）：管理目標的 loss 是以 UDP Echo 探測量測。
+const goalLabel = (metric: GoalMetric) => metric === 'loss' ? labels.app_probe_loss_ratio : metricLabels[metric]
 const stopLabels: Record<string, string> = {
   manual_stop: '使用者手動停止實驗',
+  demand_startup_failed: '有需求啟動失敗，無法取得基準量測，已停止決策',
   session_ambr_unchanged: 'Session-AMBR 已符合設定，未向 PCF 送出請求',
   goals_met: '目標均達標，回合完成', observation_only: '未授權擴充，僅觀察後結束', no_action: '兩次確認未達標但均選擇不調整',
   budget_exhausted: '已達決策次數上限', baseline_timeout: '逾時仍沒有可用的基準量測', runner_unavailable: '決策代理無法使用',
@@ -44,29 +49,80 @@ const stopLabels: Record<string, string> = {
   apply_ambiguous: '調整結果不明，已停止後續操作', decision_failed: '連續兩次決策失敗', rollback_failed: 'NF 副本回復失敗', internal_error: '系統內部錯誤',
   qos_not_triggered: '基準已達標，未向 PCF 請求政策', qos_interrupted: '先前的政策嘗試中斷，未重送', qos_failed: 'PCF 政策套用未能驗證',
   qos_observed: '政策讀回後已取得一次量測', pdu_session_terminated: 'PDU Session 已終止',
+  // 本機顯示策略（非 3GPP）：不列入 cleanStops，不視為目標成功。
+  measurement_image_mismatch: '流量工具版本與應用服務不一致，RTT 量測窗可能無法對齊，已停止後續決策',
 }
-function stopText(report: ManagementReport) {
+export function stopText(report: ManagementReport) {
   if (!report.stopReason) return '沒有記錄自動停止原因。'
   if (report.stopReason === 'observation_only' && report.sessionAmbr)
     return '回合停止原因：限速實驗觀測結束，未授權自動擴充。'
   return `回合停止原因：${stopLabels[report.stopReason] ?? report.stopReason}`
 }
+const cleanStops = new Set(['goals_met', 'manual_stop', 'observation_only', 'session_ambr_unchanged', 'qos_not_triggered', 'qos_observed'])
+// 本機顯示策略（非 3GPP）：目標判定與流量 executionOutcome 分開；缺基準、防護停止或動作失敗時，量測達標不顯示為目標成功。
+export function goalWithheld(report: ManagementReport | undefined) {
+  if (!report?.baseline) return '缺少基準量測'
+  if (report.stopReason && !cleanStops.has(report.stopReason)) return '回合由防護規則停止'
+  if (report.decisions.some(row => row.failedPhase === 'execution' || row.rollback === 'failed'
+    || row.compensation === 'failure' || row.compensation === 'unknown')) return '有動作失敗或結果不明'
+  return null
+}
+// 本機顯示策略（非 3GPP）：驗證被中斷或逾時的調整沒有量測結果，回復原副本不代表效果已驗證。
+const cutOffLabels: Record<string, string> = { interrupted: '已取消（驗證未完成）', measurement_timeout: '未完成（驗證逾時）' }
+const cutOff = (row: ManagementDecision) => cutOffLabels[row.impact?.reason ?? '']
+function statusText(row: ManagementDecision) {
+  if (row.rollbackPending) return '等待回復結果'
+  if (cutOff(row)) return `${cutOff(row)}${row.rollback === 'success' ? ' · 已回復原副本' : row.rollback === 'failed' ? ' · 回復原副本失敗' : ''}`
+  return `${label(row.phase)}${row.outcome && row.outcome !== row.phase && row.outcome !== row.action ? ` · ${label(row.outcome)}` : ''}`
+}
+// 本機顯示策略（非 3GPP）：服務目標量測與 AI 調整成效分開；取消或未完成的決策不因最終量測達標而視為成功。
+export function unfinishedNote(report: ManagementReport | undefined) {
+  return report?.final && report.decisions.some(row => cutOff(row) || row.rollbackPending
+    || ['cancelled', 'deciding', 'discussed', 'awaiting_approval', 'applying'].includes(row.phase))
+    ? '本輪有 AI 決策遭取消或未完成驗證。最終量測只表示服務目標狀態，不代表 AI 調整成功或帶來改善。' : null
+}
 const compensationLabels: Record<string, string> = { success: '已回復原副本數', failure: '回復失敗', skipped: '未執行回復', unknown: '回復結果不明' }
 const percent = (value: number) => `${Number((value * 100).toFixed(1))}%`
 const index = (value: number) => Number(value.toFixed(3))
 
+const sourceLabels = { model: 'AI 模型提出', guard: '確定性防護規則（非模型決策）',
+  unflagged: '經 AI 模型流程後維持現狀；紀錄未標示是否由防護規則覆寫' }
+
+// 本機顯示策略（非 3GPP）：只顯示固定分類；未知代碼不原樣呈現。
+const stepLabels: Record<string, string> = { precheck: '改接前檢查', 'stop-traffic': '停止流量', 'ue-reconnect': 'UE 重新連線',
+  'select-upf': '指定 UPF', 'pdu-session': '建立 PDU Session', latency: '套用延遲', 'traffic-start': '啟動流量' }
+const failureLabels: Record<string, string> = { timeout: '逾時', connection: '連線中斷', rejected: '遭拒絕', invalid: '請求無效',
+  conflict: '資源衝突', not_found: '資源不存在', command_failed: '指令執行失敗' }
+function rollbackFailureText({ step, category, routesRestored, retried }: NonNullable<ManagementDecision['rollbackFailure']>) {
+  return `回復失敗位置：${stepLabels[step] ?? '其他步驟'}（${failureLabels[category] ?? '其他錯誤'}）；`
+    + `${routesRestored ? '已移動的 UE 已接回回復前路徑' : '無法證實 UE 路徑狀態'}${retried ? '；已重試一次' : ''}`
+}
+
 function details(row: ManagementDecision, name: Name): string[] {
   const { change, impact } = row
   return [
+    row.source && `決策來源：${sourceLabels[row.source]}${row.manualApproval ? '；另經人工核准流程' : ''}`,
     row.demandIds && `調整涵蓋需求：${row.demandIds.map(name).join('、')}`,
     change && `讀回確認：${change.siteId ? `${change.siteId} 站點 ` : ''}${change.nfType ?? ''}（${change.deployment}）副本 ${change.previousReplicas} → ${change.replicas}`,
     change && change.estimatedCostDelta !== null && `預估成本指標變化：${change.estimatedCostDelta > 0 ? '+' : ''}${index(change.estimatedCostDelta)}（非金額）`,
     change && change.costBefore !== null && change.costAfter !== null && `套用時讀回成本指標：${index(change.costBefore)} → ${index(change.costAfter)}（NF 佔用比例，非金額）`,
-    impact && impact.beforeMetRatio !== null && impact.afterMetRatio !== null && `涵蓋需求達標比例：${percent(impact.beforeMetRatio)} → ${percent(impact.afterMetRatio)}`,
+    impact && impact.beforeMetRatio !== null && impact.afterMetRatio !== null && `涵蓋需求達標比例（派送前樣本 → 套用後樣本，僅為前後比較，不代表因果）：${percent(impact.beforeMetRatio)} → ${percent(impact.afterMetRatio)}`,
     impact?.reason && `效果驗證：${label(impact.reason)}`,
-    row.errorCode && `${row.failedPhase ? `${label(row.failedPhase)}階段` : ''}未完成（代碼 ${row.errorCode}）`,
+    (impact?.reason === 'interrupted' || impact?.reason === 'measurement_timeout') && '驗證未完成，前後量測不予比較。',
+    row.rollbackPending && '回復原副本尚無結果，期間的量測不採計。',
+    // 本機顯示策略（非 3GPP）：防護規則維持現狀的代碼只表示不計入決策結論，不是模型動作失敗。
+    row.errorCode && !(row.source === 'guard' && row.phase === 'completed') && `${row.failedPhase ? `${label(row.failedPhase)}階段` : ''}未完成（代碼 ${row.errorCode}）`,
     row.compensation && `失敗後處置：${compensationLabels[row.compensation] ?? row.compensation}`,
-    row.rollback && `驗證後回復原副本：${label(row.rollback)}`,
+    row.movedUes && `套用當時改接 UPF 路徑的 UE（歷史紀錄，非目前路徑）：${row.movedUes.join('、')}`,
+    ...(row.measured ?? []).flatMap(demand => demand.metrics.map(m => {
+      const unit = m.metric.endsWith('_ms') ? 'ms' : m.metric.endsWith('_ratio') ? 'ratio' : 'bps'
+      const state = (met: boolean | null) => label(met === null ? 'unknown' : met ? 'met' : 'violated')
+      return `派送前樣本 → 套用後樣本 ${name(demand.demandId)}・${label(m.metric)}${m.direction && m.direction !== 'round-trip' ? ` ${label(m.direction.toUpperCase())}` : ''}：${amount(m.before, unit)}（${state(m.metBefore)}）→ ${amount(m.after, unit)}（${state(m.metAfter)}），目標 ${amount(m.target, unit)}${demand.comparable ? '' : '；前後不可直接比較'}`
+    })),
+    row.rollback && `${cutOff(row) ? '' : '驗證後'}回復原副本：${label(row.rollback)}${row.rollbackReplicas !== undefined ? `（讀回副本 ${row.rollbackReplicas}）` : ''}`,
+    // 本機顯示策略（非 3GPP）：與一次就成功的回復區分。
+    row.rollbackRetried && '首次回復遇到暫時性錯誤，重試一次後已回復',
+    row.rollbackFailure && rollbackFailureText(row.rollbackFailure),
   ].filter((line): line is string => Boolean(line))
 }
 const amount = (value: number | null, unit: string) => value === null ? '無資料'
@@ -111,13 +167,49 @@ function Plan({ plan, name }: { plan: TaskPlan; name: Name }) {
   </details>
 }
 
-function Decisions({ rows, name }: { rows: ManagementDecision[]; name: Name }) {
-  if (!rows.length) return <p>尚無決策紀錄。</p>
+// 本機顯示策略：僅替換完全相符的已知需求 ID，或只對應一個已知 ID 的「前 8 碼以上＋刪節號」；保存的決策文字不變。
+function readable(text: string, ids: string[], name: Name) {
+  if (!ids.length) return text
+  const known = [...ids].sort((a, b) => b.length - a.length).map(id => id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  return text.replace(new RegExp(`(?<![\\w-])(${known.join('|')})(?![\\w-])`, 'g'), name)
+    .replace(/(?<![\w-])([0-9a-f]{8}[0-9a-f-]*)(?:…|\.{3})/gi, (raw: string, prefix: string) => {
+      const found = [...new Set(ids.filter(id => id.toLowerCase().startsWith(prefix.toLowerCase())))]
+      return found.length === 1 ? name(found[0]) : raw
+    })
+}
+
+// 本機顯示策略（非 3GPP）：清理還原與回合內量測分開呈現；沒有紀錄不視為已還原。
+export function NfRestore({ report }: { report: ManagementReport }) {
+  if (report.nfRestoreInvalid) return <p role="alert" className="text-red-700">NF 副本清理還原紀錄格式無法辨識。</p>
+  if (report.nfRestore?.length === 0) return null // 清理確認無須還原：不顯示標題或成功訊息。
+  if (!report.nfRestore) {
+    const owed = report.decisions.some(row => row.change && row.rollback !== 'success'
+      || row.compensation === 'failure' || row.compensation === 'unknown')
+    if (!owed || !report.cleanup) return null
+    return <p data-testid="nf-restore" className="text-amber-700">{report.cleanup === 'pending'
+      ? '清理尚未完成，NF 副本還原結果待定（依最近一次讀取）。'
+      : report.cleanup === 'blocked' ? '清理受阻，尚無 NF 副本還原結果；請處理後重試清理。'
+        : '本回合已結束，但沒有留下清理還原紀錄（歷史資料不足），無法確認 NF 副本是否已還原。'}</p>
+  }
+  return <div data-testid="nf-restore" className="rounded border p-2 text-xs">
+    <p className="font-semibold">實驗清理：NF 副本還原（清理程序執行，非模型決策；不改變回合內量測結果）</p>
+    {report.cleanup === 'pending' && <p className="text-amber-700">清理重試中；以下是上次嘗試的結果，可能已過時。</p>}
+    {report.decisions.some(row => row.rollback === 'failed')
+      && <p className="text-amber-700">回合內的回復仍記為失敗；清理時釋放連線並還原副本，不代表回復成功。</p>}
+    {report.nfRestore.map(row => <p key={row.deployment} className={row.status === 'blocked' ? 'text-red-700' : ''}>
+      {row.deployment}：{row.status === 'restored' ? `已驗證還原為 ${row.replicas} 副本`
+        : `還原受阻，目標 ${row.replicas} 副本尚未驗證${row.reason ? `。原因：${row.reason}` : ''}`}
+    </p>)}
+  </div>
+}
+
+export function Decisions({ rows, name, ids, empty = '尚無決策紀錄。' }: { rows: ManagementDecision[]; name: Name; ids: string[]; empty?: string }) {
+  if (!rows.length) return <p>{empty}</p>
   return <>
     {rows.length > 20 && <p>僅顯示最近 20 筆決策。</p>}
     <ol aria-label="決策與回復紀錄" className="max-h-96 space-y-2 overflow-auto">{rows.slice(-20).reverse().map(row => <li key={row.id} className="rounded border p-2">
-      <p className="font-semibold">{row.action ? label(row.action) : '尚未選定動作'} · {label(row.phase)}{row.outcome && row.outcome !== row.phase && row.outcome !== row.action && ` · ${label(row.outcome)}`}</p>
-      {row.reason && <p>理由：{label(row.reason)}</p>}
+      <p className="font-semibold">{row.action ? label(row.action) : '尚未選定動作'} · {statusText(row)}</p>
+      {row.reason && <p>{row.source === 'model' ? '模型理由（依決策當時的量測）' : '理由'}：{readable(label(row.reason), ids, name)}</p>}
       {details(row, name).map(line => <p key={line} className={row.rollback === 'failed' || row.compensation === 'failure' ? 'text-red-700' : ''}>{line}</p>)}
       {row.taskPlan && <Plan plan={row.taskPlan} name={name} />}
     </li>)}</ol>
@@ -182,7 +274,7 @@ function PolicyWindow({ seen, finalSequence }: { seen: Observation; finalSequenc
   const missing = values.filter(v => v.value === null)
   const leg = (title: string, row: NonNullable<Observation['window']>['ul']) => row && <p>{title}接收 {row.receivedMbps === null ? '無資料' : formatRate(row.receivedMbps * 1e6)}
     {row.seconds !== null && `（量測 ${Number(row.seconds.toFixed(2))} 秒${row.targetSeconds !== null && Math.abs(row.seconds - row.targetSeconds) > 0.05 ? `，與 ${row.targetSeconds} 秒判定窗口不符，僅供參考` : ''}）`}
-    ・封包遺失 {row.lostPackets === null || row.packets === null ? '無資料' : `${row.lostPackets}/${row.packets}`}</p>
+    ・應用資料封包遺失 {row.lostPackets === null || row.packets === null ? '無資料' : `${row.lostPackets}/${row.packets}`}</p>
   return <div>
     <p className="font-semibold">套用後量測：{label(seen.status)}{seen.reason && `（${qosReasons[seen.reason] ?? seen.reason}）`}{sequence != null && ` · 窗口序號 ${sequence}`}</p>
     {!window && values.length > 0 && <>
@@ -192,7 +284,7 @@ function PolicyWindow({ seen, finalSequence }: { seen: Observation; finalSequenc
     {window && <>
       {leg('上行', window.ul)}
       {leg('下行', window.dl)}
-      <p>RTT P95 {window.rttP95Ms === null ? '缺測' : amount(window.rttP95Ms, 'ms')}；探測遺失率 {window.probeLossRatio === null ? '缺測' : amount(window.probeLossRatio, 'ratio')}</p>
+      <p>RTT P95 {window.rttP95Ms === null ? '缺測' : amount(window.rttP95Ms, 'ms')}；UDP Echo 探測遺失率 {window.probeLossRatio === null ? '缺測' : amount(window.probeLossRatio, 'ratio')}</p>
     </>}
     {missing.length > 0 && <p className="text-amber-700">證據不足，無法判定的目標包括{missing.map(v => `${label(v.metric)}${v.direction && v.direction !== 'round-trip' ? ` ${label(v.direction.toUpperCase())}` : ''}`).join('、')}。</p>}
     {sequence != null && finalSequence !== undefined && finalSequence !== sequence
@@ -250,8 +342,12 @@ function Live({ roundId, decisions, draft }: LiveProps) {
 
   const report = data?.managementReport
   const name = demandName(draft, assuranceName(data))
+  // 本機顯示策略（非 3GPP）：未授權擴縮且沒有 QoS 實驗時，本回合只讀取觀察。
+  const goals = draft?.managementGoals
+  const observing = Boolean(goals && !goals.allowScaling && !goals.qosPolicy && !goals.sessionAmbrKbps)
   return <section data-testid="live-management" aria-label={decisions ? '代理決策' : '即時品質'} className={card}>
-    <h4 className="font-bold">{decisions ? '代理決策' : '即時品質與診斷'}{data && ` · ${label(data.status)}`}</h4>
+    <h4 className="font-bold">{!decisions ? '即時品質與診斷' : observing ? '僅讀取觀察' : '代理決策'}{data && ` · ${decisions && observing ? '服務目標' : ''}${label(data.status)}`}</h4>
+    {decisions && observing && <p className="text-amber-700">本回合未授權自動擴縮：AI 只讀取量測，不會自動調整資源。</p>}
     {failed && <p role="alert" className="text-red-700">資料讀取失敗，顯示內容可能不是最新。</p>}
     {data === null && <p>回合已停止，即時監測已結束。</p>}
     {data === undefined && !failed && <p>讀取中。</p>}
@@ -273,7 +369,7 @@ function Live({ roundId, decisions, draft }: LiveProps) {
     {data && decisions && <>
       <details className="space-y-2"><summary>各代理的審查依據與歷史成效</summary><AgentEvidence data={data} name={name} /></details>
       {data.managementReportInvalid && <p role="alert" className="text-red-700">決策紀錄格式無法辨識。</p>}
-      {!data.managementReportInvalid && <Decisions rows={report?.decisions ?? []} name={name} />}
+      {!data.managementReportInvalid && <Decisions rows={report?.decisions ?? []} name={name} ids={data.demands.map(row => row.id)} empty={observing ? '僅觀察模式，不會產生調整決策。' : undefined} />}
     </>}
   </section>
 }
@@ -318,7 +414,7 @@ function recommendations(report: ManagementReport, name: Name) {
   if (!report.final) return ['沒有最終評估，下一輪請先確認服務啟動與量測正常，再判斷是否調整資源。']
   const of = (status: string) => report.final!.demands.filter(row => row.status === status).map(row => name(row.id)).join('、')
   const violated = of('violated'), unclear = [of('unknown'), of('pending')].filter(Boolean).join('、')
-  const kept = report.decisions.some(row => row.change && !row.rollback)
+  const kept = report.decisions.some(row => row.change && !row.rollback && !row.rollbackPending)
   const tried = report.decisions.some(row => row.action === 'scale_nf')
   return [
     violated && (report.qosPolicy ? `${violated} 仍未達標；本輪走 PCF QoS 政策路徑，請先核對政策狀態與各項診斷。`
@@ -329,6 +425,7 @@ function recommendations(report: ManagementReport, name: Name) {
     !violated && !unclear && '本報告採用的量測均達標；可沿用目前流量與目標再驗證一次。',
     report.decisions.some(row => row.rollback === 'failed' || row.compensation === 'failure' || row.compensation === 'unknown')
       && '本輪有回復失敗或結果不明的紀錄，開始下一輪前請先核對網路資源狀態。',
+    report.nfRestore?.some(row => row.status === 'blocked') && '實驗清理的 NF 副本還原受阻，請先處理並重試清理，再開始下一輪。',
     (report.qosPolicy?.status === 'restore_failed' || report.qosPolicy?.uncertain && report.qosPolicy.status === 'failed')
       && 'PCF QoS 政策的撤銷或套用結果不明，開始下一輪前請先核對網路政策狀態。',
   ].filter((row): row is string => Boolean(row))
@@ -377,14 +474,17 @@ function AdoptedWindow({ row, roundId, samples = [] }: { row: AssuranceDemand; r
 function Report({ draft, report, samples }: { draft: DemandDraft; report: ManagementReport; samples?: QosSample[] }) {
   const name = demandName(draft)
   return <section data-testid="experiment-review" aria-label="實驗量測報告" className={card}>
-    <h4 className="font-bold">實驗量測報告 · {label(report.status)}</h4>
+    {/* 本機顯示策略（非 3GPP）：此狀態只是目標判定，不代表整輪實驗成功；停止原因另列。 */}
+    <h4 className="font-bold">實驗量測報告 · {report.final ? '最終量測' : '目前量測'}{label(report.status)}</h4>
     <Stale draft={draft} report={report} />
     <p>{stopText(report)}</p>
+    {unfinishedNote(report) && <p className="text-amber-700">{unfinishedNote(report)}</p>}
     {report.needsRenegotiation && <p className="text-amber-700">有需求持續未達標，需要重新協商。</p>}
     {!report.baseline && <p>沒有調整前量測，無法比較前後差異。</p>}
     {!report.final && <p>沒有最終評估，無法判定結果。</p>}
     <SessionAmbr report={report} requested={draft.managementGoals?.sessionAmbrKbps} />
     <QosPolicyReport report={report} requested={draft.managementGoals?.qosPolicy} />
+    <NfRestore report={report} />
     <div className="max-h-96 space-y-2 overflow-auto">{compare(report, draft.managementGoals).map(demand => <div key={demand.id} className="rounded border p-2">
       <p className="font-semibold">{name(demand.id)} · {label(demand.after?.status ?? 'unknown')}</p>
       {demand.after && <AdoptedWindow row={demand.after} roundId={report.roundId} samples={samples} />}
@@ -394,11 +494,11 @@ function Report({ draft, report, samples }: { draft: DemandDraft; report: Manage
         <p>目標 {row.spec.comparator === 'gte' ? '≥' : '≤'} {amount(row.spec.threshold, row.spec.unit)} · {label(row.met === null ? 'unknown' : row.met ? 'met' : 'violated')} · {gap(row)}
           {row.goal?.limit !== undefined && ` · 最差可接受 ${formatGoal(row.goal.metric, row.goal.limit)}`}</p>
       </div>)}
-      {demand.unmeasured.map(goal => <p key={goal.metric}>{metricLabels[goal.metric]}：目標 {metricUnits[goal.metric].comparator} {formatGoal(goal.metric, goal.threshold)}，沒有量測結果。</p>)}
+      {demand.unmeasured.map(goal => <p key={goal.metric}>{goalLabel(goal.metric)}：目標 {metricUnits[goal.metric].comparator} {formatGoal(goal.metric, goal.threshold)}，沒有量測結果。</p>)}
       {demand.after && <Diagnoses row={demand.after} />}
     </div>)}</div>
     <h5 className="font-bold">決策與回復</h5>
-    <Decisions rows={report.decisions} name={name} />
+    <Decisions rows={report.decisions} name={name} ids={draft.serviceDemands.map(row => row.demandId)} />
     <h5 className="font-bold">下一輪建議</h5>
     <ul className="list-disc pl-4">{recommendations(report, name).map(row => <li key={row}>{row}</li>)}</ul>
   </section>
@@ -419,7 +519,7 @@ function answer(topic: Topic | undefined, report: ManagementReport, name: Name):
   const planned = (rows: ManagementDecision[]) => [...new Set(rows.flatMap(row => row.taskPlan?.subintents
     .filter(item => item.violations.length > 0).map(item => `${name(item.demandId)}（${item.violations.map(label).join('、')}）`) ?? []))]
   const reasons = (rows: ManagementDecision[]) => rows.slice(-5).map(row =>
-    `${label(row.action!)}：${row.reason ? label(row.reason) : '沒有記錄理由'}；${label(row.outcome ?? row.phase)}${row.rollback ? `；回復${label(row.rollback)}` : ''}`)
+    `${label(row.action!)}：${row.reason ? readable(label(row.reason), (report.final?.demands ?? report.baseline?.demands ?? []).map(d => d.id), name) : '沒有記錄理由'}；${cutOff(row) || row.rollbackPending ? statusText(row) : `${label(row.outcome ?? row.phase)}${row.rollback ? `；回復${label(row.rollback)}` : ''}`}`)
   const evidence = scales.slice(-5).flatMap(row => details(row, name))
   if (topic === 'scale') {
     if (!scales.length) return ['本輪紀錄沒有擴充決策。', ...reasons(holds), stopText(report)]
@@ -513,7 +613,7 @@ function Questions({ draft, report, onNext }: { draft: DemandDraft; report: Mana
       <p>僅列出本次評估仍在您設定的最差可接受值內的需求。下一輪的量測結果可能不同。</p>
       {options.map(({ goal, threshold, key }) => <label key={key} className="flex items-start gap-2">
         <input type="checkbox" checked={chosen.includes(key)} onChange={event => setChosen(rows => event.target.checked ? [...rows, key] : rows.filter(row => row !== key))} />
-        <span>優先級 {goal.priority}・{name(goal.demandId)}・{metricLabels[goal.metric]}：目標 {formatGoal(goal.metric, goal.threshold)} → {formatGoal(goal.metric, threshold)}（最差可接受 {formatGoal(goal.metric, goal.limit!)}）</span>
+        <span>優先級 {goal.priority}・{name(goal.demandId)}・{goalLabel(goal.metric)}：目標 {formatGoal(goal.metric, goal.threshold)} → {formatGoal(goal.metric, threshold)}（最差可接受 {formatGoal(goal.metric, goal.limit!)}）</span>
       </label>)}
       <button type="button" className={button} disabled={!selected.length} onClick={() => next(selected)}>確認放寬勾選項目並建立草稿</button>
     </fieldset>}

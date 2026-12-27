@@ -38,14 +38,17 @@ export function summarizeReceivers(rows: Row[] | undefined): ReceiverSummary {
 /** `live` is the current round's per-UE confirmation; `verified: null` means unknown.
  * Local display policy: its counts replace the per-demand sample counts, which poll separately and can lag. */
 export function receiverSummaryText(summary: ReceiverSummary, live?: { verified: number | null; requested: number }): string {
-  const readings = `合計${terms.receiverRate} ${summary.mbps.toFixed(3)} Mbps · `
+  // 本機顯示策略（非 3GPP）：此處只計應用資料封包，與 UDP Echo 探測遺失率是不同指標。
+  const readings = `合計${terms.receiverRate} ${summary.mbps.toFixed(3)} Mbps · 應用資料封包`
     + (summary.packets === 0 ? '丟包未知'
       : (summary.lostPackets === 0 ? '零丟包' : `丟包 ${summary.lostPackets.toLocaleString()}/${summary.packets.toLocaleString()} 包`)
         + (summary.unknownLoss ? `（${summary.unknownLoss} 項需求丟包未知）` : ''))
   if (!live) return summary.measured === 0 ? `接收端量測 0/${summary.total} 項需求：尚無量測`
     : `接收端量測 ${summary.measured}/${summary.total} 項需求已有量測 · ${readings}`
   const head = live.verified === null ? '接收端量測：確認狀態待更新'
-    : `接收端量測 ${live.verified}/${live.requested} 個 UE 已確認接收`
+    // 本機顯示策略（非 3GPP）：未列入確認可能只是量測過期，不能單憑人數判定斷線。
+    : `接收端量測 ${live.verified}/${live.requested} 個 UE 已確認接收（僅計目前有效的新量測`
+      + (live.verified < live.requested && summary.measured > 0 ? '，未確認不一定是斷線）' : '）')
   if (summary.measured === 0) return `${head} · 量測數值等待更新`
   return `${head}${summary.missing.length ? ' · 部分量測等待更新' : ''} · 最近量測${readings}`
 }

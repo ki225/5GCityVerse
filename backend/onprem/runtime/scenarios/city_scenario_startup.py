@@ -14,6 +14,7 @@ from backend.onprem.storage.core.connection import OperationalError, SQLITE_BUSY
 from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.intents.planning import scenario_tasks
 from backend.onprem.runtime.scenarios import pcc, session_ambr
+from backend.onprem.runtime.scenarios.decision_actions import restore_scale, scale_debts
 from backend.onprem.runtime.scenarios.demand_resources import DemandResources, labels
 from backend.onprem.runtime.traffic.scenario_job import ScenarioJob, echo_profile
 from backend.onprem.runtime.ue.scenario_latency import ScenarioLatency
@@ -393,6 +394,54 @@ class CityScenarioExecution:
         await save(None)
         await self.coordinator.pcc_callback.close((run, demand))
 
+    async def _restore_scales(self, run):
+        """Managed experiments only: retained replica changes must not reach the next round.
+
+        Returns the errors that keep cleanup blocked. Measurements were already frozen, so the report
+        still shows what the change achieved; `nfRestore` records the cleanup separately.
+        """
+        current = await asyncio.to_thread(self.store.current, run)
+        if not current.get('aiDecisions') or not await self.coordinator._experiment(run):
+            return []
+        debts = scale_debts(current['aiDecisions'])
+        if not debts:
+            return []
+        body, _ = await asyncio.to_thread(self.store.decision_inputs, run)
+        demands = {}
+        for row in current['startupReceipt']['demands']:
+            demands.setdefault(row['ueId'], []).append(row['demandId'])
+
+        async def release(slot):
+            for ue, ids in demands.items():
+                async with self.context.resource_locks.hold('ue:' + ue, timeout=None):
+                    latest = await asyncio.to_thread(self.store.current, run)
+                    rows = [r for r in latest['startupReceipt']['demands'] if r['demandId'] in ids]
+                    resident = self.context.city_bootstrap.residents.get(ue, {})
+                    # A blocked demand keeps its session; the idle-UPF check then blocks the scale-down.
+                    if any(r.get('cleanupStatus') != 'verified' for r in rows) or not resident.get('podName'):
+                        continue
+                    ops = await self.demand_ops(run, body, dict(rows[0], podName=resident['podName'],
+                                                                podUid=resident['podUid']))
+                    native = await ops.control('status')
+                    if (native['sessionState'] == 'active'
+                            and (await ops._session_target(native)).get('upfId') == slot):
+                        await ops.reconnect()
+                        for demand in ids:
+                            await self.save(run, demand, pduEstablished=False)
+
+        results, errors = [], []
+        for name, debt in reversed(list(debts.items())):
+            result = dict(deployment=name, replicas=debt['baseline'], status='restored')
+            try:
+                if not await restore_scale(self.context, name, debt, release):
+                    continue
+            except Exception as error:
+                result.update(status='blocked', reason=str(error) or type(error).__name__)
+                errors.append(f"NF restore {name}: {result['reason']}")
+            results.append(result)
+        await self.save(run, nfRestore=results)
+        return errors
+
     async def end(self, run, *, failed_startup=False):
         self.stopping.add(run)
         try:
@@ -477,6 +526,8 @@ class CityScenarioExecution:
                 return str(error) or type(error).__name__
 
         errors = [e for e in await asyncio.gather(*(clean(row) for row in rows)) if e]
+        # After traffic cleanup, and even when some demand is blocked.
+        errors += await self._restore_scales(run)
         if errors:
             return await self.save(run, cleanupStatus='blocked', errors=errors)
         # Verified cleanup never turns a startup or demand failure into a pass. Row reasons outlive
@@ -488,4 +539,5 @@ class CityScenarioExecution:
                                errors=failures or (current.get('errors', []) if failed else []),
                                executionOutcome='failed' if failed
                                else 'cancelled' if any(r.get('state') == 'cancelled' for r in rows)
-                               else 'passed' if any(r['receiverVerified'] for r in rows) else 'failed')
+                               # A crash mid-reroute leaves one demand unverified without marking it failed.
+                               else 'passed' if rows and all(r['receiverVerified'] for r in rows) else 'failed')

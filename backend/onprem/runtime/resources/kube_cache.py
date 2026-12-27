@@ -23,6 +23,28 @@ class ResourceExpired(KubectlError):
     pass
 
 
+# Checked in order: a definitive answer wins over any timeout wording in the same message.
+_FAILURES = (
+    ('rejected', ('forbidden', 'unauthorized', 'rejected', 'denied', 'x509', 'certificate')),
+    ('invalid', ('invalid', 'badrequest', 'bad request')),
+    ('conflict', ('conflict', 'alreadyexists', 'already exists', 'has been modified')),
+    ('not_found', ('notfound', 'not found')),
+    ('timeout', ('timed out', 'timeout', 'deadline exceeded')),
+    ('connection', ('connection refused', 'connection reset', 'unexpected eof', 'serviceunavailable',
+                    'service unavailable', 'too many requests', 'error dialing backend',
+                    'unable to connect to the server')),
+)
+TRANSIENT_FAILURES = ('timeout', 'connection')
+
+
+def failure_category(error):
+    """A fixed label safe to log and show; a kubectl message may quote identities or payloads."""
+    if not isinstance(error, KubectlError):
+        return type(error).__name__
+    message = str(error).lower()
+    return next((name for name, words in _FAILURES if any(w in message for w in words)), 'command_failed')
+
+
 class Kubectl:
     def __init__(self, context, namespace):
         self.namespace = namespace

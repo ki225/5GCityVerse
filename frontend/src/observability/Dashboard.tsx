@@ -216,7 +216,7 @@ export function Overview({ filters }: ObservabilityViewProps) {
                     ['參與數', number(data.participants)],
                     ['PDU 工作階段', number(data.sessions)],
                     ['達標 / 已評估', `${number(data.met)} / ${number(data.evaluated)}`],
-                    ['總成本', number(data.totalCost)],
+                    ['總成本（非金額）', number(data.totalCost)],
                 ] as const).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
             </dl>
             <div className="obs-dash-charts">
