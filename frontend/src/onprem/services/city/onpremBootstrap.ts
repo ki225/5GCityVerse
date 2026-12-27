@@ -21,7 +21,9 @@ export interface BootstrapStatus {
   populationRevision?: number; allocationRevision?: number
   aiAdjustmentEligible?: false; applicationTrafficEligible?: false; gateReason?: string
   activeScenarioId?: string
-  perUe?: Array<{ueId:string;state:string;position:null;evidenceRef:string;residualPduSessionsUnknown?:boolean;pendingPduSessionId?:string}>
+  // releasingPduSessionId: local monitoring marker for a UE Pod being replaced; no 3GPP clause defines it,
+  // and it is not evidence that the PDU Session was released.
+  perUe?: Array<{ueId:string;state:string;position:null;evidenceRef:string;residualPduSessionsUnknown?:boolean;pendingPduSessionId?:string;releasingPduSessionId?:string}>
   targets?: Array<{targetId:string;state:string;evidenceRef:string}>; evidenceRefs?: string[]
 }
 export type BootstrapObservation = { status: BootstrapStatus; catalog: CityAccessCatalog; requestStartedAt: number; receivedAt: number; activeScenarioId?: string }

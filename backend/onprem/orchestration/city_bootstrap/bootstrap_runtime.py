@@ -30,6 +30,7 @@ class CityBootstrap:
         self.components = {}
         self.bindings = {}
         self.establishing = {}
+        self.releasing = {}  # UE ID -> old Pod UID, only while reattach() is running; never persisted.
         self.revisions = dict(populationRevision=0, allocationRevision=0)
         self.infrastructure_task = self.workloads = None
         self.ue_tasks = {}
@@ -185,12 +186,13 @@ class CityBootstrap:
         return {r['demandId'] for r in rows
                 if (self.bindings[r['ueId']][1].supi, str(r['pduSessionId'])) in census}
 
-    def snapshot(self, sessions=None, census=None, establishing=None):
+    def snapshot(self, sessions=None, census=None, establishing=None, releasing=None):
         """`sessions` is the binding journal and `census` the SMF one; callers read both off the event loop."""
         c = self.commission
         targets = [self._target(key) for key in self.documents]
         rows, residuals = with_sessions([self._resident(ue) for ue in self.bindings], sessions or {}, census,
-                                        {ue: binding.supi for ue, (_, binding) in self.bindings.items()}, establishing)
+                                        {ue: binding.supi for ue, (_, binding) in self.bindings.items()}, establishing,
+                                        releasing)
         infra = bool(targets) and all(t['state'] == 'ready' for t in targets)
         counts = {state + 'Ues': sum(r['state'] == state for r in rows)
                   for state in ('absent', 'registered', 'failed', 'pending', 'unknown')}
@@ -235,23 +237,29 @@ class CityBootstrap:
 
     def network_evidence(self):
         service = getattr(self.context, 'scenario_service', None)
-        census = self.session_census()
-        # Capture in-flight IDs before reading the journal so a concurrent commit is visible in at least one.
-        establishing = self.establishing.copy()
-        network = service.control.store.network_status() if service else {}
-        return network, census, establishing
+        for _ in range(2):
+            before = self.releasing.copy()
+            census = self.session_census()
+            # Capture in-flight IDs before reading the journal so a concurrent commit is visible in at least one.
+            establishing = self.establishing.copy()
+            network = service.control.store.network_status() if service else {}
+            releasing = self.releasing.copy()
+            # A replacement that ended during these reads makes the census stale for it: read once more.
+            if before.items() <= releasing.items():
+                break
+        return network, census, establishing, releasing
 
     async def session_evidence(self):
         try:
-            network, census, establishing = await asyncio.to_thread(self.network_evidence)
+            network, census, establishing, releasing = await asyncio.to_thread(self.network_evidence)
         except OperationalError as error:
             # Local choice: enrichment is optional. The low byte is the primary result code of an extended code.
             if getattr(error, 'sqlite_errorcode', 0) & 255 not in (SQLITE_BUSY, SQLITE_LOCKED):
                 raise
             logging.getLogger(__name__).warning(
                 'bootstrap.session_journal_locked; live PDU Session state unknown')
-            return {}, None, {}
-        return network.get('sessions', {}), census, establishing
+            return {}, None, {}, {}
+        return network.get('sessions', {}), census, establishing, releasing
 
     async def status(self):
         result = self.snapshot(*await self.session_evidence())
@@ -384,6 +392,14 @@ class CityBootstrap:
 
     async def reattach(self, ue, cell, old_uid):
         """Called under the scenario worker's UE lock, including on retry after replacement."""
+        # Local monitoring marker (not 3GPP): dropped on success, failure and cancellation alike.
+        self.releasing[ue] = old_uid
+        try:
+            return await self._replace_ue(ue, cell, old_uid)
+        finally:
+            self.releasing.pop(ue, None)
+
+    async def _replace_ue(self, ue, cell, old_uid):
         # Local mechanism: replace the UE Pod (not defined by 3GPP, and not a handover). The new UE then
         # performs registration per 3GPP TS 23.502 §4.2.2.2.2; the old PDU Session is not carried over.
         _, binding = self.bindings[ue]

@@ -11,8 +11,8 @@ class NetworkQueries:
 
     def observed_status(self):
         bootstrap = self.context.city_bootstrap
-        current, census, establishing = bootstrap.network_evidence()
-        report = bootstrap.snapshot(current.get('sessions'), census, establishing)
+        current, census, establishing, releasing = bootstrap.network_evidence()
+        report = bootstrap.snapshot(current.get('sessions'), census, establishing, releasing)
         active = current.get('stage') in ('starting','running','cleaning')
         # Without an SMF census the journal and receipts are history, so live session counts are unknown.
         known = report['existingPduSessionCount'] is not None

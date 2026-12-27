@@ -25,19 +25,19 @@ export function executionStatus(execution:NativeExecution):NetworkStatus {
   const summary=summarizeReceivers(execution.demands)
   return execution.status==='running' && summary.measured>0 && summary.measured===summary.total?'running':operationStatus(execution.status)
 }
-export function CityStartupView({state,status,refresh,resumeApplication,retryProbe,readReceiver,recoverWorkload,runDiscussion,canRunDiscussion=false}: {
-  state:WorkspaceState;status?:NetworkStatus;refresh:()=>void;resumeApplication?:()=>void;retryProbe?:(id:string)=>void;readReceiver?:()=>void;recoverWorkload?:()=>void;runDiscussion?:()=>void;canRunDiscussion?:boolean
+export function CityStartupView({state,status,receiverProgress,refresh,resumeApplication,retryProbe,readReceiver,recoverWorkload,runDiscussion,canRunDiscussion=false}: {
+  state:WorkspaceState;status?:NetworkStatus;receiverProgress?:Parameters<typeof receiverSummaryText>[1];refresh:()=>void;resumeApplication?:()=>void;retryProbe?:(id:string)=>void;readReceiver?:()=>void;recoverWorkload?:()=>void;runDiscussion?:()=>void;canRunDiscussion?:boolean
 }){
   const draft=state.nativeDraft
   if(!draft)return null
   const execution=draft.nativeExecution,readiness=state.nativeReadiness
   const submission=execution.submission
-  const receiverSummary=summarizeReceivers(execution.demands)
+  const receiverText=receiverSummaryText(summarizeReceivers(execution.demands),receiverProgress)
   return <section data-testid="city-startup-result" className="space-y-2 rounded border p-3 text-xs" aria-label="城市情境啟動與實際連線">
     <div className="flex items-center justify-between gap-2"><h4 className="font-bold">情境啟動</h4>
       <StatusBadge status={status??executionStatus(execution)}/>
     </div>
-    {execution.demands&&execution.demands.length>0&&<p data-testid="city-receiver-summary"><PulseValue value={receiverSummaryText(receiverSummary)}>{receiverSummaryText(receiverSummary)}</PulseValue></p>}
+    {execution.demands&&execution.demands.length>0&&<p data-testid="city-receiver-summary"><PulseValue value={receiverText}>{receiverText}</PulseValue></p>}
     {execution.demands?.filter(row=>row.position && row.positionSource).map(row=><div key={row.demandId}>{row.ueId} · {positionText(row.position,row.positionSource)}</div>)}
     {execution.demands?.filter(row=>row.previousGnbId).map(row=><p key={row.demandId} data-testid="city-gnb-change">{row.ueId} · 原服務 gNB {row.previousGnbId} · 目標 {row.expectedGnbId??'—'} · 實際 {row.actualGnbId??'未確認'} · {
       row.reattachStarted

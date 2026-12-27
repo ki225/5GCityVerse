@@ -189,6 +189,8 @@ export function CityBootstrapGate({ children }: {
         ? observation.status.perUe.filter(r => r?.residualPduSessionsUnknown === true && typeof r.ueId === 'string').map(r => r.ueId) : [];
     const establishing = residuals && Array.isArray(observation?.status.perUe)
         ? observation.status.perUe.filter(r => typeof r?.pendingPduSessionId === 'string' && /^\d+$/.test(r.pendingPduSessionId)) : [];
+    const releasing = residuals !== undefined && Array.isArray(observation?.status.perUe)
+        ? observation.status.perUe.filter(r => typeof r?.releasingPduSessionId === 'string' && /^\d+$/.test(r.releasingPduSessionId)) : [];
     const warning = residuals === null ? '殘留未知' : residuals?.length
         ? `疑似殘留 ${residuals.length}${ambiguous.length ? ' · 部分未知' : ''}` : '';
     const currentIndex = status?.stage ? STAGES.indexOf(status.stage) : -1;
@@ -234,6 +236,9 @@ export function CityBootstrapGate({ children }: {
           : residuals === null && <p role="status">無法核對 SMF 與 UE 的連線紀錄，殘留狀態未知。</p>}
         {!!establishing.length && <p role="status">
           {establishing.map(r => `${r.ueId} · Session ${r.pendingPduSessionId}`).join('、')} 的 PDU Session 建立中，連線紀錄尚未寫入，待核對。
+        </p>}
+        {!!releasing.length && <p role="status">
+          {releasing.map(r => `${r.ueId} · Session ${r.releasingPduSessionId}`).join('、')} 的舊 UE 正在替換，PDU Session 釋放中，等待釋放確認。
         </p>}
         {!!residuals?.length && <p role="alert" className="max-h-32 overflow-auto text-amber-900">
           SMF 有 {residuals.length} 條 PDU Session 未對應目前的 UE 連線紀錄，疑似殘留。

@@ -117,8 +117,11 @@ function LearningWorkspace(){
   const showConnection=Boolean(sub && !['completed','cancelled','blocked','interrupted'].includes(sub.status))
   // Both badges use this round's connection progress after the first poll, preserving execution failures.
   const execution=showStartup && showConnection && native ? executionStatus(native.nativeExecution) : undefined
-  const startupStatus=execution && execution!=='error' && connection.progress
-    ? describeConnection(connection,adapter.now,stopping).status : execution
+  const observation=describeConnection(connection,adapter.now,stopping)
+  const startupStatus=execution && execution!=='error' && connection.progress ? observation.status : execution
+  // The receiver summary shares the progress panel's count and freshness; ended rounds keep their saved samples.
+  const receiverProgress=showConnection ? {verified:observation.stale ? null : observation.data?.counts.receiverVerified??null,
+    requested:observation.data?.requestedUes??0} : undefined
   // Round evidence for the header: the server snapshot, else this draft's active submission.
   const snapshot=adapter.snapshot
   const released=snapshot && (['idle','completed'].includes(snapshot.stage) || snapshot.stage==='failed' && snapshot.cleanupStatus==='verified')
@@ -202,7 +205,7 @@ function LearningWorkspace(){
               ? <LiveManagement roundId={round} draft={native} decisions={liveTab==='decisions'}/>
               : <><AgentGovernance running/><AgentAssurance roundId={round}/></>)}
             <div role="tabpanel" id="learn-network-panel" aria-labelledby="learn-network-tab" hidden={liveTab!=='network'} className="space-y-3">
-            {sub ? <>{showStartup && <CityStartupView state={state} status={startupStatus} refresh={model.refreshNative}
+            {sub ? <>{showStartup && <CityStartupView state={state} status={startupStatus} receiverProgress={receiverProgress} refresh={model.refreshNative}
               resumeApplication={model.hasPendingApplication()?()=>void model.resumePendingStartup():undefined}
               readReceiver={model.hasRetainedReceiver()?()=>void model.readRetainedReceiver():undefined}
               recoverWorkload={model.hasRetainedWorkload()?()=>void model.readRetainedReceiver(true):undefined}
