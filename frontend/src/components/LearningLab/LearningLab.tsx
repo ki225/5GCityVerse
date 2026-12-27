@@ -111,6 +111,8 @@ function LearningWorkspace(){
   const scope=native?.scenarioRunId??flow.reference?.roundId
   const currentRound=!!adapter.snapshot && (sub ? sub.roundId===adapter.snapshot.roundId && sub.requestId===adapter.snapshot.requestId : flow.sameRound || Boolean(formal.submission && formal.submission.traffic_request_id===adapter.snapshot.requestId))
   const scoped=currentRound?adapter:{...adapter,snapshot:null,observation:undefined,fresh:false}
+  const stopping=state.nativeStopRequested || scoped.snapshot?.stage==='cleaning' || connection.progress?.stage==='cleaning'
+  const showStartup=sub?.status!=='active' || (!stopping && connection.progress?.status!=='stopped')
   const intent=native && formal.active?.scenario_binding?.roundId!==scope ? null:formal.active
   const sameDraft=state.draft?.scenarioRunId===native?.scenarioRunId
   const discussion=native?.orchestration??(sameDraft?state.admission?.orchestration:undefined)??scoped.snapshot?.orchestration??intent?.latest_operation?.orchestration
@@ -189,13 +191,13 @@ function LearningWorkspace(){
               ? <LiveManagement roundId={round} decisions={liveTab==='decisions'}/>
               : <><AgentGovernance running/><AgentAssurance roundId={round}/></>)}
             <div role="tabpanel" id="learn-network-panel" aria-labelledby="learn-network-tab" hidden={liveTab!=='network'} className="space-y-3">
-            {sub ? <><CityStartupView state={state} refresh={model.refreshNative}
+            {sub ? <>{showStartup && <CityStartupView state={state} refresh={model.refreshNative}
               resumeApplication={model.hasPendingApplication()?()=>void model.resumePendingStartup():undefined}
               readReceiver={model.hasRetainedReceiver()?()=>void model.readRetainedReceiver():undefined}
               recoverWorkload={model.hasRetainedWorkload()?()=>void model.readRetainedReceiver(true):undefined}
               retryProbe={native?.managementGoals?undefined:id=>void model.resumePendingStartup(id)}
-              runDiscussion={native?.managementGoals?undefined:model.runDiscussion} canRunDiscussion={model.canRunDiscussion()}/>
-              {!['completed','cancelled','blocked','interrupted'].includes(sub.status) && <ScenarioLaunchProgress connection={connection}/>}</> : <ScenarioLaunchProgress/>}
+              runDiscussion={native?.managementGoals?undefined:model.runDiscussion} canRunDiscussion={model.canRunDiscussion()}/>}
+              {!['completed','cancelled','blocked','interrupted'].includes(sub.status) && <ScenarioLaunchProgress connection={connection} stopRequested={stopping}/>}</> : <ScenarioLaunchProgress/>}
             {!sub&&!flow.reference&&!flow.queued&&!flow.pending && <p>{terms.noScenario}</p>}
             <FormalIntentProgress submission={native&&!intent?null:formal.submission} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} error={formal.error}/>
             </div>

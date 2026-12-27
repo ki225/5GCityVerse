@@ -6,6 +6,7 @@ export const statusMeta = {
   running:   { label: '運行',   icon: '●', color: colors.primary[700], background: colors.primary[50] },
   error:     { label: '異常',   icon: '×', color: colors.red[700], background: colors.red[50] },
   unknown:   { label: '未知',   icon: '？', color: colors.sky[800], background: colors.sky[50] },
+  stopping:  { label: '停止中', icon: '◐', color: colors.amber[800], background: colors.amber[50] },
   ended:     { label: '已結束', icon: '■', color: colors.zinc[800], background: colors.zinc[200] },
 } as const
 

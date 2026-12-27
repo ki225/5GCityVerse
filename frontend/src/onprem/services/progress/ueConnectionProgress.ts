@@ -13,8 +13,9 @@ export interface UeConnectionRow {
 export interface ConnectionProgress {
  operationProgress?: unknown;
  cleanupProgress?: unknown;
+ cleanupStatus?: string | null;
  schemaVersion: 'cityverse.ue-connection-progress/v1'; roundId: string; generation: number | null; sequence: number;
- stage: string; status: 'preparing' | 'retrying' | 'blocked' | 'failed' | 'ready' | 'stopped';
+ stage: string; status: 'preparing' | 'retrying' | 'blocked' | 'failed' | 'ready' | 'stopping' | 'stopped';
  observedAt: ConnectionTimestamp; updatedAt: ConnectionTimestamp; refreshAfterSeconds: number; requestedUes: number;
  counts: Record<'allocated' | 'registered' | 'pduEstablished' | 'approvedGnb' | 'trafficStarted' | 'receiverVerified', number | null>;
  error: {code: string; detail: string} | null; ues: UeConnectionRow[]; logSourceError?: string | null; logRetention?: string;
@@ -28,7 +29,7 @@ const logValid = (log: ConnectionLog) => log && safeText(log.id, 256) && safeTex
 export function parseConnectionProgress(value: ConnectionProgress, roundId: string): ConnectionProgress {
  const countKeys = ['allocated','registered','pduEstablished','approvedGnb','trafficStarted','receiverVerified'] as const
  if (!value || value.schemaVersion !== 'cityverse.ue-connection-progress/v1' || value.roundId !== roundId
-  || !['preparing','retrying','blocked','failed','ready','stopped'].includes(value.status) || !safeText(value.stage, 128)
+  || !['preparing','retrying','blocked','failed','ready','stopping','stopped'].includes(value.status) || !safeText(value.stage, 128)
   || !Number.isSafeInteger(value.requestedUes) || value.requestedUes < 0 || value.requestedUes > 10000
   || !timestamp(value.observedAt) || !timestamp(value.updatedAt) || !Number.isSafeInteger(value.sequence)
   || (value.generation !== null && (!Number.isSafeInteger(value.generation) || value.generation < 0))

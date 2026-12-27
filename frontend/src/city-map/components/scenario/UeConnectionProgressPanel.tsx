@@ -17,7 +17,7 @@ export function UeConnectionProgressPanel({roundId, startedAt = 0}: {roundId:str
  },[roundId])
  return <UeConnectionProgressView state={state.progress && state.progress.roundId !== roundId ? {progress:null,logs:[],receivedAt:0,fetching:true,error:false,more:false} : state} now={now} startedAt={startedAt}/>
 }
-export function UeConnectionProgressView({state,now,startedAt = 0,cleanupInLog = false}: {state:ConnectionPollState;now:number;startedAt?:number;cleanupInLog?:boolean}) {
+export function UeConnectionProgressView({state,now,startedAt = 0,cleanupInLog = false,stopRequested = false}: {state:ConnectionPollState;now:number;startedAt?:number;cleanupInLog?:boolean;stopRequested?:boolean}) {
  const data = state.progress
  const age = state.receivedAt ? Math.max(0,Math.floor((now-state.receivedAt)/1000)) : null
  const stale = state.error || (age !== null && age > 20)
@@ -34,9 +34,16 @@ export function UeConnectionProgressView({state,now,startedAt = 0,cleanupInLog =
  // Keep terminal outcomes and all other errors authoritative.
  const observationUnavailable = data?.error?.code === 'native_verification_unavailable'
  const waitingForObservation = observationUnavailable && !stale && !['failed','needs_input'].includes(operation?.status ?? '') && ['preparing','retrying','blocked'].includes(data.status) && !data.ues.some(ue => ue.status === 'failed')
+ // Cleanup stops traffic jobs one by one, so launch counters would look like a regression.
+ const cleanupBlocked = data?.cleanupStatus === 'blocked' || cleanup?.status === 'failed' || cleanup?.status === 'needs_input'
+ const stopping = stopRequested || data?.stage === 'cleaning' || data?.status === 'stopping' || cleanupBlocked
+ const showLaunch = !stopping && data?.status !== 'stopped'
  const title = data?.error?.code === 'ue_registration_failed' ? 'UE 註冊失敗，情境尚未啟動'
   : data?.status === 'failed' || operation?.status === 'failed' ? '情境連線失敗'
-  : state.error ? '接入進度暫時無法更新，保留上次紀錄' : !data ? '正在建立情境連線，等待首次進度…' : stale ? '接入狀態已過期，等待更新'
+  : cleanupBlocked ? '資源回收受阻，尚未確認釋放'
+  : state.error ? '接入進度暫時無法更新，保留上次紀錄' : stale ? '接入狀態已過期，等待更新'
+  : stopping && data?.status !== 'stopped' ? '等待情境資源回收確認'
+  : !data ? '正在建立情境連線，等待首次進度…'
   : explicitProgress && operation?.status === 'waiting_evidence' ? '等待實際連線狀態'
   : explicitProgress && operation?.status === 'needs_input' ? 'UE 連線需要補充設定'
   : explicitProgress && operation?.status === 'retrying' ? '正在重新建立情境連線'
@@ -48,13 +55,15 @@ export function UeConnectionProgressView({state,now,startedAt = 0,cleanupInLog =
   {label:'建立通道', key:'pduEstablished'}, {label:'啟動流量', key:'trafficStarted'}, {label:'確認接收', key:'receiverVerified'},
  ] as const
  const activeStep = data && data.requestedUes > 0 ? steps.findIndex(step => data.counts[step.key] === null || data.counts[step.key]! < data.requestedUes) : -1
- const status: NetworkStatus = failed ? 'error' : stale || !data ? 'unknown' : waitingForObservation ? 'deploying'
-  : blocked || data.status === 'blocked' ? 'error' : data.status === 'ready' ? 'running' : data.status === 'stopped' ? 'ended' : 'deploying'
+ const status: NetworkStatus = failed || cleanupBlocked ? 'error' : stale ? 'unknown'
+  : data?.status === 'stopped' ? 'ended' : stopping ? 'stopping' : !data ? 'unknown'
+  : waitingForObservation ? 'deploying' : blocked || data.status === 'blocked' ? 'error' : data.status === 'ready' ? 'running' : 'deploying'
  return <section data-testid="scenario-readiness" aria-label="UE 即時連線進度" className="experiment-connection">
-  <div role={blocked ? 'alert' : 'status'} aria-live="polite">
-   <div className="experiment-launch-heading">{!blocked && !finished && <span className="experiment-spinner" aria-hidden="true"/>}<h3>{title}</h3><StatusBadge status={status}/></div>
-   {data && <p className="experiment-launch-subtitle">{stages[data.stage] ?? stages[explicitProgress?.phase ?? ''] ?? '確認連線與流量'} · {data.requestedUes} 個 UE</p>}
+  <div role={blocked || cleanupBlocked ? 'alert' : 'status'} aria-live="polite">
+   <div className="experiment-launch-heading">{!blocked && !cleanupBlocked && !finished && <span className="experiment-spinner" aria-hidden="true"/>}<h3>{title}</h3><StatusBadge status={status}/></div>
+   {data && <p className="experiment-launch-subtitle">{showLaunch && (stages[data.stage] ?? stages[explicitProgress?.phase ?? ''] ?? '確認連線與流量') + ' · '}{data.requestedUes} 個 UE</p>}
   </div>
+  {showLaunch && <>
   <div className="experiment-progress-label"><b>執行進度</b>{elapsed !== null && <span className="experiment-elapsed">{finished || failed ? '開始於 ' + new Date(startedAt).toLocaleTimeString('zh-TW', {hour12:false}) : '經過時間 ' + Math.floor(elapsed/60) + ':' + String(elapsed%60).padStart(2,'0')}</span>}</div>
   <ol className="experiment-stage-rail" aria-label="情境建立步驟">{steps.map((step,index) => {
    const count = data?.counts[step.key]
@@ -66,9 +75,10 @@ export function UeConnectionProgressView({state,now,startedAt = 0,cleanupInLog =
     <StatusDot status={stepStatus}/><span>{step.label}</span><small><PulseValue value={stale ? undefined : count ?? undefined}>{count == null || stale ? '—' : `${count} / ${data!.requestedUes}`}</PulseValue></small>
    </li>
   })}</ol>
+  </>}
   {data && <>
    {!cleanupInLog && data.cleanupProgress !== undefined && <section aria-label="情境資源回收進度" className="experiment-cleanup-summary">
-    <p role={cleanup?.status === 'failed' ? 'alert' : 'status'}><b>資源回收：{stale ? '狀態待更新' : cleanup ? progressStatusLabel(cleanup.status) : '狀態待確認'}</b></p>
+    <p role={cleanup?.status === 'failed' ? 'alert' : 'status'}><b>資源回收：{stale ? '狀態待更新' : cleanup?.status === 'running' ? '回收中' : cleanup ? progressStatusLabel(cleanup.status) : '狀態待確認'}</b></p>
     {!stale && cleanup && <>
      {['waiting_evidence','retrying'].includes(cleanup.status) && <p>正在等待：{progressWaitingLabel(cleanup)}</p>}
      {progressRetryLabel(cleanup) && !['failed','succeeded','needs_input'].includes(cleanup.status) && <p>{progressRetryLabel(cleanup)}</p>}

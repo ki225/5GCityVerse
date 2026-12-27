@@ -16,6 +16,7 @@ def project_connections(value, residents, cache, after, limit, *, cells=(), live
         groups[demand['ueId']].append(demand)
     rows = []
     errors = []
+    cleaning = value['stage'] == 'cleaning'
     ended = value['stage'] == 'completed'
     now = time.time()
     for ue, demands in groups.items():
@@ -63,9 +64,11 @@ def project_connections(value, residents, cache, after, limit, *, cells=(), live
     counts.update(allocated=sum(bool(r['podUid']) for r in rows),
                   approvedGnb=sum(bool(r['actualGnbId']) and r['expectedGnbId'] == r['actualGnbId'] for r in rows))
     total = len(rows)
-    ready = bool(total and counts['receiverVerified'] == counts['registered'] == counts['pduEstablished'] == total)
-    status = ('stopped' if ended else 'failed' if value['stage'] == 'failed' else 'ready' if ready
-              else 'blocked' if errors else 'preparing')
+    # Cleanup can begin while the last receiver window is still fresh.
+    ready = bool(not cleaning and total and counts['receiverVerified'] == counts['registered'] == counts['pduEstablished'] == total)
+    status = ('stopped' if ended else 'failed' if value['stage'] == 'failed'
+              else 'blocked' if cleaning and value.get('cleanupStatus') == 'blocked'
+              else 'stopping' if cleaning else 'ready' if ready else 'blocked' if errors else 'preparing')
     binding = dict(roundId=value['roundId'], generation=value['generation'], requestId=value['requestId'], scenarioId=value['roundId'])
     checks = dict(nativeFresh=bool(total and counts['allocated'] == total), registered=counts['registered'] == total,
                   pduEstablished=counts['pduEstablished'] == total, approvedGnb=counts['approvedGnb'] == total,
@@ -82,7 +85,8 @@ def project_connections(value, residents, cache, after, limit, *, cells=(), live
     cursor = page[-1]['sequence'] if page else after
     return dict(schemaVersion='cityverse.ue-connection-progress/v1', roundId=value['roundId'],
                 generation=value['generation'], sequence=value['sequence'], stage=value['stage'], status=status,
-                requestedUes=total, updatedAt=value['observedAt'], observedAt=value['observedAt'], refreshAfterSeconds=2,
+                cleanupStatus=value.get('cleanupStatus'), requestedUes=total,
+                updatedAt=value['observedAt'], observedAt=value['observedAt'], refreshAfterSeconds=2,
                 counts=counts, error=next(iter(errors), None), readiness=readiness, ues=rows, historical=ended,
                 operationProgress=state, logRetention='round', logSourceError=None, logs=dict(items=page, after=after,
                 nextAfter=cursor, hasMore=bool(logs and logs[-1]['sequence'] > cursor), total=len(logs)))
