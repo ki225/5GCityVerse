@@ -11,7 +11,7 @@ index 29c8f41..ff55922 100644
  	uplink      *orderedUplink
  	dataPlaneWG sync.WaitGroup
  	uplinkDrops atomic.Uint64
-@@ -475,14 +475,14 @@ func (g *Gnb) connectToUpf() error {
+@@ -475,14 +475,18 @@ func (g *Gnb) connectToUpf() error {
  		return fmt.Errorf("error resolving RAN N3 IP address: %v", err)
  	}
  
@@ -21,6 +21,10 @@ index 29c8f41..ff55922 100644
  		return fmt.Errorf("error connecting to UPF: %v", err)
  	}
 -	g.GtpLog.Debugln("Dial UDP to UPF success")
++	// Local socket headroom for bursts from UEs sharing this gNB.
++	if err := conn.SetReadBuffer(2 << 20); err != nil {
++		g.GtpLog.Warnf("Could not enlarge N3 receive buffer: %v", err)
++	}
 +	g.GtpLog.Debugln("N3 listener ready")
  
  	g.n3Conn = conn
@@ -29,7 +33,7 @@ index 29c8f41..ff55922 100644
  	return nil
  }
  
-@@ -582,7 +582,7 @@ func (g *Gnb) releaseN1(ranUe *RanUe) error {
+@@ -582,7 +586,7 @@ func (g *Gnb) releaseN1(ranUe *RanUe) error {
  func (g *Gnb) startGtpProcessor(ctx context.Context) {
  	g.GtpLog.Infoln("Starting GTP processor")
  
@@ -38,7 +42,17 @@ index 29c8f41..ff55922 100644
  
  	go forwardGtpPacketToN3Conn(ctx, g.n3Conn, g.gtpChannel, g.GnbLogger)
  	g.GtpLog.Debugln("Forward GTP packet to N3 connection started")
-@@ -766,9 +766,13 @@ func (g *Gnb) handleUeDataPlanePacket(ueAddress *net.UDPAddr, buffer []byte) {
+@@ -634,6 +638,9 @@ func (g *Gnb) startRanDataPlaneServer() error {
+ 	if err != nil {
+ 		return err
+ 	}
++	if err := conn.SetReadBuffer(1 << 20); err != nil {
++		g.RanLog.Warnf("Could not enlarge RAN receive buffer: %v", err)
++	}
+ 	g.ranDataPlaneServer = conn
+ 
+ 	g.RanLog.Infoln("======= RAN Data Plane Info ========")
+@@ -766,9 +773,13 @@ func (g *Gnb) handleUeDataPlanePacket(ueAddress *net.UDPAddr, buffer []byte) {
  
  	switch u := ue.(type) {
  	case *RanUe:
@@ -282,3 +296,18 @@ index 77b5ac5..153245b 100644
  	r.ulTeid = ulTeid
  }
  
+diff --git a/ue/ue.go b/ue/ue.go
+--- a/ue/ue.go
++++ b/ue/ue.go
+@@ -303,6 +303,11 @@ func (u *Ue) connectToRanDataPlane() error {
+ 	conn, err := util.UdpDialWithOptionalLocalAddress(u.ranDataPlaneIp, u.ranDataPlanePort, u.localDataPlaneIp)
+ 	if err != nil {
+ 		return err
+ 	}
++	if udp, ok := conn.(*net.UDPConn); ok {
++		if err := udp.SetReadBuffer(1 << 20); err != nil {
++			u.RanLog.Warnf("Could not enlarge UE receive buffer: %v", err)
++		}
++	}
+ 	u.ranDataPlaneConn = conn
+ 	u.RanLog.Debugln("Dial UDP to RAN data plane success")

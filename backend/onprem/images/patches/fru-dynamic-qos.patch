@@ -1155,7 +1155,17 @@ index bc71b98..87eb456 100644
  
  	return payload, nil
  }
-@@ -418,9 +420,11 @@ func buildUlNasTransportMessage(nasMessageContainer []byte, pduSessionId uint8,
+@@ -372,7 +374,8 @@ func buildPduSessionEstablishmentRequest(pduSessionId uint8) ([]byte, error) {
+ 	pduSessionEstablishmentRequest.ExtendedProtocolDiscriminator.SetExtendedProtocolDiscriminator(nasMessage.Epd5GSSessionManagementMessage)
+ 	pduSessionEstablishmentRequest.SetMessageType(nas.MsgTypePDUSessionEstablishmentRequest)
+ 	pduSessionEstablishmentRequest.PDUSessionID.SetPDUSessionID(pduSessionId)
+-	pduSessionEstablishmentRequest.PTI.SetPTI(0x00)
++	// TS 24.501 §6.2.1: PTI 1 is reserved for this UE's single outstanding establishment.
++	pduSessionEstablishmentRequest.PTI.SetPTI(1)
+ 	pduSessionEstablishmentRequest.IntegrityProtectionMaximumDataRate.SetMaximumDataRatePerUEForUserPlaneIntegrityProtectionForDownLink(0xff)
+ 	pduSessionEstablishmentRequest.IntegrityProtectionMaximumDataRate.SetMaximumDataRatePerUEForUserPlaneIntegrityProtectionForUpLink(0xff)
+ 
+@@ -418,9 +421,11 @@ func buildUlNasTransportMessage(nasMessageContainer []byte, pduSessionId uint8,
  	ulNasTransport.PduSessionID2Value = new(nasType.PduSessionID2Value)
  	ulNasTransport.PduSessionID2Value.SetIei(nasMessage.ULNASTransportPduSessionID2ValueType)
  	ulNasTransport.PduSessionID2Value.SetPduSessionID2Value(pduSessionId)
@@ -1309,15 +1319,16 @@ index 0000000..4f944a3
 +	rateDropped atomic.Uint64
 +}
 +
-+// report stays nil until a modification was answered or the policer dropped a
-+// packet, keeping status compatible.
++// report is local telemetry (not 3GPP) of the UE's QoS state (TS 23.501 §5.7.1):
++// nil while there is no installed table, answered modification or policer drop.
 +func (q *ueQoS) report() *ManagedQoS {
 +	if q == nil {
 +		return nil
 +	}
 +	accepted, rejected := q.accepted.Load(), q.rejected.Load()
 +	dropped := q.rateDropped.Load()
-+	if accepted+rejected == 0 && dropped == 0 {
++	table := q.table.Load()
++	if table == nil && accepted+rejected == 0 && dropped == 0 {
 +		return nil
 +	}
 +	result := &ManagedQoS{Rules: []ManagedQoSRule{}, Flows: []ManagedQoSFlow{}, Accepted: accepted, Rejected: rejected,
@@ -1327,7 +1338,6 @@ index 0000000..4f944a3
 +			result.UplinkPackets[strconv.Itoa(qfi)] = n
 +		}
 +	}
-+	table := q.table.Load()
 +	if table == nil {
 +		return result
 +	}

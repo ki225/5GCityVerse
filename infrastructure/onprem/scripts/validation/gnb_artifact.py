@@ -12,7 +12,7 @@ from native_artifact_profiles import PAIR_PATCHES, REGISTRATION_PAIR
 
 CAPABILITY = "cityverse.free-ran-gnb.snssai-list/v1"
 SOURCE = "f5f7848585d69dabe2e2023de388833bb80e6581"
-BASE = "sha256:be15100a4ce6fa74161ee982657d3f61ff4438b11378160992a7b09a32682228"
+BASE = "sha256:26b22fa3048f3107260999786a460b0c7743f5412f761397e14206b26f69f4c4"
 PATCHES = {"fru-gnb-ngap-id-guard.patch", "fru-gnb-initial-nas-length.patch",
            "fru-gnb-pdu-timeout.patch", "fru-gnb-uplink-order.patch", "fru-gnb-service-slices.patch"}
 

@@ -21,7 +21,7 @@ CAPABILITY, NSSAI_CAPABILITY = _checks.CAPABILITY, _checks.NSSAI_CAPABILITY
 check_binary = _checks.check_binary
 
 COMMIT = 'f5f7848585d69dabe2e2023de388833bb80e6581'
-BASE = 'sha256:be15100a4ce6fa74161ee982657d3f61ff4438b11378160992a7b09a32682228'
+BASE = 'sha256:26b22fa3048f3107260999786a460b0c7743f5412f761397e14206b26f69f4c4'
 PATCHES = {
     'fru-gnb-ngap-id-guard.patch': '786f94c8e4683314f6783905c1e5b4a680523722f783bc720136962df34352eb',
     'fru-gnb-initial-nas-length.patch': 'a40ef1d22e2d2b9d7f0d31ad9907d6bdada203319e071e0fe52b2a0c91c47852',
@@ -32,10 +32,29 @@ PATCHES = {
     'fru-membership-v1.patch': 'be3dbe0a3a8c88337ef71ac17f79dc50df38c9e070265f8432569d20cf672809',
     'fru-registration-nssai-v1.patch': '5931c5dfb3ec550dacd4d13b0bea99fc30374a3f42d4322a199b92deb4a1dca6',
     'fru-gnb-serving-cell.patch': 'c14ca2e5b67b811b468cc99ee35baf124189b61bc12f32c4180a8c9748abf30b',
-    'fru-multi-upf.patch': '2411404030ac06581af3544847070a945ad9548298aaeb0cadffb3e1db11371f',
+    'fru-multi-upf.patch': 'c230283e89e1dd19900b5da23415efc2a200681ff48333b96e42c280e741b030',
     'fru-ue-reconnect.patch': 'ed5347c9de225d51a66ebad7483dbb5dc7bef876efd63bbb43f6a2953f905c11',
-    'fru-dynamic-qos.patch': 'd30c0c21ff2f7939cf36ed3d267cb959db369e0ff697c874a7047906c3888770',
+    'fru-dynamic-qos.patch': '6a067cb8efa883444d96f36f5ed8e662f242e788a9f489ed9bfa2e04e75579a4',
 }
+
+
+def prepare_source(repo, source):
+    archive = subprocess.check_output(['git', '-C', str(repo), 'archive', '--format=tar', COMMIT])
+    source.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
+        for member in bundle.getmembers():
+            if PurePosixPath(member.name).is_absolute() or '..' in PurePosixPath(member.name).parts or not (member.isfile() or member.isdir()):
+                raise ValueError('Unsafe source archive')
+        bundle.extractall(source)
+    subprocess.run(['git', 'init', '-q'], cwd=source, check=True)
+    patch_files = [Path(__file__).resolve().parent.parent / 'patches' / name for name in PATCHES]
+    for patch in patch_files:
+        if oci.file_sha256(patch) != PATCHES[patch.name]:
+            raise ValueError('Reviewed patch checksum differs: ' + patch.name)
+        payload = patch.read_bytes().replace(b'\r\n', b'\n')
+        subprocess.run(['git', 'apply', '--check', '-'], cwd=source, input=payload, check=True)
+        subprocess.run(['git', 'apply', '-'], cwd=source, input=payload, check=True)
+    return hashlib.sha256(archive).hexdigest(), patch_files
 
 
 def main():
@@ -46,10 +65,6 @@ def main():
     args = parser.parse_args()
     here = Path(__file__).resolve().parent
     root = here.parents[3]
-    patch_files = [here.parent / 'patches' / name for name in PATCHES]
-    for patch in patch_files:
-        if oci.file_sha256(patch) != PATCHES[patch.name]:
-            raise ValueError('Reviewed patch checksum differs: ' + patch.name)
     if oci.file_sha256(args.base_oci) != args.base_sha256:
         raise ValueError('Exact base OCI checksum differs')
     env = dict(os.environ, GOROOT=str(args.go.resolve().parent.parent), GOMODCACHE=str(args.module_cache.resolve()),
@@ -58,19 +73,9 @@ def main():
     version = subprocess.check_output([str(args.go), 'version'], env=env, text=True).strip()
     if version != 'go version go1.25.5 linux/amd64':
         raise ValueError('Exact Go 1.25.5 linux/amd64 required')
-    archive = subprocess.check_output(['git', '-C', str(args.source_repo), 'archive', '--format=tar', COMMIT])
     out = args.output.resolve(); out.mkdir(parents=True, exist_ok=False)
-    source = out / 'source'; source.mkdir()
-    with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
-        for member in bundle.getmembers():
-            if PurePosixPath(member.name).is_absolute() or '..' in PurePosixPath(member.name).parts or not (member.isfile() or member.isdir()):
-                raise ValueError('Unsafe source archive')
-        bundle.extractall(source)
-    subprocess.run(['git', 'init', '-q'], cwd=source, check=True)
-    for patch in patch_files:
-        payload = patch.read_bytes().replace(b'\r\n', b'\n')
-        subprocess.run(['git', 'apply', '--check', '-'], cwd=source, input=payload, check=True)
-        subprocess.run(['git', 'apply', '-'], cwd=source, input=payload, check=True)
+    source = out / 'source'
+    source_hash, patch_files = prepare_source(args.source_repo, source)
     def go(*command, log):
         with (out / log).open('w') as stream:
             subprocess.run([str(args.go), *command], env=env, cwd=source,
@@ -93,7 +98,7 @@ def main():
     result = oci.package('registration', config_args)
     result.update(schemaVersion='cityverse.native-image-capability/v1', sourceCommit=COMMIT,
         sourceRepository='https://github.com/free-ran-ue/free-ran-ue', goVersion=version,
-        sourceArchiveSha256=hashlib.sha256(archive).hexdigest(), patchesSha256=PATCHES,
+        sourceArchiveSha256=source_hash, patchesSha256=PATCHES,
         capabilities=[CAPABILITY, 'cityverse.free-ran-gnb.snssai-list/v1', 'cityverse.free-ran-gnb.deferred-pdu/v1', 'cityverse.ran-membership/v1', NSSAI_CAPABILITY],
         membershipRaceTestsPassed=True, nssaiAuthorizationRaceTestsPassed=True,
         capabilityProof=proof, testsPassed=True, imported=False, deployed=False, imageRuntimeTested=False,
