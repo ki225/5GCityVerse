@@ -546,6 +546,10 @@ class CityScenarioExecution:
         if cap and cap['status'] not in ('restored', 'failed'):
             cap_error = _LEGACY_CAP if 'before' in cap else None
             await self.save(run, sessionAmbr=dict(cap, status='blocked' if cap_error else 'failed'))
+
+        # Bound kubectl and kubelet fan-out without delaying traffic stop or PCC restoration.
+        deletions = asyncio.Semaphore(5)
+
         async def clean(row):
             demand = row['demandId']
             if row.get('cleanupStatus') == 'verified':
@@ -586,7 +590,8 @@ class CityScenarioExecution:
                                         await asyncio.sleep(.2)
                             except TimeoutError:
                                 raise TimeoutError(f'{kind} deletion timed out for {sorted(uids)}') from None
-                    result = await asyncio.gather(remove('Pod'), remove('Service'), return_exceptions=True)
+                    async with deletions:
+                        result = await asyncio.gather(remove('Pod'), remove('Service'), return_exceptions=True)
                     for error in result:
                         if isinstance(error, BaseException):
                             raise error
