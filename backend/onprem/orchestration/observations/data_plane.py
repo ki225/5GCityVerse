@@ -20,6 +20,8 @@ SMF_REFRESH_SECONDS = 15
 # Local policy thresholds over the ~1 s sampling window, not 3GPP.
 HOST_STALL_RATIO = 0.2
 HOST_BUSY_RATIO = 0.9
+# Local states of a UPF's N4 control that block a route trial away from it.
+N4_FAULTS = ('suspect', 'association_lost', 'recovering')
 
 # Keep gNB reads lightweight. The existing evidence container has only 64 MiB.
 # /proc/stat and PSI are node-wide, not this sidecar's or the UPF's cgroup. PSI may be disabled.
@@ -331,6 +333,7 @@ def _signals(demand, targets, segments):
 
 def _bottleneck(signals, upf, gnb):
     """Local heuristic, not 3GPP: co-occurrence in one window, not proof of cause."""
+    signals = [s for s in signals if not s.startswith('upf_n4_')]  # Control state locates no user-plane loss.
     if 'insufficient_evidence' in signals:
         return None
     host = upf.get('host') or {}
@@ -387,6 +390,26 @@ def _upf_uid(kube, key):
     return pods[0]['metadata']['uid']
 
 
+def _n4_health(prior, epoch, at, associated):
+    """Classify the SMF's N4 association flag (TS 29.244 §6.2.6) over consecutive reads.
+
+    Local thresholds, not 3GPP: heartbeats (TS 29.244 §6.2.2) are not observed here, and a restored
+    association does not prove that traffic is restored.
+    """
+    if not (prior and prior['epoch'] == epoch
+            and SMF_REFRESH_SECONDS <= at - prior['at'] <= COMMISSION_MAX_AGE_SECONDS):
+        prior = None
+    streak = prior['streak'] + 1 if prior and prior['associated'] == associated else 1
+    lost = bool(prior and prior['lost'])
+    if not associated:
+        health, lost = ('association_lost', True) if streak >= 2 else ('suspect', lost)
+    elif lost and streak < 2:
+        health = 'recovering'
+    else:
+        health, lost = 'associated', False
+    return dict(epoch=epoch, at=at, associated=associated, streak=streak, lost=lost, health=health)
+
+
 async def _smf_view(context, cache, key):
     """The SMF's session count and N4 state of one UPF; SUPIs never leave this function."""
     entry = cache.setdefault(key, {})
@@ -395,7 +418,7 @@ async def _smf_view(context, cache, key):
         return
     entry['triedAt'] = at  # Claimed before the await, so concurrent samplers do not repeat the read.
     uid, state = None, dict(reason='read_failed')
-    epoch = None
+    epoch = n4 = None
     try:
         uid = _upf_uid(context.kube_cache, key)
         smf = context.city_observation_configuration.sessions
@@ -409,7 +432,13 @@ async def _smf_view(context, cache, key):
                          sessionCount=len({(s['supi'], s['sessionId']) for s in view['sessions']})
                          if view['complete'] else None,
                          registered=view['registered'], pfcpAssociated=view['pfcp_associated'],
-                         accepting=view['accepting'])
+                         accepting=view['accepting'], n4Health='unknown', n4Samples=0)
+            # Both boot epochs are the SMF process's, so they survive a lost association.
+            if (uid and view['complete'] and view['registered']
+                    and view.get('boot_epoch') and view.get('smf_boot_epoch')):
+                n4 = _n4_health(entry.get('n4'), (uid, view['smf_boot_epoch'], view['boot_epoch']),
+                                at, view['pfcp_associated'])
+                state.update(n4Health=n4['health'], n4Samples=n4['streak'])
             # Local retirement evidence. Two independent reads of the same UPF and SMF
             # incarnation are required. Even one inconclusive inventory breaks the series.
             if (uid and state['sessionCount'] == 0 and view['registered'] and view['pfcp_associated']
@@ -425,11 +454,12 @@ async def _smf_view(context, cache, key):
     except Exception:  # Recorded as unknown; a failure must not cancel the other samplers.
         pass
     entry['idleEpoch'] = epoch
+    entry['n4'] = n4  # An inconclusive read breaks the series.
     entry['sample'] = at, uid, state
 
 
 def _cached_smf_view(kube, entry, key, now):
-    unknown = dict(status='unknown', source='native-smf')
+    unknown = dict(status='unknown', source='native-smf', n4Health='unknown', n4Samples=0)
     if not entry or 'sample' not in entry:
         return dict(unknown, reason='no_sample', **_UNSAMPLED)
     at, uid, state = entry['sample']
@@ -500,7 +530,7 @@ async def collect(context, rows, cache, limit):
     # The limit is FIFO, so creating the shared UPF/gNB reads first gives them priority.
     async with asyncio.TaskGroup() as group:
         for kind, field in (('upf', 'upfId'), ('gnb', 'actualGnbId')):
-            for key in {r.get(field) for r in rows} - {None}:
+            for key in sorted({r.get(field) for r in rows} - {None}):
                 group.create_task(segment(kind, field, key))
         # Also sample warm spares, once per serving SMF read period. Never exec into them.
         upfs = {r.get('upfId') for r in rows}
@@ -647,6 +677,9 @@ def enrich(context, current, state):
         targets = state['assurance']['demands'].get(key, {}).get('targets', ())
         fresh = state['metadata']['metrics'][key]['status'] == 'fresh'
         signals = _signals(demand, targets, segments) if fresh else ['insufficient_evidence']
+        health = segments['upf'].get(upf, {}).get('smfView', {}).get('n4Health')
+        if health in N4_FAULTS:  # SMF evidence, independent of how fresh the traffic measurement is.
+            signals = sorted(signals + ['upf_n4_' + health])
         demand['dataPlane'] = dict(
             signals=signals, measurementSequence=(demand.get('latestInterval') or {}).get('sequence'),
             bottleneck=_bottleneck(signals, segments['upf'].get(upf, {}),

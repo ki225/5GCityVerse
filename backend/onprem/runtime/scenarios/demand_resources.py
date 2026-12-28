@@ -116,10 +116,7 @@ class DemandResources:
                     if r is not self.row and r.get('upfId') and r.get('state') not in ('failed', 'cancelled')
                     and (r.get('upfSelection') or r.get('pduEstablished'))}
 
-        city = self.commission.city
-        service = next(s for s in city.profile(city.definition.service_catalog_ref, 'services').services
-                       if s.id == self.demand.service_id)
-        wanted = (service.sst, (service.sd or '').upper(), service.dnn)
+        wanted = self._wanted()
         views = dict(zip(uplinks, await asyncio.gather(*map(self._upf_view, uplinks))))
         # TS 23.501 §6.3.3: the UPF must serve this DNN and S-NSSAI.
         # TS 29.244 §6.2.6: it needs an established PFCP (N4) association before it can take a session.
@@ -173,6 +170,34 @@ class DemandResources:
                                          weights, rates[ue] if weights else None, estimates)
         reason = 'preferred_unusable' if self.prefer else 'least_offered' if weights else 'least_sessions'
         return self._decide(link['targetId'], nominal, reason, candidates)
+
+    def _wanted(self):
+        city = self.commission.city
+        service = next(s for s in city.profile(city.definition.service_catalog_ref, 'services').services
+                       if s.id == self.demand.service_id)
+        return service.sst, (service.sd or '').upper(), service.dnn
+
+    async def proven_move(self, group, target):
+        """Fresh, uncached SMF proof for moving this UE's sessions to `target`; anything unknown is False."""
+        source, ue = self.row['upfId'], self.demand.ue_id
+        started = asyncio.get_running_loop().time()
+        old, new = await asyncio.gather(self._read_upf(source), self._read_upf(target))
+        # A retry can delay the other read or span an SMF restart.
+        if (not old or not new or asyncio.get_running_loop().time() - started > UPF_VIEW_SECONDS
+                or not old.get('smf_boot_epoch') or old['smf_boot_epoch'] != new.get('smf_boot_epoch')):
+            return False
+        supi = next(b.supi for b in self.commission.bindings if b.ue_id == ue)
+        serving = {(s['supi'], str(s['sessionId']), s.get('sst'), str(s.get('sd')).upper(), s.get('dnn'))
+                   for s in old['sessions']}
+        offered = {(s['sst'], s['sd'].upper(), s['dnn']) for s in new['services']}
+        # TS 29.244 §6.2.6: both UPFs need an established N4 (PFCP) association.
+        # TS 23.502 §4.3.2.2.1: each PDU Session to be moved is the one the SMF holds on the source.
+        # TS 23.501 §6.3.3: the target must serve the DNN and S-NSSAI.
+        # `accepting` is the CityVerse SMF's local drain switch; only the target must accept.
+        return (all(v[k] for v in (old, new) for k in ('complete', 'registered', 'pfcp_associated'))
+                and new['accepting'] and new['services_complete']
+                and all((supi, str(o.row.get('pduSessionId')), *o._wanted()) in serving
+                        and o._wanted() in offered for o in group))
 
     async def _upf_view(self, name):
         task, now = self.views.get(name), asyncio.get_running_loop().time()

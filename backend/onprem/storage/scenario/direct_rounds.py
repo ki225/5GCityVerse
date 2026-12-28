@@ -177,6 +177,35 @@ class DirectRounds:
         def finite(value):
             return type(value) in (int, float) and math.isfinite(value)
 
+        def reconnect(decision):
+            """Local classification of a measured one-UE reconnect trial; None when any proof is missing."""
+            try:
+                choice, readback = decision['choice'], decision['readback']
+                (ue, previous), = readback['previousUpfs'].items()
+                moved, seen = set(readback['replacementJobs']), decision['comparisons']
+                option, = [o for o in decision['nfDeployment']['options'][choice['deployment']]
+                           if o['replicas'] == choice['replicas']]
+                paths = option['projectedPaths']
+                kinds = {path.get('capacityTrial') is True for path in paths.values()}
+                if not all(path.get('capacityTrial') is True or finite(path.get('estimatedGainMs'))
+                           for path in paths.values()):
+                    return None
+                proof = readback['upfReadiness']
+                if not (decision.get('applied') is True and previous != choice['deployment'] == readback['deployment']
+                        and proof['source'] == 'native-smf-upf/v1' and proof['targetId'] == choice['deployment']
+                        and all(proof[k] is True for k in ('complete', 'registered', 'pfcp_associated',
+                                                            'accepting', 'services_complete'))
+                        and readback['readyReplicas'] == choice['replicas'] == 1
+                        and len(kinds) == 1 and set(paths) <= moved <= set(seen)
+                        and all(seen[k]['ue'] == ue and seen[k]['comparable'] is True for k in moved)):
+                    return None
+            except (KeyError, TypeError, ValueError, AttributeError):
+                return None
+            # Command execution time only; it is not the service interruption, which is not measured.
+            seconds_taken = ((decision.get('phaseTimings') or {}).get('execution') or {}).get('seconds')
+            return dict(trial='capacity_relief' if kinds.pop() else 'rtt_path',
+                        executionSeconds=seconds_taken if finite(seconds_taken) and seconds_taken >= 0 else None)
+
         result = []
         with self.database.readonly_connection() as db:
             current = db.execute("SELECT r.ordinal,s.body FROM rounds r JOIN scenario_submissions s ON "
@@ -245,6 +274,8 @@ class DirectRounds:
                         item['costReduced'] = bool(
                             confirmed and (reason == 'cost_reduced' or reason == 'qos_improved' and idle)
                             and finite(before) and finite(after) and after < before)
+                        if complete and (trial := reconnect(decision)):
+                            item['reconnect'] = trial
                     result.append(item)
                 if len(result) >= limit:
                     break

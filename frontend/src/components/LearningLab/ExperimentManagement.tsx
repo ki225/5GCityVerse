@@ -211,7 +211,29 @@ export function NfRestore({ report }: { report: ManagementReport }) {
   </div>
 }
 
-export function Decisions({ rows, name, ids, empty = '尚無決策紀錄。' }: { rows: ManagementDecision[]; name: Name; ids: string[]; empty?: string }) {
+const healthLabels = { associated: 'PFCP 關聯中', suspect: 'PFCP 關聯可疑', association_lost: 'PFCP 關聯中斷',
+  recovering: 'PFCP 關聯恢復中', unknown: '狀態未知' }
+
+// TS 29.244 §6.2.2、§6.2.6。醒目條件與文字是本機顯示策略；關聯狀態不代表流量或服務已恢復。
+function UpfHealth({ report }: { report: ManagementReport }) {
+  const rows = report.upfHealth ?? []
+  if (!rows.length && !report.upfHealthInvalid) return null
+  const flagged = (row: (typeof rows)[number]) => row.lossObserved || ['suspect', 'association_lost', 'recovering'].includes(row.status)
+  const warnings = rows.filter(flagged).length
+  return <details data-testid="upf-health" className="rounded border p-2 text-xs">
+    <summary className={warnings || report.upfHealthInvalid ? 'font-semibold text-amber-700' : 'font-semibold'}>
+      UPF 狀態（SMF 回報）· {rows.length} 個{warnings > 0 && ` · ${warnings} 個需注意`}{report.upfHealthInvalid && ' · 部分紀錄無法辨識'}</summary>
+    {rows.map((row, i) => <p key={i} className={row.status === 'association_lost' ? 'text-red-700' : flagged(row) ? 'text-amber-700' : ''}>
+      {row.upf}：量測時{healthLabels[row.status]}{row.lossObserved && '；本輪曾確認失聯'}
+      ；量測時間 {row.observedAt === null ? '沒有紀錄' : `${displayTime(row.observedAt)} UTC+8`}（取樣 {row.samples} 次）
+      ；SMF 工作階段總數（含實驗外）{row.sessionCount ?? '沒有紀錄'}
+      ；新工作階段：{row.accepting === null ? '是否接受沒有紀錄' : row.accepting ? '接受' : '不接受'}
+    </p>)}
+    <p className="text-slate-600">僅代表量測當下的 PFCP 關聯，不證明流量或服務已恢復。</p>
+  </details>
+}
+
+export function Decisions({ rows,name, ids, empty = '尚無決策紀錄。' }: { rows: ManagementDecision[]; name: Name; ids: string[]; empty?: string }) {
   if (!rows.length) return <p>{empty}</p>
   return <>
     {rows.length > 20 && <p>僅顯示最近 20 筆決策。</p>}
@@ -630,6 +652,7 @@ function Live({ roundId, decisions, draft }: LiveProps) {
     {data === null && <p>回合已停止，即時監測已結束。</p>}
     {data === undefined && !failed && <p>讀取中。</p>}
     {data?.needsRenegotiation && <p className="text-amber-700">有需求持續未達標，回合結束後可查看報告並重新協商。</p>}
+    {report && <UpfHealth report={report} />}
     {report && <SessionAmbr report={report} />}
     {report && <QosPolicyReport report={report} name={name} />}
     {data && !decisions && <>
@@ -767,6 +790,7 @@ function Report({ draft, report, samples }: { draft: DemandDraft; report: Manage
     {report.needsRenegotiation && <p className="text-amber-700">有需求持續未達標，需要重新協商。</p>}
     {!report.baseline && <p>沒有調整前量測，無法比較前後差異。</p>}
     {!report.final && <p>沒有最終評估，無法判定結果。</p>}
+    <UpfHealth report={report} />
     <SessionAmbr report={report} requested={draft.managementGoals?.sessionAmbrKbps} />
     <QosPolicyReport report={report} requested={draft.managementGoals?.qosPolicy} name={name} />
     <NfRestore report={report} />
@@ -882,6 +906,7 @@ function Questions({ draft, report, onNext }: { draft: DemandDraft; report: Mana
     <h4 className="font-bold">實驗後問答</h4>
     <p className="text-slate-600">快速問答僅依本輪報告在瀏覽器內整理，不呼叫 AI 模型。</p>
     <Stale draft={draft} report={report} />
+    <UpfHealth report={report} />
     <SessionAmbr report={report} requested={draft.managementGoals?.sessionAmbrKbps} />
     <QosPolicyReport report={report} requested={draft.managementGoals?.qosPolicy} name={name} />
     <div className="flex flex-wrap gap-2">{questions.map(([topic, text]) =>

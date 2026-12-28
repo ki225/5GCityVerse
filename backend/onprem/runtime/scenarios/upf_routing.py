@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -17,6 +18,8 @@ from backend.onprem.runtime.ue.scenario_latency import ScenarioLatency
 from backend.onprem.runtime.ue.service_paths import evaluate_path, trial_supported
 from backend.onprem.orchestration.observations.data_plane import enrich
 from backend.onprem.orchestration.observations.network_state import network_state
+
+LOG = logging.getLogger(__name__)
 
 
 async def reroute(context, run, body, deployment, *, restore=None, control_revision=None):
@@ -199,12 +202,20 @@ async def reroute(context, run, body, deployment, *, restore=None, control_revis
                 step = 'precheck'
                 group = await load(ue)
                 upf = plan(ue, group)
+                if upf and restore is None:
+                    # Plan rows can be stale by now (N4 TOCTOU): prove both ends before stopping anything.
+                    # Restore and rollback are not gated, so recovery cannot get stuck on this proof.
+                    if not await group[0].proven_move(group, upf):
+                        LOG.warning('Reroute skipped: UPF binding or target unproven')
+                        continue
+                    # The proof awaited: the round and the grant must still hold.
+                    latest = await asyncio.to_thread(direct.store.current, run)
+                    if not latest or latest['stage'] != 'running' or run in direct.stopping:
+                        raise RuntimeError('Rerouting requires a running round')
+                    # A control switch voids the grant for further moves.
+                    if control_revision is not None and latest.get('agentControlRevision', 0) != control_revision:
+                        raise ApplicationError(409, 'policy.authorization_stale', 'Agent control changed')
                 if upf:
-                    if restore is None and control_revision is not None:
-                        # A control switch voids the grant for further moves; rollback and restore stay allowed.
-                        latest = await asyncio.to_thread(direct.store.current, run)
-                        if latest.get('agentControlRevision', 0) != control_revision:
-                            raise ApplicationError(409, 'policy.authorization_stale', 'Agent control changed')
                     changed[ue] = group[0].row['upfId']
                     await move(group, upf)
                     if restore is None:

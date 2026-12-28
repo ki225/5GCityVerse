@@ -5,6 +5,7 @@ The round stores only ``baseline`` and ``final``; decisions and live status are 
 from copy import deepcopy
 import time
 
+from backend.onprem.core.time_codec import COMMISSION_MAX_AGE_SECONDS
 from backend.onprem.domain.intents.quality_targets import LOSS_METRIC, RATE_METRIC, RTT_METRIC
 from backend.onprem.domain.scenarios.assurance import WINDOWS, assurance
 from backend.onprem.domain.scenarios.decision_results import comparisons
@@ -248,6 +249,27 @@ def _startup(plan, requested, snapshot, placed):
     return _present(dict(summary, status=status))
 
 
+_N4_HEALTH = ("associated", "suspect", "association_lost", "recovering")
+
+
+def upf_health(name, view, bound_since, previous):
+    """One serving UPF from the cached SMF view; the SMF's association status, not heartbeat counts.
+
+    TS 29.244 §6.2.2 (Heartbeat), §6.2.6 (PFCP Association Setup). Local policy: a read that is not
+    fresh and complete, or predates the current session binding, is unknown; an observed loss is kept.
+    """
+    at = view.get("observedAt")
+    seen = (view.get("status") == "observed" and not view.get("reason") and view.get("freshness") == "fresh"
+            and type(at) in (int, float) and at >= bound_since)
+    status = view.get("n4Health") if seen and view.get("n4Health") in _N4_HEALTH else "unknown"
+    samples = view.get("n4Samples")
+    return dict(upf=name, source="native-smf", observedAt=at, status=status,
+                samples=samples if seen and type(samples) is int else 0,
+                sessionCount=view.get("sessionCount") if seen else None,
+                accepting=view.get("accepting") if seen else None,
+                lossObserved=status == "association_lost" or bool(previous and previous["lossObserved"]))
+
+
 def project(snapshot, *, now=None):
     if not snapshot or "managementReport" not in snapshot:
         return snapshot
@@ -297,6 +319,13 @@ def project(snapshot, *, now=None):
         capped = [r for r in rows if r.get("demandId") == wanted] if wanted else rows
         if len(capped) == 1:
             report = dict(report, qosPolicy=dict(policy, direction=capped[0].get("direction")))
+    if health := snapshot.get("upfHealth"):
+        # Live rounds never show an old read as current; an ended round keeps what was measured then.
+        oldest = (time.time() if now is None else now) - COMMISSION_MAX_AGE_SECONDS
+        report["upfHealth"] = [
+            dict(row, status="unknown", sessionCount=None, accepting=None)
+            if stage in ("starting", "running") and (row["observedAt"] is None or row["observedAt"] < oldest)
+            else dict(row) for row in health]
     current = report["final"]
     if current is None and stage == "running":
         current = _assurance(snapshot, time.time() if now is None else now)

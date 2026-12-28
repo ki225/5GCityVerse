@@ -296,7 +296,21 @@ function parseStartup(value: unknown) {
   }
 }
 
+// TS 29.244 §6.2.2 (Heartbeat)、§6.2.6 (PFCP Association Setup)。欄位與狀態值是本機回報契約，非 3GPP 資料型別。
+function parseUpfHealth(value: unknown) {
+  const row = object(value)
+  // 本機策略：欄位缺漏不等於回報 null，整列不採用。
+  const known = <T>(v: unknown, read: (value: unknown) => T) => v === null ? null : read(v)
+  return {
+    upf: text(row.upf), source: one(row.source, ['native-smf'] as const), observedAt: known(row.observedAt, nonnegative),
+    status: one(row.status, ['associated', 'suspect', 'association_lost', 'recovering', 'unknown'] as const),
+    samples: count(row.samples), sessionCount: known(row.sessionCount, count), accepting: known(row.accepting, flag),
+    lossObserved: flag(row.lossObserved),
+  }
+}
+
 export interface ManagementReport {
+  upfHealth?: ReturnType<typeof parseUpfHealth>[]; upfHealthInvalid?: true
   initialUpf?: { startup?: ReturnType<typeof parseStartup>; startupInvalid?: true
     strategy: string; reason: string; reused: number; assignments: { upf: string; count: number; ul?: number | null; dl?: number | null
       ceilingUl?: number | null; ceilingDl?: number | null }[] }
@@ -346,8 +360,15 @@ export function parseManagementReport(value: unknown): ManagementReport | undefi
     try { if (row.qosPolicy != null) qos = { qosPolicy: parseQosPolicy(row.qosPolicy) } } catch { qos = { qosPolicyInvalid: true } }
     let restore: Pick<ManagementReport, 'nfRestore' | 'nfRestoreInvalid'> = {}
     try { if (row.nfRestore != null) restore = { nfRestore: parseRestores(row.nfRestore) } } catch { restore = { nfRestoreInvalid: true } }
+    // 本機策略：逐列解析，壞列不採用並註記，不影響其他列與整份報告。
+    let health: Pick<ManagementReport, 'upfHealth' | 'upfHealthInvalid'> = {}
+    if (row.upfHealth != null) {
+      const rows = Array.isArray(row.upfHealth) ? row.upfHealth : [null]
+      const upfHealth = rows.flatMap(item => { try { return [parseUpfHealth(item)] } catch { return [] } })
+      health = { upfHealth, ...(upfHealth.length < rows.length && { upfHealthInvalid: true as const }) }
+    }
     return {
-      ...ambr, ...qos, ...restore,
+      ...ambr, ...qos, ...restore, ...health,
       cleanup: (['pending', 'blocked', 'ended'] as const).find(v => v === row.cleanup),
       ...(stopReason && { stopReason }),
       roundId: text(row.roundId), revision: text(row.revision), intentId: nullable(row.intentId, text) ?? undefined,

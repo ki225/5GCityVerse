@@ -23,6 +23,9 @@ PAYLOAD_NOTES = (
     " sampled separately from host and interface counters; neither is UPF process usage, and kernel forwarding"
     " CPU may not be charged to the Pod."
     " smfView is the SMF's cached view of one UPF: registration, PFCP association, accepting and sessionCount."
+    " n4Health (signals upf_n4_*) is a local reading of that association over n4Samples consecutive reads:"
+    " suspect, association_lost, recovering, associated or unknown. It observes no heartbeats and does not"
+    " show that traffic is lost or restored."
     " unassignedUpfs have no demand in this run. Only a positive idleObservedSeconds represents repeated "
     "empty inventories on one incarnation; an independent locked live check is still mandatory."
     " sessionCount is not capacity or load in bits. qerRates are installed MBR/GBR limits, not measured traffic."
@@ -143,7 +146,8 @@ def compact_context(data):
                           items=[_pick(n, "ready", "allocatable") for n in metadata["capacity"]["items"]])),
         dataPlane={kind: {key: _pick(v, "status", "reason", "freshness", "ageSeconds", "seconds", "interfaces",
                                      "scope", "source", "host", "upfResources", "smfView", "sessionCount",
-                                     "idleObservedSeconds", "pfcpAssociated", "accepting", "registered")
+                                     "idleObservedSeconds", "pfcpAssociated", "accepting", "registered",
+                                     "n4Health", "n4Samples")
                           for key, v in segments.items()}
                    for kind, segments in data.get("dataPlane", {}).items()},
         previousDecisions=[_previous(d) for d in data.get("previousDecisions", ())],

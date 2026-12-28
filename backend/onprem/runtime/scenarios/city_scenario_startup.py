@@ -3,6 +3,7 @@ import asyncio
 import contextvars
 import logging
 import os
+import time
 from collections import defaultdict
 from functools import partial
 
@@ -12,10 +13,11 @@ from backend.onprem.core.struct_digest import digest
 from backend.onprem.domain.intents.city_resolution import OBSERVE_CONTINUITY
 from backend.onprem.domain.intents.management_goals import startup_contention
 from backend.onprem.domain.scenarios.lifecycle import round_released
-from backend.onprem.domain.scenarios.management_report import startup_proven
+from backend.onprem.domain.scenarios.management_report import startup_proven, upf_health
 from backend.onprem.storage.core.connection import OperationalError, SQLITE_BUSY, SQLITE_LOCKED
 from backend.onprem.domain.city.scenario import ScenarioDefinition
-from backend.onprem.orchestration.observations.data_plane import EVIDENCE_INTERVAL_SECONDS, collect
+from backend.onprem.orchestration.observations.data_plane import (
+    EVIDENCE_INTERVAL_SECONDS, SMF_REFRESH_SECONDS, _cached_smf_view, collect)
 from backend.onprem.intents.planning import scenario_tasks
 from backend.onprem.runtime.scenarios import pcc
 from backend.onprem.runtime.resources.upf_control import NativeSmfUpfClient
@@ -447,7 +449,7 @@ class CityScenarioExecution:
         cache = self.evidence.setdefault(run, dict(ue={}, upf={}, gnb={}, smf=self.smf_views))
         loop = asyncio.get_running_loop()
         while True:
-            started = loop.time()
+            started, read_at = loop.time(), time.time()
             try:
                 current = await asyncio.to_thread(self.store.current, run)
                 if not current or current['stage'] not in ('starting', 'running') or run in self.stopping:
@@ -463,9 +465,36 @@ class CityScenarioExecution:
                     rows = [r for r in demands
                             if r['state'] == 'traffic-active' and (run, r['demandId']) in self.monitors]
                 await collect(self.context, rows, cache, self.evidence_limit)
+                await self._record_upf_health(run, current, rows, cache, read_at)
             except Exception as error:  # Entries age out; the error text may hold identities.
                 LOG.warning('Round %s evidence sampling: %s', run, type(error).__name__)
             await asyncio.sleep(max(1, started + EVIDENCE_INTERVAL_SECONDS - loop.time()))
+
+    async def _record_upf_health(self, run, current, rows, cache, read_at):
+        """Summarise the cached SMF reads of serving UPFs, stored at most once per SMF refresh."""
+        if 'managementReport' not in current:
+            return
+        stored = current.get('upfHealth', [])
+        health = cache.setdefault('health', {row['upf']: row for row in stored})
+        bindings = cache.setdefault('bindings', {})
+        serving = {r.get('upfId') for r in rows} - {None}
+        for name in set(health) - serving:  # History keeps only a seen loss and claims no current state.
+            if health[name]['lossObserved']:
+                health[name] = dict(health[name], status='unknown', sessionCount=None, accepting=None)
+            else:
+                del health[name]
+        for name in serving:
+            sessions = {(r['demandId'], r.get('podUid'), r.get('pduSessionId'))
+                        for r in rows if r.get('upfId') == name}
+            if bindings.get(name, (None,))[0] != sessions:
+                bindings[name] = sessions, read_at
+            view = _cached_smf_view(self.context.kube_cache, cache['smf'].get(name), name, time.time())
+            health[name] = upf_health(name, view, bindings[name][1], health.get(name))
+        values = [health[name] for name in sorted(health)]
+        if (values != stored and run not in self.stopping
+                and time.time() - cache.get('healthSavedAt', 0) >= SMF_REFRESH_SECONDS):
+            cache['healthSavedAt'] = time.time()
+            await self.save(run, upfHealth=values)
 
     def monitor(self, run, row):
         if run not in self.samplers or self.samplers[run].done():

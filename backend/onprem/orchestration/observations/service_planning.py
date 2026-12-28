@@ -9,6 +9,7 @@ from backend.onprem.domain.scenarios.assurance import WINDOWS
 from backend.onprem.runtime.scenarios.nf_inventory import nf_costs
 from backend.onprem.domain.city.startup import deployed_gnb_cells, selected_gnb
 from backend.onprem.domain.scenarios.spatial import application_limits
+from backend.onprem.orchestration.observations.data_plane import N4_FAULTS
 from backend.onprem.runtime.ue.direct_gnb import available_cells, ready_upfs
 from backend.onprem.runtime.ue.service_paths import (
     evaluate_path, relief_target, rtt_breaches)
@@ -99,6 +100,10 @@ def _route_gains(context, topology, cells, demands, assurance, protected, name, 
     for ue in {d['ueId'] for d in demands.values()} - protected:
         group = {key: d for key, d in demands.items() if d['ueId'] == ue}
         if len({(d.get('actualGnbId'), d.get('upfId')) for d in group.values()}) != 1:
+            continue
+        # Local policy: no trial away from a UPF whose N4 control is in doubt, however weak its traffic.
+        serving = segments.get('upf', {}).get(next(iter(group.values())).get('upfId'), {})
+        if serving.get('smfView', {}).get('n4Health') in N4_FAULTS:
             continue
         moves, faster = [], True
         for key, d in group.items():

@@ -41,7 +41,10 @@ MEMORY_SCOPE = (
     " memory counts are contextual samples from earlier rounds with the same city, configuration and "
     "service set, across different demands and goals. One action count may mix change directions and "
     "never proves a current effect. improved is measured QoS only; costReduced is a retained cost "
-    "reduction without QoS credit, and its absence means not recorded."
+    "reduction without QoS credit, and its absence means not recorded. memory.reconnect counts only "
+    "fully measured one-UE reconnect trials, split into capacity_relief and rtt_path; they are not "
+    "probabilities, and a missing group means no such record. medianActionExecutionSeconds is how long "
+    "the action ran over timedSamples trials, never service downtime."
 )
 TEXT = {"type": "string", "minLength": 1, "maxLength": 1500}
 
