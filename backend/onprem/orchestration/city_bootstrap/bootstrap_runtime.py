@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from http.client import HTTPException
 
 from backend.onprem.domain.city.startup import commission_serving_gnb, public_registration, with_sessions
-from backend.onprem.domain.evidence.registration import ue_exited
+from backend.onprem.domain.evidence.registration import ue_control_unready, ue_exited
 from backend.onprem.runtime.resources.bootstrap_workloads import BootstrapWorkloads, WORKLOADS, owned_by, ready_pod
 from backend.onprem.runtime.resources.upf_control import NativeSmfUpfClient
 from backend.onprem.storage.core.connection import OperationalError, SQLITE_BUSY, SQLITE_LOCKED
@@ -101,6 +101,8 @@ class CityBootstrap:
             if (not pod or pod['metadata'].get('deletionTimestamp') or pod.get('status', {}).get('phase') != 'Running'
                     or ue_exited(pod)):
                 row = dict(row, state='unknown', reason='Registered Pod is no longer running')
+            elif ue_control_unready(pod):
+                row = dict(row, state='unknown', reason='UE control endpoint is not ready')
             elif self._replaced(row.get('servingGnbId'), row.get('readyAt')):
                 row = dict(row, state='unknown', readyAt=None, reason='AMF or serving gNB was replaced or restarted')
         return {'ueId': ue, 'state': 'absent', 'position': None, 'evidenceRef': 'roster:' + ue, **public_registration(row)}

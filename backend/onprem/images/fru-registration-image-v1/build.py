@@ -28,7 +28,7 @@ PATCHES = {
     'fru-gnb-pdu-timeout.patch': 'c5232f069224cdba152736f1f0fcd444eab52c556f58f2a9f9142973058a6ef1',
     'fru-gnb-uplink-order.patch': '1893ddbf80e5c8c5de8926637707dd1aee6caa7b2b0228e6bd5ed312fb44316b',
     'fru-gnb-service-slices.patch': '53b26b4141b1f02e9daf7a73da3e3d2888a2939fa6ef53399ebd10d0f4c1202a',
-    'fru-registration-v1.patch': '73e1ac8516a40e4c1403f62c45327e3640931eece039c5f074e6f0f67294d55b',
+    'fru-registration-v1.patch': '8fe1aa39fef9998f19aaa4487881180644572aab460641f05b06e321ff17aa16',
     'fru-membership-v1.patch': 'be3dbe0a3a8c88337ef71ac17f79dc50df38c9e070265f8432569d20cf672809',
     'fru-registration-nssai-v1.patch': '5931c5dfb3ec550dacd4d13b0bea99fc30374a3f42d4322a199b92deb4a1dca6',
     'fru-gnb-serving-cell.patch': 'c14ca2e5b67b811b468cc99ee35baf124189b61bc12f32c4180a8c9748abf30b',

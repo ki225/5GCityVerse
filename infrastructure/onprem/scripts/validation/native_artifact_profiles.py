@@ -23,6 +23,7 @@ REGISTRATION_PAIR = ArtifactProfile("registration", "fru-registration-image-v1",
 
 # The current pair always ships these capabilities, including for single-UPF previews.
 PAIR_PATCHES = {
+    "fru-registration-v1.patch": "8fe1aa39fef9998f19aaa4487881180644572aab460641f05b06e321ff17aa16",
     "fru-gnb-serving-cell.patch": "c14ca2e5b67b811b468cc99ee35baf124189b61bc12f32c4180a8c9748abf30b",
     "fru-multi-upf.patch": "c230283e89e1dd19900b5da23415efc2a200681ff48333b96e42c280e741b030",
     "fru-ue-reconnect.patch": "ed5347c9de225d51a66ebad7483dbb5dc7bef876efd63bbb43f6a2953f905c11",

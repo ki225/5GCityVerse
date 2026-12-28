@@ -12,6 +12,15 @@ SOCKET = '/run/fru-control/ue.sock'
 BINARY = '/free-ran-ue/free-ran-ue'
 
 
+def ue_control_unready(pod):
+    """A failed readiness check invalidates prior evidence. A pass alone never proves NAS registration."""
+    if not any(c.get('name') == 'ue' and c.get('readinessProbe')
+               for c in pod.get('spec', {}).get('containers', ())):
+        return False
+    return not any(c.get('name') == 'ue' and c.get('ready') is True
+                   for c in pod.get('status', {}).get('containerStatuses', ()))
+
+
 def ue_exited(pod):
     # restartPolicy is Never, while the traffic sidecar keeps the Pod Running.
     return any(c['name'] == 'ue' and 'terminated' in c.get('state', {})

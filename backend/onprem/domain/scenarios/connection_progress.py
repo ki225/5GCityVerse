@@ -3,7 +3,7 @@ from collections import defaultdict
 import json
 import time
 from backend.onprem.domain.evidence.measurements import receiving_at
-from backend.onprem.domain.evidence.registration import ue_exited
+from backend.onprem.domain.evidence.registration import ue_control_unready, ue_exited
 
 from backend.onprem.domain.scenarios.lifecycle import operation_progress, round_released
 
@@ -26,7 +26,8 @@ def project_connections(value, residents, cache, after, limit, *, cells=(), live
         uid = binding.get('podUid') or resident.get('podUid')
         pod = cache.get('Pod', name, uid=uid) if cache and name and uid else None
         live = bool(pod and not pod['metadata'].get('deletionTimestamp')
-                    and pod.get('status', {}).get('phase') == 'Running' and not ue_exited(pod))
+                    and pod.get('status', {}).get('phase') == 'Running' and not ue_exited(pod)
+                    and not ue_control_unready(pod))
         registered = live and resident.get('state') == 'registered' and uid == resident.get('podUid')
         bound = [r for r in demands if r.get('podUid') == uid]
         # Registration and session management are separate (TS 23.502 §4.2.2.2.2, §4.3.2.2.1).

@@ -281,11 +281,14 @@ class DemandResources:
             raise RuntimeError(f"{self.demand.ue_id} registration is {native['registrationState']}")
         # TS 23.502 §4.3.2.2.1 step 1: the UE selects the PDU Session ID before requesting establishment.
         self.context.city_bootstrap.establishing[self.demand.ue_id] = (self.row['podUid'], str(native['nextPduSessionId']))
-        reused = native['sessionState'] == 'active'
-        if native['sessionState'] == 'absent':
+        # Local FRU operation ID survives a lost activation reply. Retrying the same
+        # establishment does not turn it into a session that predates this demand.
+        operation = self.row.get('sessionOperationId') or 'pdu-' + self.row['jobId']
+        requested = native['sessionState'] == 'absent'
+        if requested:
             # 3GPP TS 23.502 §4.3.2.2.1: UE-requested PDU Session Establishment.
             await self.control('activate', dict(supi=identity.supi, incarnation=native['incarnation'],
-                operationId=self.row.get('sessionOperationId') or 'pdu-' + self.row['jobId'], expectedRevision=native['revision'],
+                operationId=operation, expectedRevision=native['revision'],
                 expectedPduSessionId=native['nextPduSessionId'], timeoutMilliseconds=profile.activation_timeout_ms,
                 dnn=service.dnn, sst=service.sst, sd=service.sd or ''))
             native = await self.control('status')
@@ -306,6 +309,7 @@ class DemandResources:
         serving = await self._session_target(native) if len(self.smf['targets']) > 1 else {}
         if serving and serving['upfId'] != self.row['upfId']:
             raise RuntimeError(f"PDU for {service.id} is on {serving['upfId']}, not {self.row['upfId']}")
+        reused = not requested and native.get('operationId') != operation
         return dict(**serving, pduEstablished=True, reusedPdu=reused, ueIp=address, tun=tun,
                     pduSessionId=native['nextPduSessionId'], sessionKey=dict(ueId=self.demand.ue_id,
                     pduSessionId=native['nextPduSessionId'], generation=native['incarnation']))
