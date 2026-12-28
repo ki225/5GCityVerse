@@ -29,7 +29,7 @@ function RateProgress({rows}:{rows:NonNullable<DiscussionView['perUeProgress']>}
 export function CityDiscussionView({view}:{view:DiscussionView|undefined}){
   if(!view)return null
   return <section data-testid="city-discussion-result" className="space-y-1 rounded border p-2 text-xs" aria-label="AI 討論與可行性">
-    <h4 className="font-bold">AI 討論與執行{view.executionState==='not_started'?'（尚未執行）':''}</h4>
+    <h4 className="font-bold">AI 討論與執行{view.placementOutcome==='no-op'?'（維持現況）':view.executionState==='not_started'?'（尚未執行）':''}</h4>
     <details><summary>決策紀錄</summary>
     <p>討論：{view.discussionState} · 判定：{view.decisionState} · 嘗試：{view.attempt??'尚未開始'}</p>
     <p>結構／資源：{view.structuralResourceFeasibility} · 預測品質：{view.predictedServiceFeasibility}</p>

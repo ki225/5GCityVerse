@@ -193,7 +193,8 @@ function parseQosPolicy(value: unknown) {
         evidenceSequence: nullable(seen.evidence, e => nullable(object(e).sequence, count)),
         values: nullable(seen.evidence, e => array(object(e).values).map(parseValue)) ?? [],
         window: nullable(seen.window, v => { const w = object(v); return { sequence: count(w.sequence), ul: nullable(w.ul, leg), dl: nullable(w.dl, leg),
-          rttP95Ms: nullable(w.rttP95Ms, nonnegative), probeLossRatio: nullable(w.probeLossRatio, nonnegative) } }),
+          rttP95Ms: nullable(w.rttP95Ms, nonnegative), probeLossRatio: nullable(w.probeLossRatio, nonnegative),
+          probeSent: nullable(w.probeSent, count), probeLate: nullable(w.probeLate, count), probeUnseen: nullable(w.probeUnseen, count) } }),
         readback: nullable(seen.readback, entry => {
         const read = object(entry)
         return { state: nullable(read.state, text), upfVerified: nullable(read.upfVerified, flag),

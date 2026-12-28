@@ -36,6 +36,9 @@ def metric(target, report):
         return echo.get("lossRatio")
 
 
+ECHO_WINDOW_MISMATCH = "Echo and receiver windows do not match"
+
+
 def echo_matches(report, probe):
     if report.get("direction") == "bidirectional" and not echo_matches(report.get("downlink") or {}, probe):
         return False

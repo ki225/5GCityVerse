@@ -4,6 +4,7 @@ import { formatRate } from '../../city-map/domain/rateFormat'
 import { formatGoal, metricLabels, metricUnits, hasKey, qosProfiles, qosTriggers, qosRateText as pairText, type GoalMetric, type ManagementGoalsValue } from '../../city-map/domain/managementGoals'
 import { serviceName, trafficName } from '../../i18n/terms'
 import { displayTime, observationTime } from '../../onprem/components/OnpremRuntime/results/QosTimeline'
+import { echoSplitText, lossText } from '../../onprem/services/evidence/roundObservability'
 import type { QosSample } from '../../onprem/services/evidence/roundObservability'
 import { AssistantLog } from '../../city-map/components/demand/ManagementGoals'
 import { useExperimentAssistant } from '../../services/intent/experimentAssistant'
@@ -30,7 +31,7 @@ const labels: Record<string, string> = {
   evidence_malformed: '量測資料格式異常', wrong_job: '量測不屬於目前流量工作', session_changed: 'PDU 工作階段已變更',
   job_changed: '流量工作已更換', window_overlap: '量測區間重疊', observation_gap: '量測區間不連續',
   offeredBps: '設定送出速率', senderBps: '傳送端速率', receiverBps: '接收端速率', thresholdBps: '目標速率', threshold: '目標值',
-  value: '量測值', packets: '應用資料封包數', lostPackets: '遺失的應用資料封包', sent: '探測送出', received: '探測回應', observedAt: '觀測時間',
+  value: '量測值', packets: '應用資料封包數', lostPackets: '遺失的應用資料封包', sent: '探測送出', received: '探測回應', late: '逾時後才回覆', unseen: '截止前無回覆',observedAt: '觀測時間',
   UL: '上行', DL: '下行', direction: '方向', unit: '單位', reasons: '原因',
   input: '讀取輸入', discussion: '協商', decision: '決策', authorization: '授權', execution: '執行', measure: '量測',
   qos_improved: '套用後樣本的達標需求比例較高',qos_regression: '品質退步', cost_reduced: '成本指標下降', no_benefit: '沒有量測到效益',
@@ -43,7 +44,7 @@ const stopLabels: Record<string, string> = {
   manual_stop: '使用者手動停止實驗',
   demand_startup_failed: '有需求啟動失敗，無法取得基準量測，已停止決策',
   session_ambr_unchanged: 'Session-AMBR 已符合設定，未向 PCF 送出請求',
-  goals_met: '目標均達標，回合完成', observation_only: '未授權擴充，僅觀察後結束', no_action: '兩次確認未達標但均選擇不調整',
+  goals_met: '目標均達標，回合完成', observation_only: '未授權擴充，僅觀察後結束', no_action: '連續兩次檢查均未調整網路，請查看決策來源與原因',
   budget_exhausted: '已達決策次數上限', baseline_timeout: '逾時仍沒有可用的基準量測', runner_unavailable: '決策代理無法使用',
   evidence_timeout: '未取得下一次有效量測，已停止決策', recovery_unconfirmed: '量測尚未證實服務已穩定恢復', verification_failed: '未能確認調整效果或回復結果',
   apply_ambiguous: '調整結果不明，已停止後續操作', decision_failed: '連續兩次決策失敗', rollback_failed: 'NF 副本回復失敗', internal_error: '系統內部錯誤',
@@ -285,6 +286,7 @@ function PolicyWindow({ seen, finalSequence }: { seen: Observation; finalSequenc
       {leg('上行', window.ul)}
       {leg('下行', window.dl)}
       <p>RTT P95 {window.rttP95Ms === null ? '缺測' : amount(window.rttP95Ms, 'ms')}；UDP Echo 探測遺失率 {window.probeLossRatio === null ? '缺測' : amount(window.probeLossRatio, 'ratio')}</p>
+      <p>{echoSplitText(window.probeSent, window.probeLate, window.probeUnseen)}。丟包目標以 UDP Echo 探測遺失率判定；應用資料封包遺失不列入。</p>
     </>}
     {missing.length > 0 && <p className="text-amber-700">證據不足，無法判定的目標包括{missing.map(v => `${label(v.metric)}${v.direction && v.direction !== 'round-trip' ? ` ${label(v.direction.toUpperCase())}` : ''}`).join('、')}。</p>}
     {sequence != null && finalSequence !== undefined && finalSequence !== sequence
@@ -420,7 +422,8 @@ function recommendations(report: ManagementReport, name: Name) {
     violated && (report.qosPolicy ? `${violated} 仍未達標；本輪走 PCF QoS 政策路徑，請先核對政策狀態與各項診斷。`
       : kept ?`${violated} 調整資源後仍未達標；建議先核對各項診斷，或重新協商目標值。`
       : tried ? `${violated} 未達標，且嘗試的資源調整未確認保留；請先核對決策紀錄中的失敗或回復原因。`
-      : `${violated} 未達標且本輪沒有調整資源；可核對診斷後，自行決定是否授權擴充。擴充不保證改善。`),
+      : report.stopReason === 'observation_only' ? `${violated} 未達標。本輪僅觀測，請先核對診斷，再決定是否授權調整。`
+      : `${violated} 未達標。本輪沒有調整資源，請核對決策原因與同一量測窗口的網路負載。`),
     unclear && `${unclear} 無法判定；下一輪請先確保量測完整。`,
     !violated && !unclear && '本報告採用的量測均達標；可沿用目前流量與目標再驗證一次。',
     report.decisions.some(row => row.rollback === 'failed' || row.compensation === 'failure' || row.compensation === 'unknown')
@@ -462,6 +465,7 @@ function AdoptedWindow({ row, roundId, samples = [] }: { row: AssuranceDemand; r
   }
   return <>
     <p>本次判定採用 {used ? title(used) : `序號 ${sequence} · 接收端量測時間 ${at}`}。</p>
+    {used && row.values.some(v => v.metric === 'app_probe_loss_ratio') && <p>{lossText(used)}</p>}
     {newer && <p className="text-amber-700">
       {later && <>報告約於 {displayTime(evaluatedAt, sameSecond)} UTC+8 定案。</>}
       {title(newer)}{later ? '在定案後才收到，因此' : ''}未納入本次判定。

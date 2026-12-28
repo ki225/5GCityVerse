@@ -19,10 +19,10 @@ def new_report(run, revision, intent_id=None, goals=None):
     return report
 
 
-def _assurance(snapshot, now):
+def _assurance(snapshot, now, *, baseline=False):
     targets = {row["demandId"]: row.get("observationTargets") or []
                for row in snapshot["startupReceipt"]["demands"]}
-    return assurance(snapshot, targets, now=now)
+    return assurance(snapshot, targets, now=now, baseline=baseline)
 
 
 def record_baseline(snapshot, now):
@@ -30,7 +30,7 @@ def record_baseline(snapshot, now):
     if (not report or report["baseline"] or snapshot["stage"] != "running"
             or any("baseline" in d for d in snapshot.get("aiDecisions", ()))):
         return
-    result = _assurance(snapshot, now)
+    result = _assurance(snapshot, now, baseline=not report.get("qosPolicy"))
     if result["demands"] and all(d.get("targets") and all(t["status"] != "unknown" for t in d["targets"])
                                  for d in result["demands"].values()):
         report["baseline"] = result
@@ -56,7 +56,7 @@ def unsafe_stop(decisions):
         diagnostic = row.get("diagnostic") or {}
         compensation = diagnostic.get("status") if diagnostic.get("deployment") else None
         if (row.get("outcome") == "rollback_failed" or (row.get("rollback") or {}).get("status") == "failed"
-                or compensation == "failure"):
+                or compensation == "failure" or diagnostic.get("routesRestored") is False):
             return "rollback_failed"
         if compensation == "unknown" or row.get("cancelledPhase") == "applying":
             found = "apply_ambiguous"
@@ -128,7 +128,7 @@ def _decision(row):
         outcome=row.get("outcome"), rollback=(row.get("rollback") or {}).get("status"),
         errorCode=row.get("errorCode"), failedPhase=row.get("failedPhase") or row.get("cancelledPhase"),
         # A guard hold wrote nothing, so it has no failure handling to report.
-        compensation=diagnostic.get("status")
+        compensation=("failure" if diagnostic.get("routesRestored") is False else diagnostic.get("status"))
         if diagnostic.get("deployment") and row.get("decisionSource") != "guard" else None,
         demandIds=sorted(row.get("targets") or ()) or None, change=_change(row),
         impact=_present({k: impact.get(k) for k in ("beforeMetRatio", "afterMetRatio", "reason")}) or None,

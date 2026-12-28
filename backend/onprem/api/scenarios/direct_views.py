@@ -91,6 +91,9 @@ def observation_view(value, context, after, limit, scenario, archived=None):
         probe = row.get('applicationProbe') or {}
         count = probe.get('received', 0)
         rtt = probe.get('rttMs') or {}
+        sent = probe.get('sent')
+        # None means not measured (failed probe or an image without the late/unseen split), never zero.
+        echo = dict(sent=sent, lost=sent - count, late=probe.get('late'), unseen=probe.get('unseen')) if sent else None
         job = [row.get(k) for k in ('demandId', 'nativeJobId', 'jobStartedAt', 'direction', 'pduSessionId')]
         return dict(**scope, id=f"{value['roundId']}:{row['sequence']}", sequence=row['sequence'],
             demandId=row['demandId'], ueId=row['ueId'], nativeJobId=row['nativeJobId'], scenario=name,
@@ -99,7 +102,8 @@ def observation_view(value, context, after, limit, scenario, archived=None):
             receivedUplinkMbps=row['receivedMbps'] if row['direction'] != 'dl' else None,
             receivedDownlinkMbps=downlink.get('receivedMbps'),
             rttMs=rtt.get('mean'), rttP95Ms=rtt.get('p95') if count >= 20 else None, packets=packets, lostPackets=lost,
-            lossPercent=100 * lost / packets if packets and lost is not None else None, policyRevision=value['policyRevision'],
+            lossPercent=100 * lost / packets if packets and lost is not None else None, echo=echo,
+            policyRevision=value['policyRevision'],
             # Local comparison scope: never compute a delta across jobs, directions or sessions.
             comparisonFingerprint=None if any(v in (None, '') for v in job) else json.dumps(job), targets=None)
     samples = [sample(row) for row in value.get('recentIntervals', [])]

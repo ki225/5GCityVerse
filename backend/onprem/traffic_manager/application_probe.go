@@ -60,6 +60,7 @@ type applicationProbeResult struct {
 	Duplicates        int                     `json:"duplicates"`
 	OutOfOrder        int                     `json:"outOfOrder"`
 	Late              int                     `json:"late"`
+	Unseen            int                     `json:"unseen"`
 	RTT               map[string]float64      `json:"rttMs"`
 	LossRatio         float64                 `json:"lossRatio"`
 	Profile           applicationProbeProfile `json:"profile"`
@@ -107,6 +108,8 @@ func summarizeApplicationProbe(sent []time.Time, arrivals []probeArrival, p appl
 		r.ReceivedOnTime++
 		rtts = append(rtts, float64(a.at.Sub(sent[a.sequence]))/float64(time.Millisecond))
 	}
+	// Deadline loss splits into Late (first reply seen before close) and Unseen (none seen).
+	r.Unseen = r.Sent - r.ReceivedUnique
 	r.Lost = r.Sent - r.ReceivedOnTime
 	r.LossRatio = float64(r.Lost) / float64(r.Sent)
 	for seq, at := range sent {
@@ -334,5 +337,6 @@ func roundProbe(args []string) error {
 	return json.NewEncoder(os.Stdout).Encode(map[string]interface{}{
 		"windowStart": r.WindowStart, "windowEnd": r.WindowEnd, "rttMs": r.RTT,
 		"lossRatio": r.LossRatio, "sent": r.Sent, "received": r.ReceivedOnTime,
+		"late": r.Late, "unseen": r.Unseen,
 	})
 }

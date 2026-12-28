@@ -10,6 +10,8 @@ export type QosSample = {
   lossPercent: number | null; packets: number | null; lostPackets: number | null; sampleCount: number
   source: string; quality: 'observed' | 'missing'; comparisonFingerprint: string | null; policyRevision: number | null
   targets?: QosTargets | null; assessment?: QosAssessment
+  // UDP Echo counts; late/unseen are null when the probe image did not report the split.
+  echo?: { sent: number; lost: number; late: number | null; unseen: number | null } | null
   rtt?: { status: 'observed' | 'missing' | 'timeout' | 'unsupported'; source: string; statistic: 'mean'; sampleCount: number
     transmitted: number; received: number; startedAt: string | null; finishedAt: string | null; reason: string | null
     validUeCount?: number; expectedUeCount?: number; relation?: 'adjacent-probe-window'; sameTrafficWindow?: boolean } | null
@@ -90,6 +92,20 @@ function validQerSummary(summary: QerEvidenceSummary | null | undefined): boolea
     && ['native-qer-before', 'installed-policy-receipt'].includes(summary.source) && ['observed', 'installed'].includes(summary.state))
 }
 
+const share = (n: number, total: number) => `${Number((100 * n / total).toFixed(2))}%（${n}/${total}`
+
+export function echoSplitText(sent: number | null | undefined, late: number | null | undefined, unseen: number | null | undefined): string {
+  return !sent || late == null || unseen == null ? '逾時後才回覆／截止前無回覆：未提供'
+    : `其中逾時後才回覆 ${share(late, sent)} 個請求）、截止前無回覆 ${share(unseen, sent)} 個請求）`
+}
+
+// 本機顯示策略（非 3GPP）：丟包目標用 UDP Echo 逾時遺失判定；接收端封包遺失只供對照。
+export function lossText(sample: QosSample): string {
+  const echo = sample.echo
+  return `UDP Echo 探測遺失率（丟包目標的判定依據）：${echo ? `${share(echo.lost, echo.sent)} 個請求逾時內未回覆），${echoSplitText(echo.sent, echo.late, echo.unseen)}` : '缺測'}`
+    + `。應用資料接收端封包遺失率（上下行依封包數加權，不用於丟包目標判定）：${sample.packets && sample.lostPackets !== null ? `${share(sample.lostPackets, sample.packets)} 封包）` : '缺測'}。`
+}
+
 export function parseQosSample(value: unknown, roundId: string, generation: number): QosSample {
   const s = value as QosSample
   if (!s || typeof s.id !== 'string' || !s.id || !integer(s.sequence) || s.roundId !== roundId || s.generation !== generation
@@ -102,6 +118,9 @@ export function parseQosSample(value: unknown, roundId: string, generation: numb
     || (s.rttP95Ms !== null && s.sampleCount < 20)
     || (s.comparisonFingerprint !== null && typeof s.comparisonFingerprint !== 'string')
     || !validQosTargets(s.targets, s)
+    || (s.echo != null && (!integer(s.echo.sent) || s.echo.sent === 0 || !integer(s.echo.lost) || s.echo.lost > s.echo.sent
+      || ![s.echo.late, s.echo.unseen].every((n) => n === null || integer(n))
+      || (s.echo.late !== null && s.echo.unseen !== null && s.echo.late + s.echo.unseen !== s.echo.lost)))
     || (s.assessment !== undefined && (!s.assessment || !verdicts.includes(s.assessment.status)
       || typeof s.assessment.reason !== 'string' || !s.assessment.metrics || qosMetrics.some((k) => !verdicts.includes(s.assessment!.metrics[k]))))
     || (s.rtt != null && (!['observed', 'missing', 'timeout', 'unsupported'].includes(s.rtt.status) || s.rtt.statistic !== 'mean'

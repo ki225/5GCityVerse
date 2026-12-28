@@ -169,6 +169,10 @@ export function ActionDetails({ adapter }: {
     const all = roundActions(data, adapter.observation?.events ?? []);
     const actions = scopedActions(all, data, adapter.selectedScenario ?? 'web_browsing', adapter.selectedSampleId, adapter.selectedDecisionId, adapter.selectedAgentRole);
     const selected = selectedActivityAction(actions, adapter.selectedActionId, data?.agent?.callId);
+    // Discussion events can use the decision ID as their call ID. A hold without
+    // an operation has no native action evidence or logs to request.
+    const hold = selected && !selected.actionId && data?.decisions.find((d) =>
+        d.id === (selected.callId ?? selected.decisionId) && d.action === 'hold');
     return <section className={card} data-testid="action-details"><div className="flex flex-wrap items-center justify-between gap-2"><h3 className="text-sm font-bold">歷史操作紀錄（非當前領域討論）</h3></div>
     <select data-testid="action-selector" aria-label={'選擇動作'} value={selected?.id ?? ''} className="mt-2 min-h-10 w-full rounded border border-slate-200 bg-white px-2 text-xs" onChange={(event) => {
             const action = actions.find((a) => a.id === event.target.value);
@@ -184,7 +188,8 @@ export function ActionDetails({ adapter }: {
                 adapter.selectDecision?.(decision.id);
             adapter.selectAction?.(action.id);
         }}>{(!actions.length || !selected) && <option value="">{'尚無符合篩選的動作'}</option>}{actions.map((a) => <option key={a.id} value={a.id}>{a.cycle === null ? '—' : a.cycle + 1} · {a.role ?? '—'} · {a.action ?? a.tool ?? a.target ?? '未知動作'}</option>)}</select>
-    {selected && <SelectedActionDetails key={`${selected.id}:${adapter.selectedAgentRole ?? ''}`} adapter={adapter} action={selected}/>}
+    {hold ? <p className="mt-2 text-xs text-slate-600">維持現況，未執行網路操作。{hold.reason}</p>
+        : selected && <SelectedActionDetails key={`${selected.id}:${adapter.selectedAgentRole ?? ''}`} adapter={adapter} action={selected}/>}
   </section>;
 }
 export function ActivitySummary({ adapter, action }: {
