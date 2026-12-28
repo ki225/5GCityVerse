@@ -198,6 +198,7 @@ class CityDemandWorkspace:
                 goals.pop('sessionAmbrKbps', None)
                 goals.pop('qosPolicy', None)
                 goals.pop('initialUpfSelection', None)
+                goals.pop('allowStartupUpf', None)
             resolve_city_intent(_request(changed), source=changed)
         return self.repository.update(city_id, run_id, revision, demands, self._now(), validate)
 

@@ -145,6 +145,7 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,ta
           <div><dt>管理方向</dt><dd>{objectiveLabels[goals.objective]}</dd></div>
           <div><dt>新連線 UPF</dt><dd>{goals.initialUpfSelection === 'agent' ? 'AI 選擇分配方式'
             : goals.initialUpfSelection === 'fixed' || goals.allowScaling && !goals.qosPolicy ? '依連線數分配' : '沿用預設路徑'}</dd></div>
+          {goals.initialUpfSelection&&<div><dt className="shrink-0">啟動前增開 UPF</dt><dd className="min-w-0 text-right">{goals.allowStartupUpf?'最多一台；清理時重新註冊其上的 UE（連線中斷）':'不允許'}</dd></div>}
           <div><dt>自動擴縮資源</dt><dd>{goals.qosPolicy?.allowPathTrial?'僅撤銷後試用一個 UPF':goals.allowScaling?'允許':'不允許'}</dd></div>
           <div><dt>自動重新連線</dt><dd>{goals.allowReconnect?'允許':'不允許'}</dd></div>
           <div><dt>決策次數上限</dt><dd>{goals.maxDecisions} 次</dd></div>

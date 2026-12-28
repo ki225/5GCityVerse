@@ -56,6 +56,7 @@
       "properties": {
         "objective": {"enum": ["quality", "cost", "balanced"]},
         "initialUpfSelection": {"enum": ["fixed", "agent"]},
+        "allowStartupUpf": {"$comment": "Local consent: one spare UPF before PDU Session establishment (UPF selection, TS 23.501 section 6.3.3), plus re-registration of its UEs at teardown.", "const": true},
         "allowScaling": {"type": "boolean"}, "allowReconnect": {"type": "boolean"},
         "maxDecisions": {"type": "integer", "minimum": 1, "maximum": 20},
         "qosPolicy": {"oneOf": [{"$ref": "#/$defs/QosPolicy"}, {"$ref": "#/$defs/ProtectionQosPolicy"}]},
@@ -72,7 +73,8 @@
       "if": {"properties": {"allowReconnect": {"const": true}}},
       "then": {"properties": {"allowScaling": {"const": true}}},
       "dependentSchemas": {
-        "initialUpfSelection": {"properties": {"allowScaling": {"const": false}}, "not": {"required": ["qosPolicy"]}},
+        "allowStartupUpf": {"required": ["initialUpfSelection"], "properties": {"allowScaling": {"const": false}, "allowReconnect": {"const": false}}},
+        "initialUpfSelection":{"properties": {"allowScaling": {"const": false}}, "not": {"required": ["qosPolicy"]}},
         "qosPolicy": {
         "if": {"properties": {"qosPolicy": {"required": ["allowPathTrial"]}}},
         "then": {"properties": {"allowScaling": {"const": true}, "allowReconnect": {"const": true}, "maxDecisions": {"minimum": 2}}},

@@ -64,11 +64,12 @@ export function ManagementGoals({ demands, value: stored, onChange, disabled, on
   }
   useEffect(() => { setDraft(value) }, [committed])
   useEffect(clearChat, [demandKey])
-  // 本機策略：需求清單一變動，尚未套用的多 UE 保護同意即撤回（已套用者由 workspace model 清除）。
+  // 本機策略：需求清單一變動，尚未套用的多 UE 保護與啟動前增開同意即撤回（已套用者由 workspace model 清除）。
   useEffect(() => {
-    setDraft(current => current.qosPolicy?.trigger === 'onContention' && JSON.stringify(current) !== committed
-      ? { ...current, qosPolicy: undefined, allowScaling: false, allowReconnect: false } : current)
-  }, [JSON.stringify(demands)])
+    setDraft(current => JSON.stringify(current) === committed ? current
+      : current.qosPolicy?.trigger === 'onContention' ? { ...current, qosPolicy: undefined, allowScaling: false, allowReconnect: false }
+      : current.allowStartupUpf ? { ...current, allowStartupUpf: undefined } : current)
+  },[JSON.stringify(demands)])
 
   const bidirectional = trafficDirection === 'bidirectional'
   const errors = validateGoals(draft, demands, bidirectional)
@@ -225,13 +226,20 @@ export function ManagementGoals({ demands, value: stored, onChange, disabled, on
         <label className="block">新 PDU Session 的 UPF 選擇
           <select className={field} disabled={draft.allowScaling || Boolean(policy)}
             value={draft.initialUpfSelection ?? ''}
-            onChange={event => setDraft({ ...draft, initialUpfSelection: (event.target.value || undefined) as ManagementGoalsValue['initialUpfSelection'] })}>
+            onChange={event => setDraft({ ...draft, allowStartupUpf: undefined, initialUpfSelection: (event.target.value || undefined) as ManagementGoalsValue['initialUpfSelection'] })}>
             <option value="">{draft.allowScaling && !policy ? '隨擴充授權按連線數分配' : '沿用預設路徑'}</option>
             <option value="fixed">固定規則 · 優先選連線數較少的 UPF</option>
             <option value="agent">AI · 依現有連線與需求選擇分配方式</option>
           </select>
         </label>
-        {draft.initialUpfSelection && <p className="text-slate-600">只在啟動時選擇一次策略，僅分配新連線。保留既有連線，不調整副本與 QoS 政策。</p>}
+        {draft.initialUpfSelection && <>
+          <p className="text-slate-600">只在啟動時選擇一次策略，僅分配新連線。保留既有連線，{draft.allowStartupUpf ? '' : '不調整副本，'}不調整 QoS 政策。</p>
+          {/* TS 23.501 §6.3.3: 建立 PDU Session 時選擇 UPF。增開條件、次數與清理方式是本機策略。 */}
+          <label className="flex gap-2"><input type="checkbox" checked={draft.allowStartupUpf === true}
+            onChange={event => setDraft({ ...draft, allowStartupUpf: event.target.checked ? true : undefined })} />允許啟動前增開一台 UPF（含清理時重新註冊其上的 UE）</label>
+          <p className="text-slate-600">僅在只有一條可用的作用中 UPF 路徑且沒有任何既有連線時，於建立連線前將備援中央 UPF 由 0 增為 1，只做一次。固定規則：備援可用即增開，並按連線數分配。AI：依量測到的出口上限與預計流量決定增開或維持。不會移動既有連線。</p>
+          <p className="text-slate-600">同意後，實驗清理釋放新增的 UPF 時，只會讓分配到該 UPF 的 UE 重新註冊，這些連線會中斷。這不是執行中的擴充或重新連線授權。</p>
+        </>}
         {!policy?.allowPathTrial && <>
         <label className="flex gap-2"><input type="checkbox" checked={draft.allowScaling} disabled={Boolean(draft.initialUpfSelection) || Boolean(policy) && !draft.allowScaling}
           onChange={event => setDraft({ ...draft, allowScaling: event.target.checked, allowReconnect: event.target.checked && draft.allowReconnect })} />允許自動增減 NF 副本</label>
@@ -311,7 +319,7 @@ export function ManagementGoals({ demands, value: stored, onChange, disabled, on
         })}</ul>
         <p>{objectiveLabels[draft.objective]}；最多 {Number.isFinite(draft.maxDecisions) ? draft.maxDecisions : '未填'} 次決策；
           {policy ? `${policy.allowPathTrial ? '' : '不擴充、不重新連線，'}授權向 PCF 請求「${qosPolicySummary(policy, trafficDirection, demands)}」`
-            : draft.initialUpfSelection ? (draft.initialUpfSelection === 'agent' ? 'AI 選擇新連線分配策略' : '按連線數分配新的連線') : !draft.allowScaling ? '僅讀取觀察' : draft.allowReconnect ? '可增減副本，並可重新連線（嚴格連線保持者除外）' : '可增減副本，不重新連線'}</p>
+            : draft.initialUpfSelection ? `${draft.initialUpfSelection === 'agent' ? 'AI 選擇新連線分配策略' : '按連線數分配新的連線'}${draft.allowStartupUpf ? '；允許啟動前增開一台 UPF，清理時重新註冊其上的 UE（連線中斷）' : ''}` :!draft.allowScaling ? '僅讀取觀察' : draft.allowReconnect ? '可增減副本，並可重新連線（嚴格連線保持者除外）' : '可增減副本，不重新連線'}</p>
         {notes.length > 0 && <><p className="font-semibold">採用的假設</p>
           <ul className="list-disc pl-4">{notes.map(row => <li key={row}>{row}</li>)}</ul></>}
       </div>}

@@ -94,7 +94,36 @@ def path_load(kube, samples, name):
                 ceilingBps=[x.get('ipv4EgressCeilingBps') for x in legs])
 
 
-async def choose(context, config, rates, objective, samples=None):
+STARTUP_INSTRUCTIONS = (
+    " Exception for this request: expand_offered pre-activates one equivalent commissioned UPF before any "
+    "new session exists, then balances by offered demand. startupEvidence is the aggregate estimated [UL, DL] "
+    "wire demand against the verified whole-interface limits of the only ready path. Choose expand_offered "
+    "if adding a path is warranted for the objective, otherwise preferred to hold."
+)
+
+
+def _startup_evidence(context, samples, wire):
+    """Cached reads only. None unless the only ready UPF has a fresh, known limit that demand exceeds."""
+    slots = context.bootstrap_commission.compiled['city']['upfs']
+    ready = ready_upfs(slots, context.kube_cache.list('Pod'))
+    if len(ready) != 1 or not wire:
+        return None
+    ceilings = path_load(context.kube_cache, samples or {}, ready[0]).get('ceilingBps')
+    if not ceilings:
+        return None
+    total = [sum(pair[leg] for pair in wire.values()) for leg in (0, 1)]
+    # Local trigger, not a 3GPP threshold. An unknown limit never counts as exceeded.
+    if not any(cap and bps > cap for bps, cap in zip(total, ceilings, strict=True)):
+        return None
+    return dict(estimatedEgressBps=total, egressCeilingBps=ceilings)
+
+
+def startup_needed(context, samples, wire):
+    """Recheck the cached evidence, without I/O, before the caller writes."""
+    return _startup_evidence(context, samples, wire) is not None
+
+
+async def choose(context, config, rates, objective, samples=None, *, startup=None, wire=None):
     """At most one model call. No identifiers or untrusted text are passed to the planner."""
     from backend.onprem.orchestration.managed_rounds.decision_payload import request_structured
 
@@ -108,8 +137,11 @@ async def choose(context, config, rates, objective, samples=None):
         auth.require_planner()
         slots = context.bootstrap_commission.compiled['city']['upfs']
         ready = ready_upfs(slots, context.kube_cache.list('Pod'))
-        if len(ready) < 2:
+        grow = bool(startup) and len(ready) == 1 and startup['name'] not in ready
+        if len(ready) < 2 and not grow:
             return result('single_path')
+        if grow and samples is None:
+            samples = {}
         smf = config['sessions']
         reader = NativeSmfUpfClient(smf['smfOrigin'], timeout=min(4, smf['requestTimeoutSeconds']))
         # TS 23.501 §6.3.3: consider dynamic load. Per-UE service, N3 and latency checks follow at binding.
@@ -123,22 +155,36 @@ async def choose(context, config, rates, objective, samples=None):
                     if all(v[k] for k in ('registered', 'complete', 'pfcp_associated', 'accepting', 'services_complete'))]
         eligible.sort()
         counts = [count for count, _ in eligible]
-        if len(counts) < 2:
+        if len(counts) < (1 if grow else 2):
             return result('insufficient_evidence')
-        options = ['preferred', 'sessions']
-        if not any(counts) and rates and all(sum(pair) for pair in rates.values()):
-            options.append('offered')
+        evidence = None
+        if grow:
+            # TS 23.501 §6.3.3: UPF selection may weigh dynamic load. Pre-activating one is local policy.
+            if (not counts[0] and len(rates) > 1 and all(sum(pair) for pair in rates.values())
+                    and set(wire or ()) == set(rates)):
+                evidence = _startup_evidence(context, samples, wire)
+            if not evidence:
+                return result('single_path')
+            options = ['preferred', 'expand_offered']
+        else:
+            options = ['preferred', 'sessions']
+            if not any(counts) and rates and all(sum(pair) for pair in rates.values()):
+                options.append('offered')
+        extra = dict(startupEvidence=evidence) if evidence else {}
         schema = closed(dict(strategy={'type': 'string', 'enum': options}))
         readings = {name: path_load(context.kube_cache, samples or {}, name) for _, name in eligible}
         prompt = json.dumps(dict(objective=objective, demandBps=sorted(rates.values()),
-                                 sessionCounts=counts, choices=options, pathLoads=list(readings.values())))
+                                 sessionCounts=counts, choices=options, pathLoads=list(readings.values()), **extra))
         client = (getattr(getattr(context, 'intent_discussion_model', None), 'client', None)
                   or OpenAIClient.from_env())
-        data, _ = await request_structured(client, prompt, INSTRUCTIONS, name='new_session_strategy',
+        instructions = INSTRUCTIONS + (STARTUP_INSTRUCTIONS if evidence else '')
+        data, _ = await request_structured(client, prompt, instructions, name='new_session_strategy',
                                            schema=schema, enum_only=True)
         validate(data, schema)
         auth.require_planner()
-        return dict(result('model', data['strategy']), pathLoads=readings)
+        if data['strategy'] == 'expand_offered':
+            return dict(result('model', 'offered'), pathLoads=readings, startupTarget=startup['name'], **extra)
+        return dict(result('model', data['strategy']), pathLoads=readings, **extra)
     except Exception as exc:
         logging.getLogger(__name__).warning('Initial UPF choice unavailable: %s', type(exc).__name__)
         return result('unavailable')

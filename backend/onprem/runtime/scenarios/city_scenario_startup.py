@@ -16,9 +16,12 @@ from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.orchestration.observations.data_plane import EVIDENCE_INTERVAL_SECONDS, collect
 from backend.onprem.intents.planning import scenario_tasks
 from backend.onprem.runtime.scenarios import pcc
-from backend.onprem.runtime.scenarios.decision_actions import restore_scale, scale_debts
+from backend.onprem.runtime.resources.upf_control import NativeSmfUpfClient
+from backend.onprem.runtime.scenarios.decision_actions import (
+    DecisionActions, restore_scale, scale_debts, scale_options)
 from backend.onprem.runtime.scenarios.demand_resources import DemandResources, labels
 from backend.onprem.runtime.traffic.scenario_job import ScenarioJob, echo_profile
+from backend.onprem.runtime.ue.direct_gnb import ready_upfs
 from backend.onprem.runtime.ue.scenario_latency import ScenarioLatency
 from backend.onprem.storage.scenario.direct_rounds import DirectRounds
 
@@ -57,6 +60,102 @@ class CityScenarioExecution:
         except asyncio.CancelledError:
             await task
             raise
+
+    async def _startable(self, run, revision):
+        """The stored round while it is still the unchanged, automatic startup that opted in; else None."""
+        latest = await asyncio.to_thread(self.store.current, run)
+        if (latest and run not in self.stopping and latest['stage'] == 'starting'
+                and latest.get('agentMode') != 'manual' and latest.get('agentControlRevision', 0) == revision):
+            return latest
+        return None
+
+    async def _startup_safe(self, config, name):
+        """Fresh proof that one associated UPF is ready and neither it nor the spare `name` holds a session."""
+        cache, smf = self.context.kube_cache, config['sessions']
+        if 'Pod' not in cache.synced or 'Pod' in cache.errors:
+            return False
+        ready = ready_upfs(self.context.bootstrap_commission.compiled['city']['upfs'], cache.list('Pod'))
+        if len(ready) != 1 or ready[0] == name or not {ready[0], name} <= set(smf['targets']):
+            return False
+        client = NativeSmfUpfClient(smf['smfOrigin'], timeout=min(smf['requestTimeoutSeconds'], 5))
+        primary, spare, census = await asyncio.gather(
+            asyncio.to_thread(client.upf_view, ready[0]), asyncio.to_thread(client.upf_view, name),
+            asyncio.to_thread(client.session_inventory))
+        # TS 23.501 §6.3.3 (UPF selection), TS 29.244 §6.2.6 (N4 association) and §6.3 (per-UPF PFCP sessions).
+        # Local policy: require an empty SM context census too; the spare need not be associated yet.
+        return (not census
+                and all(primary[k] for k in ('complete', 'registered', 'pfcp_associated', 'accepting',
+                                             'services_complete'))
+                and spare['complete'] and all(view.get(k) == [] for view in (primary, spare) for k in (
+                    'sessions', 'inflight_session_keys', 'active_session_keys', 'active_pfcp_seids')))
+
+    async def _startup_candidate(self, config, definition):
+        """Local heuristic: the first commissioned zero-replica central UPF slot, or None without proof."""
+        try:
+            if len({d.ue_id for d in definition.demands}) < 2:
+                return None
+            compiled = self.context.bootstrap_commission.compiled
+            runner = self.context.intent_service.scenario_iteration_runner
+            options = scale_options(self.context, runner.providers)
+            name = min((s['name'] for s in compiled['city']['upfs']
+                        if s['replicas'] == 0 and s['site'] == compiled['bootstrap']['centralSiteId']
+                        and 1 in options.get(s['name'], ())), default=None)
+            if name:
+                async with asyncio.timeout(10):
+                    if await self._startup_safe(config, name):
+                        return dict(name=name)
+        except Exception as error:  # Unknown is never eligible; the error text may hold identities.
+            LOG.warning('Startup UPF unavailable: %s', type(error).__name__)
+        return None
+
+    async def _start_upf(self, run, body, config, plan, samples, wire):
+        """Authorise and start the one spare UPF; `plan['startup']` is its durable cleanup record."""
+        startup = plan['startup']
+        choice = startup['choice']
+        dispatched = False
+
+        async def persist(**patch):
+            startup.update(patch)
+            await self.save(run, initialUpfPlan=plan)
+
+        async def approval(*_, **__):
+            raise RuntimeError('A startup UPF never waits for approval')
+
+        try:
+            runner = self.context.intent_service.scenario_iteration_runner
+            grant, _ = await runner.authorization.authorize(
+                run, run + ':startup-upf', body, choice, lambda: runner.catalog, approval)
+            await persist(deploymentBefore=list(grant['deployment']))  # Durable before any write.
+
+            async def recheck():
+                safe = await self._startup_safe(config, choice['deployment'])
+                fresh = await self._startable(run, startup['controlRevision'])
+                if not safe or not fresh:
+                    raise RuntimeError('Startup UPF preconditions changed')
+                runner.authorization.recheck(run, body, fresh, choice, lambda: runner.catalog, grant)
+                if plan['reason'] == 'model':
+                    from backend.onprem.orchestration.managed_rounds.initial_upf import startup_needed
+                    if not startup_needed(self.context, samples, wire):
+                        raise RuntimeError('Startup UPF is no longer needed')
+
+            actions = DecisionActions(self.context, runner.providers, recheck=recheck,
+                                      deployment=grant['deployment'], control_revision=startup['controlRevision'])
+            dispatched = True
+            result = await actions.scale(choice, run=run, body=body)
+        except (Exception, asyncio.CancelledError) as error:
+            evidence = (getattr(error, 'safe_evidence', None) if dispatched
+                        else dict(status='skipped', written=False))
+            patch = dict(status='skipped' if evidence and evidence.get('written') is False else 'failed',
+                         reason=type(error).__name__)
+            if evidence is not None:  # Without it, cleanup treats the change as unproven.
+                patch['diagnostic'] = evidence
+            self.smf_views.pop(choice['deployment'], None)
+            await persist(**patch)
+            if isinstance(error, asyncio.CancelledError):
+                raise
+            return
+        self.smf_views.pop(choice['deployment'], None)
+        await persist(status='applied', readback=result)
 
     async def execute(self, body, queue, *, reconcile=False, retry_failed=False):
         definition = msgspec.convert(body['cityScenarioDefinition'], type=ScenarioDefinition)
@@ -109,15 +208,23 @@ class CityScenarioExecution:
             except (ValueError, KeyError, RuntimeError):
                 rates = {}  # The normal per-demand profile check reports the failure; never guess a rate.
         if selection and not plan and not setup_error:
+            # Opt-in for this one pre-start change only; it grants no ongoing scaling or reconnection.
+            opted = (goals.get('allowStartupUpf') is True and selection in ('fixed', 'agent')
+                     and goals.get('allowScaling') is False and goals.get('allowReconnect') is False
+                     and not goals.get('qosPolicy') and not reconcile and current.get('agentMode') != 'manual')
+            candidate = await self._startup_candidate(config, definition) if opted else None
             if selection == 'fixed':
                 plan = dict(strategy='sessions', reason='fixed')
+                if candidate:
+                    plan['startupTarget'] = candidate['name']
             elif reconcile or current.get('agentMode') == 'manual':
                 plan = dict(strategy='preferred', reason='interrupted')
             else:
                 from backend.onprem.orchestration.managed_rounds.initial_upf import choose
                 try:
                     async with asyncio.timeout(15):
-                        plan = await choose(self.context, config, rates, goals['objective'], samples)
+                        extra = dict(startup=candidate, wire=wire) if opted else {}
+                        plan = await choose(self.context, config, rates, goals['objective'], samples, **extra)
                 except TimeoutError:
                     plan = dict(strategy='preferred', reason='timeout')
                 latest = await asyncio.to_thread(self.store.current, run)
@@ -125,7 +232,23 @@ class CityScenarioExecution:
                         or latest.get('agentMode') == 'manual'
                         or latest.get('agentControlRevision') != current.get('agentControlRevision')):
                     plan = dict(strategy='preferred', reason='interrupted')
+            revision = current.get('agentControlRevision', 0)
+            start = (candidate and plan.get('startupTarget') == candidate['name']
+                     and (plan['strategy'], plan['reason']) in (('sessions', 'fixed'), ('offered', 'model'))
+                     and await self._startable(run, revision))
+            if start:
+                plan = dict(plan, startup=dict(status='pending', controlRevision=revision,
+                    choice=dict(kind='scale_nf', deployment=candidate['name'], replicas=1)))
+            else:
+                plan.pop('startupTarget', None)
             await self.save(run, initialUpfPlan=plan)
+            if start:
+                await self._start_upf(run, body, config, plan, samples, wire)
+        startup = (plan or {}).get('startup')
+        # Local policy: a spare whose write is neither proven nor proven absent or undone is never adopted.
+        if (startup and startup['status'] not in ('applied', 'skipped')
+                and (startup.get('diagnostic') or {}).get('status') != 'success'):
+            setup_error = setup_error or 'Startup UPF change is unproven; end this round'
         strategy = (plan or {}).get('strategy')
         peers = rows if (goals.get('allowScaling') and not goals.get('qosPolicy')
                          or strategy in ('offered', 'sessions')) else None
@@ -485,9 +608,11 @@ class CityScenarioExecution:
         still shows what the change achieved; `nfRestore` records the cleanup separately.
         """
         current = await asyncio.to_thread(self.store.current, run)
-        if not current.get('aiDecisions') or not await self.coordinator._experiment(run):
+        startup = (current.get('initialUpfPlan') or {}).get('startup')
+        decisions = ([startup] if startup else []) + (current.get('aiDecisions') or [])
+        if not decisions or not await self.coordinator._experiment(run):
             return []
-        debts = scale_debts(current['aiDecisions'])
+        debts = scale_debts(decisions)
         if not debts:
             return []
         body, _ = await asyncio.to_thread(self.store.decision_inputs, run)
@@ -523,6 +648,7 @@ class CityScenarioExecution:
                 result.update(status='blocked', reason=str(error) or type(error).__name__)
                 errors.append(f"NF restore {name}: {result['reason']}")
             results.append(result)
+            self.smf_views.pop(name, None)
         await self.save(run, nfRestore=results)
         return errors
 

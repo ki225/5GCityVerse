@@ -250,8 +250,22 @@ function parseQosPolicy(value: unknown) {
   }
 }
 
+// 本機回報契約（非 3GPP 資料型別）：啟動前增開 UPF 的摘要。
+function parseStartup(value: unknown) {
+  const row = object(value)
+  const legs = (v: unknown) => { const pair = object(v); return { ul: nullable(pair.ul, nonnegative), dl: nullable(pair.dl, nonnegative) } }
+  return {
+    strategy: one(row.strategy, ['fixed', 'model'] as const),
+    status: one(row.status, ['not_activated', 'pending', 'applied', 'skipped', 'failed', 'unknown'] as const),
+    reason: nullable(row.reason, text), projectedBps: nullable(row.projectedBps, legs), limitBps: nullable(row.limitBps, legs),
+    assigned: nullable(row.assigned, count), costBefore: nullable(row.costBefore, nonnegative), costAfter: nullable(row.costAfter, nonnegative),
+    cleanup: nullable(row.cleanup, v => one(v, ['restored', 'blocked', 'unknown'] as const)),
+  }
+}
+
 export interface ManagementReport {
-  initialUpf?: { strategy: string; reason: string; reused: number; assignments: { upf: string; count: number; ul?: number | null; dl?: number | null
+  initialUpf?: { startup?: ReturnType<typeof parseStartup>; startupInvalid?: true
+    strategy: string; reason: string; reused: number; assignments: { upf: string; count: number; ul?: number | null; dl?: number | null
       ceilingUl?: number | null; ceilingDl?: number | null }[] }
   qosPolicy?: ReturnType<typeof parseQosPolicy>; qosPolicyInvalid?: true
   sessionAmbr?: ReturnType<typeof parseSessionAmbr>; sessionAmbrInvalid?: true
@@ -293,6 +307,8 @@ export function parseManagementReport(value: unknown): ManagementReport | undefi
     let ambr: Pick<ManagementReport, 'sessionAmbr' | 'sessionAmbrInvalid'> = {}
     try { if (row.sessionAmbr != null) ambr = { sessionAmbr: parseSessionAmbr(row.sessionAmbr) } } catch { ambr = { sessionAmbrInvalid: true } }
     const initial = row.initialUpf == null ? null : object(row.initialUpf)
+    let startup: Pick<NonNullable<ManagementReport['initialUpf']>, 'startup' | 'startupInvalid'> = {}
+    try { if (initial?.startup != null) startup = { startup: parseStartup(initial.startup) } } catch { startup = { startupInvalid: true } }
     let qos: Pick<ManagementReport, 'qosPolicy' | 'qosPolicyInvalid'> = {}
     try { if (row.qosPolicy != null) qos = { qosPolicy: parseQosPolicy(row.qosPolicy) } } catch { qos = { qosPolicyInvalid: true } }
     let restore: Pick<ManagementReport, 'nfRestore' | 'nfRestoreInvalid'> = {}
@@ -303,7 +319,7 @@ export function parseManagementReport(value: unknown): ManagementReport | undefi
       ...(stopReason && { stopReason }),
       roundId: text(row.roundId), revision: text(row.revision), intentId: nullable(row.intentId, text) ?? undefined,
       baseline: nullable(row.baseline, parseSnapshot), final: nullable(row.final, parseSnapshot),
-      ...(initial && { initialUpf: { strategy: text(initial.strategy), reason: text(initial.reason), reused: count(initial.reused),
+      ...(initial && { initialUpf: { ...startup, strategy: text(initial.strategy), reason: text(initial.reason), reused: count(initial.reused),
         assignments: array(initial.assignments).map(item => {
           const { upf, count: sessions, ul, dl } = object(item)
           const path = nullable(initial.pathLoads, object)?.[text(upf)]

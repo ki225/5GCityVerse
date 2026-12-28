@@ -34,7 +34,7 @@ def current_view(snapshot, context, summary, live_demands=None):
     if stage == 'failed':
         life.update(scenarioState='failed', evaluationState='failed')
     result = dict(snapshot, lifecycle=life, capabilities=dict(snapshot['capabilities'], start=can_start, reason=None))
-    for key in ('initialInterfaces', 'aiDecisions', 'aiEvents'):
+    for key in ('initialInterfaces', 'initialUpfPlan', 'aiDecisions', 'aiEvents'):  # the plan holds raw UID and grant proof
         result.pop(key, None)
     if snapshot.get('aiDecisions'):
         from backend.onprem.domain.scenarios.decision_results import discussion

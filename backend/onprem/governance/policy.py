@@ -48,7 +48,50 @@ def _check_experiment(body, current, demands):
         _decline(409, "invalid_state", "實驗狀態不完整")
 
 
-def evaluate(registry, catalog, body, current, action, *, allowed_actions=None, allowed_ues=None):
+def _check_startup(body, current, action, deployment_before):
+    """Local policy: consent covers one exact pending UPF start before any demand runs.
+
+    `deployment_before` is set only by a recheck: the record must then hold exactly that granted
+    Deployment binding; a first authorization rejects any record that already holds one.
+    """
+    try:
+        definition, goals = body["cityScenarioDefinition"], body["managementGoals"]
+        run, revision = definition["scenarioRunId"], definition["scenarioRevision"]
+        selection = goals.get("initialUpfSelection")
+        if (selection not in ("fixed", "agent") or goals.get("allowScaling") is not False
+                or goals.get("allowReconnect") is not False or "qosPolicy" in goals):
+            _decline(403, "startup_not_authorized", "管理目標未允許啟動前開啟 UPF")
+        report = current["managementReport"]
+        if (not body.get("intentId") or report.get("intentId") != body["intentId"]
+                or report["roundId"] != run or report["revision"] != revision
+                or current["startupReceipt"]["scenarioRevision"] != revision):
+            _decline(409, "stale_run", "實驗回合或版本已變更")
+        if current.get("agentMode") == "manual":
+            _decline(409, "manual_control", "Automatic decisions are paused")
+        if current.get("aiDecisions") or any(
+                r["state"] != "waiting" or r.get("pduEstablished") or r.get("trafficStarted") or r.get("resumeTraffic")
+                for r in current["startupReceipt"]["demands"]):
+            _decline(409, "not_prestart", "實驗已開始執行")
+        if len({d["ueId"] for d in definition["demands"]}) < 2:  # Local policy.
+            _decline(409, "insufficient_population", "啟動前開啟 UPF 至少需要兩個不同的 UE")
+        pending = dict(status="pending", choice=action, controlRevision=current.get("agentControlRevision", 0))
+        if deployment_before is not None:
+            pending["deploymentBefore"] = deployment_before
+        fixed = selection == "fixed"
+        plan = current["initialUpfPlan"]
+        # A committed or failed plan is no longer 'pending', so this grant cannot be replayed.
+        if (action["kind"] != "scale_nf" or action["replicas"] != 1
+                or plan["strategy"] != ("sessions" if fixed else "offered")
+                or plan["reason"] != ("fixed" if fixed else "model")
+                or plan["startupTarget"] != action["deployment"]
+                or plan["startup"] != pending):
+            _decline(409, "startup_plan_mismatch", "啟動計畫與要求的動作不符")
+    except (KeyError, TypeError, AttributeError):
+        _decline(409, "invalid_state", "實驗狀態不完整")
+
+
+def evaluate(registry, catalog, body, current, action, *, allowed_actions=None, allowed_ues=None,
+             startup_deployment=None):
     kind = action.get("kind") if type(action) is dict else None
     if type(kind) is not str or kind not in ACTION_FIELDS:
         _decline(403, "unknown_action", "The action is not recognized")
@@ -73,7 +116,10 @@ def evaluate(registry, catalog, body, current, action, *, allowed_actions=None, 
         if (current["roundId"] != definition["scenarioRunId"]
                 or current["cityScenarioDefinitionDigest"] != body["cityScenarioDefinitionDigest"]):
             _decline(409, "stale_run", "The scenario round changed")
-        if current["stage"] != "running":
+        goals = body.get("managementGoals")
+        startup = (current["stage"] == "starting" and type(goals) is dict
+                   and goals.get("allowStartupUpf") is True)
+        if current["stage"] != "running" and not startup:
             _decline(409, "not_running", "The scenario round is not running")
         demands = {d["demandId"]: d for d in definition["demands"]}
         rows = {r["demandId"]: r for r in current["startupReceipt"]["demands"]}
@@ -87,6 +133,11 @@ def evaluate(registry, catalog, body, current, action, *, allowed_actions=None, 
     affected = [key for key in demands if rows[key].get("trafficStarted") or rows[key].get("resumeTraffic")]
     if allowed_ues is not None and not {d["ueId"] for d in demands.values()} <= set(allowed_ues):
         _decline(403, "ue_not_allowed", "The action affects devices outside the permitted scope")
+
+    if startup:
+        _check_startup(body, current, action, startup_deployment)
+        return dict(agentId=agent_id, requiresApproval=False, affectedDemands=affected,
+                    reason="startup_preauthorized")
 
     if "managementGoals" in body:
         _check_experiment(body, current, demands)

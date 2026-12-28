@@ -398,6 +398,31 @@ function pcfSummary(report: ManagementReport | undefined) {
     + `實際結果：${applyOutcome(qos)}${qos.reason ? `（${contentionReason(qos.reason)}）` : ''}${qos.replan ? `；第二上限：${replanOutcome(qos.replan)}` : ''}${removal ? `；撤銷：${removal}` : ''}。`
 }
 
+// 本機顯示策略（非 3GPP）：啟用 UPF 與新連線指派分開呈現；未證實的結果不顯示成功。
+const startupStatus = { not_activated: '未增開', pending: '啟用中，尚未驗證', applied: '已啟用（副本就緒讀回，PFCP 關聯已驗證）',
+  skipped: '未增開（送出前檢查未通過，沒有寫入變更）', failed: '啟用失敗，已回復原副本', unknown: '結果不明，不能視為啟用成功' }
+const startupReasons: Record<string, string> = { single_path: '僅一條可用路徑，且沒有足以增開的證據', insufficient_evidence: '可用 UPF 證據不足',
+  interrupted: '決定遭中斷或控制狀態已改變', timeout: '模型逾時', unavailable: '未取得模型決策', model_hold: '模型決定維持現況',
+  not_activated: '條件不符或無法確認' }
+const startupCleanup = { restored: '已驗證還原', blocked: '受阻，尚未還原', unknown: '尚無證實，結果不明' }
+type InitialUpf = NonNullable<ManagementReport['initialUpf']>
+function startupText({ startup, startupInvalid }: InitialUpf) {
+  if (startupInvalid) return '啟動前增開 UPF 紀錄格式無法辨識，不能視為啟用成功。'
+  if (!startup) return ''
+  const { strategy, status, reason, projectedBps, limitBps, assigned, costBefore, costAfter, cleanup } = startup
+  const rates = (pair: { ul: number | null; dl: number | null }) => `上行 ${amount(pair.ul, 'bps')}、下行 ${amount(pair.dl, 'bps')}`
+  return `啟動前增開 UPF（已同意；${strategy === 'fixed' ? '固定規則' : '模型流程'}）：${startupStatus[status]}`
+    + (reason ? `（${startupReasons[reason] ?? '原因未知'}）` : '')
+    + (projectedBps ? `；依設定流量推估需求 ${rates(projectedBps)}` : '')
+    + (limitBps ? `；觀測到的介面出口限速 ${rates(limitBps)}` : '')
+    + (assigned !== null ? `；新 UPF 實際指派新連線 ${assigned} 個（啟用不等於指派，既有連線不搬移）` : '')
+    + (costBefore !== null && costAfter !== null ? `；增開前後成本指標 ${index(costBefore)} → ${index(costAfter)}（NF 佔用比例，非金額）` : '')
+    + (cleanup ? `；清理還原：${startupCleanup[cleanup]}` : '') + '。'
+}
+// 曾送出或可能送出副本變更時，不能宣稱本輪沒有調整資源。
+const startupTouched = (initial: InitialUpf | undefined) => Boolean(initial?.startupInvalid
+  || initial?.startup && !['not_activated', 'skipped'].includes(initial.startup.status))
+
 export function noDecisionText(report: ManagementReport | undefined) {
   if (report?.initialUpf) {
     const { strategy, reason, assignments, reused } = report.initialUpf
@@ -408,7 +433,7 @@ export function noDecisionText(report: ManagementReport | undefined) {
       (a.ul != null && a.dl != null ? `（設定上行 ${formatRate(a.ul)}、下行 ${formatRate(a.dl)}）` : '') +
       (a.ceilingUl != null ? `，選路前 N6 上行 IPv4 限速 ${formatRate(a.ceilingUl)}` : '') +
       (a.ceilingDl != null ? `，選路前 N3 下行 IPv4 限速 ${formatRate(a.ceilingDl)}` : ''))
-    return `${source} · ${method}。新連線分配 ${placed.join('、') || '尚無'}，沿用既有連線 ${reused} 個。`
+    return `${source} · ${method}。新連線分配 ${placed.join('、') || '尚無'}，沿用既有連線 ${reused} 個。${startupText(report.initialUpf)}`
   }
   const pcf = pcfSummary(report)
   return pcf ? `沒有 NF 調整等代理決策紀錄。${pcf}` : '尚無決策紀錄。'
@@ -601,13 +626,17 @@ function recommendations(report: ManagementReport, name: Name) {
     violated && (report.qosPolicy ? `${violated} 仍未達標；本輪走 PCF QoS 政策路徑，請先核對政策狀態與各項診斷。`
       : kept ?`${violated} 調整資源後仍未達標；建議先核對各項診斷，或重新協商目標值。`
       : tried ? `${violated} 未達標，且嘗試的資源調整未確認保留；請先核對決策紀錄中的失敗或回復原因。`
-      : report.stopReason === 'observation_only' ? `${violated} 未達標。本輪僅觀測，請先核對診斷，再決定是否授權調整。`
+      : startupTouched(report.initialUpf) ? `${violated} 未達標。本輪曾進行啟動前增開 UPF，請先核對增開狀態與各項診斷。`
+      : report.stopReason === 'observation_only' ?`${violated} 未達標。本輪僅觀測，請先核對診斷，再決定是否授權調整。`
       : `${violated} 未達標。本輪沒有調整資源，請核對決策原因與同一量測窗口的網路負載。`),
     unclear && `${unclear} 無法判定；下一輪請先確保量測完整。`,
     !violated && !unclear && '本報告採用的量測均達標；可沿用目前流量與目標再驗證一次。',
     report.decisions.some(row => row.rollback === 'failed' || row.compensation === 'failure' || row.compensation === 'unknown')
       && '本輪有回復失敗或結果不明的紀錄，開始下一輪前請先核對網路資源狀態。',
-    report.nfRestore?.some(row => row.status === 'blocked') && '實驗清理的 NF 副本還原受阻，請先處理並重試清理，再開始下一輪。',
+    (report.initialUpf?.startupInvalid || report.initialUpf?.startup?.status === 'unknown'
+      || report.cleanup === 'ended' && report.initialUpf?.startup?.cleanup === 'unknown')
+      && '啟動前增開 UPF 的結果或還原不明，開始下一輪前請先核對網路資源狀態。',
+    report.nfRestore?.some(row => row.status === 'blocked') &&'實驗清理的 NF 副本還原受阻，請先處理並重試清理，再開始下一輪。',
     (report.qosPolicy?.status === 'restore_failed' || report.qosPolicy?.uncertain && report.qosPolicy.status === 'failed')
       && 'PCF QoS 政策的撤銷或套用結果不明，開始下一輪前請先核對網路政策狀態。',
   ].filter((row): row is string => Boolean(row))
@@ -706,8 +735,10 @@ function answer(topic: Topic | undefined, report: ManagementReport, name: Name):
   const evidence = scales.slice(-5).flatMap(row => details(row, name))
   const summary = pcfSummary(report)
   const pcf = summary ? [summary] : []
+  const startup = report.initialUpf && startupText(report.initialUpf)
+  const prewarm = startup ? [startup] : []
   if (topic === 'scale') {
-    if (!scales.length) return ['本輪紀錄沒有 NF 擴充決策。', ...reasons(holds), ...pcf, stopText(report)]
+    if (!scales.length) return ['本輪紀錄沒有回合中的 NF 擴充決策。', ...prewarm, ...reasons(holds), ...pcf, stopText(report)]
     const rows = planned(scales)
     return [...reasons(scales), ...evidence, rows.length ? `規劃時列出的待處理需求：${rows.join('、')}` : '紀錄沒有任務拆解，無法指出觸發的需求。']
   }
@@ -729,8 +760,8 @@ function answer(topic: Topic | undefined, report: ManagementReport, name: Name):
     return ['本報告沒有成本金額，無法比較花費。',
       ...evidence,
       ...(holds.length ? reasons(holds) : ['代理決策紀錄中沒有「維持現況」決策。']),
-      ...pcf,
-      scales.length ? '若當時不擴充，結果會如何並沒有量測，無法推定。' : '本輪沒有擴充紀錄；擴充後的效果同樣沒有量測依據。']
+      ...pcf, ...prewarm,
+      scales.length || startupTouched(report.initialUpf) ? '若當時不擴充，結果會如何並沒有量測，無法推定。' : '本輪沒有擴充紀錄；擴充後的效果同樣沒有量測依據。']
   }
   if (topic === 'gap') {
     if (!report.final) return ['沒有最終評估，無法判定哪些需求未達標。', stopText(report)]

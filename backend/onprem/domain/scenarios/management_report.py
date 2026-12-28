@@ -19,6 +19,8 @@ def new_report(run, revision, intent_id=None, goals=None):
         report["qosPolicy"] = dict(status="pending", requested=deepcopy(goals["qosPolicy"]))
     elif goals and goals.get("allowScaling") is False:
         report["observeOnly"] = True  # Private: allows a partial violated baseline; project() drops it.
+    if goals and goals.get("allowStartupUpf") is True:
+        report["startupUpfRequested"] = goals.get("initialUpfSelection")  # Private: opt-in; project() drops it.
     return report
 
 
@@ -169,16 +171,74 @@ def _cleanup(snapshot):
     return "ended" if stage in ("completed", "failed") else None
 
 
+_HOLD_REASONS = ("single_path", "insufficient_evidence", "interrupted", "timeout", "unavailable")
+
+
+def _amount(value):
+    # Local bound: only finite, non-negative numbers leave the record.
+    return value if type(value) in (int, float) and 0 <= value <= 10 ** 15 else None
+
+
+def _legs(value):
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        return None
+    return dict(ul=_amount(value[0]), dl=_amount(value[1]))
+
+
+def _startup(plan, requested, snapshot, placed):
+    """Allow-listed view of the pre-start UPF change; anything unproven reads as unknown."""
+    record = _map(plan.get("startup"))
+    if not requested and not record:
+        return None
+    reason, evidence = plan.get("reason"), _map(plan.get("startupEvidence"))
+    summary = dict(
+        strategy="fixed" if (requested or reason) == "fixed" else "model",
+        projectedBps=_legs(evidence.get("estimatedEgressBps")), limitBps=_legs(evidence.get("egressCeilingBps")))
+    if not record:
+        held = "model_hold" if reason == "model" and plan.get("strategy") == "preferred" else "not_activated"
+        return _present(dict(summary, status="not_activated", reason=reason if reason in _HOLD_REASONS else held))
+    status, receipt = record.get("status"), _map(record.get("readback"))
+    if status == "applied":
+        # TS 29.244 §6.2.6: PFCP sessions need an established association. Local policy: success needs both
+        # the ready replica readback and the SMF's readiness proof.
+        proof = _map(receipt.get("upfReadiness"))
+        if receipt.get("readyReplicas") != 1 or not all(proof.get(key) is True for key in (
+                "complete", "registered", "pfcp_associated", "accepting", "services_complete")):
+            status = "unknown"
+    elif status == "failed":
+        if _map(record.get("diagnostic")).get("status") != "success":
+            status = "unknown"
+    elif status == "pending":
+        if snapshot["stage"] not in ("queued", "starting"):
+            status = "unknown"
+    elif status != "skipped":
+        status = "unknown"
+    name = _map(record.get("choice")).get("deployment")
+    if status == "applied":
+        summary.update(assigned=placed.get(name, {}).get("count", 0),
+                       costBefore=_amount(receipt.get("totalCostBefore")),
+                       costAfter=_amount(receipt.get("totalCostAfter")))
+    # "skipped" wrote nothing and "failed" was already undone in place, so neither owes a restore.
+    if status not in ("skipped", "failed") and _cleanup(snapshot):
+        restored = next((row.get("status") for row in snapshot.get("nfRestore") or ()
+                         if name and row.get("deployment") == name), None)
+        summary["cleanup"] = restored if restored in ("restored", "blocked") else "unknown"
+    return _present(dict(summary, status=status))
+
+
 def project(snapshot, *, now=None):
     if not snapshot or "managementReport" not in snapshot:
         return snapshot
     report, stage = dict(snapshot["managementReport"]), snapshot["stage"]
     report.pop("observeOnly", None)
+    requested = report.pop("startupUpfRequested", None)
     if plan := snapshot.get("initialUpfPlan"):
         # Per UE, count only completed initial bindings. Multiple demands can share a PDU session.
         bound, offered = {}, {}
         for row in snapshot.get("startupReceipt", {}).get("demands", ()):
-            if row.get("pduSessionId") and row.get("upfId") and row.get("pduEstablished"):
+            # Cleanup clears pduEstablished when it releases a session; the completed step keeps the history.
+            if row.get("pduSessionId") and row.get("upfId") and (
+                    row.get("pduEstablished") or "session-active" in row.get("completedSteps", ())):
                 key = row["ueId"], row["pduSessionId"]
                 name = row["upfId"]
                 # A later demand can reuse a session created for the first one in this run.
@@ -200,8 +260,15 @@ def project(snapshot, *, now=None):
                 elif item["ul"] is not None:
                     for leg, bps in offered[key].items():
                         item[leg] += bps
-        report["initialUpf"] = dict(plan, reused=sum(reused is True for _, reused in bound.values()),
-                                    assignments=[placed[name] for name in sorted(placed)])
+        loads = _map(plan.get("pathLoads"))
+        ceilings = {name: dict(ceilingBps=[_amount(v) for v in values]) for name in placed
+                    if isinstance(values := _map(loads.get(name)).get("ceilingBps"), list)}
+        # Allow-list: the durable plan also holds cleanup proof (UID, grant, diagnostics) that never leaves.
+        report["initialUpf"] = _present(dict(
+            strategy=plan.get("strategy"), reason=plan.get("reason"),
+            reused=sum(reused is True for _, reused in bound.values()),
+            assignments=[placed[name] for name in sorted(placed)], pathLoads=ceilings or None,
+            startup=_startup(plan, requested, snapshot, placed)))
     rows = (snapshot.get("startupReceipt") or {}).get("demands") or ()
     if policy := report.get("qosPolicy"):
         wanted = (policy.get("requested") or {}).get("targetDemandId")

@@ -10,6 +10,8 @@ export type ManagementGoalsValue = {
   sessionAmbrKbps?: { uplink: number; downlink: number }
   qosPolicy?: QosPolicy
   initialUpfSelection?: 'fixed' | 'agent'
+  // 本機策略：啟動前增開一台備援 UPF 的另行同意（UPF 選擇見 TS 23.501 §6.3.3），含清理時重新註冊其上的 UE。
+  allowStartupUpf?: true
 }
 
 // 使用者明確授權一次 PCF 政策嘗試：PCC rule（TS 23.503 §6.3.1）或 Session-AMBR（TS 23.503 §6.4）。
@@ -159,6 +161,8 @@ export function validateGoals(value: ManagementGoalsValue, demands: ServiceDeman
   if (value.initialUpfSelection && (value.allowScaling || value.qosPolicy || value.sessionAmbrKbps))
     errors.push('新連線分配與執行中的網路調整須分別授權實驗。')
   if (value.allowReconnect && !value.allowScaling) errors.push('允許重新連線必須同時允許擴充。')
+  if (value.allowStartupUpf !== undefined && (value.allowStartupUpf !== true || !value.initialUpfSelection
+    || value.allowScaling || value.allowReconnect)) errors.push('啟動前增開 UPF 僅限新連線分配實驗，且不可授權執行中的調整。')
   return errors
 }
 

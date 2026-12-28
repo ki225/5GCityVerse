@@ -87,7 +87,7 @@ def _qos_policy(goals, demand_ids, path):
 def validate_management_goals(value, demand_ids):
     path = "$.managementGoals"
     goals = _object(value, {"targets", "objective", "allowScaling", "allowReconnect", "maxDecisions"},
-                    {"qosPolicy", "initialUpfSelection"}, path)
+                    {"qosPolicy", "initialUpfSelection", "allowStartupUpf"}, path)
     if type(goals["objective"]) is not str or goals["objective"] not in _OBJECTIVES:
         _fail("invalid_objective", f"{path}.objective")
     for key in ("allowScaling", "allowReconnect"):
@@ -102,6 +102,11 @@ def validate_management_goals(value, demand_ids):
         if (goals["initialUpfSelection"] not in ("fixed", "agent") or goals["allowScaling"]
                 or "qosPolicy" in goals):
             _fail("invalid_initial_upf_selection", f"{path}.initialUpfSelection")
+    # Local consent: one spare UPF before establishment (UPF selection, TS 23.501 §6.3.3) and
+    # re-registration of its UEs at teardown. It grants no in-round authority.
+    if "allowStartupUpf" in goals and (goals["allowStartupUpf"] is not True or "initialUpfSelection" not in goals
+                                       or goals["allowScaling"] or goals["allowReconnect"]):
+        _fail("invalid_startup_upf", f"{path}.allowStartupUpf")
     if "qosPolicy" in goals:
         _qos_policy(goals, demand_ids, f"{path}.qosPolicy")
     targets = goals["targets"]
