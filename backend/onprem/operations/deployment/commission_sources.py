@@ -7,8 +7,7 @@ from backend.onprem.domain.city.profiles import DIRECTIONAL_RECEIVER_INTERVAL_SE
 from backend.onprem.operations.deployment.commission_catalog import write_catalog
 from backend.onprem.runtime.resources.application_readback import application_echo_container, application_echo_service_ports
 from backend.onprem.runtime.resources.applications import validate_catalog
-
-ECHO_PROBE_PROFILE = dict(port=5301, count=1000, intervalMs=5, responseTimeoutMs=200, lateGraceMs=100)
+from backend.onprem.runtime.traffic.application_probe import ECHO_PROBE_PROFILE
 
 def application_catalog(c, node, manager, slot_count=None):
     slot_count = c.count if slot_count is None else slot_count

@@ -155,12 +155,12 @@
                     "127.0.0.1:5301"
                   ]
                 },
-                "periodSeconds": 2,
+                "periodSeconds": 10,
                 "timeoutSeconds": 1
               },
               "resources": {
                 "limits": {
-                  "cpu": "100m",
+                  "cpu": "500m",
                   "memory": "32Mi"
                 },
                 "requests": {

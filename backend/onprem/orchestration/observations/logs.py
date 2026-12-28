@@ -51,6 +51,11 @@ async def stream(cache, archive, key, name, running, previous):
                 at = seconds(stamp, measurement=True)
                 if at is None:
                     continue
+                if not previous and running:
+                    tail = cache.receiver_tails.get((uid, container))
+                    if tail is not None and (
+                            not tail or at > seconds(tail[-1].split(' ', 1)[0], measurement=True)):
+                        tail.append(line.decode(errors='replace'))
                 index = index + 1 if stamp == last else 0
                 last = stamp
                 origin = f'{uid}/{container}/{restarts - previous}/{stamp}/{index}'

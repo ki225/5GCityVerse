@@ -19,9 +19,42 @@ def application_echo_container(application_probe, probe_image):
         securityContext=dict(allowPrivilegeEscalation=False, readOnlyRootFilesystem=True,
             runAsNonRoot=True, runAsUser=65532, seccompProfile=dict(type='RuntimeDefault'),
             capabilities=dict(drop=['ALL'])),
+        # The readiness exec shares the echo server's CPU quota with time-sensitive replies.
         readinessProbe=dict(exec=dict(command=['/usr/local/bin/cityverse-traffic-manager', '--application-echo-check', '127.0.0.1:'+echo_port]),
-            periodSeconds=2, timeoutSeconds=1),
-        resources=dict(requests=dict(cpu='10m',memory='16Mi'),limits=dict(cpu='100m',memory='32Mi')))
+            periodSeconds=10, timeoutSeconds=1),
+        resources=dict(requests=dict(cpu='10m',memory='16Mi'),limits=dict(cpu='500m',memory='32Mi')))
+
+
+def combine_echo_readiness(containers, template):
+    """Local policy (not 3GPP): one kubelet exec per Pod checks both TCP listeners, then the UDP echo.
+
+    The shared Pod netns lets the echo sidecar see both listeners. Any other probe shape stays unchanged.
+    """
+    echo = template.get('application_probe')
+    if not echo:
+        return
+    boxes = {c['name']: c for c in containers}
+    listeners = list(template['direction_listeners'].values())
+    group = [boxes[v['container']] for v in listeners] + [boxes[echo['container']]]
+    probes = [c.get('readinessProbe', {}) for c in group]
+    check = application_echo_container(echo, '')['readinessProbe']['exec']
+    actions = [{'tcpSocket': {'port': v['port']}} for v in listeners] + [{'exec': check}]
+    tunable = {'periodSeconds', 'timeoutSeconds', 'failureThreshold', 'successThreshold'}
+    if (any('startupProbe' in c for c in group) or len({c.get('image') for c in group}) != 1
+            or any({k: v for k, v in p.items() if k not in tunable} != a for p, a in zip(probes, actions))
+            or len({(p.get('failureThreshold', 3), p.get('successThreshold', 1)) for p in probes}) != 1):
+        return
+    ul, dl = (format(v['port'], '04X') for v in listeners)
+    # Constant script with hex ports only; the original echo check is passed as argv. No TCP connect.
+    script = (f"awk '$4 == \"0A\" {{if ($2 ~ /:{ul}$/) u=1; if ($2 ~ /:{dl}$/) d=1}} "
+              "END {exit !(u && d)}' /proc/net/tcp* && exec \"$@\"")
+    # Never slower or more lenient than any replaced probe (Kubernetes defaults: period 10, timeout 1).
+    group[-1]['readinessProbe'] = dict(probes[-1],
+        exec={'command': ['sh', '-c', script, 'sh', *check['command']]},
+        periodSeconds=min(5, *(p.get('periodSeconds', 10) for p in probes)),
+        timeoutSeconds=min(p.get('timeoutSeconds', 1) for p in probes))
+    for container in group[:-1]:
+        del container['readinessProbe']
 
 
 def application_echo_service_ports(application_probe):

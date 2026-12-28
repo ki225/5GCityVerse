@@ -8,7 +8,7 @@ from backend.onprem.core.struct_digest import digest
 from backend.onprem.domain.city.profiles import DIRECTIONAL_RECEIVER_INTERVAL_SECONDS
 from backend.onprem.domain.city.startup import deployed_gnb_cells
 from backend.onprem.domain.evidence.registration import BINARY, SOCKET, nssai_authorization_ready
-from backend.onprem.runtime.resources.application_readback import application_manifest
+from backend.onprem.runtime.resources.application_readback import application_manifest, combine_echo_readiness
 from backend.onprem.runtime.resources.bootstrap_workloads import ready_pod
 from backend.onprem.runtime.resources.kube_cache import KubectlError
 from backend.onprem.runtime.ue.direct_gnb import available_cells
@@ -222,6 +222,7 @@ class DemandResources:
             # A TCP readiness connection is an incomplete iperf control handshake.
             # Adapt already commissioned templates when rendering the round Pod.
             listeners = {v['container']: v['port'] for v in template['direction_listeners'].values()}
+            combine_echo_readiness(doc['spec']['containers'], template)
             for container in doc['spec']['containers']:
                 probe = container.get('readinessProbe', {})
                 port = listeners.get(container['name'])
@@ -258,7 +259,7 @@ class DemandResources:
         await self.cache.wait_for(lambda c: 'Pod' in c.synced and not c.get('Pod', name, uid=uid), 30)
         return await self.create('Pod')
 
-    async def ready(self):
+    async def ready(self, targets=(), new=False):
         name, uid = self.row['applicationInstanceId'], self.row['applicationPodUid']
         async def wait(predicate, seconds, detail):
             try:
@@ -285,7 +286,7 @@ class DemandResources:
         return dict(**downlink, applicationReady=True, applicationSite=pod['metadata'].get('labels', {}).get('cityverse.io/site'),
                     applicationNode=pod['spec'].get('nodeName'), address=str(ipaddress.IPv4Address(address)), probeAddress=pod_ip,
                     port=listener['port'], listener=listener['container'],
-                    echoProfile=echo_profile(template))
+                    echoProfile=self.row.get('echoProfile') or echo_profile(template, targets, new))
 
     async def probe(self):
         # Local verification only (as are the traffic tests): ping is not a 3GPP procedure or continuity proof.

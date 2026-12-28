@@ -112,6 +112,7 @@ class KubeCache:
         self._changed = asyncio.Event()
         self.version = 0
         self.errors = {}
+        self.receiver_tails = {}
         self.synced = set()
         self.observe = None
 
