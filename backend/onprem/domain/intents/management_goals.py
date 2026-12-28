@@ -33,10 +33,16 @@ def _qos_policy(goals, demand_ids, path):
     contention = type(value) is dict and value.get("trigger") == "onContention"
     roles = ("targetDemandId", "protectedDemandId")
     policy = _object(value, {"profile", "maxKbps", "allowGbr", "trigger", *((*roles, "controller") if contention else ())},
-                     {"retryMaxKbps", "allowPathTrial"} if contention else {"gbrKbps"}, path)
+                     {"retryMaxKbps", "allowPathTrial"} if contention else {"gbrKbps", "agentAlternative"}, path)
     profile = policy["profile"]
     if type(profile) is not str or profile not in PROFILE_5QI or contention and profile != "data":
         _fail("invalid_qos_profile", f"{path}.profile")
+    # Local consent: one explicit Non-GBR alternative (TS 23.501 §5.7.4, Table 5.7.4-1) the service AI
+    # may request instead. The session limit is not a PCC rule profile (TS 23.503 §6.4).
+    if "agentAlternative" in policy and (
+            profile == "session" or policy["agentAlternative"] not in ("data", "interactive")
+            or policy["agentAlternative"] == profile):
+        _fail("invalid_qos_alternative", f"{path}.agentAlternative")
     if not contention and (type(policy["trigger"]) is not str or policy["trigger"] not in _QOS_TRIGGERS):
         _fail("invalid_qos_trigger", f"{path}.trigger")
     gbr = GBR_FIVE_QI[PROFILE_5QI[profile]]

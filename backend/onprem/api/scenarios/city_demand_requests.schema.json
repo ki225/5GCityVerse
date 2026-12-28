@@ -105,9 +105,14 @@
             "dl": {"type": "integer", "minimum": 1, "maximum": 20000}
           }
         },
-        "trigger": {"enum": ["afterBaseline", "onViolation"]}
+        "trigger": {"enum": ["afterBaseline", "onViolation"]},
+        "agentAlternative": {"$comment": "Local consent: one Non-GBR profile the service AI may request instead of the primary.", "enum": ["data", "interactive"]}
       },
-      "if": {"properties": {"profile": {"enum": ["voice", "conference", "gaming", "stream"]}}},
+      "allOf": [
+        {"if": {"required": ["agentAlternative"], "properties": {"agentAlternative": {"const": "data"}}}, "then": {"properties": {"profile": {"not": {"enum": ["data", "session"]}}}}},
+        {"if": {"required": ["agentAlternative"], "properties": {"agentAlternative": {"const": "interactive"}}}, "then": {"properties": {"profile": {"not": {"enum": ["interactive", "session"]}}}}}
+      ],
+      "if":{"properties": {"profile": {"enum": ["voice", "conference", "gaming", "stream"]}}},
       "then": {"required": ["gbrKbps"], "properties": {"allowGbr": {"const": true}}},
       "else": {"not": {"required": ["gbrKbps"]}, "properties": {"allowGbr": {"const": false}}}
     },

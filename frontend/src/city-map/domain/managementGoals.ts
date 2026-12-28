@@ -33,6 +33,8 @@ export type QosPolicy = {
   // 本機策略：另行同意的第二上限，僅模型決定模式可用。
   retryMaxKbps?: QosRates
   allowPathTrial?: true
+  // TS 23.501 §5.7.4、Table 5.7.4-1: 非 GBR 備選。存在即同意模型在單一需求擇一（本機策略），沿用 maxKbps。
+  agentAlternative?: 'data' | 'interactive'
 }
 // 本機策略：速率上限。
 export const qosRateMax = { maxKbps: 100_000, gbrKbps: 20_000 }
@@ -57,7 +59,9 @@ export function qosPolicySummary(policy: QosPolicy, direction?: string, demands:
   }
   const rates = `最大${qosRateText(policy.maxKbps, direction)}`
   const gfbr = policy.gbrKbps ? `・GFBR ${qosRateText(policy.gbrKbps)}` : ''
-  return `${qosProfiles[policy.profile].label}・${qosTriggers[policy.trigger]}・${rates}${gfbr}`
+  const alternative = policy.agentAlternative
+    ? `・AI 備選政策：${qosProfiles[policy.agentAlternative].label}（非 GBR、同一最大速率，也可維持不變）` : ''
+  return `${qosProfiles[policy.profile].label}・${qosTriggers[policy.trigger]}・${rates}${gfbr}${alternative}`
 }
 
 export const hasKey = <T extends object>(table: T, key: PropertyKey): key is keyof T => Object.prototype.hasOwnProperty.call(table, key)
@@ -88,6 +92,11 @@ export function qosPolicyErrors(value: ManagementGoalsValue, demands: ServiceDem
     if ([policy.targetDemandId, policy.protectedDemandId, policy.controller].some(v => v !== undefined))
       errors.push('此觸發條件不可指定背景或受保護需求。')
   }
+  // TS 23.503 §6.3.1: 備選只是另一個 AF 請求候選，仍由 PCF 授權。適用範圍是本機策略。
+  const alternative = policy.agentAlternative
+  if (alternative !== undefined && (!['data', 'interactive'].includes(alternative) || alternative === policy.profile
+    || policy.profile === 'session' || policy.trigger === 'onContention' || demands.length !== 1))
+    errors.push('AI 備選政策限單一需求的專屬 Flow 設定檔，且須為不同於主要設定檔的一般數據或互動。')
   // 本機策略：第二上限須另行同意、由模型決定、保留至少兩次決策，且兩方向皆嚴格低於第一上限。
   const retry = policy.retryMaxKbps
   if (retry !== undefined) {

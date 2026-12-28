@@ -502,21 +502,56 @@ class NativeRoundCoordinator:
         row = current['startupReceipt']['demands'][0]  # The goals validation admits one demand.
         if report['status'] == 'skipped':
             return 'session_ambr_unchanged' if report.get('reason') == 'session_ambr_unchanged' else 'qos_not_triggered'
-        if (report['status'] != 'pending'
+        if (report['status'] != 'pending' or 'profileChoice' in report
                 or await asyncio.to_thread(self.direct.store.pcc_checkpoint, run, row['demandId'])):
             return 'qos_interrupted'  # Never resend an earlier attempt.
         if (report['requested']['trigger'] == 'onViolation'
                 and current['managementReport']['baseline']['status'] != 'violated'):
             await self.direct.save(run, qosPolicy=dict(report, status='skipped', reason='baseline_met'))
             return 'qos_not_triggered'
+        choice = chosen = None
+        if 'agentAlternative' in report['requested']:
+            from backend.onprem.orchestration.managed_rounds import profile_choice
+            chosen = self._profile_binding(current)
+            targets = body.get('qualityTargets', {}).get(row['demandId'], [])
+            state = assurance(current, body.get('qualityTargets', {}))['demands'].get(row['demandId'], {})
+            runner = getattr(getattr(self.context, 'intent_service', None), 'scenario_iteration_runner', None)
+            choice = await profile_choice.decide(runner, report['requested'], row, state, targets)
+        guard = None
         async with self.context.resource_locks.hold('ue:' + row['ueId'], timeout=None):
             current = await load()
             if not current:
                 return None
-            applied = await self._uncancelled(
-                self._apply_qos(run, body, current['startupReceipt']['demands'][0], report))
+            if choice:
+                if choice['action'] == 'apply' and not await self._profile_live(run, body, current, chosen, runner):
+                    choice = profile_choice.outcome('stale', choice['modelSeconds'])
+                if not (current := await load()):  # The user may have stopped during the live read.
+                    return None
+                if choice['action'] == 'apply' and not self._profile_current(run, body, current, chosen, runner):
+                    choice = profile_choice.outcome('stale', choice['modelSeconds'])
+                # One record, before any write; its presence refuses a replay.
+                report = dict(current['managementReport']['qosPolicy'], profileChoice=choice)
+                if choice['action'] != 'apply':
+                    report.update(status='skipped', reason=choice['reason'])
+                await self.direct.save(run, qosPolicy=report)
+                if choice['action'] != 'apply' and choice['reason'] != 'no_benefit':
+                    return 'qos_not_triggered'
+                if choice['action'] == 'apply':
+                    if not (current := await load()) or current.get('managementStop'):
+                        return None
+
+                    async def guard():  # The stored choice and everything behind it, right before writing.
+                        latest = await load()
+                        return bool(latest) and self._profile_current(run, body, latest, chosen, runner, choice)
+            if not choice or choice['action'] == 'apply':
+                applied = await self._uncancelled(
+                    self._apply_qos(run, body, current['startupReceipt']['demands'][0], report, guard))
+        if choice and choice['action'] != 'apply':
+            return await self._observe_hold(run, body, row['demandId'], chosen, load)
         if not applied:
             return 'qos_failed'
+        if applied == 'qos_interrupted':
+            return applied if await load() else None
         if applied == 'session_ambr_unchanged':
             return applied
         checkpoint, ops, since = applied
@@ -528,8 +563,65 @@ class NativeRoundCoordinator:
         # KPI evidence is separate from the control/user plane readback that 'applied' stands for.
         observation = _observation(observed, body['qualityTargets'][row['demandId']])
         observation['readback'] = await self._readback(run, checkpoint, ops)
+        if not (current := await load()):
+            return None
+        report = current['managementReport']['qosPolicy']
         await self.direct.save(run, qosPolicy=dict(report, observation=observation))
         return 'qos_observed' if observed else 'evidence_timeout'
+
+    async def _observe_hold(self, run, body, demand_id, chosen, load):
+        """Measure after a no_benefit hold on the unchanged binding (local policy); nothing reaches the PCF."""
+        observed = await self._observe_qos(run, body, demand_id, time.time(), load)
+        if not (current := await load()):
+            return None
+        if current.get('managementStop') or self._profile_binding(current) != chosen:
+            return 'qos_interrupted'
+        report = current['managementReport']['qosPolicy']
+        await self.direct.save(run, qosPolicy=dict(
+            report, observation=_observation(observed, body['qualityTargets'][demand_id])))
+        return 'qos_not_triggered' if observed else 'evidence_timeout'
+
+    @staticmethod
+    def _profile_binding(current):
+        """What must not change while the profile is chosen (local policy)."""
+        row = current['startupReceipt']['demands'][0]
+        return (current.get('agentControlRevision', 0), current['startupReceipt'].get('configRevision'),
+                [row.get(k) for k in ('demandId', 'ueId', 'jobId', 'jobStartedAt', 'pduSessionId', 'ueIp',
+                                      'upfId', 'sessionKey')])
+
+    async def _profile_live(self, run, body, current, chosen, runner):
+        """Live serving UPF of the one demand (read only), after the receipt check.
+
+        SM identity and policy baseline are read once, by the capture in _apply_qos before any write.
+        """
+        demand_id = current['startupReceipt']['demands'][0]['demandId']
+        return (self._profile_current(run, body, current, chosen, runner)
+                and await self._contention_live(run, body, current, dict(targetDemandId=demand_id),
+                                                roles=('targetDemandId',), baseline=False))
+
+    def _profile_current(self, run, body, current, chosen, runner, choice=None):
+        """Authority, intent, consent, bindings, stored choice and complete fresh evidence still hold."""
+        from backend.onprem.orchestration.managed_rounds.profile_choice import complete
+        report, row = current['managementReport'], current['startupReceipt']['demands'][0]
+        qos = report['qosPolicy']
+        policy = qos['requested']
+        state = assurance(current, body.get('qualityTargets', {}))['demands'].get(row['demandId'], {})
+        try:
+            if self.context.intent_service.scenario_iteration_runner is not runner:
+                return False
+            runner.authorization.require_planner()
+        except Exception:
+            return False
+        stored = 'profileChoice' not in qos if choice is None else qos.get('profileChoice') == choice
+        return bool(not current.get('managementStop') and current.get('agentMode') != 'manual'
+                    and self._profile_binding(current) == chosen
+                    and report.get('intentId') == body.get('intentId')
+                    and policy == body['managementGoals']['qosPolicy']
+                    and qos['status'] == 'pending' and stored
+                    and row.get('state') == 'traffic-active' and not row.get('trafficStopped')
+                    and complete(state)
+                    and state.get('status') in (('violated',) if policy['trigger'] == 'onViolation'
+                                                else ('met', 'violated')))
 
     async def _readback(self, run, checkpoint, ops):
         try:
@@ -550,20 +642,21 @@ class NativeRoundCoordinator:
             await asyncio.wait([task])
             raise
 
-    async def _contention_live(self, run, body, current, policy, applied=None):
+    async def _contention_live(self, run, body, current, policy, applied=None,
+                               roles=('targetDemandId', 'protectedDemandId'), baseline=True):
         """Live SM identity, policy baseline and serving UPF of both demands (read only).
 
         `applied` is the target's checkpoint once capped: it has rules, so only its SM context is pinned.
         """
         rows = {r['demandId']: r for r in current['startupReceipt']['demands']}
         try:
-            for role in ('targetDemandId', 'protectedDemandId'):
+            for role in roles:
                 row = rows[policy[role]]
                 ops = await self.direct.demand_ops(run, body, row)
                 if applied and role == 'targetDemandId':
                     await pcc._native(ops, applied['identity'])
                     await pcc._smf(ops, applied['epoch'])
-                else:
+                elif baseline:
                     await pcc.capture(ops)
                 if (await ops._session_target(await ops.control('status'))).get('upfId') != row['upfId']:
                     return False
@@ -831,8 +924,11 @@ class NativeRoundCoordinator:
         await record(**fields)
         return outcome
 
-    async def _apply_qos(self, run, body, row, report):
-        """Under the UE lock, return (checkpoint, ops, time), the skip reason, or None on failure."""
+    async def _apply_qos(self, run, body, row, report, guard=None):
+        """Under the UE lock, return (checkpoint, ops, time), the skip reason, or None on failure.
+
+        A false `guard` after the last SMF/listener await returns 'qos_interrupted' with nothing written.
+        """
         execution, demand_id = self.direct, row['demandId']
 
         async def save(checkpoint):
@@ -845,6 +941,13 @@ class NativeRoundCoordinator:
                     and row.get('pduEstablished') and row.get('pduSessionId') and row.get('sessionKey')):
                 raise pcc.PccError('No active PDU session for this demand')
             policy = report['requested']
+            if 'agentAlternative' in policy:
+                from backend.onprem.orchestration.managed_rounds.profile_choice import selected
+                if not (profile := selected(policy, report.get('profileChoice'))):
+                    raise pcc.PccError('No authorized profile decision')
+                if profile != policy['profile']:
+                    # The alternative is Non-GBR: same maximum, never a GFBR (TS 23.501 §5.7.2.5).
+                    policy = dict(profile=profile, allowGbr=False, maxKbps=policy['maxKbps'])
             # Local policy, checked before any UE/SMF/PCF access: a session limit or GBR needs both directions.
             five_qi = pcc.PROFILE_5QI.get(policy['profile'])
             if ((policy['profile'] == 'session' or pcc.GBR_FIVE_QI.get(five_qi))
@@ -863,6 +966,8 @@ class NativeRoundCoordinator:
                 await execution.save(run, qosPolicy=dict(report, status='skipped', reason='session_ambr_unchanged'))
                 return 'session_ambr_unchanged'
             notif_uri = await self._listen_pcc(run, demand_id, row['ueId'], ops.cache)
+            if guard and not await guard():
+                return 'qos_interrupted'
             await save(checkpoint)
             report = dict(report, status='applying')
             await execution.save(run, qosPolicy=report)

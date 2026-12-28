@@ -86,7 +86,7 @@ export function ManagementGoals({ demands, value: stored, onChange, disabled, on
     ? goals : { ...goals, allowScaling: false, allowReconnect: false,
       qosPolicy: { ...goals.qosPolicy, retryMaxKbps: undefined, allowPathTrial: undefined } }
   // 換設定檔即撤回 GBR 同意，須重新勾選（本機策略）。
-  const pickProfile = (profile: QosPolicy['profile']) => setPolicy({ profile, allowGbr: false, gbrKbps: undefined })
+  const pickProfile = (profile: QosPolicy['profile']) => setPolicy({ profile, allowGbr: false, gbrKbps: undefined, agentAlternative: undefined })
   const legs = ([['ul', '上行'], ['dl', '下行']] as const).filter(([leg]) => contention || bidirectional || trafficDirection === leg.toUpperCase())
   const rateInputs = (key: 'maxKbps' | 'gbrKbps' | 'retryMaxKbps', title: string) => <div className="grid grid-cols-2 gap-2">
     {legs.map(([direction, text]) => <label key={direction}>{text}{title}（kbps）
@@ -292,6 +292,15 @@ export function ManagementGoals({ demands, value: stored, onChange, disabled, on
             {Object.entries(qosProfiles).map(([key, row]) => <option key={key} value={key} disabled={!bidirectional && (row.gbr || key === 'session')}>
               {row.label}（{key === 'session' ? '不建立專屬 Flow' : `5QI ${row.fiveQi}`}{row.gbr ? '・GBR' : ''}）</option>)}
           </select></label>
+          {/* TS 29.514 §4.2.2: AF 提出請求；TS 23.503 §6.3.1: PCF 決定 PCC rule。模型僅擇一與單次嘗試是本機策略。 */}
+          <label className="block">AI 備選政策<select className={field} value={policy.agentAlternative ?? ''}
+            disabled={!policyAllowed || !pccAvailable || policy.profile === 'session'}
+            onChange={event => setPolicy({ agentAlternative: (event.target.value || undefined) as QosPolicy['agentAlternative'] })}>
+            <option value="">關閉（預設，不使用模型）</option>
+            {policy.profile !== 'session' && (['data', 'interactive'] as const).filter(key => key !== policy.profile)
+              .map(key => <option key={key} value={key}>{qosProfiles[key].label}（5QI {qosProfiles[key].fiveQi}・非 GBR）</option>)}
+          </select></label>
+          <p className="text-slate-600">選擇備選即同意 AI 在主要設定檔與備選之間擇一作為向 PCF 的請求候選，或維持不變；只決定一次、最多嘗試一次，仍依套用時機。備選不含 GBR，沿用同一組最大速率數值。是否授權由 PCF 決定，5QI 不保證延遲。</p>
           {!bidirectional && <p className="text-slate-600">GBR 設定檔與 Session-AMBR 需要雙向流量。單向流量只會要求實際傳輸方向的速率。</p>}
           <label className="block">套用時機<select className={field} value={policy.trigger} onChange={event => setPolicy({ trigger: event.target.value as QosPolicy['trigger'] })}>
             {Object.entries(qosTriggers).filter(([key]) => key !== 'onContention').map(([key, text]) => <option key={key} value={key}>{text}</option>)}

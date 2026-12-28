@@ -58,6 +58,8 @@ export function stopText(report: ManagementReport) {
     return '回合停止原因：新連線分配與後續量測已結束。'
   if (report.stopReason === 'observation_only' && report.sessionAmbr)
     return '回合停止原因：限速實驗觀測結束，未授權自動擴充。'
+  if (report.stopReason === 'qos_not_triggered' && report.qosPolicy?.profileChoice?.action === 'hold')
+    return '回合停止原因：設定檔選擇結果為維持不變，未向 PCF 請求政策'
   if (report.stopReason === 'qos_not_triggered' && report.qosPolicy?.requested.protectedDemandId)
     return '回合停止原因：未向 PCF 請求限速（維持不變或條件不符），詳見政策紀錄'
   return `回合停止原因：${stopLabels[report.stopReason] ?? contentionReason(report.stopReason)}`
@@ -403,6 +405,21 @@ function protectedResult(cap: QosReadback | null, seen: Observation | null | und
     ? '量測窗口判定達標（不代表持續恢復或因果）' : '無法判定（量測缺漏或不完整）'
 }
 
+const profileName = (id: string) => hasKey(qosProfiles, id) ? `${qosProfiles[id].label}（5QI ${qosProfiles[id].fiveQi}）` : id
+
+const choiceReasons = { primary_match: '主要設定檔較符合需求', alternative_match: '替代設定檔較符合需求', no_benefit: '看不出套用的效益',
+  unavailable: '模型無法提供有效決定', stale: '決定期間狀態已變更', insufficient_evidence: '證據不足' }
+
+// TS 23.503 §6.3.1、TS 29.514 §4.2.2：模型只挑 AF 申請的候選設定檔，是否授權由 PCF 決定。原因代碼與退回分類是本機回報契約。
+function choiceText({ requested: ask, profileChoice: choice }: QosPolicy) {
+  if (!choice) return '尚無 AI 設定檔選擇紀錄。'
+  const source = choice.reason === 'unavailable' || choice.reason === 'stale' ? '安全退回（非模型的效益判斷）' : 'AI 模型決定'
+  const picked = choice.profile
+    ? `選${choice.profile === ask.profile ? '主要' : '替代'}設定檔 ${profileName(choice.profile)} 作為 AF 申請候選`
+    : '維持不變（不申請任何設定檔）'
+  return `${source}：${picked}；理由：${choiceReasons[choice.reason]}${choice.modelSeconds !== null ? `（模型耗時 ${index(choice.modelSeconds)} 秒）` : ''}。`
+}
+
 // 本機顯示策略（非 3GPP）：PCF 政策不列入代理決策紀錄，空清單時另行摘要。
 function pcfSummary(report: ManagementReport | undefined) {
   if (report?.qosPolicyInvalid) return 'PCF QoS 政策紀錄格式無法辨識，無法判定是否套用。'
@@ -414,7 +431,10 @@ function pcfSummary(report: ManagementReport | undefined) {
   const removal = qos.status === 'restored' ? proven(qos.restored) ? '已撤銷並讀回基準' : '回報已撤銷，但缺少相符讀值'
     : qos.status === 'restore_failed' || qos.status === 'terminated' ? qosStatusLabels[qos.status]
       : qos.applied || qos.uncertain || qos.status === 'applying' ? '尚無撤銷結果' : null
-  return `PCF QoS 控制（${controller ? qosControllers[controller] : '使用者授權的固定流程，非模型'}）：${decision}`
+  const { profile, agentAlternative } = qos.requested
+  const method = controller ? qosControllers[controller]
+    : agentAlternative ? `單次設定檔選擇：主要 ${profileName(profile)}、替代 ${profileName(agentAlternative)}` : '使用者授權的固定流程，非模型'
+  return `PCF QoS 控制（${method}）：${agentAlternative ? choiceText(qos) : decision}`
     + `實際結果：${applyOutcome(qos)}${qos.reason ? `（${contentionReason(qos.reason)}）` : ''}${qos.replan ? `；第二上限：${replanOutcome(qos.replan)}` : ''}${removal ? `；撤銷：${removal}` : ''}。`
 }
 
@@ -470,11 +490,19 @@ export function QosPolicyReport({ report, requested, name = id => id }: { report
   const header = <>
     <p className={`font-semibold ${qos.status === 'failed' || qos.status === 'restore_failed' ? 'text-red-700' : unproven || qos.status === 'terminated' ? 'text-amber-700' : ''}`}>
       PCF QoS 政策 · {unproven ? `回報「${qosStatusLabels[qos.status]}」但缺少相符讀值，無法確認`
-        : report.final && qos.status === 'pending' ? '實驗已結束，未送出請求' : qosStatusLabels[qos.status]}</p>
+        : report.final && qos.status === 'pending' ? '實驗已結束，未送出請求' : qosStatusLabels[qos.status]}
+      {qos.status === 'skipped' && qos.profileChoice?.action === 'hold' && '（維持不變，未向 PCF 請求）'}</p>
     {ask.allowPathTrial && <p>{qos.pathTrialReady
       ? '已確認撤銷限速，受保護需求仍持續未達標。後續 UPF 試用結果請見代理決策。'
       : '另行允許撤銷並驗證後評估一次 UPF 試用，目前未進入評估。'}</p>}
     <p>已授權{profile?.label ?? ask.profile}{ask.profile !== 'session' && `（5QI ${profile?.fiveQi ?? '—'}）`}・{qosTriggers[ask.trigger as keyof typeof qosTriggers] ?? ask.trigger}・最大 {pairText(ask.maxKbps, qos.direction)}{ask.gbrKbps && `・GFBR ${pairText(ask.gbrKbps)}`}</p>
+    {/* TS 23.501 §5.7.4 Table 5.7.4-1：5QI 9／7 為 Non-GBR；同一最大速率、不帶 GFBR 是本機授權策略。 */}
+    {ask.agentAlternative && <div data-testid="profile-choice">
+      <p>另授權替代{profileName(ask.agentAlternative)}：Non-GBR，最大速率相同，不含 GFBR。以上 GFBR（若有）只屬於主要設定檔的申請內容。</p>
+      <p className="font-semibold">{choiceText(qos)}</p>
+      <p>PCF 授權與套用結果：{applyOutcome(qos)}。</p>
+      <p className="text-slate-600">選擇只是申請候選，不代表已授權或生效；套用以讀回為準，成效以量測 KPI 為準。5QI 不保證延遲。</p>
+    </div>}
   </>
   const attempt = <>
     {qos.uncertain && <p className="text-amber-700">PCF 端可能仍有應用工作階段，套用結果不明。</p>}
@@ -552,7 +580,7 @@ export function QosPolicyReport({ report, requested, name = id => id }: { report
         {(report.final.status === 'met' || report.final.status === 'violated') &&
           `此舊回合保存的「${label(report.final.status)}」無法用來判定政策效果。`}</p>}
     {observation && <>
-      <PolicyWindow seen={observation} finalSequence={report.final ? report.final.demands[0]?.sequence ?? null : undefined} />
+      <PolicyWindow seen={observation} title={qos.profileChoice?.action === 'hold' ? '維持不變後量測' : undefined} finalSequence={report.final ? report.final.demands[0]?.sequence ?? null : undefined} />
       <p>{observation.readback ? `量測時 SMF ${observation.readback.state ?? '沒有紀錄'}，UPF ${yesNo(observation.readback.upfVerified, '讀回相符', '讀回未相符')}，此 PDU Session 累計上行封包 ${packetText(observation.readback.uplinkPackets)}` : '沒有附帶讀回'}</p>
     </>}
     <p className="text-slate-600">讀回僅代表設定，不保證吞吐量或因果。</p>

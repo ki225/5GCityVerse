@@ -242,15 +242,30 @@ function parseReplan(value: unknown) {
   }
 }
 
+// 本機回報契約（非 3GPP 資料型別）：單次設定檔選擇；套用只能是使用者授權的主要或替代設定檔。
+function parseProfileChoice(value: unknown, allowed: string[]) {
+  const row = object(value), action = one(row.action, ['apply', 'hold'] as const)
+  if (action === 'hold' && row.profile !== undefined && row.profile !== null) invalid()
+  return { action, ...(action === 'apply' && { profile: one(row.profile, allowed) }),
+    reason: one(row.reason, ['primary_match', 'alternative_match', 'no_benefit', 'unavailable', 'stale', 'insufficient_evidence'] as const),
+    modelSeconds: nullable(row.modelSeconds, nonnegative) }
+}
+
 function parseQosPolicy(value: unknown) {
   const row = object(value), requested = object(row.requested)
   const rates = (v: unknown) => { const pair = object(v); return { ul: nonnegative(pair.ul), dl: nonnegative(pair.dl) } }
   const contention = requested.trigger === 'onContention'
+  // 本機策略：替代設定檔僅限單一需求（非 onContention）、主要設定檔非 session，且須與主要不同。
+  const alternative = requested.agentAlternative == null ? undefined : one(requested.agentAlternative, ['data', 'interactive'] as const)
+  if (alternative && (contention || requested.profile === 'session' || requested.profile === alternative)) invalid()
+  if (!alternative && row.profileChoice != null) invalid()
   return {
+    ...(alternative && row.profileChoice != null && { profileChoice: parseProfileChoice(row.profileChoice, [text(requested.profile), alternative]) }),
     status: one(row.status, ['pending', 'skipped', 'applying', 'applied', 'failed', 'restored', 'terminated', 'restore_failed'] as const),
     direction: nullable(row.direction, text),
     requested: { profile: text(requested.profile), trigger: text(requested.trigger), allowGbr: flag(requested.allowGbr),
       allowPathTrial: requested.allowPathTrial === true, maxKbps: rates(requested.maxKbps), gbrKbps: nullable(requested.gbrKbps, rates),
+      ...(alternative && { agentAlternative: alternative }),
       ...(contention && { targetDemandId: text(requested.targetDemandId), protectedDemandId: text(requested.protectedDemandId),
         controller: one(requested.controller, ['fixed', 'agent'] as const), retryMaxKbps: nullable(requested.retryMaxKbps, rates) }) },
     reason: nullable(row.reason, text), uncertain: row.uncertain === true,
