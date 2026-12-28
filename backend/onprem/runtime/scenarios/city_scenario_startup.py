@@ -1,5 +1,6 @@
 """Run one task per demand and persist each native step before advancing."""
 import asyncio
+import contextvars
 import logging
 import os
 from collections import defaultdict
@@ -12,6 +13,7 @@ from backend.onprem.domain.intents.city_resolution import OBSERVE_CONTINUITY
 from backend.onprem.domain.scenarios.lifecycle import round_released
 from backend.onprem.storage.core.connection import OperationalError, SQLITE_BUSY, SQLITE_LOCKED
 from backend.onprem.domain.city.scenario import ScenarioDefinition
+from backend.onprem.orchestration.observations.data_plane import EVIDENCE_INTERVAL_SECONDS, collect
 from backend.onprem.intents.planning import scenario_tasks
 from backend.onprem.runtime.scenarios import pcc
 from backend.onprem.runtime.scenarios.decision_actions import restore_scale, scale_debts
@@ -41,6 +43,9 @@ class CityScenarioExecution:
         self.store = DirectRounds(coordinator.schedule, {s['name']: s['site'] for s in slots},
                                   capture=lambda value, stage: capture(self.context, value, stage))
         self.monitors = {}
+        self.samplers = {}
+        self.evidence = {}
+        self.evidence_limit = asyncio.Semaphore(4)
         self.checked_interfaces = {}
         self.stopping = set()
 
@@ -208,7 +213,9 @@ class CityScenarioExecution:
                         await native('session-active', establish)
                     for kind in ('Pod', 'Service'):
                         await native('application-' + kind.lower(), partial(ops.create, kind))
-                    await native('application-ready', ops.ready)
+                    # Only a new round may lighten an old commission's probe; recovery keeps the commissioned one.
+                    await native('application-ready', partial(
+                        ops.ready, targets=body.get('qualityTargets', {}).get(demand.demand_id, ()), new=not reconcile))
                     if latency.enabled:
                         async def shape():
                             targets = latency.targets(row)
@@ -270,11 +277,42 @@ class CityScenarioExecution:
                     raise
                 await asyncio.sleep(2)
 
+    async def sample_evidence(self, run):
+        cache = self.evidence.setdefault(run, dict(ue={}, upf={}, gnb={}))
+        loop = asyncio.get_running_loop()
+        while True:
+            started = loop.time()
+            try:
+                current = await asyncio.to_thread(self.store.current, run)
+                if not current or current['stage'] not in ('starting', 'running') or run in self.stopping:
+                    return
+                demands = current['startupReceipt']['demands']
+                if current['stage'] == 'starting':
+                    # Sample the full set of bound sessions during the last UE's first receiver window.
+                    rows = [r for r in demands if r['state'] not in ('failed', 'cancelled')]
+                    if any(r['state'] not in ('traffic-started', 'traffic-active') for r in rows):
+                        await asyncio.sleep(1)
+                        continue
+                else:
+                    rows = [r for r in demands
+                            if r['state'] == 'traffic-active' and (run, r['demandId']) in self.monitors]
+                await collect(self.context, rows, cache, self.evidence_limit)
+            except Exception as error:  # Entries age out; the error text may hold identities.
+                LOG.warning('Round %s evidence sampling: %s', run, type(error).__name__)
+            await asyncio.sleep(max(1, started + EVIDENCE_INTERVAL_SECONDS - loop.time()))
+
     def monitor(self, run, row):
+        if run not in self.samplers or self.samplers[run].done():
+            self.samplers[run] = asyncio.create_task(self.sample_evidence(run), context=contextvars.Context())
         key = run, row['demandId']
         if key in self.monitors and not self.monitors[key].done():
             return
         async def sample():
+            job = ScenarioJob(self.context.kube_cache, row)
+            async with job.monitoring():
+                await monitor(job)
+
+        async def monitor(job):
             # P2 running snapshots predate persistence of the echo profile.
             if 'echoProfile' not in row:
                 try:
@@ -285,7 +323,6 @@ class CityScenarioExecution:
                     await self.save(run, row['demandId'], echoProfile=row['echoProfile'])
                 except (OSError, ValueError, KeyError, RuntimeError) as error:
                     LOG.warning('Round %s demand %s echo profile: %s', run, row['demandId'], error)
-            job = ScenarioJob(self.context.kube_cache, row)
             latency = ScenarioLatency(self.context, self.store, run) if row.get('latencyTargets') else None
             verify_at = 0
             def ends(report):
@@ -302,6 +339,7 @@ class CityScenarioExecution:
                         try:
                             verified = await latency.verify(row, self.checked_interfaces)
                         except Exception:
+                            next_sample = loop.time() + 5
                             await self.save(run, row['demandId'], latencyApplied=False)
                             raise
                         await self.save(run, row['demandId'], **verified)
@@ -326,13 +364,22 @@ class CityScenarioExecution:
 
     async def stop_monitor(self, run, demand):
         task = self.monitors.pop((run, demand), None)
-        if task is not None:
+        tasks = [task] if task is not None else []
+        if not any(k[0] == run for k in self.monitors):
+            self.evidence.pop(run, None)
+            if run in self.samplers:
+                tasks.append(self.samplers.pop(run))
+        for task in tasks:
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def close_monitors(self, run=None):
         self.checked_interfaces.clear()
         tasks = [self.monitors.pop(k) for k in list(self.monitors) if run is None or k[0] == run]
+        for key in list(self.samplers):
+            if run is None or key == run:
+                tasks.append(self.samplers.pop(key))
+                self.evidence.pop(key, None)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

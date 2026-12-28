@@ -334,6 +334,11 @@ def read_script(plan):
     return 'set -u\nset -- ' + ' '.join(i.dev for i in plan.interfaces) + '\n' + READBACK
 
 
+def split_readback(text):
+    """{dev: its own section}, byte-identical to a single-device readback (stored baselines compare raw text)."""
+    return {part[3:].split()[0]: part for part in re.split(r'(?m)^(?=== )', text) if part.startswith('== ')}
+
+
 # ---- readback parsing and comparison --------------------------------------
 
 _TIME = re.compile(r'^([0-9.]+)(s|ms|us|ns)$')
