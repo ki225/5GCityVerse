@@ -214,7 +214,9 @@ def bound_changes(goals, options, *, demands, assurance, decisions):
             kept = [c for c in kept if c['deltaCost'] <= step]
         if kept:
             result[name] = kept
-    return result
+    # A permitted, untried path fix for a measured breach goes before any other change.
+    routes = {name: paths for name, group in result.items() if (paths := [c for c in group if c.get('projectedPaths')])}
+    return routes or result
 
 
 def _find(plan, name):

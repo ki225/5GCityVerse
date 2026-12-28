@@ -2,7 +2,7 @@ import asyncio
 import math
 import time
 
-from backend.onprem.orchestration.observations.data_plane import enrich
+from backend.onprem.orchestration.observations.data_plane import enrich, pod_sample
 from backend.onprem.agents.experience import guidance, summarize
 from backend.onprem.agents.reviews import reviews
 from backend.onprem.core.time_codec import COMMISSION_MAX_AGE_SECONDS, FUTURE_SKEW_SECONDS, seconds
@@ -44,12 +44,7 @@ def _workloads(cache, usage, now):
         for obj in cache.list(kind) if cache is not None else ():
             meta, status = obj["metadata"], obj.get("status", {})
             labels = meta.get("labels", {})
-            sample = usage.get(meta["name"]) if kind == "Pod" and _source(cache, kind) == "fresh" else None
-            if sample:
-                created = seconds(meta.get("creationTimestamp"), measurement=True)
-                if ((created is not None and sample[0] < created) or
-                        _freshness(sample[0], now, COMMISSION_MAX_AGE_SECONDS)["status"] != "fresh"):
-                    sample = None
+            sample = pod_sample(obj, usage, now) if kind == "Pod" and _source(cache, kind) == "fresh" else None
             row = dict(
                 kind=kind, name=meta["name"], component=labels.get("cityverse.io/component"),
                 site=labels.get("cityverse.io/site"), node=obj["spec"].get("nodeName"),

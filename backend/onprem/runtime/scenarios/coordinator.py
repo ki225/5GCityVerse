@@ -46,7 +46,9 @@ def _window_reading(sample, targets):
     direction, probe = sample.get('direction'), sample.get('applicationProbe') or {}
     return dict(sequence=sample['sequence'], ul=leg(sample if direction != 'dl' else None, 'UL'),
                 dl=leg(sample if direction == 'dl' else sample.get('downlink'), 'DL'),
-                rttP95Ms=(probe.get('rttMs') or {}).get('p95'), probeLossRatio=probe.get('lossRatio'))
+                rttP95Ms=(probe.get('rttMs') or {}).get('p95'), probeLossRatio=probe.get('lossRatio'),
+                **{name: probe[key] for name, key in (('probeSent', 'sent'), ('probeLate', 'late'),
+                   ('probeUnseen', 'unseen')) if 'late' in probe})
 
 
 class NativeRoundCoordinator:
@@ -263,21 +265,24 @@ class NativeRoundCoordinator:
                         return 'evidence_timeout'
                     await asyncio.sleep(self.BASELINE_POLL)
                     continue
-            # Local policy: wait (bounded) for a usable latest window of every demand, and for a fresh RTT
-            # miss to reach WINDOWS, before a model decision is spent on it.
+            # Never spend a decision on a partial window. One transient miss elsewhere
+            # must not block a sustained, fully measured incident.
             ready_by = time.monotonic() + self.BASELINE_TIMEOUT
             while current:
-                states = assurance(current, body.get('qualityTargets', {}))['demands']
-                missing = management_tasks.unverified(states, dict(demands=states))
-                transient = any(0 < rtt_breaches(d) < WINDOWS for d in states.values())
-                if not (missing or transient) or time.monotonic() >= ready_by:
+                quality = assurance(current, body.get('qualityTargets', {}))
+                states = quality['demands']
+                missing = management_tasks.unverified(states, quality)
+                worst = max((s['consecutiveBreaches'] for s in states.values()), default=0)
+                if not missing and not 0 < worst < WINDOWS:
+                    break
+                if time.monotonic() >= ready_by:
+                    if missing:
+                        return 'evidence_timeout'
                     break
                 await asyncio.sleep(self.BASELINE_POLL)
                 current = await load()
             if not current:
                 return None
-            if missing:
-                return 'evidence_timeout'
             task = self._start_decision(run, runner, 'automatic')
             if not task:
                 await asyncio.sleep(self.BASELINE_POLL)

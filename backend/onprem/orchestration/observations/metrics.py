@@ -25,7 +25,7 @@ async def _single_node_usage(cache):
         cpu, memory = item.get('cpu') or {}, item.get('memory') or {}
         nano, size = cpu.get('usageNanoCores'), memory.get('workingSetBytes')
         if type(nano) is int and type(size) is int and min(nano, size) >= 0 and cpu.get('time'):
-            usage[ref['name']] = (seconds(cpu['time']), (nano + 999999) // 1000000, size)
+            usage[ref['name']] = (seconds(cpu['time']), (nano + 999999) // 1000000, size, ref['uid'])
     return usage
 
 

@@ -14,15 +14,32 @@ from backend.onprem.runtime.traffic.flow_state import flow_state, status_command
 EVIDENCE_INTERVAL_SECONDS = 10
 UE_REFRESH_SECONDS = 15
 
+# Local policy thresholds over the ~1 s sampling window, not 3GPP.
+HOST_STALL_RATIO = 0.2
+HOST_BUSY_RATIO = 0.9
+
 # Keep gNB reads lightweight. The existing evidence container has only 64 MiB.
+# /proc/stat and PSI are node-wide, not this sidecar's or the UPF's cgroup. PSI may be disabled.
+# Shell builtins only, so reading them spawns no process; only the UPF read defines a non-empty body.
+_HOST_CPU = r"""
+host_cpu() {
+  if read -r line 2>/dev/null </proc/stat; then printf '%s\n' "$line"; fi
+  while read -r line; do printf '%s\n' "$line"; done 2>/dev/null </proc/pressure/cpu || true
+}
+"""
+_NO_HOST_CPU = """
+host_cpu() { :; }
+"""
 _READ = r"""
 set -e
 date +%s.%N
 cat /proc/net/dev
+host_cpu
 sleep 1
 printf '\0'
 date +%s.%N
 cat /proc/net/dev
+host_cpu
 printf '\0'
 """
 _KERNEL = """
@@ -59,9 +76,33 @@ def _delta(reading, interfaces):
         counts = [b - a for a, b in zip(before, after, strict=True)]
         if any(type(n) is not int or n < 0 for n in counts):
             raise ValueError('Interface counter reset')
-        result[name] = dict(zip(_FIELDS, counts, strict=True))
-    return dict(status='observed', scope='pod', observedAt=reading['observedAt'],
+        row = result[name] = dict(zip(_FIELDS, counts, strict=True))
+        row.update(rxBps=round(row['rxBytes'] * 8 / elapsed), txBps=round(row['txBytes'] * 8 / elapsed))
+    return dict(status='observed', scope='pod', source='proc-net-dev', observedAt=reading['observedAt'],
                 seconds=round(elapsed, 3), interfaces=result)
+
+
+def _host(first, last, elapsed):
+    """Node CPU over the interface window; a counter that is absent stays absent, never zero."""
+    def parse(frame):
+        found = {}
+        for fields in map(str.split, frame.splitlines()):
+            if fields[:1] == ['cpu'] and len(fields) >= 9:
+                found['cpu'] = [int(v) for v in fields[1:9]]
+            elif fields[:1] == ['some']:
+                found['stallUs'] = int(fields[-1].removeprefix('total='))
+        return found
+
+    before, after, view = parse(first), parse(last), {}
+    if 'cpu' in before and 'cpu' in after:
+        ticks = [max(0, b - a) for a, b in zip(before['cpu'], after['cpu'])]  # iowait may step back.
+        total = sum(ticks)
+        if total:
+            view.update(cpuBusyRatio=round(1 - (ticks[3] + ticks[4]) / total, 3),
+                        softirqRatio=round(ticks[6] / total, 3), stealRatio=round(ticks[7] / total, 3))
+    if 'stallUs' in before and 'stallUs' in after and after['stallUs'] >= before['stallUs']:
+        view['cpuStallRatio'] = round(min(1, (after['stallUs'] - before['stallUs']) / 1e6 / elapsed), 3)
+    return dict(view, status='observed' if view else 'unknown', scope='host', source='proc-stat-psi')
 
 
 def _installed(snapshot, uid, upf, row):
@@ -96,7 +137,7 @@ async def _segment(cache, kind, key):
         name, uid = pod['metadata']['name'], pod['metadata']['uid']
         if not ready_pod(cache, 'Pod', name, uid):
             raise ValueError
-        script = _READ + ('exec python -c "$1"' if kind == 'upf' else '')
+        script = _HOST_CPU + _READ + 'exec python -c "$1"' if kind == 'upf' else _NO_HOST_CPU + _READ
         raw = await cache.client.run('exec', name, '-c', kind + '-evidence', '--',
                                      'sh', '-c', script, 'interface-read', _KERNEL, timeout=6)
         first, last, kernel = raw.split('\0')
@@ -109,7 +150,10 @@ async def _segment(cache, kind, key):
             rules = json.loads(kernel) if kernel else {}
         except ValueError:
             rules = {}
-        return _delta(data, interfaces), rules if isinstance(rules, dict) else {}, (name, uid)
+        view = _delta(data, interfaces)
+        if kind == 'upf':
+            view['host'] = _host(first, last, data['seconds'])
+        return view, rules if isinstance(rules, dict) else {}, (name, uid)
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, IndexError, TimeoutError):
         return dict(status='unknown'), {}, None
 
@@ -131,6 +175,29 @@ def _signals(demand, targets, segments):
             hints.append({RTT_METRIC: 'rtt_high', LOSS_METRIC: 'probe_timeout',
                           RATE_METRIC: 'throughput_low'}.get(target['metric'], 'insufficient_evidence'))
     return sorted(set(hints))
+
+
+def _bottleneck(signals, upf, gnb):
+    """Local heuristic, not 3GPP: co-occurrence in one window, not proof of cause."""
+    if 'insufficient_evidence' in signals:
+        return None
+    host = upf.get('host') or {}
+    found = []
+    if (host.get('cpuStallRatio', 0) >= HOST_STALL_RATIO
+            or host.get('cpuBusyRatio', 0) >= HOST_BUSY_RATIO):
+        found.append('host_contention')
+    if any(s.endswith(('_interface_drops', '_interface_errors')) for s in signals):
+        found.append('interface_stress')
+    if found:
+        kind = '+'.join(found)
+    elif not signals:
+        return None
+    else:
+        # Unread evidence cannot rule a location out.
+        complete = host.get('status') == 'observed' and gnb.get('status') == 'observed'
+        kind = 'unlocalized_path' if complete else 'insufficient_evidence'
+    return dict({k: host[k] for k in ('cpuStallRatio', 'cpuBusyRatio') if k in host},
+                classification=kind, basis='local-heuristic')
 
 
 def _watched(kube):
@@ -247,6 +314,37 @@ def _cached_segment(kube, entry, now):
     return dict(status='unknown', reason=reason, **age) if reason else dict(view, reason=None, **age)
 
 
+def pod_sample(pod, usage, now):
+    """Local rule: a usage sample counts only if fresh and attributable to this Pod instance."""
+    meta = pod['metadata']
+    sample = usage.get(meta['name'])
+    if not sample or _age(sample[0], now)['freshness'] != 'fresh':
+        return None
+    created = seconds(meta.get('creationTimestamp'), measurement=True)
+    if created is not None and sample[0] < created:
+        return None
+    # Kubelet samples carry the Pod UID; metrics.k8s.io has none, so it needs the creation time.
+    proven = sample[3] == meta.get('uid') if len(sample) > 3 else created is not None
+    return sample if proven else None
+
+
+def _upf_resources(kube, usage, key, now):
+    """Whole-Pod usage already collected by metrics.collect_usage; no I/O here.
+
+    Not the UPF process: gtp5g forwarding in kernel softirq may not be charged to the Pod.
+    """
+    unknown = dict(status='unknown', scope='pod', source='pod-metrics')
+    if not _watched(kube):
+        return dict(unknown, reason='pod_watch_unavailable')
+    pods = kube.list('Pod', {'cityverse.io/component': 'upf', 'app.kubernetes.io/name': key})
+    if len(pods) != 1 or pods[0]['metadata'].get('deletionTimestamp'):
+        return dict(unknown, reason='pod_changed')
+    sample = pod_sample(pods[0], usage, now)
+    if not sample:
+        return dict(unknown, reason='no_usable_sample')
+    return dict(unknown, status='observed', cpuM=sample[1], memoryBytes=sample[2], **_age(sample[0], now))
+
+
 def _cached_flows(kube, entry, row, now):
     unknown = dict(status='unknown', source='ue-agent', sessionId=None, flows=None)
     if row is None or not entry:
@@ -288,6 +386,8 @@ def enrich(context, current, state):
         kind: {key: _cached_segment(kube, cache[kind].get(key), now)
                for key in {r.get(field) for r in rows.values()} - {None}}
         for kind, field in (('upf', 'upfId'), ('gnb', 'actualGnbId'))}
+    for key, segment in segments['upf'].items():
+        segment['upfResources'] = _upf_resources(kube, getattr(context, 'pod_usage', {}), key, now)
     for key, demand in demands.items():
         row = rows.get(key)
         flows, age = _cached_flows(kube, cache['ue'].get(key), row, now)
@@ -301,4 +401,6 @@ def enrich(context, current, state):
         signals = _signals(demand, targets, segments) if fresh else ['insufficient_evidence']
         demand['dataPlane'] = dict(
             signals=signals, measurementSequence=(demand.get('latestInterval') or {}).get('sequence'),
+            bottleneck=_bottleneck(signals, segments['upf'].get(upf, {}),
+                                   segments['gnb'].get(demand.get('actualGnbId'), {})),
             ueFlow=dict(status=flows['status'], reason=flows.get('reason'), **age), installation=installation)
