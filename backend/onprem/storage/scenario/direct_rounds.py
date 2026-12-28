@@ -11,7 +11,8 @@ from backend.onprem.domain.intents.quality_targets import (
     LOSS_METRIC, RATE_METRIC, RTT_METRIC, offered_load, path_identity)
 from backend.onprem.domain.scenarios.assurance import WINDOWS
 from backend.onprem.domain.scenarios.demand import idle_snapshot
-from backend.onprem.domain.scenarios.management_report import freeze_final, new_report, project, record_baseline
+from backend.onprem.domain.scenarios.management_report import (
+    freeze_final, initial_placement, new_report, project, record_baseline)
 from backend.onprem.domain.evidence.measurements import receiving_at
 from backend.onprem.core.time_codec import COMMISSION_WINDOW, seconds
 from backend.onprem.domain.scenarios.lifecycle import round_released
@@ -521,6 +522,9 @@ class DirectRounds:
                 qos = patch.pop('qosPolicy', None)
                 if qos:
                     value['managementReport']['qosPolicy'] = qos
+                plane = patch.pop('planeObservation', None)
+                if plane:  # A retried or replayed cleanup never replaces the frozen measurement.
+                    value['managementReport'].setdefault('planeObservation', plane)
                 event = patch.pop('decisionEvent', None)
                 if event:
                     from backend.onprem.domain.scenarios.decision_results import record_event
@@ -547,6 +551,10 @@ class DirectRounds:
                         value['sequence'] += 1
                         record_event(value, (decision['id'], 'applied', dict(measurementState='round_ended')), stamp)
             if stage:
+                # Rerouting requires a running round, so this precedes any move.
+                if (stage == 'running' and stage != value['stage']
+                        and value.get('initialUpfPlan') and value.get('managementReport')):
+                    value['managementReport'].setdefault('initialPlacement', initial_placement(value))
                 if stage != value['stage']:
                     emit(db, run, 'scenario', stage, operation=value['queueId'], previous=value['stage'],
                          level='error' if stage == 'failed' else 'info')

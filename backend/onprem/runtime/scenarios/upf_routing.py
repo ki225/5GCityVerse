@@ -143,6 +143,7 @@ async def reroute(context, run, body, deployment, *, restore=None, control_revis
         for ops in group:
             job = uuid4().hex
             await save(ops.row, jobId=job, sessionOperationId='pdu-' + job, upfId=upf, pduEstablished=False)
+        await direct.publish_upf_health(run)  # The released session leaves its old UPF unproven at once.
         step = 'select-upf'
         await group[0].select_upf()
         step = 'pdu-session'
@@ -169,6 +170,8 @@ async def reroute(context, run, body, deployment, *, restore=None, control_revis
             await save(ops.row, **await job.first_interval())
             await save(ops.row, state='traffic-active', step='traffic-active', reason=None)
             direct.monitor(run, ops.row)
+        # TS 23.502 §4.3.2.2.1: verify the new bindings after traffic restarts to avoid extending the outage.
+        await direct.publish_upf_health(run, read=True)
 
     changed = {}
     recovering = False

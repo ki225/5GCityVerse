@@ -309,7 +309,54 @@ function parseUpfHealth(value: unknown) {
   }
 }
 
+// 本機回報契約（非 3GPP 資料型別）：回合結束時仍保留的量測窗口判定次數；重複需求會重複加總，整份不採用。
+function parseWindowOutcomes(value: unknown) {
+  const rows = array(value).map(entry => {
+    const row = object(entry)
+    return { demandId: text(row.demandId), met: count(row.met), violated: count(row.violated),
+      unknown: count(row.unknown), unprobed: count(row.unprobed) }
+  })
+  return new Set(rows.map(row => row.demandId)).size === rows.length ? rows : invalid()
+}
+
+// 本機回報契約（非 3GPP 資料型別）：回合結束時的資料面快取樣本，時間為 epoch 秒。任一欄缺漏或格式錯誤即整段不採用。
+// QFI 依 TS 23.501 §5.7.1，5QI 依 §5.7.4；取樣、原因代碼與封包計數欄位是本機契約。
+function parsePlaneObservation(value: unknown) {
+  // null 表示沒有證據；欄位缺漏（undefined）仍視為格式錯誤，不補零。
+  const known = <T>(v: unknown, read: (value: unknown) => T) => v === null ? null : read(v)
+  const code = (v: unknown) => typeof v === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(v) ? v : invalid()
+  const row = object(value)
+  return {
+    capturedAt: nonnegative(row.capturedAt),
+    upfs: array(row.upfs).map(entry => {
+      const upf = object(entry)
+      return { upf: text(upf.upf), observedAt: known(upf.observedAt, nonnegative), reason: known(upf.reason, code),
+        seconds: known(upf.seconds, nonnegative), cpuM: known(upf.cpuM, nonnegative), memoryBytes: known(upf.memoryBytes, nonnegative),
+        resourceAt: known(upf.resourceAt, nonnegative), resourceReason: known(upf.resourceReason, code),
+        interfaces: array(upf.interfaces).map(item => {
+          const port = object(item)
+          return { name: one(port.name, ['n3', 'n6'] as const), rxBps: nonnegative(port.rxBps), txBps: nonnegative(port.txBps),
+            drops: count(port.drops), errors: count(port.errors), policeDrops: known(port.policeDrops, count),
+            ceilingBps: known(port.ceilingBps, nonnegative) }
+        }) }
+    }),
+    demands: array(row.demands).map(entry => {
+      const demand = object(entry)
+      return { demandId: text(demand.demandId), upf: text(demand.upf), sessionId: known(demand.sessionId, count),
+        flowAt: known(demand.flowAt, nonnegative), flowReason: known(demand.flowReason, code),
+        flows: array(demand.flows).map(item => {
+          const flow = object(item)
+          return { qfi: count(flow.qfi), fiveQi: known(flow.fiveQi, count), uplinkPackets: known(flow.uplinkPackets, count) }
+        }),
+        rulesAt: known(demand.rulesAt, nonnegative), rulesReason: known(demand.rulesReason, code),
+        installedQfis: array(demand.installedQfis).map(count) }
+    }),
+  }
+}
+
 export interface ManagementReport {
+  planeObservation?: ReturnType<typeof parsePlaneObservation>; planeObservationInvalid?: true
+  windowOutcomes?: ReturnType<typeof parseWindowOutcomes>; windowOutcomesInvalid?: true
   upfHealth?: ReturnType<typeof parseUpfHealth>[]; upfHealthInvalid?: true
   initialUpf?: { startup?: ReturnType<typeof parseStartup>; startupInvalid?: true
     strategy: string; reason: string; reused: number; assignments: { upf: string; count: number; ul?: number | null; dl?: number | null
@@ -360,6 +407,10 @@ export function parseManagementReport(value: unknown): ManagementReport | undefi
     try { if (row.qosPolicy != null) qos = { qosPolicy: parseQosPolicy(row.qosPolicy) } } catch { qos = { qosPolicyInvalid: true } }
     let restore: Pick<ManagementReport, 'nfRestore' | 'nfRestoreInvalid'> = {}
     try { if (row.nfRestore != null) restore = { nfRestore: parseRestores(row.nfRestore) } } catch { restore = { nfRestoreInvalid: true } }
+    let windows: Pick<ManagementReport, 'windowOutcomes' | 'windowOutcomesInvalid'> = {}
+    try { if (row.windowOutcomes != null) windows = { windowOutcomes: parseWindowOutcomes(row.windowOutcomes) } } catch { windows = { windowOutcomesInvalid: true } }
+    let plane: Pick<ManagementReport, 'planeObservation' | 'planeObservationInvalid'> = {}
+    try { if (row.planeObservation != null) plane = { planeObservation: parsePlaneObservation(row.planeObservation) } } catch { plane = { planeObservationInvalid: true } }
     // 本機策略：逐列解析，壞列不採用並註記，不影響其他列與整份報告。
     let health: Pick<ManagementReport, 'upfHealth' | 'upfHealthInvalid'> = {}
     if (row.upfHealth != null) {
@@ -368,7 +419,7 @@ export function parseManagementReport(value: unknown): ManagementReport | undefi
       health = { upfHealth, ...(upfHealth.length < rows.length && { upfHealthInvalid: true as const }) }
     }
     return {
-      ...ambr, ...qos, ...restore, ...health,
+      ...ambr, ...qos, ...restore, ...health, ...windows, ...plane,
       cleanup: (['pending', 'blocked', 'ended'] as const).find(v => v === row.cleanup),
       ...(stopReason && { stopReason }),
       roundId: text(row.roundId), revision: text(row.revision), intentId: nullable(row.intentId, text) ?? undefined,

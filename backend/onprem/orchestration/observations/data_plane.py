@@ -396,9 +396,13 @@ def _n4_health(prior, epoch, at, associated):
     Local thresholds, not 3GPP: heartbeats (TS 29.244 §6.2.2) are not observed here, and a restored
     association does not prove that traffic is restored.
     """
-    if not (prior and prior['epoch'] == epoch
-            and SMF_REFRESH_SECONDS <= at - prior['at'] <= COMMISSION_MAX_AGE_SECONDS):
+    if not (prior and prior['epoch'] == epoch and 0 <= at - prior['at'] <= COMMISSION_MAX_AGE_SECONDS):
         prior = None
+    elif at - prior['at'] < SMF_REFRESH_SECONDS:  # An extra early read neither advances nor resets the series.
+        if prior['associated'] == associated:
+            return prior
+        return dict(prior, at=at, associated=associated, streak=1,
+                    health=('suspect' if not associated else 'recovering' if prior['lost'] else 'associated'))
     streak = prior['streak'] + 1 if prior and prior['associated'] == associated else 1
     lost = bool(prior and prior['lost'])
     if not associated:
@@ -410,11 +414,14 @@ def _n4_health(prior, epoch, at, associated):
     return dict(epoch=epoch, at=at, associated=associated, streak=streak, lost=lost, health=health)
 
 
-async def _smf_view(context, cache, key):
-    """The SMF's session count and N4 state of one UPF; SUPIs never leave this function."""
+async def _smf_view(context, cache, key, *, force=False):
+    """The SMF's session count and N4 state of one UPF; SUPIs never leave this function.
+
+    `force` skips the read budget once, for a caller that has just changed a session binding.
+    """
     entry = cache.setdefault(key, {})
     at = time.time()
-    if 0 <= at - entry.get('triedAt', 0) < SMF_REFRESH_SECONDS:
+    if not force and 0 <= at - entry.get('triedAt', 0) < SMF_REFRESH_SECONDS:
         return
     entry['triedAt'] = at  # Claimed before the await, so concurrent samplers do not repeat the read.
     uid, state = None, dict(reason='read_failed')
@@ -441,7 +448,8 @@ async def _smf_view(context, cache, key):
                 state.update(n4Health=n4['health'], n4Samples=n4['streak'])
             # Local retirement evidence. Two independent reads of the same UPF and SMF
             # incarnation are required. Even one inconclusive inventory breaks the series.
-            if (uid and state['sessionCount'] == 0 and view['registered'] and view['pfcp_associated']
+            if (entry['triedAt'] == at and uid and state['sessionCount'] == 0
+                    and view['registered'] and view['pfcp_associated']
                     and view.get('boot_epoch') and view.get('smf_boot_epoch')
                     and all(view.get(k) == [] for k in (
                         'inflight_session_keys', 'active_session_keys', 'active_pfcp_seids'))):
@@ -453,6 +461,8 @@ async def _smf_view(context, cache, key):
                 state['idleObservedSeconds'] = round(at - entry['idleSince'], 3)
     except Exception:  # Recorded as unknown; a failure must not cancel the other samplers.
         pass
+    if entry['triedAt'] != at:  # A newer read was claimed meanwhile; never overwrite it with an older one.
+        return
     entry['idleEpoch'] = epoch
     entry['n4'] = n4  # An inconclusive read breaks the series.
     entry['sample'] = at, uid, state
@@ -644,6 +654,42 @@ def cached_segments(kube, cache, now, rows):
         kind: {key: _cached_segment(kube, cache[kind].get(key), now)
                for key in {r.get(field) for r in rows} - {None}}
         for kind, field in (('upf', 'upfId'), ('gnb', 'actualGnbId'))}
+
+
+def closing_summary(context, rows, cache):
+    """Local reporting: allow-listed last cached reads of a closing round; no I/O, unavailable stays null."""
+    kube, now, cache = context.kube_cache, time.time(), cache or dict(ue={}, upf={})
+    rows = [r for r in rows if r.get('upfId')]
+    upfs, demands, segments = [], [], {}
+    for key in sorted({r['upfId'] for r in rows}):
+        segment = segments[key] = _cached_segment(kube, cache['upf'].get(key), now)
+        usage = _upf_resources(kube, getattr(context, 'pod_usage', {}), key, now)
+        seen, used = segment['status'] == 'observed', usage['status'] == 'observed'
+        upfs.append(dict(
+            upf=key, observedAt=segment['observedAt'] if seen else None, reason=segment.get('reason'),
+            seconds=segment.get('seconds'), cpuM=usage.get('cpuM'), memoryBytes=usage.get('memoryBytes'),
+            resourceAt=usage['observedAt'] if used else None, resourceReason=usage.get('reason'),
+            interfaces=[dict(name=name, rxBps=i['rxBps'], txBps=i['txBps'], drops=i['rxDrops'] + i['txDrops'],
+                             errors=i['rxErrors'] + i['txErrors'], policeDrops=i.get('policeDrops'),
+                             ceilingBps=i.get('ipv4EgressCeilingBps'))
+                        for name, i in segment['interfaces'].items()] if seen else []))
+    for row in rows:
+        demand, upf = row['demandId'], row['upfId']
+        active = row if row['state'] == 'traffic-active' else None
+        flows, age = _cached_flows(kube, cache['ue'].get(demand), active, now)
+        session = row.get('pduSessionId')
+        rules, installation = _cached_rules(cache['upf'].get(upf), segments[upf], active,
+                                            bool(flows.get('sessionId')) and flows['sessionId'] == session, now)
+        seen = flows['status'] == 'observed'
+        # QFI (TS 23.501 §5.7.1): UE uplink packet counts are cumulative; installed QERs
+        # (TS 29.244 §7.5.2.5) do not show which packets matched.
+        demands.append(dict(
+            demandId=demand, upf=upf, sessionId=int(session) if str(session).isdecimal() else None,
+            flowAt=age['observedAt'] if seen else None, flowReason=flows.get('reason'),
+            flows=[{k: f[k] for k in ('qfi', 'fiveQi', 'uplinkPackets')} for f in flows['flows']] if seen else [],
+            rulesAt=rules['observedAt'] if rules else None, rulesReason=installation['reason'],
+            installedQfis=rules['installedQfis'] if rules else []))
+    return dict(capturedAt=now, upfs=upfs, demands=demands)
 
 
 def spare_views(context, current):

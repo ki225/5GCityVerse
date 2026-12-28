@@ -1,13 +1,13 @@
 """Measured before/after report of one versioned management-goal round.
 
-The round stores only ``baseline`` and ``final``; decisions and live status are projected on read.
+The round stores baseline, final and retained window counts. Decisions and live status are projected on read.
 """
 from copy import deepcopy
 import time
 
 from backend.onprem.core.time_codec import COMMISSION_MAX_AGE_SECONDS
 from backend.onprem.domain.intents.quality_targets import LOSS_METRIC, RATE_METRIC, RTT_METRIC
-from backend.onprem.domain.scenarios.assurance import WINDOWS, assurance
+from backend.onprem.domain.scenarios.assurance import WINDOWS, _judge, _window, assurance
 from backend.onprem.domain.scenarios.decision_results import comparisons
 
 _DECISIONS = 20
@@ -60,10 +60,42 @@ def _sustained_miss(demand):
         for t in targets)
 
 
+_OUTCOMES = ("unprobed", "unknown", "met", "violated")  # Ascending precedence for one repeated window.
+
+
+def _window_outcomes(snapshot, now):
+    """Local reporting: per-demand verdicts of the retained intervals only, never the whole round.
+
+    recentIntervals is bounded and shared by all demands, so zero counts mean no retained evidence.
+    "unprobed": no echo probe was run and only RTT/loss is undecided; a failed probe is "unknown".
+    """
+    rows = {row["demandId"]: row for row in snapshot["startupReceipt"]["demands"]}
+    found = {demand: {} for demand in rows}
+    for sample in snapshot.get("recentIntervals", ()):
+        row = rows.get(sample.get("demandId"))
+        if row is None:
+            continue
+        targets = row.get("observationTargets")
+        window, _ = _window(sample, row, now, historical=True)
+        status, values = _judge(window, targets) if window and targets else ("unknown", [])
+        if (status == "unknown" and values and sample.get("applicationProbe", False) is None
+                and all(v["met"] is not None or v["metric"] in (RTT_METRIC, LOSS_METRIC) for v in values)):
+            status = "unprobed"
+        interval = sample.get("receiverWindow") or sample.get("receiverInterval")
+        key = repr((sample.get("nativeJobId"), sample.get("jobStartedAt"), interval.get("start"), interval.get("end"))
+                   if isinstance(interval, dict) else sample.get("sequence"))
+        windows = found[row["demandId"]]
+        windows[key] = max(windows.get(key, status), status, key=_OUTCOMES.index)
+    return [dict(demandId=demand, **{name: list(windows.values()).count(name) for name in _OUTCOMES})
+            for demand, windows in found.items()]
+
+
 def freeze_final(snapshot, stage, now):
     report = snapshot.get("managementReport")
     if not report or report["final"] or stage not in ("cleaning", "completed", "failed"):
         return
+    # Computed once, from what was retained at the cut-off; an interrupted trial does not erase this history.
+    report["windowOutcomes"] = _window_outcomes(snapshot, now)
     policy = report.get("qosPolicy") or {}
     observed = ("observation", "protectedObservation") if "protectedDemandId" in (
         policy.get("requested") or {}) else ("observation",)
@@ -270,47 +302,57 @@ def upf_health(name, view, bound_since, previous):
                 lossObserved=status == "association_lost" or bool(previous and previous["lossObserved"]))
 
 
+def initial_placement(snapshot):
+    """Local reporting: completed initial bindings per UE; multiple demands can share a PDU session."""
+    rows = snapshot.get("startupReceipt", {}).get("demands", ())
+    # Only rerouting sets sessionOperationId; a moved UE's current UPF is not its initial one.
+    moved = {row["ueId"] for row in rows if row.get("sessionOperationId")}
+    bound, offered = {}, {}
+    for row in rows:
+        # Cleanup clears pduEstablished when it releases a session; the completed step keeps the history.
+        if row.get("ueId") not in moved and row.get("pduSessionId") and row.get("upfId") and (
+                row.get("pduEstablished") or "session-active" in row.get("completedSteps", ())):
+            key = row["ueId"], row["pduSessionId"]
+            name = row["upfId"]
+            # A later demand can reuse a session created for the first one in this run.
+            if key not in bound or row.get("reusedPdu") is False:
+                bound[key] = name, row.get("reusedPdu")
+            rates = offered.setdefault(key, dict(ul=0, dl=0))
+            if row.get("direction") not in ("ul", "dl", "bidirectional") or row.get("offeredBps") is None:
+                rates.clear()
+            for leg in rates:
+                if row["direction"] in (leg, "bidirectional"):
+                    rates[leg] += row["offeredBps"]
+    placed = {}
+    for key, (name, reused) in bound.items():
+        if reused is False:
+            item = placed.setdefault(name, dict(upf=name, count=0, ul=0, dl=0))
+            item["count"] += 1
+            if not offered[key]:
+                item["ul"] = item["dl"] = None
+            elif item["ul"] is not None:
+                for leg, bps in offered[key].items():
+                    item[leg] += bps
+    return dict(reused=sum(reused is True for _, reused in bound.values()), placed=placed)
+
+
 def project(snapshot, *, now=None):
     if not snapshot or "managementReport" not in snapshot:
         return snapshot
     report, stage = dict(snapshot["managementReport"]), snapshot["stage"]
     report.pop("observeOnly", None)
     requested = report.pop("startupUpfRequested", None)
+    frozen = report.pop("initialPlacement", None)  # Private: frozen at the running transition.
     if plan := snapshot.get("initialUpfPlan"):
-        # Per UE, count only completed initial bindings. Multiple demands can share a PDU session.
-        bound, offered = {}, {}
-        for row in snapshot.get("startupReceipt", {}).get("demands", ()):
-            # Cleanup clears pduEstablished when it releases a session; the completed step keeps the history.
-            if row.get("pduSessionId") and row.get("upfId") and (
-                    row.get("pduEstablished") or "session-active" in row.get("completedSteps", ())):
-                key = row["ueId"], row["pduSessionId"]
-                name = row["upfId"]
-                # A later demand can reuse a session created for the first one in this run.
-                if key not in bound or row.get("reusedPdu") is False:
-                    bound[key] = name, row.get("reusedPdu")
-                rates = offered.setdefault(key, dict(ul=0, dl=0))
-                if row.get("direction") not in ("ul", "dl", "bidirectional") or row.get("offeredBps") is None:
-                    rates.clear()
-                for leg in rates:
-                    if row["direction"] in (leg, "bidirectional"):
-                        rates[leg] += row["offeredBps"]
-        placed = {}
-        for key, (name, reused) in bound.items():
-            if reused is False:
-                item = placed.setdefault(name, dict(upf=name, count=0, ul=0, dl=0))
-                item["count"] += 1
-                if not offered[key]:
-                    item["ul"] = item["dl"] = None
-                elif item["ul"] is not None:
-                    for leg, bps in offered[key].items():
-                        item[leg] += bps
+        initial = frozen or initial_placement(snapshot)
+        placed = initial["placed"]
         loads = _map(plan.get("pathLoads"))
         ceilings = {name: dict(ceilingBps=[_amount(v) for v in values]) for name in placed
                     if isinstance(values := _map(loads.get(name)).get("ceilingBps"), list)}
         # Allow-list: the durable plan also holds cleanup proof (UID, grant, diagnostics) that never leaves.
         report["initialUpf"] = _present(dict(
             strategy=plan.get("strategy"), reason=plan.get("reason"),
-            reused=sum(reused is True for _, reused in bound.values()),
+            reused=initial["reused"],
             assignments=[placed[name] for name in sorted(placed)], pathLoads=ceilings or None,
             startup=_startup(plan, requested, snapshot, placed)))
     rows = (snapshot.get("startupReceipt") or {}).get("demands") or ()

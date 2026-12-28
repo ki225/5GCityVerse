@@ -233,6 +233,60 @@ function UpfHealth({ report }: { report: ManagementReport }) {
   </details>
 }
 
+const sampleTime = (at: number | null) => at === null ? '時間未記錄' : `${displayTime(at)} UTC+8`
+const missingText = (reason: string, at: number | null) => `無法取得（${label(reason)}）· ${sampleTime(at)}`
+
+// 本機顯示策略（非 3GPP）：只呈現回合結束時仍有效的快取樣本；缺值不補零，不由介面合計推算各 QoS Flow 的下行或吞吐量。
+function PlaneObservation({ report, name }: { report: ManagementReport; name: Name }) {
+  if (report.planeObservationInvalid) return <p data-testid="plane-observation" role="alert" className="text-red-700">5GC 資料面紀錄格式無法辨識。</p>
+  const seen = report.planeObservation
+  if (!seen) return null
+  return <details data-testid="plane-observation" className="rounded border p-2 text-xs">
+    <summary className="font-semibold">回合結束 5GC 資料面明細 · {sampleTime(seen.capturedAt)}</summary>
+    <p className="text-slate-600">各項是非同步快取樣本（擷取當時仍在有效期內），不一定取自政策生效期間；與接收端達標判定是不同量測，也不能證明個別 QoS Flow 有流量。</p>
+    {seen.upfs.length === 0 && <p>沒有 UPF 樣本。</p>}
+    {seen.upfs.map((row, i) => <div key={i} className="mt-1">
+      <p className="font-semibold">{row.upf}（Pod 合計）</p>
+      {row.reason ? <p className="text-amber-700">介面：{missingText(row.reason, row.observedAt)}</p> : <>
+        <p>介面取樣 {sampleTime(row.observedAt)}，區間 {amount(row.seconds, '秒')}</p>
+        {row.interfaces.length === 0 && <p>沒有介面讀值。</p>}
+        {row.interfaces.map(port => <p key={port.name}>{port.name.toUpperCase()}：RX {formatRate(port.rxBps)}／TX {formatRate(port.txBps)}
+          ；丟棄 {port.drops}；錯誤 {port.errors}；限速器丟棄 {port.policeDrops ?? '無資料'}；限速上限 {amount(port.ceilingBps, 'bps')}</p>)}
+      </>}
+      {row.resourceReason ? <p className="text-amber-700">CPU／記憶體：{missingText(row.resourceReason, row.resourceAt)}</p>
+        : <p>CPU {amount(row.cpuM, 'mCPU')}；記憶體 {amount(row.memoryBytes === null ? null : row.memoryBytes / 1048576, 'MiB')} · {sampleTime(row.resourceAt)}</p>}
+    </div>)}
+    {seen.demands.map((row, i) => <div key={i} className="mt-1">
+      <p className="font-semibold">{name(row.demandId)} · {row.upf} · PDU Session {row.sessionId ?? '無資料'}</p>
+      {row.flowReason ? <p className="text-amber-700">UE QoS Flow：{missingText(row.flowReason, row.flowAt)}</p>
+        : <p>UE 累計上行封包：{row.flows.map(f => `QFI ${f.qfi}（5QI ${f.fiveQi ?? '—'}）${f.uplinkPackets ?? '無資料'}`).join('、') || '沒有紀錄'} · {sampleTime(row.flowAt)}</p>}
+      {row.rulesReason ? <p className="text-amber-700">UPF 已安裝 QFI：{missingText(row.rulesReason, row.rulesAt)}</p>
+        : <p>UPF 已安裝 QFI：{row.installedQfis.join('、') || '無'}（已安裝不代表有封包匹配） · {sampleTime(row.rulesAt)}</p>}
+    </div>)}
+  </details>
+}
+
+type WindowCounts =Omit<NonNullable<ManagementReport['windowOutcomes']>[number], 'demandId'>
+const windowText = ({ met, violated, unknown, unprobed }: WindowCounts) =>
+  `達標 ${met}、未達標 ${violated}、無法判定 ${unknown}、未探測 ${unprobed}`
+
+// 本機顯示策略（非 3GPP）：只列保留樣本的次數，不換算比例；未探測不列入達標判定。
+function WindowOutcomes({ report, name }: { report: ManagementReport; name: Name }) {
+  if (report.windowOutcomesInvalid) return <p role="alert" className="text-red-700">量測窗口次數紀錄格式無法辨識。</p>
+  const rows = report.windowOutcomes
+  if (!rows) return null
+  const total = rows.reduce<WindowCounts>((sum, row) => ({ met: sum.met + row.met, violated: sum.violated + row.violated,
+    unknown: sum.unknown + row.unknown, unprobed: sum.unprobed + row.unprobed }), { met: 0, violated: 0, unknown: 0, unprobed: 0 })
+  return <details data-testid="window-outcomes" className="rounded border p-2">
+    <summary className="font-semibold">保留樣本的量測窗口次數</summary>
+    {rows.length ? <>
+      <p>合計（各需求分別計數）：{windowText(total)}</p>
+      {rows.map(row => <p key={row.demandId}>{name(row.demandId)}：{windowText(row)}</p>)}
+    </> : <p>沒有保留的量測窗口。</p>}
+    <p className="text-slate-600">僅統計回合結束時仍保留的樣本。速率未達標時，即使缺少探測也算未達標。其餘缺少必要量測的窗口歸入無法判定或未探測。</p>
+  </details>
+}
+
 export function Decisions({ rows,name, ids, empty = '尚無決策紀錄。' }: { rows: ManagementDecision[]; name: Name; ids: string[]; empty?: string }) {
   if (!rows.length) return <p>{empty}</p>
   return <>
@@ -653,6 +707,7 @@ function Live({ roundId, decisions, draft }: LiveProps) {
     {data === undefined && !failed && <p>讀取中。</p>}
     {data?.needsRenegotiation && <p className="text-amber-700">有需求持續未達標，回合結束後可查看報告並重新協商。</p>}
     {report && <UpfHealth report={report} />}
+    {report && <PlaneObservation report={report} name={name} />}
     {report && <SessionAmbr report={report} />}
     {report && <QosPolicyReport report={report} name={name} />}
     {data && !decisions && <>
@@ -791,9 +846,11 @@ function Report({ draft, report, samples }: { draft: DemandDraft; report: Manage
     {!report.baseline && <p>沒有調整前量測，無法比較前後差異。</p>}
     {!report.final && <p>沒有最終評估，無法判定結果。</p>}
     <UpfHealth report={report} />
+    <PlaneObservation report={report} name={name} />
     <SessionAmbr report={report} requested={draft.managementGoals?.sessionAmbrKbps} />
     <QosPolicyReport report={report} requested={draft.managementGoals?.qosPolicy} name={name} />
     <NfRestore report={report} />
+    <WindowOutcomes report={report} name={name} />
     <div className="max-h-96 space-y-2 overflow-auto">{compare(report, draft.managementGoals).map(demand => <div key={demand.id} className="rounded border p-2">
       <p className="font-semibold">{name(demand.id)} · {label(demand.after?.status ?? 'unknown')}</p>
       {demand.after && <AdoptedWindow row={demand.after} roundId={report.roundId} samples={samples} />}
@@ -907,6 +964,7 @@ function Questions({ draft, report, onNext }: { draft: DemandDraft; report: Mana
     <p className="text-slate-600">快速問答僅依本輪報告在瀏覽器內整理，不呼叫 AI 模型。</p>
     <Stale draft={draft} report={report} />
     <UpfHealth report={report} />
+    <PlaneObservation report={report} name={name} />
     <SessionAmbr report={report} requested={draft.managementGoals?.sessionAmbrKbps} />
     <QosPolicyReport report={report} requested={draft.managementGoals?.qosPolicy} name={name} />
     <div className="flex flex-wrap gap-2">{questions.map(([topic, text]) =>

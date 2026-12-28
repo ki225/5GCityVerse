@@ -17,7 +17,7 @@ from backend.onprem.domain.scenarios.management_report import startup_proven, up
 from backend.onprem.storage.core.connection import OperationalError, SQLITE_BUSY, SQLITE_LOCKED
 from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.orchestration.observations.data_plane import (
-    EVIDENCE_INTERVAL_SECONDS, SMF_REFRESH_SECONDS, _cached_smf_view, collect)
+    EVIDENCE_INTERVAL_SECONDS, SMF_REFRESH_SECONDS, _cached_smf_view, _smf_view, closing_summary, collect)
 from backend.onprem.intents.planning import scenario_tasks
 from backend.onprem.runtime.scenarios import pcc
 from backend.onprem.runtime.resources.upf_control import NativeSmfUpfClient
@@ -54,6 +54,7 @@ class CityScenarioExecution:
         self.evidence = {}
         self.smf_views = {}  # Shared by every round, so each UPF keeps one SMF read budget.
         self.evidence_limit = asyncio.Semaphore(4)
+        self.health_lock = asyncio.Lock()
         self.checked_interfaces = {}
         self.stopping = set()
 
@@ -465,36 +466,84 @@ class CityScenarioExecution:
                     rows = [r for r in demands
                             if r['state'] == 'traffic-active' and (run, r['demandId']) in self.monitors]
                 await collect(self.context, rows, cache, self.evidence_limit)
-                await self._record_upf_health(run, current, rows, cache, read_at)
+                await self._record_upf_health(run, cache, read_at, current)
             except Exception as error:  # Entries age out; the error text may hold identities.
                 LOG.warning('Round %s evidence sampling: %s', run, type(error).__name__)
             await asyncio.sleep(max(1, started + EVIDENCE_INTERVAL_SECONDS - loop.time()))
 
-    async def _record_upf_health(self, run, current, rows, cache, read_at):
-        """Summarise the cached SMF reads of serving UPFs, stored at most once per SMF refresh."""
-        if 'managementReport' not in current:
-            return
+    async def publish_upf_health(self, run, *, read=False):
+        """Session bindings changed: show the change now; `read` then takes one fresh SMF-only sample."""
+        try:
+            cache = self.evidence.setdefault(run, dict(ue={}, upf={}, gnb={}, smf=self.smf_views))
+            serving = await self._record_upf_health(run, cache, time.time())
+            if read and serving:
+                await asyncio.gather(*(_smf_view(self.context, cache['smf'], name, force=True)
+                                       for name in serving))
+                await self._record_upf_health(run, cache, time.time())
+        except Exception as error:  # Never fails the reroute; the error text may hold identities.
+            LOG.warning('Round %s UPF health refresh: %s', run, type(error).__name__)
+
+    async def _record_upf_health(self, run, cache, read_at, seen=None):
+        """Summarise the cached SMF reads of serving UPFs.
+
+        A changed binding is stored at once, anything else at most once per SMF refresh. Returns the serving UPFs.
+        """
+        # A reroute supersedes any older background pass. Reuse the normal sampler's snapshot.
+        async with self.health_lock:
+            if seen is not None and read_at <= cache.get('bindingChangeAt', 0):
+                return set()
+            if seen is None:
+                cache['bindingChangeAt'] = time.time()
+            current = seen if seen is not None else await asyncio.to_thread(self.store.current, run)
+            if (not current or 'managementReport' not in current or run in self.stopping
+                    or current['stage'] not in ('starting', 'running')):
+                return set()
+            return await self._store_upf_health(run, current, cache, read_at, seen)
+
+    @staticmethod
+    def _bound_sessions(current):
+        """Local rule: membership is the established sessions, whether or not their traffic is running."""
+        bound = defaultdict(set)
+        for r in current['startupReceipt']['demands'] if current else ():
+            if (r['state'] not in ('failed', 'cancelled') and r.get('pduEstablished')
+                    and r.get('pduSessionId') and r.get('upfId')):
+                bound[r['upfId']].add((r['demandId'], r.get('podUid'), r['pduSessionId']))
+        return bound
+
+    async def _store_upf_health(self, run, current, cache, read_at, seen):
+        bound, before = self._bound_sessions(current), self._bound_sessions(seen)
         stored = current.get('upfHealth', [])
         health = cache.setdefault('health', {row['upf']: row for row in stored})
         bindings = cache.setdefault('bindings', {})
-        serving = {r.get('upfId') for r in rows} - {None}
+        serving = set(bound)
+        changed = set(health) != serving
         for name in set(health) - serving:  # History keeps only a seen loss and claims no current state.
             if health[name]['lossObserved']:
                 health[name] = dict(health[name], status='unknown', sessionCount=None, accepting=None)
             else:
                 del health[name]
         for name in serving:
-            sessions = {(r['demandId'], r.get('podUid'), r.get('pduSessionId'))
-                        for r in rows if r.get('upfId') == name}
+            sessions = bound[name]
             if bindings.get(name, (None,))[0] != sessions:
-                bindings[name] = sessions, read_at
+                # A binding that changed during the SMF reads is proven only by a later read.
+                bindings[name] = sessions, read_at if before.get(name) == sessions else time.time()
+                changed = True
             view = _cached_smf_view(self.context.kube_cache, cache['smf'].get(name), name, time.time())
+            # Local rule: an SMF list shorter than this round's sessions on the UPF contradicts them.
+            count = view.get('sessionCount')
+            if type(count) is int and count < len({s[1:] for s in sessions}):
+                view = dict(view, reason='binding_mismatch')
             health[name] = upf_health(name, view, bindings[name][1], health.get(name))
+        for name in set(bindings) - serving:  # A UPF that is joined again must be proven again.
+            del bindings[name]
         values = [health[name] for name in sorted(health)]
-        if (values != stored and run not in self.stopping
-                and time.time() - cache.get('healthSavedAt', 0) >= SMF_REFRESH_SECONDS):
+        if values != stored and (changed or time.time() - cache.get('healthSavedAt', 0) >= SMF_REFRESH_SECONDS
+                                 # A fresh proof of a UPF last stored as unknown is not delayed either.
+                                 or any(v['sessionCount'] is not None and o['sessionCount'] is None
+                                        for v in values for o in stored if o['upf'] == v['upf'])):
             cache['healthSavedAt'] = time.time()
             await self.save(run, upfHealth=values)
+        return serving
 
     def monitor(self, run, row):
         if run not in self.samplers or self.samplers[run].done():
@@ -574,7 +623,9 @@ class CityScenarioExecution:
         for key in list(self.samplers):
             if run is None or key == run:
                 tasks.append(self.samplers.pop(key))
-                self.evidence.pop(key, None)
+        for key in list(self.evidence):  # A reroute refresh can leave evidence without a sampler.
+            if run is None or key == run:
+                del self.evidence[key]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -699,8 +750,15 @@ class CityScenarioExecution:
             if current['stage'] == 'failed' and not failed_startup:
                 return await self.save(run, stage='completed')
             return current
+        # Read before close_monitors drops the evidence; storage keeps only the first capture.
+        plane = None
+        if 'managementReport' in current:
+            try:
+                plane = closing_summary(self.context, current['startupReceipt']['demands'], self.evidence.get(run))
+            except Exception as error:  # Never blocks cleanup; the error text may hold identities.
+                LOG.warning('Round %s closing data-plane summary: %s', run, type(error).__name__)
         await self.close_monitors(run)
-        await self.save(run, stage='cleaning', cleanupStatus='pending')
+        await self.save(run, stage='cleaning', cleanupStatus='pending', planeObservation=plane)
         rows = current['startupReceipt']['demands']
         cache = self.context.kube_cache
         latency = ScenarioLatency(self.context, self.store, run)
