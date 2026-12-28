@@ -6,6 +6,7 @@ import logging
 from contextlib import nullcontext
 
 from backend.onprem.core.operation_step import operation_step
+from backend.onprem.domain.intents.management_goals import startup_contention
 from backend.onprem.governance.managed_actions import scale_rejection
 from backend.onprem.runtime.resources.kube_cache import TRANSIENT_FAILURES, KubectlError, failure_category
 from backend.onprem.runtime.scenarios.nf_inventory import (
@@ -240,7 +241,7 @@ class DecisionActions:
         action = dict(deployment=applied["deployment"], replicas=applied["previousReplicas"])
         return await self.scale(action, run=run, body=body, undo=applied)
 
-    async def scale(self, action, *, run=None, body=None, undo=None):
+    async def scale(self, action, *, run=None, body=None, undo=None, startup=False):
         spec = self.config["kubernetes_scale"]
         name, count = action["deployment"], action["replicas"]
         async with self.context.resource_locks.hold("nf-capacity"):
@@ -300,9 +301,14 @@ class DecisionActions:
                 if (uid, before["metadata"]["generation"], previous) != self.deployment:
                     raise RuntimeError("Deployment changed since approval")
                 policy = ((body or {}).get("managementGoals") or {}).get("qosPolicy")
-                if policy and undo is None and (policy.get("allowPathTrial") is not True or previous != 0
-                                                or count != 1 or spec["deployments"].get(name) != "UPF"):
-                    raise RuntimeError("Only one idle UPF may be started after the PCC trial")
+                if policy and undo is None:
+                    # Local policy: with a PCC consent, a 0→1 UPF start needs either the path trial or, before
+                    # establishment (TS 23.501 §6.3.3), the exact combined startup consent of this run.
+                    allowed = (startup_contention(body["managementGoals"])
+                               and body["cityScenarioDefinition"]["scenarioRunId"] == run
+                               if startup else policy.get("allowPathTrial") is True)
+                    if not allowed or previous != 0 or count != 1 or spec["deployments"].get(name) != "UPF":
+                        raise RuntimeError("Only one idle UPF may be started under this PCC consent")
                 if count == 0 and undo and undo.get("previousUpfs"):
                     from backend.onprem.runtime.scenarios.upf_routing import reroute
                     try:

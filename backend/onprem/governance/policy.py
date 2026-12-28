@@ -1,4 +1,5 @@
 from backend.onprem.core.errors import ApplicationError
+from backend.onprem.domain.intents.management_goals import startup_contention
 from backend.onprem.domain.scenarios.assurance import assurance
 from backend.onprem.governance.managed_actions import ACTION_FIELDS
 from backend.onprem.intents.planning.management_tasks import unverified
@@ -59,9 +60,17 @@ def _check_startup(body, current, action, deployment_before):
         run, revision = definition["scenarioRunId"], definition["scenarioRevision"]
         selection = goals.get("initialUpfSelection")
         if (selection not in ("fixed", "agent") or goals.get("allowScaling") is not False
-                or goals.get("allowReconnect") is not False or "qosPolicy" in goals):
+                or goals.get("allowReconnect") is not False
+                or "qosPolicy" in goals and not startup_contention(goals)):
             _decline(403, "startup_not_authorized", "管理目標未允許啟動前開啟 UPF")
         report = current["managementReport"]
+        if "qosPolicy" in goals:
+            # Local policy: the untouched PCC consent (TS 23.503 §6.3.1) of this round, between two known UEs.
+            policy, qos = goals["qosPolicy"], report["qosPolicy"]
+            ues = {d["demandId"]: d["ueId"] for d in definition["demands"]}
+            if (qos["status"] != "pending" or qos["requested"] != policy
+                    or ues[policy["targetDemandId"]] == ues[policy["protectedDemandId"]]):
+                _decline(403, "startup_not_authorized", "管理目標未允許啟動前開啟 UPF")
         if (not body.get("intentId") or report.get("intentId") != body["intentId"]
                 or report["roundId"] != run or report["revision"] != revision
                 or current["startupReceipt"]["scenarioRevision"] != revision):

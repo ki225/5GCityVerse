@@ -147,6 +147,18 @@ export const metricUnits: Record<GoalMetric, { unit: string; scale: number; comp
 export const formatGoal = (metric: GoalMetric, value: number) =>
   `${Number((value / metricUnits[metric].scale).toFixed(6))} ${metricUnits[metric].unit}`
 
+// 本機策略：唯一可同時授權「啟動前增開」與「多 UE 保護」的組合。先於建立 PDU Session 時選 UPF（TS 23.501 §6.3.3），
+// 仍有爭用才由 PCC rule 限速（TS 23.503 §6.3.1）；執行中不擴充、不重新連線。
+export function startupWithProtection(value: ManagementGoalsValue, demands: ServiceDemand[]) {
+  const policy = value.qosPolicy
+  if (value.allowStartupUpf !== true || policy?.trigger !== 'onContention') return false
+  const [target, guarded] = [policy.targetDemandId, policy.protectedDemandId].map(id => demands.find(row => row.demandId === id)?.ueId)
+  return (value.initialUpfSelection === 'agent' || value.initialUpfSelection === 'fixed') && policy.controller === value.initialUpfSelection
+    && value.allowScaling === false && value.allowReconnect === false && policy.allowPathTrial === undefined
+    && value.maxDecisions >= (policy.retryMaxKbps === undefined ? 2 : 3)
+    && Boolean(target && guarded && target !== guarded)
+}
+
 export function validateGoals(value: ManagementGoalsValue, demands: ServiceDemand[], bidirectional?: boolean): string[] {
   const errors: string[] = qosPolicyErrors(value, demands, bidirectional)
   const seen = new Set<string>()
@@ -167,8 +179,10 @@ export function validateGoals(value: ManagementGoalsValue, demands: ServiceDeman
     if (!Number.isInteger(target.priority) || target.priority < 1 || target.priority > 5) errors.push(`${name}的優先級須為 1 到 5 的整數。`)
   })
   if (!Number.isInteger(value.maxDecisions) || value.maxDecisions < 1 || value.maxDecisions > 20) errors.push('決策次數上限須為 1 到 20 的整數。')
-  if (value.initialUpfSelection && (value.allowScaling || value.qosPolicy || value.sessionAmbrKbps))
-    errors.push('新連線分配與執行中的網路調整須分別授權實驗。')
+  if (value.initialUpfSelection && (value.allowScaling || (value.qosPolicy && !startupWithProtection(value, demands)) || value.sessionAmbrKbps))
+    errors.push(value.allowStartupUpf && value.qosPolicy?.trigger === 'onContention'
+      ? '先分配新連線併用多 UE 保護時：兩者控制方式須相同、兩項需求須屬不同 UE、不可試用其他 UPF，決策次數上限至少 2（含第二上限時至少 3）。'
+      : '新連線分配與執行中的網路調整須分別授權實驗。')
   if (value.allowReconnect && !value.allowScaling) errors.push('允許重新連線必須同時允許擴充。')
   if (value.allowStartupUpf !== undefined && (value.allowStartupUpf !== true || !value.initialUpfSelection
     || value.allowScaling || value.allowReconnect)) errors.push('啟動前增開 UPF 僅限新連線分配實驗，且不可授權執行中的調整。')

@@ -86,7 +86,8 @@ def balanced_link(topology, cell, application_site, loads, weights=None, incomin
     3GPP TS 23.501 §6.3.3 lets the SMF weigh UPF load, location, DNN and S-NSSAI in UPF selection; the
     ranking, the equivalence margin and session count as the load are local policy, not proof of capacity.
     """
-    preferred = serving_link(topology, cell)
+    # Local policy: the reference is the nominal ranking's best among `loads`, never an ineligible UPF.
+    preferred = serving_link(topology, dict(cell, readyUpfs=loads))
     model, enabled = load_latency_model(topology)
     sites = topology['city']['sites']
     # A demand whose application is not created yet will be placed centrally.

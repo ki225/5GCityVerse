@@ -51,6 +51,8 @@ const stopLabels: Record<string, string> = {
   qos_not_triggered: '基準已達標，未向 PCF 請求政策', qos_interrupted: '先前的政策嘗試中斷，未重送', qos_failed: 'PCF 政策套用未能驗證',
   qos_observed: '政策讀回後已取得一次量測', pdu_session_terminated: 'PDU Session 已終止',  // 本機顯示策略（非 3GPP）：不列入 cleanStops，不視為目標成功。
   measurement_image_mismatch: '流量工具版本與應用服務不一致，RTT 量測窗可能無法對齊，已停止後續決策',
+  combined_not_authorized: '授權內容不符合「啟動前分配＋競爭保護」組合，未執行競爭保護',
+  startup_plan_unproven: '啟動前 UPF 分配紀錄缺漏或增開結果未證實，未執行競爭保護',
 }
 export function stopText(report: ManagementReport) {
   if (!report.stopReason) return '沒有記錄自動停止原因。'
@@ -61,7 +63,7 @@ export function stopText(report: ManagementReport) {
   if (report.stopReason === 'qos_not_triggered' && report.qosPolicy?.profileChoice?.action === 'hold')
     return '回合停止原因：設定檔選擇結果為維持不變，未向 PCF 請求政策'
   if (report.stopReason === 'qos_not_triggered' && report.qosPolicy?.requested.protectedDemandId)
-    return '回合停止原因：未向 PCF 請求限速（維持不變或條件不符），詳見政策紀錄'
+    return `回合停止原因：${report.initialUpf ? '啟動前 UPF 分配已執行；競爭保護' : ''}未向 PCF 請求限速（維持不變或條件不符），詳見政策紀錄`
   return `回合停止原因：${stopLabels[report.stopReason] ?? contentionReason(report.stopReason)}`
 }
 const cleanStops = new Set(['goals_met', 'manual_stop', 'observation_only', 'session_ambr_unchanged', 'qos_not_triggered', 'qos_observed'])
@@ -310,6 +312,7 @@ const contentionReasons: Record<string, string> = {
   contention_path_not_shared: '兩項需求不符合「不同 UE、同一 UPF、流量進行中」', protected_not_violated: '受保護需求未持續未達標',
   target_below_cap: '未確認背景流量超過同意的上限，或缺少同方向的壅塞證據', fixed_rule: '受保護需求持續未達標，依固定規則',
   contention_binding_unverified: '無法核對兩項需求的連線、政策基準與服務 UPF', contention_stale: '決定期間狀態已變更，未套用',
+  combined_not_authorized: '授權內容不符合「啟動前分配＋競爭保護」組合', startup_plan_unproven: '啟動前 UPF 分配紀錄缺漏或增開結果未證實',
 }
 // 未知代碼只在符合固定代碼格式時顯示，其他文字一律不原樣呈現。
 const contentionReason = (code: string) => qosReasons[code] ?? contentionReasons[code]
@@ -463,17 +466,35 @@ function startupText({ startup, startupInvalid }: InitialUpf) {
 const startupTouched = (initial: InitialUpf | undefined) => Boolean(initial?.startupInvalid
   || initial?.startup && !['not_activated', 'skipped'].includes(initial.startup.status))
 
+// 本機顯示策略（非 3GPP）：同一回合含啟動前分配（TS 23.501 §6.3.3）與競爭保護（TS 23.503 §6.3.1）時，說明為何有或沒有 PCF 動作。
+function combinedText({ initialUpf, qosPolicy: qos, final }: ManagementReport) {
+  if (!initialUpf || !qos?.requested.protectedDemandId) return null
+  const measured = Boolean(qos.observation && qos.protectedObservation)
+  const why = qos.status === 'skipped'
+    ? qos.reason === 'contention_path_not_shared' && measured ? '量測確認兩項需求由不同 UPF 服務，沒有實際共用路徑，因此未向 PCF 請求限速'
+      : qos.reason === 'protected_not_violated' ? '受保護需求未持續未達標，因此未向 PCF 請求限速'
+        : `未向 PCF 請求限速：${contentionReason(qos.reason ?? qos.selection?.reason ?? 'evidence_insufficient')}`
+    : qos.selection?.action === 'apply' ? '受保護需求持續未達標且符合共用 UPF 等限速條件，因此依授權向 PCF 請求限速'
+      : final ? '沒有向 PCF 請求限速的紀錄' : '尚在量測是否需要限速'
+  return `本輪同時授權啟動前 UPF 分配（僅新連線）與競爭保護：${why}。`
+}
+
+function initialText(initial: InitialUpf) {
+  const { strategy, reason, assignments, reused } = initial
+  const method = strategy === 'offered' ? '按設定的流量需求' : strategy === 'sessions' ? '按連線數' : '沿用預設路徑'
+  const source = reason === 'model' ? 'AI 選擇' : reason === 'fixed' ? '固定規則' : reason === 'timeout' ? '模型逾時'
+    : reason === 'single_path' ? '僅一條路徑' : reason === 'insufficient_evidence' ? '可用 UPF 不足' : '未取得模型決策'
+  const placed = assignments.map(a => a.upf + ' × ' + a.count +
+    (a.ul != null && a.dl != null ? `（設定上行 ${formatRate(a.ul)}、下行 ${formatRate(a.dl)}）` : '') +
+    (a.ceilingUl != null ? `，選路前 N6 上行 IPv4 限速 ${formatRate(a.ceilingUl)}` : '') +
+    (a.ceilingDl != null ? `，選路前 N3 下行 IPv4 限速 ${formatRate(a.ceilingDl)}` : ''))
+  return `${source} · ${method}。新連線分配 ${placed.join('、') || '尚無'}，沿用既有連線 ${reused} 個。${startupText(initial)}`
+}
+
 export function noDecisionText(report: ManagementReport | undefined) {
   if (report?.initialUpf) {
-    const { strategy, reason, assignments, reused } = report.initialUpf
-    const method = strategy === 'offered' ? '按設定的流量需求' : strategy === 'sessions' ? '按連線數' : '沿用預設路徑'
-    const source = reason === 'model' ? 'AI 選擇' : reason === 'fixed' ? '固定規則' : reason === 'timeout' ? '模型逾時'
-      : reason === 'single_path' ? '僅一條路徑' : reason === 'insufficient_evidence' ? '可用 UPF 不足' : '未取得模型決策'
-    const placed = assignments.map(a => a.upf + ' × ' + a.count +
-      (a.ul != null && a.dl != null ? `（設定上行 ${formatRate(a.ul)}、下行 ${formatRate(a.dl)}）` : '') +
-      (a.ceilingUl != null ? `，選路前 N6 上行 IPv4 限速 ${formatRate(a.ceilingUl)}` : '') +
-      (a.ceilingDl != null ? `，選路前 N3 下行 IPv4 限速 ${formatRate(a.ceilingDl)}` : ''))
-    return `${source} · ${method}。新連線分配 ${placed.join('、') || '尚無'}，沿用既有連線 ${reused} 個。${startupText(report.initialUpf)}`
+    const pcf = pcfSummary(report)
+    return initialText(report.initialUpf) + (pcf ? `${combinedText(report) ?? ''}${pcf}` : '')
   }
   const pcf = pcfSummary(report)
   return pcf ? `沒有 NF 調整等代理決策紀錄。${pcf}` : '尚無決策紀錄。'
@@ -528,6 +549,7 @@ export function QosPolicyReport({ report, requested, name = id => id }: { report
       finalSequence={report.final ? report.final.demands.find(row => row.id === id)?.sequence ?? null : undefined} />
     return <div data-testid="qos-policy" className="space-y-1 rounded border p-2">
       {header}
+      {report.initialUpf && <p data-testid="combined-management">{combinedText(report)}啟動前分配：{initialText(report.initialUpf)}</p>}
       <p>控制方式：{qosControllers[controller]}</p>
       {tiered && <p className="font-semibold">第一上限：{pairText(ask.maxKbps, qos.direction)}{retry && `；另行同意的第二上限：${pairText(retry, qos.direction)}`}</p>}
       <p>{selection ? decisionText(selection, controller) : '尚無套用或維持的決定紀錄。'}</p>
@@ -673,7 +695,8 @@ function recommendations(report: ManagementReport, name: Name) {
   const kept = report.decisions.some(row => row.change && !row.rollback && !row.rollbackPending)
   const tried = report.decisions.some(row => row.action === 'scale_nf')
   return [
-    violated && (report.qosPolicy ? `${violated} 仍未達標；本輪走 PCF QoS 政策路徑，請先核對政策狀態與各項診斷。`
+    violated && (report.qosPolicy && report.initialUpf ? `${violated} 仍未達標；本輪同時含啟動前 UPF 分配與競爭保護，請先核對兩者紀錄與各項診斷。`
+      : report.qosPolicy ?`${violated} 仍未達標；本輪走 PCF QoS 政策路徑，請先核對政策狀態與各項診斷。`
       : kept ?`${violated} 調整資源後仍未達標；建議先核對各項診斷，或重新協商目標值。`
       : tried ? `${violated} 未達標，且嘗試的資源調整未確認保留；請先核對決策紀錄中的失敗或回復原因。`
       : startupTouched(report.initialUpf) ? `${violated} 未達標。本輪曾進行啟動前增開 UPF，請先核對增開狀態與各項診斷。`

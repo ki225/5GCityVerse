@@ -10,7 +10,9 @@ import msgspec
 
 from backend.onprem.core.struct_digest import digest
 from backend.onprem.domain.intents.city_resolution import OBSERVE_CONTINUITY
+from backend.onprem.domain.intents.management_goals import startup_contention
 from backend.onprem.domain.scenarios.lifecycle import round_released
+from backend.onprem.domain.scenarios.management_report import startup_proven
 from backend.onprem.storage.core.connection import OperationalError, SQLITE_BUSY, SQLITE_LOCKED
 from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.orchestration.observations.data_plane import EVIDENCE_INTERVAL_SECONDS, collect
@@ -141,7 +143,7 @@ class CityScenarioExecution:
             actions = DecisionActions(self.context, runner.providers, recheck=recheck,
                                       deployment=grant['deployment'], control_revision=startup['controlRevision'])
             dispatched = True
-            result = await actions.scale(choice, run=run, body=body)
+            result = await actions.scale(choice, run=run, body=body, startup=True)
         except (Exception, asyncio.CancelledError) as error:
             evidence = (getattr(error, 'safe_evidence', None) if dispatched
                         else dict(status='skipped', written=False))
@@ -211,7 +213,8 @@ class CityScenarioExecution:
             # Opt-in for this one pre-start change only; it grants no ongoing scaling or reconnection.
             opted = (goals.get('allowStartupUpf') is True and selection in ('fixed', 'agent')
                      and goals.get('allowScaling') is False and goals.get('allowReconnect') is False
-                     and not goals.get('qosPolicy') and not reconcile and current.get('agentMode') != 'manual')
+                     and (not goals.get('qosPolicy') or startup_contention(goals))
+                     and not reconcile and current.get('agentMode') != 'manual')
             candidate = await self._startup_candidate(config, definition) if opted else None
             if selection == 'fixed':
                 plan = dict(strategy='sessions', reason='fixed')
@@ -244,14 +247,12 @@ class CityScenarioExecution:
             await self.save(run, initialUpfPlan=plan)
             if start:
                 await self._start_upf(run, body, config, plan, samples, wire)
-        startup = (plan or {}).get('startup')
         # Local policy: a spare whose write is neither proven nor proven absent or undone is never adopted.
-        if (startup and startup['status'] not in ('applied', 'skipped')
-                and (startup.get('diagnostic') or {}).get('status') != 'success'):
+        if plan and not startup_proven(plan):
             setup_error = setup_error or 'Startup UPF change is unproven; end this round'
         strategy = (plan or {}).get('strategy')
-        peers = rows if (goals.get('allowScaling') and not goals.get('qosPolicy')
-                         or strategy in ('offered', 'sessions')) else None
+        # Any authorised initial placement, a hold included, proves the UPF of each new session.
+        peers = rows if goals.get('allowScaling') and not goals.get('qosPolicy') or selection else None
         if strategy != 'offered':
             rates = {}
         upf_views = {}
@@ -316,7 +317,7 @@ class CityScenarioExecution:
                         raise RuntimeError(setup_error)
                     ops = DemandResources(self.context, run, demand, participants[demand.ue_id], row, config,
                                           services[demand.ue_id], peers=peers, views=upf_views, rates=rates,
-                                          limits=limits if samples else None)
+                                          limits=limits if samples else None, prefer=strategy == 'preferred')
                     if not ops.target:
                         raise RuntimeError(f'{demand.ue_id} has no ready gNB in range supporting the requested services')
                     job = ScenarioJob(self.context.kube_cache, row)

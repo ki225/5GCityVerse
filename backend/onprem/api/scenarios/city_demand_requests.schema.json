@@ -74,7 +74,25 @@
       "then": {"properties": {"allowScaling": {"const": true}}},
       "dependentSchemas": {
         "allowStartupUpf": {"required": ["initialUpfSelection"], "properties": {"allowScaling": {"const": false}, "allowReconnect": {"const": false}}},
-        "initialUpfSelection":{"properties": {"allowScaling": {"const": false}}, "not": {"required": ["qosPolicy"]}},
+        "initialUpfSelection": {
+          "$comment": "Local consent: the only mix with a PCC cap (TS 23.503 section 6.3.1) is a pre-establishment UPF start (TS 23.501 section 6.3.3) with onContention, one controller, no path trial.",
+          "properties": {"allowScaling": {"const": false}},
+          "if": {"required": ["qosPolicy"]},
+          "then": {
+            "required": ["allowStartupUpf"],
+            "properties": {
+              "allowReconnect": {"const": false}, "maxDecisions": {"minimum": 2},
+              "qosPolicy": {"required": ["trigger", "controller"], "properties": {"trigger": {"const": "onContention"}}, "not": {"required": ["allowPathTrial"]}}
+            },
+            "allOf": [
+              {"if": {"properties": {"initialUpfSelection": {"const": "fixed"}}},
+                "then": {"properties": {"qosPolicy": {"properties": {"controller": {"const": "fixed"}}}}},
+                "else": {"properties": {"qosPolicy": {"properties": {"controller": {"const": "agent"}}}}}},
+              {"if": {"properties": {"qosPolicy": {"required": ["retryMaxKbps"]}}},
+                "then": {"properties": {"maxDecisions": {"minimum": 3}}}}
+            ]
+          }
+        },
         "qosPolicy": {
         "if": {"properties": {"qosPolicy": {"required": ["allowPathTrial"]}}},
         "then": {"properties": {"allowScaling": {"const": true}, "allowReconnect": {"const": true}, "maxDecisions": {"minimum": 2}}},

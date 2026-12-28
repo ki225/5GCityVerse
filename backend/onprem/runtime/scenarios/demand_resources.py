@@ -4,6 +4,7 @@ import ipaddress
 import json
 from contextlib import contextmanager
 from http.client import HTTPException
+from urllib.error import HTTPError
 
 from backend.onprem.core.struct_digest import digest
 from backend.onprem.domain.city.profiles import DIRECTIONAL_RECEIVER_INTERVAL_SECONDS
@@ -18,14 +19,19 @@ from backend.onprem.runtime.ue.service_paths import balanced_link, serving_link
 from backend.onprem.runtime.traffic.scenario_job import echo_profile
 
 
+UPF_VIEW_SECONDS = 5  # Local freshness bound, not a 3GPP timer.
+
+
 def labels(run, demand):
     return {'cityverse.io/scenario-run': digest(run)[:40], 'cityverse.io/demand': digest(demand)[:40]}
 
 
 class DemandResources:
     def __init__(self, context, run, demand, participant, row, config, services=None, *, peers=None, views=None, rates=None,
-                 limits=None):
+                 limits=None, prefer=False):
         # The round shares reservations only when startup placement or NF scaling is authorized.
+        # `prefer`: keep the nominal path while it is proven usable, instead of balancing.
+        self.prefer, self.rejected, self.activated = prefer, set(), False
         self.rates = rates
         self.limits = limits
         # `views` holds the round's in-flight UPF reads, so concurrent starters share one per UPF.
@@ -94,20 +100,15 @@ class DemandResources:
         return dict(upfId=upf, upfSelection=selection)
 
     async def _balance(self):
-        """UPF for a PDU session not yet established; None keeps the placement's choice unrecorded."""
-        ue, preferred, prior = self.demand.ue_id, self.row['upfId'], self.row.get('upfSelection')
+        """UPF for a PDU session not yet established; raises when none is proven usable."""
+        ue, prior = self.demand.ue_id, self.row.get('upfSelection')
         cell = next((c for c in available_cells(self.context, self.topology, self.position, self.services)
                      if c['id'] == self.row.get('actualGnbId')), None)
         if not cell:
-            return None
+            raise RuntimeError(f'No proven UPF for {ue}: serving gNB is no longer available')
         uplinks = [link['targetId'] for link in self.topology['city']['n3Links']
                    if link['direction'] == 'uplink' and link['sourceId'] == cell['workload']
                    and link['targetId'] in self.smf['targets'] and link['targetId'] in cell.get('readyUpfs', ())]
-        # A retry keeps the reservation other starters have already counted.
-        if prior and prior['selectedUpfId'] == preferred and preferred in uplinks:
-            return dict(upfId=preferred, upfSelection=prior)
-        if len(uplinks) < 2:
-            return self._decide(uplinks[0], preferred, 'single_option') if uplinks else None
 
         def reserved():
             # Only decided or established rows: a bare placement is still speculative.
@@ -115,21 +116,45 @@ class DemandResources:
                     if r is not self.row and r.get('upfId') and r.get('state') not in ('failed', 'cancelled')
                     and (r.get('upfSelection') or r.get('pduEstablished'))}
 
-        if reserved().get(ue) in uplinks:
-            return self._decide(reserved()[ue], preferred, 'ue_session_binding')
-
         city = self.commission.city
         service = next(s for s in city.profile(city.definition.service_catalog_ref, 'services').services
                        if s.id == self.demand.service_id)
         wanted = (service.sst, (service.sd or '').upper(), service.dnn)
         views = dict(zip(uplinks, await asyncio.gather(*map(self._upf_view, uplinks))))
-        # TS 23.501 §6.3.3: the UPF must serve this DNN and S-NSSAI over an established N4 association.
-        views = {name: v for name, v in views.items()
-                 if v and all(v[k] for k in ('complete', 'registered', 'pfcp_associated', 'accepting',
-                                             'services_complete'))
-                 and wanted in {(s['sst'], s['sd'].upper(), s['dnn']) for s in v['services']}}
+        # TS 23.501 §6.3.3: the UPF must serve this DNN and S-NSSAI.
+        # TS 29.244 §6.2.6: it needs an established PFCP (N4) association before it can take a session.
+        blocked = {}
+        for name, v in views.items():
+            missing = ['census'] if not v else [k for k in ('complete', 'registered', 'pfcp_associated',
+                                                            'accepting', 'services_complete') if not v[k]]
+            if not missing and wanted not in {(s['sst'], s['sd'].upper(), s['dnn']) for s in v['services']}:
+                missing = ['DNN/S-NSSAI']
+            if name in self.rejected:  # Local policy: a retry never returns to a link the SMF refused.
+                missing = ['refused by SMF']
+            if missing:
+                blocked[name] = 'no ' + ', '.join(missing) if name not in self.rejected else missing[0]
+        views = {name: v for name, v in views.items() if name not in blocked}
         # No await from here to _decide(): reading and reserving the load is atomic in this event loop.
         taken = reserved()
+        bound = taken.get(ue)
+        if not views or bound and bound not in views:
+            for name in uplinks:  # A retry reads again.
+                self.views.pop(name, None)
+            self.row['upfSelection'] = None
+            detail = '; '.join(f'{name}: {why}' for name, why in blocked.items()) or 'no Pod-ready uplink'
+            if bound:
+                detail = f'UE session is bound to {bound}; {detail}'
+            raise RuntimeError(f'No proven UPF for {ue}: {detail}')
+        nominal = serving_link(self.topology, cell)['targetId']
+        # A retry keeps the reservation other starters have already counted, only while still proven.
+        if prior and prior['selectedUpfId'] in views and bound in (None, prior['selectedUpfId']):
+            return dict(upfId=prior['selectedUpfId'], upfSelection=prior)
+        if bound:
+            return self._decide(bound, nominal, 'ue_session_binding')
+        if self.prefer and nominal in views:
+            return self._decide(nominal, nominal, 'preferred')
+        if len(uplinks) == 1:
+            return self._decide(uplinks[0], nominal, 'single_option')
         round_supis = {b.supi for b in self.commission.bindings if b.ue_id == ue or b.ue_id in taken}
         loads = {name: sum(upf == name for upf in taken.values())
                  + len({(s['supi'], s['sessionId']) for s in view['sessions'] if s['supi'] not in round_supis})
@@ -146,15 +171,16 @@ class DemandResources:
                 estimates[name] = self.limits(name, [k for k, v in taken.items() if v == name], ue)
         link, candidates = balanced_link(self.topology, cell, self.row.get('applicationSite'), loads,
                                          weights, rates[ue] if weights else None, estimates)
-        if not link:  # Fail closed: nothing proves another UPF, so keep the unbalanced choice.
-            return self._decide(preferred, preferred, 'no_proven_equivalent_upf')
-        return self._decide(link['targetId'], preferred, 'least_offered' if weights else 'least_sessions', candidates)
+        reason = 'preferred_unusable' if self.prefer else 'least_offered' if weights else 'least_sessions'
+        return self._decide(link['targetId'], nominal, reason, candidates)
 
     async def _upf_view(self, name):
-        task = self.views.get(name)
-        if not task or task.done():  # Only concurrent reads are shared; a finished one is stale.
-            task = self.views[name] = asyncio.create_task(self._read_upf(name))
-        return await asyncio.shield(task)
+        task, now = self.views.get(name), asyncio.get_running_loop().time()
+        # Local policy: a round shares one successful read for UPF_VIEW_SECONDS; a failed one is not kept.
+        if not task or task[1].done() and (now - task[0] > UPF_VIEW_SECONDS or task[1].cancelled()
+                                           or task[1].exception() or not task[1].result()):
+            task = self.views[name] = now, asyncio.create_task(self._read_upf(name))
+        return await asyncio.shield(task[1])
 
     async def _read_upf(self, name):
         """A complete view of one UPF, or None; the SMF refuses a census that changes while being read."""
@@ -231,20 +257,37 @@ class DemandResources:
     async def select_upf(self):
         # A single commissioned UPF is the SMF's only candidate. For a choice of
         # UPFs, install the native selector for this upcoming PDU before NAS.
-        if len(self.smf['targets']) == 1 and self.row['upfId'] in self.smf['targets']:
-            return {}
+        single = len(self.smf['targets']) == 1
         if self.row['upfId'] not in self.smf['targets']:
             raise ValueError(f"No configured SMF target for {self.row['upfId']}")
+        if single and self.peers is None:
+            return {}
         native = await self.control('status')
         if self.peers is None or native['sessionState'] not in ('absent', 'active'):
             return await self._session_target(native)
         # Local policy: an existing PDU session keeps its UPF; only a new session is balanced.
         if native['sessionState'] == 'active':
+            if single:
+                return {}
             preferred = self.row['upfId']
             actual = await self._session_target(native)
             return self._decide(actual['upfId'], preferred, 'active_session')
+        return await self._new_session_target(native)
+
+    async def _new_session_target(self, native):
         decision = await self._balance()
-        return dict(decision or {}, **await self._session_target(native))
+        if len(self.smf['targets']) == 1:
+            return decision
+        try:  # The SMF keeps the final decision.
+            return dict(decision, **await self._session_target(native))
+        except Exception as error:
+            upf = decision['upfId']
+            # Local policy: a 4xx or another UPF is a refusal; other errors only force a fresh proof.
+            if isinstance(error, RuntimeError) or isinstance(error, HTTPError) and error.code < 500:
+                self.rejected.add(upf)
+            self.views.pop(upf, None)
+            self.row['upfSelection'] = None
+            raise
 
     async def _session_target(self, native):
         client = NativeSmfUpfClient(self.smf['smfOrigin'], timeout=self.smf['requestTimeoutSeconds'])
@@ -285,7 +328,13 @@ class DemandResources:
         # establishment does not turn it into a session that predates this demand.
         operation = self.row.get('sessionOperationId') or 'pdu-' + self.row['jobId']
         requested = native['sessionState'] == 'absent'
+        decision = {}
         if requested:
+            if self.peers is not None:
+                if self.activated:  # An earlier attempt left no session: prove and pin again.
+                    self.views.pop(self.row['upfId'], None)
+                    decision = await self._new_session_target(native)
+                self.activated = True
             # 3GPP TS 23.502 §4.3.2.2.1: UE-requested PDU Session Establishment.
             await self.control('activate', dict(supi=identity.supi, incarnation=native['incarnation'],
                 operationId=operation, expectedRevision=native['revision'],
@@ -310,7 +359,7 @@ class DemandResources:
         if serving and serving['upfId'] != self.row['upfId']:
             raise RuntimeError(f"PDU for {service.id} is on {serving['upfId']}, not {self.row['upfId']}")
         reused = not requested and native.get('operationId') != operation
-        return dict(**serving, pduEstablished=True, reusedPdu=reused, ueIp=address, tun=tun,
+        return dict(decision | serving, pduEstablished=True, reusedPdu=reused, ueIp=address, tun=tun,
                     pduSessionId=native['nextPduSessionId'], sessionKey=dict(ueId=self.demand.ue_id,
                     pduSessionId=native['nextPduSessionId'], generation=native['incarnation']))
 

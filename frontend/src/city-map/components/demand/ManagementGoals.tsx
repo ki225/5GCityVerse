@@ -67,9 +67,14 @@ export function ManagementGoals({ demands, value: stored, onChange, disabled, on
   // 本機策略：需求清單一變動，尚未套用的多 UE 保護與啟動前增開同意即撤回（已套用者由 workspace model 清除）。
   useEffect(() => {
     setDraft(current => JSON.stringify(current) === committed ? current
-      : current.qosPolicy?.trigger === 'onContention' ? { ...current, qosPolicy: undefined, allowScaling: false, allowReconnect: false }
+      : current.qosPolicy?.trigger === 'onContention' ? { ...current, qosPolicy: undefined, allowScaling: false, allowReconnect: false, initialUpfSelection: undefined, allowStartupUpf: undefined }
       : current.allowStartupUpf ? { ...current, allowStartupUpf: undefined } : current)
   },[JSON.stringify(demands)])
+  // 本機策略：PCC 不可用時，併用同意整組撤回，不留下只剩啟動前增開或只剩保護的授權。
+  useEffect(() => {
+    if (!pccAvailable && !disabled) setDraft(current => current.allowStartupUpf && current.qosPolicy
+      ? { ...current, qosPolicy: undefined, initialUpfSelection: undefined, allowStartupUpf: undefined } : current)
+  }, [pccAvailable, disabled])
 
   const bidirectional = trafficDirection === 'bidirectional'
   const errors = validateGoals(draft, demands, bidirectional)
@@ -79,7 +84,10 @@ export function ManagementGoals({ demands, value: stored, onChange, disabled, on
   const policyAllowed = demands.length === 1 && unchanging && !draft.initialUpfSelection
   const contentionAllowed = demands.length >= 2 && unchanging && !draft.initialUpfSelection
   // 本機策略：政策任何變更都撤回第二上限同意，除非本次就是在填寫它。
+  const combined = contention && draft.allowStartupUpf === true
   const setPolicy = (patch: Partial<QosPolicy>) => setDraft({ ...draft,
+    // 本機策略：換控制方式即撤回併用同意，須重新勾選。
+    ...('controller' in patch && { initialUpfSelection: undefined, allowStartupUpf: undefined }),
     allowScaling: Boolean(patch.allowPathTrial), allowReconnect: Boolean(patch.allowPathTrial),
     qosPolicy: { ...policy!, retryMaxKbps: undefined, allowPathTrial: undefined, ...patch } })
   const withoutRetry = (goals: ManagementGoalsValue) => goals.maxDecisions === draft.maxDecisions || !goals.qosPolicy
@@ -232,7 +240,7 @@ export function ManagementGoals({ demands, value: stored, onChange, disabled, on
             <option value="agent">AI · 依現有連線與需求選擇分配方式</option>
           </select>
         </label>
-        {draft.initialUpfSelection && <>
+        {draft.initialUpfSelection && !policy && <>
           <p className="text-slate-600">只在啟動時選擇一次策略，僅分配新連線。保留既有連線，{draft.allowStartupUpf ? '' : '不調整副本，'}不調整 QoS 政策。</p>
           {/* TS 23.501 §6.3.3: 建立 PDU Session 時選擇 UPF。增開條件、次數與清理方式是本機策略。 */}
           <label className="flex gap-2"><input type="checkbox" checked={draft.allowStartupUpf === true}
@@ -259,7 +267,7 @@ export function ManagementGoals({ demands, value: stored, onChange, disabled, on
         {!pccAvailable && <p role="status" className="text-amber-700">本部署未開通動態 PCC（或無法確認），無法新增授權。{policy ? '請取消勾選並套用，否則啟動會被拒絕。' : ''}</p>}
         {/* TS 23.503 §6.3.1: PCF 的 PCC rule 限速。另行同意、觸發條件與控制方式是本機策略。 */}
         <label className="flex gap-2"><input type="checkbox" checked={contention} disabled={!contention && (Boolean(policy) || !contentionAllowed || !pccAvailable)}
-          onChange={event => setDraft({ ...draft, allowScaling: false, allowReconnect: false, qosPolicy: event.target.checked
+          onChange={event => setDraft({ ...draft, allowScaling: false, allowReconnect: false, ...(contention && { initialUpfSelection: undefined, allowStartupUpf: undefined }), qosPolicy: event.target.checked
             ? { profile: 'data', maxKbps: { ul: NaN, dl: NaN }, allowGbr: false, trigger: 'onContention', targetDemandId: '', protectedDemandId: '', controller: 'fixed' } : undefined })} />授權多 UE 保護：限制一項背景需求，保護另一項需求</label>
         <p className="text-slate-600">自動擴充的授權不包含此項。限兩項以上需求。只限制您選的背景需求，不改動發送流量與目標。兩者須屬不同 UE 且共用路徑，啟動後另行檢查。</p>
         {contention && <>
@@ -271,16 +279,21 @@ export function ManagementGoals({ demands, value: stored, onChange, disabled, on
           <label className="block">控制方式<select className={field} value={policy!.controller} onChange={event => setPolicy({ controller: event.target.value as QosPolicy['controller'] })}>
             {Object.entries(qosControllers).map(([key, text]) => <option key={key} value={key}>{text}</option>)}
           </select></label>
+          {/* TS 23.501 §6.3.3、TS 23.503 §6.3.1: 併用的條件與順序是本機策略。 */}
+          <label className="flex gap-2"><input type="checkbox" checked={combined}
+            disabled={!combined && (!pccAvailable || Boolean(policy!.allowPathTrial) || !(draft.maxDecisions >= (policy!.retryMaxKbps ? 3 : 2)))}
+            onChange={event => setDraft({ ...draft, initialUpfSelection: event.target.checked ? policy!.controller : undefined, allowStartupUpf: event.target.checked ? true : undefined })} />先分配新連線，仍有爭用再保護（含啟動前增開一台 UPF）</label>
+          <p className="text-slate-600">選填，預設關閉。勾選即同時同意：用上面相同的控制方式分配新連線，並可在建立任何連線前，將備援中央 UPF 由 0 增為 1（只做一次）。清理時若釋放它，分配到該 UPF 的 UE 會重新註冊，連線中斷。這不是執行中的擴充、搬移或重新連線授權，不可與試用其他 UPF 併用。決策次數上限至少 2；另用第二上限時至少 3。</p>
           {rateInputs('maxKbps', '背景最大速率')}
           {policy!.controller === 'agent' && <>
             {/* TS 29.514 §4.2.3: 更新既有 AF 工作階段；§4.2.4: 刪除。觸發條件與僅一次是本機策略。 */}
             <label className="flex gap-2"><input type="checkbox" checked={Boolean(policy!.retryMaxKbps)}
-              disabled={Boolean(policy!.allowPathTrial) || (!policy!.retryMaxKbps && !(draft.maxDecisions >= 2))}
+              disabled={Boolean(policy!.allowPathTrial) || (!policy!.retryMaxKbps && !(draft.maxDecisions >= (combined ? 3 : 2)))}
               onChange={event => setPolicy({ retryMaxKbps: event.target.checked ? { ul: NaN, dl: NaN } : undefined })} />另行同意第二個更低的上限（決策次數上限須至少 2）</label>
             <p className="text-slate-600">只有在第一次調整確認生效後，受保護需求仍持續未達標時，模型才可在同一個工作階段改用一次您填的第二個上限（數值不可更改，也可以不用）。結束時撤銷。上行與下行都須低於第一個上限。</p>
             {policy!.retryMaxKbps && rateInputs('retryMaxKbps', '第二上限')}
             <label className="flex gap-2"><input type="checkbox" checked={Boolean(policy!.allowPathTrial)}
-              disabled={Boolean(policy!.retryMaxKbps) || !(draft.maxDecisions >= 2)}
+              disabled={combined || Boolean(policy!.retryMaxKbps) || !(draft.maxDecisions >= 2)}
               onChange={event => setPolicy({ allowPathTrial: event.target.checked ? true : undefined })} />另行允許試用其他 UPF（一次）</label>
             <p className="text-slate-600">若限速未能恢復服務，撤銷並驗證後仍連續三個窗口未達標，AI 可新增一個 UPF，讓受保護的 UE 重新註冊。該 UE 的所有連線會暫停，IP 可能改變。回復時可能再次中斷。需要至少兩次決策，與第二上限擇一。</p>
           </>}
@@ -327,7 +340,7 @@ export function ManagementGoals({ demands, value: stored, onChange, disabled, on
             ；{row.limit === undefined ? '未同意放寬值' : `最差可接受 ${formatGoal(row.metric, row.limit)}`}；優先級 {row.priority}</li>
         })}</ul>
         <p>{objectiveLabels[draft.objective]}；最多 {Number.isFinite(draft.maxDecisions) ? draft.maxDecisions : '未填'} 次決策；
-          {policy ? `${policy.allowPathTrial ? '' : '不擴充、不重新連線，'}授權向 PCF 請求「${qosPolicySummary(policy, trafficDirection, demands)}」`
+          {policy ? `${combined ? `先${draft.initialUpfSelection === 'agent' ? '由 AI 選擇新連線分配策略' : '按連線數分配新的連線'}，允許啟動前增開一台 UPF（清理時重新註冊其上的 UE，連線中斷）；之後執行中` : ''}${policy.allowPathTrial ? '' : '不擴充、不重新連線，'}授權向 PCF 請求「${qosPolicySummary(policy, trafficDirection, demands)}」`
             : draft.initialUpfSelection ? `${draft.initialUpfSelection === 'agent' ? 'AI 選擇新連線分配策略' : '按連線數分配新的連線'}${draft.allowStartupUpf ? '；允許啟動前增開一台 UPF，清理時重新註冊其上的 UE（連線中斷）' : ''}` :!draft.allowScaling ? '僅讀取觀察' : draft.allowReconnect ? '可增減副本，並可重新連線（嚴格連線保持者除外）' : '可增減副本，不重新連線'}</p>
         {notes.length > 0 && <><p className="font-semibold">採用的假設</p>
           <ul className="list-disc pl-4">{notes.map(row => <li key={row}>{row}</li>)}</ul></>}

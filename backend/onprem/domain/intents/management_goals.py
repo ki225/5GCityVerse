@@ -90,6 +90,21 @@ def _qos_policy(goals, demand_ids, path):
         _fail("qos_policy_excludes_other_changes", path)
 
 
+def startup_contention(goals):
+    """The one combination of pre-establishment UPF start (TS 23.501 §6.3.3) and a PCC cap (TS 23.503 §6.3.1).
+
+    Local policy: exact consent shape only. Startup takes one decision, the cap one, its retry one more.
+    """
+    if type(goals) is not dict or type(policy := goals.get("qosPolicy")) is not dict:
+        return False
+    selection, budget = goals.get("initialUpfSelection"), goals.get("maxDecisions")
+    return (goals.get("allowStartupUpf") is True and selection in ("fixed", "agent")
+            and policy.get("trigger") == "onContention" and policy.get("controller") == selection
+            and "allowPathTrial" not in policy
+            and goals.get("allowScaling") is False and goals.get("allowReconnect") is False
+            and type(budget) is int and budget >= (3 if "retryMaxKbps" in policy else 2))
+
+
 def validate_management_goals(value, demand_ids):
     path = "$.managementGoals"
     goals = _object(value, {"targets", "objective", "allowScaling", "allowReconnect", "maxDecisions"},
@@ -106,7 +121,7 @@ def validate_management_goals(value, demand_ids):
     if "initialUpfSelection" in goals:
         # One startup strategy only. No change to already established PDU sessions.
         if (goals["initialUpfSelection"] not in ("fixed", "agent") or goals["allowScaling"]
-                or "qosPolicy" in goals):
+                or "qosPolicy" in goals and not startup_contention(goals)):
             _fail("invalid_initial_upf_selection", f"{path}.initialUpfSelection")
     # Local consent: one spare UPF before establishment (UPF selection, TS 23.501 §6.3.3) and
     # re-registration of its UEs at teardown. It grants no in-round authority.
@@ -149,6 +164,9 @@ def apply_management_goals(goals, demands):
     if (policy and (policy["allowGbr"] or policy["profile"] == "session")
             and any((d.get("resolvedTraffic") or {}).get("direction") != "bidirectional" for d in demands)):
         _fail("qos_policy_requires_bidirectional", "$.managementGoals.qosPolicy.profile")
+    # Local policy: the combined experiment protects one UE from another, never a UE from itself.
+    if startup_contention(goals) and by_id[policy["targetDemandId"]]["ueId"] == by_id[policy["protectedDemandId"]]["ueId"]:
+        _fail("qos_policy_requires_distinct_ues", "$.managementGoals.qosPolicy.protectedDemandId")
     for index, goal in enumerate(goals["targets"]):
         profile = by_id[goal["demandId"]]["resolvedQualityProfile"] or {}
         matches = [t for t in profile.get("targets", ()) if _METRICS[goal["metric"]](t)]

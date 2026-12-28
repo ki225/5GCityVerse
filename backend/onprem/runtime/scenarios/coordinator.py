@@ -4,11 +4,12 @@ import logging
 import os
 import time
 from backend.onprem.domain.evidence.measurements import receiver_time
+from backend.onprem.domain.intents.management_goals import startup_contention
 from backend.onprem.domain.intents.quality_targets import is_rate_target
 from backend.onprem.domain.scenarios.assurance import WINDOWS, assurance
 from backend.onprem.domain.scenarios.decision_results import echo_matches
 from backend.onprem.domain.scenarios.lifecycle import round_released
-from backend.onprem.domain.scenarios.management_report import unsafe_stop
+from backend.onprem.domain.scenarios.management_report import startup_proven, unsafe_stop
 from backend.onprem.intents.planning import management_tasks, scenario_tasks
 from backend.onprem.runtime.scenarios import pcc
 from backend.onprem.runtime.scenarios.pcc_callback import PccCallback
@@ -99,6 +100,24 @@ def _contention(current, body, policy, context=None):
         if candidates and drop_signal(context, current.get('roundId'), None, protected, theirs, candidates):
             return state, None
     return state, None if breached & over else 'target_below_cap'
+
+
+def _combined_blocker(current, body, policy):
+    """Why a round holding both initial UPF selection and contention must not proceed, else None.
+
+    Local policy (UPF selection TS 23.501 §6.3.3; PCC decision TS 23.503 §6.3.1): one explicit grant
+    covers the pre-session plan and one protection pass, never scaling or reconnection during the round.
+    """
+    goals = body['managementGoals']
+    ues = {r['demandId']: r['ueId'] for r in current['startupReceipt']['demands']}
+    ids = policy.get('targetDemandId'), policy.get('protectedDemandId')
+    # `policy` is the one frozen at round start; the consent now must be exactly that one.
+    if not (startup_contention(goals) and goals['qosPolicy'] == policy
+            and all(i in ues for i in ids) and ues[ids[0]] != ues[ids[1]]):
+        return 'combined_not_authorized'
+    # Same rule as session startup.
+    if not startup_proven(current.get('initialUpfPlan')):
+        return 'startup_plan_unproven'
 
 
 def _recovered(view, body, protected_id):
@@ -680,13 +699,20 @@ class NativeRoundCoordinator:
         if (report['status'] != 'pending' or 'selection' in report
                 or await asyncio.to_thread(self.direct.store.pcc_checkpoint, run, target_id)):
             return 'qos_interrupted'  # Never resend an earlier attempt.
-        if policy['controller'] == 'agent' and runner is None:
-            return 'runner_unavailable'
 
         async def skip(report, reason):
             await self.direct.save(run, qosPolicy=dict(report, status='skipped', reason=reason))
             return 'evidence_timeout' if reason == 'evidence_missing' else 'qos_not_triggered'
 
+        goals = body.get('managementGoals') or {}
+        combined = 'initialUpfSelection' in goals or 'allowStartupUpf' in goals
+        if combined and (refused := _combined_blocker(current, body, policy)):
+            await skip(report, refused)
+            return refused
+        if policy['controller'] == 'agent' and runner is None:
+            return 'runner_unavailable'
+
+        entered = time.time()
         deadline = time.monotonic() + self.BASELINE_TIMEOUT
         while True:
             if not (current := await load()):
@@ -697,6 +723,9 @@ class NativeRoundCoordinator:
                 if await self._contention_live(run, body, current, policy):
                     break
                 blocker = 'contention_binding_unverified'
+            elif combined and (settled := await self._contention_settled(run, body, current, load, policy, entered)):
+                reason, fields = settled
+                return await skip(dict(report, **fields), reason)
             if time.monotonic() >= deadline:
                 return await skip(report, blocker)
             await asyncio.sleep(self.BASELINE_POLL)
@@ -766,6 +795,36 @@ class NativeRoundCoordinator:
                     break
                 await asyncio.sleep(self.BASELINE_POLL)
         return outcome
+
+    async def _contention_settled(self, run, body, current, load, policy, since):
+        """Return (reason, measured report fields) when waiting cannot matter in a combined round, else None.
+
+        Local policy: only complete evidence of both demands from windows begun after `since` counts.
+        Either the live serving UPFs (TS 23.501 §6.3.3) are distinct, or the protected demand held its
+        targets for WINDOWS windows. Nothing is sent to the PCF (TS 23.503 §6.3.1).
+        """
+        from backend.onprem.orchestration.managed_rounds.profile_choice import complete
+        ids = policy['targetDemandId'], policy['protectedDemandId']
+        view = dict(current, recentIntervals=_fresh(current, since))
+        states = assurance(view, body.get('qualityTargets', {}))['demands']
+        rows = {r['demandId']: r for r in current['startupReceipt']['demands']}
+        if not all(complete(states.get(i) or {}) and rows[i].get('state') == 'traffic-active'
+                   and not rows[i].get('trafficStopped') for i in ids):
+            return None
+        target, protected = (rows[i] for i in ids)
+        chosen = _bindings(current, policy)
+        if (target.get('upfId') and protected.get('upfId') and target['upfId'] != protected['upfId']
+                and await self._contention_live(run, body, current, policy, baseline=False)):
+            reason = 'contention_path_not_shared'
+        elif states[ids[1]]['consecutiveMet'] >= WINDOWS:
+            reason = 'protected_not_violated'
+        else:
+            return None
+        latest = await load()  # The live read took time; a changed binding keeps waiting.
+        if not latest or _bindings(latest, policy) != chosen:
+            return None
+        seen = [_observation(_reading(view, states[i], i), body['qualityTargets'][i]) for i in ids]
+        return reason, dict(observation=seen[0], protectedObservation=seen[1])
 
     async def _contention_recheck(self, run, body, load, policy, chosen, since=None, applied=None):
         """Return (current, state, blocker), live SM proof between two reads; current None = not owned.

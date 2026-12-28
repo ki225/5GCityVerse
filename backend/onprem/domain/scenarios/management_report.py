@@ -185,6 +185,32 @@ def _legs(value):
     return dict(ul=_amount(value[0]), dl=_amount(value[1]))
 
 
+def _applied(record):
+    """Local policy: the ready replica readback of the chosen UPF and the SMF's readiness proof, both.
+
+    TS 29.244 §6.2.6: PFCP sessions need an established association; that proof alone is not enough.
+    """
+    receipt = _map(record.get("readback"))
+    proof = _map(receipt.get("upfReadiness"))
+    name = _map(record.get("choice")).get("deployment")
+    return bool(name and receipt.get("deployment") == name and receipt.get("readyReplicas") == 1
+                and all(proof.get(key) is True for key in (
+                    "complete", "registered", "pfcp_associated", "accepting", "services_complete")))
+
+
+def startup_proven(plan):
+    """Local policy: the pre-start UPF change is proven applied, absent or undone; no action is proven too."""
+    if not _map(plan):
+        return False
+    if "startup" not in plan:
+        return "startupTarget" not in plan
+    record = _map(plan["startup"])
+    status = record.get("status")
+    if status == "applied":
+        return _applied(record) and plan.get("startupTarget", record["choice"]["deployment"]) == record["choice"]["deployment"]
+    return status == "skipped" or status == "failed" and _map(record.get("diagnostic")).get("status") == "success"
+
+
 def _startup(plan, requested, snapshot, placed):
     """Allow-listed view of the pre-start UPF change; anything unproven reads as unknown."""
     record = _map(plan.get("startup"))
@@ -199,11 +225,7 @@ def _startup(plan, requested, snapshot, placed):
         return _present(dict(summary, status="not_activated", reason=reason if reason in _HOLD_REASONS else held))
     status, receipt = record.get("status"), _map(record.get("readback"))
     if status == "applied":
-        # TS 29.244 §6.2.6: PFCP sessions need an established association. Local policy: success needs both
-        # the ready replica readback and the SMF's readiness proof.
-        proof = _map(receipt.get("upfReadiness"))
-        if receipt.get("readyReplicas") != 1 or not all(proof.get(key) is True for key in (
-                "complete", "registered", "pfcp_associated", "accepting", "services_complete")):
+        if not _applied(record):
             status = "unknown"
     elif status == "failed":
         if _map(record.get("diagnostic")).get("status") != "success":

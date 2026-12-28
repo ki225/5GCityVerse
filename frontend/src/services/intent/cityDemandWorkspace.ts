@@ -7,7 +7,7 @@ import {parseScenarioSubmission,parseScenarioReadiness,type ScenarioSubmission} 
 import {parseDiscussion,type DiscussionView} from './discussion'
 import type {DemandLimits} from '../../domain/scenarioLimits'
 import {parseManagementReport, type ManagementReport} from './managementReport'
-import {qosPolicyErrors,sessionAmbrAllowed,validSessionAmbrRate,withoutLegacyRate,type ManagementGoalsValue} from '../../city-map/domain/managementGoals'
+import {qosPolicyErrors,sessionAmbrAllowed,startupWithProtection,validSessionAmbrRate,withoutLegacyRate,type ManagementGoalsValue} from '../../city-map/domain/managementGoals'
 
 export type QualityLevel = '基本' | '高品質'
 export type ContinuityRequirement = '嚴格連線保持' | '僅觀測連線狀態'
@@ -198,7 +198,7 @@ export function validateManagementGoals(value:unknown, demands:ServiceDemand[]):
   const goals=value as Record<string,any>
   // TS 23.503 §6.3.1、§6.4: 政策授權欄位；封閉鍵值與組合限制是本機策略。
   if(goals.initialUpfSelection!==undefined && (!['fixed','agent'].includes(goals.initialUpfSelection)
-    || goals.allowScaling || goals.qosPolicy || goals.sessionAmbrKbps)) invalid('management_goals_invalid')
+    || goals.allowScaling || (goals.qosPolicy && !startupWithProtection(goals as ManagementGoalsValue,demands)) || goals.sessionAmbrKbps)) invalid('management_goals_invalid')
   // 本機策略：啟動前增開的同意只接受 true，且不含執行中的調整授權。
   if(goals.allowStartupUpf!==undefined && (goals.allowStartupUpf!==true || goals.initialUpfSelection===undefined
     || goals.allowScaling!==false || goals.allowReconnect!==false)) invalid('management_goals_invalid')
