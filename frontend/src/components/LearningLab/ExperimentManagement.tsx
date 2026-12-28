@@ -410,6 +410,9 @@ export function QosPolicyReport({ report, requested, name = id => id }: { report
     <p className={`font-semibold ${qos.status === 'failed' || qos.status === 'restore_failed' ? 'text-red-700' : unproven || qos.status === 'terminated' ? 'text-amber-700' : ''}`}>
       PCF QoS 政策 · {unproven ? `回報「${qosStatusLabels[qos.status]}」但缺少相符讀值，無法確認`
         : report.final && qos.status === 'pending' ? '實驗已結束，未送出請求' : qosStatusLabels[qos.status]}</p>
+    {ask.allowPathTrial && <p>{qos.pathTrialReady
+      ? '已確認撤銷限速，受保護需求仍持續未達標。後續 UPF 試用結果請見代理決策。'
+      : '另行允許撤銷並驗證後評估一次 UPF 試用，目前未進入評估。'}</p>}
     <p>已授權{profile?.label ?? ask.profile}{ask.profile !== 'session' && `（5QI ${profile?.fiveQi ?? '—'}）`}・{qosTriggers[ask.trigger as keyof typeof qosTriggers] ?? ask.trigger}・最大 {pairText(ask.maxKbps, qos.direction)}{ask.gbrKbps && `・GFBR ${pairText(ask.gbrKbps)}`}</p>
   </>
   const attempt = <>

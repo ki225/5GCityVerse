@@ -16,29 +16,43 @@ def rtt_breaches(state):
     return max((t['consecutiveBreaches'] for t in state.get('targets', ()) if t['metric'] == RTT_METRIC), default=0)
 
 
-def capacity_breaches(state):
-    """Consecutive fresh measured windows, up to the latest, short on receiver rate or over echo loss."""
-    return max((t['consecutiveBreaches'] for t in state.get('targets', ())
-                if t['metric'] in (RATE_METRIC, LOSS_METRIC)), default=0)
+def relief_target(state, demand, segments, trial=None):
+    """Local evidence for a reversible trial, not a causal diagnosis.
 
-
-def upf_overloaded(demand, segments):
-    """Local heuristic, not 3GPP and not proof of cause: the serving UPF's N3/N6 Pod counters show drops
-    alongside packets while the serving gNB shows none. Both reads must be observed and fresh.
+    UL crosses N3 ingress then N6 egress at the UPF, DL the reverse. Echo
+    loss is round-trip, so it cannot by itself localize the direction.
     """
     upf = segments.get('upf', {}).get(demand.get('upfId'), {})
     gnb = segments.get('gnb', {}).get(demand.get('actualGnbId'), {})
     if any(v.get('status') != 'observed' or v.get('freshness') != 'fresh' for v in (upf, gnb)):
-        return False
-    return (any((i['rxDrops'] or i['txDrops']) and (i['rxPackets'] or i['txPackets'])
-                for i in upf['interfaces'].values())
-            and not any(i['rxDrops'] or i['txDrops'] for i in gnb['interfaces'].values()))
+        return None
+    radio = gnb.get('interfaces', {}).get('n3', {})
+    if radio.get('rxDrops') != 0 or radio.get('txDrops') != 0:
+        return None
+    drops = set()
+    for interface, egress, ingress in (('n6', 'UL', 'DL'), ('n3', 'DL', 'UL')):
+        sample = upf.get('interfaces', {}).get(interface, {})
+        if sample.get('rxDrops') and sample.get('rxPackets'):
+            drops.add(ingress)
+        if ((sample.get('txDrops') and sample.get('txPackets'))
+                or (sample.get('policeDrops') and sample.get('policePackets'))):
+            drops.add(egress)
+    if not drops:
+        return None
+    for target in sorted(state.get('targets', ()), key=lambda t: -t['consecutiveBreaches']):
+        metric, direction = target['metric'], target.get('direction')
+        if trial and (trial.get('measuredMetric'), trial.get('measuredDirection')) != (metric, direction):
+            continue
+        if (target['status'] == 'violated' and target['consecutiveBreaches'] >= WINDOWS
+                and (metric == LOSS_METRIC or metric == RATE_METRIC and direction in drops)):
+            return target
+    return None
 
 
 def trial_supported(row, state, demand, segments):
     """Whether live evidence still backs one projectedPaths row (local policy)."""
     if row.get('capacityTrial'):
-        return capacity_breaches(state) >= WINDOWS and upf_overloaded(demand, segments)
+        return relief_target(state, demand, segments, row) is not None
     return rtt_breaches(state) >= WINDOWS
 
 

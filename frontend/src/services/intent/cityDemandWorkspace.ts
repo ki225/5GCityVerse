@@ -200,7 +200,7 @@ export function validateManagementGoals(value:unknown, demands:ServiceDemand[]):
   if(goals.initialUpfSelection!==undefined && (!['fixed','agent'].includes(goals.initialUpfSelection)
     || goals.allowScaling || goals.qosPolicy || goals.sessionAmbrKbps)) invalid('management_goals_invalid')
   const policy=goals.qosPolicy
-  if(policy!==undefined && (!keys(policy,['profile','maxKbps','allowGbr','gbrKbps','trigger','targetDemandId','protectedDemandId','controller','retryMaxKbps']) || typeof policy.profile!=='string'
+  if(policy!==undefined && (!keys(policy,['profile','maxKbps','allowGbr','gbrKbps','trigger','targetDemandId','protectedDemandId','controller','retryMaxKbps','allowPathTrial']) || typeof policy.profile!=='string'
     || (policy.retryMaxKbps!==undefined && !keys(policy.retryMaxKbps,['ul','dl']))
     || typeof policy.trigger!=='string' || (policy.controller!==undefined && typeof policy.controller!=='string') ||!keys(policy.maxKbps,['ul','dl']) || (policy.gbrKbps!==undefined && !keys(policy.gbrKbps,['ul','dl']))
     || qosPolicyErrors(goals as ManagementGoalsValue,demands).length)) invalid('management_goals_invalid')
@@ -229,6 +229,7 @@ export function requestManagementGoals({targets,objective,allowScaling,allowReco
   return {...(initialUpfSelection?{initialUpfSelection}:{}),...(qosPolicy?{qosPolicy:{profile:qosPolicy.profile,maxKbps:{ul:qosPolicy.maxKbps.ul,dl:qosPolicy.maxKbps.dl},allowGbr:qosPolicy.allowGbr,
     ...(qosPolicy.gbrKbps?{gbrKbps:{ul:qosPolicy.gbrKbps.ul,dl:qosPolicy.gbrKbps.dl}}:{}),trigger:qosPolicy.trigger,
     ...(qosPolicy.trigger==='onContention'?{targetDemandId:qosPolicy.targetDemandId,protectedDemandId:qosPolicy.protectedDemandId,controller:qosPolicy.controller}:{}),
+    ...(qosPolicy.allowPathTrial?{allowPathTrial:true as const}:{}),
     ...(qosPolicy.retryMaxKbps?{retryMaxKbps:{ul:qosPolicy.retryMaxKbps.ul,dl:qosPolicy.retryMaxKbps.dl}}:{})}}:{}),...(sessionAmbrKbps?{sessionAmbrKbps:{uplink:sessionAmbrKbps.uplink,downlink:sessionAmbrKbps.downlink}}:{}),targets:targets.map(({demandId,metric,threshold,limit,priority})=>
     ({demandId,metric,threshold,...(limit===undefined?{}:{limit}),priority})),objective,allowScaling,allowReconnect,maxDecisions}
 }

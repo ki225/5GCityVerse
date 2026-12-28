@@ -144,8 +144,8 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,ta
           <div><dt>指定目標</dt><dd>{goals.targets.length?goals.targets.length+' 項':'未指定'}</dd></div>
           <div><dt>管理方向</dt><dd>{objectiveLabels[goals.objective]}</dd></div>
           <div><dt>新連線 UPF</dt><dd>{goals.initialUpfSelection === 'agent' ? 'AI 選擇分配方式'
-            : goals.initialUpfSelection === 'fixed' || goals.allowScaling ? '依連線數分配' : '沿用預設路徑'}</dd></div>
-          <div><dt>自動擴縮資源</dt><dd>{goals.allowScaling?'允許':'不允許'}</dd></div>
+            : goals.initialUpfSelection === 'fixed' || goals.allowScaling && !goals.qosPolicy ? '依連線數分配' : '沿用預設路徑'}</dd></div>
+          <div><dt>自動擴縮資源</dt><dd>{goals.qosPolicy?.allowPathTrial?'僅撤銷後試用一個 UPF':goals.allowScaling?'允許':'不允許'}</dd></div>
           <div><dt>自動重新連線</dt><dd>{goals.allowReconnect?'允許':'不允許'}</dd></div>
           <div><dt>決策次數上限</dt><dd>{goals.maxDecisions} 次</dd></div>
           <div><dt className="shrink-0">PCF QoS 政策</dt><dd className="min-w-0 text-right">{goals.qosPolicy ? qosPolicySummary(goals.qosPolicy, trafficDirection, state.demands) : '未授權'}</dd></div>

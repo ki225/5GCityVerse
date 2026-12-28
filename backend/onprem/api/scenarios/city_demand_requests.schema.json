@@ -74,9 +74,13 @@
       "dependentSchemas": {
         "initialUpfSelection": {"properties": {"allowScaling": {"const": false}}, "not": {"required": ["qosPolicy"]}},
         "qosPolicy": {
-        "properties": {"allowScaling": {"const": false}, "allowReconnect": {"const": false}},
-        "if": {"properties": {"qosPolicy": {"required": ["retryMaxKbps"]}}},
-        "then": {"properties": {"maxDecisions": {"minimum": 2}}}
+        "if": {"properties": {"qosPolicy": {"required": ["allowPathTrial"]}}},
+        "then": {"properties": {"allowScaling": {"const": true}, "allowReconnect": {"const": true}, "maxDecisions": {"minimum": 2}}},
+        "else": {
+          "properties": {"allowScaling": {"const": false}, "allowReconnect": {"const": false}},
+          "if": {"properties": {"qosPolicy": {"required": ["retryMaxKbps"]}}},
+          "then": {"properties": {"maxDecisions": {"minimum": 2}}}
+        }
       }}
     },
     "QosPolicy": {
@@ -115,9 +119,13 @@
         "trigger": {"const": "onContention"},
         "targetDemandId": {"$ref": "#/$defs/Reference"}, "protectedDemandId": {"$ref": "#/$defs/Reference"},
         "controller": {"enum": ["fixed", "agent"]},
+        "allowPathTrial": {"const": true},
         "retryMaxKbps": {"$ref": "#/$defs/QosPolicy/properties/maxKbps"}
       },
-      "dependentSchemas": {"retryMaxKbps": {"properties": {"controller": {"const": "agent"}}}}
+      "dependentSchemas": {
+        "retryMaxKbps": {"properties": {"controller": {"const": "agent"}}},
+        "allowPathTrial": {"properties": {"controller": {"const": "agent"}}, "not": {"required": ["retryMaxKbps"]}}
+      }
     },
     "CreateDraft": {
       "type": "object", "additionalProperties": false,

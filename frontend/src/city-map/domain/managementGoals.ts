@@ -30,6 +30,7 @@ export type QosPolicy = {
   targetDemandId?: string; protectedDemandId?: string; controller?: keyof typeof qosControllers
   // 本機策略：另行同意的第二上限，僅模型決定模式可用。
   retryMaxKbps?: QosRates
+  allowPathTrial?: true
 }
 // 本機策略：速率上限。
 export const qosRateMax = { maxKbps: 100_000, gbrKbps: 20_000 }
@@ -50,7 +51,7 @@ export function qosPolicySummary(policy: QosPolicy, direction?: string, demands:
     const name = (id?: string) => demands.find(row => row.demandId === id)?.ueId ?? '未選擇'
     return `限制背景 ${name(policy.targetDemandId)}、保護 ${name(policy.protectedDemandId)}・${
       policy.controller === 'agent' ? '模型決定套用或維持' : '固定套用'}・最大${qosRateText(policy.maxKbps)}${
-      policy.retryMaxKbps ? `・另同意第二上限${qosRateText(policy.retryMaxKbps)}` : ''}`
+      policy.allowPathTrial ? '・撤銷經驗證後可試用一次其他 UPF' : policy.retryMaxKbps ? `・另同意第二上限${qosRateText(policy.retryMaxKbps)}` : ''}`
   }
   const rates = `最大${qosRateText(policy.maxKbps, direction)}`
   const gfbr = policy.gbrKbps ? `・GFBR ${qosRateText(policy.gbrKbps)}` : ''
@@ -67,7 +68,11 @@ export function qosPolicyErrors(value: ManagementGoalsValue, demands: ServiceDem
   const errors: string[] = []
   const { gbr } = qosProfiles[policy.profile]
   if (!hasKey(qosTriggers, policy.trigger)) errors.push('QoS 政策觸發條件無效。')
-  const exclusive = value.allowScaling || value.allowReconnect || Boolean(value.sessionAmbrKbps)
+  const path = policy.allowPathTrial
+  if (path !== undefined && (path !== true || policy.trigger !== 'onContention' || policy.controller !== 'agent'
+    || policy.retryMaxKbps || !value.allowScaling || !value.allowReconnect || !(value.maxDecisions >= 2)))
+    errors.push('試用 UPF 須另行授權，決策次數上限至少 2，且不可同時選擇第二上限。')
+  const exclusive = ((value.allowScaling || value.allowReconnect) && !path) || Boolean(value.sessionAmbrKbps)
   if (policy.trigger === 'onContention') {
     // TS 23.503 §6.3.1: PCC rule 的 MBR。觸發條件、控制方式與背景／受保護需求的組合是本機策略。
     const { targetDemandId: target, protectedDemandId: guarded, controller } = policy

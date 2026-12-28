@@ -45,8 +45,103 @@ cat /proc/net/dev
 host_cpu
 printf '\0'
 """
-_KERNEL = """
-import sys, urllib.request
+# UPF only: runs the shell window above between two read-only rtnetlink dumps (the image has no tc).
+# Counts drops of a tc police action on n3/n6 egress: a configured limiter discarding packets, which is
+# NOT evidence that the UPF (CPU, gtp5g) is saturated. Anything unproven is omitted (local rules).
+_UPF = r"""
+import json, socket, struct, subprocess, sys, time, urllib.request
+
+EGRESS = 0xfffffff3  # TC_H_MAKE(TC_H_CLSACT, TC_H_MIN_EGRESS)
+# classifier: (action attribute, legacy police attribute, volatile attributes)
+KINDS = {b'matchall\0': (2, None, (4, 5)), b'u32\0': (7, 6, (9, 10)),
+         b'flower\0': (3, None, ()), b'basic\0': (3, 4, (5, 6))}
+
+def attrs(data):
+    found = {}
+    while data:
+        size, kind = struct.unpack_from('=HH', data)
+        if not 4 <= size <= len(data):
+            raise ValueError
+        found[kind & 0x3fff] = data[4:size]
+        data = data[(size + 3) & ~3:]
+    return found
+
+def dump(index):
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 0) as link:  # NETLINK_ROUTE
+        link.bind((0, 0))
+        port, found, until = link.getsockname()[0], [], time.monotonic() + .25
+        # RTM_GETTFILTER, NLM_F_REQUEST | NLM_F_DUMP; nlmsghdr then tcmsg.
+        link.sendto(struct.pack('=IHHIIBxxxiIII', 36, 46, 0x301, 1, 0, 0, index, 0, EGRESS, 0), (0, 0))
+        while len(found) <= 64:
+            link.settimeout(max(.001, until - time.monotonic()))
+            data, _, flags, sender = link.recvmsg(65536)
+            if flags & socket.MSG_TRUNC or sender[0] or not data or time.monotonic() > until:
+                raise ValueError
+            while data:
+                size, kind, flags, seq, pid = struct.unpack_from('=IHHII', data)
+                if not 16 <= size <= len(data) or seq != 1 or pid != port or flags & 0x10:  # DUMP_INTR
+                    raise ValueError
+                if kind == 3 and struct.unpack_from('=i', data, 16)[0] == 0:  # NLMSG_DONE
+                    return found
+                if kind != 44:  # RTM_NEWTFILTER; NLMSG_ERROR and anything else reject.
+                    raise ValueError
+                found.append(data[16:size])
+                data = data[(size + 3) & ~3:]
+        raise ValueError
+
+def police(index):
+    found = []
+    for message in dump(index):
+        _, seen, handle, parent, info = struct.unpack_from('=BxxxiIII', message)
+        if seen != index or parent != EGRESS:
+            raise ValueError
+        top = attrs(message[20:])
+        slot, legacy, volatile = KINDS[top[1]]
+        options = attrs(top.get(2, b''))
+        if legacy in options:
+            raise ValueError
+        match = sorted((k, v) for k, v in options.items() if k != slot and k not in volatile)
+        for order, action in attrs(options.get(slot, b'')).items():
+            action = attrs(action)
+            if action[1] != b'police\0':
+                continue
+            settings, stats = attrs(action[2]), attrs(action[4])
+            age = struct.unpack_from('=Q', settings.pop(6))[0]  # TCA_POLICE_TM.install, USER_HZ ago
+            settings.pop(7, None)
+            settings[1]  # TCA_POLICE_TBF holds the action index; it must be present.
+            # gnet_stats_queue.drops; TCA_STATS_PKT64 supersedes the 32-bit gnet_stats_basic.packets.
+            drops = struct.unpack_from('=5I', stats[3])[2]
+            packets = struct.unpack_from('=Q', stats[8])[0] if 8 in stats else struct.unpack_from('=QI', stats[1])[1]
+            binding = index, handle, info, top.get(11), top[1], match, order, sorted(settings.items())
+            found.append((binding, age, drops, packets))
+    # Several actions may see the same packet, so a sum would be a guess.
+    return found[0] if len(found) == 1 else None
+
+def sample():
+    found = {}
+    for name in ('n3', 'n6'):
+        try:
+            index = socket.if_nametoindex(name)
+            began = time.monotonic()
+            found[name] = police(index), began, time.monotonic()
+        except Exception:
+            pass
+    return found
+
+first = sample()
+window = subprocess.run(['sh', '-c', sys.argv[1]], stdout=subprocess.PIPE, check=True).stdout
+last, result = sample(), {}
+for name in first.keys() & last.keys():
+    (old, _, read), (new, began, _) = first[name], last[name]
+    if not old or not new or old[0] != new[0]:
+        continue
+    # A recreated action is younger than the gap between reads; a surviving one has aged by at least it.
+    if old[1] <= 4 or new[1] < old[1] + (began - read) * 100 - 2:
+        continue
+    drops, packets = new[2] - old[2], new[3] - old[3]
+    if 0 <= drops <= packets:
+        result[name] = dict(policeDrops=drops, policePackets=packets)
+sys.stdout.buffer.write(window + json.dumps(result).encode() + b'\0')
 try:
     with urllib.request.urlopen('http://127.0.0.1:9081/v1/upf-state', timeout=2) as response:
         sys.stdout.buffer.write(response.read())
@@ -108,6 +203,18 @@ def _host(first, last, elapsed):
     return dict(view, status='observed' if view else 'unknown', scope='host', source='proc-stat-psi')
 
 
+def _add_police(interfaces, frames):
+    """Optional egress limiter deltas; a bad frame leaves the interface counters untouched."""
+    try:
+        found, = map(json.loads, frames)
+        for name, row in interfaces.items():
+            counts = {k: found.get(name, {}).get(k) for k in ('policeDrops', 'policePackets')}
+            if all(type(n) is int and n >= 0 for n in counts.values()):
+                row.update(counts)
+    except (ValueError, TypeError, AttributeError):
+        pass
+
+
 def _installed(snapshot, uid, upf, row):
     # TS 29.244 §7.5.2.2: QER references describe installation, not which packets matched.
     policy = snapshot.get('policyEvidence') or {}
@@ -144,10 +251,10 @@ async def _segment(cache, kind, key):
         name, uid = pod['metadata']['name'], pod['metadata']['uid']
         if not ready_pod(cache, 'Pod', name, uid):
             raise ValueError
-        script = _HOST_CPU + _READ + 'exec python -c "$1"' if kind == 'upf' else _NO_HOST_CPU + _READ
-        raw = await cache.client.run('exec', name, '-c', kind + '-evidence', '--',
-                                     'sh', '-c', script, 'interface-read', _KERNEL, timeout=6)
-        first, last, kernel = raw.split('\0')
+        command = (('python', '-c', _UPF, _HOST_CPU + _READ) if kind == 'upf'
+                   else ('sh', '-c', _NO_HOST_CPU + _READ))
+        raw = await cache.client.run('exec', name, '-c', kind + '-evidence', '--', *command, timeout=6)
+        first, last, *police, kernel = raw.split('\0')
         opened, before = _counters(first, interfaces)
         closed, after = _counters(last, interfaces)
         data = dict(start=before, end=after, seconds=closed-opened, observedAt=closed)
@@ -160,6 +267,7 @@ async def _segment(cache, kind, key):
         view = _delta(data, interfaces)
         if kind == 'upf':
             view['host'] = _host(first, last, data['seconds'])
+            _add_police(view['interfaces'], police)
         return view, rules if isinstance(rules, dict) else {}, (name, uid)
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, IndexError, TimeoutError):
         return dict(status='unknown'), {}, None
@@ -172,6 +280,8 @@ def _signals(demand, targets, segments):
         interfaces = segments[kind].get(demand.get(key), {}).get('interfaces', {})
         if any(i['rxDrops'] or i['txDrops'] for i in interfaces.values()):
             hints.append(kind + '_interface_drops')
+        if any(i.get('policeDrops') for i in interfaces.values()):
+            hints.append(kind + '_egress_limited')
         if any(i['rxErrors'] or i['txErrors'] for i in interfaces.values()):
             hints.append(kind + '_interface_errors')
     for leg in (sample, sample.get('downlink') or {}):
@@ -193,6 +303,8 @@ def _bottleneck(signals, upf, gnb):
     if (host.get('cpuStallRatio', 0) >= HOST_STALL_RATIO
             or host.get('cpuBusyRatio', 0) >= HOST_BUSY_RATIO):
         found.append('host_contention')
+    if 'upf_egress_limited' in signals:
+        found.append('upf_egress_limited')
     if any(s.endswith(('_interface_drops', '_interface_errors')) for s in signals):
         found.append('interface_stress')
     if found:

@@ -299,6 +299,10 @@ class DecisionActions:
                     raise RuntimeError("Deployment template differs from approved NF")
                 if (uid, before["metadata"]["generation"], previous) != self.deployment:
                     raise RuntimeError("Deployment changed since approval")
+                policy = ((body or {}).get("managementGoals") or {}).get("qosPolicy")
+                if policy and undo is None and (policy.get("allowPathTrial") is not True or previous != 0
+                                                or count != 1 or spec["deployments"].get(name) != "UPF"):
+                    raise RuntimeError("Only one idle UPF may be started after the PCC trial")
                 if count == 0 and undo and undo.get("previousUpfs"):
                     from backend.onprem.runtime.scenarios.upf_routing import reroute
                     try:

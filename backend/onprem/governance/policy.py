@@ -29,6 +29,15 @@ def _check_experiment(body, current, demands):
             _decline(409, "verification_pending", "前一次調整尚未完成驗證")
         if decisions[-1].get("trigger") != "automatic":
             _decline(403, "not_automatic", "實驗進行中僅允許自動決策")
+        if policy := goals.get("qosPolicy"):
+            # The secondary grant cannot be used while the PCC policy is active or uncertain.
+            qos = report.get("qosPolicy") or {}
+            proof = qos.get("restored") or {}
+            if (policy.get("allowPathTrial") is not True or policy != qos.get("requested")
+                    or qos.get("status") != "restored" or proof.get("status") != "revoked"
+                    or not all(proof.get(k) is True for k in ("verified", "pcfConfirmed", "upfVerified"))
+                    or not qos.get("pathTrialReady") or len(decisions) != 1):
+                _decline(403, "path_trial_not_authorized", "尚未驗證撤銷結果或無後續路徑試用授權")
         plan = decisions[-1].get("taskPlan") or {}
         if current.get("automaticDecisions", 0) > goals["maxDecisions"]:
             _decline(409, "decision_limit", "已達本次實驗的決策上限")

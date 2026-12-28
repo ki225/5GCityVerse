@@ -118,7 +118,8 @@ class CityScenarioExecution:
                     plan = dict(strategy='preferred', reason='interrupted')
             await self.save(run, initialUpfPlan=plan)
         strategy = (plan or {}).get('strategy')
-        peers = rows if goals.get('allowScaling') or strategy in ('offered', 'sessions') else None
+        peers = rows if (goals.get('allowScaling') and not goals.get('qosPolicy')
+                         or strategy in ('offered', 'sessions')) else None
         rates = defaultdict(int)
         if strategy == 'offered':
             for item in definition.demands:

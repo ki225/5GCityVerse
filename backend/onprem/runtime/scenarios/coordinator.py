@@ -12,7 +12,6 @@ from backend.onprem.domain.scenarios.management_report import unsafe_stop
 from backend.onprem.intents.planning import management_tasks, scenario_tasks
 from backend.onprem.runtime.scenarios import pcc
 from backend.onprem.runtime.scenarios.pcc_callback import PccCallback
-from backend.onprem.runtime.ue.service_paths import rtt_breaches
 
 
 def _measured_after(sample, since):
@@ -284,16 +283,24 @@ class NativeRoundCoordinator:
             current = await load()
         if not current:
             return None
-        if goals.get('qosPolicy'):
-            if goals['qosPolicy'].get('trigger') == 'onContention':
-                return await self._run_contention(run, body, current, load, runner)
-            return await self._run_qos(run, body, current, load)
+        policy = goals.get('qosPolicy')
+        if policy:
+            if policy.get('trigger') != 'onContention':
+                return await self._run_qos(run, body, current, load)
+            outcome = await self._run_contention(run, body, current, load, runner)
+            if outcome != 'recovery_unconfirmed' or not policy.get('allowPathTrial'):
+                return outcome
+            if runner is None or min(runner.max_rounds, goals['maxDecisions']) < 2:
+                return outcome
+            outcome = await self._prepare_path_trial(run, body, load, policy)
+            if outcome != 'ready':
+                return outcome
         if not goals.get('allowScaling'):
             await asyncio.sleep(runner.interval if runner else self.OBSERVATION_SECONDS)
             return 'observation_only'
         if runner is None:
             return 'runner_unavailable'
-        cap = min(runner.max_rounds, goals['maxDecisions'])
+        cap = 1 if policy else min(runner.max_rounds, goals['maxDecisions'])
         attempts = holds = failures = 0
         verified, seen = None, None
         while current := await load():
@@ -391,6 +398,47 @@ class NativeRoundCoordinator:
             if not (unsafe_stop(current.get('aiDecisions', [])) or failures >= 2
                     or current.get('automaticDecisions', 0) >= cap or attempts >= cap):
                 await asyncio.sleep(runner.interval)
+        return None
+
+    async def _prepare_path_trial(self, run, body, load, policy):
+        """Remove the cap before reconsidering the path. No overlapping grants or replay on restart."""
+        current = await load()
+        if not current or current.get('managementStop'):
+            return None
+        binding = _bindings(current, policy)
+        row = next(r for r in current['startupReceipt']['demands'] if r['demandId'] == policy['targetDemandId'])
+        async with self.context.resource_locks.hold('ue:' + row['ueId'], timeout=None):
+            current = await load()
+            if not current or current.get('managementStop') or _bindings(current, policy) != binding:
+                return 'qos_interrupted'
+            try:
+                # TS 29.514 §4.2.4 and TS 23.502 §4.3.3.2. Failure leaves the checkpoint for cleanup.
+                await self._uncancelled(self.direct.revoke_qos(run, row))
+            except Exception as error:
+                logging.getLogger(__name__).warning('Round %s revoke before path trial: %s', run, type(error).__name__)
+                return 'qos_failed'
+        since = time.time()
+        deadline = time.monotonic() + self.QOS_EVIDENCE_TIMEOUT
+        while current := await load():
+            report = current['managementReport']['qosPolicy']
+            proof = report.get('restored') or {}
+            if (current.get('managementStop') or _bindings(current, policy) != binding
+                    or report['status'] != 'restored' or proof.get('status') != 'revoked'
+                    or not all(proof.get(k) is True for k in ('verified', 'pcfConfirmed', 'upfVerified'))):
+                return 'qos_interrupted'
+            # Local policy: three new, consecutive breaches after confirmed revocation.
+            fresh = dict(current, recentIntervals=_fresh(current, since))
+            quality = assurance(fresh, body['qualityTargets'])
+            protected = quality['demands'][policy['protectedDemandId']]
+            if protected['status'] == 'met':
+                return 'recovery_unconfirmed'
+            if (protected['consecutiveBreaches'] >= WINDOWS
+                    and not management_tasks.unverified(quality['demands'], quality)):
+                await self.direct.save(run, qosPolicy=dict(report, pathTrialReady=True))
+                return 'ready'
+            if time.monotonic() >= deadline:
+                return 'evidence_timeout'
+            await asyncio.sleep(self.BASELINE_POLL)
         return None
 
     async def _run_qos(self, run, body, current, load):

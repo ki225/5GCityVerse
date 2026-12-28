@@ -289,7 +289,13 @@ class DirectDecisionRunner:
                          comparisons=comparisons(d))
                     for d in current.get("aiDecisions", [])[-5:]
                 ]
-                costs, eligible = deployment_plan(self.context, demands, data["assurance"],
+                policy = (body.get("managementGoals") or {}).get("qosPolicy") or {}
+                planning = demands
+                if policy.get("allowPathTrial"):
+                    protected = demands[policy["protectedDemandId"]]["ueId"]
+                    planning = {k: d if d["ueId"] == protected else dict(d, continuityRequirement=None)
+                                for k, d in demands.items()}
+                costs, eligible = deployment_plan(self.context, planning, data["assurance"],
                                                   self.authorization._scale_options(), data["dataPlane"])
                 suppressed = False
                 if costs.get("status") == "known":
@@ -439,7 +445,8 @@ class DirectDecisionRunner:
                         "persistent measured miss and may be chosen although the cause is unknown. It is not "
                         "a diagnosis. A projectedPaths row with capacityTrial is a relief trial for a persistent "
                         "receiver rate or echo loss miss while the serving UPF Pod counters show drops and the gNB "
-                        "counters show none. It has no forecast: never claim or imply an expected RTT, rate or loss "
+                        "counters show none. policeDrops are packets dropped by an egress limiter, not evidence of "
+                        "CPU saturation. It has no forecast: never claim or imply an expected RTT, rate or loss "
                         "gain for it, even if its nominal afterRttMs is lower. Only rows without capacityTrial are "
                         "RTT path trials. beforeRttMs and afterRttMs are nominal model estimates; measuredP95RttMs is "
                         "observed; never add or compare them as if equivalent, and do not claim a cause or an "

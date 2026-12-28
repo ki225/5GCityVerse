@@ -33,7 +33,7 @@ def _qos_policy(goals, demand_ids, path):
     contention = type(value) is dict and value.get("trigger") == "onContention"
     roles = ("targetDemandId", "protectedDemandId")
     policy = _object(value, {"profile", "maxKbps", "allowGbr", "trigger", *((*roles, "controller") if contention else ())},
-                     {"retryMaxKbps"} if contention else {"gbrKbps"}, path)
+                     {"retryMaxKbps", "allowPathTrial"} if contention else {"gbrKbps"}, path)
     profile = policy["profile"]
     if type(profile) is not str or profile not in PROFILE_5QI or contention and profile != "data":
         _fail("invalid_qos_profile", f"{path}.profile")
@@ -74,7 +74,13 @@ def _qos_policy(goals, demand_ids, path):
             _fail("qos_policy_requires_distinct_demands", f"{path}.protectedDemandId")
     elif len(demand_ids) != 1:
         _fail("qos_policy_requires_single_demand", path)
-    if goals["allowScaling"] or goals["allowReconnect"]:
+    if "allowPathTrial" in policy:
+        # Local opt-in: only one protected-UE trial, after verified removal of the cap.
+        if (policy["allowPathTrial"] is not True or policy["controller"] != "agent"
+                or "retryMaxKbps" in policy or not goals["allowScaling"] or not goals["allowReconnect"]
+                or goals["maxDecisions"] < 2):
+            _fail("invalid_qos_path_trial", path)
+    elif goals["allowScaling"] or goals["allowReconnect"]:
         _fail("qos_policy_excludes_other_changes", path)
 
 

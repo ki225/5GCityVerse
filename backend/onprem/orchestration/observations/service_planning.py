@@ -4,14 +4,14 @@ import time
 from backend.onprem.domain.city.definitions import Position
 from backend.onprem.domain.intents.city_resolution import OBSERVE_CONTINUITY
 from backend.onprem.domain.intents.quality_targets import (
-    LOSS_METRIC, RATE_METRIC, RTT_METRIC, comparable_p95, is_rtt_target, offered_load, path_identity)
+    RTT_METRIC, comparable_p95, is_rtt_target, offered_load, path_identity)
 from backend.onprem.domain.scenarios.assurance import WINDOWS
 from backend.onprem.runtime.scenarios.nf_inventory import nf_costs
 from backend.onprem.domain.city.startup import deployed_gnb_cells, selected_gnb
 from backend.onprem.domain.scenarios.spatial import application_limits
 from backend.onprem.runtime.ue.direct_gnb import available_cells, ready_upfs
 from backend.onprem.runtime.ue.service_paths import (
-    capacity_breaches, evaluate_path, rtt_breaches, upf_overloaded)
+    evaluate_path, relief_target, rtt_breaches)
 
 
 def service_plans(context, demands):
@@ -130,11 +130,10 @@ def _route_gains(context, topology, cells, demands, assurance, protected, name, 
                                       consecutiveBreaches=measured['consecutiveBreaches'],
                                       estimatedGainMs=gain, measuredGapMs=gap,
                                       estimatedRemainingGapMs=max(0, gap - gain))
-                elif capacity_breaches(state) >= WINDOWS and upf_overloaded(d, segments):
+                elif measured := relief_target(state, d, segments):
                     # Local policy: relief trial; no rate or loss gain is modeled, so none is reported.
-                    measured = max((t for t in state['targets'] if t['metric'] in (RATE_METRIC, LOSS_METRIC)),
-                                   key=lambda t: t['consecutiveBreaches'])
                     found[key] = dict(nominal, capacityTrial=True, measuredMetric=measured['metric'],
+                                      measuredDirection=measured['direction'],
                                       measuredValue=measured['value'], threshold=measured['threshold'],
                                       consecutiveBreaches=measured['consecutiveBreaches'])
             if found:

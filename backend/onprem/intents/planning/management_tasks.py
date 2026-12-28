@@ -230,6 +230,14 @@ def unverified(demands, assurance):
 def bound_changes(goals, options, *, demands, assurance, decisions):
     if not goals['allowScaling'] or unverified(demands, assurance):
         return {}
+    if policy := goals.get('qosPolicy'):
+        if policy.get('allowPathTrial') is not True or decisions:
+            return {}
+        protected = policy['protectedDemandId']
+        # This grant covers only a single new UPF trial for the still-breaching protected demand.
+        return {name: kept for name, changes in options.items()
+                if (kept := [c for c in changes if c.get('nfType') == 'UPF' and c.get('replicas') == 1
+                             and c.get('deltaCost') is not None and protected in c.get('projectedPaths', {})])}
     tried = set(failed_choices(decisions))
     no_gain = _failed_routes(decisions)  # Local policy: never repeat a trial that did not hold.
     last = decisions[-1] if decisions else {}
