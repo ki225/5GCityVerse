@@ -99,13 +99,15 @@ class CityScenarioExecution:
         deferred_failures = {}
         selection = goals.get('initialUpfSelection')
         plan = current.get('initialUpfPlan')
+        samples, wire = {}, {}
         rates = {}
         if selection == 'agent' and not setup_error:
-            from backend.onprem.orchestration.managed_rounds.initial_upf import offered_rates
+            from backend.onprem.orchestration.managed_rounds.initial_upf import estimated_egress, offered_rates
             try:
                 rates = offered_rates(definition, body, self.coordinator.city_workload_policy)
+                wire = estimated_egress(rates, rows, catalog, body, reconcile)
             except (ValueError, KeyError, RuntimeError):
-                pass  # The normal per-demand profile check reports the failure; never guess a rate.
+                rates = {}  # The normal per-demand profile check reports the failure; never guess a rate.
         if selection and not plan and not setup_error:
             if selection == 'fixed':
                 plan = dict(strategy='sessions', reason='fixed')
@@ -115,7 +117,7 @@ class CityScenarioExecution:
                 from backend.onprem.orchestration.managed_rounds.initial_upf import choose
                 try:
                     async with asyncio.timeout(15):
-                        plan = await choose(self.context, config, rates, goals['objective'])
+                        plan = await choose(self.context, config, rates, goals['objective'], samples)
                 except TimeoutError:
                     plan = dict(strategy='preferred', reason='timeout')
                 latest = await asyncio.to_thread(self.store.current, run)
@@ -130,6 +132,11 @@ class CityScenarioExecution:
         if strategy != 'offered':
             rates = {}
         upf_views = {}
+
+        def limits(name, assigned, ue):
+            from backend.onprem.orchestration.managed_rounds.initial_upf import path_load, pressure
+            ceilings = path_load(self.context.kube_cache, samples, name).get('ceilingBps')
+            return pressure(ceilings, wire, assigned, ue)
 
         async def worker(demand):
             row = by_id[demand.demand_id]
@@ -185,7 +192,8 @@ class CityScenarioExecution:
                         step = 'configuration'
                         raise RuntimeError(setup_error)
                     ops = DemandResources(self.context, run, demand, participants[demand.ue_id], row, config,
-                                          services[demand.ue_id], peers=peers, views=upf_views, rates=rates)
+                                          services[demand.ue_id], peers=peers, views=upf_views, rates=rates,
+                                          limits=limits if samples else None)
                     if not ops.target:
                         raise RuntimeError(f'{demand.ue_id} has no ready gNB in range supporting the requested services')
                     job = ScenarioJob(self.context.kube_cache, row)

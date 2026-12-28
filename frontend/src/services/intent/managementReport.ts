@@ -206,6 +206,8 @@ function parseSelection(value: unknown) {
         if (!item) return []
         return [{ direction, senderBps: nullable(sent?.[direction], nonnegative),
           shortfallBps: nullable(item.protectedShortfallBps, nonnegative),
+          ceiling: pressure?.direction === direction ? nullable(pressure.ipv4EgressCeilingBps, nonnegative) : null,
+          egress: pressure?.direction === direction ? nullable(pressure.egressBps, nonnegative) : null,
           age: pressure?.direction === direction ? nullable(pressure.ageSeconds, nonnegative) : null }]
       })
     }) }
@@ -249,7 +251,8 @@ function parseQosPolicy(value: unknown) {
 }
 
 export interface ManagementReport {
-  initialUpf?: { strategy: string; reason: string; reused: number; assignments: { upf: string; count: number; ul?: number | null; dl?: number | null }[] }
+  initialUpf?: { strategy: string; reason: string; reused: number; assignments: { upf: string; count: number; ul?: number | null; dl?: number | null
+      ceilingUl?: number | null; ceilingDl?: number | null }[] }
   qosPolicy?: ReturnType<typeof parseQosPolicy>; qosPolicyInvalid?: true
   sessionAmbr?: ReturnType<typeof parseSessionAmbr>; sessionAmbrInvalid?: true
   roundId: string; revision: string; intentId?: string
@@ -301,8 +304,13 @@ export function parseManagementReport(value: unknown): ManagementReport | undefi
       roundId: text(row.roundId), revision: text(row.revision), intentId: nullable(row.intentId, text) ?? undefined,
       baseline: nullable(row.baseline, parseSnapshot), final: nullable(row.final, parseSnapshot),
       ...(initial && { initialUpf: { strategy: text(initial.strategy), reason: text(initial.reason), reused: count(initial.reused),
-        assignments: array(initial.assignments).map(item => ({ upf: text(object(item).upf), count: count(object(item).count),
-          ul: nullable(object(item).ul, nonnegative), dl: nullable(object(item).dl, nonnegative) })) } }),
+        assignments: array(initial.assignments).map(item => {
+          const { upf, count: sessions, ul, dl } = object(item)
+          const path = nullable(initial.pathLoads, object)?.[text(upf)]
+          const ceiling = nullable(nullable(path, object)?.ceilingBps, array)
+          return { upf: text(upf), count: count(sessions), ul: nullable(ul, nonnegative), dl: nullable(dl, nonnegative),
+            ceilingUl: nullable(ceiling?.[0], nonnegative), ceilingDl: nullable(ceiling?.[1], nonnegative) }
+        }) } }),
       decisions: array(row.decisions).slice(-100).map(parseDecision),
       status: text(row.status), needsRenegotiation: flag(row.needsRenegotiation),
     }

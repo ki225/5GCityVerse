@@ -357,11 +357,13 @@ function decisionText(selection: Selection, controller: 'fixed' | 'agent') {
 }
 
 function DecisionEvidence({ selection }: { selection?: Selection | null }) {
-  return selection?.evidence?.map(({ direction, senderBps, shortfallBps, age }) =>
+  return selection?.evidence?.map(({ direction, senderBps, shortfallBps, age, ceiling, egress }) =>
     <p key={direction} className="text-slate-600">
       決策時{direction === 'ul' ? '上行' : '下行'}
       {senderBps !== null && `，背景實測送出 ${index(senderBps / 1e6)} Mbps`}
       {shortfallBps !== null && `，受保護需求短缺 ${index(shortfallBps / 1e6)} Mbps`}
+      {egress != null && `，UPF 介面實測送出 ${formatRate(egress)}`}
+      {ceiling != null && `，IPv4 整體限速 ${formatRate(ceiling)}（非剩餘頻寬）`}
       {age !== null ? `，UPF 同方向有丟包（樣本距決策 ${index(age)} 秒，無法歸因到單一 UE）` : '，未確認 UPF 同方向丟包'}
     </p>) ?? null
 }
@@ -403,7 +405,9 @@ export function noDecisionText(report: ManagementReport | undefined) {
     const source = reason === 'model' ? 'AI 選擇' : reason === 'fixed' ? '固定規則' : reason === 'timeout' ? '模型逾時'
       : reason === 'single_path' ? '僅一條路徑' : reason === 'insufficient_evidence' ? '可用 UPF 不足' : '未取得模型決策'
     const placed = assignments.map(a => a.upf + ' × ' + a.count +
-      (a.ul != null && a.dl != null ? `（設定上行 ${formatRate(a.ul)}、下行 ${formatRate(a.dl)}）` : ''))
+      (a.ul != null && a.dl != null ? `（設定上行 ${formatRate(a.ul)}、下行 ${formatRate(a.dl)}）` : '') +
+      (a.ceilingUl != null ? `，選路前 N6 上行 IPv4 限速 ${formatRate(a.ceilingUl)}` : '') +
+      (a.ceilingDl != null ? `，選路前 N3 下行 IPv4 限速 ${formatRate(a.ceilingDl)}` : ''))
     return `${source} · ${method}。新連線分配 ${placed.join('、') || '尚無'}，沿用既有連線 ${reused} 個。`
   }
   const pcf = pcfSummary(report)

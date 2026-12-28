@@ -13,6 +13,8 @@ from backend.onprem.domain.intents.quality_targets import is_loss_target
 from backend.onprem.runtime.traffic.application_probe import (
     ECHO_PROBE_PROFILE, FULL_RESOLUTION_ECHO_PROFILE, PROFILE_FIELDS)
 
+UDP_PAYLOAD_BYTES = 1200
+
 LAUNCH = r'''
 set -eu
 dir=/tmp/cityverse-job-$1
@@ -307,7 +309,7 @@ class ScenarioJob:
         try:
             for direction, job, port, _ in legs:
                 argv = ['-c', r['address'], '-p', str(port), '-u', '-b', str(r['offeredBps']),
-                        '-l', '1200', '-t', '0', '-B', r['ueIp'], '--bind-dev', r['tun'],
+                        '-l', str(UDP_PAYLOAD_BYTES), '-t', '0', '-B', r['ueIp'], '--bind-dev', r['tun'],
                         '--connect-timeout', '3000', '--json-stream', '--forceflush', '-i', '1']
                 if direction == 'dl':
                     # Absorb downlink bursts at the UE's iperf socket without changing the offered rate.

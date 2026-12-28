@@ -23,9 +23,11 @@ def labels(run, demand):
 
 
 class DemandResources:
-    def __init__(self, context, run, demand, participant, row, config, services=None, *, peers=None, views=None, rates=None):
+    def __init__(self, context, run, demand, participant, row, config, services=None, *, peers=None, views=None, rates=None,
+                 limits=None):
         # The round shares reservations only when startup placement or NF scaling is authorized.
         self.rates = rates
+        self.limits = limits
         # `views` holds the round's in-flight UPF reads, so concurrent starters share one per UPF.
         self.context, self.run, self.demand, self.peers = context, run, demand, peers
         self.views = {} if views is None else views
@@ -138,8 +140,12 @@ class DemandResources:
         if rates and not any(s['supi'] not in round_supis for v in views.values() for s in v['sessions']):
             weights = {name: [sum(rates[key][leg] for key, upf in taken.items() if upf == name)
                               for leg in (0, 1)] for name in views}
+        estimates = {}
+        if weights and self.limits:
+            for name in views:
+                estimates[name] = self.limits(name, [k for k, v in taken.items() if v == name], ue)
         link, candidates = balanced_link(self.topology, cell, self.row.get('applicationSite'), loads,
-                                         weights, rates[ue] if weights else None)
+                                         weights, rates[ue] if weights else None, estimates)
         if not link:  # Fail closed: nothing proves another UPF, so keep the unbalanced choice.
             return self._decide(preferred, preferred, 'no_proven_equivalent_upf')
         return self._decide(link['targetId'], preferred, 'least_offered' if weights else 'least_sessions', candidates)

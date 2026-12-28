@@ -89,6 +89,24 @@ def dump(index):
                 data = data[(size + 3) & ~3:]
         raise ValueError
 
+def ipv4_ceiling(messages, info, top, actions, settings):
+    # Linux UAPI pkt_cls.h tc_police and pkt_sched.h tc_ratespec (bytes/s).
+    # Only a single chain-0, software matchall/drop policer covers all IPv4 egress.
+    if (top[1] != b'matchall\0' or socket.ntohs(info & 65535) != 0x0800
+            or top.get(11, bytes(4)) != bytes(4) or len(actions) != 1
+            or sum(2 in attrs(msg[20:]) for msg in messages) != 1
+            or settings.keys() - {1, 5, 8} or settings.get(5, bytes(4)) != bytes(4)):
+        return None
+    options = attrs(top[2])
+    if options.keys() - {2, 3, 4, 5} or options.get(3, bytes(4)) not in (bytes(4), struct.pack('=I', 8)):
+        return None
+    if len(settings[1]) != 56 or (8 in settings and len(settings[8]) != 8):
+        return None
+    action, rate = struct.unpack_from('=4xi20xI', settings[1])
+    if 8 in settings:
+        rate, = struct.unpack('=Q', settings[8])
+    return rate * 8 if action == 2 and rate else None
+
 def police(index):
     found = []
     messages = dump(index)
@@ -104,7 +122,8 @@ def police(index):
         if legacy in options:
             raise ValueError
         match = sorted((k, v) for k, v in options.items() if k != slot and k not in volatile)
-        for order, action in attrs(options.get(slot, b'')).items():
+        actions = attrs(options.get(slot, b''))
+        for order, action in actions.items():
             action = attrs(action)
             if action[1] != b'police\0':
                 continue
@@ -116,7 +135,8 @@ def police(index):
             drops = struct.unpack_from('=5I', stats[3])[2]
             packets = struct.unpack_from('=Q', stats[8])[0] if 8 in stats else struct.unpack_from('=QI', stats[1])[1]
             binding = index, handle, info, top.get(11), top[1], match, order, sorted(settings.items())
-            found.append((binding, age, drops, packets))
+            ceiling = ipv4_ceiling(messages, info, top, actions, settings)
+            found.append((binding, age, drops, packets, ceiling))
     # Several actions may see the same packet, so a sum would be a guess.
     return found[0] if len(found) == 1 else None
 
@@ -147,6 +167,8 @@ for name in first.keys() & last.keys():
     drops, packets = new[2] - old[2], new[3] - old[3]
     if 0 <= drops <= packets:
         result[name] = dict(policeDrops=drops, policePackets=packets)
+        if new[4] and old[4] == new[4]:
+            result[name]['ipv4EgressCeilingBps'] = new[4]
 sys.stdout.buffer.write(window + json.dumps(result).encode() + b'\0')
 try:
     with urllib.request.urlopen('http://127.0.0.1:9081/v1/upf-state', timeout=2) as response:
@@ -218,8 +240,12 @@ def _add_police(interfaces, frames):
                 row['egressFilterAbsent'] = True
                 continue
             counts = {k: found.get(name, {}).get(k) for k in ('policeDrops', 'policePackets')}
-            if all(type(n) is int and n >= 0 for n in counts.values()):
+            if (all(type(n) is int and n >= 0 for n in counts.values())
+                    and counts['policeDrops'] <= counts['policePackets']):
                 row.update(counts)
+                limit = found[name].get('ipv4EgressCeilingBps')
+                if type(limit) is int and 0 < limit <= 2**53 - 1:
+                    row['ipv4EgressCeilingBps'] = limit
     except (ValueError, TypeError, AttributeError):
         pass
 

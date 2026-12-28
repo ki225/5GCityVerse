@@ -45,6 +45,8 @@ INSTRUCTIONS = (
     "direction of a sustained protected throughput miss and no observed gNB interface drops. It supports "
     "a reversible relief trial, not proof that these specific flows lost packets. For matching drops "
     "and measured background excess, partial relief is valuable even if one step cannot close the gap. "
+    "ipv4EgressCeilingBps is a whole-interface policer rate including headers; egressBps includes other "
+    "users and protocol overhead. Neither guarantees an individual rate or available bandwidth. "
     "A laterCapKbps is conditional on persistent misses and a separate decision after measuring this step. "
     "Never skip to it. On re-evaluation the background offered rate may already be limited upstream. "
     "Set reason to one of the listed codes verbatim; apply uses only contention_relief_expected."
@@ -115,7 +117,8 @@ def drop_signal(context, run, since, protected, harmed, directions):
             interface = 'n3' if direction == 'dl' else 'n6'
             leg = sample['interfaces'].get(interface, {})
             return dict(direction=direction, ageSeconds=sample['ageSeconds'],
-                        egressLimiter=bool(leg.get('policeDrops') and leg.get('policePackets')))
+                        egressLimiter=bool(leg.get('policeDrops') and leg.get('policePackets')),
+                        ipv4EgressCeilingBps=leg.get('ipv4EgressCeilingBps'), egressBps=leg.get('txBps'))
     return None
 
 
