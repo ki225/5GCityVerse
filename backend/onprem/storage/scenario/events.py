@@ -44,13 +44,15 @@ def read_events(db, filters, since, before, limit, until=None):
             args.append(filters[key])
     if filters.get('q'):
         conditions.append("""instr(lower(printf('%s %s %s %s %s %s %s %s %s',
-            kind,source,level,roundId,ueId,resource,site,operation,detail)),lower(?)) > 0""")
+            kind,source,level,roundId,ueId,resource,site,operation,
+            CASE kind WHEN 'queued' THEN json_remove(detail,'$.traceparent') ELSE detail END)),lower(?)) > 0""")
         args.append(filters['q'])
     rows = db.execute('SELECT * FROM observation_events WHERE ' + ' AND '.join(conditions)
                       + ' ORDER BY at DESC,id DESC LIMIT ?', [*args, limit + 1])
     result = []
     for row in rows:
         detail = json.loads(row['detail'])
+        detail.pop('traceparent', None)  # Internal: links the start worker to its request.
         result.append(dict(row, traceId=detail.pop('traceId', None), detail=detail))
     return result
 

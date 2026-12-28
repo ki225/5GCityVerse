@@ -6,7 +6,7 @@
 #   make && ./scripts/setup.sh [--yes]
 # Images default to ~/cityverse-images (written by `make`). Override with
 #   [--gnb-artifact-dir DIR] [--traffic-manager-archive FILE]
-#   [--webconsole-credentials FILE] [--nf-dir DIR] [--enable-pcc]
+#   [--webconsole-credentials FILE] [--nf-dir DIR] [--enable-pcc (uses managed-{amf,pcf}.tar)]
 #   [--smf-archive FILE] [--pcf-archive FILE] [--amf-archive FILE]  (replace one traced NF)
 #   [--nf-otlp-endpoint http(s)://host:port]  (default: local cityverse-observability, if running)
 #
@@ -49,7 +49,7 @@ while [[ $# -gt 0 ]]; do
     --smf-archive) NF[smf]=${2:?--smf-archive needs a file}; shift 2;;  # docker save cityverse/smf:managed-session-qos
     --pcf-archive) NF[pcf]=${2:?--pcf-archive needs a file}; ENABLE_PCC=1; shift 2;;
     --enable-pcc) ENABLE_PCC=1; shift;;
-    --amf-archive) NF[amf]=${2:?--amf-archive needs a file}; shift 2;;  # docker save of the N1 Content-ID fixed AMF
+    --amf-archive) NF[amf]=${2:?--amf-archive needs a file}; shift 2;;  # traced AMF; PCC needs the N1 Content-ID fixed one
     --nf-otlp-endpoint) NF_OTLP=${2:?--nf-otlp-endpoint needs a URL}; shift 2;;  # validated by build-images.py
     --python) PY=$2; shift 2;;
     --node-bin-dir) NODE_BIN=$2; shift 2;;            # Linux node/npm 22.12+; default: newest ~/.nvm install
@@ -104,8 +104,11 @@ python3 - "$WEB_CREDS" <<'PY' || die "WebConsole credentials file must hold none
 import json,sys; d=json.load(open(sys.argv[1]))
 assert isinstance(d,dict) and all(isinstance(d.get(k),str) and d[k] for k in ('username','password'))
 PY
+# Archive name in an image directory; dynamic PCC selects the opt-in AMF/PCF pair.
+nf_tar() { if (( ENABLE_PCC )) && [[ $1 == amf || $1 == pcf ]]; then echo "managed-$1.tar"; else echo "$1.tar"; fi; }
+AMF_OVERRIDE=${NF[amf]:-}   # only a named AMF may be the N1 build when PCC is off
 for nf in amf ausf smf udm udr pcf nrf nssf upf; do
-  NF[$nf]=${NF[$nf]:-$NF_DIR/$nf.tar}
+  NF[$nf]=${NF[$nf]:-$NF_DIR/$(nf_tar "$nf")}
   [[ -f ${NF[$nf]} ]] || die "$nf image archive not found: ${NF[$nf]} (run make image-nf)"
 done
 [[ -x $NODE_BIN/node && -x $NODE_BIN/npm ]] || die "Linux node/npm not found (use --node-bin-dir; Windows executables are unsupported)"

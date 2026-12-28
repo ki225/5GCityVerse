@@ -41,11 +41,11 @@ class DirectRounds:
             queue = str(uuid4())
             db.execute('INSERT INTO scenario_submissions(queue_id,request_id,body,state,round_id,submitted_at) '
                        "VALUES(?,?,?,'queued',?,?)", (queue, body['requestId'], encoded, run, time.time()))
+            db.execute('INSERT INTO scenario_start_work(queue_id) VALUES(?)', (queue,))
             carrier = {}
             TraceContextTextMapPropagator().inject(carrier)
-            db.execute('INSERT INTO scenario_start_work(queue_id,traceparent) VALUES(?,?)',
-                       (queue, carrier.get('traceparent')))
-            emit(db, run, 'scenario', 'queued', operation=queue)
+            # Kept on the event, not in a column, so that an older backend can still use this database.
+            emit(db, run, 'scenario', 'queued', operation=queue, traceparent=carrier.get('traceparent'))
             return queue
 
     def cancel_queued(self, queue):

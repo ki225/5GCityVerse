@@ -6,8 +6,6 @@ from backend.onprem.domain.scenarios.lifecycle import submission_receipt
 from backend.onprem.orchestration.observations.telemetry import links
 from backend.onprem.storage.scenario.direct_rounds import DirectRounds
 
-LOG = logging.getLogger(__name__)
-
 
 class ScenarioControlReads:
     def __init__(self, context):
@@ -115,9 +113,10 @@ class ScenarioScheduler:
 
     async def tick(self):
         work = await asyncio.to_thread(self.repository.pending_workspace_start)
+        traceparent = await asyncio.to_thread(self.repository.start_trace, work[0]) if work else None
         if not work or self._stop.is_set():
             return
-        queue_id, body, traceparent = work
+        queue_id, body = work
         error = None
         with self.context.telemetry.span('scenario.schedule', links=links(traceparent)):
             try:
@@ -127,7 +126,8 @@ class ScenarioScheduler:
             except Exception as exc:
                 error = str(exc) or type(exc).__name__
                 self.context.telemetry.fail('scenario.schedule', type(exc).__name__)
-                LOG.error('Workspace startup failed: %s', exc)
+                logging.exception('Workspace startup failed')  # Root logger: console only, with traceback.
+                self.context.telemetry.log('backend', f'Workspace startup failed: {type(exc).__name__}', level='error')
             # Inside the span so that the durable startup_failed event carries its trace id.
             await asyncio.to_thread(self.repository.finish_workspace_start, queue_id, error)
 
@@ -138,7 +138,8 @@ class ScenarioScheduler:
                 await self.tick()
             except Exception as error:
                 # Durable blocked state is exposed by the API; no blind retry.
-                LOG.error('Scenario scheduler failed: %s', error)
+                logging.exception('Scenario scheduler failed')
+                self.context.telemetry.log('backend', f'Scenario scheduler failed: {type(error).__name__}', level='error')
             try:
                 await asyncio.wait_for(self._wake.wait(), timeout=1)
             except TimeoutError:

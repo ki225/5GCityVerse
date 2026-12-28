@@ -4,7 +4,6 @@ import re
 import sqlite3
 import time
 from urllib.parse import parse_qs
-from uuid import uuid4
 
 from opentelemetry.trace import SpanKind, StatusCode
 from starlette.responses import JSONResponse
@@ -223,7 +222,7 @@ def _requested_view(scope):
 
 
 class RequestTelemetry:
-    """Request id, Server-Timing and one server span; never records query text, other headers or bodies."""
+    """One server span per request; never records query text, other headers or bodies."""
 
     def __init__(self, app, context):
         self.app = app
@@ -239,7 +238,7 @@ class RequestTelemetry:
                          if k.lower() == name), '')
 
         supplied = header(b'x-cityverse-request-id')
-        request_id = supplied if re.fullmatch(r'[A-Za-z0-9_-]{1,64}', supplied) else uuid4().hex
+        request_id = supplied if re.fullmatch(r'[A-Za-z0-9_-]{1,64}', supplied) else None
         status, first_byte, completed = 500, None, False
         method = scope['method'] if scope['method'] in _METHODS else '_OTHER'
         telemetry = self.context.telemetry
@@ -249,11 +248,6 @@ class RequestTelemetry:
             if message['type'] == 'http.response.start':
                 status = message['status']
                 first_byte = round((time.perf_counter() - started) * 1000, 3)
-                headers = [(k, v) for k, v in message.get('headers', [])
-                           if k.lower() not in (b'x-cityverse-request-id', b'server-timing')]
-                headers += [(b'x-cityverse-request-id', request_id.encode()),
-                            (b'server-timing', f'app;dur={first_byte}'.encode())]
-                message = {**message, 'headers': headers}
             await send(message)
             if message['type'] == 'http.response.body' and not message.get('more_body', False):
                 completed = True

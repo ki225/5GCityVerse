@@ -242,7 +242,7 @@ export default function Events({ filters: { roundId, range } }: ObservabilityVie
                                 <p>事件 #{row.id} · 回合 {row.roundId ?? '—'} · <a href={logsHref(row)} onClick={openLogs}>查看前後 60 秒日誌</a>
                                     {row.roundId && <> · <a href={'/experiments?' + new URLSearchParams({roundId:row.roundId})} onClick={openLogs}>實驗詳情</a></>}
                                 </p>
-                                <p>{traceLink(row)}</p>
+                                {row.traceId && <p>{traceLink(row)}</p>}
                                 {change !== undefined && <><h2>變更／摘要</h2><pre>{typeof change === 'string' ? change : JSON.stringify(change, null, 2)}</pre></>}
                                 <h2>詳細資料</h2>
                                 <pre>{JSON.stringify(row.detail, null, 2)}</pre>

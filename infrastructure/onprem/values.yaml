@@ -40,7 +40,7 @@ free5gc:
         cityverse.io/site: central
       image:
         name: docker.io/cityverse/amf
-        tag: d2020abc-cas-membership-v1-oam-array-n1-id@sha256:e8e3f1680ff615c4618ca6bee13e1ef72e386a6aa17e69b3099f1c48d9df97a7
+        tag: d2020abc-cas-membership-v1-oam-array@sha256:578ed338e2d69c140277ae17da6c48f86e81c577f6115cc724b993a7b7833f5f
       resources:
         requests:
           cpu: 150m
@@ -196,7 +196,7 @@ free5gc:
         cityverse.io/site: central
       image:
         name: docker.io/cityverse/pcf
-        tag: dynamic-pcc@sha256:83eeb5c4eb45308476b3953d1d828d33d8d7af70028adb197d122242a53d4e36
+        tag: otel-v1@sha256:7f895d52b365fe182163c80b631661143c088b89bf6496510c4294515a635c2e
       resources:
         requests:
           cpu: 150m

@@ -347,7 +347,6 @@ def main():
                  'credentials','gnb-artifact']:
         parser.add_argument('--'+name, type=Path, required=True)
     parser.add_argument('--node', required=True)
-    parser.add_argument('--enable-pcc', action='store_true', help='Enable N5 dynamic policy control')
     parser.add_argument('--infrastructure-timeout-seconds', type=int, default=600,
                         help='Deadline for one backend infrastructure operation (default 600)')
     parser.add_argument('--apply', action='store_true')

@@ -30,7 +30,7 @@ async def stream(cache, archive, telemetry, key, name, running, previous):
     source = name + '/' + container
     args = ['logs', name, '-c', container, '--timestamps=true']
     since, known = await asyncio.to_thread(
-        archive.checkpoint, uid, container, restarts - previous, sanitize(source), previous)
+        archive.checkpoint, uid, container, restarts - previous, sanitize(source))
     if since is None:
         args.append('--tail=500')
     else:
@@ -56,6 +56,8 @@ async def stream(cache, archive, telemetry, key, name, running, previous):
                 archive.failures.discard(sanitize(source))
                 if origin not in known:
                     telemetry.log(source, body, at, previous=previous, origin=origin)
+                elif previous:
+                    archive.mark_previous(origin)
             if await proc.wait():
                 raise RuntimeError('log stream unavailable')
         finally:

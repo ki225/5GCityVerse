@@ -21,6 +21,13 @@ STATE ?=
 UE_DIR      := $(BUILD)/ue
 TM_ARCHIVE  := $(BUILD)/traffic-manager.oci.tar
 NF_DIR      := $(BUILD)/nf
+SMF_ARCHIVE := $(BUILD)/managed-smf.tar
+AMF_ARCHIVE := $(BUILD)/amf-membership.oci.tar
+AMF_TAG     := d2020abc-cas-membership-v1-oam-array
+AMF_DIGEST   = $(shell sed -n 's/.*tag: $(AMF_TAG)@\(sha256:[0-9a-f]\{64\}\).*/\1/p' infrastructure/onprem/values.yaml)
+# Dynamic PCC pair for ./scripts/setup.sh --pcf-archive ... --amf-archive ...
+PCF_ARCHIVE     := $(BUILD)/managed-pcf.tar
+PCC_AMF_ARCHIVE := $(BUILD)/managed-amf.tar
 # Grafana stays on loopback. Only OTLP also listens on the local pod bridge, if present.
 # The launcher detects the container by this name and label (service_launcher.py).
 OBS_NAME  := cityverse-observability
@@ -36,15 +43,17 @@ OBS_EXPECTED += 4318/tcp=$(OBS_POD_IP):4318
 endif
 OBS_CURL  := curl -fsS --noproxy '*' --max-time 5
 
-.PHONY: all help deps images image-ue image-traffic image-nf creds observability-daemon observability-up observability-stop
+.PHONY: all help deps images image-ue image-traffic image-nf image-smf image-amf image-pcc import-amf creds observability-daemon observability-up observability-stop
 
-all: images creds
+all: images import-amf creds
 
 help:
 	@echo "make deps           install Python and frontend dependencies"
 	@echo "make images         build ue pair, traffic manager and traced NFs into $(BUILD)"
 	@echo "make image-nf       build the traced AMF SMF AUSF UDM UDR PCF NRF NSSF UPF archives into $(NF_DIR)"
-	@echo "make                build images, stage credentials; then run ./scripts/setup.sh"
+	@echo "make import-amf     import the AMF archive into containerd (sudo)"
+	@echo "make image-pcc      build NFs and write $(PCF_ARCHIVE) and $(PCC_AMF_ARCHIVE) for a QoS-capable UE pair"
+	@echo "make                build images, import AMF, stage credentials; then run ./scripts/setup.sh"
 	@echo "make observability-up    start local Grafana http://127.0.0.1:3000 + OTLP HTTP 127.0.0.1:4318 $(if $(OBS_POD_IP),and $(OBS_POD_IP):4318) before setup"
 	@echo "make observability-stop  stop it; the container and its data are kept"
 	@echo "Inputs (set in local.mk): RAN_SOURCE BASE_OCI BASE_SHA256 GO_BIN GO_MODCACHE IPERF3_SOURCE WEBCONSOLE_CREDENTIALS"
@@ -87,7 +96,7 @@ deps:
 	$(PYTHON) -m pip install -r backend/onprem/operations/deployment/requirements.txt
 	cd frontend && npm ci
 
-images: image-ue image-traffic image-nf
+images: image-ue image-traffic image-smf image-amf
 
 image-ue: $(UE_DIR)/build-receipt.json
 $(UE_DIR)/build-receipt.json:
@@ -110,6 +119,21 @@ $(TM_ARCHIVE):
 # Phony on purpose: always rebuilds, so a stale archive is never reused.
 image-nf:
 	$(PYTHON) backend/onprem/images/nf-tracing/build.py --output "$(NF_DIR)" --go "$(or $(GO_BIN),go)"
+
+# Previous archive names; image-nf builds every NF, these copy the matching one.
+image-smf: image-nf
+	cp "$(NF_DIR)/smf.tar" "$(SMF_ARCHIVE)"
+
+image-amf: image-nf
+	cp "$(NF_DIR)/amf.tar" "$(AMF_ARCHIVE)"
+
+image-pcc: image-smf
+	cp "$(NF_DIR)/managed-pcf.tar" "$(PCF_ARCHIVE)"
+	cp "$(NF_DIR)/managed-amf.tar" "$(PCC_AMF_ARCHIVE)"
+
+import-amf: image-amf
+	@[ -n "$(AMF_DIGEST)" ] || { echo "values.yaml pins no $(AMF_TAG) digest"; exit 1; }
+	sudo $(PYTHON) infrastructure/onprem/scripts/import-local-image.py "$(AMF_ARCHIVE)" docker.io/cityverse/amf@$(AMF_DIGEST)
 
 creds:
 	@[ -n "$(WEBCONSOLE_CREDENTIALS)" ] || { echo "WEBCONSOLE_CREDENTIALS is required"; exit 1; }

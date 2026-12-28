@@ -25,7 +25,7 @@ from backend.onprem.orchestration.observations.topology import TopologyMonitor
 from backend.onprem.orchestration.observations.recorder import Recorder
 from backend.onprem.orchestration.observations.logs import run_logs
 from backend.onprem.orchestration.observations.telemetry import Telemetry
-from backend.onprem.storage.journals.logs import LogReadModel
+from backend.onprem.storage.journals.logs import LogArchive
 from backend.onprem.orchestration.scenario_runs.service import ScenarioCommands, ScenarioScheduler
 from backend.onprem.intents.application.city_demand_workspace import CityDemandWorkspace
 from backend.onprem.intents.sources.city_demand_source import FrozenCityDemandSource, OperatorCityDemandAuthority
@@ -46,7 +46,7 @@ class ApplicationContext:
         self.resident_population = ResidentPopulationRepository(population)
         self.scenario_schedule = ScenarioScheduleRepository(RoundDatabase(settings.round_state_file), initialize=False)
         self.recorder = Recorder(self)
-        self.logs = LogReadModel(settings.round_state_file.with_name('observability-logs.sqlite3'))
+        self.logs = LogArchive(settings.round_state_file.with_name('observability-logs.sqlite3'))
         self.telemetry = Telemetry()
         if self.kube_cache:
             self.kube_cache.observe = self.recorder.resource
@@ -59,6 +59,16 @@ class ApplicationContext:
 
     @asynccontextmanager
     async def application_lifespan(self, app):
+        try:
+            async with self._lifespan(app):
+                yield
+        finally:
+            # Last, so that shutdown records of every worker are exported; a no-op if startup never began.
+            self.telemetry.log('backend', 'backend_stopped')
+            await asyncio.to_thread(self.telemetry.shutdown)
+
+    @asynccontextmanager
+    async def _lifespan(self, app):
         self.settings.round_state_file.parent.mkdir(parents=True, exist_ok=True)
         self.settings.state_file.parent.mkdir(parents=True, exist_ok=True)
         roster = self.bootstrap_commission.bindings if self.bootstrap_commission else ()
@@ -71,45 +81,40 @@ class ApplicationContext:
         await asyncio.to_thread(self.city_demand_workspace.repository.initialize)
         await asyncio.to_thread(self.intent_service.city_intents.repository.initialize)
         self.telemetry.start(self.logs)
+        stop = asyncio.Event()
+        observer = None
+        closing = asyncio.Event()
+        self.telemetry.log('backend', 'backend_started')
+        self.recorder.add('system', 'backend_started')
+        recording = asyncio.create_task(self.recorder.run(closing))
+        collecting = asyncio.create_task(run_logs(self, stop))
+        from backend.onprem.orchestration.observations.metrics import collect_usage
+        usage = asyncio.create_task(collect_usage(self, stop)) if self.kube_cache else None
         try:
-            stop = asyncio.Event()
-            observer = None
-            closing = asyncio.Event()
-            self.telemetry.log('backend', 'backend_started')
-            self.recorder.add('system', 'backend_started')
-            recording = asyncio.create_task(self.recorder.run(closing))
-            collecting = asyncio.create_task(run_logs(self, stop))
-            from backend.onprem.orchestration.observations.metrics import collect_usage
-            usage = asyncio.create_task(collect_usage(self, stop)) if self.kube_cache else None
-            try:
-                if self.kube_cache:
-                    self.kube_cache.start()
-                    observer = asyncio.create_task(self.topology_monitor.run(stop))
-                await self.city_bootstrap.open()
-                if self.round_coordinator:
-                    await self.round_coordinator.recover()
-                    await self.scenario_scheduler.start()
-                yield
-            finally:
-                stop.set()
-                await collecting
-                if usage:
-                    await usage
-                await self.scenario_scheduler.close()
-                if self.round_coordinator:
-                    await self.round_coordinator.close()
-                await self.city_bootstrap.close()
-                if observer:
-                    await observer
-                if self.kube_cache:
-                    await self.kube_cache.close()
-                self.recorder.add('system', 'backend_stopped')
-                closing.set()
-                await recording
+            if self.kube_cache:
+                self.kube_cache.start()
+                observer = asyncio.create_task(self.topology_monitor.run(stop))
+            await self.city_bootstrap.open()
+            if self.round_coordinator:
+                await self.round_coordinator.recover()
+                await self.scenario_scheduler.start()
+            yield
         finally:
-            # Last, so that shutdown records of every worker are exported and persisted.
-            self.telemetry.log('backend', 'backend_stopped')
-            await asyncio.to_thread(self.telemetry.shutdown)
+            stop.set()
+            await collecting
+            if usage:
+                await usage
+            await self.scenario_scheduler.close()
+            if self.round_coordinator:
+                await self.round_coordinator.close()
+            await self.city_bootstrap.close()
+            if observer:
+                await observer
+            if self.kube_cache:
+                await self.kube_cache.close()
+            self.recorder.add('system', 'backend_stopped')
+            closing.set()
+            await recording
 
 
 def compose_application(context, *, publisher_factory):

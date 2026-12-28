@@ -3,17 +3,19 @@
 
 init_city_infrastructure() {
   local cmd answer nf
-  local -a imports commission otlp=()
+  local -a imports commission otlp=() pcc=()
   # ---------------------------------------------------------------- images
   stage images
   install -d -o "$OWNER" -m 700 "$WORK/nf"
   for nf in "${!NF[@]}"; do
-    install -o "$OWNER" -m 600 "${NF[$nf]}" "$WORK/nf/$nf.tar"
+    install -o "$OWNER" -m 600 "${NF[$nf]}" "$WORK/nf/$(nf_tar "$nf")"
   done
   [[ -z $NF_OTLP ]] || otlp=(--nf-otlp-endpoint "$NF_OTLP")
+  if (( ENABLE_PCC )); then pcc=(--enable-pcc); fi
+  [[ -z $AMF_OVERRIDE ]] || pcc+=(--managed-amf-archive "$WORK/nf/$(nf_tar amf)")
   as_owner "$PY" infrastructure/onprem/scripts/build-images.py values \
     --native-pair-dir "$GNB_DIR" --require-serving-cell-identity \
-    --traced-nf-dir "$WORK/nf" "${otlp[@]}" \
+    --traced-nf-dir "$WORK/nf" "${otlp[@]}" "${pcc[@]}" \
     --traffic-manager-archive "$TM_ARCHIVE" \
     --hostname "$NODE" --output "$WORK/values.yaml" >"$WORK/build-images.out" 2>&1 \
     || { cat "$WORK/build-images.out" >&2; die "image values generation failed"; }
@@ -40,7 +42,6 @@ init_city_infrastructure() {
     --chart "$WORK/render/cityverse-onprem-0.2.0.tgz" --state-dir "$STATE"
     --kubeconfig "$KUBECONFIG" --node "$NODE" --credentials "$CITY/commission/credential-groups.json"
     --gnb-artifact "$GNB_DIR")
-  if (( ENABLE_PCC )); then commission+=(--enable-pcc); fi
   "${commission[@]}" >"$WORK/commission-plan.out" 2>&1 || { cat "$WORK/commission-plan.out" >&2; die "commission plan failed"; }
   chown "$OWNER" "$WORK/commission-plan.out"
   if [[ $ASSUME_YES -ne 1 ]]; then

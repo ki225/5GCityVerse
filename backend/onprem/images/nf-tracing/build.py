@@ -52,8 +52,9 @@ NFS = {
             "d18f8039887ba9e6e467d93d56bfb4ff2d65a2b50ef6c9d31e3d195ecc68f92c",
             OFFICIAL.format("amf", "6412b1a8b3884090890a3701ba7e1e70734c81be3a5f7b425de1050184313bf5")),
 }
-TAGS = {"pcf": "dynamic-pcc", "smf": "managed-session-qos",
-        "amf": "d2020abc-cas-membership-v1-oam-array-n1-id"}
+TAGS = {"smf": "managed-session-qos", "amf": "d2020abc-cas-membership-v1-oam-array"}
+# Opt-in dynamic PCC pair, written as managed-<nf>.tar.
+PCC_TAGS = {"amf": "d2020abc-cas-membership-v1-oam-array-n1-id", "pcf": "dynamic-pcc"}
 AMF_PATCHES = {
     "stale-context-map": "34ccdeebf197727bd7246de084836a8cf149c088ae950e13f94598c718cc45e4",
     "membership-v1": "ccf99b8d3b1ee46783572e5166801014dadcf377bbdd281590ad2982a906f1f4",
@@ -67,24 +68,26 @@ def lf(path):
     return path.read_bytes().replace(b"\r\n", b"\n")
 
 
-def prepare(nf, source, go, env):
+def prepare(nf, pcc, source, go, env):
     """Apply the managed patches in the same order as the existing image recipes."""
     def apply(*patches):
         for patch in patches:
             subprocess.run(["git", "apply", "-"], cwd=source, env=env, input=lf(patch), check=True)
 
     if nf == "ausf":
-        # A PUT updating an existing registration returns 200 without Location.
-        # Keep the UUID used in the request, including on pod restart.
+        # Preserves baseline cityverse/ausf:44dd406a-nrf-id-0926b51e: a PUT updating an existing
+        # registration returns 200 without Location, so keep the request's UUID across pod restarts.
         service = source / "internal/sbi/consumer/nrf_service.go"
         code, update = service.read_text(), 'if res.Location == "" {'
         if code.count(update) != 1:
             raise ValueError("AUSF registration handler changed")
         service.write_text(code.replace(update, update + "\n\t\t\tretrieveNfInstanceID = ausfContext.NfId"))
-    elif nf == "pcf":
+    elif nf == "pcf" and pcc:
         apply(HERE.parent / "pcf-pcc-image/dynamic-pcc.patch")
     elif nf == "amf":
         for name, checksum in AMF_PATCHES.items():
+            if name == "create-sm-context" and not pcc:
+                continue
             patch = PATCHES / f"amf-{name}.patch"
             if hashlib.sha256(lf(patch)).hexdigest() != checksum:
                 raise ValueError(f"AMF patch checksum mismatch: {name}")
@@ -92,11 +95,12 @@ def prepare(nf, source, go, env):
         # The pinned AMF uses the renamed OpenAPI enum in the stale-context regression check.
         fixture = source / "internal/gmm/common/cityverse_stale_remove_test.go"
         fixture.write_text(fixture.read_text().replace("AccessType__3_GPP_ACCESS", "AccessType_3_GPP_ACCESS"))
-        handler = source / "internal/gmm/handler.go"
-        code, wrong = handler.read_bytes(), b'ContentId: "N1SmMsg",'
-        if code.count(wrong) != 1:
-            raise ValueError("Expected exactly one N1SmMsg Content-ID reference")
-        handler.write_bytes(code.replace(wrong, b'ContentId: "N1Msg",'))
+        if pcc:
+            handler = source / "internal/gmm/handler.go"
+            code, wrong = handler.read_bytes(), b'ContentId: "N1SmMsg",'
+            if code.count(wrong) != 1:
+                raise ValueError("Expected exactly one N1SmMsg Content-ID reference")
+            handler.write_bytes(code.replace(wrong, b'ContentId: "N1Msg",'))
     elif nf == "smf":
         apply(*(SMF / f"patches/{name}.patch" for name in
                 ("onprem-deployed-baseline", "session-qer-actuator", "no-operation-token",
@@ -114,7 +118,8 @@ def prepare(nf, source, go, env):
                 ("managed-qos", "direct-session-selection", "dynamic-pcc")))
 
 
-def build(nf, args, stage):
+def build(nf, pcc, args, stage):
+    name = f"managed-{nf}" if pcc else nf
     commit, checksum, _ = NFS[nf]
     repository = "go-upf" if nf == "upf" else nf
     if args.source_dir:
@@ -140,7 +145,7 @@ def build(nf, args, stage):
         return subprocess.run([args.go, *argv], cwd=source, env=go_env, check=True,
                               stdout=subprocess.PIPE if capture else None).stdout
 
-    prepare(nf, source, go, env)
+    prepare(nf, pcc, source, go, env)
     go("mod", "download")
     go("mod", "verify")
     instrument = [sys.executable, str(HERE / "instrument.py"), nf, str(source)]
@@ -167,7 +172,7 @@ def build(nf, args, stage):
         go(*checks, "-run", "^TestOAMRegisteredUEContextJSONShape$", "./internal/sbi/processor")
         go(*checks, "./internal/sbi/consumer", "./internal/context", "./internal/gmm/common",
            "./pkg/factory", "./internal/ngap")
-    elif nf == "pcf":
+    elif nf == "pcf" and pcc:
         go(*checks, "./internal/...")
 
     version, revision = (("upstream-d2020abc-cityverse-cas", commit + "+cas34ccdeeb") if nf == "amf"
@@ -176,18 +181,19 @@ def build(nf, args, stage):
     stamps = dict(VERSION=version, COMMIT_HASH=revision, COMMIT_TIME=stamp, BUILD_TIME=stamp)
     ldflags = "-s -w -buildid= " + " ".join(
         f"-X github.com/free5gc/util/version.{key}={value}" for key, value in stamps.items())
-    binary = args.output / "bin" / nf
+    binary = args.output / "bin" / name
     go("build", "-mod=mod", "-trimpath", "-buildvcs=false", f"-ldflags={ldflags}", "-o", str(binary), "./cmd")
     binary.chmod(0o755)
     os.utime(binary, (epoch, epoch))
     if not args.binaries_only:
-        package(nf, args.output, stage)
+        package(nf, pcc, args.output, stage)
 
 
-def package(nf, output, stage):
+def package(nf, pcc, output, stage):
+    name = f"managed-{nf}" if pcc else nf
     commit, _, base = NFS[nf]
     repository = "go-upf" if nf == "upf" else nf
-    binary = output / "bin" / nf
+    binary = output / "bin" / name
     epoch = int(binary.stat().st_mtime)
     context = stage / "context"
     context.mkdir()
@@ -198,16 +204,16 @@ def package(nf, output, stage):
                   f'org.opencontainers.image.revision="{commit}" io.cityverse.nftrace="{nf}/v1"\n')
     if nf == "amf":
         dockerfile += 'LABEL io.cityverse.amf.membership="cityverse.amf-membership/v1"\n'
-    if nf == "pcf":
+    if nf == "pcf" and pcc:
         dockerfile += 'LABEL io.cityverse.pcf.patch-revision="dynamic-pcc-v1"\n'
     if nf == "smf":  # distroless has none of the official image's runtime settings
         dockerfile += ('WORKDIR /free5gc\nENV F5GC_MODULE=smf\n'
                        'VOLUME ["/free5gc/cert", "/free5gc/config"]\nENTRYPOINT ["/free5gc/smf"]\n')
-    tag = f"docker.io/cityverse/{nf}:{TAGS.get(nf, 'otel-v1')}"
+    tag = f"docker.io/cityverse/{nf}:{(PCC_TAGS if pcc else TAGS).get(nf, 'otel-v1')}"
     subprocess.run(["docker", "build", "--platform=linux/amd64", "--provenance=false", "--tag", tag,
                     "--file", "-", str(context)], input=dockerfile.encode(),
                    env=dict(os.environ, SOURCE_DATE_EPOCH=str(epoch)), check=True)
-    subprocess.run(["docker", "save", "--output", str(output / f"{nf}.tar"), tag], check=True)
+    subprocess.run(["docker", "save", "--output", str(output / f"{name}.tar"), tag], check=True)
 
 
 def main():
@@ -223,10 +229,10 @@ def main():
     args.go = os.path.abspath(go)
     args.output = args.output.resolve()
     (args.output / "bin").mkdir(parents=True, exist_ok=True)
-    for nf in NFS:
-        print(f"== {nf}", flush=True)
+    for nf, pcc in [(nf, False) for nf in NFS] + [(nf, True) for nf in PCC_TAGS]:
+        print(f"== {nf}{' (dynamic PCC)' if pcc else ''}", flush=True)
         with tempfile.TemporaryDirectory(prefix=f"nf-{nf}-") as stage:
-            build(nf, args, Path(stage).resolve())
+            build(nf, pcc, args, Path(stage).resolve())
 
 
 if __name__ == "__main__":

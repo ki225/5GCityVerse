@@ -159,8 +159,10 @@ def pcf(tree):
     processor = "internal/sbi/processor/"
     tree.carry(processor + "policyauthorization.go", "p.SendSMPolicyUpdateNotification", 2, 5)
     tree.carry(processor + "notifier.go", "p.SendSMPolicyUpdateNotification", 2)
-    tree.carry(processor + "cityverse_af.go", "citySendTermination", 2)
-    tree.replace(processor + "cityverse_af.go", "cityNotifyClient.Do(req)", "nftrace.Do(req, cityNotifyClient.Do)")
+    af = processor + "cityverse_af.go"
+    if (tree.root / af).is_file():  # only the opt-in dynamic PCC patch adds it
+        tree.carry(af, "citySendTermination", 2)
+        tree.replace(af, "cityNotifyClient.Do(req)", "nftrace.Do(req, cityNotifyClient.Do)")
     tree.replace("internal/sbi/consumer/bsf_service.go", "client.Do(req)", "nftrace.Do(req, client.Do)", 3)
 
 

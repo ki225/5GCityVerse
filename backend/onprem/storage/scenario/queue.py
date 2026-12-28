@@ -1,5 +1,7 @@
 """Durable scenario submissions and lifecycle records."""
 import json
+import logging
+import sqlite3
 
 from backend.onprem.storage.scenario import events
 
@@ -20,9 +22,7 @@ class ScenarioScheduleRepository:
                        'ordinal INTEGER PRIMARY KEY AUTOINCREMENT, queue_id TEXT UNIQUE NOT NULL, '
                        'request_id TEXT NOT NULL, body TEXT NOT NULL, '
                        'state TEXT NOT NULL, round_id TEXT, submitted_at REAL NOT NULL, error_code TEXT)')
-            db.execute('CREATE TABLE IF NOT EXISTS scenario_start_work (queue_id TEXT PRIMARY KEY, traceparent TEXT)')
-            if all(c[1] != 'traceparent' for c in db.execute('PRAGMA table_info(scenario_start_work)')):
-                db.execute('ALTER TABLE scenario_start_work ADD COLUMN traceparent TEXT')
+            db.execute('CREATE TABLE IF NOT EXISTS scenario_start_work (queue_id TEXT PRIMARY KEY)')
             db.execute('CREATE TRIGGER IF NOT EXISTS scenario_start_work_cancel AFTER UPDATE OF state '
                        "ON scenario_submissions WHEN NEW.state='cancelled' BEGIN "
                        'DELETE FROM scenario_start_work WHERE queue_id=NEW.queue_id; END')
@@ -79,15 +79,21 @@ class ScenarioScheduleRepository:
 
     def pending_workspace_start(self):
         with self.database.readonly_connection() as db:
-            row = db.execute('SELECT w.queue_id,s.body,w.traceparent FROM scenario_start_work w '
+            row = db.execute('SELECT w.queue_id,s.body FROM scenario_start_work w '
                 'JOIN scenario_submissions s ON s.queue_id=w.queue_id '
                 "WHERE s.state IN ('queued','active') ORDER BY s.ordinal LIMIT 1").fetchone()
-        return (row[0], json.loads(row[1]), row[2]) if row else None
+        return (row[0], json.loads(row[1])) if row else None
 
     def start_trace(self, queue_id):
-        """Trace context of the request that queued this start; kept across restarts."""
-        with self.database.readonly_connection() as db:
-            row = db.execute('SELECT traceparent FROM scenario_start_work WHERE queue_id=?', (queue_id,)).fetchone()
+        """traceparent of the queued event, or None. Telemetry only: a failed lookup never blocks a start."""
+        try:
+            with self.database.readonly_connection() as db:
+                row = db.execute("SELECT json_extract(e.detail,'$.traceparent') FROM scenario_submissions s "
+                    'JOIN observation_events e ON e.roundId=s.round_id AND e.operation=s.queue_id '
+                    "WHERE s.queue_id=? AND e.kind='queued'", (queue_id,)).fetchone()
+        except (sqlite3.Error, OSError) as error:
+            logging.getLogger(__name__).warning('Trace link unavailable: %s', error)
+            return None
         return row[0] if row else None
 
     def finish_workspace_start(self, queue_id, error=None):

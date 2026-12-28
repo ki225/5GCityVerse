@@ -26,7 +26,7 @@ def sanitize(line):
     return IDENTITY.sub('[masked]', text).encode()[:2500].decode(errors='ignore')
 
 
-class LogReadModel(LogRecordExporter):
+class LogArchive(LogRecordExporter):
     """OpenTelemetry log exporter into the SQLite read model that serves the UI."""
 
     def __init__(self, path):
@@ -74,23 +74,27 @@ class LogReadModel(LogRecordExporter):
     def shutdown(self, timeout_millis=30000):
         self.flush()
 
-    def checkpoint(self, uid, container, restart, source, previous):
+    def mark_previous(self, origin):
+        """Relabel a line that --previous read again, without exporting it twice."""
+        try:
+            self.pending.put_nowait((origin,))
+        except Full:
+            self.dropped += 1
+
+    def checkpoint(self, uid, container, restart, source):
         """Skip the kubectl overlap before both exporters, including records from the last connection."""
         self.flush()
         if self.unavailable:
             raise sqlite3.OperationalError('Log checkpoint unavailable')
         prefix = f'{uid}/{container}/{restart}'
-        low, high = prefix + '/', prefix + '0'
-        with (self.journal.write() if previous else self.journal.read()) as db:
+        with self.journal.read() as db:
             row = db.execute('SELECT at FROM logs WHERE origin>=? AND origin<? ORDER BY origin DESC LIMIT 1',
-                             (low, high)).fetchone()
+                             (prefix + '/', prefix + '0')).fetchone()
             if not row:
                 return None, set()
-            if previous:
-                db.execute('UPDATE logs SET previous=1 WHERE origin>=? AND origin<? AND previous=0', (low, high))
             # --since-time can be rounded down to the second in addition to our one-second overlap.
             known = db.execute('SELECT origin FROM logs WHERE source=? AND at>=? AND origin>=? AND origin<?',
-                               (source, row['at'] - 2, low, high))
+                               (source, row['at'] - 2, prefix + '/', prefix + '0'))
             return row['at'], {r[0] for r in known}
 
     def flush(self):
@@ -111,7 +115,9 @@ class LogReadModel(LogRecordExporter):
         with self.journal.write() as db:
             db.executemany("""INSERT INTO logs(at,source,level,text,previous,origin,traceId,spanId)
                 VALUES(?,?,?,?,?,?,?,?)
-                ON CONFLICT(origin) DO UPDATE SET previous=1 WHERE excluded.previous AND NOT logs.previous""", self.batch)
+                ON CONFLICT(origin) DO UPDATE SET previous=1 WHERE excluded.previous AND NOT logs.previous""",
+                [row for row in self.batch if len(row) > 1])
+            db.executemany('UPDATE logs SET previous=1 WHERE origin=?', [row for row in self.batch if len(row) == 1])
             db.execute('DELETE FROM logs WHERE at < ?', (time.time() - RETENTION,))
             db.execute('DELETE FROM logs WHERE (at,id) <= (SELECT at,id FROM logs ORDER BY at DESC,id DESC LIMIT 1 OFFSET 100000)')
 
