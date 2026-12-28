@@ -124,6 +124,7 @@ async def _pcf(method, path, **options):
     try:
         async with httpx.AsyncClient(http1=False, http2=True, trust_env=False, follow_redirects=False,
                                      timeout=_HTTP_SECONDS) as client:
+            options.setdefault('headers', {}).update(session_ambr.traceparent())
             return await client.request(method, origin + _BASE + path, **options)
     except httpx.HTTPError as error:  # Never resend; never report the URL or body.
         raise PccError(f'PCF request failed ({type(error).__name__})') from None

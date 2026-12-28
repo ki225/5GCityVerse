@@ -1,6 +1,4 @@
 import asyncio
-import logging
-import time
 import sqlite3
 from datetime import datetime, timezone
 from contextlib import suppress
@@ -27,11 +25,12 @@ def containers(cache):
             yield key, (name, 'running' in state)
 
 
-async def stream(cache, archive, key, name, running, previous):
+async def stream(cache, archive, telemetry, key, name, running, previous):
     uid, container, restarts = key
     source = name + '/' + container
     args = ['logs', name, '-c', container, '--timestamps=true']
-    since = await asyncio.to_thread(archive.checkpoint, uid, container, restarts - previous)
+    since, known = await asyncio.to_thread(
+        archive.checkpoint, uid, container, restarts - previous, sanitize(source))
     if since is None:
         args.append('--tail=500')
     else:
@@ -55,7 +54,10 @@ async def stream(cache, archive, key, name, running, previous):
                 last = stamp
                 origin = f'{uid}/{container}/{restarts - previous}/{stamp}/{index}'
                 archive.failures.discard(sanitize(source))
-                archive.put(source, body, at, previous, origin)
+                if origin not in known:
+                    telemetry.log(source, body, at, previous=previous, origin=origin)
+                elif previous:
+                    archive.mark_previous(origin)
             if await proc.wait():
                 raise RuntimeError('log stream unavailable')
         finally:
@@ -63,17 +65,17 @@ async def stream(cache, archive, key, name, running, previous):
             await asyncio.gather(stderr, return_exceptions=True)
 
 
-async def collect(cache, archive, key, name, running):
+async def collect(cache, archive, telemetry, key, name, running):
     source = sanitize(name + '/' + key[1])
     if key[2]:
         try:
-            await stream(cache, archive, key, name, running, True)
+            await stream(cache, archive, telemetry, key, name, running, True)
         except (OSError, RuntimeError, ValueError, sqlite3.Error):
-            archive.put(source, 'previous container log unavailable', time.time(), level='warning')
+            telemetry.log(source, 'previous container log unavailable', level='warning')
     delay = 2
     while True:
         try:
-            await stream(cache, archive, key, name, running, False)
+            await stream(cache, archive, telemetry, key, name, running, False)
             archive.failures.discard(source)
             if not running:
                 return
@@ -86,10 +88,6 @@ async def collect(cache, archive, key, name, running):
 async def run_logs(context, stop):
     cache, archive = context.kube_cache, context.logs
     tasks = {}
-    loggers = [logging.getLogger(n) for n in ('backend.onprem', 'uvicorn.error')]
-    for logger in loggers:
-        logger.addHandler(archive)
-    archive.put('backend', 'backend_started', time.time())
     try:
         while not stop.is_set():
             if cache and 'Pod' in cache.synced and 'Pod' not in cache.errors:
@@ -102,15 +100,12 @@ async def run_logs(context, stop):
                     await asyncio.gather(task, return_exceptions=True)
                 for key, (name, running) in current.items():
                     if key not in tasks or (running and tasks[key].done()):
-                        tasks[key] = asyncio.create_task(collect(cache, archive, key, name, running))
+                        tasks[key] = asyncio.create_task(
+                            collect(cache, archive, context.telemetry, key, name, running))
             await asyncio.to_thread(archive.flush)
             with suppress(TimeoutError):
                 await asyncio.wait_for(stop.wait(), 1)
     finally:
-        for logger in loggers:
-            logger.removeHandler(archive)
         for task in tasks.values():
             task.cancel()
         await asyncio.gather(*tasks.values(), return_exceptions=True)
-        archive.put('backend', 'backend_stopped', time.time())
-        await asyncio.to_thread(archive.flush)

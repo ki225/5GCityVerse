@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"time"
 
+	"cityverse.local/nftrace"
 	"github.com/free5gc/smf/internal/sbi/processor"
 )
 
@@ -79,11 +80,18 @@ func serveManagedQosWire(conn *net.UnixConn, apply func(processor.DirectQerReque
 	if err != nil || flags&(syscall.MSG_TRUNC|syscall.MSG_CTRUNC) != 0 {
 		return
 	}
-	var request processor.DirectQerRequest
-	if json.Unmarshal(body[:n], &request) != nil || (request.Phase != "direct" && request.Phase != "read") {
+	var request struct {
+		processor.DirectQerRequest
+		Traceparent string `json:"traceparent"`
+	}
+	if json.Unmarshal(body[:n], &request) != nil || (request.Phase != "direct" && request.Phase != "read" && request.Phase != "policy-read") {
 		return
 	}
-	reply, err := apply(request)
+	var reply map[string]interface{}
+	nftrace.Serve("SMF QoS "+request.Phase, request.Traceparent, func() error {
+		reply, err = apply(request.DirectQerRequest)
+		return err
+	})
 	if err != nil {
 		reply = map[string]interface{}{"error": err.Error()}
 	}

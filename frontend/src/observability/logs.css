@@ -20,7 +20,8 @@
 .obs-log-text { white-space:pre-wrap; overflow-wrap:anywhere; }
 .obs-log-text mark { color:#111827; background:#fde047; }
 .obs-log-previous { display:inline-block; margin-right:6px; padding:0 6px; color:#ddd6fe; background:#4c1d95; border-radius:4px; }
-.obs-log :is(button,.obs-log-screen):focus-visible { outline:2px solid var(--color-primary-600); outline-offset:1px; }
+.obs-log .obs-trace { margin-left:8px; color:#93c5fd; }
+.obs-log :is(button,a,.obs-log-screen):focus-visible { outline:2px solid var(--color-primary-600); outline-offset:1px; }
 
 @media (max-width:720px) {
   .obs-log-line { display:flex; flex-wrap:wrap; column-gap:8px; row-gap:0; padding:4px 10px; border-bottom:1px solid #1e2a40; }

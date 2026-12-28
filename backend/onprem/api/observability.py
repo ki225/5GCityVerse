@@ -1,11 +1,15 @@
 import asyncio
 import math
+import re
 import sqlite3
 import time
+from urllib.parse import parse_qs
 
+from opentelemetry.trace import SpanKind, StatusCode
 from starlette.responses import JSONResponse
 
 from backend.onprem.core.errors import ApplicationError
+from backend.onprem.orchestration.observations.telemetry import remote_context
 from backend.onprem.storage.scenario.events import read_events
 
 
@@ -202,7 +206,24 @@ class Observability:
 
         return reply(await asyncio.to_thread(read))
 
-class RequestFailures:
+_METHODS = frozenset(('GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'))
+
+
+def _requested_view(scope):
+    if scope.get('path') != '/api/scenarios/current':
+        return None
+    try:
+        query = parse_qs(scope.get('query_string', b'').decode('ascii', errors='replace'),
+                         keep_blank_values=True, max_num_fields=32)
+    except ValueError:
+        return 'invalid'
+    view = query.get('view', ['full'])[-1]
+    return view if view in ('full', 'summary') else 'invalid'
+
+
+class RequestTelemetry:
+    """One server span per request; never records query text, other headers or bodies."""
+
     def __init__(self, app, context):
         self.app = app
         self.context = context
@@ -210,22 +231,55 @@ class RequestFailures:
     async def __call__(self, scope, receive, send):
         if scope['type'] != 'http':
             return await self.app(scope, receive, send)
-        started = time.monotonic()
-        status = 500
+        started = time.perf_counter()
+
+        def header(name):
+            return next((v.decode('ascii', errors='ignore') for k, v in scope.get('headers', [])
+                         if k.lower() == name), '')
+
+        supplied = header(b'x-cityverse-request-id')
+        request_id = supplied if re.fullmatch(r'[A-Za-z0-9_-]{1,64}', supplied) else None
+        status, first_byte, completed = 500, None, False
+        method = scope['method'] if scope['method'] in _METHODS else '_OTHER'
+        telemetry = self.context.telemetry
 
         async def observe(message):
-            nonlocal status
+            nonlocal status, first_byte, completed
             if message['type'] == 'http.response.start':
                 status = message['status']
+                first_byte = round((time.perf_counter() - started) * 1000, 3)
             await send(message)
+            if message['type'] == 'http.response.body' and not message.get('more_body', False):
+                completed = True
 
-        try:
-            await self.app(scope, receive, observe)
-        finally:
-            endpoint = getattr(scope.get('endpoint'), '__name__', None)
-            if endpoint and status >= 400:
-                level = 'error' if status >= 500 else 'warning'
-                duration = round((time.monotonic() - started) * 1000)
-                self.context.recorder.add('api', 'request_failed', resource=endpoint, level=level,
-                                          code=status, durationMs=duration)
-                self.context.logs.put('backend', f'{endpoint} HTTP {status} {duration}ms', time.time(), level=level)
+        with telemetry.tracer.start_as_current_span(
+                method, context=remote_context(header(b'traceparent')), kind=SpanKind.SERVER,
+                record_exception=False, set_status_on_exception=False) as span:
+            try:
+                await self.app(scope, receive, observe)
+            except Exception as error:
+                span.set_attribute('error.type', type(error).__name__)
+                raise
+            finally:
+                endpoint = getattr(scope.get('endpoint'), '__name__', None)
+                # Every route is a literal path, so a matched path is low-cardinality.
+                route = scope['path'] if endpoint else 'unmatched'
+                attributes = {'http.request.method': method, 'http.route': route,
+                              'http.response.status_code': status}
+                outcome = ('application_error' if not completed else
+                           'http_error' if status >= 400 else 'completed')
+                extra = {'cityverse.request_id': request_id, 'cityverse.outcome': outcome,
+                         'cityverse.response_completed': completed, 'cityverse.application_ms': first_byte,
+                         'cityverse.request_view': _requested_view(scope)}
+                span.update_name(f'{method} {route}')
+                span.set_attributes({**attributes, **{k: v for k, v in extra.items() if v is not None}})
+                if status >= 500 or not completed:
+                    span.set_status(StatusCode.ERROR)
+                elapsed = time.perf_counter() - started
+                telemetry.request(elapsed, attributes)
+                if endpoint and status >= 400:
+                    level = 'error' if status >= 500 else 'warning'
+                    duration = round(elapsed * 1000)
+                    self.context.recorder.add('api', 'request_failed', resource=endpoint, level=level,
+                                              code=status, durationMs=duration)
+                    telemetry.log('backend', f'{endpoint} HTTP {status} {duration}ms', level=level)

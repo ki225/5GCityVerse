@@ -15,5 +15,9 @@ kind: ConfigMap
 metadata:
   name: cityverse-bootstrap-contract
   namespace: {{ .Release.Namespace }}
+  {{- with .Values.nfOtlpEndpoint }}
+  annotations:
+    cityverse.io/nf-otlp-endpoint: {{ . | quote }}
+  {{- end }}
 data:
   bootstrap.json: {{ $contract | toJson | quote }}

@@ -6,8 +6,9 @@
 #   make && ./scripts/setup.sh [--yes]
 # Images default to ~/cityverse-images (written by `make`). Override with
 #   [--gnb-artifact-dir DIR] [--traffic-manager-archive FILE]
-#   [--webconsole-credentials FILE] [--smf-archive FILE] [--pcf-archive FILE]
-#   [--amf-archive FILE]   (required with --pcf-archive; `make image-pcc` writes both)
+#   [--webconsole-credentials FILE] [--nf-dir DIR] [--enable-pcc (uses managed-{amf,pcf}.tar)]
+#   [--smf-archive FILE] [--pcf-archive FILE] [--amf-archive FILE]  (replace one traced NF)
+#   [--nf-otlp-endpoint http(s)://host:port]  (default: local cityverse-observability, if running)
 #
 # Standalone operations: ./scripts/setup.sh [--onprem] --check|--start [options]
 # Use --yes for unattended commissioning. The server brings up core and RAN,
@@ -15,7 +16,7 @@
 set -euo pipefail
 umask 077
 
-usage() { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
+usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 if [[ ${1:-} == --onprem ]]; then shift; fi
@@ -35,7 +36,8 @@ _home=$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)
 IMG_DIR=${CITYVERSE_IMAGES_DIR:-$_home/cityverse-images}
 NODE_BIN='' GNB_DIR=$IMG_DIR/ue TM_ARCHIVE=$IMG_DIR/traffic-manager.oci.tar
 WEB_CREDS=${CITYVERSE_ONPREM_WEBCONSOLE_CREDENTIALS_FILE:-$IMG_DIR/webconsole-login.json}
-SMF_ARCHIVE=$IMG_DIR/managed-smf.tar PCF_ARCHIVE='' AMF_ARCHIVE='' ASSUME_YES=0
+NF_DIR=$IMG_DIR/nf NF_OTLP='' ENABLE_PCC=0 ASSUME_YES=0
+declare -A NF=()   # NF name -> docker save archive
 KUBECONFIG_PATH=/etc/kubernetes/admin.conf PY='' TIMEOUT_MIN=240 INTERVAL=1
 FRONTEND_PORT=5173 BACKEND_PORT=8000
 while [[ $# -gt 0 ]]; do
@@ -43,9 +45,12 @@ while [[ $# -gt 0 ]]; do
     --gnb-artifact-dir) GNB_DIR=$2; shift 2;;
     --traffic-manager-archive) TM_ARCHIVE=$2; shift 2;;
     --webconsole-credentials) WEB_CREDS=$2; shift 2;;
-    --smf-archive) SMF_ARCHIVE=$2; shift 2;;          # reuse a verified archive instead of docker build
-    --pcf-archive) PCF_ARCHIVE=${2:?--pcf-archive needs a file}; shift 2;;  # docker save cityverse/pcf:dynamic-pcc
-    --amf-archive) AMF_ARCHIVE=${2:?--amf-archive needs a file}; shift 2;;  # docker save of the N1 Content-ID fixed AMF
+    --nf-dir) NF_DIR=${2:?--nf-dir needs a directory}; shift 2;;  # written by `make image-nf`
+    --smf-archive) NF[smf]=${2:?--smf-archive needs a file}; shift 2;;  # docker save cityverse/smf:managed-session-qos
+    --pcf-archive) NF[pcf]=${2:?--pcf-archive needs a file}; ENABLE_PCC=1; shift 2;;
+    --enable-pcc) ENABLE_PCC=1; shift;;
+    --amf-archive) NF[amf]=${2:?--amf-archive needs a file}; shift 2;;  # traced AMF; PCC needs the N1 Content-ID fixed one
+    --nf-otlp-endpoint) NF_OTLP=${2:?--nf-otlp-endpoint needs a URL}; shift 2;;  # validated by build-images.py
     --python) PY=$2; shift 2;;
     --node-bin-dir) NODE_BIN=$2; shift 2;;            # Linux node/npm 22.12+; default: newest ~/.nvm install
     --kubeconfig) KUBECONFIG_PATH=$2; shift 2;;
@@ -99,12 +104,13 @@ python3 - "$WEB_CREDS" <<'PY' || die "WebConsole credentials file must hold none
 import json,sys; d=json.load(open(sys.argv[1]))
 assert isinstance(d,dict) and all(isinstance(d.get(k),str) and d[k] for k in ('username','password'))
 PY
-[[ -n $SMF_ARCHIVE ]] && { [[ -f $SMF_ARCHIVE ]] || die "--smf-archive not found"; }
-[[ -n $SMF_ARCHIVE ]] || command -v docker >/dev/null || die "docker is needed to build the managed SMF (or pass --smf-archive)"
-[[ -z $PCF_ARCHIVE || -f $PCF_ARCHIVE ]] || die "--pcf-archive not found"
-[[ -z $AMF_ARCHIVE || -f $AMF_ARCHIVE ]] || die "--amf-archive not found"
-# Local policy (not a 3GPP requirement): dynamic PCC is only deployed with the N1 Content-ID fixed AMF.
-[[ -z $PCF_ARCHIVE || -n $AMF_ARCHIVE ]] || die "--pcf-archive requires --amf-archive"
+# Archive name in an image directory; dynamic PCC selects the opt-in AMF/PCF pair.
+nf_tar() { if (( ENABLE_PCC )) && [[ $1 == amf || $1 == pcf ]]; then echo "managed-$1.tar"; else echo "$1.tar"; fi; }
+AMF_OVERRIDE=${NF[amf]:-}   # only a named AMF may be the N1 build when PCC is off
+for nf in amf ausf smf udm udr pcf nrf nssf upf; do
+  NF[$nf]=${NF[$nf]:-$NF_DIR/$(nf_tar "$nf")}
+  [[ -f ${NF[$nf]} ]] || die "$nf image archive not found: ${NF[$nf]} (run make image-nf)"
+done
 [[ -x $NODE_BIN/node && -x $NODE_BIN/npm ]] || die "Linux node/npm not found (use --node-bin-dir; Windows executables are unsupported)"
 "$NODE_BIN/node" -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=12)?0:1)' \
   || die "node 22.12+ required, found $("$NODE_BIN/node" -v)"
@@ -129,6 +135,14 @@ CONTEXT=$(kubectl config current-context)
 NODE=$(kubectl --context "$CONTEXT" get nodes -o json | python3 -c \
   'import json,sys; node, = json.load(sys.stdin)["items"]; print(node["metadata"]["labels"]["kubernetes.io/hostname"])')
 log "context=$CONTEXT node=$NODE"
+# Use the published pod-side OTLP listener. Docker isolates its internal container IP from other bridges.
+if [[ -z $NF_OTLP ]]; then
+  obs_ip=$(docker --host unix:///var/run/docker.sock inspect --type container \
+    -f '{{if and .State.Running (eq (index .Config.Labels "cityverse.stack") "observability")}}{{range index .NetworkSettings.Ports "4318/tcp"}}{{if ne .HostIp "127.0.0.1"}}{{.HostIp}}{{end}}{{end}}{{end}}' \
+    cityverse-observability 2>/dev/null || true)
+  if [[ -n $obs_ip ]]; then NF_OTLP=http://$obs_ip:4318; log "NF OTLP endpoint (local observability): $NF_OTLP"; fi
+fi
+[[ -n $NF_OTLP ]] || log "No pod OTLP endpoint. NF export is off. Use --nf-otlp-endpoint or make observability-up with OBS_POD_BRIDGE."
 cat >"$WORK/run.env" <<EOF
 export WORK=$WORK STATE=$STATE CONTEXT=$CONTEXT NODE=$NODE
 export CITYVERSE_PYTHON=$PY KUBECONFIG=$KUBECONFIG

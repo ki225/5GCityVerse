@@ -2,30 +2,20 @@
 # Setup sources this stage with its validated paths, state and logging functions.
 
 init_city_infrastructure() {
-  local cmd answer
-  local -a imports commission pcf=() amf=()
+  local cmd answer nf
+  local -a imports commission otlp=() pcc=()
   # ---------------------------------------------------------------- images
   stage images
-  if [[ -n $SMF_ARCHIVE ]]; then
-    install -o "$OWNER" -m 600 "$SMF_ARCHIVE" "$WORK/managed-smf.tar"
-  else
-    docker build --platform linux/amd64 -t cityverse/smf:managed-session-qos backend/onprem/images/smf-image >>"$LOG" 2>&1 \
-      || die "managed SMF build failed (see $LOG)"
-    docker save -o "$WORK/managed-smf.tar" cityverse/smf:managed-session-qos
-    chown "$OWNER" "$WORK/managed-smf.tar"
-  fi
-  # Opt-in only: without --pcf-archive the stock PCF stays selected.
-  if [[ -n $PCF_ARCHIVE ]]; then
-    install -o "$OWNER" -m 600 "$PCF_ARCHIVE" "$WORK/managed-pcf.tar"
-    pcf=(--managed-pcf-archive "$WORK/managed-pcf.tar")
-  fi
-  if [[ -n $AMF_ARCHIVE ]]; then
-    install -o "$OWNER" -m 600 "$AMF_ARCHIVE" "$WORK/managed-amf.tar"
-    amf=(--managed-amf-archive "$WORK/managed-amf.tar")
-  fi
+  install -d -o "$OWNER" -m 700 "$WORK/nf"
+  for nf in "${!NF[@]}"; do
+    install -o "$OWNER" -m 600 "${NF[$nf]}" "$WORK/nf/$(nf_tar "$nf")"
+  done
+  [[ -z $NF_OTLP ]] || otlp=(--nf-otlp-endpoint "$NF_OTLP")
+  if (( ENABLE_PCC )); then pcc=(--enable-pcc); fi
+  [[ -z $AMF_OVERRIDE ]] || pcc+=(--managed-amf-archive "$WORK/nf/$(nf_tar amf)")
   as_owner "$PY" infrastructure/onprem/scripts/build-images.py values \
     --native-pair-dir "$GNB_DIR" --require-serving-cell-identity \
-    --managed-smf-archive "$WORK/managed-smf.tar" "${pcf[@]}" "${amf[@]}" \
+    --traced-nf-dir "$WORK/nf" "${otlp[@]}" "${pcc[@]}" \
     --traffic-manager-archive "$TM_ARCHIVE" \
     --hostname "$NODE" --output "$WORK/values.yaml" >"$WORK/build-images.out" 2>&1 \
     || { cat "$WORK/build-images.out" >&2; die "image values generation failed"; }

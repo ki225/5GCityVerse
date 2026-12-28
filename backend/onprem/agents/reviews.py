@@ -131,13 +131,14 @@ _AGENTS = (("qos", "quality", _qos), ("resource", "availability", _resource),
            ("ran", "attachment", _ran), ("core", "continuity", _core))
 
 
-def reviews(registry, snapshot):
+def reviews(registry, snapshot, span):
     active = {agent["id"] for agent in registry.discover()}
     messages = []
     for sender, topic, review in _AGENTS:
         if sender not in active:
             continue
-        items = sorted(review(snapshot), key=lambda i: _RANK[i["assessment"]])
+        with span("agent.review", agent=sender):
+            items = sorted(review(snapshot), key=lambda i: _RANK[i["assessment"]])
         if not snapshot["demands"]:
             items.insert(0, _item(None, ["no_demands"]))
             items.sort(key=lambda i: _RANK[i["assessment"]])

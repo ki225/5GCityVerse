@@ -1,5 +1,6 @@
 """Run one task per demand and persist each native step before advancing."""
 import asyncio
+import contextvars
 import logging
 import os
 from collections import defaultdict
@@ -35,7 +36,8 @@ class CityScenarioExecution:
         slots = commission.compiled['city'].get('upfs', ()) if commission else ()
         from backend.onprem.orchestration.observations.metrics import capture
         self.store = DirectRounds(coordinator.schedule, {s['name']: s['site'] for s in slots},
-                                  capture=lambda value, stage: capture(self.context, value, stage))
+                                  capture=lambda value, stage: capture(self.context, value, stage),
+                                  telemetry=self.context.telemetry)
         self.monitors = {}
         self.checked_interfaces = {}
         self.stopping = set()
@@ -49,6 +51,15 @@ class CityScenarioExecution:
             raise
 
     async def execute(self, body, queue, *, reconcile=False, retry_failed=False):
+        telemetry = self.context.telemetry
+        with telemetry.span('scenario.startup', round_id=body['cityScenarioDefinition']['scenarioRunId'],
+                            reconcile=reconcile):
+            result = await self._execute(body, queue, reconcile=reconcile, retry_failed=retry_failed)
+            if result and (result['stage'] == 'failed' or result.get('errors')):
+                telemetry.fail('scenario.startup', 'demand_failed')
+            return result
+
+    async def _execute(self, body, queue, *, reconcile, retry_failed):
         definition = msgspec.convert(body['cityScenarioDefinition'], type=ScenarioDefinition)
         participants = {u.ue_id: u for u in definition.participants}
         run = definition.scenario_run_id
@@ -122,7 +133,9 @@ class CityScenarioExecution:
                         # After a failed attempt the stop must not hide that failure.
                         raise (RuntimeError if attempt else _Stopped)('Round is ending')
                     try:
-                        result = await operation()
+                        with self.context.telemetry.span('scenario.' + label, round_id=run,
+                                                         demand_id=demand.demand_id, attempt=attempt + 1):
+                            result = await operation()
                         break
                     except Exception as exc:
                         if attempt + 1 == attempts:
@@ -303,32 +316,37 @@ class CityScenarioExecution:
             while True:
                 await asyncio.sleep(max(0, next_sample - loop.time()))
                 next_sample = loop.time() + 5
-                try:
-                    if latency and asyncio.get_running_loop().time() >= verify_at:
-                        try:
-                            verified = await latency.verify(row, self.checked_interfaces)
-                        except Exception:
-                            await self.save(run, row['demandId'], latencyApplied=False)
-                            raise
-                        await self.save(run, row['demandId'], **verified)
-                        verify_at = asyncio.get_running_loop().time() + 15
-                    result = await job.sample(probe=True)
-                    if result is None or any(new <= old for new, old in zip(ends(result), previous)):
-                        if missed == 1:
-                            await self.save(run, row['demandId'], measurementError='No new receiver interval')
-                        missed += 1
-                        continue
-                    await self.save(run, row['demandId'], receiverMeasurement=result,
-                                    workloadReports=[result], measurementError=None)
-                    missed = 0
-                    previous = ends(result)
-                except Exception as error:
-                    LOG.warning('Receiver monitor %s/%s: %s', run, row['demandId'], error)
+                with self.context.telemetry.span('traffic.measurement', round_id=run):
                     try:
-                        await self.save(run, row['demandId'], measurementError=str(error) or type(error).__name__)
-                    except Exception as write_error:
-                        LOG.warning('Could not save monitor error for %s/%s: %s', run, row['demandId'], write_error)
-        self.monitors[key] = asyncio.create_task(sample())
+                        if latency and asyncio.get_running_loop().time() >= verify_at:
+                            try:
+                                verified = await latency.verify(row, self.checked_interfaces)
+                            except Exception:
+                                await self.save(run, row['demandId'], latencyApplied=False)
+                                raise
+                            await self.save(run, row['demandId'], **verified)
+                            verify_at = asyncio.get_running_loop().time() + 15
+                        result = await job.sample(probe=True)
+                        if result is None or any(new <= old for new, old in zip(ends(result), previous)):
+                            if missed == 1:
+                                self.context.telemetry.fail('traffic.measurement', 'no_new_receiver_interval')
+                                await self.save(run, row['demandId'], measurementError='No new receiver interval')
+                            missed += 1
+                            continue
+                        await self.save(run, row['demandId'], receiverMeasurement=result,
+                                        workloadReports=[result], measurementError=None)
+                        missed = 0
+                        previous = ends(result)
+                    except Exception as error:
+                        self.context.telemetry.fail('traffic.measurement', type(error).__name__)
+                        LOG.warning('Receiver monitor %s/%s: %s', run, row['demandId'], error)
+                        try:
+                            await self.save(run, row['demandId'], measurementError=str(error) or type(error).__name__)
+                        except Exception as write_error:
+                            LOG.warning('Could not save monitor error for %s/%s: %s',
+                                        run, row['demandId'], write_error)
+        # A fresh context: the monitor outlives the startup span, so each interval is its own trace.
+        self.monitors[key] = asyncio.create_task(sample(), context=contextvars.Context())
 
     async def stop_monitor(self, run, demand):
         task = self.monitors.pop((run, demand), None)
@@ -381,7 +399,9 @@ class CityScenarioExecution:
 
         try:
             body, _ = await asyncio.to_thread(self.store.decision_inputs, run)
-            restored = await pcc.revoke(await self.demand_ops(run, body, row), checkpoint, save)
+            with self.context.telemetry.span('pcc.revoke', round_id=run):
+                restored = await pcc.revoke(await self.demand_ops(run, body, row), checkpoint, save)
+                self.context.telemetry.annotate(pcc_status=restored['status'])
         except Exception as error:
             failure = error.report if isinstance(error, pcc.PccError) else dict(
                 status='failed', reason='qos_restore_error', verified=False)
@@ -396,8 +416,12 @@ class CityScenarioExecution:
     async def end(self, run, *, failed_startup=False):
         self.stopping.add(run)
         try:
-            await self.coordinator.stop_decisions(run)
-            return await self._clean(run, failed_startup=failed_startup)
+            with self.context.telemetry.span('scenario.cleanup', round_id=run):
+                await self.coordinator.stop_decisions(run)
+                result = await self._clean(run, failed_startup=failed_startup)
+                if result.get('cleanupStatus') == 'blocked':
+                    self.context.telemetry.fail('scenario.cleanup', 'blocked')
+                return result
         finally:
             self.stopping.discard(run)
 
@@ -432,12 +456,14 @@ class CityScenarioExecution:
                     if row.get('podName') and row.get('podUid'):
                         job = ScenarioJob(cache, row)
                         if row.get('trafficLaunchPending') or (row.get('trafficStarted') and not row.get('trafficStopped')):
-                            try:
-                                last = await job.sample()
-                                if last:
-                                    await self.save(run, demand, receiverMeasurement=last, workloadReports=[last])
-                            except (RuntimeError, TimeoutError, ValueError):
-                                pass  # Retain the most recent persisted interval.
+                            with self.context.telemetry.span('traffic.measurement', round_id=run):
+                                try:
+                                    last = await job.sample()
+                                    if last:
+                                        await self.save(run, demand, receiverMeasurement=last, workloadReports=[last])
+                                except (RuntimeError, TimeoutError, ValueError) as error:
+                                    # Retain the most recent persisted interval.
+                                    self.context.telemetry.fail('traffic.measurement', type(error).__name__)
                         await job.stop()
                         await self.save(run, demand, trafficStopped=True)
                     selector = ','.join(k + '=' + v for k, v in labels(run, demand).items())

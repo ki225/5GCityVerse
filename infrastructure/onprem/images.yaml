@@ -86,11 +86,33 @@ images:
     artifact: null
     receipt: null
 
+  nf:
+    role: 5gc-nf
+    kind: built
+    description: OpenTelemetry-instrumented free5GC network functions
+    builder:
+      script: backend/onprem/images/nf-tracing/build.py
+      args:
+        --output: {output: dir}
+    inputs: {}
+    archives:          # <nf>.tar
+      amf: d2020abc-cas-membership-v1-oam-array
+      smf: managed-session-qos
+      pcf: otel-v1
+      ausf: otel-v1
+      nrf: otel-v1
+      nssf: otel-v1
+      udm: otel-v1
+      udr: otel-v1
+      upf: otel-v1
+    pccArchives:       # managed-<nf>.tar, selected by --enable-pcc
+      amf: d2020abc-cas-membership-v1-oam-array-n1-id
+      pcf: dynamic-pcc
   # Pinned images: digests are in values.yaml, not repeated here.
-  smf:           {role: 5gc-nf, kind: pinned, chartValue: images.smf, recipe: backend/onprem/images/smf-image/Dockerfile}
-  nssf:          {role: 5gc-nf, kind: pinned, chartValue: images.nssf}
-  upf:           {role: 5gc-nf, kind: pinned, chartValue: images.upf}
-  amf:           {role: 5gc-nf, kind: pinned, chartValue: null, recipe: backend/onprem/images/amf-upstream-image/README.md}
+  smf:           {role: 5gc-nf, kind: pinned, chartValue: images.smf, recipe: backend/onprem/images/nf-tracing/build.py}
+  nssf:          {role: 5gc-nf, kind: pinned, chartValue: images.nssf, recipe: backend/onprem/images/nf-tracing/build.py}
+  upf:           {role: 5gc-nf, kind: pinned, chartValue: images.upf, recipe: backend/onprem/images/nf-tracing/build.py}
+  amf:           {role: 5gc-nf, kind: pinned, chartValue: null, recipe: backend/onprem/images/nf-tracing/build.py}
   upfEvidence:   {role: observability, kind: pinned, chartValue: images.upfEvidence}
   ranEvidence:   {role: observability, kind: pinned, chartValue: images.ranEvidence}
   curl:          {role: utility, kind: pinned, chartValue: images.curl}

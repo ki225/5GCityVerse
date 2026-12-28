@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -142,6 +143,37 @@ def wait_ready(url: str, timeout: float, processes: list, *, legacy_health_url: 
     raise RuntimeError(f"Readiness timed out: {url}")
 
 
+def local_collector() -> bool:
+    """True only while the `make observability-up` container itself publishes on this host's loopback."""
+    def docker(*args: str) -> str:
+        return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=10,
+                              check=True).stdout.strip()
+    try:
+        # A remote daemon's loopback is not ours; require a local unix socket.
+        if not docker("context", "inspect", "--format", "{{.Endpoints.docker.Host}}").startswith("unix://"):
+            return False
+        return docker(
+            "inspect", "--type", "container", "--format",
+            '{{.State.Running}} {{index .Config.Labels "cityverse.stack"}}'
+            '{{range index .NetworkSettings.Ports "3000/tcp"}} {{.HostIp}}:{{.HostPort}}{{end}}'
+            '{{range index .NetworkSettings.Ports "4318/tcp"}}{{if eq .HostIp "127.0.0.1"}} {{.HostIp}}:{{.HostPort}}{{end}}{{end}}',
+            "cityverse-observability") == "true observability 127.0.0.1:3000 127.0.0.1:4318"
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def public_http_url(value: str) -> bool:
+    """A plain http(s) base URL, safe for the browser bundle: no credentials, query or fragment."""
+    if not re.fullmatch(r"https?://[A-Za-z0-9._\-\[\]:]+(/[A-Za-z0-9._~\-/]*)?", value):
+        return False
+    try:
+        url = urlsplit(value)
+        url.port  # raises on a malformed or out-of-range port
+    except ValueError:
+        return False
+    return bool(url.hostname)
+
+
 def start(args: argparse.Namespace, state_path: Path) -> None:
     if state_path.exists():
         raise RuntimeError("Runtime state exists; run scripts/stop.sh with the same --state-file first")
@@ -180,6 +212,11 @@ def start(args: argparse.Namespace, state_path: Path) -> None:
             backend_env = {**env, "CITYVERSE_HOST": args.backend_host, "CITYVERSE_PORT": str(args.backend_port),
                            "CITYVERSE_CORS_ORIGINS": f"http://localhost:{args.frontend_port},{frontend_url}",
                            "OPENAI_MODEL": env.get("OPENAI_MODEL") or "gpt-5.5"}
+            # Any explicit OTLP endpoint (even empty) wins; never probe the port for unknown listeners.
+            if not any(re.fullmatch(r"OTEL_EXPORTER_OTLP_(\w+_)?ENDPOINT", key) for key in env) and local_collector():
+                backend_env["OTEL_EXPORTER_OTLP_ENDPOINT"] = "http://127.0.0.1:4318"
+                env.setdefault("VITE_GRAFANA_URL", "http://127.0.0.1:3000")
+                print("Telemetry: backend exports to the local stack; Grafana http://127.0.0.1:3000")
             command = args.backend_command or env.get("ONPREM_BACKEND_COMMAND")
             if not command:
                 command = f"{shlex.quote(sys.executable)} -m backend.onprem.api.system.server"
@@ -202,6 +239,12 @@ def start(args: argparse.Namespace, state_path: Path) -> None:
                              "VITE_RUNTIME_PROFILE": "onprem"})
         if env.get("VITE_FREE5GC_WEBUI_URL"):
             frontend_env["VITE_FREE5GC_WEBUI_URL"] = env["VITE_FREE5GC_WEBUI_URL"]
+        grafana_url = env.get("VITE_GRAFANA_URL", "")
+        if grafana_url and not public_http_url(grafana_url):
+            print("Ignoring VITE_GRAFANA_URL: expected a plain http(s) base URL", file=sys.stderr)
+            grafana_url = ""
+        # Set even when empty so Vite cannot substitute an unchecked value from a frontend env file.
+        frontend_env["VITE_GRAFANA_URL"] = grafana_url
         command = args.frontend_command or env.get("ONPREM_FRONTEND_COMMAND") or "npm run build && exec npm run start"
         process, state["frontend"] = launch(command, ROOT / "frontend", frontend_env, logs, "frontend")
         processes.append(process)

@@ -429,7 +429,8 @@ class CityBootstrap:
             raise RuntimeError(row['reason'])
 
         async def register(target, document, **options):
-            details = await self.workloads.registration(document, binding, self.commission.registration, **options)
+            with self.context.telemetry.span('ue.registration', reattach=True):
+                details = await self.workloads.registration(document, binding, self.commission.registration, **options)
             result = dict(ueId=ue, **details, state='registered', readyAt=now(), servingGnbId=target['id'],
                           sliceAuthorizationVerified=True)
             await self._record(ue, binding, result)
@@ -514,8 +515,9 @@ class CityBootstrap:
                     row.update(targetGnbId=cell['id'])
                     manifest = self._manifest(ue, cell)
                     replace_uid = previous.get('reattachFromUid') or self._stale_uid(previous, cell, manifest)
-                    details = await self.workloads.registration(
-                        manifest, binding, self.commission.registration, replace_uid=replace_uid)
+                    with self.context.telemetry.span('ue.registration', reattach=False):
+                        details = await self.workloads.registration(
+                            manifest, binding, self.commission.registration, replace_uid=replace_uid)
                     row.update(details, state='registered', readyAt=now(), servingGnbId=cell['id'],
                                sliceAuthorizationVerified=True)
                 except Exception as error:

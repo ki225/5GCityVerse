@@ -24,6 +24,7 @@ from backend.onprem.orchestration.composition.intent_service import configured_i
 from backend.onprem.orchestration.observations.topology import TopologyMonitor
 from backend.onprem.orchestration.observations.recorder import Recorder
 from backend.onprem.orchestration.observations.logs import run_logs
+from backend.onprem.orchestration.observations.telemetry import Telemetry
 from backend.onprem.storage.journals.logs import LogArchive
 from backend.onprem.orchestration.scenario_runs.service import ScenarioCommands, ScenarioScheduler
 from backend.onprem.intents.application.city_demand_workspace import CityDemandWorkspace
@@ -46,6 +47,7 @@ class ApplicationContext:
         self.scenario_schedule = ScenarioScheduleRepository(RoundDatabase(settings.round_state_file), initialize=False)
         self.recorder = Recorder(self)
         self.logs = LogArchive(settings.round_state_file.with_name('observability-logs.sqlite3'))
+        self.telemetry = Telemetry()
         if self.kube_cache:
             self.kube_cache.observe = self.recorder.resource
         self.city_bootstrap = CityBootstrap(self)
@@ -57,6 +59,16 @@ class ApplicationContext:
 
     @asynccontextmanager
     async def application_lifespan(self, app):
+        try:
+            async with self._lifespan(app):
+                yield
+        finally:
+            # Last, so that shutdown records of every worker are exported; a no-op if startup never began.
+            self.telemetry.log('backend', 'backend_stopped')
+            await asyncio.to_thread(self.telemetry.shutdown)
+
+    @asynccontextmanager
+    async def _lifespan(self, app):
         self.settings.round_state_file.parent.mkdir(parents=True, exist_ok=True)
         self.settings.state_file.parent.mkdir(parents=True, exist_ok=True)
         roster = self.bootstrap_commission.bindings if self.bootstrap_commission else ()
@@ -68,9 +80,11 @@ class ApplicationContext:
             self.agent_registry.set_active(agent_id, False)
         await asyncio.to_thread(self.city_demand_workspace.repository.initialize)
         await asyncio.to_thread(self.intent_service.city_intents.repository.initialize)
+        self.telemetry.start(self.logs)
         stop = asyncio.Event()
         observer = None
         closing = asyncio.Event()
+        self.telemetry.log('backend', 'backend_started')
         self.recorder.add('system', 'backend_started')
         recording = asyncio.create_task(self.recorder.run(closing))
         collecting = asyncio.create_task(run_logs(self, stop))
