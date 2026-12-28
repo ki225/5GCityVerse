@@ -136,8 +136,10 @@ class DemandResources:
         rates = getattr(self, 'rates', None)
         weights = None
         if rates and not any(s['supi'] not in round_supis for v in views.values() for s in v['sessions']):
-            weights = {name: sum(rates[key] for key, upf in taken.items() if upf == name) for name in views}
-        link, candidates = balanced_link(self.topology, cell, self.row.get('applicationSite'), loads, weights)
+            weights = {name: [sum(rates[key][leg] for key, upf in taken.items() if upf == name)
+                              for leg in (0, 1)] for name in views}
+        link, candidates = balanced_link(self.topology, cell, self.row.get('applicationSite'), loads,
+                                         weights, rates[ue] if weights else None)
         if not link:  # Fail closed: nothing proves another UPF, so keep the unbalanced choice.
             return self._decide(preferred, preferred, 'no_proven_equivalent_upf')
         return self._decide(link['targetId'], preferred, 'least_offered' if weights else 'least_sessions', candidates)

@@ -249,7 +249,7 @@ function parseQosPolicy(value: unknown) {
 }
 
 export interface ManagementReport {
-  initialUpf?: { strategy: string; reason: string; reused: number; assignments: { upf: string; count: number }[] }
+  initialUpf?: { strategy: string; reason: string; reused: number; assignments: { upf: string; count: number; ul?: number | null; dl?: number | null }[] }
   qosPolicy?: ReturnType<typeof parseQosPolicy>; qosPolicyInvalid?: true
   sessionAmbr?: ReturnType<typeof parseSessionAmbr>; sessionAmbrInvalid?: true
   roundId: string; revision: string; intentId?: string
@@ -301,7 +301,8 @@ export function parseManagementReport(value: unknown): ManagementReport | undefi
       roundId: text(row.roundId), revision: text(row.revision), intentId: nullable(row.intentId, text) ?? undefined,
       baseline: nullable(row.baseline, parseSnapshot), final: nullable(row.final, parseSnapshot),
       ...(initial && { initialUpf: { strategy: text(initial.strategy), reason: text(initial.reason), reused: count(initial.reused),
-        assignments: array(initial.assignments).map(item => ({ upf: text(object(item).upf), count: count(object(item).count) })) } }),
+        assignments: array(initial.assignments).map(item => ({ upf: text(object(item).upf), count: count(object(item).count),
+          ul: nullable(object(item).ul, nonnegative), dl: nullable(object(item).dl, nonnegative) })) } }),
       decisions: array(row.decisions).slice(-100).map(parseDecision),
       status: text(row.status), needsRenegotiation: flag(row.needsRenegotiation),
     }

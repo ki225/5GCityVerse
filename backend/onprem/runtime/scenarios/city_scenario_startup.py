@@ -99,6 +99,13 @@ class CityScenarioExecution:
         deferred_failures = {}
         selection = goals.get('initialUpfSelection')
         plan = current.get('initialUpfPlan')
+        rates = {}
+        if selection == 'agent' and not setup_error:
+            from backend.onprem.orchestration.managed_rounds.initial_upf import offered_rates
+            try:
+                rates = offered_rates(definition, body, self.coordinator.city_workload_policy)
+            except (ValueError, KeyError, RuntimeError):
+                pass  # The normal per-demand profile check reports the failure; never guess a rate.
         if selection and not plan and not setup_error:
             if selection == 'fixed':
                 plan = dict(strategy='sessions', reason='fixed')
@@ -108,7 +115,7 @@ class CityScenarioExecution:
                 from backend.onprem.orchestration.managed_rounds.initial_upf import choose
                 try:
                     async with asyncio.timeout(15):
-                        plan = await choose(self.context, config, definition, goals['objective'])
+                        plan = await choose(self.context, config, rates, goals['objective'])
                 except TimeoutError:
                     plan = dict(strategy='preferred', reason='timeout')
                 latest = await asyncio.to_thread(self.store.current, run)
@@ -120,10 +127,8 @@ class CityScenarioExecution:
         strategy = (plan or {}).get('strategy')
         peers = rows if (goals.get('allowScaling') and not goals.get('qosPolicy')
                          or strategy in ('offered', 'sessions')) else None
-        rates = defaultdict(int)
-        if strategy == 'offered':
-            for item in definition.demands:
-                rates[item.ue_id] += item.traffic_bps
+        if strategy != 'offered':
+            rates = {}
         upf_views = {}
 
         async def worker(demand):

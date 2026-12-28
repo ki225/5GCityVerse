@@ -402,7 +402,9 @@ export function noDecisionText(report: ManagementReport | undefined) {
     const method = strategy === 'offered' ? '按設定的流量需求' : strategy === 'sessions' ? '按連線數' : '沿用預設路徑'
     const source = reason === 'model' ? 'AI 選擇' : reason === 'fixed' ? '固定規則' : reason === 'timeout' ? '模型逾時'
       : reason === 'single_path' ? '僅一條路徑' : reason === 'insufficient_evidence' ? '可用 UPF 不足' : '未取得模型決策'
-    return `${source} · ${method}。新連線分配 ${assignments.map(a => a.upf + ' × ' + a.count).join('、') || '尚無'}，沿用既有連線 ${reused} 個。`
+    const placed = assignments.map(a => a.upf + ' × ' + a.count +
+      (a.ul != null && a.dl != null ? `（設定上行 ${formatRate(a.ul)}、下行 ${formatRate(a.dl)}）` : ''))
+    return `${source} · ${method}。新連線分配 ${placed.join('、') || '尚無'}，沿用既有連線 ${reused} 個。`
   }
   const pcf = pcfSummary(report)
   return pcf ? `沒有 NF 調整等代理決策紀錄。${pcf}` : '尚無決策紀錄。'

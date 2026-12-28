@@ -176,13 +176,32 @@ def project(snapshot, *, now=None):
     report.pop("observeOnly", None)
     if plan := snapshot.get("initialUpfPlan"):
         # Per UE, count only completed initial bindings. Multiple demands can share a PDU session.
-        bound = {}
+        bound, offered = {}, {}
         for row in snapshot.get("startupReceipt", {}).get("demands", ()):
             if row.get("pduSessionId") and row.get("upfId") and row.get("pduEstablished"):
-                bound.setdefault(row["ueId"], (row["upfId"], row.get("reusedPdu")))
-        placed = [name for name, reused in bound.values() if reused is False]
+                key = row["ueId"], row["pduSessionId"]
+                name = row["upfId"]
+                # A later demand can reuse a session created for the first one in this run.
+                if key not in bound or row.get("reusedPdu") is False:
+                    bound[key] = name, row.get("reusedPdu")
+                rates = offered.setdefault(key, dict(ul=0, dl=0))
+                if row.get("direction") not in ("ul", "dl", "bidirectional") or row.get("offeredBps") is None:
+                    rates.clear()
+                for leg in rates:
+                    if row["direction"] in (leg, "bidirectional"):
+                        rates[leg] += row["offeredBps"]
+        placed = {}
+        for key, (name, reused) in bound.items():
+            if reused is False:
+                item = placed.setdefault(name, dict(upf=name, count=0, ul=0, dl=0))
+                item["count"] += 1
+                if not offered[key]:
+                    item["ul"] = item["dl"] = None
+                elif item["ul"] is not None:
+                    for leg, bps in offered[key].items():
+                        item[leg] += bps
         report["initialUpf"] = dict(plan, reused=sum(reused is True for _, reused in bound.values()),
-                                    assignments=[dict(upf=name, count=placed.count(name)) for name in sorted(set(placed))])
+                                    assignments=[placed[name] for name in sorted(placed)])
     rows = (snapshot.get("startupReceipt") or {}).get("demands") or ()
     if policy := report.get("qosPolicy"):
         wanted = (policy.get("requested") or {}).get("targetDemandId")
