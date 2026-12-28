@@ -52,6 +52,13 @@ def _qers(smf):
                   key=lambda q: q['id'])
 
 
+def _state(smf):
+    """Enforced PCC rules, QERs and Session-AMBR, for before/after equality (local; TS 23.501 §5.7.1)."""
+    keys = ('id', 'qfi', 'fiveQi', 'arp', 'precedence', 'direction', 'maxKbps', 'gbrKbps', 'flowDescription')
+    rules = sorted(({k: r.get(k) for k in keys} for r in smf['rules'] or ()), key=lambda r: r['id'])
+    return rules, _qers(smf), smf['sessionAmbrKbps']
+
+
 def _read_policy(target):
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
         client.settimeout(15)
@@ -288,18 +295,23 @@ async def _adopt(checkpoint, save):
     return expected
 
 
-async def _restore_checkpoint(ops, checkpoint, session, previous, after, save):
+def _ue_state(native):
+    """UE QoS rules, flows (5QI, GFBR/MFBR) and Session-AMBR, without counters (local; TS 23.501 §5.7.1)."""
+    ue = native.get('qos') or {}
+    return {k: ue.get(k) for k in ('defaultQfi', 'rules', 'flows', 'sessionAmbr')}
+
+
+async def _restore_checkpoint(ops, checkpoint, session, previous, prior, ue_prior, after, save):
     # TS 29.512 §4.2.4.15: confirm the retained policy before undoing a local checkpoint.
     try:
-        await _native(ops, checkpoint['identity'])
+        native = await _native(ops, checkpoint['identity'])
         smf = await _smf(ops, checkpoint['epoch'])
-        if smf['state'] != 'rolled_back' or smf['revision'] <= after or smf['upfVerified'] is not True:
+        ue = native.get('qos')  # Local: the UE agent reports from establishment, so none means no proof.
+        # PCF and SMF state alone is no proof: UPF and UE must be back to the pre-write policy.
+        if (smf['state'] != 'rolled_back' or smf['revision'] <= after or smf['upfVerified'] is not True
+                or _state(smf) != prior or not ue or not _ue_matches(ue, smf) or _ue_state(native) != ue_prior):
             return False
         if not previous['request']:  # Failed POST: the resource stays, so the retry must PATCH it.
-            baseline = checkpoint['baseline']
-            if (smf['rules'] or _qers(smf) != baseline['nativeQers']
-                    or smf['sessionAmbrKbps'] != baseline['sessionAmbrKbps']):
-                return False
             previous = dict(qos=None, request=checkpoint['request'])
         if not await _pcf_matches(session, previous['request']):
             return False
@@ -318,8 +330,10 @@ async def apply(ops, checkpoint, qos, notif_uri, save):
     """
     body, five_qi = _request(ops, qos, notif_uri)
     session, confirmed = checkpoint['appSessionId'], False
-    previous = after = None
+    previous = prior = ue_prior = after = None
     try:
+        if checkpoint.get('terminated'):  # TS 29.514 §4.2.5.3: a terminated context is only deleted.
+            raise PccError('PDU session was terminated; revoke before applying')
         if checkpoint['posted'] and not session:  # An unknown create is recovered, never repeated.
             session, confirmed = await _adopt(checkpoint, save), True
         if session and qos['profile'] != checkpoint['profile']:
@@ -330,10 +344,11 @@ async def apply(ops, checkpoint, qos, notif_uri, save):
         if not session or qos != checkpoint['qos']:  # An identical request is only re-verified.
             if before['state'] in ('pending', 'failed'):
                 raise PccError('Session has a pending or failed policy update')
-            after = before['revision']
+            after, prior, ue_prior = before['revision'], _state(before), _ue_state(native)
             previous = dict(qos=checkpoint.get('qos'), request=checkpoint.get('request'))
             if not session:
-                if before['rules'] or _qers(before) != checkpoint['baseline']['nativeQers']:
+                baseline = checkpoint['baseline']
+                if prior != ([], baseline['nativeQers'], baseline['sessionAmbrKbps']):
                     raise PccError('Session no longer matches its baseline')
                 # Local CityVerse PCF convention (not 3GPP): the resource id derives from this round's
                 # random notifUri. It is only an expectation until GET confirms it.
@@ -366,7 +381,8 @@ async def apply(ops, checkpoint, qos, notif_uri, save):
         smf, native = await _settle(
             ops, checkpoint, lambda s, n: _applied(ops, checkpoint, qos, five_qi, rejected, s, n), after)
     except PccError as error:
-        if session and after is not None and await _restore_checkpoint(ops, checkpoint, session, previous, after, save):
+        if session and after is not None and await _restore_checkpoint(
+                ops, checkpoint, session, previous, prior, ue_prior, after, save):
             confirmed = False
         error.report['pcfConfirmed'] = confirmed
         raise

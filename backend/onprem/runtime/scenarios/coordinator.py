@@ -51,6 +51,58 @@ def _window_reading(sample, targets):
                    ('probeUnseen', 'unseen')) if 'late' in probe})
 
 
+def _contention(current, body, policy):
+    """Return (assurance, blocker); blocker is None when the consented cap may be considered.
+
+    Local heuristic, not 3GPP: distinct UEs on one UPF, a protected target breached for WINDOWS
+    windows and a background receiver above the cap in that direction. It does not prove causality.
+    """
+    state = assurance(current, body.get('qualityTargets', {}))
+    rows = {r['demandId']: r for r in current['startupReceipt']['demands']}
+    ids = policy['targetDemandId'], policy['protectedDemandId']
+    target, protected = rows.get(ids[0]), rows.get(ids[1])
+    if not (target and protected and target['ueId'] != protected['ueId'] and target.get('upfId')
+            and target['upfId'] == protected.get('upfId')
+            and all(r.get('state') == 'traffic-active' and not r.get('trafficStopped') for r in (target, protected))):
+        return state, 'contention_path_not_shared'
+    mine, theirs = (state['demands'].get(key) or {} for key in ids)
+    if not (mine.get('evidence') and theirs.get('evidence')):
+        return state, 'evidence_missing'
+    carried = {'ul', 'dl'} if protected.get('direction') == 'bidirectional' else {protected.get('direction')}
+    breached = set()
+    for row in theirs['targets']:
+        if row['status'] == 'violated' and row['consecutiveBreaches'] >= WINDOWS:
+            direction = str(row.get('direction') or '').lower()
+            breached |= {direction} if direction in ('ul', 'dl') else carried  # e.g. round-trip time
+    if not breached:
+        return state, 'protected_not_violated'
+    sample = next((s for s in current.get('recentIntervals', ()) if s.get('demandId') == ids[0]
+                   and s.get('sequence') == mine['evidence']['sequence']), {})
+    legs = dict(ul=sample if target.get('direction') != 'dl' else None,
+                dl=sample if target.get('direction') == 'dl' else sample.get('downlink'))
+    over = {d for d, leg in legs.items()
+            if leg and (leg.get('receivedMbps') or 0) * 1000 > policy['maxKbps'][d]}
+    return state, None if breached & over else 'target_below_cap'
+
+
+def _bindings(current, policy):
+    """What must not change between choosing and writing (local policy)."""
+    rows = {r['demandId']: r for r in current['startupReceipt']['demands']}
+    return (current.get('agentControlRevision', 0), current['startupReceipt'].get('configRevision'),
+            [[rows[policy[role]].get(k) for k in ('jobId', 'pduSessionId', 'ueIp', 'upfId', 'sessionKey')]
+             for role in ('targetDemandId', 'protectedDemandId')])
+
+
+def _observation(observed, targets):
+    """Report shape of one _observe_qos result; missing evidence stays unknown."""
+    result, window = observed or (None, None)
+    partial = result and any(v['value'] is None for v in result['evidence']['values'])
+    return dict(status=result['status'] if result else 'unknown',
+                reason='evidence_timeout' if not result else 'partial_evidence' if partial else None,
+                evidence=result['evidence'] if result else None,
+                window=_window_reading(window, targets) if window else None)
+
+
 class NativeRoundCoordinator:
     BASELINE_TIMEOUT = 120
     BASELINE_POLL = 1
@@ -229,6 +281,8 @@ class NativeRoundCoordinator:
         if not current:
             return None
         if goals.get('qosPolicy'):
+            if goals['qosPolicy'].get('trigger') == 'onContention':
+                return await self._run_contention(run, body, current, load, runner)
             return await self._run_qos(run, body, current, load)
         if not goals.get('allowScaling'):
             await asyncio.sleep(runner.interval if runner else self.OBSERVATION_SECONDS)
@@ -375,22 +429,128 @@ class NativeRoundCoordinator:
             return None
         report = current['managementReport']['qosPolicy']
         # KPI evidence is separate from the control/user plane readback that 'applied' stands for.
-        result, window = observed or (None, None)
-        partial = result and any(v['value'] is None for v in result['evidence']['values'])
-        observation = dict(status=result['status'] if result else 'unknown',
-                           reason='evidence_timeout' if not result else 'partial_evidence' if partial else None,
-                           evidence=result['evidence'] if result else None,
-                           window=_window_reading(window, body['qualityTargets'][row['demandId']]) if window else None)
+        observation = _observation(observed, body['qualityTargets'][row['demandId']])
+        observation['readback'] = await self._readback(run, checkpoint, ops)
+        await self.direct.save(run, qosPolicy=dict(report, observation=observation))
+        return 'qos_observed' if observed else 'evidence_timeout'
+
+    async def _readback(self, run, checkpoint, ops):
         try:
             native = await pcc._native(ops, checkpoint['identity'])
             smf = await pcc._smf(ops, checkpoint['epoch'])
-            observation['readback'] = dict(uplinkPackets=(native.get('qos') or {}).get('uplinkPackets'),
-                                           state=smf.get('state'), upfVerified=smf.get('upfVerified'))
+            return dict(uplinkPackets=(native.get('qos') or {}).get('uplinkPackets'),
+                        state=smf.get('state'), upfVerified=smf.get('upfVerified'))
         except Exception as error:
             logging.getLogger(__name__).warning('Round %s PCC readback: %s', run, type(error).__name__)
-            observation['readback'] = None
-        await self.direct.save(run, qosPolicy=dict(report, observation=observation))
-        return 'qos_observed' if observed else 'evidence_timeout'
+            return None
+
+    async def _contention_live(self, run, body, current, policy):
+        """Live SM identity, clean policy baseline and serving UPF of both demands (read only)."""
+        rows = {r['demandId']: r for r in current['startupReceipt']['demands']}
+        try:
+            for role in ('targetDemandId', 'protectedDemandId'):
+                row = rows[policy[role]]
+                ops = await self.direct.demand_ops(run, body, row)
+                await pcc.capture(ops)
+                if (await ops._session_target(await ops.control('status'))).get('upfId') != row['upfId']:
+                    return False
+            return True
+        except Exception as error:
+            logging.getLogger(__name__).warning('Round %s contention binding: %s', run, type(error).__name__)
+            return False
+
+    async def _run_contention(self, run, body, current, load, runner):
+        """One consented cap on the background demand through the PCF, to protect another demand.
+
+        TS 29.514 §4.2.2 (AF provisioning), TS 23.503 §6.1.3 (PCF policy decision). The gate, the single
+        attempt and the restore on round end are local policy. No direct QER.
+        """
+        report = current['managementReport']['qosPolicy']
+        policy = report['requested']
+        target_id, protected_id = policy['targetDemandId'], policy['protectedDemandId']
+        if report['status'] == 'skipped':
+            return 'qos_not_triggered'
+        if (report['status'] != 'pending' or 'selection' in report
+                or await asyncio.to_thread(self.direct.store.pcc_checkpoint, run, target_id)):
+            return 'qos_interrupted'  # Never resend an earlier attempt.
+        if policy['controller'] == 'agent' and runner is None:
+            return 'runner_unavailable'
+
+        async def skip(report, reason):
+            await self.direct.save(run, qosPolicy=dict(report, status='skipped', reason=reason))
+            return 'evidence_timeout' if reason == 'evidence_missing' else 'qos_not_triggered'
+
+        deadline = time.monotonic() + self.BASELINE_TIMEOUT
+        while True:
+            if not (current := await load()):
+                return None
+            state, blocker = _contention(current, body, policy)
+            if not blocker:
+                chosen = _bindings(current, policy)
+                if await self._contention_live(run, body, current, policy):
+                    break
+                blocker = 'contention_binding_unverified'
+            if time.monotonic() >= deadline:
+                return await skip(report, blocker)
+            await asyncio.sleep(self.BASELINE_POLL)
+
+        if policy['controller'] == 'fixed':
+            selection = dict(action='apply', reason='fixed_rule', modelSeconds=0)
+        else:
+            try:
+                from backend.onprem.orchestration.managed_rounds.contention import decide
+                selection = await decide(runner, policy, state, current['startupReceipt']['demands'])
+            except Exception as error:
+                logging.getLogger(__name__).warning('Round %s contention decision: %s', run, type(error).__name__)
+                await self.direct.save(run, qosPolicy=dict(report, status='skipped', reason='decision_failed'))
+                return 'decision_failed'
+        report = dict(report, selection=selection)
+        if selection.get('action') != 'apply':
+            return await skip(report, selection.get('reason'))
+        await self.direct.save(run, qosPolicy=report)
+
+        rows = {r['demandId']: r for r in current['startupReceipt']['demands']}
+        async with self.context.resource_locks.hold('ue:' + rows[target_id]['ueId'], timeout=None):
+            # The model took time: mode, revision, identity, path and evidence are all checked again.
+            if not (current := await load()):
+                return None
+            _, blocker = _contention(current, body, policy)
+            if not blocker and (_bindings(current, policy) != chosen
+                                or not await self._contention_live(run, body, current, policy)):
+                blocker = 'contention_stale'
+            if not blocker:  # The live reads took time too.
+                if not (current := await load()):
+                    return None
+                _, blocker = _contention(current, body, policy)
+                if not blocker and _bindings(current, policy) != chosen:
+                    blocker = 'contention_stale'
+            if blocker:
+                return await skip(report, blocker)
+            row = next(r for r in current['startupReceipt']['demands'] if r['demandId'] == target_id)
+            task = asyncio.create_task(self._apply_qos(run, body, row, report))
+            try:
+                applied = await asyncio.shield(task)
+            except asyncio.CancelledError:
+                # As in _run_qos: finish so the session id is persisted before cleanup revokes it.
+                await asyncio.wait([task])
+                raise
+        if not applied:
+            return 'qos_failed'
+        checkpoint, ops, since = applied
+        observed, protected = await asyncio.gather(
+            self._observe_qos(run, body, target_id, since, load),
+            self._observe_qos(run, body, protected_id, since, load))
+        if not (current := await load()):
+            return None
+        observation = _observation(observed, body['qualityTargets'][target_id])
+        observation['readback'] = await self._readback(run, checkpoint, ops)
+        await self.direct.save(run, qosPolicy=dict(
+            current['managementReport']['qosPolicy'], observation=observation,
+            protectedObservation=dict(_observation(protected, body['qualityTargets'][protected_id]), readback=None)))
+        # Returning ends the round at once; its cleanup revokes the cap whatever the outcome.
+        if not (observed and protected and observation['readback']):
+            return 'evidence_timeout'
+        return 'qos_observed' if protected[0]['status'] == 'met' else 'recovery_unconfirmed'
 
     async def _apply_qos(self, run, body, row, report):
         """Under the UE lock, return (checkpoint, ops, time), the skip reason, or None on failure."""

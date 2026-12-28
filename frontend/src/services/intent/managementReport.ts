@@ -173,34 +173,47 @@ function parseQosReadback(value: unknown) {
 }
 export type QosReadback = ReturnType<typeof parseQosReadback>
 
+function parseObservation(v: unknown) {
+  const seen = object(v)
+  const leg = (v: unknown) => { const s = object(v); return { receivedMbps: nullable(s.receivedMbps, nonnegative),
+    seconds: nullable(s.seconds, nonnegative), targetSeconds: nullable(s.targetSeconds, nonnegative),
+    packets: nullable(s.packets, count), lostPackets: nullable(s.lostPackets, count) } }
+  return { status: text(seen.status), reason: nullable(seen.reason, text),
+    evidenceSequence: nullable(seen.evidence, e => nullable(object(e).sequence, count)),
+    values: nullable(seen.evidence, e => array(object(e).values).map(parseValue)) ?? [],
+    window: nullable(seen.window, v => { const w = object(v); return { sequence: count(w.sequence), ul: nullable(w.ul, leg), dl: nullable(w.dl, leg),
+      rttP95Ms: nullable(w.rttP95Ms, nonnegative), probeLossRatio: nullable(w.probeLossRatio, nonnegative),
+      probeSent: nullable(w.probeSent, count), probeLate: nullable(w.probeLate, count), probeUnseen: nullable(w.probeUnseen, count) } }),
+    readback: nullable(seen.readback, entry => {
+      const read = object(entry)
+      return { state: nullable(read.state, text), upfVerified: nullable(read.upfVerified, flag),
+        uplinkPackets: nullable(read.uplinkPackets, p => Object.entries(object(p)).map(([qfi, n]) => ({ qfi, packets: count(n) }))) }
+    }) }
+}
+
+// 本機回報契約（非 3GPP 資料型別）：多 UE 保護的套用或維持決定。
+function parseSelection(value: unknown) {
+  const row = object(value)
+  return { action: one(row.action, ['apply', 'hold'] as const), reason: text(row.reason), modelSeconds: nonnegative(row.modelSeconds) }
+}
+
 function parseQosPolicy(value: unknown) {
   const row = object(value), requested = object(row.requested)
   const rates = (v: unknown) => { const pair = object(v); return { ul: nonnegative(pair.ul), dl: nonnegative(pair.dl) } }
+  const contention = requested.trigger === 'onContention'
   return {
     status: one(row.status, ['pending', 'skipped', 'applying', 'applied', 'failed', 'restored', 'terminated', 'restore_failed'] as const),
     direction: nullable(row.direction, text),
     requested: { profile: text(requested.profile), trigger: text(requested.trigger), allowGbr: flag(requested.allowGbr),
-      maxKbps: rates(requested.maxKbps), gbrKbps: nullable(requested.gbrKbps, rates) },
+      maxKbps: rates(requested.maxKbps), gbrKbps: nullable(requested.gbrKbps, rates),
+      ...(contention && { targetDemandId: text(requested.targetDemandId), protectedDemandId: text(requested.protectedDemandId),
+        controller: one(requested.controller, ['fixed', 'agent'] as const) }) },
     reason: nullable(row.reason, text), uncertain: row.uncertain === true,
     applied: nullable(row.applied, parseQosReadback), restored: nullable(row.restored, parseQosReadback),
     failure: nullable(row.failure, parseQosReadback), restoreFailure: nullable(row.restoreFailure, parseQosReadback),
-    observation: nullable(row.observation, v => {
-      const seen = object(v)
-      const leg = (v: unknown) => { const s = object(v); return { receivedMbps: nullable(s.receivedMbps, nonnegative),
-        seconds: nullable(s.seconds, nonnegative), targetSeconds: nullable(s.targetSeconds, nonnegative),
-        packets: nullable(s.packets, count), lostPackets: nullable(s.lostPackets, count) } }
-      return { status: text(seen.status), reason: nullable(seen.reason, text),
-        evidenceSequence: nullable(seen.evidence, e => nullable(object(e).sequence, count)),
-        values: nullable(seen.evidence, e => array(object(e).values).map(parseValue)) ?? [],
-        window: nullable(seen.window, v => { const w = object(v); return { sequence: count(w.sequence), ul: nullable(w.ul, leg), dl: nullable(w.dl, leg),
-          rttP95Ms: nullable(w.rttP95Ms, nonnegative), probeLossRatio: nullable(w.probeLossRatio, nonnegative),
-          probeSent: nullable(w.probeSent, count), probeLate: nullable(w.probeLate, count), probeUnseen: nullable(w.probeUnseen, count) } }),
-        readback: nullable(seen.readback, entry => {
-        const read = object(entry)
-        return { state: nullable(read.state, text), upfVerified: nullable(read.upfVerified, flag),
-          uplinkPackets: nullable(read.uplinkPackets, p => Object.entries(object(p)).map(([qfi, n]) => ({ qfi, packets: count(n) }))) }
-      }) }
-    }),
+    observation: nullable(row.observation, parseObservation),
+    ...(contention && { selection: nullable(row.selection, parseSelection),
+      protectedObservation: nullable(row.protectedObservation, parseObservation) }),
   }
 }
 

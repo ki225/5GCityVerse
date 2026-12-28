@@ -20,10 +20,13 @@ export const qosProfiles = {
   // TS 23.501 §5.7.2.6: 只調整 Session-AMBR，不建立專屬 QoS Flow。
   session: { label: '僅調整 Session-AMBR', fiveQi: 9, gbr: false },
 }
-export const qosTriggers = { afterBaseline: '取得基準量測後套用', onViolation: '僅在基準未達標時套用' }
+export const qosTriggers = { afterBaseline: '取得基準量測後套用', onViolation: '僅在基準未達標時套用', onContention: '受保護需求持續未達標時套用' }
+export const qosControllers = { fixed: '固定規則：持續未達標即套用您設定的上限', agent: '模型決定：只能原值套用您同意的上限，或維持不變' }
 export type QosRates = { ul: number; dl: number }
 export type QosPolicy = {
   profile: keyof typeof qosProfiles; maxKbps: QosRates; allowGbr: boolean; gbrKbps?: QosRates; trigger: keyof typeof qosTriggers
+  // 僅 onContention（多 UE 保護）使用。
+  targetDemandId?: string; protectedDemandId?: string; controller?: keyof typeof qosControllers
 }
 // 本機策略：速率上限。
 export const qosRateMax = { maxKbps: 100_000, gbrKbps: 20_000 }
@@ -39,7 +42,12 @@ export function qosRateText(pair: QosRates | null, direction?: string | null) {
   }
 }
 
-export function qosPolicySummary(policy: QosPolicy, direction?: string) {
+export function qosPolicySummary(policy: QosPolicy, direction?: string, demands: ServiceDemand[] = []) {
+  if (policy.trigger === 'onContention') {
+    const name = (id?: string) => demands.find(row => row.demandId === id)?.ueId ?? '未選擇'
+    return `限制背景 ${name(policy.targetDemandId)}、保護 ${name(policy.protectedDemandId)}・${
+      policy.controller === 'agent' ? '模型決定套用或維持' : '固定套用'}・最大${qosRateText(policy.maxKbps)}`
+  }
   const rates = `最大${qosRateText(policy.maxKbps, direction)}`
   const gfbr = policy.gbrKbps ? `・GFBR ${qosRateText(policy.gbrKbps)}` : ''
   return `${qosProfiles[policy.profile].label}・${qosTriggers[policy.trigger]}・${rates}${gfbr}`
@@ -47,16 +55,28 @@ export function qosPolicySummary(policy: QosPolicy, direction?: string) {
 
 export const hasKey = <T extends object>(table: T, key: PropertyKey): key is keyof T => Object.prototype.hasOwnProperty.call(table, key)
 
-/** 與後端相同的限制。單一需求與互斥是本機策略；bidirectional 僅在呼叫端知道流量方向時傳入。 */
-export function qosPolicyErrors(value: ManagementGoalsValue, demandCount: number, bidirectional?: boolean): string[] {
+/** 與後端相同的限制。需求數量與互斥是本機策略；bidirectional 僅在呼叫端知道流量方向時傳入。 */
+export function qosPolicyErrors(value: ManagementGoalsValue, demands: ServiceDemand[], bidirectional?: boolean): string[] {
   const policy = value.qosPolicy
   if (!policy) return []
   if (!hasKey(qosProfiles, policy.profile)) return ['QoS 設定檔無效。']
   const errors: string[] = []
   const { gbr } = qosProfiles[policy.profile]
   if (!hasKey(qosTriggers, policy.trigger)) errors.push('QoS 政策觸發條件無效。')
-  if (demandCount !== 1 || value.allowScaling || value.allowReconnect || value.sessionAmbrKbps)
-    errors.push('PCF QoS 政策限單一需求，且不可與自動擴充或重新連線並用。')
+  const exclusive = value.allowScaling || value.allowReconnect || Boolean(value.sessionAmbrKbps)
+  if (policy.trigger === 'onContention') {
+    // TS 23.503 §6.3.1: PCC rule 的 MBR。觸發條件、控制方式與背景／受保護需求的組合是本機策略。
+    const { targetDemandId: target, protectedDemandId: guarded, controller } = policy
+    if (demands.length < 2 || exclusive) errors.push('多 UE 保護需要至少兩項需求，且不可與自動擴充或重新連線並用。')
+    if (policy.profile !== 'data') errors.push('多 UE 保護僅支援一般數據設定檔。')
+    if (target === guarded || ![target, guarded].every(id => demands.some(row => row.demandId === id)))
+      errors.push('請分別選擇要限制的背景需求與要保護的需求（兩個不同的現有需求）。')
+    if (!controller || !hasKey(qosControllers, controller)) errors.push('請選擇控制方式。')
+  } else {
+    if (demands.length !== 1 || exclusive) errors.push('PCF QoS 政策限單一需求，且不可與自動擴充或重新連線並用。')
+    if ([policy.targetDemandId, policy.protectedDemandId, policy.controller].some(v => v !== undefined))
+      errors.push('此觸發條件不可指定背景或受保護需求。')
+  }
   if (bidirectional === false && (gbr || policy.profile === 'session'))
     errors.push('GBR 設定檔與 Session-AMBR 需要雙向流量。')
   // TS 23.501 §5.7.2.5: GFBR/MFBR 只適用 GBR QoS Flow；需另行同意是本機策略。
@@ -98,7 +118,7 @@ export const formatGoal = (metric: GoalMetric, value: number) =>
   `${Number((value / metricUnits[metric].scale).toFixed(6))} ${metricUnits[metric].unit}`
 
 export function validateGoals(value: ManagementGoalsValue, demands: ServiceDemand[], bidirectional?: boolean): string[] {
-  const errors: string[] = qosPolicyErrors(value, demands.length, bidirectional)
+  const errors: string[] = qosPolicyErrors(value, demands, bidirectional)
   const seen = new Set<string>()
   value.targets.forEach((target, i) => {
     const demand = demands.find(row => row.demandId === target.demandId)

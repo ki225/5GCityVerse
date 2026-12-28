@@ -146,7 +146,7 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,ta
           <div><dt>自動擴縮資源</dt><dd>{goals.allowScaling?'允許':'不允許'}</dd></div>
           <div><dt>自動重新連線</dt><dd>{goals.allowReconnect?'允許':'不允許'}</dd></div>
           <div><dt>決策次數上限</dt><dd>{goals.maxDecisions} 次</dd></div>
-          <div><dt className="shrink-0">PCF QoS 政策</dt><dd className="min-w-0 text-right">{goals.qosPolicy ? qosPolicySummary(goals.qosPolicy, trafficDirection) : '未授權'}</dd></div>
+          <div><dt className="shrink-0">PCF QoS 政策</dt><dd className="min-w-0 text-right">{goals.qosPolicy ? qosPolicySummary(goals.qosPolicy, trafficDirection, state.demands) : '未授權'}</dd></div>
         </dl>
         {legacyRate&&<p role="status" className="text-amber-700">此設定含已停用的直接 QER 限速（僅供歷史查看），不會執行，也不會轉為 PCF 授權。{state.draft?.status==='draft'?'請按「保存管理目標」移除後再啟動。':'請複製到新草稿後再啟動。'}</p>}
         <p role="status">{negotiating?'請先確認協商結果。':dirty?'尚有未保存的設定，保存後才能啟動。':'以上為已保存的設定，啟動後生效。'}</p>

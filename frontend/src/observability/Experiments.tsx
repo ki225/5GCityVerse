@@ -2,7 +2,7 @@ import { useEffect, useState, type MouseEvent, type ReactNode } from 'react';
 import { sessionHeaders } from '../services/browserSession';
 import { WorkspaceError, workspaceRequest } from '../services/intent/cityDemandWorkspace';
 import { parseManagementReport } from '../services/intent/managementReport';
-import { Decisions, NfRestore, QosPolicyReport, stopText } from '../components/LearningLab/ExperimentManagement';
+import { Decisions, NfRestore, noDecisionText, QosPolicyReport, stopText } from '../components/LearningLab/ExperimentManagement';
 import type { ObservabilityViewProps } from './Workspace';
 import './experiments.css';
 
@@ -113,7 +113,7 @@ function Round({ roundId, range }: ObservabilityViewProps['filters']) {
                 ['階段', data.round.stage],
                 ['參與者', value(data.round.participants)],
                 ['需求', value(data.round.demands)],
-                ['決策', value(data.round.decisions)],
+                ['代理決策（不含 PCF 政策）', value(data.round.decisions)],
                 ['達標／已評估', met(data.round)],
                 ['總成本（正規化指標，非金額）', value(data.round.totalCost)],
                 ['設定版本', data.round.configRevision],
@@ -141,12 +141,13 @@ function Round({ roundId, range }: ObservabilityViewProps['filters']) {
                     </>}
                     <QosPolicyReport report={report}/>
                     <NfRestore report={report}/>
-                    <Decisions rows={report.decisions} ids={data.demands.map((demand) => demand.id)}
+                    <Decisions rows={report.decisions} ids={data.demands.map((demand) => demand.id)} empty={noDecisionText(report)}
                         name={(id) => data.demands.find((demand) => demand.id === id)?.ueId ?? id}/>
                 </> : <p role="alert">無法核對此回合的管理紀錄。</p>}
             </section>}
             <h2>行動紀錄</h2>
-            {!data.decisions.length ? <p className="obs-empty">此回合沒有行動紀錄。</p>
+            {!data.decisions.length ? <p className="obs-empty">{report?.roundId === roundId && report.qosPolicy
+                ? '此回合沒有代理行動紀錄；PCF 政策的套用與撤銷請見上方實驗管理紀錄。' : '此回合沒有行動紀錄。'}</p>
                 : <Table label="行動紀錄" columns={['時間', '操作', '行動', '階段', '部署', '結果', '回復']}
                     rows={[...data.decisions].sort((a, b) => Date.parse(a.at) - Date.parse(b.at)).map((decision, position) => ({
                         key: position,
@@ -171,7 +172,7 @@ function List({ range }: ObservabilityViewProps['filters']) {
     return <section className="obs-exp">
         <Status loaded={!!data} error={error} refresh={refresh}/>
         {data && (!data.items.length ? <p className="obs-empty">此時間範圍沒有實驗紀錄。</p>
-            : <Table label="實驗清單" columns={['開始時間', '回合', '階段', '參與者', '需求', '決策', '達標／已評估', '總成本（非金額）', '設定版本']}
+            : <Table label="實驗清單" columns={['開始時間', '回合', '階段', '參與者', '需求', '代理決策', '達標／已評估', '總成本（非金額）', '設定版本']}
                 rows={data.items.map((row) => ({
                     key: row.id,
                     cells: [

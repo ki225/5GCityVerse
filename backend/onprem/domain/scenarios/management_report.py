@@ -41,8 +41,10 @@ def freeze_final(snapshot, stage, now):
     if not report or report["final"] or stage not in ("cleaning", "completed", "failed"):
         return
     policy = report.get("qosPolicy") or {}
+    observed = ("observation", "protectedObservation") if "protectedDemandId" in (
+        policy.get("requested") or {}) else ("observation",)
     if (policy.get("status") not in (None, "skipped")
-            and not (policy.get("observation") or {}).get("evidence")):
+            and not all((policy.get(key) or {}).get("evidence") for key in observed)):
         # Local reporting: an interrupted trial cannot reuse a pre-policy
         # success. Its original baseline and raw samples remain available.
         snapshot = dict(snapshot, recentIntervals=[])
@@ -148,8 +150,11 @@ def project(snapshot, *, now=None):
         return snapshot
     report, stage = snapshot["managementReport"], snapshot["stage"]
     rows = (snapshot.get("startupReceipt") or {}).get("demands") or ()
-    if report.get("qosPolicy") and len(rows) == 1:
-        report = dict(report, qosPolicy=dict(report["qosPolicy"], direction=rows[0].get("direction")))
+    if policy := report.get("qosPolicy"):
+        wanted = (policy.get("requested") or {}).get("targetDemandId")
+        capped = [r for r in rows if r.get("demandId") == wanted] if wanted else rows
+        if len(capped) == 1:
+            report = dict(report, qosPolicy=dict(policy, direction=capped[0].get("direction")))
     current = report["final"]
     if current is None and stage == "running":
         current = _assurance(snapshot, time.time() if now is None else now)

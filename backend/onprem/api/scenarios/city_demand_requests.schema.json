@@ -57,7 +57,7 @@
         "objective": {"enum": ["quality", "cost", "balanced"]},
         "allowScaling": {"type": "boolean"}, "allowReconnect": {"type": "boolean"},
         "maxDecisions": {"type": "integer", "minimum": 1, "maximum": 20},
-        "qosPolicy": {"$ref": "#/$defs/QosPolicy"},
+        "qosPolicy": {"oneOf": [{"$ref": "#/$defs/QosPolicy"}, {"$ref": "#/$defs/ProtectionQosPolicy"}]},
         "targets": {"type": "array", "maxItems": 1024, "items": {
           "type": "object", "additionalProperties": false,
           "required": ["demandId", "metric", "threshold", "priority"],
@@ -99,6 +99,18 @@
       "if": {"properties": {"profile": {"enum": ["voice", "conference", "gaming", "stream"]}}},
       "then": {"required": ["gbrKbps"], "properties": {"allowGbr": {"const": true}}},
       "else": {"not": {"required": ["gbrKbps"]}, "properties": {"allowGbr": {"const": false}}}
+    },
+    "ProtectionQosPolicy": {
+      "$comment": "Explicit opt-in cap (PCC rule maximum bitrate, TS 23.503 section 6.3.1) on one background demand to protect another. Bounds, triggers and controllers are local policy; demand existence and distinctness are server checks, UE and shared path are runtime checks.",
+      "type": "object", "additionalProperties": false,
+      "required": ["profile", "allowGbr", "maxKbps", "trigger", "targetDemandId", "protectedDemandId", "controller"],
+      "properties": {
+        "profile": {"const": "data"}, "allowGbr": {"const": false},
+        "maxKbps": {"$ref": "#/$defs/QosPolicy/properties/maxKbps"},
+        "trigger": {"const": "onContention"},
+        "targetDemandId": {"$ref": "#/$defs/Reference"}, "protectedDemandId": {"$ref": "#/$defs/Reference"},
+        "controller": {"enum": ["fixed", "agent"]}
+      }
     },
     "CreateDraft": {
       "type": "object", "additionalProperties": false,

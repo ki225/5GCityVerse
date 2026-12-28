@@ -24,13 +24,19 @@ def _value(metric, value, path):
 def _qos_policy(goals, demand_ids, path):
     """Explicit user consent to one PCC rule (TS 23.503 §6.3.1) or Session-AMBR (TS 23.503 §6.4) trial.
 
-    The closed key set, rate ceilings, triggers, single-demand and exclusivity rules are local policy.
+    The closed key set, rate ceilings, triggers, demand-count and exclusivity rules are local policy.
+    "onContention" is separate consent to cap one named background demand to protect another; its
+    maxKbps is the only cap a fixed or agent controller may request (local policy).
     """
-    policy = _object(goals["qosPolicy"], {"profile", "maxKbps", "allowGbr", "trigger"}, {"gbrKbps"}, path)
+    value = goals["qosPolicy"]
+    contention = type(value) is dict and value.get("trigger") == "onContention"
+    roles = ("targetDemandId", "protectedDemandId")
+    policy = _object(value, {"profile", "maxKbps", "allowGbr", "trigger", *((*roles, "controller") if contention else ())},
+                     set() if contention else {"gbrKbps"}, path)
     profile = policy["profile"]
-    if type(profile) is not str or profile not in PROFILE_5QI:
+    if type(profile) is not str or profile not in PROFILE_5QI or contention and profile != "data":
         _fail("invalid_qos_profile", f"{path}.profile")
-    if type(policy["trigger"]) is not str or policy["trigger"] not in _QOS_TRIGGERS:
+    if not contention and (type(policy["trigger"]) is not str or policy["trigger"] not in _QOS_TRIGGERS):
         _fail("invalid_qos_trigger", f"{path}.trigger")
     gbr = GBR_FIVE_QI[PROFILE_5QI[profile]]
     # GFBR/MFBR apply to GBR QoS Flows only (TS 23.501 §5.7.2.5): consent must match the profile.
@@ -49,7 +55,16 @@ def _qos_policy(goals, demand_ids, path):
                     _fail("qos_rate_not_representable", f"{path}.{key}.{direction}")
     if gbr and any(rates["gbrKbps"][d] > rates["maxKbps"][d] for d in ("ul", "dl")):
         _fail("qos_gbr_exceeds_maximum", f"{path}.gbrKbps")
-    if len(demand_ids) != 1:
+    if contention:
+        if type(policy["controller"]) is not str or policy["controller"] not in ("fixed", "agent"):
+            _fail("invalid_qos_controller", f"{path}.controller")
+        for key in roles:
+            if type(policy[key]) is not str or policy[key] not in demand_ids:
+                _fail("unknown_qos_demand", f"{path}.{key}")
+        # Distinct known IDs imply two or more demands. UE and shared-path checks belong to runtime.
+        if policy["targetDemandId"] == policy["protectedDemandId"]:
+            _fail("qos_policy_requires_distinct_demands", f"{path}.protectedDemandId")
+    elif len(demand_ids) != 1:
         _fail("qos_policy_requires_single_demand", path)
     if goals["allowScaling"] or goals["allowReconnect"]:
         _fail("qos_policy_excludes_other_changes", path)
