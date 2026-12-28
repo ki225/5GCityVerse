@@ -194,9 +194,11 @@ export function validateServiceDemands(value: unknown, catalog: DemandCatalog): 
   }
 }
 export function validateManagementGoals(value:unknown, demands:ServiceDemand[]): asserts value is ManagementGoalsValue {
-  if(!keys(value,['targets','objective','allowScaling','allowReconnect','maxDecisions','sessionAmbrKbps','qosPolicy'])) invalid('management_goals_invalid')
+  if(!keys(value,['targets','objective','allowScaling','allowReconnect','maxDecisions','sessionAmbrKbps','qosPolicy','initialUpfSelection'])) invalid('management_goals_invalid')
   const goals=value as Record<string,any>
   // TS 23.503 §6.3.1、§6.4: 政策授權欄位；封閉鍵值與組合限制是本機策略。
+  if(goals.initialUpfSelection!==undefined && (!['fixed','agent'].includes(goals.initialUpfSelection)
+    || goals.allowScaling || goals.qosPolicy || goals.sessionAmbrKbps)) invalid('management_goals_invalid')
   const policy=goals.qosPolicy
   if(policy!==undefined && (!keys(policy,['profile','maxKbps','allowGbr','gbrKbps','trigger','targetDemandId','protectedDemandId','controller','retryMaxKbps']) || typeof policy.profile!=='string'
     || (policy.retryMaxKbps!==undefined && !keys(policy.retryMaxKbps,['ul','dl']))
@@ -223,8 +225,8 @@ export function validateManagementGoals(value:unknown, demands:ServiceDemand[]):
     seen.add(key)
   }
 }
-export function requestManagementGoals({targets,objective,allowScaling,allowReconnect,maxDecisions,sessionAmbrKbps,qosPolicy}:ManagementGoalsValue):ManagementGoalsValue {
-  return {...(qosPolicy?{qosPolicy:{profile:qosPolicy.profile,maxKbps:{ul:qosPolicy.maxKbps.ul,dl:qosPolicy.maxKbps.dl},allowGbr:qosPolicy.allowGbr,
+export function requestManagementGoals({targets,objective,allowScaling,allowReconnect,maxDecisions,sessionAmbrKbps,qosPolicy,initialUpfSelection}:ManagementGoalsValue):ManagementGoalsValue {
+  return {...(initialUpfSelection?{initialUpfSelection}:{}),...(qosPolicy?{qosPolicy:{profile:qosPolicy.profile,maxKbps:{ul:qosPolicy.maxKbps.ul,dl:qosPolicy.maxKbps.dl},allowGbr:qosPolicy.allowGbr,
     ...(qosPolicy.gbrKbps?{gbrKbps:{ul:qosPolicy.gbrKbps.ul,dl:qosPolicy.gbrKbps.dl}}:{}),trigger:qosPolicy.trigger,
     ...(qosPolicy.trigger==='onContention'?{targetDemandId:qosPolicy.targetDemandId,protectedDemandId:qosPolicy.protectedDemandId,controller:qosPolicy.controller}:{}),
     ...(qosPolicy.retryMaxKbps?{retryMaxKbps:{ul:qosPolicy.retryMaxKbps.ul,dl:qosPolicy.retryMaxKbps.dl}}:{})}}:{}),...(sessionAmbrKbps?{sessionAmbrKbps:{uplink:sessionAmbrKbps.uplink,downlink:sessionAmbrKbps.downlink}}:{}),targets:targets.map(({demandId,metric,threshold,limit,priority})=>

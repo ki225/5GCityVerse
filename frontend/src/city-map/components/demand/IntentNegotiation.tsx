@@ -22,7 +22,7 @@ const reasonLabels: Record<string, string> = {
   traffic_rate_not_editable: '此流量速率不可修改', traffic_definition_missing: '缺少流量定義',
   traffic_rate_out_of_catalog_range: '速率超出目錄範圍', 'scenario.demand_exceeds_application_slots': '需求數超過可用名額',
   slot_limit_unknown: '名額上限未知', slots_not_commissioned: '名額尚未經部署確認',
-  execution_pipeline_not_commissioned: '執行環境尚未部署', capacity_unknown: '容量未知',
+  execution_pipeline_not_commissioned: '執行環境尚未部署', capacity_unknown: '未設定共用鏈路容量，無法確認所有需求能否同時達標。速率預算只用於協商。',
   budget_exceeded: '超過指定的速率預算', empty_demands: '請先新增需求', capacity_exceeded: '超過容量上限', negotiable_headroom_insufficient: '可協商流量的調降空間不足',
   throughput_exceeds_offered: '吞吐量目標高於目前傳送速率（不會自動提高流量）',
 }

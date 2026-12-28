@@ -9,6 +9,7 @@ export type ManagementGoalsValue = {
   // 本機策略：已停用的直接 QER 實驗欄位，只供讀取舊紀錄；不得再寫入，也不轉為 PCF 授權。
   sessionAmbrKbps?: { uplink: number; downlink: number }
   qosPolicy?: QosPolicy
+  initialUpfSelection?: 'fixed' | 'agent'
 }
 
 // 使用者明確授權一次 PCF 政策嘗試：PCC rule（TS 23.503 §6.3.1）或 Session-AMBR（TS 23.503 §6.4）。
@@ -150,6 +151,8 @@ export function validateGoals(value: ManagementGoalsValue, demands: ServiceDeman
     if (!Number.isInteger(target.priority) || target.priority < 1 || target.priority > 5) errors.push(`${name}的優先級須為 1 到 5 的整數。`)
   })
   if (!Number.isInteger(value.maxDecisions) || value.maxDecisions < 1 || value.maxDecisions > 20) errors.push('決策次數上限須為 1 到 20 的整數。')
+  if (value.initialUpfSelection && (value.allowScaling || value.qosPolicy || value.sessionAmbrKbps))
+    errors.push('新連線分配與執行中的網路調整須分別授權實驗。')
   if (value.allowReconnect && !value.allowScaling) errors.push('允許重新連線必須同時允許擴充。')
   return errors
 }

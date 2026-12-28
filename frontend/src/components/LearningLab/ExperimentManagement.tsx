@@ -54,6 +54,8 @@ const stopLabels: Record<string, string> = {
 }
 export function stopText(report: ManagementReport) {
   if (!report.stopReason) return '沒有記錄自動停止原因。'
+  if (report.stopReason === 'observation_only' && report.initialUpf)
+    return '回合停止原因：新連線分配與後續量測已結束。'
   if (report.stopReason === 'observation_only' && report.sessionAmbr)
     return '回合停止原因：限速實驗觀測結束，未授權自動擴充。'
   if (report.stopReason === 'qos_not_triggered' && report.qosPolicy?.requested.protectedDemandId)
@@ -385,6 +387,13 @@ function pcfSummary(report: ManagementReport | undefined) {
 }
 
 export function noDecisionText(report: ManagementReport | undefined) {
+  if (report?.initialUpf) {
+    const { strategy, reason, assignments, reused } = report.initialUpf
+    const method = strategy === 'offered' ? '按設定的流量需求' : strategy === 'sessions' ? '按連線數' : '沿用預設路徑'
+    const source = reason === 'model' ? 'AI 選擇' : reason === 'fixed' ? '固定規則' : reason === 'timeout' ? '模型逾時'
+      : reason === 'single_path' ? '僅一條路徑' : reason === 'insufficient_evidence' ? '可用 UPF 不足' : '未取得模型決策'
+    return `${source} · ${method}。新連線分配 ${assignments.map(a => a.upf + ' × ' + a.count).join('、') || '尚無'}，沿用既有連線 ${reused} 個。`
+  }
   const pcf = pcfSummary(report)
   return pcf ? `沒有 NF 調整等代理決策紀錄。${pcf}` : '尚無決策紀錄。'
 }
@@ -486,9 +495,9 @@ function Live({ roundId, decisions, draft }: LiveProps) {
 
   const report = data?.managementReport
   const name = demandName(draft, assuranceName(data))
-  // 本機顯示策略（非 3GPP）：未授權擴縮且沒有 QoS 實驗時，本回合只讀取觀察。
+  // 本機顯示策略（非 3GPP）：未授權 UPF 選擇、擴縮或 QoS 實驗時，本回合只讀取觀察。
   const goals = draft?.managementGoals
-  const observing = Boolean(goals && !goals.allowScaling && !goals.qosPolicy && !goals.sessionAmbrKbps)
+  const observing = Boolean(goals && !goals.allowScaling && !goals.initialUpfSelection && !goals.qosPolicy && !goals.sessionAmbrKbps)
   return <section data-testid="live-management" aria-label={decisions ? '代理決策' : '即時品質'} className={card}>
     <h4 className="font-bold">{!decisions ? '即時品質與診斷' : observing ? '僅讀取觀察' : '代理決策'}{data && ` · ${decisions && observing ? '服務目標' : ''}${label(data.status)}`}</h4>
     {decisions && observing && <p className="text-amber-700">本回合未授權自動擴縮：AI 只讀取量測，不會自動調整資源。</p>}

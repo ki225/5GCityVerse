@@ -197,6 +197,7 @@ class CityDemandWorkspace:
                 # Local policy: a write authorisation covers only the demands it was given for.
                 goals.pop('sessionAmbrKbps', None)
                 goals.pop('qosPolicy', None)
+                goals.pop('initialUpfSelection', None)
             resolve_city_intent(_request(changed), source=changed)
         return self.repository.update(city_id, run_id, revision, demands, self._now(), validate)
 
@@ -289,6 +290,8 @@ class CityDemandWorkspace:
         if result["status"] == "feasible" and (unmet or unverified):
             result["status"] = "unknown"
             result["reasons"].append("rtt_p95_unverified" if unverified else "rtt_p95_measured_exceeded")
+        if result["status"] == "feasible" and "capacity_unknown" in result["reasons"]:
+            result["status"] = "unknown"
         return result
 
     def negotiate(self, city_id, run_id, payload):

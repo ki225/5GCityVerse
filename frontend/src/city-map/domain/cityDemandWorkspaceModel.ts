@@ -203,7 +203,7 @@ export class CityDemandWorkspaceModel {
       const row=rows.find(item=>item.demandId===id)
       return row&&JSON.stringify([row.ueId,row.serviceId,row.traffic.profileId])
     }
-    return {...goals,allowScaling:false,allowReconnect:false,sessionAmbrKbps:undefined,qosPolicy:undefined,
+    return {...goals,allowScaling:false,allowReconnect:false,sessionAmbrKbps:undefined,qosPolicy:undefined,initialUpfSelection:undefined,
       targets:goals.targets.filter(target=>identity(demands,target.demandId)===identity(previous,target.demandId))}
   }
   setManagementGoals=(value:ManagementGoalsValue)=>{
@@ -227,7 +227,7 @@ export class CityDemandWorkspaceModel {
     const demands=this.localDemands(previous,catalog,draft?.scenarioRunId===previous.scenarioRunId?local:[])
     const source=goals??previous.managementGoals
     // 本機策略：授權、速率上限實驗與 PCF 政策不隨需求沿用，下一輪須重新勾選。
-    const managementGoals=source&&{...source,allowScaling:false,allowReconnect:false,sessionAmbrKbps:undefined,qosPolicy:undefined}
+    const managementGoals=source&&{...source,allowScaling:false,allowReconnect:false,sessionAmbrKbps:undefined,qosPolicy:undefined,initialUpfSelection:undefined}
     try{
       validateServiceDemands(demands,catalog)
       if(managementGoals)validateManagementGoals(managementGoals,demands)

@@ -66,7 +66,7 @@ def serving_link(topology, cell, current_upf=None):
     return min(links, key=rank)
 
 
-def balanced_link(topology, cell, application_site, loads):
+def balanced_link(topology, cell, application_site, loads, weights=None):
     """Least-loaded UPF among `loads` (the eligible ones) whose path is equivalent to the preferred one.
 
     3GPP TS 23.501 §6.3.3 lets the SMF weigh UPF load, location, DNN and S-NSSAI in UPF selection; the
@@ -91,8 +91,9 @@ def balanced_link(topology, cell, application_site, loads):
                 else link['computeSiteId'] == preferred['computeSiteId'])
         if link['targetId'] in loads and same:
             found.append((loads[link['targetId']], rtt or 0, link != preferred, link['targetId'], link, rtt))
-    found.sort(key=lambda item: item[:4])
-    candidates = [dict(upfId=item[3], sessions=item[0], projectedRttMs=item[5]) for item in found]
+    found.sort(key=lambda item: ((weights or {}).get(item[3], 0), *item[:4]))
+    candidates = [dict(upfId=item[3], sessions=item[0], projectedRttMs=item[5],
+                       **({'assignedDemandBps': weights[item[3]]} if weights else {})) for item in found]
     return (found[0][4] if found else None), candidates
 
 

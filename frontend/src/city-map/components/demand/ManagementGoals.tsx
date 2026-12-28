@@ -75,8 +75,8 @@ export function ManagementGoals({ demands, value: stored, onChange, disabled, on
   const policy = draft.qosPolicy
   const contention = policy?.trigger === 'onContention'
   const unchanging = !draft.allowScaling && !draft.allowReconnect
-  const policyAllowed = demands.length === 1 && unchanging
-  const contentionAllowed = demands.length >= 2 && unchanging
+  const policyAllowed = demands.length === 1 && unchanging && !draft.initialUpfSelection
+  const contentionAllowed = demands.length >= 2 && unchanging && !draft.initialUpfSelection
   // 本機策略：政策任何變更都撤回第二上限同意，除非本次就是在填寫它。
   const setPolicy = (patch: Partial<QosPolicy>) => setDraft({ ...draft, qosPolicy: { ...policy!, retryMaxKbps: undefined, ...patch } })
   const withoutRetry = (goals: ManagementGoalsValue) => goals.maxDecisions === draft.maxDecisions || !goals.qosPolicy
@@ -219,11 +219,21 @@ export function ManagementGoals({ demands, value: stored, onChange, disabled, on
         onChange={event => setDraft(withoutRetry({ ...draft, maxDecisions: event.target.value === '' ? NaN : Number(event.target.value) }))} /></label>
       <fieldset className="space-y-1">
         <legend className="font-semibold">預先授權（預設皆不允許）</legend>
-        <label className="flex gap-2"><input type="checkbox" checked={draft.allowScaling} disabled={Boolean(policy) && !draft.allowScaling}
+        <label className="block">新 PDU Session 的 UPF 選擇
+          <select className={field} disabled={draft.allowScaling || Boolean(policy)}
+            value={draft.initialUpfSelection ?? ''}
+            onChange={event => setDraft({ ...draft, initialUpfSelection: (event.target.value || undefined) as ManagementGoalsValue['initialUpfSelection'] })}>
+            <option value="">{draft.allowScaling ? '隨擴充授權按連線數分配' : '沿用預設路徑'}</option>
+            <option value="fixed">固定規則 · 優先選連線數較少的 UPF</option>
+            <option value="agent">AI · 依現有連線與需求選擇分配方式</option>
+          </select>
+        </label>
+        {draft.initialUpfSelection && <p className="text-slate-600">只在啟動時選擇一次策略，僅分配新連線。保留既有連線，不調整副本與 QoS 政策。</p>}
+        <label className="flex gap-2"><input type="checkbox" checked={draft.allowScaling} disabled={Boolean(draft.initialUpfSelection) || Boolean(policy) && !draft.allowScaling}
           onChange={event => setDraft({ ...draft, allowScaling: event.target.checked, allowReconnect: event.target.checked && draft.allowReconnect })} />允許自動增減 NF 副本</label>
         <label className="flex gap-2"><input type="checkbox" checked={draft.allowReconnect} disabled={!draft.allowScaling}
           onChange={event => setDraft({ ...draft, allowReconnect: event.target.checked })} />擴充 UPF 時允許重新連線</label>
-        <p className="text-slate-600">未授權擴充也未授權 PCF QoS 政策時，只觀測網路。即使允許重新連線，代理仍會保護標示「必須保持連線」的需求。</p>
+        <p className="text-slate-600">未授權任何操作時，只觀測網路。即使允許重新連線，代理仍會保護標示「必須保持連線」的需求。</p>
       </fieldset>
       {/* TS 29.514 §4.2.2: AF 提出請求；TS 23.503 §6.1.3: 由 PCF 決定政策。主動授權、單次嘗試與觸發條件是本機策略。 */}
       <fieldset className="space-y-1">
@@ -292,7 +302,7 @@ export function ManagementGoals({ demands, value: stored, onChange, disabled, on
         })}</ul>
         <p>{objectiveLabels[draft.objective]}；最多 {Number.isFinite(draft.maxDecisions) ? draft.maxDecisions : '未填'} 次決策；
           {policy ? `不擴充、不重新連線，授權向 PCF 請求「${qosPolicySummary(policy, trafficDirection, demands)}」`
-            : !draft.allowScaling ? '僅讀取觀察' : draft.allowReconnect ? '可增減副本，並可重新連線（嚴格連線保持者除外）' : '可增減副本，不重新連線'}</p>
+            : draft.initialUpfSelection ? (draft.initialUpfSelection === 'agent' ? 'AI 選擇新連線分配策略' : '按連線數分配新的連線') : !draft.allowScaling ? '僅讀取觀察' : draft.allowReconnect ? '可增減副本，並可重新連線（嚴格連線保持者除外）' : '可增減副本，不重新連線'}</p>
         {notes.length > 0 && <><p className="font-semibold">採用的假設</p>
           <ul className="list-disc pl-4">{notes.map(row => <li key={row}>{row}</li>)}</ul></>}
       </div>}

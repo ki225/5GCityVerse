@@ -97,8 +97,32 @@ class CityScenarioExecution:
         latency = ScenarioLatency(self.context, self.store, run)
 
         deferred_failures = {}
-        # Local policy: only a scaling-authorised round balances new PDU sessions across UPFs.
-        peers = rows if goals.get('allowScaling') is True else None
+        selection = goals.get('initialUpfSelection')
+        plan = current.get('initialUpfPlan')
+        if selection and not plan and not setup_error:
+            if selection == 'fixed':
+                plan = dict(strategy='sessions', reason='fixed')
+            elif reconcile or current.get('agentMode') == 'manual':
+                plan = dict(strategy='preferred', reason='interrupted')
+            else:
+                from backend.onprem.orchestration.managed_rounds.initial_upf import choose
+                try:
+                    async with asyncio.timeout(15):
+                        plan = await choose(self.context, config, definition, goals['objective'])
+                except TimeoutError:
+                    plan = dict(strategy='preferred', reason='timeout')
+                latest = await asyncio.to_thread(self.store.current, run)
+                if (not latest or run in self.stopping or latest['stage'] != 'starting'
+                        or latest.get('agentMode') == 'manual'
+                        or latest.get('agentControlRevision') != current.get('agentControlRevision')):
+                    plan = dict(strategy='preferred', reason='interrupted')
+            await self.save(run, initialUpfPlan=plan)
+        strategy = (plan or {}).get('strategy')
+        peers = rows if goals.get('allowScaling') or strategy in ('offered', 'sessions') else None
+        rates = defaultdict(int)
+        if strategy == 'offered':
+            for item in definition.demands:
+                rates[item.ue_id] += item.traffic_bps
         upf_views = {}
 
         async def worker(demand):
@@ -155,7 +179,7 @@ class CityScenarioExecution:
                         step = 'configuration'
                         raise RuntimeError(setup_error)
                     ops = DemandResources(self.context, run, demand, participants[demand.ue_id], row, config,
-                                          services[demand.ue_id], peers=peers, views=upf_views)
+                                          services[demand.ue_id], peers=peers, views=upf_views, rates=rates)
                     if not ops.target:
                         raise RuntimeError(f'{demand.ue_id} has no ready gNB in range supporting the requested services')
                     job = ScenarioJob(self.context.kube_cache, row)

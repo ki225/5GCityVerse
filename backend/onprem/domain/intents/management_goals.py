@@ -81,7 +81,7 @@ def _qos_policy(goals, demand_ids, path):
 def validate_management_goals(value, demand_ids):
     path = "$.managementGoals"
     goals = _object(value, {"targets", "objective", "allowScaling", "allowReconnect", "maxDecisions"},
-                    {"qosPolicy"}, path)
+                    {"qosPolicy", "initialUpfSelection"}, path)
     if type(goals["objective"]) is not str or goals["objective"] not in _OBJECTIVES:
         _fail("invalid_objective", f"{path}.objective")
     for key in ("allowScaling", "allowReconnect"):
@@ -91,6 +91,11 @@ def validate_management_goals(value, demand_ids):
         _fail("reconnect_requires_scaling", f"{path}.allowReconnect")
     if type(goals["maxDecisions"]) is not int or not 1 <= goals["maxDecisions"] <= 20:
         _fail("invalid_max_decisions", f"{path}.maxDecisions")
+    if "initialUpfSelection" in goals:
+        # One startup strategy only. No change to already established PDU sessions.
+        if (goals["initialUpfSelection"] not in ("fixed", "agent") or goals["allowScaling"]
+                or "qosPolicy" in goals):
+            _fail("invalid_initial_upf_selection", f"{path}.initialUpfSelection")
     if "qosPolicy" in goals:
         _qos_policy(goals, demand_ids, f"{path}.qosPolicy")
     targets = goals["targets"]

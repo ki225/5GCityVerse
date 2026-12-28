@@ -174,6 +174,15 @@ def project(snapshot, *, now=None):
         return snapshot
     report, stage = dict(snapshot["managementReport"]), snapshot["stage"]
     report.pop("observeOnly", None)
+    if plan := snapshot.get("initialUpfPlan"):
+        # Per UE, count only completed initial bindings. Multiple demands can share a PDU session.
+        bound = {}
+        for row in snapshot.get("startupReceipt", {}).get("demands", ()):
+            if row.get("pduSessionId") and row.get("upfId") and row.get("pduEstablished"):
+                bound.setdefault(row["ueId"], (row["upfId"], row.get("reusedPdu")))
+        placed = [name for name, reused in bound.values() if reused is False]
+        report["initialUpf"] = dict(plan, reused=sum(reused is True for _, reused in bound.values()),
+                                    assignments=[dict(upf=name, count=placed.count(name)) for name in sorted(set(placed))])
     rows = (snapshot.get("startupReceipt") or {}).get("demands") or ()
     if policy := report.get("qosPolicy"):
         wanted = (policy.get("requested") or {}).get("targetDemandId")

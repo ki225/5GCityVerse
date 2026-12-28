@@ -55,6 +55,7 @@
       "required": ["targets", "objective", "allowScaling", "allowReconnect", "maxDecisions"],
       "properties": {
         "objective": {"enum": ["quality", "cost", "balanced"]},
+        "initialUpfSelection": {"enum": ["fixed", "agent"]},
         "allowScaling": {"type": "boolean"}, "allowReconnect": {"type": "boolean"},
         "maxDecisions": {"type": "integer", "minimum": 1, "maximum": 20},
         "qosPolicy": {"oneOf": [{"$ref": "#/$defs/QosPolicy"}, {"$ref": "#/$defs/ProtectionQosPolicy"}]},
@@ -70,7 +71,9 @@
       },
       "if": {"properties": {"allowReconnect": {"const": true}}},
       "then": {"properties": {"allowScaling": {"const": true}}},
-      "dependentSchemas": {"qosPolicy": {
+      "dependentSchemas": {
+        "initialUpfSelection": {"properties": {"allowScaling": {"const": false}}, "not": {"required": ["qosPolicy"]}},
+        "qosPolicy": {
         "properties": {"allowScaling": {"const": false}, "allowReconnect": {"const": false}},
         "if": {"properties": {"qosPolicy": {"required": ["retryMaxKbps"]}}},
         "then": {"properties": {"maxDecisions": {"minimum": 2}}}

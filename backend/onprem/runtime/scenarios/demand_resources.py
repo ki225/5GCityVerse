@@ -23,8 +23,9 @@ def labels(run, demand):
 
 
 class DemandResources:
-    def __init__(self, context, run, demand, participant, row, config, services=None, *, peers=None, views=None):
-        # `peers` is the round's live row list; only a scaling-authorised round passes it to balance UPFs.
+    def __init__(self, context, run, demand, participant, row, config, services=None, *, peers=None, views=None, rates=None):
+        # The round shares reservations only when startup placement or NF scaling is authorized.
+        self.rates = rates
         # `views` holds the round's in-flight UPF reads, so concurrent starters share one per UPF.
         self.context, self.run, self.demand, self.peers = context, run, demand, peers
         self.views = {} if views is None else views
@@ -131,10 +132,15 @@ class DemandResources:
         loads = {name: sum(upf == name for upf in taken.values())
                  + len({(s['supi'], s['sessionId']) for s in view['sessions'] if s['supi'] not in round_supis})
                  for name, view in views.items()}
-        link, candidates = balanced_link(self.topology, cell, self.row.get('applicationSite'), loads)
+        # Local planning weights are configured bps, never a claim about measured spare capacity.
+        rates = getattr(self, 'rates', None)
+        weights = None
+        if rates and not any(s['supi'] not in round_supis for v in views.values() for s in v['sessions']):
+            weights = {name: sum(rates[key] for key, upf in taken.items() if upf == name) for name in views}
+        link, candidates = balanced_link(self.topology, cell, self.row.get('applicationSite'), loads, weights)
         if not link:  # Fail closed: nothing proves another UPF, so keep the unbalanced choice.
             return self._decide(preferred, preferred, 'no_proven_equivalent_upf')
-        return self._decide(link['targetId'], preferred, 'least_sessions', candidates)
+        return self._decide(link['targetId'], preferred, 'least_offered' if weights else 'least_sessions', candidates)
 
     async def _upf_view(self, name):
         task = self.views.get(name)
