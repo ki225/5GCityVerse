@@ -87,7 +87,7 @@ def draft_paths(context, source, resolved):
 
 
 def _route_gains(context, topology, cells, demands, assurance, protected, name):
-    """Nominal gains for UEs that reroute() would really move to slot `name` once it is ready."""
+    """Per UE, nominal gains for UEs that reroute() could really move to slot `name` once it is ready."""
     sessions = getattr(getattr(context, 'city_observation_configuration', None), 'sessions', None)
     ready = ready_upfs(topology['city'].get('upfs', ()), context.kube_cache.list('Pod'))
     if sessions is not None:
@@ -114,13 +114,25 @@ def _route_gains(context, topology, cells, demands, assurance, protected, name):
             if rtt_breaches(state) >= WINDOWS:
                 measured = max((t for t in state['targets'] if t['metric'] == RTT_METRIC),
                                key=lambda t: t['consecutiveBreaches'])
+                gain, gap = before - after['selectedRttMs'], measured['value'] - measured['threshold']
+                # Local heuristic: modeled gain taken off a measured P95 gap; a ranking aid, not a prediction.
                 found[key] = dict(beforeRttMs=before, afterRttMs=after['selectedRttMs'],
                                   measuredP95RttMs=measured['value'], thresholdMs=measured['threshold'],
                                   consecutiveBreaches=measured['consecutiveBreaches'],
+                                  estimatedGainMs=gain, measuredGapMs=gap,
+                                  estimatedRemainingGapMs=max(0, gap - gain),
                                   remainingLimits=after['reasons'])
         else:
-            gains.update(found)
+            if found:
+                gains[ue] = found, len(group)
     return gains
+
+
+def _impact(found):
+    """Local ranking: worst measured gap, then breaching demands, persistence and modeled gain."""
+    rows = found.values()
+    return (max(r['measuredGapMs'] for r in rows), len(found), max(r['consecutiveBreaches'] for r in rows),
+            max(r['estimatedGainMs'] for r in rows))
 
 
 def deployment_plan(context, demands, assurance, options):
@@ -153,9 +165,28 @@ def deployment_plan(context, demands, assurance, options):
                     gains = _route_gains(context, topology, cells, demands, assurance, protected, name)
                     if not gains:
                         continue
-                    change['projectedPaths'] = gains
+                    # Local policy: a nominal gain neither proves nor rules out a fix, so only one UE (the
+                    # canary) is listed; measurement verification keeps or rolls back the move.
+                    found, interrupted = gains[max(sorted(gains), key=lambda ue: _impact(gains[ue][0]))]
+                    change.update(
+                        projectedPaths=found, canaryUeCount=1, affectedUeCount=len(gains),
+                        affectedDemandCount=sum(len(rows) for rows, _ in gains.values()),
+                        interruptedDemandCount=interrupted,
+                        # The replica write is local to Kubernetes. The move re-registers the UE and
+                        # re-establishes its PDU sessions (3GPP TS 23.502 §4.2.2.3.2, §4.2.2.2.2,
+                        # §4.3.2.2.1); the SMF changes UPF state over N4 (TS 29.244 §7.5).
+                        sessionChange='pdu_session_reestablishment',
+                        interruptionRisks=['traffic_stopped', 'ue_reregistration', 'all_ue_pdu_sessions_replaced',
+                                           'second_interruption_on_rollback'])
                     used_sites.add(site)
             eligible.setdefault(name, []).append(change['replicas'])
     costs['options'] = {name: [c for c in costs['options'][name] if c['replicas'] in counts]
                         for name, counts in eligible.items()}
-    return costs, eligible
+
+    def rank(item):
+        # Path trials first, largest measured impact first; other options keep their name order.
+        found = next((c['projectedPaths'] for c in item[1] if c.get('projectedPaths')), None)
+        return (0, [-v for v in _impact(found)]) if found else (1, [])
+
+    costs['options'] = dict(sorted(costs['options'].items(), key=rank))
+    return costs, {name: eligible[name] for name in costs['options']}

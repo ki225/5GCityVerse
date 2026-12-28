@@ -100,7 +100,7 @@ def _workloads(workloads):
 
 
 def _previous(decision):
-    result = _pick(decision, "choice", "applied", "improved", "errorCode")
+    result = _pick(decision, "choice", "applied", "outcome", "improved", "errorCode")
     if decision.get("comparisons") is None:
         return result
     effects = dict(regressed=[], improved=[], stillUnmet=[], unmeasured=[])

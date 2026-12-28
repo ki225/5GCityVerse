@@ -6,6 +6,10 @@ from backend.onprem.domain.intents.quality_targets import (
 from backend.onprem.runtime.ue.latency_model import echo_loss, load_latency_model, rtt_ms
 
 
+# Local policy: projected RTT this close to the preferred path counts as equivalent.
+EQUIVALENT_RTT_MS = 1.0
+
+
 def rtt_breaches(state):
     """Consecutive fresh measured windows, up to the latest, that missed an RTT target (assurance demand state)."""
     return max((t['consecutiveBreaches'] for t in state.get('targets', ()) if t['metric'] == RTT_METRIC), default=0)
@@ -33,6 +37,36 @@ def serving_link(topology, cell, current_upf=None):
         shared = topology['bootstrap'].get('upf', {}).get('name')
         return rtt, link['targetId'] != shared, link['targetId']
     return min(links, key=rank)
+
+
+def balanced_link(topology, cell, application_site, loads):
+    """Least-loaded UPF among `loads` (the eligible ones) whose path is equivalent to the preferred one.
+
+    3GPP TS 23.501 §6.3.3 lets the SMF weigh UPF load, location, DNN and S-NSSAI in UPF selection; the
+    ranking, the equivalence margin and session count as the load are local policy, not proof of capacity.
+    """
+    preferred = serving_link(topology, cell)
+    model, enabled = load_latency_model(topology)
+    sites = topology['city']['sites']
+    # A demand whose application is not created yet will be placed centrally.
+    application_site = application_site or topology['bootstrap']['centralSiteId']
+
+    def projected(link):
+        site = sites[link['computeSiteId']]
+        return rtt_ms(model, 0, distance_m(cell['position'], site['position']), site['tier'],
+                      distance_m(site['position'], sites[application_site]['position']))
+
+    found = []
+    for link in _uplinks(topology, cell):
+        rtt = projected(link) if enabled else None
+        # Without a latency model only UPFs at the preferred compute site are provably equivalent.
+        same = (rtt <= projected(preferred) + EQUIVALENT_RTT_MS if enabled
+                else link['computeSiteId'] == preferred['computeSiteId'])
+        if link['targetId'] in loads and same:
+            found.append((loads[link['targetId']], rtt or 0, link != preferred, link['targetId'], link, rtt))
+    found.sort(key=lambda item: item[:4])
+    candidates = [dict(upfId=item[3], sessions=item[0], projectedRttMs=item[5]) for item in found]
+    return (found[0][4] if found else None), candidates
 
 
 def evaluate_path(topology, position, active, site, targets, offered_bps, *, current_gnb=None,

@@ -284,11 +284,17 @@ class DirectDecisionRunner:
                             demandTelemetry={k: {field: d[field] for field in ("qosFlows", "upfRules", "dataPlane")}
                                              for k, d in demands.items()})
                 data["previousDecisions"] = [
-                    dict({k: d.get(k) for k in ("choice", "applied", "improved", "errorCode")},
+                    dict({k: d.get(k) for k in ("choice", "applied", "outcome", "improved", "errorCode")},
                          comparisons=comparisons(d))
                     for d in current.get("aiDecisions", [])[-5:]
                 ]
                 costs, eligible = deployment_plan(self.context, demands, data["assurance"], self.authorization._scale_options())
+                suppressed = False
+                if costs.get("status") == "known":
+                    kept = management_tasks.drop_rolled_back_trials(costs["options"], current.get("aiDecisions", []))
+                    if suppressed := kept != costs["options"]:
+                        costs["options"] = kept
+                        eligible = {name: [c["replicas"] for c in group] for name, group in kept.items()}
                 goals = body.get("managementGoals")
                 held = None
                 if goals is not None:
@@ -346,10 +352,11 @@ class DirectDecisionRunner:
                     reason = held
                     if goals["allowScaling"] and management_tasks.unverified(demands, data["assurance"]):
                         uncredited = dict(errorCode="policy.stale_evidence", applied=False)
-                elif unreachable and not can_route:
+                elif unreachable and not can_route and not suppressed:
                     reason = "固定拓撲下有需求無法達標，調整 NF 副本無法縮短路徑，請協商服務要求。"
                 elif no_change:
-                    reason = "目前沒有符合站點設定與權限的調整選項，未變更網路。"
+                    reason = ("同站點先前的路徑試驗未被保留，不再重新連線重試；目前沒有其他可用調整，未變更網路。"
+                              if suppressed else "目前沒有符合站點設定與權限的調整選項，未變更網路。")
                     if unmet:
                         issues = dict.fromkeys(item["summary"] for state in data["assurance"]["demands"].values()
                                                for item in state.get("diagnosis", ()))
@@ -433,6 +440,15 @@ class DirectDecisionRunner:
                         "improvement before the post-change measurement. The change is rolled back unless more "
                         "demands meet all targets, so weigh remainingLimits against the reconnect disruption, "
                         "and state these uncertainties in your reason. "
+                        "The trial moves one canary UE: interruptedDemandCount demands are interrupted, again if "
+                        "rolled back (see interruptionRisks). Only the demands in projectedPaths are trialled; "
+                        "affectedUeCount and affectedDemandCount count candidates that are not moved or proven. "
+                        "estimatedGainMs is a nominal model delta set against measuredGapMs (measured P95 minus "
+                        "threshold), a ranking aid and never a measured or expected benefit; "
+                        "estimatedRemainingGapMs above zero means even that estimate misses the target. "
+                        "Prefer hold when the gain is small next to the gap, especially if the demand's "
+                        "bottleneck includes host_contention, which a path change does not address. A previous "
+                        "outcome of rolled_back or rollback_failed is evidence against repeating that trial. "
                         "Consider offered rate, receiver rate, loss, RTT, past effects and disruption. "
                         "Use measured outcomes as context only. Explain any repeated regression. "
                         "For sustained breaches recommend renegotiation without silently lowering any target. "

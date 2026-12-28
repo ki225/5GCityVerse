@@ -186,6 +186,38 @@ def failed_choices(decisions):
                    and (d.get('choice') or {}).get('kind') == 'scale_nf'})
 
 
+def _failed_routes(decisions):
+    """(site, demand) pairs whose path trial already failed to hold; another slot there is the same path."""
+    failed = set(failed_choices(decisions))
+    found = set()
+    for d in decisions:
+        choice = d.get('choice') or {}
+        name, count = choice.get('deployment'), choice.get('replicas')
+        if d.get('outcome') in ('failed', 'rolled_back', 'rollback_failed') and (name, count) in failed:
+            for change in ((d.get('nfDeployment') or {}).get('options') or {}).get(name, ()):
+                if change.get('replicas') == count:
+                    found.update((change.get('siteId'), key) for key in change.get('projectedPaths', ()))
+    return found
+
+
+def drop_rolled_back_trials(options, decisions):
+    """Local policy: a path trial that was rolled back, or failed to roll back, spends its site for this run.
+
+    Another UE or slot there repeats the same path at the cost of another reconnect. Other sites and
+    changes without projectedPaths stay listed.
+    """
+    spent = set()
+    for d in decisions:
+        choice = d.get('choice') or {}
+        if d.get('outcome') in ('rolled_back', 'rollback_failed') and choice.get('kind') == 'scale_nf':
+            tried = ((d.get('nfDeployment') or {}).get('options') or {}).get(choice.get('deployment'), ())
+            spent.update(c.get('siteId') for c in tried
+                         if c.get('replicas') == choice.get('replicas') and c.get('projectedPaths'))
+    result = {name: [c for c in group if not (c.get('projectedPaths') and c.get('siteId') in spent)]
+              for name, group in options.items()}
+    return {name: group for name, group in result.items() if group}
+
+
 def _verified(state):
     return (state.get('status') in _VERIFIED and bool(state.get('targets'))
             and all(t.get('status') in _VERIFIED for t in state['targets']))
@@ -199,6 +231,7 @@ def bound_changes(goals, options, *, demands, assurance, decisions):
     if not goals['allowScaling'] or unverified(demands, assurance):
         return {}
     tried = set(failed_choices(decisions))
+    no_gain = _failed_routes(decisions)  # Local policy: never repeat a trial that did not hold.
     last = decisions[-1] if decisions else {}
     choice = last.get('choice') or {}
     settled = (choice.get('deployment') if last.get('applied') and not last.get('rollback')
@@ -208,6 +241,7 @@ def bound_changes(goals, options, *, demands, assurance, decisions):
     for name, changes in options.items():
         kept = [c for c in changes if c.get('deltaCost') is not None and (name, c['replicas']) not in tried
                 and (name != settled or c['deltaCost'] >= 0)
+                and not any((c.get('siteId'), key) in no_gain for key in c.get('projectedPaths', ()))
                 and (goals['allowReconnect'] or c['nfType'] != 'UPF' or not c['replicas'])]
         if goals['objective'] != 'quality':
             step = min((c['deltaCost'] for c in kept if c['deltaCost'] > 0), default=0)

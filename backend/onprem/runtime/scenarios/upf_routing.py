@@ -65,8 +65,11 @@ async def reroute(context, run, body, deployment, *, restore=None, control_revis
             if not cell or ('readyUpfs' in cell and restore[ue] not in cell['readyUpfs']):
                 raise RuntimeError(f'{ue} has no ready return path')
             return None if returned else restore[ue]
-        if not cell:
+        # Fresh binding: every session established and receiver-verified on a still-running UE Pod.
+        if not cell or not all(r.get('pduEstablished') and r.get('pduSessionId') and r.get('receiverVerified')
+                               for r in rows):
             return None
+        group[0].pod()
         for ops in group:
             def path(active, upf=None):
                 return evaluate_path(ops.topology, ops.position, [active], ops.row['applicationSite'], [], 0,
@@ -187,6 +190,8 @@ async def reroute(context, run, body, deployment, *, restore=None, control_revis
                             raise ApplicationError(409, 'policy.authorization_stale', 'Agent control changed')
                     changed[ue] = group[0].row['upfId']
                     await move(group, upf)
+                    if restore is None:
+                        break  # Local policy: one canary per change; measure it before any other reconnect.
     except (Exception, asyncio.CancelledError) as error:
         recovering = True
         failure = error

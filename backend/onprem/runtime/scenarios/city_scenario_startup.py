@@ -96,6 +96,9 @@ class CityScenarioExecution:
         latency = ScenarioLatency(self.context, self.store, run)
 
         deferred_failures = {}
+        # Local policy: only a scaling-authorised round balances new PDU sessions across UPFs.
+        peers = rows if goals.get('allowScaling') is True else None
+        upf_views = {}
 
         async def worker(demand):
             row = by_id[demand.demand_id]
@@ -151,7 +154,7 @@ class CityScenarioExecution:
                         step = 'configuration'
                         raise RuntimeError(setup_error)
                     ops = DemandResources(self.context, run, demand, participants[demand.ue_id], row, config,
-                                          services[demand.ue_id])
+                                          services[demand.ue_id], peers=peers, views=upf_views)
                     if not ops.target:
                         raise RuntimeError(f'{demand.ue_id} has no ready gNB in range supporting the requested services')
                     job = ScenarioJob(self.context.kube_cache, row)
