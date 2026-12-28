@@ -476,7 +476,14 @@ export function QosPolicyReport({ report, requested, name = id => id }: { report
         <p className="font-semibold">第二上限的受保護需求結果：{protectedResult(replan?.status === 'applied' ? replan.applied : null, replan?.protectedObservation)}</p>
       </div>}
       <div className="rounded border p-2">
-        <p className="font-semibold">清理與撤銷（回合結束時執行，不屬於套用結果）</p>
+        <p className="font-semibold">政策撤銷與基準讀回</p>
+        {qos.releaseObservation && <p data-testid="release-observation">
+          已確認出口限制消失，在回合內撤銷臨時政策後，背景需求{labels[qos.releaseObservation.background]}，
+          受保護需求{labels[qos.releaseObservation.protected]}。
+          {qos.releaseObservation.consecutiveMet >= 3
+            ? `兩者均已連續達標至少 ${qos.releaseObservation.consecutiveMet} 個量測窗口。`
+            : '尚未確認兩者都能連續三個量測窗口達標。'}
+        </p>}
         {qos.restoreFailure || qos.restored || qos.status === 'terminated' ? removal : <p>沒有撤銷紀錄。</p>}
       </div>
       <p className="text-slate-600">讀回僅代表設定；前後量測不保證吞吐量或因果。</p>

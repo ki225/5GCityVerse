@@ -112,8 +112,28 @@ def drop_signal(context, run, since, protected, harmed, directions):
         trial = dict(measuredMetric=RATE_METRIC, measuredDirection=direction.upper())
         if relief_target(harmed, protected, segments, trial):
             sample = segments['upf'][protected['upfId']]
-            return dict(direction=direction, ageSeconds=sample['ageSeconds'])
+            interface = 'n3' if direction == 'dl' else 'n6'
+            leg = sample['interfaces'].get(interface, {})
+            return dict(direction=direction, ageSeconds=sample['ageSeconds'],
+                        egressLimiter=bool(leg.get('policeDrops') and leg.get('policePackets')))
     return None
+
+
+def limiter_removed(context, current, policy, signal, since):
+    """A successful pair of empty filter dumps, not zero drops under an active cap."""
+    from backend.onprem.orchestration.observations.data_plane import cached_segments
+
+    row = next(r for r in current['startupReceipt']['demands'] if r['demandId'] == policy['protectedDemandId'])
+    cache = context.round_coordinator.direct.evidence.get(current['roundId'])
+    if not cache:
+        return False
+    segment = cached_segments(context.kube_cache, cache, time.time(), [row])['upf'].get(row.get('upfId'), {})
+    interface = 'n3' if signal['direction'] == 'dl' else 'n6'
+    leg = segment.get('interfaces', {}).get(interface, {})
+    return (segment.get('status') == 'observed' and segment.get('freshness') == 'fresh'
+            and segment['observedAt'] - segment['seconds'] >= since
+            and leg.get('egressFilterAbsent') is True and leg.get('txPackets', 0) > 0
+            and leg.get('txDrops') == leg.get('txErrors') == 0)
 
 
 async def decide(runner, policy, state, rows, run=None, since=None):

@@ -206,7 +206,17 @@ def _applied(ops, checkpoint, qos, five_qi, rejected, smf, native):
     if qos['profile'] == 'session':
         return smf['rules'] == [] and smf['sessionAmbrKbps'] == maximum
     row, rules = ops.row, {r['id']: r for r in smf['rules']}
-    if set(rules) != {'cv-' + d for d in maximum} or smf['sessionAmbrKbps'] != checkpoint['baseline']['sessionAmbrKbps']:
+    if (len(rules) != len(smf['rules']) or set(rules) != {'cv-' + d for d in maximum}
+            or smf['sessionAmbrKbps'] != checkpoint['baseline']['sessionAmbrKbps']):
+        return False
+    # TS 23.501 §5.7.2.2 and TS 23.503 §6.1.3.2.4: ARP participates in QoS Flow binding.
+    # Local PCF policy uses one ARP level (12, or 13 on default-flow collision) and the
+    # SMF admits these application rules only on dedicated flows. Neither value is a scheduler weight.
+    priorities = [r.get('arp') for r in rules.values()]
+    if not priorities or any(type(p) is not int or p not in (12, 13) or p != priorities[0] for p in priorities):
+        return False
+    if any(type(r.get('qfi')) is not int or not 1 <= r['qfi'] <= 63 or r['qfi'] == ue['defaultQfi']
+           for r in rules.values()):
         return False
     # Local PCF policy: a QER needs both MBRs, so a one-way rule repeats its rate.
     both = dict(ul=maximum.get('ul', maximum.get('dl')), dl=maximum.get('dl', maximum.get('ul')))

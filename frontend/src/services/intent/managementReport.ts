@@ -237,6 +237,11 @@ function parseQosPolicy(value: unknown) {
     applied: nullable(row.applied, parseQosReadback), restored: nullable(row.restored, parseQosReadback),
     failure: nullable(row.failure, parseQosReadback), restoreFailure: nullable(row.restoreFailure, parseQosReadback),
     observation: nullable(row.observation, parseObservation),
+    releaseObservation: nullable(row.releaseObservation, value => {
+      const item = object(value)
+      return { background: one(item.background, statuses), protected: one(item.protected, statuses),
+        consecutiveMet: count(item.consecutiveMet) }
+    }),
     ...(contention && { pathTrialReady: row.pathTrialReady === true, selection: nullable(row.selection, parseSelection),
       protectedObservation: nullable(row.protectedObservation, parseObservation),
       replan: nullable(row.replan, parseReplan) }),

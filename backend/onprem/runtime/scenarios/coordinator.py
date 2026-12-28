@@ -310,9 +310,12 @@ class NativeRoundCoordinator:
             outcome = await self._run_contention(run, body, current, load, runner)
             if outcome != 'recovery_unconfirmed' or not policy.get('allowPathTrial'):
                 return outcome
+            current = await load()
+            if not current or current['managementReport']['qosPolicy'].get('releaseObservation'):
+                return outcome
             if runner is None or min(runner.max_rounds, goals['maxDecisions']) < 2:
                 return outcome
-            outcome = await self._prepare_path_trial(run, body, load, policy)
+            outcome = await self._observe_release(run, body, load, policy)
             if outcome != 'ready':
                 return outcome
         if not goals.get('allowScaling'):
@@ -427,8 +430,8 @@ class NativeRoundCoordinator:
                 await asyncio.sleep(runner.interval)
         return None
 
-    async def _prepare_path_trial(self, run, body, load, policy):
-        """Remove the cap before reconsidering the path. No overlapping grants or replay on restart."""
+    async def _observe_release(self, run, body, load, policy, *, verify_release=False):
+        """Revoke before observing unshaped traffic or reconsidering a path. Never overlap operations."""
         current = await load()
         if not current or current.get('managementStop'):
             return None
@@ -442,7 +445,7 @@ class NativeRoundCoordinator:
                 # TS 29.514 §4.2.4 and TS 23.502 §4.3.3.2. Failure leaves the checkpoint for cleanup.
                 await self._uncancelled(self.direct.revoke_qos(run, row))
             except Exception as error:
-                logging.getLogger(__name__).warning('Round %s revoke before path trial: %s', run, type(error).__name__)
+                logging.getLogger(__name__).warning('Round %s revoke before observation: %s', run, type(error).__name__)
                 return 'qos_failed'
         since = time.time()
         deadline = time.monotonic() + self.QOS_EVIDENCE_TIMEOUT
@@ -457,6 +460,18 @@ class NativeRoundCoordinator:
             fresh = dict(current, recentIntervals=_fresh(current, since))
             quality = assurance(fresh, body['qualityTargets'])
             protected = quality['demands'][policy['protectedDemandId']]
+            if verify_release:
+                background = quality['demands'][policy['targetDemandId']]
+                states = (background, protected)
+                met = min(s['consecutiveMet'] for s in states)
+                if (met >= WINDOWS or any(s['consecutiveBreaches'] >= WINDOWS for s in states)
+                        or time.monotonic() >= deadline):
+                    result = dict(background=background['status'], protected=protected['status'],
+                                  consecutiveMet=met, observedAfter=since)
+                    await self.direct.save(run, qosPolicy=dict(report, releaseObservation=result))
+                    return 'qos_observed' if met >= WINDOWS else 'recovery_unconfirmed'
+                await asyncio.sleep(self.BASELINE_POLL)
+                continue
             if protected['status'] == 'met':
                 return 'recovery_unconfirmed'
             if (protected['consecutiveBreaches'] >= WINDOWS
@@ -597,7 +612,22 @@ class NativeRoundCoordinator:
                 return 'decision_failed'
         report = dict(report, selection=selection)
         if selection.get('action') != 'apply':
-            return await skip(report, selection.get('reason'))
+            from backend.onprem.orchestration.managed_rounds.contention import REASONS
+            if selection.get('reason') not in REASONS['hold']:
+                return await skip(report, selection.get('reason'))
+            # A hold is also a decision. Measure both services after it on unchanged bindings.
+            since = time.time()
+            report.update(status='skipped', reason=selection['reason'])
+            await self.direct.save(run, qosPolicy=report)
+            observed, protected = await self._contention_samples(run, body, policy, since, load)
+            if not (current := await load()):
+                return None
+            if _bindings(current, policy) != chosen or current.get('managementStop'):
+                return 'qos_interrupted'
+            report = dict(report, observation=_observation(observed, body['qualityTargets'][target_id]),
+                          protectedObservation=_observation(protected, body['qualityTargets'][protected_id]))
+            await self.direct.save(run, qosPolicy=report)
+            return 'qos_not_triggered' if observed and protected else 'evidence_timeout'
         await self.direct.save(run, qosPolicy=report)
 
         rows = {r['demandId']: r for r in current['startupReceipt']['demands']}
@@ -620,7 +650,20 @@ class NativeRoundCoordinator:
         await self.direct.save(run, qosPolicy=dict(report, **fields))
         # Returning ends the round at once; its cleanup revokes the cap whatever the outcome.
         if outcome == 'recovery_unconfirmed' and policy['controller'] == 'agent' and 'retryMaxKbps' in policy:
-            return await self._replan_contention(run, body, load, runner, policy, chosen, applied)
+            outcome = await self._replan_contention(run, body, load, runner, policy, chosen, applied)
+        signal = (selection.get('evidence') or {}).get('matchingUpfDrops') or {}
+        if outcome == 'qos_observed' and signal.get('egressLimiter'):
+            from backend.onprem.orchestration.managed_rounds.contention import limiter_removed
+            # Local policy: a short grace for the next background sample, never query the UPF here.
+            deadline = time.monotonic() + 6
+            while current := await load():
+                if current.get('managementStop') or _bindings(current, policy) != chosen:
+                    return 'qos_interrupted'
+                if limiter_removed(self.context, current, policy, signal, since):
+                    return await self._observe_release(run, body, load, policy, verify_release=True)
+                if time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(self.BASELINE_POLL)
         return outcome
 
     async def _contention_recheck(self, run, body, load, policy, chosen, since=None, applied=None):
@@ -653,12 +696,14 @@ class NativeRoundCoordinator:
                 return result
             await asyncio.sleep(self.BASELINE_POLL)
 
+    async def _contention_samples(self, run, body, policy, since, load):
+        return await asyncio.gather(*(self._observe_qos(run, body, policy[key], since, load)
+                                      for key in ('targetDemandId', 'protectedDemandId')))
+
     async def _observe_contention(self, run, body, policy, checkpoint, ops, since, load):
         """Return (report, observation fields, outcome) of both demands, or None when not owned."""
         target_id, protected_id = policy['targetDemandId'], policy['protectedDemandId']
-        observed, protected = await asyncio.gather(
-            self._observe_qos(run, body, target_id, since, load),
-            self._observe_qos(run, body, protected_id, since, load))
+        observed, protected = await self._contention_samples(run, body, policy, since, load)
         if not (current := await load()):
             return None
         observation = _observation(observed, body['qualityTargets'][target_id])
