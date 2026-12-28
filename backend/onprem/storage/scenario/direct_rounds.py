@@ -306,7 +306,7 @@ class DirectRounds:
                 "AND (r.ordinal=cur.ordinal OR r.released=1 AND s.submitted_at>=?) ORDER BY r.ordinal DESC",
                 (run, time.time() - 30 * 86400)).fetchall()
 
-        def conditions(report, row, evidence):
+        def conditions(report, row, evidence, both=tighter):
             """Everything that must be equal between two trials; None when any of it is unknown."""
             requested = report['requested']
             roles = {requested['targetDemandId']: 'target', requested['protectedDemandId']: 'protected'}
@@ -320,7 +320,7 @@ class DirectRounds:
             direction = next((d.get('direction') for d in demands if roles.get(d['demandId']) == 'target'), None)
             active = ('ul', 'dl') if direction == 'bidirectional' else (direction,)
             caps = [(requested.get(key) or {}).get(d)
-                    for key in (('maxKbps', 'retryMaxKbps') if tighter else ('maxKbps',)) for d in active]
+                    for key in (('maxKbps', 'retryMaxKbps') if both else ('maxKbps',)) for d in active]
             signal = evidence.get('matchingUpfDrops')
             breached = sorted(((t['metric'], t.get('direction')) for t in (evidence.get('protected') or {})
                                .get('targets', ()) if t.get('status') == 'violated'), key=repr)
@@ -345,6 +345,18 @@ class DirectRounds:
                             or receipt.get(n + 'Required') is True and receipt.get(n + 'Confirmed') is True
                             for n in ('n1', 'n2')))
 
+        def judged(phase):
+            """(background, protected) observations of one phase; None unless both were measured."""
+            pair = [phase.get(key) or {} for key in ('observation', 'protectedObservation')]
+            return pair if all(o.get('status') in ('met', 'violated') and not o.get('reason') and o.get('evidence')
+                               for o in pair) else None
+
+        def sustained(observation):
+            # Local: only this phase's recorded window count proves "sustained"; older records have none.
+            met = observation.get('consecutiveMet')
+            return (observation['status'] == 'met' and type(met) is int and met >= WINDOWS
+                    and not observation.get('consecutiveBreaches'))
+
         if not rows or rows[0][0] != run or not rows[0][1]:
             return dict(status='unavailable')
         wanted = conditions(json.loads(rows[0][1]), rows[0], evidence)
@@ -352,8 +364,15 @@ class DirectRounds:
             return dict(status='unavailable')
         counts = dict(status='observed', trials=0, measured=0, uncertain=0, protectedMet=0, protectedSustained=0,
                       protectedMetSingleWindow=0, backgroundMet=0, pathTrialExcluded=0)
+        # Local: first-cap history only, and only when this round also holds the lower-rate grant.
+        grant = None if tighter else conditions(json.loads(rows[0][1]), rows[0], evidence, True)
+        if grant:
+            counts['followUp'] = dict(measured=0, protectedSustained=0, backgroundMet=0)
         for row in rows[1:]:
             report = json.loads(row[1] or '{}')
+            # Local: a direct stricter cap is neither a first-cap nor a retry trial; count it nowhere.
+            if (report.get('selection') or {}).get('cap') == 'strict':
+                continue
             # Local: only a passed round is history; failed, cancelled or unrecorded outcomes are not.
             if row[3] != 'passed' or report.get('status') != 'restored' or report.get('uncertain'):
                 continue
@@ -370,20 +389,32 @@ class DirectRounds:
                 counts['pathTrialExcluded'] += 1
                 continue
             counts['trials'] += 1
-            pair = [phase.get(key) or {} for key in ('observation', 'protectedObservation')]
-            if not (proven(applied, 'applied') and proven(report.get('restored') or {}, 'revoked')
-                    and all(o.get('status') in ('met', 'violated') and not o.get('reason') and o.get('evidence')
-                            for o in pair)):
+            pair = judged(phase)
+            if not (proven(applied, 'applied') and proven(report.get('restored') or {}, 'revoked') and pair):
                 counts['uncertain'] += 1
                 continue
             counts['measured'] += 1
             counts['backgroundMet'] += pair[0]['status'] == 'met'
             if pair[1]['status'] == 'met':
                 counts['protectedMet'] += 1
-                # Local: only this phase's recorded window count proves "sustained"; older records have none.
-                met = pair[1].get('consecutiveMet')
-                sustained = type(met) is int and met >= WINDOWS and not pair[1].get('consecutiveBreaches')
-                counts['protectedSustained' if sustained else 'protectedMetSingleWindow'] += 1
+                counts['protectedSustained' if sustained(pair[1]) else 'protectedMetSingleWindow'] += 1
+            # Local: the same trial's second decision and AF update (TS 29.514 §4.2.3), on the same lower
+            # rates. Its evidence must be complete but, taken under the first cap, need not equal today's.
+            later = report.get('replan') or {}
+            choice = later.get('selection') or {}
+            seen = grant and conditions(report, row, choice.get('evidence') or {}, True)
+            after = judged(later)
+            readback = (later.get('observation') or {}).get('readback') or {}
+            rates = later.get('maxKbps')
+            if (seen and seen[2] == grant[2] and (report.get('requested') or {}).get('controller') == 'agent'
+                    and rates and rates == past.get('laterCapKbps') == choice['evidence'].get('authorizedCapKbps')
+                    and choice.get('action') == 'apply' and later.get('status') == 'applied'
+                    and proven(later.get('applied') or {}, 'applied') and after
+                    and readback.get('state') == 'applied' and readback.get('upfVerified') is True):
+                follow = counts['followUp']
+                follow['measured'] += 1
+                follow['protectedSustained'] += sustained(after[1])
+                follow['backgroundMet'] += after[0]['status'] == 'met'
         return counts
 
     def operation(self, key):

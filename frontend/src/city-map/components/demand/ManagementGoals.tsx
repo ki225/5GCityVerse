@@ -89,10 +89,10 @@ export function ManagementGoals({ demands, value: stored, onChange, disabled, on
     // 本機策略：換控制方式即撤回併用同意，須重新勾選。
     ...('controller' in patch && { initialUpfSelection: undefined, allowStartupUpf: undefined }),
     allowScaling: Boolean(patch.allowPathTrial), allowReconnect: Boolean(patch.allowPathTrial),
-    qosPolicy: { ...policy!, retryMaxKbps: undefined, allowPathTrial: undefined, ...patch } })
+    qosPolicy: { ...policy!, retryMaxKbps: undefined, allowDirectRetryCap: undefined, allowPathTrial: undefined, ...patch } })
   const withoutRetry = (goals: ManagementGoalsValue) => goals.maxDecisions === draft.maxDecisions || !goals.qosPolicy
     ? goals : { ...goals, allowScaling: false, allowReconnect: false,
-      qosPolicy: { ...goals.qosPolicy, retryMaxKbps: undefined, allowPathTrial: undefined } }
+      qosPolicy: { ...goals.qosPolicy, retryMaxKbps: undefined, allowDirectRetryCap: undefined, allowPathTrial: undefined } }
   // 換設定檔即撤回 GBR 同意，須重新勾選（本機策略）。
   const pickProfile = (profile: QosPolicy['profile']) => setPolicy({ profile, allowGbr: false, gbrKbps: undefined, agentAlternative: undefined })
   const legs = ([['ul', '上行'], ['dl', '下行']] as const).filter(([leg]) => contention || bidirectional || trafficDirection === leg.toUpperCase())
@@ -277,7 +277,8 @@ export function ManagementGoals({ demands, value: stored, onChange, disabled, on
               {demands.map((d, i) => <option key={d.demandId} value={d.demandId} disabled={d.demandId === policy![other]}>{label(d, i)}</option>)}
             </select></label>)}
           <label className="block">控制方式<select className={field} value={policy!.controller} onChange={event => setPolicy({ controller: event.target.value as QosPolicy['controller'] })}>
-            {Object.entries(qosControllers).map(([key, text]) => <option key={key} value={key}>{text}</option>)}
+            {Object.entries(qosControllers).map(([key, text]) => <option key={key} value={key}>
+              {key === 'agent' && policy!.allowDirectRetryCap ? '模型決定：可選第一上限，或在證據符合時直接選第二上限（已另行同意），或維持不變' : text}</option>)}
           </select></label>
           {/* TS 23.501 §6.3.3、TS 23.503 §6.3.1: 併用的條件與順序是本機策略。 */}
           <label className="flex gap-2"><input type="checkbox" checked={combined}
@@ -292,6 +293,9 @@ export function ManagementGoals({ demands, value: stored, onChange, disabled, on
               onChange={event => setPolicy({ retryMaxKbps: event.target.checked ? { ul: NaN, dl: NaN } : undefined })} />另行同意第二個更低的上限（決策次數上限須至少 2）</label>
             <p className="text-slate-600">只有在第一次調整確認生效後，受保護需求仍持續未達標時，模型才可在同一個工作階段改用一次您填的第二個上限（數值不可更改，也可以不用）。結束時撤銷。上行與下行都須低於第一個上限。</p>
             {policy!.retryMaxKbps && rateInputs('retryMaxKbps', '第二上限')}
+            {/* 本機策略：證據門檻由後端判定；勾選只是同意，不保證模型採用。 */}
+            {policy!.retryMaxKbps && <label className="flex gap-2"><input type="checkbox" checked={policy!.allowDirectRetryCap === true}
+              onChange={event => setPolicy({ retryMaxKbps: policy!.retryMaxKbps, allowDirectRetryCap: event.target.checked ? true : undefined })} />允許 AI 直接選第二上限（僅限單向背景且量測顯示第一上限放不下時；不保證改善服務）</label>}
             <label className="flex gap-2"><input type="checkbox" checked={Boolean(policy!.allowPathTrial)}
               disabled={combined || Boolean(policy!.retryMaxKbps) || !(draft.maxDecisions >= 2)}
               onChange={event => setPolicy({ allowPathTrial: event.target.checked ? true : undefined })} />另行允許試用其他 UPF（一次）</label>

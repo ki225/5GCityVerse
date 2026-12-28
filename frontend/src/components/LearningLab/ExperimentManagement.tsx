@@ -430,24 +430,39 @@ type Selection = NonNullable<QosPolicy['selection']>
 type Replan = NonNullable<QosPolicy['replan']>
 
 // 耗時與呼叫次數只在有紀錄且確實呼叫過模型時顯示。
-function decisionText(selection: Selection, controller: 'fixed' | 'agent') {
-  const { action, reason, modelSeconds, attempts } = selection
+function decisionText(selection: Selection, controller: 'fixed' | 'agent', chosen: string) {
+  const { reason, modelSeconds, attempts } = selection
   const cost = controller === 'agent' && attempts !== 0 ? [
     modelSeconds !== null && `模型耗時 ${index(modelSeconds)} 秒`, attempts !== null && `呼叫 ${attempts} 次`].filter(Boolean).join('，') : ''
-  return `${controller === 'agent' ? '模型流程' : '固定規則'}決定：${action === 'apply' ? '套用同意的上限' : '維持不變'}；理由：${contentionReason(reason)}${cost && `（${cost}）`}`
+  return `${controller === 'agent' ? '模型流程' : '固定規則'}決定：${chosen}；理由：${contentionReason(reason)}${cost && `（${cost}）`}`
 }
 
+// 本機顯示策略（非 3GPP）：只陳述選了哪個上限與速率，是否送達、套用另以實際結果呈現。
+function chosenCap({ requested: ask, direction }: QosPolicy, { action, cap }: Selection) {
+  if (action !== 'apply') return '維持不變'
+  if (cap) return `依您明確同意，直接選第二上限（${pairText(ask.retryMaxKbps ?? null, direction)}）`
+  return `選擇${ask.retryMaxKbps ? '第一上限' : '同意的上限'}（${pairText(ask.maxKbps, direction)}）`
+}
+
+// 本機顯示策略（非 3GPP）：直接選第二上限須另行同意，控制方式文字依同意內容區分。
+const controlText = ({ controller, allowDirectRetryCap }: QosPolicy['requested']) => allowDirectRetryCap
+  ? '模型決定：可選您同意的第一上限；另經您明確同意，量測證據符合時可直接選第二上限；也可維持不變'
+  : qosControllers[controller!]
+
 // 本機顯示策略（非 3GPP）：只呈現次數，不換算成功機率；單窗口達標與結果不確定不算持續達標。
-function historyText(history: NonNullable<Selection['history']>) {
-  if (history.status !== 'observed') return history.status === 'unavailable' ? '歷史參考：無法取得。' : '歷史參考：紀錄格式無法辨識。'
+function historyText(history: NonNullable<Selection['history']>, scope: string) {
+  const title = `${scope}的歷史參考`
+  if (history.status !== 'observed') return `${title}：${history.status === 'unavailable' ? '無法取得' : '紀錄格式無法辨識'}。`
   const { trials, measured, uncertain, protectedSustained, protectedMetSingleWindow, backgroundMet, pathTrialExcluded } = history
-  return (trials ? `歷史參考（同條件限速 ${trials} 次，非成功機率）：有效量測 ${measured} 次、結果不確定 ${uncertain} 次；`
+  return (trials ? `${title}（同條件限速 ${trials} 次，非成功機率）：有效量測 ${measured} 次、結果不確定 ${uncertain} 次；`
     + `受保護需求持續達標 ${protectedSustained} 次、僅單窗口達標 ${protectedMetSingleWindow} 次（不算持續）；背景需求達標 ${backgroundMet} 次`
-    : '歷史參考：沒有可比較的限速紀錄（效果未知）')
+    : `${title}：沒有可比較的限速紀錄（效果未知）`)
     + (pathTrialExcluded ? `；另有 ${pathTrialExcluded} 次含路徑試用或代理決策，未列入。` : '。')
 }
 
-function DecisionEvidence({ selection }: { selection?: Selection | null }) {
+// 本機回報契約（非 3GPP）：首次決定附的歷史一律是第一上限流程，直接選第二上限的回合不列入統計。
+function DecisionEvidence({ selection, historyScope, showFollowUp }: { selection?: Selection | null; historyScope: string; showFollowUp?: boolean }) {
+  const followUp = showFollowUp && selection?.history?.status === 'observed' ? selection.history.followUp : undefined
   return <>
     {selection?.evidence?.map(({ direction, senderBps, shortfallBps, age, ceiling, egress }) =>
       <p key={direction} className="text-slate-600">
@@ -458,7 +473,10 @@ function DecisionEvidence({ selection }: { selection?: Selection | null }) {
         {ceiling != null && `，IPv4 整體限速 ${formatRate(ceiling)}（非剩餘頻寬）`}
         {age !== null ? `，UPF 同方向有丟包（樣本距決策 ${index(age)} 秒，無法歸因到單一 UE）` : '，未確認 UPF 同方向丟包'}
       </p>)}
-    {selection?.history && <p data-testid="pcc-history" className="text-slate-600">{historyText(selection.history)}</p>}
+    {selection?.history && <p data-testid="pcc-history" className="text-slate-600">
+      {selection.cap && '本次直接選第二上限，以下統計只涵蓋先試第一上限的回合。'}
+      {historyText(selection.history, historyScope)}
+      {followUp && followUp.measured > 0 && `有效量測中另有後續紀錄：${followUp.measured} 次其後收緊至第二上限並完成驗證量測，其中受保護需求持續達標 ${followUp.protectedSustained} 次、背景需求達標 ${followUp.backgroundMet} 次（非第一上限或直接選第二上限的結果）。`}</p>}
   </>
 }
 
@@ -466,7 +484,7 @@ function DecisionEvidence({ selection }: { selection?: Selection | null }) {
 function HeldWindows({ cap, cost, seen }: { cap: QosReadback | null; cost?: Observation | null; seen?: Observation | null }) {
   const met = seen?.consecutiveMet
   if (met == null || !proven(cap) || cost?.readback?.state !== 'applied' || cost.readback.upfVerified !== true) return null
-  return <p data-testid="held-windows">受保護需求本階段連續達標 {met} 個量測窗口{met < 3 && '（未達 3 個，不算持續達標）'}。</p>
+  return <p data-testid="held-windows">本階段觀測期間，受保護需求連續達標 {met} 個量測窗口（已含判定採用的最新窗口，不另外加計）{met < 3 && '；未達 3 個，不算持續達標'}。</p>
 }
 
 const capText = (cap: { ul: number | null; dl: number | null }) =>
@@ -481,7 +499,7 @@ function protectedResult(cap: QosReadback | null, seen: Observation | null | und
   if (!proven(cap)) return '無法判定（沒有經讀回證實的套用）'
   if (seen?.status === 'violated') return '量測窗口未達標'
   return seen?.status === 'met' && seen.values.length > 0 && seen.values.every(v => v.value !== null && v.met === true)
-    ? '量測窗口判定達標（不代表持續恢復或因果）' : '無法判定（量測缺漏或不完整）'
+    ? '判定採用的最新量測窗口達標（不推論觀測期後仍持續，或由限速造成）' : '無法判定（量測缺漏或不完整）'
 }
 
 const profileName = (id: string) => hasKey(qosProfiles, id) ? `${qosProfiles[id].label}（5QI ${qosProfiles[id].fiveQi}）` : id
@@ -506,12 +524,12 @@ function pcfSummary(report: ManagementReport | undefined) {
   if (!qos) return null
   const { controller } = qos.requested
   const decision = !controller ? ''
-    : `決定：${qos.selection ? qos.selection.action === 'apply' ? '套用同意的上限' : '維持不變' : '尚無紀錄'}；`
+    : `決定：${qos.selection ? chosenCap(qos, qos.selection) : '尚無紀錄'}；`
   const removal = qos.status === 'restored' ? proven(qos.restored) ? '已撤銷並讀回基準' : '回報已撤銷，但缺少相符讀值'
     : qos.status === 'restore_failed' || qos.status === 'terminated' ? qosStatusLabels[qos.status]
       : qos.applied || qos.uncertain || qos.status === 'applying' ? '尚無撤銷結果' : null
   const { profile, agentAlternative } = qos.requested
-  const method = controller ? qosControllers[controller]
+  const method = controller ? controlText(qos.requested)
     : agentAlternative ? `單次設定檔選擇：主要 ${profileName(profile)}、替代 ${profileName(agentAlternative)}` : '使用者授權的固定流程，非模型'
   return `PCF QoS 控制（${method}）：${agentAlternative ? choiceText(qos) : decision}`
     + `實際結果：${applyOutcome(qos)}${qos.reason ? `（${contentionReason(qos.reason)}）` : ''}${qos.replan ? `；第二上限：${replanOutcome(qos.replan)}` : ''}${removal ? `；撤銷：${removal}` : ''}。`
@@ -619,6 +637,8 @@ export function QosPolicyReport({ report, requested, name = id => id }: { report
     const { replan } = qos
     const retry = ask.retryMaxKbps
     const tiered = Boolean(replan || retry)
+    const direct = Boolean(selection?.cap)
+    const tier = direct ? '第二上限（直接選用）' : tiered && '第一上限'
     const after = applied ? '套用後量測' : selection?.action === 'hold' ? '維持不變後量測' : '後續量測'
     const demand = (title: string, id: string, seen?: Observation | null, when = after) => <DemandEffect title={`${title}：${name(id)}`}
       baseline={report.baseline?.demands.find(row => row.id === id)} seen={seen} after={when}
@@ -626,11 +646,11 @@ export function QosPolicyReport({ report, requested, name = id => id }: { report
     return <div data-testid="qos-policy" className="space-y-1 rounded border p-2">
       {header}
       {report.initialUpf && <p data-testid="combined-management">{combinedText(report)}啟動前分配：{initialText(report.initialUpf)}</p>}
-      <p>控制方式：{qosControllers[controller]}</p>
-      {tiered && <p className="font-semibold">第一上限：{pairText(ask.maxKbps, qos.direction)}{retry && `；另行同意的第二上限：${pairText(retry, qos.direction)}`}</p>}
-      <p>{selection ? decisionText(selection, controller) : '尚無套用或維持的決定紀錄。'}</p>
-      <DecisionEvidence selection={selection} />
-      <p className="font-semibold">{tiered && '第一上限'}實際結果：{applyOutcome(qos)}</p>
+      <p>控制方式：{controlText(ask)}</p>
+      {tiered && <p className="font-semibold">第一上限：{pairText(ask.maxKbps, qos.direction)}{retry && `；另行同意的第二上限：${pairText(retry, qos.direction)}`}{ask.allowDirectRetryCap && '；另允許 AI 直接選第二上限'}</p>}
+      <p>{selection ? decisionText(selection, controller, chosenCap(qos, selection)) : '尚無套用或維持的決定紀錄。'}</p>
+      <DecisionEvidence selection={selection} historyScope={tiered ? '第一上限' : '同意的上限'} showFollowUp={Boolean(retry)} />
+      <p className="font-semibold">{tier}實際結果：{applyOutcome(qos)}</p>
       {qos.reason && <p>原因：{contentionReason(qos.reason)}</p>}
       {attempt}
       {(observation || protectedObservation) && <p className="text-slate-600">背景與受保護需求各自取量測窗口（序號、時間各自獨立），不一定是同一時段。</p>}
@@ -638,12 +658,12 @@ export function QosPolicyReport({ report, requested, name = id => id }: { report
       {observation?.readback && <p>背景需求量測時 SMF {observation.readback.state ?? '沒有紀錄'}，UPF {yesNo(observation.readback.upfVerified, '讀回相符', '讀回未相符')}，此 PDU Session 累計上行封包 {packetText(observation.readback.uplinkPackets)}</p>}
       {demand('受保護需求', guarded, protectedObservation)}
       <HeldWindows cap={qos.applied} cost={observation} seen={protectedObservation} />
-      {tiered && <p className="font-semibold">第一上限的受保護需求結果：{protectedResult(qos.applied, protectedObservation)}</p>}
-      {tiered && <div data-testid="qos-replan" className="space-y-1 rounded border p-2">
+      {tiered && <p className="font-semibold">{tier}的受保護需求結果：{protectedResult(qos.applied, protectedObservation)}</p>}
+      {tiered && !direct && <div data-testid="qos-replan" className="space-y-1 rounded border p-2">
         {replan ? <>
           <p className="font-semibold">第二上限（{capText(replan.maxKbps)}）：{replanOutcome(replan)}</p>
-          <p>{decisionText(replan.selection, controller)}</p>
-          <DecisionEvidence selection={replan.selection} />
+          <p>{decisionText(replan.selection, controller, replan.selection.action === 'apply' ? `選擇第二上限（${capText(replan.maxKbps)}）` : '維持不變')}</p>
+          <DecisionEvidence selection={replan.selection} historyScope="第一上限之後收緊至第二上限" />
           {replan.reason && <p>原因：{contentionReason(replan.reason)}</p>}
           {replan.applied && <Readback title="第二上限套用時讀回" row={replan.applied} />}
           {(replan.status === 'applied' || replan.observation || replan.protectedObservation) && <>

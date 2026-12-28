@@ -1,5 +1,7 @@
 """Choose whether to request the user's consented background cap: apply or hold, nothing else.
 
+With the separate allowDirectRetryCap grant and matching limiter evidence, apply_strict may also be chosen.
+
 Nothing here reaches N5 or the user plane. The caller provisions the cap through the PCF
 (TS 29.514 §4.2.2), and the PCF makes the PCC rule decision (TS 23.503 §6.3.1).
 When to apply is local policy, not 3GPP.
@@ -29,7 +31,7 @@ REASONS = dict(
 )
 INSTRUCTIONS = (
     "Decide whether to cap one user-selected background demand at authorizedCapKbps to protect another "
-    "demand with a sustained measured breach. The only actions are apply (exactly that cap) or hold. "
+    "demand with a sustained measured breach. The only actions are {actions}. "
     "Never propose another rate, demand, parameter or control. The caller verified that both demands "
     "use the same UPF and that the background demand transmits above the cap; a shared UPF alone does "
     "not prove contention. offeredBps is the configured send rate per active direction, not a "
@@ -48,14 +50,65 @@ INSTRUCTIONS = (
     "and measured background excess, partial relief is valuable even if one step cannot close the gap. "
     "ipv4EgressCeilingBps is a whole-interface policer rate including headers; egressBps includes other "
     "users and protocol overhead. Neither guarantees an individual rate or available bandwidth. "
-    "A laterCapKbps is conditional on persistent misses and a separate decision after measuring this step. "
-    "Never skip to it. On re-evaluation the background offered rate may already be limited upstream. "
+    "{tier} On re-evaluation the background offered rate may already be limited upstream. "
     "history counts past trials of this cap step under matching conditions; it is not a probability "
     "or a prediction. Only protectedSustained is proven recovery; protectedMetSingleWindow is not. "
     "uncertain trials and pathTrialExcluded earn no credit. No trials or unavailable is unknown and "
     "is by itself no reason to hold. History never replaces current evidence. "
     "Set reason to one of the listed codes verbatim; apply uses only contention_relief_expected."
 )
+RETRY_ONLY = (
+    "A laterCapKbps is conditional on persistent misses and a separate decision after measuring this step. "
+    "Never skip to it."
+)
+FOLLOW_UP = (
+    " history.followUp covers those same measured authorizedCapKbps trials where a second fresh decision "
+    "then applied laterCapKbps and it was measured; its protectedSustained is recovery after that sequence, "
+    "not after applying laterCapKbps directly. So even if the first cap alone never recovered, it can be the "
+    "required step to the lower rate when the sequence helped, and that can justify apply. laterCapKbps "
+    "after an ordinary apply still needs persistent misses and a new decision, which may hold. These "
+    "counts grant no extra actions. Weigh the risk that the second step is never applied or does not "
+    "help, and that it limits the background demand further. followUp.measured 0 is unknown."
+)
+DIRECT_CAP = (
+    "The user also authorized action apply_strict, which applies laterCapKbps immediately. The caller "
+    "verified from the limiter ceiling and measured send rate that the first cap plus the protected "
+    "threshold do not fit while the stricter cap would. This is local arithmetic, not a promise of better "
+    "service, and apply_strict limits the background demand more. apply and hold remain available. "
+    "Here history and exposure describe the first cap (authorizedCapKbps), not the effect of applying "
+    "laterCapKbps directly. apply_strict uses only contention_relief_expected."
+)
+
+
+def strict_fits(policy, state, rows, signal):
+    """May the consented retry cap be chosen first? Local heuristic, not 3GPP; missing values mean no.
+
+    One UL or DL background only, with limiter drops in that same direction. The 5% margin is local.
+    The caller provisions the rate as for any cap (TS 29.514 §4.2.2, TS 23.503 §6.3.1).
+    """
+    if not (policy.get("allowDirectRetryCap") is True and policy.get("controller") == "agent"
+            and policy.get("trigger") == "onContention" and policy.get("retryMaxKbps")
+            and signal and signal.get("egressLimiter") and signal.get("ipv4EgressCeilingBps")):
+        return False
+    by_id = {row["demandId"]: row for row in rows}
+    pair = policy["targetDemandId"], policy["protectedDemandId"]
+    target = by_id[pair[0]]
+    d = target.get("direction")
+    if d not in ("ul", "dl") or signal.get("direction") != d:
+        return False
+    sender = (state.get("backgroundSenderBps") or {}).get(d)
+    needed = [t["threshold"] for t in state["demands"][pair[1]]["targets"]
+              if t.get("metric") == RATE_METRIC and t.get("unit") == "bps"
+              and str(t.get("direction")).lower() == d and t.get("status") == "violated"]
+    others = [r.get("offeredBps") for r in rows
+              if r["demandId"] not in pair and r.get("upfId") == target.get("upfId")
+              and r.get("state") == "traffic-active" and not r.get("trafficStopped")
+              and r.get("direction") in (d, "bidirectional")]
+    if not (sender and sender > policy["maxKbps"][d] * 1000 and needed) or None in others:
+        return False
+    first, strict = (min(sender, policy[key][d] * 1000) + max(needed) for key in ("maxKbps", "retryMaxKbps"))
+    ceiling = signal["ipv4EgressCeilingBps"]
+    return first > 1.05 * ceiling and 1.05 * (strict + sum(others)) <= ceiling
 
 
 def _view(row, state):
@@ -193,8 +246,15 @@ async def decide(runner, policy, state, rows, run=None, since=None):
         inputs["history"] = await _history(runner, run, inputs, since is not None)
         prompt = json.dumps(inputs, allow_nan=False, separators=(",", ":"))
         evidence = inputs
+        # First decision only: a replan already is the stricter cap.
+        strict = since is None and strict_fits(policy, state, rows, inputs["matchingUpfDrops"])
+        instructions = INSTRUCTIONS.format(
+            actions="apply (authorizedCapKbps), apply_strict (laterCapKbps) or hold" if strict
+            else "apply (exactly that cap) or hold", tier=DIRECT_CAP if strict else RETRY_ONLY)
+        if "followUp" in inputs["history"]:
+            instructions += FOLLOW_UP
         schema = closed(dict(
-            action={"type": "string", "enum": list(REASONS)},
+            action={"type": "string", "enum": [*REASONS, *(["apply_strict"] if strict else [])]},
             reason={"type": "string", "enum": [code for codes in REASONS.values() for code in codes]},
         ))
         started = time.monotonic()
@@ -204,7 +264,7 @@ async def decide(runner, policy, state, rows, run=None, since=None):
             try:
                 async with asyncio.timeout(min(ATTEMPT_SECONDS, deadline - time.monotonic())):
                     data, _ = await request_structured(
-                        client, prompt, INSTRUCTIONS, name="contention_decision", schema=schema, enum_only=True)
+                        client, prompt, instructions, name="contention_decision", schema=schema, enum_only=True)
                 break
             except (TimeoutError, httpx.TransportError):
                 # Local policy: one more read-only call for no answer at all, never for a received one.
@@ -212,10 +272,12 @@ async def decide(runner, policy, state, rows, run=None, since=None):
                         or deadline - time.monotonic() < MIN_RETRY_SECONDS):
                     raise
                 runner.authorization.require_planner()
-        validate(data, schema)
-        if data["reason"] not in REASONS[data["action"]]:
+        validate(data, schema)  # Rejects apply_strict unless it was offered.
+        action = "apply" if data["action"] == "apply_strict" else data["action"]
+        if data["reason"] not in REASONS[action]:
             return result("hold", "model_response_invalid")
-        return result(data["action"], data["reason"])
+        chosen = result(action, data["reason"])
+        return dict(chosen, cap="strict") if data["action"] == "apply_strict" else chosen
     except (TimeoutError, httpx.TimeoutException):
         return result("hold", "model_timeout")
     except ApplicationError:

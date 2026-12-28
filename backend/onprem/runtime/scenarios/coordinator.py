@@ -688,8 +688,8 @@ class NativeRoundCoordinator:
         """One consented cap on the background demand through the PCF, to protect another demand.
 
         TS 29.514 §4.2.2 (AF provisioning), TS 23.503 §6.1.3 (PCF policy decision). The gate, the single
-        attempt (plus one separately consented tighter replan) and the restore on round end are local
-        policy. No direct QER.
+        attempt (plus one separately consented tighter replan, or that tighter rate chosen first under
+        allowDirectRetryCap, without a replan) and the restore on round end are local policy. No direct QER.
         """
         report = current['managementReport']['qosPolicy']
         policy = report['requested']
@@ -769,7 +769,25 @@ class NativeRoundCoordinator:
             if blocker:
                 return await skip(report, blocker)
             row = next(r for r in current['startupReceipt']['demands'] if r['demandId'] == target_id)
-            applied = await self._uncancelled(self._apply_qos(run, body, row, report))
+
+            async def guard():  # Local: the strict choice must still be proven right before the N5 write.
+                from backend.onprem.orchestration.managed_rounds.contention import drop_signal, strict_fits
+                latest, state, blocker = await self._contention_recheck(run, body, load, policy, chosen)
+                if not latest or blocker:
+                    return False
+                demands = latest['startupReceipt']['demands']
+                by_id = {r['demandId']: r for r in demands}
+                signal = drop_signal(self.context, run, None, by_id[protected_id], state['demands'][protected_id],
+                                     [by_id[target_id].get('direction')])
+                previous = (selection.get('evidence') or {}).get('matchingUpfDrops') or {}
+                return (strict_fits(policy, state, demands, signal)
+                        and previous.get('ipv4EgressCeilingBps') == signal['ipv4EgressCeilingBps']
+                        and previous.get('direction') == signal['direction'])
+
+            applied = await self._uncancelled(self._apply_qos(
+                run, body, row, report, guard if selection.get('cap') == 'strict' else None))
+            if applied == 'qos_interrupted':  # Nothing was written; never fall back to the first cap.
+                return await skip(report, 'contention_stale') if await load() else None
         if not applied:
             return 'qos_failed'
         checkpoint, ops, since = applied
@@ -779,7 +797,8 @@ class NativeRoundCoordinator:
         report, fields, outcome = judged
         await self.direct.save(run, qosPolicy=dict(report, **fields))
         # Returning ends the round at once; its cleanup revokes the cap whatever the outcome.
-        if outcome == 'recovery_unconfirmed' and policy['controller'] == 'agent' and 'retryMaxKbps' in policy:
+        if (outcome == 'recovery_unconfirmed' and policy['controller'] == 'agent' and 'retryMaxKbps' in policy
+                and selection.get('cap') != 'strict'):
             outcome = await self._replan_contention(run, body, load, runner, policy, chosen, applied)
         signal = (selection.get('evidence') or {}).get('matchingUpfDrops') or {}
         if outcome == 'qos_observed' and signal.get('egressLimiter'):
@@ -1007,6 +1026,15 @@ class NativeRoundCoordinator:
                 if profile != policy['profile']:
                     # The alternative is Non-GBR: same maximum, never a GFBR (TS 23.501 §5.7.2.5).
                     policy = dict(profile=profile, allowGbr=False, maxKbps=policy['maxKbps'])
+            if (report.get('selection') or {}).get('cap') == 'strict':
+                # Local consent: a stored choice grants nothing. The N5 rate (TS 29.514 §4.2.2) comes only
+                # from the submitted grant, for its target demand, with a last-moment guard.
+                if not (guard and policy.get('allowDirectRetryCap') is True and policy.get('controller') == 'agent'
+                        and policy.get('trigger') == 'onContention' and policy.get('retryMaxKbps')
+                        and policy.get('targetDemandId') == demand_id
+                        and (body.get('managementGoals') or {}).get('qosPolicy') == policy):
+                    raise pcc.PccError('No authorized strict cap')
+                policy = dict(policy, maxKbps=policy['retryMaxKbps'])
             # Local policy, checked before any UE/SMF/PCF access: a session limit or GBR needs both directions.
             five_qi = pcc.PROFILE_5QI.get(policy['profile'])
             if ((policy['profile'] == 'session' or pcc.GBR_FIVE_QI.get(five_qi))

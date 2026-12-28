@@ -203,7 +203,13 @@ function parseHistory(value: unknown) {
     const protectedMetSingleWindow = count(row.protectedMetSingleWindow), backgroundMet = count(row.backgroundMet)
     if (measured + uncertain !== trials || protectedSustained + protectedMetSingleWindow !== protectedMet
       || protectedMet > measured || backgroundMet > measured) invalid()
-    return { status: 'observed' as const, trials, measured, uncertain, protectedSustained, protectedMetSingleWindow,
+    // 本機回報契約：可比較的第一上限回合中，其後第二上限及其量測皆經驗證者的次數。
+    const followUp = nullable(row.followUp, value => {
+      const item = object(value)
+      const after = { measured: count(item.measured), protectedSustained: count(item.protectedSustained), backgroundMet: count(item.backgroundMet) }
+      return after.measured > measured || after.protectedSustained > after.measured || after.backgroundMet > after.measured ? invalid() : after
+    })
+    return { status: 'observed' as const, ...(followUp && { followUp }), trials, measured, uncertain, protectedSustained, protectedMetSingleWindow,
       backgroundMet, pathTrialExcluded: count(row.pathTrialExcluded) }
   } catch { return { status: 'invalid' as const } }
 }
@@ -211,7 +217,10 @@ function parseHistory(value: unknown) {
 // 本機回報契約（非 3GPP 資料型別）：多 UE 保護的套用或維持決定。
 function parseSelection(value: unknown) {
   const row = object(value)
-  return { action: one(row.action, ['apply', 'hold'] as const), reason: text(row.reason),
+  const action = one(row.action, ['apply', 'hold'] as const)
+  // 本機回報契約：cap 只在直接套用第二上限時出現。
+  if (row.cap != null && (row.cap !== 'strict' || action !== 'apply')) invalid()
+  return { action, ...(row.cap === 'strict' && { cap: 'strict' as const }), reason: text(row.reason),
     modelSeconds: nullable(row.modelSeconds, nonnegative), attempts: nullable(row.attempts, count),
     history: nullable(nullable(row.evidence, object)?.history, parseHistory),
     evidence: nullable(row.evidence, value => {
@@ -259,6 +268,12 @@ function parseQosPolicy(value: unknown) {
   const alternative = requested.agentAlternative == null ? undefined : one(requested.agentAlternative, ['data', 'interactive'] as const)
   if (alternative && (contention || requested.profile === 'session' || requested.profile === alternative)) invalid()
   if (!alternative && row.profileChoice != null) invalid()
+  // 本機策略：直接選第二上限須有完整授權；直接套用後不再重新規劃。
+  const direct = requested.allowDirectRetryCap
+  if (direct != null && (direct !== true || !contention || requested.controller !== 'agent' || requested.retryMaxKbps == null)) invalid()
+  const selection = contention ? nullable(row.selection, parseSelection) : null
+  const replan = contention ? nullable(row.replan, parseReplan) : null
+  if (replan?.selection.cap || selection?.cap && (direct !== true || replan)) invalid()
   return {
     ...(alternative && row.profileChoice != null && { profileChoice: parseProfileChoice(row.profileChoice, [text(requested.profile), alternative]) }),
     status: one(row.status, ['pending', 'skipped', 'applying', 'applied', 'failed', 'restored', 'terminated', 'restore_failed'] as const),
@@ -267,7 +282,7 @@ function parseQosPolicy(value: unknown) {
       allowPathTrial: requested.allowPathTrial === true, maxKbps: rates(requested.maxKbps), gbrKbps: nullable(requested.gbrKbps, rates),
       ...(alternative && { agentAlternative: alternative }),
       ...(contention && { targetDemandId: text(requested.targetDemandId), protectedDemandId: text(requested.protectedDemandId),
-        controller: one(requested.controller, ['fixed', 'agent'] as const), retryMaxKbps: nullable(requested.retryMaxKbps, rates) }) },
+        controller: one(requested.controller, ['fixed', 'agent'] as const), retryMaxKbps: nullable(requested.retryMaxKbps, rates), ...(direct === true && { allowDirectRetryCap: true as const }) }) },
     reason: nullable(row.reason, text), uncertain: row.uncertain === true,
     applied: nullable(row.applied, parseQosReadback), restored: nullable(row.restored, parseQosReadback),
     failure: nullable(row.failure, parseQosReadback), restoreFailure: nullable(row.restoreFailure, parseQosReadback),
@@ -277,9 +292,8 @@ function parseQosPolicy(value: unknown) {
       return { background: one(item.background, statuses), protected: one(item.protected, statuses),
         consecutiveMet: count(item.consecutiveMet) }
     }),
-    ...(contention && { pathTrialReady: row.pathTrialReady === true, selection: nullable(row.selection, parseSelection),
-      protectedObservation: nullable(row.protectedObservation, parseObservation),
-      replan: nullable(row.replan, parseReplan) }),
+    ...(contention && { pathTrialReady: row.pathTrialReady === true, selection,
+      protectedObservation: nullable(row.protectedObservation, parseObservation), replan }),
   }
 }
 

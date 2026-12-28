@@ -32,6 +32,8 @@ export type QosPolicy = {
   targetDemandId?: string; protectedDemandId?: string; controller?: keyof typeof qosControllers
   // 本機策略：另行同意的第二上限，僅模型決定模式可用。
   retryMaxKbps?: QosRates
+  // 本機策略：另行同意模型在量測證據符合時，不經第一上限直接選第二上限。
+  allowDirectRetryCap?: true
   allowPathTrial?: true
   // TS 23.501 §5.7.4、Table 5.7.4-1: 非 GBR 備選。存在即同意模型在單一需求擇一（本機策略），沿用 maxKbps。
   agentAlternative?: 'data' | 'interactive'
@@ -55,7 +57,7 @@ export function qosPolicySummary(policy: QosPolicy, direction?: string, demands:
     const name = (id?: string) => demands.find(row => row.demandId === id)?.ueId ?? '未選擇'
     return `限制背景 ${name(policy.targetDemandId)}、保護 ${name(policy.protectedDemandId)}・${
       policy.controller === 'agent' ? '模型決定套用或維持' : '固定套用'}・最大${qosRateText(policy.maxKbps)}${
-      policy.allowPathTrial ? '・撤銷經驗證後可試用一次其他 UPF' : policy.retryMaxKbps ? `・另同意第二上限${qosRateText(policy.retryMaxKbps)}` : ''}`
+      policy.allowPathTrial ? '・撤銷經驗證後可試用一次其他 UPF' : policy.retryMaxKbps ? `・另同意第二上限${qosRateText(policy.retryMaxKbps)}${policy.allowDirectRetryCap ? '・允許 AI 直接選第二上限' : ''}` : ''}`
   }
   const rates = `最大${qosRateText(policy.maxKbps, direction)}`
   const gfbr = policy.gbrKbps ? `・GFBR ${qosRateText(policy.gbrKbps)}` : ''
@@ -107,6 +109,9 @@ export function qosPolicyErrors(value: ManagementGoalsValue, demands: ServiceDem
     else if (!(retry.ul < policy.maxKbps.ul && retry.dl < policy.maxKbps.dl))
       errors.push('第二上限的上行與下行都必須低於第一個上限。')
   }
+  // 本機策略：直接選第二上限依附於第二上限同意（其模式與決策次數限制在上面檢查）。
+  if (policy.allowDirectRetryCap !== undefined && (policy.allowDirectRetryCap !== true || retry === undefined))
+    errors.push('直接選第二上限須另行同意，且須先同意第二上限。')
   if (bidirectional === false && (gbr || policy.profile === 'session'))
     errors.push('GBR 設定檔與 Session-AMBR 需要雙向流量。')
   // TS 23.501 §5.7.2.5: GFBR/MFBR 只適用 GBR QoS Flow；需另行同意是本機策略。

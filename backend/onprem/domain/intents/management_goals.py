@@ -33,7 +33,8 @@ def _qos_policy(goals, demand_ids, path):
     contention = type(value) is dict and value.get("trigger") == "onContention"
     roles = ("targetDemandId", "protectedDemandId")
     policy = _object(value, {"profile", "maxKbps", "allowGbr", "trigger", *((*roles, "controller") if contention else ())},
-                     {"retryMaxKbps", "allowPathTrial"} if contention else {"gbrKbps", "agentAlternative"}, path)
+                     {"retryMaxKbps", "allowPathTrial", "allowDirectRetryCap"} if contention
+                     else {"gbrKbps", "agentAlternative"}, path)
     profile = policy["profile"]
     if type(profile) is not str or profile not in PROFILE_5QI or contention and profile != "data":
         _fail("invalid_qos_profile", f"{path}.profile")
@@ -72,6 +73,11 @@ def _qos_policy(goals, demand_ids, path):
             for direction, rate in rates["retryMaxKbps"].items():
                 if rate >= rates["maxKbps"][direction]:
                     _fail("qos_retry_not_stricter", f"{path}.retryMaxKbps.{direction}")
+        # Local consent: the agent may request retryMaxKbps as its first cap. Agent mode and the
+        # decision budget come from the retryMaxKbps checks above.
+        if "allowDirectRetryCap" in policy and (
+                policy["allowDirectRetryCap"] is not True or "retryMaxKbps" not in rates):
+            _fail("invalid_qos_direct_retry_cap", f"{path}.allowDirectRetryCap")
         for key in roles:
             if type(policy[key]) is not str or policy[key] not in demand_ids:
                 _fail("unknown_qos_demand", f"{path}.{key}")
@@ -164,6 +170,10 @@ def apply_management_goals(goals, demands):
     if (policy and (policy["allowGbr"] or policy["profile"] == "session")
             and any((d.get("resolvedTraffic") or {}).get("direction") != "bidirectional" for d in demands)):
         _fail("qos_policy_requires_bidirectional", "$.managementGoals.qosPolicy.profile")
+    # Local policy: the direct stricter cap is only offered for a one-direction background demand.
+    if (policy and "allowDirectRetryCap" in policy and (by_id[policy["targetDemandId"]].get("resolvedTraffic")
+            or {}).get("direction") not in ("UL", "DL", "uplink", "downlink")):
+        _fail("qos_direct_retry_requires_unidirectional", "$.managementGoals.qosPolicy.allowDirectRetryCap")
     # Local policy: the combined experiment protects one UE from another, never a UE from itself.
     if startup_contention(goals) and by_id[policy["targetDemandId"]]["ueId"] == by_id[policy["protectedDemandId"]]["ueId"]:
         _fail("qos_policy_requires_distinct_ues", "$.managementGoals.qosPolicy.protectedDemandId")

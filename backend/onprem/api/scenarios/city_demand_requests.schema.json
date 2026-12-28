@@ -145,9 +145,11 @@
         "targetDemandId": {"$ref": "#/$defs/Reference"}, "protectedDemandId": {"$ref": "#/$defs/Reference"},
         "controller": {"enum": ["fixed", "agent"]},
         "allowPathTrial": {"const": true},
-        "retryMaxKbps": {"$ref": "#/$defs/QosPolicy/properties/maxKbps"}
+        "retryMaxKbps": {"$ref": "#/$defs/QosPolicy/properties/maxKbps"},
+        "allowDirectRetryCap": {"$comment": "Local consent: the agent may request retryMaxKbps as the first cap; unidirectional background is a server check.", "const": true}
       },
       "dependentSchemas": {
+        "allowDirectRetryCap": {"required": ["retryMaxKbps"]},
         "retryMaxKbps": {"properties": {"controller": {"const": "agent"}}},
         "allowPathTrial": {"properties": {"controller": {"const": "agent"}}, "not": {"required": ["retryMaxKbps"]}}
       }
