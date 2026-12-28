@@ -15,6 +15,9 @@ import (
 	"time"
 )
 
+// Local probe mechanism, not 3GPP. Older servers ignore it and reply in full.
+const compactAckHeader = "X-Cityverse-Cohort-Ack"
+
 type receiverPacket struct {
 	Sequence   int     `json:"sequence"`
 	ReceivedAt float64 `json:"receivedAt"`
@@ -89,8 +92,12 @@ func (s *echoCohorts) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			row.ClosedAt = wall(now)
 		}
 	}
+	ack := *row // Response copy; the stored cohort keeps its packets.
+	if r.URL.Path == "/v1/cohort/close" && r.Header.Get(compactAckHeader) == "compact" {
+		ack.Packets = []receiverPacket{}
+	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(row)
+	json.NewEncoder(w).Encode(ack)
 }
 
 func (s *echoCohorts) record(nonce []byte, seq int, source string, at time.Time) bool {
@@ -110,7 +117,7 @@ func (s *echoCohorts) record(nonce []byte, seq int, source string, at time.Time)
 	return true
 }
 
-func readApplicationCohort(ctx context.Context, target *net.UDPAddr, source net.IP, device string, nonce []byte, count int, close bool) (receiverCohort, error) {
+func readApplicationCohort(ctx context.Context, target *net.UDPAddr, source net.IP, device string, nonce []byte, count int, close, compact bool) (receiverCohort, error) {
 	var result receiverCohort
 	dialer := net.Dialer{LocalAddr: &net.TCPAddr{IP: source}}
 	if device != "" {
@@ -124,7 +131,13 @@ func readApplicationCohort(ctx context.Context, target *net.UDPAddr, source net.
 			return bindErr
 		}
 	}
-	transport := &http.Transport{DialContext: dialer.DialContext, DisableKeepAlives: true, ResponseHeaderTimeout: time.Second}
+	headerTimeout := time.Second
+	// A compact ACK may use the caller's remaining time for TCP retransmission;
+	// ctx still cancels the request, and without a deadline the 1s bound stays.
+	if deadline, ok := ctx.Deadline(); compact && ok {
+		headerTimeout = time.Until(deadline)
+	}
+	transport := &http.Transport{DialContext: dialer.DialContext, DisableKeepAlives: true, ResponseHeaderTimeout: headerTimeout}
 	defer transport.CloseIdleConnections()
 	client := http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("cohort redirect forbidden") }}
 	path := "/v1/cohort/open"
@@ -135,6 +148,9 @@ func readApplicationCohort(ctx context.Context, target *net.UDPAddr, source net.
 	req, err := http.NewRequestWithContext(ctx, "POST", "http://"+target.String()+path, bytes.NewReader(body))
 	if err != nil {
 		return result, err
+	}
+	if compact {
+		req.Header.Set(compactAckHeader, "compact")
 	}
 	response, err := client.Do(req)
 	if err != nil {

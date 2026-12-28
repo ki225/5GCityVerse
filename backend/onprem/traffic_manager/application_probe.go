@@ -31,6 +31,9 @@ type applicationProbeProfile struct {
 	IntervalMS        int `json:"intervalMs"`
 	ResponseTimeoutMS int `json:"responseTimeoutMs"`
 	LateGraceMS       int `json:"lateGraceMs"`
+	// Local probe mechanism (not 3GPP): RTT-only caller, never set from JSON.
+	// Ask close to omit receiver packets; the result then makes no forward claim.
+	compactClose bool
 }
 
 func (p applicationProbeProfile) validate(budget float64) error {
@@ -145,7 +148,8 @@ func runApplicationProbe(ctx context.Context, conn *net.UDPConn, target *net.UDP
 	if _, err := rand.Read(nonce); err != nil {
 		return empty, err
 	}
-	if _, err := readApplicationCohort(ctx, target, conn.LocalAddr().(*net.UDPAddr).IP, device, nonce, p.Count, false); err != nil {
+	opened, err := readApplicationCohort(ctx, target, conn.LocalAddr().(*net.UDPAddr).IP, device, nonce, p.Count, false, false)
+	if err != nil {
 		return empty, err
 	}
 	first := time.Now()
@@ -216,9 +220,17 @@ func runApplicationProbe(ctx context.Context, conn *net.UDPConn, target *net.UDP
 		return empty, ctx.Err()
 	}
 	result := summarizeApplicationProbe(sent, got.events, p, closeAt)
-	receiver, err := readApplicationCohort(ctx, target, conn.LocalAddr().(*net.UDPAddr).IP, device, nonce, p.Count, true)
+	receiver, err := readApplicationCohort(ctx, target, conn.LocalAddr().(*net.UDPAddr).IP, device, nonce, p.Count, true, p.compactClose)
 	if err != nil {
 		return empty, err
+	}
+	if p.compactClose {
+		// An older server may still send full evidence; either way none is claimed here.
+		if receiver.OpenedAt != opened.OpenedAt || receiver.ClockDomain != opened.ClockDomain {
+			return empty, errors.New("application receiver cohort changed")
+		}
+		result.ObservedAt = wall(time.Now())
+		return result, nil
 	}
 	result.Receiver = &receiver
 	result.ClosedCohort = true
@@ -327,6 +339,7 @@ func roundProbe(args []string) error {
 	if err := json.Unmarshal([]byte(args[3]), &profile); err != nil {
 		return err
 	}
+	profile.compactClose = true // This CLI emits only UDP round-trip figures.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	binding := continuousBinding{Tun: args[0], UEIP: args[1], Endpoint: args[2]}
