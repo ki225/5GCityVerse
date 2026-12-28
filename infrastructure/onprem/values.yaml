@@ -38,6 +38,8 @@ free5gc:
       cityverse.io/site: central
   free5gc-amf:
     amf:
+      # Local policy: keep the 40 s failure budget with fewer kubelet execs on the shared node.
+      readinessProbe: {periodSeconds: 5, failureThreshold: 8}
       nodeSelector:
         cityverse.io/site: central
       image:
@@ -148,6 +150,7 @@ free5gc:
         tag: 1.32.0@sha256:bde48e1751173b709090c2539fdf12d6ba64e88ec7a4301591227ce925f3c678
   free5gc-ausf:
     ausf:
+      readinessProbe: {periodSeconds: 5, failureThreshold: 8}
       nodeSelector:
         cityverse.io/site: central
       image:
@@ -193,6 +196,16 @@ free5gc:
       enabled: false
   free5gc-pcf:
     pcf:
+      readinessProbe: {periodSeconds: 5, failureThreshold: 8}
+      # Helm PR 50 takes a single YAML string. Keep its defaults and give N5
+      # HTTP/2 clients time to open a stream (PCF v4.3.1 defaults to 1 ms).
+      configuration:
+        configuration: |-
+          pcfName: PCF
+          timeFormat: 2019-01-02 15:04:05
+          defaultBdtRefId: BdtPolicyId-
+          locality: area1
+          idleTimeout: 30s
       nodeSelector:
         cityverse.io/site: central
       image:
@@ -213,6 +226,7 @@ free5gc:
         tag: 1.32.0@sha256:bde48e1751173b709090c2539fdf12d6ba64e88ec7a4301591227ce925f3c678
   free5gc-udm:
     udm:
+      readinessProbe: {periodSeconds: 5, failureThreshold: 8}
       nodeSelector:
         cityverse.io/site: central
       image:
@@ -233,6 +247,7 @@ free5gc:
         tag: 1.32.0@sha256:bde48e1751173b709090c2539fdf12d6ba64e88ec7a4301591227ce925f3c678
   free5gc-udr:
     udr:
+      readinessProbe: {periodSeconds: 5, failureThreshold: 8}
       nodeSelector:
         cityverse.io/site: central
       image:

@@ -9,6 +9,26 @@ from backend.onprem.domain.scenarios.assurance import assurance
 from backend.onprem.runtime.scenarios.nf_inventory import nf_costs
 
 
+async def _single_node_usage(cache):
+    # Local clusters may lack metrics-server. Never request extra permissions.
+    nodes = cache.list('Node')
+    if len(nodes) != 1 or 'Node' in cache.errors or 'Pod' in cache.errors:
+        return {}
+    node = quote(nodes[0]['metadata']['name'], safe='')
+    path = f'/api/v1/nodes/{node}/proxy/stats/summary?only_cpu_and_memory=true'
+    summary = await cache.client.run('get', '--raw', path, timeout=5)
+    usage = {}
+    for item in json.loads(summary)['pods']:
+        ref = item['podRef']
+        if ref['namespace'] != cache.namespace or not cache.get('Pod', ref['name'], uid=ref['uid']):
+            continue
+        cpu, memory = item.get('cpu') or {}, item.get('memory') or {}
+        nano, size = cpu.get('usageNanoCores'), memory.get('workingSetBytes')
+        if type(nano) is int and type(size) is int and min(nano, size) >= 0 and cpu.get('time'):
+            usage[ref['name']] = (seconds(cpu['time']), (nano + 999999) // 1000000, size)
+    return usage
+
+
 async def collect_usage(context, stop):
     cache = context.kube_cache
     path = '/apis/metrics.k8s.io/v1beta1/namespaces/' + quote(cache.namespace, safe='') + '/pods'
@@ -24,7 +44,10 @@ async def collect_usage(context, stop):
                         sum(resource_quantity(c['memory']) for c in containers))
             context.pod_usage = usage
         except (RuntimeError, ValueError, OSError, KeyError, TypeError):
-            context.pod_usage = {}
+            try:
+                context.pod_usage = await _single_node_usage(cache)
+            except (RuntimeError, ValueError, OSError, KeyError, TypeError):
+                context.pod_usage = {}
         try:
             await asyncio.wait_for(stop.wait(), 15)
         except TimeoutError:
