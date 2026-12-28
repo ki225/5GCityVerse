@@ -4,7 +4,7 @@ import time
 from backend.onprem.domain.city.definitions import Position
 from backend.onprem.domain.intents.city_resolution import OBSERVE_CONTINUITY
 from backend.onprem.domain.intents.quality_targets import (
-    RTT_METRIC, comparable_p95, is_rtt_target, offered_load, path_identity)
+    RATE_METRIC, RTT_METRIC, comparable_p95, is_rtt_target, offered_load, path_identity)
 from backend.onprem.domain.scenarios.assurance import WINDOWS
 from backend.onprem.runtime.scenarios.nf_inventory import nf_costs
 from backend.onprem.domain.city.startup import deployed_gnb_cells, selected_gnb
@@ -153,6 +153,56 @@ def _impact(found):
             max(r.get('estimatedGainMs', 0) for r in rows))
 
 
+def _remaining_load(demands, segments, upf, moved, direction):
+    """Local heuristic, not 3GPP or capacity: configured load left on `upf` without UE `moved`; None if uncertain."""
+    sample = segments.get('upf', {}).get(upf, {})
+    leg = sample.get('interfaces', {}).get('n3' if direction == 'DL' else 'n6', {})
+    smf = sample.get('smfView', {})
+    ceiling = leg.get('ipv4EgressCeilingBps')
+    rows = [d for d in demands.values() if d.get('upfId') == upf]
+    sessions = {(d['ueId'], d.get('pduSessionId')) for d in rows}
+    # A session count that differs from the known demands means traffic of unknown size shares the limiter.
+    if not (sample.get('status') == 'observed' and sample.get('freshness') == 'fresh'
+            and leg.get('policeDrops') and leg.get('policePackets') and ceiling
+            and smf.get('status') == 'observed' and smf.get('freshness') == 'fresh'
+            and not smf.get('reason') and smf.get('n4Health') == 'associated'
+            and smf.get('pfcpAssociated') is True and smf.get('sessionCount') == len(sessions)
+            and all(session is not None for _, session in sessions)):
+        return None
+    if any(d.get('state') != 'traffic-active' or d.get('direction') not in ('ul', 'dl', 'bidirectional')
+           or d.get('offeredBps') is None for d in rows):
+        return None
+    load = sum(d['offeredBps'] for d in rows
+               if d['ueId'] != moved and d['direction'] in (direction.lower(), 'bidirectional'))
+    # Local policy: 5% headroom for headers and probes, as in contention.strict_fits.
+    return dict(direction=direction, remainingOfferedBps=load, ipv4EgressCeilingBps=ceiling,
+                fitsWithHeadroom=1.05 * load <= ceiling)
+
+
+def _canary(demands, assurance, gains, segments):
+    """(UE, estimate or None). Local ranking: _impact, unless same-UPF rate relief trials differ in what they free."""
+    def impact(ue):
+        return _impact(gains[ue][0])
+
+    first = max(sorted(gains), key=impact)
+    upfs = {d['ueId']: d.get('upfId') for d in demands.values()}
+    for direction in ('DL', 'UL'):
+        group = [ue for ue in sorted(gains) if upfs[ue] == upfs[first]
+                 and all(row.get('capacityTrial') for row in gains[ue][0].values())
+                 and any(t['metric'] == RATE_METRIC and t.get('direction') == direction and t['status'] == 'violated'
+                         and t['consecutiveBreaches'] >= WINDOWS
+                         for key in gains[ue][0] for t in assurance['demands'][key].get('targets', ()))]
+        if first not in group or len(group) < 2:
+            continue
+        estimates = {ue: _remaining_load(demands, segments, upfs[first], ue, direction) for ue in group}
+        if None in estimates.values():
+            continue
+        fits = [ue for ue in group if estimates[ue]['fitsWithHeadroom']]
+        chosen = max(fits, key=impact) if fits else first
+        return chosen, estimates[chosen]
+    return first, None
+
+
 def deployment_plan(context, demands, assurance, options, segments=None):
     """`segments` is the decision context's dataPlane; without it no capacity trial is offered."""
     costs = nf_costs(context, options)
@@ -194,7 +244,10 @@ def deployment_plan(context, demands, assurance, options, segments=None):
                         continue
                     # Local policy: a nominal gain neither proves nor rules out a fix, so only one UE (the
                     # canary) is listed; measurement verification keeps or rolls back the move.
-                    found, interrupted = gains[max(sorted(gains), key=lambda ue: _impact(gains[ue][0]))]
+                    chosen, estimate = _canary(demands, assurance, gains, segments or {})
+                    found, interrupted = gains[chosen]
+                    if estimate:
+                        change['canaryLoadEstimate'] = estimate
                     change.update(
                         projectedPaths=found, canaryUeCount=1, affectedUeCount=len(gains),
                         affectedDemandCount=sum(len(rows) for rows, _ in gains.values()),
