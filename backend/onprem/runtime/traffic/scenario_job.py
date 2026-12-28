@@ -184,7 +184,7 @@ def latest_counter(output, sender, since=0):
     return None
 
 
-def receiver_window(output, since, until=None, *, counts=False):
+def interval_window(output, since, until=None, *, counts=False, sender=False):
     if not since:
         return None
     rows = []
@@ -196,7 +196,7 @@ def receiver_window(output, since, until=None, *, counts=False):
             if kind != 'interval' or (until and stamp and stamp > until):
                 continue
             value = event['data']['sum']
-            if not stamp or not usable(value, False) or abs(value['end'] - value['start'] - value['seconds']) > .05:
+            if not stamp or not usable(value, sender) or abs(value['end'] - value['start'] - value['seconds']) > .05:
                 return None
             if rows:
                 later, closed = rows[-1]
@@ -220,6 +220,16 @@ def receiver_window(output, since, until=None, *, counts=False):
     return None
 
 
+def paired_sender(output, since, window):
+    """Local alignment bound: the same five iperf seconds on both clocks, or no sender evidence."""
+    if not window:
+        return None
+    candidate = interval_window(output, since, window['closedAt'] + .5, sender=True)
+    if candidate and all(abs(candidate[k] - window[k]) <= .5 for k in ('start', 'end', 'closedAt')):
+        return candidate
+    return None
+
+
 def window_skew(window, echo):
     return max(abs(window['closedAt'] - echo['windowEnd']),
                abs(window['closedAt'] - window['seconds'] - echo['windowStart']))
@@ -233,7 +243,7 @@ def echo_windows(output, since, echo):
     # The stamp filter only skips re-parsing for windows echo_matches would reject on closedAt.
     return [w for stamp, _ in events(output, since)
             if stamp and abs(stamp - end) <= 1
-            and (w := receiver_window(output, since, stamp, counts=True))
+            and (w := interval_window(output, since, stamp, counts=True))
             and echo_matches({'receiverWindow': w}, echo)]
 
 
@@ -465,7 +475,8 @@ class ScenarioJob:
         if errors:
             raise IperfEnded(' | '.join(errors), client_ended=client_ended)
         # Without a probe match keep the latest window; sample() then rejects the echo pairing.
-        window = matched or receiver_window(server if uplink else client, r.get('jobStartedAt'), counts=True)
+        window = matched or interval_window(server if uplink else client, r.get('jobStartedAt'), counts=True)
+        sent = paired_sender(client if uplink else server, r.get('jobStartedAt'), window)
         client, server = client_counter, server_counter
         sender, receiver = (client, server) if uplink else (server, client)
         if not receiver or (receiver.get('closedAt') and receiver['closedAt'] < r.get('jobStartedAt', 0)):
@@ -475,7 +486,7 @@ class ScenarioJob:
                     jobStartedAt=r.get('jobStartedAt'), direction=direction, receivedBytes=counted['bytes'],
                     receivedMbps=counted['bits_per_second'] / 1e6, seconds=counted['seconds'],
                     packets=counted.get('packets'), lostPackets=counted.get('lost_packets'),
-                    receiverInterval=receiver, senderInterval=sender, sampledAt=sampled,
+                    receiverInterval=receiver, senderInterval=sender, senderWindow=sent, sampledAt=sampled,
                     windowOpenedAt=(counted.get('closedAt') or 0) - counted['seconds'])
 
     async def first_interval(self):

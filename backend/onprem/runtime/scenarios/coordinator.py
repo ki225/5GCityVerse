@@ -54,11 +54,11 @@ def _window_reading(sample, targets):
                    ('probeUnseen', 'unseen')) if 'late' in probe})
 
 
-def _contention(current, body, policy):
+def _contention(current, body, policy, context=None):
     """Return (assurance, blocker); blocker is None when the consented cap may be considered.
 
     Local heuristic, not 3GPP: distinct UEs on one UPF, a protected target breached for WINDOWS
-    windows and a background receiver above the cap in that direction. It does not prove causality.
+    windows and background traffic above the cap in that direction. It does not prove causality.
     """
     state = assurance(current, body.get('qualityTargets', {}))
     rows = {r['demandId']: r for r in current['startupReceipt']['demands']}
@@ -85,7 +85,27 @@ def _contention(current, body, policy):
                 dl=sample if target.get('direction') == 'dl' else sample.get('downlink'))
     over = {d for d, leg in legs.items()
             if leg and (leg.get('receivedMbps') or 0) * 1000 > policy['maxKbps'][d]}
+    sent = {d: leg['senderWindow']['bits_per_second'] for d, leg in legs.items()
+            if leg and leg.get('senderWindow') and leg.get('receiverWindow')}
+    if sent:
+        state['backgroundSenderBps'] = sent
+    # A congested receiver understates the source load. Only consider this on the first
+    # decision: after shaping, a sender may still report the original offered rate.
+    if (sent and not (breached & over) and context is not None and policy['controller'] == 'agent'
+            and current['managementReport']['qosPolicy']['status'] == 'pending'):
+        from backend.onprem.orchestration.managed_rounds.contention import drop_signal
+        candidates = [d for d, bps in sent.items() if d in breached and bps > policy['maxKbps'][d] * 1000
+                      and (legs[d].get('lostPackets') or 0) > 0]
+        if candidates and drop_signal(context, current.get('roundId'), None, protected, theirs, candidates):
+            return state, None
     return state, None if breached & over else 'target_below_cap'
+
+
+def _recovered(view, body, protected_id):
+    """A met window after the first cap vetoes tightening, even during model or SMF reads."""
+    return any(assurance(dict(view, recentIntervals=[s]), body['qualityTargets'],
+                         now=receiver_time(s))['demands'][protected_id]['status'] == 'met'
+               for s in view['recentIntervals'] if s.get('demandId') == protected_id)
 
 
 def _bindings(current, policy):
@@ -548,7 +568,7 @@ class NativeRoundCoordinator:
         while True:
             if not (current := await load()):
                 return None
-            state, blocker = _contention(current, body, policy)
+            state, blocker = _contention(current, body, policy, self.context)
             if not blocker:
                 chosen = _bindings(current, policy)
                 if await self._contention_live(run, body, current, policy):
@@ -563,7 +583,7 @@ class NativeRoundCoordinator:
         else:
             try:
                 from backend.onprem.orchestration.managed_rounds.contention import decide
-                selection = await decide(runner, policy, state, current['startupReceipt']['demands'])
+                selection = await decide(runner, policy, state, current['startupReceipt']['demands'], run)
             except Exception as error:
                 logging.getLogger(__name__).warning('Round %s contention decision: %s', run, type(error).__name__)
                 await self.direct.save(run, qosPolicy=dict(report, status='skipped', reason='decision_failed'))
@@ -603,21 +623,28 @@ class NativeRoundCoordinator:
         """
         def gate(current):
             view = current if since is None else dict(current, recentIntervals=_fresh(current, since))
-            state, blocker = _contention(view, body, policy)
-            if not blocker and (current.get('managementStop') or _bindings(current, policy) != chosen):
+            state, blocker = _contention(view, body, policy, self.context)
+            if current.get('managementStop') or _bindings(current, policy) != chosen:
                 blocker = 'contention_stale'
+            elif since is not None and not blocker and _recovered(view, body, policy['protectedDemandId']):
+                blocker = 'protected_not_violated'
             return current, state, blocker
 
-        if not (current := await load()):
-            return None, None, None
-        result = gate(current)
-        if result[2]:
-            return result
-        if not await self._contention_live(run, body, current, policy, applied):
-            return current, result[1], 'contention_stale'
-        if not (current := await load()):  # The live reads took time too.
-            return None, None, None
-        return gate(current)
+        # Local policy: allow one monitor cycle for a transient read failure. No write or model retry.
+        deadline = time.monotonic() + 15
+        while True:
+            if not (current := await load()):
+                return None, None, None
+            result = gate(current)
+            if not result[2]:
+                if not await self._contention_live(run, body, current, policy, applied):
+                    return current, result[1], 'contention_stale'
+                if not (current := await load()):
+                    return None, None, None
+                result = gate(current)
+            if result[2] != 'evidence_missing' or time.monotonic() >= deadline:
+                return result
+            await asyncio.sleep(self.BASELINE_POLL)
 
     async def _observe_contention(self, run, body, policy, checkpoint, ops, since, load):
         """Return (report, observation fields, outcome) of both demands, or None when not owned."""
@@ -653,11 +680,10 @@ class NativeRoundCoordinator:
             if not (current := await load()):
                 return None
             # Local: any met window since the first cap is a rebound, so the breach is not sustained.
-            if any(assurance(dict(current, recentIntervals=[s]), body['qualityTargets'],
-                             now=receiver_time(s))['demands'][protected_id]['status'] == 'met'
-                   for s in _fresh(current, since) if s.get('demandId') == protected_id):
+            view = dict(current, recentIntervals=_fresh(current, since))
+            if _recovered(view, body, protected_id):
                 return 'recovery_unconfirmed'
-            if not _contention(dict(current, recentIntervals=_fresh(current, since)), body, tighter)[1]:
+            if not _contention(view, body, tighter)[1]:
                 break
             if time.monotonic() >= deadline:
                 return 'recovery_unconfirmed'
@@ -670,7 +696,7 @@ class NativeRoundCoordinator:
             return 'recovery_unconfirmed'
         try:
             from backend.onprem.orchestration.managed_rounds.contention import decide
-            selection = await decide(runner, tighter, state, current['startupReceipt']['demands'])
+            selection = await decide(runner, tighter, state, current['startupReceipt']['demands'], run, since)
         except Exception as error:
             logging.getLogger(__name__).warning('Round %s contention replan: %s', run, type(error).__name__)
             selection = dict(action='hold', reason='decision_failed')

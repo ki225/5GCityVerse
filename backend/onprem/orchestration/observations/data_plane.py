@@ -548,16 +548,20 @@ def _cached_rules(entry, segment, row, verified, now):
     return (None if reason else installed), dict(status='unknown' if reason else 'observed', reason=reason, **age)
 
 
+def cached_segments(kube, cache, now, rows):
+    return {
+        kind: {key: _cached_segment(kube, cache[kind].get(key), now)
+               for key in {r.get(field) for r in rows} - {None}}
+        for kind, field in (('upf', 'upfId'), ('gnb', 'actualGnbId'))}
+
+
 def enrich(context, current, state):
     """Cached evidence only: no I/O and no waiting. Missing, stale or rebound evidence stays unknown."""
     kube, now = context.kube_cache, time.time()
     cache = context.round_coordinator.direct.evidence.get(current.get('roundId')) or dict(ue={}, upf={}, gnb={})
     demands = state['demands']
     rows = {r['demandId']: r for r in current['startupReceipt']['demands'] if r['state'] == 'traffic-active'}
-    segments = state['dataPlane'] = {
-        kind: {key: _cached_segment(kube, cache[kind].get(key), now)
-               for key in {r.get(field) for r in rows.values()} - {None}}
-        for kind, field in (('upf', 'upfId'), ('gnb', 'actualGnbId'))}
+    segments = state['dataPlane'] = cached_segments(kube, cache, now, rows.values())
     for key, segment in segments['upf'].items():
         segment['upfResources'] = _upf_resources(kube, getattr(context, 'pod_usage', {}), key, now)
         segment['smfView'] = _cached_smf_view(kube, cache.get('smf', {}).get(key), key, now)

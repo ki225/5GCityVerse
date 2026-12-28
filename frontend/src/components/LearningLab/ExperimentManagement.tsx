@@ -306,7 +306,7 @@ const contentionReasons: Record<string, string> = {
   planner_unavailable: '決策代理無法使用', model_timeout: '模型回應逾時', model_unavailable: '模型服務無法使用',
   model_response_invalid: '模型回應無效', decision_failed: '決策程序失敗',
   contention_path_not_shared: '兩項需求不符合「不同 UE、同一 UPF、流量進行中」', protected_not_violated: '受保護需求未持續未達標',
-  target_below_cap: '背景需求的接收速率未超過同意的上限', fixed_rule: '受保護需求持續未達標，依固定規則',
+  target_below_cap: '未確認背景流量超過同意的上限，或缺少同方向的壅塞證據', fixed_rule: '受保護需求持續未達標，依固定規則',
   contention_binding_unverified: '無法核對兩項需求的連線、政策基準與服務 UPF', contention_stale: '決定期間狀態已變更，未套用',
 }
 // 未知代碼只在符合固定代碼格式時顯示，其他文字一律不原樣呈現。
@@ -354,6 +354,16 @@ function decisionText(selection: Selection, controller: 'fixed' | 'agent') {
   const cost = controller === 'agent' && attempts !== 0 ? [
     modelSeconds !== null && `模型耗時 ${index(modelSeconds)} 秒`, attempts !== null && `呼叫 ${attempts} 次`].filter(Boolean).join('，') : ''
   return `${controller === 'agent' ? '模型流程' : '固定規則'}決定：${action === 'apply' ? '套用同意的上限' : '維持不變'}；理由：${contentionReason(reason)}${cost && `（${cost}）`}`
+}
+
+function DecisionEvidence({ selection }: { selection?: Selection | null }) {
+  return selection?.evidence?.map(({ direction, senderBps, shortfallBps, age }) =>
+    <p key={direction} className="text-slate-600">
+      決策時{direction === 'ul' ? '上行' : '下行'}
+      {senderBps !== null && `，背景實測送出 ${index(senderBps / 1e6)} Mbps`}
+      {shortfallBps !== null && `，受保護需求短缺 ${index(shortfallBps / 1e6)} Mbps`}
+      {age !== null ? `，UPF 同方向有丟包（樣本距決策 ${index(age)} 秒，無法歸因到單一 UE）` : '，未確認 UPF 同方向丟包'}
+    </p>) ?? null
 }
 
 const capText = (cap: { ul: number | null; dl: number | null }) =>
@@ -442,6 +452,7 @@ export function QosPolicyReport({ report, requested, name = id => id }: { report
       <p>控制方式：{qosControllers[controller]}</p>
       {tiered && <p className="font-semibold">第一上限：{pairText(ask.maxKbps, qos.direction)}{retry && `；另行同意的第二上限：${pairText(retry, qos.direction)}`}</p>}
       <p>{selection ? decisionText(selection, controller) : '尚無套用或維持的決定紀錄。'}</p>
+      <DecisionEvidence selection={selection} />
       <p className="font-semibold">{tiered && '第一上限'}實際結果：{applyOutcome(qos)}</p>
       {qos.reason && <p>原因：{contentionReason(qos.reason)}</p>}
       {attempt}
@@ -454,6 +465,7 @@ export function QosPolicyReport({ report, requested, name = id => id }: { report
         {replan ? <>
           <p className="font-semibold">第二上限（{capText(replan.maxKbps)}）：{replanOutcome(replan)}</p>
           <p>{decisionText(replan.selection, controller)}</p>
+          <DecisionEvidence selection={replan.selection} />
           {replan.reason && <p>原因：{contentionReason(replan.reason)}</p>}
           {replan.applied && <Readback title="第二上限套用時讀回" row={replan.applied} />}
           {(replan.status === 'applied' || replan.observation || replan.protectedObservation) && <>

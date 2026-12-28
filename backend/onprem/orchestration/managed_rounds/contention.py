@@ -32,14 +32,21 @@ INSTRUCTIONS = (
     "Never propose another rate, demand, parameter or control. The caller verified that both demands "
     "use the same UPF and that the background demand transmits above the cap; a shared UPF alone does "
     "not prove contention. offeredBps is the configured send rate per active direction, not a "
-    "measurement. A received rate is the measured value of a throughput target. Loss and RTT come from "
+    "measurement. backgroundSenderBps measures the paired sending window. A congested receiver may fall "
+    "below the cap despite sending above it. Matching drops plus actual excess send rate can support "
+    "an initial relief trial. A received rate is the measured value of a throughput target. Loss and RTT come from "
     "a round-trip echo probe and have no direction. null or missing is unknown, never zero. Weigh the "
     "likely benefit to the protected demand against the certain harm of limiting the background demand. "
     "Hold if evidence is stale or incomplete. Hold with rtt_only_unexplained if only RTT misses, with "
     "no throughput or loss breach and nothing linking the delay to the background load. "
     "exposure is arithmetic on the same values, not a predicted gain: traffic removed by the cap need not "
     "reach the protected demand. The other-demand counts share the UPF and are not proven affected. "
-    "An absent exposure value is unmeasured. "
+    "An absent exposure value is unmeasured. matchingUpfDrops indicates fresh aggregate UPF drops in the "
+    "direction of a sustained protected throughput miss and no observed gNB interface drops. It supports "
+    "a reversible relief trial, not proof that these specific flows lost packets. For matching drops "
+    "and measured background excess, partial relief is valuable even if one step cannot close the gap. "
+    "A laterCapKbps is conditional on persistent misses and a separate decision after measuring this step. "
+    "Never skip to it. On re-evaluation the background offered rate may already be limited upstream. "
     "Set reason to one of the listed codes verbatim; apply uses only contention_relief_expected."
 )
 
@@ -90,13 +97,32 @@ def _exposure(policy, target, protected, states, rows):
                 otherSameUpfViolated=sum(s.get("status") == "violated" for s in others), uncertainty=unknown)
 
 
-async def decide(runner, policy, state, rows):
-    """Return only dict(action, reason, modelSeconds, attempts); every failure holds."""
-    started, attempts = None, 0
+def drop_signal(context, run, since, protected, harmed, directions):
+    from backend.onprem.orchestration.observations.data_plane import cached_segments
+    from backend.onprem.runtime.ue.service_paths import relief_target
+
+    cache = run and context.round_coordinator.direct.evidence.get(run)
+    if not cache:
+        return None
+    segments = cached_segments(context.kube_cache, cache, time.time(), [protected])
+    if since is not None and any((s.get('observedAt') or 0) <= since
+                                 for group in segments.values() for s in group.values()):
+        return None
+    for direction in directions:
+        trial = dict(measuredMetric=RATE_METRIC, measuredDirection=direction.upper())
+        if relief_target(harmed, protected, segments, trial):
+            sample = segments['upf'][protected['upfId']]
+            return dict(direction=direction, ageSeconds=sample['ageSeconds'])
+    return None
+
+
+async def decide(runner, policy, state, rows, run=None, since=None):
+    """Keep the sanitized decision evidence with the result. Every failure holds."""
+    started, attempts, evidence = None, 0, None
 
     def result(action, reason):
         seconds = 0.0 if started is None else round(time.monotonic() - started, 3)
-        return dict(action=action, reason=reason, modelSeconds=seconds, attempts=attempts)
+        return dict(action=action, reason=reason, modelSeconds=seconds, attempts=attempts, evidence=evidence)
 
     try:
         by_id = {row["demandId"]: row for row in rows}
@@ -113,14 +139,20 @@ async def decide(runner, policy, state, rows):
         runner.authorization.require_planner()
         client = (getattr(getattr(runner.context, "intent_discussion_model", None), "client", None)
                   or OpenAIClient.from_env())
-        prompt = json.dumps(dict(
-            sharedUpf=True,
-            authorizedCapKbps={d: policy["maxKbps"][d] for d in ("ul", "dl")
-                               if target.get("direction") in (d, "bidirectional")},
+        caps = {d: policy["maxKbps"][d] for d in ("ul", "dl")
+                if target.get("direction") in (d, "bidirectional")}
+        later = policy.get("retryMaxKbps") if since is None else None
+        inputs = dict(
+            sharedUpf=True, authorizedCapKbps=caps,
+            laterCapKbps={d: later[d] for d in caps} if later else None,
+            backgroundSenderBps=state.get('backgroundSenderBps'),
+            matchingUpfDrops=drop_signal(runner.context, run, since, protected, harmed, caps),
             protected=_view(protected, harmed),
             background=_view(target, states.get(target["demandId"], {})),
             exposure=_exposure(policy, target, protected, states, rows),
-        ), allow_nan=False, separators=(",", ":"))
+        )
+        prompt = json.dumps(inputs, allow_nan=False, separators=(",", ":"))
+        evidence = inputs
         schema = closed(dict(
             action={"type": "string", "enum": list(REASONS)},
             reason={"type": "string", "enum": [code for codes in REASONS.values() for code in codes]},

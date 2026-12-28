@@ -195,7 +195,20 @@ function parseObservation(v: unknown) {
 function parseSelection(value: unknown) {
   const row = object(value)
   return { action: one(row.action, ['apply', 'hold'] as const), reason: text(row.reason),
-    modelSeconds: nullable(row.modelSeconds, nonnegative), attempts: nullable(row.attempts, count) }
+    modelSeconds: nullable(row.modelSeconds, nonnegative), attempts: nullable(row.attempts, count),
+    evidence: nullable(row.evidence, value => {
+      const detail = object(value)
+      const pressure = nullable(detail.matchingUpfDrops, object)
+      const sent = nullable(detail.backgroundSenderBps, object)
+      const exposure = object(object(detail.exposure).directions)
+      return (['ul', 'dl'] as const).flatMap(direction => {
+        const item = nullable(exposure[direction], object)
+        if (!item) return []
+        return [{ direction, senderBps: nullable(sent?.[direction], nonnegative),
+          shortfallBps: nullable(item.protectedShortfallBps, nonnegative),
+          age: pressure?.direction === direction ? nullable(pressure.ageSeconds, nonnegative) : null }]
+      })
+    }) }
 }
 
 // 本機回報契約（非 3GPP 資料型別）：同一 AF 工作階段上至多一次的第二上限；maxKbps 只含作用中的方向。
