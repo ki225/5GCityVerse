@@ -7,6 +7,7 @@ site selectors, hostname selectors and ConfigMap data retain their semantics.
 import sys
 import json
 import hashlib
+import re
 import yaml
 
 
@@ -64,6 +65,17 @@ def prepare(documents):
     contracts = [doc for doc in documents if doc.get('kind') == 'ConfigMap'
         and doc.get('metadata', {}).get('name') == 'cityverse-bootstrap-contract']
     if contracts:
+        endpoint = contracts[0]['metadata'].get('annotations', {}).get('cityverse.io/nf-otlp-endpoint')
+        if endpoint:
+            for doc in documents:
+                if doc.get('kind') != 'Deployment':
+                    continue
+                for container in doc['spec']['template']['spec']['containers']:
+                    if re.match(r'^docker\.io/cityverse/(amf|ausf|nrf|nssf|pcf|smf|udm|udr|upf)[:@]', container['image']):
+                        container.setdefault('env', []).extend([
+                            {'name': 'OTEL_EXPORTER_OTLP_ENDPOINT', 'value': endpoint},
+                            {'name': 'CITYVERSE_NF_POD', 'valueFrom': {'fieldRef': {'fieldPath': 'metadata.name'}}},
+                        ])
         contract = json.loads(contracts[0]['data']['bootstrap.json'])
         services = contract['serviceCatalog'].values()
         snssais = [{'sst': sst, 'sd': sd} for sst, sd in sorted(

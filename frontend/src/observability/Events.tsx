@@ -2,6 +2,7 @@ import { Fragment, useEffect, useRef, useState, type FormEvent, type MouseEvent 
 import { sessionHeaders } from '../services/browserSession';
 import { apiBaseUrl } from '../services/runtimeConfig';
 import type { ObservabilityViewProps } from './Workspace';
+import { traceLink } from './trace';
 import './events.css';
 
 type EventRow = {
@@ -16,6 +17,7 @@ type EventRow = {
     site: string | null;
     operation: string | null;
     detail: Record<string, unknown>;
+    traceId?: string | null;
 };
 type Page = { items: EventRow[]; next: number | null };
 
@@ -28,7 +30,7 @@ const SOURCES: Record<string, string> = {
     system: '系統', kubernetes: 'Kubernetes', bootstrap: '啟動程序', qos: 'QoS', user: '使用者', api: 'API',
 };
 const OPTIONS: Partial<Record<Field, Record<string, string>>> = { source: SOURCES, level: LEVELS };
-const COLUMNS = ['id', 'at', 'roundId', 'level', 'source', 'kind', 'ueId', 'resource', 'site', 'operation', 'detail'] as const;
+const COLUMNS = ['id', 'at', 'roundId', 'level', 'source', 'kind', 'ueId', 'resource', 'site', 'operation', 'detail', 'traceId'] as const;
 
 const text = (value: unknown) => typeof value === 'string' ? value : JSON.stringify(value);
 const time = (at: number) => new Date(at * 1000).toLocaleString('zh-TW', { hour12: false }) + '.' + String(Math.floor(at * 1000) % 1000).padStart(3, '0');
@@ -240,6 +242,7 @@ export default function Events({ filters: { roundId, range } }: ObservabilityVie
                                 <p>事件 #{row.id} · 回合 {row.roundId ?? '—'} · <a href={logsHref(row)} onClick={openLogs}>查看前後 60 秒日誌</a>
                                     {row.roundId && <> · <a href={'/experiments?' + new URLSearchParams({roundId:row.roundId})} onClick={openLogs}>實驗詳情</a></>}
                                 </p>
+                                <p>{traceLink(row)}</p>
                                 {change !== undefined && <><h2>變更／摘要</h2><pre>{typeof change === 'string' ? change : JSON.stringify(change, null, 2)}</pre></>}
                                 <h2>詳細資料</h2>
                                 <pre>{JSON.stringify(row.detail, null, 2)}</pre>

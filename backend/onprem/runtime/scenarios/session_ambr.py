@@ -13,12 +13,22 @@ import logging
 import os
 import socket
 
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+
+
+def traceparent():
+    """The current span's W3C traceparent as a mapping; empty without a span."""
+    carrier = {}
+    TraceContextTextMapPropagator().inject(carrier)
+    carrier.pop('tracestate', None)
+    return carrier
+
 
 def _call(request):
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
         client.settimeout(15)
         client.connect(os.environ['CITYVERSE_MANAGED_QOS_SOCKET'])
-        client.send(json.dumps(request).encode())
+        client.send(json.dumps({**request, **traceparent()}).encode())
         raw = client.recv(65536)
     reply = json.loads(raw) if raw else None
     if not isinstance(reply, dict) or reply.get('error'):

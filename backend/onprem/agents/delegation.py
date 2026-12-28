@@ -14,6 +14,11 @@ class Delegation:
         self.providers = providers
 
     async def dispatch(self, run, key, body, grant, event, recheck):
+        with self.context.telemetry.span("agent.action", round_id=run, agent=grant["agentId"],
+                                         action=grant["choice"]["kind"]):
+            return await self._dispatch(run, key, body, grant, event, recheck)
+
+    async def _dispatch(self, run, key, body, grant, event, recheck):
         choice, agent = dict(grant["choice"]), grant["agentId"]
         message = dict(messageId=uuid4().hex, runId=run, decisionId=key, sender="planner",
                        recipient=agent, action=choice["kind"])

@@ -1800,19 +1800,6 @@ index f22ffa0..06aa056 100644
  
  	ctx, _, err := smf_context.GetSelf().
  		GetTokenCtx(models.ServiceName_NPCF_SMPOLICYCONTROL, models.NrfNfManagementNfType_PCF)
-diff --git a/internal/sbi/managed_qos.go b/internal/sbi/managed_qos.go
-index e6715c6..56e58d0 100644
---- a/internal/sbi/managed_qos.go
-+++ b/internal/sbi/managed_qos.go
-@@ -80,7 +80,7 @@ func serveManagedQosWire(conn *net.UnixConn, apply func(processor.DirectQerReque
- 		return
- 	}
- 	var request processor.DirectQerRequest
--	if json.Unmarshal(body[:n], &request) != nil || (request.Phase != "direct" && request.Phase != "read") {
-+	if json.Unmarshal(body[:n], &request) != nil || (request.Phase != "direct" && request.Phase != "read" && request.Phase != "policy-read") {
- 		return
- 	}
- 	reply, err := apply(request)
 diff --git a/internal/sbi/processor/direct_qer.go b/internal/sbi/processor/direct_qer.go
 index 8d649bc..1348050 100644
 --- a/internal/sbi/processor/direct_qer.go

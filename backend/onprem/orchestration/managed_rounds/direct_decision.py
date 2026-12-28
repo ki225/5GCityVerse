@@ -56,6 +56,10 @@ class DirectDecisionRunner:
         return self.policy.get("maxRounds", 5)
 
     async def verify_effect(self, run, key, body):
+        with self.context.telemetry.span("ai.measurement", round_id=run, decision_id=key):
+            return await self._verify_effect(run, key, body)
+
+    async def _verify_effect(self, run, key, body):
         direct = self.context.round_coordinator.direct
 
         async def current():
@@ -88,6 +92,8 @@ class DirectDecisionRunner:
             impact = dict(beforeCost=receipt.get("totalCostBefore"), afterCost=receipt.get("totalCostAfter"),
                           beforeMetRatio=None, afterMetRatio=None, rollbackRequired=True,
                           reason="interrupted" if cancelled or run in direct.stopping else "measurement_timeout")
+            if impact["reason"] == "measurement_timeout":
+                self.context.telemetry.fail("ai.measurement", impact["reason"])
 
         async def compensate():
             actions = DecisionActions(self.context, self.providers, recheck=current)
@@ -98,11 +104,14 @@ class DirectDecisionRunner:
             except Exception as error:
                 rollback = dict(status="failed", errorType=type(error).__name__,
                                 diagnostic=getattr(error, "safe_evidence", {}))
+                self.context.telemetry.fail("ai.measurement", type(error).__name__)
                 LOG.warning("NF rollback failed for %s: %s", key, type(error).__name__)
             report = {}
             if decision.get("taskPlan"):
                 report["taskPlan"] = management_tasks.verify(
                     decision["taskPlan"], passed=False, rollback=rollback["status"])
+            self.context.telemetry.annotate(
+                outcome="rolled_back" if rollback["status"] == "success" else "rollback_failed")
             await direct.save(run, decisionEvent=(key, "measured", dict(
                 report,
                 measurementState=decision.get("measurementState") if decision.get("impact") else "incomplete",
@@ -121,7 +130,10 @@ class DirectDecisionRunner:
         return "hold"
 
     async def run(self, *, scenario_run_id, trigger="manual"):
-        run = scenario_run_id
+        with self.context.telemetry.span("ai.decision_round", round_id=scenario_run_id, trigger=trigger):
+            return await self._run(scenario_run_id, trigger)
+
+    async def _run(self, run, trigger):
         direct = self.context.round_coordinator.direct
         key = "dai-" + uuid4().hex
         provenance = []
@@ -147,6 +159,8 @@ class DirectDecisionRunner:
         async def event(phase, **fields):
             nonlocal reported
             current_tasks = tasks
+            # A hold is a successful conditional skip; the outcome tells it apart from applied and failed.
+            self.context.telemetry.annotate(outcome=fields.get("outcome"))
             if current_tasks is not reported:
                 fields["taskPlan"] = current_tasks
             result = await direct.save(run, decisionEvent=(key, phase, dict(fields, phaseTimings=timings.copy(),
@@ -165,7 +179,7 @@ class DirectDecisionRunner:
         async def ask(client, name, prompt, instructions, schema, role):
             self.authorization.require_planner()
             LOG.info("scenario_model_request round=%s phase=%s model=%s", run, name, client.model)
-            with timed(name):
+            with timed(name), self.context.telemetry.span("agent.model", role=role, phase=name, model=client.model):
                 settings["modelPhaseTimeoutSeconds"] = getattr(client, "timeout", 45)
                 async with asyncio.timeout(settings["modelPhaseTimeoutSeconds"]):
                     data, meta = await client.structured(
@@ -336,8 +350,9 @@ class DirectDecisionRunner:
                 phase = "authorization"
                 if tasks:
                     tasks = management_tasks.propose(tasks)
-                grant, at_dispatch = await self.authorization.authorize(
-                    run, key, body, choice, lambda: self.catalog, event)
+                with self.context.telemetry.span("action.check", round_id=run, action=kind):
+                    grant, at_dispatch = await self.authorization.authorize(
+                        run, key, body, choice, lambda: self.catalog, event)
                 selected = grant["affectedDemands"]
                 latest = assurance(at_dispatch, targets)
                 if targets and selected and (
@@ -423,6 +438,7 @@ class DirectDecisionRunner:
                     step = step or (kind if phase == "execution" else phase)
                 detail = " ".join(filter(None, (step, detail, *getattr(error, "__notes__", ()),
                                                 *getattr(cause, "__notes__", ()))))
+                self.context.telemetry.fail("ai.decision_round", code)
                 if tasks:
                     tasks = management_tasks.fail(tasks, code)
                 await event(
@@ -438,10 +454,4 @@ class DirectDecisionRunner:
                     provenance=provenance,
                     diagnostic=getattr(error, "safe_evidence", getattr(cause, "safe_evidence", {})),
                 )
-                LOG.warning(
-                    "scenario_decision_failed round=%s phase=%s code=%s detail=%s",
-                    run,
-                    phase,
-                    code,
-                    detail[:300],
-                )
+                LOG.warning("scenario_decision_failed round=%s phase=%s code=%s", run, phase, code)

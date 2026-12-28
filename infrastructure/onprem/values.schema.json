@@ -58,6 +58,10 @@
     "compiledCity"
   ],
   "properties": {
+    "nfOtlpEndpoint": {
+      "type": "string",
+      "pattern": "^https?://(\\[[0-9A-Fa-f:.]+\\]|[A-Za-z0-9._-]+):[0-9]{1,5}$"
+    },
     "images": {
       "type": "object",
       "required": ["gnb"],

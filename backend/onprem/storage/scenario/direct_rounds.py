@@ -5,6 +5,9 @@ import math
 import sqlite3
 import time
 from uuid import uuid4
+
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+
 from backend.onprem.storage.scenario.events import emit, demand_events, decision_events, service_event
 
 from backend.onprem.domain.intents.quality_targets import LOSS_METRIC, RATE_METRIC, RTT_METRIC
@@ -20,8 +23,9 @@ def now():
 
 
 class DirectRounds:
-    def __init__(self, schedule, sites=None, capture=None):
+    def __init__(self, schedule, sites=None, capture=None, telemetry=None):
         self.capture = capture
+        self.telemetry = telemetry
         self.sites = sites or {}
         self.schedule = schedule
         self.database = schedule.database
@@ -37,7 +41,10 @@ class DirectRounds:
             queue = str(uuid4())
             db.execute('INSERT INTO scenario_submissions(queue_id,request_id,body,state,round_id,submitted_at) '
                        "VALUES(?,?,?,'queued',?,?)", (queue, body['requestId'], encoded, run, time.time()))
-            db.execute('INSERT INTO scenario_start_work VALUES(?)', (queue,))
+            carrier = {}
+            TraceContextTextMapPropagator().inject(carrier)
+            db.execute('INSERT INTO scenario_start_work(queue_id,traceparent) VALUES(?,?)',
+                       (queue, carrier.get('traceparent')))
             emit(db, run, 'scenario', 'queued', operation=queue)
             return queue
 
@@ -247,6 +254,7 @@ class DirectRounds:
         return json.loads(row[0]) if row else None
 
     def update(self, run, *, demand=None, stage=None, deferred_failures=None, **patch):
+        intervals, judgements = [], []
         with self.database.connection() as db:
             row = db.execute('SELECT snapshot FROM rounds WHERE round_id=?', (run,)).fetchone()
             if not row:
@@ -291,6 +299,7 @@ class DirectRounds:
                     history.append(sample)
                     db.execute('INSERT INTO intent_traffic_window_archive VALUES(?,?,?,?)',
                                (run, sequence, demand_id, json.dumps(sample)))
+                    intervals.append(sample)
                     if sample.get('applicationProbe'):
                         db.execute('INSERT INTO rtt_observations VALUES(?,?)', (run, json.dumps({
                             'demandId': demand_id, 'observedAt': stamp, **sample['applicationProbe']})))
@@ -307,7 +316,8 @@ class DirectRounds:
                 value['sequence'] = sequence
                 if sample and sample.get('sequence') == sequence:
                     from backend.onprem.domain.scenarios.decision_results import measure
-                    service_event(db, value, target, sample)
+                    if judged := service_event(db, value, target, sample):
+                        judgements.append(judged)
                     measure(value, sample, stamp)
             if demand is None:
                 value['sequence'] += 1
@@ -358,4 +368,11 @@ class DirectRounds:
             if ended:
                 db.execute("UPDATE scenario_submissions SET state='completed' WHERE round_id=?", (run,))
                 db.execute('DELETE FROM scenario_start_work WHERE queue_id=?', (value['queueId'],))
-            return project(value)
+            result = project(value)
+        # Only after commit, so a rolled-back interval or transition is never counted.
+        if self.telemetry:
+            for sample in intervals:
+                self.telemetry.traffic(sample)
+            for judged in judgements:
+                self.telemetry.sla(judged)
+        return result

@@ -3,7 +3,10 @@ import asyncio
 import logging
 from backend.onprem.core.errors import ApplicationError
 from backend.onprem.domain.scenarios.lifecycle import submission_receipt
+from backend.onprem.orchestration.observations.telemetry import links
 from backend.onprem.storage.scenario.direct_rounds import DirectRounds
+
+LOG = logging.getLogger(__name__)
 
 
 class ScenarioControlReads:
@@ -114,23 +117,28 @@ class ScenarioScheduler:
         work = await asyncio.to_thread(self.repository.pending_workspace_start)
         if not work or self._stop.is_set():
             return
-        queue_id, body = work
+        queue_id, body, traceparent = work
         error = None
-        try:
-            await self.context.scenario_service.start(body, expected_queue_id=queue_id)
-        except Exception as exc:
-            error = str(exc) or type(exc).__name__
-            logging.exception('Workspace startup failed')
-        await asyncio.to_thread(self.repository.finish_workspace_start, queue_id, error)
+        with self.context.telemetry.span('scenario.schedule', links=links(traceparent)):
+            try:
+                result = await self.context.scenario_service.start(body, expected_queue_id=queue_id)
+                if result and result.get('stage') == 'failed':
+                    self.context.telemetry.fail('scenario.schedule', 'startup_failed')
+            except Exception as exc:
+                error = str(exc) or type(exc).__name__
+                self.context.telemetry.fail('scenario.schedule', type(exc).__name__)
+                LOG.error('Workspace startup failed: %s', exc)
+            # Inside the span so that the durable startup_failed event carries its trace id.
+            await asyncio.to_thread(self.repository.finish_workspace_start, queue_id, error)
 
     async def run(self):
         while not self._stop.is_set():
             self._wake.clear()
             try:
                 await self.tick()
-            except Exception:
+            except Exception as error:
                 # Durable blocked state is exposed by the API; no blind retry.
-                logging.exception('Scenario scheduler failed')
+                LOG.error('Scenario scheduler failed: %s', error)
             try:
                 await asyncio.wait_for(self._wake.wait(), timeout=1)
             except TimeoutError:

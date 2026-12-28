@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import time
 from urllib.parse import quote
 
@@ -25,6 +26,11 @@ async def collect_usage(context, stop):
             context.pod_usage = usage
         except (RuntimeError, ValueError, OSError, KeyError, TypeError):
             context.pod_usage = {}
+        try:
+            for site in resources(context)['sites']:
+                context.telemetry.pods(site)
+        except (RuntimeError, ValueError, KeyError, TypeError, AttributeError) as error:
+            logging.getLogger(__name__).warning('Pod resource metrics unavailable: %s', error)
         try:
             await asyncio.wait_for(stop.wait(), 15)
         except TimeoutError:

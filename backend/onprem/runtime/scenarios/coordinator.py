@@ -10,8 +10,15 @@ from backend.onprem.domain.scenarios.decision_results import echo_matches
 from backend.onprem.domain.scenarios.lifecycle import round_released
 from backend.onprem.domain.scenarios.management_report import unsafe_stop
 from backend.onprem.intents.planning import management_tasks, scenario_tasks
+from backend.onprem.orchestration.observations.telemetry import links
 from backend.onprem.runtime.scenarios import pcc
 from backend.onprem.runtime.scenarios.pcc_callback import PccCallback
+
+_FAILED_STOPS = frozenset((
+    'apply_ambiguous', 'baseline_timeout', 'decision_failed', 'evidence_timeout', 'internal_error',
+    'pdu_session_terminated', 'qos_failed', 'qos_interrupted', 'recovery_unconfirmed', 'rollback_failed',
+    'runner_unavailable', 'verification_failed',
+))
 
 
 def _measured_after(sample, since):
@@ -320,7 +327,8 @@ class NativeRoundCoordinator:
             return 'qos_interrupted'  # Never resend an earlier attempt.
         if (report['requested']['trigger'] == 'onViolation'
                 and current['managementReport']['baseline']['status'] != 'violated'):
-            await self.direct.save(run, qosPolicy=dict(report, status='skipped', reason='baseline_met'))
+            with self.context.telemetry.span('pcc.skip', round_id=run, pcc_status='skipped', reason='baseline_met'):
+                await self.direct.save(run, qosPolicy=dict(report, status='skipped', reason='baseline_met'))
             return 'qos_not_triggered'
         async with self.context.resource_locks.hold('ue:' + row['ueId'], timeout=None):
             current = await load()
@@ -338,8 +346,14 @@ class NativeRoundCoordinator:
         if applied == 'session_ambr_unchanged':
             return applied
         checkpoint, ops, since = applied
-        observed = await self._observe_qos(run, body, row['demandId'], since, load)
-        current = await load()
+        with self.context.telemetry.span('pcc.measurement', round_id=run):
+            observed = await self._observe_qos(run, body, row['demandId'], since, load)
+            current = await load()
+            # A stopped or taken-over round also ends the wait, and is not an evidence failure.
+            if current:
+                self.context.telemetry.annotate(pcc_status=observed[0]['status'] if observed else 'unknown')
+                if not observed:
+                    self.context.telemetry.fail('pcc.measurement', 'evidence_timeout')
         if not current:
             return None
         report = current['managementReport']['qosPolicy']
@@ -350,19 +364,31 @@ class NativeRoundCoordinator:
                            reason='evidence_timeout' if not result else 'partial_evidence' if partial else None,
                            evidence=result['evidence'] if result else None,
                            window=_window_reading(window, body['qualityTargets'][row['demandId']]) if window else None)
-        try:
-            native = await pcc._native(ops, checkpoint['identity'])
-            smf = await pcc._smf(ops, checkpoint['epoch'])
-            observation['readback'] = dict(uplinkPackets=(native.get('qos') or {}).get('uplinkPackets'),
-                                           state=smf.get('state'), upfVerified=smf.get('upfVerified'))
-        except Exception as error:
-            logging.getLogger(__name__).warning('Round %s PCC readback: %s', run, type(error).__name__)
-            observation['readback'] = None
+        with self.context.telemetry.span('pcc.readback', round_id=run):
+            try:
+                native = await pcc._native(ops, checkpoint['identity'])
+                smf = await pcc._smf(ops, checkpoint['epoch'])
+                observation['readback'] = dict(uplinkPackets=(native.get('qos') or {}).get('uplinkPackets'),
+                                               state=smf.get('state'), upfVerified=smf.get('upfVerified'))
+                self.context.telemetry.annotate(pcc_status=smf.get('state'))
+                if smf.get('upfVerified') is not True:
+                    self.context.telemetry.fail('pcc.readback', 'upf_unverified')
+            except Exception as error:
+                self.context.telemetry.fail('pcc.readback', type(error).__name__)
+                logging.getLogger(__name__).warning('Round %s PCC readback: %s', run, type(error).__name__)
+                observation['readback'] = None
         await self.direct.save(run, qosPolicy=dict(report, observation=observation))
         return 'qos_observed' if observed else 'evidence_timeout'
 
     async def _apply_qos(self, run, body, row, report):
         """Under the UE lock, return (checkpoint, ops, time), the skip reason, or None on failure."""
+        with self.context.telemetry.span('pcc.apply', round_id=run):
+            applied = await self._apply_pcc(run, body, row, report)
+            self.context.telemetry.annotate(pcc_status='failed' if applied is None else
+                                            'skipped' if applied == 'session_ambr_unchanged' else 'applied')
+            return applied
+
+    async def _apply_pcc(self, run, body, row, report):
         execution, demand_id = self.direct, row['demandId']
 
         async def save(checkpoint):
@@ -399,6 +425,7 @@ class NativeRoundCoordinator:
             logging.getLogger(__name__).warning('Round %s PCC apply: %s', run, type(error).__name__)
             failure = error.report if isinstance(error, pcc.PccError) else dict(
                 status='failed', reason='qos_internal_error', verified=False)
+            self.context.telemetry.fail('pcc.apply', failure['reason'])
             # `posted` means the PCF may hold a session although success was never proven.
             checkpoint = await asyncio.to_thread(execution.store.pcc_checkpoint, run, demand_id)
             await execution.save(run, qosPolicy=dict(report, status='failed', failure=failure,
@@ -448,6 +475,11 @@ class NativeRoundCoordinator:
         return None
 
     async def _stop_experiment(self, run, reason):
+        # Most experiment failures are returned as a stop reason, not raised.
+        with self.context.telemetry.span('experiment.stop', round_id=run, reason=reason):
+            await self._end_experiment(run, reason)
+
+    async def _end_experiment(self, run, reason):
         for attempt in range(3):
             if attempt:
                 await asyncio.sleep(self.CLEANUP_RETRY)
@@ -457,12 +489,15 @@ class NativeRoundCoordinator:
                     if (not current or current['roundId'] != run or round_released(current)
                             or current['stage'] not in ('running', 'cleaning') or run in self.direct.stopping):
                         return
+                    if not attempt and reason in _FAILED_STOPS:  # Not for a round that had already ended.
+                        self.context.telemetry.fail('experiment.stop', reason)
                     await self.direct.save(run, managementStop=reason)
                     result = await self.direct.end(run)
                 if result.get('cleanupStatus') == 'verified':
                     return
             except Exception as error:
                 logging.getLogger(__name__).warning('Experiment cleanup %s: %s', run, error)
+        self.context.telemetry.fail('experiment.stop', 'cleanup_unverified')
 
     def _schedule_startup_ai(self, run):
         active = self._decision_schedules.get(run)
@@ -544,18 +579,23 @@ class NativeRoundCoordinator:
             if current.get('directExecution'):
                 run = current['roundId']
                 if current['stage'] == 'starting':
-                    try:
-                        current = await self._resume_startup(current)
-                    except Exception as error:
-                        reason = f'Startup recovery: {str(error) or type(error).__name__}'
-                        logging.getLogger(__name__).warning('Round %s: %s', run, reason)
-                        failures = {row['demandId']: dict(state='failed', step='recovery', reason=reason,
-                            receiverVerified=False, subIntentTasks=scenario_tasks.stop(
-                                row.get('subIntentTasks') or scenario_tasks.plan(row.get('completedSteps', ())),
-                                'recovery')) for row in current['startupReceipt']['demands']}
-                        current = await self.direct.save(run, stage='failed', errors=[reason],
-                            executionOutcome='failed', deferred_failures=failures)
-                    await asyncio.to_thread(self.schedule.finish_workspace_start, current['queueId'])
+                    traceparent = await asyncio.to_thread(self.schedule.start_trace, current['queueId'])
+                    with self.context.telemetry.span('scenario.recover', links=links(traceparent), round_id=run):
+                        try:
+                            current = await self._resume_startup(current)
+                            if current['stage'] == 'failed':
+                                self.context.telemetry.fail('scenario.recover', 'startup_failed')
+                        except Exception as error:
+                            self.context.telemetry.fail('scenario.recover', type(error).__name__)
+                            reason = f'Startup recovery: {str(error) or type(error).__name__}'
+                            logging.getLogger(__name__).warning('Round %s startup recovery: %s', run, error)
+                            failures = {row['demandId']: dict(state='failed', step='recovery', reason=reason,
+                                receiverVerified=False, subIntentTasks=scenario_tasks.stop(
+                                    row.get('subIntentTasks') or scenario_tasks.plan(row.get('completedSteps', ())),
+                                    'recovery')) for row in current['startupReceipt']['demands']}
+                            current = await self.direct.save(run, stage='failed', errors=[reason],
+                                executionOutcome='failed', deferred_failures=failures)
+                        await asyncio.to_thread(self.schedule.finish_workspace_start, current['queueId'])
                 if (current['stage'] in ('failed', 'cleaning') and current.get('executionOutcome') == 'failed'
                         and current.get('cleanupStatus') != 'verified'):
                     return await self.direct.end(run, failed_startup=True)
@@ -569,7 +609,9 @@ class NativeRoundCoordinator:
                             if d.get('taskPlan'):
                                 fields['taskPlan'] = management_tasks.fail(
                                     d['taskPlan'], 'scenario.ai_process_restarted', canceled=True)
-                            await self.direct.save(run, decisionEvent=(d['id'], 'cancelled', fields))
+                            with self.context.telemetry.span('ai.recover', round_id=run, decision_id=d['id']):
+                                self.context.telemetry.fail('ai.recover', fields['errorCode'])
+                                await self.direct.save(run, decisionEvent=(d['id'], 'cancelled', fields))
                     self._schedule_startup_ai(run)
                     for row in current['startupReceipt']['demands']:
                         if row['state'] == 'traffic-active':

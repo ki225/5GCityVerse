@@ -99,7 +99,7 @@ async def decision_context(context, body, current, latest_rtt):
     outcomes = await asyncio.to_thread(store.related_outcomes, current["roundId"])
     state = network_state(context, body, current, latest_rtt)
     state["memory"] = summarize(outcomes)
-    state["agentReviews"] = reviews(context.agent_registry, state)
+    state["agentReviews"] = reviews(context.agent_registry, state, context.telemetry.span)
     state["guidance"] = guidance(state)
     return state
 

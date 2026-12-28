@@ -189,12 +189,14 @@ async def _ask(context, phase, data, messages, schema):
     try:
         client = (getattr(getattr(context, "intent_discussion_model", None), "client", None)
                   or OpenAIClient.from_env())
-        async with asyncio.timeout(min(getattr(client, "timeout", TIMEOUT), TIMEOUT)):
-            answer, _ = await client.structured(
-                json.dumps(dict(data=data, conversation=messages), ensure_ascii=False, allow_nan=False),
-                _COMMON + (_SETUP if phase == "setup" else _REVIEW),
-                name="experiment_" + phase, schema=schema)
-        validate(answer, schema)
+        with context.telemetry.span("agent.model", role="experiment_assistant", phase=phase,
+                                    model=getattr(client, "model", None)):
+            async with asyncio.timeout(min(getattr(client, "timeout", TIMEOUT), TIMEOUT)):
+                answer, _ = await client.structured(
+                    json.dumps(dict(data=data, conversation=messages), ensure_ascii=False, allow_nan=False),
+                    _COMMON + (_SETUP if phase == "setup" else _REVIEW),
+                    name="experiment_" + phase, schema=schema)
+            validate(answer, schema)
         return answer
     except (TimeoutError, httpx.TimeoutException):
         _fail(504, "model_timeout", "AI 助理回應逾時，請稍後再試")

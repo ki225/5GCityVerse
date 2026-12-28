@@ -1,6 +1,13 @@
 import json
 import time
 
+from opentelemetry import trace
+
+
+def current_trace_id():
+    context = trace.get_current_span().get_span_context()
+    return format(context.trace_id, '032x') if context.is_valid else None
+
 
 def initialize(db):
     db.execute('CREATE TABLE IF NOT EXISTS audit_cursor (last_id INTEGER NOT NULL)')
@@ -15,6 +22,7 @@ def initialize(db):
 
 
 def emit(db, run, source, kind, *, level='info', ue=None, resource=None, site=None, operation=None, at=None, **detail):
+    detail.setdefault('traceId', current_trace_id())
     db.execute("""INSERT INTO observation_events
         (at,roundId,source,kind,level,ueId,resource,site,operation,detail) VALUES(?,?,?,?,?,?,?,?,?,?)""",
         (time.time() if at is None else at, run, source, kind, level, ue, resource, site, operation,
@@ -40,7 +48,11 @@ def read_events(db, filters, since, before, limit, until=None):
         args.append(filters['q'])
     rows = db.execute('SELECT * FROM observation_events WHERE ' + ' AND '.join(conditions)
                       + ' ORDER BY at DESC,id DESC LIMIT ?', [*args, limit + 1])
-    return [dict(row, detail=json.loads(row['detail'])) for row in rows]
+    result = []
+    for row in rows:
+        detail = json.loads(row['detail'])
+        result.append(dict(row, traceId=detail.pop('traceId', None), detail=detail))
+    return result
 
 
 def demand_events(db, run, row, changes, sequence, sites, decision):
@@ -116,6 +128,7 @@ def service_event(db, snapshot, row, sample):
     emit(db, snapshot['roundId'], 'qos', 'sla_' + status, ue=row['ueId'], resource=row.get('upfId'),
          level='warning' if status == 'violated' else 'info', demandId=key, before=previous, after=status,
          sequence=sample['sequence'])
+    return status
 
 def migrate_rounds(db):
     from backend.onprem.core.time_codec import seconds

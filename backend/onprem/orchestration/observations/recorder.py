@@ -6,7 +6,7 @@ import time
 from queue import Full, Queue
 
 from backend.onprem.core.time_codec import seconds
-from backend.onprem.storage.scenario.events import emit
+from backend.onprem.storage.scenario.events import current_trace_id, emit
 
 
 def resource_status(kind, obj):
@@ -31,7 +31,8 @@ class Recorder:
 
     def add(self, source, kind, **data):
         try:
-            self.queue.put_nowait(dict(source=source, kind=kind, at=time.time(), **data))
+            self.queue.put_nowait(dict(source=source, kind=kind, at=time.time(),
+                                       traceId=current_trace_id(), **data))
         except Full:
             self.dropped += 1
 

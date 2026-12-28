@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { sessionHeaders } from '../services/browserSession';
 import { WorkspaceError, workspaceRequest } from '../services/intent/cityDemandWorkspace';
 import type { ObservabilityViewProps } from './Workspace';
+import { correlation, traceLink } from './trace';
 import './logs.css';
 
 type LogRow = {
@@ -12,6 +13,8 @@ type LogRow = {
     text: string;
     roundId: string | null;
     previous: boolean;
+    traceId?: string | null;
+    spanId?: string | null;
 };
 type Page = { items: LogRow[]; next: number | null; sources: string[]; collector: string };
 
@@ -143,8 +146,10 @@ export default function Logs({ filters: { roundId, range } }: ObservabilityViewP
                 setExported(rows.length);
             } while (cursor !== null);
             if (controller.signal.aborted) return;
-            const content = rows.reverse().map((row) =>
-                `${new Date(row.at * 1000).toISOString()} ${row.level.toUpperCase()} [${row.source}]${row.roundId ? ` [${row.roundId}]` : ''}${row.previous ? ' [previous]' : ''} ${row.text}`);
+            const content = rows.reverse().map((row) => {
+                const ids = correlation(row);
+                return `${new Date(row.at * 1000).toISOString()} ${row.level.toUpperCase()} [${row.source}]${row.roundId ? ` [${row.roundId}]` : ''}${row.previous ? ' [previous]' : ''}${ids && ` [${ids}]`} ${row.text}`;
+            });
             const href = URL.createObjectURL(new Blob([content.join('\n')], { type: 'text/plain;charset=utf-8' }));
             const link = document.createElement('a');
             link.href = href;
@@ -218,6 +223,7 @@ export default function Logs({ filters: { roundId, range } }: ObservabilityViewP
                     <span className="obs-log-text">
                         {row.previous && <span className="obs-log-previous">前次容器</span>}
                         {highlight(row.text, keyword)}
+                        {traceLink(row)}
                     </span>
                 </div>)}
         </div>
