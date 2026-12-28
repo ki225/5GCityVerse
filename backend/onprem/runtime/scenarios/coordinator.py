@@ -353,13 +353,20 @@ class NativeRoundCoordinator:
             # Never spend a decision on a partial window. One transient miss elsewhere
             # must not block a sustained, fully measured incident.
             ready_by = time.monotonic() + self.BASELINE_TIMEOUT
+            idle_by = time.monotonic() + 25  # Local bound for a second background SMF census.
             while current:
                 quality = assurance(current, body.get('qualityTargets', {}))
                 states = quality['demands']
                 missing = management_tasks.unverified(states, quality)
                 worst = max((s['consecutiveBreaches'] for s in states.values()), default=0)
                 if not missing and not 0 < worst < WINDOWS:
-                    break
+                    # Don't spend the only cost decision on a single, unconfirmed empty snapshot.
+                    if (attempts or goals['objective'] != 'cost' or quality['status'] != 'met'
+                            or time.monotonic() >= idle_by):
+                        break
+                    from backend.onprem.orchestration.observations.data_plane import spare_views
+                    if not any(v.get('idleObservedSeconds') == 0 for v in spare_views(self.context, current).values()):
+                        break
                 if time.monotonic() >= ready_by:
                     if missing:
                         return 'evidence_timeout'

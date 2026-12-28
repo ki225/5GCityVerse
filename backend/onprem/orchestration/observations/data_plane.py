@@ -91,7 +91,10 @@ def dump(index):
 
 def police(index):
     found = []
-    for message in dump(index):
+    messages = dump(index)
+    if not messages:
+        return ()  # A successful empty dump, distinct from unsupported or ambiguous filters.
+    for message in messages:
         _, seen, handle, parent, info = struct.unpack_from('=BxxxiIII', message)
         if seen != index or parent != EGRESS:
             raise ValueError
@@ -133,6 +136,9 @@ window = subprocess.run(['sh', '-c', sys.argv[1]], stdout=subprocess.PIPE, check
 last, result = sample(), {}
 for name in first.keys() & last.keys():
     (old, _, read), (new, began, _) = first[name], last[name]
+    if old == new == ():
+        result[name] = dict(egressFilterAbsent=True)
+        continue
     if not old or not new or old[0] != new[0]:
         continue
     # A recreated action is younger than the gap between reads; a surviving one has aged by at least it.
@@ -208,6 +214,9 @@ def _add_police(interfaces, frames):
     try:
         found, = map(json.loads, frames)
         for name, row in interfaces.items():
+            if found.get(name, {}).get('egressFilterAbsent') is True and len(found[name]) == 1:
+                row['egressFilterAbsent'] = True
+                continue
             counts = {k: found.get(name, {}).get(k) for k in ('policeDrops', 'policePackets')}
             if all(type(n) is int and n >= 0 for n in counts.values()):
                 row.update(counts)
@@ -360,6 +369,7 @@ async def _smf_view(context, cache, key):
         return
     entry['triedAt'] = at  # Claimed before the await, so concurrent samplers do not repeat the read.
     uid, state = None, dict(reason='read_failed')
+    epoch = None
     try:
         uid = _upf_uid(context.kube_cache, key)
         smf = context.city_observation_configuration.sessions
@@ -374,8 +384,21 @@ async def _smf_view(context, cache, key):
                          if view['complete'] else None,
                          registered=view['registered'], pfcpAssociated=view['pfcp_associated'],
                          accepting=view['accepting'])
+            # Local retirement evidence. Two independent reads of the same UPF and SMF
+            # incarnation are required. Even one inconclusive inventory breaks the series.
+            if (uid and state['sessionCount'] == 0 and view['registered'] and view['pfcp_associated']
+                    and view.get('boot_epoch') and view.get('smf_boot_epoch')
+                    and all(view.get(k) == [] for k in (
+                        'inflight_session_keys', 'active_session_keys', 'active_pfcp_seids'))):
+                epoch = uid, view['smf_boot_epoch'], view['boot_epoch']
+                prior = entry.get('sample')
+                if not (prior and entry.get('idleEpoch') == epoch
+                        and SMF_REFRESH_SECONDS <= at - prior[0] <= COMMISSION_MAX_AGE_SECONDS):
+                    entry['idleSince'] = at
+                state['idleObservedSeconds'] = round(at - entry['idleSince'], 3)
     except Exception:  # Recorded as unknown; a failure must not cancel the other samplers.
         pass
+    entry['idleEpoch'] = epoch
     entry['sample'] = at, uid, state
 
 
@@ -431,6 +454,12 @@ async def collect(context, rows, cache, limit):
             if all(e and e[0] == _binding(r) and -FUTURE_SKEW_SECONDS <= at - e[1] < refresh
                    for e, r in zip(entries, group_rows)):
                 return
+            # The latency verifier already carries this read. Never queue a second
+            # exec behind it or stall other Pods waiting for an interface lock.
+            if monitored and context.resource_locks.locked(f'iface:{name}'):
+                return
+            if not kube.get('Pod', name, uid=group_rows[0]['podUid']):
+                return
             try:
                 argv, timeout = status_command(context)
                 raw = await kube.client.run('exec', name, '-c', 'ue', '--', *argv, timeout=timeout)
@@ -447,7 +476,13 @@ async def collect(context, rows, cache, limit):
         for kind, field in (('upf', 'upfId'), ('gnb', 'actualGnbId')):
             for key in {r.get(field) for r in rows} - {None}:
                 group.create_task(segment(kind, field, key))
-        for key in {r.get('upfId') for r in rows} - {None}:
+        # Also sample warm spares, once per serving SMF read period. Never exec into them.
+        upfs = {r.get('upfId') for r in rows}
+        if rows:
+            upfs.update(p['metadata'].get('labels', {}).get('app.kubernetes.io/name')
+                        for p in kube.list('Pod', {'cityverse.io/component': 'upf'})
+                        if not p['metadata'].get('deletionTimestamp') and p.get('status', {}).get('phase') == 'Running')
+        for key in upfs - {None}:
             group.create_task(_smf_view(context, cache.setdefault('smf', {}), key))
         for (name, _), group_rows in pods.items():
             if any(r['state'] == 'traffic-active' for r in group_rows):
@@ -555,6 +590,15 @@ def cached_segments(kube, cache, now, rows):
         for kind, field in (('upf', 'upfId'), ('gnb', 'actualGnbId'))}
 
 
+def spare_views(context, current):
+    """These UPFs have no demand in this round. They may still be serving other sessions."""
+    cache = context.round_coordinator.direct.evidence.get(current.get('roundId')) or {}
+    serving = {r.get('upfId') for r in current['startupReceipt']['demands']}
+    kube, now = context.kube_cache, time.time()
+    return {key: _cached_smf_view(kube, entry, key, now) for key, entry in cache.get('smf', {}).items()
+            if key not in serving and _upf_uid(kube, key)}
+
+
 def enrich(context, current, state):
     """Cached evidence only: no I/O and no waiting. Missing, stale or rebound evidence stays unknown."""
     kube, now = context.kube_cache, time.time()
@@ -562,6 +606,7 @@ def enrich(context, current, state):
     demands = state['demands']
     rows = {r['demandId']: r for r in current['startupReceipt']['demands'] if r['state'] == 'traffic-active'}
     segments = state['dataPlane'] = cached_segments(kube, cache, now, rows.values())
+    segments['unassignedUpfs'] = spare_views(context, current)
     for key, segment in segments['upf'].items():
         segment['upfResources'] = _upf_resources(kube, getattr(context, 'pod_usage', {}), key, now)
         segment['smfView'] = _cached_smf_view(kube, cache.get('smf', {}).get(key), key, now)

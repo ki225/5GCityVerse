@@ -172,7 +172,14 @@ def deployment_plan(context, demands, assurance, options, segments=None):
             if change['nfType'] == 'UPF':
                 if name in serving:
                     continue
-                if change['replicas']:
+                if not change['replicas']:
+                    idle = (segments or {}).get('unassignedUpfs', {}).get(name, {})
+                    if (idle.get('status') != 'observed' or idle.get('freshness') != 'fresh'
+                            or idle.get('sessionCount') != 0 or not idle.get('idleObservedSeconds')):
+                        continue
+                    change.update(idleObservedSeconds=idle['idleObservedSeconds'], sessionCount=0,
+                                  inventoryAgeSeconds=idle['ageSeconds'])
+                else:
                     site = change['siteId']
                     if site in used_sites:
                         continue

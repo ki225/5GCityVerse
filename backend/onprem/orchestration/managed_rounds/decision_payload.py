@@ -23,6 +23,8 @@ PAYLOAD_NOTES = (
     " sampled separately from host and interface counters; neither is UPF process usage, and kernel forwarding"
     " CPU may not be charged to the Pod."
     " smfView is the SMF's cached view of one UPF: registration, PFCP association, accepting and sessionCount."
+    " unassignedUpfs have no demand in this run. Only a positive idleObservedSeconds represents repeated "
+    "empty inventories on one incarnation; an independent locked live check is still mandatory."
     " sessionCount is not capacity or load in bits. qerRates are installed MBR/GBR limits, not measured traffic."
     " bottleneck is a local co-occurrence hint, not proven cause. Interface counters are not bound to any"
     " UE, flow or rule; uplinkPackets is UE marking only and installedQfis is installation only."
@@ -140,7 +142,8 @@ def compact_context(data):
             capacity=dict(_pick(metadata["capacity"], "status", "truncated"),
                           items=[_pick(n, "ready", "allocatable") for n in metadata["capacity"]["items"]])),
         dataPlane={kind: {key: _pick(v, "status", "reason", "freshness", "ageSeconds", "seconds", "interfaces",
-                                     "scope", "source", "host", "upfResources", "smfView")
+                                     "scope", "source", "host", "upfResources", "smfView", "sessionCount",
+                                     "idleObservedSeconds", "pfcpAssociated", "accepting", "registered")
                           for key, v in segments.items()}
                    for kind, segments in data.get("dataPlane", {}).items()},
         previousDecisions=[_previous(d) for d in data.get("previousDecisions", ())],

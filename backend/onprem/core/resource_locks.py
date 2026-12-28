@@ -10,6 +10,11 @@ class ResourceLocks:
     def __init__(self):
         self._locks = WeakValueDictionary()
 
+    def locked(self, key):
+        """Advisory only. Mutations must still use hold()."""
+        lock = self._locks.get(key)
+        return lock is not None and lock.locked()
+
     @asynccontextmanager
     async def hold(self, key, timeout=60):
         lock = self._locks.setdefault(key, asyncio.Lock())

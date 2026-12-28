@@ -18,7 +18,7 @@ from backend.onprem.domain.intents.proposal_schema import validate
 from backend.onprem.intents.planning import management_tasks
 from backend.onprem.orchestration.managed_rounds.decision_payload import (
     compact_context, model_failure_source, request_structured)
-from backend.onprem.orchestration.observations.data_plane import enrich
+from backend.onprem.orchestration.observations.data_plane import enrich, spare_views
 from backend.onprem.orchestration.observations.network_state import decision_context, network_state
 from backend.onprem.orchestration.observations.service_planning import deployment_plan
 from backend.onprem.agents.delegation import Delegation
@@ -537,6 +537,11 @@ class DirectDecisionRunner:
                     path_unsupported = trial and (
                         (goals is not None and not goals["allowReconnect"])
                         or not trial_holds(snapshot, latest))
+                    if parameters['replicas'] == 0:
+                        # Only elastic UPFs can reach zero. Always retain the final locked live check.
+                        spare = spare_views(self.context, snapshot).get(parameters['deployment'], {})
+                        if not spare.get('idleObservedSeconds'):
+                            return latest, False
                     incomplete = goals is not None and management_tasks.unverified(demands, latest)
                     selected_unsupported = targets and selected and (
                         any(states[k]["status"] not in ("met", "violated") for k in selected)
