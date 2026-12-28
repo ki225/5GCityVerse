@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/signal"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -294,27 +295,56 @@ func serveApplicationEcho(ctx context.Context, conn *net.UDPConn, cohorts *echoC
 	}
 }
 
+// Check the commissioned iperf listeners without connecting to their control sockets.
+func receiverListenersReady(ports []string) bool {
+	if len(ports) != 2 || ports[0] == ports[1] {
+		return false
+	}
+	seen := [2]bool{}
+	for _, path := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) > 3 && fields[3] == "0A" {
+				for i, port := range ports {
+					if len(port) == 4 && strings.HasSuffix(fields[1], ":"+port) {
+						seen[i] = true
+					}
+				}
+			}
+		}
+	}
+	return seen[0] && seen[1]
+}
+
+func checkApplicationEcho(parent context.Context, target *net.UDPAddr) error {
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(parent, time.Second)
+	defer cancel()
+	p := applicationProbeProfile{Port: target.Port, Count: 2, IntervalMS: 10, ResponseTimeoutMS: 100, LateGraceMS: 0}
+	r, err := runApplicationProbe(ctx, conn, target, p, "")
+	if err != nil {
+		return err
+	}
+	if r.Lost != 0 {
+		return errors.New("application echo readiness failed")
+	}
+	return nil
+}
+
 func applicationEchoMain(mode, address string) error {
 	target, err := net.ResolveUDPAddr("udp4", address)
 	if err != nil || target.Port < 1 || target.Port > 65535 {
 		return errors.New("application echo address invalid")
 	}
 	if mode == "--application-echo-check" {
-		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		if err != nil {
-			return err
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		p := applicationProbeProfile{Port: target.Port, Count: 2, IntervalMS: 10, ResponseTimeoutMS: 100, LateGraceMS: 0}
-		r, err := runApplicationProbe(ctx, conn, target, p, "")
-		if err != nil {
-			return err
-		}
-		if r.Lost != 0 {
-			return errors.New("application echo readiness failed")
-		}
-		return nil
+		return checkApplicationEcho(context.Background(), target)
 	}
 	conn, err := net.ListenUDP("udp4", target)
 	if err != nil {
@@ -328,7 +358,21 @@ func applicationEchoMain(mode, address string) error {
 		conn.Close()
 		return err
 	}
-	server := &http.Server{Handler: cohorts, ReadHeaderTimeout: time.Second, ReadTimeout: time.Second, WriteTimeout: time.Second, MaxHeaderBytes: 1024}
+	// Reuse the echo listener for kubelet readiness. The probe never dials an iperf listener.
+	ports := strings.Fields(os.Getenv("CITYVERSE_ECHO_TCP_PORTS"))
+	check := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: target.Port}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/readyz" {
+			cohorts.ServeHTTP(w, r)
+			return
+		}
+		if !receiverListenersReady(ports) || checkApplicationEcho(r.Context(), check) != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	server := &http.Server{Handler: handler, ReadHeaderTimeout: time.Second, ReadTimeout: time.Second, WriteTimeout: time.Second, MaxHeaderBytes: 1024}
 	go func() { <-ctx.Done(); server.Close() }()
 	go server.Serve(listener)
 	return serveApplicationEcho(ctx, conn, cohorts)

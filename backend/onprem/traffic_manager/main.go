@@ -614,7 +614,9 @@ func (m *manager) continuousStream(token, dir string, raw []byte, cmd *exec.Cmd,
 				break
 			}
 			s, e := continuousLoad(dir, raw)
-			if e == nil {
+			// A buffered line can wait behind stop's token lock. Its receipt freezes the
+			// cursor and permits cleanup, so never write to a stopped reservation.
+			if e == nil && s.State == "RUNNING" {
 				if err != nil || len(line) > 65536 {
 					s.StreamError = true
 				} else {

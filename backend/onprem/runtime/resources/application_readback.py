@@ -26,7 +26,7 @@ def application_echo_container(application_probe, probe_image):
 
 
 def combine_echo_readiness(containers, template):
-    """Local policy (not 3GPP): one kubelet exec per Pod checks both TCP listeners, then the UDP echo.
+    """Local policy (not 3GPP): one kubelet HTTP check per Pod verifies both TCP listeners and UDP echo.
 
     The shared Pod netns lets the echo sidecar see both listeners. Any other probe shape stays unchanged.
     """
@@ -45,12 +45,12 @@ def combine_echo_readiness(containers, template):
             or len({(p.get('failureThreshold', 3), p.get('successThreshold', 1)) for p in probes}) != 1):
         return
     ul, dl = (format(v['port'], '04X') for v in listeners)
-    # Constant script with hex ports only; the original echo check is passed as argv. No TCP connect.
-    script = (f"awk '$4 == \"0A\" {{if ($2 ~ /:{ul}$/) u=1; if ($2 ~ /:{dl}$/) d=1}} "
-              "END {exit !(u && d)}' /proc/net/tcp* && exec \"$@\"")
-    # Never slower or more lenient than any replaced probe (Kubernetes defaults: period 10, timeout 1).
-    group[-1]['readinessProbe'] = dict(probes[-1],
-        exec={'command': ['sh', '-c', script, 'sh', *check['command']]},
+    # The echo process checks /proc/net/tcp{,6} in this Pod and sends a real loopback echo.
+    # No TCP handshake with iperf, shell process or runtime exec in the steady state.
+    group[-1].setdefault('env', []).append(dict(name='CITYVERSE_ECHO_TCP_PORTS', value=f'{ul} {dl}'))
+    group[-1]['readinessProbe'] = dict(
+        {k: v for k, v in probes[-1].items() if k in tunable},
+        httpGet=dict(path='/readyz', port=echo['port']),
         periodSeconds=min(5, *(p.get('periodSeconds', 10) for p in probes)),
         timeoutSeconds=min(p.get('timeoutSeconds', 1) for p in probes))
     for container in group[:-1]:
