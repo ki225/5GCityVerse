@@ -8,11 +8,14 @@ from backend.onprem.core.time_codec import COMMISSION_MAX_AGE_SECONDS, FUTURE_SK
 from backend.onprem.domain.intents.quality_targets import RTT_METRIC, LOSS_METRIC, RATE_METRIC
 from backend.onprem.runtime.resources.bootstrap_workloads import ready_pod
 from backend.onprem.runtime.traffic.flow_state import flow_state, status_command
+from backend.onprem.runtime.resources.upf_control import NativeSmfUpfClient
 
 
 # Local policy: refresh before expiry, accounting for the next background pass.
 EVIDENCE_INTERVAL_SECONDS = 10
 UE_REFRESH_SECONDS = 15
+# Local policy: at most one SMF view read per active UPF in this period (10 s passes make it about 20 s).
+SMF_REFRESH_SECONDS = 15
 
 # Local policy thresholds over the ~1 s sampling window, not 3GPP.
 HOST_STALL_RATIO = 0.2
@@ -120,12 +123,16 @@ def _installed(snapshot, uid, upf, row):
     seid = sessions[0]['pfcpSeid']
     refs = {(str(p['seid']), p['id'], q) for p in snapshot['pdrs'] for q in p['qerIds']
             if str(p['seid']) == seid}
-    qfis = sorted({q['qfi'] for q in snapshot['qers'] if q['pfcpSeid'] == seid
-                   and type(q.get('qfi')) is int and 1 <= q['qfi'] <= 63 and q['pdrIds']
-                   and all((seid, p, q['id']) in refs for p in q['pdrIds'])})
+    qers = [q for q in snapshot['qers'] if q['pfcpSeid'] == seid
+            and type(q.get('qfi')) is int and 1 <= q['qfi'] <= 63 and q['pdrIds']
+            and all((seid, p, q['id']) in refs for p in q['pdrIds'])]
+    qfis = sorted({q['qfi'] for q in qers})
     if qfis:
         qos = snapshot.get('qosObservation') or {}
-        return dict(source='upf-kernel', observedAt=stamp, installedQfis=qfis,
+        # Configured MBR/GBR (TS 29.244 §8.2.8, §8.2.9), not measured rates; gtp5g dumps no QER packet counters.
+        rates = [dict(qerId=q['id'], qfi=q['qfi'], mbrKbps=q.get('mbrKbps'), gbrKbps=q.get('gbrKbps'))
+                 for q in sorted(qers, key=lambda q: (q['qfi'], q['id']))]
+        return dict(source='upf-kernel', observedAt=stamp, installedQfis=qfis, qerRates=rates,
                     qosEnabled=qos.get('enabled') if qos.get('available') and qos.get('epoch') == snapshot['epoch'] else None)
 
 
@@ -226,6 +233,57 @@ def _tc_monitored(row):
         t['role'] == 'ue' and t['uid'] == row.get('podUid') for t in row.get('latencyTargets') or ())
 
 
+def _upf_uid(kube, key):
+    pods = kube.list('Pod', {'cityverse.io/component': 'upf', 'app.kubernetes.io/name': key})
+    if len(pods) != 1 or pods[0]['metadata'].get('deletionTimestamp'):
+        return None
+    return pods[0]['metadata']['uid']
+
+
+async def _smf_view(context, cache, key):
+    """The SMF's session count and N4 state of one UPF; SUPIs never leave this function."""
+    entry = cache.setdefault(key, {})
+    at = time.time()
+    if 0 <= at - entry.get('triedAt', 0) < SMF_REFRESH_SECONDS:
+        return
+    entry['triedAt'] = at  # Claimed before the await, so concurrent samplers do not repeat the read.
+    uid, state = None, dict(reason='read_failed')
+    try:
+        uid = _upf_uid(context.kube_cache, key)
+        smf = context.city_observation_configuration.sessions
+        if key not in smf['targets']:
+            state = dict(reason='not_configured')
+        else:
+            client = NativeSmfUpfClient(smf['smfOrigin'], timeout=min(smf['requestTimeoutSeconds'], 5))
+            view = await asyncio.to_thread(client.upf_view, key)  # Rejects another target's view.
+            # TS 29.244 §6.2.6: N4 association. The count is the SMF's list, not a capacity measure.
+            state = dict(reason=None if view['complete'] else 'census_incomplete',
+                         sessionCount=len({(s['supi'], s['sessionId']) for s in view['sessions']})
+                         if view['complete'] else None,
+                         registered=view['registered'], pfcpAssociated=view['pfcp_associated'],
+                         accepting=view['accepting'])
+    except Exception:  # Recorded as unknown; a failure must not cancel the other samplers.
+        pass
+    entry['sample'] = at, uid, state
+
+
+def _cached_smf_view(kube, entry, key, now):
+    unknown = dict(status='unknown', source='native-smf')
+    if not entry or 'sample' not in entry:
+        return dict(unknown, reason='no_sample', **_UNSAMPLED)
+    at, uid, state = entry['sample']
+    age = _age(at, now)
+    if 'registered' not in state:
+        return dict(unknown, reason=state['reason'], **age)
+    if not _watched(kube):
+        reason = 'pod_watch_unavailable'
+    elif age['freshness'] != 'fresh':
+        reason = 'stale'
+    else:
+        reason = None if uid and _upf_uid(kube, key) == uid else 'pod_changed'
+    return dict(unknown, reason=reason, **age) if reason else dict(unknown, status='observed', **state, **age)
+
+
 async def collect(context, rows, cache, limit):
     """One background sampling pass; `cache` keeps only parsed views, never raw kernel state."""
     kube = context.kube_cache
@@ -277,6 +335,8 @@ async def collect(context, rows, cache, limit):
         for kind, field in (('upf', 'upfId'), ('gnb', 'actualGnbId')):
             for key in {r.get(field) for r in rows} - {None}:
                 group.create_task(segment(kind, field, key))
+        for key in {r.get('upfId') for r in rows} - {None}:
+            group.create_task(_smf_view(context, cache.setdefault('smf', {}), key))
         for (name, _), group_rows in pods.items():
             if any(r['state'] == 'traffic-active' for r in group_rows):
                 group.create_task(ue(name, group_rows))
@@ -388,6 +448,7 @@ def enrich(context, current, state):
         for kind, field in (('upf', 'upfId'), ('gnb', 'actualGnbId'))}
     for key, segment in segments['upf'].items():
         segment['upfResources'] = _upf_resources(kube, getattr(context, 'pod_usage', {}), key, now)
+        segment['smfView'] = _cached_smf_view(kube, cache.get('smf', {}).get(key), key, now)
     for key, demand in demands.items():
         row = rows.get(key)
         flows, age = _cached_flows(kube, cache['ue'].get(key), row, now)

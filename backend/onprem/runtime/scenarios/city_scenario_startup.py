@@ -45,6 +45,7 @@ class CityScenarioExecution:
         self.monitors = {}
         self.samplers = {}
         self.evidence = {}
+        self.smf_views = {}  # Shared by every round, so each UPF keeps one SMF read budget.
         self.evidence_limit = asyncio.Semaphore(4)
         self.checked_interfaces = {}
         self.stopping = set()
@@ -281,7 +282,7 @@ class CityScenarioExecution:
                 await asyncio.sleep(2)
 
     async def sample_evidence(self, run):
-        cache = self.evidence.setdefault(run, dict(ue={}, upf={}, gnb={}))
+        cache = self.evidence.setdefault(run, dict(ue={}, upf={}, gnb={}, smf=self.smf_views))
         loop = asyncio.get_running_loop()
         while True:
             started = loop.time()

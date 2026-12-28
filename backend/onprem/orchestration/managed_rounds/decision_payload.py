@@ -22,6 +22,8 @@ PAYLOAD_NOTES = (
     " dataPlane host is node-wide CPU. upfResources is the whole UPF Pod (cpuM millicores, memoryBytes working set),"
     " sampled separately from host and interface counters; neither is UPF process usage, and kernel forwarding"
     " CPU may not be charged to the Pod."
+    " smfView is the SMF's cached view of one UPF: registration, PFCP association, accepting and sessionCount."
+    " sessionCount is not capacity or load in bits. qerRates are installed MBR/GBR limits, not measured traffic."
     " bottleneck is a local co-occurrence hint, not proven cause. Interface counters are not bound to any"
     " UE, flow or rule; uplinkPackets is UE marking only and installedQfis is installation only."
     " If a change depends on unverified evidence, choose hold.")
@@ -70,7 +72,7 @@ def _demand(demand, state, freshness):
                       flows=[_pick(flow, "qfi", "fiveQi", "uplinkPackets", "gfbrUplinkKbps",
                                    "gfbrDownlinkKbps", "mfbrUplinkKbps", "mfbrDownlinkKbps")
                              for flow in qos["flows"]] if qos.get("flows") is not None else None),
-        upfRules=_pick(demand.get("upfRules"), "installedQfis", "qosEnabled"))
+        upfRules=_pick(demand.get("upfRules"), "installedQfis", "qosEnabled", "qerRates"))
 
 
 def _review(message):
@@ -138,7 +140,7 @@ def compact_context(data):
             capacity=dict(_pick(metadata["capacity"], "status", "truncated"),
                           items=[_pick(n, "ready", "allocatable") for n in metadata["capacity"]["items"]])),
         dataPlane={kind: {key: _pick(v, "status", "reason", "freshness", "ageSeconds", "seconds", "interfaces",
-                                     "scope", "source", "host", "upfResources")
+                                     "scope", "source", "host", "upfResources", "smfView")
                           for key, v in segments.items()}
                    for kind, segments in data.get("dataPlane", {}).items()},
         previousDecisions=[_previous(d) for d in data.get("previousDecisions", ())],

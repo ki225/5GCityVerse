@@ -8,7 +8,8 @@ from contextlib import nullcontext
 from backend.onprem.core.operation_step import operation_step
 from backend.onprem.governance.managed_actions import scale_rejection
 from backend.onprem.runtime.resources.kube_cache import TRANSIENT_FAILURES, KubectlError, failure_category
-from backend.onprem.runtime.scenarios.nf_inventory import idle_upf, nf_costs, nf_replicas, nf_role, resource_headroom
+from backend.onprem.runtime.scenarios.nf_inventory import (
+    idle_upf, nf_costs, nf_replicas, nf_role, resource_headroom, upf_ready)
 
 
 LOG = logging.getLogger("uvicorn.error.scenario_ai")
@@ -287,6 +288,7 @@ class DecisionActions:
             routes = {}
             jobs = {}
             retried = False
+            upf_gate = None  # None: not gated; False: gate not passed; dict: the SMF readback that passed.
             cost_before = nf_costs(self.context, {})["totalCost"]
             try:
                 before = await observe()
@@ -336,6 +338,9 @@ class DecisionActions:
                     slots = self.context.bootstrap_commission.compiled["city"]["upfs"]
                     await self.cache.wait_for(lambda c: "Pod" in c.synced and "Pod" not in c.errors
                                              and name in ready_upfs(slots, c.list("Pod")), 15)
+                    if undo is None:  # An undo moves no new UE, and gating it would block recovery.
+                        upf_gate = False
+                        upf_gate = await upf_ready(self.context, name)
                     goals = (body or {}).get("managementGoals")
                     if undo is None and (goals is None or goals.get("allowReconnect") is True):
                         routes = await reroute(self.context, run, body, name,
@@ -356,11 +361,13 @@ class DecisionActions:
                                              acknowledged=bool(write and write.done() and not write.cancelled()
                                                                and not write.exception()),
                                              **getattr(failure, "reroute_evidence", {}),
+                                             **({"upfReadiness": upf_gate} if upf_gate is not None else {}),
                                              **({"retried": True} if retried else {}))
                 raise failure
             return dict(deployment=name, readyReplicas=count, previousReplicas=previous,
                         previousUpfs=routes, deploymentUid=uid, generation=owned, replacementJobs=jobs,
                         **({"retried": True} if retried else {}),
+                        **({"upfReadiness": upf_gate} if upf_gate else {}),
                         totalCostBefore=cost_before, totalCostAfter=nf_costs(self.context, {})["totalCost"])
 
     async def execute(self, run, body, action):

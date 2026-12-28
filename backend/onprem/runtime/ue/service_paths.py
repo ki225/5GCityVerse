@@ -2,7 +2,8 @@ import math
 
 from backend.onprem.domain.city.definitions import distance_m
 from backend.onprem.domain.intents.quality_targets import (
-    RTT_METRIC, is_loss_target, is_rate_target, is_rtt_target, target_met)
+    LOSS_METRIC, RATE_METRIC, RTT_METRIC, is_loss_target, is_rate_target, is_rtt_target, target_met)
+from backend.onprem.domain.scenarios.assurance import WINDOWS
 from backend.onprem.runtime.ue.latency_model import echo_loss, load_latency_model, rtt_ms
 
 
@@ -13,6 +14,32 @@ EQUIVALENT_RTT_MS = 1.0
 def rtt_breaches(state):
     """Consecutive fresh measured windows, up to the latest, that missed an RTT target (assurance demand state)."""
     return max((t['consecutiveBreaches'] for t in state.get('targets', ()) if t['metric'] == RTT_METRIC), default=0)
+
+
+def capacity_breaches(state):
+    """Consecutive fresh measured windows, up to the latest, short on receiver rate or over echo loss."""
+    return max((t['consecutiveBreaches'] for t in state.get('targets', ())
+                if t['metric'] in (RATE_METRIC, LOSS_METRIC)), default=0)
+
+
+def upf_overloaded(demand, segments):
+    """Local heuristic, not 3GPP and not proof of cause: the serving UPF's N3/N6 Pod counters show drops
+    alongside packets while the serving gNB shows none. Both reads must be observed and fresh.
+    """
+    upf = segments.get('upf', {}).get(demand.get('upfId'), {})
+    gnb = segments.get('gnb', {}).get(demand.get('actualGnbId'), {})
+    if any(v.get('status') != 'observed' or v.get('freshness') != 'fresh' for v in (upf, gnb)):
+        return False
+    return (any((i['rxDrops'] or i['txDrops']) and (i['rxPackets'] or i['txPackets'])
+                for i in upf['interfaces'].values())
+            and not any(i['rxDrops'] or i['txDrops'] for i in gnb['interfaces'].values()))
+
+
+def trial_supported(row, state, demand, segments):
+    """Whether live evidence still backs one projectedPaths row (local policy)."""
+    if row.get('capacityTrial'):
+        return capacity_breaches(state) >= WINDOWS and upf_overloaded(demand, segments)
+    return rtt_breaches(state) >= WINDOWS
 
 
 def _uplinks(topology, cell):

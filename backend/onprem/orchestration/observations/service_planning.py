@@ -4,13 +4,14 @@ import time
 from backend.onprem.domain.city.definitions import Position
 from backend.onprem.domain.intents.city_resolution import OBSERVE_CONTINUITY
 from backend.onprem.domain.intents.quality_targets import (
-    RTT_METRIC, comparable_p95, is_rtt_target, offered_load, path_identity)
+    LOSS_METRIC, RATE_METRIC, RTT_METRIC, comparable_p95, is_rtt_target, offered_load, path_identity)
 from backend.onprem.domain.scenarios.assurance import WINDOWS
 from backend.onprem.runtime.scenarios.nf_inventory import nf_costs
 from backend.onprem.domain.city.startup import deployed_gnb_cells, selected_gnb
 from backend.onprem.domain.scenarios.spatial import application_limits
 from backend.onprem.runtime.ue.direct_gnb import available_cells, ready_upfs
-from backend.onprem.runtime.ue.service_paths import evaluate_path, rtt_breaches
+from backend.onprem.runtime.ue.service_paths import (
+    capacity_breaches, evaluate_path, rtt_breaches, upf_overloaded)
 
 
 def service_plans(context, demands):
@@ -86,7 +87,7 @@ def draft_paths(context, source, resolved):
     return paths
 
 
-def _route_gains(context, topology, cells, demands, assurance, protected, name):
+def _route_gains(context, topology, cells, demands, assurance, protected, name, segments):
     """Per UE, nominal gains for UEs that reroute() could really move to slot `name` once it is ready."""
     sessions = getattr(getattr(context, 'city_observation_configuration', None), 'sessions', None)
     ready = ready_upfs(topology['city'].get('upfs', ()), context.kube_cache.list('Pod'))
@@ -99,30 +100,43 @@ def _route_gains(context, topology, cells, demands, assurance, protected, name):
         group = {key: d for key, d in demands.items() if d['ueId'] == ue}
         if len({(d.get('actualGnbId'), d.get('upfId')) for d in group.values()}) != 1:
             continue
-        found = {}
+        moves, faster = [], True
         for key, d in group.items():
             cell = cells.get(d.get('actualGnbId'))
             before = d.get('path', {}).get('selectedRttMs')
             if not cell or before is None or cell['id'] not in d.get('eligibleGnbIds', ()):
                 break
-            after = evaluate_path(topology, Position(**d['position']), [dict(cell, readyUpfs=ready + [name])],
-                                  d['applicationSite'], d['qualityTargets'], d['offeredBps'])
-            if (after['selectedUpfId'] != name or after['selectedRttMs'] is None
-                    or after['selectedRttMs'] >= before):
+            args = (topology, Position(**d['position']), [dict(cell, readyUpfs=ready + [name])],
+                    d['applicationSite'], d['qualityTargets'], d['offeredBps'])
+            after = evaluate_path(*args, current_gnb=cell['id'], current_upf=name)
+            if after['selectedRttMs'] is None or after['selectedRttMs'] > before:
                 break
-            state = assurance['demands'].get(key, {})
-            if rtt_breaches(state) >= WINDOWS:
-                measured = max((t for t in state['targets'] if t['metric'] == RTT_METRIC),
-                               key=lambda t: t['consecutiveBreaches'])
-                gain, gap = before - after['selectedRttMs'], measured['value'] - measured['threshold']
-                # Local heuristic: modeled gain taken off a measured P95 gap; a ranking aid, not a prediction.
-                found[key] = dict(beforeRttMs=before, afterRttMs=after['selectedRttMs'],
-                                  measuredP95RttMs=measured['value'], thresholdMs=measured['threshold'],
-                                  consecutiveBreaches=measured['consecutiveBreaches'],
-                                  estimatedGainMs=gain, measuredGapMs=gap,
-                                  estimatedRemainingGapMs=max(0, gap - gain),
-                                  remainingLimits=after['reasons'])
+            # An RTT trial also needs the slot to be the preferred path and strictly nearer for every demand.
+            faster = faster and after['selectedRttMs'] < before and evaluate_path(*args)['selectedUpfId'] == name
+            moves.append((key, d, before, after))
         else:
+            found = {}
+            for key, d, before, after in moves:
+                state = assurance['demands'].get(key, {})
+                nominal = dict(beforeRttMs=before, afterRttMs=after['selectedRttMs'],
+                               remainingLimits=after['reasons'])
+                if faster and rtt_breaches(state) >= WINDOWS:
+                    measured = max((t for t in state['targets'] if t['metric'] == RTT_METRIC),
+                                   key=lambda t: t['consecutiveBreaches'])
+                    gain, gap = before - after['selectedRttMs'], measured['value'] - measured['threshold']
+                    # Local heuristic: modeled gain taken off a measured P95 gap; a ranking aid, not a prediction.
+                    found[key] = dict(nominal, measuredP95RttMs=measured['value'],
+                                      thresholdMs=measured['threshold'],
+                                      consecutiveBreaches=measured['consecutiveBreaches'],
+                                      estimatedGainMs=gain, measuredGapMs=gap,
+                                      estimatedRemainingGapMs=max(0, gap - gain))
+                elif capacity_breaches(state) >= WINDOWS and upf_overloaded(d, segments):
+                    # Local policy: relief trial; no rate or loss gain is modeled, so none is reported.
+                    measured = max((t for t in state['targets'] if t['metric'] in (RATE_METRIC, LOSS_METRIC)),
+                                   key=lambda t: t['consecutiveBreaches'])
+                    found[key] = dict(nominal, capacityTrial=True, measuredMetric=measured['metric'],
+                                      measuredValue=measured['value'], threshold=measured['threshold'],
+                                      consecutiveBreaches=measured['consecutiveBreaches'])
             if found:
                 gains[ue] = found, len(group)
     return gains
@@ -131,11 +145,12 @@ def _route_gains(context, topology, cells, demands, assurance, protected, name):
 def _impact(found):
     """Local ranking: worst measured gap, then breaching demands, persistence and modeled gain."""
     rows = found.values()
-    return (max(r['measuredGapMs'] for r in rows), len(found), max(r['consecutiveBreaches'] for r in rows),
-            max(r['estimatedGainMs'] for r in rows))
+    return (max(r.get('measuredGapMs', 0) for r in rows), len(found), max(r['consecutiveBreaches'] for r in rows),
+            max(r.get('estimatedGainMs', 0) for r in rows))
 
 
-def deployment_plan(context, demands, assurance, options):
+def deployment_plan(context, demands, assurance, options, segments=None):
+    """`segments` is the decision context's dataPlane; without it no capacity trial is offered."""
     costs = nf_costs(context, options)
     if costs['status'] != 'known':
         return costs, {} if getattr(context, 'bootstrap_commission', None) else options
@@ -162,7 +177,8 @@ def deployment_plan(context, demands, assurance, options):
                     site = change['siteId']
                     if site in used_sites:
                         continue
-                    gains = _route_gains(context, topology, cells, demands, assurance, protected, name)
+                    gains = _route_gains(context, topology, cells, demands, assurance, protected, name,
+                                         segments or {})
                     if not gains:
                         continue
                     # Local policy: a nominal gain neither proves nor rules out a fix, so only one UE (the

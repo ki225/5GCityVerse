@@ -2,6 +2,7 @@ import asyncio
 import json
 from collections import Counter
 from contextlib import AsyncExitStack, asynccontextmanager
+from http.client import HTTPException
 
 from backend.onprem.domain.capacity.pod_requests import pod_spec_requests
 from backend.onprem.domain.evidence.registration import BINARY, SOCKET
@@ -64,6 +65,32 @@ async def _require_idle_upf(context, slot):
     # SM contexts no resident claims (e.g. a replaced Pod's) may still be served by the slot.
     for supi, session in sorted(await asyncio.to_thread(client.session_inventory) - checked):
         await require_elsewhere(supi, int(session), f"unclaimed session {session}")
+    # TS 29.244 §6.3: PFCP sessions are state held per UPF. Local heuristic: the SMF's view of this UPF is a second
+    # veto; it must be complete with every active and in-flight list present and empty. PFCP association is not
+    # required, so an unassociated UPF (failed activation) with no session can still be retired.
+    view = await asyncio.to_thread(client.upf_view, slot)  # Rejects another target's view.
+    if view["complete"] is not True or any(view.get(k) != [] for k in (
+            "sessions", "inflight_session_keys", "active_session_keys", "active_pfcp_seids")):
+        raise RuntimeError(f"UPF retirement blocked: SMF does not prove {slot} has no session")
+
+
+async def upf_ready(context, slot):
+    """Wait for the SMF's live view to prove `slot` can take sessions; TimeoutError otherwise."""
+    smf = context.city_observation_configuration.sessions
+    if slot not in smf["targets"]:
+        raise RuntimeError(f"No configured SMF target for {slot}")
+    # TS 29.244 §6.2.6: PFCP sessions need an established association; TS 23.501 §6.3.3: UPF selection.
+    flags = ("complete", "registered", "pfcp_associated", "accepting", "services_complete")
+    client = NativeSmfUpfClient(smf["smfOrigin"], timeout=min(smf["requestTimeoutSeconds"], 5))
+    async with asyncio.timeout(20):  # Local bound; an outer deadline or cancel still wins.
+        while True:
+            try:
+                view = await asyncio.to_thread(client.upf_view, slot)  # Rejects another target's view.
+                if all(view[k] for k in flags):
+                    return dict(source=view["source"], targetId=view["target_id"], **{k: True for k in flags})
+            except (OSError, ValueError, HTTPException):
+                pass
+            await asyncio.sleep(1)
 
 
 def nf_role(labels):

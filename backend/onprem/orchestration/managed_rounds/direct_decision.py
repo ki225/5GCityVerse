@@ -11,17 +11,18 @@ import httpx
 
 from backend.onprem.core.errors import ApplicationError
 from backend.onprem.domain.intents.contracts import closed
-from backend.onprem.domain.scenarios.assurance import WINDOWS, assurance
+from backend.onprem.domain.scenarios.assurance import assurance
 from backend.onprem.domain.scenarios.decision_results import comparisons
 from backend.onprem.governance.authorization import ActionAuthorization
 from backend.onprem.domain.intents.proposal_schema import validate
 from backend.onprem.intents.planning import management_tasks
 from backend.onprem.orchestration.managed_rounds.decision_payload import (
     compact_context, model_failure_source, request_structured)
-from backend.onprem.orchestration.observations.network_state import decision_context
+from backend.onprem.orchestration.observations.data_plane import enrich
+from backend.onprem.orchestration.observations.network_state import decision_context, network_state
 from backend.onprem.orchestration.observations.service_planning import deployment_plan
 from backend.onprem.agents.delegation import Delegation
-from backend.onprem.runtime.ue.service_paths import rtt_breaches
+from backend.onprem.runtime.ue.service_paths import trial_supported
 from backend.onprem.runtime.scenarios.decision_actions import DecisionActions, action_catalog
 
 LOG = logging.getLogger("uvicorn.error.scenario_ai")
@@ -288,7 +289,8 @@ class DirectDecisionRunner:
                          comparisons=comparisons(d))
                     for d in current.get("aiDecisions", [])[-5:]
                 ]
-                costs, eligible = deployment_plan(self.context, demands, data["assurance"], self.authorization._scale_options())
+                costs, eligible = deployment_plan(self.context, demands, data["assurance"],
+                                                  self.authorization._scale_options(), data["dataPlane"])
                 suppressed = False
                 if costs.get("status") == "known":
                     kept = management_tasks.drop_rolled_back_trials(costs["options"], current.get("aiDecisions", []))
@@ -434,8 +436,12 @@ class DirectDecisionRunner:
                         "RTT, loss or receiver rate, and never name CPU or an NF as the cause without evidence. "
                         "Choose hold unless evidence links a missed target to a remediable NF condition, "
                         "with one exception: a listed change with projectedPaths is a bounded path trial for a "
-                        "persistent measured RTT miss and may be chosen although the cause is unknown. It is not "
-                        "a diagnosis. beforeRttMs and afterRttMs are nominal model estimates; measuredP95RttMs is "
+                        "persistent measured miss and may be chosen although the cause is unknown. It is not "
+                        "a diagnosis. A projectedPaths row with capacityTrial is a relief trial for a persistent "
+                        "receiver rate or echo loss miss while the serving UPF Pod counters show drops and the gNB "
+                        "counters show none. It has no forecast: never claim or imply an expected RTT, rate or loss "
+                        "gain for it, even if its nominal afterRttMs is lower. Only rows without capacityTrial are "
+                        "RTT path trials. beforeRttMs and afterRttMs are nominal model estimates; measuredP95RttMs is "
                         "observed; never add or compare them as if equivalent, and do not claim a cause or an "
                         "improvement before the post-change measurement. The change is rolled back unless more "
                         "demands meet all targets, so weigh remainingLimits against the reconnect disruption, "
@@ -492,8 +498,26 @@ class DirectDecisionRunner:
                 grant, at_dispatch = await self.authorization.authorize(
                     run, key, body, choice, lambda: self.catalog, event)
                 selected = grant["affectedDemands"]
-                trial = {k for c in costs["options"].get(parameters["deployment"], ())
-                         if c["replicas"] == parameters["replicas"] for k in c.get("projectedPaths", ())}
+                def paths_of(plan_costs):
+                    return {k: row for c in plan_costs["options"].get(parameters["deployment"], ())
+                            if c["replicas"] == parameters["replicas"]
+                            for k, row in c.get("projectedPaths", {}).items()}
+
+                trial = paths_of(costs)
+                canary = {demands[k]["ueId"] for k in trial}
+
+                def trial_holds(snapshot, latest):
+                    """Local policy: the same canary UE is still listed, on the same evidence kind, right now."""
+                    live = network_state(self.context, body, snapshot, None)  # Cached evidence only, no I/O.
+                    enrich(self.context, snapshot, live)
+                    # Every other UE is marked ineligible so a change in ranking cannot swap the canary.
+                    only = {k: d if d["ueId"] in canary else dict(d, continuityRequirement=None)
+                            for k, d in live["demands"].items()}
+                    listed, _ = deployment_plan(self.context, only, latest, self.authorization._scale_options(),
+                                                live["dataPlane"])
+                    return set(paths_of(listed)) == set(trial) and all(
+                        trial_supported(row, latest["demands"].get(k, {}), live["demands"][k], live["dataPlane"])
+                        for k, row in trial.items())
 
                 def all_met_lost(latest):
                     # Local policy: a choice made while every demand met its targets is void once that stops.
@@ -505,7 +529,7 @@ class DirectDecisionRunner:
                     states = latest["demands"]
                     path_unsupported = trial and (
                         (goals is not None and not goals["allowReconnect"])
-                        or not any(rtt_breaches(states.get(k, {})) >= WINDOWS for k in trial))
+                        or not trial_holds(snapshot, latest))
                     incomplete = goals is not None and management_tasks.unverified(demands, latest)
                     selected_unsupported = targets and selected and (
                         any(states[k]["status"] not in ("met", "violated") for k in selected)

@@ -8,13 +8,15 @@ import msgspec
 from backend.onprem.core.errors import ApplicationError
 from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.domain.intents.city_resolution import OBSERVE_CONTINUITY
-from backend.onprem.domain.scenarios.assurance import WINDOWS, assurance
+from backend.onprem.domain.scenarios.assurance import assurance
 from backend.onprem.domain.evidence.registration import ue_exited
 from backend.onprem.runtime.resources.kube_cache import KubectlError, failure_category
 from backend.onprem.runtime.scenarios.demand_resources import DemandResources
 from backend.onprem.runtime.traffic.scenario_job import ScenarioJob
 from backend.onprem.runtime.ue.scenario_latency import ScenarioLatency
-from backend.onprem.runtime.ue.service_paths import evaluate_path, rtt_breaches
+from backend.onprem.runtime.ue.service_paths import evaluate_path, trial_supported
+from backend.onprem.orchestration.observations.data_plane import enrich
+from backend.onprem.orchestration.observations.network_state import network_state
 
 
 async def reroute(context, run, body, deployment, *, restore=None, control_revision=None):
@@ -26,6 +28,7 @@ async def reroute(context, run, body, deployment, *, restore=None, control_revis
     demands = {}
     for demand in definition.demands:
         demands.setdefault(demand.ue_id, []).append(demand)
+    relief = set()  # UEs whose move is backed only by capacity evidence.
 
     async def load(ue):
         current = await asyncio.to_thread(direct.store.current, run)
@@ -35,12 +38,22 @@ async def reroute(context, run, body, deployment, *, restore=None, control_revis
         if restore is None and not recovering:
             decision = (current.get('aiDecisions') or [{}])[-1]
             options = decision.get('nfDeployment', {}).get('options', {}).get(deployment, [])
-            planned = {key for change in options if change['replicas'] == 1 for key in change.get('projectedPaths', {})}
-            if not planned.intersection(rows):
+            planned = {key: path for change in options if change['replicas'] == 1
+                       for key, path in change.get('projectedPaths', {}).items() if key in rows}
+            if not planned:
                 return []
             latest = assurance(current, body['qualityTargets'])['demands']
-            if not any(rtt_breaches(latest[key]) >= WINDOWS for key in planned.intersection(rows)):
+            live = dict(demands={}, dataPlane={})
+            if any(path.get('capacityTrial') for path in planned.values()):
+                # Cached native evidence only (no I/O): stale or rebound reads come back unknown.
+                live = network_state(context, body, current, None)
+                enrich(context, current, live)
+            held = [path for key, path in planned.items()
+                    if trial_supported(path, latest[key], live['demands'].get(key, {}), live['dataPlane'])]
+            if not held:
                 return []
+            if all(path.get('capacityTrial') for path in held):
+                relief.add(ue)
         services = {d.service_id for d in demands[ue]}
         return [DemandResources(context, run, d, participants[ue], rows[d.demand_id], config, services)
                 for d in demands[ue] if d.demand_id in rows]
@@ -74,9 +87,13 @@ async def reroute(context, run, body, deployment, *, restore=None, control_revis
             def path(active, upf=None):
                 return evaluate_path(ops.topology, ops.position, [active], ops.row['applicationSite'], [], 0,
                                      current_gnb=cell['id'], current_upf=upf)
-            best, old = path(cell), path(dict(cell, readyUpfs=None), rows[0]['upfId'])
+            # 3GPP TS 23.501 §6.3.3 lets UPF selection weigh load; when to relieve is local policy.
+            # A relief move pins the new slot and may tie on nominal RTT; an RTT move must be preferred and nearer.
+            best = path(cell, deployment if ue in relief else None)
+            old = path(dict(cell, readyUpfs=None), rows[0]['upfId'])
             if (best['selectedUpfId'] != deployment or best['selectedRttMs'] is None
-                    or old['selectedRttMs'] is None or best['selectedRttMs'] >= old['selectedRttMs']):
+                    or old['selectedRttMs'] is None or best['selectedRttMs'] > old['selectedRttMs']
+                    or (ue not in relief and best['selectedRttMs'] == old['selectedRttMs'])):
                 return None
         return deployment
 
