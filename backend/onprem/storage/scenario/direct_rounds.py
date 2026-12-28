@@ -7,11 +7,12 @@ import time
 from uuid import uuid4
 from backend.onprem.storage.scenario.events import emit, demand_events, decision_events, service_event
 
-from backend.onprem.domain.intents.quality_targets import LOSS_METRIC, RATE_METRIC, RTT_METRIC
+from backend.onprem.domain.intents.quality_targets import (
+    LOSS_METRIC, RATE_METRIC, RTT_METRIC, offered_load, path_identity)
 from backend.onprem.domain.scenarios.demand import idle_snapshot
 from backend.onprem.domain.scenarios.management_report import freeze_final, new_report, project, record_baseline
 from backend.onprem.domain.evidence.measurements import receiving_at
-from backend.onprem.core.time_codec import COMMISSION_WINDOW
+from backend.onprem.core.time_codec import COMMISSION_WINDOW, seconds
 from backend.onprem.domain.scenarios.lifecycle import round_released
 
 
@@ -132,6 +133,24 @@ class DirectRounds:
                               "AND sequence>? AND sequence<=? AND demand_id IN (SELECT value FROM json_each(?)) "
                               "ORDER BY sequence LIMIT ?", (run, after, through, json.dumps(demands), limit))
             return [json.loads(row[0]) for row in rows]
+
+    def probe_history(self, limit=2000):
+        """Newest-first (round_id, observed epoch, sample) of archived receiver windows."""
+        with self.database.readonly_connection() as db:
+            # Exclude unfinished rounds and policy trials from unshaped path estimates.
+            rows = db.execute("""
+                SELECT round_id, sample FROM intent_traffic_window_archive
+                WHERE round_id IN (
+                    SELECT round_id FROM rounds WHERE released = 1
+                    AND json_extract(snapshot, '$.executionOutcome') = 'passed'
+                    AND json_extract(snapshot, '$.managementReport.qosPolicy') IS NULL
+                ) ORDER BY rowid DESC LIMIT ?
+            """, (limit,)).fetchall()
+        result = []
+        for round_id, raw in rows:
+            sample = json.loads(raw)
+            result.append((round_id, seconds(sample.get('observedAt'), measurement=True), sample))
+        return result
 
     def decision_inputs(self, run):
         """Read the submitted definition and quality profile, and latest application RTT measurement."""
@@ -328,10 +347,18 @@ class DirectRounds:
                     sample = dict(sample, sequence=sequence, observedAt=stamp, demandId=demand_id,
                                   pduSessionId=target.get("pduSessionId"),
                                   ueId=target['ueId'], serviceId=target['serviceId'])
+                    if sample.get('applicationProbe'):
+                        row = dict(target, **fields)
+                        active = [d for d in receipt['demands']
+                                  if d.get('state') == 'traffic-active' and not d.get('trafficStopped')]
+                        identity = path_identity(
+                            dict(row, gnbId=row.get('actualGnbId')), target['ueId'], target['serviceId'],
+                            receipt.get('configRevision'), offered_load(active))
                     history = value.setdefault('recentIntervals', [])
                     history.append(sample)
+                    archived = dict(sample, pathIdentity=identity) if sample.get('applicationProbe') else sample
                     db.execute('INSERT INTO intent_traffic_window_archive VALUES(?,?,?,?)',
-                               (run, sequence, demand_id, json.dumps(sample)))
+                               (run, sequence, demand_id, json.dumps(archived)))
                     if sample.get('applicationProbe'):
                         db.execute('INSERT INTO rtt_observations VALUES(?,?)', (run, json.dumps({
                             'demandId': demand_id, 'observedAt': stamp, **sample['applicationProbe']})))

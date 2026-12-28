@@ -15,7 +15,7 @@ const reasonLabels: Record<string, string> = {
   automatic_association:'服務啟動時依 UE 位置自動選站',
   no_coverage:'無可用基地台覆蓋', no_application_site:'沒有符合部署條件的站點', inventory_unknown:'尚未取得最新部署狀態',
   position_unknown:'缺少 UE 位置', latency_model_disabled:'距離模型未啟用', session_conflict:'同一 UE 需共用切片及 DNN',
-  rtt_exceeded:'預估來回延遲過高', rate_exceeded:'預估接收速率不足', loss_exceeded:'預估探測丟包率過高',
+  rtt_exceeded:'名目來回延遲已超過目標', rtt_p95_measured_exceeded:'近期量測的 P95 超過目標', rtt_p95_unverified:'P95 延遲尚無法驗證，需執行後觀測',rate_exceeded:'預估接收速率不足', loss_exceeded:'預估探測丟包率過高',
   unknown_ue: '找不到 UE', service_not_entitled: 'UE 未獲授權使用服務', unknown_service: '找不到服務',
   unknown_traffic_profile: '找不到流量類型', continuity_requirement_unsupported: '不支援所選連線保持要求',
   service_mapping_missing: '缺少服務網路對應', quality_definition_missing: '缺少品質定義',
@@ -151,7 +151,7 @@ function Panel({ catalog, draft, negotiableIds, onSettled, onBlocked }: Props) {
         <p className="font-semibold">未達成的目標（衝突）</p>
         <ul aria-label="未達成的目標" className="list-disc pl-4 break-all">{conflicts.map(c => <li key={`${c.demandId}:${c.metric}`}>
           {label(c.demandId)} · {metricLabels[c.metric]}：要求 {goalText(c.metric, c.required)}，
-          目前可達 {c.available === null ? '無法取得' : formatGoal(c.metric, c.available)}；原因：{reasonLabels[c.reason] ?? c.reason}
+          {c.metric === 'rtt' ? '近期實測 P95' : '預估值'} {c.available !== null ? formatGoal(c.metric, c.available) : c.metric === 'rtt' ? '未驗證（不提供放寬值）' : '無法取得'}；原因：{reasonLabels[c.reason] ?? c.reason}
         </li>)}</ul>
       </div>}
       <p>要求總速率 {rateText(assessment.requestedBps)}，需求 {assessment.demandCount} 項／名額 {assessment.slotLimit ?? '未知'}</p>
@@ -160,8 +160,11 @@ function Panel({ catalog, draft, negotiableIds, onSettled, onBlocked }: Props) {
       {paths.map(([id,p])=><div className="rounded border p-2" key={id}>
         <strong>{label(id)} · {pathLabels[p.status]}</strong>
         {p.gnbId && <p>{p.gnbId} → {p.applicationSite}</p>}
-        {p.minimumRttMs!==null && <p>現有路徑最低預估 RTT {p.minimumRttMs.toFixed(2)} ms</p>}
-        {p.selectedRttMs!==null && p.selectedRttMs!==p.minimumRttMs && <p>所選路徑預估 RTT {p.selectedRttMs.toFixed(2)} ms</p>}
+        {p.minimumRttMs!==null && <p>現有路徑最低名目 RTT {p.minimumRttMs.toFixed(2)} ms（模型下限，非 P95 承諾）</p>}
+        {p.selectedRttMs!==null && p.selectedRttMs!==p.minimumRttMs && <p>所選路徑名目 RTT {p.selectedRttMs.toFixed(2)} ms</p>}
+        {p.measuredP95RttMs!==undefined && <p>{p.measuredP95RttMs===null
+          ? 'P95 未驗證：沒有相同路徑與負載的近期量測'
+          : `相同路徑與負載最近 3 個量測窗口的最高 P95 為 ${p.measuredP95RttMs.toFixed(2)} ms，僅供協商參考。`}</p>}
         {p.echoLossRatio!==null && <p>預估探測丟包率 {(p.echoLossRatio*100).toFixed(2)}%</p>}
         {p.reasons.filter(code => !conflicts.some(c => c.demandId === id && c.reason === code))
           .map(code => <p key={code}>{reasonLabels[code] ?? code}</p>)}

@@ -101,3 +101,43 @@ def target_met(target, value):
 
 
 # ---- echo-probe evidence: aggregation across windows and per-target verdicts ----
+# Local policy: how long a measured window stays comparable evidence for a new negotiation.
+RTT_EVIDENCE_MAX_AGE_SECONDS = 3600
+
+
+def offered_load(rows):
+    """Who was offering how much; RTT measured under another load is not comparable."""
+    def direction(row):
+        value = (row.get('direction') or '').lower()
+        return {'uplink': 'ul', 'downlink': 'dl'}.get(value, value)
+
+    return sorted([r['ueId'], r['serviceId'], r.get('offeredBps') or 0,
+                   direction(r)] for r in rows)
+
+
+def path_identity(row, ue_id, service_id, config_revision, load):
+    return dict(ueId=ue_id, serviceId=service_id, configRevision=config_revision, load=load,
+                **{k: row.get(k) for k in ('gnbId', 'upfId', 'applicationSite', 'position', 'offeredBps')})
+
+
+def comparable_p95(history, identity, now, windows):
+    """Worst P95 of the newest `windows` probe windows of the latest round on this exact path and load.
+
+    history is newest-first (round_id, observed_epoch, sample); None means unverified.
+    """
+    run, found = None, {}
+    for round_id, observed, sample in history:
+        if sample.get('pathIdentity') != identity or (run and round_id != run):
+            continue
+        if observed is None or not 0 <= now - observed <= RTT_EVIDENCE_MAX_AGE_SECONDS:
+            continue
+        run = round_id
+        probe = sample.get('applicationProbe') or {}
+        value = (probe.get('rttMs') or {}).get('p95')
+        if (type(probe.get('received')) is int and probe['received'] >= 20
+                and type(probe.get('windowEnd')) in (int, float)
+                and type(value) in (int, float) and 0 <= value < float('inf')):
+            found[probe.get('windowEnd')] = value
+            if len(found) == windows:
+                return max(found.values())
+    return None

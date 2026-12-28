@@ -208,8 +208,10 @@ class CityDemandWorkspace:
         targeted = goal_negotiation.goal_demands(goals)
         editable = set(ids) - targeted
         resolved = resolve_city_intent(_request(source), source=source)
+        # capacity_bps is the only commissioned shared-link bound; no UPF or per-user capacity is inferred.
         result = assess(demands, resolved, self._catalog(source), editable,
-                        capacity_bps=self.capacity_bps, budget_bps=budget, capacity_required=self.path_reader is None)
+                        capacity_bps=self.capacity_bps, budget_bps=budget,
+                        capacity_required=self.path_reader is None)
         paths = {}
         if self.path_reader and resolved["resolutionStatus"] == "ready" and demands:
             paths = self.path_reader(source, resolved)
@@ -242,7 +244,12 @@ class CityDemandWorkspace:
             result["status"] = "infeasible"
             result["reasons"].append(goal_negotiation.OFFERED_REASON)
             result["alternatives"] = []
-        if propose and targeted:
+        # Limitations go last: _check_limits reports the first reason as the error code.
+        if (self.capacity_bps is None and len({d["ueId"] for d in demands}) > 1
+                and "capacity_unknown" not in result["reasons"]):
+            result["reasons"].append("capacity_unknown")
+        if propose:
+            # A rate reduction must not break any remaining target, including an ordinary service minimum.
             result["alternatives"] = [a for a in result["alternatives"] if self._assessment(
                 dict(source, serviceDemands=a["serviceDemands"]), [], budget, propose=False)["status"] != "infeasible"]
             relaxed = goal_negotiation.relax(goals, found)
@@ -274,7 +281,15 @@ class CityDemandWorkspace:
         if (type(ids) is not list or not all(type(key) is str for key in ids)
                 or len(set(ids)) != len(ids) or not set(ids) <= {d["demandId"] for d in source["serviceDemands"]}):
             raise ContractError("Unknown or repeated negotiable demand")
-        return self._assessment(source, ids, budget)
+        result = self._assessment(source, ids, budget)
+        # Passing the nominal screen is not a P95 promise. Only reported here: starting stays allowed.
+        unmet = any(c["metric"] == "rtt" for c in result["conflicts"])
+        unverified = any("measuredP95RttMs" in p and p["measuredP95RttMs"] is None
+                         for p in result.get("paths", {}).values())
+        if result["status"] == "feasible" and (unmet or unverified):
+            result["status"] = "unknown"
+            result["reasons"].append("rtt_p95_unverified" if unverified else "rtt_p95_measured_exceeded")
+        return result
 
     def negotiate(self, city_id, run_id, payload):
         terms = self.evaluate(city_id, run_id, payload)
@@ -300,7 +315,8 @@ class CityDemandWorkspace:
     def _check_limits(self, source):
         result = self._assessment(source, [], None, propose=False)
         if result["status"] == "infeasible":
-            code = result["conflicts"][0]["reason"] if result["conflicts"] else result["reasons"][0]
+            code = next((c["reason"] for c in result["conflicts"] if c["reason"] != "rtt_p95_measured_exceeded"),
+                        result["reasons"][0])
             raise ApplicationError(409, code, "Demand exceeds commissioned constraints")
 
     def freeze(self, city_id, run_id, payload):

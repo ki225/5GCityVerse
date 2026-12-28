@@ -1,8 +1,10 @@
 from collections import defaultdict
+import time
 
 from backend.onprem.domain.city.definitions import Position
 from backend.onprem.domain.intents.city_resolution import OBSERVE_CONTINUITY
-from backend.onprem.domain.intents.quality_targets import RTT_METRIC
+from backend.onprem.domain.intents.quality_targets import (
+    RTT_METRIC, comparable_p95, is_rtt_target, offered_load, path_identity)
 from backend.onprem.domain.scenarios.assurance import WINDOWS
 from backend.onprem.runtime.scenarios.nf_inventory import nf_costs
 from backend.onprem.domain.city.startup import deployed_gnb_cells, selected_gnb
@@ -67,8 +69,21 @@ def draft_paths(context, source, resolved):
     demands = [dict(d, registeredGnbId=registered(d['ueId']), position=d.get('position') or roster[d['ueId']],
                     applicationProfileRef=mappings[d['serviceId']]['applicationProfileRef'],
                     offeredBps=d['resolvedTraffic']['targetSendRateBps'],
+                    direction=d['resolvedTraffic']['direction'],
                     qualityTargets=d['resolvedQualityProfile']['targets']) for d in resolved['serviceDemands']]
-    return {key: entry['path'] for key, entry in service_plans(context, demands).items()}
+    paths = {key: entry['path'] for key, entry in service_plans(context, demands).items()}
+    coordinator = getattr(context, 'round_coordinator', None)
+    history = coordinator.direct.store.probe_history() if coordinator else []
+    load, now = offered_load(demands), time.time()
+    for d in demands:
+        path = paths.get(d['demandId'])
+        if not path or not any(is_rtt_target(t) for t in d['qualityTargets']):
+            continue
+        row = dict(gnbId=path['gnbId'], upfId=path['selectedUpfId'],
+                   applicationSite=path['applicationSite'], position=d['position'], offeredBps=d['offeredBps'])
+        identity = path_identity(row, d['ueId'], d['serviceId'], commission.city.config_revision, load)
+        path['measuredP95RttMs'] = comparable_p95(history, identity, now, WINDOWS) if path['gnbId'] else None
+    return paths
 
 
 def _route_gains(context, topology, cells, demands, assurance, protected, name):
@@ -125,8 +140,8 @@ def deployment_plan(context, demands, assurance, options):
         for change in changes:
             if change['deltaCost'] is None or (assurance.get('status') == 'met' and change['deltaCost'] >= 0):
                 continue
-            # Local policy: more control-plane replicas do not shorten a user-plane path.
-            if missed == {RTT_METRIC} and change['nfType'] != 'UPF' and change['deltaCost'] > 0:
+            # Local policy: every target is a user-plane measurement; more control-plane replicas do not fix one.
+            if missed and change['nfType'] != 'UPF' and change['deltaCost'] > 0:
                 continue
             if change['nfType'] == 'UPF':
                 if name in serving:
