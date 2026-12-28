@@ -116,6 +116,14 @@ def _bindings(current, policy):
              for role in ('targetDemandId', 'protectedDemandId')])
 
 
+def _reading(view, result, demand_id):
+    if result and result['status'] in ('met', 'violated'):
+        evidence = result['evidence']
+        if all(v['value'] is not None for v in evidence['values']) or result['consecutiveBreaches'] >= 2:
+            return result, next(s for s in view['recentIntervals']
+                                if s['demandId'] == demand_id and s['sequence'] == evidence['sequence'])
+
+
 def _observation(observed, targets):
     """Report shape of one _observe_qos result; missing evidence stays unknown."""
     result, window = observed or (None, None)
@@ -703,18 +711,32 @@ class NativeRoundCoordinator:
     async def _observe_contention(self, run, body, policy, checkpoint, ops, since, load):
         """Return (report, observation fields, outcome) of both demands, or None when not owned."""
         target_id, protected_id = policy['targetDemandId'], policy['protectedDemandId']
-        observed, protected = await self._contention_samples(run, body, policy, since, load)
-        if not (current := await load()):
+        # Local policy: a single borderline hit is not recovery. Judge both services on the
+        # same snapshot, after the write, and require a sustained outcome on the protected UE.
+        deadline = time.monotonic() + self.QOS_EVIDENCE_TIMEOUT
+        while current := await load():
+            view = dict(current, recentIntervals=_fresh(current, since))
+            states = assurance(view, body['qualityTargets'])['demands']
+            state = states[protected_id]
+            observed = _reading(view, states[target_id], target_id)
+            protected = _reading(view, state, protected_id)
+            stable = max(state['consecutiveMet'], state['consecutiveBreaches']) >= WINDOWS
+            if (stable and observed and protected) or time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(self.BASELINE_POLL)
+        else:
             return None
         observation = _observation(observed, body['qualityTargets'][target_id])
         observation['readback'] = await self._readback(run, checkpoint, ops)
         fields = dict(observation=observation, protectedObservation=dict(
-            _observation(protected, body['qualityTargets'][protected_id]), readback=None))
+            _observation(protected, body['qualityTargets'][protected_id]), readback=None,
+            # Local: exact window counts of this phase; history never infers "sustained" without them.
+            consecutiveMet=state['consecutiveMet'], consecutiveBreaches=state['consecutiveBreaches']))
         # Local policy: a readback that exists but does not prove the cap on the UPF is no evidence.
         readback = observation['readback'] or {}
         proven = readback.get('state') == 'applied' and readback.get('upfVerified') is True
         outcome = ('evidence_timeout' if not (observed and protected and proven)
-                   else 'qos_observed' if protected[0]['status'] == 'met' else 'recovery_unconfirmed')
+                   else 'qos_observed' if state['consecutiveMet'] >= WINDOWS else 'recovery_unconfirmed')
         return current['managementReport']['qosPolicy'], fields, outcome
 
     async def _replan_contention(self, run, body, load, runner, policy, chosen, first):
@@ -888,13 +910,10 @@ class NativeRoundCoordinator:
         while current := await load():
             fresh = [m for s in current.get('recentIntervals', ())
                      if s.get('demandId') == demand_id and (m := _measured_after(s, since))]
-            result = assurance(dict(current, recentIntervals=fresh),
-                               body.get('qualityTargets', {}))['demands'].get(demand_id)
-            if fresh and result and result['status'] in ('met', 'violated'):
-                # assurance() breaks the chain on overlapping windows, so the two are distinct.
-                if (all(v['value'] is not None for v in result['evidence']['values'])
-                        or result['consecutiveBreaches'] >= 2):
-                    return result, next(s for s in fresh if s.get('sequence') == result['evidence']['sequence'])
+            view = dict(current, recentIntervals=fresh)
+            result = assurance(view, body.get('qualityTargets', {}))['demands'].get(demand_id)
+            if reading := _reading(view, result, demand_id):
+                return reading
             if time.monotonic() >= deadline:
                 break
             await asyncio.sleep(self.BASELINE_POLL)

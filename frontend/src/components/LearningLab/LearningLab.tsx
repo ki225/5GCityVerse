@@ -25,7 +25,7 @@ import {IntentWorkspace} from '../../onprem/components/IntentWorkspace/IntentWor
 import {watchConnectionProgress,type ConnectionPollState} from '../../onprem/services/progress/ueConnectionProgress'
 import {AgentGovernance} from '../../city-map/components/demand/AgentGovernance'
 import {AgentAssurance} from '../../city-map/components/demand/AgentAssurance'
-import {ExperimentReview,goalWithheld,LiveManagement,NfRestore,unfinishedNote} from './ExperimentManagement'
+import {ExperimentReview,goalWithheld,LiveManagement,NfRestore,noDecisionText,unfinishedNote} from './ExperimentManagement'
 import type {ManagementGoalsValue} from '../../city-map/domain/managementGoals'
 import {summarizeReceivers} from '../../city-map/domain/startupDisplay'
 import type {AssuranceSnapshot} from '../../services/intent/managementReport'
@@ -133,6 +133,8 @@ function LearningWorkspace(){
   const final=native?.managementReport?.final
   const summary=final ? finalReceivers(final) : summarizeReceivers(native?.nativeExecution.demands)
   const assessed=final?.status
+  const measuredMet=final?.demands.filter(row=>row.status==='met').length ?? 0
+  const violated=final?.demands.filter(row=>row.status==='violated').length ?? 0
   // 本機顯示策略（非 3GPP）：AI 管理回合只由定案量測判定目標成功，沒有定案量測不預設成功。
   const managed=Boolean(native?.managementGoals)
   // 本機顯示策略（非 3GPP）：本回合執行失敗（含僅部分需求完成）時，任何量測來源都不顯示為目標成功。
@@ -235,8 +237,14 @@ function LearningWorkspace(){
               <StatusBadge status={met?'running':failed?'error':'unknown'} label={verdictMeta[met?'met':failed?'notMet':'undecided'].label}/></header>
               {withheld && assessed==='met' && <p className="text-xs text-amber-700">量測雖達標，但{withheld}，不判定為目標成功。</p>}
               {unfinishedNote(native?.managementReport) && <p className="text-xs text-amber-700">{unfinishedNote(native?.managementReport)}</p>}
-              <dl><div><dt>{final?'有定案速率的需求':terms.measured}</dt><dd>{native?summary.measured+' / '+summary.total:'—'}</dd></div>
-                <div><dt>{final?'定案合計接收速率':terms.rate}</dt><dd><PulseValue value={summary.measured?summary.mbps:undefined}>{summary.measured?summary.mbps.toFixed(2):'—'} <small>Mbps</small></PulseValue></dd></div></dl></section>
+              <dl><div><dt>{final?'QoS 量測達標需求':terms.measured}</dt>
+                <dd>{native && summary.total ? (final ? measuredMet : summary.measured)+' / '+summary.total : '—'}</dd></div>
+                <div><dt>{final?'定案合計接收速率':terms.rate}</dt><dd><PulseValue value={summary.measured?summary.mbps:undefined}>{summary.measured?summary.mbps.toFixed(2):'—'} <small>Mbps</small></PulseValue></dd></div></dl>
+              {final && <p className="mt-2 text-xs text-slate-600">
+                未達標 {violated} · 未判定 {summary.total-measuredMet-violated} · 有定案速率的需求 {summary.measured} / {summary.total}
+              </p>}
+              {native?.managementReport?.initialUpf && <p className="mt-2 text-sm">{noDecisionText(native.managementReport)}</p>}
+            </section>
             <ExecutionTimeline activity={scope ? entries.filter(e=>e.scope===scope && e.source!==terms.failed) : []} intent={intent} observedAt={formal.activeObservedAt} now={adapter.now} disconnected={Boolean(formal.error)}/>
             {native ? <details><summary>查詢其他服務意圖</summary><IntentWorkspace/></details> : <IntentWorkspace/>}
             <QosTimeline adapter={scoped} report={native?.managementReport}/>
