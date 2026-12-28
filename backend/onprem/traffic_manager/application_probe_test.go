@@ -230,20 +230,20 @@ func TestApplicationProbeRequiresAndEchoesBinding(t *testing.T) {
 }
 
 // Full control path: HTTP /v1/control -> continuousReservation -> running workload -> probe JSON.
-// The manager only binds probes to uesimtun* devices; the test re-runs itself in an
-// unprivileged network namespace whose loopback is renamed uesimtun0.
+// The manager only binds probes to ueTun* devices; the test re-runs itself in an
+// unprivileged network namespace whose loopback is renamed ueTun0.
 func TestApplicationProbeHTTPResultEchoesRequestBinding(t *testing.T) {
-	if _, err := net.InterfaceByName("uesimtun0"); err != nil {
+	if _, err := net.InterfaceByName("ueTun0"); err != nil {
 		if os.Getenv("CITYVERSE_PROBE_NETNS") == "1" {
 			t.Fatal("namespace loopback rename failed")
 		}
 		unshare, e1 := exec.LookPath("unshare")
 		_, e2 := exec.LookPath("ip")
 		if e1 != nil || e2 != nil {
-			t.Skip("unshare/ip unavailable: cannot provide a uesimtun0 device")
+			t.Skip("unshare/ip unavailable: cannot provide a ueTun0 device")
 		}
 		self, _ := os.Executable()
-		cmd := exec.Command(unshare, "-rn", "sh", "-c", `ip link set lo name uesimtun0 && ip link set uesimtun0 up && exec "$0" -test.run '^TestApplicationProbeHTTPResultEchoesRequestBinding$' -test.count=1 -test.v`, self)
+		cmd := exec.Command(unshare, "-rn", "sh", "-c", `ip link set lo name ueTun0 && ip link set ueTun0 up && exec "$0" -test.run '^TestApplicationProbeHTTPResultEchoesRequestBinding$' -test.count=1 -test.v`, self)
 		cmd.Env = append(os.Environ(), "CITYVERSE_PROBE_NETNS=1")
 		out, err := cmd.CombinedOutput()
 		if err != nil || !strings.Contains(string(out), "--- PASS: TestApplicationProbeHTTPResultEchoesRequestBinding") {
@@ -254,7 +254,7 @@ func TestApplicationProbeHTTPResultEchoesRequestBinding(t *testing.T) {
 	m, q, root := continuousFixture(t)
 	m.observationStateRoot, m.slots = root, make(chan struct{}, 8)
 	m.interfaceAddresses = func(name string) ([]string, error) {
-		if name != "uesimtun0" {
+		if name != "ueTun0" {
 			return nil, fmt.Errorf("interface unavailable")
 		}
 		return []string{"127.0.0.1"}, nil
