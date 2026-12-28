@@ -12,7 +12,8 @@ data:
       nssfName: NSSF
       supportedPlmnList: [{mcc: "208", mnc: "93"}]
       serviceNameList: [nnssf-nsselection, nnssf-nssaiavailability]
-      sbi: {scheme: http, registerIPv4: nssf, bindingIPv4: 0.0.0.0, port: 8000}
+      # TS 29.510 §6.1.6.2.2/§6.1.6.2.3, TS 29.571 §5.2.2 — advertise an FQDN to the NRF.
+      sbi: {scheme: http, registerIPv4: "nssf.{{ .Release.Namespace }}.svc.{{ .Values.free5gc.global.clusterDomain | default "cluster.local" }}", bindingIPv4: 0.0.0.0, port: 8000}
       nrfUri: http://nrf-nnrf:8000
       supportedNssaiInPlmnList:
         - plmnId: {mcc: "208", mnc: "93"}

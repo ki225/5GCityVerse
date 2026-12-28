@@ -13,9 +13,6 @@ _DECISIONS = 20
 
 def new_report(run, revision, intent_id=None, goals=None):
     report = dict(intentId=intent_id, roundId=run, revision=revision, baseline=None, final=None)
-    if goals and "sessionAmbrKbps" in goals:
-        # SMF/QER readback state of the cap (TS 23.501 §5.7.2.6), separate from the KPI verdict.
-        report["sessionAmbr"] = dict(status="pending", requested=dict(goals["sessionAmbrKbps"]))
     if goals and "qosPolicy" in goals:
         # PCC rule / Session-AMBR trial state (TS 23.503 §6.3.1, §6.4); "pending" claims nothing applied.
         report["qosPolicy"] = dict(status="pending", requested=deepcopy(goals["qosPolicy"]))

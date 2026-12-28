@@ -4,7 +4,7 @@ import {stopCityScenario,cancelScenarioSubmission,parseScenarioSubmission,retryC
 import {mayCancelQueuedSubmission,cancelledSubmissionMatches} from '../../onprem/services/scenarioStop'
 import {readDemandCatalog,createDemandDraft,readDemandDraft,saveDemandDraft,freezeDemandDraft,startDemandDraft,readDemandReadiness,submitStructuredCityDemand,readCityAdmission,
   requestDemands,validateDemandPositions,validateServiceDemands,validateManagementGoals,requestManagementGoals,WorkspaceError,type DemandCatalog,type DemandDraft,type ServiceDemand,type CityAdmission} from '../../services/intent/cityDemandWorkspace'
-import type {ManagementGoalsValue} from './managementGoals'
+import {withoutLegacyRate,type ManagementGoalsValue} from './managementGoals'
 
 export interface WorkspaceState {
   catalog: DemandCatalog|null; catalogLoadFailed: boolean; draft: DemandDraft|null; demands:ServiceDemand[]; negotiableIds?:string[]
@@ -210,7 +210,7 @@ export class CityDemandWorkspaceModel {
     if(!this.editable()){this.publish({error:'scenario_demands_not_editable'});return}
     try{validateManagementGoals(value,this.value.demands)}
     catch{this.publish({error:'management_goals_invalid'});return}
-    this.publish({managementGoals:requestManagementGoals(value),error:''})
+    this.publish({managementGoals:requestManagementGoals(withoutLegacyRate(value)),error:''})
   }
   startNextExperiment=(goals?:ManagementGoalsValue):boolean=>{
     const previous=this.value.nativeDraft
@@ -244,7 +244,8 @@ export class CityDemandWorkspaceModel {
     this.retryAction=null;this.publish({draft:null,demands:[],managementGoals:undefined,negotiableIds:[],admission:null,operationRef:null,launchStage:undefined,error:''})
   }
   save=async()=>{
-    const {catalog,draft,demands,managementGoals}=this.value
+    const {catalog,draft,demands}=this.value
+    const managementGoals=this.value.managementGoals&&withoutLegacyRate(this.value.managementGoals)
     if(!catalog||!this.editable()){this.publish({error:'scenario_demands_not_editable'});return}
     if(this.overDemandLimit()){this.publish({error:'service_demands_over_limit'});return}
     try{

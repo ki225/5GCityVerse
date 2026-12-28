@@ -8,16 +8,13 @@ import subprocess
 import tempfile
 
 from oci_artifact import inspect_oci, require, sha
-from native_artifact_profiles import HISTORICAL_GNB, REGISTRATION_PAIR
+from native_artifact_profiles import PAIR_PATCHES, REGISTRATION_PAIR
 
 CAPABILITY = "cityverse.free-ran-gnb.snssai-list/v1"
 SOURCE = "f5f7848585d69dabe2e2023de388833bb80e6581"
 BASE = "sha256:be15100a4ce6fa74161ee982657d3f61ff4438b11378160992a7b09a32682228"
 PATCHES = {"fru-gnb-ngap-id-guard.patch", "fru-gnb-initial-nas-length.patch",
            "fru-gnb-pdu-timeout.patch", "fru-gnb-uplink-order.patch", "fru-gnb-service-slices.patch"}
-RECIPE = {"backend/onprem/images/fru-gnb-image/build.py",
-          "backend/onprem/images/fru-gnb-image/capability_checks.py",
-          "backend/onprem/images/oci_overlay.py"} | {"backend/onprem/images/patches/" + p for p in PATCHES}
 
 
 def regular_file(root, relative):
@@ -29,10 +26,11 @@ def regular_file(root, relative):
     return path
 
 
-def verify_from_environment(image, gnb_configuration, *, profile=HISTORICAL_GNB, registration_profile=None, multi_upf=False):
-    require(profile in (HISTORICAL_GNB, REGISTRATION_PAIR), "unsupported reviewed artifact profile")
-    patches = PATCHES | ({"fru-registration-v1.patch", "fru-membership-v1.patch", "fru-registration-nssai-v1.patch"}
-                         if profile == REGISTRATION_PAIR else set())
+def verify_from_environment(image, gnb_configuration, *, registration_profile=None):
+    profile = REGISTRATION_PAIR
+    patches = PATCHES | PAIR_PATCHES.keys() | {
+        "fru-registration-v1.patch", "fru-membership-v1.patch", "fru-registration-nssai-v1.patch",
+    }
     recipe = {"backend/onprem/images/" + profile.builder + "/" + name
               for name in ("build.py", "capability_checks.py")}
     recipe |= {"backend/onprem/images/oci_overlay.py"} | {"backend/onprem/images/patches/" + p for p in patches}
@@ -42,23 +40,7 @@ def verify_from_environment(image, gnb_configuration, *, profile=HISTORICAL_GNB,
     root = Path(directory).resolve(strict=True)
     receipt_bytes = regular_file(root, "build-receipt.json").read_bytes()
     receipt = json.loads(receipt_bytes)
-    cell_patch = 'fru-gnb-serving-cell.patch'
-    if profile == REGISTRATION_PAIR and cell_patch in receipt['patchesSha256']:
-        require(receipt['patchesSha256'][cell_patch]=='c14ca2e5b67b811b468cc99ee35baf124189b61bc12f32c4180a8c9748abf30b',
-                'unexpected serving-cell identity patch')
-        patches.add(cell_patch)
-        recipe.add('backend/onprem/images/patches/'+cell_patch)
-    routing = {
-        "fru-multi-upf.patch": "2411404030ac06581af3544847070a945ad9548298aaeb0cadffb3e1db11371f",
-        "fru-ue-reconnect.patch": "ed5347c9de225d51a66ebad7483dbb5dc7bef876efd63bbb43f6a2953f905c11",
-    }
-    if "fru-dynamic-qos.patch" in receipt["patchesSha256"]:
-        routing["fru-dynamic-qos.patch"] = "d30c0c21ff2f7939cf36ed3d267cb959db369e0ff697c874a7047906c3888770"
-    if multi_upf or routing.keys() & receipt["patchesSha256"].keys():
-        require(profile == REGISTRATION_PAIR and routing.items() <= receipt["patchesSha256"].items(),
-                "multi-UPF city requires the routing and reconnect image")
-        patches.update(routing)
-        recipe.update("backend/onprem/images/patches/" + name for name in routing)
+    require(PAIR_PATCHES.items() <= receipt["patchesSha256"].items(), "expected the current Free-RAN-UE pair")
     require(receipt["schemaVersion"] == "cityverse.native-image-capability/v1"
             and receipt["sourceRepository"] == "https://github.com/free-ran-ue/free-ran-ue"
             and receipt["sourceCommit"] == SOURCE and receipt["baseManifestDigest"] == BASE
@@ -68,9 +50,7 @@ def verify_from_environment(image, gnb_configuration, *, profile=HISTORICAL_GNB,
             "artifact image does not match rendered workload")
     require(receipt["testsPassed"] is True and receipt["capabilities"] == list(profile.capabilities),
             "trusted build lacks required tests/capability")
-    # Previously commissioned images retain their original recipe paths.
-    legacy_recipe = (recipe - {"backend/onprem/images/oci_overlay.py"}) | {"scripts/onprem/package_nas_fix_oci.py"}
-    require(set(receipt["recipeSha256"]) in (recipe, legacy_recipe) and set(receipt["patchesSha256"]) == patches,
+    require(set(receipt["recipeSha256"]) == recipe and set(receipt["patchesSha256"]) == patches,
             "artifact recipe file set differs")
     for patch, digest in receipt["patchesSha256"].items():
         require(receipt["recipeSha256"]["backend/onprem/images/patches/" + patch] == digest,
@@ -86,13 +66,11 @@ def verify_from_environment(image, gnb_configuration, *, profile=HISTORICAL_GNB,
                 "artifact source checksum mismatch: " + relative)
     tests = regular_file(root, "tests.log").read_bytes()
     require(b"FAIL" not in tests and b"PASS" in tests, "artifact test evidence failed")
-    if multi_upf:
-        require(b"PASS: TestMultiUPFSameTeid" in tests and b"PASS: TestManagedReconnectBoundToSession" in tests,
-                "missing native UPF routing and reconnect tests")
-    if cell_patch in patches:
-        require(all(b"PASS: TestServingCellIdentityOnNGAPWire/"+cell in tests
-                    for cell in (b"000351",b"000352",b"000353",b"000354")),
-                "artifact lacks four distinct NGAP cell-location tests")
+    require(b"PASS: TestMultiUPFSameTeid" in tests and b"PASS: TestManagedReconnectBoundToSession" in tests,
+            "missing native UPF routing and reconnect tests")
+    require(all(b"PASS: TestServingCellIdentityOnNGAPWire/" + cell in tests
+                for cell in (b"000351", b"000352", b"000353", b"000354")),
+            "artifact lacks four distinct NGAP cell-location tests")
     binary = inspect_oci(regular_file(root, profile.archive).read_bytes(), receipt)
     require(sha(regular_file(root, "free-ran-ue").read_bytes()) == sha(binary), "loose and OCI binary differ")
     # Execute image bytes only after integrity checks, never an unrelated path.
@@ -116,7 +94,6 @@ def verify_from_environment(image, gnb_configuration, *, profile=HISTORICAL_GNB,
         result = subprocess.run(command, cwd=work, capture_output=True, text=True,
                                 timeout=15, env={"PATH": "/usr/bin:/bin", "LANG": "C"})
         require(result.returncode != 0, "verified binary accepts empty service list")
-        if profile == REGISTRATION_PAIR:
-            from native_pair_checks import check_pair_cli
-            check_pair_cli(executable, work, gnb_configuration, source, registration_profile)
+        from native_pair_checks import check_pair_cli
+        check_pair_cli(executable, work, gnb_configuration, source, registration_profile)
     return True

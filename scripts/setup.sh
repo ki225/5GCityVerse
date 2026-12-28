@@ -7,7 +7,7 @@
 # Images default to ~/cityverse-images (written by `make`). Override with
 #   [--gnb-artifact-dir DIR] [--traffic-manager-archive FILE]
 #   [--webconsole-credentials FILE] [--smf-archive FILE] [--pcf-archive FILE]
-#   [--amf-archive FILE]   (required with --pcf-archive; `make image-pcc` writes both)
+#   [--amf-archive FILE]   (default: managed-amf.tar from make image-amf or image-pcc)
 #
 # Standalone operations: ./scripts/setup.sh [--onprem] --check|--start [options]
 # Use --yes for unattended commissioning. The server brings up core and RAN,
@@ -35,7 +35,7 @@ _home=$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)
 IMG_DIR=${CITYVERSE_IMAGES_DIR:-$_home/cityverse-images}
 NODE_BIN='' GNB_DIR=$IMG_DIR/ue TM_ARCHIVE=$IMG_DIR/traffic-manager.oci.tar
 WEB_CREDS=${CITYVERSE_ONPREM_WEBCONSOLE_CREDENTIALS_FILE:-$IMG_DIR/webconsole-login.json}
-SMF_ARCHIVE=$IMG_DIR/managed-smf.tar PCF_ARCHIVE='' AMF_ARCHIVE='' ASSUME_YES=0
+SMF_ARCHIVE=$IMG_DIR/managed-smf.tar PCF_ARCHIVE='' AMF_ARCHIVE=$IMG_DIR/managed-amf.tar ASSUME_YES=0
 KUBECONFIG_PATH=/etc/kubernetes/admin.conf PY='' TIMEOUT_MIN=240 INTERVAL=1
 FRONTEND_PORT=5173 BACKEND_PORT=8000
 while [[ $# -gt 0 ]]; do

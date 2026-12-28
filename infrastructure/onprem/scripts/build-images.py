@@ -23,6 +23,8 @@ from pathlib import Path
 
 import yaml
 
+from validation.native_artifact_profiles import PAIR_PATCHES, REGISTRATION_PAIR
+
 CHART = Path(__file__).resolve().parents[1]
 ROOT = CHART.parents[1]
 MANIFEST = CHART / 'images.yaml'
@@ -145,7 +147,7 @@ def import_command(archive, ref):
     return shlex.join(['sudo', 'python3', str(script), str(archive), ref])
 
 
-def docker_save_digest(path, tag):
+def docker_save_digest(path, tag, revision):
     """Verify the one manifest a `docker save` archive holds for tag; return (archive, digest)."""
     archive = Path(path).resolve(strict=True)
     with tarfile.open(archive) as image:
@@ -158,6 +160,16 @@ def docker_save_digest(path, tag):
         content = image.extractfile('blobs/sha256/' + digest.split(':')[1]).read()
         if 'sha256:' + hashlib.sha256(content).hexdigest() != digest or not json.loads(content).get('layers'):
             fail('archive manifest is invalid for ' + tag, 2)
+        # The managed tags are reused across releases. Refuse a stale NF before import.
+        config_digest = json.loads(content).get('config', {}).get('digest', '')
+        if not re.fullmatch(r'sha256:[0-9a-f]{64}', config_digest):
+            fail('missing OCI config digest for ' + tag, 2)
+        config = image.extractfile('blobs/sha256/' + config_digest[7:]).read()
+        if hashlib.sha256(config).hexdigest() != config_digest[7:]:
+            fail('invalid OCI config for ' + tag, 2)
+        labels = json.loads(config).get('config', {}).get('Labels') or {}
+        if labels.get('org.opencontainers.image.revision') != revision:
+            fail('expected free5GC v4.3.1 revision ' + revision + ' for ' + tag, 2)
     return archive, digest
 
 
@@ -171,15 +183,15 @@ def cmd_values(args):
     # ends of the simulated N1/N2 modification procedure.
     if args.managed_pcf_archive is not None and (not args.managed_smf_archive or not args.native_pair_dir):
         fail('--managed-pcf-archive requires --managed-smf-archive and --native-pair-dir', 2)
-    overlay, commands, seen = {}, [], 0
+    overlay, commands = {}, []
     if args.traffic_manager_archive:
         archive = Path(args.traffic_manager_archive).resolve(strict=True)
         with tarfile.open(archive) as image:
             manifest, = json.load(image.extractfile('index.json'))['manifests']
             digest = manifest['digest']
             tag = manifest.get('annotations', {}).get('org.opencontainers.image.ref.name', '')
-            if not re.fullmatch(r'(?:docker.io/)?cityverse/traffic-manager:[A-Za-z0-9_.-]+', tag):
-                fail('expected a traffic manager OCI export', 2)
+            if tag.removeprefix('docker.io/') != 'cityverse/traffic-manager:fru-v1':
+                fail('expected a cityverse/traffic-manager:fru-v1 OCI export', 2)
             if not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
                 fail('traffic manager OCI manifest digest is invalid', 2)
             blob = image.extractfile('blobs/sha256/' + digest[7:]).read()
@@ -188,65 +200,50 @@ def cmd_values(args):
         ref = 'docker.io/cityverse/traffic-manager@' + digest
         merge(overlay, nest('images.traffic', ref))
         commands.append(import_command(archive, ref))
+    images = load()
     if args.managed_smf_archive:
         archive, digest = docker_save_digest(args.managed_smf_archive,
-                                             'docker.io/cityverse/smf:managed-session-qos')
+                                             'docker.io/cityverse/smf:v4.3.1-pcc',
+                                             images['smf']['upstream']['commit'])
         ref = 'docker.io/cityverse/smf@' + digest
-        merge(overlay, nest('images.smf', ref))
+        merge(overlay, nest(images['smf']['chartValue'], ref))
         commands.append(import_command(archive, ref))
     if args.managed_pcf_archive is not None:
-        archive, digest = docker_save_digest(args.managed_pcf_archive, 'docker.io/cityverse/pcf:dynamic-pcc')
+        archive, digest = docker_save_digest(args.managed_pcf_archive,
+                                             'docker.io/cityverse/pcf:dynamic-pcc',
+                                             images['pcf']['upstream']['commit'])
         # The free5GC subchart takes name and tag separately and renders name:tag.
-        merge(overlay, nest('free5gc.free5gc-pcf.pcf.image',
+        merge(overlay, nest(images['pcf']['chartValue'],
                             {'name': 'docker.io/cityverse/pcf', 'tag': 'dynamic-pcc@' + digest}))
         commands.append(import_command(archive, 'docker.io/cityverse/pcf@' + digest))
     if args.managed_amf_archive is not None:
-        tag = 'd2020abc-cas-membership-v1-oam-array-n1-id'
-        archive, digest = docker_save_digest(args.managed_amf_archive, 'docker.io/cityverse/amf:' + tag)
-        merge(overlay, nest('free5gc.free5gc-amf.amf.image',
+        tag = 'c4da2f56-membership-v1-n1-id'
+        archive, digest = docker_save_digest(args.managed_amf_archive,
+                                             'docker.io/cityverse/amf:' + tag,
+                                             images['amf']['upstream']['commit'])
+        merge(overlay, nest(images['amf']['chartValue'],
                             {'name': 'docker.io/cityverse/amf', 'tag': tag + '@' + digest}))
         commands.append(import_command(archive, 'docker.io/cityverse/amf@' + digest))
-    for name, entry in load().items():
-        if entry['kind'] != 'built' or not entry.get('receipt'):
-            continue
-        if args.native_pair_dir and name != 'ue':
-            continue
-        directory = Path(args.native_pair_dir) if args.native_pair_dir else Path(args.build_root) / name
-        receipt_path = directory / entry['receipt']
-        if not receipt_path.is_file():
-            continue
-        seen += 1
-        receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
-        ref = receipt.get('image', '')
-        if not DIGEST_REF.match(ref) or not ref.startswith(entry['repository'] + '@'):
-            fail('%s receipt image %r does not match %s@sha256:<digest>' % (name, ref, entry['repository']), 2)
-        commit = entry.get('upstream', {}).get('commit')
-        if commit and receipt.get('sourceCommit') not in (None, commit):
-            fail('%s receipt was built from %s, manifest pins %s' % (name, receipt.get('sourceCommit'), commit), 2)
-        if args.native_pair_dir:
-            # Full OCI/source/config verification runs in the native post-renderer.
-            if (receipt.get('mode') != 'registration' or
-                    'cityverse.ue-nssai-authorization/v1' not in receipt.get('capabilities', ()) or
-                    ref.rsplit('@', 1)[1] != receipt.get('manifestDigest')):
-                fail('expected the registration pair receipt with NSSAI authorization', 2)
-            if args.require_serving_cell_identity and receipt.get('patchesSha256',{}).get('fru-gnb-serving-cell.patch') != 'c14ca2e5b67b811b468cc99ee35baf124189b61bc12f32c4180a8c9748abf30b':
-                fail('Build the current registration pair to obtain distinct NGAP cell identities', 2)
-            if args.managed_pcf_archive is not None:
-                patch = ROOT / 'backend/onprem/images/patches/fru-dynamic-qos.patch'
-                if receipt.get('patchesSha256', {}).get(patch.name) != hashlib.sha256(patch.read_bytes()).hexdigest():
-                    fail('Dynamic PCC requires a current gNB/UE pair. Rebuild with make image-ue in a fresh BUILD directory.', 2)
-            merge(overlay, nest('images.gnb', ref))
-        if entry.get('chartValue'):
-            merge(overlay, nest(entry['chartValue'], ref))
-        archive = receipt.get('archive')
-        if args.native_pair_dir:
-            archive = directory.resolve() / entry['artifact']
-            if not archive.is_file():
-                fail('registration pair archive missing: %s' % archive, 2)
-        if archive and entry.get('tag'):
-            commands.append(import_command(archive, ref))
-    if not seen:
-        fail('no build receipt found under %s' % (args.native_pair_dir or args.build_root), 1)
+    entry = images['ue']
+    directory = Path(args.native_pair_dir) if args.native_pair_dir else Path(args.build_root) / 'ue'
+    receipt_path = directory / entry['receipt']
+    if not receipt_path.is_file():
+        fail('no registration pair receipt found under %s' % directory, 1)
+    receipt = json.loads(receipt_path.read_text(encoding='utf-8'))
+    ref = receipt.get('image', '')
+    # Full OCI/source/config verification runs in the native post-renderer.
+    if (not DIGEST_REF.fullmatch(ref) or not ref.startswith(entry['repository'] + '@')
+            or receipt.get('sourceCommit') != entry['upstream']['commit']
+            or receipt.get('mode') != REGISTRATION_PAIR.mode
+            or receipt.get('capabilities') != list(REGISTRATION_PAIR.capabilities)
+            or ref.rsplit('@', 1)[1] != receipt.get('manifestDigest')
+            or not PAIR_PATCHES.items() <= receipt.get('patchesSha256', {}).items()):
+        fail('expected the current Free-RAN-UE registration pair. Rebuild with make image-ue.', 2)
+    archive = directory.resolve() / entry['artifact']
+    if not archive.is_file():
+        fail('registration pair archive missing: %s' % archive, 2)
+    merge(overlay, nest(entry['chartValue'], ref))
+    commands.append(import_command(archive, ref))
     if args.hostname:
         # render.sh --values REPLACES the default Ubuntu overlay (value.yaml),
         # so start from it with this node's hostname and add the built digests.
@@ -285,7 +282,7 @@ def main():
                    help='Require the reviewed gNB cell identity fix for multi-gNB deployment')
     p.add_argument('--output')
     p.add_argument('--hostname', help='Kubernetes node hostname; include the default Ubuntu overlay for it')
-    p.add_argument('--managed-smf-archive', help='OCI archive from docker save cityverse/smf:managed-session-qos')
+    p.add_argument('--managed-smf-archive', help='OCI archive from docker save cityverse/smf:v4.3.1-pcc')
     p.add_argument('--managed-pcf-archive', help='OCI archive from docker save cityverse/pcf:dynamic-pcc; omit to keep the stock PCF')
     p.add_argument('--managed-amf-archive', help='OCI archive from docker save of the N1 Content-ID fixed AMF; required with --managed-pcf-archive')
     p.add_argument('--traffic-manager-archive', help='OCI archive from the source-built patched traffic manager')

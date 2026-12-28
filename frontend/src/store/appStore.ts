@@ -117,7 +117,6 @@ const DEFAULT_PODS: ComponentPods[] = [
   { component: 'NRF',  pods: [], desired: 0 },
   { component: 'UDR',  pods: [], desired: 0 },
   { component: 'AUSF', pods: [], desired: 0 },
-  { component: 'UERANSIM', pods: [], desired: 0 },
   { component: 'IPERF3', pods: [], desired: 0 },
 ]
 
@@ -165,7 +164,7 @@ function withResidentProbe(metrics: NetworkMetrics): NetworkMetrics {
     ...metrics,
     ueTunProbe: {
       ready: true,
-      interface: 'uesimtun0',
+      interface: 'ueTun0',
       throughputMbps: sample.throughputMbps!,
       measurementSource: 'resident-tun-iperf3',
     },

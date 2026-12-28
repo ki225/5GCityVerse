@@ -1,7 +1,7 @@
-FROM golang@sha256:ea341baa9bd5ba6784f6d7161ace70544349a6242d54d34a0fbfd2c4d51c9d58 AS builder
-
+FROM golang:1.26.2@sha256:7095ad02810845fa35d1fb090b8e57dd20dce4ca36b29b42951802350d2ec90e AS builder
+ENV GOTOOLCHAIN=local GOMAXPROCS=2
 WORKDIR /src
-ADD --checksum=sha256:38d5a5f741e9527a7652c35c30825f15f4e43aab18420c2669ab26c93966e480 https://codeload.github.com/free5gc/pcf/tar.gz/df6c0daacbc7fe5f610f19665e169f013eb05721 /tmp/pcf.tar.gz
+ADD --checksum=sha256:8cb097bd3e00e0cdbbfe4ac68697e49f8647bc9e47c27b4e24cccda42ab37503 https://codeload.github.com/free5gc/pcf/tar.gz/9103d58dccfdd3204c530e96b02ccb183d04cff3 /tmp/pcf.tar.gz
 RUN tar -xzf /tmp/pcf.tar.gz -C /src --strip-components=1 \
     && rm /tmp/pcf.tar.gz \
     && go mod download && go mod verify
@@ -12,8 +12,22 @@ RUN sed -i 's/\r$//' /tmp/dynamic-pcc.patch \
     && go test -mod=readonly -p 1 ./internal/... \
     && CGO_ENABLED=0 go build -trimpath -mod=readonly -buildvcs=false -ldflags="-s -w" -o /out/pcf ./cmd
 
-FROM free5gc/pcf:v4.2.2@sha256:b6208c82a02917cb6d620336d1245c00d875254e2c9bd28416c2e250a43453a4
+FROM free5gc/pcf:v4.3.1@sha256:8777ef31f1926ffe65b48372a27630c501cf3ecb4921ba2a44e79ad7483136ae AS upstream
+
+# Keep tini and the shell used by Helm probes. Certificates come from the
+# deployment, so no upstream sample key or build receipt enters any layer.
+FROM scratch AS runtime
+COPY --from=upstream /bin/ /bin/
+COPY --from=upstream /lib/ /lib/
+COPY --from=upstream /etc/ /etc/
+COPY --from=upstream /usr/ /usr/
+COPY --from=upstream /sbin/tini /sbin/tini
+WORKDIR /free5gc
+ENV F5GC_MODULE=pcf
+EXPOSE 8000/tcp
+VOLUME ["/free5gc/cert", "/free5gc/config"]
+CMD ["/sbin/tini", "--", "./pcf"]
 LABEL org.opencontainers.image.source="https://github.com/free5gc/pcf" \
-      org.opencontainers.image.revision="df6c0daacbc7fe5f610f19665e169f013eb05721" \
-      io.cityverse.pcf.patch-revision="dynamic-pcc-v1"
+      org.opencontainers.image.revision="9103d58dccfdd3204c530e96b02ccb183d04cff3" \
+      io.cityverse.pcf.capability="dynamic-pcc-v1"
 COPY --from=builder /out/pcf /free5gc/pcf

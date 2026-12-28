@@ -13,7 +13,7 @@ from backend.onprem.domain.scenarios.lifecycle import round_released
 from backend.onprem.storage.core.connection import OperationalError, SQLITE_BUSY, SQLITE_LOCKED
 from backend.onprem.domain.city.scenario import ScenarioDefinition
 from backend.onprem.intents.planning import scenario_tasks
-from backend.onprem.runtime.scenarios import pcc, session_ambr
+from backend.onprem.runtime.scenarios import pcc
 from backend.onprem.runtime.scenarios.decision_actions import restore_scale, scale_debts
 from backend.onprem.runtime.scenarios.demand_resources import DemandResources, labels
 from backend.onprem.runtime.traffic.scenario_job import ScenarioJob, echo_profile
@@ -22,6 +22,9 @@ from backend.onprem.storage.scenario.direct_rounds import DirectRounds
 
 
 LOG = logging.getLogger(__name__)
+# Local policy: the direct QER cap is removed, so an earlier written or uncertain cap stays unproven.
+_LEGACY_CAP = ('Session-AMBR cap of the removed direct QER path was written or is uncertain; '
+               'it cannot be verified or restored here')
 
 
 class _Stopped(Exception):
@@ -61,8 +64,11 @@ class CityScenarioExecution:
             config, catalog = {}, {'profileBindings': {}}
             setup_error = str(error) or type(error).__name__
         # Local policy: an authorised PCC trial (TS 29.514 §4.2.2 N5) never runs silently without its PCF.
-        if (body.get('managementGoals') or {}).get('qosPolicy') and not os.environ.get('CITYVERSE_PCF_ORIGIN'):
+        goals = body.get('managementGoals') or {}
+        if goals.get('qosPolicy') and not os.environ.get('CITYVERSE_PCF_ORIGIN'):
             setup_error = setup_error or 'Dynamic PCC is not commissioned'
+        if 'sessionAmbrKbps' in goals:  # A stored round never resumes or converts to another policy.
+            setup_error = 'sessionAmbrKbps is retired; this round cannot resume, end it'
         slots = defaultdict(list)
         for slot, pin in sorted(catalog['profileBindings'].items(), reverse=True):
             slots[pin['ref']].append(slot)
@@ -162,8 +168,6 @@ class CityScenarioExecution:
                                 raise RuntimeError(f'Saved {kind} incarnation {uid} is missing')
                     if row.get('receiverVerified') and row['state'] == 'traffic-active':
                         if reconcile:
-                            step = 'session-ambr'
-                            await session_ambr.apply(self, run, ops, row)
                             await native('traffic-started', job.start)
                             await native('traffic-active', job.first_interval)
                         self.monitor(run, row)
@@ -216,8 +220,6 @@ class CityScenarioExecution:
                     else:
                         await skip('latency-applied')
                     await native('probe-verified', ops.probe)
-                    step = 'session-ambr'
-                    await session_ambr.apply(self, run, ops, row)
                     await native('traffic-started', job.start)
                     await native('traffic-active', job.first_interval)
                     self.monitor(run, row)
@@ -257,15 +259,6 @@ class CityScenarioExecution:
         errors = [r['reason'] for r in rows if r.get('state') == 'failed']
         if stage == 'failed' and not errors and any(r.get('state') == 'cancelled' for r in rows):
             stage = 'cleaning'  # A stopped startup is not a failure; end() is waiting to clean it.
-        if stage == 'failed':
-            # A failed round stays unreleased until ended; do not leave its cap installed meanwhile.
-            for row in rows:
-                if row.get('ambrSessionRef'):
-                    try:
-                        async with self.context.resource_locks.hold('ue:' + row['ueId'], timeout=None):
-                            await session_ambr.restore(self, run, row)
-                    except Exception as error:
-                        LOG.warning('Round %s Session-AMBR restore: %s', run, error)
         while True:
             try:
                 return await self.save(run, stage=stage, errors=errors, deferred_failures=deferred_failures,
@@ -366,6 +359,8 @@ class CityScenarioExecution:
             await self.coordinator.pcc_callback.close((run, demand))
             return
         current = await asyncio.to_thread(self.store.current, run)
+        if 'qosPolicy' not in current['managementReport']:
+            raise RuntimeError(_LEGACY_CAP)  # A checkpoint of a retired trial is kept, never acted on.
         report = dict(current['managementReport']['qosPolicy'])
         report.pop('restoreFailure', None)
 
@@ -464,19 +459,19 @@ class CityScenarioExecution:
         rows = current['startupReceipt']['demands']
         cache = self.context.kube_cache
         latency = ScenarioLatency(self.context, self.store, run)
+        # A persisted 'before' preceded every direct write, so without it nothing was changed.
+        cap = (current.get('managementReport') or {}).get('sessionAmbr')
+        cap_error = None
+        if cap and cap['status'] not in ('restored', 'failed'):
+            cap_error = _LEGACY_CAP if 'before' in cap else None
+            await self.save(run, sessionAmbr=dict(cap, status='blocked' if cap_error else 'failed'))
         async def clean(row):
             demand = row['demandId']
             if row.get('cleanupStatus') == 'verified':
                 return
             try:
                 async with self.context.resource_locks.hold('ue:' + row['ueId'], timeout=None):
-                    # Restore first; an unproven restore blocks release but not the rest of cleanup.
-                    ambr_error = None
-                    try:
-                        await session_ambr.restore(self, run, row)
-                    except Exception as error:
-                        ambr_error = str(error) or type(error).__name__
-                    # Unlike the QER cap, an unproven PCC removal keeps the traffic and PDU session.
+                    # An unproven PCC removal keeps the traffic and PDU session.
                     await self.revoke_qos(run, row)
                     if row.get('podName') and row.get('podUid'):
                         job = ScenarioJob(cache, row)
@@ -518,8 +513,8 @@ class CityScenarioExecution:
                     await latency.reconcile(row.get('latencyTargets', []))
                     if row.get('podName') and self.context.city_bootstrap.resident_state(row['ueId']) != 'registered':
                         raise RuntimeError(f"{row['ueId']} UE is not registered on a live Pod; recovery is unproven")
-                    if ambr_error:
-                        raise RuntimeError(f'Session-AMBR restore is unproven: {ambr_error}')
+                    if cap_error:  # Blocks release, but not the cleanup above.
+                        raise RuntimeError(cap_error)
                     await self.save(run, demand, cleanupStatus='verified', slotReleased=True, cleanupError=None)
             except Exception as error:
                 await self.save(run, demand, cleanupStatus='blocked', cleanupError=str(error) or type(error).__name__)

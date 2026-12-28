@@ -79,7 +79,9 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,ta
   const demand=state.demands.length===1?state.demands[0]:undefined
   const trafficDirection=demand && catalog?.catalog.services[demand.serviceId]?.trafficProfiles[demand.traffic.profileId]?.direction
   const reconciling=state.uncertain&&!state.launchStage
-  const dirty=!state.draft||state.draft.status==='draft'&&(!state.managementGoals||model.hasUnsavedChanges())
+  // 本機策略：含舊版直接 QER 欄位的草稿不得啟動；重新保存（或複製）只移除該欄位，不新增任何授權。
+  const legacyRate=Boolean(state.draft?.managementGoals?.sessionAmbrKbps)&&!state.draft?.nativeExecution.submission
+  const dirty=legacyRate||!state.draft||state.draft.status==='draft'&&(!state.managementGoals||model.hasUnsavedChanges())
   async function save(){
     if(editing){onGoals?.();return}
     if(!state.managementGoals&&model.editable())model.setManagementGoals(defaultGoals)
@@ -131,9 +133,9 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,ta
       <div role="tabpanel" id="learn-goals-panel" aria-labelledby="learn-goals-tab" hidden={tab!=='goals'} className="space-y-3">
       <ManagementGoals onDirty={setEditing} demands={state.demands} trafficDirection={trafficDirection} value={goals} onChange={model.setManagementGoals} disabled={!editable} pccAvailable={catalog.limits?.dynamicPcc===true}
         scope={state.draft?{cityId:state.draft.cityDefinitionRef.cityId,runId:state.draft.scenarioRunId,revision:state.draft.revision,phase:'setup'}:undefined}
-        saved={editable&&!state.launchStage&&!model.hasUnsavedChanges()}/>
+        saved={editable&&!state.launchStage&&!legacyRate&&!model.hasUnsavedChanges()}/>
       {editing&&<p role="status" className="text-amber-700">請先套用或還原編輯中的管理目標。</p>}
-      {!editing&&editable&&state.draft&&!model.hasUnsavedChanges()&&<IntentNegotiation
+      {!editing&&editable&&state.draft&&!legacyRate&&!model.hasUnsavedChanges()&&<IntentNegotiation
         catalog={catalog} draft={state.draft} negotiableIds={state.negotiableIds??[]} onBlocked={setNegotiating} onSettled={()=>void model.refresh()}/>}
       <section className="learning-summary text-xs" aria-label="本次生效設定">
         <h4 className="font-bold">本次生效設定</h4>
@@ -144,12 +146,12 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,ta
           <div><dt>自動擴縮資源</dt><dd>{goals.allowScaling?'允許':'不允許'}</dd></div>
           <div><dt>自動重新連線</dt><dd>{goals.allowReconnect?'允許':'不允許'}</dd></div>
           <div><dt>決策次數上限</dt><dd>{goals.maxDecisions} 次</dd></div>
-          <div><dt>速率上限實驗</dt><dd>{goals.sessionAmbrKbps?`上行 ${goals.sessionAmbrKbps.uplink}／下行 ${goals.sessionAmbrKbps.downlink} kbps（non-GBR 共用）`:'未啟用'}</dd></div>
           <div><dt className="shrink-0">PCF QoS 政策</dt><dd className="min-w-0 text-right">{goals.qosPolicy ? qosPolicySummary(goals.qosPolicy, trafficDirection) : '未授權'}</dd></div>
         </dl>
+        {legacyRate&&<p role="status" className="text-amber-700">此設定含已停用的直接 QER 限速（僅供歷史查看），不會執行，也不會轉為 PCF 授權。{state.draft?.status==='draft'?'請按「保存管理目標」移除後再啟動。':'請複製到新草稿後再啟動。'}</p>}
         <p role="status">{negotiating?'請先確認協商結果。':dirty?'尚有未保存的設定，保存後才能啟動。':'以上為已保存的設定，啟動後生效。'}</p>
       </section>
-      {state.draft?.status==='frozen'&&!locked&&!state.draft.nativeExecution.submission&&state.error&&
+      {state.draft?.status==='frozen'&&!locked&&!state.draft.nativeExecution.submission&&(state.error||legacyRate)&&
         <button type="button" disabled={state.pending||state.uncertain} className="text-xs underline" onClick={model.copyUnstarted}>複製到新草稿並清除授權</button>}
       <p data-testid="city-reattach-notice" className="text-xs text-amber-700">若位置使 UE 改由另一座 gNB 服務，啟動時會重建 UE 並重新註冊，PDU 工作階段與傳輸會中斷（不是換手）。要求嚴格連線保持的需求會被阻擋。</p>
       <div className="learning-actions text-xs">

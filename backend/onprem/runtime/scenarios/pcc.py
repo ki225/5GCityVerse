@@ -16,12 +16,12 @@ import asyncio
 import ipaddress
 import json
 import os
+import socket
 import uuid
 
 import httpx
 
 from backend.onprem.domain.scenarios.n5_app_session import GBR_FIVE_QI, PROFILE_5QI, app_session_context
-from backend.onprem.runtime.scenarios import session_ambr
 
 _BASE = '/npcf-policyauthorization/v1/app-sessions'
 # Local bounds. The HTTP timeout exceeds the PCF's 15 s wait for the SMF.
@@ -52,6 +52,25 @@ def _qers(smf):
                   key=lambda q: q['id'])
 
 
+def _read_policy(target):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
+        client.settimeout(15)
+        client.connect(os.environ['CITYVERSE_MANAGED_QOS_SOCKET'])
+        client.send(json.dumps(dict(target, phase='policy-read')).encode())
+        raw = client.recv(65536)
+    reply = json.loads(raw) if raw else None
+    if not isinstance(reply, dict) or not reply:
+        raise RuntimeError('Invalid SMF policy readback')
+    if reply.get('error'):
+        raise RuntimeError('SMF managed QoS: ' + str(reply['error']))
+    return reply
+
+
+def _target(context, row):
+    binding = next(b for b in context.bootstrap_commission.bindings if b.ue_id == row['ueId'])
+    return dict(identity=dict(supi=binding.supi, sessionId=row['pduSessionId']), ueIp=row['ueIp'])
+
+
 async def _native(ops, identity):
     row = ops.row
     native = await ops.control('status')
@@ -66,10 +85,10 @@ async def _native(ops, identity):
 
 
 async def _smf(ops, epoch=None):
-    target = session_ambr._target(ops.context, ops.row)
+    target = _target(ops.context, ops.row)
     if epoch:  # Pins the read to the SM context of the baseline.
         target['identity']['smContextRef'] = epoch
-    smf = await asyncio.to_thread(session_ambr._call, dict(target, phase='policy-read'))
+    smf = await asyncio.to_thread(_read_policy, target)
     if epoch and (smf['smContextRef'] != epoch or smf['establishedEpoch'] != epoch):
         raise PccError(_CHANGED)
     return smf
@@ -149,7 +168,7 @@ def _request(ops, qos, notif_uri):
         body = app_session_context(
             row, service, notif_uri, five_qi=five_qi, max_bps=bps[0], gfbr_bps=bps[1] or None,
             gbr_authorized=qos.get('allowGbr') is True, session_ambr=profile == 'session',
-            supi=session_ambr._target(ops.context, row)['identity']['supi'])
+            supi=_target(ops.context, row)['identity']['supi'])
     except ValueError:
         # The converter may name a private flow endpoint. Only a stable reason reaches history.
         raise PccError('invalid_af_request') from None
@@ -214,7 +233,7 @@ async def capture(ops):
     row = ops.row
     identity = dict(demandId=row['demandId'], sessionId=row['pduSessionId'], ueIp=row['ueIp'],
                     generation=row['sessionKey']['generation'],
-                    supi=session_ambr._target(ops.context, row)['identity']['supi'])
+                    supi=_target(ops.context, row)['identity']['supi'])
     try:
         native = await _native(ops, identity)
         smf = await _smf(ops)

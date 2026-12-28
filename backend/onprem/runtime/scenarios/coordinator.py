@@ -195,6 +195,8 @@ class NativeRoundCoordinator:
 
     async def _run_experiment(self, run, body, runner):
         goals = body['managementGoals']
+        if 'sessionAmbrKbps' in goals:
+            return 'qos_interrupted'  # Retired consent: end the round, never start another action.
         owner = asyncio.current_task()
 
         async def load():
@@ -399,6 +401,11 @@ class NativeRoundCoordinator:
                     and row.get('pduEstablished') and row.get('pduSessionId') and row.get('sessionKey')):
                 raise pcc.PccError('No active PDU session for this demand')
             policy = report['requested']
+            # Local policy, checked before any UE/SMF/PCF access: a session limit or GBR needs both directions.
+            five_qi = pcc.PROFILE_5QI.get(policy['profile'])
+            if ((policy['profile'] == 'session' or pcc.GBR_FIVE_QI.get(five_qi))
+                    and row['direction'] != 'bidirectional'):
+                raise pcc.PccError('This QoS profile needs bidirectional traffic')
             # Local policy: request rates only for directions that carry traffic.
             directions = ('ul', 'dl') if row['direction'] == 'bidirectional' else (row['direction'],)
             qos = dict(profile=policy['profile'], allowGbr=policy['allowGbr'],

@@ -14,11 +14,11 @@ def _authenticated(request):
 
 def _require_preauthorization(request, goals):
     if (_authenticated(request) and goals
-            and (goals.get('allowScaling') or goals.get('sessionAmbrKbps') or goals.get('qosPolicy'))
+            and (goals.get('allowScaling') or goals.get('qosPolicy'))
             and not {'cityverse:operate', 'cityverse:approve'}
             <= set(getattr(request.scope.get('auth'), 'scopes', ()))):
         raise ApplicationError(403, 'scenario.preauthorization_required',
-                               '此實驗會調整 NF 副本、UPF QER 或 QoS 政策，啟動者需同時具備操作與核准權限')
+                               '此實驗會調整 NF 副本或 QoS 政策，啟動者需同時具備操作與核准權限')
 
 
 class ScenarioController:

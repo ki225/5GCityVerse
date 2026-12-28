@@ -7,7 +7,7 @@ import {parseScenarioSubmission,parseScenarioReadiness,type ScenarioSubmission} 
 import {parseDiscussion,type DiscussionView} from './discussion'
 import type {DemandLimits} from '../../domain/scenarioLimits'
 import {parseManagementReport, type ManagementReport} from './managementReport'
-import {qosPolicyErrors,sessionAmbrAllowed,validSessionAmbrRate,type ManagementGoalsValue} from '../../city-map/domain/managementGoals'
+import {qosPolicyErrors,sessionAmbrAllowed,validSessionAmbrRate,withoutLegacyRate,type ManagementGoalsValue} from '../../city-map/domain/managementGoals'
 
 export type QualityLevel = '基本' | '高品質'
 export type ContinuityRequirement = '嚴格連線保持' | '僅觀測連線狀態'
@@ -412,8 +412,10 @@ export const readDemandCatalog=async(ref:CityDemandRequest['cityDefinitionRef'],
   parseDemandCatalog(await workspaceRequest(withQuery(api.demandCatalog,{cityId:ref.cityId}),{signal}),ref)
 const goalsBody=(goals:ManagementGoalsValue|undefined,demands:ServiceDemand[])=>{
   if(!goals) return {}
-  validateManagementGoals(goals,demands)
-  return {managementGoals:requestManagementGoals(goals)}
+  // 本機策略：已停用的直接 QER 欄位只供讀取歷史，新寫入不送出，也不轉為 PCF 授權。
+  const current=withoutLegacyRate(goals)
+  validateManagementGoals(current,demands)
+  return {managementGoals:requestManagementGoals(current)}
 }
 export const createDemandDraft=async(catalog:DemandCatalog,demands:ServiceDemand[],requestId:string,signal?:AbortSignal,managementGoals?:ManagementGoalsValue)=>{
   validateServiceDemands(demands,catalog)

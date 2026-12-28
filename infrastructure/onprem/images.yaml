@@ -9,41 +9,10 @@
 schemaVersion: cityverse.image-build/v1
 
 images:
-  gnb:
+  ue:
     role: ran
     kind: built
-    chartValue: images.gnb               # key an operational overlay must set
-    repository: docker.io/cityverse/free-ran-ue
-    tag: service-slices-v1
-    upstream:
-      repository: https://github.com/free-ran-ue/free-ran-ue
-      commit: f5f7848585d69dabe2e2023de388833bb80e6581
-    description: >-
-      Pinned free-ran-ue gNB with multi-slice NG Setup; applies the reviewed,
-      SHA-256-pinned patches in backend/onprem/images/patches and repacks onto
-      the approved base OCI. gNB only; do not use it for UE Pods.
-    builder:
-      script: backend/onprem/images/fru-gnb-image/build.py
-      args:
-        --source-repo: {input: source_repo}
-        --base-oci: {input: base_oci}
-        --base-sha256: {input: base_sha256}
-        --go: {input: go}
-        --module-cache: {input: module_cache}
-        --output: {output: dir}          # must not exist
-    inputs:
-      source_repo: {kind: path, help: Local clone of free-ran-ue/free-ran-ue that contains the pinned commit}
-      base_oci: {kind: path, help: Approved gNB base image as an OCI archive (manifest sha256:be15100a...2228)}
-      base_sha256: {kind: value, help: SHA-256 of that base archive file}
-      go: {kind: path, help: Exact Go 1.25.5 binary (.../go1.25.5/bin/go)}
-      module_cache: {kind: path, help: Go module cache directory (GOMODCACHE) already populated}
-    artifact: free-ran-ue-service-slices.oci.tar
-    receipt: build-receipt.json          # JSON; fields image, manifestDigest, archive, sourceCommit
-
-  ue:
-    role: ue
-    kind: built
-    chartValue: null                     # not a Helm value; selected by the backend UE runtime
+    chartValue: images.gnb               # UE commissioning uses this same digest
     repository: docker.io/cityverse/free-ran-ue
     tag: registration-v1-nssai
     upstream:
@@ -87,10 +56,37 @@ images:
     receipt: null
 
   # Pinned images: digests are in values.yaml, not repeated here.
-  smf:           {role: 5gc-nf, kind: pinned, chartValue: images.smf, recipe: backend/onprem/images/smf-image/Dockerfile}
+  amf:
+    role: 5gc-nf
+    kind: pinned
+    chartValue: free5gc.free5gc-amf.amf.image
+    recipe: backend/onprem/images/amf-upstream-image/Dockerfile
+    upstream:
+      repository: https://github.com/free5gc/amf
+      commit: c4da2f5652debb645bb9c665ce58c0dd546251d5
+  smf:
+    role: 5gc-nf
+    kind: pinned
+    chartValue: images.smf
+    recipe: backend/onprem/images/smf-image/Dockerfile
+    upstream:
+      repository: https://github.com/free5gc/smf
+      commit: 0488b5a20446d5df99e4e4abe7b4cc502ac99cc3
+  pcf:
+    role: 5gc-nf
+    kind: pinned
+    chartValue: free5gc.free5gc-pcf.pcf.image
+    recipe: backend/onprem/images/pcf-pcc-image/Dockerfile
+    upstream:
+      repository: https://github.com/free5gc/pcf
+      commit: 9103d58dccfdd3204c530e96b02ccb183d04cff3
+  ausf:          {role: 5gc-nf, kind: pinned, chartValue: free5gc.free5gc-ausf.ausf.image}
+  nrf:           {role: 5gc-nf, kind: pinned, chartValue: free5gc.free5gc-nrf.nrf.image}
   nssf:          {role: 5gc-nf, kind: pinned, chartValue: images.nssf}
+  udm:           {role: 5gc-nf, kind: pinned, chartValue: free5gc.free5gc-udm.udm.image}
+  udr:           {role: 5gc-nf, kind: pinned, chartValue: free5gc.free5gc-udr.udr.image}
   upf:           {role: 5gc-nf, kind: pinned, chartValue: images.upf}
-  amf:           {role: 5gc-nf, kind: pinned, chartValue: null, recipe: backend/onprem/images/amf-upstream-image/README.md}
+  webui:         {role: 5gc-nf, kind: pinned, chartValue: free5gc.free5gc-webui.webui.image}
   upfEvidence:   {role: observability, kind: pinned, chartValue: images.upfEvidence}
   ranEvidence:   {role: observability, kind: pinned, chartValue: images.ranEvidence}
   curl:          {role: utility, kind: pinned, chartValue: images.curl}

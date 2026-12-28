@@ -9,9 +9,9 @@ init_city_infrastructure() {
   if [[ -n $SMF_ARCHIVE ]]; then
     install -o "$OWNER" -m 600 "$SMF_ARCHIVE" "$WORK/managed-smf.tar"
   else
-    docker build --platform linux/amd64 -t cityverse/smf:managed-session-qos backend/onprem/images/smf-image >>"$LOG" 2>&1 \
+    docker build --platform linux/amd64 --provenance=false -t cityverse/smf:v4.3.1-pcc backend/onprem/images/smf-image >>"$LOG" 2>&1 \
       || die "managed SMF build failed (see $LOG)"
-    docker save -o "$WORK/managed-smf.tar" cityverse/smf:managed-session-qos
+    docker save -o "$WORK/managed-smf.tar" cityverse/smf:v4.3.1-pcc
     chown "$OWNER" "$WORK/managed-smf.tar"
   fi
   # Opt-in only: without --pcf-archive the stock PCF stays selected.

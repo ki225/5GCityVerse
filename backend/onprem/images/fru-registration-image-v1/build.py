@@ -1,6 +1,4 @@
-"""Offline-only pinned registration lifecycle build; never imports or deploys.
-
-Independent versioned recipe: it does not modify the multi-slice v3 artifact.
+"""Build the pinned Free-RAN-UE image shared by gNB and UE offline.
 """
 import argparse
 from importlib import import_module

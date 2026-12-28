@@ -1,27 +1,21 @@
-"""Build a local AMF image using an exactly verified local runtime base; never deploy/push."""
+"""Build a local AMF image on a digest-pinned upstream runtime base; never deploy/push."""
 import argparse
 import hashlib
 import json
 from pathlib import Path
 import subprocess
 
-BASE = "cityverse/amf:02675d94-cas-34ccdeeb"
-BASE_ID = "sha256:bde181663d8226ca3a97445b6a03ce28da946b929da45242ce299c81386f0cce"
-TAG = "cityverse/amf:d2020abc-cas-membership-v1-oam-array-n1-id"
+BASE = "free5gc/amf:v4.3.1@sha256:13fc25a8807a50c8ad1095be0415b9f966426308153021bb414532dc749d875b"
+TAG = "cityverse/amf:c4da2f56-membership-v1-n1-id"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--context", required=True, type=Path)
     args = parser.parse_args()
-    base = json.loads(subprocess.check_output(["docker", "image", "inspect", BASE]))[0]
-    if base["Id"] != BASE_ID:
-        raise ValueError("Runtime base Docker image ID differs; do not substitute a moving tag")
     receipt = json.loads((args.context / "source-receipt.json").read_text())
-    if receipt["sourceCommit"] != "d2020abc0a0853907ffe635ae4d1749400f07b0f":
+    if receipt["sourceCommit"] != "c4da2f5652debb645bb9c665ce58c0dd546251d5":
         raise ValueError("Unexpected source commit")
-    # prepare.py --legacy records no N1 fix; that build keeps the previous tag.
-    tag = TAG if receipt["n1ContentIdSourceFix"] else TAG.removesuffix("-n1-id")
     source = args.context / "source"
     actual = {str(p.relative_to(source)): hashlib.sha256(p.read_bytes()).hexdigest()
               for p in sorted(source.rglob("*")) if p.is_file() and ".git" not in p.relative_to(source).parts}
@@ -43,19 +37,14 @@ def main():
                     "--network", "host", "--build-arg", "RUNTIME_IMAGE=" + BASE,
                     # `docker save` must hold one image manifest, not an attestation index.
                     "--provenance=false",
-                    "--tag", tag, str(args.context)], check=True)
-    image = json.loads(subprocess.check_output(["docker", "image", "inspect", tag]))[0]
+                    "--tag", TAG, str(args.context)], check=True)
+    image = json.loads(subprocess.check_output(["docker", "image", "inspect", TAG]))[0]
     build_receipt = dict(
-        imageTag=tag, dockerImageId=image["Id"], repoDigests=image.get("RepoDigests", []),
-        runtimeBaseDockerImageId=BASE_ID, sourceCommit=receipt["sourceCommit"],
+        imageTag=TAG, dockerImageId=image["Id"], repoDigests=image.get("RepoDigests", []),
+        runtimeBaseImage=BASE, sourceCommit=receipt["sourceCommit"],
         capabilities=receipt['capabilities'], membershipPatchSha256=receipt['membershipPatchSha256'],
-        oamEmptyArrayPatchSha256=receipt['oamEmptyArrayPatchSha256'],
-        membershipRaceTestsPassed=True,
-        oamEmptyArrayTestsPassed=True,
+        createSmContextPatchSha256=receipt["createSmContextPatchSha256"],
         deployed=False, pushed=False)
-    # Legacy and older source receipts lack this key.
-    if "createSmContextPatchSha256" in receipt:
-        build_receipt["createSmContextPatchSha256"] = receipt["createSmContextPatchSha256"]
     (args.context / "build-receipt.json").write_text(json.dumps(build_receipt, indent=2) + "\n")
 
 

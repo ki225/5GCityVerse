@@ -19,6 +19,14 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def reject_retired_goals(body):
+    """Local policy: stored consent for the removed direct QER trial never starts or converts to qosPolicy."""
+    if 'sessionAmbrKbps' in (body.get('managementGoals') or {}):
+        from backend.onprem.core.errors import ApplicationError
+        raise ApplicationError(409, 'scenario.retired_management_goal',
+                               'sessionAmbrKbps is retired; create a new experiment')
+
+
 class DirectRounds:
     def __init__(self, schedule, sites=None, capture=None):
         self.capture = capture
@@ -34,6 +42,7 @@ class DirectRounds:
                                   "ORDER BY ordinal DESC LIMIT 1", (run,)).fetchone()
             if previous and previous[1] != 'cancelled':
                 return previous[0]
+            reject_retired_goals(body)
             queue = str(uuid4())
             db.execute('INSERT INTO scenario_submissions(queue_id,request_id,body,state,round_id,submitted_at) '
                        "VALUES(?,?,?,'queued',?,?)", (queue, body['requestId'], encoded, run, time.time()))
@@ -258,6 +267,7 @@ class DirectRounds:
                                     (queue,)).fetchone()
             if not submission:
                 return None
+            reject_retired_goals(body)
             value = self.snapshot(body, queue, rows)
             for item in rows:
                 targets = body.get('qualityTargets', {}).get(item['demandId'])

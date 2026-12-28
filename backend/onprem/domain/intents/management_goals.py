@@ -51,14 +51,14 @@ def _qos_policy(goals, demand_ids, path):
         _fail("qos_gbr_exceeds_maximum", f"{path}.gbrKbps")
     if len(demand_ids) != 1:
         _fail("qos_policy_requires_single_demand", path)
-    if goals["allowScaling"] or goals["allowReconnect"] or "sessionAmbrKbps" in goals:
+    if goals["allowScaling"] or goals["allowReconnect"]:
         _fail("qos_policy_excludes_other_changes", path)
 
 
 def validate_management_goals(value, demand_ids):
     path = "$.managementGoals"
     goals = _object(value, {"targets", "objective", "allowScaling", "allowReconnect", "maxDecisions"},
-                    {"sessionAmbrKbps", "qosPolicy"}, path)
+                    {"qosPolicy"}, path)
     if type(goals["objective"]) is not str or goals["objective"] not in _OBJECTIVES:
         _fail("invalid_objective", f"{path}.objective")
     for key in ("allowScaling", "allowReconnect"):
@@ -68,20 +68,6 @@ def validate_management_goals(value, demand_ids):
         _fail("reconnect_requires_scaling", f"{path}.allowReconnect")
     if type(goals["maxDecisions"]) is not int or not 1 <= goals["maxDecisions"] <= 20:
         _fail("invalid_max_decisions", f"{path}.maxDecisions")
-    if "sessionAmbrKbps" in goals:
-        # Opt-in UPF QER cap (TS 23.501 §5.7.2.6 Aggregate Bit Rates, Non-GBR only; intent per
-        # TS 28.312 §4.2.2/4.2.3). The range and the restrictions below are local policy.
-        rates_path = f"{path}.sessionAmbrKbps"
-        rates = _object(goals["sessionAmbrKbps"], {"uplink", "downlink"}, set(), rates_path)
-        for direction, rate in rates.items():
-            if type(rate) is not int or not 100 <= rate <= 100000:
-                _fail("invalid_session_ambr", f"{rates_path}.{direction}")
-        # One demand means one UE and one PDU session, so no other demand can share the cap.
-        if len(demand_ids) != 1:
-            _fail("session_ambr_requires_single_demand", rates_path)
-        # Rerouting or reconnecting would replace the session while it is capped.
-        if goals["allowScaling"] or goals["allowReconnect"]:
-            _fail("session_ambr_excludes_scaling_and_reconnect", rates_path)
     if "qosPolicy" in goals:
         _qos_policy(goals, demand_ids, f"{path}.qosPolicy")
     targets = goals["targets"]

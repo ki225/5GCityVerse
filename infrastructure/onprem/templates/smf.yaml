@@ -27,7 +27,8 @@ data:
     info: {version: 1.0.7, description: Central shared-UPF bootstrap}
     configuration:
       smfName: SMF
-      sbi: {scheme: http, registerIPv4: smf, bindingIPv4: 0.0.0.0, port: 8000}
+      # TS 29.510 §6.1.6.2.2/§6.1.6.2.3, TS 29.571 §5.2.2 — advertise an FQDN to the NRF.
+      sbi: {scheme: http, registerIPv4: "smf.{{ .Release.Namespace }}.svc.{{ .Values.free5gc.global.clusterDomain | default "cluster.local" }}", bindingIPv4: 0.0.0.0, port: 8000}
       serviceNameList: [nsmf-pdusession, nsmf-event-exposure, nsmf-oam]
       nrfUri: http://nrf-nnrf:8000
       pfcp:
@@ -124,7 +125,6 @@ spec:
             {{- with $native.smf.managedQos }}
             - {name: CITYVERSE_MANAGED_QOS_SOCKET, value: /run/cityverse-qos/smf.sock}
             {{- end }}
-            - {name: SMF_QER_ACTUATOR_SUPI_ONLY, value: "true"}
             - name: SMF_SESSION_QER_UPF_ORIGINS
               value: {{ $origins | toJson | quote }}
             - name: SMF_DYNAMIC_UPF_TEMPLATES

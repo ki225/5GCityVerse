@@ -6,7 +6,7 @@ export type GoalTarget = { demandId: string; metric: GoalMetric; threshold: numb
 export type ManagementGoalsValue = {
   targets: GoalTarget[]; objective: GoalObjective; allowScaling: boolean; allowReconnect: boolean; maxDecisions: number
   // TS 23.501 §5.7.2.6 (Aggregate Bit Rates): Session-AMBR 由該 PDU Session 的所有 non-GBR QoS Flow 共用。
-  // TS 28.312 §4.2.2、§4.2.3: 意圖管理目標。此欄位與其啟用方式為本機實驗契約，非規範定義。
+  // 本機策略：已停用的直接 QER 實驗欄位，只供讀取舊紀錄；不得再寫入，也不轉為 PCF 授權。
   sessionAmbrKbps?: { uplink: number; downlink: number }
   qosPolicy?: QosPolicy
 }
@@ -56,7 +56,7 @@ export function qosPolicyErrors(value: ManagementGoalsValue, demandCount: number
   const { gbr } = qosProfiles[policy.profile]
   if (!hasKey(qosTriggers, policy.trigger)) errors.push('QoS 政策觸發條件無效。')
   if (demandCount !== 1 || value.allowScaling || value.allowReconnect || value.sessionAmbrKbps)
-    errors.push('PCF QoS 政策限單一需求，且不可與自動擴充、重新連線或直接 QER 限速並用。')
+    errors.push('PCF QoS 政策限單一需求，且不可與自動擴充或重新連線並用。')
   if (bidirectional === false && (gbr || policy.profile === 'session'))
     errors.push('GBR 設定檔與 Session-AMBR 需要雙向流量。')
   // TS 23.501 §5.7.2.5: GFBR/MFBR 只適用 GBR QoS Flow；需另行同意是本機策略。
@@ -81,6 +81,11 @@ export const validSessionAmbrRate = (n: unknown) =>
   typeof n === 'number' && Number.isInteger(n) && n >= sessionAmbrRange.min && n <= sessionAmbrRange.max
 export const sessionAmbrAllowed = (value: Pick<ManagementGoalsValue, 'allowScaling' | 'allowReconnect'>, demandCount: number) =>
   demandCount === 1 && !value.allowScaling && !value.allowReconnect
+
+export function withoutLegacyRate(value: ManagementGoalsValue): ManagementGoalsValue {
+  const { sessionAmbrKbps: _, ...goals } = value
+  return goals
+}
 
 export const emptyManagementGoals: ManagementGoalsValue = { targets: [], objective: 'balanced', allowScaling: false, allowReconnect: false, maxDecisions: 5 }
 
@@ -113,13 +118,6 @@ export function validateGoals(value: ManagementGoalsValue, demands: ServiceDeman
   })
   if (!Number.isInteger(value.maxDecisions) || value.maxDecisions < 1 || value.maxDecisions > 20) errors.push('決策次數上限須為 1 到 20 的整數。')
   if (value.allowReconnect && !value.allowScaling) errors.push('允許重新連線必須同時允許擴充。')
-  const ambr = value.sessionAmbrKbps
-  if (ambr) {
-    if (!sessionAmbrAllowed(value, demands.length)) errors.push('速率上限實驗限單一需求，且不可同時允許自動擴充或重新連線。')
-    for (const [direction, text] of [['uplink', '上行'], ['downlink', '下行']] as const)
-      if (!validSessionAmbrRate(ambr[direction]))
-        errors.push(`${text}速率上限須為 ${sessionAmbrRange.min} 到 ${sessionAmbrRange.max} 的整數（kbps）。`)
-  }
   return errors
 }
 

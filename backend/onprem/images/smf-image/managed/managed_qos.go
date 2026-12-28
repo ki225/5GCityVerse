@@ -16,7 +16,7 @@ var managedQosOnce sync.Once
 
 func managedQosEnabled() bool { return os.Getenv("CITYVERSE_MANAGED_QOS_SOCKET") != "" }
 
-func startManagedQos() {
+func startManagedQos(p *processor.Processor) {
 	if !managedQosEnabled() {
 		return
 	}
@@ -59,15 +59,9 @@ func startManagedQos() {
 				if err != nil {
 					return
 				}
-				serveManagedQosWire(conn, processor.DirectSessionRates)
+				serveManagedQosWire(conn, p.DirectSessionRates)
 			}
 		}()
-	})
-}
-
-func serveManagedQos(conn *net.UnixConn, apply func(processor.SessionQerRequest) (map[string]interface{}, error)) {
-	serveManagedQosWire(conn, func(request processor.DirectQerRequest) (map[string]interface{}, error) {
-		return apply(request.SessionQerRequest)
 	})
 }
 
@@ -80,7 +74,7 @@ func serveManagedQosWire(conn *net.UnixConn, apply func(processor.DirectQerReque
 		return
 	}
 	var request processor.DirectQerRequest
-	if json.Unmarshal(body[:n], &request) != nil || (request.Phase != "direct" && request.Phase != "read") {
+	if json.Unmarshal(body[:n], &request) != nil || request.Phase != "policy-read" {
 		return
 	}
 	reply, err := apply(request)

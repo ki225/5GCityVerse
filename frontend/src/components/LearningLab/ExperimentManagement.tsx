@@ -230,7 +230,7 @@ function SessionAmbr({ report, requested }: { report: ManagementReport; requeste
   const rows: Array<[string, Rates]> = [['要求上限', ambr.requested], ['套用前', ambr.before], ['套用後讀回', ambr.readback], ['回復後讀回', ambr.restored]]
   return <div data-testid="session-ambr" className="rounded border p-2">
     <p className={`font-semibold ${ambr.status === 'failed' ? 'text-red-700' : unproven || ambr.status === 'blocked' ? 'text-amber-700' : ''}`}>
-      UPF QER 限速 · {unproven ? `回報「${ambrLabels[ambr.status]}」但缺少相符讀值，無法確認` : ambrLabels[ambr.status]}</p>
+      僅供歷史查看（已停用的直接 QER）· UPF QER 限速 · {unproven ? `回報「${ambrLabels[ambr.status]}」但缺少相符讀值，無法確認` : ambrLabels[ambr.status]}</p>
     {rows.map(([title, rates]) => <p key={title}>{title}：{rates ? `上行 ${rates.uplink}／下行 ${rates.downlink} kbps` : '沒有紀錄'}</p>)}
     <p className="text-slate-600">該 PDU Session 的 non-GBR 流量共用。讀值僅代表設定，不代表實際吞吐量。</p>
   </div>

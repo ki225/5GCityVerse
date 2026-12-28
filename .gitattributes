@@ -2,4 +2,8 @@
 Makefile text eol=lf
 backend/onprem/images/patches/*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof
 backend/onprem/images/pcf-pcc-image/dynamic-pcc.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof
-backend/onprem/images/smf-image/patches/dynamic-pcc.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof
+backend/onprem/images/smf-image/patches/*.patch text eol=lf whitespace=-blank-at-eol,-space-before-tab,-blank-at-eof
+backend/onprem/images/oci_overlay.py text eol=lf
+backend/onprem/images/fru-registration-image-v1/*.py text eol=lf
+backend/onprem/traffic_manager/patches/*.patch text eol=lf
+infrastructure/onprem/upstream.lock.yaml text eol=lf
