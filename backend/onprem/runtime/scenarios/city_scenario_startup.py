@@ -20,6 +20,7 @@ from backend.onprem.orchestration.observations.data_plane import (
     EVIDENCE_INTERVAL_SECONDS, SMF_REFRESH_SECONDS, _cached_smf_view, _smf_view, closing_summary, collect)
 from backend.onprem.intents.planning import scenario_tasks
 from backend.onprem.runtime.scenarios import pcc
+from backend.onprem.runtime.resources.kube_cache import KubectlError
 from backend.onprem.runtime.resources.upf_control import NativeSmfUpfClient
 from backend.onprem.runtime.scenarios.decision_actions import (
     DecisionActions, restore_scale, scale_debts, scale_options)
@@ -272,6 +273,7 @@ class CityScenarioExecution:
             if row['state'] == 'failed' and not retry_failed:
                 return
             step = 'placement'
+            failed_probe = {}
             row['subIntentTasks'] = scenario_tasks.plan(row.get('completedSteps', ()), row.get('subIntentTasks'))
             async def save(**patch):
                 try:
@@ -297,21 +299,38 @@ class CityScenarioExecution:
                     pending['trafficLaunchPending'] = True
                 await save(**pending)
                 attempts = 1 if label in ('traffic-active', 'reattach') else 3
+                probe = {}  # Local diagnostics: bounded values only, filled for probe-verified.
                 for attempt in range(attempts):
                     if run in self.stopping:
                         # After a failed attempt the stop must not hide that failure.
                         raise (RuntimeError if attempt else _Stopped)('Round is ending')
                     try:
                         result = await operation()
+                        if label == 'probe-verified':
+                            probe = dict(probeAttempts=attempt + 1)  # A retry keeps the stored failure.
+                            if not attempt:
+                                probe['probeLastFailure'] = None
                         break
                     except Exception as exc:
+                        if label == 'probe-verified':
+                            if isinstance(exc, KubectlError) and str(exc) == 'command terminated with exit code 1':
+                                failure = 'ping_exit_1'
+                            elif isinstance(exc, asyncio.TimeoutError) or (
+                                    # kube_cache raises `from None`, which still keeps __context__.
+                                    isinstance(exc, KubectlError) and isinstance(exc.__context__, TimeoutError)):
+                                failure = 'timeout'
+                            else:
+                                failure = 'verification_error'
+                            probe = dict(probeAttempts=attempt + 1, probeLastFailure=failure)
                         if attempt + 1 == attempts:
+                            failed_probe.update(probe)
                             raise
-                        await save(step=label, state='retrying', reason=f'{label}: {str(exc) or type(exc).__name__}')
+                        await save(step=label, state='retrying', reason=f'{label}: {str(exc) or type(exc).__name__}',
+                                   **probe)
                         await asyncio.sleep(2)
                 await save(step=label, state=label, reason=None, completedSteps=list(dict.fromkeys([*completed, label])),
                            subIntentTasks=scenario_tasks.mark(row['subIntentTasks'], label, 'completed'),
-                           **(result or {}))
+                           **probe, **(result or {}))
 
             try:
                 async with self.context.resource_locks.hold('ue:' + demand.ue_id, timeout=None):
@@ -420,7 +439,7 @@ class CityScenarioExecution:
                                    *getattr(error, '__notes__', ())]).strip()
                 failure = dict(state='failed', step=step, receiverVerified=False, reason=f'{step}: {detail}',
                                subIntentTasks=scenario_tasks.stop(row['subIntentTasks'], step,
-                                                                  canceled=run in self.stopping))
+                                                                  canceled=run in self.stopping), **failed_probe)
                 try:
                     await save(**failure)
                 except Exception as write_error:
