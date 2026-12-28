@@ -356,16 +356,36 @@ function decisionText(selection: Selection, controller: 'fixed' | 'agent') {
   return `${controller === 'agent' ? '模型流程' : '固定規則'}決定：${action === 'apply' ? '套用同意的上限' : '維持不變'}；理由：${contentionReason(reason)}${cost && `（${cost}）`}`
 }
 
+// 本機顯示策略（非 3GPP）：只呈現次數，不換算成功機率；單窗口達標與結果不確定不算持續達標。
+function historyText(history: NonNullable<Selection['history']>) {
+  if (history.status !== 'observed') return history.status === 'unavailable' ? '歷史參考：無法取得。' : '歷史參考：紀錄格式無法辨識。'
+  const { trials, measured, uncertain, protectedSustained, protectedMetSingleWindow, backgroundMet, pathTrialExcluded } = history
+  return (trials ? `歷史參考（同條件限速 ${trials} 次，非成功機率）：有效量測 ${measured} 次、結果不確定 ${uncertain} 次；`
+    + `受保護需求持續達標 ${protectedSustained} 次、僅單窗口達標 ${protectedMetSingleWindow} 次（不算持續）；背景需求達標 ${backgroundMet} 次`
+    : '歷史參考：沒有可比較的限速紀錄（效果未知）')
+    + (pathTrialExcluded ? `；另有 ${pathTrialExcluded} 次含路徑試用或代理決策，未列入。` : '。')
+}
+
 function DecisionEvidence({ selection }: { selection?: Selection | null }) {
-  return selection?.evidence?.map(({ direction, senderBps, shortfallBps, age, ceiling, egress }) =>
-    <p key={direction} className="text-slate-600">
-      決策時{direction === 'ul' ? '上行' : '下行'}
-      {senderBps !== null && `，背景實測送出 ${index(senderBps / 1e6)} Mbps`}
-      {shortfallBps !== null && `，受保護需求短缺 ${index(shortfallBps / 1e6)} Mbps`}
-      {egress != null && `，UPF 介面實測送出 ${formatRate(egress)}`}
-      {ceiling != null && `，IPv4 整體限速 ${formatRate(ceiling)}（非剩餘頻寬）`}
-      {age !== null ? `，UPF 同方向有丟包（樣本距決策 ${index(age)} 秒，無法歸因到單一 UE）` : '，未確認 UPF 同方向丟包'}
-    </p>) ?? null
+  return <>
+    {selection?.evidence?.map(({ direction, senderBps, shortfallBps, age, ceiling, egress }) =>
+      <p key={direction} className="text-slate-600">
+        決策時{direction === 'ul' ? '上行' : '下行'}
+        {senderBps !== null && `，背景實測送出 ${index(senderBps / 1e6)} Mbps`}
+        {shortfallBps !== null && `，受保護需求短缺 ${index(shortfallBps / 1e6)} Mbps`}
+        {egress != null && `，UPF 介面實測送出 ${formatRate(egress)}`}
+        {ceiling != null && `，IPv4 整體限速 ${formatRate(ceiling)}（非剩餘頻寬）`}
+        {age !== null ? `，UPF 同方向有丟包（樣本距決策 ${index(age)} 秒，無法歸因到單一 UE）` : '，未確認 UPF 同方向丟包'}
+      </p>)}
+    {selection?.history && <p data-testid="pcc-history" className="text-slate-600">{historyText(selection.history)}</p>}
+  </>
+}
+
+// 本機顯示策略（非 3GPP）：套用與 UPF 讀回皆證實才呈現本階段的連續達標窗口數；3 個窗口門檻同後端本機規則。
+function HeldWindows({ cap, cost, seen }: { cap: QosReadback | null; cost?: Observation | null; seen?: Observation | null }) {
+  const met = seen?.consecutiveMet
+  if (met == null || !proven(cap) || cost?.readback?.state !== 'applied' || cost.readback.upfVerified !== true) return null
+  return <p data-testid="held-windows">受保護需求本階段連續達標 {met} 個量測窗口{met < 3 && '（未達 3 個，不算持續達標）'}。</p>
 }
 
 const capText = (cap: { ul: number | null; dl: number | null }) =>
@@ -491,6 +511,7 @@ export function QosPolicyReport({ report, requested, name = id => id }: { report
       {demand('限制的背景需求', target, observation)}
       {observation?.readback && <p>背景需求量測時 SMF {observation.readback.state ?? '沒有紀錄'}，UPF {yesNo(observation.readback.upfVerified, '讀回相符', '讀回未相符')}，此 PDU Session 累計上行封包 {packetText(observation.readback.uplinkPackets)}</p>}
       {demand('受保護需求', guarded, protectedObservation)}
+      <HeldWindows cap={qos.applied} cost={observation} seen={protectedObservation} />
       {tiered && <p className="font-semibold">第一上限的受保護需求結果：{protectedResult(qos.applied, protectedObservation)}</p>}
       {tiered && <div data-testid="qos-replan" className="space-y-1 rounded border p-2">
         {replan ? <>
@@ -502,6 +523,7 @@ export function QosPolicyReport({ report, requested, name = id => id }: { report
           {(replan.status === 'applied' || replan.observation || replan.protectedObservation) && <>
             {demand('限制的背景需求（代價，第二上限）', target, replan.observation, '第二上限後量測')}
             {demand('受保護需求（第二上限）', guarded, replan.protectedObservation, '第二上限後量測')}
+            <HeldWindows cap={replan.applied} cost={replan.observation} seen={replan.protectedObservation} />
           </>}
         </> : <p className="font-semibold">第二上限：沒有嘗試紀錄，不視為已套用。</p>}
         <p className="font-semibold">第二上限的受保護需求結果：{protectedResult(replan?.status === 'applied' ? replan.applied : null, replan?.protectedObservation)}</p>

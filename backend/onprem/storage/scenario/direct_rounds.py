@@ -9,6 +9,7 @@ from backend.onprem.storage.scenario.events import emit, demand_events, decision
 
 from backend.onprem.domain.intents.quality_targets import (
     LOSS_METRIC, RATE_METRIC, RTT_METRIC, offered_load, path_identity)
+from backend.onprem.domain.scenarios.assurance import WINDOWS
 from backend.onprem.domain.scenarios.demand import idle_snapshot
 from backend.onprem.domain.scenarios.management_report import freeze_final, new_report, project, record_baseline
 from backend.onprem.domain.evidence.measurements import receiving_at
@@ -248,6 +249,110 @@ class DirectRounds:
                 if len(result) >= limit:
                     break
         return result
+
+    def pcc_history(self, run, evidence, *, tighter=False):
+        """Counts of comparable past PCC cap trials of one phase; never a probability.
+
+        Comparability and counting are local policy. A trial needs proof of the AF request
+        (TS 29.514 §4.2.2, tighter: §4.2.3) on both PCF and UPF, still in place after measuring.
+        Credit also needs its removal (§4.2.4) proven; missing fields are unknown, never success.
+        """
+        with self.database.readonly_connection() as db:
+            # Local bounds: the 100 newest ordinals, submitted within 30 days. First row is this round.
+            rows = db.execute(
+                "WITH cur AS (SELECT r.ordinal,c.city_id,"
+                "json_extract(s.body,'$.cityScenarioDefinition.configRevision') revision FROM rounds r "
+                "JOIN scenario_submissions s ON s.queue_id=json_extract(r.snapshot,'$.queueId') "
+                "JOIN city_demand_runs c ON c.run_id=r.round_id WHERE r.round_id=?) "
+                "SELECT r.round_id,json_extract(r.snapshot,'$.managementReport.qosPolicy'),"
+                "json_extract(r.snapshot,'$.startupReceipt.demands'),json_extract(r.snapshot,'$.executionOutcome'),"
+                "json_array_length(r.snapshot,'$.aiDecisions'),json_extract(s.body,'$.qualityTargets') "
+                "FROM cur CROSS JOIN rounds r ON r.ordinal BETWEEN cur.ordinal-100 AND cur.ordinal "
+                "JOIN scenario_submissions s ON s.queue_id=json_extract(r.snapshot,'$.queueId') "
+                "JOIN city_demand_runs c ON c.run_id=r.round_id AND c.city_id=cur.city_id "
+                "WHERE json_extract(s.body,'$.cityScenarioDefinition.configRevision')=cur.revision "
+                "AND (r.ordinal=cur.ordinal OR r.released=1 AND s.submitted_at>=?) ORDER BY r.ordinal DESC",
+                (run, time.time() - 30 * 86400)).fetchall()
+
+        def conditions(report, row, evidence):
+            """Everything that must be equal between two trials; None when any of it is unknown."""
+            requested = report['requested']
+            roles = {requested['targetDemandId']: 'target', requested['protectedDemandId']: 'protected'}
+            demands, targets = json.loads(row[2]), json.loads(row[5] or '{}')
+            mix = [(roles.get(d['demandId'], 'other'), d.get('serviceId'), d.get('direction'), d.get('offeredBps'),
+                    d.get('upfId'), d.get('actualGnbId'), d.get('applicationSite'))
+                   for d in demands]
+            thresholds = [sorted((tuple(t.get(k) for k in ('metric', 'direction', 'statistic', 'comparator',
+                                                            'threshold', 'unit', 'windowMs'))
+                                  for t in targets.get(key) or ()), key=repr) for key in roles]
+            direction = next((d.get('direction') for d in demands if roles.get(d['demandId']) == 'target'), None)
+            active = ('ul', 'dl') if direction == 'bidirectional' else (direction,)
+            caps = [(requested.get(key) or {}).get(d)
+                    for key in (('maxKbps', 'retryMaxKbps') if tighter else ('maxKbps',)) for d in active]
+            signal = evidence.get('matchingUpfDrops')
+            breached = sorted(((t['metric'], t.get('direction')) for t in (evidence.get('protected') or {})
+                               .get('targets', ()) if t.get('status') == 'violated'), key=repr)
+            # A recorded null means "no drop signal"; an absent key or a partial signal is unknown.
+            if (not breached or not all(thresholds) or None in caps
+                    or any(value in (None, '') for item in mix for value in item[1:])
+                    or 'matchingUpfDrops' not in evidence
+                    or signal is not None and (not signal.get('direction') or signal.get('egressLimiter') is None
+                                               or signal['egressLimiter']
+                                               and signal.get('ipv4EgressCeilingBps') is None)):
+                return None
+            return (sorted(mix, key=repr), thresholds, caps, requested.get('profile'), requested.get('allowGbr'),
+                    signal and tuple(signal.get(k) for k in ('direction', 'egressLimiter', 'ipv4EgressCeilingBps')),
+                    breached)
+
+        def proven(receipt, status):
+            """PCF, N4 and UPF readback, plus N1/N2 whenever the SMF needed them (TS 23.502 §4.3.3.2)."""
+            return (receipt.get('status') == status and receipt.get('state') == 'applied'
+                    and all(receipt.get(k) is True
+                            for k in ('verified', 'pcfConfirmed', 'n4Accepted', 'upfVerified'))
+                    and all(receipt.get(n + 'Required') is False
+                            or receipt.get(n + 'Required') is True and receipt.get(n + 'Confirmed') is True
+                            for n in ('n1', 'n2')))
+
+        if not rows or rows[0][0] != run or not rows[0][1]:
+            return dict(status='unavailable')
+        wanted = conditions(json.loads(rows[0][1]), rows[0], evidence)
+        if wanted is None:
+            return dict(status='unavailable')
+        counts = dict(status='observed', trials=0, measured=0, uncertain=0, protectedMet=0, protectedSustained=0,
+                      protectedMetSingleWindow=0, backgroundMet=0, pathTrialExcluded=0)
+        for row in rows[1:]:
+            report = json.loads(row[1] or '{}')
+            # Local: only a passed round is history; failed, cancelled or unrecorded outcomes are not.
+            if row[3] != 'passed' or report.get('status') != 'restored' or report.get('uncertain'):
+                continue
+            phase = (report.get('replan') or {}) if tighter else report
+            applied = phase.get('applied') or {}
+            readback = (phase.get('observation') or {}).get('readback') or {}
+            past = (phase.get('selection') or {}).get('evidence')
+            if not (past and applied.get('status') == 'applied'
+                    and all(applied.get(k) is True for k in ('verified', 'pcfConfirmed', 'upfVerified'))
+                    and readback.get('state') == 'applied' and readback.get('upfVerified') is True
+                    and conditions(report, row, past) == wanted):
+                continue
+            if report.get('pathTrialReady') or row[4]:
+                counts['pathTrialExcluded'] += 1
+                continue
+            counts['trials'] += 1
+            pair = [phase.get(key) or {} for key in ('observation', 'protectedObservation')]
+            if not (proven(applied, 'applied') and proven(report.get('restored') or {}, 'revoked')
+                    and all(o.get('status') in ('met', 'violated') and not o.get('reason') and o.get('evidence')
+                            for o in pair)):
+                counts['uncertain'] += 1
+                continue
+            counts['measured'] += 1
+            counts['backgroundMet'] += pair[0]['status'] == 'met'
+            if pair[1]['status'] == 'met':
+                counts['protectedMet'] += 1
+                # Local: only this phase's recorded window count proves "sustained"; older records have none.
+                met = pair[1].get('consecutiveMet')
+                sustained = type(met) is int and met >= WINDOWS and not pair[1].get('consecutiveBreaches')
+                counts['protectedSustained' if sustained else 'protectedMetSingleWindow'] += 1
+        return counts
 
     def operation(self, key):
         from backend.onprem.domain.scenarios.decision_results import discussion

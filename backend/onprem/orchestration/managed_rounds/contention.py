@@ -22,6 +22,7 @@ LOG = logging.getLogger("uvicorn.error.scenario_ai")
 TIMEOUT_SECONDS = 20  # Local policy: total for all attempts.
 ATTEMPT_SECONDS = 10  # Local policy.
 MIN_RETRY_SECONDS = 1  # Local policy.
+HISTORY_SECONDS = 1  # Local policy: history is optional and must not delay the decision.
 REASONS = dict(
     apply=("contention_relief_expected",),
     hold=("benefit_unproven", "harm_outweighs_benefit", "rtt_only_unexplained", "evidence_insufficient"),
@@ -49,6 +50,10 @@ INSTRUCTIONS = (
     "users and protocol overhead. Neither guarantees an individual rate or available bandwidth. "
     "A laterCapKbps is conditional on persistent misses and a separate decision after measuring this step. "
     "Never skip to it. On re-evaluation the background offered rate may already be limited upstream. "
+    "history counts past trials of this cap step under matching conditions; it is not a probability "
+    "or a prediction. Only protectedSustained is proven recovery; protectedMetSingleWindow is not. "
+    "uncertain trials and pathTrialExcluded earn no credit. No trials or unavailable is unknown and "
+    "is by itself no reason to hold. History never replaces current evidence. "
     "Set reason to one of the listed codes verbatim; apply uses only contention_relief_expected."
 )
 
@@ -139,6 +144,17 @@ def limiter_removed(context, current, policy, signal, since):
             and leg.get('txDrops') == leg.get('txErrors') == 0)
 
 
+async def _history(runner, run, inputs, tighter):
+    """Read-only and optional: any failure or a slow database is reported as unavailable."""
+    try:
+        async with asyncio.timeout(HISTORY_SECONDS):
+            return await asyncio.to_thread(runner.context.round_coordinator.direct.store.pcc_history,
+                                           run, inputs, tighter=tighter)
+    except Exception as error:
+        LOG.warning("contention_history_unavailable type=%s", type(error).__name__)
+        return dict(status="unavailable")
+
+
 async def decide(runner, policy, state, rows, run=None, since=None):
     """Keep the sanitized decision evidence with the result. Every failure holds."""
     started, attempts, evidence = None, 0, None
@@ -174,6 +190,7 @@ async def decide(runner, policy, state, rows, run=None, since=None):
             background=_view(target, states.get(target["demandId"], {})),
             exposure=_exposure(policy, target, protected, states, rows),
         )
+        inputs["history"] = await _history(runner, run, inputs, since is not None)
         prompt = json.dumps(inputs, allow_nan=False, separators=(",", ":"))
         evidence = inputs
         schema = closed(dict(

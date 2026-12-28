@@ -181,7 +181,8 @@ function parseObservation(v: unknown) {
   return { status: text(seen.status), reason: nullable(seen.reason, text),
     evidenceSequence: nullable(seen.evidence, e => nullable(object(e).sequence, count)),
     values: nullable(seen.evidence, e => array(object(e).values).map(parseValue)) ?? [],
-    window: nullable(seen.window, v => { const w = object(v); return { sequence: count(w.sequence), ul: nullable(w.ul, leg), dl: nullable(w.dl, leg),
+    consecutiveMet: nullable(seen.consecutiveMet, count),
+    window: nullable(seen.window,v => { const w = object(v); return { sequence: count(w.sequence), ul: nullable(w.ul, leg), dl: nullable(w.dl, leg),
       rttP95Ms: nullable(w.rttP95Ms, nonnegative), probeLossRatio: nullable(w.probeLossRatio, nonnegative),
       probeSent: nullable(w.probeSent, count), probeLate: nullable(w.probeLate, count), probeUnseen: nullable(w.probeUnseen, count) } }),
     readback: nullable(seen.readback, entry => {
@@ -191,11 +192,28 @@ function parseObservation(v: unknown) {
     }) }
 }
 
+// 本機回報契約（非 3GPP 資料型別）：可比較的過往限速次數；格式或加總不一致即不採用任何數字。
+function parseHistory(value: unknown) {
+  try {
+    const row = object(value)
+    if (row.status === 'unavailable') return { status: 'unavailable' as const }
+    one(row.status, ['observed'] as const)
+    const trials = count(row.trials), measured = count(row.measured), uncertain = count(row.uncertain)
+    const protectedMet = count(row.protectedMet), protectedSustained = count(row.protectedSustained)
+    const protectedMetSingleWindow = count(row.protectedMetSingleWindow), backgroundMet = count(row.backgroundMet)
+    if (measured + uncertain !== trials || protectedSustained + protectedMetSingleWindow !== protectedMet
+      || protectedMet > measured || backgroundMet > measured) invalid()
+    return { status: 'observed' as const, trials, measured, uncertain, protectedSustained, protectedMetSingleWindow,
+      backgroundMet, pathTrialExcluded: count(row.pathTrialExcluded) }
+  } catch { return { status: 'invalid' as const } }
+}
+
 // 本機回報契約（非 3GPP 資料型別）：多 UE 保護的套用或維持決定。
 function parseSelection(value: unknown) {
   const row = object(value)
   return { action: one(row.action, ['apply', 'hold'] as const), reason: text(row.reason),
     modelSeconds: nullable(row.modelSeconds, nonnegative), attempts: nullable(row.attempts, count),
+    history: nullable(nullable(row.evidence, object)?.history, parseHistory),
     evidence: nullable(row.evidence, value => {
       const detail = object(value)
       const pressure = nullable(detail.matchingUpfDrops, object)
