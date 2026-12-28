@@ -198,7 +198,8 @@ export function validateManagementGoals(value:unknown, demands:ServiceDemand[]):
   const goals=value as Record<string,any>
   // TS 23.503 §6.3.1、§6.4: 政策授權欄位；封閉鍵值與組合限制是本機策略。
   const policy=goals.qosPolicy
-  if(policy!==undefined && (!keys(policy,['profile','maxKbps','allowGbr','gbrKbps','trigger','targetDemandId','protectedDemandId','controller']) || typeof policy.profile!=='string'
+  if(policy!==undefined && (!keys(policy,['profile','maxKbps','allowGbr','gbrKbps','trigger','targetDemandId','protectedDemandId','controller','retryMaxKbps']) || typeof policy.profile!=='string'
+    || (policy.retryMaxKbps!==undefined && !keys(policy.retryMaxKbps,['ul','dl']))
     || typeof policy.trigger!=='string' || (policy.controller!==undefined && typeof policy.controller!=='string') ||!keys(policy.maxKbps,['ul','dl']) || (policy.gbrKbps!==undefined && !keys(policy.gbrKbps,['ul','dl']))
     || qosPolicyErrors(goals as ManagementGoalsValue,demands).length)) invalid('management_goals_invalid')
   // TS 23.501 §5.7.2.6 (Aggregate Bit Rates): 上下行 Session-AMBR 分別指定；範圍與單一需求限制為本機策略。
@@ -225,13 +226,14 @@ export function validateManagementGoals(value:unknown, demands:ServiceDemand[]):
 export function requestManagementGoals({targets,objective,allowScaling,allowReconnect,maxDecisions,sessionAmbrKbps,qosPolicy}:ManagementGoalsValue):ManagementGoalsValue {
   return {...(qosPolicy?{qosPolicy:{profile:qosPolicy.profile,maxKbps:{ul:qosPolicy.maxKbps.ul,dl:qosPolicy.maxKbps.dl},allowGbr:qosPolicy.allowGbr,
     ...(qosPolicy.gbrKbps?{gbrKbps:{ul:qosPolicy.gbrKbps.ul,dl:qosPolicy.gbrKbps.dl}}:{}),trigger:qosPolicy.trigger,
-    ...(qosPolicy.trigger==='onContention'?{targetDemandId:qosPolicy.targetDemandId,protectedDemandId:qosPolicy.protectedDemandId,controller:qosPolicy.controller}:{})}}:{}),...(sessionAmbrKbps?{sessionAmbrKbps:{uplink:sessionAmbrKbps.uplink,downlink:sessionAmbrKbps.downlink}}:{}),targets:targets.map(({demandId,metric,threshold,limit,priority})=>
+    ...(qosPolicy.trigger==='onContention'?{targetDemandId:qosPolicy.targetDemandId,protectedDemandId:qosPolicy.protectedDemandId,controller:qosPolicy.controller}:{}),
+    ...(qosPolicy.retryMaxKbps?{retryMaxKbps:{ul:qosPolicy.retryMaxKbps.ul,dl:qosPolicy.retryMaxKbps.dl}}:{})}}:{}),...(sessionAmbrKbps?{sessionAmbrKbps:{uplink:sessionAmbrKbps.uplink,downlink:sessionAmbrKbps.downlink}}:{}),targets:targets.map(({demandId,metric,threshold,limit,priority})=>
     ({demandId,metric,threshold,...(limit===undefined?{}:{limit}),priority})),objective,allowScaling,allowReconnect,maxDecisions}
 }
 function parseManagementGoals(value:unknown, demands:ServiceDemand[]):ManagementGoalsValue|undefined {
   if(value===undefined||value===null) return undefined
   const goals=object(value) && Array.isArray(value.targets) ? {...value,sessionAmbrKbps:value.sessionAmbrKbps??undefined,
-    qosPolicy:object(value.qosPolicy)?{...value.qosPolicy,gbrKbps:value.qosPolicy.gbrKbps??undefined}:value.qosPolicy??undefined,targets:value.targets.map((target:unknown)=>{
+    qosPolicy:object(value.qosPolicy)?{...value.qosPolicy,gbrKbps:value.qosPolicy.gbrKbps??undefined,retryMaxKbps:value.qosPolicy.retryMaxKbps??undefined}:value.qosPolicy??undefined,targets:value.targets.map((target:unknown)=>{
     if(!object(target) || target.limit!==null) return target
     const {limit:_,...rest}=target
     return rest

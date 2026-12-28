@@ -338,12 +338,20 @@ async def apply(ops, checkpoint, qos, notif_uri, save):
             session, confirmed = await _adopt(checkpoint, save), True
         if session and qos['profile'] != checkpoint['profile']:
             raise PccError('Revoke the current profile before applying another')
+        # Local policy: never modify (TS 29.514 §4.2.3.2) over a validated policy that has since drifted.
+        # No qos means a failed create whose retained resource was never validated; its retry skips this.
+        validated = session and qos != checkpoint.get('qos') and checkpoint.get('qos')
+        drifted = 'Previous policy is no longer verified; nothing is modified'
+        if validated and not await _pcf_matches(session, checkpoint['request']):
+            raise PccError(drifted)
         native = await _native(ops, checkpoint['identity'])
         before = await _smf(ops, checkpoint['epoch'])
         rejected = (native.get('qos') or {}).get('rejected', 0)
         if not session or qos != checkpoint['qos']:  # An identical request is only re-verified.
             if before['state'] in ('pending', 'failed'):
                 raise PccError('Session has a pending or failed policy update')
+            if validated and not _applied(ops, checkpoint, validated, five_qi, rejected, before, native):
+                raise PccError(drifted)
             after, prior, ue_prior = before['revision'], _state(before), _ue_state(native)
             previous = dict(qos=checkpoint.get('qos'), request=checkpoint.get('request'))
             if not session:

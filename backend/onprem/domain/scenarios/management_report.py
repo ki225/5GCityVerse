@@ -5,7 +5,8 @@ The round stores only ``baseline`` and ``final``; decisions and live status are 
 from copy import deepcopy
 import time
 
-from backend.onprem.domain.scenarios.assurance import assurance
+from backend.onprem.domain.intents.quality_targets import LOSS_METRIC, RATE_METRIC, RTT_METRIC
+from backend.onprem.domain.scenarios.assurance import WINDOWS, assurance
 from backend.onprem.domain.scenarios.decision_results import comparisons
 
 _DECISIONS = 20
@@ -16,6 +17,8 @@ def new_report(run, revision, intent_id=None, goals=None):
     if goals and "qosPolicy" in goals:
         # PCC rule / Session-AMBR trial state (TS 23.503 §6.3.1, §6.4); "pending" claims nothing applied.
         report["qosPolicy"] = dict(status="pending", requested=deepcopy(goals["qosPolicy"]))
+    elif goals and goals.get("allowScaling") is False:
+        report["observeOnly"] = True  # Private: allows a partial violated baseline; project() drops it.
     return report
 
 
@@ -30,10 +33,28 @@ def record_baseline(snapshot, now):
     if (not report or report["baseline"] or snapshot["stage"] != "running"
             or any("baseline" in d for d in snapshot.get("aiDecisions", ()))):
         return
-    result = _assurance(snapshot, now, baseline=not report.get("qosPolicy"))
+    policy = report.get("qosPolicy")
+    result = _assurance(snapshot, now, baseline=not policy)
     if result["demands"] and all(d.get("targets") and all(t["status"] != "unknown" for t in d["targets"])
                                  for d in result["demands"].values()):
         report["baseline"] = result
+    elif report.get("observeOnly") or ((policy or {}).get("requested") or {}).get("trigger") == "onContention":
+        # Local heuristic: heavy congestion can starve the echo probe. Judge only the newest
+        # windows (no earlier-pair fallback); missing RTT/loss stays unknown.
+        result = _assurance(snapshot, now)
+        if result["status"] == "violated" and all(map(_sustained_miss, result["demands"].values())):
+            report["baseline"] = result
+
+
+def _sustained_miss(demand):
+    """Fully measured, or only RTT/loss missing while a rate target missed WINDOWS contiguous windows."""
+    targets = demand.get("targets")
+    if not demand.get("evidence") or not targets:
+        return False
+    missing = {t["metric"] for t in targets if t["status"] == "unknown"}
+    return not missing or missing <= {RTT_METRIC, LOSS_METRIC} and any(
+        t["metric"] == RATE_METRIC and t["status"] == "violated" and t["consecutiveBreaches"] >= WINDOWS
+        for t in targets)
 
 
 def freeze_final(snapshot, stage, now):
@@ -43,8 +64,11 @@ def freeze_final(snapshot, stage, now):
     policy = report.get("qosPolicy") or {}
     observed = ("observation", "protectedObservation") if "protectedDemandId" in (
         policy.get("requested") or {}) else ("observation",)
+    # A started second cap (TS 29.514 §4.2.3.2) supersedes the first cap's observations.
+    replan = policy.get("replan") or {}
+    latest = replan if replan.get("status") not in (None, "skipped") else policy
     if (policy.get("status") not in (None, "skipped")
-            and not all((policy.get(key) or {}).get("evidence") for key in observed)):
+            and not all((latest.get(key) or {}).get("evidence") for key in observed)):
         # Local reporting: an interrupted trial cannot reuse a pre-policy
         # success. Its original baseline and raw samples remain available.
         snapshot = dict(snapshot, recentIntervals=[])
@@ -148,7 +172,8 @@ def _cleanup(snapshot):
 def project(snapshot, *, now=None):
     if not snapshot or "managementReport" not in snapshot:
         return snapshot
-    report, stage = snapshot["managementReport"], snapshot["stage"]
+    report, stage = dict(snapshot["managementReport"]), snapshot["stage"]
+    report.pop("observeOnly", None)
     rows = (snapshot.get("startupReceipt") or {}).get("demands") or ()
     if policy := report.get("qosPolicy"):
         wanted = (policy.get("requested") or {}).get("targetDemandId")

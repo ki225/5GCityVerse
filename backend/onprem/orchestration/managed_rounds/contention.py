@@ -15,10 +15,13 @@ from backend.onprem.agents.model.model_client import OpenAIClient, OpenAIError, 
 from backend.onprem.core.errors import ApplicationError
 from backend.onprem.domain.intents.contracts import closed
 from backend.onprem.domain.intents.proposal_schema import SchemaMismatch, validate
+from backend.onprem.domain.intents.quality_targets import RATE_METRIC
 from backend.onprem.orchestration.managed_rounds.decision_payload import request_structured
 
 LOG = logging.getLogger("uvicorn.error.scenario_ai")
-TIMEOUT_SECONDS = 20  # Local policy.
+TIMEOUT_SECONDS = 20  # Local policy: total for all attempts.
+ATTEMPT_SECONDS = 10  # Local policy.
+MIN_RETRY_SECONDS = 1  # Local policy.
 REASONS = dict(
     apply=("contention_relief_expected",),
     hold=("benefit_unproven", "harm_outweighs_benefit", "rtt_only_unexplained", "evidence_insufficient"),
@@ -34,6 +37,9 @@ INSTRUCTIONS = (
     "likely benefit to the protected demand against the certain harm of limiting the background demand. "
     "Hold if evidence is stale or incomplete. Hold with rtt_only_unexplained if only RTT misses, with "
     "no throughput or loss breach and nothing linking the delay to the background load. "
+    "exposure is arithmetic on the same values, not a predicted gain: traffic removed by the cap need not "
+    "reach the protected demand. The other-demand counts share the UPF and are not proven affected. "
+    "An absent exposure value is unmeasured. "
     "Set reason to one of the listed codes verbatim; apply uses only contention_relief_expected."
 )
 
@@ -53,13 +59,44 @@ def _view(row, state):
     )
 
 
+def _exposure(policy, target, protected, states, rows):
+    """Local planning arithmetic on this case only; an absent value is unmeasured, never zero."""
+    def rates(row):
+        return {str(t.get("direction")).lower(): t for t in states.get(row["demandId"], {}).get("targets", ())
+                if t.get("metric") == RATE_METRIC and t.get("unit") == "bps" and t.get("value") is not None}
+
+    background, wanted = rates(target), rates(protected)
+    directions, unknown = {}, ["contention_not_proven"]
+    for d in ("ul", "dl"):
+        if target.get("direction") not in (d, "bidirectional"):
+            continue
+        cap, entry = policy["maxKbps"][d] * 1000, {}
+        if wanted.get(d, {}).get("status") == "violated":
+            entry["protectedShortfallBps"] = wanted[d]["threshold"] - wanted[d]["value"]
+        if d in background:
+            entry["backgroundReceivedAboveCapBps"] = max(0, background[d]["value"] - cap)
+        else:
+            unknown.append(f"background_{d}_received_unmeasured")
+        if target.get("offeredBps") is not None:
+            entry["backgroundOfferedAboveCapBps"] = max(0, target["offeredBps"] - cap)
+        directions[d] = entry
+    if not any("protectedShortfallBps" in entry for entry in directions.values()):
+        unknown.append("no_same_direction_throughput_shortfall")
+    others = [states.get(r["demandId"], {}) for r in rows
+              if r["demandId"] not in (target["demandId"], protected["demandId"])
+              and r.get("upfId") == target["upfId"] and r.get("state") == "traffic-active"
+              and not r.get("trafficStopped")]
+    return dict(directions=directions, otherSameUpfDemands=len(others),
+                otherSameUpfViolated=sum(s.get("status") == "violated" for s in others), uncertainty=unknown)
+
+
 async def decide(runner, policy, state, rows):
-    """Return only dict(action, reason, modelSeconds); every failure holds."""
-    started = None
+    """Return only dict(action, reason, modelSeconds, attempts); every failure holds."""
+    started, attempts = None, 0
 
     def result(action, reason):
         seconds = 0.0 if started is None else round(time.monotonic() - started, 3)
-        return dict(action=action, reason=reason, modelSeconds=seconds)
+        return dict(action=action, reason=reason, modelSeconds=seconds, attempts=attempts)
 
     try:
         by_id = {row["demandId"]: row for row in rows}
@@ -82,15 +119,27 @@ async def decide(runner, policy, state, rows):
                                if target.get("direction") in (d, "bidirectional")},
             protected=_view(protected, harmed),
             background=_view(target, states.get(target["demandId"], {})),
+            exposure=_exposure(policy, target, protected, states, rows),
         ), allow_nan=False, separators=(",", ":"))
         schema = closed(dict(
             action={"type": "string", "enum": list(REASONS)},
             reason={"type": "string", "enum": [code for codes in REASONS.values() for code in codes]},
         ))
         started = time.monotonic()
-        async with asyncio.timeout(min(TIMEOUT_SECONDS, getattr(client, "timeout", TIMEOUT_SECONDS))):
-            data, _ = await request_structured(
-                client, prompt, INSTRUCTIONS, name="contention_decision", schema=schema)
+        deadline = started + min(TIMEOUT_SECONDS, getattr(client, "timeout", TIMEOUT_SECONDS))
+        while True:
+            attempts += 1
+            try:
+                async with asyncio.timeout(min(ATTEMPT_SECONDS, deadline - time.monotonic())):
+                    data, _ = await request_structured(
+                        client, prompt, INSTRUCTIONS, name="contention_decision", schema=schema, enum_only=True)
+                break
+            except (TimeoutError, httpx.TransportError):
+                # Local policy: one more read-only call for no answer at all, never for a received one.
+                if (attempts > 1 or not getattr(client, "max_retries", 1)
+                        or deadline - time.monotonic() < MIN_RETRY_SECONDS):
+                    raise
+                runner.authorization.require_planner()
         validate(data, schema)
         if data["reason"] not in REASONS[data["action"]]:
             return result("hold", "model_response_invalid")

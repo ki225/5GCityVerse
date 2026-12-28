@@ -25,14 +25,15 @@ def _qos_policy(goals, demand_ids, path):
     """Explicit user consent to one PCC rule (TS 23.503 §6.3.1) or Session-AMBR (TS 23.503 §6.4) trial.
 
     The closed key set, rate ceilings, triggers, demand-count and exclusivity rules are local policy.
-    "onContention" is separate consent to cap one named background demand to protect another; its
-    maxKbps is the only cap a fixed or agent controller may request (local policy).
+    "onContention" is separate consent to cap one named background demand to protect another; a fixed
+    controller may request only its maxKbps. An agent may also be given retryMaxKbps, explicit consent
+    to one stricter second cap (PCC rule MBR, TS 23.503 §6.3.1; consent rules are local policy).
     """
     value = goals["qosPolicy"]
     contention = type(value) is dict and value.get("trigger") == "onContention"
     roles = ("targetDemandId", "protectedDemandId")
     policy = _object(value, {"profile", "maxKbps", "allowGbr", "trigger", *((*roles, "controller") if contention else ())},
-                     set() if contention else {"gbrKbps"}, path)
+                     {"retryMaxKbps"} if contention else {"gbrKbps"}, path)
     profile = policy["profile"]
     if type(profile) is not str or profile not in PROFILE_5QI or contention and profile != "data":
         _fail("invalid_qos_profile", f"{path}.profile")
@@ -43,7 +44,7 @@ def _qos_policy(goals, demand_ids, path):
     if policy["allowGbr"] is not gbr or ("gbrKbps" in policy) is not gbr:
         _fail("qos_gbr_consent_mismatch", f"{path}.allowGbr")
     rates = {}
-    for key, ceiling in (("maxKbps", 100000), ("gbrKbps", 20000)):
+    for key, ceiling in (("maxKbps", 100000), ("gbrKbps", 20000), ("retryMaxKbps", 100000)):
         if key in policy:
             rates[key] = _object(policy[key], {"ul", "dl"}, set(), f"{path}.{key}")
             for direction, rate in rates[key].items():
@@ -58,6 +59,13 @@ def _qos_policy(goals, demand_ids, path):
     if contention:
         if type(policy["controller"]) is not str or policy["controller"] not in ("fixed", "agent"):
             _fail("invalid_qos_controller", f"{path}.controller")
+        # Local policy: a second cap needs an agent with a decision left for it, and must tighten both directions.
+        if "retryMaxKbps" in rates:
+            if policy["controller"] != "agent" or goals["maxDecisions"] < 2:
+                _fail("qos_retry_requires_agent_decisions", f"{path}.retryMaxKbps")
+            for direction, rate in rates["retryMaxKbps"].items():
+                if rate >= rates["maxKbps"][direction]:
+                    _fail("qos_retry_not_stricter", f"{path}.retryMaxKbps.{direction}")
         for key in roles:
             if type(policy[key]) is not str or policy[key] not in demand_ids:
                 _fail("unknown_qos_demand", f"{path}.{key}")

@@ -315,10 +315,12 @@ const contentionReason = (code: string) => qosReasons[code] ?? contentionReasons
 function DemandEffect({ title, baseline, seen, after, finalSequence }: { title: string; baseline?: AssuranceDemand;
   seen?: Observation | null; after: string; finalSequence?: number | null }) {
   const measured = Boolean(seen?.values.length)
+  const known = (value: number | null, unit: string) => value === null ? '未知（缺量測）' : amount(value, unit)
   return <div className="rounded border p-2">
     <p className="font-semibold">{title}</p>
+    {!baseline?.values.length && <p className="text-amber-700">基準量測：未知，無法比較前後。</p>}
     {(measured ? seen!.values : baseline?.values ?? []).map(v => <p key={v.id} className={measured && v.met === false ? 'text-amber-800' : ''}>
-      {label(v.metric)}{v.direction && v.direction !== 'round-trip' && ` ${label(v.direction.toUpperCase())}`}：基準 {amount(baseline?.values.find(old => old.id === v.id)?.value ?? null, v.unit)} → {after} {amount(measured ? v.value : null, v.unit)}
+      {label(v.metric)}{v.direction && v.direction !== 'round-trip' && ` ${label(v.direction.toUpperCase())}`}：基準 {known(baseline?.values.find(old => old.id === v.id)?.value ?? null, v.unit)} → {after} {known(measured ? v.value : null, v.unit)}
       ・目標 {v.comparator === 'gte' ? '≥' : '≤'} {amount(v.threshold, v.unit)}{measured && ` · ${label(v.met === null ? 'unknown' : v.met ? 'met' : 'violated')}`}
     </p>)}
     {seen ? <PolicyWindow seen={seen} title={after} reasonText={contentionReason} finalSequence={finalSequence} />
@@ -341,6 +343,32 @@ const applyOutcome = (qos: QosPolicy) => proven(qos.applied) ? '已套用上限�
     : qos.applied || qos.uncertain ? '無法確認是否套用' : qos.status === 'skipped' ? '未套用'
       : qos.status === 'pending' ? '尚未送出請求' : qos.status === 'applying' ? '請求中，尚未驗證' : '無法確認是否套用'
 
+type Selection = NonNullable<QosPolicy['selection']>
+type Replan = NonNullable<QosPolicy['replan']>
+
+// 耗時與呼叫次數只在有紀錄且確實呼叫過模型時顯示。
+function decisionText(selection: Selection, controller: 'fixed' | 'agent') {
+  const { action, reason, modelSeconds, attempts } = selection
+  const cost = controller === 'agent' && attempts !== 0 ? [
+    modelSeconds !== null && `模型耗時 ${index(modelSeconds)} 秒`, attempts !== null && `呼叫 ${attempts} 次`].filter(Boolean).join('，') : ''
+  return `${controller === 'agent' ? '模型流程' : '固定規則'}決定：${action === 'apply' ? '套用同意的上限' : '維持不變'}；理由：${contentionReason(reason)}${cost && `（${cost}）`}`
+}
+
+const capText = (cap: { ul: number | null; dl: number | null }) =>
+  [cap.ul !== null && `上行 ${cap.ul}`, cap.dl !== null && `下行 ${cap.dl}`].filter(Boolean).join('／') + ' kbps'
+
+const replanOutcome = (replan: Replan) => replan.status === 'applied'
+  ? proven(replan.applied) ? '已套用（套用時讀回相符）' : '回報已套用但缺少相符讀值，無法確認'
+  : replan.status === 'skipped' ? '略過，未套用' : replan.status === 'failed' ? '套用失敗' : '請求中，尚未驗證'
+
+// 本機顯示策略（非 3GPP）：單一窗口、且套用與全部指標都有證據才稱達標；不推論恢復或因果。
+function protectedResult(cap: QosReadback | null, seen: Observation | null | undefined) {
+  if (!proven(cap)) return '無法判定（沒有經讀回證實的套用）'
+  if (seen?.status === 'violated') return '量測窗口未達標'
+  return seen?.status === 'met' && seen.values.length > 0 && seen.values.every(v => v.value !== null && v.met === true)
+    ? '量測窗口判定達標（不代表持續恢復或因果）' : '無法判定（量測缺漏或不完整）'
+}
+
 // 本機顯示策略（非 3GPP）：PCF 政策不列入代理決策紀錄，空清單時另行摘要。
 function pcfSummary(report: ManagementReport | undefined) {
   if (report?.qosPolicyInvalid) return 'PCF QoS 政策紀錄格式無法辨識，無法判定是否套用。'
@@ -353,7 +381,7 @@ function pcfSummary(report: ManagementReport | undefined) {
     : qos.status === 'restore_failed' || qos.status === 'terminated' ? qosStatusLabels[qos.status]
       : qos.applied || qos.uncertain || qos.status === 'applying' ? '尚無撤銷結果' : null
   return `PCF QoS 控制（${controller ? qosControllers[controller] : '使用者授權的固定流程，非模型'}）：${decision}`
-    + `實際結果：${applyOutcome(qos)}${qos.reason ? `（${contentionReason(qos.reason)}）` : ''}${removal ? `；撤銷：${removal}` : ''}。`
+    + `實際結果：${applyOutcome(qos)}${qos.reason ? `（${contentionReason(qos.reason)}）` : ''}${qos.replan ? `；第二上限：${replanOutcome(qos.replan)}` : ''}${removal ? `；撤銷：${removal}` : ''}。`
 }
 
 export function noDecisionText(report: ManagementReport | undefined) {
@@ -390,22 +418,39 @@ export function QosPolicyReport({ report, requested, name = id => id }: { report
   if (target && guarded && controller) {
     const { selection, protectedObservation } = qos
     const applied = proven(qos.applied)
+    const { replan } = qos
+    const retry = ask.retryMaxKbps
+    const tiered = Boolean(replan || retry)
     const after = applied ? '套用後量測' : selection?.action === 'hold' ? '維持不變後量測' : '後續量測'
-    const demand = (title: string, id: string, seen?: Observation | null) => <DemandEffect title={`${title}：${name(id)}`}
-      baseline={report.baseline?.demands.find(row => row.id === id)} seen={seen} after={after}
+    const demand = (title: string, id: string, seen?: Observation | null, when = after) => <DemandEffect title={`${title}：${name(id)}`}
+      baseline={report.baseline?.demands.find(row => row.id === id)} seen={seen} after={when}
       finalSequence={report.final ? report.final.demands.find(row => row.id === id)?.sequence ?? null : undefined} />
     return <div data-testid="qos-policy" className="space-y-1 rounded border p-2">
       {header}
       <p>控制方式：{qosControllers[controller]}</p>
-      <p>{selection ? `${controller === 'agent' ? '模型流程' : '固定規則'}決定：${selection.action === 'apply' ? '套用同意的上限' : '維持不變'}；理由：${contentionReason(selection.reason)}${controller === 'agent' ? `（模型耗時 ${index(selection.modelSeconds)} 秒）` : ''}`
-        : '尚無套用或維持的決定紀錄。'}</p>
-      <p className="font-semibold">實際結果：{applyOutcome(qos)}</p>
+      {tiered && <p className="font-semibold">第一上限：{pairText(ask.maxKbps, qos.direction)}{retry && `；另行同意的第二上限：${pairText(retry, qos.direction)}`}</p>}
+      <p>{selection ? decisionText(selection, controller) : '尚無套用或維持的決定紀錄。'}</p>
+      <p className="font-semibold">{tiered && '第一上限'}實際結果：{applyOutcome(qos)}</p>
       {qos.reason && <p>原因：{contentionReason(qos.reason)}</p>}
       {attempt}
       {(observation || protectedObservation) && <p className="text-slate-600">背景與受保護需求各自取量測窗口（序號、時間各自獨立），不一定是同一時段。</p>}
       {demand('限制的背景需求', target, observation)}
       {observation?.readback && <p>背景需求量測時 SMF {observation.readback.state ?? '沒有紀錄'}，UPF {yesNo(observation.readback.upfVerified, '讀回相符', '讀回未相符')}，此 PDU Session 累計上行封包 {packetText(observation.readback.uplinkPackets)}</p>}
       {demand('受保護需求', guarded, protectedObservation)}
+      {tiered && <p className="font-semibold">第一上限的受保護需求結果：{protectedResult(qos.applied, protectedObservation)}</p>}
+      {tiered && <div data-testid="qos-replan" className="space-y-1 rounded border p-2">
+        {replan ? <>
+          <p className="font-semibold">第二上限（{capText(replan.maxKbps)}）：{replanOutcome(replan)}</p>
+          <p>{decisionText(replan.selection, controller)}</p>
+          {replan.reason && <p>原因：{contentionReason(replan.reason)}</p>}
+          {replan.applied && <Readback title="第二上限套用時讀回" row={replan.applied} />}
+          {(replan.status === 'applied' || replan.observation || replan.protectedObservation) && <>
+            {demand('限制的背景需求（代價，第二上限）', target, replan.observation, '第二上限後量測')}
+            {demand('受保護需求（第二上限）', guarded, replan.protectedObservation, '第二上限後量測')}
+          </>}
+        </> : <p className="font-semibold">第二上限：沒有嘗試紀錄，不視為已套用。</p>}
+        <p className="font-semibold">第二上限的受保護需求結果：{protectedResult(replan?.status === 'applied' ? replan.applied : null, replan?.protectedObservation)}</p>
+      </div>}
       <div className="rounded border p-2">
         <p className="font-semibold">清理與撤銷（回合結束時執行，不屬於套用結果）</p>
         {qos.restoreFailure || qos.restored || qos.status === 'terminated' ? removal : <p>沒有撤銷紀錄。</p>}

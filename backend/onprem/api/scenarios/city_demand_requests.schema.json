@@ -71,7 +71,9 @@
       "if": {"properties": {"allowReconnect": {"const": true}}},
       "then": {"properties": {"allowScaling": {"const": true}}},
       "dependentSchemas": {"qosPolicy": {
-        "properties": {"allowScaling": {"const": false}, "allowReconnect": {"const": false}}
+        "properties": {"allowScaling": {"const": false}, "allowReconnect": {"const": false}},
+        "if": {"properties": {"qosPolicy": {"required": ["retryMaxKbps"]}}},
+        "then": {"properties": {"maxDecisions": {"minimum": 2}}}
       }}
     },
     "QosPolicy": {
@@ -101,7 +103,7 @@
       "else": {"not": {"required": ["gbrKbps"]}, "properties": {"allowGbr": {"const": false}}}
     },
     "ProtectionQosPolicy": {
-      "$comment": "Explicit opt-in cap (PCC rule maximum bitrate, TS 23.503 section 6.3.1) on one background demand to protect another. Bounds, triggers and controllers are local policy; demand existence and distinctness are server checks, UE and shared path are runtime checks.",
+      "$comment": "Explicit opt-in cap (PCC rule maximum bitrate, TS 23.503 section 6.3.1) on one background demand to protect another. Bounds, triggers and controllers are local policy; demand existence and distinctness are server checks, UE and shared path are runtime checks. retryMaxKbps is separate consent to one stricter second cap (local policy): agent controller and maxDecisions >= 2 only; strictly below maxKbps in both directions is a server check.",
       "type": "object", "additionalProperties": false,
       "required": ["profile", "allowGbr", "maxKbps", "trigger", "targetDemandId", "protectedDemandId", "controller"],
       "properties": {
@@ -109,8 +111,10 @@
         "maxKbps": {"$ref": "#/$defs/QosPolicy/properties/maxKbps"},
         "trigger": {"const": "onContention"},
         "targetDemandId": {"$ref": "#/$defs/Reference"}, "protectedDemandId": {"$ref": "#/$defs/Reference"},
-        "controller": {"enum": ["fixed", "agent"]}
-      }
+        "controller": {"enum": ["fixed", "agent"]},
+        "retryMaxKbps": {"$ref": "#/$defs/QosPolicy/properties/maxKbps"}
+      },
+      "dependentSchemas": {"retryMaxKbps": {"properties": {"controller": {"const": "agent"}}}}
     },
     "CreateDraft": {
       "type": "object", "additionalProperties": false,

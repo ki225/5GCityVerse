@@ -77,13 +77,16 @@ export function ManagementGoals({ demands, value: stored, onChange, disabled, on
   const unchanging = !draft.allowScaling && !draft.allowReconnect
   const policyAllowed = demands.length === 1 && unchanging
   const contentionAllowed = demands.length >= 2 && unchanging
-  const setPolicy = (patch: Partial<QosPolicy>) => setDraft({ ...draft, qosPolicy: { ...policy!, ...patch } })
+  // 本機策略：政策任何變更都撤回第二上限同意，除非本次就是在填寫它。
+  const setPolicy = (patch: Partial<QosPolicy>) => setDraft({ ...draft, qosPolicy: { ...policy!, retryMaxKbps: undefined, ...patch } })
+  const withoutRetry = (goals: ManagementGoalsValue) => goals.maxDecisions === draft.maxDecisions || !goals.qosPolicy
+    ? goals : { ...goals, qosPolicy: { ...goals.qosPolicy, retryMaxKbps: undefined } }
   // 換設定檔即撤回 GBR 同意，須重新勾選（本機策略）。
   const pickProfile = (profile: QosPolicy['profile']) => setPolicy({ profile, allowGbr: false, gbrKbps: undefined })
   const legs = ([['ul', '上行'], ['dl', '下行']] as const).filter(([leg]) => contention || bidirectional || trafficDirection === leg.toUpperCase())
-  const rateInputs = (key: 'maxKbps' | 'gbrKbps', title: string) => <div className="grid grid-cols-2 gap-2">
+  const rateInputs = (key: 'maxKbps' | 'gbrKbps' | 'retryMaxKbps', title: string) => <div className="grid grid-cols-2 gap-2">
     {legs.map(([direction, text]) => <label key={direction}>{text}{title}（kbps）
-      <input className={field} type="number" min={1} max={qosRateMax[key]} step={1}
+      <input className={field} type="number" min={1} max={qosRateMax[key === 'gbrKbps' ? key : 'maxKbps']} step={1}
         value={Number.isFinite(policy![key]![direction]) ? policy![key]![direction] : ''}
         onChange={event => {
           const rate = event.target.valueAsNumber
@@ -100,7 +103,7 @@ export function ManagementGoals({ demands, value: stored, onChange, disabled, on
     const turn = understandGoals(input, demands, draft, pending)
     setProblems(turn.problems)
     if (turn.problems.length) return
-    setDraft(turn.value)
+    setDraft(withoutRetry(turn.value))
     setPending(turn.pending)
     setNotes(turn.notes)
     setHistory(rows => [...rows, input.trim()])
@@ -213,7 +216,7 @@ export function ManagementGoals({ demands, value: stored, onChange, disabled, on
       </select></label>
       <label className="block">決策次數上限（1–20）<input className={field} type="number" min={1} max={20} step={1}
         value={Number.isFinite(draft.maxDecisions) ? draft.maxDecisions : ''}
-        onChange={event => setDraft({ ...draft, maxDecisions: event.target.value === '' ? NaN : Number(event.target.value) })} /></label>
+        onChange={event => setDraft(withoutRetry({ ...draft, maxDecisions: event.target.value === '' ? NaN : Number(event.target.value) }))} /></label>
       <fieldset className="space-y-1">
         <legend className="font-semibold">預先授權（預設皆不允許）</legend>
         <label className="flex gap-2"><input type="checkbox" checked={draft.allowScaling} disabled={Boolean(policy) && !draft.allowScaling}
@@ -246,6 +249,14 @@ export function ManagementGoals({ demands, value: stored, onChange, disabled, on
             {Object.entries(qosControllers).map(([key, text]) => <option key={key} value={key}>{text}</option>)}
           </select></label>
           {rateInputs('maxKbps', '背景最大速率')}
+          {policy!.controller === 'agent' && <>
+            {/* TS 29.514 §4.2.3: 更新既有 AF 工作階段；§4.2.4: 刪除。觸發條件與僅一次是本機策略。 */}
+            <label className="flex gap-2"><input type="checkbox" checked={Boolean(policy!.retryMaxKbps)}
+              disabled={!policy!.retryMaxKbps && !(draft.maxDecisions >= 2)}
+              onChange={event => setPolicy({ retryMaxKbps: event.target.checked ? { ul: NaN, dl: NaN } : undefined })} />另行同意第二個更低的上限（決策次數上限須至少 2）</label>
+            <p className="text-slate-600">只有在第一次調整確認生效後，受保護需求仍持續未達標時，模型才可在同一個工作階段改用一次您填的第二個上限（數值不可更改，也可以不用）。結束時撤銷。上行與下行都須低於第一個上限。</p>
+            {policy!.retryMaxKbps && rateInputs('retryMaxKbps', '第二上限')}
+          </>}
           {policy!.protectedDemandId && !draft.targets.some(row => row.demandId === policy!.protectedDemandId) &&
             <p role="status" className="text-amber-700">受保護需求尚未設定目標，請在上方新增，才能明確判斷是否未達標。</p>}
         </>}

@@ -27,6 +27,8 @@ export type QosPolicy = {
   profile: keyof typeof qosProfiles; maxKbps: QosRates; allowGbr: boolean; gbrKbps?: QosRates; trigger: keyof typeof qosTriggers
   // 僅 onContention（多 UE 保護）使用。
   targetDemandId?: string; protectedDemandId?: string; controller?: keyof typeof qosControllers
+  // 本機策略：另行同意的第二上限，僅模型決定模式可用。
+  retryMaxKbps?: QosRates
 }
 // 本機策略：速率上限。
 export const qosRateMax = { maxKbps: 100_000, gbrKbps: 20_000 }
@@ -46,7 +48,8 @@ export function qosPolicySummary(policy: QosPolicy, direction?: string, demands:
   if (policy.trigger === 'onContention') {
     const name = (id?: string) => demands.find(row => row.demandId === id)?.ueId ?? '未選擇'
     return `限制背景 ${name(policy.targetDemandId)}、保護 ${name(policy.protectedDemandId)}・${
-      policy.controller === 'agent' ? '模型決定套用或維持' : '固定套用'}・最大${qosRateText(policy.maxKbps)}`
+      policy.controller === 'agent' ? '模型決定套用或維持' : '固定套用'}・最大${qosRateText(policy.maxKbps)}${
+      policy.retryMaxKbps ? `・另同意第二上限${qosRateText(policy.retryMaxKbps)}` : ''}`
   }
   const rates = `最大${qosRateText(policy.maxKbps, direction)}`
   const gfbr = policy.gbrKbps ? `・GFBR ${qosRateText(policy.gbrKbps)}` : ''
@@ -76,6 +79,16 @@ export function qosPolicyErrors(value: ManagementGoalsValue, demands: ServiceDem
     if (demands.length !== 1 || exclusive) errors.push('PCF QoS 政策限單一需求，且不可與自動擴充或重新連線並用。')
     if ([policy.targetDemandId, policy.protectedDemandId, policy.controller].some(v => v !== undefined))
       errors.push('此觸發條件不可指定背景或受保護需求。')
+  }
+  // 本機策略：第二上限須另行同意、由模型決定、保留至少兩次決策，且兩方向皆嚴格低於第一上限。
+  const retry = policy.retryMaxKbps
+  if (retry !== undefined) {
+    if (policy.trigger !== 'onContention' || policy.controller !== 'agent' || !(value.maxDecisions >= 2))
+      errors.push('第二上限僅限多 UE 保護的模型決定模式，且決策次數上限至少 2。')
+    if (![retry.ul, retry.dl].every(n => Number.isInteger(n) && n >= 1 && n <= qosRateMax.maxKbps))
+      errors.push(`第二上限須為 1 到 ${qosRateMax.maxKbps} 的整數（kbps）。`)
+    else if (!(retry.ul < policy.maxKbps.ul && retry.dl < policy.maxKbps.dl))
+      errors.push('第二上限的上行與下行都必須低於第一個上限。')
   }
   if (bidirectional === false && (gbr || policy.profile === 'session'))
     errors.push('GBR 設定檔與 Session-AMBR 需要雙向流量。')

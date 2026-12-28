@@ -194,7 +194,19 @@ function parseObservation(v: unknown) {
 // 本機回報契約（非 3GPP 資料型別）：多 UE 保護的套用或維持決定。
 function parseSelection(value: unknown) {
   const row = object(value)
-  return { action: one(row.action, ['apply', 'hold'] as const), reason: text(row.reason), modelSeconds: nonnegative(row.modelSeconds) }
+  return { action: one(row.action, ['apply', 'hold'] as const), reason: text(row.reason),
+    modelSeconds: nullable(row.modelSeconds, nonnegative), attempts: nullable(row.attempts, count) }
+}
+
+// 本機回報契約（非 3GPP 資料型別）：同一 AF 工作階段上至多一次的第二上限；maxKbps 只含作用中的方向。
+function parseReplan(value: unknown) {
+  const row = object(value), cap = object(row.maxKbps)
+  return {
+    selection: parseSelection(row.selection), status: one(row.status, ['skipped', 'applying', 'applied', 'failed'] as const),
+    maxKbps: { ul: nullable(cap.ul, nonnegative), dl: nullable(cap.dl, nonnegative) }, reason: nullable(row.reason, text),
+    applied: nullable(row.applied, parseQosReadback), observation: nullable(row.observation, parseObservation),
+    protectedObservation: nullable(row.protectedObservation, parseObservation),
+  }
 }
 
 function parseQosPolicy(value: unknown) {
@@ -207,13 +219,14 @@ function parseQosPolicy(value: unknown) {
     requested: { profile: text(requested.profile), trigger: text(requested.trigger), allowGbr: flag(requested.allowGbr),
       maxKbps: rates(requested.maxKbps), gbrKbps: nullable(requested.gbrKbps, rates),
       ...(contention && { targetDemandId: text(requested.targetDemandId), protectedDemandId: text(requested.protectedDemandId),
-        controller: one(requested.controller, ['fixed', 'agent'] as const) }) },
+        controller: one(requested.controller, ['fixed', 'agent'] as const), retryMaxKbps: nullable(requested.retryMaxKbps, rates) }) },
     reason: nullable(row.reason, text), uncertain: row.uncertain === true,
     applied: nullable(row.applied, parseQosReadback), restored: nullable(row.restored, parseQosReadback),
     failure: nullable(row.failure, parseQosReadback), restoreFailure: nullable(row.restoreFailure, parseQosReadback),
     observation: nullable(row.observation, parseObservation),
     ...(contention && { selection: nullable(row.selection, parseSelection),
-      protectedObservation: nullable(row.protectedObservation, parseObservation) }),
+      protectedObservation: nullable(row.protectedObservation, parseObservation),
+      replan: nullable(row.replan, parseReplan) }),
   }
 }
 

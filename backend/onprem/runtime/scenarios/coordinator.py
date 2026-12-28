@@ -32,6 +32,10 @@ def _measured_after(sample, since):
     return sample if usable else dict(sample, applicationProbe=None)
 
 
+def _fresh(current, since):
+    return [m for s in current.get('recentIntervals', ()) if (m := _measured_after(s, since))]
+
+
 def _window_reading(sample, targets):
     """Measured values of the adopted window; a local report contract, not a 3GPP data type."""
     requested = {target['direction']: target['windowMs'] / 1000 for target in targets if is_rate_target(target)}
@@ -411,13 +415,8 @@ class NativeRoundCoordinator:
             current = await load()
             if not current:
                 return None
-            task = asyncio.create_task(self._apply_qos(run, body, current['startupReceipt']['demands'][0], report))
-            try:
-                applied = await asyncio.shield(task)
-            except asyncio.CancelledError:
-                # Bounded by pcc: finish so the session id is persisted before cleanup revokes it.
-                await asyncio.wait([task])
-                raise
+            applied = await self._uncancelled(
+                self._apply_qos(run, body, current['startupReceipt']['demands'][0], report))
         if not applied:
             return 'qos_failed'
         if applied == 'session_ambr_unchanged':
@@ -444,14 +443,30 @@ class NativeRoundCoordinator:
             logging.getLogger(__name__).warning('Round %s PCC readback: %s', run, type(error).__name__)
             return None
 
-    async def _contention_live(self, run, body, current, policy):
-        """Live SM identity, clean policy baseline and serving UPF of both demands (read only)."""
+    async def _uncancelled(self, write):
+        task = asyncio.create_task(write)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Bounded by pcc: finish so the session id is persisted before cleanup revokes it.
+            await asyncio.wait([task])
+            raise
+
+    async def _contention_live(self, run, body, current, policy, applied=None):
+        """Live SM identity, policy baseline and serving UPF of both demands (read only).
+
+        `applied` is the target's checkpoint once capped: it has rules, so only its SM context is pinned.
+        """
         rows = {r['demandId']: r for r in current['startupReceipt']['demands']}
         try:
             for role in ('targetDemandId', 'protectedDemandId'):
                 row = rows[policy[role]]
                 ops = await self.direct.demand_ops(run, body, row)
-                await pcc.capture(ops)
+                if applied and role == 'targetDemandId':
+                    await pcc._native(ops, applied['identity'])
+                    await pcc._smf(ops, applied['epoch'])
+                else:
+                    await pcc.capture(ops)
                 if (await ops._session_target(await ops.control('status'))).get('upfId') != row['upfId']:
                     return False
             return True
@@ -463,7 +478,8 @@ class NativeRoundCoordinator:
         """One consented cap on the background demand through the PCF, to protect another demand.
 
         TS 29.514 §4.2.2 (AF provisioning), TS 23.503 §6.1.3 (PCF policy decision). The gate, the single
-        attempt and the restore on round end are local policy. No direct QER.
+        attempt (plus one separately consented tighter replan) and the restore on round end are local
+        policy. No direct QER.
         """
         report = current['managementReport']['qosPolicy']
         policy = report['requested']
@@ -512,31 +528,52 @@ class NativeRoundCoordinator:
         rows = {r['demandId']: r for r in current['startupReceipt']['demands']}
         async with self.context.resource_locks.hold('ue:' + rows[target_id]['ueId'], timeout=None):
             # The model took time: mode, revision, identity, path and evidence are all checked again.
-            if not (current := await load()):
+            current, _, blocker = await self._contention_recheck(run, body, load, policy, chosen)
+            if not current:
                 return None
-            _, blocker = _contention(current, body, policy)
-            if not blocker and (_bindings(current, policy) != chosen
-                                or not await self._contention_live(run, body, current, policy)):
-                blocker = 'contention_stale'
-            if not blocker:  # The live reads took time too.
-                if not (current := await load()):
-                    return None
-                _, blocker = _contention(current, body, policy)
-                if not blocker and _bindings(current, policy) != chosen:
-                    blocker = 'contention_stale'
             if blocker:
                 return await skip(report, blocker)
             row = next(r for r in current['startupReceipt']['demands'] if r['demandId'] == target_id)
-            task = asyncio.create_task(self._apply_qos(run, body, row, report))
-            try:
-                applied = await asyncio.shield(task)
-            except asyncio.CancelledError:
-                # As in _run_qos: finish so the session id is persisted before cleanup revokes it.
-                await asyncio.wait([task])
-                raise
+            applied = await self._uncancelled(self._apply_qos(run, body, row, report))
         if not applied:
             return 'qos_failed'
         checkpoint, ops, since = applied
+        judged = await self._observe_contention(run, body, policy, checkpoint, ops, since, load)
+        if not judged:
+            return None
+        report, fields, outcome = judged
+        await self.direct.save(run, qosPolicy=dict(report, **fields))
+        # Returning ends the round at once; its cleanup revokes the cap whatever the outcome.
+        if outcome == 'recovery_unconfirmed' and policy['controller'] == 'agent' and 'retryMaxKbps' in policy:
+            return await self._replan_contention(run, body, load, runner, policy, chosen, applied)
+        return outcome
+
+    async def _contention_recheck(self, run, body, load, policy, chosen, since=None, applied=None):
+        """Return (current, state, blocker), live SM proof between two reads; current None = not owned.
+
+        `since` restricts the gate to receiver windows that began after it (local policy).
+        """
+        def gate(current):
+            view = current if since is None else dict(current, recentIntervals=_fresh(current, since))
+            state, blocker = _contention(view, body, policy)
+            if not blocker and (current.get('managementStop') or _bindings(current, policy) != chosen):
+                blocker = 'contention_stale'
+            return current, state, blocker
+
+        if not (current := await load()):
+            return None, None, None
+        result = gate(current)
+        if result[2]:
+            return result
+        if not await self._contention_live(run, body, current, policy, applied):
+            return current, result[1], 'contention_stale'
+        if not (current := await load()):  # The live reads took time too.
+            return None, None, None
+        return gate(current)
+
+    async def _observe_contention(self, run, body, policy, checkpoint, ops, since, load):
+        """Return (report, observation fields, outcome) of both demands, or None when not owned."""
+        target_id, protected_id = policy['targetDemandId'], policy['protectedDemandId']
         observed, protected = await asyncio.gather(
             self._observe_qos(run, body, target_id, since, load),
             self._observe_qos(run, body, protected_id, since, load))
@@ -544,13 +581,107 @@ class NativeRoundCoordinator:
             return None
         observation = _observation(observed, body['qualityTargets'][target_id])
         observation['readback'] = await self._readback(run, checkpoint, ops)
-        await self.direct.save(run, qosPolicy=dict(
-            current['managementReport']['qosPolicy'], observation=observation,
-            protectedObservation=dict(_observation(protected, body['qualityTargets'][protected_id]), readback=None)))
-        # Returning ends the round at once; its cleanup revokes the cap whatever the outcome.
-        if not (observed and protected and observation['readback']):
-            return 'evidence_timeout'
-        return 'qos_observed' if protected[0]['status'] == 'met' else 'recovery_unconfirmed'
+        fields = dict(observation=observation, protectedObservation=dict(
+            _observation(protected, body['qualityTargets'][protected_id]), readback=None))
+        # Local policy: a readback that exists but does not prove the cap on the UPF is no evidence.
+        readback = observation['readback'] or {}
+        proven = readback.get('state') == 'applied' and readback.get('upfVerified') is True
+        outcome = ('evidence_timeout' if not (observed and protected and proven)
+                   else 'qos_observed' if protected[0]['status'] == 'met' else 'recovery_unconfirmed')
+        return current['managementReport']['qosPolicy'], fields, outcome
+
+    async def _replan_contention(self, run, body, load, runner, policy, chosen, first):
+        """At most one tighter cap on the same AF session, under the user's separate retryMaxKbps consent.
+
+        TS 29.514 §4.2.3.2 (modify the application session), TS 29.512 §4.2.3 (PCF-initiated SM policy
+        update). When to replan is local policy. Never replayed: the persisted 'selection' refuses a rerun.
+        """
+        checkpoint, ops, since = first
+        target_id, protected_id = policy['targetDemandId'], policy['protectedDemandId']
+        tighter = dict(policy, maxKbps=policy['retryMaxKbps'])
+        deadline = time.monotonic() + self.QOS_EVIDENCE_TIMEOUT
+        # Local: WINDOWS post-apply breaches with the background still above the tighter cap.
+        while True:
+            if not (current := await load()):
+                return None
+            # Local: any met window since the first cap is a rebound, so the breach is not sustained.
+            if any(assurance(dict(current, recentIntervals=[s]), body['qualityTargets'],
+                             now=receiver_time(s))['demands'][protected_id]['status'] == 'met'
+                   for s in _fresh(current, since) if s.get('demandId') == protected_id):
+                return 'recovery_unconfirmed'
+            if not _contention(dict(current, recentIntervals=_fresh(current, since)), body, tighter)[1]:
+                break
+            if time.monotonic() >= deadline:
+                return 'recovery_unconfirmed'
+            await asyncio.sleep(self.BASELINE_POLL)
+        current, state, blocker = await self._contention_recheck(
+            run, body, load, tighter, chosen, since, checkpoint)
+        if not current:
+            return None
+        if blocker:
+            return 'recovery_unconfirmed'
+        try:
+            from backend.onprem.orchestration.managed_rounds.contention import decide
+            selection = await decide(runner, tighter, state, current['startupReceipt']['demands'])
+        except Exception as error:
+            logging.getLogger(__name__).warning('Round %s contention replan: %s', run, type(error).__name__)
+            selection = dict(action='hold', reason='decision_failed')
+        replan = dict(selection=selection, status='skipped',
+                      maxKbps={d: policy['retryMaxKbps'][d] for d in checkpoint['qos']['maxKbps']})
+
+        async def record(**fields):
+            replan.update(fields)
+            latest = await asyncio.to_thread(self.direct.store.current, run)
+            await self.direct.save(run, qosPolicy=dict(latest['managementReport']['qosPolicy'], replan=dict(replan)))
+
+        if selection.get('action') != 'apply':
+            await record(reason=selection.get('reason'))
+            return 'recovery_unconfirmed'
+
+        async def save(value):
+            await self.direct.save(run, target_id, pccCheckpoint=value)
+
+        rows = {r['demandId']: r for r in current['startupReceipt']['demands']}
+        async with self.context.resource_locks.hold('ue:' + rows[target_id]['ueId'], timeout=None):
+            current, _, blocker = await self._contention_recheck(
+                run, body, load, tighter, chosen, since, checkpoint)
+            if not current:
+                return None
+            # The durable checkpoint must still be the session just applied (TS 29.514 §4.2.5.3 on termination).
+            durable = await asyncio.to_thread(self.direct.store.pcc_checkpoint, run, target_id)
+            if not blocker and not (durable and durable.get('appSessionId') and not durable.get('terminated')
+                                    and all(durable.get(k) == checkpoint.get(k)
+                                            for k in ('appSessionId', 'identity', 'epoch', 'qos'))):
+                blocker = 'contention_stale'
+            if not blocker and not await load():  # The user may have stopped during the store read.
+                return None
+            if blocker:
+                await record(reason=blocker)
+                return 'recovery_unconfirmed'
+
+            async def patch():
+                try:
+                    await record(status='applying')
+                    applied = await pcc.apply(ops, durable, dict(durable['qos'], maxKbps=replan['maxKbps']),
+                                              durable['request']['notifUri'], save)
+                    since = time.time()
+                    await record(status='applied', applied=applied)
+                    return since
+                except Exception as error:
+                    logging.getLogger(__name__).warning('Round %s PCC replan: %s', run, type(error).__name__)
+                    await record(status='failed', reason=error.report['reason']
+                                 if isinstance(error, pcc.PccError) else 'qos_internal_error')
+                    return None
+
+            since = await self._uncancelled(patch())
+        if since is None:
+            return 'qos_failed'
+        judged = await self._observe_contention(run, body, policy, durable, ops, since, load)
+        if not judged:
+            return None
+        _, fields, outcome = judged
+        await record(**fields)
+        return outcome
 
     async def _apply_qos(self, run, body, row, report):
         """Under the UE lock, return (checkpoint, ops, time), the skip reason, or None on failure."""

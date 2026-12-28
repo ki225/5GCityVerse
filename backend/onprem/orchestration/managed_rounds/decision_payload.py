@@ -155,19 +155,21 @@ def compact_context(data):
     return value
 
 
-async def request_structured(client, prompt, instructions, *, name, schema):
+async def request_structured(client, prompt, instructions, *, name, schema, enum_only=False):
     """Retry only a refused or failed connection: nothing was sent, and the call writes nothing.
 
     The caller's per-model and overall timeouts bound every attempt and the backoff.
+    enum_only: the schema has no free text, and the caller owns the retry.
     """
     # Local policy: spend less of the evidence lifetime on reasoning, without changing other users of the client.
     if type(client) is OpenAIClient:
         if client.reasoning_effort == "medium":
             client = copy(client)
             client.reasoning_effort = "low"
-        instructions += (" Limit each reason to two brief sentences in Traditional Chinese, up to 120 characters."
-                         " Cite the decisive measurement or missing evidence and group similar demands.")
-    retries = getattr(client, "max_retries", 0)
+        if not enum_only:
+            instructions += (" Limit each reason to two brief sentences in Traditional Chinese, up to 120 characters."
+                             " Cite the decisive measurement or missing evidence and group similar demands.")
+    retries = 0 if enum_only else getattr(client, "max_retries", 0)
     for attempt in range(retries + 1):
         try:
             return await client.structured(prompt, instructions, name=name, schema=schema)
