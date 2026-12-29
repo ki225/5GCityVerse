@@ -5,7 +5,7 @@ import { parseCityCatalog, type CityAccessCatalog } from '../../onprem/services/
 /** Render declarations only: never fabricate NF/UE/transport/readiness. */
 export function createCityPreset(raw: CityAccessCatalog) {
   const catalog = parseCityCatalog(raw), b = catalog.coordinates.bounds
-  const width = b.xMax-b.xMin, height = b.yMax-b.yMin, glyph = Math.min(width,height)/35
+  const width = b.xMax-b.xMin, height = b.yMax-b.yMin, glyph = Math.min(width,height)/26
   const map = new CityMap({ width, height, minX: b.xMin, minY: b.yMin })
   map.batch(() => {
     for (const site of catalog.sites) map.add(new DataCenter(site.tier, {

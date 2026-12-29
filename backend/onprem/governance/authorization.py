@@ -79,13 +79,14 @@ class ActionAuthorization:
             options = {name: [n for n in counts if n in eligible.get(name, ())] for name, counts in options.items()}
         return choices(catalog, demands, options, limits)
 
-    def _grant(self, run, body, current, choice, catalog):
+    def _grant(self, run, body, current, choice, catalog, startup_deployment=None):
         limits, _ = self._settings()
         self.require_planner()
         if run in getattr(self.context.round_coordinator.direct, "stopping", ()):
             raise ApplicationError(409, "policy.not_running", "The scenario round is stopping")
         grant = evaluate(self.context.agent_registry, catalog(), body, current, choice,
-                         allowed_actions=limits.get("allowed_actions"), allowed_ues=limits.get("allowed_ues"))
+                         allowed_actions=limits.get("allowed_actions"), allowed_ues=limits.get("allowed_ues"),
+                         startup_deployment=startup_deployment)
         if current["roundId"] != run:
             raise ApplicationError(409, "policy.stale_run", "The scenario round changed")
         rows = {r["demandId"]: r for r in current["startupReceipt"]["demands"]}
@@ -104,12 +105,25 @@ class ActionAuthorization:
             raise ApplicationError(409, "policy.target_unknown", "Deployment is not synchronized")
         if choice["replicas"] not in self._scale_options().get(choice["deployment"], ()):
             raise ApplicationError(409, "policy.target_not_permitted", "The replica change is not permitted")
+        if grant["reason"] == "startup_preauthorized":
+            # Local policy: only a commissioned zero-baseline UPF slot at the central site, 0 to 1.
+            compiled = self.context.bootstrap_commission.compiled
+            spec = self.config.get("providers", {}).get("kubernetes_scale") or {}
+            name = choice["deployment"]
+            if (not any(slot["name"] == name and slot["replicas"] == 0
+                        and slot["site"] == compiled["bootstrap"]["centralSiteId"]
+                        for slot in compiled["city"].get("upfs", ()))
+                    or spec.get("deployments", {}).get(name) != "UPF"
+                    or item["spec"]["replicas"] != 0 or choice["replicas"] != 1):
+                raise ApplicationError(409, "policy.target_not_permitted", "The replica change is not permitted")
         deployment = (item["metadata"]["uid"], item["metadata"]["generation"], item["spec"]["replicas"])
         return dict(grant, choice=dict(choice), deployment=deployment,
                     bindings={k: {name: rows[k].get(name) for name in _BINDINGS} for k in keys})
 
     def recheck(self, run, body, current, choice, catalog, grant):
-        fresh = self._grant(run, body, current, choice, catalog)
+        # fresh != grant below ties the persisted binding to the live uid, generation and replicas.
+        before = list(grant["deployment"]) if grant["reason"] == "startup_preauthorized" else None
+        fresh = self._grant(run, body, current, choice, catalog, before)
         if grant["reason"] == "verification_pending" and fresh["reason"] == "infrastructure_change":
             fresh["reason"] = grant["reason"]
         if fresh != grant:

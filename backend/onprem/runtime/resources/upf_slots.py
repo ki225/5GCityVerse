@@ -1,0 +1,332 @@
+"""Recover, clean up and report the UPF slots recorded in the slot state file."""
+import asyncio
+import json
+import logging
+import os
+import time
+from pathlib import Path
+
+from backend.onprem.core import agent_gateway
+from backend.onprem.runtime.resources.kube_cache import KubectlError
+from backend.onprem.runtime.resources.upf_control import SmfConflict, SmfUpfClient
+
+LOG = logging.getLogger(__name__)
+
+TEMPLATES = "cityverse-upf-slots"
+DEPLOYED = ("registered", "accepting", "draining")
+PFCP_TIMEOUT = 60
+POLL_SECONDS = 1.0
+SYNC_TIMEOUT = 30
+
+
+class UpfSlotRejected(ValueError):
+    """A precondition failed before anything was written."""
+
+
+def cpu_millicores(value):
+    text = str(value or "0")
+    return int(float(text[:-1])) if text.endswith("m") else int(float(text) * 1000)
+
+
+def slot_requests_millicores(slot):
+    return cpu_millicores(((slot.get("resources") or {}).get("requests") or {}).get("cpu"))
+
+
+def slot_definitions(compiled):
+    return list(((compiled or {}).get("city") or {}).get("upfSlots") or [])
+
+
+def registry_for(context):
+    existing = getattr(context, "upf_slots", None)
+    if isinstance(existing, UpfSlots):
+        return existing
+    try:
+        commission = context.bootstrap_commission
+        if not slot_definitions(commission.compiled) or context.kube_cache is None:
+            return None
+        registry = UpfSlots(context)
+    except Exception:
+        return None
+    try:
+        context.upf_slots = registry
+    except AttributeError:
+        pass
+    return registry
+
+
+def recovery_incomplete(done):
+    return any(action in ("error", "skipped") for action in (done or {}).values())
+
+
+def _step(slot, phase, started, result):
+    LOG.info("scenario_upf_slot slot=%s phase=%s seconds=%.2f result=%s", slot, phase, time.monotonic() - started, result)
+
+
+class UpfSlots:
+    def __init__(self, context, *, client=None, state_file=None, owner=None,
+                 pfcp_timeout=PFCP_TIMEOUT, poll=POLL_SECONDS, clock=time.time, sync_timeout=SYNC_TIMEOUT):
+        self.context = context
+        self._client = client
+        self._state_file = Path(state_file) if state_file else None
+        self._owner = owner
+        self.pfcp_timeout, self.poll, self.clock = pfcp_timeout, poll, clock
+        self.sync_timeout = sync_timeout
+        self.capable = False
+        self.targets = set()
+        self._state = None
+
+    @property
+    def slots(self):
+        return slot_definitions(self.context.bootstrap_commission.compiled)
+
+    @property
+    def state_file(self):
+        if self._state_file is None:
+            journals = Path(self.context.settings.round_state_file).parent
+            home = next((d for d in (journals.parent, journals) if (d / "ownership.json").is_file()), journals)
+            self._state_file = home / "upf-slots.json"
+        return self._state_file
+
+    @property
+    def owner(self):
+        if self._owner is None:
+            owner = None
+            try:
+                owner = json.loads((self.state_file.parent / "ownership.json").read_text(encoding="utf-8")).get("id")
+            except (OSError, ValueError, AttributeError):
+                pass
+            self._owner = str(owner or getattr(self.context.bootstrap_commission, "namespace", "cityverse"))
+        return self._owner
+
+    def _load(self):
+        if self._state is None:
+            try:
+                saved = json.loads(self.state_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                saved = {}
+            self._state = {s["id"]: dict(saved.get(s["id"]) or {}) for s in self.slots}
+            for row in self._state.values():
+                row.setdefault("state", "absent")
+        return self._state
+
+    def row(self, slot_id):
+        return self._load().setdefault(slot_id, dict(state="absent"))
+
+    def _save(self):
+        path = self.state_file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text(json.dumps(self._load(), sort_keys=True, indent=2), encoding="utf-8")
+        os.replace(temporary, path)
+
+    def _set(self, slot_id, state, **fields):
+        row = self.row(slot_id)
+        before = dict(row)
+        row.update(state=state, since=self.clock(), **fields)
+        try:
+            self._save()
+        except OSError:
+            row.clear()
+            row.update(before)
+            raise
+
+    def deployed_ids(self):
+        return [s["id"] for s in self.slots if self.row(s["id"])["state"] in DEPLOYED]
+
+    def view(self):
+        result = {}
+        for slot in self.slots:
+            row = self.row(slot["id"])
+            result[slot["id"]] = dict(
+                id=slot["id"], site=slot["site"], tier=slot.get("tier"), state=row["state"],
+                deployed=row["state"] in DEPLOYED, accepting=row["state"] == "accepting",
+                requestsCpuMillicores=slot_requests_millicores(slot), smfVersion=row.get("smfVersion"),
+                owner=row.get("owner"), since=row.get("since"), lastError=row.get("lastError"))
+        return result
+
+    def smf_targets(self, base):
+        targets = dict(base)
+        for slot_id in self.targets:
+            targets.setdefault(slot_id, {})
+        return targets
+
+    def smf(self):
+        if self._client is None:
+            sessions = self.context.city_observation_configuration.scenario_resources()["sessions"]
+            self._client = SmfUpfClient(sessions["smfOrigin"], timeout=sessions.get("requestTimeoutSeconds", 5))
+        return self._client
+
+    @agent_gateway.managed("read", "smf.upf_capability")
+    async def refresh_capability(self):
+        try:
+            self.capable = (await asyncio.to_thread(self.smf().capabilities)).get("register") is True
+        except Exception as error:
+            agent_gateway.current().settle("failed", type(error).__name__)
+            LOG.info("scenario_upf_slot capability_unavailable %s", str(error)[:200])
+            self.capable = False
+        return self.capable
+
+    async def _read(self, slot_id):
+        return await asyncio.to_thread(self.smf().read, slot_id)
+
+    async def _write(self, name, slot_id, operation, **extra):
+        for attempt in (0, 1):
+            current = await self._read(slot_id)
+            if name == "unregister":
+                if current.get("registered") is not True:
+                    return None
+                operation = current.get("operation_id") or operation
+            expected = current.get("version") or "absent"
+            call = getattr(self.smf(), name)
+            agent_gateway.begin_write()
+            try:
+                result = await asyncio.to_thread(lambda: call(slot_id, **extra, owner=self.owner, operation=operation,
+                                                              expected=expected))
+            except SmfConflict:
+                if attempt:
+                    raise
+                continue
+            row = self.row(slot_id)
+            version = (result or {}).get("version") or current.get("version")
+            if version is not None:
+                row["smfVersion"] = version
+                try:
+                    self._save()
+                except OSError:
+                    LOG.warning("scenario_upf_slot slot=%s phase=save result=failed", slot_id)
+            return result
+        raise AssertionError("unreachable")
+
+    async def _wait_pfcp(self, slot_id):
+        deadline = time.monotonic() + self.pfcp_timeout
+        while True:
+            state = await self._read(slot_id)
+            if state.get("pfcp_associated") is True:
+                return state
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"{slot_id}: no PFCP association after {self.pfcp_timeout:g}s")
+            await asyncio.sleep(self.poll)
+
+    async def _template(self, slot_id):
+        cache = self.context.kube_cache
+        config = cache.get("ConfigMap", TEMPLATES)
+        if config is None:
+            try:
+                config = json.loads(await cache.client.run("get", "configmap", TEMPLATES, "-o", "json"))
+            except KubectlError:
+                config = None
+        raw = ((config or {}).get("data") or {}).get(slot_id + ".json")
+        if not raw:
+            raise UpfSlotRejected(f"No object template for {slot_id} in ConfigMap/{TEMPLATES}")
+        document = json.loads(raw)
+        return document["configMap"], document["deployment"]
+
+    async def _delete(self, docs):
+        client = self.context.kube_cache.client
+        for doc in docs:
+            await client.run("delete", doc["kind"].lower(), doc["metadata"]["name"], "--ignore-not-found", "--wait=false")
+
+    def _lock(self, slot_id):
+        return self.context.resource_locks.hold("upf-slot:" + slot_id, timeout=None)
+
+    def _set_quietly(self, slot_id, state, **fields):
+        try:
+            self._set(slot_id, state, **fields)
+        except OSError:
+            self.row(slot_id).update(state=state, **fields)
+
+    async def _cleanup(self, slot_id, operation):
+        errors = []
+        self.targets.discard(slot_id)
+        try:
+            state = await self._read(slot_id)
+            if state.get("registered") is True:
+                if state.get("accepting") is True:
+                    await self._write("selection", slot_id, operation, accepting=False)
+                await self._write("unregister", slot_id, operation)
+        except Exception as error:
+            errors.append(f"smf: {str(error) or type(error).__name__}")
+        try:
+            try:
+                docs = list(reversed(await self._template(slot_id)))
+            except Exception:
+                docs = [dict(kind="Deployment", metadata=dict(name=slot_id)),
+                        dict(kind="ConfigMap", metadata=dict(name=slot_id + "-config"))]
+            await self._delete(docs)
+        except Exception as error:
+            errors.append(f"delete: {str(error) or type(error).__name__}")
+        if errors:
+            self._set_quietly(slot_id, "cleanup", lastError="; ".join(errors)[:600])
+            _step(slot_id, "cleanup", time.monotonic(), "failed")
+            return "cleanup"
+        self._set_quietly(slot_id, "absent", smfVersion=None, lastError=None)
+        _step(slot_id, "cleanup", time.monotonic(), "ok")
+        return "absent"
+
+    async def recover(self):
+        done = {}
+        if not self.slots:
+            return done
+        await self.refresh_capability()
+        cache = self.context.kube_cache
+        try:
+            await cache.wait_for(lambda c: "Deployment" in c.synced, self.sync_timeout)
+        except (TimeoutError, asyncio.TimeoutError):
+            LOG.warning("scenario_upf_slot phase=recover result=skipped reason=kube cache not synced after %ss", self.sync_timeout)
+            return {slot["id"]: "skipped" for slot in self.slots}
+        for slot in self.slots:
+            slot_id = slot["id"]
+            async with self._lock(slot_id):
+                try:
+                    done[slot_id] = await self._recover_one(slot_id, cache)
+                except Exception as error:
+                    done[slot_id] = "error"
+                    self.row(slot_id)["lastError"] = (str(error) or type(error).__name__)[:600]
+                    try:
+                        self._save()
+                    except OSError:
+                        pass
+                    LOG.warning("scenario_upf_slot slot=%s phase=recover result=error %s", slot_id, str(error)[:300])
+        return done
+
+    async def _recover_one(self, slot_id, cache):
+        previous = self.row(slot_id)["state"]
+        operation = "recover-" + str(int(self.clock()))
+        if previous in ("deploying", "removing", "cleanup"):
+            return await self._cleanup(slot_id, operation)
+        present = cache.get("Deployment", slot_id) is not None
+        smf = await self._read(slot_id)
+        known = smf.get("registered") is True
+        if present and not known:
+            await self._write("register", slot_id, operation)
+            await self._wait_pfcp(slot_id)
+            self.targets.add(slot_id)
+            if previous == "draining":
+                await self._write("selection", slot_id, operation, accepting=False)
+                self._set(slot_id, "draining", lastError=None)
+            else:
+                await self._write("selection", slot_id, operation, accepting=True)
+                self._set(slot_id, "accepting", lastError=None)
+            return "re-registered"
+        if present:
+            self.targets.add(slot_id)
+            if smf.get("accepting") is True:
+                self._set(slot_id, "accepting", smfVersion=smf.get("version"), lastError=None)
+            elif previous == "draining":
+                self._set(slot_id, "draining", smfVersion=smf.get("version"), lastError=None)
+            elif smf.get("pfcp_associated") is True:
+                await self._write("selection", slot_id, operation, accepting=True)
+                self._set(slot_id, "accepting", lastError=None)
+            else:
+                self._set(slot_id, "registered", smfVersion=smf.get("version"), lastError=None)
+            return "adopted"
+        if known:
+            if smf.get("accepting") is True:
+                await self._write("selection", slot_id, operation, accepting=False)
+            await self._write("unregister", slot_id, operation)
+            self._set(slot_id, "absent", smfVersion=None, lastError=None)
+            return "unregistered"
+        self.targets.discard(slot_id)
+        if previous != "absent" or self.row(slot_id).get("lastError"):
+            self._set(slot_id, "absent", smfVersion=None, lastError=None)
+        return "absent"

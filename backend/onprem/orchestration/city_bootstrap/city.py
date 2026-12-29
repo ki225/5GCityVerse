@@ -35,31 +35,28 @@ class CityService:
         canonical = json.dumps(observation, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
         return "daily-native-" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
-    async def daily_native_observation(self, status=None):
-        from backend.onprem.core.settings import SLICES
+    async def daily_observation(self, status=None):
         status = status if status is not None else await asyncio.to_thread(self.context.network_queries.observed_status)
-        slices = {name: dict(ueCount=sum(r['slice'] == name and r['registered'] for r in status['perUe']),
-                             pduEstablished=status['slices'][name]['pduEstablished'], n6Verified=None)
-                  for name in SLICES}
+        sessions = (None if status['pduEstablished'] is None else
+                    sum(bool(r['pduEstablished']) for r in status['perUe']))
         value = dict(schemaVersion='cityverse.daily-native-observation/v1', source='kube-cache-and-registration',
             available=status['observedAt'] is not None, reason=None if status['observedAt'] else 'no_registration_sample',
             observedAt=status['observedAt'], generation=status['generation'], evidenceTrust='lower-trust-native',
             criticalOperationEligible=False, strongBinding=False, independentNgapProvenance=False,
-            mutationsPerformed=False, ues=[r for r in status['perUe'] if r['registered']], slices=slices)
+            mutationsPerformed=False, ues=[r for r in status['perUe'] if r['registered']], pduSessionCount=sessions)
         value['snapshotId'] = self._daily_snapshot_id(value)
         return value
 
     async def daily_trend(self) -> dict[str, Any]:
-        observation = await self.daily_native_observation()
+        observation = await self.daily_observation()
         input_summary = daily_observation_summary(observation)
         try:
             client = OpenAIClient.from_env()
             client.max_output_tokens = min(client.max_output_tokens, 512)
             client.reasoning_effort = "low"
             prompt = (
-                "In at most 80 words, describe city-wide network trends and safe monitoring priorities from this completed native snapshot. "
+                "In at most 80 words, describe city-wide network trends and safe monitoring priorities from this completed snapshot. "
                 "Do not identify individual UEs, authorize UE-specific operations, or claim any mutation occurred. "
-                "The n6Observed field indicates that the N6 observation path is present; it does not prove active UE traffic. "
                 "Only claim UE traffic when measured UE packet or receiver counters are supplied; this summary contains no such counters. "
                 "When receiver measurements are absent, describe traffic as unknown. Facts:\n"
                 + json.dumps(input_summary, ensure_ascii=False, allow_nan=False)
@@ -83,7 +80,7 @@ class CityService:
     @staticmethod
     def system_instruction() -> str:
         return (
-            "You are a careful 5G network slicing planner. Write in Traditional Chinese (Taiwan). "
+            "You are a careful 5G network planner. Write in Traditional Chinese (Taiwan). "
             "The supplied runtime facts are authoritative observations from a local Kubernetes/free5GC lab. "
             "Describe verified bearer traffic as observed, but never claim a QER or policy was applied. "
             "Label network policy changes as proposed. Keep the answer under 180 words. "

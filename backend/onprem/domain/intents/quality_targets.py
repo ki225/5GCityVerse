@@ -1,18 +1,11 @@
-"""Single source for quality-level targets and their Objective / measurement mapping.
-
-Rate targets are predicted from receiver evidence. RTT and loss have no effect
-model: they are executed first and judged on the measured echo probe afterwards.
-"""
+"""Quality thresholds for directional receiver rate and round-trip application probes."""
 
 RATE_DEFINITION = 'app-rate-v1'
 ECHO_DEFINITION = 'udp-application-echo-roundtrip-v1'
 RTT_METRIC, LOSS_METRIC, RATE_METRIC = 'app_rtt_ms', 'app_probe_loss_ratio', 'app_received_bps'
-# Objective.metric names judged on the echo probe instead of receiver throughput windows.
-# Reason carried by an 'unknown' prediction that is deliberately not modelled.
 RTT_TARGET_ID, LOSS_TARGET_ID, RATE_TARGET_ID = 'receiver-p95-rtt-ms', 'receiver-probe-loss-ratio', 'receiver-mean-ul-bps'
 RATE_TARGET_IDS = {'UL': RATE_TARGET_ID, 'DL': 'receiver-mean-dl-bps'}
 
-# Tune here only (P2c will derive RTT from the virtual-distance delay model).
 # rate_ratio = (numerator, denominator): received rate must reach send rate * ratio.
 # 5/6 and 11/12 equal the former absolute 1.0 / 1.1 Mbps at the 1.2 Mbps default send rate.
 QUALITY_THRESHOLDS = {
@@ -36,6 +29,10 @@ APPLICATION_QUALITY_THRESHOLDS = {
 }
 
 
+def rate_direction(value):
+    return {"ul": "UL", "uplink": "UL", "dl": "DL", "downlink": "DL"}.get(str(value).lower())
+
+
 def rate_threshold(ratio, send_bps):
     """Rate target for a send rate: ceil(send_bps * num / den) in exact integer arithmetic.
 
@@ -45,7 +42,7 @@ def rate_threshold(ratio, send_bps):
     return -(-send_bps * num // den)
 
 
-def scale_rate_targets(targets, send_bps, reference_bps):
+def scale_rate_targets(targets, send_bps, reference_bps, direction="UL"):
     """Copy of targets whose rate target is rescaled from the reference send rate to send_bps.
 
     The catalog pins the rate threshold at its default (reference) send rate; the threshold
@@ -57,6 +54,8 @@ def scale_rate_targets(targets, send_bps, reference_bps):
     for target in targets:
         target = dict(target)
         if is_rate_target(target):
+            if rate_direction(direction) == "DL":
+                target.update(direction="DL", targetId="receiver-mean-dl-bps")
             target['threshold'] = ceil(Fraction(target['threshold']) * send_bps / reference_bps)
         scaled.append(target)
     return scaled
@@ -101,3 +100,43 @@ def target_met(target, value):
 
 
 # ---- echo-probe evidence: aggregation across windows and per-target verdicts ----
+# Local policy: how long a measured window stays comparable evidence for a new negotiation.
+RTT_EVIDENCE_MAX_AGE_SECONDS = 3600
+
+
+def offered_load(rows):
+    """Who was offering how much; RTT measured under another load is not comparable."""
+    def direction(row):
+        value = (row.get('direction') or '').lower()
+        return {'uplink': 'ul', 'downlink': 'dl'}.get(value, value)
+
+    return sorted([r['ueId'], r['serviceId'], r.get('offeredBps') or 0,
+                   direction(r)] for r in rows)
+
+
+def path_identity(row, ue_id, service_id, config_revision, load):
+    return dict(ueId=ue_id, serviceId=service_id, configRevision=config_revision, load=load,
+                **{k: row.get(k) for k in ('gnbId', 'upfId', 'applicationSite', 'position', 'offeredBps')})
+
+
+def comparable_p95(history, identity, now, windows):
+    """Worst P95 of the newest `windows` probe windows of the latest round on this exact path and load.
+
+    history is newest-first (round_id, observed_epoch, sample); None means unverified.
+    """
+    run, found = None, {}
+    for round_id, observed, sample in history:
+        if sample.get('pathIdentity') != identity or (run and round_id != run):
+            continue
+        if observed is None or not 0 <= now - observed <= RTT_EVIDENCE_MAX_AGE_SECONDS:
+            continue
+        run = round_id
+        probe = sample.get('applicationProbe') or {}
+        value = (probe.get('rttMs') or {}).get('p95')
+        if (type(probe.get('received')) is int and probe['received'] >= 20
+                and type(probe.get('windowEnd')) in (int, float)
+                and type(value) in (int, float) and 0 <= value < float('inf')):
+            found[probe.get('windowEnd')] = value
+            if len(found) == windows:
+                return max(found.values())
+    return None

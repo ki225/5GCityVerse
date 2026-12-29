@@ -21,7 +21,7 @@ def resource_quantity(value, *, cpu=False):
 def pod_requests(pod):
     """Kubernetes effective container/init/overhead requests, once per Pod UID.
 
-    Omitted requests in a complete native Pod spec mean scheduler zero; missing
+    Omitted requests in a complete Pod spec mean scheduler zero; missing
     census is rejected by callers. Pod-level resources are not silently ignored.
     """
     from backend.onprem.domain.city.definitions import Resources

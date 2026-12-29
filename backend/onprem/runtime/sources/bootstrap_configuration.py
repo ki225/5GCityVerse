@@ -12,8 +12,8 @@ from backend.onprem.core.config_files import require
 from backend.onprem.domain.city.bootstrap import BootstrapCommission, ResidentBinding
 
 
-def compile_commission(definition, records, compiled, native, mapping, execution):
-    """Load the rendered configuration and its native subscriber settings."""
+def compile_commission(definition, records, compiled, registration_doc, mapping, execution):
+    """Load the rendered configuration and its subscriber settings."""
     source_profiles = tuple(sorted((profile_record(p['ref'], p['version'], p['kind'], p['data'])
                                    for p in records), key=lambda p: p.ref))
     catalog = ProfileCatalog(source_profiles)
@@ -33,45 +33,45 @@ def compile_commission(definition, records, compiled, native, mapping, execution
     fields = {'ueId', 'deviceId', 'supi', 'credentialRef', 'networkScope', 'credentialGroup',
               'accessServiceId', 'nativeAccessSlice'}
     for row in mapping['entries']:
-        require(type(row) is dict and set(row) == fields, 'Exact native identity mapping fields required')
+        require(type(row) is dict and set(row) == fields, 'Exact identity mapping fields required')
         identity = identities.get(row['ueId'])
         require(identity is not None and row['credentialRef'] == identity.credential_ref,
-                'Native identity mapping must resolve the declared credential reference')
+                'Identity mapping must resolve the declared credential reference')
         require(row['accessServiceId'] in identity.service_ids, 'Bootstrap access service is not entitled')
         binding = ResidentBinding(row['ueId'], row['deviceId'], row['supi'], row['credentialRef'],
             row['networkScope'], row['credentialGroup'], row['accessServiceId'], row['nativeAccessSlice'],
             tuple(identity.service_ids))
         binding.resident()  # validate immutable identity, without generating credentials
-        # Current native driver still uses an explicitly selected legacy credential adapter.
+        # Current driver still uses an explicitly selected legacy credential adapter.
         # This is an adapter capability check, not the roster source or a count limit.
         from backend.onprem.core.settings import SLICES
         access = services[binding.access_service_id]
-        legacy = SLICES.get(binding.native_access_slice)
+        legacy = SLICES.get(binding.access_slice)
         require(legacy is not None and (access.sst, access.sd.lower(), access.dnn)
                 == (legacy['sst'], legacy['sd'].lower(), 'internet'),
-                'Native bootstrap credential/access adapter does not support this service')
+                'Bootstrap credential/access adapter does not support this service')
         require(re.fullmatch(r'imsi-[0-9]{15}', binding.supi)
                 and (int(binding.supi[5:]) - 208930100000001) // 250 == binding.credential_group,
-                'Native credential adapter cannot represent the explicit identity; migration required')
+                'Credential adapter cannot represent the explicit identity; migration required')
         bindings.append(binding)
     require(len(bindings) == city.definition.ues.count and {r.ue_id for r in bindings} == set(identities),
-            'Native mapping must cover exactly the declared UE roster, not the subscription pool')
+            'Mapping must cover exactly the declared UE roster, not the subscription pool')
     for attr in ('ue_id', 'device_id', 'supi'):
         require(len({getattr(r, attr) for r in bindings}) == len(bindings), 'Duplicate mapped identity')
-    registration = RegistrationOnlyProfile.from_document(native) if native is not None else None
+    registration = RegistrationOnlyProfile.from_document(registration_doc) if registration_doc is not None else None
     if bindings:
         require(registration is not None and registration.identity_mapping_version == mapping['version'],
-                'Matching explicit native registration profile required')
+                'Matching explicit registration profile required')
         expected_auth = {r.supi: {AuthorizedService(services[s].dnn, services[s].sst, services[s].sd.lower())
                                  for s in r.service_ids} for r in bindings}
         require({s: set(a) for s, a in registration.authorizations} == expected_auth,
-                'Native entitlements must equal declared UE service entitlements')
+                'Entitlements must equal declared UE service entitlements')
     else:
         require(registration is None, 'Infrastructure-only bootstrap must not carry a phantom UE profile')
     require(type(execution) is dict and set(execution) == {'context', 'namespace', 'initImage', 'policy'},
-            'Explicit native runtime and execution policy required')
+            'Explicit runtime and execution policy required')
     require(re.fullmatch(r'[^@\s]+@sha256:[0-9a-f]{64}', execution['initImage'])
-            and bool(execution['context']) and bool(execution['namespace']), 'Pinned native runtime required')
+            and bool(execution['context']) and bool(execution['namespace']), 'Pinned runtime required')
     memory_limit = execution['policy']['ue_memory_limit_bytes']
     require(type(memory_limit) is int and memory_limit > 0, 'Positive UE memory limit required')
     resources = city.profile(city.definition.ues.identity_profile_ref, 'identity').per_ue_resources
@@ -82,7 +82,7 @@ def compile_commission(definition, records, compiled, native, mapping, execution
         require(resources.cpu_millicores > 0 and resources.memory_bytes > 0
                 and memory_limit >= resources.memory_bytes,
                 'Declared per-UE Pod resources and explicit memory limit required')
-    config_digest = digest(dict(compiled=compiled, native=native, mapping=mapping, execution=execution,
+    config_digest = digest(dict(compiled=compiled, native=registration_doc, mapping=mapping, execution=execution,
         sourceProfilePins=[dict(ref=p.ref, version=p.version, digest=p.digest, kind=p.kind) for p in source_profiles]))
     return BootstrapCommission(city, msgspec.json.encode(compiled), registration, tuple(bindings),
         execution['context'], execution['namespace'], execution['initImage'], config_digest,
@@ -108,9 +108,9 @@ def load_commission(path):
         require(type(value) is dict and set(value) == {'path'}, 'Configured file path required')
         return configured_file(value['path'])
     definition, records, _ = load_city(ref('cityInput'))
-    native_path = ref('registrationProfile', True)
+    registration_path = ref('registrationProfile', True)
     return compile_commission(definition, records, load(ref('compiledValues')),
-        load(native_path) if native_path else None, load(ref('identityMapping')), document['execution'])
+        load(registration_path) if registration_path else None, load(ref('identityMapping')), document['execution'])
 
 
 def configured_commission(environ):

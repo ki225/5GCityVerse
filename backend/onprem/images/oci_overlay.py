@@ -1,45 +1,15 @@
-"""Package the reviewed gNB/UDM binaries over exact, already accepted OCI bases.
+"""Package the paired gNB and UE binary over the verified Free-RAN-UE OCI base.
 
 No registry push or Kubernetes mutation occurs here. The output is immutable
 and the receipt pins both its input archive and resulting manifest digest.
 """
 
-import argparse
 import gzip
 import hashlib
 import io
 import json
 from pathlib import Path
 import tarfile
-
-
-ROOT = Path(__file__).resolve().parents[3]
-FRU = ROOT / ".cache/free-ran-ue-preflight"
-UDM = FRU / "diagnostics/udm-auth-retry"
-MODES = {
-    "gnb": {
-        "base": FRU / "build/free-ran-ue-signal-fixed-6bb32873.oci.tar",
-        "base_archive_sha": "c7659809fe643ea184ef8a0d49d1a499400b5d959b1eae553c83c88fae03a3ac",
-        "base_manifest": "sha256:1b6d966a0016df5f543f3b132d9ae704946feb87bc79fd5540bde37f6d5af55c",
-        "binary": FRU / "build/free-ran-ue-ngap-guard",
-        "target": "free-ran-ue/free-ran-ue",
-        "image": "docker.io/cityverse/free-ran-ue",
-        "tag": "docker.io/cityverse/free-ran-ue:ngap-guard-20261003",
-        "patch": ROOT / "backend/onprem/images/patches/fru-gnb-ngap-id-guard.patch",
-        "output": FRU / "build/free-ran-ue-ngap-guard-reviewed.oci.tar",
-    },
-    "udm": {
-        "base": UDM / "build/udm-auth-retry.oci.tar",
-        "base_archive_sha": "ad5e53054e32b63f12cf2f41fa83c1d4370b7c0196b01a88140c598565ae13d8",
-        "base_manifest": "sha256:08e37bd4f030e91d88a54aaba66f97cb5cf88ca87a39af6ce6778aba15bf5397",
-        "binary": UDM / "build/udm-auth-get-retry",
-        "target": "free5gc/udm",
-        "image": "docker.io/cityverse/udm",
-        "tag": "docker.io/cityverse/udm:auth-get-retry-20261003",
-        "patch": ROOT / "backend/onprem/images/patches/udm-udr-auth-get-retry.patch",
-        "output": UDM / "build/udm-auth-get-retry-reviewed.oci.tar",
-    },
-}
 
 
 def file_sha256(path: Path) -> str:
@@ -161,10 +131,3 @@ def package(mode: str, config: dict) -> dict:
                "archiveSha256": digest(output.read_bytes()), "archive": str(output)}
     receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
     return receipt
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=sorted(MODES))
-    args = parser.parse_args()
-    print(json.dumps(package(args.mode, MODES[args.mode]), sort_keys=True))

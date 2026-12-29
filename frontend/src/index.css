@@ -29,14 +29,4 @@
   .badge {
     @apply inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-semibold;
   }
-  .btn {
-    @apply px-4 py-2 rounded-lg font-semibold text-sm transition-all duration-200 
-           border border-transparent disabled:opacity-40 disabled:cursor-not-allowed;
-  }
-  .btn-primary {
-    @apply btn bg-primary-600 text-white hover:bg-primary-700 active:scale-95;
-  }
-  .btn-danger {
-    @apply btn bg-red-700 hover:bg-red-600 active:scale-95;
-  }
 }

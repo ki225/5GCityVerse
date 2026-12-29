@@ -39,7 +39,7 @@ COMMISSION_MAX_AGE_SECONDS = 30        # commissioned default observation age
 # configured age above the ceiling" check. P2 changes this single name.
 # Ceiling of the typed observer contract (domain.intents.action_contracts), kept distinct.
 # Age the measurement of a first-round AI decision input may have when it is published: the
-# native city census alone runs up to ~75s (20 UEs, queued behind a foreground scope), and the
+# city census alone runs up to ~75s (20 UEs, queued behind a foreground scope), and the
 # probes, metric capture and snapshot publish follow the receiver window it is judged from.
 # Bounded; the binding that follows the publish clears validUntil, so it only gates that step.
 # Accepted future clock skew (observed later than now) per source class.

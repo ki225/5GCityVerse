@@ -7,8 +7,7 @@ from backend.onprem.domain.city.profiles import DIRECTIONAL_RECEIVER_INTERVAL_SE
 from backend.onprem.operations.deployment.commission_catalog import write_catalog
 from backend.onprem.runtime.resources.application_readback import application_echo_container, application_echo_service_ports
 from backend.onprem.runtime.resources.applications import validate_catalog
-
-ECHO_PROBE_PROFILE = dict(port=5301, count=1000, intervalMs=5, responseTimeoutMs=200, lateGraceMs=100)
+from backend.onprem.runtime.traffic.application_probe import ECHO_PROBE_PROFILE
 
 def application_catalog(c, node, manager, slot_count=None):
     slot_count = c.count if slot_count is None else slot_count
@@ -51,7 +50,11 @@ def pin(record):
 def write_operator_configuration(commission, origin, directory, mapping):
     template = Path(__file__).resolve().parents[4] / 'infrastructure/onprem/examples/city-20ue/operator/intent-configuration.example.json'
     options = json.loads(template.read_text(encoding='utf-8'))
-    config = dict(schema=options['schema'], providers={'qos': {'origin': origin, 'timeout': 5}},
+    providers = options['providers']
+    from backend.onprem.core.decision_settings import validate_providers
+    validate_providers(providers)
+    timeout = providers['qos']['timeout']
+    config = dict(schema=options['schema'], providers={'qos': {'origin': origin, 'timeout': timeout}},
                   policy_catalog=options['policy_catalog'],
                   scenario_ai_iteration={key: value for key, value in options['scenario_ai_iteration'].items()
                     if key in ('maxRounds', 'intervalSeconds', 'decisionTimeoutSeconds', 'actionTimeoutSeconds')})
@@ -94,7 +97,7 @@ def source_documents(c, mapping, manifest, docs, observed, kube, args, save, pla
     variables = write_operator_configuration(c, origin, directory, mapping)
     variables.update(CITYVERSE_ONPREM_ROUND_STATE_FILE=str(files/'rounds.sqlite3'),
         CITYVERSE_MANAGED_QOS_SOCKET=str(args.state_dir/'managed-qos'/'smf.sock'),
-        CITYVERSE_ONPREM_CREDENTIALS_FILE=str(credentials), KUBECONFIG=str(args.kubeconfig),
+        KUBECONFIG=str(args.kubeconfig),
         CITYVERSE_GNB_ARTIFACT_DIR=str(args.gnb_artifact))
     # Local policy: only the CityVerse dynamic-PCC PCF image serves the N5 flow of pcc.py (TS 29.514 §4.2);
     # other PCF images keep the previous mode. SBI is h2c on the observed ClusterIP (TS 29.500 §5.2.1).

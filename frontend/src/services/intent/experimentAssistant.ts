@@ -6,7 +6,9 @@ import { requestManagementGoals, validateManagementGoals, workspaceRequest, Work
 export const assistantTextLimit = 256
 export type AssistantScope = { cityId: string; runId: string; revision: string; phase: 'setup' | 'review' }
 export type AssistantMessage = { role: 'user' | 'assistant'; text: string }
-export type AssistantProposal = Pick<ManagementGoalsValue, 'targets' | 'objective'>
+export type AssistantProposal = Pick<ManagementGoalsValue, 'targets' | 'objective'> & {
+  protection?: { protectedDemandId: string; backgroundDemandId: string; maxKbps: number }
+}
 
 const object = (v: unknown): v is Record<string, any> => v !== null && typeof v === 'object' && !Array.isArray(v)
 function invalid(): never { throw new Error('workspace_response_invalid') }
@@ -25,15 +27,21 @@ function parseProposal(value: unknown, demands: ServiceDemand[]): AssistantPropo
 
 function parseAssistant(value: unknown, phase: AssistantScope['phase'], demands: ServiceDemand[]) {
   if (!object(value) || typeof value.reply !== 'string' || !value.reply.trim() || value.reply.length > 4000) invalid()
-  return {
-    reply: value.reply.trim(),
-    proposal: phase === 'setup' && value.proposal !== null && value.proposal !== undefined ? parseProposal(value.proposal, demands) : null,
+  const proposal = phase === 'setup' && value.proposal != null ? parseProposal(value.proposal, demands) : null
+  if (proposal && value.protection != null) {
+    const { protectedDemandId, backgroundDemandId, maxKbps } = value.protection
+    const guarded = demands.find(d => d.demandId === protectedDemandId)
+    const other = demands.find(d => d.demandId === backgroundDemandId)
+    if (!guarded || !other || guarded.ueId === other.ueId || !proposal.targets.some(t => t.demandId === protectedDemandId)) invalid()
+    if (!Number.isInteger(maxKbps) || maxKbps < 1 || maxKbps > 100000 || maxKbps * 1000 >= (other.traffic.loadParameters.targetSendRateBps ?? 0)) invalid()
+    proposal.protection = { protectedDemandId, backgroundDemandId, maxKbps }
   }
+  return { reply: value.reply.trim(), proposal }
 }
 
 function failure(error: unknown) {
   const status = error instanceof WorkspaceError ? error.status : 0
-  if (status === 503) return 'AI 模型尚未設定或暫時無法使用；本機解析與問答仍可照常使用。'
+  if (status === 503) return 'AI 模型尚未設定或暫時無法使用，未變更任何設定。'
   if (status === 409) return '草稿或回合狀態已變更，請重新整理後再詢問。'
   if (status === 429) return 'AI 模型忙碌中，請稍後再試。'
   return '暫時無法取得可用的 AI 回覆，未變更任何設定。'

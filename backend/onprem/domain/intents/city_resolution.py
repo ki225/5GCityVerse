@@ -6,6 +6,7 @@ from typing import Any
 
 from backend.onprem.core.errors import ApplicationError
 from backend.onprem.domain.city.definitions import bounds, finite_point, position
+from backend.onprem.domain.city.priority import DEFAULT_PRIORITY, PRIORITY_LEVELS
 from backend.onprem.domain.intents.quality_targets import scale_rate_targets
 
 
@@ -202,10 +203,14 @@ def parse_service_demands(value: Any) -> list[dict[str, Any]]:
     result = []
     seen: set[str] = set()
     ue_positions = {}
+    serving_by_ue = {}
     for index, row in enumerate(value):
         path = f"$[{index}]"
-        obj = _object(row, {"demandId", "ueId", "serviceId", "traffic"}, {"qualityLevel", "continuityRequirement", "position"}, path)
+        obj = _object(row, {"demandId", "ueId", "serviceId", "traffic"}, {"qualityLevel", "continuityRequirement", "position", "servingGnbId", "priority", "useCase"}, path)
         ue_id = _reference(obj["ueId"], f"{path}.ueId")
+        serving = _reference(obj["servingGnbId"], f"{path}.servingGnbId") if "servingGnbId" in obj else None
+        if serving_by_ue.setdefault(ue_id, serving) != serving:
+            raise ApplicationError(400, "draft.serving_gnb_conflict", f"Inconsistent serving gNB for UE at {path}.servingGnbId")
         point = obj.get("position")
         if ue_positions.setdefault(ue_id, point) != point:
             raise ApplicationError(400, "draft.position_conflict", f"Inconsistent positions for UE at {path}.position")
@@ -219,6 +224,11 @@ def parse_service_demands(value: Any) -> list[dict[str, Any]]:
         continuity = obj.get("continuityRequirement", STRICT_CONTINUITY)
         if type(continuity) is not str or continuity not in (STRICT_CONTINUITY, OBSERVE_CONTINUITY):
             _fail("invalid_continuity_requirement", f"{path}.continuityRequirement")
+        if "useCase" in obj and obj["useCase"] not in ("web", "video", "emergency"):
+            _fail("invalid_use_case", f"{path}.useCase")
+        priority = obj.get("priority", DEFAULT_PRIORITY)
+        if type(priority) is not str or priority not in PRIORITY_LEVELS:
+            _fail("invalid_priority", f"{path}.priority")
         traffic = _object(obj["traffic"], {"profileId", "loadParameters"}, set(), f"{path}.traffic")
         parameters = _object(traffic["loadParameters"], set(), {"targetSendRateBps"}, f"{path}.traffic.loadParameters")
         load = {}
@@ -234,10 +244,13 @@ def parse_service_demands(value: Any) -> list[dict[str, Any]]:
             "demandId": demand_id,
             "ueId": ue_id,
             **({"position": dict(point)} if point is not None else {}),
+            **({"servingGnbId": serving} if serving is not None else {}),
             "serviceId": _reference(obj["serviceId"], f"{path}.serviceId"),
             "traffic": {"profileId": _reference(traffic["profileId"], f"{path}.traffic.profileId"), "loadParameters": load},
             "qualityLevel": quality,
             "continuityRequirement": continuity,
+            "priority": priority,
+            **({"useCase": obj["useCase"]} if "useCase" in obj else {}),
         })
     return result
 
@@ -423,11 +436,14 @@ def _public_qualities(quality_profiles: Any, path: str) -> None:
         _public_quality(profile, f"{path}[*]")
 
 
+PUBLIC_SOURCE_FIELDS = {
+    "cityDefinitionRef", "scenarioDemandRef", "cityDefinition", "serviceDemands",
+    "catalog", "continuityProfile", "operationProfile", "managementGoals",
+}
+
+
 def _validate_public_source(source: dict) -> None:
-    _public_object(source, {
-        "cityDefinitionRef", "scenarioDemandRef", "cityDefinition",
-        "serviceDemands", "catalog", "continuityProfile", "operationProfile", "managementGoals",
-    }, "$")
+    _public_object(source, PUBLIC_SOURCE_FIELDS, "$")
     _public_city(source.get("cityDefinition"))
     _public_catalog(source.get("catalog"))
     continuity = source.get("continuityProfile")
@@ -476,7 +492,7 @@ def _quality_at_rate(quality: dict, rate: Any, traffic: dict) -> dict:
     reference = traffic.get("defaultBps")
     scaled = deepcopy(quality)
     if _number(reference, positive=True) and _number(rate, positive=True):
-        scaled["targets"] = scale_rate_targets(scaled["targets"], rate, reference)
+        scaled["targets"] = scale_rate_targets(scaled["targets"], rate, reference, traffic.get("direction"))
     return scaled
 
 
@@ -546,6 +562,14 @@ def _city_roster(city: Any, city_id: str) -> dict[str, set[str]]:
                     _error("invalid_service_entitlements", "$.cityDefinition.ueRoster")
                 roster[row[id_key]] = set(services)
     return roster
+
+
+def _expectation(demand):
+    """Use the actual receiver targets after directional and workload scaling."""
+    obj = {k: demand[k] for k in ("demandId", "ueId", "serviceId")}
+    quality = demand.get("resolvedQualityProfile") or {}
+    return dict(expectationId=demand["demandId"], expectationObject=obj,
+                expectationTargets=quality.get("targets", []))
 
 
 def resolve_city_intent(request: Any, *, source: Any) -> dict[str, Any]:
@@ -661,6 +685,7 @@ def resolve_city_intent(request: Any, *, source: Any) -> dict[str, Any]:
         "managementScope": {"kind": "whole-city", "cityId": city["cityId"]},
         "cityDefinition": deepcopy(city),
         "serviceDemands": resolved,
+        "intentExpectations": [_expectation(d) for d in resolved],
         **goals,
         "hardConstraints": {
             "allowedNfTypes": ["UPF"], "noPreemption": True,

@@ -1,8 +1,8 @@
+import { adaptivePoll } from '../services/pollingPolicy';
 import { useEffect, useRef, useState } from 'react';
 import { sessionHeaders } from '../services/browserSession';
 import { WorkspaceError, workspaceRequest } from '../services/intent/cityDemandWorkspace';
 import type { ObservabilityViewProps } from './Workspace';
-import { correlation, traceLink } from './trace';
 import './logs.css';
 
 type LogRow = {
@@ -13,8 +13,6 @@ type LogRow = {
     text: string;
     roundId: string | null;
     previous: boolean;
-    traceId?: string | null;
-    spanId?: string | null;
 };
 type Page = { items: LogRow[]; next: number | null; sources: string[]; collector: string };
 
@@ -80,7 +78,6 @@ export default function Logs({ filters: { roundId, range } }: ObservabilityViewP
     useEffect(() => {
         if (paused) return;
         const controller = new AbortController();
-        let timer: number | undefined;
         setError('');
         const load = async () => {
             try {
@@ -92,12 +89,12 @@ export default function Logs({ filters: { roundId, range } }: ObservabilityViewP
                 if (controller.signal.aborted) return;
                 setError(message(failure));
             }
-            if (live) timer = window.setTimeout(load, 2000);
         };
-        void load();
+        const stopPolling = live ? adaptivePoll(load, 2000) : undefined;
+        if (!live) void load();
         return () => {
             controller.abort();
-            window.clearTimeout(timer);
+            stopPolling?.();
         };
     }, [query, live, paused, reload]);
 
@@ -107,9 +104,9 @@ export default function Logs({ filters: { roundId, range } }: ObservabilityViewP
 
     useEffect(() => () => exporter.current?.abort(), []);
 
-    function change(name: 'source' | 'level' | 'q' | 'at', values: string[]) {
+    function change(name: 'source' | 'level' | 'q' | 'at' | 'clear', values: string[]) {
         const next = new URL(window.location.href);
-        next.searchParams.delete(name);
+        for (const key of name === 'clear' ? ['source','level','q'] : [name]) next.searchParams.delete(key);
         for (const value of values) if (value) next.searchParams.append(name, value);
         window.history.replaceState(window.history.state, '', next);
         exporter.current?.abort();
@@ -146,10 +143,8 @@ export default function Logs({ filters: { roundId, range } }: ObservabilityViewP
                 setExported(rows.length);
             } while (cursor !== null);
             if (controller.signal.aborted) return;
-            const content = rows.reverse().map((row) => {
-                const ids = correlation(row);
-                return `${new Date(row.at * 1000).toISOString()} ${row.level.toUpperCase()} [${row.source}]${row.roundId ? ` [${row.roundId}]` : ''}${row.previous ? ' [previous]' : ''}${ids && ` [${ids}]`} ${row.text}`;
-            });
+            const content = rows.reverse().map((row) =>
+                `${new Date(row.at * 1000).toISOString()} ${row.level.toUpperCase()} [${row.source}]${row.roundId ? ` [${row.roundId}]` : ''}${row.previous ? ' [previous]' : ''} ${row.text}`);
             const href = URL.createObjectURL(new Blob([content.join('\n')], { type: 'text/plain;charset=utf-8' }));
             const link = document.createElement('a');
             link.href = href;
@@ -166,11 +161,14 @@ export default function Logs({ filters: { roundId, range } }: ObservabilityViewP
     const choices = [...new Set([...(result?.sources ?? []), ...sources])];
 
     return <section className="obs-log">
-        <div className="obs-log-bar" role="group" aria-label="日誌來源">
+        <details className="obs-log-choices">
+          <summary>日誌來源 · {sources.length ? `已選 ${sources.length} 項` : '全部'}</summary>
+          <div className="obs-log-bar" role="group" aria-label="日誌來源">
             <button type="button" aria-pressed={!sources.length} onClick={() => change('source', [])}>全部來源</button>
             {choices.map((source) => <button type="button" key={source} aria-pressed={sources.includes(source)}
                 onClick={() => change('source', sources.includes(source) ? sources.filter((item) => item !== source) : [...sources, source])}>{source}</button>)}
-        </div>
+          </div>
+        </details>
 
         <form className="obs-filters" onSubmit={(event) => {
             event.preventDefault();
@@ -182,6 +180,8 @@ export default function Logs({ filters: { roundId, range } }: ObservabilityViewP
                 {Object.entries(LEVELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
             </select></label>
             <button type="submit">搜尋</button>
+            {(sources.length > 0 || level || keyword) && <button type="button" className="obs-filter-clear"
+                onClick={() => change('clear', [])}>清除篩選</button>}
         </form>
 
         {at && <div className="obs-log-bar">
@@ -215,15 +215,16 @@ export default function Logs({ filters: { roundId, range } }: ObservabilityViewP
                 setFollow(scrollHeight - scrollTop - clientHeight < 8);
             }}>
             {!page ? <p>{error ? '目前無法取得日誌。' : paused ? '已暫停。' : '載入中…'}</p>
-                : !page.items.length ? <p>沒有符合條件的日誌。</p>
+                : !page.items.length ? <p>沒有符合條件的日誌，可調整篩選或時間範圍。</p>
                 : [...page.items].reverse().map((row) => <div className="obs-log-line" data-level={row.level} key={row.id}>
                     <time dateTime={new Date(row.at * 1000).toISOString()}>{time(row.at)}</time>
                     <span className="obs-log-level">{LEVELS[row.level] ?? row.level}</span>
-                    <span className="obs-log-source" title={row.roundId ? `回合 ${row.roundId}` : undefined}>{row.source}</span>
+                    <details className="obs-log-source"><summary>{row.source}</summary>
+                        {row.roundId && <span>回合 {row.roundId}</span>}
+                    </details>
                     <span className="obs-log-text">
                         {row.previous && <span className="obs-log-previous">前次容器</span>}
                         {highlight(row.text, keyword)}
-                        {traceLink(row)}
                     </span>
                 </div>)}
         </div>

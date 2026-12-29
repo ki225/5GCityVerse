@@ -27,7 +27,6 @@ export interface DailyNativeObservation {
   strongBinding: false
   ueCount?: number
   ues: unknown[]
-  slices: Record<string, { ueCount?: number }>
 }
 
 export interface DailyTrend {

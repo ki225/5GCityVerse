@@ -1,4 +1,4 @@
-"""Identify the innermost native wait, including cancellation by an outer deadline."""
+"""Identify the innermost wait, including cancellation by an outer deadline."""
 import asyncio
 from contextlib import contextmanager
 

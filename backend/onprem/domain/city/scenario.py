@@ -5,6 +5,7 @@ import re
 import msgspec
 
 from .definitions import Issue, Position, Value
+from .priority import DEFAULT_PRIORITY, PRIORITY_LEVELS
 from backend.onprem.domain.city.profiles import ProfileCatalog
 from .validation import ValidatedCity, position_issues
 
@@ -15,6 +16,8 @@ class ScenarioUe(Value, omit_defaults=True):
     # A demand override replaces position. Retain the commissioned layout for
     # fixed access assignment, even when the operator chose the very same point.
     layout_position: Position | None = None
+    # Operator-chosen serving gNB for this UE; absent means the bootstrap access mode decides.
+    serving_gnb_id: str | None = None
 
     def public_position(self):
         return {"position": {"x": self.position.x, "y": self.position.y},
@@ -27,7 +30,7 @@ class QosDemand(Value):
     five_qi: int | None
 
 
-class ServiceDemand(Value, omit_defaults=True):
+class ServiceDemand(Value):
     demand_id: str
     ue_id: str
     service_id: str
@@ -36,6 +39,7 @@ class ServiceDemand(Value, omit_defaults=True):
     traffic_bps: int
     qos: QosDemand
     continuity_requirement: str | None = None
+    priority: str = DEFAULT_PRIORITY
 
 
 class ScenarioDefinition(Value):
@@ -105,6 +109,8 @@ def validate_scenario_references(city: ValidatedCity, raw: object,
             error(path + ".serviceId", "One UE requires a shared DNN and slice", "session-conflict")
         if demand.traffic_bps < 0:
             error(path + ".trafficBps", "traffic demand must be nonnegative integer bps")
+        if demand.priority not in PRIORITY_LEVELS:
+            error(path + ".priority", "priority must be one of " + "/".join(PRIORITY_LEVELS))
         qos = demand.qos
         if (qos.max_latency_ms is not None and (not math.isfinite(qos.max_latency_ms) or qos.max_latency_ms < 0)
                 or qos.min_throughput_bps is not None and qos.min_throughput_bps < 0

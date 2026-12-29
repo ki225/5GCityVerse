@@ -16,7 +16,10 @@ import time
 import urllib.error
 import urllib.request
 
-ALLOWED_MODEL = "gpt-5.5"
+from backend.onprem.core import agent_gateway, agent_telemetry
+from backend.onprem.core.config_files import ALLOWED_MODEL
+from backend.onprem.core.decision_settings import ITERATION_DEFAULTS
+from backend.onprem.runtime.clients.http_transport import NoRedirect
 
 _TRANSPORT_CLASSES=frozenset({'authentication','rate_limited','server_error','http_error',
     'connect_timeout','read_timeout','timeout','dns','tls','connection','cancelled','unknown'})
@@ -113,7 +116,7 @@ class OpenAIClient:
         if not api_key.strip() or any(c in api_key for c in "\r\n"):
             raise OpenAIError("OPENAI_API_KEY is required and must be a single line")
         if model != self.ALLOWED_MODEL:
-            raise OpenAIError("Only OPENAI_MODEL=gpt-5.5 is allowed")
+            raise OpenAIError(f"Only OPENAI_MODEL={self.ALLOWED_MODEL} is allowed")
         if not math.isfinite(timeout) or timeout <= 0:
             raise OpenAIError("OPENAI_TIMEOUT_SECONDS must be finite and greater than zero")
         if not isinstance(max_output_tokens, int) or max_output_tokens <= 0:
@@ -131,6 +134,7 @@ class OpenAIClient:
         self.max_retries = max_retries
         self.retry_backoff_seconds = retry_backoff_seconds
         self.reasoning_effort = reasoning_effort
+        self._transport = None  # an httpx transport for tests; None means the network
 
     @classmethod
     def from_env(cls):
@@ -155,41 +159,145 @@ class OpenAIClient:
     def generate_text(self, prompt: str, system_instruction: str = "") -> str:
         return self.generate_text_with_metadata(prompt, system_instruction)[0]
 
-    def generate_structured_with_metadata(self,prompt,system_instruction,*,name,schema):
-        """Actual Responses strict JSON-schema request; never falls back to text."""
-        request, digest = self._structured_request(prompt, system_instruction, name, schema)
-        try:raw=self._send_with_retry(request)
-        except asyncio.CancelledError as error:
-            _record_transport_failure(error,'responses_send')
-            raise
-        except Exception as error:
-            failure=StructuredOutputError('transport',schema_sha256=digest)
-            failure.transport_diagnostic=_record_transport_failure(error,'responses_send')
-            raise failure from None
-        return self._structured_result(raw, schema, digest)
-
     async def structured(self, prompt, instructions, *, name, schema):
         """One cancellable Responses request. The scheduler owns the next attempt."""
         import httpx
         request, digest = self._structured_request(prompt, instructions, name, schema)
-        async with httpx.AsyncClient(timeout=self.timeout) as client:
-            async with client.stream('POST', self.API_URL, headers=dict(request.header_items()),
-                                     content=request.data) as response:
-                if not response.is_success:
+        with agent_gateway.call('model', 'openai.responses', model=self.model):
+            with agent_gateway.attempt('http', 'openai.responses') as attempt:
+                async with (httpx.AsyncClient(timeout=self.timeout) as client,
+                            client.stream('POST', self.API_URL, headers={**dict(request.header_items()), **attempt.headers},
+                                          content=request.data) as response):
+                    if not response.is_success:
+                        try:
+                            failure = json.loads(await response.aread()).get('error', {})
+                            detail = str(failure.get('code') or failure.get('type') or '')[:90]
+                            if response.status_code == 400:
+                                detail += ' ' + str(failure.get('message') or '')[:220]
+                        except (TypeError, ValueError, AttributeError):
+                            detail = ''
+                        failure = OpenAIError(f'Responses API HTTP {response.status_code} {detail}'.rstrip())
+                        failure.http_status = response.status_code
+                        attempt.settle('failed', f'http_{response.status_code}')
+                        raise failure
+                    raw = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        raw.extend(chunk)
+                        if len(raw) > 2 * 1024 * 1024:
+                            raise OpenAIError('Responses API exceeded size limit')
+            return self._structured_result(raw, schema, digest)
+
+    async def structured_with_tools(self, prompt, instructions, *, name, schema, tools, call_tool,
+                                    max_tool_rounds=ITERATION_DEFAULTS["negotiationMaxToolRounds"],
+                                    max_tool_calls=ITERATION_DEFAULTS["negotiationMaxToolCalls"], before_request=None):
+        """Track usage for the tool loop."""
+        state = {}
+        try:
+            return await self._structured_with_tools(prompt, instructions, name=name, schema=schema, tools=tools,
+                                                     call_tool=call_tool, max_tool_rounds=max_tool_rounds,
+                                                     max_tool_calls=max_tool_calls, state=state, before_request=before_request)
+        except (asyncio.CancelledError, Exception) as failure:
+            failure.requests = state.get('requests', 0)
+            failure.usage = state.get('usage')
+            failure.usage_incomplete = state.get('reported', 0) < failure.requests
+            raise
+
+    async def _structured_with_tools(self, prompt, instructions, *, name, schema, tools, call_tool,
+                                     max_tool_rounds, max_tool_calls, state, before_request):
+        """Run tool calls and return a structured answer."""
+        import httpx
+        from backend.onprem.domain.intents.proposal_schema import strict_schema
+        from backend.onprem.domain.intents.contracts import compact_json_digest as schema_hash
+        strict_schema(schema);digest=schema_hash(schema)
+        if not isinstance(prompt,str) or not prompt.strip() or not re.fullmatch('[A-Za-z0-9_-]{1,64}',name):
+            raise OpenAIError('Invalid structured request')
+        calls,usage,history,requests,rounds=[],dict(input_tokens=0,output_tokens=0),[],0,0
+        parent=agent_gateway.current()
+        retry=next(parent.reruns) if parent else 0  # the caller retries by running this whole loop again
+        headers={'Authorization':'Bearer '+self._api_key,'Content-Type':'application/json'}
+        async with httpx.AsyncClient(timeout=self.timeout,transport=self._transport) as client:
+            while True:
+                forced=rounds>=max_tool_rounds or len(calls)>=max_tool_calls
+                payload={'model':self.model,'store':False,'input':[dict(role='user',content=prompt)]+history if history else prompt,
+                    'instructions':instructions,'max_output_tokens':self.max_output_tokens,
+                    'reasoning':{'effort':self.reasoning_effort},'include':['reasoning.encrypted_content'],
+                    'text':{'format':{'type':'json_schema','name':name,'strict':True,'schema':schema}}}
+                if tools:
+                    payload.update(tools=tools,tool_choice='none' if forced else 'auto',parallel_tool_calls=True)
+                with agent_gateway.call('model','openai.responses',model=self.model,turn=requests+1,retry=retry) as gate:
+                    if before_request is not None:
+                        try:
+                            if before_request(usage) is False and tools:
+                                forced=True
+                                payload['tool_choice']='none'
+                        except Exception as refusal:
+                            gate.settle('denied',getattr(refusal,'code',None) or type(refusal).__name__)
+                            raise
+                    content=json.dumps(payload,allow_nan=False).encode()
+                    requests+=1
+                    state['requests']=requests
+                    with agent_gateway.attempt('http','openai.responses',retry=retry) as attempt:
+                        response=await client.post(self.API_URL,headers={**headers,**attempt.headers},content=content)
+                        if not response.is_success:attempt.settle('failed',f'http_{response.status_code}')
+                    if not response.is_success:
+                        try:
+                            failure=response.json().get('error',{})
+                            detail=str(failure.get('code') or failure.get('type') or '')[:90]
+                            if response.status_code==400:detail+=' '+str(failure.get('message') or '')[:220]
+                        except (TypeError,ValueError,AttributeError):detail=''
+                        failure=OpenAIError(f'Responses API HTTP {response.status_code} {detail}'.rstrip())
+                        failure.http_status=response.status_code
+                        failure.code=f'provider_http_{response.status_code}'
+                        raise failure
+                    raw=response.content
+                    if len(raw)>2*1024*1024:raise OpenAIError('Responses API exceeded size limit')
                     try:
-                        failure = json.loads(await response.aread()).get('error', {})
-                        detail = str(failure.get('code') or failure.get('type') or '')[:90]
-                        if response.status_code == 400:
-                            detail += ' ' + str(failure.get('message') or '')[:220]
-                    except (TypeError, ValueError, AttributeError):
-                        detail = ''
-                    raise OpenAIError(f'Responses API HTTP {response.status_code} {detail}'.rstrip())
-                raw = bytearray()
-                async for chunk in response.aiter_bytes():
-                    raw.extend(chunk)
-                    if len(raw) > 2 * 1024 * 1024:
-                        raise OpenAIError('Responses API exceeded size limit')
-        return self._structured_result(raw, schema, digest)
+                        body=json.loads(raw)
+                        reported=body.get('usage') if isinstance(body.get('usage'),dict) else {}
+                        agent_telemetry.model_usage(gate,reported,body.get('model'))
+                        if all(type(reported.get(key)) is int and reported[key] >= 0 for key in usage):
+                            for key in usage:
+                                usage[key]+=reported[key]
+                            state['usage']=usage
+                            state['reported']=state.get('reported',0)+1
+                    except (ValueError,AttributeError):
+                        raise StructuredOutputError('schema',schema_sha256=digest) from None
+                    items=self._response_items(body,digest)
+                    pending=[i for i in items if i.get('type')=='function_call']
+                    if not pending:
+                        answer,meta=self._structured_result(raw,schema,digest)
+                        return answer,dict(meta,toolCalls=calls,usage=state.get('usage'),requests=requests,
+                                           usage_incomplete=state.get('reported',0)<requests)
+                    if forced:
+                        for item in pending:
+                            with agent_gateway.call('tool',item.get('name')) as gate:gate.settle('denied','call_limit')
+                        raise StructuredOutputError('schema',response_id=body.get('id') if isinstance(body.get('id'),str) else None,
+                            schema_sha256=digest)
+                rounds+=1
+                history+=items
+                for item in pending:
+                    tool,error,result,arguments,ms=item.get('name'),None,None,{},0
+                    with agent_gateway.call('tool',tool) as gate:
+                        try:
+                            arguments=json.loads(item.get('arguments') or '{}')
+                            if not isinstance(arguments,dict):raise ValueError
+                        except ValueError:
+                            arguments,result,error={},dict(error='arguments are not a JSON object'),'invalid_arguments'
+                        if result is None and len(calls)>=max_tool_calls:
+                            result,error=dict(error='tool call limit reached; give the final answer'),'call_limit'
+                        if result is not None:gate.settle('denied',error)
+                        else:
+                            started=time.monotonic()
+                            try:result=call_tool(tool,arguments)
+                            except Exception as failure:
+                                result=dict(error=f'tool failed: {type(failure).__name__}')
+                                gate.settle('failed',type(failure).__name__)
+                            ms=round((time.monotonic()-started)*1000,1)
+                            error=result.get('error') if isinstance(result,dict) else None
+                            if error:gate.settle('failed','tool_error')
+                    text=json.dumps(result,ensure_ascii=False,default=str)
+                    calls.append(dict(name=tool,arguments=arguments,ms=ms,resultBytes=len(text.encode()),error=error,callId=gate.id))
+                    history.append(dict(type='function_call_output',call_id=item.get('call_id'),output=text))
 
     def _structured_request(self, prompt, system_instruction, name, schema):
         from backend.onprem.domain.intents.proposal_schema import strict_schema
@@ -205,21 +313,35 @@ class OpenAIClient:
         return request, digest
 
     @staticmethod
+    def _response_items(body, digest):
+        """Apply the same completion and refusal checks before reading tools or a final answer."""
+        response_id=body.get('id')
+        items=body.get('output')
+        def failure(category):
+            return StructuredOutputError(category,response_id=response_id,schema_sha256=digest)
+        if body.get('status')=='incomplete':
+            raise failure('incomplete')
+        if not isinstance(items,list) or any(not isinstance(i,dict) or not isinstance(i.get('content') or [],list) for i in items):
+            raise failure('schema')
+        if any(part.get('type')=='refusal' for item in items for part in item.get('content') or [] if isinstance(part,dict)):
+            raise failure('refusal')
+        if body.get('status')!='completed' or not isinstance(response_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',response_id):
+            raise failure('schema')
+        if any(i.get('type')=='function_call' and i.get('status','completed')!='completed' for i in items):
+            raise failure('incomplete')
+        return items
+
+    @staticmethod
     def _structured_result(raw, schema, digest):
         from backend.onprem.domain.intents.proposal_schema import validate, SchemaMismatch
         response_id=None
         try:
             if len(raw)>2*1024*1024:raise ValueError
             body=json.loads(raw)
+            agent_telemetry.model_usage(agent_gateway.current(),body.get('usage'),body.get('model'))
             response_id=body.get('id')
-            if body.get('status')=='incomplete':
-                raise StructuredOutputError('incomplete',response_id=response_id,schema_sha256=digest)
-            if any(part.get('type')=='refusal' for item in body.get('output',[]) if isinstance(item,dict)
-                   for part in item.get('content',[]) if isinstance(part,dict)):
-                raise StructuredOutputError('refusal',response_id=response_id,schema_sha256=digest)
-            if body.get('status')!='completed' or not isinstance(response_id,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}',response_id):
-                raise ValueError
-            texts=[part['text'] for item in body.get('output',[]) if item.get('type')=='message'
+            items=OpenAIClient._response_items(body,digest)
+            texts=[part['text'] for item in items if item.get('type')=='message'
                 for part in item.get('content',[]) if part.get('type')=='output_text' and isinstance(part.get('text'),str)]
             if len(texts)!=1:raise ValueError
             value=json.loads(texts[0],parse_constant=lambda _:(_ for _ in ()).throw(ValueError()))
@@ -229,7 +351,12 @@ class OpenAIClient:
             raise StructuredOutputError('schema',response_id=response_id,schema_sha256=digest,field_path=error.path) from None
         except Exception:
             raise StructuredOutputError('schema',response_id=response_id,schema_sha256=digest) from None
-        return value,{'response_id':response_id,'reported_model':body.get('model'),'output_format':'json_schema','strict':True,'schema_sha256':digest}
+        meta={'response_id':response_id,'reported_model':body.get('model'),'output_format':'json_schema','strict':True,'schema_sha256':digest}
+        usage=body.get('usage')
+        keys=('input_tokens','output_tokens')
+        if isinstance(usage,dict) and all(type(usage.get(k)) is int and usage[k]>=0 for k in keys):
+            meta['usage']={k:usage[k] for k in keys}
+        return value,meta
 
     def generate_text_with_metadata(self, prompt: str, system_instruction: str = "") -> tuple[str, dict]:
         """Return this response's bounded identity without mutable shared state."""
@@ -245,13 +372,18 @@ class OpenAIClient:
             headers={"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"},
             method="POST",
         )
-        raw = self._send_with_retry(request)
+        with agent_gateway.call('model', 'openai.responses', model=self.model):
+            return self._text_result(self._send_with_retry(request))
+
+    @staticmethod
+    def _text_result(raw):
         if len(raw) > 2 * 1024 * 1024:
             raise OpenAIError("OpenAI response exceeded the supported size")
         try:
             body = json.loads(raw)
             if not isinstance(body, dict):
                 raise ValueError
+            agent_telemetry.model_usage(agent_gateway.current(), body.get("usage"), body.get("model"))
             if body.get("status") not in {None, "completed"}:
                 raise OpenAIError("OpenAI did not return a complete answer")
             response_id = body.get("id")
@@ -284,15 +416,19 @@ class OpenAIClient:
         retry_limit = self.max_retries if max_retries is None else max_retries
         if type(retry_limit) is not int or not 0 <= retry_limit <= self.max_retries:
             raise OpenAIError('Invalid model retry budget')
+        opener = urllib.request.build_opener(NoRedirect())
         for attempt in range(retry_limit + 1):
             remaining = float('inf') if deadline_at is None else deadline_at-time.time()
             if remaining <= 0:
                 raise TimeoutError('Model request deadline exceeded')
             stage='responses_open'
             try:
-                with urllib.request.urlopen(request, timeout=min(request_timeout, remaining)) as response:
-                    stage='responses_read'
-                    return response.read(2 * 1024 * 1024 + 1)
+                with agent_gateway.attempt('http', 'openai.responses', retry=attempt) as gate:
+                    for name, value in gate.headers.items():
+                        request.add_header(name, value)
+                    with opener.open(request, timeout=min(request_timeout, remaining)) as response:
+                        stage='responses_read'
+                        return response.read(2 * 1024 * 1024 + 1)
             except urllib.error.HTTPError as exc:
                 status=exc.code if type(exc.code) is int and 100<=exc.code<=599 else None
                 retryable = status is not None and (status in {408, 409, 429} or 500 <= status <= 599)

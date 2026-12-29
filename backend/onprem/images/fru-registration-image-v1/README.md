@@ -1,6 +1,6 @@
 # 常駐 UE 註冊映像
 
-以固定的 free-ran-ue commit `f5f7848585d69dabe2e2023de388833bb80e6581` 建置 gNB 與 UE 配對,加入 gNB 傳輸與服務切片補丁、常駐 UE 註冊、成員盤點、切片授權與服務小區識別。產出配對執行檔、測試結果、CLI 檢查與 OCI 封存。這是參考部署使用的配對,由根目錄 `make image-ue` 建置。
+以固定的 free-ran-ue commit `f5f7848585d69dabe2e2023de388833bb80e6581` 建置 gNB 與 UE 共用映像。補丁涵蓋常駐註冊、切片授權、成員盤點、服務小區識別、多 UPF 路由、UE 重連及動態 QoS。產出配對執行檔、測試結果、CLI 檢查與 OCI 封存。
 
 ## 原生契約
 
@@ -28,12 +28,12 @@
 
 ## 離線建置
 
-一般用 `make image-ue`。單獨執行時需要已有的原始碼、Go 1.25.5 linux/amd64 工具鏈與模組快取、已核可的基底 OCI 封存。建置固定 `GOPROXY=off`、`GOSUMDB=off`、`GOTOOLCHAIN=local`,缺少依賴會失敗而不會下載。
+在根目錄執行 `make images` 可建置所有映像。單獨執行 `make image-ue` 需要已有的原始碼、Go 1.25.5 linux/amd64 工具鏈與模組快取、已核可的基底 OCI 封存。建置固定 `GOPROXY=off`、`GOSUMDB=off`、`GOTOOLCHAIN=local`，缺少依賴會失敗。
 
 ```bash
 python3 backend/onprem/images/fru-registration-image-v1/build.py \
   --source-repo /path/to/free-ran-ue \
-  --base-oci /path/to/base.oci.tar --base-sha256 <base archive sha256> \
+  --base-oci /path/to/base.oci.tar --base-sha256 "$BASE_SHA256" \
   --go /path/to/go1.25.5/bin/go --module-cache /path/to/go/pkg/mod \
   --output /path/to/new-output
 ```

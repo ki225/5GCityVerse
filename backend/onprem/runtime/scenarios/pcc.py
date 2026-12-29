@@ -16,12 +16,12 @@ import asyncio
 import ipaddress
 import json
 import os
+import socket
 import uuid
 
 import httpx
 
 from backend.onprem.domain.scenarios.n5_app_session import GBR_FIVE_QI, PROFILE_5QI, app_session_context
-from backend.onprem.runtime.scenarios import session_ambr
 
 _BASE = '/npcf-policyauthorization/v1/app-sessions'
 # Local bounds. The HTTP timeout exceeds the PCF's 15 s wait for the SMF.
@@ -52,6 +52,32 @@ def _qers(smf):
                   key=lambda q: q['id'])
 
 
+def _state(smf):
+    """Enforced PCC rules, QERs and Session-AMBR, for before/after equality (local; TS 23.501 §5.7.1)."""
+    keys = ('id', 'qfi', 'fiveQi', 'arp', 'precedence', 'direction', 'maxKbps', 'gbrKbps', 'flowDescription')
+    rules = sorted(({k: r.get(k) for k in keys} for r in smf['rules'] or ()), key=lambda r: r['id'])
+    return rules, _qers(smf), smf['sessionAmbrKbps']
+
+
+def _read_policy(target):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
+        client.settimeout(15)
+        client.connect(os.environ['CITYVERSE_MANAGED_QOS_SOCKET'])
+        client.send(json.dumps(dict(target, phase='policy-read')).encode())
+        raw = client.recv(65536)
+    reply = json.loads(raw) if raw else None
+    if not isinstance(reply, dict) or not reply:
+        raise RuntimeError('Invalid SMF policy readback')
+    if reply.get('error'):
+        raise RuntimeError('SMF managed QoS: ' + str(reply['error']))
+    return reply
+
+
+def _target(context, row):
+    binding = next(b for b in context.bootstrap_commission.bindings if b.ue_id == row['ueId'])
+    return dict(identity=dict(supi=binding.supi, sessionId=row['pduSessionId']), ueIp=row['ueIp'])
+
+
 async def _native(ops, identity):
     row = ops.row
     native = await ops.control('status')
@@ -66,10 +92,10 @@ async def _native(ops, identity):
 
 
 async def _smf(ops, epoch=None):
-    target = session_ambr._target(ops.context, ops.row)
+    target = _target(ops.context, ops.row)
     if epoch:  # Pins the read to the SM context of the baseline.
         target['identity']['smContextRef'] = epoch
-    smf = await asyncio.to_thread(session_ambr._call, dict(target, phase='policy-read'))
+    smf = await asyncio.to_thread(_read_policy, target)
     if epoch and (smf['smContextRef'] != epoch or smf['establishedEpoch'] != epoch):
         raise PccError(_CHANGED)
     return smf
@@ -124,8 +150,12 @@ async def _pcf(method, path, **options):
     try:
         async with httpx.AsyncClient(http1=False, http2=True, trust_env=False, follow_redirects=False,
                                      timeout=_HTTP_SECONDS) as client:
-            options.setdefault('headers', {}).update(session_ambr.traceparent())
-            return await client.request(method, origin + _BASE + path, **options)
+            from backend.onprem.core import agent_gateway
+            # TS 29.514 §4.2.2–4.2.4. Keep policy writes distinct from evidence reads.
+            with agent_gateway.call('action' if method != 'GET' else 'tool', 'pcf.policy-authorization'):
+                with agent_gateway.attempt('http', 'pcf.policy-authorization') as attempt:
+                    headers = dict(options.pop('headers', {}), **attempt.headers)
+                    return await client.request(method, origin + _BASE + path, headers=headers, **options)
     except httpx.HTTPError as error:  # Never resend; never report the URL or body.
         raise PccError(f'PCF request failed ({type(error).__name__})') from None
 
@@ -150,7 +180,7 @@ def _request(ops, qos, notif_uri):
         body = app_session_context(
             row, service, notif_uri, five_qi=five_qi, max_bps=bps[0], gfbr_bps=bps[1] or None,
             gbr_authorized=qos.get('allowGbr') is True, session_ambr=profile == 'session',
-            supi=session_ambr._target(ops.context, row)['identity']['supi'])
+            supi=_target(ops.context, row)['identity']['supi'])
     except ValueError:
         # The converter may name a private flow endpoint. Only a stable reason reaches history.
         raise PccError('invalid_af_request') from None
@@ -181,7 +211,17 @@ def _applied(ops, checkpoint, qos, five_qi, rejected, smf, native):
     if qos['profile'] == 'session':
         return smf['rules'] == [] and smf['sessionAmbrKbps'] == maximum
     row, rules = ops.row, {r['id']: r for r in smf['rules']}
-    if set(rules) != {'cv-' + d for d in maximum} or smf['sessionAmbrKbps'] != checkpoint['baseline']['sessionAmbrKbps']:
+    if (len(rules) != len(smf['rules']) or set(rules) != {'cv-' + d for d in maximum}
+            or smf['sessionAmbrKbps'] != checkpoint['baseline']['sessionAmbrKbps']):
+        return False
+    # TS 23.501 §5.7.2.2 and TS 23.503 §6.1.3.2.4: ARP participates in QoS Flow binding.
+    # Local PCF policy uses one ARP level (12, or 13 on default-flow collision) and the
+    # SMF admits these application rules only on dedicated flows. Neither value is a scheduler weight.
+    priorities = [r.get('arp') for r in rules.values()]
+    if not priorities or any(type(p) is not int or p not in (12, 13) or p != priorities[0] for p in priorities):
+        return False
+    if any(type(r.get('qfi')) is not int or not 1 <= r['qfi'] <= 63 or r['qfi'] == ue['defaultQfi']
+           for r in rules.values()):
         return False
     # Local PCF policy: a QER needs both MBRs, so a one-way rule repeats its rate.
     both = dict(ul=maximum.get('ul', maximum.get('dl')), dl=maximum.get('dl', maximum.get('ul')))
@@ -215,9 +255,9 @@ async def capture(ops):
     row = ops.row
     identity = dict(demandId=row['demandId'], sessionId=row['pduSessionId'], ueIp=row['ueIp'],
                     generation=row['sessionKey']['generation'],
-                    supi=session_ambr._target(ops.context, row)['identity']['supi'])
+                    supi=_target(ops.context, row)['identity']['supi'])
     try:
-        native = await _native(ops, identity)
+        await _native(ops, identity)
         smf = await _smf(ops)
         usable = (_confirmed(smf) or _unchanged(smf)) and smf['rules'] == [] and smf['sessionAmbrKbps']
     except PccError:
@@ -270,18 +310,23 @@ async def _adopt(checkpoint, save):
     return expected
 
 
-async def _restore_checkpoint(ops, checkpoint, session, previous, after, save):
+def _ue_state(native):
+    """UE QoS rules, flows (5QI, GFBR/MFBR) and Session-AMBR, without counters (local; TS 23.501 §5.7.1)."""
+    ue = native.get('qos') or {}
+    return {k: ue.get(k) for k in ('defaultQfi', 'rules', 'flows', 'sessionAmbr')}
+
+
+async def _restore_checkpoint(ops, checkpoint, session, previous, prior, ue_prior, after, save):
     # TS 29.512 §4.2.4.15: confirm the retained policy before undoing a local checkpoint.
     try:
-        await _native(ops, checkpoint['identity'])
+        native = await _native(ops, checkpoint['identity'])
         smf = await _smf(ops, checkpoint['epoch'])
-        if smf['state'] != 'rolled_back' or smf['revision'] <= after or smf['upfVerified'] is not True:
+        ue = native.get('qos')  # Local: the UE agent reports from establishment, so none means no proof.
+        # PCF and SMF state alone is no proof: UPF and UE must be back to the pre-write policy.
+        if (smf['state'] != 'rolled_back' or smf['revision'] <= after or smf['upfVerified'] is not True
+                or _state(smf) != prior or not ue or not _ue_matches(ue, smf) or _ue_state(native) != ue_prior):
             return False
         if not previous['request']:  # Failed POST: the resource stays, so the retry must PATCH it.
-            baseline = checkpoint['baseline']
-            if (smf['rules'] or _qers(smf) != baseline['nativeQers']
-                    or smf['sessionAmbrKbps'] != baseline['sessionAmbrKbps']):
-                return False
             previous = dict(qos=None, request=checkpoint['request'])
         if not await _pcf_matches(session, previous['request']):
             return False
@@ -300,22 +345,33 @@ async def apply(ops, checkpoint, qos, notif_uri, save):
     """
     body, five_qi = _request(ops, qos, notif_uri)
     session, confirmed = checkpoint['appSessionId'], False
-    previous = after = None
+    previous = prior = ue_prior = after = None
     try:
+        if checkpoint.get('terminated'):  # TS 29.514 §4.2.5.3: a terminated context is only deleted.
+            raise PccError('PDU session was terminated; revoke before applying')
         if checkpoint['posted'] and not session:  # An unknown create is recovered, never repeated.
             session, confirmed = await _adopt(checkpoint, save), True
         if session and qos['profile'] != checkpoint['profile']:
             raise PccError('Revoke the current profile before applying another')
+        # Local policy: never modify (TS 29.514 §4.2.3.2) over a validated policy that has since drifted.
+        # No qos means a failed create whose retained resource was never validated; its retry skips this.
+        validated = session and qos != checkpoint.get('qos') and checkpoint.get('qos')
+        drifted = 'Previous policy is no longer verified; nothing is modified'
+        if validated and not await _pcf_matches(session, checkpoint['request']):
+            raise PccError(drifted)
         native = await _native(ops, checkpoint['identity'])
         before = await _smf(ops, checkpoint['epoch'])
         rejected = (native.get('qos') or {}).get('rejected', 0)
         if not session or qos != checkpoint['qos']:  # An identical request is only re-verified.
             if before['state'] in ('pending', 'failed'):
                 raise PccError('Session has a pending or failed policy update')
-            after = before['revision']
+            if validated and not _applied(ops, checkpoint, validated, five_qi, rejected, before, native):
+                raise PccError(drifted)
+            after, prior, ue_prior = before['revision'], _state(before), _ue_state(native)
             previous = dict(qos=checkpoint.get('qos'), request=checkpoint.get('request'))
             if not session:
-                if before['rules'] or _qers(before) != checkpoint['baseline']['nativeQers']:
+                baseline = checkpoint['baseline']
+                if prior != ([], baseline['nativeQers'], baseline['sessionAmbrKbps']):
                     raise PccError('Session no longer matches its baseline')
                 # Local CityVerse PCF convention (not 3GPP): the resource id derives from this round's
                 # random notifUri. It is only an expectation until GET confirms it.
@@ -348,7 +404,8 @@ async def apply(ops, checkpoint, qos, notif_uri, save):
         smf, native = await _settle(
             ops, checkpoint, lambda s, n: _applied(ops, checkpoint, qos, five_qi, rejected, s, n), after)
     except PccError as error:
-        if session and after is not None and await _restore_checkpoint(ops, checkpoint, session, previous, after, save):
+        if session and after is not None and await _restore_checkpoint(
+                ops, checkpoint, session, previous, prior, ue_prior, after, save):
             confirmed = False
         error.report['pcfConfirmed'] = confirmed
         raise

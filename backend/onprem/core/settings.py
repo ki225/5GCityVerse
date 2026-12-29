@@ -3,14 +3,10 @@ from dataclasses import dataclass
 from dotenv import load_dotenv
 from pathlib import Path
 import os
-import re
 
 
 SLICES = {
-    "embb": {"sst": 1, "sd": "000001", "pool": "10.101.0.0/21"},
-    "urllc": {"sst": 2, "sd": "000002", "pool": "10.102.0.0/21"},
-    "mmtc": {"sst": 3, "sd": "000004", "pool": "10.103.0.0/21"},
-    "v2x": {"sst": 4, "sd": "000005", "pool": "10.104.0.0/21"},
+    "embb": {"sst": 1, "sd": "000001", "pool": "10.101.0.0/24"},
 }
 
 
@@ -18,18 +14,6 @@ BASE_IMSI = 208930100000001
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
-
-
-LEGACY_TRAFFIC_IMAGE = 'networkstatic/iperf3@sha256:c1e4a239a83d1d60975bce1c9b7661af5517e362bf335f66a2c5b6adaeb4f19f'
-
-IMAGE_ENV = 'CITYVERSE_ONPREM_TRAFFIC_MANAGER_IMAGE'
-
-def traffic_image(environment=None):
-    environment = os.environ if environment is None else environment
-    value = environment.get(IMAGE_ENV, LEGACY_TRAFFIC_IMAGE)
-    if not isinstance(value, str) or not re.fullmatch(r'[^\s@]+@sha256:[0-9a-f]{64}', value):
-        raise ValueError('Traffic image must be digest pinned')
-    return value
 
 
 @dataclass(frozen=True)

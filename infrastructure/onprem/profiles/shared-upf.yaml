@@ -1,4 +1,4 @@
-# Pinned baseline transport/resources formerly used by upf-embb. One PFCP
+# Shared UPF transport and resources. One PFCP
 # identity serves all declared services; these addresses cannot coexist with
 # the old release on the same ipvlan parents.
 name: upf-shared

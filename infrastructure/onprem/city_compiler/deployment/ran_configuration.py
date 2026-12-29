@@ -1,11 +1,4 @@
-"""One canonical native configuration for both Helm and read-only evidence."""
-
-
-def deployed_gnbs(values):
-    """Deployed cells in deterministic order: bootstrap gNB first, then additional ids."""
-    bootstrap, cells = values['bootstrap'], {row['id']: row for row in values['city']['gnbs']}
-    order = [bootstrap['selectedGnbId'], *bootstrap.get('additionalGnbIds', ())]
-    return [cells[gnb_id] for gnb_id in order]
+"""One canonical configuration for both Helm and read-only evidence."""
 
 
 def configuration(values, gnb_id=None):

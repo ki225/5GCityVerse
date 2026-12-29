@@ -3,7 +3,7 @@ import {terms, actionLabels, serviceName} from '../../../../i18n/terms'
 import { useState } from 'react';
 import { colors } from '../../../../theme/colors';
 import { SCENARIO_EVENTS, type ScenarioGroup } from '../../../services/onpremScenarios';
-import { comparableQos, type QosMetric, type QosSample, type RoundDecision } from '../../../services/evidence/roundObservability';
+import { comparableQos, lossText, type QosMetric, type QosSample, type RoundDecision } from '../../../services/evidence/roundObservability';
 import type { ScenarioAdapter } from '../ScenarioContext';
 import type { ManagementReport } from '../../../../services/intent/managementReport';
 export const observationTime = (at: string | number | null | undefined) => typeof at === 'number' ? (at < 1e12 ? at * 1000 : at) : at ? Date.parse(at) : NaN;
@@ -185,7 +185,7 @@ export function QosTimeline({ adapter, report }: {
     const metrics: Metric[] = [
         { key: 'receivedUplinkMbps', label: '接收 UL', unit: 'Mbps', color: '#059669' },
         { key: 'receivedDownlinkMbps', label: '接收 DL', unit: 'Mbps', color: colors.primary[600] },
-        { key: 'lossPercent', label: '接收端丟包率', unit: '%', color: '#dc2626' },
+        { key: 'lossPercent', label: '應用資料接收端丟包率', unit: '%', color: '#dc2626' },
         { key: 'rttMs', label: '平均 RTT · 獨立探測', unit: 'ms', color: colors.primary[600] },
     ];
     return <section className="space-y-3 rounded-xl border border-slate-200 bg-white p-3" data-testid="qos-timeline" data-chart-view={view}>
@@ -194,7 +194,7 @@ export function QosTimeline({ adapter, report }: {
       <label className="text-[10px] text-slate-500">服務 <select aria-label="曲線情境" value={scenario} onChange={(e) => adapter.selectScenario?.(e.target.value as ScenarioGroup)} className="rounded border border-slate-200 p-1 text-slate-800">
         {(['web_browsing', ...SCENARIO_EVENTS] as ScenarioGroup[]).map((group, i) => {
           const sample = adapter.observation?.samples.find(s => s.scenario === group && s.demandId)
-          return <option key={group} value={group}>{sample ? serviceName(sample.slice, i) : demandNames[group]}</option>
+          return <option key={group} value={group}>{sample ? serviceName(sample.scenario, i) : demandNames[group]}</option>
         })}
       </select></label>
     </header>
@@ -212,6 +212,7 @@ export function QosTimeline({ adapter, report }: {
           <div className={view === 'comparison' ? 'mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2' : 'mt-2 space-y-3'}>
             {metrics.map((metric) => view === 'comparison' ? <MetricComparison key={metric.key} metric={metric} before={before} selected={selected} comparable={comparable}/> : <MetricHistory key={metric.key} metric={metric} samples={samples} selected={selected} select={select}/>)}
           </div>
+          <p className="mt-2 text-[10px] text-slate-600" data-testid="qos-loss-breakdown">所選窗口：{lossText(selected)}</p>
           {!comparable && <p className="mt-2 text-[10px] text-amber-800">{terms.compareUnavailable}</p>}
         </div>
       </>}

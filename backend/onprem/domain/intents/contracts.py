@@ -1,4 +1,4 @@
-"""Validate intent contracts against the commissioned city and native session profiles."""
+"""Validate intent contracts against the commissioned city and session profiles."""
 from backend.onprem.core.errors import ContractError
 
 

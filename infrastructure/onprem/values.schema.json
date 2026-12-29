@@ -58,10 +58,6 @@
     "compiledCity"
   ],
   "properties": {
-    "nfOtlpEndpoint": {
-      "type": "string",
-      "pattern": "^https?://(\\[[0-9A-Fa-f:.]+\\]|[A-Za-z0-9._-]+):[0-9]{1,5}$"
-    },
     "images": {
       "type": "object",
       "required": ["gnb"],
@@ -267,6 +263,9 @@
                     "central": {"type": "number", "minimum": 0}
                   }
                 },
+                "cellCapacityMbps": {"type": ["number", "null"], "minimum": 0},
+                "cellQueueMs": {"type": "number", "minimum": 1, "maximum": 1000},
+                "upfCapacityMbps": {"type": ["number", "null"], "minimum": 0, "maximum": 10000},
                 "jitterRatio": {"type": "number", "minimum": 0, "exclusiveMaximum": 1},
                 "accessLossPerKm": {"type": "number", "minimum": 0, "maximum": 1},
                 "serviceMsPerMetre": {"type": "number", "minimum": 0},
@@ -383,6 +382,31 @@
               "sd": {
                 "type": "string",
                 "pattern": "^[0-9a-f]{6}$"
+              }
+            }
+          }
+        },
+        "upfSlots": {
+          "type": "array",
+          "maxItems": 9,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "site", "tier", "n3Ip", "n4Ip", "n6Ip", "uePool", "resources"],
+            "properties": {
+              "id": {"type": "string", "pattern": "^upf-[a-z0-9-]+$", "maxLength": 63},
+              "site": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$", "maxLength": 63},
+              "tier": {"enum": ["central", "distributed", "edge"]},
+              "capacityMbps": {"type": "number", "minimum": 1, "maximum": 10000},
+              "n3Ip": {"type": "string", "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}$"},
+              "n4Ip": {"type": "string", "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}$"},
+              "n6Ip": {"type": "string", "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}$"},
+              "uePool": {"type": "string", "pattern": "^([0-9]{1,3}\\.){3}[0-9]{1,3}/[0-9]{1,2}$"},
+              "resources": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["requests", "limits"],
+                "properties": {"requests": {"type": "object"}, "limits": {"type": "object"}}
               }
             }
           }

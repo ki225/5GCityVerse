@@ -61,16 +61,6 @@ class DiscussionBudget:
     def to_dict(self):
         return {_camel(key): value for key, value in asdict(self).items()}
 
-    @classmethod
-    def from_dict(cls, raw):
-        if type(raw) is not dict:
-            raise ContractError("discussion_invalid_budget")
-        aliases = {_camel(key): key for key in cls.__dataclass_fields__}
-        if not set(raw) <= set(aliases):
-            raise ContractError("discussion_unknown_budget_fields")
-        return cls(**{aliases[key]: value for key, value in raw.items()})
-
-
 def _camel(name):
     first, *rest = name.split("_")
     return first + "".join(word.title() for word in rest)

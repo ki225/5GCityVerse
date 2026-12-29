@@ -46,6 +46,34 @@ volumeMounts:
   {{- end }}
 {{- end -}}
 
+{{/* Read-only tc statistics exporter (netlink dump, no tc binary, no capabilities); Prometheus finds it by Pod annotation. */}}
+{{- define "cityverse.tcExporterContainer" -}}
+{{- $root := index . 0 -}}
+{{- $role := index . 1 -}}
+{{- $id := index . 2 -}}
+name: tc-exporter
+image: {{ $root.Values.images.ranEvidence }}
+imagePullPolicy: IfNotPresent
+command: [python, /opt/cityverse/tc/tc_stats.py]
+args: [--role, {{ $role }}, --id, {{ $id }}, --host, "$(POD_IP)", --port, "9084"]
+env:
+  - {name: POD_IP, valueFrom: {fieldRef: {fieldPath: status.podIP}}}
+  - {name: PYTHONDONTWRITEBYTECODE, value: "1"}
+ports: [{name: tc-metrics, containerPort: 9084, protocol: TCP}]
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: {drop: [ALL]}
+# Requests stay 0 on purpose: the pinned whole-pod request of a gNB or UPF (compiled_contract.py) must not change.
+resources: {requests: {cpu: "0", memory: "0"}, limits: {cpu: 50m, memory: 64Mi}}
+# Liveness only: a dead exporter restarts itself and never makes the gNB or UPF Pod NotReady.
+livenessProbe: {httpGet: {path: /healthz, port: 9084}, initialDelaySeconds: 5, periodSeconds: 10, timeoutSeconds: 2, failureThreshold: 6}
+volumeMounts:
+  - {name: tc-exporter-source, mountPath: /opt/cityverse/tc, readOnly: true}
+{{- end -}}
+
 {{- define "cityverse.ranSelector" -}}
 {{- $root := index . 0 -}}
 {{- $gnb := index . 1 -}}

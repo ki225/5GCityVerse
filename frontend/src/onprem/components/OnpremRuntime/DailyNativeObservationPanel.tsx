@@ -4,11 +4,6 @@ import { getDailyNativeObservation, getRuntimeStatus, requestDailyTrend, type Da
 export function currentDailyTrend(observation: DailyNativeObservation, trend: DailyTrend | null): DailyTrend | null {
     return observation.available && observation.snapshotId === trend?.snapshotId ? trend : null;
 }
-const DAILY_SLICES = ['embb', 'urllc', 'mmtc', 'v2x'] as const;
-export function dailySliceCount(observation: DailyNativeObservation | null, slice: typeof DAILY_SLICES[number]): number {
-    const value = observation?.slices?.[slice]?.ueCount;
-    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0;
-}
 export function compactObservationSource(observation: DailyNativeObservation | null): string {
     return JSON.stringify(observation?.source ?? null);
 }
@@ -93,14 +88,6 @@ export function DailyNativeObservationPanel({ placement = 'floating' }: {
         </button>
       </div>
       {observation?.observedAt && <p className="mt-2 text-xs text-slate-400">{observation.observedAt} · {observation.ueCount ?? observation.ues.length} UE</p>}
-      <div className="mt-2 grid grid-cols-4 gap-1" aria-label={'各網路切片 UE 數量'}>
-        {DAILY_SLICES.map((slice) => {
-            const count = dailySliceCount(observation, slice);
-            return <span key={slice} data-testid={`daily-native-slice-${slice}`} data-count={String(count)} className="rounded bg-slate-800 px-1 py-1 text-center text-xs">
-            <span className="block uppercase text-slate-400">{slice}</span>{count} UE
-          </span>;
-        })}
-      </div>
       {!available && observation?.reason && <p data-testid="daily-native-reason" className="mt-2 text-xs text-amber-300">{observation.reason}</p>}
       {trend && <p data-testid="daily-native-trend" data-snapshot-id={trend.snapshotId} data-observed-at={trend.observedAt} className="mt-3 rounded-md bg-slate-800 p-3">{trend.trend}</p>}
       {error && <p role="alert" className="mt-2 text-xs text-rose-300">{error}</p>}

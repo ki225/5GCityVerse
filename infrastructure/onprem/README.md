@@ -1,12 +1,12 @@
 # 基礎設施
 
-Helm 與 Kustomize 宣告、城市編譯器、渲染與驗證腳本。部署入口是根目錄的 `make` 與 `./scripts/setup.sh`,見[根目錄 README](../../README.md)。API 原始碼、Docker 建置內容與執行期控制器在 `backend/`。
+Helm 與 Kustomize 宣告、城市編譯器、渲染與驗證腳本。在根目錄執行 `make images` 建置客製映像，部署步驟見[根目錄 README](../../README.md)。API 原始碼、Docker 建置內容與執行期控制器在 `backend/`。
 
-`Chart.yaml` 直接依賴官方 [free5gc-helm](https://github.com/free5gc/free5gc-helm) `v4.2.2`(chart `1.1.7`),`upstream.lock.yaml` 釘選 Git revision。
+[upstream.lock.yaml](upstream.lock.yaml) 釘選 [free5gc-helm PR #50](https://github.com/free5gc/free5gc-helm/pull/50) 的 Git revision，對應 chart `1.1.7` 與 free5GC `v4.3.1`。
 
 ## 部署流程
 
-`setup.sh` 依序呼叫以下工具,每一步也能單獨執行除錯。
+`scripts/setup.sh` 透過 `scripts/onprem/init-city.sh` 完成映像匯入、城市產生、渲染與佈建。移除由 `scripts/destroy.sh` 處理。
 
 | 階段 | 工具 | 產出 |
 |---|---|---|
@@ -16,7 +16,7 @@ Helm 與 Kustomize 宣告、城市編譯器、渲染與驗證腳本。部署入�
 | 佈建 | `backend.onprem.operations.deployment.commission_city` | 命名空間、原生工作負載、主機網路、`environment.json` |
 | 移除 | `backend.onprem.operations.deployment.decommission_city` | 移除命名空間、PV 與主機網路 |
 
-原生後端建立 15 個基線工作負載並記錄 Kubernetes UID。不要另外執行完整 Helm 安裝,會造成工作負載擁有權衝突。
+原生後端建立 基線工作負載並記錄 Kubernetes UID。不要另外執行完整 Helm 安裝,會造成工作負載擁有權衝突。
 
 ## 主機需求
 
@@ -49,7 +49,7 @@ Helm 與 Kustomize 宣告、城市編譯器、渲染與驗證腳本。部署入�
 
 - 渲染需要明確的 `--city`,原始 chart 預設值沒有城市,會直接失敗。
 - 渲染時 `--values` 可重複,後者優先,且會取代預設的 Ubuntu overlay。
-- 輸入路徑由 `CITYVERSE_CITY_INPUTS_FILE` 指定,格式見[輸入說明](city_compiler/reference/INPUTS.md)。
+- 輸入路徑由 `CITYVERSE_CITY_INPUTS_FILE` 指定,該檔為 JSON 或 YAML,`schemaVersion` 是 `cityverse.city-inputs/v1`,並須以絕對路徑提供 `cityInput`、`baseValues`、`upfProfile`、`overlays`(陣列,依序套用)。
 - 站點 CPU 上限以 Central 2300m 為準。AI 不能修改站點上限。
 
 ## 多個 gNB
@@ -81,7 +81,7 @@ Helm 與 Kustomize 宣告、城市編譯器、渲染與驗證腳本。部署入�
 - 本機映像用 `scripts/import-local-image.py` 匯入。它同時建立完整標籤與 digest 別名,並標為 CRI 管理;已有指向其他 digest 的別名時會中止。
 - 這些映像不推送到遠端 registry,缺少匯入時無法靠 pull 補上。
 - 渲染會拒絕未釘選的映像,並把實際引用寫入輸出目錄的 `selected-images.json`。
-- 原生 gNB/UE 配對與驗證規則見 [NATIVE_PAIR.md](reference/NATIVE_PAIR.md)。
+- gNB 與 UE 使用相同的 [Free-RAN-UE 映像](../../backend/onprem/images/README.md)。
 
 ## 渲染
 

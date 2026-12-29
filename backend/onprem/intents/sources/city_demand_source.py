@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 from backend.onprem.core.errors import ApplicationError
+from backend.onprem.domain.city.priority import DEFAULT_PRIORITY
 from backend.onprem.domain.intents.city_resolution import resolve_city_intent
 
 
@@ -38,7 +39,7 @@ def _json_record(raw):
 
 
 def project_validated_city(validated, compiled):
-    """Project only approved public fields; never copy a native profile dict."""
+    """Project only approved public fields; never copy a profile dict."""
     city = validated.definition
     if compiled["compiledCity"]["configRevision"] != validated.config_revision:
         raise ValueError("Compiler and validated city revisions differ")
@@ -146,7 +147,7 @@ class OperatorCityDemandAuthority:
             _unavailable("intent.system_catalog_invalid")
 
     def prepare_startup(self, source):
-        """Resolve private native inputs without publishing file paths/identities.
+        """Resolve private inputs without publishing file paths/identities.
 
         Source remains the frozen public demand DTO. Startup configuration stays
         outside that DTO and is durably pinned by the returned private bundle.
@@ -186,8 +187,10 @@ class FrozenCityDemandSource:
 
     def discussion(self, canonical):
         ref = canonical['scenarioDemandRef']
+        targets = {d["demandId"]: (d.get("resolvedQualityProfile") or {}).get("targets", [])
+                   for d in canonical.get("serviceDemands", [])}
         return self.workspace.repository.discussion_view(canonical['cityDefinitionRef']['cityId'],
-            ref['scenarioRunId'], ref['revision'])
+            ref['scenarioRunId'], ref['revision'], targets=targets)
 
     def execution(self, canonical):
         """Latest queued startup (with its server-bound intent) and round snapshot of the demand run."""
@@ -248,7 +251,7 @@ def validate_catalog_workloads(catalog, mapping, profiles, city):
     """Do not advertise editable rate ranges the pinned producer cannot execute.
 
     This validates operator definitions, not user choices. It reuses the pinned
-    city profile input and therefore does not require a running native commission.
+    city profile input and therefore does not require a running commission.
     """
     app_ids = set(city.profile(city.definition.application_services.profile_catalog_ref, "applications").profile_ids)
     for service_id, service in catalog["services"].items():
@@ -273,17 +276,17 @@ def validate_catalog_workloads(catalog, mapping, profiles, city):
                     or type(choice.get("supportsTargetSendRate")) is not bool
                     or choice.get("supportsTargetSendRate") is True
                     and (choice.get("minBps") != MIN_TARGET_SEND_BPS or choice.get("maxBps") != MAX_TARGET_SEND_BPS)):
-                raise ValueError("Public workload options must match the exact pinned native traffic profile")
+                raise ValueError("Public workload options must match the exact pinned traffic profile")
 
 
-def validate_native_application_sources(document, scenario):
+def validate_application_sources(document, scenario):
     from backend.onprem.domain.scenarios.spatial import check_demands_fit_slots
     check_demands_fit_slots([d.application_profile_ref for d in scenario.demands],
                             document['applications']['profileBindings'])
 
 
 def invalid(code="draft.startup_mapping_invalid", status=503):
-    # No operator file path, native identity, raw exception or credential leaks.
+    # No operator file path, identity, raw exception or credential leaks.
     raise ApplicationError(status, code, "Startup source does not match the selected frozen demand")
 
 
@@ -376,9 +379,11 @@ def compile_startup(source, commission, mapping, template, resources):
         qos = _qos(service.quality_qos[demand["qualityLevel"]], demand["resolvedQualityProfile"])
         demands.append(ServiceDemand(demand["demandId"], ue_id, service_id,
                                      service.application_profile_ref, service.required_capabilities, int(rate), qos,
-                                     demand["continuityRequirement"]))
+                                     demand["continuityRequirement"], priority=demand.get("priority", DEFAULT_PRIORITY)))
         traffic_refs[demand["demandId"]] = profile_ref
-        participants[ue_id] = ScenarioUe(ue_id, override, layout) if override is not None else ScenarioUe(ue_id, layout)
+        serving = demand.get("servingGnbId")
+        participants[ue_id] = (ScenarioUe(ue_id, override, layout, serving) if override is not None
+                               else ScenarioUe(ue_id, layout, None, serving))
     ref = source["scenarioDemandRef"]
     scenario = ScenarioDefinition(ref["scenarioRunId"], ref["revision"], commission.city.config_revision,
                                   tuple(participants[k] for k in sorted(participants)), tuple(demands),
@@ -387,11 +392,13 @@ def compile_startup(source, commission, mapping, template, resources):
     if not checked.valid:
         invalid("draft.startup_definition_invalid", 422)
     scenario = checked.normalized.scenario
-    validate_native_application_sources(resources, scenario)
+    validate_application_sources(resources, scenario)
     return {
         "payload": {"cityScenarioDefinition": msgspec.json.decode(msgspec.json.encode(scenario)),
                     "cityScenarioDefinitionDigest": digest(scenario),
                     "qualityTargets": {d["demandId"]: d["resolvedQualityProfile"]["targets"]
                                        for d in resolved["serviceDemands"]},
+                    "demandContext": {d["demandId"]: {k: d[k] for k in ("useCase", "qualityLevel", "continuityRequirement") if k in d}
+                                      for d in resolved["serviceDemands"]},
                     "trafficProfileRefs": traffic_refs},
     }

@@ -2,15 +2,15 @@
   "schema": "cityverse.intent-configuration/v1",
   "providers": {
     "qos": {
-      "origin": "REPLACE_WITH_SMF_QER_API_ORIGIN",
+      "origin": "REPLACE_WITH_SMF_OAM_ORIGIN",
       "timeout": 5
     },
     "kubernetes_scale": {
       "context": "REPLACE_WITH_KUBE_CONTEXT",
       "namespace": "free5gc-onprem",
       "deployments": {
-        "nrf": "NRF",
-        "udm": "UDM"
+        "nrf": {"nfType": "NRF", "deployment": "cityverse-free5gc-nrf-nrf"},
+        "udm": {"nfType": "UDM", "deployment": "cityverse-free5gc-udm-udm"}
       },
       "min_replicas": 1,
       "max_replicas": 3,
@@ -21,7 +21,7 @@
     "maxRounds": 5,
     "intervalSeconds": 30,
     "decisionTimeoutSeconds": 150,
-    "actionTimeoutSeconds": 180
+    "actionTimeoutSeconds": 300
   },
   "policy_catalog": {
     "allowed_metrics": [

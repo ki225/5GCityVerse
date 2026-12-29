@@ -2,7 +2,7 @@ import type { ReceiverMeasurement, ScenarioSnapshot, UeBinding } from '../onprem
 
 export const NATIVE_SESSION_FIELDS = ['sessionKey', 'deviceId', 'supi', 'pduSessionId', 'sessionId',
   'establishedEpoch', 'smContextRef', 'podUid', 'generation', 'snssai', 'dnn', 'upf', 'nativeUpfId',
-  'upfEpoch', 'ueIp', 'tun', 'slice', 'containerId', 'processEpoch'] as const
+  'upfEpoch', 'ueIp', 'tun', 'containerId', 'processEpoch'] as const
 type NativeBinding = UeBinding & Record<Exclude<typeof NATIVE_SESSION_FIELDS[number], 'generation' | 'pduSessionId' | 'sessionId'>, string> & {
   generation: number; pduSessionId: number; sessionId: number; pfcpSeid: string; nonceDigest: string; proof: Record<string, unknown>
 }
@@ -44,7 +44,7 @@ export function validatedNativeBindings(snapshot: ScenarioSnapshot, now: number)
       || !hash(row.nonceDigest) || !text(row.pfcpSeid) || row.generation !== snapshot.generation || row.sessionId !== row.pduSessionId
       || row.pduSessionId < 1 || row.pduSessionId > 15 || !original.has(row.supi)
       || original.get(row.supi)!.podUid !== row.podUid || original.get(row.supi)!.scenario !== row.scenario
-      || original.get(row.supi)!.slice !== row.slice || supis.has(row.supi) || keys.has(row.sessionKey)
+      || supis.has(row.supi) || keys.has(row.sessionKey)
       || devices.has(row.deviceId) || pods.has(row.podUid)) return null
     let parts: unknown
     try { parts = JSON.parse(row.sessionKey) } catch { return null }

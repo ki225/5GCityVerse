@@ -1,4 +1,4 @@
-"""Pinned FreeRAN Kubernetes launch and owned native mutation adapter."""
+"""Pinned FreeRAN Kubernetes launch and owned mutation adapter."""
 from __future__ import annotations
 import json
 import re

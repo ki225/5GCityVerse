@@ -121,23 +121,6 @@ class ResidentPodProfile(Value):
         if memory_limit_bytes is not None and limit != memory_limit_bytes:
             raise ValueError('Resident whole-Pod memory limit differs from bootstrap policy')
 
-    def validate_manifest(self, spec):
-        regular, init = spec.get('containers', []), spec.get('initContainers', [])
-        if (len(regular) != 2 or {c.get('name') for c in regular} != {'ue', 'traffic'}
-                or len(init) != 1 or init[0].get('name') != 'config'):
-            raise ValueError('Resident manifest container census differs from budget')
-        for container in regular + init:
-            budget = getattr(self, container['name'])
-            expected = dict(requests=dict(cpu=f'{budget.requests.cpu_millicores}m', memory=str(budget.requests.memory_bytes)),
-                            limits=dict(memory=str(budget.memory_limit_bytes)))
-            if container.get('resources') != expected:
-                raise ValueError('Rendered resident container budget mismatch')
-        traffic = next(c for c in regular if c['name'] == 'traffic')
-        if (traffic.get('image') != self.traffic_manager_image
-                or traffic.get('command') != ['/usr/local/bin/cityverse-traffic-manager'] or traffic.get('args')):
-            raise ValueError('Resident idle manager image or command differs from commission')
-
-
 class IdentityProfile(Value, omit_defaults=True):
     identities: tuple[UeIdentity, ...]
     per_ue_resources: Resources

@@ -84,6 +84,40 @@ def validate_upf_slots(city, inventory, primary_name, central):
                 "UPF N3 link differs from explicit connectivity profile")
 
 
+def _cpu(value):
+    value = str(value)
+    return int(value[:-1]) if value.endswith("m") else int(float(value) * 1000)
+
+
+def _memory(value):
+    value = str(value)
+    for suffix, factor in (("Gi", 1 << 30), ("Mi", 1 << 20), ("Ki", 1 << 10)):
+        if value.endswith(suffix):
+            return int(value[:-2]) * factor
+    return int(value)
+
+
+def validate_dynamic_upf_slots(city, inventory):
+    """Slots are run-time templates, not baseline workloads: only static budget rules apply."""
+    slots = city.get("upfSlots", [])
+    budgets = {s["siteId"]: s["admissionBudget"] for s in inventory["sites"]}
+    per_site = {}
+    for slot in slots:
+        require(slot["site"] in budgets, "UPF slot site is not a declared infrastructure site: " + slot["id"])
+        budget = budgets[slot["site"]]
+        per_site[slot["site"]] = per_site.get(slot["site"], 0) + 1
+        requests = slot["resources"]["requests"]
+        require(_cpu(requests["cpu"]) <= budget["cpuMillicores"] and _memory(requests["memory"]) <= int(budget["memoryBytes"]),
+                "UPF slot requests exceed the site admission budget: " + slot["id"])
+    require(len({s["id"] for s in slots}) == len(slots), "duplicate UPF slot id")
+    for slot in slots:
+        capacity = slot.get("capacityMbps")
+        require(capacity is None or (type(capacity) in (int, float) and math.isfinite(capacity) and 1 <= capacity <= 10000),
+                "UPF slot capacityMbps must be a finite number between 1 and 10000: " + slot["id"])
+    for site, count in per_site.items():
+        require(count <= budgets[site]["maxUpfInstances"], "UPF slots exceed maxUpfInstances at " + site)
+
+
 def validate_compiled_city(names, inventory, pod_requests):
     compiled = inventory.get("compiledCity")
     require(compiled and compiled["schemaVersion"] == "cityverse.compiled-city/v1", "compiled metre city authority required")
@@ -92,6 +126,7 @@ def validate_compiled_city(names, inventory, pod_requests):
     require(city["schemaVersion"] == "cityverse.city-infra/v2" and "map" not in city,
             "retired kilometre city configuration")
     require(digest(city) == compiled["derivedCityDigest"], "compiled city values drifted after validation")
+    validate_dynamic_upf_slots(city, inventory)
     coordinates = definition["coordinates"]
     require(coordinates == inventory["coordinates"] == city["coordinates"], "city/display coordinate authority differs")
     require(coordinates["unit"] == "m" and coordinates["system"] == "local-cartesian"
@@ -117,7 +152,7 @@ def validate_compiled_city(names, inventory, pod_requests):
     require(compiled["configRevision"] == "sha256:" + compiled["configDigest"], "invalid compiled revision")
     require(compiled["registration"]["expectedCount"] == definition["ues"]["count"]
             and compiled["registration"]["position"] is None and not compiled["nativeBootstrapExecuted"],
-            "declaration cannot assert native registration or UE position")
+            "declaration cannot assert registration or UE position")
     for site in inventory["sites"]:
         budget = site["admissionBudget"]
         state = "blocked-zero-capacity" if not budget["cpuMillicores"] or not int(budget["memoryBytes"]) else "requires-runtime-admission"

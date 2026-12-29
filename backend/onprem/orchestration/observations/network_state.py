@@ -2,6 +2,7 @@ import asyncio
 import math
 import time
 
+from backend.onprem.orchestration.observations.data_plane import enrich, pod_sample
 from backend.onprem.agents.experience import guidance, summarize
 from backend.onprem.agents.reviews import reviews
 from backend.onprem.core.time_codec import COMMISSION_MAX_AGE_SECONDS, FUTURE_SKEW_SECONDS, seconds
@@ -15,7 +16,7 @@ MAX_NODES = 50
 _KINDS = ("Pod", "Deployment", "StatefulSet", "Node")
 _ROW_FIELDS = ("state", "podName", "applicationSite", "position", "expectedGnbId",
                "pduSessionId", "actualGnbId", "upfId", "direction", "offeredBps", "pduEstablished",
-               "trafficStarted", "applicationReady")
+               "trafficStarted", "applicationReady", "applicationInstanceId")
 
 
 def _condition(obj):
@@ -37,17 +38,21 @@ def _source(cache, kind):
     return "stale" if kind in cache.errors else "fresh"
 
 
-def _workloads(cache):
+def _workloads(cache, usage, now):
     result = []
     for kind in ("Pod", "Deployment", "StatefulSet"):
         for obj in cache.list(kind) if cache is not None else ():
             meta, status = obj["metadata"], obj.get("status", {})
             labels = meta.get("labels", {})
-            result.append(dict(
+            sample = pod_sample(obj, usage, now) if kind == "Pod" and _source(cache, kind) == "fresh" else None
+            row = dict(
                 kind=kind, name=meta["name"], component=labels.get("cityverse.io/component"),
                 site=labels.get("cityverse.io/site"), node=obj["spec"].get("nodeName"),
                 phase=status.get("phase"), ready=_condition(obj), replicas=obj["spec"].get("replicas"),
-                readyReplicas=status.get("readyReplicas")))
+                readyReplicas=status.get("readyReplicas"))
+            if kind == "Pod":
+                row["usage"] = dict(observedAt=sample[0], cpuM=sample[1], memoryBytes=sample[2]) if sample else None
+            result.append(row)
     return result
 
 
@@ -59,7 +64,7 @@ def _topology(context):
     live = {p["metadata"].get("labels", {}).get("app.kubernetes.io/name")
             for p in context.kube_cache.list("Pod", {"cityverse.io/component": "gnb"}) if ready(p)}
     source = _source(context.kube_cache, "Pod")
-    gnbs = [dict(id=c["id"], ready=None if source == "unknown" or "workload" not in c else c["workload"] in live)
+    gnbs = [dict(id=c["id"], ready=None if source != "fresh" or"workload" not in c else c["workload"] in live)
             for c in deployed_gnb_cells(city)]
     return dict(status=source, gnbs=gnbs, sites=sorted(city["city"]["sites"]))
 
@@ -76,8 +81,10 @@ def _nodes(cache):
 def _probe(probe):
     if not probe:
         return None
-    return dict(demandId=probe.get("demandId"), observedAt=probe.get("observedAt"),
-                lossRatio=probe.get("lossRatio"), rttMs=dict(p95=(probe.get("rttMs") or {}).get("p95")))
+    return dict({key: probe[key] for key in ("demandId", "observedAt", "windowStart", "windowEnd",
+                                             "sent", "received", "late", "unseen", "lossRatio", "error")
+                 if key in probe},
+                rttMs={k: (probe.get("rttMs") or {}).get(k) for k in ("mean", "p95")})
 
 
 def _interval(sample):
@@ -88,7 +95,9 @@ def _interval(sample):
     for key in ("receiverInterval", "senderInterval", "receiverWindow"):
         if not sample.get(key):
             continue
-        value[key] = {name: (sample.get(key) or {}).get(name) for name in ("bits_per_second", "start", "end", "seconds", "closedAt")}
+        value[key] = {name: sample[key][name] for name in (
+            "bits_per_second", "start", "end", "seconds", "closedAt",
+            "packets", "lost_packets", "lost_percent", "jitter_ms") if name in sample[key]}
     if sample.get("downlink"):
         value["downlink"] = _interval(sample["downlink"])
     return dict(value, applicationProbe=_probe(sample.get("applicationProbe")))
@@ -98,8 +107,9 @@ async def decision_context(context, body, current, latest_rtt):
     store = context.round_coordinator.direct.store
     outcomes = await asyncio.to_thread(store.related_outcomes, current["roundId"])
     state = network_state(context, body, current, latest_rtt)
+    enrich(context, current, state)
     state["memory"] = summarize(outcomes)
-    state["agentReviews"] = reviews(context.agent_registry, state, context.telemetry.span)
+    state["agentReviews"] = reviews(context.agent_registry, state)
     state["guidance"] = guidance(state)
     return state
 
@@ -117,7 +127,7 @@ def network_state(context, body, current, latest_rtt, *, now=None):
         key = demand["demandId"]
         row = rows[key]
         sample = latest.get(key) or row.get("receiverMeasurement")
-        demands[key] = dict(demand, qualityTargets=targets.get(key, []), latestInterval=_interval(sample),
+        demands[key] = dict(demand, qualityTargets=targets.get(key, []), latestInterval=_interval(sample) if sample and receiver_matches(row, sample) else None,
                             measurementFailed=bool(row.get("measurementError")),
                             **{k: row.get(k) for k in _ROW_FIELDS})
         sample = sample or {}
@@ -131,7 +141,7 @@ def network_state(context, body, current, latest_rtt, *, now=None):
     cache = context.kube_cache
     return dict(
         demands=demands, assurance=assurance(current, targets, now=now), mode=current.get("agentMode", "automatic"),
-        workloads=_workloads(cache),
+        workloads=_workloads(cache, getattr(context, "pod_usage", {}), now),
         latestRttObservation=_probe(latest_rtt),
         roundId=current.get("roundId"), sequence=current.get("sequence"),
         metadata=dict(

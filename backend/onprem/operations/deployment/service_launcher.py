@@ -14,10 +14,13 @@ import subprocess
 import sys
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
 
 ROOT = Path(__file__).resolve().parents[4]
+if not __package__:
+    sys.path.insert(0, str(ROOT))
+
+from backend.onprem.core.config_files import ALLOWED_MODEL
 
 
 def dotenv(path: Path) -> dict[str, str]:
@@ -71,9 +74,81 @@ def group_alive(pgid: int) -> bool:
     return False
 
 
-def stop_record(record: dict | None, *, grace_seconds: int = 10) -> None:
+# What a launcher-started service looks like on the command line; used only when the recorded pid no longer matches.
+SERVICE_MARKERS = {"backend": ("backend.onprem.api.system.server",), "frontend": ("server.mjs",)}
+
+
+def listening_pids(port: int) -> set[int]:
+    """Pids holding a TCP listener on `port` (IPv4 or IPv6), found through /proc only."""
+    inodes = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            rows = Path(table).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            cols = row.split()
+            if len(cols) > 9 and cols[3] == "0A" and int(cols[1].rsplit(":", 1)[1], 16) == port:
+                inodes.add(f"socket:[{cols[9]}]")
+    pids = set()
+    for fd_dir in Path("/proc").glob("[0-9]*/fd"):
+        try:
+            if any(os.readlink(fd) in inodes for fd in fd_dir.iterdir()):
+                pids.add(int(fd_dir.parent.name))
+        except OSError:
+            pass
+    return pids
+
+
+def cmdline(pid: int) -> str:
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+    except OSError:
+        return ""
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def stop_listener(name: str, port: int, markers: tuple, *, grace_seconds: int = 10) -> None:
+    """Fallback when the recorded pid is stale: stop what really listens on the port, but only when its
+    command line carries this service's marker. Anything else on the port is never touched; raise instead."""
+    pids = listening_pids(port)
+    if not pids:
+        return  # nothing listens: the service is already gone
+    foreign = [pid for pid in pids if not any(marker in cmdline(pid) for marker in markers)]
+    if foreign:
+        raise RuntimeError(f"{name}: port {port} is held by pid {sorted(foreign)} whose command line does not look like "
+                           f"the launcher's {name}; not stopping it. Stop it manually; runtime state kept")
+    for sig, wait in ((signal.SIGTERM, grace_seconds), (signal.SIGKILL, 5)):
+        for pid in pids:
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                pass
+        deadline = time.monotonic() + wait
+        while any(pid_alive(pid) for pid in pids) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if not any(pid_alive(pid) for pid in pids):
+            break
+        print(f"{name} pid {sorted(pids)} still running after {wait}s; escalating", file=sys.stderr)
+    if listening_pids(port):
+        raise RuntimeError(f"{name}: port {port} is still in use after stopping pid {sorted(pids)}; runtime state kept")
+    print(f"Recorded {name} pid was stale; stopped the {name} listening on port {port} (pid {sorted(pids)})")
+
+
+def stop_record(record: dict | None, *, grace_seconds: int = 10, name: str | None = None,
+                port: int | None = None) -> None:
+    """Stop a launcher-owned process group. With `name` and `port`, a record whose pid no longer matches
+    (restart, reuse, lost pgrp) falls back to stop_listener; failures raise so the caller keeps runtime.json."""
     if not owned(record):
-        return  # PID reuse, reboot or an external service never grants ownership.
+        if record and name and port:
+            stop_listener(name, port, SERVICE_MARKERS.get(name, ()), grace_seconds=grace_seconds)
+        return  # an external service never grants ownership.
     pgid = record["pid"]
     try:
         os.killpg(pgid, signal.SIGTERM)
@@ -143,43 +218,12 @@ def wait_ready(url: str, timeout: float, processes: list, *, legacy_health_url: 
     raise RuntimeError(f"Readiness timed out: {url}")
 
 
-def local_collector() -> bool:
-    """True only while the `make observability-up` container itself publishes on this host's loopback."""
-    def docker(*args: str) -> str:
-        return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=10,
-                              check=True).stdout.strip()
-    try:
-        # A remote daemon's loopback is not ours; require a local unix socket.
-        if not docker("context", "inspect", "--format", "{{.Endpoints.docker.Host}}").startswith("unix://"):
-            return False
-        return docker(
-            "inspect", "--type", "container", "--format",
-            '{{.State.Running}} {{index .Config.Labels "cityverse.stack"}}'
-            '{{range index .NetworkSettings.Ports "3000/tcp"}} {{.HostIp}}:{{.HostPort}}{{end}}'
-            '{{range index .NetworkSettings.Ports "4318/tcp"}}{{if eq .HostIp "127.0.0.1"}} {{.HostIp}}:{{.HostPort}}{{end}}{{end}}',
-            "cityverse-observability") == "true observability 127.0.0.1:3000 127.0.0.1:4318"
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
-def public_http_url(value: str) -> bool:
-    """A plain http(s) base URL, safe for the browser bundle: no credentials, query or fragment."""
-    if not re.fullmatch(r"https?://[A-Za-z0-9._\-\[\]:]+(/[A-Za-z0-9._~\-/]*)?", value):
-        return False
-    try:
-        url = urlsplit(value)
-        url.port  # raises on a malformed or out-of-range port
-    except ValueError:
-        return False
-    return bool(url.hostname)
-
-
 def start(args: argparse.Namespace, state_path: Path) -> None:
     if state_path.exists():
         raise RuntimeError("Runtime state exists; run scripts/stop.sh with the same --state-file first")
     env = {**dotenv(resolve(args.env_file)), **os.environ}
-    if getattr(args, "native", False):
-        env = native_environment(env, getattr(args, "native_environment", None))
+    if getattr(args, "cluster", False):
+        env = cluster_environment(env, getattr(args, "cluster_environment", None))
     if not args.use_existing_backend and not env.get("OPENAI_API_KEY", "").strip():
         raise RuntimeError("Missing OPENAI_API_KEY (environment or --env-file)")
     for tool in ("node", "npm"):
@@ -211,16 +255,11 @@ def start(args: argparse.Namespace, state_path: Path) -> None:
         if not args.use_existing_backend:
             backend_env = {**env, "CITYVERSE_HOST": args.backend_host, "CITYVERSE_PORT": str(args.backend_port),
                            "CITYVERSE_CORS_ORIGINS": f"http://localhost:{args.frontend_port},{frontend_url}",
-                           "OPENAI_MODEL": env.get("OPENAI_MODEL") or "gpt-5.5"}
-            # Any explicit OTLP endpoint (even empty) wins; never probe the port for unknown listeners.
-            if not any(re.fullmatch(r"OTEL_EXPORTER_OTLP_(\w+_)?ENDPOINT", key) for key in env) and local_collector():
-                backend_env["OTEL_EXPORTER_OTLP_ENDPOINT"] = "http://127.0.0.1:4318"
-                env.setdefault("VITE_GRAFANA_URL", "http://127.0.0.1:3000")
-                print("Telemetry: backend exports to the local stack; Grafana http://127.0.0.1:3000")
+                           "OPENAI_MODEL": env.get("OPENAI_MODEL") or ALLOWED_MODEL}
             command = args.backend_command or env.get("ONPREM_BACKEND_COMMAND")
             if not command:
                 command = f"{shlex.quote(sys.executable)} -m backend.onprem.api.system.server"
-                if getattr(args, "native", False):
+                if getattr(args, "cluster", False):
                     readiness_path = "/api/system/live"
             process, state["backend"] = launch(command, ROOT, backend_env, logs, "backend")
             processes.append(process)
@@ -239,12 +278,6 @@ def start(args: argparse.Namespace, state_path: Path) -> None:
                              "VITE_RUNTIME_PROFILE": "onprem"})
         if env.get("VITE_FREE5GC_WEBUI_URL"):
             frontend_env["VITE_FREE5GC_WEBUI_URL"] = env["VITE_FREE5GC_WEBUI_URL"]
-        grafana_url = env.get("VITE_GRAFANA_URL", "")
-        if grafana_url and not public_http_url(grafana_url):
-            print("Ignoring VITE_GRAFANA_URL: expected a plain http(s) base URL", file=sys.stderr)
-            grafana_url = ""
-        # Set even when empty so Vite cannot substitute an unchecked value from a frontend env file.
-        frontend_env["VITE_GRAFANA_URL"] = grafana_url
         command = args.frontend_command or env.get("ONPREM_FRONTEND_COMMAND") or "npm run build && exec npm run start"
         process, state["frontend"] = launch(command, ROOT / "frontend", frontend_env, logs, "frontend")
         processes.append(process)
@@ -266,15 +299,15 @@ def start(args: argparse.Namespace, state_path: Path) -> None:
         raise
 
 
-def native_environment(env: dict, staged_file: str | None) -> dict:
-    """Native profile: fixed switches plus checked operator files (native_env.py)."""
-    from . import native_env
-    staged = native_env.read_staged(resolve(staged_file)) if staged_file else None
-    environment, problems = native_env.build_native_environment(env, staged)
+def cluster_environment(env: dict, staged_file: str | None) -> dict:
+    """Validate the cluster environment."""
+    from backend.onprem.operations.deployment import cluster_env
+    staged = cluster_env.read_staged(resolve(staged_file)) if staged_file else None
+    environment, problems = cluster_env.build_cluster_environment(env, staged)
     if not problems:
-        problems = native_env.deep_problems(environment)
+        problems = cluster_env.deep_problems(environment)
     if problems:
-        raise RuntimeError(native_env.format_problems(problems))
+        raise RuntimeError(cluster_env.format_problems(problems))
     return environment
 
 
@@ -305,17 +338,17 @@ def main() -> int:
     parser.add_argument("--frontend-command")
     parser.add_argument("--use-existing-backend", action="store_true")
     parser.add_argument("--preflight-only", action="store_true")
-    parser.add_argument("--native", action="store_true",
-                        help="Start the backend with the native runtime profile (see native_env.py)")
-    parser.add_argument("--native-environment",
-                        help="environment.json from commission_city (implies --native)")
+    parser.add_argument("--cluster", dest="cluster", action="store_true",
+                        help="Start the backend against the commissioned cluster")
+    parser.add_argument("--cluster-environment", dest="cluster_environment",
+                        help="environment.json from commission_city (implies --cluster)")
     parser.add_argument("--readiness-timeout", type=float, default=120)
     args = parser.parse_args()
-    args.native = args.native or bool(args.native_environment)
+    args.cluster = args.cluster or bool(args.cluster_environment)
     if args.shutdown_timeout < 1:
         parser.error("--shutdown-timeout must be positive")
-    if args.native and args.use_existing_backend:
-        parser.error("--native configures the launched backend; it cannot be combined with --use-existing-backend")
+    if args.cluster and args.use_existing_backend:
+        parser.error("--cluster configures the launched backend; it cannot be combined with --use-existing-backend")
     if not (1 <= args.backend_port <= 65535 and 1 <= args.frontend_port <= 65535 and args.readiness_timeout > 0):
         parser.error("Ports must be 1..65535; readiness timeout must be positive")
     state_path = resolve(args.state_file)
@@ -326,8 +359,20 @@ def main() -> int:
             start(args, state_path)
         elif state_path.exists():
             state = json.loads(state_path.read_text())
+            errors = []
             for name in ("frontend", "backend"):
-                stop_record(state.get(name), grace_seconds=args.shutdown_timeout if name == "backend" else 10)
+                url = state.get(f"{name}_url") or ""
+                try:
+                    port = int(url.rsplit(":", 1)[1].split("/")[0])
+                except (IndexError, ValueError):
+                    port = None
+                try:
+                    stop_record(state.get(name), grace_seconds=args.shutdown_timeout if name == "backend" else 10,
+                                name=name, port=port)
+                except RuntimeError as exc:
+                    errors.append(str(exc))
+            if errors:
+                raise RuntimeError("Stop incomplete, runtime state kept: " + "; ".join(errors))
             state_path.unlink()
             print("Stopped launcher-owned services; infra and external backend unchanged")
         else:

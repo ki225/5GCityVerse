@@ -1,10 +1,10 @@
 import math
 import time
 
-from backend.onprem.core.time_codec import COMMISSION_MAX_AGE_SECONDS, COMMISSION_WINDOW, seconds
+from backend.onprem.core.time_codec import COMMISSION_MAX_AGE_SECONDS, COMMISSION_WINDOW
 from backend.onprem.domain.evidence.measurements import receiver_time
 from backend.onprem.domain.intents.quality_targets import is_loss_target, is_rate_target, is_rtt_target, target_met
-from backend.onprem.domain.scenarios.decision_results import echo_matches, metric
+from backend.onprem.domain.scenarios.decision_results import ECHO_WINDOW_MISMATCH, echo_matches, metric
 from backend.onprem.domain.scenarios.diagnosis import diagnose
 
 WINDOWS = 3
@@ -119,7 +119,7 @@ def _finish(result, row, targets, history, window):
     return result
 
 
-def _demand(row, targets, samples, stage, now):
+def _demand(row, targets, samples, stage, now, *, baseline=False):
     result = dict(status="unknown", reasons=[], evidence=None)
     history, latest = [], None
 
@@ -152,6 +152,10 @@ def _demand(row, targets, samples, stage, now):
             if index < WINDOWS:
                 result["reasons"].append(reason)
             break
+        # Only the pre-action baseline may use an earlier complete pair from this same live job.
+        # Never combine different windows or carry a missing probe through a run of breaches.
+        if baseline and newer is None and sample.get("applicationProbe") == {"error": ECHO_WINDOW_MISMATCH}:
+            continue
         status, values = _judge(window, targets)
         history.append(values)
         if newer is None:
@@ -162,10 +166,12 @@ def _demand(row, targets, samples, stage, now):
             if status != "met":
                 result["reasons"].append("target_missed" if status == "violated" else "metric_unavailable")
         newer = window
+    if latest is None and baseline and not result["reasons"]:
+        return give("unknown", "metric_unavailable")
     return _finish(result, row, targets, history, latest)
 
 
-def assurance(snapshot, quality_targets, *, now=None):
+def assurance(snapshot, quality_targets, *, now=None, baseline=False):
     now = time.time() if now is None else now
     if not math.isfinite(now):
         raise ValueError("now must be finite")
@@ -173,7 +179,8 @@ def assurance(snapshot, quality_targets, *, now=None):
     samples = {}
     for sample in snapshot.get("recentIntervals", ()):
         samples.setdefault(sample.get("demandId"), []).append(sample)
-    demands = {key: _demand(rows.get(key), quality_targets.get(key), samples.get(key, []), snapshot.get("stage"), now)
+    demands = {key: _demand(rows.get(key), quality_targets.get(key), samples.get(key, []), snapshot.get("stage"), now,
+                            baseline=baseline)
                for key in {**rows, **quality_targets}}
     found = {d["status"] for d in demands.values()}
     return dict(

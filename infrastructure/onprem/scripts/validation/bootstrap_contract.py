@@ -6,8 +6,7 @@ import json
 import yaml
 from compiled_contract import deployed_cells, upf_peers
 from gnb_artifact import verify_from_environment
-from native_artifact_profiles import HISTORICAL_GNB, REGISTRATION_PAIR
-from native_pair_contract import validate_pair
+from pair_contract import validate_pair
 
 
 def require(condition, message):
@@ -69,18 +68,14 @@ def validate_bootstrap(names, *, require_deployable=False):
     validate_service_routes(names, contract)
     validate_transport_and_nssf(names, contract, gnb_configs[0], document["metadata"]["namespace"])
     pair = contract.get("nativePair")
-    if pair is not None:
-        validate_pair(pair, actual_image, configured)
-    verified = verify_from_environment(actual_image, gnb_configs[0],
-        profile=REGISTRATION_PAIR if pair is not None else HISTORICAL_GNB,
-        multi_upf=len(declared_upfs(names) or ()) > 1)
-    status = "offline_artifact_verified" if verified else "blocked_ran_image_capability"
+    if pair is None:
+        require(not require_deployable, "bootstrap blocked: native registration pair required")
+        return "blocked_ran_image_capability"
+    validate_pair(pair, actual_image, configured)
+    verified = verify_from_environment(actual_image, gnb_configs[0])
     if require_deployable:
         require(verified, "bootstrap blocked: explicit trusted offline RAN artifact proof required")
-        require(pair is not None, "bootstrap blocked: historical multi-slice RAN is not a deferred registration pair")
-    if verified and pair is not None:
-        status = "offline_pair_capability_verified"
-    return status
+    return "offline_pair_capability_verified" if verified else "blocked_ran_image_capability"
 
 
 def declared_upfs(names):

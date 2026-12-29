@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "cityverse.native-registration-profile/v1",
-  "title": "Commissioned native UE profile (not a public intent)",
+  "title": "Commissioned UE profile (not a public intent)",
   "type": "object",
   "additionalProperties": false,
   "required": ["schemaVersion", "startupMode", "image", "identityMappingVersion", "authorizations", "timeouts"],

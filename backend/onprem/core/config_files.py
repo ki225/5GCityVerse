@@ -2,6 +2,9 @@
 import json
 from pathlib import Path
 
+ALLOWED_MODEL = "gpt-5.5"
+NETWORK_NAMESPACE = "free5gc-onprem"
+
 
 def service_profile_catalog():
     path = Path(__file__).resolve().parents[3] / 'shared/service-profiles.json'

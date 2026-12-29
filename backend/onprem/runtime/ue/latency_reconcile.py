@@ -2,7 +2,7 @@
 
 Every tc change is one typed NETWORK_LATENCY mutation (kubectl exec into the Pod's own network
 namespace, since the N3/N6 ipvlan slaves cannot be shaped from the host
-master) that owns no allocation state. Reads use the NATIVE_PROBE read port.
+master) that owns no allocation state. Reads use the PROBE read port.
 
 reconcile(): live Pods + topology source (default: compiled city) + scenario
 positions -> latency_rules.desired_state -> per Pod (one lock per Pod, Pods in
@@ -14,6 +14,7 @@ A missing tc/netem never raises: the Pod record says applied=False and why.
 """
 import json
 
+from backend.onprem.runtime.ue import latency_model as lm
 from backend.onprem.runtime.ue import latency_rules as lr
 
 # Per exec; override per driver with latency_read_timeout / latency_apply_timeout.
@@ -34,13 +35,18 @@ def _container(pod, preferred):
     return preferred if preferred in names else (names[0] if names else None)
 
 
-def build_topology(commission, pods, positions):
-    """Topology from the compiled city (gNB/UPF positions, N3 links, site tiers), live Pods and scenario positions."""
+def build_topology(commission, pods, positions, slots=()):
+    """Topology from the compiled city (gNB/UPF positions, N3 links, site tiers), live Pods and scenario positions.
+
+    slots: ids of declared UPF slots (compiled city.upfSlots) to add as UPFs beside the ones the N3 links name. The
+    gNBs keep their linked UPF as the default; a UE served by a slot UPF gets its classes through ue.serving_upf_id."""
     from backend.onprem.domain.city.startup import deployed_gnb_cells
     city = commission.compiled['city']
     sites = city.get('sites') or {}
     links = city.get('n3Links') or []
     items = [p for p in (pods or {}).get('items', ()) if _running(p)]
+    model = lm.load_latency_model(commission.compiled)[0]
+    capacity = lambda upf_id: lm.upf_capacity_bps(model, commission.compiled, upf_id)
     app = lambda p: ((p.get('metadata') or {}).get('labels') or {}).get('app.kubernetes.io/name')
     upfs = {}
     for link in links:
@@ -50,7 +56,14 @@ def build_topology(commission, pods, positions):
                 continue
             pod = _single(items, lambda p, name=link['targetId']: app(p) == name)
             upfs[link['targetId']] = lr.UpfNode(link['targetId'], pod and pod['metadata']['name'],
-                pod and _container(pod, link['targetId']), site['tier'], tuple(site['position']), link['peerIp'])
+                pod and _container(pod, link['targetId']), site['tier'], tuple(site['position']), link['peerIp'],
+                capacity(link['targetId']))
+    for slot in city.get('upfSlots') or ():
+        site = sites.get(slot.get('site')) or {}
+        if slot['id'] in (slots or ()) and slot['id'] not in upfs and 'position' in site:
+            pod = _single(items, lambda p, name=slot['id']: app(p) == name)
+            upfs[slot['id']] = lr.UpfNode(slot['id'], pod and pod['metadata']['name'], pod and _container(pod, slot['id']),
+                site.get('tier') or slot.get('tier'), tuple(site['position']), slot['n3Ip'], capacity(slot['id']))
     gnbs, workloads = [], {}
     for cell in deployed_gnb_cells(commission.compiled):
         workload = cell['workload']

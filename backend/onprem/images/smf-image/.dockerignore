@@ -1,0 +1,12 @@
+**
+!Dockerfile
+!patches/
+!patches/session-qer-actuator.patch
+!patches/dynamic-pcc.patch
+!patches/usage-report-metrics.patch
+!managed/
+!managed/*.go
+!managed/context/
+!managed/context/*.go
+!managed/processor/
+!managed/processor/*.go

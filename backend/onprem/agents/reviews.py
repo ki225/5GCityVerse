@@ -1,5 +1,6 @@
 import math
 
+from backend.onprem.core import agent_gateway
 from backend.onprem.domain.scenarios.decision_results import metric
 from backend.onprem.domain.intents.quality_targets import target_met
 
@@ -131,13 +132,13 @@ _AGENTS = (("qos", "quality", _qos), ("resource", "availability", _resource),
            ("ran", "attachment", _ran), ("core", "continuity", _core))
 
 
-def reviews(registry, snapshot, span):
+def reviews(registry, snapshot):
     active = {agent["id"] for agent in registry.discover()}
     messages = []
     for sender, topic, review in _AGENTS:
         if sender not in active:
             continue
-        with span("agent.review", agent=sender):
+        with agent_gateway.call("agent", topic, roundId=snapshot.get("roundId"), agent=sender, phase="review"):
             items = sorted(review(snapshot), key=lambda i: _RANK[i["assessment"]])
         if not snapshot["demands"]:
             items.insert(0, _item(None, ["no_demands"]))

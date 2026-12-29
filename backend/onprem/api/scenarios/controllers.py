@@ -14,11 +14,11 @@ def _authenticated(request):
 
 def _require_preauthorization(request, goals):
     if (_authenticated(request) and goals
-            and (goals.get('allowScaling') or goals.get('sessionAmbrKbps') or goals.get('qosPolicy'))
+            and (goals.get('allowScaling') or goals.get('qosPolicy') or goals.get('initialUpfSelection'))
             and not {'cityverse:operate', 'cityverse:approve'}
             <= set(getattr(request.scope.get('auth'), 'scopes', ()))):
         raise ApplicationError(403, 'scenario.preauthorization_required',
-                               '此實驗會調整 NF 副本、UPF QER 或 QoS 政策，啟動者需同時具備操作與核准權限')
+                               '此實驗會選擇 UPF、調整 NF 副本或套用 QoS 政策，啟動者需同時具備操作與核准權限')
 
 
 class ScenarioController:
@@ -60,6 +60,10 @@ class ScenarioController:
         body = await command_body(request)
         return JSONResponse(project_submission(await self.service.cancel_queued(required_id(body.get('queueId'), 'queueId'))), status_code=202)
 
+    async def traffic_query(self, request):
+        value = await self.queries.traffic_query(await command_body(request, max_bytes=2048))
+        return JSONResponse(value, headers={'Cache-Control': 'no-store'})
+
     async def observation_view(self, request):
         round_id = query_id(request, 'roundId')
         value = await self.queries.observation_view(round_id,
@@ -67,6 +71,23 @@ class ScenarioController:
             scenario=request.query_params.get('scenario'), view=request.query_params.get('view', 'current'))
         value = await self._discussion(request, value, round_id)
         return await asyncio.to_thread(JSONResponse, value, headers={'Cache-Control': 'no-store'})
+
+    async def decision_history(self, request):
+        cursor = query_id(request, 'callsAfter') if 'callsAfter' in request.query_params else None
+        value = await self.queries.decision_history(query_id(request, 'roundId'), query_id(request, 'decisionId'), cursor)
+        return JSONResponse(value, headers={'Cache-Control': 'no-store'})
+
+    async def round_events(self, request):
+        """The round's structured event journal in `seq` order; a reload restores the full list with afterSeq=0."""
+        round_id = request.query_params.get('roundId')
+        value = await self.queries.round_events(round_id, after=request.query_params.get('afterSeq', '0'),
+                                                limit=request.query_params.get('limit', '1000'))
+        return JSONResponse(value, headers={'Cache-Control': 'no-store'})
+
+    async def round_event_rounds(self, request):
+        """Recent rounds that have an event journal, newest first."""
+        value = await self.queries.round_event_rounds(limit=request.query_params.get('limit', '30'))
+        return JSONResponse(value, headers={'Cache-Control': 'no-store'})
 
     async def observation_events(self, request):
         round_id = query_id(request, 'roundId')
@@ -86,7 +107,7 @@ class ScenarioController:
                     roundId=round_id, status='not_collected',
                     reason='execution_native_logs_not_collected', lines=[], orchestration=view['orchestration']))
             return JSONResponse(dict(error='discussion.native_action_logs_not_applicable',
-                detail='B4 has read-only evidence tools, not native action logs',
+                detail='B4 has read-only evidence tools, not action logs',
                 orchestration=view['orchestration']), status_code=410)
         value = await self.queries.action_logs(round_id,
             cycle=request.query_params.get("cycle"), action_id=request.query_params.get("actionId"),
@@ -105,7 +126,7 @@ class ScenarioController:
                     operationApplied=view['orchestration'].get('operationApplied'),
                     observedFulfilment=view['orchestration']['observedFulfilment'], orchestration=view['orchestration']))
             return JSONResponse(dict(error='discussion.native_action_evidence_not_applicable',
-                detail='B4 has no executed native action; see the discussion guards and tool trace',
+                detail='B4 has no executed action; see the discussion guards and tool trace',
                 orchestration=view['orchestration']), status_code=410)
         value = await self.queries.action_evidence(round_id,
             cycle=request.query_params.get("cycle"), action_id=request.query_params.get("actionId"), call_id=request.query_params.get("callId"))
@@ -149,12 +170,20 @@ class ScenarioController:
             result['result'] = public_receipt(result['result'])
         return JSONResponse(result, headers={'Cache-Control': 'no-store'})
 
+    async def iteration_control(self, request):
+        from backend.onprem.api.scenarios.iteration_access import require_operator
+        require_operator(request, getattr(getattr(self.context, 'settings', None), 'cors_origins', ()))
+        result = await self.service.iteration_control(await command_body(request, max_bytes=1024))
+        return JSONResponse(result, headers={'Cache-Control': 'no-store'})
+
     async def retry_iterations(self, request):
         from backend.onprem.core.errors import ApplicationError
         body = await command_body(request)
         round_id = required_id(body.pop('roundId', None), 'roundId')
         if body:
             raise ApplicationError(422, 'scenario.retry_body_forbidden', 'Retry takes only roundId')
+        # A manual AI run is only offered in EDITING of a live round, and it takes the lock itself.
+        await self.context.system_state.ensure_editing(need_round=True)
         result = await self.service.retry_iterations(round_id)
         return JSONResponse(result, status_code=202, headers={'Cache-Control': 'no-store'})
 
@@ -163,15 +192,20 @@ from backend.onprem.intents.application.execution import invoke
 
 
 class CityDemandController(IntentController):
+    # Operations requiring edit access.
+    GUARDED = {'create', 'update', 'freeze', 'start'}
+
     async def _call(self, request, method, *, body=False, status=200):
         async def action():
             payload = await command_body(request, max_bytes=1024 * 1024,
-                                         workspace_demands=method in {'create', 'update'}) if body else None
-            identifiers = ('cityId',) if method in {'create', 'catalog', 'understand'} else ('cityId', 'runId')
+                                         workspace_demands=method in {'create', 'update', 'intent_draft'}) if body else None
+            identifiers = ('cityId',) if method in {'create', 'catalog', 'intent_draft'} else ('cityId', 'runId')
             args = [required_id(payload.pop(name, None), name) if body else query_id(request, name)
                     for name in identifiers]
             if body:
                 args.append(payload)
+            if method in self.GUARDED and not (method == 'start' and 'retryProbe' in payload):
+                await self.context.system_state.ensure_editing()
             if method == 'start':
                 return await self._start(request, *args)
             return await invoke(getattr(self.context.city_demand_workspace, method), *args)
@@ -209,23 +243,17 @@ class CityDemandController(IntentController):
             return await reply(self.context, await command_body(request))
         return await self.dispatch(request, action)
 
-    async def evaluate(self, request):
-        return await self._call(request, 'evaluate', body=True)
-
-    async def negotiate(self, request):
-        return await self._call(request, 'negotiate', body=True, status=201)
-
     async def negotiations(self, request):
         return await self._call(request, 'negotiations')
 
     async def settle(self, request):
         return await self._call(request, 'settle', body=True)
 
-    async def understand(self, request):
-        return await self._call(request, 'understand', body=True)
-
     async def catalog(self, request):
         return await self._call(request, 'catalog')
+
+    async def intent_draft(self, request):
+        return await self._call(request, 'intent_draft', body=True)
 
     async def create(self, request):
         return await self._call(request, 'create', body=True, status=201)
@@ -241,3 +269,20 @@ class CityDemandController(IntentController):
 
     async def start(self, request):
         return await self._call(request, 'start', body=True, status=202)
+
+    async def submit(self, request):
+        return await self._call(request, 'submit', body=True, status=202)
+
+    async def draft_from_round(self, request):
+        async def action():
+            payload = await command_body(request)
+            city_id = required_id(payload.pop('cityId', None), 'cityId')
+            round_id = required_id(payload.pop('roundId', None), 'roundId')
+            return await self.context.city_demand_workspace.draft_from_round(city_id, round_id, payload)
+        return await self.dispatch(request, action, status=201)
+
+    async def draft_diff(self, request):
+        async def action():
+            return await invoke(self.context.city_demand_workspace.draft_diff, query_id(request, 'cityId'),
+                                query_id(request, 'runId'), query_id(request, 'baseRoundId'))
+        return await self.dispatch(request, action)

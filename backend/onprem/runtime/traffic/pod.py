@@ -1,25 +1,17 @@
 """Pinned resident traffic-manager Pod container configuration."""
 from __future__ import annotations
-from backend.onprem.core.settings import LEGACY_TRAFFIC_IMAGE, traffic_image
 import re
-
-
-
-
 
 
 PORT = 9084
 
 
-
-
-def manager_container(container, *, image=None):
+def manager_container(container, *, image):
     """Configure the existing traffic container, with no extra sidecar."""
-    image = traffic_image() if image is None else image
-    if image == LEGACY_TRAFFIC_IMAGE:
-        return container
-    if not re.fullmatch(r'[^\s@]+@sha256:[0-9a-f]{64}', image):
+    if not isinstance(image, str) or not re.fullmatch(r'[^\s@]+@sha256:[0-9a-f]{64}', image):
         raise ValueError('Traffic manager image must be digest pinned')
+    if image.split('@')[0].endswith('/iperf3'):
+        raise ValueError('A standalone iperf3 image cannot run the traffic manager')
     container['image'] = image
     container['command'] = ['/usr/local/bin/cityverse-traffic-manager']
     container['env'] = [

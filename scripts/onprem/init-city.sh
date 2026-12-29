@@ -2,24 +2,21 @@
 # Setup sources this stage with its validated paths, state and logging functions.
 
 init_city_infrastructure() {
-  local cmd answer nf
-  local -a imports commission otlp=() pcc=()
+  local cmd
+  local -a imports
   # ---------------------------------------------------------------- images
   stage images
-  install -d -o "$OWNER" -m 700 "$WORK/nf"
-  for nf in "${!NF[@]}"; do
-    install -o "$OWNER" -m 600 "${NF[$nf]}" "$WORK/nf/$(nf_tar "$nf")"
-  done
-  [[ -z $NF_OTLP ]] || otlp=(--nf-otlp-endpoint "$NF_OTLP")
-  if (( ENABLE_PCC )); then pcc=(--enable-pcc); fi
-  [[ -z $AMF_OVERRIDE ]] || pcc+=(--managed-amf-archive "$WORK/nf/$(nf_tar amf)")
+  install -o "$OWNER" -m 600 "$SMF_ARCHIVE" "$WORK/managed-smf.tar"
+  install -o "$OWNER" -m 600 "$PCF_ARCHIVE" "$WORK/managed-pcf.tar"
+  install -o "$OWNER" -m 600 "$AMF_ARCHIVE" "$WORK/managed-amf.tar"
   as_owner "$PY" infrastructure/onprem/scripts/build-images.py values \
-    --native-pair-dir "$GNB_DIR" --require-serving-cell-identity \
-    --traced-nf-dir "$WORK/nf" "${otlp[@]}" "${pcc[@]}" \
+    --pair-dir "$GNB_DIR" --require-serving-cell-identity \
+    --managed-smf-archive "$WORK/managed-smf.tar" --managed-pcf-archive "$WORK/managed-pcf.tar" \
+    --managed-amf-archive "$WORK/managed-amf.tar" \
     --traffic-manager-archive "$TM_ARCHIVE" \
     --hostname "$NODE" --output "$WORK/values.yaml" >"$WORK/build-images.out" 2>&1 \
     || { cat "$WORK/build-images.out" >&2; die "image values generation failed"; }
-  # Run exactly the import commands the image tool printed (README: "Run the image tool's printed import ...").
+  # Run exactly the import commands the image tool printed.
   mapfile -t imports < <(grep -E '^sudo python3 .*/import-local-image\.py ' "$WORK/build-images.out" | sed 's/^sudo //')
   [[ ${#imports[@]} -gt 0 ]] || die "image tool printed no import commands (see $WORK/build-images.out)"
   for cmd in "${imports[@]}"; do
@@ -35,12 +32,25 @@ init_city_infrastructure() {
     bash infrastructure/onprem/scripts/render.sh --city "$WORK/city/city.json" \
     --values "$WORK/values.yaml" --output "$WORK/render" >>"$LOG" 2>&1 || die "render failed (see $LOG)"
 
-  # ---------------------------------------------------------------- commission
   stage commission
+  commission_fresh_city
+}
+
+commission_fresh_city() (
+  local private answer
+  local -a commission
+  private=$(mktemp -d) || die "cannot create private commissioning directory"
+  trap 'rm -f -- "$private/groups.json"; rmdir -- "$private"' EXIT
+  "$PY" - "$private/groups.json" <<'PY' || die "cannot initialize subscriber groups"
+import json, os, secrets, sys
+
+with os.fdopen(os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as out:
+    json.dump([dict(key=secrets.token_hex(16), opc=secrets.token_hex(16)) for _ in range(4)], out)
+PY
   commission=("$PY" -m backend.onprem.operations.deployment.commission_city
     --city-inputs "$WORK/city/city-inputs.json" --commission-template "$WORK/city/commission-template.json"
     --chart "$WORK/render/cityverse-onprem-0.2.0.tgz" --state-dir "$STATE"
-    --kubeconfig "$KUBECONFIG" --node "$NODE" --credentials "$CITY/commission/credential-groups.json"
+    --kubeconfig "$KUBECONFIG" --node "$NODE" --credentials "$private/groups.json"
     --gnb-artifact "$GNB_DIR")
   "${commission[@]}" >"$WORK/commission-plan.out" 2>&1 || { cat "$WORK/commission-plan.out" >&2; die "commission plan failed"; }
   chown "$OWNER" "$WORK/commission-plan.out"
@@ -50,4 +60,4 @@ init_city_infrastructure() {
     [[ $answer == [yY] ]] || die "commissioning not approved"
   fi
   "${commission[@]}" --apply >>"$LOG" 2>&1 || die "commission apply failed (see $LOG)"
-}
+)

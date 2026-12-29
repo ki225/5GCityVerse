@@ -1,5 +1,4 @@
 """Pure compiler: no Kubernetes calls, reservations, registration or observations."""
-from copy import deepcopy
 from decimal import Decimal
 import hashlib
 from ipaddress import IPv4Address, IPv4Network
@@ -12,10 +11,11 @@ from backend.onprem.domain.city.definitions import DEFAULT_COVERAGE_RADIUS_M
 from backend.onprem.domain.city.profiles import ProfileCatalog, profile_record
 from backend.onprem.domain.city.validation import validate_definition
 
-from .deployment.native_profile import compile_pair
+from .deployment.pair_profile import compile_pair
 from .deployment.ran_configuration import configuration
 from .deployment.resources import MIB, compile_resources
 from .deployment.runtime_profile import compiled_latency_model, parse_runtime
+from .deployment.upf_slots import compile_upf_slots
 
 
 def canonical_numbers(value):
@@ -104,7 +104,7 @@ def compile_city(definition, records, runtime, base):
     compiled_services = {}
     for service in services:
         label(service.id, "serviceCatalog.id")
-        require(service.sd is not None, "current native adapter needs explicit SD; absent SD is unsupported, not silently replaced")
+        require(service.sd is not None, "current adapter needs explicit SD; absent SD is unsupported, not silently replaced")
         compiled_services[service.id] = {"sst": service.sst, "sd": service.sd.lower(), "dnn": service.dnn,
                                           "uePool": adapter.service_pools[service.id]}
     links = []
@@ -125,6 +125,9 @@ def compile_city(definition, records, runtime, base):
     peers = {site: [g for g in transports if (g, site) in routes and (site, g) in routes]
              for site in compiled_sites}
     require(len(peers[central]) == len(transports), "bootstrap requires both explicit reachable N3 directions in connectivity profile")
+    upf_slots = compile_upf_slots(adapter.upf_slots, sites=compiled_sites, service_pools=adapter.service_pools.values(),
+        shared=transport, gnb_n3_hosts=[t.n3_host for t in transports.values()], central=central,
+        default_capacity_mbps=adapter.latency_model.upf_capacity_mbps if adapter.latency_model is not None else None)
     upfs = [dict(transport, site=central, replicas=1, n3Host=10, n6Host=10)]
     reserved = {t.n3_host for t in transports.values()} | {10, int(IPv4Address(transport["n4Address"])) % 256}
     hosts = iter(h for h in range(30, 254) if h not in reserved)
@@ -181,6 +184,10 @@ def compile_city(definition, records, runtime, base):
     values["city"].update(schemaVersion="cityverse.city-infra/v2", coordinates=msgspec.to_builtins(city.coordinates),
         sites=compiled_sites, gnbs=cells, slices=compiled_services, hostEnvelope=envelope,
         transportDelay=transport_delay, n3Links=links, upfs=upfs)
+    values["city"].pop("upfSlots", None)
+    if upf_slots:
+        require(not {s["id"] for s in upf_slots} & {u["name"] for u in upfs}, "UPF slots must use unique names")
+        values["city"]["upfSlots"] = upf_slots
     values["bootstrap"].update(centralSiteId=central, selectedGnbId=selected)
     values["bootstrap"].pop("additionalGnbIds", None)
     values["bootstrap"].pop("gnbConfigurations", None)

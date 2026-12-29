@@ -34,12 +34,12 @@ def stage_source_configuration(*, current_city_inputs, commission_template,
     compiled, inputs = recompile(str(current_city_inputs))
     definition, records, _ = load_city(inputs['cityInput'])
     template = json.loads(observation_file({'path': str(commission_template)}))
-    native = json.loads(observation_file(template['registrationProfile']))
+    registration = json.loads(observation_file(template['registrationProfile']))
     mapping = json.loads(observation_file(template['identityMapping']))
     commission = compile_commission(definition, records, compiled,
-                                    native, mapping, template['execution'])
+                                    registration, mapping, template['execution'])
     # Exact mapping/registration compilation above rejects silently changing
-    # the resident count, entitlements or the native pair.
+    # the resident count, entitlements or the pair.
     output.mkdir(mode=0o700)
     def save(name, raw):
         path = output / name
@@ -52,7 +52,7 @@ def stage_source_configuration(*, current_city_inputs, commission_template,
     compiled_ref = document('compiled-values.json', compiled)
     source_document = dict(schemaVersion='cityverse.bootstrap-commission/v1',
         cityInput={'path': inputs['cityInput']},
-        compiledValues=compiled_ref, registrationProfile=document('registration-profile.json', native),
+        compiledValues=compiled_ref, registrationProfile=document('registration-profile.json', registration),
         identityMapping=document('identity-mapping.json', mapping), execution=template['execution'])
     commission_ref = document('commission.json', source_document)
     post_renderer = Path(__file__).resolve().parents[4] / 'infrastructure/onprem/scripts/post-render.sh'

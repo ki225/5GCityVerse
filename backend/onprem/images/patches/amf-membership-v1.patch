@@ -1,10 +1,37 @@
+--- a/internal/context/amf_ue.go
++++ b/internal/context/amf_ue.go
+@@ -484,11 +484,9 @@ func (ue *AmfUe) Remove() {
+ 	if oldTmsi != 0 && oldTmsi != tmsi {
+ 		tmsiGenerator.FreeID(int64(oldTmsi))
+ 	}
+-	if len(ue.Supi) > 0 {
+-		// Only this context's own entry: a context that has authenticated a SUPI without being
+-		// stored under it (e.g. one with AuthenticatingFor set) must not remove the stored context.
+-		GetSelf().UePool.CompareAndDelete(ue.Supi, ue)
+-	}
++	// Removes only this context's own entry: a context that has authenticated a SUPI without being
++	// stored under it (e.g. one with AuthenticatingFor set) must not remove the stored context.
++	GetSelf().RemoveMembership(ue)
+ 	ue.DeleteAllSmContexts()
+ 
+ 	logger.CtxLog.Infof("AmfUe[%s] is removed", ue.Supi)
+@@ -969,7 +967,7 @@ func (ue *AmfUe) SetAsideAmPolicyAssociation() {
+ 
+ func (ue *AmfUe) CopyDataFromUeContextModel(ueContext *models.Amf_Comm_UeContext) {
+ 	if ueContext.Supi != "" {
+-		ue.Supi = ueContext.Supi
++		GetSelf().SetMembershipIdentity(ue, ueContext.Supi)
+ 		ue.UnauthenticatedSupi = ueContext.SupiUnauthInd
+ 	}
+ 
 --- a/internal/context/context.go
 +++ b/internal/context/context.go
-@@ -2,10 +2,12 @@
+@@ -2,11 +2,13 @@ package context
  
  import (
  	"context"
 +	"crypto/rand"
+ 	"errors"
  	"fmt"
  	"math"
  	"net"
@@ -13,7 +40,7 @@
  	"strconv"
  	"strings"
  	"sync"
-@@ -51,6 +53,10 @@
+@@ -55,6 +57,10 @@ type NFContext interface {
  var _ NFContext = &AMFContext{}
  
  type AMFContext struct {
@@ -24,7 +51,7 @@
  	EventSubscriptionIDGenerator *idgenerator.IDGenerator
  	EventSubscriptions           sync.Map
  	UePool                       sync.Map                // map[supi]*AmfUe
-@@ -110,6 +116,8 @@
+@@ -115,6 +121,8 @@ type SecurityAlgorithm struct {
  }
  
  func InitAmfContext(context *AMFContext) {
@@ -33,7 +60,7 @@
  	config := factory.AmfConfig
  	logger.UtilLog.Infof("amfconfig Info: Version[%s]", config.GetVersion())
  	configuration := config.Configuration
-@@ -298,16 +306,24 @@
+@@ -366,14 +374,22 @@ func (context *AMFContext) DeleteEventSubscription(subscriptionID string) {
  }
  
  func (context *AMFContext) AddAmfUeToUePool(ue *AmfUe, supi string) {
@@ -43,14 +70,20 @@
  		logger.CtxLog.Errorf("Supi is nil")
  	}
  	ue.Supi = supi
- 	context.UePool.Store(ue.Supi, ue)
 +	if context.membership == nil {
 +		context.membership = make(map[*AmfUe]string)
 +	}
 +	context.membership[ue] = supi
 +	context.membershipRevision++
- }
- 
+ 	if replaced, loaded := context.UePool.Swap(ue.Supi, ue); loaded {
+ 		// The replaced UE context is no longer found by its SUPI. Its timers may remove it hours later, or never: it
+ 		// leaves the business metrics here, or it would stay counted until then.
+ 		if old, ok := replaced.(*AmfUe); ok && old != ue {
++			delete(context.membership, old)
+ 			old.releaseMetrics()
+ 		}
+ 	}
+@@ -382,6 +398,7 @@ func (context *AMFContext) AddAmfUeToUePool(ue *AmfUe, supi string) {
  func (context *AMFContext) NewAmfUe(supi string) *AmfUe {
  	ue := AmfUe{}
  	ue.init()
@@ -58,7 +91,7 @@
  
  	if supi != "" {
  		context.AddAmfUeToUePool(&ue, supi)
-@@ -518,6 +534,11 @@
+@@ -596,6 +613,11 @@ func (context *AMFContext) InitNFService(serivceName []string, version string) {
  
  // Reset AMF Context
  func (context *AMFContext) Reset() {
@@ -70,7 +103,7 @@
  	context.AmfRanPool.Range(func(key, value interface{}) bool {
  		context.UePool.Delete(key)
  		return true
-@@ -556,6 +577,95 @@
+@@ -636,6 +658,95 @@ func (context *AMFContext) Reset() {
  	context.OAuth2Required.Store(false)
  }
  
@@ -166,32 +199,10 @@
  // Create new AMF context
  func GetSelf() *AMFContext {
  	return &amfContext
---- a/internal/context/amf_ue.go
-+++ b/internal/context/amf_ue.go
-@@ -329,9 +329,7 @@
- 		}
- 	}
- 	tmsiGenerator.FreeID(int64(ue.Tmsi))
--	if len(ue.Supi) > 0 {
--		GetSelf().UePool.CompareAndDelete(ue.Supi, ue)
--	}
-+	GetSelf().RemoveMembership(ue)
- 	ue.DeleteAllSmContexts()
- 
- 	logger.CtxLog.Infof("AmfUe[%s] is removed", ue.Supi)
-@@ -701,7 +699,7 @@
- 
- func (ue *AmfUe) CopyDataFromUeContextModel(ueContext *models.Amf_Comm_UeContext) {
- 	if ueContext.Supi != "" {
--		ue.Supi = ueContext.Supi
-+		GetSelf().SetMembershipIdentity(ue, ueContext.Supi)
- 		ue.UnauthenticatedSupi = ueContext.SupiUnauthInd
- 	}
- 
 --- a/internal/gmm/handler.go
 +++ b/internal/gmm/handler.go
-@@ -2110,7 +2110,7 @@
- 		case models.Ausf_UEAU_AuthResult_SUCCESS:
+@@ -2594,7 +2594,7 @@ func HandleAuthenticationResponse(ue *context.AmfUe, accessType models.AccessTyp
+ 		} else if hResStarMatches && response.AuthResult == models.Ausf_UEAU_AuthResult_SUCCESS {
  			ue.UnauthenticatedSupi = false
  			ue.Kseaf = response.Kseaf
 -			ue.Supi = response.Supi
@@ -199,7 +210,7 @@
  			ue.DerivateKamf()
  			ue.GmmLog.Debugln("ue.DerivateKamf()", ue.Kamf)
  			return GmmFSM.SendEvent(ue.State[accessType], AuthSuccessEvent, fsm.ArgsType{
-@@ -2155,7 +2155,7 @@
+@@ -2632,7 +2632,7 @@ func HandleAuthenticationResponse(ue *context.AmfUe, accessType models.AccessTyp
  		case models.Ausf_UEAU_AuthResult_SUCCESS:
  			ue.UnauthenticatedSupi = false
  			ue.Kseaf = response.KSeaf
@@ -218,7 +229,7 @@
  	"net/http"
  
  	"github.com/gin-gonic/gin"
-@@ -8,6 +9,7 @@
+@@ -8,6 +9,7 @@ import (
  
  func (s *Server) getOAMRoutes() []Route {
  	return []Route{

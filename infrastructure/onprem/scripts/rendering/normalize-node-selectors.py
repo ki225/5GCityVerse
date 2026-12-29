@@ -7,7 +7,6 @@ site selectors, hostname selectors and ConfigMap data retain their semantics.
 import sys
 import json
 import hashlib
-import re
 import yaml
 
 
@@ -65,17 +64,6 @@ def prepare(documents):
     contracts = [doc for doc in documents if doc.get('kind') == 'ConfigMap'
         and doc.get('metadata', {}).get('name') == 'cityverse-bootstrap-contract']
     if contracts:
-        endpoint = contracts[0]['metadata'].get('annotations', {}).get('cityverse.io/nf-otlp-endpoint')
-        if endpoint:
-            for doc in documents:
-                if doc.get('kind') != 'Deployment':
-                    continue
-                for container in doc['spec']['template']['spec']['containers']:
-                    if re.match(r'^docker\.io/cityverse/(amf|ausf|nrf|nssf|pcf|smf|udm|udr|upf)[:@]', container['image']):
-                        container.setdefault('env', []).extend([
-                            {'name': 'OTEL_EXPORTER_OTLP_ENDPOINT', 'value': endpoint},
-                            {'name': 'CITYVERSE_NF_POD', 'valueFrom': {'fieldRef': {'fieldPath': 'metadata.name'}}},
-                        ])
         contract = json.loads(contracts[0]['data']['bootstrap.json'])
         services = contract['serviceCatalog'].values()
         snssais = [{'sst': sst, 'sd': sd} for sst, sd in sorted(
@@ -108,7 +96,7 @@ def prepare(documents):
     if not configs:
         return add_upstream_site_labels(documents)
     if len(configs) != 1 or configs[0].get('data', {}).get('schema') != 'cityverse.ran-evidence-config/v1':
-        raise ValueError('Exact native RAN evidence configuration required')
+        raise ValueError('Exact RAN evidence configuration required')
     config = configs[0]
     amfs = [doc for doc in documents if doc.get('kind') == 'Deployment'
         and doc.get('metadata', {}).get('namespace') == config['metadata']['namespace']
@@ -121,7 +109,7 @@ def prepare(documents):
         rows = pod['spec'].setdefault(field, [])
         previous = [row for row in rows if row.get('name') == item['name']]
         if previous and previous != [item]:
-            raise ValueError('Native AMF evidence declaration conflicts')
+            raise ValueError('AMF evidence declaration conflicts')
         if not previous:
             rows.append(item)
     pod.setdefault('metadata', {}).setdefault('annotations', {})['checksum/ran-evidence'] = config['data']['source-revision']

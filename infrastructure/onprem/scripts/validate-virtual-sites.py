@@ -5,7 +5,6 @@ import argparse
 import hashlib
 import json
 import os
-import re
 import subprocess
 import sys
 from collections import defaultdict
@@ -96,10 +95,7 @@ def main():
     docs = [doc for doc in yaml.safe_load_all(args.runtime.read_text(encoding="utf-8")) if doc]
     names = {(doc["kind"], doc["metadata"]["name"]): doc for doc in docs}
     require(len(names) == len(docs), "duplicate resource identity")
-    bootstrap_status = validate_bootstrap(names)
-    if args.require_deployable:
-        require(bootstrap_status in {"offline_artifact_verified", "offline_pair_capability_verified"},
-                "bootstrap blocked: explicit trusted offline RAN artifact proof required")
+    bootstrap_status = validate_bootstrap(names, require_deployable=args.require_deployable)
     authority_present = bool(os.environ.get("CITYVERSE_CITY_INPUTS_FILE"))
     authority_status = "offline-preview"
     if args.require_deployable or authority_present:
@@ -111,9 +107,6 @@ def main():
         require(evidence["cityAuthorityStatus"] == "external-input-recompiled" and evidence["liveReady"] is False,
                 "invalid external authority verifier response")
         authority_status = evidence["cityAuthorityStatus"]
-    if args.require_deployable:
-        require(bootstrap_status == "offline_pair_capability_verified",
-                "bootstrap blocked: historical multi-slice RAN is not a deferred registration pair")
     inventory = json.loads(names[("ConfigMap", "cityverse-virtual-sites")]["data"]["virtual-sites.json"])
     delay = json.loads(names[("ConfigMap", "cityverse-transport-delay")]["data"]["n3-delay.json"])
     checked_payload(inventory, "cityverse.virtual-sites/v1")

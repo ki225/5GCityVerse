@@ -1,22 +1,29 @@
-import { useEffect, useLayoutEffect, useState } from 'react'
-import { serviceName } from '../../../i18n/terms'
+import { useEffect, useId, useState } from 'react'
+import { trafficName } from '../../../i18n/terms'
 import type { ServiceDemand } from '../../../services/intent/cityDemandWorkspace'
 import {
-  formatGoal, metricLabels, metricUnits, objectiveLabels, pendingQuestion, sessionAmbrAllowed, sessionAmbrRange, understandGoals, validateGoals,
-  qosPolicySummary, qosProfiles, qosRateMax, qosTriggers, type QosPolicy,
-  type GoalMetric, type GoalObjective, type GoalTarget, type ManagementGoalsValue, type Statement,
+  formatGoal, metricLabels, metricUnits, objectiveLabels, freshGoals, validateGoals, withoutLegacyRate,
+  type GoalTarget, type ManagementGoalsValue,
 } from '../../domain/managementGoals'
 import { assistantTextLimit, useExperimentAssistant, type AssistantProposal, type AssistantScope } from '../../../services/intent/experimentAssistant'
 
-const field = 'min-h-9 w-full min-w-0 rounded border px-2'
-const button = 'min-h-9 rounded border px-3 disabled:opacity-40'
+// 說明浮在最近的 relative 容器下方，圖示不位移。用 span 使唯讀（fieldset disabled）時仍可聚焦。
+function Info({ text }: { text: string }) {
+  const id = useId()
+  return <span className="block h-6 w-6 shrink-0">
+    <span role="img" tabIndex={0} aria-label="說明" aria-describedby={id} className="peer inline-flex h-6 w-6 cursor-help items-center justify-center text-base">ⓘ</span>
+    <span id={id} role="tooltip" className="absolute inset-x-0 top-full z-10 hidden break-words rounded border bg-white p-2 text-slate-600 shadow hover:block peer-hover:block peer-focus:block">{text}</span>
+  </span>
+}
 
-export function AssistantLog({ assistant }: { assistant: ReturnType<typeof useExperimentAssistant> }) {
+export function AssistantLog({ assistant, compact }: { assistant: ReturnType<typeof useExperimentAssistant>; compact?: boolean }) {
+  const log = assistant.messages.length > 0 && <div role="log" aria-label="AI 對話" className="max-h-60 space-y-1 overflow-auto rounded border p-2">
+    {assistant.messages.map((row, i) => <p key={i} className="whitespace-pre-wrap">{row.role === 'user' ? '問' : 'AI'}：{row.text}</p>)}
+  </div>
   return <div className="space-y-2 break-words">
-    <p className="text-slate-600">只有按「詢問 AI」才會把這段問題、近期對話與本次實驗資料交給系統設定的 AI 模型；請勿輸入個人資料。每次最多 {assistantTextLimit} 字，回答僅供參考。</p>
-    {assistant.messages.length > 0 && <div role="log" aria-label="AI 對話" className="max-h-60 space-y-1 overflow-auto rounded border p-2">
-      {assistant.messages.map((row, i) => <p key={i} className="whitespace-pre-wrap">{row.role === 'user' ? '問' : 'AI'}：{row.text}</p>)}
-    </div>}
+    {!compact && <p className="text-slate-600">只有按「詢問 AI」才會把這段問題、近期對話與本次實驗資料交給系統設定的 AI 模型；請勿輸入個人資料。每次最多 {assistantTextLimit} 字，回答僅供參考。</p>}
+    {compact && log && assistant.proposal
+      ? <details><summary className="cursor-pointer py-1">查看 AI 問答</summary>{log}</details> : log}
     {assistant.busy && <p role="status">AI 回覆中… <button type="button" className="underline" onClick={assistant.cancel}>取消</button></p>}
     {assistant.error && <p role="alert" className="text-amber-700">{assistant.error}</p>}
   </div>
@@ -24,264 +31,145 @@ export function AssistantLog({ assistant }: { assistant: ReturnType<typeof useEx
 
 function proposalChanges(current: ManagementGoalsValue, proposal: AssistantProposal, name: (demandId: string) => string) {
   const find = (rows: GoalTarget[], row: GoalTarget) => rows.find(item => item.demandId === row.demandId && item.metric === row.metric)
-  const title = (row: GoalTarget) => `${name(row.demandId)}・${metricLabels[row.metric]}`
-  const describe = (row: GoalTarget) => `${metricUnits[row.metric].comparator} ${formatGoal(row.metric, row.threshold)}、${
-    row.limit === undefined ? '未同意放寬值' : `最差可接受 ${formatGoal(row.metric, row.limit)}`}、優先級 ${row.priority}`
+  const line = (row: GoalTarget) => `${name(row.demandId)}　${goalText(row)}`
   return [
     ...proposal.targets.flatMap(row => {
       const old = find(current.targets, row)
-      if (!old) return [`新增 ${title(row)}：${describe(row)}`]
-      return describe(old) === describe(row) ? [] : [`修改 ${title(row)}：${describe(old)} → ${describe(row)}`]
+      if (old && goalText(old) === goalText(row) && old.limit === row.limit) return []
+      return [{ text: line(row), note: old ? `原：${goalText(old)}・${relaxText(old)}` : '新增', risk: relaxText(row) }]
     }),
-    ...current.targets.filter(row => !find(proposal.targets, row)).map(row => `移除 ${title(row)}：${describe(row)}`),
-    ...(current.objective === proposal.objective ? [] : [`整體取向：${objectiveLabels[current.objective]} → ${objectiveLabels[proposal.objective]}`]),
+    ...current.targets.filter(row => !find(proposal.targets, row)).map(row => ({ text: `移除 ${line(row)}`, note: '', risk: '' })),
+    ...(current.objective === proposal.objective ? []
+      : [{ text: `取向：${objectiveLabels[current.objective]} → ${objectiveLabels[proposal.objective]}`, note: '', risk: '' }]),
   ]
 }
 
-export function ManagementGoals({ demands, value, onChange, disabled, onDirty, scope, saved, trafficDirection, pccAvailable }: {
-  onDirty: (dirty: boolean) => void
+const goalText = (row: GoalTarget) => `${metricLabels[row.metric]} ${metricUnits[row.metric].comparator}${
+  Number.isFinite(row.threshold) ? formatGoal(row.metric, row.threshold) : '未填'} · 優先 ${row.priority}`
+const relaxText = (row: GoalTarget) => row.limit === undefined || !Number.isFinite(row.limit)
+  ? '不放寬' : `可放寬至 ${formatGoal(row.metric, row.limit)}`
+
+export function ManagementGoals({ demands, value: stored, onChange, disabled, scope, saved, trafficDirection, pccAvailable, onDirty }: {
+  onDirty?: (dirty: boolean) => void
   trafficDirection?: string
   pccAvailable: boolean
   demands: ServiceDemand[]; value: ManagementGoalsValue; onChange: (v: ManagementGoalsValue) => void; disabled?: boolean
   scope?: AssistantScope; saved?: boolean
 }) {
-  const [draft, setDraft] = useState(value)
+  const value = withoutLegacyRate(stored)
   const [input, setInput] = useState('')
-  const [pending, setPending] = useState<Statement[]>([])
-  const [history, setHistory] = useState<string[]>([])
-  const [notes, setNotes] = useState<string[]>([])
-  const [problems, setProblems] = useState<string[]>([])
-  const committed = JSON.stringify(value)
   const demandKey = JSON.stringify(demands.map(row => [row.demandId, row.ueId]))
-
-  const changed = JSON.stringify(draft) !== committed
-  const ready = Boolean(scope && saved && !disabled && !changed && !pending.length)
+  const ready = Boolean(scope && saved && !disabled)
   const assistant = useExperimentAssistant(scope, ready, demands)
 
   function clearChat() {
-    setInput(''); setPending([]); setHistory([]); setNotes([]); setProblems([]); assistant.reset()
+    setInput(''); assistant.reset()
   }
-  useEffect(() => { setDraft(value) }, [committed])
-  useEffect(clearChat, [demandKey])
+  // 需求改變只作廢對話與建議；未送出的文字保留給使用者。
+  useEffect(() => assistant.reset(), [demandKey])
 
   const bidirectional = trafficDirection === 'bidirectional'
-  const errors = validateGoals(draft, demands, bidirectional)
-  const policy = draft.qosPolicy
-  const policyAllowed = demands.length === 1 && !draft.allowScaling && !draft.allowReconnect && !draft.sessionAmbrKbps
-  const setPolicy = (patch: Partial<QosPolicy>) => setDraft({ ...draft, qosPolicy: { ...policy!, ...patch } })
-  // 換設定檔即撤回 GBR 同意，須重新勾選（本機策略）。
-  const pickProfile = (profile: QosPolicy['profile']) => setPolicy({ profile, allowGbr: false, gbrKbps: undefined })
-  const legs = ([['ul', '上行'], ['dl', '下行']] as const).filter(([leg]) => bidirectional || trafficDirection === leg.toUpperCase())
-  const rateInputs = (key: 'maxKbps' | 'gbrKbps', title: string) => <div className="grid grid-cols-2 gap-2">
-    {legs.map(([direction, text]) => <label key={direction}>{text}{title}（kbps）
-      <input className={field} type="number" min={1} max={qosRateMax[key]} step={1}
-        value={Number.isFinite(policy![key]![direction]) ? policy![key]![direction] : ''}
-        onChange={event => {
-          const rate = event.target.valueAsNumber
-          // The saved rate pair has a fixed shape. Only active legs are sent to the PCF.
-          setPolicy({ [key]: bidirectional ? { ...policy![key]!, [direction]: rate } : { ul: rate, dl: rate } })
-        }} /></label>)}
-  </div>
-  const offeredKbps = (demands[0]?.traffic.loadParameters.targetSendRateBps ?? 0) / 1000
-  const editing = changed || Boolean(input.trim() || pending.length || problems.length)
-  useLayoutEffect(() => onDirty(editing), [editing, onDirty])
-  const label = (demand: ServiceDemand, i: number) => `${demand.ueId}・${serviceName(demand.serviceId, i)}`
-
-  function send() {
-    const turn = understandGoals(input, demands, draft, pending)
-    setProblems(turn.problems)
-    if (turn.problems.length) return
-    setDraft(turn.value)
-    setPending(turn.pending)
-    setNotes(turn.notes)
-    setHistory(rows => [...rows, input.trim()])
-    setInput('')
-  }
+  const errors = validateGoals(value, demands, bidirectional)
+  const policy = value.qosPolicy
+  const label = (demand: ServiceDemand, i: number) => `${trafficName('', '', i, demand.traffic.profileId)} · ${demand.ueId}`
 
   async function askAssistant() {
     const text = input
     if (!await assistant.send(text)) return
     setInput(current => current === text ? '' : current)
-    setProblems([])
   }
   const proposed = assistant.proposal
-  const differences = proposed ? proposalChanges(value, proposed, id => {
+  const demandName = (id: string) => {
     const at = demands.findIndex(row => row.demandId === id)
     return at < 0 ? '需求已移除' : label(demands[at], at)
-  }) : []
+  }
+  const differences = proposed ? proposalChanges(value, proposed, demandName) : []
+  const next = proposed && freshGoals({ ...value, targets: proposed.targets, objective: proposed.objective })
+  let operation = ''
+  if (next && proposed?.protection && pccAvailable) {
+    const { protectedDemandId, backgroundDemandId, maxKbps } = proposed.protection
+    next.qosPolicy = { profile: 'data', trigger: 'onContention', controller: 'agent', allowGbr: false,
+      protectedDemandId, targetDemandId: backgroundDemandId, maxKbps: { ul: maxKbps, dl: maxKbps },
+      ...(next.maxDecisions >= 2 ? { allowPathTrial: true } : {}) }
+    next.allowScaling = next.allowReconnect = Boolean(next.qosPolicy.allowPathTrial)
+    operation = `保護 ${demandName(protectedDemandId)} · 競爭時可限制 ${demandName(backgroundDemandId)} 至 ${maxKbps} kbps`
+  }
+  // 套用會清空輸入框，所以有新文字時不可套用舊提案。
+  const applicable = Boolean(ready && !input.trim() && next && !validateGoals(next, demands, bidirectional).length)
+  // 尚不能詢問時，保留的文字不擋保存，否則無法保存回來。
+  const changed = Boolean(differences.length || operation)
+  const pending = Boolean((ready && input.trim()) || assistant.busy || changed)
+  useEffect(() => {
+    onDirty?.(pending)
+    return () => onDirty?.(false)
+  }, [pending, onDirty])
 
-  function previewProposal() {
-    if (!ready || !proposed) return
-    const next = { ...value, ...proposed }
-    if (validateGoals(next, demands, bidirectional).length) return
-    setDraft(next)
-    setNotes([])
-    setProblems([])
+  const changes = <ul className="space-y-1">{differences.map(row => <li key={row.text}>{row.text}
+    {row.risk && <span className="text-amber-700">・{row.risk}</span>}
+    {row.note && <span className="block text-slate-600">{row.note}</span>}</li>)}</ul>
+  const currentTargets = <ul>{value.targets.map((row, i) => <li key={i}>{demandName(row.demandId)}　{goalText(row)}・{relaxText(row)}</li>)}</ul>
+
+  // 只寫入本機目標；保存與啟動仍由使用者操作。
+  function applyProposal() {
+    if (!applicable) return
+    onChange(next!)
+    clearChat()
   }
 
-  const edit = (index: number, patch: Partial<GoalTarget>) =>
-    setDraft({ ...draft, targets: draft.targets.map((row, i) => i === index ? { ...row, ...patch } : row) })
-
-  const free = demands.flatMap(demand => (Object.keys(metricLabels) as GoalMetric[]).map(metric => ({ demandId: demand.demandId, metric })))
-    .find(slot => !draft.targets.some(row => row.demandId === slot.demandId && row.metric === slot.metric))
-
-  const amount = (metric: GoalMetric, n: number | undefined) =>
-    n === undefined || !Number.isFinite(n) ? '' : Number((n / metricUnits[metric].scale).toFixed(6))
-
-  return <section data-testid="management-goals" aria-label="管理目標理解" className="min-w-0 space-y-2 rounded border p-3 text-xs">
-    <h4 className="font-bold">實驗前的管理目標</h4>
+  return <section data-testid="management-goals" aria-label="管理目標理解" className="min-w-0 space-y-2 rounded-lg border border-primary-200 bg-primary-50 p-3 text-xs">
+    <div className="relative flex flex-wrap items-center gap-1">
+      <h4 className="font-bold">事件與目標</h4>
+      <Info text={`按「詢問 AI」才會把問題、近期對話與實驗資料送給 AI 模型；勿輸入個人資料。上限 ${assistantTextLimit} 字，回答僅供參考。`} />
+    </div>
     <fieldset disabled={disabled} className="min-w-0 space-y-2">
-      <label className="block space-y-1">
-        <span>用文字描述各 UE 的目標，可分多次補充（不會修改流量）</span>
-        <textarea className="w-full rounded border p-2" rows={3} maxLength={2000} value={input}
-          placeholder={`${demands[0]?.ueId ?? 'UE 編號'} 延遲低於 50ms，最差 80ms，丟包 1% 以下；成本優先`}
+      <label className="block">
+        <span className="sr-only">事件或服務目標</span>
+        <textarea className="w-full rounded border bg-white p-2" rows={3} maxLength={2000} value={input} disabled={!ready}
+          placeholder="例：現場發生緊急事件，請優先保障救援通訊的低延遲。"
           onChange={event => setInput(event.target.value)} />
       </label>
       <div className="flex flex-wrap gap-2">
-        <button type="button" disabled={!input.trim() || !demands.length} onClick={send} className={button}>本機解析</button>
-        {scope && <button type="button" disabled={!ready || assistant.busy || !input.trim() || input.trim().length > assistantTextLimit}
-          onClick={() => void askAssistant()} className={button}>詢問 AI</button>}
-        <button type="button" onClick={clearChat} className={button}>清除對話</button>
+        <button type="button" disabled={!ready || assistant.busy || !input.trim() || input.trim().length > assistantTextLimit}
+          onClick={() => void askAssistant()} className="min-h-9 rounded bg-primary-600 px-4 font-semibold text-white disabled:opacity-40">詢問 AI</button>
+        {(input || assistant.busy || assistant.messages.length > 0) && <button type="button" onClick={clearChat} className="min-h-9 rounded border px-3">清除</button>}
       </div>
-      {!scope && !disabled && <p className="text-slate-600">保存目前設定後，可選擇詢問 AI。</p>}
+      {pending && !disabled && <p role="status" className="text-amber-700">尚有未處理的輸入或 AI 建議，暫時無法保存或啟動；可按「清除」放棄。</p>}
+      {!scope && !disabled && <p className="text-slate-600">保存目前設定後，可詢問 AI。</p>}
       {scope && <>
         {input.trim().length > assistantTextLimit && <p role="status" className="text-amber-700">詢問 AI 最多 {assistantTextLimit} 字，目前 {input.trim().length} 字。</p>}
-        {!ready && !disabled && <p className="text-slate-600">詢問 AI 前，請先保存設定、套用或還原表單變更，並回答待補充的問題。</p>}
-        <AssistantLog assistant={assistant} />
-        {proposed && <div className="space-y-1 rounded border p-2 break-words">
-          <p className="font-semibold">AI 建議的差異（尚未採用）</p>
-          {differences.length ? <ul className="list-disc pl-4">{differences.map(row => <li key={row}>{row}</li>)}</ul> : <p>與目前目標相同。</p>}
-          <p className="text-slate-600">預先授權與決策次數上限維持您的設定。</p>
-          {differences.length > 0 && <button type="button" disabled={!ready} onClick={previewProposal} className={button}>帶入表單預覽</button>}
+        {!ready && !disabled && <p className="text-slate-600">詢問 AI 前，請先保存。</p>}
+        <AssistantLog assistant={assistant} compact />
+        {proposed && <div className="space-y-1 rounded border bg-white p-2 break-words">
+          <p className="font-semibold">AI 建議（尚未採用，僅本回合）</p>
+          <p>{objectiveLabels[proposed.objective]} · 涉及 {new Set(proposed.targets.map(row => row.demandId)).size} 項需求 · {
+            proposed.targets.filter(row => row.limit !== undefined).length} 項目標可放寬</p>
+            {operation && <p className="font-medium">{operation}</p>}
+            {differences.length > 3 ? <details><summary className="cursor-pointer py-1">查看 {differences.length} 項變更</summary>{changes}</details>
+              : differences.length ? changes : !changed && <p>與目前目標相同。</p>}
+            {changed && <>
+            {input.trim() && <p role="status" className="text-amber-700">有尚未送出的新文字，不能套用這份舊建議；請詢問 AI 或清除。</p>}
+            <button type="button" disabled={!applicable} onClick={applyProposal} className="min-h-9 rounded border px-3 disabled:opacity-40">套用目標</button>
+          </>}
         </div>}
       </>}
       {!demands.length && <p role="status">請先新增服務需求，才能設定目標。</p>}
-      {history.length > 0 && <ol aria-label="已理解的敘述" className="list-decimal break-words pl-4 text-slate-600">{history.map((row, i) => <li key={i}>{row}</li>)}</ol>}
-      {problems.length > 0 && <div role="alert" className="break-words text-amber-700">
-        <p className="font-bold">這次的敘述尚未採用，請修改後重新送出：</p>
-        <ul className="list-disc pl-4">{problems.map(row => <li key={row}>{row}</li>)}</ul>
-      </div>}
-      {pending.length > 0 && <div role="status" className="text-amber-700">
-        <p className="font-bold">還需要您回答：</p>
-        <ul className="list-disc pl-4">{pending.map((row, i) => <li key={i}>{pendingQuestion(row, demands)}
-          <button type="button" className="ml-1 underline" onClick={() => setPending(rows => rows.filter((_, j) => j !== i))}>不需要這項</button></li>)}</ul>
-      </div>}
 
-      <div className="space-y-2">
-        <p className="font-semibold">管理目標 · {draft.targets.length} 項</p>
-        {draft.targets.map((row, i) => <details key={i} className="rounded border p-2" open={i >= value.targets.length || undefined}>
-          <summary className="cursor-pointer break-words py-1">
-            {demands.find(d => d.demandId === row.demandId)?.ueId ?? '需求已移除'} · {metricLabels[row.metric]} {metricUnits[row.metric].comparator} {Number.isFinite(row.threshold) ? formatGoal(row.metric, row.threshold) : '未填'} · 優先級 {row.priority}
-          </summary>
-          <div role="group" aria-label={`第 ${i + 1} 項目標`} className="mt-2 grid grid-cols-2 gap-2">
-          <label className="col-span-2">需求<select className={field} value={row.demandId} onChange={event => edit(i, { demandId: event.target.value })}>
-            {!demands.some(d => d.demandId === row.demandId) && <option value={row.demandId}>需求已移除</option>}
-            {demands.map((d, j) => <option key={d.demandId} value={d.demandId}>{label(d, j)}</option>)}
-          </select></label>
-          <label>指標<select className={field} value={row.metric}
-            onChange={event => edit(i, { metric: event.target.value as GoalMetric, threshold: NaN, limit: undefined })}>
-            {Object.entries(metricLabels).map(([key, text]) => <option key={key} value={key}>{text}</option>)}
-          </select></label>
-          <label>優先級（5 最高）<select className={field} value={row.priority} onChange={event => edit(i, { priority: Number(event.target.value) })}>
-            {[5, 4, 3, 2, 1].map(n => <option key={n} value={n}>{n}</option>)}
-          </select></label>
-          <label>目標 {metricUnits[row.metric].comparator}（{metricUnits[row.metric].unit}）
-            <input className={field} type="number" min={0} step="any" value={amount(row.metric, row.threshold)}
-              onChange={event => edit(i, { threshold: event.target.value === '' ? NaN : Number(event.target.value) * metricUnits[row.metric].scale })} /></label>
-          <label>最差可接受（選填）
-            <input className={field} type="number" min={0} step="any" value={amount(row.metric, row.limit)}
-              onChange={event => edit(i, { limit: event.target.value === '' ? undefined : Number(event.target.value) * metricUnits[row.metric].scale })} /></label>
-          <button type="button" className={`${button} col-span-2`} onClick={() => setDraft({ ...draft, targets: draft.targets.filter((_, j) => j !== i) })}>刪除此目標</button>
-          </div>
-        </details>)}
-        <button type="button" disabled={!free} className={button}
-          onClick={() => free && setDraft({ ...draft, targets: [...draft.targets, { ...free, threshold: NaN, priority: 3 }] })}>新增目標</button>
+      <div className="space-y-1 break-words">
+        {value.targets.length > 3
+          ? <details><summary className="cursor-pointer py-1 font-semibold">目前目標 · {value.targets.length} 項</summary>{currentTargets}</details>
+          : <><p className="font-semibold">目前目標 · {value.targets.length} 項</p>{currentTargets}</>}
+        <p className="text-slate-600">{objectiveLabels[value.objective]}；最多 {value.maxDecisions} 次決策</p>
       </div>
 
-      <label className="block">整體取向<select className={field} value={draft.objective}
-        onChange={event => setDraft({ ...draft, objective: event.target.value as GoalObjective })}>
-        {Object.entries(objectiveLabels).map(([key, text]) => <option key={key} value={key}>{text}</option>)}
-      </select></label>
-      <label className="block">決策次數上限（1–20）<input className={field} type="number" min={1} max={20} step={1}
-        value={Number.isFinite(draft.maxDecisions) ? draft.maxDecisions : ''}
-        onChange={event => setDraft({ ...draft, maxDecisions: event.target.value === '' ? NaN : Number(event.target.value) })} /></label>
-      <fieldset className="space-y-1">
-        <legend className="font-semibold">預先授權（預設皆不允許）</legend>
-        <label className="flex gap-2"><input type="checkbox" checked={draft.allowScaling} disabled={Boolean(draft.sessionAmbrKbps || policy) && !draft.allowScaling}
-          onChange={event => setDraft({ ...draft, allowScaling: event.target.checked, allowReconnect: event.target.checked && draft.allowReconnect })} />允許自動增減 NF 副本</label>
-        <label className="flex gap-2"><input type="checkbox" checked={draft.allowReconnect} disabled={!draft.allowScaling}
-          onChange={event => setDraft({ ...draft, allowReconnect: event.target.checked })} />擴充 UPF 時允許重新連線</label>
-        <p className="text-slate-600">未授權擴充、未啟用速率上限實驗也未授權 PCF QoS 政策時，只觀測網路。即使允許重新連線，代理仍會保護標示「必須保持連線」的需求。</p>
-      </fieldset>
-      {/* TS 23.501 §5.7.2.6 (Aggregate Bit Rates): non-GBR 共用 Session-AMBR。TS 28.312 §4.2.2、§4.2.3: 管理目標。主動勾選與 SMF 本機介面是本機策略。 */}
-      <fieldset className="space-y-1">
-        <legend className="font-semibold">單一 UE 速率上限實驗（預設不啟用）</legend>
-        <label className="flex gap-2"><input type="checkbox" checked={Boolean(draft.sessionAmbrKbps)}
-          disabled={!draft.sessionAmbrKbps && (Boolean(policy) || !sessionAmbrAllowed(draft, demands.length))}
-          onChange={event => setDraft({ ...draft, sessionAmbrKbps: event.target.checked ? { uplink: NaN, downlink: NaN } : undefined })} />啟用 UPF QER 限速實驗</label>
-        <p className="text-slate-600">僅限單一需求，不可與自動擴充或重新連線並用。由 SMF 本機介面調整 UPF QER，該 PDU Session 內所有 non-GBR 流量共用此上限，清理時回復原值。未變更 PCF、UE 或基地台的設定，不保證吞吐量。</p>
-        {draft.sessionAmbrKbps && <div className="grid grid-cols-2 gap-2">
-          {([['uplink', '上行'], ['downlink', '下行']] as const).map(([direction, text]) => <label key={direction}>{text}上限（kbps）
-            <input className={field} type="number" min={sessionAmbrRange.min} max={sessionAmbrRange.max} step={1}
-              value={Number.isFinite(draft.sessionAmbrKbps![direction]) ? draft.sessionAmbrKbps![direction] : ''}
-              onChange={event => setDraft({ ...draft, sessionAmbrKbps: { ...draft.sessionAmbrKbps!, [direction]: event.target.value === '' ? NaN : Number(event.target.value) } })} /></label>)}
-        </div>}
-      </fieldset>
+      <p className="font-medium text-primary-800">
+        {policy?.trigger === 'onContention'
+          ? `保護 ${demandName(policy.protectedDemandId!)} · 競爭時 ${demandName(policy.targetDemandId!)} 上限 ${policy.maxKbps.dl} kbps`
+          : value.allowScaling ? 'AI 自動管理 · 依量測調整資源' : '依已保存的回合設定執行'}
+        {value.allowReconnect && ' · 重新連線可能中斷服務並變更 IP'}
+      </p>
+      {policy && !pccAvailable && <p role="status" className="text-amber-700">尚未確認此部署支援動態 PCC，無法啟動此 QoS 政策。</p>}
 
-      {/* TS 29.514 §4.2.2: AF 提出請求；TS 23.503 §6.1.3: 由 PCF 決定政策。主動授權、單次嘗試與觸發條件是本機策略。 */}
-      <fieldset className="space-y-1">
-        <legend className="font-semibold">PCF 動態 QoS 政策（預設不授權）</legend>
-        <label className="flex gap-2"><input type="checkbox" checked={Boolean(policy)} disabled={!policy && (!policyAllowed || !pccAvailable)}
-          onChange={event => setDraft({ ...draft, qosPolicy: event.target.checked
-            ? { profile: 'data', maxKbps: { ul: NaN, dl: NaN }, allowGbr: false, trigger: 'afterBaseline' } : undefined })} />授權一次 PCF QoS 政策嘗試</label>
-        <p className="text-slate-600">上方的目標是您在本機的需求，本身不會變更網路。勾選後，系統才可向 PCF 提出一次政策請求，由 PCF 決定是否授權。限單一需求，不可與自動擴充、重新連線或直接 QER 限速並用。PCF 接受不代表已生效，也不保證吞吐量；清理時要求撤銷。</p>
-        {/* 依部署是否開通動態 PCC（N5，TS 29.514 §4.2）停用新授權是本機策略；後端啟動前仍會拒絕。 */}
-        {!pccAvailable && <p role="status" className="text-amber-700">本部署未開通動態 PCC（或無法確認），無法新增授權。{policy ? '請取消勾選並套用，否則啟動會被拒絕。' : ''}</p>}
-        {policy && <>
-          <label className="block">QoS 設定檔<select className={field} value={policy.profile} onChange={event => pickProfile(event.target.value as QosPolicy['profile'])}>
-            {Object.entries(qosProfiles).map(([key, row]) => <option key={key} value={key} disabled={!bidirectional && (row.gbr || key === 'session')}>
-              {row.label}（{key === 'session' ? '不建立專屬 Flow' : `5QI ${row.fiveQi}`}{row.gbr ? '・GBR' : ''}）</option>)}
-          </select></label>
-          {!bidirectional && <p className="text-slate-600">GBR 設定檔與 Session-AMBR 需要雙向流量。單向流量只會要求實際傳輸方向的速率。</p>}
-          <label className="block">套用時機<select className={field} value={policy.trigger} onChange={event => setPolicy({ trigger: event.target.value as QosPolicy['trigger'] })}>
-            {Object.entries(qosTriggers).map(([key, text]) => <option key={key} value={key}>{text}</option>)}
-          </select></label>
-          {rateInputs('maxKbps', policy.profile === 'session' ? ' Session-AMBR' : '最大速率')}
-          {qosProfiles[policy.profile].gbr && <>
-            {/* TS 23.501 §5.7.2.5: GFBR/MFBR。另行同意是本機策略。 */}
-            <label className="flex gap-2"><input type="checkbox" checked={policy.allowGbr}
-              onChange={event => setPolicy({ allowGbr: event.target.checked, gbrKbps: event.target.checked ? { ul: NaN, dl: NaN } : undefined })} />另行同意要求保證位元速率（GBR）</label>
-            {policy.gbrKbps && rateInputs('gbrKbps', '保證速率')}
-            <p className="text-slate-600">模擬 RAN 不預留 GBR 資源，授權值不是實際速率保證。</p>
-          </>}
-        </>}
-      </fieldset>
-
-      {(draft.sessionAmbrKbps && Object.values(draft.sessionAmbrKbps).some(rate => rate < offeredKbps)
-        || policy && Object.values(policy.maxKbps).some(rate => rate < offeredKbps)) &&
-        <p role="status" className="text-amber-700">至少一個方向的上限低於設定的發送速率（{offeredKbps} kbps）。該方向可能丟包，RTT 探測也可能逾時。</p>}
-      {(changed || notes.length > 0) && <div className="space-y-1 rounded border p-2 break-words">
-        <p className="font-semibold">預覽（套用前不會生效）</p>
-        {draft.targets.length === 0 && <p>尚未設定任何 UE 目標。</p>}
-        <ul className="list-disc pl-4">{draft.targets.map((row, i) => {
-          const at = demands.findIndex(d => d.demandId === row.demandId)
-          return <li key={i}>{at < 0 ? '需求已移除' : label(demands[at], at)}：{metricLabels[row.metric]} {metricUnits[row.metric].comparator} {Number.isFinite(row.threshold) ? formatGoal(row.metric, row.threshold) : '未填'}
-            ；{row.limit === undefined ? '未同意放寬值' : `最差可接受 ${formatGoal(row.metric, row.limit)}`}；優先級 {row.priority}</li>
-        })}</ul>
-        <p>{objectiveLabels[draft.objective]}；最多 {Number.isFinite(draft.maxDecisions) ? draft.maxDecisions : '未填'} 次決策；
-          {draft.sessionAmbrKbps ? `不擴充、不重新連線；UPF QER 上行 ${Number.isFinite(draft.sessionAmbrKbps.uplink) ? draft.sessionAmbrKbps.uplink : '未填'}／下行 ${Number.isFinite(draft.sessionAmbrKbps.downlink) ? draft.sessionAmbrKbps.downlink : '未填'} kbps（non-GBR 共用，清理回復原值）`
-            : policy ? `不擴充、不重新連線，授權向 PCF 請求「${qosPolicySummary(policy, trafficDirection)}」`
-            : !draft.allowScaling ? '僅讀取觀察' : draft.allowReconnect ? '可增減副本，並可重新連線（嚴格連線保持者除外）' : '可增減副本，不重新連線'}</p>
-        {notes.length > 0 && <><p className="font-semibold">採用的假設</p>
-          <ul className="list-disc pl-4">{notes.map(row => <li key={row}>{row}</li>)}</ul></>}
-      </div>}
       {errors.length > 0 && <ul role="alert" className="list-disc pl-4 text-red-700">{errors.map(row => <li key={row}>{row}</li>)}</ul>}
-      {changed && <p role="status" className="text-amber-700">有尚未套用的變更。</p>}
-      <div className="flex flex-wrap gap-2">
-        <button type="button" disabled={!changed || Boolean(input.trim()) || errors.length > 0 || pending.length > 0 || problems.length > 0}
-          onClick={() => { onChange(draft); setNotes([]) }} className="min-h-9 rounded bg-primary-600 px-4 font-semibold text-white disabled:opacity-40">套用管理目標</button>
-        <button type="button" disabled={!editing} onClick={() => { setDraft(value); clearChat() }} className={button}>還原</button>
-      </div>
     </fieldset>
   </section>
 }

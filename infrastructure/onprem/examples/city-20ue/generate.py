@@ -1,21 +1,4 @@
-"""Generate the N-UE / M-gNB example city, roster and commission templates.
-
-The checked-in files in this directory are produced by ``generate.py write``
-with the defaults (20 UEs, 4 gNBs). ``generate.py check`` fails when they drift
-from the generator. ``generate.py materialize`` writes the two host documents
-that the native tooling only accepts with absolute paths (city input-path
-manifest and commission template).
-
-Identity values are the free5GC public test credentials (PLMN 208/93,
-K=8baf473f2f8fd09487cccbd7097c6862, OPc=8e27b6af0e692e750f32667a3b14605d,
-AMF=8000). They are published test values, not secrets.
-
-SUPIs start at the backend's current native credential adapter base
-(``backend.onprem.core.settings.BASE_IMSI`` = 208930100000001). The adapter maps
-``(supi - BASE_IMSI) // 250`` to the credential group and rejects any SUPI
-below the base, so the free5GC WebConsole default range 208930000000001.. is
-rejected by ``compile_commission`` (see README "Known limits").
-"""
+"""Generate example city inputs, subscriber rosters and commission templates."""
 from __future__ import annotations
 
 import argparse
@@ -30,6 +13,8 @@ ROOT = HERE.parents[3]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from backend.onprem.domain.intents.managed_actions import SCALABLE_NF_TYPES  # noqa: E402
+from backend.onprem.core.config_files import NETWORK_NAMESPACE  # noqa: E402
 from backend.onprem.core.settings import BASE_IMSI, SLICES  # noqa: E402
 from backend.onprem.runtime.ue.free_ran import INIT_IMAGE  # noqa: E402
 from infrastructure.onprem.city_compiler.input import load  # noqa: E402
@@ -37,13 +22,10 @@ from infrastructure.onprem.city_compiler.input import load  # noqa: E402
 CHART = ROOT / "infrastructure" / "onprem"
 METRE = CHART / "examples" / "metre-city"
 
-FREE5GC_TEST_KEY = "8baf473f2f8fd09487cccbd7097c6862"
-FREE5GC_TEST_OPC = "8e27b6af0e692e750f32667a3b14605d"
-FREE5GC_TEST_AMF = "8000"
 PLMN = {"mcc": "208", "mnc": "93"}
 NETWORK_SCOPE = "cityverse-onprem"
 MAPPING_VERSION = "free5gc-test-roster-v1"
-SERVICES = ("embb", "urllc", "mmtc", "v2x")
+SERVICES = ("embb",)
 PAIR_IMAGE = "docker.io/cityverse/free-ran-ue@sha256:c673574edba1328ef3664d13aae5224ba6518522d991fac59ac15c7c93a8f3de"
 CENTER = (12000, 12000)
 GNB_RADIUS_M = 6000
@@ -70,7 +52,6 @@ FILES = {
     "ue-positions.json": "positions",
     "commission/identity-mapping.json": "mapping",
     "commission/registration-profile.json": "registration",
-    "commission/credential-groups.json": "groups",
     "commission/commission-template.json": "commission_template",
 }
 
@@ -133,7 +114,7 @@ def ue_positions(ue_count, gnbs):
 
 def build(ue_count=20, gnb_count=4):
     if type(ue_count) is not int or not 1 <= ue_count <= 1000:
-        raise ValueError("ue_count must be an integer between 1 and 1000 (native adapter pool)")
+        raise ValueError("ue_count must be an integer between 1 and 1000 (adapter pool)")
     gnbs = gnb_layout(gnb_count)
     metre = _load_json(METRE / "city.json")
     definition = json.loads(json.dumps(metre["definition"]))
@@ -177,7 +158,7 @@ def build(ue_count=20, gnb_count=4):
                                             "core-capabilities": 12}[record["ref"]]
             if record["ref"] == "core-capabilities":
                 for limit in record["data"]["limits"]:
-                    if limit["nfType"] in ("NRF", "AUSF", "UDM", "UDR", "PCF", "NSSF"):
+                    if limit["nfType"] in SCALABLE_NF_TYPES:
                         limit["maxInstances"] = 3
                     elif limit["nfType"] == "UPF":
                         limit["maxInstances"] = 4
@@ -196,6 +177,10 @@ def build(ue_count=20, gnb_count=4):
         elif record["kind"] == "applications":
             record["data"]["profileIds"] = [p["ref"] for p in managed_profiles if p["kind"] == "application"]
         profiles.append(record)
+    for record in managed_profiles:
+        if record["kind"] == "application":
+            # Pod requests: traffic 2m/16Mi + traffic-dl 2m/16Mi + application-echo 10m/16Mi.
+            record["data"]["resources"] = {"cpuMillicores": 14, "memoryBytes": 48 * MIB}
     profiles.extend(managed_profiles)
 
     runtime = _load_json(METRE / "runtime.json")
@@ -206,6 +191,10 @@ def build(ue_count=20, gnb_count=4):
             runtime["servicePools"][service] = pool.split("/")[0] + "/18"
     runtime["siteApplications"] = {k: v for k, v in runtime["siteApplications"].items()
                                    if k in site_ids}
+    runtime["latencyModel"].update(cellCapacityMbps=50, upfCapacityMbps=60)
+    for site, policy in runtime["siteApplications"].items():
+        if site.startswith("distributed-"):
+            policy["maxInstances"] = 4
     runtime["siteApplications"]["central"]["maxInstances"] = ue_count
     base = runtime["ranTransport"]
     # Additional deployed gNBs: unique workload, N2 index (172.22.2.30+i) and N3 host.
@@ -238,16 +227,14 @@ def build(ue_count=20, gnb_count=4):
         "pduCompletionTimeoutMilliseconds": REGISTRATION_TIMEOUTS["activationMilliseconds"],
         "registrationProfile": registration,
     }
-    # Four groups because the native adapter indexes groups[(supi-BASE_IMSI)//250].
-    groups = [{"key": FREE5GC_TEST_KEY, "opc": FREE5GC_TEST_OPC} for _ in range(4)]
     commission_template = {
         "registrationProfile": {"path": "registration-profile.json"},
         "identityMapping": {"path": "identity-mapping.json"},
-        "execution": {"context": "REPLACE_WITH_KUBE_CONTEXT", "namespace": "free5gc-onprem",
+        "execution": {"context": "REPLACE_WITH_KUBE_CONTEXT", "namespace": NETWORK_NAMESPACE,
                       "initImage": INIT_IMAGE, "policy": dict(EXECUTION_POLICY)},
     }
     return {"city": city, "profiles": profiles, "runtime": runtime, "positions": positions,
-            "mapping": mapping, "registration": registration, "groups": groups,
+            "mapping": mapping, "registration": registration,
             "commission_template": commission_template}
 
 
@@ -273,7 +260,7 @@ def drift(directory, documents):
     return changed
 
 
-def materialize(example, output, *, context, namespace="free5gc-onprem", overlays=()):
+def materialize(example, output, *, context, namespace=NETWORK_NAMESPACE, overlays=()):
     """Write absolute-path host documents and pin a selected pair in both profiles."""
     example, output = Path(example).resolve(strict=True), Path(output).resolve()
     if not context or context.startswith("REPLACE"):
@@ -364,7 +351,7 @@ def main(argv=None):
     command.add_argument("--example", type=Path, default=HERE)
     command.add_argument("--output", type=Path, required=True)
     command.add_argument("--context", required=True)
-    command.add_argument("--namespace", default="free5gc-onprem")
+    command.add_argument("--namespace", default=NETWORK_NAMESPACE)
     command.add_argument("--values", action="append", default=[], type=Path,
                          help="Operational values used at render time, in the same order (repeatable).")
     args = parser.parse_args(argv)

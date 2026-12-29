@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { adaptivePoll } from './services/pollingPolicy';
 import { ObservabilityWorkspace, TopNavigation, useAppRoute } from './observability/Workspace';
 import { getFree5gcStatus, getMetrics, getRuntimeStatus } from './services/api';
 import { connectWebSocket } from './services/websocket';
@@ -53,11 +54,10 @@ function City() {
                 }
             }
         }
-        syncFree5gcStatus();
-        const timer = window.setInterval(syncFree5gcStatus, wsConnected ? 60000 : 15000);
+        const stopPolling = adaptivePoll(syncFree5gcStatus, wsConnected ? 60000 : 15000, 60000);
         return () => {
             stopped = true;
-            window.clearInterval(timer);
+            stopPolling();
         };
     }, [wsConnected]);
     return <CityDemandProvider><FormalIntentProvider><CityBootstrapGate><OnpremScenarioProvider>

@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { formatRate } from '../../domain/rateFormat'
+import { actionLabels } from '../../../i18n/terms'
 import { retryCityDiscussion } from '../../../onprem/services/scenarioFlow'
 import { readAssurance, setAgentMode, type Assurance, type Mode } from '../../../services/intent/assurance'
 
@@ -76,7 +77,7 @@ function Panel({ roundId, onRenegotiate }: Props) {
     setDecision('')
     try {
       const result = await retryCityDiscussion(roundId, crypto.randomUUID())
-      setDecision(result.status === 'blocked' ? '目前無法啟動決策，請先核對回合和待處理操作。' : '已送出決策要求，請至代理治理核對待核准動作。')
+      setDecision(result.status === 'blocked' ? '目前無法啟動決策，請先核對回合和待處理操作。' : '已送出決策要求，請至操作與授權核對待核准動作。')
     } catch { setDecision('尚未確認決策要求，請核對回合狀態。') }
     finally { setBusy(false) }
   }
@@ -95,7 +96,30 @@ function Panel({ roundId, onRenegotiate }: Props) {
   const manual = data?.mode === 'manual'
   const name = assuranceName(data)
 
-  return <details data-testid="agent-assurance" className="space-y-2 rounded border p-3 text-xs" onToggle={event => setOpen(event.currentTarget.open)}>
+  const rank = { violated: 0, unknown: 1, pending: 2, met: 3 }
+  const demands = data ? [...data.demands].sort((a, b) => rank[a.status] - rank[b.status]) : []
+  const decisions = data?.managementReport?.decisions ?? []
+  const recent = [...decisions].reverse().find(row => row.action && row.action !== 'hold')
+  const change = recent?.change
+
+  return <div className="space-y-2 text-xs">
+  {data && <section aria-label="即時服務品質" className="space-y-2 rounded border border-emerald-200 bg-emerald-50/40 p-3">
+    <h4 className="font-bold">服務品質{loadFailed && '（可能不是最新）'}</h4>
+    {demands.length === 0 && <p>尚無品質量測。</p>}
+    {demands.map(row => <div key={row.id} className="break-words">
+      <p className={row.status === 'violated' ? 'font-semibold text-amber-800' : row.status === 'met' ? '' : 'font-semibold'}>{name(row.id)} · {label(row.status)}{row.ageSeconds !== null && ` · ${seconds(row.ageSeconds)}`}</p>
+      {row.values.length === 0 && <p>量測不足{row.reasons.length > 0 && `：${reasons(row.reasons)}`}</p>}
+      {row.values.map(m => <p key={m.id} className={m.met === false ? 'text-amber-800' : ''}>
+        {label(m.metric)} {display(m.value, m.unit)}（目標 {m.comparator === 'gte' ? '≥' : '≤'} {display(m.threshold, m.unit)}）
+      </p>)}
+    </div>)}
+    {recent && <p className="break-words border-t pt-2">最近 AI 操作：{recent.action === 'scale_nf' ?'調整網元副本' : actionLabels[recent.action ?? ''] ?? '其他操作'}
+      {change ? ` · 副本 ${change.previousReplicas} → ${change.replicas}` : ' · 尚無套用讀回'}
+      {recent.failedPhase && ' · 未完成'}{recent.rollbackPending && ' · 等待回復'}{recent.rollback === 'success' && ' · 已回復'}{recent.rollback === 'failed' && ' · 回復失敗'}{(recent.compensation === 'failure' || recent.compensation === 'unknown') && ' · 回復失敗或結果不明'}
+      <br/>代價（NF 佔用指標，非金額）：{change && change.costBefore !== null && change.costAfter !== null ? `${change.costBefore.toFixed(3)} → ${change.costAfter.toFixed(3)}` : '未記錄'}</p>}
+    {!recent && decisions.length > 0 && <p className="border-t pt-2">最近 AI 操作：尚無實際動作</p>}
+  </section>}
+  <details data-testid="agent-assurance" className="space-y-2 rounded border p-3" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary className="font-bold">閉環保證{data && <span role="status" className="ml-2">{label(data.status)} · {manual ? '手動接管' : '自動閉環'}{data.needsRenegotiation && ' · 需要重新協商'}</span>}</summary>
     {loadFailed && <p role="alert" className="text-red-700">保證資料讀取失敗，顯示內容可能不是最新。</p>}
     {actionFailed && <p role="alert" className="text-red-700">模式切換結果未確認，請核對最新狀態後再操作。</p>}
@@ -125,6 +149,7 @@ function Panel({ roundId, onRenegotiate }: Props) {
       <AgentEvidence data={data} name={name} />
     </>}
   </details>
+  </div>
 }
 
 // Agent evidence can also identify a workload by its human-readable name.
@@ -173,7 +198,7 @@ export function AgentEvidence({ data, name }: EvidenceProps) {
       <h4 className="font-bold">過往量測成效</h4>
       {data.memory.length === 0 && <p>尚無紀錄。</p>}
       {data.memory.map(row => <p key={row.action} className="break-all">
-        {row.action} · 樣本 {row.samples} · 改善 {row.improved} · 退步 {row.regressed} · 達標 {row.met}
+        {row.action} · 樣本 {row.samples} · 品質改善 {row.improved}{row.costReduced !== undefined && ` · 僅降成本 ${row.costReduced}`} · 品質退步 {row.regressed} · 達標 {row.met}
       </p>)}
     </section>
   </>

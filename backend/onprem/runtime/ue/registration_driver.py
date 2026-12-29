@@ -2,6 +2,7 @@
 from dataclasses import asdict
 import json
 
+from backend.onprem.domain.evidence.registration import SOCKET
 from backend.onprem.runtime.ue.free_ran import pod_manifest
 
 
@@ -28,6 +29,10 @@ class ResidentPodRenderer:
         ue = next(c for c in spec['containers'] if c['name'] == 'ue')
         ue['command'] = self.registration_profile.command()
         ue.pop('args', None)
+        # The traffic sidecar can stay Ready when a reconnect stalls after closing the UE socket.
+        # Test the local inode only. Never send NAS or restart a UE for a readiness failure.
+        ue['readinessProbe'] = dict(exec=dict(command=['sh', '-c', 'test -S "$1"', 'check', SOCKET]),
+                                    periodSeconds=20, failureThreshold=1, timeoutSeconds=3)
         ue['volumeMounts'].append({'name': 'ue-control', 'mountPath': '/run/fru-control'})
         spec['volumes'].append({'name': 'ue-control', 'emptyDir': {'medium': 'Memory'}})
         init = next(c for c in spec['initContainers'] if c['name'] == 'config')
@@ -47,8 +52,6 @@ class ResidentPodRenderer:
                 readOnlyRootFilesystem=True, capabilities=dict(drop=['ALL'], add=['NET_RAW'])),
                 volumeMounts=[dict(name='traffic-tmp', mountPath='/tmp')])
             manager_container(traffic, image=profile.traffic_manager_image)
-            if traffic.get('command') != ['/usr/local/bin/cityverse-traffic-manager']:
-                raise ValueError('Pinned idle traffic manager required; legacy traffic image rejected')
             spec['containers'].append(traffic)
             spec['volumes'].append(dict(name='traffic-tmp', emptyDir={}))
             for container in spec['containers'] + spec['initContainers']:

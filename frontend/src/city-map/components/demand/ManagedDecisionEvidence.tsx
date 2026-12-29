@@ -8,7 +8,7 @@ const kbps = new Intl.NumberFormat('zh-TW')
 const ratio = (n: number | null) => n === null ? '—' : `${(n*100).toFixed(1)}%`
 const cost = (n: number | null) => n === null ? '—' : n.toFixed(3)
 const reasons: Record<string,string> = {
-  qos_improved:'服務達標率提高', cost_reduced:'降低成本且服務品質未退步', no_benefit:'未改善服務或成本',
+  qos_improved:'套用後樣本的服務達標率較高',cost_reduced:'站點占用成本降低，未偵測到目標缺口擴大（量測值仍可能變動）', no_benefit:'未改善服務或成本',
   qos_regression:'服務品質退步', incomparable:'量測無法比較', measurement_timeout:'量測逾時', interrupted:'驗證中斷'
 }
 const mbps = new Intl.NumberFormat('zh-TW', { minimumFractionDigits: 3, maximumFractionDigits: 3 })
@@ -43,22 +43,24 @@ export function ManagedDecisionEvidence({ view }: { view: DiscussionView }) {
   const readbacks = view.qosReadbacks ?? []
   const effect = view.nfImpact
   const operation = view.managedPlan?.operationId ?? view.systemAuthorization?.operationId
-  if (!provenance.length && !readbacks.length && !operation) return null
+  if (!provenance.length && !readbacks.length && !operation && !effect) return null
 
   const models = [...new Set(provenance.flatMap(row=>row.reportedModel?[row.reportedModel]:[]))]
-  return <details aria-label="決策與量測紀錄" className="space-y-2" data-testid="managed-decision-evidence"><summary>決策與量測紀錄</summary>
-    {models.length>0&&<p>API 回覆模型 {models.join('、')}</p>}
-    {effect&&<div className="space-y-1 rounded border p-2">
-      <p className="font-semibold">{effect.deployment} · {reasons[effect.reason]??effect.reason}</p>
-      <p>服務達標率 {ratio(effect.beforeMetRatio)} → {ratio(effect.afterMetRatio)}</p>
+  return <>
+    {effect&&<div className="space-y-1 rounded border border-emerald-200 bg-emerald-50/40 p-2 break-words">
+      <p className="font-semibold">AI 操作 {effect.deployment} · {reasons[effect.reason]??effect.reason}</p>
+      <p>服務達標率（派送前樣本 → 套用後樣本，不代表因果） {ratio(effect.beforeMetRatio)} → {ratio(effect.afterMetRatio)}</p>
       <p>站點占用成本合計 {cost(effect.beforeCost)} → {cost(effect.afterCost)}</p>
-      <p>{effect.rollback==='failed'?'回滾失敗，請檢查部署與連線':effect.rollback==='success'?'已回滾':
+      <p>{effect.rollback==='failed'?'回合內回滾失敗（當時紀錄，非目前狀態）；請以實驗報告的清理結果核對部署與連線':effect.rollback==='success'?'已回滾':
         effect.rollbackRequired?'等待回滾':'保留調整'}</p>
     </div>}
+    <details aria-label="決策與量測紀錄" className="space-y-2" data-testid="managed-decision-evidence"><summary>決策與量測紀錄</summary>
+    {models.length>0&&<p>API 回覆模型 {models.join('、')}</p>}
     {operation&&<p className="break-all">正式操作 <a className="underline" href={apiBaseUrl()+withQuery(api.operation,{operationId:operation})}>{operation}</a></p>}
     {provenance.length>0&&<details><summary>模型回覆識別碼</summary><ul>{provenance.map(row=><li key={row.responseId} className="break-all">
       {row.role} · {row.phase} · {row.responseId}{!row.reportedModel&&row.requestedModel&&` · 請求模型 ${row.requestedModel}`}
     </li>)}</ul></details>}
     {readbacks.length>0&&<ul className="space-y-2">{readbacks.map(row=><Readback key={row.operationId} evidence={row}/>)}</ul>}
-  </details>
+    </details>
+  </>
 }
