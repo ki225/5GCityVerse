@@ -1,13 +1,6 @@
 import json
 import time
 
-from opentelemetry import trace
-
-
-def current_trace_id():
-    context = trace.get_current_span().get_span_context()
-    return format(context.trace_id, '032x') if context.is_valid else None
-
 
 def initialize(db):
     db.execute('CREATE TABLE IF NOT EXISTS audit_cursor (last_id INTEGER NOT NULL)')
@@ -22,7 +15,6 @@ def initialize(db):
 
 
 def emit(db, run, source, kind, *, level='info', ue=None, resource=None, site=None, operation=None, at=None, **detail):
-    detail.setdefault('traceId', current_trace_id())
     db.execute("""INSERT INTO observation_events
         (at,roundId,source,kind,level,ueId,resource,site,operation,detail) VALUES(?,?,?,?,?,?,?,?,?,?)""",
         (time.time() if at is None else at, run, source, kind, level, ue, resource, site, operation,
@@ -44,17 +36,11 @@ def read_events(db, filters, since, before, limit, until=None):
             args.append(filters[key])
     if filters.get('q'):
         conditions.append("""instr(lower(printf('%s %s %s %s %s %s %s %s %s',
-            kind,source,level,roundId,ueId,resource,site,operation,
-            CASE kind WHEN 'queued' THEN json_remove(detail,'$.traceparent') ELSE detail END)),lower(?)) > 0""")
+            kind,source,level,roundId,ueId,resource,site,operation,detail)),lower(?)) > 0""")
         args.append(filters['q'])
     rows = db.execute('SELECT * FROM observation_events WHERE ' + ' AND '.join(conditions)
                       + ' ORDER BY at DESC,id DESC LIMIT ?', [*args, limit + 1])
-    result = []
-    for row in rows:
-        detail = json.loads(row['detail'])
-        detail.pop('traceparent', None)  # Internal: links the start worker to its request.
-        result.append(dict(row, traceId=detail.pop('traceId', None), detail=detail))
-    return result
+    return [dict(row, detail=json.loads(row['detail'])) for row in rows]
 
 
 def demand_events(db, run, row, changes, sequence, sites, decision):
@@ -104,7 +90,8 @@ def decision_events(db, snapshot, offset, sites):
         choice = row.get('inputSummary') or {}
         receipt = fields.get('readback') or {}
         rollback = (fields.get('rollback') or {}).get('status')
-        kind = 'rollback_' + rollback if rollback else row['phase']
+        kind = ('rollback_' + rollback if rollback else
+                'rollback_pending' if fields.get('rollbackPending') else row['phase'])
         emit(db, snapshot['roundId'], 'nf' if receipt.get('deployment') or rollback else 'ai', kind,
              operation=row['callId'], resource=choice.get('deployment') or receipt.get('deployment'),
              level='error' if kind in ('failed', 'rollback_failed') else 'info',
@@ -130,7 +117,6 @@ def service_event(db, snapshot, row, sample):
     emit(db, snapshot['roundId'], 'qos', 'sla_' + status, ue=row['ueId'], resource=row.get('upfId'),
          level='warning' if status == 'violated' else 'info', demandId=key, before=previous, after=status,
          sequence=sample['sequence'])
-    return status
 
 def migrate_rounds(db):
     from backend.onprem.core.time_codec import seconds

@@ -48,6 +48,13 @@ class CityDemandRepository(Journal):
                        "offer_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, revision TEXT NOT NULL, terms_json TEXT NOT NULL, "
                        "status TEXT NOT NULL, choice INTEGER, result_revision TEXT, created_at TEXT NOT NULL, settled_at TEXT)")
 
+            db.execute("CREATE TABLE IF NOT EXISTS city_demand_origins (run_id TEXT PRIMARY KEY, origin_json TEXT NOT NULL)")
+
+    @staticmethod
+    def _origin(db, run_id):
+        origin = db.execute("SELECT origin_json FROM city_demand_origins WHERE run_id=?", (run_id,)).fetchone()
+        return json.loads(origin[0]) if origin else None
+
     @staticmethod
     def _run(db, city_id, run_id):
         row = db.execute("SELECT * FROM city_demand_runs WHERE run_id=? AND city_id=?",
@@ -91,6 +98,11 @@ class CityDemandRepository(Journal):
         }
         if "managementGoals" in source:
             result["managementGoals"] = source["managementGoals"]
+            if "automaticOperations" in source:
+                result["automaticOperations"] = source["automaticOperations"]
+        origin = self._origin(db, row["run_id"])
+        if origin:
+            result["intentOrigin"] = origin
         result['orchestration'] = self._discussion_view(db, row, source['scenarioDemandRef']['revision'])
         if "managementGoals" in source:
             report = self._management_report(db, row["run_id"], revision, result["nativeExecution"],
@@ -126,13 +138,13 @@ class CityDemandRepository(Journal):
             fail(404, 'draft.not_found', 'Scenario demand revision was not found')
         return json.loads(row[0])
 
-    def discussion_view(self, city_id, run_id, revision):
+    def discussion_view(self, city_id, run_id, revision, *, targets=None):
         with self.read() as db:
             row = db.execute('SELECT * FROM city_demand_runs WHERE city_id=? AND run_id=?',
                              (city_id, run_id)).fetchone()
             if row is None:
                 fail(404, 'draft.not_found', 'Scenario demand was not found')
-            return self._discussion_view(db, row, revision)
+            return self._discussion_view(db, row, revision, targets=targets)
 
     def discussion_for_run(self, run_id):
         with self.read() as db:
@@ -141,7 +153,7 @@ class CityDemandRepository(Journal):
                 fail(404, 'draft.not_found', 'Scenario demand was not found')
             return self._discussion_view(db, row, str(row['head_revision']))
 
-    def _discussion_view(self, db, row, revision):
+    def _discussion_view(self, db, row, revision, *, targets=None):
         from backend.onprem.domain.intents.discussion_readmodel import empty_discussion
         from backend.onprem.domain.scenarios.decision_results import discussion
         run = row['run_id']
@@ -150,7 +162,15 @@ class CityDemandRepository(Journal):
         if saved:
             snapshot = json.loads(saved[0])
             if snapshot['startupReceipt']['scenarioRevision'] == revision:
-                return discussion(snapshot)
+                view = discussion(snapshot)
+                if targets is not None:
+                    from backend.onprem.domain.intents.intent_report import project
+                    from backend.onprem.domain.scenarios.round_verdict import round_verdict
+                    view.update(project(snapshot.get("stage"), round_verdict(snapshot, targets),
+                                        contract=snapshot.get("intentContract"), observed_at=snapshot.get("observedAt"),
+                                        quality_targets=targets, handoff=snapshot.get("humanHandoff"),
+                                        recovery=snapshot.get("intentRecovery"), control=snapshot.get("iterationControl")))
+                return view
         return empty
 
     @staticmethod
@@ -223,7 +243,7 @@ class CityDemandRepository(Journal):
                    (run_id, revision, text, now))
         events.emit(db, run_id, 'user', 'draft_saved', revision=revision)
 
-    def create(self, request, source, now):
+    def create(self, request, source, now, *, origin=None):
         city_id = request["cityDefinitionRef"]["cityId"]
         with self.write() as db:
             run_id = "sc08-" + str(uuid4())
@@ -232,13 +252,36 @@ class CityDemandRepository(Journal):
             db.execute("INSERT INTO city_demand_runs VALUES(?,?,?,?,?,?,?,?)",
                        (run_id, city_id, 1, "draft", now, now, None, request["requestId"]))
             self._write_version(db, run_id, "1", source, now)
+            if origin:
+                db.execute("INSERT INTO city_demand_origins VALUES(?,?)", (run_id, encoded(origin)))
             return self._view(db, self._run(db, city_id, run_id))
 
     def get(self, city_id, run_id, revision=None):
         with self.read() as db:
             return self._view(db, self._run(db, city_id, run_id), revision)
 
-    def source(self, city_id, run_id, revision=None, *, require_frozen=False):
+    def latest_editable(self, city_id):
+        """The draft the operator continues after a refresh, or None.
+
+        The newest draft that can still be edited (not frozen, never started) wins; when several coexist the most
+        recently updated one is chosen, ties going to the later run id. A newer frozen draft that never produced a
+        round (a freeze whose start failed or was interrupted) is returned with editable=False so the UI copies it.
+        """
+        with self.read() as db:
+            rows = db.execute("SELECT run_id, head_revision, state FROM city_demand_runs WHERE city_id=? "
+                              "ORDER BY updated_at DESC, run_id DESC", (city_id,)).fetchall()
+            for row in rows:
+                run = row["run_id"]
+                if row["state"] == "draft" and not self._native_started(db, run):
+                    return dict(runId=run, revision=str(row["head_revision"]), editable=True)
+                if row["state"] == "frozen" and db.execute("SELECT 1 FROM rounds WHERE round_id=?", (run,)).fetchone() is None:
+                    return dict(runId=run, revision=str(row["head_revision"]), editable=False)
+                if row["state"] == "draft":
+                    continue
+                break  # a frozen draft that ran: older drafts are history, not work in progress
+        return None
+
+    def source(self, city_id, run_id, revision=None, *, require_frozen=False, with_origin=False):
         with self.read() as db:
             row = self._run(db, city_id, run_id)
             selected = revision or str(row["head_revision"])
@@ -248,7 +291,8 @@ class CityDemandRepository(Journal):
                 if selected != str(row["head_revision"]):
                     fail(409, "draft.version_conflict", "Only the frozen final revision can be admitted")
             self._view(db, row, selected)
-            return self._source(db, row, selected)
+            source = self._source(db, row, selected)
+            return (source, self._origin(db, run_id)) if with_origin else source
 
     def update(self, city_id, run_id, expected_revision, demands, now, validate):
         with self.write() as db:

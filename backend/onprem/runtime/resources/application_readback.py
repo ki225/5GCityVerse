@@ -1,4 +1,4 @@
-"""Read and verify native application Pods against their manifests."""
+"""Read and verify application Pods against their manifests."""
 import json
 from backend.onprem.domain.intents.contracts import compact_json_digest as digest
 from copy import deepcopy
@@ -19,9 +19,42 @@ def application_echo_container(application_probe, probe_image):
         securityContext=dict(allowPrivilegeEscalation=False, readOnlyRootFilesystem=True,
             runAsNonRoot=True, runAsUser=65532, seccompProfile=dict(type='RuntimeDefault'),
             capabilities=dict(drop=['ALL'])),
+        # The readiness exec shares the echo server's CPU quota with time-sensitive replies.
         readinessProbe=dict(exec=dict(command=['/usr/local/bin/cityverse-traffic-manager', '--application-echo-check', '127.0.0.1:'+echo_port]),
-            periodSeconds=2, timeoutSeconds=1),
-        resources=dict(requests=dict(cpu='10m',memory='16Mi'),limits=dict(cpu='100m',memory='32Mi')))
+            periodSeconds=10, timeoutSeconds=1),
+        resources=dict(requests=dict(cpu='10m',memory='16Mi'),limits=dict(cpu='500m',memory='32Mi')))
+
+
+def combine_echo_readiness(containers, template):
+    """Local policy (not 3GPP): one kubelet HTTP check per Pod verifies both TCP listeners and UDP echo.
+
+    The shared Pod netns lets the echo sidecar see both listeners. Any other probe shape stays unchanged.
+    """
+    echo = template.get('application_probe')
+    if not echo:
+        return
+    boxes = {c['name']: c for c in containers}
+    listeners = list(template['direction_listeners'].values())
+    group = [boxes[v['container']] for v in listeners] + [boxes[echo['container']]]
+    probes = [c.get('readinessProbe', {}) for c in group]
+    check = application_echo_container(echo, '')['readinessProbe']['exec']
+    actions = [{'tcpSocket': {'port': v['port']}} for v in listeners] + [{'exec': check}]
+    tunable = {'periodSeconds', 'timeoutSeconds', 'failureThreshold', 'successThreshold'}
+    if (any('startupProbe' in c for c in group) or len({c.get('image') for c in group}) != 1
+            or any({k: v for k, v in p.items() if k not in tunable} != a for p, a in zip(probes, actions))
+            or len({(p.get('failureThreshold', 3), p.get('successThreshold', 1)) for p in probes}) != 1):
+        return
+    ul, dl = (format(v['port'], '04X') for v in listeners)
+    # The echo process checks /proc/net/tcp{,6} in this Pod and sends a real loopback echo.
+    # No TCP handshake with iperf, shell process or runtime exec in the steady state.
+    group[-1].setdefault('env', []).append(dict(name='CITYVERSE_ECHO_TCP_PORTS', value=f'{ul} {dl}'))
+    group[-1]['readinessProbe'] = dict(
+        {k: v for k, v in probes[-1].items() if k in tunable},
+        httpGet=dict(path='/readyz', port=echo['port']),
+        periodSeconds=min(5, *(p.get('periodSeconds', 10) for p in probes)),
+        timeoutSeconds=min(p.get('timeoutSeconds', 1) for p in probes))
+    for container in group[:-1]:
+        del container['readinessProbe']
 
 
 def application_echo_service_ports(application_probe):

@@ -2,6 +2,7 @@ from backend.onprem.domain.city.definitions import distance_m
 from dataclasses import dataclass, field, replace
 import hashlib
 import ipaddress
+import math
 import re
 
 from backend.onprem.runtime.ue import latency_model as lm
@@ -9,6 +10,7 @@ from backend.onprem.runtime.ue import latency_model as lm
 MANAGED = {'ue': ('ueTun0',), 'gnb': ('eth0', 'n3'), 'upf': ('n3', 'n6', 'upfgtp')}
 NETEM_LIMIT = 10000
 HTB_RATE = '10gbit'
+HTB_BPS = 10_000_000_000
 # Handle namespace owned by this feature: only these roots are ever replaced or deleted.
 ROOT_NETEM_HANDLE = 'cafd:'
 HTB_HANDLE = 'cafe:'
@@ -16,7 +18,17 @@ FILTER_PRIO = '7'
 DEFAULT_ROOT_KINDS = ('noqueue', 'pfifo_fast', 'fq_codel', 'mq', 'pfifo', 'bfifo', 'fq')
 FIRST_MINOR = 0x100
 MAX_MINOR = 0xfff
+DEFAULT_MINOR = 1   # catch-all class (htb default) of a classful interface; below FIRST_MINOR, never a peer
 UDP = 17
+CELL_PARENT_MINOR = 2   # shared parent class of a capacity-limited gNB n3 uplink (below FIRST_MINOR, never a peer)
+CHILD_FLOOR_BPS = 1_000_000
+MIN_CHILD_BPS = 1000   # smallest class rate used when many classes share a small parent
+MTU_BYTES = 1500
+# Real UDP traffic is mostly smaller than the MTU and arrives in bursts, so a limit sized in MTU packets filled up (tail
+# drop) at about 0.7 utilisation. The limit counts packets of this size plus a burst allowance, with a floor.
+NETEM_PACKET_BYTES = 700
+NETEM_BURST_PACKETS = 32
+NETEM_MIN_LIMIT = 100
 
 
 @dataclass(frozen=True)
@@ -49,6 +61,7 @@ class UpfNode:
     tier: str
     position: tuple
     n3_ip: str
+    capacity_bps: int | None = None   # UPF throughput limit per direction; None = no limit
 
 
 @dataclass(frozen=True)
@@ -77,16 +90,37 @@ class ClassRule:
 
 
 @dataclass(frozen=True)
+class Capacity:
+    rate_bps: int
+    queue_ms: float
+    parent: bool = False   # classes hang under one shared parent class (gNB n3) instead of each being capped alone
+    parent_bps: int | None = None   # rate of that parent class when it differs from rate_bps (UPF n3 downlink)
+    children: int = 0               # classes under the parent (UPF only): their rate floors never sum above its rate
+
+    @property
+    def parent_rate(self):
+        return self.parent_bps or self.rate_bps
+
+    @property
+    def effective_bps(self):
+        return min(self.rate_bps, self.parent_rate) if self.parent else self.rate_bps
+
+
+@dataclass(frozen=True)
 class InterfacePlan:
     dev: str
     root: Netem | None = None
     classes: tuple = ()
+    default: Netem | None = None     # catch-all class of a classful interface (traffic no class matches)
     segment: str | None = None       # segment of a root netem
     wait: bool = False               # the device appears asynchronously (ueTun0 per PDU session)
+    capacity: Capacity | None = None  # shared cell capacity of a classful interface
 
     @property
     def mode(self):
-        return 'root' if self.root is not None else 'classful' if self.classes else 'clear'
+        if self.root is not None:
+            return 'root'
+        return 'classful' if self.classes or (self.default is not None and self.capacity is not None) else 'clear'
 
 
 @dataclass(frozen=True)
@@ -168,6 +202,9 @@ def desired_state(model, topology):
             root = ue_roots.get(ue.pod)
             plans[ue.pod] = PodPlan(ue.pod, 'ue', 'ue', (InterfacePlan(
                 'ueTun0', root, segment='access-uplink' if root else None, wait=True),))
+    cap_bps = lm.cell_capacity_bps(model)
+    cap = Capacity(cap_bps, model.cell_queue_ms, parent=True) if cap_bps else None
+    cap_down = Capacity(cap_bps, model.cell_queue_ms) if cap_bps else None
     upf_n3 = {u.upf_id: [] for u in topology.upfs}
     for gnb in sorted(topology.gnbs, key=lambda g: g.gnb_id):
         peers = [upfs[key] for key in sorted(routes[gnb.gnb_id])]
@@ -180,7 +217,7 @@ def desired_state(model, topology):
         backhaul_classes = _classes(((upf.n3_ip, None, backhaul_netem(model, gnb, upf), upf.upf_id)
                                      for upf in peers), 'backhaul-uplink')
         plans[gnb.pod] = PodPlan(gnb.pod, gnb.container or gnb.gnb_id, 'gnb',
-                                 (InterfacePlan('eth0', classes=access_classes), InterfacePlan('n3', classes=backhaul_classes)))
+                                 (InterfacePlan('eth0', classes=access_classes), InterfacePlan('n3', classes=backhaul_classes, capacity=cap)))
     for upf in sorted(topology.upfs, key=lambda u: u.upf_id):
         if not upf.pod:
             continue
@@ -189,8 +226,12 @@ def desired_state(model, topology):
                          for gnb, _ in served), 'backhaul-downlink')
         apps = _classes(applications[upf.upf_id], 'service-uplink')
         replies = tuple(replace(rule, source=True, segment='service-downlink') for rule in apps)
+        limit = upf.capacity_bps if served and upf.capacity_bps else None
+        down_cap = cap_down if limit is None else Capacity(cap_bps or limit, model.cell_queue_ms, parent=True,
+                                                          parent_bps=limit, children=len(down))
+        up_cap = None if limit is None else Capacity(limit, model.cell_queue_ms, parent=True, children=len(apps))
         plans[upf.pod] = PodPlan(upf.pod, upf.container or upf.upf_id, 'upf', (
-            InterfacePlan('n3', classes=down), InterfacePlan('n6', classes=apps),
+            InterfacePlan('n3', classes=down, capacity=down_cap), InterfacePlan('n6', classes=apps, capacity=up_cap),
             InterfacePlan('upfgtp', classes=replies)))
     return plans, records
 
@@ -224,8 +265,17 @@ def clear_plan(pod, container, role):
 
 # ---- tc command generation -------------------------------------------------
 
-def _netem_args(netem):
-    args = ['netem', 'limit', str(NETEM_LIMIT), 'delay', f'{netem.delay_us}us']
+def netem_limit(capacity, netem):
+    """Packet limit of a capacity-limited class: queue_ms of line-rate packets plus those in the delay line."""
+    if capacity is None:
+        return NETEM_LIMIT
+    per_ms = capacity.effective_bps / 8 / NETEM_PACKET_BYTES / 1000
+    return max(NETEM_MIN_LIMIT, NETEM_BURST_PACKETS
+               + math.ceil(per_ms * (capacity.queue_ms + (netem.delay_us + netem.jitter_us) / 1000)))
+
+
+def _netem_args(netem, limit=NETEM_LIMIT):
+    args = ['netem', 'limit', str(limit), 'delay', f'{netem.delay_us}us']
     if netem.jitter_us:
         args.append(f'{netem.jitter_us}us')
     if netem.loss_pct:
@@ -242,23 +292,63 @@ def root_command(iface):
     if iface.mode == 'root':
         return ['tc', 'qdisc', 'replace', 'dev', iface.dev, 'root', 'handle', ROOT_NETEM_HANDLE, *_netem_args(iface.root)]
     if iface.mode == 'classful':
-        return ['tc', 'qdisc', 'replace', 'dev', iface.dev, 'root', 'handle', HTB_HANDLE, 'htb', 'default', '0',
+        default = f'{DEFAULT_MINOR:x}' if iface.default is not None else '0'
+        return ['tc', 'qdisc', 'replace', 'dev', iface.dev, 'root', 'handle', HTB_HANDLE, 'htb', 'default', default,
                 'direct_qlen', str(NETEM_LIMIT)]
     return None
 
 
-def class_commands(dev, rule):
+def _bit(bps):
+    return f'{int(bps)}bit'
+
+
+def class_rates(capacity):
+    """(parent minor or None, rate bps, ceil bps) of a peer class."""
+    if capacity is None:
+        return None, HTB_BPS, HTB_BPS
+    if capacity.parent:
+        floor = CHILD_FLOOR_BPS
+        if capacity.children:
+            floor = max(MIN_CHILD_BPS, min(floor, capacity.parent_rate // capacity.children))
+        return CELL_PARENT_MINOR, min(floor, capacity.parent_rate), capacity.rate_bps
+    return None, capacity.rate_bps, capacity.rate_bps
+
+
+def parent_command(dev, capacity):
+    return ['tc', 'class', 'replace', 'dev', dev, 'parent', HTB_HANDLE, 'classid', f'{HTB_HANDLE}{CELL_PARENT_MINOR:x}',
+            'htb', 'rate', _bit(capacity.parent_rate), 'ceil', _bit(capacity.parent_rate)]
+
+
+def class_commands(dev, rule, capacity=None):
     """tc argv for one class. A u32 filter is deleted and re-added: `filter replace` keeps an existing match."""
     minor = f'{rule.minor:x}'
+    parent, rate, ceil = class_rates(capacity)
+    parent = HTB_HANDLE if parent is None else f'{HTB_HANDLE}{parent:x}'
     match = ['match', 'ip', 'src' if rule.source else 'dst', rule.dst + '/32']
     if rule.proto is not None:
         match += ['match', 'ip', 'protocol', str(rule.proto), '0xff']
     return [
-        ['tc', 'class', 'replace', 'dev', dev, 'parent', HTB_HANDLE, 'classid', HTB_HANDLE + minor, 'htb',
-         'rate', HTB_RATE, 'ceil', HTB_RATE, 'quantum', '60000'],
-        ['tc', 'qdisc', 'replace', 'dev', dev, 'parent', HTB_HANDLE + minor, 'handle', minor + ':', *_netem_args(rule.netem)],
+        ['tc', 'class', 'replace', 'dev', dev, 'parent', parent, 'classid', HTB_HANDLE + minor, 'htb',
+         'rate', _bit(rate) if capacity else HTB_RATE, 'ceil', _bit(ceil) if capacity else HTB_RATE, 'quantum', '60000'],
+        ['tc', 'qdisc', 'replace', 'dev', dev, 'parent', HTB_HANDLE + minor, 'handle', minor + ':',
+         *_netem_args(rule.netem, netem_limit(capacity, rule.netem))],
         ['tc', 'filter', 'del', *_filter_ref(dev, rule.minor)],
         ['tc', 'filter', 'add', *_filter_ref(dev, rule.minor), *match, 'flowid', HTB_HANDLE + minor]]
+
+
+def default_commands(dev, netem, capacity=None):
+    minor = f'{DEFAULT_MINOR:x}'
+    if capacity is None:
+        return [
+            ['tc', 'class', 'replace', 'dev', dev, 'parent', HTB_HANDLE, 'classid', HTB_HANDLE + minor, 'htb',
+             'rate', HTB_RATE, 'ceil', HTB_RATE, 'quantum', '60000'],
+            ['tc', 'qdisc', 'replace', 'dev', dev, 'parent', HTB_HANDLE + minor, 'handle', minor + ':', *_netem_args(netem)]]
+    parent, rate, ceil = class_rates(capacity)
+    return [
+        ['tc', 'class', 'replace', 'dev', dev, 'parent', HTB_HANDLE if parent is None else f'{HTB_HANDLE}{parent:x}',
+         'classid', HTB_HANDLE + minor, 'htb', 'rate', _bit(rate), 'ceil', _bit(ceil), 'quantum', '60000'],
+        ['tc', 'qdisc', 'replace', 'dev', dev, 'parent', HTB_HANDLE + minor, 'handle', minor + ':',
+         *_netem_args(netem, netem_limit(capacity, netem))]]
 
 
 def _quote(word):
@@ -271,7 +361,7 @@ def _line(argv):
 
 READBACK = ('for d in "$@"; do if ip link show dev "$d" >/dev/null 2>&1; then echo "== $d"; '
             'tc qdisc show dev "$d" || exit 1; echo "## filter"; tc filter show dev "$d" parent ' + HTB_HANDLE
-            + ' 2>/dev/null || true; else echo "== $d missing"; fi; done\n')
+            + ' 2>/dev/null || true; echo "## class"; tc class show dev "$d" 2>/dev/null || true; else echo "== $d missing"; fi; done\n')
 _KNOWN_ROOTS = '|'.join([f'"netem {ROOT_NETEM_HANDLE}"', f'"htb {HTB_HANDLE}"']
                         + [f'"{kind} 0:"' for kind in DEFAULT_ROOT_KINDS] + ['""'])
 
@@ -300,15 +390,29 @@ def apply_script(plan):
         else:
             root = _line(root_command(iface)) + ' || fail=1'
             if iface.mode == 'classful':
-                # HTB has no change operation: the classful root is replaced only when it is not already ours.
-                body.append(f'  [ "$r" = "htb {HTB_HANDLE}" ] || {root}')
+                # HTB has no change operation: the classful root is replaced only when it is not already ours,
+                # or when its class tree has the other shape (a parent class cannot be added under live classes).
+                parented = iface.capacity is not None and iface.capacity.parent
+                shape = (f"$4==\"root\" && $3!=\"{HTB_HANDLE}{CELL_PARENT_MINOR:x}\"" if parented
+                         else f"$3==\"{HTB_HANDLE}{CELL_PARENT_MINOR:x}\" || $5==\"{HTB_HANDLE}{CELL_PARENT_MINOR:x}\"")
+                body += [f"  wrong=0; tc class show dev {dev} | awk '$2==\"htb\" && ({shape}) {{f=1}} END {{exit !f}}' && wrong=1",
+                         f'  if [ "$r" = "htb {HTB_HANDLE}" ] && [ "$wrong" = 0 ]; then :; else',
+                         f'    [ "$r" != "htb {HTB_HANDLE}" ] || tc qdisc del dev {dev} root || fail=1',
+                         f'    {root}', '  fi']
+                if parented:
+                    body.append('  ' + _line(parent_command(dev, iface.capacity)) + ' || fail=1')
             else:
                 body.append('  ' + root)
+            if iface.mode == 'classful' and iface.default is not None:
+                for argv in default_commands(dev, iface.default, iface.capacity):
+                    body.append('  ' + _line(argv) + ' || fail=1')
             for rule in iface.classes:
-                for argv in class_commands(dev, rule):
+                for argv in class_commands(dev, rule, iface.capacity):
                     body.append('  ' + _line(argv) + (' 2>/dev/null || true' if argv[2] == 'del' else ' || fail=1'))
             if iface.mode == 'classful':
-                keep = ' ' + ' '.join(f'{HTB_HANDLE}{r.minor:x}' for r in iface.classes) + ' '
+                minors = ([r.minor for r in iface.classes] + ([DEFAULT_MINOR] if iface.default is not None else [])
+                          + ([CELL_PARENT_MINOR] if iface.capacity is not None and iface.capacity.parent else []))
+                keep = ' ' + ' '.join(f'{HTB_HANDLE}{m:x}' for m in minors) + ' '
                 body += [
                     f'  keep="{keep}"',
                     f'  for h in $(tc filter show dev {dev} parent {HTB_HANDLE} 2>/dev/null | '
@@ -332,6 +436,11 @@ def apply_script(plan):
 
 def read_script(plan):
     return 'set -u\nset -- ' + ' '.join(i.dev for i in plan.interfaces) + '\n' + READBACK
+
+
+def split_readback(text):
+    """{dev: its own section}, byte-identical to a single-device readback (stored baselines compare raw text)."""
+    return {part[3:].split()[0]: part for part in re.split(r'(?m)^(?=== )', text) if part.startswith('== ')}
 
 
 # ---- readback parsing and comparison --------------------------------------
@@ -362,28 +471,50 @@ def _parse_netem(words):
     return (delay, jitter, loss)
 
 
+_RATE = re.compile(r'^([0-9.]+)([KMGkmg]?)bit$')
+_RATE_SCALE = {'': 1, 'k': 1e3, 'm': 1e6, 'g': 1e9}
+
+
+def _bps(token):
+    match = _RATE.match(token or '')
+    return None if match is None else float(match.group(1)) * _RATE_SCALE[match.group(2).lower()]
+
+
 def parse_readback(text):
-    """{dev: {present, root: (kind, handle[, d, j, l]) | None, classes: {minor: (d, j, l)}, filters: {minor: set}}}"""
+    """{dev: {present, root: (kind, handle[, d, j, l]) | None, classes: {minor: (d, j, l)}, filters: {minor: set},
+    limits: {minor: netem packet limit}, rates: {minor: (rate bps, ceil bps)}, parents: {minor: 'root' | parent minor}}}"""
     state, dev, section, current = {}, None, 'qdisc', None
     for raw in (text or '').splitlines():
         line = raw.strip()
         if raw.startswith('== '):
             parts = raw[3:].split()
             dev, section, current = parts[0], 'qdisc', None
-            state[dev] = dict(present=len(parts) == 1, root=None, classes={}, filters={})
+            state[dev] = dict(present=len(parts) == 1, root=None, classes={}, filters={}, limits={}, rates={}, parents={})
             continue
         if dev is None or not line:
             continue
-        if line == '## filter':
-            section = 'filter'
+        if line in ('## filter', '## class'):
+            section = line[3:]
             continue
         words = line.split()
+        if section == 'class':
+            if words[0] == 'class' and len(words) > 4 and words[1] == 'htb' and words[2].startswith(HTB_HANDLE):
+                minor = int(words[2][len(HTB_HANDLE):], 16)
+                state[dev]['parents'][minor] = ('root' if words[3] == 'root' else int(words[4][len(HTB_HANDLE):], 16)
+                                                if words[3] == 'parent' and words[4].startswith(HTB_HANDLE) else None)
+                rate = _bps(words[words.index('rate') + 1]) if 'rate' in words else None
+                ceil = _bps(words[words.index('ceil') + 1]) if 'ceil' in words else None
+                state[dev]['rates'][minor] = (rate, ceil)
+            continue
         if section == 'qdisc' and words[0] == 'qdisc' and len(words) > 3:
             kind, handle = words[1], words[2]
             if words[3] == 'root':
                 state[dev]['root'] = (kind, handle, *_parse_netem(words)) if kind == 'netem' else (kind, handle)
             elif words[3] == 'parent' and kind == 'netem' and words[4].startswith(HTB_HANDLE):
-                state[dev]['classes'][int(words[4][len(HTB_HANDLE):], 16)] = _parse_netem(words)
+                minor = int(words[4][len(HTB_HANDLE):], 16)
+                state[dev]['classes'][minor] = _parse_netem(words)
+                if 'limit' in words and words.index('limit') + 1 < len(words):
+                    state[dev]['limits'][minor] = int(words[words.index('limit') + 1])
         elif section == 'filter':
             flows = [i for i, w in enumerate(words) if w.lstrip('*') == 'flowid']  # iproute2 prints '*flowid'
             if words[0] == 'filter' and flows and 'fh' in words and flows[0] + 1 < len(words):
@@ -420,6 +551,37 @@ def expected_matches(rule):
     return matches
 
 
+def _rate_near(observed, want):
+    return observed is not None and abs(observed - want) <= 0.01 * want
+
+
+def _capacity_in_sync(iface, observed):
+    """Class shape (parent class, rates, queue limits) of a classful interface equals what its capacity plan sets."""
+    capacity = iface.capacity
+    parent, rate, ceil = class_rates(capacity)
+    parented = capacity is not None and capacity.parent
+    rates, parents = observed.get('rates', {}), observed.get('parents', {})
+    if (CELL_PARENT_MINOR in rates) != parented:
+        return False
+    if parented and not all(_rate_near(v, capacity.parent_rate) for v in rates[CELL_PARENT_MINOR]):
+        return False
+    if capacity is not None and iface.default is not None:  # the default class of a capacity-limited interface
+        got = rates.get(DEFAULT_MINOR)
+        if observed.get('limits', {}).get(DEFAULT_MINOR) != netem_limit(capacity, iface.default):
+            return False
+        if rates and (got is None or not _rate_near(got[0], rate) or not _rate_near(got[1], ceil)
+                      or parents.get(DEFAULT_MINOR) != (parent if parent is not None else 'root')):
+            return False
+    for rule in iface.classes:
+        got = rates.get(rule.minor)
+        if observed.get('limits', {}).get(rule.minor) != netem_limit(capacity, rule.netem):
+            return False
+        if rates and (got is None or not _rate_near(got[0], rate) or not _rate_near(got[1], ceil)
+                      or parents.get(rule.minor) != (parent if parent is not None else 'root')):
+            return False
+    return True
+
+
 def compare(plan, state):
     """(in_sync, drift): drift None, 'missing' (no own rule left), 'changed', 'device-absent' or 'foreign'."""
     problems, own_seen = [], False
@@ -443,10 +605,13 @@ def compare(plan, state):
                 problems.append('changed')
         else:
             want = {r.minor: r for r in iface.classes}
-            if not (owner == 'own' and root[0] == 'htb' and set(observed['classes']) == set(want)
+            default = {DEFAULT_MINOR} if iface.default is not None else set()
+            if not (owner == 'own' and root[0] == 'htb' and _capacity_in_sync(iface, observed)
+                    and set(observed['classes']) == set(want) | default
                     and set(observed['filters']) == set(want)
                     and all(_close(observed['classes'][m], r.netem) and observed['filters'][m] == expected_matches(r)
-                            for m, r in want.items())):
+                            for m, r in want.items())
+                    and (iface.default is None or _close(observed['classes'][DEFAULT_MINOR], iface.default))):
                 problems.append('changed')
     if not problems:
         return True, None
@@ -456,6 +621,3 @@ def compare(plan, state):
         return False, 'device-absent'
     expected_rules = any(i.mode != 'clear' for i in plan.interfaces)
     return False, 'missing' if expected_rules and not own_seen else 'changed'
-
-
-# ---- serialisation (mutation target <-> plan) -----------------------------

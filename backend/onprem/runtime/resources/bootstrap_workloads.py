@@ -11,6 +11,21 @@ from backend.onprem.runtime.resources.kube_cache import KubectlError
 WORKLOADS = {'Pod', 'StatefulSet', 'Deployment'}
 
 
+def nrf_list_ready(result):
+    # TS 29.510 §§6.1.3.2.3.1, 6.1.6.2.25: an empty UriList may omit _links.
+    if not isinstance(result, dict):
+        return False
+    count = result.get('totalItemCount')
+    links = result.get('_links', {})
+    if not isinstance(links, dict) or ('totalItemCount' in result and (type(count) is not int or count < 0)):
+        return False
+    if count == 0:
+        return not links or set(links) == {'self'}
+    items = links.get('item')
+    return isinstance(items, list) and bool(items) and all(
+        isinstance(item, dict) and isinstance(item.get('href'), str) and item['href'] for item in items)
+
+
 def owned_by(obj, uid):
     return any(ref.get('controller') and ref['uid'] == uid
                for ref in obj['metadata'].get('ownerReferences', []))
@@ -117,7 +132,7 @@ class BootstrapWorkloads:
         elif probe['protocol'] == 'nrf-http':
             route = (f'/api/v1/namespaces/{self.cache.namespace}/pods/{name}:{probe["port"]}/proxy/'
                      'nnrf-nfm/v1/nf-instances?nf-type=NRF&limit=1')
-            if isinstance(json.loads(await self.client.run('get', '--raw', route, timeout=6)).get('_link'), dict):
+            if nrf_list_ready(json.loads(await self.client.run('get', '--raw', route, timeout=6))):
                 return 'NRF NF instances'
         raise RuntimeError(f'{probe["protocol"]} probe not ready')
 

@@ -4,6 +4,11 @@ from __future__ import annotations
 
 PROFILE_FIELDS = {'port', 'count', 'intervalMs', 'responseTimeoutMs', 'lateGraceMs'}
 # Retained sampler windows are bounded by packets, not only by window count.
+# Local policy (not 3GPP): the built-in load is 200 probes over ~5s to cut UE and echo overhead. Fewer
+# samples make loss granularity 0.5% (was 0.1%) and RTT percentiles coarser. Finer loss targets keep
+# the full-resolution profile.
+ECHO_PROBE_PROFILE = dict(port=5301, count=200, intervalMs=25, responseTimeoutMs=200, lateGraceMs=100)
+FULL_RESOLUTION_ECHO_PROFILE = dict(ECHO_PROBE_PROFILE, count=1000, intervalMs=5)
 
 
 def validate_profile(profile, timeout=10):

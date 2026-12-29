@@ -12,6 +12,8 @@ CONFIG_FIELDS = {
     'backhaulJitterRatio': 'backhaul_jitter_ratio', 'serviceJitterRatio': 'service_jitter_ratio',
     'accessLossPerKm': 'access_loss_per_km', 'backhaulLossPerKm': 'backhaul_loss_per_km',
     'serviceLossPerKm': 'service_loss_per_km',
+    'cellCapacityMbps': 'cell_capacity_mbps', 'cellQueueMs': 'cell_queue_ms',
+    'upfCapacityMbps': 'upf_capacity_mbps',
 }
 CONFIG_KEYS = frozenset({'enabled', 'tierMs', *CONFIG_FIELDS})
 
@@ -36,11 +38,21 @@ class LatencyModel:
     access_jitter_ratio: float | None = None
     backhaul_jitter_ratio: float | None = None
     service_jitter_ratio: float | None = None
+    cell_capacity_mbps: float = 50.0
+    cell_queue_ms: float = 60.0
+    upf_capacity_mbps: float = 0.0
 
     def __post_init__(self):
         a = _number(self.a_ms_per_m, 'a_ms_per_m')
         b = _number(self.b_ms_per_m, 'b_ms_per_m')
         _number(self.service_ms_per_m, 'service_ms_per_m')
+        _number(self.cell_capacity_mbps, 'cell_capacity_mbps')
+        queue = _number(self.cell_queue_ms, 'cell_queue_ms')
+        upf = _number(self.upf_capacity_mbps, 'upf_capacity_mbps')
+        if upf and not 1 <= upf <= 10000:
+            raise ValueError('upf_capacity_mbps must be 0 (off) or between 1 and 10000')
+        if (self.cell_capacity_mbps or upf) and not 1 <= queue <= 1000:
+            raise ValueError('cell_queue_ms must be between 1 and 1000 ms')
         if not a > b:
             raise ValueError('latency model requires a_ms_per_m > b_ms_per_m (access must cost more than backhaul)')
         if not hasattr(self.tier_ms, 'keys') or set(self.tier_ms) != set(TIERS):
@@ -133,6 +145,9 @@ def model_from_config(raw):
     if tiers is not None and (not isinstance(tiers, dict) or set(tiers) - set(TIERS)):
         raise ValueError('latencyModel.tierMs accepts only edge, distributed and central')
     overrides = {name: raw[key] for key, name in CONFIG_FIELDS.items() if key in raw}
+    for key in ('cell_capacity_mbps', 'upf_capacity_mbps'):
+        if key in overrides and overrides[key] is None:
+            overrides[key] = 0
     model = LatencyModel(tier_ms={**DEFAULT_LATENCY_MODEL.tier_ms, **(tiers or {})}, **overrides)
     return model, enabled
 
@@ -141,3 +156,32 @@ def load_latency_model(compiled):
     """(model, enabled) from the compiled city; absent configuration means disabled."""
     raw = (((compiled or {}).get('city') or {}).get('transportDelay') or {}).get('latencyModel')
     return model_from_config(raw)
+
+
+def cell_capacity_bps(model):
+    """Per-gNB N3 capacity in bit/s per direction; None when the shared bottleneck is off."""
+    return round(model.cell_capacity_mbps * 1_000_000) if model.cell_capacity_mbps > 0 else None
+
+
+def slot_capacity_mbps(slot, model):
+    """Capacity (Mbit/s per direction) of a compiled upfSlots row: its own value or the model default; 0 = off."""
+    value = slot.get('capacityMbps') if isinstance(slot, dict) else None
+    if value is None:
+        return model.upf_capacity_mbps
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or not 1 <= value <= 10000:
+        raise ValueError('upfSlots capacityMbps must be between 1 and 10000')
+    return float(value)
+
+
+def upf_capacity_bps(model, compiled, upf_id):
+    """Per-direction capacity of one UPF in bit/s (shared UPF: latencyModel; slot: its row, else the model default);
+    None = no limit, also for an unknown id."""
+    shared = (((compiled or {}).get('bootstrap') or {}).get('upf') or {}).get('name')
+    static = ((compiled or {}).get('city') or {}).get('upfs') or ()
+    if upf_id is not None and (upf_id == shared or any(u['name'] == upf_id for u in static)):
+        mbps = model.upf_capacity_mbps
+    else:
+        rows = ((compiled or {}).get('city') or {}).get('upfSlots') or ()
+        slot = next((s for s in rows if s.get('id') == upf_id), None)
+        mbps = slot_capacity_mbps(slot, model) if slot is not None else 0
+    return round(mbps * 1_000_000) if mbps and mbps > 0 else None

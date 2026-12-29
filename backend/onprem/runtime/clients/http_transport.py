@@ -1,4 +1,4 @@
-"""Common native HTTP transport restrictions."""
+"""Common HTTP transport restrictions."""
 from urllib.request import HTTPRedirectHandler
 
 
