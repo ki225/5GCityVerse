@@ -16,6 +16,7 @@ from backend.onprem.domain.scenarios.lifecycle import round_released
 from backend.onprem.domain.scenarios.management_report import startup_proven, upf_health
 from backend.onprem.storage.core.connection import OperationalError, SQLITE_BUSY, SQLITE_LOCKED
 from backend.onprem.domain.city.scenario import ScenarioDefinition
+from backend.onprem.domain.evidence.registration import ue_exited
 from backend.onprem.orchestration.observations.data_plane import (
     EVIDENCE_INTERVAL_SECONDS, SMF_REFRESH_SECONDS, _cached_smf_view, _smf_view, closing_summary, collect)
 from backend.onprem.intents.planning import scenario_tasks
@@ -726,6 +727,26 @@ class CityScenarioExecution:
         for row in current['startupReceipt']['demands']:
             demands.setdefault(row['ueId'], []).append(row['demandId'])
 
+        async def replace_exited(ue, ids, row, resident):
+            """Caller holds 'ue:<id>'. Any doubt raises, which keeps the restore blocked."""
+            cell = next(c for c in self.context.bootstrap_commission.compiled['city']['gnbs']
+                        if c['id'] == resident['servingGnbId'])
+            old = resident['podUid']
+            # Local Pod replacement (not 3GPP); the new UE registers per TS 23.502 §4.2.2.2.2 without a PDU Session.
+            new = await self.context.city_bootstrap.reattach(ue, cell, old)
+            if (new['state'], new['ueId'], new['servingGnbId']) != ('registered', ue, cell['id']) \
+                    or new['podUid'] == old:
+                raise RuntimeError('Exited UE Pod replacement is unproven')
+            ops = await self.demand_ops(run, body, dict(row, podName=new['podName'], podUid=new['podUid']))
+            native = await ops.control('status')
+            binding = next(b for b in ops.commission.bindings if b.ue_id == ue)
+            if (native['supi'], native['registrationState'], native['sessionState']) != (
+                    binding.supi, 'registered', 'absent'):
+                raise RuntimeError('Replaced UE is not registered without a PDU Session')
+            for demand in ids:  # The rows keep their original Pod identity as evidence.
+                await self.save(run, demand, pduEstablished=False)
+            LOG.warning('Round %s: replaced one exited UE Pod before UPF retirement', run)
+
         async def release(slot):
             for ue, ids in demands.items():
                 async with self.context.resource_locks.hold('ue:' + ue, timeout=None):
@@ -735,12 +756,38 @@ class CityScenarioExecution:
                     # A blocked demand keeps its session; the idle-UPF check then blocks the scale-down.
                     if any(r.get('cleanupStatus') != 'verified' for r in rows) or not resident.get('podName'):
                         continue
-                    ops = await self.demand_ops(run, body, dict(rows[0], podName=resident['podName'],
-                                                                podUid=resident['podUid']))
+                    name, uid = resident['podName'], resident['podUid']
+                    ops = await self.demand_ops(run, body, dict(rows[0], podName=name, podUid=uid))
+
+                    def exited_original(rows):
+                        """Local repair: only the original Pod of this retiring slot whose UE container exited."""
+                        now, cache = self.context.city_bootstrap.residents.get(ue, {}), self.context.kube_cache
+                        gnb = now.get('servingGnbId')
+                        if not (uid and gnb and (now.get('podName'), now.get('podUid')) == (name, uid)
+                                and len(rows) == len(ids) and {r['demandId'] for r in rows} == set(ids)
+                                and all((r.get('cleanupStatus'), r.get('upfId'), r.get('podName'), r.get('podUid'),
+                                         r.get('actualGnbId')) == ('verified', slot, name, uid, gnb) for r in rows)
+                                and 'Pod' not in cache.errors):
+                            return False
+                        pod = cache.get('Pod', name, uid=uid)
+                        return bool(pod and not pod['metadata'].get('deletionTimestamp')
+                                    and pod.get('status', {}).get('phase') == 'Running' and ue_exited(pod))
+
+                    if exited_original(rows):
+                        await replace_exited(ue, ids, rows[0], resident)
+                        continue
                     native = await ops.control('status')
                     if (native['sessionState'] == 'active'
                             and (await ops._session_target(native)).get('upfId') == slot):
-                        await ops.reconnect()
+                        try:
+                            await ops.reconnect()
+                        except Exception:  # Never cancellation. The UE may have exited while re-registering.
+                            latest = await asyncio.to_thread(self.store.current, run)
+                            rows = [r for r in latest['startupReceipt']['demands'] if r['demandId'] in ids]
+                            if not exited_original(rows):
+                                raise
+                            await replace_exited(ue, ids, rows[0], self.context.city_bootstrap.residents[ue])
+                            continue
                         for demand in ids:
                             await self.save(run, demand, pduEstablished=False)
 
