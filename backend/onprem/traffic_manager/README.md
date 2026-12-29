@@ -1,6 +1,6 @@
 # 流量管理器
 
-每個 UE 與 N6 Pod 的 `traffic` 容器內以 PID 1 執行一個 Go manager,管理 iperf3 流量與應用回聲探測。由根目錄 `make image-traffic` 建置參考映像。
+每個 UE 與 N6 Pod 的 `traffic` 容器內以 PID 1 執行一個 Go manager,管理 iperf3 流量與應用回聲探測。
 
 ```text
 Python transport → 持久 HTTP 連線 → Go manager → 固定的 Bash worker → iperf3
@@ -41,14 +41,14 @@ manager 啟動時對內嵌的 `legacy.sh` 與 `tuned.sh` 計算 SHA-256,分別�
 | `closed_gc.go` | 已關閉工作的保留條件與舊資料清理 |
 | `application_probe.go`、`application_echo_cohort.go` | UDP 探測、統計與 echo 服務;接收批次與 TCP 開關批次協定 |
 | `build.py`、`iperf_build.py`、`worker_scripts.py` | 匯出 worker 腳本供 Go embed、iperf3 建置與雜湊 |
-| `Dockerfile`、`go.mod` | 映像組裝(預設 target 使用 stock iperf3)與 Go 模組 |
+| `Dockerfile`、`go.mod` | 映像組裝（固定使用修補後的 iperf3）與 Go 模組 |
 | `patches/` | iperf3 3.21 的計量時鐘與單一 UDP listener 補丁 |
 | `scripts/` | `build.py` 匯出的 detached、批次、分片與 free-ran 變體腳本 |
 | `*_test.go` | 單元測試:探測、清冊、連續工作、控制 fence、唯讀觀測與程序版本 |
 
 ## 建置
 
-一般用根目錄的 `make image-traffic`。需要 Linux amd64、Go、gcc、make、autotools、靜態 libc 開發檔、Docker BuildKit,以及 ESnet 3.21 原始碼封存(`https://codeload.github.com/esnet/iperf/tar.gz/refs/tags/3.21`,SHA256 已釘選在 builder)。
+在根目錄執行 `make images` 可建置所有映像。單獨執行 `make image-traffic` 需要 Linux amd64、Go、gcc、make、autotools、靜態 libc 開發檔、Docker BuildKit,以及 ESnet 3.21 原始碼封存(`https://codeload.github.com/esnet/iperf/tar.gz/refs/tags/3.21`,SHA256 已釘選在 builder)。
 
 1. **匯出 worker 並編譯**:靜態 Linux amd64 執行檔,不下載 Go 依賴。
 
@@ -56,31 +56,31 @@ manager 啟動時對內嵌的 `legacy.sh` 與 `tuned.sh` 計算 SHA-256,分別�
 python backend/onprem/traffic_manager/build.py --iperf3-source /path/to/iperf-3.21.tar.gz
 ```
 
-2. **建映像**:`udp-single-listener` target 套用兩個 iperf3 補丁,UE 與接收端都需要。
+2. **建置映像** `udp-single-listener` 使用上一步修補的 iperf3，供 UE 與接收端共用。
 
 ```bash
 docker build --network=none --platform linux/amd64 --target udp-single-listener \
-  -t cityverse/traffic-manager:reference backend/onprem/traffic_manager
+  -t cityverse/traffic-manager:fru-v1 backend/onprem/traffic_manager
 ```
 
 3. **確認內容**
 
 ```bash
-docker run --rm --user 1000:1000 --read-only --entrypoint sh cityverse/traffic-manager:reference -ec \
+docker run --rm --user 1000:1000 --read-only --entrypoint sh cityverse/traffic-manager:fru-v1 -ec \
   'test -x /usr/local/bin/cityverse-traffic-manager && test "$(command -v iperf3)" = /usr/local/bin/iperf3 && iperf3 --version'
 ```
 
 4. **匯出 OCI 封存**:部署以 OCI **manifest digest** 為準,不是 Docker 的 image ID。
 
 ```bash
-python backend/onprem/images/amf-upstream-image/export_oci.py --image cityverse/traffic-manager:reference --output /path/to/layout
+python backend/onprem/images/amf-upstream-image/export_oci.py --image cityverse/traffic-manager:fru-v1 --output /path/to/layout
 tar -C /path/to/layout -cf traffic-manager.oci.tar oci-layout index.json blobs
 ```
 
 - 建置收據(含補丁與執行檔雜湊)在 `.tmp/traffic-manager-build/iperf3-build.json`。
 - `build-images.py values` 會讀封存的實際 digest 並印出匯入指令,UE sidecar 與應用的 client/server profile 都綁定同一個 digest;在新節點用本機重建的封存即可,digest 可以不同。
 - 映像用 `IfNotPresent`,不假設已發布到遠端。
-- 預設 Docker target 保留 stock iperf3。
+- 映像只提供已套用兩個補丁的 iperf3。
 
 測試:匯出 worker 後在本目錄執行 `go test ./...`(Linux)。
 

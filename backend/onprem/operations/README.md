@@ -6,16 +6,17 @@
 |---|---|
 | `deployment/commission_city.py` | 渲染工作負載計畫、設定本機儲存、建立主機網路並寫出原生環境 `environment.json` |
 | `deployment/decommission_city.py` | 移除記錄的命名空間、volume 與網路連結 |
-| `deployment/service_launcher.py` | 管理 API 與前端行程,見[啟動器](../../../docs/onprem-launchers.md) |
-| `deployment/native_env.py`、`native_runtime.py` | 原生環境檢查與執行期準備 |
-| `deployment/host_n6.py`、`policy_callback.py` | N6 主機路由與 PCF 回呼 |
+| `deployment/service_launcher.py` | 管理 API 與前端行程 |
+| `deployment/cluster_env.py`、`cluster_runtime.py` | 原生環境檢查與執行期準備 |
+| `deployment/host_n6.py` | N6 主機路由 |
 | `provisioning/subscribers.py` | 透過 WebConsole 佈建 UE 用戶 |
 | `provisioning/commissioned_subscribers.py` | 依佈建結果的身分對照決定用戶名冊 |
+| `collectors/tc_stats.py` | 匯出 gNB 與 UPF 的 Linux 流量控制計數器供 Prometheus 採樣 |
 | `collectors/upf.py` | UPF 核心收集器,見 [UPF_COLLECTOR.md](collectors/UPF_COLLECTOR.md) |
 
 ## 用戶佈建
 
-`setup.sh` 在 WebConsole 就緒後自動執行。依賴釘選的 free5GC v4.2.2 WebConsole(submodule `3878732bd6b16e6c9c26e87c2d107e58a9965f33`):[SubsData model](https://github.com/free5gc/webconsole/blob/3878732bd6b16e6c9c26e87c2d107e58a9965f33/backend/WebUI/model_subs_data.go)、[認證 web model](https://github.com/free5gc/webconsole/blob/3878732bd6b16e6c9c26e87c2d107e58a9965f33/backend/WebUI/model_web_auth_subs.go)、[HTTP handlers](https://github.com/free5gc/webconsole/blob/3878732bd6b16e6c9c26e87c2d107e58a9965f33/backend/WebUI/api_webui.go)、[路由](https://github.com/free5gc/webconsole/blob/3878732bd6b16e6c9c26e87c2d107e58a9965f33/backend/WebUI/routers.go)。
+`setup.sh` 在 WebConsole 就緒後自動執行[用戶佈建](provisioning/subscribers.py)。[部署設定](../../../infrastructure/onprem/values.yaml) 以 digest 釘選 free5GC `v4.3.1` 的 WebUI 映像。
 
 | 項目 | 規則 |
 |---|---|
