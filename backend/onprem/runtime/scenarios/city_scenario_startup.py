@@ -251,6 +251,10 @@ class CityScenarioExecution:
             await self.save(run, initialUpfPlan=plan)
             if start:
                 await self._start_upf(run, body, config, plan, samples, wire)
+                if plan['strategy'] == 'offered' and plan['startup']['status'] == 'applied':
+                    # Local policy: pre-expansion samples predate the new path; re-read all paths together.
+                    from backend.onprem.orchestration.managed_rounds.initial_upf import observe_paths
+                    await observe_paths(self.context.kube_cache, {*samples, candidate['name']}, samples)
         # Local policy: a spare whose write is neither proven nor proven absent or undone is never adopted.
         if plan and not startup_proven(plan):
             setup_error = setup_error or 'Startup UPF change is unproven; end this round'
@@ -263,8 +267,10 @@ class CityScenarioExecution:
 
         def limits(name, assigned, ue):
             from backend.onprem.orchestration.managed_rounds.initial_upf import path_load, pressure
-            ceilings = path_load(self.context.kube_cache, samples, name).get('ceilingBps')
-            return pressure(ceilings, wire, assigned, ue)
+            load = path_load(self.context.kube_cache, samples, name)
+            # None age: no usable reading. An age without a ceiling: measured, limit unknown (not unlimited).
+            return dict(pressure(load.get('ceilingBps'), wire, assigned, ue),
+                        egressObservedAgeSeconds=load.get('ageSeconds'))
 
         async def worker(demand):
             row = by_id[demand.demand_id]
