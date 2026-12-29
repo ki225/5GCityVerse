@@ -41,22 +41,25 @@ class Delegation:
                 raise ApplicationError(403, "policy.agent_unavailable", "No active agent may execute the action")
 
         failure = "rejected"
+        unwritten = dict(status="skipped", deployment=choice.get("deployment"), written=False)
         try:
             await send("sent")
             await check()
             await send("accepted")
             await check()
-            failure = "escalated"
             actions = DecisionActions(self.context, self.providers, recheck=check, deployment=grant.get("deployment"),
                                       control_revision=grant.get("controlRevision"))
             with agent_gateway.call("action", choice["kind"], roundId=run, agent=agent):
+                failure = "escalated"
                 result = await actions.execute(run, body, choice)
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as error:
+            if failure == "rejected":
+                error.safe_evidence = unwritten
             await close("cancelled")
             raise
         except Exception as error:
             if failure == "rejected":  # Never reached the executor.
-                error.safe_evidence = dict(status="skipped", deployment=choice.get("deployment"), written=False)
+                error.safe_evidence = unwritten
             await close(failure)
             raise
         await close("completed")

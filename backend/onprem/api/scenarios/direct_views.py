@@ -5,7 +5,7 @@ import time
 
 from backend.onprem.domain.evidence.topology import project_topology, unknown_nodes
 from backend.onprem.domain.scenarios.connection_progress import project_connections
-from backend.onprem.domain.scenarios.demand import PROFILE_IDS
+from backend.onprem.domain.scenarios.demand import PROFILE_IDS, ue_allocation
 from backend.onprem.domain.scenarios.decision_funnel import decision_funnel
 from backend.onprem.domain.scenarios.decision_verification import verification
 from backend.onprem.domain.scenarios.lifecycle import scenario_lifecycle, round_released
@@ -83,7 +83,7 @@ def current_view(snapshot, context, summary, live_demands=None):
     counts = progress['counts']
     total = progress['requestedUes']
     stamp = next((s['observedAt'] for s in reversed(snapshot.get('recentIntervals', []))), None)
-    result.update(perUe=rows, allocation=dict(total=total, baselineUes=total, events={}),
+    result.update(perUe=rows, allocation=ue_allocation(total),
                   counts=dict(allocated=counts['allocated'], registered=counts['registered'],
                               pduEstablished=counts['pduEstablished'], trafficVerified=counts['receiverVerified']),
                   trafficCounts=dict(scope='selected-round-ues', selected=len(rows), requested=total,

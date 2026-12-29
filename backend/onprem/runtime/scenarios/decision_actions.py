@@ -223,6 +223,7 @@ class DecisionActions:
         self.context = context
         self.config = config
         self.cache = context.kube_cache
+        self.write_started = False
 
     async def undo(self, run, body, applied, *, resumed=False):
         if resumed:
@@ -336,6 +337,7 @@ class DecisionActions:
                         if (before["metadata"]["uid"], before["metadata"]["generation"], before["spec"]["replicas"]) != self.deployment:
                             raise RuntimeError("UPF changed during session verification")
                     owned = before["metadata"]["generation"] + (count != previous)
+                    self.write_started = True
                     write = asyncio.create_task(resize(before, count))
                     if cancelled := await finish(write):
                         raise cancelled
@@ -382,4 +384,10 @@ class DecisionActions:
     async def execute(self, run, body, action):
         if set(action) != {"kind", "deployment", "replicas"} or action["kind"] != "scale_nf":
             raise ValueError("Only configured NF replica changes are allowed")
-        return await self.scale(action, run=run, body=body)
+        try:
+            return await self.scale(action, run=run, body=body)
+        except (Exception, asyncio.CancelledError) as error:
+            # Such as a timeout while waiting for the capacity lock: proof that no write was sent.
+            if not self.write_started and not hasattr(error, "safe_evidence"):
+                error.safe_evidence = dict(status="skipped", deployment=action["deployment"], written=False)
+            raise

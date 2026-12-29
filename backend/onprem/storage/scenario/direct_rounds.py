@@ -10,7 +10,7 @@ from backend.onprem.storage.scenario.events import emit, demand_events, decision
 from backend.onprem.domain.intents.quality_targets import (
     LOSS_METRIC, RATE_METRIC, RTT_METRIC, offered_load, path_identity)
 from backend.onprem.domain.scenarios.assurance import WINDOWS
-from backend.onprem.domain.scenarios.demand import idle_snapshot
+from backend.onprem.domain.scenarios.demand import idle_snapshot, ue_allocation
 from backend.onprem.domain.scenarios.management_report import (
     freeze_final, initial_placement, new_report, project, record_baseline)
 from backend.onprem.domain.evidence.measurements import receiving_at
@@ -333,7 +333,7 @@ class DirectRounds:
         for field in ('intentContract', 'intentFeasibility', 'intentContext'):
             if field in body:
                 value[field] = body[field]
-        value['allocation'].update(baselineUes=count, total=count)
+        value['allocation'] = ue_allocation(count)
         if 'managementGoals' in body:
             value['managementReport'] = new_report(run, definition['scenarioRevision'], body.get('intentId'),
                                                    body['managementGoals'])

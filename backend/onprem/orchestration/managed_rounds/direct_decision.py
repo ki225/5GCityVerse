@@ -63,6 +63,11 @@ def options(values):
     return {"type": "string", "enum": list(values)}
 
 
+def applied_after_failure(evidence):
+    """False only when the change was proven unwritten or restored; None leaves the result for a human to confirm."""
+    return False if evidence.get("written") is False or evidence.get("status") == "success" else None
+
+
 class DirectDecisionRunner:
     def __init__(self, context, config):
         self.context = context
@@ -691,9 +696,11 @@ class DirectDecisionRunner:
                 await outcome("execution_cancelled")
                 if tasks:
                     tasks = management_tasks.fail(tasks, "scenario.ai_cancelled", canceled=True)
+                evidence_now = getattr(error, "safe_evidence", {})
+                proven = phase == "execution" and applied_after_failure(evidence_now) is False
                 await event("cancelled", outcome="cancelled", errorCode="scenario.ai_cancelled",
                             operationStep=getattr(error, "operation_step", None), cancelledPhase=phase,
-                            diagnostic=getattr(error, "safe_evidence", {}))
+                            diagnostic=evidence_now, **({"applied": False} if proven else {}))
                 raise
             except Exception as error:
                 evidence_now = getattr(error, "safe_evidence", {})
@@ -715,6 +722,8 @@ class DirectDecisionRunner:
                 code = getattr(error, "code", None) or f"scenario.ai_{phase}_{type(error).__name__}"
                 detail = str(error) or type(error).__name__
                 cause = error.__cause__
+                # An expired deadline surfaces as TimeoutError; the evidence sits on the cancellation it wraps.
+                diagnostic = getattr(error, "safe_evidence", getattr(cause, "safe_evidence", {}))
                 step = getattr(error, "operation_step", None) or getattr(cause, "operation_step", None)
                 source = None
                 advisory = {}
@@ -742,7 +751,7 @@ class DirectDecisionRunner:
                     "failed",
                     **({"choice": choice} if tasks and kind not in (None, "hold") else {}),
                     outcome="failed",
-                    applied=False if phase == "execution" else None,
+                    applied=applied_after_failure(diagnostic) if phase == "execution" else None,
                     **advisory,
                     errorCode=code,
                     error=" ".join(filter(None, (advisory.get("reason"), detail)))[:600],
@@ -750,7 +759,7 @@ class DirectDecisionRunner:
                     operationStep=step,
                     timeoutSource=source,
                     provenance=provenance,
-                    diagnostic=getattr(error, "safe_evidence", getattr(cause, "safe_evidence", {})),
+                    diagnostic=diagnostic,
                 )
                 LOG.warning(
                     "scenario_decision_failed round=%s phase=%s code=%s detail=%s",
