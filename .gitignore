@@ -52,10 +52,6 @@ tmp/
 !/tests/
 /tests/*
 
-!/docs/
-/docs/*
-!/docs/onprem-launchers.md
-!/docs/onprem-walkthrough.md
 .kube/
 .pytest_cache/
 .ruff_cache/
