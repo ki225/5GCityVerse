@@ -14,8 +14,8 @@ import { operationStatus, type NetworkStatus } from '../../../theme/status'
 import type { NativeExecution } from '../../../services/intent/cityDemandWorkspace'
 import { PulseValue } from '../CityMotion'
 import { CatalogState } from './CatalogState'
-import { ManagementGoals, hasAuthorization } from './ManagementGoals'
-import { objectiveLabels, qosPolicySummary, emptyManagementGoals as defaultGoals } from '../../domain/managementGoals'
+import { ManagementGoals } from './ManagementGoals'
+import { objectiveLabels, observationOnly, qosPolicySummary, emptyManagementGoals as defaultGoals } from '../../domain/managementGoals'
 const taskStatus:Record<string,string>={
   completed:'完成',skipped:'略過',pending:'待執行',running:'執行中',failed:'失敗',blocked:'受阻',canceled:'取消'
 }
@@ -105,16 +105,15 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,ta
   const goals=state.managementGoals??defaultGoals
   const [goalsPending,setGoalsPending]=useState(false)
   // 只擋仍可編輯的草稿；frozen 與已啟動情境的恢復、重試不受影響。
-  const automatic=hasAuthorization(goals)&&Boolean(state.draft?.automaticOperations || model.hasUnsavedChanges() && !hasAuthorization(state.draft?.managementGoals??defaultGoals))
-  const oldAuthorization=editable&&!automatic&&hasAuthorization(goals),held=editable&&(goalsPending||oldAuthorization)
+  const held=editable&&goalsPending
   const demand=state.demands.length===1?state.demands[0]:undefined
   const trafficDirection=demand && catalog?.catalog.services[demand.serviceId]?.trafficProfiles[demand.traffic.profileId]?.direction
   const reconciling=state.uncertain&&!state.launchStage
   // 本機策略：含舊版直接 QER 欄位的草稿不得啟動；重新保存（或複製）只移除該欄位，不新增任何授權。
   const legacyRate=Boolean(state.draft?.managementGoals?.sessionAmbrKbps)&&!state.draft?.nativeExecution.submission
+  const frozenObserver=state.draft?.status==='frozen'&&!state.draft.nativeExecution.submission&&
+    !state.launchStage&&!state.operationRef&&observationOnly(state.draft.managementGoals)
   const dirty=legacyRate||!state.draft||state.draft.status==='draft'&&(!state.managementGoals||model.hasUnsavedChanges())
-  // 舊版凍結但未送出的草稿帶有預先授權：只能複製到新草稿；啟動中或待查詢的操作不受影響。
-  const staleAuthorization=state.draft?.status==='frozen'&&!locked&&!state.draft.nativeExecution.submission&&!state.launchStage&&!state.operationRef&&!automatic&&hasAuthorization(goals)
   async function save(){
     if(!state.managementGoals&&model.editable())model.setManagementGoals(defaultGoals)
     await model.save()
@@ -167,7 +166,7 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,ta
           {editable&&<button type="button" aria-label={action+' '+d.ueId} onClick={()=>onSelectDemand?.({kind:'move',id:d.demandId})}>{action}</button>}
         </div>
       })}</div>
-      {held&&<p role="status" className="text-xs text-amber-700">{oldAuthorization?'請先到 AI 管理目標「取消舊授權」，再重新保存。':'AI 管理目標有未處理的輸入或建議，處理或清除後才能保存。'}
+      {held&&<p role="status" className="text-xs text-amber-700">AI 管理目標有未處理的輸入或建議，處理或清除後才能保存。
         <button type="button" onClick={onGoals} className="ml-2 min-h-9 rounded border px-3">前往處理</button></p>}
       <div className="learning-actions text-xs">
         <button type="button" title={addHint}disabled={!editable||Boolean(addHint)} onClick={()=>onSelectDemand?.({kind:'place'})} className="min-h-9 rounded border px-3">{terms.addDemand}</button>
@@ -182,7 +181,7 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,ta
       </div>
       </div>
       <div role="tabpanel" id="learn-goals-panel" aria-labelledby="learn-goals-tab" hidden={tab!=='goals'} className="space-y-3">
-      <ManagementGoals demands={state.demands} trafficDirection={trafficDirection} value={goals} onChange={model.setManagementGoals} disabled={!editable} pccAvailable={catalog.limits?.dynamicPcc===true} onDirty={setGoalsPending} limits={catalog.limits} automatic={automatic}
+      <ManagementGoals demands={state.demands} trafficDirection={trafficDirection} value={goals} onChange={model.setManagementGoals} disabled={!editable} pccAvailable={catalog.limits?.dynamicPcc===true} onDirty={setGoalsPending}
         scope={state.draft?{cityId:state.draft.cityDefinitionRef.cityId,runId:state.draft.scenarioRunId,revision:state.draft.revision,phase:'setup'}:undefined}
         saved={editable&&!state.launchStage&&!legacyRate&&!model.hasUnsavedChanges()}/>
       <section className="learning-summary text-xs" aria-label="本次生效設定">
@@ -197,21 +196,20 @@ export function CityDemandWorkspaceView({state,model,onStarted,onSelectDemand,ta
           <div><dt>自動擴縮資源</dt><dd>{goals.qosPolicy?.allowPathTrial?'僅撤銷後試用一個 UPF':goals.allowScaling?'允許':'不允許'}</dd></div>
           <div><dt>自動重新連線</dt><dd>{goals.allowReconnect?'允許':'不允許'}</dd></div>
           <div><dt>決策次數上限</dt><dd>{goals.maxDecisions} 次</dd></div>
-          <div><dt className="shrink-0">PCF QoS 政策</dt><dd className="min-w-0 text-right">{goals.qosPolicy ? qosPolicySummary(goals.qosPolicy, trafficDirection, state.demands) : '未授權'}</dd></div>
+          <div><dt className="shrink-0">PCF QoS 政策</dt><dd className="min-w-0 text-right">{goals.qosPolicy ? qosPolicySummary(goals.qosPolicy, trafficDirection, state.demands) : '無指定政策'}</dd></div>
         </dl>
         </details>
         {legacyRate&&<p role="status" className="text-amber-700">此設定含已停用的直接 QER 限速（僅供歷史查看），不會執行，也不會轉為 PCF 授權。{state.draft?.status==='draft'?'請按「保存管理目標」移除後再啟動。':'請複製到新草稿後再啟動。'}</p>}
-        <p role="status">{dirty?'尚未保存，保存後才能啟動。':'已保存。'}</p>
+        <p role="status">{frozenObserver?'此舊草稿僅支援觀測，請複製後再啟動。':dirty?'尚未保存，保存後才能啟動。':'已保存。'}</p>
       </section>
-      {staleAuthorization&&<p role="status" className="text-xs text-amber-700">此草稿含已移除的預先授權，請複製到新草稿後再啟動。</p>}
-      {state.draft?.status==='frozen'&&!locked&&!state.draft.nativeExecution.submission&&(state.error||legacyRate||staleAuthorization)&&
-        <button type="button" disabled={state.pending||state.uncertain} className="text-xs underline" onClick={model.copyUnstarted}>複製到新草稿並清除授權</button>}
+      {state.draft?.status==='frozen'&&!locked&&!state.draft.nativeExecution.submission&&(state.error||legacyRate||frozenObserver)&&
+        <button type="button" disabled={state.pending||state.uncertain} className="text-xs underline" onClick={model.copyUnstarted}>複製到新草稿啟用 AI 管理</button>}
       {/* 重新註冊（TS 23.502 §4.2.2）不是換手（§4.9），不保留原 PDU 工作階段。 */}
       <p data-testid="city-reattach-notice" className="text-xs text-amber-700">換 gNB 會重新註冊（非換手）並斷線；要求連線保持者會被阻擋。</p>
       <div className="learning-actions text-xs">
         <button type="button" disabled={held || state.pending || needsPosition || Boolean(limitText) || (!editable && !(reconciling && (!state.draft || state.draft.editable)))}
           onClick={()=>void (state.uncertain ? model.retry() : save())} className="min-h-9 rounded border px-3">{reconciling ? terms.reconcile : '保存管理目標'}</button>
-        <button type="button" data-testid="scenario-start" disabled={held || staleAuthorization || locked || needsPosition || state.pending|| !state.draft || Boolean(limitText) || reconciling ||
+        <button type="button" data-testid="scenario-start" disabled={held || frozenObserver || locked || needsPosition || state.pending|| !state.draft || Boolean(limitText) || reconciling ||
           (!state.launchStage && Boolean(state.draft.nativeExecution.submission) && !model.canRetryStart()) || dirty}
           onClick={async()=>{if(await model.launch())onStarted?.()}} className="min-h-9 rounded bg-primary-600 px-4 font-semibold text-white disabled:opacity-40">
           {state.operationRef && !state.admission ? terms.readOperation : state.launchStage && state.error ? (state.uncertain ? terms.reconcile : terms.retry) : terms.start}</button>

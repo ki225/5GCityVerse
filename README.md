@@ -20,6 +20,14 @@ Install Python 3.11+ with venv and pip, Node.js 22.12+ with npm, Git and Make. F
    - **Local** — Run `make setup` to build or reuse the five verified images. Use `make images` to rebuild an outdated set.
 3. Wait for `READY` (20 UEs registered), then open the [dashboard](http://127.0.0.1:5173). Keep the printed `STATE` path for cleanup.
 
+## Run an experiment
+
+Place UEs on the map, set their traffic, and save. Start with the service targets or describe a priority to the AI and apply its proposal. Starting the scenario lets the agent adjust UPF capacity and reconnect UEs, which can briefly interrupt service and change IP addresses. For competing traffic, identify the priority UE and the background UE to let the agent request a non-GBR limit through the PCF.
+
+Check the AI decisions tab for measurements, actions and verification. The agent can leave the network unchanged when targets are met or evidence is insufficient.
+
+Authenticated deployments require both `cityverse:operate` and `cityverse:approve` to start managed network changes.
+
 ## Stop and remove
 
 End the scenario in the dashboard. Use the printed state directory and review the cleanup plan.

@@ -7,7 +7,7 @@ export const assistantTextLimit = 256
 export type AssistantScope = { cityId: string; runId: string; revision: string; phase: 'setup' | 'review' }
 export type AssistantMessage = { role: 'user' | 'assistant'; text: string }
 export type AssistantProposal = Pick<ManagementGoalsValue, 'targets' | 'objective'> & {
-  protection?: { protectedDemandId: string; backgroundDemandId: string }
+  protection?: { protectedDemandId: string; backgroundDemandId: string; maxKbps: number }
 }
 
 const object = (v: unknown): v is Record<string, any> => v !== null && typeof v === 'object' && !Array.isArray(v)
@@ -29,11 +29,12 @@ function parseAssistant(value: unknown, phase: AssistantScope['phase'], demands:
   if (!object(value) || typeof value.reply !== 'string' || !value.reply.trim() || value.reply.length > 4000) invalid()
   const proposal = phase === 'setup' && value.proposal != null ? parseProposal(value.proposal, demands) : null
   if (proposal && value.protection != null) {
-    const { protectedDemandId, backgroundDemandId } = value.protection
+    const { protectedDemandId, backgroundDemandId, maxKbps } = value.protection
     const guarded = demands.find(d => d.demandId === protectedDemandId)
     const other = demands.find(d => d.demandId === backgroundDemandId)
     if (!guarded || !other || guarded.ueId === other.ueId || !proposal.targets.some(t => t.demandId === protectedDemandId)) invalid()
-    proposal.protection = { protectedDemandId, backgroundDemandId }
+    if (!Number.isInteger(maxKbps) || maxKbps < 1 || maxKbps > 100000 || maxKbps * 1000 >= (other.traffic.loadParameters.targetSendRateBps ?? 0)) invalid()
+    proposal.protection = { protectedDemandId, backgroundDemandId, maxKbps }
   }
   return { reply: value.reply.trim(), proposal }
 }

@@ -9,12 +9,18 @@ from backend.onprem.core.time_codec import COMMISSION_WINDOW
 from uuid import uuid4
 
 from backend.onprem.core.errors import ApplicationError
+from backend.onprem.domain.intents.city_resolution import PUBLIC_SOURCE_FIELDS
 from backend.onprem.storage.core.connection import Journal
 from backend.onprem.storage.core.codec import dumps
 from backend.onprem.storage.scenario import events
 
 
 OFFER_LIFETIME = timedelta(minutes=10)
+
+
+def _read_source(raw):
+    # Project older revisions without carrying retired metadata into new drafts.
+    return {k: v for k, v in json.loads(raw).items() if k in PUBLIC_SOURCE_FIELDS}
 
 
 def _instant(text):
@@ -69,8 +75,7 @@ class CityDemandRepository(Journal):
                             (row["run_id"], revision)).fetchone()
         if stored is None:
             fail(404, "draft.revision_not_found", "Exact demand revision not found")
-        source = json.loads(stored[0])
-        return source
+        return _read_source(stored[0])
 
     @staticmethod
     def _native_started(db, run_id):
@@ -98,8 +103,6 @@ class CityDemandRepository(Journal):
         }
         if "managementGoals" in source:
             result["managementGoals"] = source["managementGoals"]
-            if "automaticOperations" in source:
-                result["automaticOperations"] = source["automaticOperations"]
         origin = self._origin(db, row["run_id"])
         if origin:
             result["intentOrigin"] = origin
@@ -136,7 +139,7 @@ class CityDemandRepository(Journal):
                              (city_id, run_id, revision)).fetchone()
         if row is None:
             fail(404, 'draft.not_found', 'Scenario demand revision was not found')
-        return json.loads(row[0])
+        return _read_source(row[0])
 
     def discussion_view(self, city_id, run_id, revision, *, targets=None):
         with self.read() as db:

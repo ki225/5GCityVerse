@@ -159,10 +159,7 @@ def _load(workspace, body):
     return draft, resolved, dict(
         demands=[dict(d, **facts.get(d["demandId"], {})) for d in _demands(draft)],
         targets=goals.get("targets", []), objective=goals.get("objective", "balanced"),
-        # Local policy: protection is never combined with, or written over, existing consent.
-        protectionAvailable=len(draft["serviceDemands"]) >= 2 and (bool(draft.get("automaticOperations")) or not any(
-            goals.get(key) for key in ("qosPolicy", "initialUpfSelection", "allowStartupUpf",
-                                       "allowScaling", "allowReconnect"))))
+        protectionAvailable=len(draft["serviceDemands"]) >= 2 and workspace.limits()["dynamicPcc"])
 
 
 def _schema(phase, ids):
@@ -235,7 +232,18 @@ def _protection(data, answer, targets):
     guarded, background = pair["protectedDemandId"], pair["backgroundDemandId"]
     if ues[guarded] == ues[background] or not any(t["demandId"] == guarded for t in targets):
         return None
-    return pair
+    # Local policy: bound the candidate PCC rule (TS 23.503 §6.3.1) by this
+    # service's throughput objective. Live contention is checked at execution.
+    demand = next(d for d in data["demands"] if d["demandId"] == background)
+    threshold = next((t["threshold"] for t in targets
+                      if t["demandId"] == background and t["metric"] == "throughput"),
+                     demand["definedThresholds"].get("throughput"))
+    if not threshold:
+        return None
+    cap = math.ceil(threshold / 1000)
+    if not 1 <= cap <= 100000 or cap * 1000 >= (demand.get("targetSendRateBps") or 0):
+        return None
+    return dict(pair, maxKbps=cap)
 
 
 def _proposal(draft, resolved, data, answer):
@@ -338,6 +346,9 @@ async def reply(context, body):
     if proposal is None:
         return {"reply": _CLARIFY, "proposal": None}
     protection = _protection(data, answer, proposal["targets"])
+    if answer.get("protection") and not protection:
+        return {"reply": "目前無法套用競爭保護。請確認動態 PCC 已設定，指定不同 UE，並讓背景吞吐量目標低於發送速率。",
+                "proposal": None}
     # No change at all, or an objective with no target to apply it to: nothing to propose.
     if proposal == {"targets": data["targets"], "objective": data["objective"]} or not (
             proposal["targets"] or answer["removals"]):

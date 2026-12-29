@@ -137,7 +137,6 @@ function LearningWorkspace(){
     if(roundId && roundId!==flow.reference?.roundId)return watchConnectionProgress(roundId,setConnection)
   },[roundId,flow.reference?.roundId])
   const round=sub?roundId:flow.reference?.roundId
-  const running=round && adapter.snapshot?.roundId===round && adapter.snapshot.stage==='running'
   const observed=roundId && roundId!==flow.reference?.roundId?nativeConnection:flow.connection
   const connection=round && observed.progress?.roundId===round ? observed : emptyConnection
   const fresh=!connection.error && adapter.now-connection.receivedAt<=20000
@@ -152,6 +151,9 @@ function LearningWorkspace(){
   // Both badges use this round's connection progress after the first poll, preserving execution failures.
   const execution=showStartup && showConnection && native ? executionStatus(native.nativeExecution) : undefined
   const observation=describeConnection(connection,adapter.now,stopping)
+  // The managed round's own progress can arrive before the shared dashboard snapshot.
+  const running=round && !stopping && (scoped.snapshot?.stage==='running' ||
+    (sub?.status==='active' && observation.status==='running' && !observation.stale && connection.progress?.stage==='running'))
   const startupStatus=execution && execution!=='error' && connection.progress ? observation.status : execution
   // The receiver summary shares the progress panel's count and freshness; ended rounds keep their saved samples.
   const receiverProgress=showConnection ? {verified:observation.stale ? null : observation.data?.counts.receiverVerified??null,

@@ -142,7 +142,14 @@ export function withoutLegacyRate(value: ManagementGoalsValue): ManagementGoalsV
   return goals
 }
 
-export const emptyManagementGoals: ManagementGoalsValue = { targets: [], objective: 'balanced', allowScaling: false, allowReconnect: false, maxDecisions: 5 }
+export const emptyManagementGoals: ManagementGoalsValue = { targets: [], objective: 'balanced', allowScaling: true, allowReconnect: true, maxDecisions: 5 }
+
+export const observationOnly = (goals?: ManagementGoalsValue) =>
+  !goals || !(goals.allowScaling || goals.qosPolicy || goals.initialUpfSelection || goals.sessionAmbrKbps)
+
+// A new scenario keeps service goals, never a previous run's network action.
+export const freshGoals = ({ targets, objective, maxDecisions }: ManagementGoalsValue): ManagementGoalsValue =>
+  ({ ...emptyManagementGoals, targets, objective, maxDecisions })
 
 export const metricLabels: Record<GoalMetric, string> = { rtt: '往返延遲', loss: '封包遺失率', throughput: '吞吐量' }
 export const objectiveLabels: Record<GoalObjective, string> = { balanced: '品質與成本兼顧', quality: '品質優先', cost: '成本優先' }

@@ -1,9 +1,8 @@
 import { useEffect, useId, useState } from 'react'
-import type { DemandLimits } from '../../../domain/scenarioLimits'
 import { trafficName } from '../../../i18n/terms'
 import type { ServiceDemand } from '../../../services/intent/cityDemandWorkspace'
 import {
-  formatGoal, metricLabels, metricUnits, objectiveLabels, qosPolicySummary, validateGoals, withoutLegacyRate,
+  formatGoal, metricLabels, metricUnits, objectiveLabels, freshGoals, validateGoals, withoutLegacyRate,
   type GoalTarget, type ManagementGoalsValue,
 } from '../../domain/managementGoals'
 import { assistantTextLimit, useExperimentAssistant, type AssistantProposal, type AssistantScope } from '../../../services/intent/experimentAssistant'
@@ -50,17 +49,7 @@ const goalText = (row: GoalTarget) => `${metricLabels[row.metric]} ${metricUnits
 const relaxText = (row: GoalTarget) => row.limit === undefined || !Number.isFinite(row.limit)
   ? '不放寬' : `可放寬至 ${formatGoal(row.metric, row.limit)}`
 
-// A new proposal never inherits a previous deployment's permissions.
-const noAuthorization = {
-  allowScaling: false, allowReconnect: false, qosPolicy: undefined, initialUpfSelection: undefined, allowStartupUpf: undefined,
-}
-
-export const hasAuthorization = (value: ManagementGoalsValue) => Boolean(value.qosPolicy || value.initialUpfSelection
-  || value.allowStartupUpf || value.allowScaling || value.allowReconnect)
-
-export function ManagementGoals({ demands, value: stored, onChange, disabled, scope, saved, trafficDirection, pccAvailable, onDirty, limits, automatic }: {
-  limits?: DemandLimits
-  automatic?: boolean
+export function ManagementGoals({ demands, value: stored, onChange, disabled, scope, saved, trafficDirection, pccAvailable, onDirty }: {
   onDirty?: (dirty: boolean) => void
   trafficDirection?: string
   pccAvailable: boolean
@@ -82,8 +71,6 @@ export function ManagementGoals({ demands, value: stored, onChange, disabled, sc
   const bidirectional = trafficDirection === 'bidirectional'
   const errors = validateGoals(value, demands, bidirectional)
   const policy = value.qosPolicy
-  const authorized = !automatic && hasAuthorization(value)
-  const offeredKbps = (demands[0]?.traffic.loadParameters.targetSendRateBps ?? 0) / 1000
   const label = (demand: ServiceDemand, i: number) => `${trafficName('', '', i, demand.traffic.profileId)} · ${demand.ueId}`
 
   async function askAssistant() {
@@ -97,20 +84,15 @@ export function ManagementGoals({ demands, value: stored, onChange, disabled, sc
     return at < 0 ? '需求已移除' : label(demands[at], at)
   }
   const differences = proposed ? proposalChanges(value, proposed, demandName) : []
-  const next: ManagementGoalsValue | null = proposed && { ...value, targets: proposed.targets, objective: proposed.objective, ...noAuthorization }
-  const cap = limits?.automaticPccKbps, mode = limits?.automaticOperations
+  const next = proposed && freshGoals({ ...value, targets: proposed.targets, objective: proposed.objective })
   let operation = ''
-  if (next?.targets.length && proposed) {
-    if (cap && proposed.protection) {
-      const { protectedDemandId, backgroundDemandId } = proposed.protection
-      next.qosPolicy = { profile: 'data', trigger: 'onContention', controller: 'agent', allowGbr: false,
-        protectedDemandId, targetDemandId: backgroundDemandId, maxKbps: { ul: cap, dl: cap } }
-      operation = `保護 ${demandName(protectedDemandId)} · 競爭時可限制 ${demandName(backgroundDemandId)} 至 ${cap} kbps`
-    } else if (mode === 'scaling' || mode === 'scaling-with-reconnect') {
-      next.allowScaling = true
-      next.allowReconnect = mode === 'scaling-with-reconnect'
-      operation = next.allowReconnect ? 'AI 可調整資源與重新連線，可能短暫中斷並變更 IP' : 'AI 可調整網路資源'
-    }
+  if (next && proposed?.protection && pccAvailable) {
+    const { protectedDemandId, backgroundDemandId, maxKbps } = proposed.protection
+    next.qosPolicy = { profile: 'data', trigger: 'onContention', controller: 'agent', allowGbr: false,
+      protectedDemandId, targetDemandId: backgroundDemandId, maxKbps: { ul: maxKbps, dl: maxKbps },
+      ...(next.maxDecisions >= 2 ? { allowPathTrial: true } : {}) }
+    next.allowScaling = next.allowReconnect = Boolean(next.qosPolicy.allowPathTrial)
+    operation = `保護 ${demandName(protectedDemandId)} · 競爭時可限制 ${demandName(backgroundDemandId)} 至 ${maxKbps} kbps`
   }
   // 套用會清空輸入框，所以有新文字時不可套用舊提案。
   const applicable = Boolean(ready && !input.trim() && next && !validateGoals(next, demands, bidirectional).length)
@@ -133,15 +115,6 @@ export function ManagementGoals({ demands, value: stored, onChange, disabled, sc
     onChange(next!)
     clearChat()
   }
-
-  const permissions = [
-    policy && `PCF QoS 政策：${qosPolicySummary(policy, trafficDirection, demands)}`,
-    value.initialUpfSelection && `新連線 UPF：${value.initialUpfSelection === 'agent' ? 'AI 選擇分配方式' : '按連線數分配'}`,
-    value.allowStartupUpf && '啟動前增開一台 UPF（清理時重新註冊其上的 UE，連線中斷）',
-    value.allowScaling && '自動增減 NF 副本',
-    value.allowReconnect && '重新連線（連線會中斷，IP 可能改變）',
-    policy?.allowPathTrial && '試用其他 UPF（受保護 UE 的連線會中斷）',
-  ].filter(Boolean)
 
   return <section data-testid="management-goals" aria-label="管理目標理解" className="min-w-0 space-y-2 rounded-lg border border-primary-200 bg-primary-50 p-3 text-xs">
     <div className="relative flex flex-wrap items-center gap-1">
@@ -175,7 +148,6 @@ export function ManagementGoals({ demands, value: stored, onChange, disabled, sc
               : differences.length ? changes : !changed && <p>與目前目標相同。</p>}
             {changed && <>
             {input.trim() && <p role="status" className="text-amber-700">有尚未送出的新文字，不能套用這份舊建議；請詢問 AI 或清除。</p>}
-            {authorized && <p className="text-amber-700">套用目標會同時取消下列舊授權。</p>}
             <button type="button" disabled={!applicable} onClick={applyProposal} className="min-h-9 rounded border px-3 disabled:opacity-40">套用目標</button>
           </>}
         </div>}
@@ -189,21 +161,13 @@ export function ManagementGoals({ demands, value: stored, onChange, disabled, sc
         <p className="text-slate-600">{objectiveLabels[value.objective]}；最多 {value.maxDecisions} 次決策</p>
       </div>
 
-      {authorized ? <div role="group" aria-label="既有授權（唯讀）" className="space-y-1 rounded border border-amber-300 bg-white p-2 break-words">
-        <p className="font-semibold text-amber-700">風險：此目標含既有授權（唯讀），啟動後可能變更網路</p>
-        <ul className="list-disc pl-4">{permissions.map(row => <li key={String(row)}>{row}</li>)}</ul>
-        {/* 依部署是否開通動態 PCC（N5，TS 29.514 §4.2）提示是本機策略；後端啟動前仍會拒絕。 */}
-        {!pccAvailable && policy && <p role="status" className="text-amber-700">本部署未開通動態 PCC（或無法確認）。保留 QoS 授權時啟動會被拒絕。</p>}
-        {policy?.trigger === 'onContention' && !value.targets.some(row => row.demandId === policy.protectedDemandId) &&
-          <p role="status" className="text-amber-700">受保護需求尚未設定目標，無法明確判斷是否未達標。</p>}
-        {policy && policy.trigger !== 'onContention' && Object.values(policy.maxKbps).some(rate => rate < offeredKbps) &&
-          <p role="status" className="text-amber-700">至少一個方向的上限低於設定的發送速率（{offeredKbps} kbps）。該方向可能丟包，RTT 探測也可能逾時。</p>}
-        {!disabled && <><p role="status">本頁不沿用舊授權：請先按「取消舊授權」，再重新保存，才能啟動。</p>
-          <button type="button" onClick={() => onChange({ ...value, ...noAuthorization })} className="min-h-9 rounded border px-3">取消舊授權</button></>}
-      </div> : automatic ? <p className="font-medium text-primary-800">
-        AI 自動管理 · {policy ? `保護 ${demandName(policy.protectedDemandId!)} · 競爭時 ${demandName(policy.targetDemandId!)} 上限 ${policy.maxKbps.dl} kbps`
-          : value.allowReconnect ? '資源調整與重新連線（可能中斷並變更 IP）' : '資源調整'}
-      </p> : <p className="text-slate-600">僅監測 · 不變更網路</p>}
+      <p className="font-medium text-primary-800">
+        {policy?.trigger === 'onContention'
+          ? `保護 ${demandName(policy.protectedDemandId!)} · 競爭時 ${demandName(policy.targetDemandId!)} 上限 ${policy.maxKbps.dl} kbps`
+          : value.allowScaling ? 'AI 自動管理 · 依量測調整資源' : '依已保存的回合設定執行'}
+        {value.allowReconnect && ' · 重新連線可能中斷服務並變更 IP'}
+      </p>
+      {policy && !pccAvailable && <p role="status" className="text-amber-700">尚未確認此部署支援動態 PCC，無法啟動此 QoS 政策。</p>}
 
       {errors.length > 0 && <ul role="alert" className="list-disc pl-4 text-red-700">{errors.map(row => <li key={row}>{row}</li>)}</ul>}
     </fieldset>

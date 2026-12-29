@@ -48,7 +48,7 @@ const stopLabels: Record<string, string> = {
   manual_stop: '使用者手動停止實驗',
   demand_startup_failed: '有需求啟動失敗，無法取得基準量測，已停止決策',
   session_ambr_unchanged: 'Session-AMBR 已符合設定，未向 PCF 送出請求',
-  goals_met: '目標均達標，回合完成', observation_only: '未授權擴充，僅觀察後結束', no_action: '連續兩次檢查均未調整網路，請查看決策來源與原因',
+  goals_met: '目標均達標，回合完成', observation_only: '本輪僅觀測，未調整網路', no_action: '連續兩次檢查均未調整網路，請查看決策來源與原因',
   budget_exhausted: '已達決策次數上限', baseline_timeout: '逾時仍沒有可用的基準量測', runner_unavailable: '決策代理無法使用',
   evidence_timeout: '未取得下一次有效量測，已停止決策', recovery_unconfirmed: '量測尚未證實服務已穩定恢復', verification_failed: '未能確認調整效果或回復結果',
   apply_ambiguous: '調整結果不明，已停止後續操作', decision_failed: '連續兩次決策失敗', rollback_failed: 'NF 副本回復失敗', internal_error: '系統內部錯誤',
@@ -63,7 +63,7 @@ export function stopText(report: ManagementReport) {
   if (report.stopReason === 'observation_only' && report.initialUpf)
     return '回合停止原因：新連線分配與後續量測已結束。'
   if (report.stopReason === 'observation_only' && report.sessionAmbr)
-    return '回合停止原因：限速實驗觀測結束，未授權自動擴充。'
+    return '回合停止原因：限速實驗觀測結束。'
   if (report.stopReason === 'qos_not_triggered' && report.qosPolicy?.profileChoice?.action === 'hold')
     return '回合停止原因：設定檔選擇結果為維持不變，未向 PCF 請求政策'
   if (report.stopReason === 'qos_not_triggered' && report.qosPolicy?.requested.protectedDemandId)
@@ -528,7 +528,8 @@ export function Decisions({ rows, name, ids, empty = '尚無決策紀錄。', re
   const monitoring = report?.observeOnly || observing
   if (!views.length) {
     const demands = liveDemands ?? report?.final?.demands ?? report?.baseline?.demands
-    views.push({ id: 'none', tab: '', headline: monitoring ? '本回合不變更網路' : '尚無代理決策',
+    views.push({ id: 'none', tab: '', headline: monitoring ? '本回合不變更網路'
+      : liveDemands && !report?.baseline ? '等待完整基準量測' : '尚無代理決策',
       pill: monitoring ? '僅監測' : liveDemands ? '觀察中' : '無紀錄', tone: 'idle',
       stages: demands ? [qualityStage(demands, name, liveDemands ? '最新量測' : report?.final ? '最終量測' : '基準')] : [] })
   }
@@ -1223,7 +1224,7 @@ function recommendations(report: ManagementReport, name: Name) {
       : kept ?`${violated} 調整資源後仍未達標；建議先核對各項診斷，或重新協商目標值。`
       : tried ? `${violated} 未達標，且嘗試的資源調整未確認保留；請先核對決策紀錄中的失敗或回復原因。`
       : startupTouched(report.initialUpf) ? `${violated} 未達標。本輪曾進行啟動前增開 UPF，請先核對增開狀態與各項診斷。`
-      : report.stopReason === 'observation_only' ?`${violated} 未達標。本輪僅觀測，請先核對診斷，再決定是否授權調整。`
+      : report.stopReason === 'observation_only' ?`${violated} 未達標。本輪僅觀測，請核對診斷。`
       : `${violated} 未達標。本輪沒有調整資源，請核對決策原因與同一量測窗口的網路負載。`),
     unclear && `${unclear} 無法判定；下一輪請先確保量測完整。`,
     !violated && !unclear && '本報告採用的量測均達標；可沿用目前流量與目標再驗證一次。',
@@ -1415,7 +1416,7 @@ function Questions({ draft, report, onNext }: { draft: DemandDraft; report: Mana
   }
   const options = relaxations(draft, report)
   const selected = options.filter(row => chosen.includes(row.key))
-  const next = (relaxed: typeof options) => onNext(goals && { ...goals, allowScaling: false, allowReconnect: false,
+  const next = (relaxed: typeof options) => onNext(goals && { ...goals,
     targets: goals.targets.map(row => ({ ...row, ...(relaxed.some(item => item.goal === row) && { threshold: relaxed.find(item => item.goal === row)!.threshold }) })) })
 
   return <section data-testid="experiment-questions" aria-label="實驗後問答" className={card}>
@@ -1442,7 +1443,7 @@ function Questions({ draft, report, onNext }: { draft: DemandDraft; report: Mana
     </form>
     {!ready && <p className="text-slate-600">回合完成且報告與目前需求版本一致時，才能詢問 AI。</p>}
     <AssistantLog assistant={assistant} />
-    <p>下一輪草稿沿用原有流量與管理目標；擴充、重新連線授權、UPF QER 限速實驗與 PCF QoS 政策授權會清除，須由您重新同意。</p>
+    <p>下一輪沿用流量與目標，AI 會重新評估資源。若需優先保護特定 UE，請重新指定。</p>
     <button type="button" className="min-h-9 rounded bg-primary-600 px-4 font-semibold text-white"
       onClick={() => next([])}>建立下一輪草稿</button>
     {options.length > 0 && <fieldset className="space-y-2 rounded border p-2">

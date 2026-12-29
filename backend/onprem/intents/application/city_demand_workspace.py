@@ -24,44 +24,6 @@ SCHEMA = "cityverse.scenario-demands/v1"
 PREDICTED_REASONS = {"rtt_exceeded", "loss_exceeded", "rate_exceeded", "rtt_p95_measured_exceeded"}
 
 
-def automatic_operations():
-    """Deployment administrator's standing grant (local policy); unset or unknown values are off."""
-    value = os.environ.get("CITYVERSE_AUTOMATIC_OPERATIONS")
-    return value if value in ("scaling", "scaling-with-reconnect") else "off"
-
-
-def automatic_pcc_cap():
-    value = os.environ.get("CITYVERSE_AUTOMATIC_PCC_KBPS", "")
-    if os.environ.get("CITYVERSE_PCF_ORIGIN") and re.fullmatch(r"[1-9][0-9]{0,5}", value) and int(value) <= 100000:
-        return int(value)
-    return None
-
-
-def _check_automatic_operations(source):
-    """Check the exact admin profile again at launch. Never upgrade a monitoring request."""
-    mode = source.get("automaticOperations")
-    if mode is None:
-        return
-    goals = source.get("managementGoals") or {}
-    other = any(key in goals for key in ("initialUpfSelection", "allowStartupUpf", "sessionAmbrKbps"))
-    if goals.get("targets") and not other:
-        if mode == "pcc":
-            cap = automatic_pcc_cap()
-            policy = goals.get("qosPolicy") or {}
-            protected = policy.get("protectedDemandId")
-            # Local deployment profile for one non-GBR PCC rule (TS 23.503 §6.3.1).
-            if (cap and not goals["allowScaling"] and not goals["allowReconnect"]
-                    and any(t["demandId"] == protected for t in goals["targets"])
-                    and policy == dict(profile="data", trigger="onContention", controller="agent",
-                        protectedDemandId=protected, targetDemandId=policy.get("targetDemandId"),
-                        allowGbr=False, maxKbps=dict(ul=cap, dl=cap))):
-                return
-        elif (mode == automatic_operations() and mode != "off" and "qosPolicy" not in goals
-              and goals["allowScaling"] and goals["allowReconnect"] == (mode == "scaling-with-reconnect")):
-            return
-    raise ApplicationError(409, "draft.management_policy_changed", "Refresh the deployment policy and save again")
-
-
 def _body(value, fields):
     if type(value) is not dict or set(value) != fields or value.get("schemaVersion") != SCHEMA:
         raise ContractError("Exact versioned scenario demand fields are required")
@@ -119,15 +81,13 @@ class CityDemandWorkspace:
         aiManagedMaxDemands: equals maxDemands when AI managed is on, else None.
         dynamicPcc: whether commissioning set a PCF origin for N5 (TS 29.514 §4.2); the address is never exposed.
         Gating the UI on it is local policy and does not claim the PCF is reachable or would authorise.
-        automaticOperations: "off", "scaling" or "scaling-with-reconnect" (local policy, set by the administrator).
         """
         slots, source, reason = self._slots()
         total = sum(slots.values()) if slots is not None else None
         return {"applicationSlotsByProfile": slots, "maxDemands": total,
                 "aiManagedMaxDemands": total if self.ai_managed_enabled() else None,
                 "slotSource": source, "slotReasonCode": reason,
-                "dynamicPcc": bool(os.environ.get("CITYVERSE_PCF_ORIGIN")),
-                "automaticOperations": automatic_operations(), "automaticPccKbps": automatic_pcc_cap()}
+                "dynamicPcc": bool(os.environ.get("CITYVERSE_PCF_ORIGIN"))}
 
     def _city_slots(self):
         """One slot per city UE on the commissioned application profile (the commission_sources rule)."""
@@ -251,7 +211,7 @@ class CityDemandWorkspace:
     def _draft_inputs(self, city_id, payload):
         natural = isinstance(payload, dict) and "intent" in payload
         _body(payload, {"schemaVersion", "requestId", "cityDefinitionRef", "intent" if natural else "serviceDemands"}
-              | _optional(payload, "managementGoals") | _optional(payload, "automaticOperations")
+              | _optional(payload, "managementGoals")
               | _optional(payload, "context") | _optional(payload, "preferences") | _optional(payload, "acceptRecommendation"))
         request = parse_city_demand_request({"schemaVersion": "cityverse.city-demand/v1",
             "requestId": payload["requestId"], "cityDefinitionRef": payload["cityDefinitionRef"],
@@ -270,14 +230,11 @@ class CityDemandWorkspace:
         source["serviceDemands"] = demands
         if "managementGoals" in payload:
             source["managementGoals"] = deepcopy(payload["managementGoals"])
-        if "automaticOperations" in payload:
-            source["automaticOperations"] = payload["automaticOperations"]
         if "context" in payload:
             origin = dict(origin or {}, context=intent_draft.context(payload["context"], source))
         if origin or "preferences" in payload:
             origin = dict(origin or {}, policy=policy)
         resolved = resolve_city_intent(request, source=source)
-        _check_automatic_operations(source)
         if alternative:
             offer = intent_draft.recommendation_id(payload, source)
             feasibility, _ = self._assess(source, resolved, origin, required=True)
@@ -323,7 +280,6 @@ class CityDemandWorkspace:
         return self.repository.get(city_id, run_id, revision)
 
     def update(self, city_id, run_id, payload):
-        mode = payload.pop("automaticOperations", None) if type(payload) is dict else None
         optional = {"managementGoals"} if type(payload) is dict and "managementGoals" in payload else set()
         _body(payload, {"schemaVersion", "expectedRevision", "serviceDemands"} | optional)
         revision = _revision(payload["expectedRevision"])
@@ -342,17 +298,13 @@ class CityDemandWorkspace:
                 ids = {d["demandId"] for d in changed["serviceDemands"]}
                 goals = changed["managementGoals"]
                 goals["targets"] = [t for t in goals["targets"] if t["demandId"] in ids]
-                goals.update(allowScaling=False, allowReconnect=False)
-                # Local policy: a write authorisation covers only the demands it was given for.
+                goals.update(allowScaling=True, allowReconnect=True)
+                # Policy and path choices are scoped to the previous demand set.
                 goals.pop('sessionAmbrKbps', None)
                 goals.pop('qosPolicy', None)
                 goals.pop('initialUpfSelection', None)
                 goals.pop('allowStartupUpf', None)
-            changed.pop("automaticOperations", None)
-            if mode is not None:
-                changed["automaticOperations"] = mode
             resolve_city_intent(_request(changed), source=changed)
-            _check_automatic_operations(changed)
         return self.repository.update(city_id, run_id, revision, demands, self._now(), validate)
 
     def _assessment(self, source, ids, budget, propose=True, gate=False):
@@ -470,7 +422,6 @@ class CityDemandWorkspace:
         return self.repository.settle(city_id, run_id, revision, offer_id, payload["choice"], self._now(), validate)
 
     def _check_limits(self, source):
-        _check_automatic_operations(source)
         # A stress test may miss modelled or measured path quality; only structural and impossible cases block.
         result = self._assessment(source, [], None, propose=False, gate=True)
         if result["status"] == "infeasible":
@@ -697,7 +648,6 @@ class CityDemandWorkspace:
             return draft
         if self.scenario_commands is None:
             raise ApplicationError(503, "scenario.runtime_unavailable", "Scenario runtime is unavailable")
-        _check_automatic_operations(draft)
         startup = deepcopy(bundle["payload"])
         if "managementGoals" not in startup:
             startup["decisionPolicy"] = policy

@@ -439,13 +439,14 @@ def _public_qualities(quality_profiles: Any, path: str) -> None:
         _public_quality(profile, f"{path}[*]")
 
 
+PUBLIC_SOURCE_FIELDS = {
+    "cityDefinitionRef", "scenarioDemandRef", "cityDefinition", "serviceDemands",
+    "catalog", "continuityProfile", "operationProfile", "managementGoals",
+}
+
+
 def _validate_public_source(source: dict) -> None:
-    _public_object(source, {
-        "cityDefinitionRef", "scenarioDemandRef", "cityDefinition",
-        "serviceDemands", "catalog", "continuityProfile", "operationProfile", "managementGoals", "automaticOperations",
-    }, "$")
-    if "automaticOperations" in source and source["automaticOperations"] not in ("scaling", "scaling-with-reconnect", "pcc"):
-        _error("invalid_automatic_operations", "$.automaticOperations")
+    _public_object(source, PUBLIC_SOURCE_FIELDS, "$")
     _public_city(source.get("cityDefinition"))
     _public_catalog(source.get("catalog"))
     continuity = source.get("continuityProfile")

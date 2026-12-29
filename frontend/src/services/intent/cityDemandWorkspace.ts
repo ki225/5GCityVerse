@@ -42,7 +42,6 @@ export interface DemandDraft {
   status: 'draft' | 'frozen'; editable: boolean; serviceDemands: ServiceDemand[]
   managementReport?: ManagementReport
   managementGoals?: ManagementGoalsValue
-  automaticOperations?: 'scaling' | 'scaling-with-reconnect' | 'pcc'
   reasonCodes: string[]; nativeExecution: NativeExecution
   orchestration?: DiscussionView
 }
@@ -91,10 +90,7 @@ function parseLimits(value:unknown):DemandLimits|undefined {
   if(!(source===undefined||source===null||source==='commissioned'||source==='city-definition')
     ||!(reason===undefined||reason===null||(typeof reason==='string'&&/^[a-z_]{1,64}$/.test(reason)))) invalid()
   if(!(value.dynamicPcc===undefined||typeof value.dynamicPcc==='boolean')) invalid()
-  const mode=value.automaticOperations, cap=value.automaticPccKbps
   return {applicationSlotsByProfile:slots===null?null:{...slots},maxDemands:value.maxDemands,aiManagedMaxDemands:value.aiManagedMaxDemands,
-    ...(mode==='scaling'||mode==='scaling-with-reconnect'?{automaticOperations:mode}:{}),
-    ...(value.dynamicPcc===true && count(cap) && cap>0 && cap<=100000?{automaticPccKbps:cap}:{}),
     ...(source?{slotSource:source}:{}),...(reason?{slotReasonCode:reason}:{}),...(value.dynamicPcc===undefined?{}:{dynamicPcc:value.dynamicPcc})}
 }
 export function parseDemandCatalog(value: unknown, expected: CityDemandRequest['cityDefinitionRef']): DemandCatalog {
@@ -274,13 +270,11 @@ export function parseDemandDraft(value: unknown, catalog: DemandCatalog, expecte
   })
   validateServiceDemands(rows,catalog)
   const managementGoals=parseManagementGoals(value.managementGoals,rows)
-  const mode=value.automaticOperations
   const report=parseManagementReport(value.managementReport)
   const matching=report?.roundId===value.scenarioRunId&&report?.revision===value.revision
   return {...(matching?{managementReport:report}:{}),...(managementGoals?{managementGoals}:{}),schemaVersion:value.schemaVersion,scenarioRunId:value.scenarioRunId,revision:value.revision,
     cityDefinitionRef:{...value.cityDefinitionRef},scenarioDemandRef:{scenarioRunId:value.scenarioRunId,revision:value.revision},catalogRef:{...value.catalogRef},
     status:value.status,editable:value.editable,serviceDemands:structuredClone(rows),
-    ...(mode==='scaling'||mode==='scaling-with-reconnect'||mode==='pcc'?{automaticOperations:mode}:{}),
     reasonCodes:[...value.reasonCodes],nativeExecution:parseNativeExecution(value.nativeExecution,catalog.bounds),
     ...(value.orchestration===undefined?{}:{orchestration:parseDiscussion(value.orchestration)})}
 }
@@ -427,19 +421,17 @@ export async function workspaceRequest(path:string, options:RequestInit={}, time
 }
 export const readDemandCatalog=async(ref:CityDemandRequest['cityDefinitionRef'],signal?:AbortSignal)=>
   parseDemandCatalog(await workspaceRequest(withQuery(api.demandCatalog,{cityId:ref.cityId}),{signal}),ref)
-const goalsBody=(goals:ManagementGoalsValue|undefined,demands:ServiceDemand[],limits?:DemandLimits)=>{
+const goalsBody=(goals:ManagementGoalsValue|undefined,demands:ServiceDemand[])=>{
   if(!goals) return {}
   // 本機策略：已停用的直接 QER 欄位只供讀取歷史，新寫入不送出，也不轉為 PCF 授權。
   const current=withoutLegacyRate(goals)
   validateManagementGoals(current,demands)
-  const automaticOperations = current.qosPolicy?.trigger==='onContention' && limits?.automaticPccKbps ? 'pcc'
-    : current.allowScaling && limits?.automaticOperations ? (current.allowReconnect?'scaling-with-reconnect':'scaling') : undefined
-  return {managementGoals:requestManagementGoals(current),automaticOperations}
+  return {managementGoals:requestManagementGoals(current)}
 }
 export const createDemandDraft=async(catalog:DemandCatalog,demands:ServiceDemand[],requestId:string,signal?:AbortSignal,managementGoals?:ManagementGoalsValue)=>{
   validateServiceDemands(demands,catalog)
   return parseDemandDraft(await workspaceRequest(api.createDraft,{method:'POST',signal,
-    headers:{'Idempotency-Key':requestId},body:JSON.stringify({cityId:catalog.cityDefinitionRef.cityId,schemaVersion:'cityverse.scenario-demands/v1',requestId,cityDefinitionRef:catalog.cityDefinitionRef,serviceDemands:requestDemands(demands,catalog),...goalsBody(managementGoals,demands,catalog.limits)})}),catalog)
+    headers:{'Idempotency-Key':requestId},body:JSON.stringify({cityId:catalog.cityDefinitionRef.cityId,schemaVersion:'cityverse.scenario-demands/v1',requestId,cityDefinitionRef:catalog.cityDefinitionRef,serviceDemands:requestDemands(demands,catalog),...goalsBody(managementGoals,demands)})}),catalog)
 }
 export const readDemandDraft=async(catalog:DemandCatalog,runId:string,signal?:AbortSignal)=>
   parseDemandDraft(await workspaceRequest(withQuery(api.draft,{cityId:catalog.cityDefinitionRef.cityId,runId}),{signal}),catalog,runId)
@@ -447,7 +439,7 @@ export const saveDemandDraft=async(catalog:DemandCatalog,draft:DemandDraft,deman
   if(!draft.editable || draft.status!=='draft') invalid('scenario_demands_frozen')
   validateServiceDemands(demands,catalog)
   return parseDemandDraft(await workspaceRequest(api.updateDraft,{method:'POST',signal,
-    body:JSON.stringify({cityId:catalog.cityDefinitionRef.cityId,runId:draft.scenarioRunId,schemaVersion:'cityverse.scenario-demands/v1',expectedRevision:draft.revision,serviceDemands:requestDemands(demands,catalog),...goalsBody(managementGoals,demands,catalog.limits)})}),catalog,draft.scenarioRunId)
+    body:JSON.stringify({cityId:catalog.cityDefinitionRef.cityId,runId:draft.scenarioRunId,schemaVersion:'cityverse.scenario-demands/v1',expectedRevision:draft.revision,serviceDemands:requestDemands(demands,catalog),...goalsBody(managementGoals,demands)})}),catalog,draft.scenarioRunId)
 }
 export const freezeDemandDraft=async(catalog:DemandCatalog,draft:DemandDraft,signal?:AbortSignal)=>{
   try {
