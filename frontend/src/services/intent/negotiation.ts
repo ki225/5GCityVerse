@@ -1,8 +1,11 @@
 import { api, withQuery } from '../apiPaths'
 import { validateManagementGoals, validateServiceDemands, workspaceRequest, type DemandCatalog, type DemandDraft, type ServiceDemand } from './cityDemandWorkspace'
-import type { QualityTarget } from './understanding'
 import type { GoalMetric, ManagementGoalsValue } from '../../city-map/domain/managementGoals'
 
+interface QualityTarget {
+  targetId: string; metric: string; statistic: string; comparator: 'gte' | 'lte'; threshold: number; unit: string
+  direction: string; windowMs: number; measurementDefinitionRef: string
+}
 export interface Conflict {
   demandId: string; metric: GoalMetric; reason: string; required: number; available: number | null; unit: 'bps' | 'ms' | 'ratio'
 }
@@ -19,6 +22,7 @@ export interface Assessment {
     status: 'maintain' | 'adjust' | 'negotiate' | 'unknown'; reasons:string[]
     gnbId:string|null; applicationSite:string|null
     minimumRttMs:number|null; selectedRttMs:number|null; echoLossRatio:number|null
+    measuredP95RttMs?:number|null
   }>
   status: 'feasible' | 'infeasible' | 'unknown'; reasons: string[]; requestedBps: number | null; capacityBps: number | null
   shortfallBps: number | null; demandCount: number; slotLimit: number | null; alternatives: Alternative[]
@@ -29,7 +33,6 @@ export interface Offer {
   expiresAt?: string | null
   terms: Assessment & { negotiableIds: string[]; budgetBps: number | null; expiresAt?: string }
 }
-export interface Terms { negotiableIds: string[]; budgetBps: number | null }
 
 const object = (v: unknown): v is Record<string, any> => v !== null && typeof v === 'object' && !Array.isArray(v)
 const text = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= 1024
@@ -67,7 +70,7 @@ function parseAssessment(value: unknown, catalog: DemandCatalog): Assessment {
   if (value.paths !== undefined && (!object(value.paths) || !Object.values(value.paths).every(p =>
     object(p) && ['maintain','adjust','negotiate','unknown'].includes(p.status) && texts(p.reasons)
     && (p.gnbId===null || text(p.gnbId)) && (p.applicationSite===null || text(p.applicationSite))
-    && [p.minimumRttMs,p.selectedRttMs,p.echoLossRatio].every(optional)))) invalid()
+    && [p.minimumRttMs,p.selectedRttMs,p.echoLossRatio,p.measuredP95RttMs ?? null].every(optional)))) invalid()
   if (value.conflicts !== undefined && (!Array.isArray(value.conflicts) || value.conflicts.length > 3072 || !value.conflicts.every(row =>
     goalRow(row) && text(row.reason) && amount(row.required) && optional(row.available)))) invalid()
   for (const option of value.alternatives) {
@@ -94,18 +97,17 @@ const post = (path: string, catalog: DemandCatalog, draft: DemandDraft, extra: o
   workspaceRequest(path, { method: 'POST', body: JSON.stringify({ cityId: catalog.cityDefinitionRef.cityId,
     runId: draft.scenarioRunId, expectedRevision: draft.revision, ...extra }) })
 
-export const evaluateIntent = async (catalog: DemandCatalog, draft: DemandDraft, terms: Terms) =>
-  parseAssessment(await post(api.evaluateIntent, catalog, draft, terms), catalog)
-
-export const negotiateIntent = async (catalog: DemandCatalog, draft: DemandDraft, terms: Terms) => {
-  await post(api.negotiateIntent, catalog, draft, terms)
-}
-
 export const settleIntent = async (catalog: DemandCatalog, draft: DemandDraft, offerId: string, choice: number | null) => {
   await post(api.settleIntent, catalog, draft, { offerId, choice })
 }
 
-export const readNegotiations = async (catalog: DemandCatalog, draft: DemandDraft, signal?: AbortSignal) => {
+/** Rejects the offer left on an older draft: demands stay unchanged and nothing is re-evaluated. */
+export const keepOriginalDemands = async (catalog: DemandCatalog, draft: DemandDraft) => {
+  for (const offer of await readNegotiations(catalog, draft))
+    if (offer.status === 'pending' && offer.revision === draft.revision) await settleIntent(catalog, draft, offer.offerId, null)
+}
+
+export const readNegotiations =async (catalog: DemandCatalog, draft: DemandDraft, signal?: AbortSignal) => {
   const value = await workspaceRequest(withQuery(api.negotiations,
     { cityId: catalog.cityDefinitionRef.cityId, runId: draft.scenarioRunId }), { signal })
   if (!object(value) || !Array.isArray(value.items) || value.items.length > 50) invalid()

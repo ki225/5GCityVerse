@@ -6,7 +6,6 @@ import { dataCenterPainter, gnbPainter } from './infrastructure-painters'
 
 export * from '../geometry'
 export { ueColors } from './actor-painters'
-export { paintExternalSite } from './infrastructure-painters'
 
 export function builtinPainters(): Map<string, ObjectPainter> {
   const result = createActorPainters()

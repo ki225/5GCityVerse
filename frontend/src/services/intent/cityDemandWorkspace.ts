@@ -7,7 +7,7 @@ import {parseScenarioSubmission,parseScenarioReadiness,type ScenarioSubmission} 
 import {parseDiscussion,type DiscussionView} from './discussion'
 import type {DemandLimits} from '../../domain/scenarioLimits'
 import {parseManagementReport, type ManagementReport} from './managementReport'
-import {qosPolicyErrors,sessionAmbrAllowed,validSessionAmbrRate,type ManagementGoalsValue} from '../../city-map/domain/managementGoals'
+import {qosPolicyErrors,sessionAmbrAllowed,startupWithProtection,validSessionAmbrRate,withoutLegacyRate,type ManagementGoalsValue} from '../../city-map/domain/managementGoals'
 
 export type QualityLevel = '基本' | '高品質'
 export type ContinuityRequirement = '嚴格連線保持' | '僅觀測連線狀態'
@@ -42,6 +42,7 @@ export interface DemandDraft {
   status: 'draft' | 'frozen'; editable: boolean; serviceDemands: ServiceDemand[]
   managementReport?: ManagementReport
   managementGoals?: ManagementGoalsValue
+  automaticOperations?: 'scaling' | 'scaling-with-reconnect' | 'pcc'
   reasonCodes: string[]; nativeExecution: NativeExecution
   orchestration?: DiscussionView
 }
@@ -90,7 +91,10 @@ function parseLimits(value:unknown):DemandLimits|undefined {
   if(!(source===undefined||source===null||source==='commissioned'||source==='city-definition')
     ||!(reason===undefined||reason===null||(typeof reason==='string'&&/^[a-z_]{1,64}$/.test(reason)))) invalid()
   if(!(value.dynamicPcc===undefined||typeof value.dynamicPcc==='boolean')) invalid()
+  const mode=value.automaticOperations, cap=value.automaticPccKbps
   return {applicationSlotsByProfile:slots===null?null:{...slots},maxDemands:value.maxDemands,aiManagedMaxDemands:value.aiManagedMaxDemands,
+    ...(mode==='scaling'||mode==='scaling-with-reconnect'?{automaticOperations:mode}:{}),
+    ...(value.dynamicPcc===true && count(cap) && cap>0 && cap<=100000?{automaticPccKbps:cap}:{}),
     ...(source?{slotSource:source}:{}),...(reason?{slotReasonCode:reason}:{}),...(value.dynamicPcc===undefined?{}:{dynamicPcc:value.dynamicPcc})}
 }
 export function parseDemandCatalog(value: unknown, expected: CityDemandRequest['cityDefinitionRef']): DemandCatalog {
@@ -194,13 +198,19 @@ export function validateServiceDemands(value: unknown, catalog: DemandCatalog): 
   }
 }
 export function validateManagementGoals(value:unknown, demands:ServiceDemand[]): asserts value is ManagementGoalsValue {
-  if(!keys(value,['targets','objective','allowScaling','allowReconnect','maxDecisions','sessionAmbrKbps','qosPolicy'])) invalid('management_goals_invalid')
+  if(!keys(value,['targets','objective','allowScaling','allowReconnect','maxDecisions','sessionAmbrKbps','qosPolicy','initialUpfSelection','allowStartupUpf'])) invalid('management_goals_invalid')
   const goals=value as Record<string,any>
   // TS 23.503 §6.3.1、§6.4: 政策授權欄位；封閉鍵值與組合限制是本機策略。
+  if(goals.initialUpfSelection!==undefined && (!['fixed','agent'].includes(goals.initialUpfSelection)
+    || goals.allowScaling || (goals.qosPolicy && !startupWithProtection(goals as ManagementGoalsValue,demands)) || goals.sessionAmbrKbps)) invalid('management_goals_invalid')
+  // 本機策略：啟動前增開的同意只接受 true，且不含執行中的調整授權。
+  if(goals.allowStartupUpf!==undefined && (goals.allowStartupUpf!==true || goals.initialUpfSelection===undefined
+    || goals.allowScaling!==false || goals.allowReconnect!==false)) invalid('management_goals_invalid')
   const policy=goals.qosPolicy
-  if(policy!==undefined && (!keys(policy,['profile','maxKbps','allowGbr','gbrKbps','trigger']) || typeof policy.profile!=='string'
-    || typeof policy.trigger!=='string' || !keys(policy.maxKbps,['ul','dl']) || (policy.gbrKbps!==undefined && !keys(policy.gbrKbps,['ul','dl']))
-    || qosPolicyErrors(goals as ManagementGoalsValue,demands.length).length)) invalid('management_goals_invalid')
+  if(policy!==undefined && (!keys(policy,['profile','maxKbps','allowGbr','gbrKbps','trigger','targetDemandId','protectedDemandId','controller','retryMaxKbps','allowDirectRetryCap','allowPathTrial','agentAlternative']) || typeof policy.profile!=='string'
+    || (policy.retryMaxKbps!==undefined && !keys(policy.retryMaxKbps,['ul','dl']))
+    || typeof policy.trigger!=='string' || (policy.controller!==undefined && typeof policy.controller!=='string') ||!keys(policy.maxKbps,['ul','dl']) || (policy.gbrKbps!==undefined && !keys(policy.gbrKbps,['ul','dl']))
+    || qosPolicyErrors(goals as ManagementGoalsValue,demands).length)) invalid('management_goals_invalid')
   // TS 23.501 §5.7.2.6 (Aggregate Bit Rates): 上下行 Session-AMBR 分別指定；範圍與單一需求限制為本機策略。
   const ambr=goals.sessionAmbrKbps
   if(ambr!==undefined && (!keys(ambr,['uplink','downlink']) || !validSessionAmbrRate(ambr.uplink) || !validSessionAmbrRate(ambr.downlink)
@@ -222,15 +232,20 @@ export function validateManagementGoals(value:unknown, demands:ServiceDemand[]):
     seen.add(key)
   }
 }
-export function requestManagementGoals({targets,objective,allowScaling,allowReconnect,maxDecisions,sessionAmbrKbps,qosPolicy}:ManagementGoalsValue):ManagementGoalsValue {
-  return {...(qosPolicy?{qosPolicy:{profile:qosPolicy.profile,maxKbps:{ul:qosPolicy.maxKbps.ul,dl:qosPolicy.maxKbps.dl},allowGbr:qosPolicy.allowGbr,
-    ...(qosPolicy.gbrKbps?{gbrKbps:{ul:qosPolicy.gbrKbps.ul,dl:qosPolicy.gbrKbps.dl}}:{}),trigger:qosPolicy.trigger}}:{}),...(sessionAmbrKbps?{sessionAmbrKbps:{uplink:sessionAmbrKbps.uplink,downlink:sessionAmbrKbps.downlink}}:{}),targets:targets.map(({demandId,metric,threshold,limit,priority})=>
+export function requestManagementGoals({targets,objective,allowScaling,allowReconnect,maxDecisions,sessionAmbrKbps,qosPolicy,initialUpfSelection,allowStartupUpf}:ManagementGoalsValue):ManagementGoalsValue {
+  return {...(initialUpfSelection?{initialUpfSelection}:{}),...(allowStartupUpf?{allowStartupUpf}:{}),...(qosPolicy?{qosPolicy:{profile:qosPolicy.profile,maxKbps:{ul:qosPolicy.maxKbps.ul,dl:qosPolicy.maxKbps.dl},allowGbr:qosPolicy.allowGbr,
+    ...(qosPolicy.gbrKbps?{gbrKbps:{ul:qosPolicy.gbrKbps.ul,dl:qosPolicy.gbrKbps.dl}}:{}),trigger:qosPolicy.trigger,
+    ...(qosPolicy.agentAlternative?{agentAlternative:qosPolicy.agentAlternative}:{}),
+    ...(qosPolicy.trigger==='onContention'?{targetDemandId:qosPolicy.targetDemandId,protectedDemandId:qosPolicy.protectedDemandId,controller:qosPolicy.controller}:{}),
+    ...(qosPolicy.allowPathTrial?{allowPathTrial:true as const}:{}),
+    ...(qosPolicy.retryMaxKbps?{retryMaxKbps:{ul:qosPolicy.retryMaxKbps.ul,dl:qosPolicy.retryMaxKbps.dl}}:{}),
+    ...(qosPolicy.allowDirectRetryCap?{allowDirectRetryCap:true as const}:{})}}:{}),...(sessionAmbrKbps?{sessionAmbrKbps:{uplink:sessionAmbrKbps.uplink,downlink:sessionAmbrKbps.downlink}}:{}),targets:targets.map(({demandId,metric,threshold,limit,priority})=>
     ({demandId,metric,threshold,...(limit===undefined?{}:{limit}),priority})),objective,allowScaling,allowReconnect,maxDecisions}
 }
 function parseManagementGoals(value:unknown, demands:ServiceDemand[]):ManagementGoalsValue|undefined {
   if(value===undefined||value===null) return undefined
   const goals=object(value) && Array.isArray(value.targets) ? {...value,sessionAmbrKbps:value.sessionAmbrKbps??undefined,
-    qosPolicy:object(value.qosPolicy)?{...value.qosPolicy,gbrKbps:value.qosPolicy.gbrKbps??undefined}:value.qosPolicy??undefined,targets:value.targets.map((target:unknown)=>{
+    qosPolicy:object(value.qosPolicy)?{...value.qosPolicy,gbrKbps:value.qosPolicy.gbrKbps??undefined,retryMaxKbps:value.qosPolicy.retryMaxKbps??undefined,allowDirectRetryCap:value.qosPolicy.allowDirectRetryCap??undefined,agentAlternative:value.qosPolicy.agentAlternative??undefined}:value.qosPolicy??undefined,targets:value.targets.map((target:unknown)=>{
     if(!object(target) || target.limit!==null) return target
     const {limit:_,...rest}=target
     return rest
@@ -259,11 +274,13 @@ export function parseDemandDraft(value: unknown, catalog: DemandCatalog, expecte
   })
   validateServiceDemands(rows,catalog)
   const managementGoals=parseManagementGoals(value.managementGoals,rows)
+  const mode=value.automaticOperations
   const report=parseManagementReport(value.managementReport)
   const matching=report?.roundId===value.scenarioRunId&&report?.revision===value.revision
   return {...(matching?{managementReport:report}:{}),...(managementGoals?{managementGoals}:{}),schemaVersion:value.schemaVersion,scenarioRunId:value.scenarioRunId,revision:value.revision,
     cityDefinitionRef:{...value.cityDefinitionRef},scenarioDemandRef:{scenarioRunId:value.scenarioRunId,revision:value.revision},catalogRef:{...value.catalogRef},
     status:value.status,editable:value.editable,serviceDemands:structuredClone(rows),
+    ...(mode==='scaling'||mode==='scaling-with-reconnect'||mode==='pcc'?{automaticOperations:mode}:{}),
     reasonCodes:[...value.reasonCodes],nativeExecution:parseNativeExecution(value.nativeExecution,catalog.bounds),
     ...(value.orchestration===undefined?{}:{orchestration:parseDiscussion(value.orchestration)})}
 }
@@ -410,15 +427,19 @@ export async function workspaceRequest(path:string, options:RequestInit={}, time
 }
 export const readDemandCatalog=async(ref:CityDemandRequest['cityDefinitionRef'],signal?:AbortSignal)=>
   parseDemandCatalog(await workspaceRequest(withQuery(api.demandCatalog,{cityId:ref.cityId}),{signal}),ref)
-const goalsBody=(goals:ManagementGoalsValue|undefined,demands:ServiceDemand[])=>{
+const goalsBody=(goals:ManagementGoalsValue|undefined,demands:ServiceDemand[],limits?:DemandLimits)=>{
   if(!goals) return {}
-  validateManagementGoals(goals,demands)
-  return {managementGoals:requestManagementGoals(goals)}
+  // 本機策略：已停用的直接 QER 欄位只供讀取歷史，新寫入不送出，也不轉為 PCF 授權。
+  const current=withoutLegacyRate(goals)
+  validateManagementGoals(current,demands)
+  const automaticOperations = current.qosPolicy?.trigger==='onContention' && limits?.automaticPccKbps ? 'pcc'
+    : current.allowScaling && limits?.automaticOperations ? (current.allowReconnect?'scaling-with-reconnect':'scaling') : undefined
+  return {managementGoals:requestManagementGoals(current),automaticOperations}
 }
 export const createDemandDraft=async(catalog:DemandCatalog,demands:ServiceDemand[],requestId:string,signal?:AbortSignal,managementGoals?:ManagementGoalsValue)=>{
   validateServiceDemands(demands,catalog)
   return parseDemandDraft(await workspaceRequest(api.createDraft,{method:'POST',signal,
-    headers:{'Idempotency-Key':requestId},body:JSON.stringify({cityId:catalog.cityDefinitionRef.cityId,schemaVersion:'cityverse.scenario-demands/v1',requestId,cityDefinitionRef:catalog.cityDefinitionRef,serviceDemands:requestDemands(demands,catalog),...goalsBody(managementGoals,demands)})}),catalog)
+    headers:{'Idempotency-Key':requestId},body:JSON.stringify({cityId:catalog.cityDefinitionRef.cityId,schemaVersion:'cityverse.scenario-demands/v1',requestId,cityDefinitionRef:catalog.cityDefinitionRef,serviceDemands:requestDemands(demands,catalog),...goalsBody(managementGoals,demands,catalog.limits)})}),catalog)
 }
 export const readDemandDraft=async(catalog:DemandCatalog,runId:string,signal?:AbortSignal)=>
   parseDemandDraft(await workspaceRequest(withQuery(api.draft,{cityId:catalog.cityDefinitionRef.cityId,runId}),{signal}),catalog,runId)
@@ -426,7 +447,7 @@ export const saveDemandDraft=async(catalog:DemandCatalog,draft:DemandDraft,deman
   if(!draft.editable || draft.status!=='draft') invalid('scenario_demands_frozen')
   validateServiceDemands(demands,catalog)
   return parseDemandDraft(await workspaceRequest(api.updateDraft,{method:'POST',signal,
-    body:JSON.stringify({cityId:catalog.cityDefinitionRef.cityId,runId:draft.scenarioRunId,schemaVersion:'cityverse.scenario-demands/v1',expectedRevision:draft.revision,serviceDemands:requestDemands(demands,catalog),...goalsBody(managementGoals,demands)})}),catalog,draft.scenarioRunId)
+    body:JSON.stringify({cityId:catalog.cityDefinitionRef.cityId,runId:draft.scenarioRunId,schemaVersion:'cityverse.scenario-demands/v1',expectedRevision:draft.revision,serviceDemands:requestDemands(demands,catalog),...goalsBody(managementGoals,demands,catalog.limits)})}),catalog,draft.scenarioRunId)
 }
 export const freezeDemandDraft=async(catalog:DemandCatalog,draft:DemandDraft,signal?:AbortSignal)=>{
   try {

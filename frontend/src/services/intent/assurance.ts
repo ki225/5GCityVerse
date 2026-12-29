@@ -58,7 +58,9 @@ export async function readAssurance(roundId: string, signal?: AbortSignal) {
     }),
     memory: array(value.memory).map(item => {
       const row = object(item)
-      return { action: text(row.action), samples: count(row.samples), improved: count(row.improved), regressed: count(row.regressed), met: count(row.met) }
+      // Local choice: an absent costReduced means "not recorded", so it stays absent rather than 0.
+      return { action: text(row.action), samples: count(row.samples), improved: count(row.improved), regressed: count(row.regressed), met: count(row.met),
+        costReduced: row.costReduced === undefined ? undefined : count(row.costReduced) }
     }),
   }
 }

@@ -10,6 +10,7 @@ import { CityObject, NetworkLink, Gnb, DataCenter } from './domain/model'
 import { useCityDemand } from './context/CityDemandContext'
 import { useCityMonitor } from './context/CityMonitorContext'
 import type { CityMapRenderer } from './rendering/renderer'
+import { drawPerson } from './rendering/painters/actor-painters'
 import { pointWithinBounds } from '../onprem/services/city/cityCatalog'
 import type { ConnectionProgress } from '../onprem/services/progress/ueConnectionProgress'
 import { terms } from '../i18n/terms'
@@ -24,9 +25,9 @@ import './styles/city-map.css'
 import './styles/city-network-map.css'
 import './styles/city-demand.css'
 
-export function CityNetworkMap({progress=null,round=null,introStart,directions,planning,selection,onSelectDemand,state,model}:{
+export function CityNetworkMap({progress=null,round=null,introStart,planning,selection,onSelectDemand,state,model}:{
   planning:boolean;selection:DemandSelection;onSelectDemand:(s:DemandSelection)=>void;state:WorkspaceState;model:CityDemandWorkspaceModel
-  progress?:ConnectionProgress|null;round?:string|null;introStart?:number;directions?:ReadonlyMap<string,string>}) {
+  progress?:ConnectionProgress|null;round?:string|null;introStart?:number}) {
   const city = useCityDemand()!, monitor = useCityMonitor()!
   const map=city.map, catalog=city.caps?.cityAccessCatalog
   const [renderer,setRenderer]=useState<CityMapRenderer|null>(null)
@@ -48,6 +49,7 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
     setPreview(null)
     if(!selection)return
     monitor.setSelectedId(null)
+    monitor.setPathId(null)
     renderer?.select(null)
     if(selection.kind==='place'||selection.kind==='move')mapRegion.current?.focus({preventScroll:true})
     mapRegion.current?.scrollIntoView({block:'nearest'})
@@ -89,44 +91,80 @@ export function CityNetworkMap({progress=null,round=null,introStart,directions,p
       for(const id of old)map.remove(id)
     })
   },[map,catalog,population,progress,city.populationError,planning,rows,round])
+  // Drawn as an overlay: constant pixel size, never hidden behind landmarks, clickable over the whole figure.
   useEffect(()=>renderer?.registerPainter('resident',(node,{ctx,projection})=>{
-    const p=projection.project(node.position)
-    ctx.beginPath(); ctx.arc(p.x,p.y,5,0,Math.PI*2); ctx.fillStyle=monitor.showHealth ? node.color : colors.slate[500]; ctx.fill()
-    ctx.lineWidth=1.5; ctx.strokeStyle=colors.white; ctx.stroke()
-  }),[renderer,monitor.showHealth])
+    drawPerson(ctx,projection.project(node.position),monitor.showHealth ? node.color : colors.slate[700])
+  },{hitTest:(node,point,{projection})=>{
+    const feet=projection.project(node.position)
+    return Math.abs(point.x-feet.x)<=12 && point.y>=feet.y-31 && point.y<=feet.y+3
+  }}),[renderer,monitor.showHealth])
   const selected=monitor.selectedId ? map?.get(monitor.selectedId) ?? null : null
   const detail=usePresence(selected)
   if(!map||!catalog)return <section className="city-lab city-network-map"><header className="city-board-header"><h2>{terms.mapTitle}</h2></header></section>
   const inspectorOpen=Boolean(selected)
   const close=()=>{monitor.setSelectedId(null);renderer?.select(null);mapRegion.current?.focus({preventScroll:true})}
-  return <section ref={mapRegion} tabIndex={-1} className="city-lab city-network-map" aria-labelledby="city-network-map-title" data-testid="city-network-map">
+  function place(point:Point) {
+    if(!state.catalog)return
+    if(moving){
+      model.replaceDemands(state.demands.map(d=>d.demandId===moving.demandId?{...d,position:point}:d))
+      if(!model.getSnapshot().error)closeEditor()
+    }else if(choices.length)onSelectDemand({kind:'new',row:newDemand(state.catalog,choices[0].ueId,point)})
+  }
+  return <section ref={mapRegion} tabIndex={placing?0:-1} className="city-lab city-network-map" aria-labelledby="city-network-map-title" data-testid="city-network-map"
+    aria-describedby={placing?'city-placement-hint':undefined}
+    onKeyDown={event=>{
+      if(!placing||!renderer||event.target!==event.currentTarget||event.altKey||event.metaKey||event.ctrlKey)return
+      const {projection,canvas}=renderer
+      const origin=preview?projection.project(preview):{x:canvas.clientWidth/2,y:canvas.clientHeight/2}
+      if(event.key==='Enter'&&preview){
+        event.preventDefault()
+        if(pointWithinBounds(preview,catalog.coordinates.bounds)&&!renderer.pick(origin, 0))place(preview)
+        return
+      }
+      const step=event.shiftKey?4:20
+      const offsets:Record<string,Point>={ArrowLeft:{x:-step,y:0},ArrowRight:{x:step,y:0},ArrowUp:{x:0,y:-step},ArrowDown:{x:0,y:step}}
+      const offset=offsets[event.key]
+      if(!offset)return
+      event.preventDefault()
+      // Skip occupied footprints so Enter works wherever the preview stops.
+      const pixel={...origin}
+      do {
+        pixel.x+=offset.x
+        pixel.y+=offset.y
+        if(pixel.x<0||pixel.y<0||pixel.x>=canvas.clientWidth||pixel.y>=canvas.clientHeight)return
+      } while(renderer.pick(pixel, 0))
+      const point=projection.unproject(pixel)
+      if(pointWithinBounds(point,catalog.coordinates.bounds))setPreview(point)
+    }}>
     <header className="city-board-header">
       <h2 id="city-network-map-title">{terms.mapTitle}</h2>
-      {placing && <span role="status" className="text-xs">點選地圖空白處放置 {moving?.ueId??terms.ue}</span>}
+      {placing && <span id="city-placement-hint" role="status" className="text-xs">
+        <span className="place-pointer">點選地圖空白處放置 {moving?.ueId??terms.ue}</span>
+        <span className="place-keys">方向鍵移動 · Enter 放置 · Esc 取消</span>
+      </span>}
     </header>
     <div className="city-map-surface" data-inspector-open={inspectorOpen} data-placing={placing}
       onPointerLeave={()=>setPreview(null)} onPointerMove={e=>{
         if(!placing || !renderer || e.target!==renderer.canvas || e.buttons){if(preview)setPreview(null);return}
         const rect=renderer.canvas.getBoundingClientRect(),pixel={x:e.clientX-rect.left,y:e.clientY-rect.top}
         const world=renderer.projection.unproject(pixel)
-        setPreview(pointWithinBounds(world,catalog.coordinates.bounds) && !renderer.pick(pixel)?world:null)
+        setPreview(pointWithinBounds(world,catalog.coordinates.bounds) && !renderer.pick(pixel, 0)?world:null)
       }}>
       <CityMapCanvas map={map} introStart={introStart} showLabels={showLabels} className="city-canvas" onReady={setRenderer}
         onMapClick={(point,object)=>{
-          if(!placing || object || !renderer || !state.catalog)return false
+          if(!placing || !renderer || !state.catalog)return false
+          // 放置 UE 時只排除設施本體，保留一般點選設施的容許範圍。
+          if(object && renderer.pick(renderer.projection.project(point), 0))return false
           if(!pointWithinBounds(point,catalog.coordinates.bounds)){
             const control=mapRegion.current?.querySelector('.place-toggle')
             if(!matchMedia('(prefers-reduced-motion: reduce)').matches)control?.animate([{translate:'-3px'},{translate:'3px'},{translate:'0px'}],180)
             return true
           }
-          if(moving){
-            model.replaceDemands(state.demands.map(d=>d.demandId===moving.demandId?{...d,position:point}:d))
-            if(!model.getSnapshot().error)closeEditor()
-          }else onSelectDemand({kind:'new',row:newDemand(state.catalog,choices[0].ueId,point)})
+          place(point)
           return true
         }}
         onSelect={node=>{if(node && target)onSelectDemand(null);monitor.setSelectedId(node instanceof Gnb||node instanceof DataCenter||node?.layer==='ue'?node.id:null);monitor.setPathId(null)}}/>
-      <CityObservationOverlay onChoose={()=>{if(target)onSelectDemand(null)}} map={map} renderer={renderer} labels={showLabels} progress={progress} round={round} directions={directions}/>
+      <CityObservationOverlay onChoose={()=>{if(target)onSelectDemand(null)}} map={map} renderer={renderer} labels={showLabels} round={round}/>
       {planning && renderer && <DemandMapLayer renderer={renderer} state={state} model={model} rows={rows}
         gnbs={catalog.gnbs.filter(g=>deployed.has(g.cellId))} showPaths={monitor.showPaths} labels={showLabels}
         preview={placing?preview:null} target={target} onEdit={id=>onSelectDemand({kind:'edit',id})} onClose={closeEditor}/>}

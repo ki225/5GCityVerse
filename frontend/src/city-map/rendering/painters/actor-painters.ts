@@ -13,6 +13,18 @@ function actorSize(object: CityObject, scale: number, demand: Ue['demand']) {
   return { height, width: Math.round(height * (isVehicle ? 1.55 : demand === 'factory_iot' ? .72 : .62)) }
 }
 
+/** Map UE figure in a 24×32 box; the feet sit at (12, 31). Shared by canvas and DOM pins. */
+export const personPath = 'M12 2a5 5 0 1 1 0 10a5 5 0 1 1 0-10ZM7.5 13h9q3.5 0 3.5 3.5V22a1.5 1.5 0 0 1-3 0v-4h-.5v13h-3.6v-8h-1.8v8H7.5V18H7v4a1.5 1.5 0 0 1-3 0v-5.5Q4 13 7.5 13Z'
+
+export function drawPerson(ctx: CanvasRenderingContext2D, feet: { x: number; y: number }, color: string) {
+  const path = new Path2D(personPath)
+  ctx.save(); ctx.translate(feet.x - 12, feet.y - 31)
+  ctx.shadowColor = '#1f332d66'; ctx.shadowBlur = 4; ctx.shadowOffsetY = 1
+  ctx.lineJoin = 'round'; ctx.lineWidth = 3; ctx.strokeStyle = colors.white; ctx.stroke(path)
+  ctx.shadowColor = 'transparent'; ctx.fillStyle = color; ctx.fill(path)
+  ctx.restore()
+}
+
 /** Tiny reusable actor sprites keep thousands of recognizable people off the DOM. */
 export function createActorPainters(): Map<string, ObjectPainter> {
   const cache = new Map<string, HTMLCanvasElement>()

@@ -33,10 +33,11 @@ export function ExecutionTimeline({ intent, observedAt, now, disconnected = fals
     {stale && <p role="status" className="mb-3 text-xs text-amber-800">{terms.staleRecord}</p>}
     {activity.length>0 && <ol className="result-events">{activity.slice(-6).map(e=><li key={e.id}><time>{new Date(e.at).toLocaleTimeString('zh-TW')}</time>{e.message??e.source}</li>)}</ol>}
     {!progress?.events.length ? !activity.length && <p className="rounded-lg bg-slate-50 p-3 text-sm text-slate-600">{terms.noActivity}</p>
-      : <ol className="max-h-[28rem] space-y-2 overflow-y-auto border-l border-slate-200 pl-3">{progress.events.slice(-20).map(event => <li key={event.sequence} className="rounded-lg border border-slate-100 bg-slate-50/60 p-3">
+      : <details className="mt-2"><summary className="cursor-pointer text-xs font-semibold">技術紀錄（{progress.events.slice(-20).length} 筆{progress.events.slice(-20).some(event => event.status === 'failed') && '，含失敗'}）</summary>
+      <ol className="max-h-[28rem] space-y-2 overflow-y-auto border-l border-slate-200 pl-3">{progress.events.slice(-20).map(event => <li key={event.sequence} className="rounded-lg border border-slate-100 bg-slate-50/60 p-3">
         <div className="flex flex-wrap items-center justify-between gap-2"><b className="text-xs">{eventName(event)}</b><span className="text-xs text-slate-600">{executionStateLabel(event.status)}{event.durationMs !== null ? ` · ${(event.durationMs / 1000).toFixed(1)} 秒` : ''}</span></div>
         <p className="mt-1 text-[11px] text-slate-500">{roleLabel(event.role)} · {new Date(event.at * 1000).toLocaleTimeString('zh-TW')}</p>
-      </li>)}</ol>}
+      </li>)}</ol></details>}
     {(progress?.gap || progress?.hasMore || (progress?.events.length ?? 0) > 20) && <p role="status" className="mt-3 text-xs text-amber-800">顯示最近的有限執行紀錄；較早或缺少的事件未包含在摘要。</p>}
     {progress?.decision && <p className="mt-3 rounded-lg bg-primary-50 p-3 text-xs text-primary-900">本次決策：{progress.decision.actionCount === 0 ? '維持現有配置' : progress.decision.actionKinds.map(kind => actionLabel[kind]).join('、') || '提出資源調整'}。實際生效與服務效果仍以驗證結果為準。</p>}
     {progress?.status === 'failed' && <p role="alert" className="mt-3 text-xs text-red-700">本次 AI 操作失敗，尚未證實服務改善；可查看下方診斷並確認資源回收。</p>}

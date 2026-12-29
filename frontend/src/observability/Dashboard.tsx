@@ -1,7 +1,10 @@
+import { adaptivePoll } from '../services/pollingPolicy';
 import { useEffect, useState, type MouseEvent, type ReactNode } from 'react';
+import { api } from '../services/apiPaths';
 import { sessionHeaders } from '../services/browserSession';
 import { WorkspaceError, workspaceRequest } from '../services/intent/cityDemandWorkspace';
 import type { ObservabilityViewProps } from './Workspace';
+import { word } from './words';
 import './dashboard.css';
 
 type Value = number | null;
@@ -66,7 +69,6 @@ function useDashboard({ roundId, range }: ObservabilityViewProps['filters'], dem
 
     useEffect(() => {
         const controller = new AbortController();
-        let timer: number | undefined;
         const load = async () => {
             try {
                 const data = await fetchData(query, controller.signal);
@@ -77,12 +79,11 @@ function useDashboard({ roundId, range }: ObservabilityViewProps['filters'], dem
                 if (controller.signal.aborted) return;
                 setFailure({ query, text: message(error) });
             }
-            timer = window.setTimeout(load, 5000);
         };
-        void load();
+        const stopPolling = adaptivePoll(load, 5000);
         return () => {
             controller.abort();
-            window.clearTimeout(timer);
+            stopPolling?.();
         };
     }, [query]);
 
@@ -109,9 +110,9 @@ function Status({ data, error }: { data?: Data; error: string }) {
         {error && <p className="obs-dash-error" role="alert">指標載入失敗：{error}{data && '（顯示的是先前資料）'}，每 5 秒重試</p>}
         {data ? <p className="obs-dash-status">
             <span className="obs-dash-badge">{data.historical ? '歷史回合' : '目前回合'}</span>
-            <span>回合 {data.roundId ?? '—'}</span>
             <span>資料時間 {time(data.observedAt)}</span>
             <span>每 5 秒更新</span>
+            <span className="obs-dash-round">回合 {data.roundId ?? '—'}</span>
         </p> : !error && <p className="obs-empty" role="status">載入中…</p>}
     </>;
 }
@@ -159,8 +160,8 @@ function LineChart({ chart: { title, unit, lines }, data, href }: { chart: Chart
     </Card>;
 }
 
-function Table({ label, columns, children }: { label: string; columns: string[]; children: ReactNode }) {
-    return <div className="obs-dash-scroll" role="region" aria-label={label} tabIndex={0}>
+function Table({ label, columns, children, className = '' }: { label: string; columns: string[]; children: ReactNode; className?: string }) {
+    return <div className={`obs-dash-scroll ${className}`} role="region" aria-label={label} tabIndex={0}>
         <table>
             <thead><tr>{columns.map((column) => <th key={column} scope="col">{column}</th>)}</tr></thead>
             <tbody>{children}</tbody>
@@ -171,10 +172,10 @@ function Table({ label, columns, children }: { label: string; columns: string[];
 function Sites({ title, sites }: { title: string; sites: Site[] }) {
     return <Card title={title}>
         {!sites.length ? <p className="obs-dash-none">沒有站點資料。</p>
-            : <Table label={title} columns={['站點', '層級', 'NF Pod 使用量', 'CPU', '記憶體', '重啟次數', '成本']}>
+            : <Table className="obs-dash-sites" label={title} columns={['站點', '層級', 'NF Pod 使用量', 'CPU', '記憶體', '重啟次數', '成本']}>
                 {sites.map((site) => <tr key={site.id}>
                     <th scope="row">{site.id}</th>
-                    <td>{site.tier}</td>
+                    <td>{{central:'中央',distributed:'分散式',edge:'邊緣'}[site.tier] ?? site.tier}</td>
                     <td><meter min={0} max={site.maxNfPods || 1} value={site.usedNfPods} aria-hidden="true"/> {site.usedNfPods} / {site.maxNfPods}</td>
                     <td>{number(site.cpuM, ' m')}</td>
                     <td>{number(site.memoryMiB, ' MiB')}</td>
@@ -211,12 +212,12 @@ export function Overview({ filters }: ObservabilityViewProps) {
         {data && <>
             <dl className="obs-dash-kpis">
                 {([
-                    ['階段', data.stage || '—'],
+                    ['階段', data.stage ? word(data.stage) : '—'],
+                    ['達標 / 已評估', `${number(data.met)} / ${number(data.evaluated)}`],
                     ['已註冊', number(data.registered)],
                     ['參與數', number(data.participants)],
                     ['PDU 工作階段', number(data.sessions)],
-                    ['達標 / 已評估', `${number(data.met)} / ${number(data.evaluated)}`],
-                    ['總成本', number(data.totalCost)],
+                    ['總成本（非金額）', number(data.totalCost)],
                 ] as const).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
             </dl>
             <div className="obs-dash-charts">
@@ -227,6 +228,44 @@ export function Overview({ filters }: ObservabilityViewProps) {
             <Recent title="近期事件" events={data.events.slice(0, 8)} href={href}/>
         </>}
     </div>;
+}
+
+type GatewaySnapshot = {
+    callsReceived: number; callsFinished: number; attemptsStarted: number; attemptsFinished: number;
+    ledgerWritten: number; ledgerDropped: number; ledgerPending: number;
+    exportEnabled: boolean; spansExported: number; spansFailed: number; spansDropped: number; spansPending: number;
+};
+
+function GatewayMetrics() {
+    const [snapshot, setSnapshot] = useState<GatewaySnapshot | null>();
+    const [refresh, setRefresh] = useState(0);
+    useEffect(() => {
+        const controller = new AbortController();
+        workspaceRequest(api.metrics, { signal: controller.signal, headers: sessionHeaders() })
+            .then(payload => {
+                const data = (payload as { agentGateway?: GatewaySnapshot })?.agentGateway;
+                if (!data || typeof data.exportEnabled !== 'boolean' ||
+                    ![data.callsReceived, data.callsFinished, data.attemptsStarted, data.attemptsFinished,
+                      data.ledgerWritten, data.ledgerPending, data.ledgerDropped, data.spansExported, data.spansPending,
+                      data.spansFailed, data.spansDropped].every(value => Number.isSafeInteger(value) && value >= 0))
+                    throw new Error('Invalid gateway metrics');
+                if (!controller.signal.aborted) setSnapshot(data);
+            }).catch(() => { if (!controller.signal.aborted) setSnapshot(null); });
+        return () => controller.abort();
+    }, [refresh]);
+    return <Card title="Agent Gateway · OpenTelemetry">
+        <div className="obs-filters">後端啟動後累計（全部回合）
+            <button type="button" disabled={snapshot === undefined}
+                onClick={() => { setSnapshot(undefined); setRefresh(n => n + 1); }}>更新指標</button>
+        </div>
+        {snapshot ? <dl className="obs-dash-kpis">
+            <div><dt>調用完成 / 收到</dt><dd>{snapshot.callsFinished} / {snapshot.callsReceived}</dd></div>
+            <div><dt>下游完成 / 發送</dt><dd>{snapshot.attemptsFinished} / {snapshot.attemptsStarted}</dd></div>
+            <div><dt>已寫入 / 待寫 / 丟棄</dt><dd>{snapshot.ledgerWritten} / {snapshot.ledgerPending} / {snapshot.ledgerDropped}</dd></div>
+            <div><dt>Span 匯出 / 待送</dt><dd>{snapshot.exportEnabled ? `${snapshot.spansExported} / ${snapshot.spansPending}` : '未啟用'}</dd></div>
+            <div><dt>Span 失敗 / 丟棄</dt><dd>{snapshot.spansFailed} / {snapshot.spansDropped}</dd></div>
+        </dl> : <p role="status">{snapshot === null ? '暫無 Gateway 指標' : '讀取中…'}</p>}
+    </Card>;
 }
 
 export function Metrics({ filters }: ObservabilityViewProps) {
@@ -242,11 +281,12 @@ export function Metrics({ filters }: ObservabilityViewProps) {
     }
 
     return <div className="obs-dash">
+        <GatewayMetrics/>
         <div className="obs-filters">
             <label>需求<select value={demandId} onChange={(event) => select(event.target.value)}>
                 <option value="">全部需求</option>
                 {demandId && !demands.some((demand) => demand.id === demandId) && <option value={demandId}>{demandId}</option>}
-                {demands.map((demand) => <option key={demand.id} value={demand.id}>{demand.id} · {demand.ueId}</option>)}
+                {demands.map((demand) => <option key={demand.id} value={demand.id} title={demand.id}>{demand.ueId} · {demand.id.slice(0,8)}</option>)}
             </select></label>
         </div>
         <Status data={data} error={error}/>

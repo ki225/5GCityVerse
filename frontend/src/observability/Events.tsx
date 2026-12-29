@@ -1,8 +1,8 @@
+import { adaptivePoll } from '../services/pollingPolicy';
 import { Fragment, useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
 import { sessionHeaders } from '../services/browserSession';
 import { apiBaseUrl } from '../services/runtimeConfig';
 import type { ObservabilityViewProps } from './Workspace';
-import { traceLink } from './trace';
 import './events.css';
 
 type EventRow = {
@@ -17,7 +17,6 @@ type EventRow = {
     site: string | null;
     operation: string | null;
     detail: Record<string, unknown>;
-    traceId?: string | null;
 };
 type Page = { items: EventRow[]; next: number | null };
 
@@ -30,7 +29,7 @@ const SOURCES: Record<string, string> = {
     system: '系統', kubernetes: 'Kubernetes', bootstrap: '啟動程序', qos: 'QoS', user: '使用者', api: 'API',
 };
 const OPTIONS: Partial<Record<Field, Record<string, string>>> = { source: SOURCES, level: LEVELS };
-const COLUMNS = ['id', 'at', 'roundId', 'level', 'source', 'kind', 'ueId', 'resource', 'site', 'operation', 'detail', 'traceId'] as const;
+const COLUMNS = ['id', 'at', 'roundId', 'level', 'source', 'kind', 'ueId', 'resource', 'site', 'operation', 'detail'] as const;
 
 const text = (value: unknown) => typeof value === 'string' ? value : JSON.stringify(value);
 const time = (at: number) => new Date(at * 1000).toLocaleString('zh-TW', { hour12: false }) + '.' + String(Math.floor(at * 1000) % 1000).padStart(3, '0');
@@ -86,6 +85,7 @@ export default function Events({ filters: { roundId, range } }: ObservabilityVie
         const url = new URLSearchParams(window.location.search);
         return Object.fromEntries(FIELD_NAMES.map((name) => [name, url.get(name) ?? ''])) as Record<Field, string>;
     });
+    const [cleared, setCleared] = useState(0);
     const [cursors, setCursors] = useState<number[]>([]);
     const [paused, setPaused] = useState(false);
     const [reload, setReload] = useState(0);
@@ -110,7 +110,6 @@ export default function Events({ filters: { roundId, range } }: ObservabilityVie
 
     useEffect(() => {
         const controller = new AbortController();
-        let timer: number | undefined;
         setError('');
         const load = async () => {
             try {
@@ -122,12 +121,12 @@ export default function Events({ filters: { roundId, range } }: ObservabilityVie
                 if (controller.signal.aborted) return;
                 setError(message(failure));
             }
-            if (live) timer = window.setTimeout(load, 3000);
         };
-        void load();
+        const stopPolling = live ? adaptivePoll(load, 3000) : undefined;
+        if (!live) void load();
         return () => {
             controller.abort();
-            window.clearTimeout(timer);
+            stopPolling?.();
         };
     }, [query, live, reload]);
 
@@ -136,7 +135,10 @@ export default function Events({ filters: { roundId, range } }: ObservabilityVie
     function apply(event: FormEvent<HTMLFormElement>) {
         event.preventDefault();
         const form = new FormData(event.currentTarget);
-        const next = Object.fromEntries(FIELD_NAMES.map((name) => [name, String(form.get(name) ?? '').trim()])) as Record<Field, string>;
+        update(Object.fromEntries(FIELD_NAMES.map((name) => [name, String(form.get(name) ?? '').trim()])) as Record<Field, string>);
+    }
+
+    function update(next: Record<Field, string>) {
         const url = new URL(window.location.href);
         for (const name of FIELD_NAMES) {
             if (next[name]) url.searchParams.set(name, next[name]);
@@ -191,8 +193,8 @@ export default function Events({ filters: { roundId, range } }: ObservabilityVie
     return <section className="obs-ev">
         {base.has('at') && <div className="obs-ev-bar">顯示 {time(at)} 前後 60 秒
             <a href={window.location.href.replace(/([?&])at=[^&]*/, '$1')} onClick={openLogs}>清除時間定位</a></div>}
-        <form className="obs-filters" onSubmit={apply}>
-            {FIELD_NAMES.map((name) => <label key={name}>{FIELDS[name]}
+        <form key={cleared} className="obs-filters" onSubmit={apply}>
+            {FIELD_NAMES.slice(0,3).map((name) => <label key={name}>{FIELDS[name]}
                 {OPTIONS[name]
                     ? <select name={name} defaultValue={applied[name]}>
                         <option value="">全部</option>
@@ -200,7 +202,15 @@ export default function Events({ filters: { roundId, range } }: ObservabilityVie
                     </select>
                     : <input name={name} defaultValue={applied[name]} autoComplete="off" spellCheck={false}/>}
             </label>)}
+            <details className="obs-ev-extra" open={FIELD_NAMES.slice(3).some(name=>Boolean(applied[name]))}>
+                <summary>更多條件</summary>
+                <div>{FIELD_NAMES.slice(3).map(name => <label key={name}>{FIELDS[name]}
+                    <input name={name} defaultValue={applied[name]} autoComplete="off" spellCheck={false}/>
+                </label>)}</div>
+            </details>
             <button type="submit">篩選</button>
+            {FIELD_NAMES.some((name) => applied[name]) && <button type="button" className="obs-filter-clear"
+                onClick={() => { setCleared(cleared + 1); update(Object.fromEntries(FIELD_NAMES.map((name) => [name, ''])) as Record<Field, string>); }}>清除篩選</button>}
         </form>
 
         <div className="obs-ev-bar">
@@ -220,7 +230,7 @@ export default function Events({ filters: { roundId, range } }: ObservabilityVie
         {exportError && <p className="obs-ev-error" role="alert">匯出失敗：{exportError}</p>}
 
         {!page ? !error && <p className="obs-empty">載入中…</p>
-            : !page.items.length ? <p className="obs-empty">沒有符合條件的事件。</p>
+            : !page.items.length ? <p className="obs-empty">沒有符合條件的事件，可調整篩選或時間範圍。</p>
             : <div className="obs-ev-scroll">
                 <table>
                     <thead><tr>{['時間', '層級', '來源', '類型', '對象', '摘要'].map((label) => <th key={label} scope="col">{label}</th>)}</tr></thead>
@@ -242,7 +252,6 @@ export default function Events({ filters: { roundId, range } }: ObservabilityVie
                                 <p>事件 #{row.id} · 回合 {row.roundId ?? '—'} · <a href={logsHref(row)} onClick={openLogs}>查看前後 60 秒日誌</a>
                                     {row.roundId && <> · <a href={'/experiments?' + new URLSearchParams({roundId:row.roundId})} onClick={openLogs}>實驗詳情</a></>}
                                 </p>
-                                {row.traceId && <p>{traceLink(row)}</p>}
                                 {change !== undefined && <><h2>變更／摘要</h2><pre>{typeof change === 'string' ? change : JSON.stringify(change, null, 2)}</pre></>}
                                 <h2>詳細資料</h2>
                                 <pre>{JSON.stringify(row.detail, null, 2)}</pre>

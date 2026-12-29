@@ -15,11 +15,7 @@ export function AgentGovernance({ running }: { running: boolean }) {
   const [reload, setReload] = useState(0)
 
   useEffect(() => {
-    if (!running && !open) {
-      setPending([])
-      setLoadFailed(false)
-      return
-    }
+    // 收合且未執行時也讀一次待核准，避免漏提示。
     const abort = new AbortController()
     let loading = false
     async function load() {
@@ -47,9 +43,9 @@ export function AgentGovernance({ running }: { running: boolean }) {
     finally { setBusy(false); setReload(n => n + 1) }
   }
 
-  return <details data-testid="agent-governance" className="space-y-2 rounded border p-3 text-xs" onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary className="font-bold">代理治理{pending.length > 0 && <span role="status" className="ml-2 text-amber-700">{pending.length} 項待核准</span>}</summary>
-    {loadFailed && <p role="alert" className="text-red-700">治理資料讀取失敗，顯示內容可能不是最新。</p>}
+  return <details data-testid="agent-governance" className="space-y-2 rounded border px-3 py-2 text-xs" onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary className="cursor-pointer font-bold">操作與授權{pending.length > 0 && <span role="status" className="ml-2 text-amber-700">{pending.length} 項待核准</span>}{loadFailed && <span className="ml-2 text-red-700">狀態未確認</span>}</summary>
+    {loadFailed && <p role="alert" className="text-red-700">授權資料讀取失敗，顯示內容可能不是最新。</p>}
     {actionFailed && <p role="alert" className="text-red-700">操作結果未確認，請核對最新狀態後再操作。</p>}
     <button type="button" disabled={busy} onClick={() => setReload(n => n + 1)} className="min-h-9 rounded border px-3">重新整理</button>
     {pending.length > 0 && <section className="space-y-2" aria-label="待核准決策">
@@ -58,7 +54,7 @@ export function AgentGovernance({ running }: { running: boolean }) {
         const expired = row.expiresAt * 1000 <= Date.now()
         return <div key={row.roundId + row.decisionId} className="space-y-1 rounded border p-2 break-all">
           <p>代理 {row.agentId}</p>
-          <p>回合 {row.roundId} · 決策 {row.decisionId}</p>
+          <details><summary>技術識別碼</summary><p>回合 {row.roundId} · 決策 {row.decisionId}</p></details>
           <p>理由 {row.reason}</p>
           <p>影響需求 {row.affectedDemands.join('、') || '無'}</p>
           <dl>{Object.entries(row.choice).map(([key, value]) => <div key={key} className="flex gap-2"><dt>{key}</dt><dd>{String(value)}</dd></div>)}</dl>
@@ -69,8 +65,8 @@ export function AgentGovernance({ running }: { running: boolean }) {
       })}
     </section>}
     {open && <>
-      <section className="space-y-2" aria-label="代理清單">
-        <h4 className="font-bold">代理清單</h4>
+      <details className="space-y-2" aria-label="代理清單">
+        <summary className="font-bold">代理清單</summary>
         {agents?.length === 0 && <p>沒有代理。</p>}
         {agents?.map(agent => <div key={agent.id} className="space-y-1 rounded border p-2 break-all">
           <p className="font-semibold">{agent.id} · {agent.active ? '已啟用' : '已停用'}</p>
@@ -79,7 +75,7 @@ export function AgentGovernance({ running }: { running: boolean }) {
           <p>範圍 {agent.scopes.join('、') || '無'}</p>
           <button type="button" disabled={busy} aria-label={(agent.active ? '停用 ' : '啟用 ') + agent.id} onClick={() => void act(() => setAgentActive(agent.id, !agent.active))} className="min-h-9 rounded border px-3">{agent.active ? '停用' : '啟用'}</button>
         </div>)}
-      </section>
+      </details>
       <details>
         <summary>稽核紀錄</summary>
         {events?.length === 0 && <p>尚無紀錄。</p>}

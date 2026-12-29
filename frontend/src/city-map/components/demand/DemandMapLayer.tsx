@@ -8,6 +8,9 @@ import {terms} from '../../../i18n/terms'
 import {demandLimitReached} from '../../../domain/scenarioLimits'
 import {statusMeta} from '../../../theme/status'
 import {DemandEditor} from './DemandEditor'
+import {personPath} from '../../rendering/painters/actor-painters'
+
+const Person=()=><svg className="pin-person" viewBox="0 0 24 32" aria-hidden="true"><path d={personPath}/></svg>
 
 type Cell={cellId:string;position:Point;serviceIds?:string[];coverageRadiusM?:number}
 export function expectedGnb(catalog:{accessMode?:string;fixedGnbId?:string},gnbs:Cell[],position?:Point,serviceIds:string[]=[]) {
@@ -29,6 +32,10 @@ export function DemandMapLayer({renderer,state,model,rows,gnbs,showPaths,labels,
   const {projection,canvas}=renderer
   const camera=()=>[projection.scale,projection.origin.x,projection.origin.y,canvas.clientWidth,canvas.clientHeight].join('/')
   useSyncExternalStore(fn=>renderer.subscribeFrame(fn),camera,camera)
+  useLayoutEffect(()=>{
+    renderer.setDraftPins(rows.flatMap(({row,position})=>position ? [{position,label:row.ueId}] : []))
+    return ()=>renderer.setDraftPins([])
+  },[renderer,rows])
   const card=usePresence(target)
   const frame=useRef<HTMLDivElement|null>(null)
   const [size,setSize]=useState({width:0,height:0})
@@ -45,7 +52,7 @@ export function DemandMapLayer({renderer,state,model,rows,gnbs,showPaths,labels,
   const screen=(p:Point)=>{const {x,y}=projection.project(p);return {left:x,top:y}}
   const width=canvas.clientWidth,height=canvas.clientHeight
   const anchor=card.content?.position ? projection.project(card.content.position) : {x:width/2,y:height/2}
-  // Leave room for the pin label on its right as well as for the dot.
+  // Leave room for the pin label on its right as well as for the figure.
   const spaceLeft=anchor.x-24, spaceRight=width-anchor.x-72
   const placeLeft=spaceLeft>=320 || spaceLeft>=spaceRight
   const cardWidth=Math.max(0,Math.min(320,placeLeft?spaceLeft:spaceRight,width-16))
@@ -69,12 +76,12 @@ export function DemandMapLayer({renderer,state,model,rows,gnbs,showPaths,labels,
       return <button key={row.demandId} type="button" className="city-pin demand-pin" data-status="idle" data-demand-pin={row.demandId}
         data-x={position.x} data-y={position.y} title={title} aria-label={title} onClick={()=>onEdit(row.demandId)}
         style={{...screen(position),color:statusMeta.idle.color}}>
-        <i className="pin-dot"/>{labels && <span className="pin-pill">{row.ueId}</span>}
+        <Person/>{labels &&<span className="pin-pill">{row.ueId}</span>}
         {local && <span className="local-position" title={terms.localPosition} aria-label={terms.localPosition}>ⓘ</span>}
       </button>
     })}
     {ghost && <span className="city-pin demand-ghost" data-testid={target?'temporary-pin':'preview-pin'} data-status="idle"
-      style={{...screen(ghost),color:statusMeta.idle.color}}><i className="pin-dot"/><span className="pin-pill">{terms.ue}</span></span>}
+      style={{...screen(ghost),color:statusMeta.idle.color}}><Person/><span className="pin-pill">{terms.ue}</span></span>}
     {card.content && <div className="demand-card-anchor" ref={node=>{frame.current=node;node?.toggleAttribute('inert',card.closing)}} data-closing={card.closing} style={cardStyle}
       aria-hidden={card.closing}>
       <DemandEditor key={card.content.row.demandId} initial={card.content.row} position={card.content.position} editing={card.content.editing}

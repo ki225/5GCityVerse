@@ -1,22 +1,10 @@
-import { useEffect, useState } from 'react'
-import { connectionProgressState, watchConnectionProgress, type ConnectionPollState } from '../../../onprem/services/progress/ueConnectionProgress'
+import { connectionProgressState, type ConnectionPollState } from '../../../onprem/services/progress/ueConnectionProgress'
 import { parseOperationProgress, progressStatusLabel, progressWaitingLabel, progressRetryLabel, progressReasonLabel } from '../../../onprem/services/progress/progressState'
 import { type NetworkStatus } from '../../../theme/status'
 import { PulseValue } from '../CityMotion'
-import { StatusBadge, StatusDot } from '../../../theme/StatusBadge'
+import { StatusBadge } from '../../../theme/StatusBadge'
 const stages: Record<string,string> = {allocating:'分配 UE',connecting:'UE 連接基地台',registering:'UE 註冊與認證',pdu_establishing:'建立資料連線',establishing_pdu:'建立資料連線',starting_traffic:'啟動上／下行流量',measuring:'收集接收端量測',receiving:'收集接收端量測',ready:'連線與流量已確認',stopped:'情境已停止'}
 Object.assign(stages, {connection_setup:'建立 UE 連線', receiver_measurement:'收集接收端量測', cleanup:'回收情境資源', results:'核對情境結果'})
-export function UeConnectionProgressPanel({roundId, startedAt = 0}: {roundId:string; startedAt?:number}) {
- const [state,setState] = useState<ConnectionPollState>({progress:null,logs:[],receivedAt:0,fetching:false,error:false,more:false})
- const [now,setNow] = useState(Date.now())
- useEffect(() => {
-  setState({progress:null,logs:[],receivedAt:0,fetching:false,error:false,more:false})
-  const stop = watchConnectionProgress(roundId,setState)
-  const clock = setInterval(() => setNow(Date.now()),1000)
-  return () => { stop(); clearInterval(clock) }
- },[roundId])
- return <UeConnectionProgressView state={state.progress && state.progress.roundId !== roundId ? {progress:null,logs:[],receivedAt:0,fetching:true,error:false,more:false} : state} now={now} startedAt={startedAt}/>
-}
 /** Local display policy shared by every startup indicator, so one observation yields one badge. */
 export function describeConnection(state:ConnectionPollState,now:number,stopRequested = false) {
  const data = state.progress
@@ -46,7 +34,7 @@ const cleanupBlockedTitle = '資源回收受阻，尚未確認釋放'
 export function UeConnectionProgressView({state,now,startedAt = 0,cleanupInLog = false,stopRequested = false,status:sharedStatus}: {state:ConnectionPollState;now:number;startedAt?:number;cleanupInLog?:boolean;stopRequested?:boolean;status?:NetworkStatus}) {
  const {data,stale,operation,explicitProgress,cleanup,blocked,failed,finished,waitingForObservation,cleanupBlocked,stopping,status} = describeConnection(state,now,stopRequested)
  const elapsed = startedAt > 0 ? Math.max(0,Math.floor((now-startedAt)/1000)) : null
- const showLaunch = !stopping && data?.status !== 'stopped'
+ const showLaunch = !stopping && data?.status !== 'stopped' && status !== 'running'
  const title = data?.error?.code === 'ue_registration_failed' ? 'UE 註冊失敗，情境尚未啟動'
   : failed ? '情境連線失敗'
   : cleanupBlocked ? cleanupBlockedTitle
@@ -64,6 +52,10 @@ export function UeConnectionProgressView({state,now,startedAt = 0,cleanupInLog =
   {label:'建立通道', key:'pduEstablished'}, {label:'啟動流量', key:'trafficStarted'}, {label:'確認接收', key:'receiverVerified'},
  ] as const
  const activeStep = data && data.requestedUes > 0 ? steps.findIndex(step => data.counts[step.key] === null || data.counts[step.key]! < data.requestedUes) : -1
+ // Unknown (stale or no observation) stays indeterminate; never shown as zero progress.
+ const completed = stale || !data || !(data.requestedUes > 0) ? null : activeStep < 0 ? steps.length : activeStep
+ const completedText = completed === null ? '完成步驟數未知' : `已完成 ${completed} / ${steps.length} 步`
+ const currentStep = completed === null ? '目前步驟：等待量測' : completed === steps.length ? '各步驟已完成' : `${failed || blocked ? '停在' : '目前步驟'}：${steps[completed].label}`
  return <section data-testid="scenario-readiness" aria-label="UE 即時連線進度" className="experiment-connection">
   <div role={blocked || cleanupBlocked ? 'alert' : 'status'} aria-live="polite">
    <div className="experiment-launch-heading">{!blocked && !cleanupBlocked && !finished && <span className="experiment-spinner" aria-hidden="true"/>}<h3>{title}</h3><StatusBadge status={sharedStatus ?? status}/></div>
@@ -71,17 +63,16 @@ export function UeConnectionProgressView({state,now,startedAt = 0,cleanupInLog =
    {data && <p className="experiment-launch-subtitle">{showLaunch && (stages[data.stage] ?? stages[explicitProgress?.phase ?? ''] ?? '確認連線與流量') + ' · '}{data.requestedUes} 個 UE</p>}
   </div>
   {showLaunch && <>
-  <div className="experiment-progress-label"><b>執行進度</b>{elapsed !== null && <span className="experiment-elapsed">{finished || failed ? '開始於 ' + new Date(startedAt).toLocaleTimeString('zh-TW', {hour12:false}) : '經過時間 ' + Math.floor(elapsed/60) + ':' + String(elapsed%60).padStart(2,'0')}</span>}</div>
-  <ol className="experiment-stage-rail" aria-label="情境建立步驟">{steps.map((step,index) => {
+  <div className="experiment-progress-label"><b>{currentStep}</b>{elapsed !== null && <span className="experiment-elapsed">{finished || failed ? '開始於 ' + new Date(startedAt).toLocaleTimeString('zh-TW', {hour12:false}) : '經過時間 ' + Math.floor(elapsed/60) + ':' + String(elapsed%60).padStart(2,'0')}</span>}</div>
+  <progress className="experiment-progress" max={steps.length} value={completed ?? undefined} aria-label="情境建立進度" aria-valuetext={completedText}/>
+  <details className="experiment-connection-details"><summary>各步驟 UE 數</summary>
+  <ol aria-label="情境建立步驟">{steps.map((step,index) => {
    const count = data?.counts[step.key]
-   const complete = !stale && data && count !== null && count !== undefined && count >= data.requestedUes && data.requestedUes > 0
-   const active = !finished && index === activeStep
-   const stepStatus: NetworkStatus = stale || !data ? 'unknown' : complete ? 'running'
-    : active && status === 'error' ? 'error' : active ? 'deploying' : count == null ? 'unknown' : 'idle'
-   return <li key={step.key} aria-current={!stale && active ? 'step' : undefined}>
-    <StatusDot status={stepStatus}/><span>{step.label}</span><small><PulseValue value={stale ? undefined : count ?? undefined}>{count == null || stale ? '—' : `${count} / ${data!.requestedUes}`}</PulseValue></small>
+   return <li key={step.key} aria-current={!stale && !finished && index === activeStep ? 'step' : undefined}>
+    {step.label}：<PulseValue value={stale ? undefined : count ?? undefined}>{count == null || stale ? '—' : `${count} / ${data!.requestedUes}`}</PulseValue>
    </li>
   })}</ol>
+  </details>
   </>}
   {data && <>
    {!cleanupInLog && data.cleanupProgress !== undefined && <section aria-label="情境資源回收進度" className="experiment-cleanup-summary">

@@ -1,6 +1,6 @@
 import { useOnpremScenario } from '../../../onprem/components/OnpremRuntime/ScenarioContext'
 import { useScenarioFlow } from '../../../onprem/components/OnpremRuntime/ScenarioFlowContext'
-import { UeConnectionProgressView } from './UeConnectionProgressPanel'
+import { UeConnectionProgressView, describeConnection } from './UeConnectionProgressPanel'
 import type {ConnectionPollState} from '../../../onprem/services/progress/ueConnectionProgress'
 import { terms } from '../../../i18n/terms'
 import type { NetworkStatus } from '../../../theme/status'
@@ -15,6 +15,8 @@ export function ScenarioLaunchProgress({connection,stopRequested,status}:{connec
    panel.current?.focus({preventScroll:true})
   }
  },[flow.startedAt])
+ // 本機顯示策略（非 3GPP）：已就緒且量測未過期時收起進度，改由啟動摘要呈現。
+ if(connection && describeConnection(connection,adapter.now,stopRequested).status==='running')return null
  if(connection)return <section className="experiment-launch" data-testid="scenario-launch-progress"><UeConnectionProgressView state={connection} now={adapter.now} stopRequested={stopRequested} status={status}/></section>
  if (!flow.reference && !flow.pending && !flow.uncertain && !flow.queued) return null
  const allocation = adapter.snapshot && flow.reference && adapter.snapshot.roundId === flow.reference.roundId

@@ -1,8 +1,20 @@
 .obs-topnav { display:flex; flex-shrink:0; gap:4px; padding:0 20px; overflow-x:auto; background:#fff; border-bottom:1px solid var(--color-slate-200); }
 .obs-brand { display:flex; flex:none; align-items:center; gap:9px; margin-right:22px; color:var(--color-slate-900); font-size:16px; font-weight:750; }
-.obs-topnav a { padding:11px 14px; font-size:14px; font-weight:600; white-space:nowrap; color:var(--color-slate-600); border-bottom:3px solid transparent; }
+.obs-topnav a, .obs-sidebar a { display:flex; align-items:center; gap:8px; min-height:44px; }
+.obs-topnav a { padding:12px 14px 10px; font-size:14px; font-weight:600; white-space:nowrap; color:var(--color-slate-600); border-bottom:3px solid transparent; }
 .obs-topnav a:hover { background:var(--color-surface-map); }
-.obs-workspace { font-variant-numeric:tabular-nums; }
+.city-app-shell { font-variant-numeric:tabular-nums; }
+.obs-workspace { font-size:14px; }
+.obs-main :is(h1,h2,h3) { text-wrap:balance; }
+.obs-main :is(button,summary), .city-flow-panel summary { cursor:pointer; }
+.obs-main button:disabled { cursor:not-allowed; }
+.obs-main .obs-filters label:only-child { grid-column:1 / -1; }
+.obs-filters input::placeholder { color:var(--color-slate-600); }
+.obs-main :is(.obs-exp,.obs-ev-bar,.obs-log-bar) button { min-height:36px; }
+.obs-main :is(input,select,button) { max-width:100%; min-width:0; }
+@media(prefers-reduced-motion:no-preference) {
+  :is(.obs-topnav,.obs-workspace) :is(a,button), .city-flow-panel :is(button,summary) { transition:background-color .16s, color .16s, border-color .16s; }
+}
 .obs-main tbody tr:hover { background-color:var(--color-primary-50); }
 .obs-main :is(th,td) { line-height:1.6; }
 .obs-main button:not(:disabled):hover { filter:brightness(.95); }
@@ -13,29 +25,46 @@
 .obs-city[data-active="false"] { visibility:hidden; }
 
 .obs-workspace { display:flex; flex:1; min-height:0; color:var(--color-slate-900); background:var(--color-surface-map); }
-.obs-sidebar { display:flex; flex-shrink:0; flex-direction:column; gap:4px; width:184px; padding:16px 10px; overflow-y:auto; background:#fff; border-right:1px solid var(--color-slate-200); }
+.obs-sidebar { display:flex; flex-shrink:0; flex-direction:column; gap:4px; width:148px; padding:16px 10px; overflow-y:auto; background:#fff; border-right:1px solid var(--color-slate-200); }
 .obs-sidebar a { padding:9px 12px; font-size:14px; white-space:nowrap; color:var(--color-slate-600); border-radius:8px; }
 .obs-sidebar a:hover { background:var(--color-primary-50); }
-.obs-sidebar a[aria-current="page"] { color:var(--color-primary-600); background:var(--color-primary-100); font-weight:700; }
+.obs-sidebar a[aria-current="page"] { color:var(--color-primary-800); background:var(--color-primary-100); font-weight:700; }
 
 .obs-main { flex:1; min-width:0; padding:16px 20px; overflow:auto; }
-.obs-header { display:flex; flex-wrap:wrap; align-items:flex-end; justify-content:space-between; gap:12px; margin-bottom:16px; }
+.obs-header { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; margin-bottom:16px; }
 .obs-header h1 { margin:0; font-size:20px; font-weight:700; }
 .obs-filters { display:flex; flex-wrap:wrap; align-items:flex-end; gap:8px; }
-.obs-filters label { display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--color-slate-600); }
-.obs-filters :is(input,select,button) { height:36px; padding:0 10px; font-size:13px; color:var(--color-slate-900); background:#fff; border:1px solid var(--color-slate-300); border-radius:8px; }
+.obs-filters label { display:flex; flex-direction:column; min-width:0; gap:4px; font-size:12px; font-weight:600; color:var(--color-slate-700); }
+.obs-filters :is(input,select,button) { height:38px; padding:0 10px; font-size:14px; font-weight:400; color:var(--color-slate-900); background:#fff; border:1px solid var(--color-slate-300); border-radius:8px; }
+.obs-header .obs-filters label { flex-direction:row; align-items:center; gap:8px; font-size:13px; white-space:nowrap; }
+.obs-header input { width:215px; }
+.obs-filters :is(input,select):hover { border-color:var(--color-primary-600); }
 .obs-filters button { color:#fff; background:var(--color-primary-600); border-color:var(--color-primary-600); font-weight:600; }
+.obs-filters .obs-filter-clear { color:var(--color-slate-700); background:#fff; border-color:var(--color-slate-300); }
 .obs-empty { padding:32px 16px; text-align:center; font-size:14px; color:var(--color-slate-600); background:#fff; border:1px dashed var(--color-slate-300); border-radius:10px; }
 
-:is(.obs-topnav,.obs-workspace) :is(a,button,input,select):focus-visible { outline:2px solid var(--color-primary-600); outline-offset:-2px; }
-.obs-filters button:focus-visible { outline-offset:2px; }
+:is(.obs-topnav,.obs-workspace) :is(a,button,input,select,summary):focus-visible { outline:2px solid var(--color-primary-700); outline-offset:-2px; }
+.obs-workspace .obs-filters button:focus-visible { outline-offset:2px; }
 
+@media (max-width:900px) {
+  .obs-workspace { flex-direction:column; }
+  .obs-sidebar { flex-direction:row; width:auto; padding:4px 8px; overflow-x:auto; border-right:0; border-bottom:1px solid var(--color-slate-200); }
+  .obs-sidebar a { flex:1; justify-content:center; padding:6px 4px; gap:5px; }
+  .obs-main { padding:12px; }
+}
 @media (max-width:720px) {
   .obs-topnav { padding:0 8px; }
-  .obs-topnav a { padding:11px 9px; }
+  .obs-topnav a { flex:1; justify-content:center; padding-inline:2px; gap:5px; }
   .obs-brand { display:none; }
-  .obs-workspace { flex-direction:column; }
-  .obs-sidebar { flex-direction:row; width:auto; padding:8px; overflow-x:auto; border-right:0; border-bottom:1px solid var(--color-slate-200); }
-  .obs-main { padding:12px; }
-  .obs-filters, .obs-filters label { width:100%; }
+  .obs-header { gap:8px; margin-bottom:12px; }
+  .obs-filters { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); width:100%; }
+  .obs-header .obs-filters { grid-template-columns:minmax(0,1fr) minmax(116px,.8fr) auto; }
+  .obs-header .obs-filters label { flex-direction:column; align-items:stretch; gap:4px; }
+  .obs-filters :is(input,select,button) { width:100%; height:44px; padding-inline:7px; }
+  .obs-filters input { font-size:16px; }
+  .obs-main :is(.obs-exp,.obs-ev-bar,.obs-log-bar) button { min-height:42px; }
+  .obs-main .obs-ev-spacer { display:none; }
+}
+@media (max-width:359px) {
+  :is(.obs-topnav,.obs-sidebar) a svg { display:none; }
 }
