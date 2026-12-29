@@ -6,6 +6,7 @@ from typing import Any
 
 from backend.onprem.core.errors import ApplicationError
 from backend.onprem.domain.city.definitions import bounds, finite_point, position
+from backend.onprem.domain.city.priority import DEFAULT_PRIORITY, PRIORITY_LEVELS
 from backend.onprem.domain.intents.quality_targets import scale_rate_targets
 
 
@@ -46,11 +47,11 @@ def _position_objects(rows):
     return points
 
 
-def _bounded_json(value: Any, max_bytes: int, *, points=()) -> None:
+def _bounded_json(value: Any, max_bytes: int, *, points=(), max_text_length=MAX_REFERENCE_LENGTH) -> None:
     """Reject non-JSON Python values before serializing a bounded shallow tree."""
     remaining = MAX_JSON_NODES
 
-    def visit(item: Any, depth: int, coordinate=False) -> None:
+    def visit(item: Any, depth: int, coordinate=False, max_length=MAX_REFERENCE_LENGTH) -> None:
         nonlocal remaining
         remaining -= 1
         if remaining < 0 or depth > MAX_JSON_DEPTH:
@@ -63,14 +64,16 @@ def _bounded_json(value: Any, max_bytes: int, *, points=()) -> None:
                 if type(key) is not str:
                     _fail("invalid_json_type", "$")
                 visit(key, depth + 1)
-                visit(child, depth + 1, id(item) in points)
+                # Only the root "text" field is free prose; every identifier keeps the reference bound.
+                visit(child, depth + 1, id(item) in points,
+                      max_text_length if depth == 0 and key == "text" else MAX_REFERENCE_LENGTH)
         elif kind is list:
             if len(item) > MAX_SERVICE_DEMANDS:
                 _fail("collection_limit_exceeded", "$")
             for child in item:
                 visit(child, depth + 1)
         elif kind is str:
-            if len(item) > MAX_REFERENCE_LENGTH:
+            if len(item) > max_length:
                 _fail("string_limit_exceeded", "$")
             try:
                 item.encode("utf-8")
@@ -91,7 +94,8 @@ def _bounded_json(value: Any, max_bytes: int, *, points=()) -> None:
         _fail("payload_limit_exceeded", "$")
 
 
-def decode_city_demand_json(raw: str | bytes, *, workspace_demands=False) -> Any:
+def decode_city_demand_json(raw: str | bytes, *, workspace_demands=False,
+                            max_text_length=MAX_REFERENCE_LENGTH) -> Any:
     """Decode raw JSON before a framework can discard duplicate object keys.
 
     Call the appropriate shape parser afterwards. Transport must additionally
@@ -144,7 +148,7 @@ def decode_city_demand_json(raw: str | bytes, *, workspace_demands=False) -> Any
         raise ApplicationError(400, "draft.position_invalid", "Demand position requires unique x and y keys")
     if duplicates:
         _fail("duplicate_json_key", "$")
-    _bounded_json(value, MAX_DEMANDS_BYTES, points=points)
+    _bounded_json(value, MAX_DEMANDS_BYTES, points=points, max_text_length=max_text_length)
     return value
 
 
@@ -202,10 +206,14 @@ def parse_service_demands(value: Any) -> list[dict[str, Any]]:
     result = []
     seen: set[str] = set()
     ue_positions = {}
+    serving_by_ue = {}
     for index, row in enumerate(value):
         path = f"$[{index}]"
-        obj = _object(row, {"demandId", "ueId", "serviceId", "traffic"}, {"qualityLevel", "continuityRequirement", "position"}, path)
+        obj = _object(row, {"demandId", "ueId", "serviceId", "traffic"}, {"qualityLevel", "continuityRequirement", "position", "servingGnbId", "priority", "useCase"}, path)
         ue_id = _reference(obj["ueId"], f"{path}.ueId")
+        serving = _reference(obj["servingGnbId"], f"{path}.servingGnbId") if "servingGnbId" in obj else None
+        if serving_by_ue.setdefault(ue_id, serving) != serving:
+            raise ApplicationError(400, "draft.serving_gnb_conflict", f"Inconsistent serving gNB for UE at {path}.servingGnbId")
         point = obj.get("position")
         if ue_positions.setdefault(ue_id, point) != point:
             raise ApplicationError(400, "draft.position_conflict", f"Inconsistent positions for UE at {path}.position")
@@ -219,6 +227,11 @@ def parse_service_demands(value: Any) -> list[dict[str, Any]]:
         continuity = obj.get("continuityRequirement", STRICT_CONTINUITY)
         if type(continuity) is not str or continuity not in (STRICT_CONTINUITY, OBSERVE_CONTINUITY):
             _fail("invalid_continuity_requirement", f"{path}.continuityRequirement")
+        if "useCase" in obj and obj["useCase"] not in ("web", "video", "emergency"):
+            _fail("invalid_use_case", f"{path}.useCase")
+        priority = obj.get("priority", DEFAULT_PRIORITY)
+        if type(priority) is not str or priority not in PRIORITY_LEVELS:
+            _fail("invalid_priority", f"{path}.priority")
         traffic = _object(obj["traffic"], {"profileId", "loadParameters"}, set(), f"{path}.traffic")
         parameters = _object(traffic["loadParameters"], set(), {"targetSendRateBps"}, f"{path}.traffic.loadParameters")
         load = {}
@@ -234,10 +247,13 @@ def parse_service_demands(value: Any) -> list[dict[str, Any]]:
             "demandId": demand_id,
             "ueId": ue_id,
             **({"position": dict(point)} if point is not None else {}),
+            **({"servingGnbId": serving} if serving is not None else {}),
             "serviceId": _reference(obj["serviceId"], f"{path}.serviceId"),
             "traffic": {"profileId": _reference(traffic["profileId"], f"{path}.traffic.profileId"), "loadParameters": load},
             "qualityLevel": quality,
             "continuityRequirement": continuity,
+            "priority": priority,
+            **({"useCase": obj["useCase"]} if "useCase" in obj else {}),
         })
     return result
 
@@ -426,8 +442,10 @@ def _public_qualities(quality_profiles: Any, path: str) -> None:
 def _validate_public_source(source: dict) -> None:
     _public_object(source, {
         "cityDefinitionRef", "scenarioDemandRef", "cityDefinition",
-        "serviceDemands", "catalog", "continuityProfile", "operationProfile", "managementGoals",
+        "serviceDemands", "catalog", "continuityProfile", "operationProfile", "managementGoals", "automaticOperations",
     }, "$")
+    if "automaticOperations" in source and source["automaticOperations"] not in ("scaling", "scaling-with-reconnect", "pcc"):
+        _error("invalid_automatic_operations", "$.automaticOperations")
     _public_city(source.get("cityDefinition"))
     _public_catalog(source.get("catalog"))
     continuity = source.get("continuityProfile")
@@ -476,7 +494,7 @@ def _quality_at_rate(quality: dict, rate: Any, traffic: dict) -> dict:
     reference = traffic.get("defaultBps")
     scaled = deepcopy(quality)
     if _number(reference, positive=True) and _number(rate, positive=True):
-        scaled["targets"] = scale_rate_targets(scaled["targets"], rate, reference)
+        scaled["targets"] = scale_rate_targets(scaled["targets"], rate, reference, traffic.get("direction"))
     return scaled
 
 
@@ -546,6 +564,14 @@ def _city_roster(city: Any, city_id: str) -> dict[str, set[str]]:
                     _error("invalid_service_entitlements", "$.cityDefinition.ueRoster")
                 roster[row[id_key]] = set(services)
     return roster
+
+
+def _expectation(demand):
+    """Use the actual receiver targets after directional and workload scaling."""
+    obj = {k: demand[k] for k in ("demandId", "ueId", "serviceId")}
+    quality = demand.get("resolvedQualityProfile") or {}
+    return dict(expectationId=demand["demandId"], expectationObject=obj,
+                expectationTargets=quality.get("targets", []))
 
 
 def resolve_city_intent(request: Any, *, source: Any) -> dict[str, Any]:
@@ -661,6 +687,7 @@ def resolve_city_intent(request: Any, *, source: Any) -> dict[str, Any]:
         "managementScope": {"kind": "whole-city", "cityId": city["cityId"]},
         "cityDefinition": deepcopy(city),
         "serviceDemands": resolved,
+        "intentExpectations": [_expectation(d) for d in resolved],
         **goals,
         "hardConstraints": {
             "allowedNfTypes": ["UPF"], "noPreemption": True,

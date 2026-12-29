@@ -15,7 +15,7 @@ class ResidentBinding:
     network_scope: str
     credential_group: int
     access_service_id: str
-    native_access_slice: str
+    access_slice: str
     service_ids: tuple[str, ...]
 
     def resident(self):

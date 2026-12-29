@@ -34,7 +34,7 @@ _PREFERENCE = {
     "negotiable": ("可協商", "negotiable"),
 }
 _DIRECTIONS = {
-    "uplink": ("上傳", "uplink", "upload", "ul"), "downlink": ("下載", "downlink", "download", "dl"),
+    "uplink": ("上行", "上傳", "uplink", "upload", "ul"), "downlink": ("下行", "下載", "downlink", "download", "dl"),
     "bidirectional": ("雙向", "bidirectional"),
 }
 _SHORT_DIRECTIONS = {"ul": "uplink", "dl": "downlink"}
@@ -78,6 +78,21 @@ def _one(found):
     return next(iter(values)) if len(values) == 1 else None
 
 
+def _ue_aliases(roster):
+    """Accept UE1 / UE001 / ue-1 for ue-001; an exact roster ID always wins."""
+    exact = {ue.casefold() for ue in roster}
+    table = {}
+    for ue in roster:
+        numbered = re.fullmatch(r"ue-(\d+)", ue, re.IGNORECASE)
+        short = set()
+        if numbered:
+            digits, number = numbered[1], str(int(numbered[1]))
+            for width in range(len(number), max(len(digits), 3) + 1):
+                short |= {f"ue{number.zfill(width)}", f"ue-{number.zfill(width)}"}
+        table[ue] = (ue, *(short - exact))
+    return table
+
+
 def _flow(clause, catalog):
     roster = {row["ueId"]: row for row in catalog["cityDefinition"]["ueRoster"]}
     services = catalog["catalog"]["services"]
@@ -87,7 +102,7 @@ def _flow(clause, catalog):
     text = _POSITION.sub(" ", clause)
     rates = _RATE.findall(text)
     text = _RATE.sub(" ", text)
-    text, ues = _take(text, {ue: (ue,) for ue in roster})
+    text, ues = _take(text, _ue_aliases(roster))
     names = {key: (key, *_SERVICE_NAMES.get(key, ())) for key in services}
     text, named = _take(text, names)
     text, qualities = _take(text, _QUALITY)
@@ -120,27 +135,34 @@ def _flow(clause, catalog):
         return None, None, problems, assumptions
 
     entitled = [key for key in roster[ue]["serviceIds"] if (services.get(key) or {}).get("trafficProfiles")]
-    if named:
-        candidates = set(entitled)
-        for matches in named:
-            candidates &= matches
+    candidates = set(entitled)
+    for matches in named:
+        candidates &= matches
+
+    def matching_profiles(key):
+        return [
+            profile_key for profile_key, row in services[key]["trafficProfiles"].items()
+            if all(profile_key in found for found in profile_names)
+            and all(_SHORT_DIRECTIONS.get(str(row.get("direction")).lower(), str(row.get("direction")).lower()) in found
+                    for found in directions)
+            and all(str(row.get("protocol")).lower() in found for found in protocols)
+        ]
+
+    compatible = [key for key in entitled if key in candidates and matching_profiles(key)]
+    if named and len(candidates) == 1:
+        service_id = candidates.pop()
+    elif len(compatible) == 1:
+        service_id = compatible[0]
     else:
-        candidates = set(entitled)
-    if len(candidates) != 1:
-        problems.append("請指定一項該 UE 有權使用的服務。")
+        choices = "、".join(f"{_SERVICE_NAMES[key][0]}（{key}）" if key in _SERVICE_NAMES else key
+                           for key in compatible)
+        problems.append("請指定一項該 UE 有權使用的服務" + (f"，可選：{choices}。" if choices else "。"))
         return None, None, problems, assumptions
-    service_id = candidates.pop()
     if not named:
-        assumptions.append(f"採用該 UE 唯一可用的服務 {service_id}。")
+        assumptions.append(f"採用該 UE 唯一相容的服務 {service_id}。")
 
     profiles = services[service_id]["trafficProfiles"]
-    matching = [
-        key for key, row in profiles.items()
-        if all(key in found for found in profile_names)
-        and all(_SHORT_DIRECTIONS.get(str(row.get("direction")).lower(), str(row.get("direction")).lower()) in found
-                for found in directions)
-        and all(str(row.get("protocol")).lower() in found for found in protocols)
-    ]
+    matching = matching_profiles(service_id)
     if len(matching) != 1:
         problems.append("請指定一個此服務支援的流量類型。")
         return None, None, problems, assumptions
@@ -178,10 +200,15 @@ def _flow(clause, catalog):
         problems.append("此服務未定義所要求的服務品質。")
 
     continuity = _one(continuities)
+    supported = catalog.get("continuityRequirements", [STRICT_CONTINUITY])
     if not continuities:
-        continuity = STRICT_CONTINUITY
-        assumptions.append(f"採用預設連線要求「{continuity}」。")
-    if continuity and continuity not in catalog.get("continuityRequirements", [STRICT_CONTINUITY]):
+        if STRICT_CONTINUITY not in supported and OBSERVE_CONTINUITY in supported:
+            continuity = OBSERVE_CONTINUITY
+            assumptions.append(f"目前不提供嚴格連線保持，採用「{continuity}」（不保證連線不中斷）。")
+        else:
+            continuity = STRICT_CONTINUITY
+            assumptions.append(f"採用預設連線要求「{continuity}」。")
+    if continuity and continuity not in supported:
         problems.append("目前不支援所要求的連線保持方式。")
 
     preference = _one(preferences)

@@ -1,4 +1,9 @@
+from backend.onprem.domain.intents.managed_actions import (
+    SCALABLE_NF_TYPES, STATEFUL_NF_TYPES, scale_rejection,
+)
 from backend.onprem.domain.intents.contracts import closed
+
+__all__ = ['SCALABLE_NF_TYPES', 'STATEFUL_NF_TYPES', 'scale_rejection', 'ACTION_FIELDS', 'RETIRED_ACTIONS', 'choices']
 
 ACTION_FIELDS = {
     "scale_nf": {"deployment": str, "replicas": int},
@@ -7,22 +12,6 @@ RETIRED_ACTIONS = frozenset({
     "start_service_flows", "stop_service_flows", "remove_application", "reestablish_sessions",
     "reattach_ue", "place_application", "update_qos", "deploy_gnb",
 })
-
-SCALABLE_NF_TYPES = frozenset({'NRF', 'AUSF', 'UDM', 'UDR', 'PCF', 'NSSF'})
-STATEFUL_NF_TYPES = frozenset({'AMF', 'SMF', 'UPF'})
-STATEFUL_ALTERNATIVES = {'AMF': 'resize_nf', 'SMF': 'resize_nf', 'UPF': 'resize_nf or add_upf'}
-
-SCALE_STATEFUL_REJECTED = 'scenario.ai_scale_nf_stateful_nf_rejected'
-SCALE_NF_TYPE_UNSUPPORTED = 'scenario.ai_scale_nf_nf_type_unsupported'
-
-
-def scale_rejection(nf_type):
-    value = str(nf_type or '').upper()
-    if value in STATEFUL_NF_TYPES:
-        return f'{SCALE_STATEFUL_REJECTED}:{value}:use_{STATEFUL_ALTERNATIVES[value].replace(" ", "_")}'
-    if value not in SCALABLE_NF_TYPES:
-        return f'{SCALE_NF_TYPE_UNSUPPORTED}:{value or "unknown"}'
-    return None
 
 
 def choices(catalog, demands, options, limits):

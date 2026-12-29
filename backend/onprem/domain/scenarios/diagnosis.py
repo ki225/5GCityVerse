@@ -1,6 +1,6 @@
 import math
 
-from backend.onprem.domain.intents.quality_targets import is_loss_target, is_rate_target
+from backend.onprem.domain.intents.quality_targets import is_loss_target, is_rate_target, is_rtt_target
 
 
 def _number(value):
@@ -51,9 +51,21 @@ def diagnose(row, window, targets, outcomes, reasons):
         causes = []
         if is_rate_target(target):
             causes = list(_rate(target, row, window, outcome["value"]))
-        elif is_loss_target(target) and window["probe"].get("received") == 0:
-            causes = [_item("probe_no_reply", "應用層探測沒有收到任何回應", target,
-                            sent=window["probe"]["sent"], received=0)]
+        elif is_rtt_target(target):
+            causes = [_item("rtt_above_target", "往返延遲 P95 超標，端到端量測無法定位延遲發生在哪一段", target,
+                            value=outcome["value"], threshold=target["threshold"], unit="ms")]
+        elif is_loss_target(target):
+            probe = window["probe"]
+            split = {key: probe[key] for key in ("late", "unseen") if key in probe}
+            if probe.get("received") == 0 and not split.get("late"):
+                causes = [_item("probe_no_reply", "應用層探測在逾時內沒有收到任何回應", target,
+                                sent=probe["sent"], received=0, **split)]
+            elif split.get("late"):
+                causes = [_item("probe_late_reply", "部分或全部探測回應超過逾時才到達，不等於封包遺失", target,
+                                sent=probe["sent"], received=probe["received"], **split)]
+            elif split.get("unseen"):
+                causes = [_item("probe_unseen", "部分探測到截止仍未收到回應，無法判定遺失位置", target,
+                                sent=probe["sent"], received=probe["received"], **split)]
         found.extend(causes or [_item("cause_unknown", "指標未達標，現有證據無法判定原因", target,
                                       value=outcome["value"], threshold=target["threshold"],
                                       unit=target["unit"])])
