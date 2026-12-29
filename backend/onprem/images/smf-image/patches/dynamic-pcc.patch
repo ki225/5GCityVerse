@@ -1,133 +1,57 @@
 diff --git a/internal/context/datapath.go b/internal/context/datapath.go
-index c4a7050..8c5b124 100644
+index 23204fa..0c38d04 100644
 --- a/internal/context/datapath.go
 +++ b/internal/context/datapath.go
-@@ -610,7 +610,7 @@ func (dataPath *DataPath) ActivateTunnelAndPDR(smContext *SMContext, precedence
+@@ -643,7 +643,7 @@ func (dataPath *DataPath) ActivateTunnelAndPDR(
  					logger.PduSessLog.Errorln("Cannot get the unit of DLMBR, please check the settings in web console")
- 					return
+ 					return bitRateConvertErr
  				}
--				newQER.QFI.QFI = sessionRule.DefQosQFI
-+				// TS 29.244 §5.4.2, §5.4.4: only the flow QER marks QFI. Session-AMBR is shared.
- 				newQER.GateStatus = &pfcpType.GateStatus{
- 					ULGate: pfcpType.GateOpen,
- 					DLGate: pfcpType.GateOpen,
-@@ -907,7 +907,7 @@ func (dataPath *DataPath) ActivateDcTunnelAndPDR(smContext *SMContext, precedenc
+-				// Session-AMBR is shared across non-GBR flows; it does not select a QFI.
++				// TS 29.244 §5.4.2, §5.4.4: Session-AMBR is shared across non-GBR flows; it does not select a QFI.
+ 				newQER.GateStatus = &pfcptype.GateStatus{
+ 					ULGate: pfcptype.GateOpen,
+ 					DLGate: pfcptype.GateOpen,
+@@ -932,7 +932,7 @@ func (dataPath *DataPath) ActivateDcTunnelAndPDR(
  					logger.PduSessLog.Errorln("Cannot get the unit of DLMBR, please check the settings in web console")
- 					return
+ 					return bitRateConvertErr
  				}
--				newQER.QFI.QFI = sessionRule.DefQosQFI
-+				// TS 29.244 §5.4.2, §5.4.4: only the flow QER marks QFI. Session-AMBR is shared.
- 				newQER.GateStatus = &pfcpType.GateStatus{
- 					ULGate: pfcpType.GateOpen,
- 					DLGate: pfcpType.GateOpen,
-diff --git a/internal/context/intent_control.go b/internal/context/intent_control.go
-index b9c4eeb..1719655 100644
---- a/internal/context/intent_control.go
-+++ b/internal/context/intent_control.go
-@@ -11,6 +11,7 @@ import (
- 	"path/filepath"
- 	"regexp"
- 	"sort"
-+	"strings"
- 	"sync"
- 	"time"
- 
-@@ -92,7 +93,9 @@ func intentRead(kind, key string, value interface{}) error {
- 	if err != nil {
- 		return err
- 	}
--	p := filepath.Join(dir, kind+"-"+IntentDigest(key)+".json")
-+	return intentReadFile(filepath.Join(dir, kind+"-"+IntentDigest(key)+".json"), value)
-+}
-+func intentReadFile(p string, value interface{}) error {
- 	s, err := os.Lstat(p)
- 	if err != nil {
- 		return err
-@@ -144,6 +147,47 @@ func intentSave(kind, key string, value interface{}) error {
- 	defer d.Close()
- 	return d.Sync()
- }
-+func IntentSaveReport(id string, value interface{}) error {
-+	return intentSave("n7report", id, value)
-+}
-+
-+func IntentDeleteReport(id string) error {
-+	dir, err := IntentStateDir()
-+	if err != nil {
-+		return err
-+	}
-+	err = os.Remove(filepath.Join(dir, "n7report-"+IntentDigest(id)+".json"))
-+	if os.IsNotExist(err) {
-+		return nil
-+	}
-+	return err
-+}
-+
-+// IntentReports returns every readable record, and an error if any could not be read.
-+func IntentReports() ([]json.RawMessage, error) {
-+	dir, err := IntentStateDir()
-+	if err != nil {
-+		return nil, err
-+	}
-+	entries, err := os.ReadDir(dir)
-+	if err != nil {
-+		return nil, err
-+	}
-+	var records []json.RawMessage
-+	for _, entry := range entries {
-+		if !strings.HasPrefix(entry.Name(), "n7report-") {
-+			continue
-+		}
-+		var raw json.RawMessage
-+		if e := intentReadFile(filepath.Join(dir, entry.Name()), &raw); e != nil {
-+			err = e
-+			continue
-+		}
-+		records = append(records, raw)
-+	}
-+	return records, err
-+}
-+
- func IntentUPFStateLocked(target string) (IntentUPFState, error) {
- 	s := IntentUPFState{Target: target, Accepting: true}
- 	err := intentRead("upf", target, &s)
+-				// Session-AMBR is shared across non-GBR flows; it does not select a QFI.
++				// TS 29.244 §5.4.2, §5.4.4: Session-AMBR is shared across non-GBR flows; it does not select a QFI.
+ 				newQER.GateStatus = &pfcptype.GateStatus{
+ 					ULGate: pfcptype.GateOpen,
+ 					DLGate: pfcptype.GateOpen,
 diff --git a/internal/context/ngap_handler.go b/internal/context/ngap_handler.go
-index 5100ba4..32a32ff 100644
+index 544a81f..1c316bd 100644
 --- a/internal/context/ngap_handler.go
 +++ b/internal/context/ngap_handler.go
-@@ -40,53 +40,102 @@ func strNgapCause(cause *ngapType.Cause) string {
- 	return ret
+@@ -4,6 +4,7 @@ import (
+ 	"encoding/binary"
+ 	"errors"
+ 	"fmt"
++	"maps"
+ 
+ 	ngapie "github.com/free5gc/ngap/ie"
+ 	"github.com/free5gc/openapi/models"
+@@ -45,61 +46,105 @@ func gtpTunnelFromUPTransport(upInfo *ngapie.UPTransportLayerInformation) *ngapi
+ 	return nil
  }
  
 -func HandlePDUSessionResourceSetupResponseTransfer(b []byte, ctx *SMContext) error {
--	resourceSetupResponseTransfer := ngapType.PDUSessionResourceSetupResponseTransfer{}
+-	resourceSetupResponseTransfer := ngapie.PDUSessionResourceSetupResponseTransfer{}
 +// SetupResponse is a decoded and validated PDU Session Resource Setup Response
 +// Transfer.
 +type SetupResponse struct {
-+	anTunnel, dcTunnel *ngapType.GTPTunnel // dcTunnel is nil without NR-DC
++	anTunnel, dcTunnel *ngapie.GTPTunnel // dcTunnel is nil without NR-DC
 +	accepted           map[uint8]bool
-+
+ 
+-	err := ngapie.UnmarshalBinary(b, &resourceSetupResponseTransfer)
+-	if err != nil {
+-		return err
 +	// Rejected holds the flows not established. Unclear is the part of it for
 +	// which the NG-RAN state is unknown.
 +	Rejected, Unclear []uint8
 +}
- 
--	err := aper.UnmarshalWithParams(b, &resourceSetupResponseTransfer, "valueExt")
--	if err != nil {
--		return err
-+func setupGTPTunnel(info ngapType.UPTransportLayerInformation) *ngapType.GTPTunnel {
-+	if info.Present != ngapType.UPTransportLayerInformationPresentGTPTunnel {
-+		return nil
- 	}
-+	return info.GTPTunnel
-+}
- 
--	QosFlowPerTNLInformation := resourceSetupResponseTransfer.DLQosFlowPerTNLInformation
--	var DCQosFlowPerTNLInformationItem ngapType.QosFlowPerTNLInformationItem
--	DCQosFlowPerTNLInformation := resourceSetupResponseTransfer.AdditionalDLQosFlowPerTNLInformation
--	if DCQosFlowPerTNLInformation != nil && len(DCQosFlowPerTNLInformation.List) > 0 {
--		ctx.NrdcIndicator = true
--		DCQosFlowPerTNLInformationItem = DCQosFlowPerTNLInformation.List[0]
++
 +// DecodeSetupResponse reads a setup response without changing ctx, so that the
 +// UPF rules of rejected flows can be removed before the access tunnel is
 +// updated. TS 38.413 §8.2.1.2: AssociatedQosFlowList holds the accepted QoS
@@ -136,62 +60,73 @@ index 5100ba4..32a32ff 100644
 +// Local: a flow listed in neither is rejected too. A flow listed in both or
 +// neither is unclear.
 +func DecodeSetupResponse(b []byte, ctx *SMContext) (*SetupResponse, error) {
-+	transfer := ngapType.PDUSessionResourceSetupResponseTransfer{}
-+	if err := aper.UnmarshalWithParams(b, &transfer, "valueExt"); err != nil {
++	transfer := ngapie.PDUSessionResourceSetupResponseTransfer{}
++	if err := ngapie.UnmarshalBinary(b, &transfer); err != nil {
 +		return nil, err
  	}
  
--	if QosFlowPerTNLInformation.UPTransportLayerInformation.Present !=
--		ngapType.UPTransportLayerInformationPresentGTPTunnel {
--		return errors.New("resourceSetupResponseTransfer.QosFlowPerTNLInformation.UPTransportLayerInformation.Present")
+-	QosFlowPerTNLInformation := resourceSetupResponseTransfer.DLQosFlowPerTNLInformation
+-	var DCQosFlowPerTNLInformationItem ngapie.QosFlowPerTNLInformationItem
+-	DCQosFlowPerTNLInformation := resourceSetupResponseTransfer.AdditionalDLQosFlowPerTNLInformation
+-	if DCQosFlowPerTNLInformation != nil && len(DCQosFlowPerTNLInformation.List) > 0 {
+-		ctx.NrdcIndicator = true
+-		DCQosFlowPerTNLInformationItem = DCQosFlowPerTNLInformation.List[0]
++	main := transfer.DLQosFlowPerTNLInformation
++	if main == nil {
++		return nil, errors.New("setup response has no DL QoS flow per TNL information")
++	}
 +	rsp := &SetupResponse{
-+		anTunnel: setupGTPTunnel(transfer.DLQosFlowPerTNLInformation.UPTransportLayerInformation),
++		anTunnel: gtpTunnelFromUPTransport(main.UPTransportLayerInformation),
 +		accepted: map[uint8]bool{},
- 	}
--	if ctx.NrdcIndicator && DCQosFlowPerTNLInformationItem.QosFlowPerTNLInformation.UPTransportLayerInformation.Present !=
--		ngapType.UPTransportLayerInformationPresentGTPTunnel {
--		return errors.New(
--			"resourceSetupResponseTransfer.AdditionalQosFlowPerTNLInformation." +
--				"QosFlowPerTNLInformation.UPTransportLayerInformation.Present")
++	}
 +	if rsp.anTunnel == nil {
 +		return nil, errors.New("setup response has no GTP tunnel")
 +	}
-+	flows := transfer.DLQosFlowPerTNLInformation.AssociatedQosFlowList.List
++	maps.Copy(rsp.accepted, associatedQFIs(main))
 +	dc := transfer.AdditionalDLQosFlowPerTNLInformation
 +	hasDC := dc != nil && len(dc.List) > 0
 +	if hasDC {
 +		info := dc.List[0].QosFlowPerTNLInformation
-+		rsp.dcTunnel = setupGTPTunnel(info.UPTransportLayerInformation)
-+		flows = append(flows, info.AssociatedQosFlowList.List...)
++		if info != nil {
++			rsp.dcTunnel = gtpTunnelFromUPTransport(info.UPTransportLayerInformation)
++		}
++		maps.Copy(rsp.accepted, associatedQFIs(info))
 +	}
 +	if (hasDC || ctx.NrdcIndicator) && rsp.dcTunnel == nil {
 +		return nil, errors.New("setup response has no additional GTP tunnel")
  	}
  
--	GTPTunnel := QosFlowPerTNLInformation.UPTransportLayerInformation.GTPTunnel
--	DCGTPTunnel := &ngapType.GTPTunnel{}
--	if ctx.NrdcIndicator {
--		DCGTPTunnel = DCQosFlowPerTNLInformationItem.QosFlowPerTNLInformation.UPTransportLayerInformation.GTPTunnel
-+	for _, item := range flows {
-+		rsp.accepted[uint8(item.QosFlowIdentifier.Value)] = true
- 	}
+-	GTPTunnel := gtpTunnelFromUPTransport(QosFlowPerTNLInformation.UPTransportLayerInformation)
+-	if GTPTunnel == nil {
+-		return errors.New("resourceSetupResponseTransfer.QosFlowPerTNLInformation.UPTransportLayerInformation.Choice")
 +	failed := map[uint8]bool{}
 +	if list := transfer.QosFlowFailedToSetupList; list != nil {
 +		for _, item := range list.List {
++			if item.QosFlowIdentifier == nil || item.Cause == nil {
++				return nil, errors.New("setup response has a malformed failed QoS flow")
++			}
 +			qfi := uint8(item.QosFlowIdentifier.Value)
-+			logger.PduSessLog.Warnf("PDU Session Resource Setup QFI[%d] %s", qfi, strNgapCause(&item.Cause))
++			logger.PduSessLog.Warnf("PDU Session Resource Setup QFI[%d] %s", qfi, strNgapCause(item.Cause))
 +			failed[qfi] = true
 +			rsp.Rejected = append(rsp.Rejected, qfi)
 +			if rsp.accepted[qfi] {
 +				rsp.Unclear = append(rsp.Unclear, qfi)
 +			}
 +		}
-+	}
-+	for qfi := range ctx.AdditonalQosFlows {
+ 	}
+-	DCGTPTunnel := &ngapie.GTPTunnel{}
+-	if ctx.NrdcIndicator {
+-		DCGTPTunnel = gtpTunnelFromUPTransport(
+-			DCQosFlowPerTNLInformationItem.QosFlowPerTNLInformation.UPTransportLayerInformation)
+-		if DCGTPTunnel == nil {
+-			return errors.New(
+-				"resourceSetupResponseTransfer.AdditionalQosFlowPerTNLInformation." +
+-					"QosFlowPerTNLInformation.UPTransportLayerInformation.Choice")
++	for qfi := range ctx.AdditionalQosFlows {
 +		if !rsp.accepted[qfi] && !failed[qfi] {
 +			rsp.Rejected, rsp.Unclear = append(rsp.Rejected, qfi), append(rsp.Unclear, qfi)
-+		}
-+	}
+ 		}
+ 	}
 +	for qfi := range failed {
 +		delete(rsp.accepted, qfi)
 +	}
@@ -215,72 +150,52 @@ index 5100ba4..32a32ff 100644
 +			binary.BigEndian.Uint32(r.dcTunnel.GTPTEID.Value))
  	}
  
- 	ctx.UpCnxState = models.UpCnxState_ACTIVATED
--	for _, qos := range ctx.AdditonalQosFlows {
+ 	ctx.UpCnxState = models.Smf_PDUSess_UpCnxState_ACTIVATED
+-	for _, qos := range ctx.AdditionalQosFlows {
 -		qos.State = QoSFlowSet
-+	for qfi, qos := range ctx.AdditonalQosFlows {
+-	}
+-	if failedList := resourceSetupResponseTransfer.QosFlowFailedToSetupList; failedList != nil {
+-		for _, item := range failedList.List {
+-			qfi := uint8(item.QosFlowIdentifier.Value)
+-			logger.PduSessLog.Warnf("PDU Session Resource Setup QFI[%d] %s", qfi, strNgapCause(item.Cause))
+-			if qosFlow, ok := ctx.AdditionalQosFlows[qfi]; ok {
+-				qosFlow.State = QoSFlowUnset
+-			}
+-			ctx.recordFailedQosFlow(qfi, false)
++	for qfi, qos := range ctx.AdditionalQosFlows {
 +		if r.accepted[qfi] {
 +			qos.State = QoSFlowSet
 +		} else {
 +			qos.State = QoSFlowUnset
-+		}
+ 		}
  	}
 -	return nil
++	// Flows whose PCC rules were already removed match no rule in the report.
++	for _, qfi := range r.Rejected {
++		ctx.recordFailedQosFlow(qfi, false)
++	}
  }
  
  func HandlePDUSessionResourceModifyResponseTransfer(b []byte, ctx *SMContext) error {
-@@ -97,7 +146,7 @@ func HandlePDUSessionResourceModifyResponseTransfer(b []byte, ctx *SMContext) er
- 		return err
- 	}
- 
--	if DLInfo := resourceModifyResponseTransfer.DLNGUUPTNLInformation; DLInfo != nil {
-+	if DLInfo := resourceModifyResponseTransfer.DLNGUUPTNLInformation; DLInfo != nil && DLInfo.GTPTunnel != nil {
- 		GTPTunnel := DLInfo.GTPTunnel
- 
- 		ctx.Tunnel.UpdateANInformation(
-@@ -108,7 +157,12 @@ func HandlePDUSessionResourceModifyResponseTransfer(b []byte, ctx *SMContext) er
- 	if qosInfoList := resourceModifyResponseTransfer.QosFlowAddOrModifyResponseList; qosInfoList != nil {
- 		for _, item := range qosInfoList.List {
- 			qfi := uint8(item.QosFlowIdentifier.Value)
--			ctx.AdditonalQosFlows[qfi].State = QoSFlowSet
-+			// The NG-RAN may report a QFI this SMF does not hold.
-+			if qos := ctx.AdditonalQosFlows[qfi]; qos != nil {
-+				qos.State = QoSFlowSet
-+			} else {
-+				logger.PduSessLog.Warnf("PDU Session Resource Modify response: unknown QFI[%d]", qfi)
-+			}
- 		}
- 	}
- 
-@@ -118,7 +172,9 @@ func HandlePDUSessionResourceModifyResponseTransfer(b []byte, ctx *SMContext) er
- 			logger.PduSessLog.Warnf("PDU Session Resource Modify QFI[%d] %s",
- 				qfi, strNgapCause(&item.Cause))
- 
--			ctx.AdditonalQosFlows[qfi].State = QoSFlowUnset
-+			if qos := ctx.AdditonalQosFlows[qfi]; qos != nil {
-+				qos.State = QoSFlowUnset
-+			}
- 		}
- 	}
- 
 diff --git a/internal/context/pfcp_rules.go b/internal/context/pfcp_rules.go
-index 93de0d4..af49a30 100644
+index 9c5a522..7f109ee 100644
 --- a/internal/context/pfcp_rules.go
 +++ b/internal/context/pfcp_rules.go
-@@ -226,6 +226,7 @@ type PDI struct {
- 	UEIPAddress     *pfcpType.UEIPAddress
- 	SDFFilter       *pfcpType.SDFFilter
+@@ -253,6 +253,8 @@ type PDI struct {
+ 	UEIPAddress     *pfcptype.UEIPAddress
+ 	SDFFilter       *pfcptype.SDFFilter
  	ApplicationID   string
-+	QFI             []*pfcpType.QFI
- }
- 
- // Forwarding Action Rule. 7.5.2.3-1
++	// QFI matches the uplink QoS flow, TS 29.244 §5.4.2 and §5.4.4.
++	QFI []*pfcptype.QFI
+ 	// TrafficEndpointID, when not 0, is the Traffic Endpoint that has the
+ 	// PDR's Local F-TEID, Network Instance and UE IP address (TS 29.244
+ 	// 5.2.1A.2).
 diff --git a/internal/context/policy_delta.go b/internal/context/policy_delta.go
 new file mode 100644
-index 0000000..edf0ef3
+index 0000000..c459d5e
 --- /dev/null
 +++ b/internal/context/policy_delta.go
-@@ -0,0 +1,754 @@
+@@ -0,0 +1,722 @@
 +package context
 +
 +import (
@@ -289,15 +204,15 @@ index 0000000..edf0ef3
 +	"maps"
 +	"math/big"
 +	"net/netip"
++	"reflect"
 +	"slices"
 +	"strconv"
 +	"strings"
 +
-+	"github.com/free5gc/aper"
-+	"github.com/free5gc/nas"
-+	"github.com/free5gc/nas/nasMessage"
-+	"github.com/free5gc/nas/nasType"
-+	"github.com/free5gc/ngap/ngapType"
++	nasie "github.com/free5gc/nas/ie"
++	"github.com/free5gc/nas/message"
++	"github.com/free5gc/ngap/aper"
++	ngapie "github.com/free5gc/ngap/ie"
 +	"github.com/free5gc/openapi/models"
 +)
 +
@@ -314,8 +229,8 @@ index 0000000..edf0ef3
 +type policyRule struct {
 +	qfi        uint8
 +	precedence int32
-+	flows      []models.FlowInformation
-+	qos        *models.QosData
++	flows      []models.Pcf_SMPolCtrl_FlowInformation
++	qos        *models.Pcf_SMPolCtrl_QosData
 +}
 +
 +// policyFlow holds the signalled parameters of one QoS flow. Rates are in bit/s.
@@ -355,7 +270,7 @@ index 0000000..edf0ef3
 +func (c *SMContext) capturePolicyRules() map[string]policyRule {
 +	rules := map[string]policyRule{}
 +	for id, pcc := range c.PCCRules {
-+		if !strings.HasPrefix(id, cvRulePrefix) || pcc == nil || pcc.PccRule == nil {
++		if !strings.HasPrefix(id, cvRulePrefix) || pcc == nil || pcc.Pcf_SMPolCtrl_PccRule == nil {
 +			continue
 +		}
 +		rule := policyRule{qfi: pcc.QFI, precedence: pcc.Precedence, flows: slices.Clone(pcc.FlowInfos)}
@@ -373,7 +288,8 @@ index 0000000..edf0ef3
 +}
 +
 +func (c *SMContext) sessionAMBR() (uplink, downlink string) {
-+	if rule := c.SelectedSessionRule(); rule != nil && rule.SessionRule != nil && rule.AuthSessAmbr != nil {
++	if rule := c.SelectedSessionRule(); rule != nil && rule.Pcf_SMPolCtrl_SessionRule != nil &&
++		rule.AuthSessAmbr != nil {
 +		return rule.AuthSessAmbr.Uplink, rule.AuthSessAmbr.Downlink
 +	}
 +	return "", ""
@@ -420,30 +336,33 @@ index 0000000..edf0ef3
 +	return value.Num().Uint64(), nil
 +}
 +
-+// nasBitRate encodes bit/s as the unit and 16-bit value shared by the QoS flow
-+// bit rates and Session-AMBR, TS 24.501 §9.11.4.12 and §9.11.4.14. Unit 1 is
-+// 1 Kbps, each step is x4 and every fifth step is the next x1000 magnitude.
-+// A value that cannot be represented exactly is an error, never truncated.
-+func nasBitRate(bps uint64) (uint8, uint16, error) {
-+	if bps%1000 == 0 {
-+		kbps, multiple := bps/1000, uint64(1)
-+		for unit := uint8(1); unit <= 25; unit++ {
-+			if kbps%multiple == 0 && kbps/multiple <= 0xffff {
-+				return unit, uint16(kbps / multiple), nil
-+			}
-+			if unit%5 == 0 {
-+				multiple = multiple / 256 * 1000
-+			} else {
-+				multiple *= 4
++// nasBitRate renders bit/s for the NAS encoder, whose QoS flow and Session-AMBR
++// values are 16 bits (TS 24.501 §9.11.4.12, §9.11.4.14). A value that cannot be
++// represented exactly is an error, never truncated.
++func nasBitRate(bps uint64) (string, error) {
++	scale := uint64(1)
++	for _, unit := range []string{"Kbps", "Mbps", "Gbps", "Tbps"} {
++		scale *= 1000
++		if bps%scale != 0 {
++			continue
++		}
++		// nas/ie uses the first multiplier that fits and truncates the remainder.
++		value := bps / scale
++		for multiplier := uint64(1); multiplier <= 256; multiplier *= 4 {
++			if value/multiplier <= 0xffff {
++				if value%multiplier == 0 {
++					return fmt.Sprintf("%d %s", value, unit), nil
++				}
++				break
 +			}
 +		}
 +	}
-+	return 0, 0, fmt.Errorf("bit rate %d bit/s has no exact NAS encoding", bps)
++	return "", fmt.Errorf("bit rate %d bit/s has no exact NAS encoding", bps)
 +}
 +
 +// newPolicyFlow reads 5QI (TS 23.501 §5.7.2.1), ARP (§5.7.2.2), GFBR and MFBR
 +// (§5.7.2.5) of a QoS flow.
-+func newPolicyFlow(qos *models.QosData) (policyFlow, error) {
++func newPolicyFlow(qos *models.Pcf_SMPolCtrl_QosData) (policyFlow, error) {
 +	var flow policyFlow
 +	if qos == nil {
 +		return flow, errors.New("no QoS data")
@@ -455,8 +374,8 @@ index 0000000..edf0ef3
 +	if qos.Arp == nil {
 +		// Local default, same as BuildNgapQosFlowAddOrModifyRequestItem.
 +		flow.arpLevel = 8
-+		flow.arpCap = ngapType.PreEmptionCapabilityPresentShallNotTriggerPreEmption
-+		flow.arpVuln = ngapType.PreEmptionVulnerabilityPresentNotPreEmptable
++		flow.arpCap = ngapie.PreEmptionCapabilityPresentShallNotTriggerPreEmption
++		flow.arpVuln = ngapie.PreEmptionVulnerabilityPresentNotPreEmptable
 +	} else {
 +		flow.arpLevel, flow.arpCap, flow.arpVuln = buildArpFromModels(qos.Arp)
 +		if flow.arpLevel < 1 || flow.arpLevel > 15 {
@@ -483,57 +402,53 @@ index 0000000..edf0ef3
 +}
 +
 +// nasDescription builds a QoS flow description, TS 24.501 §9.11.4.12.
-+func (f policyFlow) nasDescription(qfi uint8, operation nasType.QoSFlowOperationCode) (nasType.QoSFlowDesc, error) {
-+	desc := nasType.QoSFlowDesc{QFI: qfi, OperationCode: operation}
-+	if operation == nasType.OperationCodeDeleteExistingQoSFlowDescription {
-+		return desc, nil
-+	}
-+	desc.Parameters = nasType.QoSFlowParameterList{&nasType.QoSFlow5QI{FiveQI: f.fiveQI}}
++func (f policyFlow) nasDescription(qfi uint8, operation nasie.QfdOpCode) (nasie.QosFlowDesc, error) {
++	desc := nasie.QosFlowDesc{QFI: qfi, OpCode: operation, EBit: nasie.QfdEbit_HasParamList, FiveQI: f.fiveQI}
 +	if !f.gbr {
 +		return desc, nil
 +	}
-+	var units [4]nasType.QoSFlowBitRateUnit
-+	var values [4]uint16
-+	for i, bps := range []uint64{f.gbrUL, f.gbrDL, f.mbrUL, f.mbrDL} {
-+		unit, value, err := nasBitRate(bps)
++	for _, rate := range []struct {
++		target *string
++		bps    uint64
++	}{
++		{&desc.GFBRUplink, f.gbrUL},
++		{&desc.GFBRDownlink, f.gbrDL},
++		{&desc.MFBRUplink, f.mbrUL},
++		{&desc.MFBRDownlink, f.mbrDL},
++	} {
++		text, err := nasBitRate(rate.bps)
 +		if err != nil {
 +			return desc, err
 +		}
-+		units[i], values[i] = nasType.QoSFlowBitRateUnit(unit), value
++		*rate.target = text
 +	}
-+	desc.Parameters = append(desc.Parameters,
-+		&nasType.QoSFlowGFBRUplink{Unit: units[0], Value: values[0]},
-+		&nasType.QoSFlowGFBRDownlink{Unit: units[1], Value: values[1]},
-+		&nasType.QoSFlowMFBRUplink{Unit: units[2], Value: values[2]},
-+		&nasType.QoSFlowMFBRDownlink{Unit: units[3], Value: values[3]})
 +	return desc, nil
 +}
 +
 +// ngapItem builds the QoS Flow Add or Modify Request item, TS 38.413 §9.3.4.3.
-+func (f policyFlow) ngapItem(qfi uint8) ngapType.QosFlowAddOrModifyRequestItem {
-+	parameters := &ngapType.QosFlowLevelQosParameters{
-+		QosCharacteristics: ngapType.QosCharacteristics{
-+			Present: ngapType.QosCharacteristicsPresentNonDynamic5QI,
-+			NonDynamic5QI: &ngapType.NonDynamic5QIDescriptor{
-+				FiveQI: ngapType.FiveQI{Value: int64(f.fiveQI)},
++func (f policyFlow) ngapItem(qfi uint8) ngapie.QosFlowAddOrModifyRequestItem {
++	parameters := &ngapie.QosFlowLevelQosParameters{
++		QosCharacteristics: &ngapie.QosCharacteristics{
++			Choice: &ngapie.NonDynamic5QIDescriptor{
++				FiveQI: &ngapie.FiveQI{Value: int64(f.fiveQI)},
 +			},
 +		},
-+		AllocationAndRetentionPriority: ngapType.AllocationAndRetentionPriority{
-+			PriorityLevelARP:        ngapType.PriorityLevelARP{Value: f.arpLevel},
-+			PreEmptionCapability:    ngapType.PreEmptionCapability{Value: f.arpCap},
-+			PreEmptionVulnerability: ngapType.PreEmptionVulnerability{Value: f.arpVuln},
++		AllocationAndRetentionPriority: &ngapie.AllocationAndRetentionPriority{
++			PriorityLevelARP:        &ngapie.PriorityLevelARP{Value: f.arpLevel},
++			PreEmptionCapability:    &ngapie.PreEmptionCapability{Value: f.arpCap},
++			PreEmptionVulnerability: &ngapie.PreEmptionVulnerability{Value: f.arpVuln},
 +		},
 +	}
 +	if f.gbr {
-+		parameters.GBRQosInformation = &ngapType.GBRQosInformation{
-+			MaximumFlowBitRateDL:    ngapType.BitRate{Value: int64(f.mbrDL)},
-+			MaximumFlowBitRateUL:    ngapType.BitRate{Value: int64(f.mbrUL)},
-+			GuaranteedFlowBitRateDL: ngapType.BitRate{Value: int64(f.gbrDL)},
-+			GuaranteedFlowBitRateUL: ngapType.BitRate{Value: int64(f.gbrUL)},
++		parameters.GBRQosInformation = &ngapie.GBRQosInformation{
++			MaximumFlowBitRateDL:    &ngapie.BitRate{Value: int64(f.mbrDL)},
++			MaximumFlowBitRateUL:    &ngapie.BitRate{Value: int64(f.mbrUL)},
++			GuaranteedFlowBitRateDL: &ngapie.BitRate{Value: int64(f.gbrDL)},
++			GuaranteedFlowBitRateUL: &ngapie.BitRate{Value: int64(f.gbrUL)},
 +		}
 +	}
-+	return ngapType.QosFlowAddOrModifyRequestItem{
-+		QosFlowIdentifier:         ngapType.QosFlowIdentifier{Value: int64(qfi)},
++	return ngapie.QosFlowAddOrModifyRequestItem{
++		QosFlowIdentifier:         &ngapie.QosFlowIdentifier{Value: int64(qfi)},
 +		QosFlowLevelQosParameters: parameters,
 +	}
 +}
@@ -545,13 +460,13 @@ index 0000000..edf0ef3
 +//
 +// The flow direction, not the tuple order, selects UL or DL. In the NAS filter
 +// the application is the remote end and the UE the local end, TS 24.501 §9.11.4.13.
-+func parsePolicyFilter(info models.FlowInformation, ueIP netip.Addr) (nasType.PacketFilter, error) {
-+	var filter nasType.PacketFilter
++func parsePolicyFilter(info models.Pcf_SMPolCtrl_FlowInformation, ueIP netip.Addr) (nasie.PacketFilter, error) {
++	var filter nasie.PacketFilter
 +	switch info.FlowDirection {
-+	case models.FlowDirection_UPLINK:
-+		filter.Direction = nasType.PacketFilterDirectionUplink
-+	case models.FlowDirection_DOWNLINK:
-+		filter.Direction = nasType.PacketFilterDirectionDownlink
++	case models.Pcf_SMPolCtrl_FlowDirectionRm_UPLINK:
++		filter.Dir = nasie.PFD_Uplink
++	case models.Pcf_SMPolCtrl_FlowDirectionRm_DOWNLINK:
++		filter.Dir = nasie.PFD_Downlink
 +	default:
 +		return filter, fmt.Errorf("unsupported flow direction %q", info.FlowDirection)
 +	}
@@ -578,45 +493,41 @@ index 0000000..edf0ef3
 +	if err != nil || port == 0 {
 +		return filter, fmt.Errorf("invalid UDP port %q", tokens[5])
 +	}
-+	mask := []byte{255, 255, 255, 255}
-+	filter.Components = nasType.PacketFilterComponentList{
-+		&nasType.PacketFilterIPv4RemoteAddress{Address: remote.AsSlice(), Mask: mask},
++	contents := nasie.PacketFilterContents{
++		RemoteAddr:      netip.PrefixFrom(remote, 32).String(),
++		RemotePortRange: strconv.FormatUint(port, 10),
++		LocalAddr:       "assigned",
++		HavePIorNH:      true,
++		PIorNH:          17,
 +	}
 +	if tokens[7] != "assigned" {
 +		local, errLocal := address(tokens[7])
 +		if errLocal != nil || local != ueIP {
 +			return filter, fmt.Errorf("destination %q is not the UE address", tokens[7])
 +		}
-+		filter.Components = append(filter.Components,
-+			&nasType.PacketFilterIPv4LocalAddress{Address: local.AsSlice(), Mask: mask})
++		contents.LocalAddr = netip.PrefixFrom(local, 32).String()
 +	}
-+	filter.Components = append(filter.Components,
-+		&nasType.PacketFilterProtocolIdentifier{Value: 17},
-+		&nasType.PacketFilterSingleRemotePort{Value: uint16(port)})
++	filter.Contents = contents
 +	return filter, nil
 +}
 +
-+// encodeQoSRule encodes a create or replace QoS rule, TS 24.501 §9.11.4.13.
++// buildQoSRule builds a create or replace QoS rule, TS 24.501 §9.11.4.13.
 +// Packet filter identifiers are 4 bits and scoped to the rule, so the session
 +// wide PacketFilterIDGenerator is not used here.
-+func encodeQoSRule(id uint8, operation nasType.QoSRuleOperationCode, rule policyRule, ueIP netip.Addr) ([]byte, error) {
++func buildQoSRule(id uint8, operation nasie.QosRuleOpCode, rule policyRule, ueIP netip.Addr) (nasie.QosRule, error) {
++	built := nasie.QosRule{RuleId: id, OpCode: operation, Precedence: uint8(rule.precedence), QFI: rule.qfi}
 +	if len(rule.flows) == 0 || len(rule.flows) > 15 {
-+		return nil, fmt.Errorf("unsupported number of packet filters: %d", len(rule.flows))
++		return built, fmt.Errorf("unsupported number of packet filters: %d", len(rule.flows))
 +	}
-+	filters := make(nasType.PacketFilterList, 0, len(rule.flows))
 +	for i, info := range rule.flows {
 +		filter, err := parsePolicyFilter(info, ueIP)
 +		if err != nil {
-+			return nil, err
++			return built, err
 +		}
-+		filter.Identifier = uint8(i + 1)
-+		filters = append(filters, filter)
++		filter.Id = uint8(i + 1)
++		built.PktFilterList = append(built.PktFilterList, filter)
 +	}
-+	rules := nasType.QoSRules{{
-+		Identifier: id, Operation: operation, PacketFilterList: filters,
-+		Precedence: uint8(rule.precedence), QFI: rule.qfi,
-+	}}
-+	return rules.MarshalBinary()
++	return built, nil
 +}
 +
 +// BuildPolicyModification compares the applied policy with before. Call it
@@ -661,7 +572,7 @@ index 0000000..edf0ef3
 +
 +	// Local limitation: single IPv4 PDU session only.
 +	ip4 := c.PDUAddress.To4()
-+	if c.SelectedPDUSessionType != nasMessage.PDUSessionTypeIPv4 || ip4 == nil {
++	if c.SelectedPDUSessionType != nasie.PDUSessType_IPv4 || ip4 == nil {
 +		return nil, errors.New("policy modification supports IPv4 PDU sessions only")
 +	}
 +	ueIP := netip.AddrFrom4([4]byte(ip4))
@@ -680,11 +591,12 @@ index 0000000..edf0ef3
 +	}
 +
 +	// QoS rules; deletions first. A delete carries neither precedence nor QFI
-+	// (TS 24.501 §9.11.4.13), which nasType.QoSRules cannot express.
-+	var ruleBytes []byte
++	// (TS 24.501 §9.11.4.13).
++	var rules []nasie.QosRule
 +	for _, id := range removed {
-+		ruleBytes = append(ruleBytes, c.PCCRuleIDToQoSRuleID[id], 0, 1,
-+			uint8(nasType.OperationCodeDeleteExistingQoSRule)<<5)
++		rules = append(rules, nasie.QosRule{
++			RuleId: c.PCCRuleIDToQoSRuleID[id], OpCode: nasie.OpCode_DelExistingQosRule,
++		})
 +	}
 +	d.removed = removed
 +
@@ -708,9 +620,9 @@ index 0000000..edf0ef3
 +		flows[rule.qfi] = flow
 +
 +		ruleID, installed := c.PCCRuleIDToQoSRuleID[id]
-+		operation := nasType.OperationCodeModifyExistingQoSRuleAndReplaceAllPacketFilters
++		operation := nasie.OpCode_ModifyReplaceAllPktFilters
 +		if !installed {
-+			operation = nasType.OperationCodeCreateNewQoSRule
++			operation = nasie.OpCode_CreateNewQosRule
 +			allocated, errID := c.QoSRuleIDGenerator.Allocate()
 +			if errID != nil {
 +				return nil, fmt.Errorf("allocate QoS rule identifier: %w", errID)
@@ -718,21 +630,21 @@ index 0000000..edf0ef3
 +			ruleID = uint8(allocated)
 +			d.newRuleIDs[id] = ruleID
 +		}
-+		encoded, errEncode := encodeQoSRule(ruleID, operation, rule, ueIP)
-+		if errEncode != nil {
-+			return nil, fmt.Errorf("PCC rule %s: %w", id, errEncode)
++		built, errBuild := buildQoSRule(ruleID, operation, rule, ueIP)
++		if errBuild != nil {
++			return nil, fmt.Errorf("PCC rule %s: %w", id, errBuild)
 +		}
 +		if old, known := before.rules[id]; installed && known {
-+			previous, errOld := encodeQoSRule(ruleID, operation, old, ueIP)
-+			if errOld == nil && slices.Equal(previous, encoded) {
++			previous, errOld := buildQoSRule(ruleID, operation, old, ueIP)
++			if errOld == nil && reflect.DeepEqual(previous, built) {
 +				continue
 +			}
 +		}
-+		ruleBytes = append(ruleBytes, encoded...)
++		rules = append(rules, built)
 +	}
 +
 +	// QoS flows are diffed per QFI, so a shared QFI is released only with its
-+	// last PCC rule. QosDatas is authoritative, not AdditonalQosFlows.
++	// last PCC rule. QosDatas is authoritative, not AdditionalQosFlows.
 +	oldFlows := map[uint8]policyFlow{}
 +	for _, rule := range before.rules {
 +		// An invalid old value stays zero and therefore compares as changed.
@@ -743,8 +655,8 @@ index 0000000..edf0ef3
 +		oldFlows[rule.qfi] = flow
 +	}
 +
-+	var descs nasType.QoSFlowDescs
-+	var addOrModify []ngapType.QosFlowAddOrModifyRequestItem
++	var descs []nasie.QosFlowDesc
++	var addOrModify []ngapie.QosFlowAddOrModifyRequestItem
 +	for _, qfi := range slices.Sorted(maps.Keys(flows)) {
 +		flow := flows[qfi]
 +		old, existed := oldFlows[qfi]
@@ -754,9 +666,9 @@ index 0000000..edf0ef3
 +		addOrModify = append(addOrModify, flow.ngapItem(qfi))
 +		d.AddModQFIs = append(d.AddModQFIs, qfi)
 +
-+		operation := nasType.OperationCodeModifyExistingQoSFlowDescription
++		operation := nasie.QFD_Mod
 +		if !existed {
-+			operation = nasType.OperationCodeCreateNewQoSFlowDescription
++			operation = nasie.QFD_Create
 +		} else {
 +			// ARP is not signalled to the UE.
 +			old.arpLevel, old.arpCap, old.arpVuln = flow.arpLevel, flow.arpCap, flow.arpVuln
@@ -775,26 +687,23 @@ index 0000000..edf0ef3
 +	for _, pcc := range c.PCCRules {
 +		used[pcc.QFI] = true
 +	}
-+	var release []ngapType.QosFlowWithCauseItem
++	var release []ngapie.QosFlowWithCauseItem
 +	for _, qfi := range slices.Sorted(maps.Keys(oldFlows)) {
 +		if qfi == 0 || used[qfi] {
 +			continue
 +		}
-+		descs = append(descs, nasType.QoSFlowDesc{
-+			QFI: qfi, OperationCode: nasType.OperationCodeDeleteExistingQoSFlowDescription,
-+		})
-+		release = append(release, ngapType.QosFlowWithCauseItem{
-+			QosFlowIdentifier: ngapType.QosFlowIdentifier{Value: int64(qfi)},
-+			Cause: ngapType.Cause{
-+				Present: ngapType.CausePresentNas,
-+				Nas:     &ngapType.CauseNas{Value: ngapType.CauseNasPresentNormalRelease},
++		descs = append(descs, nasie.QosFlowDesc{QFI: qfi, OpCode: nasie.QFD_Del})
++		release = append(release, ngapie.QosFlowWithCauseItem{
++			QosFlowIdentifier: &ngapie.QosFlowIdentifier{Value: int64(qfi)},
++			Cause: &ngapie.Cause{
++				Choice: &ngapie.CauseNas{Value: ngapie.CauseNasPresentNormalRelease},
 +			},
 +		})
 +		d.ReleaseQFIs = append(d.ReleaseQFIs, qfi)
 +	}
 +
-+	if d.AMBRChanged || len(ruleBytes) > 0 || len(descs) > 0 {
-+		if d.NAS, err = c.buildPolicyCommand(d, ruleBytes, descs); err != nil {
++	if d.AMBRChanged || len(rules) > 0 || len(descs) > 0 {
++		if d.NAS, err = c.buildPolicyCommand(d, rules, descs); err != nil {
 +			return nil, err
 +		}
 +	}
@@ -811,98 +720,65 @@ index 0000000..edf0ef3
 +
 +// buildPolicyCommand encodes the PDU Session Modification Command, TS 24.501
 +// §8.3.9. A network-requested procedure has no PTI assigned, i.e. 0 (§6.3.2.2).
-+func (c *SMContext) buildPolicyCommand(d *PolicyDelta, rules []byte, descs nasType.QoSFlowDescs) ([]byte, error) {
-+	m := nas.NewMessage()
-+	m.GsmMessage = nas.NewGsmMessage()
-+	m.GsmHeader.SetMessageType(nas.MsgTypePDUSessionModificationCommand)
-+	m.GsmHeader.SetExtendedProtocolDiscriminator(nasMessage.Epd5GSSessionManagementMessage)
-+	m.PDUSessionModificationCommand = nasMessage.NewPDUSessionModificationCommand(0x0)
-+	command := m.PDUSessionModificationCommand
-+	command.SetExtendedProtocolDiscriminator(nasMessage.Epd5GSSessionManagementMessage)
-+	command.SetPDUSessionID(uint8(c.PDUSessionID))
-+	command.SetPTI(0)
-+	command.SetMessageType(nas.MsgTypePDUSessionModificationCommand)
++func (c *SMContext) buildPolicyCommand(d *PolicyDelta, rules []nasie.QosRule, descs []nasie.QosFlowDesc,
++) ([]byte, error) {
++	command := &message.PDUSessModCmd{PDUSessId: uint8(c.PDUSessionID), PTI: 0}
 +
 +	if d.AMBRChanged {
-+		unitDL, valueDL, err := nasBitRate(d.AMBRDownlinkBps)
++		downlink, err := nasBitRate(d.AMBRDownlinkBps)
 +		if err != nil {
 +			return nil, fmt.Errorf("session AMBR downlink: %w", err)
 +		}
-+		unitUL, valueUL, err := nasBitRate(d.AMBRUplinkBps)
++		uplink, err := nasBitRate(d.AMBRUplinkBps)
 +		if err != nil {
 +			return nil, fmt.Errorf("session AMBR uplink: %w", err)
 +		}
-+		ambr := nasType.NewSessionAMBR(nasMessage.PDUSessionModificationCommandSessionAMBRType)
-+		ambr.SetUnitForSessionAMBRForDownlink(unitDL)
-+		ambr.SetSessionAMBRForDownlink([2]uint8{uint8(valueDL >> 8), uint8(valueDL)})
-+		ambr.SetUnitForSessionAMBRForUplink(unitUL)
-+		ambr.SetSessionAMBRForUplink([2]uint8{uint8(valueUL >> 8), uint8(valueUL)})
-+		ambr.SetLen(uint8(len(ambr.Octet)))
-+		command.SessionAMBR = ambr
++		ambr := new(nasie.SessAMBR)
++		if err = ambr.Set(uplink, downlink); err != nil {
++			return nil, fmt.Errorf("session AMBR: %w", err)
++		}
++		command.SessAMBR = ambr
 +	}
 +	if len(rules) > 0 {
-+		if len(rules) > 0xffff {
-+			return nil, errors.New("authorized QoS rules too long")
-+		}
-+		command.AuthorizedQosRules = nasType.NewAuthorizedQosRules(
-+			nasMessage.PDUSessionModificationCommandAuthorizedQosRulesType)
-+		command.AuthorizedQosRules.SetLen(uint16(len(rules)))
-+		command.AuthorizedQosRules.SetQosRule(rules)
++		command.AuthoQosRules = &nasie.QosRules{Rules: rules}
 +	}
 +	if len(descs) > 0 {
-+		encoded, err := descs.MarshalBinary()
-+		if err != nil {
-+			return nil, err
-+		}
-+		command.AuthorizedQosFlowDescriptions = nasType.NewAuthorizedQosFlowDescriptions(
-+			nasMessage.PDUSessionModificationCommandAuthorizedQosFlowDescriptionsType)
-+		command.AuthorizedQosFlowDescriptions.SetLen(uint16(len(encoded)))
-+		command.AuthorizedQosFlowDescriptions.SetQoSFlowDescriptions(encoded)
++		command.AuthoQosFlowDescs = &nasie.QosFlowDescs{Descs: descs}
 +	}
-+	return m.PlainNasEncode()
++	return command.MarshalBinary()
 +}
 +
 +// buildPolicyTransfer encodes the PDU Session Resource Modify Request Transfer,
 +// TS 38.413 §8.2.3 and §9.3.4.3. Unchanged IEs are omitted.
-+func buildPolicyTransfer(d *PolicyDelta, addOrModify []ngapType.QosFlowAddOrModifyRequestItem,
-+	release []ngapType.QosFlowWithCauseItem,
++func buildPolicyTransfer(d *PolicyDelta, addOrModify []ngapie.QosFlowAddOrModifyRequestItem,
++	release []ngapie.QosFlowWithCauseItem,
 +) ([]byte, error) {
-+	transfer := ngapType.PDUSessionResourceModifyRequestTransfer{}
-+	add := func(id int64, value ngapType.PDUSessionResourceModifyRequestTransferIEsValue) {
-+		ie := ngapType.PDUSessionResourceModifyRequestTransferIEs{Value: value}
-+		ie.Id.Value = id
-+		ie.Criticality.Value = ngapType.CriticalityPresentReject
-+		transfer.ProtocolIEs.List = append(transfer.ProtocolIEs.List, ie)
-+	}
++	var ies []ngapie.PDUSessionResourceModifyRequestTransferIEs
 +	if d.AMBRChanged {
-+		add(ngapType.ProtocolIEIDPDUSessionAggregateMaximumBitRate,
-+			ngapType.PDUSessionResourceModifyRequestTransferIEsValue{
-+				Present: ngapType.PDUSessionResourceModifyRequestTransferIEsPresentPDUSessionAggregateMaximumBitRate,
-+				PDUSessionAggregateMaximumBitRate: &ngapType.PDUSessionAggregateMaximumBitRate{
-+					PDUSessionAggregateMaximumBitRateDL: ngapType.BitRate{Value: int64(d.AMBRDownlinkBps)},
-+					PDUSessionAggregateMaximumBitRateUL: ngapType.BitRate{Value: int64(d.AMBRUplinkBps)},
-+				},
-+			})
++		ies = append(ies, ngapie.PDUSessionResourceModifyRequestTransferIEs{
++			PDUSessionAggregateMaximumBitRate: &ngapie.PDUSessionAggregateMaximumBitRate{
++				PDUSessionAggregateMaximumBitRateDL: &ngapie.BitRate{Value: int64(d.AMBRDownlinkBps)},
++				PDUSessionAggregateMaximumBitRateUL: &ngapie.BitRate{Value: int64(d.AMBRUplinkBps)},
++			},
++		})
 +	}
 +	if len(addOrModify) > 0 {
-+		add(ngapType.ProtocolIEIDQosFlowAddOrModifyRequestList,
-+			ngapType.PDUSessionResourceModifyRequestTransferIEsValue{
-+				Present:                       ngapType.PDUSessionResourceModifyRequestTransferIEsPresentQosFlowAddOrModifyRequestList,
-+				QosFlowAddOrModifyRequestList: &ngapType.QosFlowAddOrModifyRequestList{List: addOrModify},
-+			})
++		ies = append(ies, ngapie.PDUSessionResourceModifyRequestTransferIEs{
++			QosFlowAddOrModifyRequestList: &ngapie.QosFlowAddOrModifyRequestList{List: addOrModify},
++		})
 +	}
 +	if len(release) > 0 {
-+		add(ngapType.ProtocolIEIDQosFlowToReleaseList,
-+			ngapType.PDUSessionResourceModifyRequestTransferIEsValue{
-+				Present:              ngapType.PDUSessionResourceModifyRequestTransferIEsPresentQosFlowToReleaseList,
-+				QosFlowToReleaseList: &ngapType.QosFlowListWithCause{List: release},
-+			})
++		ies = append(ies, ngapie.PDUSessionResourceModifyRequestTransferIEs{
++			QosFlowToReleaseList: &ngapie.QosFlowListWithCause{List: release},
++		})
 +	}
-+	return aper.MarshalWithParams(transfer, "valueExt")
++	return ngapie.MarshalBinary(&ngapie.PDUSessionResourceModifyRequestTransfer{
++		ProtocolIEs: &ngapie.ProtocolIEContainerPDUSessionResourceModifyRequestTransferIEs{List: ies},
++	})
 +}
 +
 +// Commit records the delta as installed: it stores new QoS rule identifiers,
-+// frees deleted ones and brings AdditonalQosFlows (used by later N2 setup) up
++// frees deleted ones and brings AdditionalQosFlows (used by later N2 setup) up
 +// to date. Call under SMLock. Safe on nil and after Rollback.
 +func (d *PolicyDelta) Commit() {
 +	if d == nil || d.sm == nil {
@@ -920,8 +796,9 @@ index 0000000..edf0ef3
 +		c.RemoveQosFlow(qfi)
 +	}
 +	for _, qfi := range d.AddModQFIs {
-+		if flow := c.AdditonalQosFlows[qfi]; flow != nil {
++		if flow := c.AdditionalQosFlows[qfi]; flow != nil {
 +			flow.State = QoSFlowSet
++			flow.previousQoSProfile = nil
 +		}
 +	}
 +	d.sm = nil
@@ -998,15 +875,18 @@ index 0000000..edf0ef3
 +	if d == nil {
 +		return errors.New("no pending policy modification")
 +	}
-+	response := ngapType.PDUSessionResourceModifyResponseTransfer{}
-+	if err := aper.UnmarshalWithParams(b, &response, "valueExt"); err != nil {
++	response := ngapie.PDUSessionResourceModifyResponseTransfer{}
++	if err := ngapie.UnmarshalBinary(b, &response); err != nil {
 +		return fmt.Errorf("decode modify response transfer: %w", err)
 +	}
 +	if failed := response.QosFlowFailedToAddOrModifyList; failed != nil && len(failed.List) > 0 {
 +		reasons := make([]string, 0, len(failed.List))
-+		for i := range failed.List {
++		for _, item := range failed.List {
++			if item.QosFlowIdentifier == nil || item.Cause == nil {
++				return errors.New("malformed failed QoS flow item")
++			}
 +			reasons = append(reasons, fmt.Sprintf("QFI %d: %s",
-+				failed.List[i].QosFlowIdentifier.Value, strNgapCause(&failed.List[i].Cause)))
++				item.QosFlowIdentifier.Value, strNgapCause(item.Cause)))
 +		}
 +		err := fmt.Errorf("NG-RAN failed QoS flows: %s", strings.Join(reasons, "; "))
 +		accepted := response.QosFlowAddOrModifyResponseList
@@ -1023,6 +903,9 @@ index 0000000..edf0ef3
 +	}
 +	if accepted := response.QosFlowAddOrModifyResponseList; accepted != nil {
 +		for _, item := range accepted.List {
++			if item.QosFlowIdentifier == nil {
++				return errors.New("malformed accepted QoS flow item")
++			}
 +			qfi := item.QosFlowIdentifier.Value
 +			if !pending[qfi] {
 +				return fmt.Errorf("NG-RAN confirmed unexpected or repeated QFI %d", qfi)
@@ -1037,10 +920,10 @@ index 0000000..edf0ef3
 +}
 diff --git a/internal/context/policy_n4.go b/internal/context/policy_n4.go
 new file mode 100644
-index 0000000..7e24066
+index 0000000..faf0cae
 --- /dev/null
 +++ b/internal/context/policy_n4.go
-@@ -0,0 +1,605 @@
+@@ -0,0 +1,610 @@
 +package context
 +
 +import (
@@ -1054,7 +937,7 @@ index 0000000..7e24066
 +	"strings"
 +
 +	"github.com/free5gc/openapi/models"
-+	"github.com/free5gc/pfcp/pfcpType"
++	"github.com/free5gc/smf/internal/pfcp/pfcptype"
 +)
 +
 +// N4 rules of the "cv-" PCC rules of one PDU session.
@@ -1100,7 +983,7 @@ index 0000000..7e24066
 +// dynamicQERRates converts the QoS data to QER bit rates in kbit/s (TS 29.244
 +// §8.2.8 MBR, §8.2.9 GBR). One QER serves both directions of the QoS flow, so
 +// the authorized UL and DL values are used once, never summed.
-+func dynamicQERRates(qos *models.QosData) (mbr *pfcpType.MBR, gbr *pfcpType.GBR, err error) {
++func dynamicQERRates(qos *models.Pcf_SMPolCtrl_QosData) (mbr *pfcptype.MBR, gbr *pfcptype.GBR, err error) {
 +	flow, err := newPolicyFlow(qos)
 +	if err != nil {
 +		return nil, nil, err
@@ -1125,9 +1008,9 @@ index 0000000..7e24066
 +		}
 +		values[i] /= 1000
 +	}
-+	mbr = &pfcpType.MBR{ULMBR: values[0], DLMBR: values[1]}
++	mbr = &pfcptype.MBR{ULMBR: values[0], DLMBR: values[1]}
 +	if flow.gbr {
-+		gbr = &pfcpType.GBR{ULGBR: values[2], DLGBR: values[3]}
++		gbr = &pfcptype.GBR{ULGBR: values[2], DLGBR: values[3]}
 +	}
 +	return mbr, gbr, nil
 +}
@@ -1161,7 +1044,7 @@ index 0000000..7e24066
 +
 +// CheckPolicyFlowInfo reports whether a dynamic PCC rule can use this flow
 +// information. The accepted format is a local restriction.
-+func (c *SMContext) CheckPolicyFlowInfo(info models.FlowInformation) error {
++func (c *SMContext) CheckPolicyFlowInfo(info models.Pcf_SMPolCtrl_FlowInformation) error {
 +	ueIP, _ := netip.AddrFromSlice(c.PDUAddress.To4())
 +	if _, err := parsePolicyFilter(info, ueIP); err != nil {
 +		return err
@@ -1184,7 +1067,9 @@ index 0000000..7e24066
 +// Local: only the attributes this SMF supports are kept. The models cannot tell
 +// an omitted value from "", 0 or null, so those also keep the old value; an
 +// empty list is not omitted. IDs are never filled in.
-+func (c *SMContext) ResolveSparsePolicy(decision *models.SmPolicyDecision) *models.SmPolicyDecision {
++func (c *SMContext) ResolveSparsePolicy(
++	decision *models.Pcf_SMPolCtrl_SmPolicyDecision,
++) *models.Pcf_SMPolCtrl_SmPolicyDecision {
 +	resolved := *decision
 +	resolved.PccRules = maps.Clone(decision.PccRules)
 +	resolved.QosDecs = maps.Clone(decision.QosDecs)
@@ -1194,7 +1079,7 @@ index 0000000..7e24066
 +		resolved.SessRules[c.SelectedSessionRuleID] = c.ResolveSparseSessionRule(next)
 +	}
 +	for id, old := range c.PCCRules {
-+		if !strings.HasPrefix(id, cvRulePrefix) || old == nil || old.PccRule == nil {
++		if !strings.HasPrefix(id, cvRulePrefix) || old == nil || old.Pcf_SMPolCtrl_PccRule == nil {
 +			continue
 +		}
 +		if next := decision.PccRules[id]; next != nil {
@@ -1227,7 +1112,7 @@ index 0000000..7e24066
 +		}
 +		ref = old.RefTcDataID()
 +		if next, prev := decision.TraffContDecs[ref], c.TrafficControlDatas[ref]; next != nil &&
-+			prev != nil && prev.TrafficControlData != nil {
++			prev != nil && prev.Pcf_SMPolCtrl_TrafficControlData != nil {
 +			tc := *next
 +			tc.FlowStatus = cmp.Or(tc.FlowStatus, prev.FlowStatus)
 +			resolved.TraffContDecs[ref] = &tc
@@ -1243,9 +1128,11 @@ index 0000000..7e24066
 +//
 +// Local: "" also counts as omitted, a supplied authDefQos replaces the old one
 +// as a whole, and sessRuleId is never filled in.
-+func (c *SMContext) ResolveSparseSessionRule(next *models.SessionRule) *models.SessionRule {
++func (c *SMContext) ResolveSparseSessionRule(
++	next *models.Pcf_SMPolCtrl_SessionRule,
++) *models.Pcf_SMPolCtrl_SessionRule {
 +	old := c.SelectedSessionRule()
-+	if next == nil || next.AuthSessAmbr == nil || old == nil || old.SessionRule == nil {
++	if next == nil || next.AuthSessAmbr == nil || old == nil || old.Pcf_SMPolCtrl_SessionRule == nil {
 +		return next
 +	}
 +	rule := *next
@@ -1259,15 +1146,16 @@ index 0000000..7e24066
 +// openGate reports whether tc is an explicit open gate and nothing else. Local:
 +// no other traffic control is supported, and none is silently widened to open.
 +func openGate(id string, tc *TrafficControlData) bool {
-+	return tc != nil && tc.TrafficControlData != nil && reflect.DeepEqual(*tc.TrafficControlData,
-+		models.TrafficControlData{TcId: id, FlowStatus: models.FlowStatus_ENABLED})
++	return tc != nil && tc.Pcf_SMPolCtrl_TrafficControlData != nil && reflect.DeepEqual(
++		*tc.Pcf_SMPolCtrl_TrafficControlData,
++		models.Pcf_SMPolCtrl_TrafficControlData{TcId: id, FlowStatus: models.Pcf_PolAuth_FlowStatus_ENABLED})
 +}
 +
 +// CheckDynamicPolicy verifies, without changing anything, that the policy state
 +// of next can be installed over the current one. decided and decidedTc are
 +// decision.QosDecs and decision.TraffContDecs.
-+func (c *SMContext) CheckDynamicPolicy(next *SMContext, decided map[string]*models.QosData,
-+	decidedTc map[string]*models.TrafficControlData,
++func (c *SMContext) CheckDynamicPolicy(next *SMContext, decided map[string]*models.Pcf_SMPolCtrl_QosData,
++	decidedTc map[string]*models.Pcf_SMPolCtrl_TrafficControlData,
 +) error {
 +	cvTc := map[string]bool{} // referenced by an installed or next dynamic rule
 +	for id, rule := range c.PCCRules {
@@ -1288,7 +1176,7 @@ index 0000000..7e24066
 +		}
 +		// TS 29.512 §§4.2.6.2.1, 4.2.6.2.2: a dynamic PCC rule refers to exactly
 +		// one Traffic Control Data.
-+		if rule == nil || rule.PccRule == nil || len(rule.RefTcData) != 1 {
++		if rule == nil || rule.Pcf_SMPolCtrl_PccRule == nil || len(rule.RefTcData) != 1 {
 +			return fmt.Errorf("PCC rule %s: one Traffic Control Data is required", id)
 +		}
 +		ref := rule.RefTcData[0]
@@ -1316,12 +1204,12 @@ index 0000000..7e24066
 +	}
 +
 +	used := map[string]bool{}
-+	directions := map[models.FlowDirection]bool{}
++	directions := map[models.Pcf_SMPolCtrl_FlowDirectionRm]bool{}
 +	for id, rule := range next.PCCRules {
 +		if !strings.HasPrefix(id, cvRulePrefix) {
 +			continue
 +		}
-+		if rule == nil || rule.PccRule == nil || len(rule.FlowInfos) != 1 || len(rule.RefQosData) != 1 {
++		if rule == nil || rule.Pcf_SMPolCtrl_PccRule == nil || len(rule.FlowInfos) != 1 || len(rule.RefQosData) != 1 {
 +			return fmt.Errorf("PCC rule %s: one FlowInfo and one QoS data are required", id)
 +		}
 +		info, ref := rule.FlowInfos[0], rule.RefQosData[0]
@@ -1342,7 +1230,7 @@ index 0000000..7e24066
 +			return err
 +		}
 +		base := uplink
-+		if info.FlowDirection == models.FlowDirection_DOWNLINK {
++		if info.FlowDirection == models.Pcf_SMPolCtrl_FlowDirectionRm_DOWNLINK {
 +			base = downlink
 +		}
 +		// A lower value has higher precedence, TS 29.244 §5.2.1.
@@ -1377,7 +1265,7 @@ index 0000000..7e24066
 +// Each QoS data has its own QFI. 5QI and ARP differ from the default flow, so
 +// a dedicated QoS flow is used (TS 23.503 §6.1.3.2.4). QFIs are only freed by
 +// FinishDynamicN4.
-+func (c *SMContext) ApplyDynamicPccRules(decision *models.SmPolicyDecision) error {
++func (c *SMContext) ApplyDynamicPccRules(decision *models.Pcf_SMPolCtrl_SmPolicyDecision) error {
 +	for id, qos := range decision.QosDecs {
 +		if qos != nil {
 +			c.QosDatas[id] = qos
@@ -1423,14 +1311,14 @@ index 0000000..7e24066
 +// TS 29.512 §4.2.4.15: retain the previous policy until resource allocation completes.
 +func (c *SMContext) SaveDynamicPolicy() (restore, freeQFIs func()) {
 +	pccRules, qosDatas := maps.Clone(c.PCCRules), maps.Clone(c.QosDatas)
-+	flows, qfis := maps.Clone(c.AdditonalQosFlows), maps.Clone(c.qosDataToQFI)
++	flows, qfis := maps.Clone(c.AdditionalQosFlows), maps.Clone(c.qosDataToQFI)
 +	tcDatas := maps.Clone(c.TrafficControlDatas)
 +	rule := c.SelectedSessionRule()
-+	sessionRule := rule.SessionRule
++	sessionRule := rule.Pcf_SMPolCtrl_SessionRule
 +	restore = func() {
-+		c.PCCRules, c.QosDatas, c.AdditonalQosFlows = pccRules, qosDatas, flows
++		c.PCCRules, c.QosDatas, c.AdditionalQosFlows = pccRules, qosDatas, flows
 +		c.TrafficControlDatas = tcDatas
-+		rule.SessionRule = sessionRule
++		rule.Pcf_SMPolCtrl_SessionRule = sessionRule
 +	}
 +	freeQFIs = func() {
 +		for id := range c.qosDataToQFI {
@@ -1450,7 +1338,7 @@ index 0000000..7e24066
 +// new Session-AMBR, or nil if it does not change. Identifiers reserved here stay
 +// in DynamicN4 until FinishDynamicN4 or release of the session. It sends
 +// nothing, and on error it reverts its own local changes.
-+func (c *SMContext) PrepareDynamicN4(ambr *pfcpType.MBR) (_ *DynamicN4Change, err error) {
++func (c *SMContext) PrepareDynamicN4(ambr *pfcptype.MBR) (_ *DynamicN4Change, err error) {
 +	state := c.DynamicN4
 +	if state == nil {
 +		return nil, errors.New("no dynamic N4 state")
@@ -1547,8 +1435,8 @@ index 0000000..7e24066
 +			if qer, err = upf.AddQER(); err != nil {
 +				return nil, err
 +			}
-+			qer.QFI.QFI = pcc.QFI
-+			qer.GateStatus = &pfcpType.GateStatus{ULGate: pfcpType.GateOpen, DLGate: pfcpType.GateOpen}
++			qer.QFI = &pfcptype.QFI{QFI: pcc.QFI}
++			qer.GateStatus = &pfcptype.GateStatus{ULGate: pfcptype.GateOpen, DLGate: pfcptype.GateOpen}
 +			qer.MBR, qer.GBR = mbr, gbr
 +			state.QERs[ref] = qer
 +			change.QERs = append(change.QERs, qer)
@@ -1563,7 +1451,7 @@ index 0000000..7e24066
 +		}
 +		info := pcc.FlowInfos[0]
 +		base := uplink
-+		if info.FlowDirection == models.FlowDirection_DOWNLINK {
++		if info.FlowDirection == models.Pcf_SMPolCtrl_FlowDirectionRm_DOWNLINK {
 +			base = downlink
 +		}
 +		pdr, errPDR := upf.AddPDR()
@@ -1581,14 +1469,14 @@ index 0000000..7e24066
 +		// The flow description is downlink oriented for both directions and the
 +		// UPF applies it according to the Source Interface, TS 29.244 §5.2.1A.2A.
 +		pdr.PDI = base.PDI
-+		pdr.PDI.SDFFilter = &pfcpType.SDFFilter{
++		pdr.PDI.SDFFilter = &pfcptype.SDFFilter{
 +			Fd:                      true,
 +			LengthOfFlowDescription: uint16(len(info.FlowDescription)),
 +			FlowDescription:         []byte(info.FlowDescription),
 +		}
 +		// Match the uplink QFI: TS 29.244 §5.4.2 and §5.4.4, TS 23.501 §5.7.1.7.
-+		if info.FlowDirection == models.FlowDirection_UPLINK {
-+			pdr.PDI.QFI = []*pfcpType.QFI{{QFI: pcc.QFI}}
++		if info.FlowDirection == models.Pcf_SMPolCtrl_FlowDirectionRm_UPLINK {
++			pdr.PDI.QFI = []*pfcptype.QFI{{QFI: pcc.QFI}}
 +		}
 +		// Only non-GBR flows count against the Session-AMBR, TS 23.501 §5.7.2.6.
 +		pdr.QER = []*QER{qer}
@@ -1647,27 +1535,96 @@ index 0000000..7e24066
 +	c.DynamicN4 = nil
 +}
 diff --git a/internal/context/sm_context.go b/internal/context/sm_context.go
-index decaf60..60f5852 100644
+index 1aeb359..ff3a9e0 100644
 --- a/internal/context/sm_context.go
 +++ b/internal/context/sm_context.go
-@@ -144,6 +144,8 @@ type SMContext struct {
- 	DnnConfiguration models.DnnConfiguration
+@@ -20,9 +20,11 @@ import (
+ )
+ 
+ var (
+-	smContextPool    sync.Map
+-	canonicalRef     sync.Map
+-	seidSMContextMap sync.Map
++	smContextPool        sync.Map
++	canonicalRef         sync.Map
++	seidSMContextMap     sync.Map
++	intentCensusMu       sync.RWMutex
++	intentCensusRevision uint64
+ )
+ 
+ type DLForwardingType int
+@@ -103,7 +105,8 @@ var TeidGenerator *idgenerator.IDGenerator
+ type SMContext struct {
+ 	*models.Smf_PDUSess_SmContextCreateData
+ 
+-	Ref string
++	Ref             string
++	IntentCreatedAt float64
+ 
+ 	LocalSEID  uint64
+ 	RemoteSEID uint64
+@@ -132,6 +135,8 @@ type SMContext struct {
+ 	DnnConfiguration models.Udm_SDM_DnnConfiguration
  
  	SMPolicyID string
 +	// TS 29.512 §5.8: SessionRuleErrorHandling was negotiated with the PCF.
 +	SessionRuleErrorHandling bool
- 
- 	// Handover related
- 	DLForwardingType         DLForwardingType
-@@ -182,6 +184,7 @@ type SMContext struct {
+ 	// Npcf_SMPolicyControl features negotiated with the PCF
+ 	SmPolicySuppFeat string
+ 	// AN_INFO policy control request trigger provisioned by the PCF
+@@ -185,6 +190,7 @@ type SMContext struct {
  	TrafficControlDatas map[string]*TrafficControlData
- 	ChargingData        map[string]*models.ChargingData
- 	QosDatas            map[string]*models.QosData
+ 	ChargingData        map[string]*models.Pcf_SMPolCtrl_ChargingData
+ 	QosDatas            map[string]*models.Pcf_SMPolCtrl_QosData
 +	DynamicN4           *DynamicN4 // N4 rules of "cv-" PCC rules, nil before the first policy update
  
  	UpPathChgEarlyNotification map[string]*EventExposureNotification // Key: Uri+NotifId
  	UpPathChgLateNotification  map[string]*EventExposureNotification // Key: Uri+NotifId
-@@ -435,6 +438,7 @@ func RemoveSMContext(ref string) {
+@@ -305,8 +311,7 @@ func NewSMContext(id string, pduSessID int32) *SMContext {
+ 	smContext := new(SMContext)
+ 	// Create Ref and identifier
+ 	smContext.Ref = uuid.New().URN()
+-	smContextPool.Store(smContext.Ref, smContext)
+-	canonicalRef.Store(canonicalName(id, pduSessID), smContext.Ref)
++	smContext.IntentCreatedAt = float64(time.Now().UnixNano()) / 1e9
+ 
+ 	smContext.Log = logger.PduSessLog.WithFields(logrus.Fields{
+ 		logger.FieldSupi:         id,
+@@ -393,6 +398,11 @@ func NewSMContext(id string, pduSessID int32) *SMContext {
+ 	}
+ 
+ 	smContext.NrdcIndicator = false
++	intentCensusMu.Lock()
++	smContextPool.Store(smContext.Ref, smContext)
++	canonicalRef.Store(canonicalName(id, pduSessID), smContext.Ref)
++	intentCensusRevision++
++	intentCensusMu.Unlock()
+ 
+ 	return smContext
+ }
+@@ -406,6 +416,21 @@ func GetSMContextByRef(ref string) *SMContext {
+ 	return smCtx
+ }
+ 
++func SMContextSnapshot() []*SMContext {
++	contexts := make([]*SMContext, 0)
++	smContextPool.Range(func(_, value interface{}) bool {
++		contexts = append(contexts, value.(*SMContext))
++		return true
++	})
++	return contexts
++}
++
++func IntentSessionCensusRevision() uint64 {
++	intentCensusMu.RLock()
++	defer intentCensusMu.RUnlock()
++	return intentCensusRevision
++}
++
+ func GetSMContextById(id string, pduSessID int32) *SMContext {
+ 	var smCtx *SMContext
+ 	ref, err := ResolveRef(id, pduSessID)
+@@ -438,6 +463,7 @@ func RemoveSMContext(ref string) {
  	for _, pfcpSessionContext := range smContext.PFCPContext {
  		seidSMContextMap.Delete(pfcpSessionContext.LocalSEID)
  	}
@@ -1675,67 +1632,190 @@ index decaf60..60f5852 100644
  
  	ReleaseTEID(smContext.LocalULTeid)
  	ReleaseTEID(smContext.LocalDLTeid)
-@@ -445,7 +449,8 @@ func RemoveSMContext(ref string) {
+@@ -446,6 +472,7 @@ func RemoveSMContext(ref string) {
  
- 	intentCensusMu.Lock()
+ 	smContext.NrdcIndicator = false
+ 
++	intentCensusMu.Lock()
  	smContextPool.Delete(ref)
--	canonicalRef.Delete(canonicalName(smContext.Supi, smContext.PDUSessionID))
-+	// Local choice: a late release of a replaced context must not unmap its successor.
-+	canonicalRef.CompareAndDelete(canonicalName(smContext.Supi, smContext.PDUSessionID), ref)
- 	intentCensusRevision++
- 	intentCensusMu.Unlock()
+ 	// Identifier is the id NewSMContext stored the canonical reference under, so it is
+ 	// the only field guaranteed to rebuild the same name. Only drop the reference if it
+@@ -453,6 +480,8 @@ func RemoveSMContext(ref string) {
+ 	// session may already have taken over the name, and deleting it would leave that
+ 	// context unreachable, leaking its UE IP address.
+ 	canonicalRef.CompareAndDelete(canonicalName(smContext.Identifier, smContext.PDUSessionID), ref)
++	intentCensusRevision++
++	intentCensusMu.Unlock()
  	smContext.Log.Infof("smContext[%s] is deleted from pool", ref)
-diff --git a/internal/pfcp/message/build.go b/internal/pfcp/message/build.go
-index 83c422e..bc3a8ea 100644
---- a/internal/pfcp/message/build.go
-+++ b/internal/pfcp/message/build.go
-@@ -76,6 +76,7 @@ func pdrToCreatePDR(pdr *context.PDR) *pfcp.CreatePDR {
- 		LocalFTEID:      pdr.PDI.LocalFTeid,
- 		NetworkInstance: pdr.PDI.NetworkInstance,
- 		UEIPAddress:     pdr.PDI.UEIPAddress,
-+		QFI:             pdr.PDI.QFI, // QFI IE in the PDI, TS 29.244 §7.5.2.2
- 	}
- 
- 	if pdr.PDI.ApplicationID != "" {
-@@ -174,7 +175,9 @@ func qerToCreateQER(qer *context.QER) *pfcp.CreateQER {
- 	createQER.QERID.QERID = qer.QERID
- 	createQER.GateStatus = qer.GateStatus
- 
--	createQER.QoSFlowIdentifier = &qer.QFI
-+	if qer.QFI.QFI != 0 {
-+		createQER.QoSFlowIdentifier = &qer.QFI
-+	}
- 	createQER.MaximumBitrate = qer.MBR
- 	createQER.GuaranteedBitrate = qer.GBR
- 
-@@ -182,15 +185,19 @@ func qerToCreateQER(qer *context.QER) *pfcp.CreateQER {
  }
  
- func qerToUpdateQER(qer *context.QER) *pfcp.UpdateQER {
--	return &pfcp.UpdateQER{
-+	update := &pfcp.UpdateQER{
- 		QERID: &pfcpType.QERID{
- 			QERID: qer.QERID,
- 		},
--		GateStatus:        qer.GateStatus,
--		QoSFlowIdentifier: &qer.QFI,
-+		GateStatus: qer.GateStatus,
+@@ -509,7 +538,13 @@ func (smContext *SMContext) BuildCreatedData() *models.Smf_PDUSess_SmContextCrea
+ func (smContext *SMContext) SetState(state SMContextState) {
+ 	oldState := SMContextState(atomic.LoadUint32((*uint32)(&smContext.state)))
+ 
++	intentCensusMu.Lock()
++	oldState = SMContextState(atomic.LoadUint32((*uint32)(&smContext.state)))
+ 	atomic.StoreUint32((*uint32)(&smContext.state), uint32(state))
++	if oldState != state {
++		intentCensusRevision++
++	}
++	intentCensusMu.Unlock()
+ 	smContext.Log.Tracef("State[%s] -> State[%s]", oldState, state)
+ }
+ 
+diff --git a/internal/context/ue_datapath.go b/internal/context/ue_datapath.go
+index e980a75..41c8236 100644
+--- a/internal/context/ue_datapath.go
++++ b/internal/context/ue_datapath.go
+@@ -134,6 +134,7 @@ func (c *SMContext) findPSAandAllocUeIP(param *UPFSelectionParams) error {
+ 	if param == nil {
+ 		return fmt.Errorf("UPFSelectionParams is nil")
+ 	}
++	param.IntentContext = c
+ 
+ 	upi := GetUserPlaneInformation()
+ 	if GetSelf().ULCLSupport && CheckUEHasPreConfig(c.Supi) {
+diff --git a/internal/pfcp/message/build_establishment.go b/internal/pfcp/message/build_establishment.go
+index 6a38bde..6813bf1 100644
+--- a/internal/pfcp/message/build_establishment.go
++++ b/internal/pfcp/message/build_establishment.go
+@@ -431,6 +431,13 @@ func newPDIIE(pdi *context.PDI) (*ie.IE, error) {
+ 	if pdi.ApplicationID != "" {
+ 		children = append(children, ie.NewApplicationID(pdi.ApplicationID))
+ 	}
++	// QFI in the PDI, TS 29.244 §7.5.2.2 (Table 7.5.2.2-2).
++	for _, qfi := range pdi.QFI {
++		if qfi == nil || qfi.QFI > 63 {
++			return nil, fmt.Errorf("invalid PDI QFI")
++		}
++		children = append(children, ie.NewQFI(qfi.QFI))
++	}
+ 	return ie.NewPDI(children...), nil
+ }
+ 
+@@ -509,6 +516,15 @@ func newCreateBARIE(bar *context.BAR) *ie.IE {
+ }
+ 
+ func newCreateQERIE(qer *context.QER) (*ie.IE, error) {
++	children, err := qerIEs(qer)
++	if err != nil {
++		return nil, err
++	}
++	return ie.NewCreateQER(children...), nil
++}
 +
- 		MaximumBitrate:    qer.MBR,
- 		GuaranteedBitrate: qer.GBR,
++// qerIEs are the validated children shared by Create and Update QER.
++func qerIEs(qer *context.QER) ([]*ie.IE, error) {
+ 	if qer.QFI != nil && qer.QFI.QFI > 63 {
+ 		return nil, fmt.Errorf("QFI %d exceeds 6 bits", qer.QFI.QFI)
  	}
-+	if qer.QFI.QFI != 0 {
-+		update.QoSFlowIdentifier = &qer.QFI
-+	}
-+	return update
+@@ -531,10 +547,11 @@ func newCreateQERIE(qer *context.QER) (*ie.IE, error) {
+ 		}
+ 		children = append(children, ie.NewGBR(gbr.ULGBR, gbr.DLGBR))
+ 	}
+-	if qer.QFI != nil {
++	// A rate-only QER (Session-AMBR) carries no QFI (TS 29.244 §5.4.2, §5.4.4).
++	if qer.QFI != nil && qer.QFI.QFI != 0 {
+ 		children = append(children, ie.NewQFI(qer.QFI.QFI))
+ 	}
+-	return ie.NewCreateQER(children...), nil
++	return children, nil
  }
  
- func urrToCreateURR(urr *context.URR) *pfcp.CreateURR {
+ func newCreateURRIE(urr *context.URR) (*ie.IE, error) {
+diff --git a/internal/pfcp/message/build_modification.go b/internal/pfcp/message/build_modification.go
+index e253c57..07f5ad7 100644
+--- a/internal/pfcp/message/build_modification.go
++++ b/internal/pfcp/message/build_modification.go
+@@ -72,7 +72,7 @@ func PrepareSessionModificationRequest(
+ 	}
+ 
+ 	ies := []*ie.IE{ie.NewFSEID(sessionContext.LocalSEID, cpIPv4, cpIPv6)}
+-	retiredQERs := unreferencedRetiringQERs(sessionContext.PDRs, pdrList)
++	retiredQERs, liveQERs := unreferencedRetiringQERs(sessionContext.PDRs, pdrList)
+ 	createTrafficEndpoints, buildErr := newCreateTrafficEndpointIEs(sessionContext, pdrList)
+ 	if buildErr != nil {
+ 		return nil, nil, fmt.Errorf("build Create Traffic Endpoint: %w", buildErr)
+@@ -194,14 +194,36 @@ func PrepareSessionModificationRequest(
+ 			changes.add(&qer.State, context.RULE_REMOVE)
+ 			continue
+ 		}
+-		if qer.State == context.RULE_INITIAL {
++		switch qer.State {
++		case context.RULE_INITIAL:
+ 			createQER, err := newCreateQERIE(qer)
+ 			if err != nil {
+ 				return nil, nil, fmt.Errorf("build Session Modification QER %d: %w", qer.QERID, err)
+ 			}
+ 			ies = append(ies, createQER)
+ 			changes.add(&qer.State, context.RULE_CREATE)
+-		} else if qer.State != context.RULE_CREATE && qer.State != context.RULE_REMOVE {
++		case context.RULE_UPDATE:
++			// Update QER, TS 29.244 §7.5.4.5. MBR and GBR are in kbit/s (§8.2.8, §8.2.9).
++			// The actuator only changes rates. Omit unchanged gate status and QFI
++			// (TS 29.244 Table 7.5.4.5-1, NOTE 1).
++			children, err := qerIEs(&context.QER{QERID: qer.QERID, MBR: qer.MBR, GBR: qer.GBR})
++			if err != nil {
++				return nil, nil, fmt.Errorf("build Session Modification QER %d: %w", qer.QERID, err)
++			}
++			ies = append(ies, ie.NewUpdateQER(children...))
++			changes.add(&qer.State, context.RULE_CREATE)
++		case context.RULE_REMOVE:
++			// Retired QERs keep RULE_REMOVE after acceptance, so only a removal still
++			// pending in the dynamic policy state is sent (TS 29.244 §7.5.4.9).
++			if !pendingDynamicQER(smContext, qer) {
++				continue
++			}
++			if liveQERs[qerID] {
++				return nil, nil, fmt.Errorf("build Session Modification QER %d: removal while a PDR uses it", qerID)
++			}
++			ies = append(ies, ie.NewRemoveQER(ie.NewQERID(qerID)))
++		case context.RULE_CREATE:
++		default:
+ 			return nil, nil, fmt.Errorf("build Session Modification QER %d: unsupported state %d", qer.QERID, qer.State)
+ 		}
+ 	}
+@@ -386,10 +408,25 @@ func newUpdateURRIE(urr *context.URR) (*ie.IE, error) {
+ 	return ie.NewUpdateURR(children...), nil
+ }
+ 
++// DynamicN4 drops a QER once the UPF has accepted its removal.
++func pendingDynamicQER(smContext *context.SMContext, qer *context.QER) bool {
++	if smContext.DynamicN4 == nil {
++		return false
++	}
++	for _, current := range smContext.DynamicN4.QERs {
++		if current == qer {
++			return true
++		}
++	}
++	return false
++}
++
+ // Account for live PDRs omitted from a partial update when retiring QERs.
+-func unreferencedRetiringQERs(existing map[uint16]*context.PDR, pending []*context.PDR) map[uint32]bool {
+-	retiring := make(map[uint32]bool)
+-	live := make(map[uint32]bool)
++func unreferencedRetiringQERs(
++	existing map[uint16]*context.PDR, pending []*context.PDR,
++) (retiring, live map[uint32]bool) {
++	retiring = make(map[uint32]bool)
++	live = make(map[uint32]bool)
+ 	visit := func(pdr *context.PDR, inBatch bool) {
+ 		if pdr == nil || pdr.Disabled {
+ 			return
+@@ -414,5 +451,5 @@ func unreferencedRetiringQERs(existing map[uint16]*context.PDR, pending []*conte
+ 	for id := range live {
+ 		delete(retiring, id)
+ 	}
+-	return retiring
++	return retiring, live
+ }
 diff --git a/internal/sbi/api_pdusession.go b/internal/sbi/api_pdusession.go
-index 1c7c77c..530a6e7 100644
+index d6954a6..134d212 100644
 --- a/internal/sbi/api_pdusession.go
 +++ b/internal/sbi/api_pdusession.go
-@@ -149,9 +149,16 @@ func (s *Server) HTTPUpdateSmContext(c *gin.Context) {
+@@ -149,9 +149,17 @@ func (s *Server) HTTPUpdateSmContext(c *gin.Context) {
  		err = c.ShouldBindJSON(request.JsonData)
  	case MULTIPART_RELATED:
  		err = c.ShouldBindWith(&request, openapi.MultipartRelatedBinding{})
@@ -1747,7 +1827,8 @@ index 1c7c77c..530a6e7 100644
 -		log.Print(err)
 +	// TS 29.500 §5.4: every binary part must match its JSON Content-ID reference.
 +	if err != nil || request.JsonData == nil ||
-+		(request.JsonData.N1SmMsg != nil && len(request.BinaryDataN1SmMessage) == 0) {
++		(request.JsonData.N1SmMsg != nil && (request.BinaryDataN1SmMessage == nil ||
++			request.JsonData.N1SmMsg.ContentId != request.BinaryDataN1SmMessage.ContentID || len(request.BinaryDataN1SmMessage.Content) == 0)) {
 +		problem := openapi.ProblemDetailsMalformedReqSyntax("Invalid SM context update or missing N1 content")
 +		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problem.Cause)
 +		c.JSON(int(problem.Status), problem)
@@ -1755,7 +1836,7 @@ index 1c7c77c..530a6e7 100644
  	}
  
 diff --git a/internal/sbi/consumer/amf_service.go b/internal/sbi/consumer/amf_service.go
-index 0cbf3dc..9227a14 100644
+index 0bd7a6e..22b59cf 100644
 --- a/internal/sbi/consumer/amf_service.go
 +++ b/internal/sbi/consumer/amf_service.go
 @@ -2,7 +2,9 @@ package consumer
@@ -1767,9 +1848,9 @@ index 0cbf3dc..9227a14 100644
 +	"net/url"
  	"sync"
  
- 	"github.com/free5gc/openapi/amf/Communication"
-@@ -54,7 +56,17 @@ func (s *namfService) N1N2MessageTransfer(
- 		N1N2MessageTransferRequest: &n1n2Request,
+ 	"github.com/free5gc/openapi/amf/Comm"
+@@ -61,7 +63,17 @@ func (s *namfService) N1N2MessageTransfer(
+ 		RequestBody: &n1n2Request,
  	}
  
 +	// Namf_Communication_N1N2MessageTransfer, e.g. PDU Session Establishment
@@ -1787,245 +1868,170 @@ index 0cbf3dc..9227a14 100644
  		return nil, err
  	}
 diff --git a/internal/sbi/consumer/pcf_service.go b/internal/sbi/consumer/pcf_service.go
-index f22ffa0..06aa056 100644
+index 9000b35..0fcd40b 100644
 --- a/internal/sbi/consumer/pcf_service.go
 +++ b/internal/sbi/consumer/pcf_service.go
-@@ -89,7 +89,8 @@ func (s *npcfService) SendSMPolicyAssociationCreate(smContext *smf_context.SMCon
+@@ -90,7 +90,8 @@ func (s *npcfService) SendSMPolicyAssociationCreate(smContext *smf_context.SMCon
  		Mcc: smContext.ServingNetwork.Mcc,
  		Mnc: smContext.ServingNetwork.Mnc,
  	}
--	smPolicyData.SuppFeat = "F"
-+	// TS 29.512 §5.8: features 1-4 and SessionRuleErrorHandling (17).
-+	smPolicyData.SuppFeat = "1000F"
+-	smPolicyData.SuppFeat = smf_context.SmPolicySuppFeat
++	// TS 29.512 §5.8: features 1-4, NetLoc (6) and SessionRuleErrorHandling (17).
++	smPolicyData.SuppFeat = "1002F"
+ 	smPolicyData.UserLocationInfo = smContext.PolicyUserLocation()
+ 	smPolicyData.UeTimeZone = smContext.PolicyUeTimeZone()
  
- 	ctx, _, err := smf_context.GetSelf().
- 		GetTokenCtx(models.ServiceName_NPCF_SMPOLICYCONTROL, models.NrfNfManagementNfType_PCF)
-diff --git a/internal/sbi/processor/direct_qer.go b/internal/sbi/processor/direct_qer.go
-index 8d649bc..1348050 100644
---- a/internal/sbi/processor/direct_qer.go
-+++ b/internal/sbi/processor/direct_qer.go
-@@ -20,11 +20,13 @@ type DirectQerRequest struct {
- // (3GPP TS 23.501 §5.7.2) as enforced by the UPF QER, serialized against session
- // release. It does not change the PCC session rule and is not dynamic PCC.
- // The UE IP, session reference, owner and compare-and-set checks are local
--// safety policy, not 3GPP procedures.
-+// safety policy, not 3GPP procedures. Phase "policy-read" only reads the policy
-+// update state and the UPF readback of the same session.
- func DirectSessionRates(request DirectQerRequest) (map[string]interface{}, error) {
- 	id, rates, write := request.Identity, request.Rates, request.Phase == "direct"
-+	policyRead := request.Phase == "policy-read"
- 	ueIP := net.ParseIP(request.UEIP).To4()
--	if (!write && request.Phase != "read") || id.SUPI == "" || id.SessionID < 1 || id.SessionID > 15 || ueIP == nil {
-+	if (!write && !policyRead && request.Phase != "read") || id.SUPI == "" || id.SessionID < 1 || id.SessionID > 15 || ueIP == nil {
- 		return nil, errors.New("invalid phase, PDU identity or UE IPv4")
- 	}
- 	if write && (id.Ref == "" || rates.UL < 1 || rates.UL > 500000 || rates.DL < 1 || rates.DL > 500000) {
-@@ -46,6 +48,14 @@ func DirectSessionRates(request DirectQerRequest) (map[string]interface{}, error
- 	if (id.Ref != "" && id.Ref != sm.Ref) || (id.Epoch != "" && id.Epoch != sm.Ref) || !ueIP.Equal(sm.PDUAddress) {
- 		return nil, errors.New("PDU session identity or UE IPv4 changed")
- 	}
-+	if policyRead {
-+		return policyReadLocked(sm, os.Getenv("SMF_SESSION_QER_NETWORK_SCOPE"), origins), nil
-+	}
-+	// Local rule: a direct rate limit never overrides a PCF policy. N7 updates
-+	// call actuateSMContextQERLocked and are not affected.
-+	if write && dynamicPolicyLocked(sm) {
-+		return nil, errors.New("session has a dynamic PCF policy")
-+	}
- 	read := func() (SessionQerView, SessionQerRates, error) {
- 		view, err := nativeUPFSessionView(sm, os.Getenv("SMF_SESSION_QER_NETWORK_SCOPE"), origins)
- 		if err != nil {
 diff --git a/internal/sbi/processor/notifier.go b/internal/sbi/processor/notifier.go
-index 27d94c9..1a96562 100644
+index f6d1381..d85fdcb 100644
 --- a/internal/sbi/processor/notifier.go
 +++ b/internal/sbi/processor/notifier.go
-@@ -89,6 +89,17 @@ func (p *Processor) HandleSMPolicyUpdateNotify(
- 	smContext.SMLock.Lock()
- 	defer smContext.SMLock.Unlock()
+@@ -103,13 +103,17 @@ func (p *Processor) HandleSMPolicyUpdateNotify(
+ 		return
+ 	}
  
-+	// Local rule: one policy update at a time; a failed one blocks the session.
-+	if policyBlockedLocked(smContext) {
-+		rejectPolicy(c, http.StatusConflict, "SESSION_NOT_MODIFIABLE",
-+			"a policy update is pending, or failed and the PDU session must be rebuilt")
+-	unlock, status := p.lockPolicyUpdate(c.Request, smContext, decision)
++	unlock, status := p.lockPolicyUpdate(c.Request, smContext, decision, true)
+ 	if unlock == nil {
+ 		if status == http.StatusInternalServerError {
+ 			problem := openapi.ProblemDetailsSystemFailure("SM context is not active")
+ 			c.Set(sbi.IN_PB_DETAILS_CTX_STR, problem.Cause)
+ 			c.Header("Content-Type", "application/problem+json")
+ 			c.JSON(status, problem)
++		} else if status == http.StatusConflict {
++			// Local rule: one policy update at a time; a failed one blocks the session.
++			rejectPolicy(c, http.StatusConflict, "SESSION_NOT_MODIFIABLE",
++				"a policy update is pending, or failed and the PDU session must be rebuilt")
+ 		} else {
+ 			c.Status(status)
+ 		}
+@@ -132,6 +136,21 @@ func (p *Processor) HandleSMPolicyUpdateNotify(
+ 			delete(smContext.RuleReportRounds, id)
+ 		}
+ 	}
++	if isPolicyDelta(smContext, decision, true) {
++		result := p.handlePolicyUpdateLocked(smContext, decision)
++		switch {
++		case result.Error != nil && len(result.RuleReports)+len(result.SessRuleReports) == 0:
++			rejectPolicy(c, result.Error.Status, result.Error.Cause, result.Error.Detail)
++		case result.Error != nil:
++			c.Set(sbi.IN_PB_DETAILS_CTX_STR, result.Error.Cause)
++			c.JSON(int(result.Error.Status), result.Pcf_SMPolCtrl_ErrorReport)
++		case len(result.partial) > 0:
++			c.JSON(http.StatusOK, result.partial)
++		default:
++			c.Status(http.StatusNoContent)
++		}
 +		return
 +	}
-+	if isPolicyDelta(smContext, decision) {
-+		p.handlePolicyUpdateLocked(c, smContext, decision)
-+		return
-+	}
-+
- 	smContext.CheckState(smf_context.Active)
- 	// Wait till the state becomes Active again
- 	// TODO: implement waiting in concurrent architecture
-diff --git a/internal/sbi/processor/oam_qer.go b/internal/sbi/processor/oam_qer.go
-index 1fe18b3..7a3c364 100644
---- a/internal/sbi/processor/oam_qer.go
-+++ b/internal/sbi/processor/oam_qer.go
-@@ -1,6 +1,7 @@
- package processor
- 
+ 	if err := p.enforceSmPolicyDecision(smContext, decision); err != nil {
+ 		smContext.Log.Errorf("SMPolicyUpdateNotify err: %+v", err)
+ 		if errors.Is(err, errPFCPPolicyUpdate) {
+diff --git a/internal/sbi/processor/pcc_rule_report.go b/internal/sbi/processor/pcc_rule_report.go
+index fbfb72e..9ebab44 100644
+--- a/internal/sbi/processor/pcc_rule_report.go
++++ b/internal/sbi/processor/pcc_rule_report.go
+@@ -3,6 +3,7 @@ package processor
  import (
-+	"errors"
- 	"fmt"
+ 	"errors"
  	"net/http"
- 
-@@ -37,6 +38,9 @@ func pfcpQERUpdateAccepted(upf *smf_context.UPF, smContext *smf_context.SMContex
- 	if err != nil {
- 		return err
- 	}
-+	if rcvMsg == nil {
-+		return fmt.Errorf("no PFCP session modification response")
-+	}
- 	rsp, ok := rcvMsg.PfcpMessage.Body.(pfcp.PFCPSessionModificationResponse)
- 	if !ok {
- 		return fmt.Errorf("unexpected PFCP response body %T", rcvMsg.PfcpMessage.Body)
-@@ -45,7 +49,7 @@ func pfcpQERUpdateAccepted(upf *smf_context.UPF, smContext *smf_context.SMContex
- 		return fmt.Errorf("PFCP Session Modification response has no cause")
- 	}
- 	if rsp.Cause.CauseValue != pfcpType.CauseRequestAccepted {
--		return fmt.Errorf("PFCP Session Modification rejected with cause %d", rsp.Cause.CauseValue)
-+		return pfcpCauseError(rsp.Cause.CauseValue)
- 	}
- 	pfcpContext := smContext.PFCPContext[upf.NodeID.ResolveNodeIdToIp().String()]
- 	if pfcpContext != nil {
-@@ -65,6 +69,26 @@ func pfcpQERUpdateAccepted(upf *smf_context.UPF, smContext *smf_context.SMContex
- 	return nil
- }
- 
-+// errPFCPRejected: the UPF refused the whole request.
-+var errPFCPRejected = errors.New("PFCP Session Modification rejected")
 +
-+// pfcpCauseError marks the causes after which, per TS 29.244 §6.3.3.3, the UPF
-+// has discarded the request and kept the previous PFCP session context.
-+// Local choice: context not found, no association, system failure, partial
-+// acceptance and unknown causes are treated as an unknown outcome.
-+func pfcpCauseError(cause uint8) error {
-+	switch cause {
-+	case pfcpType.CauseRequestRejected, pfcpType.CauseMandatoryIeMissing,
-+		pfcpType.CauseConditionalIeMissing, pfcpType.CauseInvalidLength,
-+		pfcpType.CauseMandatoryIeIncorrect, pfcpType.CauseInvalidForwardingPolicy,
-+		pfcpType.CauseInvalidFTeidAllocationOption, pfcpType.CauseRuleCreationModificationFailure,
-+		pfcpType.CausePfcpEntityInCongestion, pfcpType.CauseNoResourcesAvailable,
-+		pfcpType.CauseServiceNotSupported:
-+		return fmt.Errorf("%w with cause %d", errPFCPRejected, cause)
-+	}
-+	return fmt.Errorf("PFCP Session Modification not accepted, cause %d", cause)
-+}
-+
- func rollbackQERs(smContext *smf_context.SMContext, updates []qerRollback) bool {
- 	rollbackOK := true
- 	for i := len(updates) - 1; i >= 0; i-- {
-@@ -86,13 +110,22 @@ func actuateSMContextQER(smContext *smf_context.SMContext, supi string, dnn stri
- 	if smContext.Supi != supi {
- 		return qerActuationResult{SMContextRef: smContext.Ref, Status: "skipped"}
- 	}
--	if !sessionQerLegacyWriteAllowed(smContext.Ref) {
--		return qerActuationResult{SMContextRef: smContext.Ref, Status: "failed", Error: "session has an owned or unresolved exact-session policy"}
-+	if dynamicPolicyLocked(smContext) || !sessionQerLegacyWriteAllowed(smContext.Ref) {
-+		return qerActuationResult{SMContextRef: smContext.Ref, Status: "failed", Error: "session has an active or unresolved policy"}
- 	}
- 	return actuateSMContextQERLocked(smContext, dnn, sst, sd, uplinkMBRKbps, downlinkMBRKbps)
- }
+ 	"reflect"
  
- func actuateSMContextQERLocked(smContext *smf_context.SMContext, dnn string, sst int32, sd string, uplinkMBRKbps, downlinkMBRKbps uint64) qerActuationResult {
-+	// Local rule: no direct rate write over a pending or failed policy update.
-+	if policyBlockedLocked(smContext) {
-+		return qerActuationResult{SMContextRef: smContext.Ref, Status: "failed", Error: "PCF policy update is pending or failed"}
-+	}
-+	return writeSMContextQERLocked(smContext, dnn, sst, sd, uplinkMBRKbps, downlinkMBRKbps)
-+}
-+
-+// writeSMContextQERLocked skips the policy guard; only the policy's own N4 writes may call it directly.
-+func writeSMContextQERLocked(smContext *smf_context.SMContext, dnn string, sst int32, sd string, uplinkMBRKbps, downlinkMBRKbps uint64) qerActuationResult {
- 	result := qerActuationResult{SMContextRef: smContext.Ref, Status: "failed"}
- 
- 	if smf_context.GetSMContextByRef(smContext.Ref) != smContext {
-@@ -150,6 +183,11 @@ func actuateSMContextQERLocked(smContext *smf_context.SMContext, dnn string, sst
- 		qer.State = smf_context.RULE_UPDATE
- 		if err := pfcpQERUpdateAccepted(upf, smContext, qer); err != nil {
- 			result.Error = err.Error()
-+			if errors.Is(err, errPFCPRejected) {
-+				// Nothing to undo on the UPF for this QER (TS 29.244 §6.3.3.3).
-+				*qer.MBR, qer.State = previous, smf_context.RULE_CREATE
-+				updates = updates[:len(updates)-1]
-+			}
- 			if rollbackQERs(smContext, updates) {
- 				result.Status = "rolled_back"
- 			} else {
-diff --git a/internal/sbi/processor/oam_session_qer.go b/internal/sbi/processor/oam_session_qer.go
-index 05f7e8f..a015cf4 100644
---- a/internal/sbi/processor/oam_session_qer.go
-+++ b/internal/sbi/processor/oam_session_qer.go
-@@ -260,6 +260,10 @@ func (e *SessionQerEngine) Actuate(request SessionQerRequest) (SessionQerView, e
- 	if e.Lookup(sm.Ref) != sm || sm.State() != smf_context.Active {
- 		return SessionQerView{}, errors.New("session is no longer active")
+ 	"github.com/free5gc/openapi/models"
+@@ -65,13 +66,25 @@ func (p *Processor) enforceSmPolicyUpdateResponse(
+ 	// Capture the previous rules/flows before enforcement and serialize with an
+ 	// outstanding N1/N2 procedure; otherwise only N4 would receive the new QoS.
+ 	// The shared guard also rejects responses for a releasing/deleted session.
+-	unlock, status := p.lockPolicyUpdate(nil, smContext, decision)
++	unlock, status := p.lockPolicyUpdate(nil, smContext, decision, false)
+ 	if unlock == nil {
+ 		smContext.Log.Warnf("Cannot enforce the PCF policy response: status %d", status)
+ 		return
  	}
-+	// Checked before the journal records an intent that could not be applied.
-+	if dynamicPolicyLocked(sm) {
-+		return SessionQerView{}, errors.New("PCF policy is active or unresolved")
+ 	defer unlock()
+ 
++	// TS 29.512 §4.2.4.2 and §4.2.4.15: apply the returned decision and
++	// report failed PCC rules with the same retry bound as native rules.
++	if isPolicyDelta(smContext, decision, false) {
++		result := p.handlePolicyUpdateLocked(smContext, decision)
++		if result.Error != nil {
++			smContext.Log.Errorf("Enforce returned SM policy: %s", result.Error.Detail)
++		}
++		reports := withPriorRuleReports(result.partial, result.RuleReports)
++		p.reportPccRuleFailures(smContext, boundRepeatedRuleReports(smContext, decision, reports))
++		return
 +	}
- 	record, release, err := e.journal(sm.Ref)
- 	if err != nil {
- 		return SessionQerView{}, err
++
+ 	// The decision is enforced in any case, so that its other policies, e.g. the PCC rules it
+ 	// removes, apply even if some of its PCC rules fail again.
+ 	err := p.enforceSmPolicyDecision(smContext, decision)
 diff --git a/internal/sbi/processor/pdu_session.go b/internal/sbi/processor/pdu_session.go
-index aead13e..2ebf503 100644
+index 763806c..fc7c87e 100644
 --- a/internal/sbi/processor/pdu_session.go
 +++ b/internal/sbi/processor/pdu_session.go
-@@ -242,6 +242,7 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
+@@ -306,6 +306,7 @@ func (p *Processor) HandlePDUSessionSMContextCreate(
  		return
  	}
  	smContext.SMPolicyID = smPolicyID
 +	smContext.SessionRuleErrorHandling = negotiatedSessionRuleErrors(smPolicyDecision)
+ 	smContext.RecordSmPolicyDecision(smPolicyDecision)
+ 	p.reportAccessNetworkInfo(smContext, smPolicyDecision)
  
- 	// PDU　session create is a charging event
- 	logger.PduSessLog.Infof("CHF Selection for SMContext SUPI[%s] PDUSessionID[%d]\n",
-@@ -481,6 +482,21 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
- 				p.RemoveSMContextFromAllNF(smContext, true)
+@@ -588,6 +589,21 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
+ 				p.queueSMContextRelease(smContext, true)
  			}
- 		case nas.MsgTypePDUSessionModificationRequest:
+ 		case *message.PDUSessModReq:
 +			if policyBlockedLocked(smContext) {
 +				// TS 24.501 §6.3.2.5: on collision the network ignores the UE request and
 +				// continues. Rejecting after a failed update is a local rule.
 +				if policyTxnOf(smContext).State == PolicyUpdateFailed {
-+					smContext.Pti = m.PDUSessionModificationRequest.GetPTI()
++					smContext.Pti = m.PTI
 +					if buf, err = smf_context.BuildGSMPDUSessionModificationReject(smContext); err != nil {
 +						smContext.Log.Errorf("build GSM PDUSessionModificationReject failed: %+v", err)
 +					} else {
-+						response.BinaryDataN1SmMessage = buf
-+						response.JsonData.N1SmMsg = &models.RefToBinaryData{ContentId: "PDUSessionModificationReject"}
++						response.BinaryDataN1SmMessage = &multipart.RelatedContent{ContentID: "GSM_NAS", Content: buf}
++						response.JsonData.N1SmMsg = &models.RefToBinaryData{ContentId: "GSM_NAS"}
 +					}
 +				}
 +				c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
 +				return
 +			}
  			if rsp, errHandleReq := p.
- 				HandlePDUSessionModificationRequest(smContext, m.PDUSessionModificationRequest); errHandleReq != nil {
+ 				HandlePDUSessionModificationRequest(smContext, m); errHandleReq != nil {
  				if buf, err = smf_context.BuildGSMPDUSessionModificationReject(smContext); err != nil {
-@@ -509,7 +525,14 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
+@@ -616,6 +632,9 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
  			c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
  			return
- 		case nas.MsgTypePDUSessionModificationComplete:
--			smContext.StopT3591()
-+			if !policyNASResponseLocked(smContext, m.PDUSessionModificationComplete.GetPTI(), false, 0) {
-+				smContext.StopT3591()
+ 		case *message.PDUSessModComplete:
++			if policyNASResponseLocked(smContext, m.PTI, false, 0) {
++				break
 +			}
-+		case nas.MsgTypePDUSessionModificationCommandReject:
-+			reject := m.PDUSessionModificationCommandReject
-+			if !policyNASResponseLocked(smContext, reject.GetPTI(), true, reject.GetCauseValue()) {
-+				smContext.StopT3591()
+ 			if smContext.PendingPolicyAllocation == nil || m.PTI == 0 {
+ 				smContext.StopT3591()
+ 				if m.PTI == 0 {
+@@ -623,6 +642,13 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
+ 				}
+ 			}
+ 		case *message.PDUSessModCmdRej:
++			var cause uint8
++			if m.Cause5GSM != nil {
++				cause = m.Cause5GSM.Value
 +			}
- 		case nas.MsgTypePDUSessionModificationReject:
- 			smContext.StopT3591()
- 		}
-@@ -599,6 +622,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
++			if policyNASResponseLocked(smContext, m.PTI, true, cause) {
++				break
++			}
+ 			if smContext.PendingPolicyAllocation == nil || m.PTI == 0 {
+ 				smContext.StopT3591()
+ 				if m.PTI == 0 {
+@@ -744,6 +770,7 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
  		}
  	}
  
 +	finishRemoval := func(bool) {}
  	switch smContextUpdateData.N2SmInfoType {
- 	case models.N2SmInfoType_PDU_RES_SETUP_RSP:
+ 	case models.Smf_PDUSess_N2SmInfoType_PDU_RES_SETUP_RSP:
  		smContext.CheckState(smf_context.Active)
-@@ -609,6 +633,25 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
+@@ -754,6 +781,25 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
  		pdrList = []*smf_context.PDR{}
  		farList = []*smf_context.FAR{}
  
@@ -2033,7 +2039,7 @@ index aead13e..2ebf503 100644
 +		// Their dedicated PDRs share the default FARs enabled below, and the removal
 +		// needs those rules still unmodified.
 +		var setup *smf_context.SetupResponse
-+		setup, err = smf_context.DecodeSetupResponse(body.BinaryDataN2SmInformation, smContext)
++		setup, err = smf_context.DecodeSetupResponse(relatedBytes(body.BinaryDataN2SmInformation), smContext)
 +		if err == nil {
 +			finishRemoval = p.removeRejectedFlowsLocked(smContext, setup.Rejected, setup.Unclear)
 +		}
@@ -2051,69 +2057,73 @@ index aead13e..2ebf503 100644
  		for _, dataPath := range tunnel.DataPathPool {
  			if dataPath.Activated {
  				ANUPF := dataPath.FirstDPNode
-@@ -639,10 +682,8 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
+@@ -783,10 +829,8 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
  			}
  		}
  
 -		if err = smf_context.
--			HandlePDUSessionResourceSetupResponseTransfer(body.BinaryDataN2SmInformation, smContext); err != nil {
+-			HandlePDUSessionResourceSetupResponseTransfer(relatedBytes(body.BinaryDataN2SmInformation), smContext); err != nil {
 -			smContext.Log.Errorf("Handle PDUSessionResourceSetupResponseTransfer failed: %+v", err)
 -		} else if smContext.NrdcIndicator {
 +		setup.Apply(smContext)
 +		if smContext.NrdcIndicator {
- 			for _, pdr := range pdrList {
- 				// Remove all PDRs and FARs except the default PDR
- 				if pdr.Precedence != 255 {
-@@ -706,10 +747,17 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
+ 			for _, rules := range pathRules {
+ 				for _, pdr := range rules.pdrList {
+ 					// Remove all PDRs and FARs except the default PDR.
+@@ -846,12 +890,18 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
  			smContext.Log.Errorf("Handle PDUSessionResourceSetupResponseTransfer failed: %+v", err)
  		}
- 	case models.N2SmInfoType_PDU_RES_MOD_RSP:
-+		if policyN2ResponseLocked(smContext, body.BinaryDataN2SmInformation, false) {
+ 	case models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_RSP:
++		if policyN2ResponseLocked(smContext, relatedBytes(body.BinaryDataN2SmInformation), false) {
 +			break
 +		}
  		if err = smf_context.
- 			HandlePDUSessionResourceModifyResponseTransfer(body.BinaryDataN2SmInformation, smContext); err != nil {
+ 			HandlePDUSessionResourceModifyResponseTransfer(relatedBytes(body.BinaryDataN2SmInformation), smContext); err != nil {
  			smContext.Log.Errorf("Handle PDUSessionResourceModifyResponseTransfer failed: %+v", err)
  		}
-+	case models.N2SmInfoType_PDU_RES_MOD_FAIL:
-+		if !policyN2ResponseLocked(smContext, body.BinaryDataN2SmInformation, true) {
-+			smContext.Log.Warnln("NG-RAN rejected the PDU Session Resource Modify Request")
+ 		p.reportQosFlowFailures(smContext)
+ 	case models.Smf_PDUSess_N2SmInfoType_PDU_RES_MOD_FAIL:
++		if policyN2ResponseLocked(smContext, relatedBytes(body.BinaryDataN2SmInformation), true) {
++			break
 +		}
- 	case models.N2SmInfoType_PDU_RES_MOD_IND:
- 		// This handler only processes changes in the number of tunnels:
- 		// 1. Single tunnel to dual tunnels (1->2)
-@@ -1118,10 +1166,23 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
- 		case smf_context.SessionUpdateSuccess:
- 			smContext.Log.Traceln("In case SessionUpdateSuccess")
+ 		if err = smf_context.HandlePDUSessionResourceModifyUnsuccessfulTransfer(
+ 			relatedBytes(body.BinaryDataN2SmInformation), smContext); err != nil {
+ 			smContext.Log.Errorf("Handle PDUSessionResourceModifyUnsuccessfulTransfer failed: %+v", err)
+@@ -1182,6 +1232,14 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
+ 				smContext.RemoveIndirectForwardingTunnel()
+ 			}
  			smContext.SetState(smf_context.Active)
 +			finishRemoval(true)
 +			// TS 29.512 §4.2.4.15: resume a deferred removal when access is restored.
-+			if smContextUpdateData.N2SmInfoType == models.N2SmInfoType_PDU_RES_SETUP_RSP && err == nil {
++			if smContextUpdateData.N2SmInfoType == models.Smf_PDUSess_N2SmInfoType_PDU_RES_SETUP_RSP && err == nil {
 +				if txn := policyTxnOf(smContext); txn != nil && txn.removal && txn.State == PolicyUpdatePending &&
 +					policyProcedureAllowedLocked(smContext) {
 +					p.resumePolicyRemovalLocked(smContext, txn)
 +				}
 +			}
- 			c.Render(http.StatusOK, openapi.MultipartRelatedRender{Data: response})
- 		case smf_context.SessionUpdateFailed:
- 			smContext.Log.Traceln("In case SessionUpdateFailed")
+ 			if splitConfirmAfterPFCP {
+ 				if n2Buf, err = smf_context.BuildPDUSessionResourceModifyConfirmTransferOfASplit(smContext, movedQFIs); err != nil {
+ 					restoreSplitState()
+@@ -1234,6 +1292,11 @@ func (p *Processor) HandlePDUSessionSMContextUpdate(
+ 				smContext.RemoveIndirectForwardingTunnel()
+ 			}
  			smContext.SetState(smf_context.Active)
 +			// Local: a failed activation is not reported as an active user plane.
-+			if smContextUpdateData.N2SmInfoType == models.N2SmInfoType_PDU_RES_SETUP_RSP {
-+				smContext.UpCnxState = models.UpCnxState_ACTIVATING
++			if smContextUpdateData.N2SmInfoType == models.Smf_PDUSess_N2SmInfoType_PDU_RES_SETUP_RSP {
++				smContext.UpCnxState = models.Smf_PDUSess_UpCnxState_ACTIVATING
 +			}
 +			finishRemoval(false)
  			// It is just a template
  			updateSmContextError := models.UpdateSmContextResponse400{
- 				JsonData: &models.SmContextUpdateError{
-@@ -1385,6 +1446,7 @@ func (p *Processor) HandlePDUSessionSMContextLocalRelease(
+ 				JsonData: &models.Smf_PDUSess_SmContextUpdateError{
+@@ -1526,6 +1589,7 @@ func (p *Processor) releaseSession(
  }
  
- func releaseSession(smContext *smf_context.SMContext) smf_context.PFCPSessionResponseStatus {
+ func (p *Processor) releasePfcpSessions(smContext *smf_context.SMContext) smf_context.PFCPSessionResponseStatus {
 +	abortPolicyLocked(smContext)
+ 	smContext.PFCPReleaseDone = false
  	smContext.SetState(smf_context.PFCPModification)
  
- 	for _, res := range ReleaseTunnel(smContext) {
 diff --git a/internal/sbi/processor/policy_compensate.go b/internal/sbi/processor/policy_compensate.go
 new file mode 100644
 index 0000000..bed47ba
@@ -2160,10 +2170,10 @@ index 0000000..bed47ba
 +}
 diff --git a/internal/sbi/processor/policy_delivery.go b/internal/sbi/processor/policy_delivery.go
 new file mode 100644
-index 0000000..1162986
+index 0000000..5e3557c
 --- /dev/null
 +++ b/internal/sbi/processor/policy_delivery.go
-@@ -0,0 +1,217 @@
+@@ -0,0 +1,219 @@
 +package processor
 +
 +import (
@@ -2177,9 +2187,10 @@ index 0000000..1162986
 +
 +	"github.com/free5gc/openapi"
 +	"github.com/free5gc/openapi/models"
-+	"github.com/free5gc/openapi/pcf/SMPolicyControl"
++	"github.com/free5gc/openapi/pcf/SMPolCtrl"
 +	smf_context "github.com/free5gc/smf/internal/context"
 +	"github.com/free5gc/smf/internal/logger"
++	"github.com/free5gc/smf/internal/util"
 +	sbi_metrics "github.com/free5gc/util/metrics/sbi"
 +)
 +
@@ -2193,7 +2204,9 @@ index 0000000..1162986
 +	Dynamic   bool
 +	// Failed records were rejected for good; they are kept for the operator and never resent.
 +	Failed bool
-+	Update models.SmPolicyUpdateContextData
++	Update models.Pcf_SMPolCtrl_SmPolicyUpdateContextData
++	// Target NF of the access token.
++	PcfID string
 +}
 +
 +type reportOutcome int
@@ -2229,15 +2242,13 @@ index 0000000..1162986
 +
 +// TS 29.512 §§4.2.4.15, 4.2.4.21: report PCC and session rule failures; persistent retry is local.
 +// The caller holds SMLock and does not modify update afterwards.
-+func queuePolicyReportLocked(sm *smf_context.SMContext, txn *policyTxn, update models.SmPolicyUpdateContextData) {
++func queuePolicyReportLocked(sm *smf_context.SMContext, txn *policyTxn, update models.Pcf_SMPolCtrl_SmPolicyUpdateContextData) {
 +	report := policyReport{
 +		ID: uuid.NewString(), Boot: smf_context.IntentBootEpoch, Ref: sm.Ref,
 +		PolicyID: sm.SMPolicyID, Dynamic: sm.DynamicN4 != nil, Update: update,
-+	}
-+	for _, service := range sm.SelectedPCFProfile.NfServices {
-+		if service.ServiceName == models.ServiceName_NPCF_SMPOLICYCONTROL {
-+			report.APIPrefix = service.ApiPrefix
-+		}
++		APIPrefix: util.SearchNFServiceUri(&sm.SelectedPCFProfile,
++			models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL),
++		PcfID: sm.SelectedPCFProfile.NfInstanceId,
 +	}
 +	if report.PolicyID == "" || report.APIPrefix == "" {
 +		failPolicyReportLocked(sm, txn)
@@ -2345,24 +2356,25 @@ index 0000000..1162986
 +
 +func sendPolicyReport(shutdown context.Context, report policyReport) reportOutcome {
 +	tokenCtx, _, err := smf_context.GetSelf().
-+		GetTokenCtx(models.ServiceName_NPCF_SMPOLICYCONTROL, models.NrfNfManagementNfType_PCF)
++		GetTokenCtxForNFInstance(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL,
++			models.Nrf_NFMgmt_NFType_PCF, report.PcfID)
 +	if err != nil {
 +		return reportRetry
 +	}
 +	ctx, cancel := context.WithTimeout(tokenCtx, 10*time.Second)
 +	defer cancel()
 +	defer context.AfterFunc(shutdown, cancel)()
-+	configuration := SMPolicyControl.NewConfiguration()
++	configuration := SMPolCtrl.NewConfiguration()
 +	configuration.SetBasePath(report.APIPrefix)
 +	configuration.SetMetrics(sbi_metrics.SbiMetricHook)
 +	if report.Dynamic {
 +		// Local: lets the PCF refuse a report for a reused smPolicyId.
 +		configuration.AddDefaultHeader("X-CityVerse-SM-Context", report.Ref)
 +	}
-+	_, err = SMPolicyControl.NewAPIClient(configuration).IndividualSMPolicyDocumentApi.UpdateSMPolicy(ctx,
-+		&SMPolicyControl.UpdateSMPolicyRequest{
-+			SmPolicyId:                &report.PolicyID,
-+			SmPolicyUpdateContextData: &report.Update,
++	_, err = SMPolCtrl.NewAPIClient(configuration).IndividualSMPolicyDocumentApi.UpdateSMPolicy(ctx,
++		&SMPolCtrl.UpdateSMPolicyRequest{
++			SmPolicyId:  &report.PolicyID,
++			RequestBody: &report.Update,
 +		})
 +	if err == nil {
 +		return reportDone
@@ -2383,10 +2395,10 @@ index 0000000..1162986
 +}
 diff --git a/internal/sbi/processor/policy_partial.go b/internal/sbi/processor/policy_partial.go
 new file mode 100644
-index 0000000..e5ef720
+index 0000000..a2371e2
 --- /dev/null
 +++ b/internal/sbi/processor/policy_partial.go
-@@ -0,0 +1,165 @@
+@@ -0,0 +1,166 @@
 +package processor
 +
 +import (
@@ -2400,8 +2412,8 @@ index 0000000..e5ef720
 +)
 +
 +// TS 29.512 §§4.2.3.2, 4.2.3.16: keep the valid PCC and session rules and report the failed ones; nil, nil means full failure.
-+func partialPolicyLocked(sm *smf_context.SMContext, decision *models.SmPolicyDecision) (
-+	*models.SmPolicyDecision, []models.PartialSuccessReport,
++func partialPolicyLocked(sm *smf_context.SMContext, decision *models.Pcf_SMPolCtrl_SmPolicyDecision) (
++	*models.Pcf_SMPolCtrl_SmPolicyDecision, []models.Pcf_SMPolCtrl_PartialSuccessReport,
 +) {
 +	// Removals are not partially applied.
 +	refs := map[string][]string{}   // cv rule id -> old and new QoS data ids
@@ -2483,15 +2495,15 @@ index 0000000..e5ef720
 +
 +	// Conflicts between groups are resolved in favour of the lower pccRuleId.
 +	accepted := *decision
-+	accepted.PccRules = map[string]*models.PccRule{}
-+	accepted.QosDecs = map[string]*models.QosData{}
-+	accepted.TraffContDecs = map[string]*models.TrafficControlData{}
++	accepted.PccRules = map[string]*models.Pcf_SMPolCtrl_PccRule{}
++	accepted.QosDecs = map[string]*models.Pcf_SMPolCtrl_QosData{}
++	accepted.TraffContDecs = map[string]*models.Pcf_SMPolCtrl_TrafficControlData{}
 +	var rejected []string
 +	kept := false
 +	// TS 29.512 §§4.2.3.20, 4.2.4.21: session rules fail separately only if their errors can be reported.
-+	failedSess := map[string]*models.SessionRule{}
++	failedSess := map[string]*models.Pcf_SMPolCtrl_SessionRule{}
 +	if sessionRuleErrors(sm) {
-+		accepted.SessRules = map[string]*models.SessionRule{}
++		accepted.SessRules = map[string]*models.Pcf_SMPolCtrl_SessionRule{}
 +		for _, id := range slices.Sorted(maps.Keys(decision.SessRules)) {
 +			next := accepted
 +			next.SessRules = maps.Clone(accepted.SessRules)
@@ -2533,31 +2545,32 @@ index 0000000..e5ef720
 +	}
 +
 +	slices.Sort(rejected)
-+	var reports []models.RuleReport
++	var reports []models.Pcf_SMPolCtrl_RuleReport
 +	for _, id := range rejected {
-+		status := models.RuleStatus_INACTIVE
++		status := models.Pcf_SMPolCtrl_RuleStatus_INACTIVE
 +		if sm.PCCRules[id] != nil {
-+			status = models.RuleStatus_ACTIVE
++			status = models.Pcf_SMPolCtrl_RuleStatus_ACTIVE
 +		}
 +		reports = addRuleReport(reports, id, status, ruleFailureCode(sm, decision, id))
 +	}
 +	// TS 29.512 §4.2.3.16: failureCause depends on rule error handling support.
-+	cause := models.PcfSmPolicyControlFailureCause_PCC_RULE_EVENT
++	cause := models.Pcf_SMPolCtrl_FailureCause_PCC_RULE_EVENT
 +	if sessionRuleErrors(sm) {
-+		cause = models.PcfSmPolicyControlFailureCause_RULE_PERMANENT_ERROR
++		cause = models.Pcf_SMPolCtrl_FailureCause_RULE_PERMANENT_ERROR
 +	}
-+	return &accepted, []models.PartialSuccessReport{{
++	return &accepted, []models.Pcf_SMPolCtrl_PartialSuccessReport{{
 +		FailureCause: cause, RuleReports: reports,
-+		SessRuleReports: sessionFailureReports(sm, &models.SmPolicyDecision{SessRules: failedSess},
-+			models.SessionRuleFailureCode_UNSUCC_QOS_VAL),
++		SessRuleReports: sessionFailureReports(sm,
++			&models.Pcf_SMPolCtrl_SmPolicyDecision{SessRules: failedSess},
++			models.Pcf_SMPolCtrl_SessionRuleFailureCode_UNSUCC_QOS_VAL),
 +	}}
 +}
 diff --git a/internal/sbi/processor/policy_read.go b/internal/sbi/processor/policy_read.go
 new file mode 100644
-index 0000000..1c739df
+index 0000000..d9444d8
 --- /dev/null
 +++ b/internal/sbi/processor/policy_read.go
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,218 @@
 +package processor
 +
 +import (
@@ -2594,7 +2607,12 @@ index 0000000..1c739df
 +	if want.GBR != nil {
 +		gbr = SessionQerRates{UL: want.GBR.ULGBR, DL: want.GBR.DLGBR}
 +	}
-+	return q.QFI != nil && *q.QFI == want.QFI.QFI && q.Gate != nil && *q.Gate == 0 &&
++	// A shared-rate (Session-AMBR) QER has no QFI; the kernel reports 0.
++	var qfi uint8
++	if want.QFI != nil {
++		qfi = want.QFI.QFI
++	}
++	return q.QFI != nil && *q.QFI == qfi && q.Gate != nil && *q.Gate == 0 &&
 +		q.MBR != nil && *q.MBR == mbr && q.GBR != nil && *q.GBR == gbr
 +}
 +
@@ -2684,7 +2702,7 @@ index 0000000..1c739df
 +	rules := []map[string]interface{}{}
 +	for _, id := range slices.Sorted(maps.Keys(sm.PCCRules)) {
 +		pcc := sm.PCCRules[id]
-+		if !strings.HasPrefix(id, "cv-") || pcc == nil || pcc.PccRule == nil {
++		if !strings.HasPrefix(id, "cv-") || pcc == nil || pcc.Pcf_SMPolCtrl_PccRule == nil {
 +			continue
 +		}
 +		rule := map[string]interface{}{"id": id, "precedence": pcc.Precedence, "qfi": pcc.QFI}
@@ -2730,7 +2748,7 @@ index 0000000..1c739df
 +		}
 +		slices.Sort(want)
 +		q, ok := native[qer.QERID]
-+		verified = verified && ok && qer.QFI.QFI == pcc.QFI && q.matches(qer) &&
++		verified = verified && ok && qer.QFI != nil && qer.QFI.QFI == pcc.QFI && q.matches(qer) &&
 +			slices.Equal(pdrs[pdr.PDRID], want)
 +	}
 +	// Nothing may remain installed for a rule that is no longer authorized.
@@ -2773,10 +2791,10 @@ index 0000000..1c739df
 +}
 diff --git a/internal/sbi/processor/policy_report.go b/internal/sbi/processor/policy_report.go
 new file mode 100644
-index 0000000..1797ae0
+index 0000000..3659576
 --- /dev/null
 +++ b/internal/sbi/processor/policy_report.go
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,219 @@
 +package processor
 +
 +import (
@@ -2786,32 +2804,29 @@ index 0000000..1797ae0
 +	"slices"
 +	"strings"
 +
-+	"github.com/gin-gonic/gin"
-+
 +	"github.com/free5gc/openapi/models"
 +	smf_context "github.com/free5gc/smf/internal/context"
-+	sbi_metrics "github.com/free5gc/util/metrics/sbi"
 +)
 +
 +// tcChanged reports whether the decision removes or alters this Traffic Control
 +// Data; resending the stored one is not a change (local).
-+func tcChanged(sm *smf_context.SMContext, decision *models.SmPolicyDecision, ref string) bool {
++func tcChanged(sm *smf_context.SMContext, decision *models.Pcf_SMPolCtrl_SmPolicyDecision, ref string) bool {
 +	next, decided := decision.TraffContDecs[ref]
 +	old := sm.TrafficControlDatas[ref]
-+	return decided && (next == nil || old == nil || !reflect.DeepEqual(old.TrafficControlData, next))
++	return decided && (next == nil || old == nil || !reflect.DeepEqual(old.Pcf_SMPolCtrl_TrafficControlData, next))
 +}
 +
 +// TS 29.512 §4.2.4.15: ACTIVE for a failed change of an installed rule, INACTIVE for a failed new rule.
-+func policyRuleReports(sm *smf_context.SMContext, decision *models.SmPolicyDecision,
-+	code models.PcfSmPolicyControlFailureCode,
-+) []models.RuleReport {
-+	affected := map[string]models.RuleStatus{}
++func policyRuleReports(sm *smf_context.SMContext, decision *models.Pcf_SMPolCtrl_SmPolicyDecision,
++	code models.Pcf_SMPolCtrl_FailureCode,
++) []models.Pcf_SMPolCtrl_RuleReport {
++	affected := map[string]models.Pcf_SMPolCtrl_RuleStatus{}
 +	for id, rule := range sm.PCCRules {
-+		if !strings.HasPrefix(id, "cv-") || rule == nil || rule.PccRule == nil {
++		if !strings.HasPrefix(id, "cv-") || rule == nil || rule.Pcf_SMPolCtrl_PccRule == nil {
 +			continue
 +		}
 +		if _, changed := decision.QosDecs[rule.RefQosDataID()]; changed || tcChanged(sm, decision, rule.RefTcDataID()) {
-+			affected[id] = models.RuleStatus_ACTIVE
++			affected[id] = models.Pcf_SMPolCtrl_RuleStatus_ACTIVE
 +		}
 +	}
 +	for id, rule := range decision.PccRules {
@@ -2822,15 +2837,17 @@ index 0000000..1797ae0
 +		case rule == nil:
 +			delete(affected, id)
 +		case sm.PCCRules[id] != nil:
-+			affected[id] = models.RuleStatus_ACTIVE
++			affected[id] = models.Pcf_SMPolCtrl_RuleStatus_ACTIVE
 +		default:
-+			affected[id] = models.RuleStatus_INACTIVE
++			affected[id] = models.Pcf_SMPolCtrl_RuleStatus_INACTIVE
 +		}
 +	}
 +
 +	ordered := slices.Sorted(maps.Keys(affected))
-+	var reports []models.RuleReport
-+	for _, status := range []models.RuleStatus{models.RuleStatus_ACTIVE, models.RuleStatus_INACTIVE} {
++	var reports []models.Pcf_SMPolCtrl_RuleReport
++	for _, status := range []models.Pcf_SMPolCtrl_RuleStatus{
++		models.Pcf_SMPolCtrl_RuleStatus_ACTIVE, models.Pcf_SMPolCtrl_RuleStatus_INACTIVE,
++	} {
 +		var ids []string
 +		for _, id := range ordered {
 +			if affected[id] == status {
@@ -2838,7 +2855,7 @@ index 0000000..1797ae0
 +			}
 +		}
 +		if len(ids) != 0 {
-+			reports = append(reports, models.RuleReport{PccRuleIds: ids, RuleStatus: status, FailureCode: code})
++			reports = append(reports, models.Pcf_SMPolCtrl_RuleReport{PccRuleIds: ids, RuleStatus: status, FailureCode: code})
 +		}
 +	}
 +	return reports
@@ -2846,8 +2863,9 @@ index 0000000..1797ae0
 +
 +// TS 29.512 §4.2.4.15: report failed allocation against the original SM Policy Association.
 +func reportPolicyFailureLocked(sm *smf_context.SMContext, txn *policyTxn) {
-+	reports := policyRuleReports(sm, txn.decision, models.PcfSmPolicyControlFailureCode_RES_ALLO_FAIL)
-+	sessions := sessionFailureReports(sm, txn.decision, models.SessionRuleFailureCode_SESSION_RESOURCE_ALLOCATION_FAILURE)
++	reports := policyRuleReports(sm, txn.decision, models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL)
++	sessions := sessionFailureReports(sm, txn.decision,
++		models.Pcf_SMPolCtrl_SessionRuleFailureCode_SESSION_RESOURCE_ALLOCATION_FAILURE)
 +	if len(reports)+len(sessions) == 0 {
 +		return
 +	}
@@ -2857,27 +2875,27 @@ index 0000000..1797ae0
 +	// the old rules are impacted.
 +	if !txn.n4Restored {
 +		for i := range sessions {
-+			sessions[i].RuleStatus = models.RuleStatus_INACTIVE
++			sessions[i].RuleStatus = models.Pcf_SMPolCtrl_RuleStatus_INACTIVE
 +		}
 +		for i := range reports {
-+			reports[i].RuleStatus = models.RuleStatus_INACTIVE
++			reports[i].RuleStatus = models.Pcf_SMPolCtrl_RuleStatus_INACTIVE
 +		}
 +	}
-+	update := models.SmPolicyUpdateContextData{RuleReports: reports, SessRuleReports: sessions}
++	update := models.Pcf_SMPolCtrl_SmPolicyUpdateContextData{RuleReports: reports, SessRuleReports: sessions}
 +	queuePolicyReportLocked(sm, txn, update)
 +}
 +
 +// ruleFailureCode classifies one rule rejected before anything was applied,
 +// using the values of TS 29.512 §5.6.3.9 Table 5.6.3.9-1. Which local check
 +// maps to which value, and the order of the checks, are local choices.
-+func ruleFailureCode(sm *smf_context.SMContext, decision *models.SmPolicyDecision,
++func ruleFailureCode(sm *smf_context.SMContext, decision *models.Pcf_SMPolCtrl_SmPolicyDecision,
 +	id string,
-+) models.PcfSmPolicyControlFailureCode {
++) models.Pcf_SMPolCtrl_FailureCode {
 +	rule, installed := decision.PccRules[id], sm.PCCRules[id]
 +	var refs []string
 +	if rule != nil {
 +		refs = rule.RefQosData
-+	} else if installed != nil && installed.PccRule != nil { // affected only through its QoS data
++	} else if installed != nil && installed.Pcf_SMPolCtrl_PccRule != nil { // affected only through its QoS data
 +		refs = installed.RefQosData
 +	}
 +	// A nil entry in the decision removes the QoS data.
@@ -2891,7 +2909,7 @@ index 0000000..1797ae0
 +	var tcRefs []string
 +	if rule != nil {
 +		tcRefs = rule.RefTcData
-+	} else if installed != nil && installed.PccRule != nil {
++	} else if installed != nil && installed.Pcf_SMPolCtrl_PccRule != nil {
 +		tcRefs = installed.RefTcData
 +	}
 +	unknownRef = unknownRef || slices.ContainsFunc(tcRefs, func(ref string) bool {
@@ -2905,30 +2923,32 @@ index 0000000..1797ae0
 +	// Table 5.6.3.9-1 APP_ID_ERR: no application identifier is applicable here
 +	// (local: no application detection).
 +	case rule != nil && rule.AppId != "":
-+		return models.PcfSmPolicyControlFailureCode_APP_ID_ERR
++		return models.Pcf_SMPolCtrl_FailureCode_APP_ID_ERR
 +	// Table 5.6.3.9-1 MISS_FLOW_INFO: first install with neither flowInfos nor appId.
 +	case rule != nil && installed == nil && len(rule.FlowInfos) == 0:
-+		return models.PcfSmPolicyControlFailureCode_MISS_FLOW_INFO
++		return models.Pcf_SMPolCtrl_FailureCode_MISS_FLOW_INFO
 +	// Table 5.6.3.9-1 UNKNOWN_REF_ID: reference to unknown data.
 +	case unknownRef:
-+		return models.PcfSmPolicyControlFailureCode_UNKNOWN_REF_ID
++		return models.Pcf_SMPolCtrl_FailureCode_UNKNOWN_REF_ID
 +	// Table 5.6.3.9-1 INCOR_FLOW_INFO: unsupported flow information. Local: this
 +	// includes an empty flowInfos list.
 +	case rule != nil && (len(rule.FlowInfos) != 1 || sm.CheckPolicyFlowInfo(rule.FlowInfos[0]) != nil):
-+		return models.PcfSmPolicyControlFailureCode_INCOR_FLOW_INFO
++		return models.Pcf_SMPolCtrl_FailureCode_INCOR_FLOW_INFO
 +	}
-+	return models.PcfSmPolicyControlFailureCode_UNSUCC_QOS_VAL
++	return models.Pcf_SMPolCtrl_FailureCode_UNSUCC_QOS_VAL
 +}
 +
 +// TS 29.512 §4.2.3.16: rules with the same status and failureCode share one RuleReport.
-+func addRuleReport(reports []models.RuleReport, id string, status models.RuleStatus,
-+	code models.PcfSmPolicyControlFailureCode,
-+) []models.RuleReport {
-+	i := slices.IndexFunc(reports, func(r models.RuleReport) bool {
++func addRuleReport(reports []models.Pcf_SMPolCtrl_RuleReport, id string, status models.Pcf_SMPolCtrl_RuleStatus,
++	code models.Pcf_SMPolCtrl_FailureCode,
++) []models.Pcf_SMPolCtrl_RuleReport {
++	i := slices.IndexFunc(reports, func(r models.Pcf_SMPolCtrl_RuleReport) bool {
 +		return r.RuleStatus == status && r.FailureCode == code
 +	})
 +	if i < 0 {
-+		return append(reports, models.RuleReport{PccRuleIds: []string{id}, RuleStatus: status, FailureCode: code})
++		return append(reports, models.Pcf_SMPolCtrl_RuleReport{
++			PccRuleIds: []string{id}, RuleStatus: status, FailureCode: code,
++		})
 +	}
 +	reports[i].PccRuleIds = append(reports[i].PccRuleIds, id)
 +	return reports
@@ -2936,8 +2956,10 @@ index 0000000..1797ae0
 +
 +// withPriorRuleReports adds the rules a partial decision had already rejected.
 +// Local: such a rule is reported once, with its original status and failureCode.
-+func withPriorRuleReports(prior []models.PartialSuccessReport, later []models.RuleReport) []models.RuleReport {
-+	var all, reports []models.RuleReport
++func withPriorRuleReports(prior []models.Pcf_SMPolCtrl_PartialSuccessReport,
++	later []models.Pcf_SMPolCtrl_RuleReport,
++) []models.Pcf_SMPolCtrl_RuleReport {
++	var all, reports []models.Pcf_SMPolCtrl_RuleReport
 +	for _, partial := range prior {
 +		all = append(all, partial.RuleReports...)
 +	}
@@ -2955,12 +2977,13 @@ index 0000000..1797ae0
 +
 +// TS 29.512 §§4.2.3.2, 4.2.3.16: report rejection of the entire shared QoS flow in the response.
 +// prior holds what a partial decision had rejected before its accepted subset failed.
-+func rejectPolicyRules(c *gin.Context, sm *smf_context.SMContext, decision *models.SmPolicyDecision,
-+	prior []models.PartialSuccessReport, cause, detail string,
++func (r *policyResult) rejectRules(sm *smf_context.SMContext,
++	decision *models.Pcf_SMPolCtrl_SmPolicyDecision,
++	prior []models.Pcf_SMPolCtrl_PartialSuccessReport, cause, detail string,
 +) {
-+	reports := policyRuleReports(sm, decision, models.PcfSmPolicyControlFailureCode_RES_ALLO_FAIL)
++	reports := policyRuleReports(sm, decision, models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL)
 +	if cause == "PCC_RULE_EVENT" {
-+		status := map[string]models.RuleStatus{}
++		status := map[string]models.Pcf_SMPolCtrl_RuleStatus{}
 +		for _, report := range reports {
 +			for _, id := range report.PccRuleIds {
 +				status[id] = report.RuleStatus
@@ -2973,31 +2996,30 @@ index 0000000..1797ae0
 +	}
 +	reports = withPriorRuleReports(prior, reports)
 +	if len(reports) == 0 {
-+		rejectSessionPolicy(c, sm, decision, prior, cause != "PCC_RULE_EVENT", detail)
++		r.rejectSession(sm, decision, prior, cause != "PCC_RULE_EVENT", detail)
 +		return
 +	}
-+	sessionCode := models.SessionRuleFailureCode_UNSUCC_QOS_VAL
++	sessionCode := models.Pcf_SMPolCtrl_SessionRuleFailureCode_UNSUCC_QOS_VAL
 +	if sessionRuleErrors(sm) {
 +		if cause == "PCC_RULE_EVENT" {
 +			cause = "RULE_PERMANENT_ERROR"
 +		} else {
 +			cause = "RULE_TEMPORARY_ERROR"
-+			sessionCode = models.SessionRuleFailureCode_SESSION_RESOURCE_ALLOCATION_FAILURE
++			sessionCode = models.Pcf_SMPolCtrl_SessionRuleFailureCode_SESSION_RESOURCE_ALLOCATION_FAILURE
 +		}
 +	}
-+	c.Set(sbi_metrics.IN_PB_DETAILS_CTX_STR, cause)
-+	c.JSON(http.StatusBadRequest, models.ErrorReport{
++	r.Pcf_SMPolCtrl_ErrorReport = models.Pcf_SMPolCtrl_ErrorReport{
 +		Error:           &models.ProblemDetails{Status: http.StatusBadRequest, Cause: cause, Detail: detail},
 +		RuleReports:     reports,
 +		SessRuleReports: withPriorSessionReports(prior, sessionFailureReports(sm, decision, sessionCode)),
-+	})
++	}
 +}
 diff --git a/internal/sbi/processor/policy_session.go b/internal/sbi/processor/policy_session.go
 new file mode 100644
-index 0000000..056aac9
+index 0000000..54020a9
 --- /dev/null
 +++ b/internal/sbi/processor/policy_session.go
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,104 @@
 +package processor
 +
 +import (
@@ -3005,16 +3027,13 @@ index 0000000..056aac9
 +	"net/http"
 +	"slices"
 +
-+	"github.com/gin-gonic/gin"
-+
 +	"github.com/free5gc/openapi"
 +	"github.com/free5gc/openapi/models"
 +	smf_context "github.com/free5gc/smf/internal/context"
-+	sbi_metrics "github.com/free5gc/util/metrics/sbi"
 +)
 +
 +// TS 29.512 §§4.2.2.1, 5.8: the PCF's suppFeat carries the negotiated features.
-+func negotiatedSessionRuleErrors(decision *models.SmPolicyDecision) bool {
++func negotiatedSessionRuleErrors(decision *models.Pcf_SMPolCtrl_SmPolicyDecision) bool {
 +	if decision == nil {
 +		return false
 +	}
@@ -3027,24 +3046,26 @@ index 0000000..056aac9
 +}
 +
 +// TS 29.512 §§4.2.3.20, 4.2.4.21: ACTIVE for an installed session rule, INACTIVE for a new one.
-+func sessionFailureReports(sm *smf_context.SMContext, decision *models.SmPolicyDecision,
-+	code models.SessionRuleFailureCode,
-+) []models.SessionRuleReport {
++func sessionFailureReports(sm *smf_context.SMContext, decision *models.Pcf_SMPolCtrl_SmPolicyDecision,
++	code models.Pcf_SMPolCtrl_SessionRuleFailureCode,
++) []models.Pcf_SMPolCtrl_SessionRuleReport {
 +	if !sessionRuleErrors(sm) || decision == nil {
 +		return nil
 +	}
-+	ids := map[models.RuleStatus][]string{}
++	ids := map[models.Pcf_SMPolCtrl_RuleStatus][]string{}
 +	for _, id := range slices.Sorted(maps.Keys(decision.SessRules)) {
-+		status := models.RuleStatus_INACTIVE
++		status := models.Pcf_SMPolCtrl_RuleStatus_INACTIVE
 +		if sm.SessionRules[id] != nil {
-+			status = models.RuleStatus_ACTIVE
++			status = models.Pcf_SMPolCtrl_RuleStatus_ACTIVE
 +		}
 +		ids[status] = append(ids[status], id)
 +	}
-+	var reports []models.SessionRuleReport
-+	for _, status := range []models.RuleStatus{models.RuleStatus_ACTIVE, models.RuleStatus_INACTIVE} {
++	var reports []models.Pcf_SMPolCtrl_SessionRuleReport
++	for _, status := range []models.Pcf_SMPolCtrl_RuleStatus{
++		models.Pcf_SMPolCtrl_RuleStatus_ACTIVE, models.Pcf_SMPolCtrl_RuleStatus_INACTIVE,
++	} {
 +		if len(ids[status]) != 0 {
-+			reports = append(reports, models.SessionRuleReport{
++			reports = append(reports, models.Pcf_SMPolCtrl_SessionRuleReport{
 +				RuleIds: ids[status], RuleStatus: status, SessRuleFailureCode: code,
 +			})
 +		}
@@ -3054,15 +3075,15 @@ index 0000000..056aac9
 +
 +// TS 29.512 §4.2.3.20: keep the session rules a partial decision had already rejected.
 +// Local: they join a later report with the same status and code; the rule sets are disjoint.
-+func withPriorSessionReports(prior []models.PartialSuccessReport,
-+	later []models.SessionRuleReport,
-+) []models.SessionRuleReport {
-+	var all, reports []models.SessionRuleReport
++func withPriorSessionReports(prior []models.Pcf_SMPolCtrl_PartialSuccessReport,
++	later []models.Pcf_SMPolCtrl_SessionRuleReport,
++) []models.Pcf_SMPolCtrl_SessionRuleReport {
++	var all, reports []models.Pcf_SMPolCtrl_SessionRuleReport
 +	for _, partial := range prior {
 +		all = append(all, partial.SessRuleReports...)
 +	}
 +	for _, report := range append(all, later...) {
-+		i := slices.IndexFunc(reports, func(r models.SessionRuleReport) bool {
++		i := slices.IndexFunc(reports, func(r models.Pcf_SMPolCtrl_SessionRuleReport) bool {
 +			return r.RuleStatus == report.RuleStatus && r.SessRuleFailureCode == report.SessRuleFailureCode
 +		})
 +		if i < 0 {
@@ -3075,19 +3096,20 @@ index 0000000..056aac9
 +}
 +
 +// TS 29.512 §4.2.3.2: report rejected session rules in the UpdateNotify response.
-+func rejectSessionPolicy(c *gin.Context, sm *smf_context.SMContext, decision *models.SmPolicyDecision,
-+	prior []models.PartialSuccessReport, temporary bool, detail string,
++func (r *policyResult) rejectSession(sm *smf_context.SMContext,
++	decision *models.Pcf_SMPolCtrl_SmPolicyDecision,
++	prior []models.Pcf_SMPolCtrl_PartialSuccessReport, temporary bool, detail string,
 +) {
 +	status, cause, fallback := http.StatusBadRequest, "RULE_PERMANENT_ERROR", "UNSUPPORTED_POLICY_DECISION"
-+	code := models.SessionRuleFailureCode_UNSUCC_QOS_VAL
++	code := models.Pcf_SMPolCtrl_SessionRuleFailureCode_UNSUCC_QOS_VAL
 +	if temporary {
 +		status, cause, fallback = http.StatusInternalServerError, "RULE_TEMPORARY_ERROR", "SYSTEM_FAILURE"
-+		code = models.SessionRuleFailureCode_SESSION_RESOURCE_ALLOCATION_FAILURE
++		code = models.Pcf_SMPolCtrl_SessionRuleFailureCode_SESSION_RESOURCE_ALLOCATION_FAILURE
 +	}
 +	reports := withPriorSessionReports(prior, sessionFailureReports(sm, decision, code))
 +	rules := withPriorRuleReports(prior, nil)
 +	if len(reports)+len(rules) == 0 {
-+		rejectPolicy(c, int32(status), fallback, detail)
++		r.reject(int32(status), fallback, detail)
 +		return
 +	}
 +	// TS 29.512 §4.2.3.16: without SessionRuleErrorHandling only PCC rules are reported, with a PCC cause.
@@ -3097,18 +3119,17 @@ index 0000000..056aac9
 +			cause = "PCC_QOS_FLOW_EVENT"
 +		}
 +	}
-+	c.Set(sbi_metrics.IN_PB_DETAILS_CTX_STR, cause)
-+	c.JSON(http.StatusBadRequest, models.ErrorReport{
++	r.Pcf_SMPolCtrl_ErrorReport = models.Pcf_SMPolCtrl_ErrorReport{
 +		Error:       &models.ProblemDetails{Status: http.StatusBadRequest, Cause: cause, Detail: detail},
 +		RuleReports: rules, SessRuleReports: reports,
-+	})
++	}
 +}
 diff --git a/internal/sbi/processor/policy_update.go b/internal/sbi/processor/policy_update.go
 new file mode 100644
-index 0000000..4161cf6
+index 0000000..a9f5765
 --- /dev/null
 +++ b/internal/sbi/processor/policy_update.go
-@@ -0,0 +1,993 @@
+@@ -0,0 +1,1016 @@
 +package processor
 +
 +import (
@@ -3125,14 +3146,12 @@ index 0000000..4161cf6
 +
 +	"github.com/gin-gonic/gin"
 +
-+	"github.com/free5gc/nas/nasMessage"
++	nasie "github.com/free5gc/nas/ie"
 +	"github.com/free5gc/openapi"
 +	"github.com/free5gc/openapi/models"
-+	"github.com/free5gc/pfcp"
-+	"github.com/free5gc/pfcp/pfcpType"
 +	smf_context "github.com/free5gc/smf/internal/context"
 +	"github.com/free5gc/smf/internal/logger"
-+	pfcp_message "github.com/free5gc/smf/internal/pfcp/message"
++	"github.com/free5gc/smf/internal/pfcp/pfcptype"
 +	"github.com/free5gc/smf/internal/util"
 +	"github.com/free5gc/smf/pkg/factory"
 +	"github.com/free5gc/util/idgenerator"
@@ -3173,7 +3192,7 @@ index 0000000..4161cf6
 +type policyTxn struct {
 +	PolicyUpdate
 +	delta    *smf_context.PolicyDelta
-+	decision *models.SmPolicyDecision
++	decision *models.Pcf_SMPolCtrl_SmPolicyDecision
 +	// Restore the selected session rule and PCC rules together.
 +	restore, freeQFIs func()
 +	removal           bool // the decision only removes PCC rules or QoS data
@@ -3209,7 +3228,7 @@ index 0000000..4161cf6
 +}
 +
 +// isPolicyDelta selects the decisions handled here; all others keep the old path.
-+func isPolicyDelta(sm *smf_context.SMContext, decision *models.SmPolicyDecision) bool {
++func isPolicyDelta(sm *smf_context.SMContext, decision *models.Pcf_SMPolCtrl_SmPolicyDecision, notification bool) bool {
 +	if decision == nil {
 +		return false
 +	}
@@ -3235,17 +3254,22 @@ index 0000000..4161cf6
 +			return true
 +		}
 +	}
++	// Keep ordinary allocation responses on the upstream path. A session-only
++	// response belongs to a managed flow only after its first notification.
++	if !notification && sm.DynamicN4 == nil {
++		return false
++	}
 +	if len(decision.PccRules)+len(decision.QosDecs)+len(decision.TraffContDecs)+len(decision.ChgDecs) != 0 ||
 +		len(decision.SessRules) != 1 {
 +		return false
 +	}
 +	next, old := decision.SessRules[sm.SelectedSessionRuleID], sm.SelectedSessionRule()
-+	if next == nil || old == nil || old.SessionRule == nil || next.AuthSessAmbr == nil {
++	if next == nil || old == nil || old.Pcf_SMPolCtrl_SessionRule == nil || next.AuthSessAmbr == nil {
 +		return false
 +	}
 +	// Local: an unchanged Session-AMBR is handled here too, as the old path would
 +	// drop the attributes a sparse resend omits (TS 29.512 V18.12.0 §4.2.6.3.1).
-+	a, b := *sm.ResolveSparseSessionRule(next), *old.SessionRule
++	a, b := *sm.ResolveSparseSessionRule(next), *old.Pcf_SMPolCtrl_SessionRule
 +	a.AuthSessAmbr, b.AuthSessAmbr = nil, nil
 +	// Local: a sessRuleId differing from its map key is routed here to be rejected.
 +	if a.SessRuleId != "" && a.SessRuleId != sm.SelectedSessionRuleID {
@@ -3256,7 +3280,7 @@ index 0000000..4161cf6
 +
 +// policyRemovals reports whether the decision removes anything, and whether it
 +// does nothing else. A removal is a null map entry (TS 29.512 §4.2.3).
-+func policyRemovals(decision *models.SmPolicyDecision) (some, only bool) {
++func policyRemovals(decision *models.Pcf_SMPolCtrl_SmPolicyDecision) (some, only bool) {
 +	other := len(decision.SessRules) != 0
 +	for _, pcc := range decision.PccRules {
 +		some, other = some || pcc == nil, other || pcc != nil
@@ -3271,11 +3295,12 @@ index 0000000..4161cf6
 +}
 +
 +func policyUserPlaneInactive(sm *smf_context.SMContext) bool {
-+	return sm.UpCnxState == models.UpCnxState_DEACTIVATED || sm.UpCnxState == models.UpCnxState_ACTIVATING
++	return sm.UpCnxState == models.Smf_PDUSess_UpCnxState_DEACTIVATED ||
++		sm.UpCnxState == models.Smf_PDUSess_UpCnxState_ACTIVATING
 +}
 +
 +func policyInHandover(sm *smf_context.SMContext) bool {
-+	return sm.HoState == models.HoState_PREPARING || sm.HoState == models.HoState_PREPARED
++	return sm.HoState == models.Smf_PDUSess_HoState_PREPARING || sm.HoState == models.Smf_PDUSess_HoState_PREPARED
 +}
 +
 +// checkPolicySessionLocked verifies that the session can take an update now.
@@ -3287,11 +3312,12 @@ index 0000000..4161cf6
 +	if (!deferrable && policyUserPlaneInactive(sm)) || policyInHandover(sm) {
 +		return errors.New("user plane is inactive or in handover")
 +	}
-+	if sm.T3591 != nil || sm.T3592 != nil {
++	allocating := sm.PendingPolicyAllocation
++	if sm.T3591 != nil || sm.T3592 != nil || (allocating != nil && allocating.Decision == nil) {
 +		return errors.New("another 5GSM procedure is in progress")
 +	}
 +	if sm.NrdcIndicator || smf_context.GetSelf().ULCLSupport || sm.Tunnel == nil || len(sm.PFCPContext) != 1 ||
-+		sm.SelectedPDUSessionType != nasMessage.PDUSessionTypeIPv4 || sm.PDUAddress.To4() == nil {
++		sm.SelectedPDUSessionType != nasie.PDUSessType_IPv4 || sm.PDUAddress.To4() == nil {
 +		return errors.New("only single-UPF IPv4 PDU sessions are supported")
 +	}
 +	for _, pfcpContext := range sm.PFCPContext {
@@ -3304,7 +3330,7 @@ index 0000000..4161cf6
 +		return errors.New("session has an owned or unresolved direct rate limit")
 +	}
 +	rule := sm.SelectedSessionRule()
-+	if rule == nil || rule.SessionRule == nil || rule.AuthSessAmbr == nil || len(sm.AMBRQerMap) != 1 {
++	if rule == nil || rule.Pcf_SMPolCtrl_SessionRule == nil || rule.AuthSessAmbr == nil || len(sm.AMBRQerMap) != 1 {
 +		return errors.New("session has no single authorized Session-AMBR")
 +	}
 +	exact := effectiveSessionLimit(sm)
@@ -3333,7 +3359,7 @@ index 0000000..4161cf6
 +
 +// preflightPolicyLocked rejects bad input before anything changes, by running
 +// BuildPolicyModification on a throw-away copy of the policy state.
-+func preflightPolicyLocked(sm *smf_context.SMContext, decision *models.SmPolicyDecision) error {
++func preflightPolicyLocked(sm *smf_context.SMContext, decision *models.Pcf_SMPolCtrl_SmPolicyDecision) error {
 +	if len(decision.ChgDecs) != 0 {
 +		return errors.New("charging decisions are not supported")
 +	}
@@ -3368,7 +3394,7 @@ index 0000000..4161cf6
 +			(next.SessRuleId != "" && next.SessRuleId != id) {
 +			return errors.New("only the selected session rule may change")
 +		}
-+		a, b := *next, *selected.SessionRule
++		a, b := *next, *selected.Pcf_SMPolCtrl_SessionRule
 +		a.AuthSessAmbr, b.AuthSessAmbr = nil, nil
 +		if !reflect.DeepEqual(a, b) {
 +			return errors.New("only the Session-AMBR of the session rule may change")
@@ -3389,7 +3415,7 @@ index 0000000..4161cf6
 +		if limit == nil || ul > limit.UL || dl > limit.DL {
 +			return errors.New("the Session-AMBR exceeds the original authorization")
 +		}
-+		shadow.SessionRules[id] = &smf_context.SessionRule{SessionRule: next, DefQosQFI: selected.DefQosQFI}
++		shadow.SessionRules[id] = &smf_context.SessionRule{Pcf_SMPolCtrl_SessionRule: next, DefQosQFI: selected.DefQosQFI}
 +	}
 +
 +	// ApplyPccRules rebuilds rules that use changed QoS data; keep others untouched.
@@ -3437,7 +3463,7 @@ index 0000000..4161cf6
 +			}
 +			qfiOfQos[next.RefQosData[0]], used[qfi] = qfi, true
 +		}
-+		shadow.PCCRules[id] = &smf_context.PCCRule{PccRule: next, QFI: qfi}
++		shadow.PCCRules[id] = &smf_context.PCCRule{Pcf_SMPolCtrl_PccRule: next, QFI: qfi}
 +	}
 +	for _, rule := range shadow.PCCRules {
 +		if ref := rule.RefQosDataID(); ref != "" && decision.QosDecs[ref] == nil {
@@ -3467,14 +3493,16 @@ index 0000000..4161cf6
 +// errPFCPRejected or errN4NotSent the UPF and the local N4 rules are unchanged;
 +// on ErrDynamicN4Cleanup nothing was sent but local rules may be left over; on
 +// any other error the UPF state is unknown. accepted is false if nothing had to be sent.
-+func applyDynamicN4Locked(sm *smf_context.SMContext, decision *models.SmPolicyDecision) (accepted bool, err error) {
-+	var ambr *pfcpType.MBR
++func (p *Processor) applyDynamicN4Locked(
++	sm *smf_context.SMContext, decision *models.Pcf_SMPolCtrl_SmPolicyDecision,
++) (accepted bool, err error) {
++	var ambr *pfcptype.MBR
 +	if len(decision.SessRules) != 0 {
 +		rate := effectiveSessionLimit(sm)
 +		if rate == nil {
 +			return false, errors.New("authorized Session-AMBR is unreadable")
 +		}
-+		ambr = &pfcpType.MBR{ULMBR: rate.UL, DLMBR: rate.DL}
++		ambr = &pfcptype.MBR{ULMBR: rate.UL, DLMBR: rate.DL}
 +	}
 +	change, err := sm.PrepareDynamicN4(ambr)
 +	if err != nil {
@@ -3484,44 +3512,42 @@ index 0000000..4161cf6
 +		return false, fmt.Errorf("preparing the N4 rules failed: %w", err)
 +	}
 +	if len(change.PDRs)+len(change.QERs) != 0 {
-+		rcvMsg, errSend := pfcp_message.SendPfcpSessionModificationRequest(
-+			sm.DynamicN4.UPF, sm, change.PDRs, nil, nil, change.QERs, nil)
++		errSend := p.pfcpModifyAccepted(sm, &PFCPState{upf: sm.DynamicN4.UPF, pdrList: change.PDRs, qerList: change.QERs})
 +		if errSend != nil {
-+			return false, fmt.Errorf("PFCP Session Modification was not confirmed: %w", errSend)
-+		}
-+		if rcvMsg == nil {
-+			return false, errors.New("PFCP Session Modification has no response")
-+		}
-+		rsp, ok := rcvMsg.PfcpMessage.Body.(pfcp.PFCPSessionModificationResponse)
-+		if !ok || rsp.Cause == nil {
-+			return false, errors.New("PFCP Session Modification response has no cause")
-+		}
-+		if rsp.Cause.CauseValue != pfcpType.CauseRequestAccepted {
-+			errCause := pfcpCauseError(rsp.Cause.CauseValue)
-+			if errors.Is(errCause, errPFCPRejected) {
++			notSent := errors.Is(errSend, smf_context.ErrPFCPRequestNotSent)
++			if notSent || errors.Is(errSend, errPFCPRejected) {
 +				if errRevert := change.Revert(); errRevert != nil {
 +					// Not wrapped: the local rules could not be restored.
 +					return false, fmt.Errorf("restoring the N4 rules failed: %w", errRevert)
 +				}
 +			}
-+			return false, errCause
++			if notSent {
++				return false, fmt.Errorf("%w: %w", errN4NotSent, errSend)
++			}
++			return false, fmt.Errorf("PFCP Session Modification was not confirmed: %w", errSend)
 +		}
 +		accepted = true
-+		if rsp.UsageReport != nil {
-+			sm.HandleReports(nil, rsp.UsageReport, nil,
-+				sm.GetNodeIDByLocalSEID(rcvMsg.PfcpMessage.Header.SEID), "")
++	}
++	err = sm.FinishDynamicN4(change)
++	// The PFCP builder finds the QERs still in use through the session's PDRs.
++	installed := slices.Collect(maps.Values(sm.DynamicN4.PDRs))
++	for _, pdr := range change.PDRs {
++		if slices.Contains(installed, pdr) {
++			err = errors.Join(err, sm.PutPDRtoPFCPSession(sm.DynamicN4.UPF.NodeID, pdr))
++		} else {
++			sm.RemovePDRfromPFCPSession(sm.DynamicN4.UPF.NodeID, pdr)
 +		}
 +	}
-+	return accepted, sm.FinishDynamicN4(change)
++	return accepted, err
 +}
 +
 +// applyPolicyN4Locked installs the applied policy on the UPF and succeeds only
 +// on PFCP acceptance. force rewrites an AMBR QER even if its local value already matches.
-+func applyPolicyN4Locked(
-+	sm *smf_context.SMContext, decision *models.SmPolicyDecision, force bool,
++func (p *Processor) applyPolicyN4Locked(
++	sm *smf_context.SMContext, decision *models.Pcf_SMPolCtrl_SmPolicyDecision, force bool,
 +) (accepted bool, err error) {
 +	if len(decision.PccRules)+len(decision.QosDecs)+len(decision.TraffContDecs) != 0 {
-+		return applyDynamicN4Locked(sm, decision)
++		return p.applyDynamicN4Locked(sm, decision)
 +	}
 +	// Session-AMBR only: modify the existing AMBR QER.
 +	rate := effectiveSessionLimit(sm)
@@ -3540,7 +3566,7 @@ index 0000000..4161cf6
 +		if len(decision.SessRules) == 0 || (!force && qer.MBR.ULMBR == rate.UL && qer.MBR.DLMBR == rate.DL) {
 +			continue
 +		}
-+		result := writeSMContextQERLocked(sm, "", 0, "", rate.UL, rate.DL)
++		result := p.writeSMContextQERLocked(sm, "", 0, "", rate.UL, rate.DL)
 +		if result.Status == "rolled_back" {
 +			return false, errPolicyN4RolledBack
 +		}
@@ -3554,26 +3580,36 @@ index 0000000..4161cf6
 +
 +func rejectPolicy(c *gin.Context, status int32, cause, detail string) {
 +	c.Set(sbi.IN_PB_DETAILS_CTX_STR, cause)
++	c.Header("Content-Type", "application/problem+json")
 +	c.JSON(int(status), models.ProblemDetails{Status: status, Cause: cause, Detail: detail})
++}
++
++type policyResult struct {
++	models.Pcf_SMPolCtrl_ErrorReport
++	partial []models.Pcf_SMPolCtrl_PartialSuccessReport
++}
++
++func (r *policyResult) reject(status int32, cause, detail string) {
++	r.Error = &models.ProblemDetails{Status: status, Cause: cause, Detail: detail}
 +}
 +
 +// handlePolicyUpdateLocked answers the Npcf_SMPolicyControl_UpdateNotify
 +// (TS 29.512 §4.2.3). 204 means N4 accepted the change; N1/N2 complete later.
 +func (p *Processor) handlePolicyUpdateLocked(
-+	c *gin.Context, sm *smf_context.SMContext, decision *models.SmPolicyDecision,
-+) {
++	sm *smf_context.SMContext, decision *models.Pcf_SMPolCtrl_SmPolicyDecision,
++) (result policyResult) {
 +	// Resolved once: preflight, partial success, apply and reports see the same data.
 +	decision = sm.ResolveSparsePolicy(decision)
 +	removes, removal := policyRemovals(decision)
 +	if err := checkPolicySessionLocked(sm, removal); err != nil {
-+		rejectPolicy(c, http.StatusConflict, "SESSION_NOT_MODIFIABLE", err.Error())
++		result.reject(http.StatusConflict, "SESSION_NOT_MODIFIABLE", err.Error())
 +		return
 +	}
-+	var partial []models.PartialSuccessReport
++	var partial []models.Pcf_SMPolCtrl_PartialSuccessReport
 +	if err := preflightPolicyLocked(sm, decision); err != nil {
 +		subset, reports := partialPolicyLocked(sm, decision)
 +		if subset == nil {
-+			rejectPolicyRules(c, sm, decision, nil, "PCC_RULE_EVENT", err.Error())
++			result.rejectRules(sm, decision, nil, "PCC_RULE_EVENT", err.Error())
 +			return
 +		}
 +		decision, partial = subset, reports
@@ -3586,12 +3622,12 @@ index 0000000..4161cf6
 +
 +	before := sm.PolicySnapshot()
 +	rule := sm.SelectedSessionRule()
-+	oldSessionRule := rule.SessionRule
++	oldSessionRule := rule.Pcf_SMPolCtrl_SessionRule
 +	txn := &policyTxn{PolicyUpdate: PolicyUpdate{State: PolicyUpdatePending, Revision: policyRevision.Add(1)}, processor: p}
 +	fail := func(code, detail string) {
 +		policyUpdates.Store(sm, txn)
 +		failPolicyLocked(sm, txn, code)
-+		rejectPolicy(c, http.StatusInternalServerError, "SYSTEM_FAILURE", detail)
++		result.reject(http.StatusInternalServerError, "SYSTEM_FAILURE", detail)
 +	}
 +
 +	txn.decision, txn.removal = decision, removal
@@ -3611,12 +3647,12 @@ index 0000000..4161cf6
 +		txn.delta.Rollback()
 +		txn.State, txn.Reason = PolicyUpdateRolledBack, code
 +		policyUpdates.Store(sm, txn)
-+		rejectPolicyRules(c, sm, decision, partial, "PCC_QOS_FLOW_EVENT", detail)
++		result.rejectRules(sm, decision, partial, "PCC_QOS_FLOW_EVENT", detail)
 +	}
 +
 +	if err := sm.ApplySessionRules(decision); err != nil {
-+		rule.SessionRule = oldSessionRule
-+		rejectSessionPolicy(c, sm, decision, partial, false, err.Error())
++		rule.Pcf_SMPolCtrl_SessionRule = oldSessionRule
++		result.rejectSession(sm, decision, partial, false, err.Error())
 +		return
 +	}
 +	// Local: a Session-AMBR-only decision must not reset installed QoS flows to unset.
@@ -3636,14 +3672,14 @@ index 0000000..4161cf6
 +		txn.NASRequired, txn.NGAPRequired = delta.NAS != nil, delta.NGAP != nil
 +	}
 +
-+	txn.N4Accepted, err = applyPolicyN4Locked(sm, decision, false)
++	txn.N4Accepted, err = p.applyPolicyN4Locked(sm, decision, false)
 +	if err != nil {
 +		if errors.Is(err, errPolicyN4RolledBack) {
-+			rule.SessionRule = oldSessionRule
++			rule.Pcf_SMPolCtrl_SessionRule = oldSessionRule
 +			delta.Rollback()
 +			txn.State, txn.Reason = PolicyUpdateRolledBack, "n4_rolled_back"
 +			policyUpdates.Store(sm, txn)
-+			rejectSessionPolicy(c, sm, decision, partial, true, err.Error())
++			result.rejectSession(sm, decision, partial, true, err.Error())
 +			return
 +		}
 +		logger.PduSessLog.Warnf("policy update N4 error: %v", err)
@@ -3669,7 +3705,7 @@ index 0000000..4161cf6
 +			txn.delta.Rollback()
 +			txn.State, txn.Reason = PolicyUpdateRolledBack, "n4_rolled_back"
 +			policyUpdates.Store(sm, txn)
-+			rejectPolicyRules(c, sm, decision, partial, "PCC_QOS_FLOW_EVENT", "UPF did not accept the policy")
++			result.rejectRules(sm, decision, partial, "PCC_QOS_FLOW_EVENT", "UPF did not accept the policy")
 +			return
 +		}
 +		fail("n4_failed", err.Error())
@@ -3687,11 +3723,11 @@ index 0000000..4161cf6
 +	default:
 +		p.startPolicyModificationLocked(sm, txn)
 +	}
-+	if len(partial) > 0 {
-+		c.JSON(http.StatusOK, partial)
-+		return
-+	}
-+	c.Status(http.StatusNoContent)
++	// TS 29.512 §4.2.4.9: use the enforced decision's access network information trigger.
++	sm.RecordSmPolicyDecision(decision)
++	p.reportAccessNetworkInfo(sm, decision)
++	result.partial = partial
++	return
 +}
 +
 +// startPolicyModificationLocked starts T3591 (TS 24.501 §6.3.2.2) and the first
@@ -3792,9 +3828,9 @@ index 0000000..4161cf6
 +	if sm.DynamicN4 == nil || len(qfis) == 0 {
 +		return finish
 +	}
-+	decision := &models.SmPolicyDecision{
-+		PccRules: map[string]*models.PccRule{},
-+		QosDecs:  map[string]*models.QosData{},
++	decision := &models.Pcf_SMPolCtrl_SmPolicyDecision{
++		PccRules: map[string]*models.Pcf_SMPolCtrl_PccRule{},
++		QosDecs:  map[string]*models.Pcf_SMPolCtrl_QosData{},
 +	}
 +	var ids []string
 +	ambiguous := false
@@ -3812,7 +3848,7 @@ index 0000000..4161cf6
 +	if len(ids) == 0 {
 +		return finish
 +	}
-+	decision.TraffContDecs = map[string]*models.TrafficControlData{}
++	decision.TraffContDecs = map[string]*models.Pcf_SMPolCtrl_TrafficControlData{}
 +	for _, id := range ids {
 +		if ref := sm.PCCRules[id].RefTcDataID(); !usedTc[ref] {
 +			decision.TraffContDecs[ref] = nil
@@ -3847,7 +3883,7 @@ index 0000000..4161cf6
 +	}
 +	// N4 removal is attempted even if the NAS command cannot be built.
 +	var errN4 error
-+	txn.N4Accepted, errN4 = applyDynamicN4Locked(sm, decision)
++	txn.N4Accepted, errN4 = p.applyDynamicN4Locked(sm, decision)
 +	if txn.delta != nil {
 +		// The NG-RAN never set these flows up, so only an earlier, still unconfirmed
 +		// release is sent to it.
@@ -3876,10 +3912,12 @@ index 0000000..4161cf6
 +		default:
 +			p.schedulePolicyRetryLocked(sm, txn)
 +		}
-+		queuePolicyReportLocked(sm, txn, models.SmPolicyUpdateContextData{RuleReports: []models.RuleReport{{
-+			PccRuleIds: ids, RuleStatus: models.RuleStatus_INACTIVE,
-+			FailureCode: models.PcfSmPolicyControlFailureCode_RES_ALLO_FAIL,
-+		}}})
++		queuePolicyReportLocked(sm, txn, models.Pcf_SMPolCtrl_SmPolicyUpdateContextData{
++			RuleReports: []models.Pcf_SMPolCtrl_RuleReport{{
++				PccRuleIds: ids, RuleStatus: models.Pcf_SMPolCtrl_RuleStatus_INACTIVE,
++				FailureCode: models.Pcf_SMPolCtrl_FailureCode_RES_ALLO_FAIL,
++			}},
++		})
 +	}
 +}
 +
@@ -3892,46 +3930,49 @@ index 0000000..4161cf6
 +		sm.SMLock.Unlock()
 +		return
 +	}
-+	request := models.N1N2MessageTransferRequest{
-+		JsonData: &models.N1N2MessageTransferReqData{PduSessionId: sm.PDUSessionID},
++	request := models.N1N2MessageTransferRequestBody{
++		JsonData: &models.Amf_Comm_N1N2MessageTransferReqData{PduSessionId: sm.PDUSessionID},
 +	}
 +	if txn.NASRequired && !txn.NASConfirmed {
 +		// PDU Session Modification Command, TS 24.501 §8.3.9.
-+		request.BinaryDataN1Message = txn.delta.NAS
-+		request.JsonData.N1MessageContainer = &models.N1MessageContainer{
-+			N1MessageClass:   "SM",
++		request.BinaryDataN1Message = related("GSM_NAS", txn.delta.NAS)
++		request.JsonData.N1MessageContainer = &models.Amf_Comm_N1MessageContainer{
++			N1MessageClass:   models.Amf_Comm_N1MessageClass_SM,
 +			N1MessageContent: &models.RefToBinaryData{ContentId: "GSM_NAS"},
 +		}
 +	}
 +	if txn.NGAPRequired && !txn.NGAPConfirmed {
 +		// PDU Session Resource Modify, TS 38.413 §8.2.3.
-+		request.BinaryDataN2Information = txn.delta.NGAP
-+		request.JsonData.N2InfoContainer = &models.N2InfoContainer{
-+			N2InformationClass: models.N2InformationClass_SM,
-+			SmInfo: &models.N2SmInformation{
++		request.BinaryDataN2Information = related("N2SmInformation", txn.delta.NGAP)
++		request.JsonData.N2InfoContainer = &models.Amf_Comm_N2InfoContainer{
++			N2InformationClass: models.Amf_Comm_N2InformationClass_SM,
++			SmInfo: &models.Amf_Comm_N2SmInformation{
 +				PduSessionId: sm.PDUSessionID,
-+				N2InfoContent: &models.N2InfoContent{
-+					NgapIeType: models.AmfCommunicationNgapIeType_PDU_RES_MOD_REQ,
++				N2InfoContent: &models.Amf_Comm_N2InfoContent{
++					NgapIeType: models.Amf_Comm_NgapIeType_PDU_RES_MOD_REQ,
 +					NgapData:   &models.RefToBinaryData{ContentId: "N2SmInformation"},
 +				},
 +				SNssai: sm.SNssai,
 +			},
 +		}
 +	}
-+	supi, apiPrefix := sm.Supi, sm.CommunicationClientApiPrefix
++	supi, apiPrefix, amfID := sm.Supi, sm.CommunicationClientApiPrefix, sm.AMFProfile.NfInstanceId
 +	txn.sends++
 +	sm.SMLock.Unlock()
 +
 +	notSent := true
-+	ctx, _, err := smf_context.GetSelf().GetTokenCtx(models.ServiceName_NAMF_COMM, models.NrfNfManagementNfType_AMF)
++	ctx, _, err := smf_context.GetSelf().GetTokenCtxForNFInstance(
++		models.Nrf_NFMgmt_ServiceName_NAMF_COMM, models.Nrf_NFMgmt_NFType_AMF, amfID)
 +	if err == nil {
 +		rsp, errTransfer := p.Consumer().N1N2MessageTransfer(ctx, supi, request, apiPrefix)
-+		if errTransfer == nil && rsp != nil && rsp.Cause == models.N1N2MessageTransferCause_N1_N2_TRANSFER_INITIATED {
++		if errTransfer == nil && rsp != nil &&
++			rsp.Cause == models.Amf_Comm_N1N2MessageTransferCause_N1_N2_TRANSFER_INITIATED {
 +			return
 +		}
 +		var apiError openapi.GenericOpenAPIError
 +		notSent = (errors.As(errTransfer, &apiError) && apiError.ErrorStatus >= 400 && apiError.ErrorStatus < 500) ||
-+			(errTransfer == nil && rsp != nil && rsp.Cause == models.N1N2MessageTransferCause_N1_MSG_NOT_TRANSFERRED)
++			(errTransfer == nil && rsp != nil &&
++				rsp.Cause == models.Amf_Comm_N1N2MessageTransferCause_N1_MSG_NOT_TRANSFERRED)
 +	}
 +
 +	sm.SMLock.Lock()
@@ -3945,9 +3986,12 @@ index 0000000..4161cf6
 +
 +// TS 29.512 §4.2.4.15: restore the old rates or remove the failed installation on N4.
 +func compensatePolicyLocked(sm *smf_context.SMContext, txn *policyTxn) bool {
++	if txn.processor == nil {
++		return false
++	}
 +	txn.restore()
 +	// Forced: after a failed PFCP rollback the local QER value does not prove the UPF has it.
-+	if _, err := applyPolicyN4Locked(sm, txn.decision, true); err != nil {
++	if _, err := txn.processor.applyPolicyN4Locked(sm, txn.decision, true); err != nil {
 +		logger.PduSessLog.Warnf("policy compensation N4 error: %v", err)
 +		return false
 +	}
@@ -4102,28 +4146,46 @@ index 0000000..4161cf6
 +		failPolicyLocked(sm, txn, "session_released")
 +	}
 +}
-diff --git a/internal/sbi/processor/sm_common.go b/internal/sbi/processor/sm_common.go
-index e0bd68e..6a5978f 100644
---- a/internal/sbi/processor/sm_common.go
-+++ b/internal/sbi/processor/sm_common.go
-@@ -46,6 +46,8 @@ func (p *Processor) sendSMContextStatusNotificationAndRemoveSMContext(
- 		p.SendReleaseNotification(smContext)
+diff --git a/internal/sbi/processor/resource_allocation.go b/internal/sbi/processor/resource_allocation.go
+index 0f8b537..63e73af 100644
+--- a/internal/sbi/processor/resource_allocation.go
++++ b/internal/sbi/processor/resource_allocation.go
+@@ -23,7 +23,7 @@ const (
+ // lockPolicyUpdate serializes the initial policy notification with a pending
+ // RAN procedure. The N2 handler acquires SMLock to complete that procedure.
+ func (p *Processor) lockPolicyUpdate(
+-	request *http.Request, sm *smf_context.SMContext, decision *models.Pcf_SMPolCtrl_SmPolicyDecision,
++	request *http.Request, sm *smf_context.SMContext, decision *models.Pcf_SMPolCtrl_SmPolicyDecision, notification bool,
+ ) (func(), int) {
+ 	ctx := context.Background()
+ 	if request != nil {
+@@ -67,7 +67,16 @@ func (p *Processor) lockPolicyUpdate(
+ 		unlock()
+ 		return nil, http.StatusInternalServerError
  	}
- 
-+	abortPolicyLocked(smContext)
-+	policyUpdates.Delete(smContext)
- 	smf_context.RemoveSMContext(smContext.Ref)
- }
- 
+-	allocation := preparePolicyAllocation(sm, decision)
++	// Local: a pending or failed dynamic policy update blocks every further one.
++	if policyBlockedLocked(sm) {
++		unlock()
++		return nil, http.StatusConflict
++	}
++	// Dynamic updates track their own N1/N2 procedure.
++	var allocation *smf_context.PolicyAllocation
++	if !isPolicyDelta(sm, decision, notification) {
++		allocation = preparePolicyAllocation(sm, decision)
++	}
+ 	sm.PendingPolicyAllocation = allocation
+ 	return func() {
+ 		if allocation != nil && sm.PendingPolicyAllocation == allocation && allocation.Decision != nil {
 diff --git a/internal/sbi/server.go b/internal/sbi/server.go
-index d8c3a15..e88362a 100644
+index e252b00..27f8056 100644
 --- a/internal/sbi/server.go
 +++ b/internal/sbi/server.go
-@@ -128,6 +128,7 @@ func (s *Server) Run(traceCtx context.Context, wg *sync.WaitGroup) error {
- 	if err != nil {
- 		return err
+@@ -142,6 +142,7 @@ func (s *Server) Run(traceCtx context.Context, wg *sync.WaitGroup) error {
  	}
-+	processor.StartPolicyDelivery(s.CancelContext())
+ 	// Only a registered profile has something to keep alive.
+ 	s.Consumer().StartHeartbeat(ctx, wg)
++	processor.StartPolicyDelivery(ctx)
  
  	wg.Add(1)
  	go s.startServer(wg)

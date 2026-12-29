@@ -1,18 +1,18 @@
 diff --git a/internal/context/ue.go b/internal/context/ue.go
-index eaabd12..d53764c 100644
+index 4723a34..81d8694 100644
 --- a/internal/context/ue.go
 +++ b/internal/context/ue.go
-@@ -102,6 +102,8 @@ type UeSmPolicyData struct {
- 	SubscriptionID         string
+@@ -115,6 +115,8 @@ type UeSmPolicyData struct {
+ 	SubscriptionID   string
  	// BSF Integration
  	BsfBindingId string
 +	// Established is set once the SM policy association was answered to the SMF.
 +	Established bool
  }
  
- // NewUeAMPolicyData returns created UeAMPolicyData data and insert this data to Ue.AMPolicyData with assolId as key
+ // Caller must hold AMPolicyMu while creating and initializing the policy.
 diff --git a/internal/sbi/api_policyauthorization.go b/internal/sbi/api_policyauthorization.go
-index df54ae1..989d0a7 100644
+index e97534a..36ff62c 100644
 --- a/internal/sbi/api_policyauthorization.go
 +++ b/internal/sbi/api_policyauthorization.go
 @@ -10,7 +10,10 @@
@@ -26,16 +26,14 @@ index df54ae1..989d0a7 100644
  
  	"github.com/gin-gonic/gin"
  
-@@ -272,7 +275,28 @@ func (s *Server) HTTPModAppSession(c *gin.Context) {
+@@ -272,6 +275,26 @@ func (s *Server) HTTPModAppSession(c *gin.Context) {
  		return
  	}
  
--	err = openapi.Deserialize(&appSessionContextUpdateData, requestBody, "application/json")
 +	if strings.HasPrefix(c.Params.ByName("appSessionId"), "cv-") {
 +		// TS 29.514 §4.2.3.2 and §5.6.2.43: the changes are nested under ascReqData.
 +		// The typed decode only checks names and types; the untyped one keeps the
 +		// difference between null and omitted that JSON Merge Patch needs.
-+		var patch models.AppSessionContextUpdateDataPatch
 +		var raw struct {
 +			AscReqData map[string]any `json:"ascReqData"`
 +		}
@@ -50,15 +48,14 @@ index df54ae1..989d0a7 100644
 +		}
 +		s.Processor().PatchCityAppSession(c, c.Params.ByName("appSessionId"), raw.AscReqData)
 +		return
-+	} else {
-+		err = openapi.Deserialize(&appSessionContextUpdateData, requestBody, "application/json")
 +	}
++
+ 	err = openapi.Deserialize(&patch, requestBody, "application/json")
  	if err != nil {
  		problemDetail := "[Request Body] " + err.Error()
- 		rsp := models.ProblemDetails{
 diff --git a/internal/sbi/processor/cityverse.go b/internal/sbi/processor/cityverse.go
 new file mode 100644
-index 0000000..9811388
+index 0000000..76b4811
 --- /dev/null
 +++ b/internal/sbi/processor/cityverse.go
 @@ -0,0 +1,442 @@
@@ -103,15 +100,15 @@ index 0000000..9811388
 +// those of TS 23.501 §5.7.4; 5qi 0 means a Session-AMBR request.
 +var cityPolicies = map[string]struct {
 +	var5qi  int32
-+	medType models.MediaType
++	medType models.Pcf_PolAuth_MediaType
 +}{
-+	"cityverse-data":        {9, models.MediaType_DATA},
-+	"cityverse-interactive": {7, models.MediaType_APPLICATION},
-+	"cityverse-voice":       {1, models.MediaType_AUDIO},
-+	"cityverse-conference":  {2, models.MediaType_VIDEO},
-+	"cityverse-gaming":      {3, models.MediaType_APPLICATION},
-+	"cityverse-stream":      {4, models.MediaType_VIDEO},
-+	"cityverse-session":     {0, models.MediaType_DATA},
++	"cityverse-data":        {9, models.Pcf_PolAuth_MediaType_DATA},
++	"cityverse-interactive": {7, models.Pcf_PolAuth_MediaType_APPLICATION},
++	"cityverse-voice":       {1, models.Pcf_PolAuth_MediaType_AUDIO},
++	"cityverse-conference":  {2, models.Pcf_PolAuth_MediaType_VIDEO},
++	"cityverse-gaming":      {3, models.Pcf_PolAuth_MediaType_APPLICATION},
++	"cityverse-stream":      {4, models.Pcf_PolAuth_MediaType_VIDEO},
++	"cityverse-session":     {0, models.Pcf_PolAuth_MediaType_DATA},
 +}
 +
 +// BitRate string, TS 29.571 §5.5.2.
@@ -148,8 +145,8 @@ index 0000000..9811388
 +// Preconditions for the caller (local): the AF has been authenticated as a
 +// trusted AF (req carries no verifiable AF identity), sm is the session bound to
 +// that request, and there is at most one CityVerse AF session per PDU session.
-+func cityDecision(req *models.AppSessionContextReqData, sm *pcf_context.UeSmPolicyData,
-+) (*models.SmPolicyDecision, error) {
++func cityDecision(req *models.Pcf_PolAuth_AppSessionContextReqData, sm *pcf_context.UeSmPolicyData,
++) (*models.Pcf_SMPolCtrl_SmPolicyDecision, error) {
 +	if req == nil || sm == nil || sm.PolicyContext == nil || sm.PolicyDecision == nil {
 +		return nil, errors.New("no request or no established SM policy association")
 +	}
@@ -165,13 +162,13 @@ index 0000000..9811388
 +
 +	// MediaComponent, TS 29.514 §5.6.2.7. Local: exactly component 1, enabled.
 +	comp, ok := req.MedComponents["1"]
-+	if !ok || len(req.MedComponents) != 1 || comp.MedCompN != 1 || comp.FStatus != models.FlowStatus_ENABLED {
++	if !ok || len(req.MedComponents) != 1 || comp.MedCompN != 1 || comp.FStatus != models.Pcf_PolAuth_FlowStatus_ENABLED {
 +		return nil, errors.New("exactly one enabled media component with medCompN 1 is required")
 +	}
 +	rest := comp
 +	rest.AfAppId, rest.MedCompN, rest.MedType, rest.FStatus, rest.MedSubComps = "", 0, "", "", nil
 +	rest.MarBwUl, rest.MarBwDl, rest.MirBwUl, rest.MirBwDl = "", "", "", ""
-+	if !reflect.DeepEqual(rest, models.MediaComponent{}) {
++	if !reflect.DeepEqual(rest, models.Pcf_PolAuth_MediaComponent{}) {
 +		return nil, errors.New("unsupported media component attribute")
 +	}
 +	appID := comp.AfAppId
@@ -216,16 +213,16 @@ index 0000000..9811388
 +	if len(comp.MedSubComps) < 1 || len(comp.MedSubComps) > 2 {
 +		return nil, errors.New("one or two media subcomponents are required")
 +	}
-+	servers := map[models.FlowDirection]netip.AddrPort{}
++	servers := map[models.Pcf_SMPolCtrl_FlowDirection]netip.AddrPort{}
 +	var server netip.AddrPort
 +	for key, sub := range comp.MedSubComps {
-+		if sub.FNum <= 0 || key != strconv.Itoa(int(sub.FNum)) || sub.FStatus != models.FlowStatus_ENABLED ||
++		if sub.FNum <= 0 || key != strconv.Itoa(int(sub.FNum)) || sub.FStatus != models.Pcf_PolAuth_FlowStatus_ENABLED ||
 +			len(sub.FDescs) != 1 {
 +			return nil, errors.New("each subcomponent needs a matching fNum, ENABLED and one flow description")
 +		}
 +		other := sub
 +		other.FNum, other.FStatus, other.FDescs, other.MarBwUl, other.MarBwDl = 0, "", nil, "", ""
-+		if !reflect.DeepEqual(other, models.MediaSubComponent{}) {
++		if !reflect.DeepEqual(other, models.Pcf_PolAuth_MediaSubComponent{}) {
 +			return nil, errors.New("unsupported media subcomponent attribute")
 +		}
 +		direction, endpoint, errFlow := cityFlow(sub.FDescs[0], ueIP)
@@ -238,7 +235,7 @@ index 0000000..9811388
 +		servers[direction], server = endpoint, endpoint
 +
 +		text, unused, want := sub.MarBwUl, sub.MarBwDl, marUL
-+		if direction == models.FlowDirection_DOWNLINK {
++		if direction == models.Pcf_SMPolCtrl_FlowDirection_DOWNLINK {
 +			text, unused, want = sub.MarBwDl, sub.MarBwUl, marDL
 +		}
 +		got, errRate := cityKbps(text)
@@ -246,8 +243,8 @@ index 0000000..9811388
 +			return nil, errors.New("subcomponent marBw must match the media component for its direction only")
 +		}
 +	}
-+	_, hasUL := servers[models.FlowDirection_UPLINK]
-+	_, hasDL := servers[models.FlowDirection_DOWNLINK]
++	_, hasUL := servers[models.Pcf_SMPolCtrl_FlowDirection_UPLINK]
++	_, hasDL := servers[models.Pcf_SMPolCtrl_FlowDirection_DOWNLINK]
 +	if hasUL != (marUL != 0) || hasDL != (marDL != 0) {
 +		return nil, errors.New("component marBw and flow directions do not match")
 +	}
@@ -299,7 +296,7 @@ index 0000000..9811388
 +	}
 +
 +	// QosData, TS 29.512 §5.6.2.8; MBR/MFBR enforcement TS 23.501 §5.7.1.8.
-+	qos := &models.QosData{QosId: cityQosID, Var5qi: policy.var5qi, Arp: arp}
++	qos := &models.Pcf_SMPolCtrl_QosData{QosId: cityQosID, Var5qi: policy.var5qi, Arp: arp}
 +	maxUL, maxDL := marUL, marDL
 +	// Local QER requirement of the SMF: one QER needs both MBR values. The unused
 +	// direction repeats the other one; it gets no flow filter and no PCC rule.
@@ -320,27 +317,27 @@ index 0000000..9811388
 +	// TS 29.512 §4.2.6.2.1: a new dynamic PCC rule has exactly one refTcData, with
 +	// its traffContDecs entry unless already provisioned. Local: one gate, always
 +	// open, shared by both legs.
-+	decision := &models.SmPolicyDecision{
-+		PccRules: map[string]*models.PccRule{},
-+		QosDecs:  map[string]*models.QosData{cityQosID: qos},
-+		TraffContDecs: map[string]*models.TrafficControlData{
-+			cityTcID: {TcId: cityTcID, FlowStatus: models.FlowStatus_ENABLED},
++	decision := &models.Pcf_SMPolCtrl_SmPolicyDecision{
++		PccRules: map[string]*models.Pcf_SMPolCtrl_PccRule{},
++		QosDecs:  map[string]*models.Pcf_SMPolCtrl_QosData{cityQosID: qos},
++		TraffContDecs: map[string]*models.Pcf_SMPolCtrl_TrafficControlData{
++			cityTcID: {TcId: cityTcID, FlowStatus: models.Pcf_PolAuth_FlowStatus_ENABLED},
 +		},
 +	}
 +	for direction, endpoint := range servers {
 +		id, precedence := cityUplink, cityUplinkPrecedence
-+		if direction == models.FlowDirection_DOWNLINK {
++		if direction == models.Pcf_SMPolCtrl_FlowDirection_DOWNLINK {
 +			id, precedence = cityDownlink, cityDownlinkPrecedence
 +		}
-+		decision.PccRules[id] = &models.PccRule{
++		decision.PccRules[id] = &models.Pcf_SMPolCtrl_PccRule{
 +			PccRuleId:  id,
 +			Precedence: precedence,
 +			RefQosData: []string{cityQosID},
 +			RefTcData:  []string{cityTcID},
-+			FlowInfos: []models.FlowInformation{{
++			FlowInfos: []models.Pcf_SMPolCtrl_FlowInformation{{
 +				FlowDescription: fmt.Sprintf("permit out 17 from %s %d to %s",
 +					endpoint.Addr(), endpoint.Port(), ueIP),
-+				FlowDirection:     direction,
++				FlowDirection:     models.Pcf_SMPolCtrl_FlowDirectionRm(direction),
 +				PacketFilterUsage: true,
 +			}},
 +		}
@@ -350,9 +347,9 @@ index 0000000..9811388
 +
 +// cityBinding checks the request against the SM policy context. Local: every
 +// identifier is mandatory and only IPv4 PDU sessions are supported.
-+func cityBinding(req *models.AppSessionContextReqData, ctx *models.SmPolicyContextData) (netip.Addr, error) {
++func cityBinding(req *models.Pcf_PolAuth_AppSessionContextReqData, ctx *models.Pcf_SMPolCtrl_SmPolicyContextData) (netip.Addr, error) {
 +	mismatch := errors.New("request does not match the PDU session")
-+	if ctx.PduSessionType != models.PduSessionType_IPV4 || req.UeIpv6 != "" || req.UeMac != "" ||
++	if ctx == nil || ctx.PduSessionType != models.PduSessionType_IPV4 || req.UeIpv6 != "" || req.UeMac != "" ||
 +		req.Supi == "" || req.Supi != ctx.Supi || req.Dnn == "" || req.Dnn != ctx.Dnn ||
 +		req.SliceInfo == nil || ctx.SliceInfo == nil || req.SliceInfo.Sst != ctx.SliceInfo.Sst ||
 +		!strings.EqualFold(req.SliceInfo.Sd, ctx.SliceInfo.Sd) {
@@ -370,21 +367,21 @@ index 0000000..9811388
 +//
 +//	UL: permit in 17 from <ueIPv4> to <serverIPv4> <port>
 +//	DL: permit out 17 from <serverIPv4> <port> to <ueIPv4>
-+func cityFlow(text string, ueIP netip.Addr) (models.FlowDirection, netip.AddrPort, error) {
++func cityFlow(text string, ueIP netip.Addr) (models.Pcf_SMPolCtrl_FlowDirection, netip.AddrPort, error) {
 +	invalid := fmt.Errorf("unsupported flow description %q", text)
-+	var direction models.FlowDirection
++	var direction models.Pcf_SMPolCtrl_FlowDirection
 +	var ue, address, port string
 +	tokens := strings.Fields(text)
 +	switch {
 +	case len(tokens) != 8:
 +		return "", netip.AddrPort{}, invalid
 +	case tokens[1] == "in":
-+		direction, ue, address, port = models.FlowDirection_UPLINK, tokens[4], tokens[6], tokens[7]
++		direction, ue, address, port = models.Pcf_SMPolCtrl_FlowDirection_UPLINK, tokens[4], tokens[6], tokens[7]
 +	default:
-+		direction, address, port, ue = models.FlowDirection_DOWNLINK, tokens[4], tokens[5], tokens[7]
++		direction, address, port, ue = models.Pcf_SMPolCtrl_FlowDirection_DOWNLINK, tokens[4], tokens[5], tokens[7]
 +	}
 +	expected := fmt.Sprintf("permit out 17 from %s %s to %s", address, port, ue)
-+	if direction == models.FlowDirection_UPLINK {
++	if direction == models.Pcf_SMPolCtrl_FlowDirection_UPLINK {
 +		expected = fmt.Sprintf("permit in 17 from %s to %s %s", ue, address, port)
 +	}
 +	server, errServer := netip.ParseAddr(address)
@@ -398,7 +395,7 @@ index 0000000..9811388
 +
 +// citySessionRule returns the session rule the stock PCF created for the PDU
 +// session (SessionRule, TS 29.512 §5.6.2.7).
-+func citySessionRule(sm *pcf_context.UeSmPolicyData) (string, *models.SessionRule, error) {
++func citySessionRule(sm *pcf_context.UeSmPolicyData) (string, *models.Pcf_SMPolCtrl_SessionRule, error) {
 +	id := fmt.Sprintf("SessRuleId-%d", sm.PolicyContext.PduSessionId)
 +	rule := sm.PolicyDecision.SessRules[id]
 +	if rule == nil || rule.AuthSessAmbr == nil || rule.AuthDefQos == nil {
@@ -410,7 +407,7 @@ index 0000000..9811388
 +// cityCopySessionRule copies a session rule deeply. The stock PCF shares the
 +// AuthSessAmbr pointer with PolicyContext.SubsSessAmbr, so neither may be
 +// changed in place.
-+func cityCopySessionRule(rule *models.SessionRule) *models.SessionRule {
++func cityCopySessionRule(rule *models.Pcf_SMPolCtrl_SessionRule) *models.Pcf_SMPolCtrl_SessionRule {
 +	result := *rule
 +	if rule.AuthSessAmbr != nil {
 +		ambr := *rule.AuthSessAmbr
@@ -443,7 +440,7 @@ index 0000000..9811388
 +// §5.7.2.6, TS 23.503 §6.4). Local: never above the subscribed value. The user's
 +// additional consent is checked by the AF, not here.
 +func citySessionDecision(sm *pcf_context.UeSmPolicyData, uplink, downlink uint64,
-+) (*models.SmPolicyDecision, error) {
++) (*models.Pcf_SMPolCtrl_SmPolicyDecision, error) {
 +	id, current, err := citySessionRule(sm)
 +	if err != nil {
 +		return nil, err
@@ -461,33 +458,33 @@ index 0000000..9811388
 +	if *rule.AuthSessAmbr == *current.AuthSessAmbr {
 +		return nil, errCityUnchanged
 +	}
-+	return &models.SmPolicyDecision{SessRules: map[string]*models.SessionRule{id: rule}}, nil
++	return &models.Pcf_SMPolCtrl_SmPolicyDecision{SessRules: map[string]*models.Pcf_SMPolCtrl_SessionRule{id: rule}}, nil
 +}
 +
 +// cityRemoval returns the delta that revokes applied: a null map entry removes a
 +// PCC rule, QoS data or traffic control data (TS 29.512 §5.6.2.4), and the
 +// session rule returns in full to its current value. Call it BEFORE applied is merged into
 +// sm.PolicyDecision and keep the result with the AF session.
-+func cityRemoval(applied *models.SmPolicyDecision, sm *pcf_context.UeSmPolicyData,
-+) (*models.SmPolicyDecision, error) {
++func cityRemoval(applied *models.Pcf_SMPolCtrl_SmPolicyDecision, sm *pcf_context.UeSmPolicyData,
++) (*models.Pcf_SMPolCtrl_SmPolicyDecision, error) {
 +	if applied == nil || sm == nil || sm.PolicyDecision == nil {
 +		return nil, errors.New("no applied or current policy decision")
 +	}
-+	removal := &models.SmPolicyDecision{}
++	removal := &models.Pcf_SMPolCtrl_SmPolicyDecision{}
 +	if len(applied.PccRules) != 0 {
-+		removal.PccRules = map[string]*models.PccRule{}
++		removal.PccRules = map[string]*models.Pcf_SMPolCtrl_PccRule{}
 +		for id := range applied.PccRules {
 +			removal.PccRules[id] = nil
 +		}
 +	}
 +	if len(applied.QosDecs) != 0 {
-+		removal.QosDecs = map[string]*models.QosData{}
++		removal.QosDecs = map[string]*models.Pcf_SMPolCtrl_QosData{}
 +		for id := range applied.QosDecs {
 +			removal.QosDecs[id] = nil
 +		}
 +	}
 +	if len(applied.TraffContDecs) != 0 {
-+		removal.TraffContDecs = map[string]*models.TrafficControlData{}
++		removal.TraffContDecs = map[string]*models.Pcf_SMPolCtrl_TrafficControlData{}
 +		for id := range applied.TraffContDecs {
 +			removal.TraffContDecs[id] = nil
 +		}
@@ -498,7 +495,7 @@ index 0000000..9811388
 +			return nil, fmt.Errorf("no session rule %s to restore", id)
 +		}
 +		if removal.SessRules == nil {
-+			removal.SessRules = map[string]*models.SessionRule{}
++			removal.SessRules = map[string]*models.Pcf_SMPolCtrl_SessionRule{}
 +		}
 +		removal.SessRules[id] = cityCopySessionRule(original)
 +	}
@@ -506,10 +503,10 @@ index 0000000..9811388
 +}
 diff --git a/internal/sbi/processor/cityverse_af.go b/internal/sbi/processor/cityverse_af.go
 new file mode 100644
-index 0000000..ac3601b
+index 0000000..c11a431
 --- /dev/null
 +++ b/internal/sbi/processor/cityverse_af.go
-@@ -0,0 +1,1019 @@
+@@ -0,0 +1,1035 @@
 +package processor
 +
 +import (
@@ -535,7 +532,7 @@ index 0000000..ac3601b
 +
 +	"github.com/free5gc/openapi"
 +	"github.com/free5gc/openapi/models"
-+	"github.com/free5gc/openapi/pcf/SMPolicyControl"
++	"github.com/free5gc/openapi/pcf/SMPolCtrl"
 +	pcf_context "github.com/free5gc/pcf/internal/context"
 +	"github.com/free5gc/pcf/internal/logger"
 +	"github.com/free5gc/pcf/internal/util"
@@ -589,20 +586,20 @@ index 0000000..ac3601b
 +type citySession struct {
 +	id, supi, smPolicyID string
 +	// appCtx and applied are replaced, never changed in place.
-+	appCtx  *models.AppSessionContext
-+	applied *models.SmPolicyDecision
++	appCtx  *models.Pcf_PolAuth_AppSessionContext
++	applied *models.Pcf_SMPolCtrl_SmPolicyDecision
 +	// removal is generated before the first application and reverts to the
 +	// values the PDU session had then.
-+	removal *models.SmPolicyDecision
++	removal *models.Pcf_SMPolCtrl_SmPolicyDecision
 +	created bool // the SMF accepted the initial provisioning
 +	busy    bool // an SM policy update notification is in flight
 +	// uncertain: the SMF may or may not have applied the last notification.
 +	uncertain bool
 +	// TS 29.512 §4.2.4.15: retain the previous decision for a failed modification.
-+	prevCtx        *models.AppSessionContext
-+	prevApplied    *models.SmPolicyDecision
++	prevCtx        *models.Pcf_PolAuth_AppSessionContext
++	prevApplied    *models.Pcf_SMPolCtrl_SmPolicyDecision
 +	holdUL, holdDL float64 // GBR reserved while the notification outcome is unknown
-+	reported       models.RuleStatus
++	reported       models.Pcf_SMPolCtrl_RuleStatus
 +	settled        bool // the outcome of the last Session-AMBR change is already reconciled
 +	partial        bool // a failed creation left an installed subset
 +	// released: the AF deleted it, but the SMF may still report that the removal failed.
@@ -621,7 +618,7 @@ index 0000000..ac3601b
 +	cityTerminated = map[string]*citySession{}
 +)
 +
-+func isCityRequest(req *models.AppSessionContextReqData) bool {
++func isCityRequest(req *models.Pcf_PolAuth_AppSessionContextReqData) bool {
 +	if strings.HasPrefix(req.AfAppId, cityAppPrefix) {
 +		return true
 +	}
@@ -661,7 +658,7 @@ index 0000000..ac3601b
 +// cityCurrentLocked reports whether session still belongs to the live SM policy.
 +func (p *Processor) cityCurrentLocked(sm *pcf_context.UeSmPolicyData, session *citySession) bool {
 +	val, ok := p.Context().UePool.Load(session.supi)
-+	return ok && val.(*pcf_context.UeContext).SmPolicyData[session.smPolicyID] == sm && citySessions[sm] == session
++	return ok && val.(*pcf_context.UeContext).LoadSmPolicy(session.smPolicyID) == sm && citySessions[sm] == session
 +}
 +
 +func (p *Processor) cityFindLocked(id string) (*pcf_context.UeSmPolicyData, *citySession) {
@@ -707,7 +704,7 @@ index 0000000..ac3601b
 +	})
 +	// The arguments are read here, under cityMu; the sending does not hold it.
 +	go citySendTermination(session.appCtx.AscReqData.NotifUri,
-+		util.GetResourceUri(models.ServiceName_NPCF_POLICYAUTHORIZATION, session.id))
++		util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_POLICYAUTHORIZATION, session.id))
 +}
 +
 +// citySendTermination sends the termination request of TS 29.514 §5.5.3 once.
@@ -715,8 +712,8 @@ index 0000000..ac3601b
 +// because they contain the notifUri.
 +func citySendTermination(notifURI, resURI string) {
 +	// TerminationInfo, TS 29.514 §4.2.5.3.
-+	body, err := json.Marshal(models.TerminationInfo{
-+		TermCause: models.PcfPolicyAuthorizationTerminationCause_PDU_SESSION_TERMINATION,
++	body, err := json.Marshal(models.Pcf_PolAuth_TerminationInfo{
++		TermCause: models.Pcf_PolAuth_TerminationCause_PDU_SESSION_TERMINATION,
 +		ResUri:    resURI,
 +	})
 +	if err != nil {
@@ -758,19 +755,25 @@ index 0000000..ac3601b
 +
 +// cityBindLocked performs the session binding. Local: only the SUPI's own SM
 +// policies are searched and exactly one established one has to match.
-+func (p *Processor) cityBindLocked(req *models.AppSessionContextReqData,
++func (p *Processor) cityBindLocked(req *models.Pcf_PolAuth_AppSessionContextReqData,
 +) (*pcf_context.UeSmPolicyData, string, error) {
 +	var found *pcf_context.UeSmPolicyData
 +	var foundID string
 +	matches := 0
 +	if val, ok := p.Context().UePool.Load(req.Supi); ok && req.Supi != "" {
-+		for id, sm := range val.(*pcf_context.UeContext).SmPolicyData {
-+			if sm == nil || !sm.Established || sm.PolicyContext == nil || sm.PolicyDecision == nil {
++		ue := val.(*pcf_context.UeContext)
++		ue.SmPolicyMu.RLock()
++		policies := maps.Clone(ue.SmPolicyData)
++		ue.SmPolicyMu.RUnlock()
++		for id, sm := range policies {
++			if sm == nil || !sm.Established {
 +				continue
 +			}
-+			if _, err := cityBinding(req, sm.PolicyContext); err == nil {
++			sm.ReportsMu.Lock()
++			if _, err := cityBinding(req, sm.PolicyContext); err == nil && sm.PolicyDecision != nil {
 +				found, foundID, matches = sm, id, matches+1
 +			}
++			sm.ReportsMu.Unlock()
 +		}
 +	}
 +	if matches != 1 {
@@ -781,7 +784,7 @@ index 0000000..ac3601b
 +
 +// postCityAppSession handles the initial provisioning of service information,
 +// TS 29.514 §4.2.2.
-+func (p *Processor) postCityAppSession(c *gin.Context, appCtx *models.AppSessionContext) {
++func (p *Processor) postCityAppSession(c *gin.Context, appCtx *models.Pcf_PolAuth_AppSessionContext) {
 +	req := appCtx.AscReqData
 +	if !cityNotifyAllowed(req.NotifUri, c.Request.RemoteAddr) {
 +		cityFail(c, cityProblem(http.StatusBadRequest, util.ERROR_REQUEST_PARAMETERS,
@@ -801,17 +804,19 @@ index 0000000..ac3601b
 +		return
 +	}
 +	logger.PolicyAuthLog.Infof("App Session Id[%s] Create", id)
-+	c.Header("Location", util.GetResourceUri(models.ServiceName_NPCF_POLICYAUTHORIZATION, id))
++	c.Header("Location", util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_POLICYAUTHORIZATION, id))
 +	c.JSON(http.StatusCreated, appCtx)
 +}
 +
-+func (p *Processor) createCityLocked(appCtx *models.AppSessionContext) (string, *models.ProblemDetails) {
++func (p *Processor) createCityLocked(appCtx *models.Pcf_PolAuth_AppSessionContext) (string, *models.ProblemDetails) {
 +	req := appCtx.AscReqData
 +	sm, smPolicyID, err := p.cityBindLocked(req)
 +	if err != nil {
 +		// TS 29.514 §4.2.2.2: the session binding failed.
 +		return "", cityProblem(http.StatusInternalServerError, util.PDU_SESSION_NOT_AVAILABLE, err.Error())
 +	}
++	sm.ReportsMu.Lock()
++	defer sm.ReportsMu.Unlock()
 +	old := citySessions[sm]
 +	if old != nil && !old.released {
 +		return "", cityConflict(old)
@@ -833,7 +838,7 @@ index 0000000..ac3601b
 +		return "", cityProblem(http.StatusInternalServerError, "SYSTEM_FAILURE", err.Error())
 +	}
 +	// Local: no optional Npcf_PolicyAuthorization feature applies to these.
-+	appCtx.AscRespData = &models.AppSessionContextRespData{SuppFeat: "0"}
++	appCtx.AscRespData = &models.Pcf_PolAuth_AppSessionContextRespData{SuppFeat: "0"}
 +	session := &citySession{
 +		id:         id,
 +		supi:       req.Supi,
@@ -879,7 +884,7 @@ index 0000000..ac3601b
 +	c.JSON(http.StatusOK, appCtx)
 +}
 +
-+func (p *Processor) getCityLocked(id string) (*models.AppSessionContext, *models.ProblemDetails) {
++func (p *Processor) getCityLocked(id string) (*models.Pcf_PolAuth_AppSessionContext, *models.ProblemDetails) {
 +	if _, session := p.cityFindLocked(id); session != nil {
 +		return session.appCtx, nil
 +	}
@@ -911,7 +916,7 @@ index 0000000..ac3601b
 +}
 +
 +func (p *Processor) patchCityLocked(id string, patch map[string]any,
-+) (*models.AppSessionContext, *models.ProblemDetails) {
++) (*models.Pcf_PolAuth_AppSessionContext, *models.ProblemDetails) {
 +	sm, session := p.cityFindLocked(id)
 +	if session == nil {
 +		if cityTerminated[id] != nil {
@@ -919,6 +924,8 @@ index 0000000..ac3601b
 +		}
 +		return nil, cityNotFound()
 +	}
++	sm.ReportsMu.Lock()
++	defer sm.ReportsMu.Unlock()
 +	if session.busy || session.uncertain {
 +		return nil, cityConflict(session)
 +	}
@@ -932,7 +939,7 @@ index 0000000..ac3601b
 +	}
 +
 +	// The GBR this resource already holds is available to its replacement.
-+	shadow := *sm
++	shadow := pcf_context.UeSmPolicyData{PolicyContext: sm.PolicyContext, PolicyDecision: sm.PolicyDecision}
 +	heldUL, heldDL := cityGbr(sm.PolicyDecision.QosDecs[cityQosID])
 +	if sm.RemainGbrUL != nil {
 +		remain := *sm.RemainGbrUL + heldUL
@@ -943,7 +950,7 @@ index 0000000..ac3601b
 +		shadow.RemainGbrDL = &remain
 +	}
 +	decision, err := cityDecision(next, &shadow)
-+	result := &models.AppSessionContext{AscReqData: next, AscRespData: session.appCtx.AscRespData}
++	result := &models.Pcf_PolAuth_AppSessionContext{AscReqData: next, AscRespData: session.appCtx.AscRespData}
 +	// A retry without a change is not sent: the SMF cannot take an empty change.
 +	if errors.Is(err, errCityUnchanged) || (err == nil && len(decision.QosDecs) != 0 &&
 +		reflect.DeepEqual(decision, session.applied)) {
@@ -963,8 +970,8 @@ index 0000000..ac3601b
 +
 +// cityPatched returns a copy of old with patch applied; old is not changed. The
 +// caller still has to authorize the result.
-+func cityPatched(old *models.AppSessionContextReqData, patch map[string]any,
-+) (*models.AppSessionContextReqData, *models.ProblemDetails) {
++func cityPatched(old *models.Pcf_PolAuth_AppSessionContextReqData, patch map[string]any,
++) (*models.Pcf_PolAuth_AppSessionContextReqData, *models.ProblemDetails) {
 +	invalid := func(detail string) *models.ProblemDetails {
 +		return cityProblem(http.StatusBadRequest, util.ERROR_REQUEST_PARAMETERS, detail)
 +	}
@@ -992,7 +999,7 @@ index 0000000..ac3601b
 +	}
 +
 +	var target, merged map[string]any
-+	next := &models.AppSessionContextReqData{}
++	next := &models.Pcf_PolAuth_AppSessionContextReqData{}
 +	encoded, err := json.Marshal(old)
 +	if err == nil {
 +		err = json.Unmarshal(encoded, &target)
@@ -1045,14 +1052,14 @@ index 0000000..ac3601b
 +	return result
 +}
 +
-+func cityAppID(req *models.AppSessionContextReqData) string {
++func cityAppID(req *models.Pcf_PolAuth_AppSessionContextReqData) string {
 +	if id := req.MedComponents["1"].AfAppId; id != "" {
 +		return id
 +	}
 +	return req.AfAppId
 +}
 +
-+func citySameFlows(a, b models.MediaComponent) bool {
++func citySameFlows(a, b models.Pcf_PolAuth_MediaComponent) bool {
 +	if len(a.MedSubComps) != len(b.MedSubComps) {
 +		return false
 +	}
@@ -1089,6 +1096,8 @@ index 0000000..ac3601b
 +	if session == nil {
 +		return cityNotFound()
 +	}
++	sm.ReportsMu.Lock()
++	defer sm.ReportsMu.Unlock()
 +	if session.busy || session.uncertain {
 +		return cityConflict(session)
 +	}
@@ -1098,11 +1107,11 @@ index 0000000..ac3601b
 +	// Only what is installed is removed, which may be a subset after a partial success.
 +	delta.PccRules, delta.QosDecs = maps.Clone(delta.PccRules), maps.Clone(delta.QosDecs)
 +	delta.TraffContDecs = maps.Clone(delta.TraffContDecs)
-+	maps.DeleteFunc(delta.TraffContDecs, func(id string, _ *models.TrafficControlData) bool {
++	maps.DeleteFunc(delta.TraffContDecs, func(id string, _ *models.Pcf_SMPolCtrl_TrafficControlData) bool {
 +		return sm.PolicyDecision.TraffContDecs[id] == nil
 +	})
-+	maps.DeleteFunc(delta.PccRules, func(id string, _ *models.PccRule) bool { return sm.PolicyDecision.PccRules[id] == nil })
-+	maps.DeleteFunc(delta.QosDecs, func(id string, _ *models.QosData) bool { return sm.PolicyDecision.QosDecs[id] == nil })
++	maps.DeleteFunc(delta.PccRules, func(id string, _ *models.Pcf_SMPolCtrl_PccRule) bool { return sm.PolicyDecision.PccRules[id] == nil })
++	maps.DeleteFunc(delta.QosDecs, func(id string, _ *models.Pcf_SMPolCtrl_QosData) bool { return sm.PolicyDecision.QosDecs[id] == nil })
 +
 +	// The subscription may meanwhile have replaced the authorized Session-AMBR.
 +	// The SMF cannot take an empty change, so nothing is sent then.
@@ -1133,7 +1142,7 @@ index 0000000..ac3601b
 +// cityApplyLocked sends delta to the SMF and updates the PCF policy only if the
 +// SMF accepted it. It releases cityMu while waiting and returns with it held.
 +func (p *Processor) cityApplyLocked(sm *pcf_context.UeSmPolicyData, session *citySession,
-+	delta *models.SmPolicyDecision,
++	delta *models.Pcf_SMPolCtrl_SmPolicyDecision,
 +) *models.ProblemDetails {
 +	// Aggregate GBR bookkeeping: an increase is reserved before sending, a
 +	// decrease is released only after acceptance.
@@ -1148,14 +1157,16 @@ index 0000000..ac3601b
 +	// SmPolicyNotification, TS 29.512 §5.6.2.5: only the delta of
 +	// SmPolicyDecision (§5.6.2.4).
 +	uri := sm.PolicyContext.NotificationUri
-+	notification := &models.SmPolicyNotification{
-+		ResourceUri:      util.GetResourceUri(models.ServiceName_NPCF_SMPOLICYCONTROL, session.smPolicyID),
++	notification := &models.Pcf_SMPolCtrl_SmPolicyNotification{
++		ResourceUri:      util.GetResourceUri(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL, session.smPolicyID),
 +		SmPolicyDecision: delta,
 +	}
 +	session.busy, session.partial = true, false
++	sm.ReportsMu.Unlock()
 +	cityMu.Unlock()
 +	problem, unknown, partial := p.citySendPolicy(uri, notification)
 +	cityMu.Lock()
++	sm.ReportsMu.Lock()
 +	session.busy = false
 +
 +	// A rule report overrides the answer to the notification (TS 29.512 §§4.2.4.15, 4.2.4.21).
@@ -1166,7 +1177,7 @@ index 0000000..ac3601b
 +	if status != "" && !earlier {
 +		cityAddGbr(sm, holdUL, holdDL)
 +		session.uncertain, session.settled = false, true
-+		if status == models.RuleStatus_INACTIVE && p.cityCurrentLocked(sm, session) {
++		if status == models.Pcf_SMPolCtrl_RuleStatus_INACTIVE && p.cityCurrentLocked(sm, session) {
 +			if len(session.removal.SessRules) != 0 {
 +				cityCommit(sm, session.removal)
 +				session.applied, session.prevCtx, session.prevApplied = nil, nil, nil
@@ -1178,7 +1189,7 @@ index 0000000..ac3601b
 +			"the SMF reported a resource allocation failure")
 +	}
 +	// TS 29.512 §4.2.3.16: partial success.
-+	var accepted *models.SmPolicyDecision
++	var accepted *models.Pcf_SMPolCtrl_SmPolicyDecision
 +	if partial != nil {
 +		problem = cityProblem(http.StatusForbidden, util.REQUESTED_SERVICE_TEMPORARILY_NOT_AUTHORIZED,
 +			"the SMF did not install the complete policy")
@@ -1234,10 +1245,10 @@ index 0000000..ac3601b
 +// cityAccepted returns the part of a PCC rule delta to commit after a partial
 +// success, TS 29.512 §4.2.3.16. nil: nothing of delta is to be committed, which
 +// includes any Session-AMBR failure and a report naming none of its rules.
-+func cityAccepted(sm *pcf_context.UeSmPolicyData, delta *models.SmPolicyDecision,
-+	reports []models.PartialSuccessReport,
-+) *models.SmPolicyDecision {
-+	failed := map[string]models.RuleStatus{}
++func cityAccepted(sm *pcf_context.UeSmPolicyData, delta *models.Pcf_SMPolCtrl_SmPolicyDecision,
++	reports []models.Pcf_SMPolCtrl_PartialSuccessReport,
++) *models.Pcf_SMPolCtrl_SmPolicyDecision {
++	failed := map[string]models.Pcf_SMPolCtrl_RuleStatus{}
 +	for _, report := range reports {
 +		for _, rule := range report.RuleReports {
 +			for _, id := range rule.PccRuleIds {
@@ -1245,7 +1256,7 @@ index 0000000..ac3601b
 +			}
 +		}
 +	}
-+	accepted := &models.SmPolicyDecision{
++	accepted := &models.Pcf_SMPolCtrl_SmPolicyDecision{
 +		PccRules: maps.Clone(delta.PccRules), QosDecs: delta.QosDecs, TraffContDecs: delta.TraffContDecs,
 +	}
 +	named, succeeded := false, false
@@ -1255,7 +1266,7 @@ index 0000000..ac3601b
 +		case !ok:
 +			succeeded = true
 +			continue
-+		case status == models.RuleStatus_INACTIVE:
++		case status == models.Pcf_SMPolCtrl_RuleStatus_INACTIVE:
 +			accepted.PccRules[id] = nil
 +		default:
 +			delete(accepted.PccRules, id)
@@ -1266,11 +1277,11 @@ index 0000000..ac3601b
 +		return nil
 +	}
 +	rules := cityMerge(sm.PolicyDecision.PccRules, accepted.PccRules,
-+		func(r models.PccRule) *models.PccRule { return &r })
++		func(r models.Pcf_SMPolCtrl_PccRule) *models.Pcf_SMPolCtrl_PccRule { return &r })
 +	// The two legs share one QoS data and one traffic control data.
 +	if rules[cityUplink] == nil && rules[cityDownlink] == nil {
-+		accepted.QosDecs = map[string]*models.QosData{cityQosID: nil}
-+		accepted.TraffContDecs = map[string]*models.TrafficControlData{cityTcID: nil}
++		accepted.QosDecs = map[string]*models.Pcf_SMPolCtrl_QosData{cityQosID: nil}
++		accepted.TraffContDecs = map[string]*models.Pcf_SMPolCtrl_TrafficControlData{cityTcID: nil}
 +	} else if !succeeded || delta.QosDecs[cityQosID] == nil {
 +		accepted.QosDecs, accepted.TraffContDecs = nil, nil
 +	}
@@ -1278,8 +1289,8 @@ index 0000000..ac3601b
 +}
 +
 +// cityInstalled returns the CityVerse PCC rules of the PCF policy, or nil.
-+func cityInstalled(sm *pcf_context.UeSmPolicyData) *models.SmPolicyDecision {
-+	rules := map[string]*models.PccRule{}
++func cityInstalled(sm *pcf_context.UeSmPolicyData) *models.Pcf_SMPolCtrl_SmPolicyDecision {
++	rules := map[string]*models.Pcf_SMPolCtrl_PccRule{}
 +	for _, id := range []string{cityUplink, cityDownlink} {
 +		if rule := sm.PolicyDecision.PccRules[id]; rule != nil {
 +			rules[id] = rule
@@ -1288,10 +1299,10 @@ index 0000000..ac3601b
 +	if len(rules) == 0 {
 +		return nil
 +	}
-+	return &models.SmPolicyDecision{
++	return &models.Pcf_SMPolCtrl_SmPolicyDecision{
 +		PccRules: rules,
-+		QosDecs:  map[string]*models.QosData{cityQosID: sm.PolicyDecision.QosDecs[cityQosID]},
-+		TraffContDecs: map[string]*models.TrafficControlData{
++		QosDecs:  map[string]*models.Pcf_SMPolCtrl_QosData{cityQosID: sm.PolicyDecision.QosDecs[cityQosID]},
++		TraffContDecs: map[string]*models.Pcf_SMPolCtrl_TrafficControlData{
 +			cityTcID: sm.PolicyDecision.TraffContDecs[cityTcID],
 +		},
 +	}
@@ -1299,7 +1310,7 @@ index 0000000..ac3601b
 +
 +// TS 29.512 §§4.2.4.15, 4.2.4.21: reconcile once per failed decision. It reports
 +// whether a CityVerse resource of that rule kind took the report.
-+func cityReportLocked(sm *pcf_context.UeSmPolicyData, status models.RuleStatus, sessionRule bool) bool {
++func cityReportLocked(sm *pcf_context.UeSmPolicyData, status models.Pcf_SMPolCtrl_RuleStatus, sessionRule bool) bool {
 +	session := citySessions[sm]
 +	if sessionRule && session != nil && len(session.removal.SessRules) == 0 && session.replaced != nil {
 +		session = session.replaced
@@ -1309,14 +1320,14 @@ index 0000000..ac3601b
 +		(!sessionRule && len(session.removal.PccRules) == 0):
 +		return false
 +	case session.busy:
-+		if session.reported != models.RuleStatus_INACTIVE {
++		if session.reported != models.Pcf_SMPolCtrl_RuleStatus_INACTIVE {
 +			session.reported = status
 +		}
 +		return true
 +	case sessionRule:
 +		cityReportSessionLocked(sm, session, status)
 +		return true
-+	case status == models.RuleStatus_INACTIVE:
++	case status == models.Pcf_SMPolCtrl_RuleStatus_INACTIVE:
 +		cityDeactivateLocked(sm, session)
 +	case !session.uncertain && session.prevApplied != nil:
 +		nowUL, nowDL := cityGbr(sm.PolicyDecision.QosDecs[cityQosID])
@@ -1337,9 +1348,9 @@ index 0000000..ac3601b
 +
 +// TS 29.512 §4.2.4.21: ACTIVE restores the previous Session-AMBR, or the baseline
 +// after a first failure; INACTIVE restores the baseline. Duplicates change nothing.
-+func cityReportSessionLocked(sm *pcf_context.UeSmPolicyData, session *citySession, status models.RuleStatus) {
++func cityReportSessionLocked(sm *pcf_context.UeSmPolicyData, session *citySession, status models.Pcf_SMPolCtrl_RuleStatus) {
 +	switch {
-+	case status == models.RuleStatus_INACTIVE:
++	case status == models.Pcf_SMPolCtrl_RuleStatus_INACTIVE:
 +		cityCommit(sm, session.removal)
 +		session.applied, session.prevCtx, session.prevApplied = nil, nil, nil
 +		if session.released && citySessions[sm] == session {
@@ -1366,29 +1377,31 @@ index 0000000..ac3601b
 +func cityDeactivateLocked(sm *pcf_context.UeSmPolicyData, session *citySession) {
 +	uplink, downlink := cityGbr(sm.PolicyDecision.QosDecs[cityQosID])
 +	cityAddGbr(sm, uplink, downlink)
-+	cityCommit(sm, &models.SmPolicyDecision{
-+		PccRules: map[string]*models.PccRule{cityUplink: nil, cityDownlink: nil},
-+		QosDecs:  map[string]*models.QosData{cityQosID: nil},
-+		TraffContDecs: map[string]*models.TrafficControlData{
++	cityCommit(sm, &models.Pcf_SMPolCtrl_SmPolicyDecision{
++		PccRules: map[string]*models.Pcf_SMPolCtrl_PccRule{cityUplink: nil, cityDownlink: nil},
++		QosDecs:  map[string]*models.Pcf_SMPolCtrl_QosData{cityQosID: nil},
++		TraffContDecs: map[string]*models.Pcf_SMPolCtrl_TrafficControlData{
 +			cityTcID: nil,
 +		},
 +	})
 +	session.applied, session.prevCtx, session.prevApplied = nil, nil, nil
 +}
 +
-+func cityCommit(sm *pcf_context.UeSmPolicyData, delta *models.SmPolicyDecision) {
++func cityCommit(sm *pcf_context.UeSmPolicyData, delta *models.Pcf_SMPolCtrl_SmPolicyDecision) {
 +	// Copy on write: readers of the previous decision keep unchanged maps.
 +	decision := *sm.PolicyDecision
-+	decision.PccRules = cityMerge(decision.PccRules, delta.PccRules, func(r models.PccRule) *models.PccRule {
++	decision.PccRules = cityMerge(decision.PccRules, delta.PccRules, func(r models.Pcf_SMPolCtrl_PccRule) *models.Pcf_SMPolCtrl_PccRule {
 +		return &r
 +	})
-+	decision.QosDecs = cityMerge(decision.QosDecs, delta.QosDecs, func(q models.QosData) *models.QosData {
++	decision.QosDecs = cityMerge(decision.QosDecs, delta.QosDecs, func(q models.Pcf_SMPolCtrl_QosData) *models.Pcf_SMPolCtrl_QosData {
 +		return &q
 +	})
 +	decision.TraffContDecs = cityMerge(decision.TraffContDecs, delta.TraffContDecs,
-+		func(t models.TrafficControlData) *models.TrafficControlData { return &t })
++		func(t models.Pcf_SMPolCtrl_TrafficControlData) *models.Pcf_SMPolCtrl_TrafficControlData { return &t })
 +	decision.SessRules = cityMerge(decision.SessRules, delta.SessRules,
-+		func(r models.SessionRule) *models.SessionRule { return cityCopySessionRule(&r) })
++		func(r models.Pcf_SMPolCtrl_SessionRule) *models.Pcf_SMPolCtrl_SessionRule {
++			return cityCopySessionRule(&r)
++		})
 +	sm.PolicyDecision = &decision
 +}
 +
@@ -1415,13 +1428,13 @@ index 0000000..ac3601b
 +// to the notificationUri of the SM policy association. Success means that this
 +// SMF accepted it on N4, not that NG-RAN or the UE did. unknown means the SMF
 +// may or may not have applied it.
-+func (p *Processor) citySendPolicy(uri string, notification *models.SmPolicyNotification,
-+) (problem *models.ProblemDetails, unknown bool, partial []models.PartialSuccessReport) {
++func (p *Processor) citySendPolicy(uri string, notification *models.Pcf_SMPolCtrl_SmPolicyNotification,
++) (problem *models.ProblemDetails, unknown bool, partial []models.Pcf_SMPolCtrl_PartialSuccessReport) {
 +	if uri == "" {
 +		return cityProblem(http.StatusInternalServerError, "SYSTEM_FAILURE", "no SMF notification URI"), false, nil
 +	}
-+	tokenCtx, _, err := p.Context().GetTokenCtx(models.ServiceName_NPCF_SMPOLICYCONTROL,
-+		models.NrfNfManagementNfType_PCF)
++	tokenCtx, _, err := p.Context().GetTokenCtx(models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL,
++		models.Nrf_NFMgmt_NFType_PCF)
 +	if err != nil {
 +		return cityProblem(http.StatusBadGateway, "SYSTEM_FAILURE", "no access token for the SMF"), false, nil
 +	}
@@ -1430,7 +1443,7 @@ index 0000000..ac3601b
 +
 +	// TS 29.512 §4.2.3.2. Check the actual status: the generated v1.2.3
 +	// callback client returns nil error for unlisted statuses such as 409.
-+	cfg := SMPolicyControl.NewConfiguration()
++	cfg := SMPolCtrl.NewConfiguration()
 +	if strings.HasPrefix(uri, "http://") {
 +		cfg.SetHTTPClient(citySMFClient) // https keeps the SDK client and its TLS settings
 +	}
@@ -1469,7 +1482,7 @@ index 0000000..ac3601b
 +}
 +
 +// cityGbr returns the GFBR of qos in the stock PCF's Kbps; absent is 0.
-+func cityGbr(qos *models.QosData) (uplink, downlink float64) {
++func cityGbr(qos *models.Pcf_SMPolCtrl_QosData) (uplink, downlink float64) {
 +	if qos != nil {
 +		// The conversion returns 0 for an absent rate.
 +		uplink, _ = pcf_context.ConvertBitRateToKbps(qos.GbrUl)
@@ -1489,12 +1502,12 @@ index 0000000..ac3601b
 +
 +// cityRebaseLocked keeps the revocation in step with a subscription change the
 +// SMF reported: the new value is what has to be restored.
-+func cityRebaseLocked(sm *pcf_context.UeSmPolicyData, ambr *models.Ambr, defQos *models.AuthorizedDefaultQos) {
++func cityRebaseLocked(sm *pcf_context.UeSmPolicyData, ambr *models.Ambr, defQos *models.Pcf_SMPolCtrl_AuthorizedDefaultQos) {
 +	session := citySessions[sm]
 +	if session == nil || session.removal == nil {
 +		return
 +	}
-+	rebase := func(rules map[string]*models.SessionRule) {
++	rebase := func(rules map[string]*models.Pcf_SMPolCtrl_SessionRule) {
 +		for id, rule := range rules {
 +			updated := cityCopySessionRule(rule)
 +			if ambr != nil {
@@ -1530,10 +1543,10 @@ index 0000000..ac3601b
 +	cityFail(c, cityRefused("event subscriptions are not supported"))
 +}
 diff --git a/internal/sbi/processor/policyauthorization.go b/internal/sbi/processor/policyauthorization.go
-index 82a6ae6..0abc816 100644
+index aeb3e98..c42f956 100644
 --- a/internal/sbi/processor/policyauthorization.go
 +++ b/internal/sbi/processor/policyauthorization.go
-@@ -139,6 +139,11 @@ func (p *Processor) HandlePostAppSessionsContext(
+@@ -235,6 +235,11 @@ func (p *Processor) HandlePostAppSessionsContext(
  ) {
  	logger.PolicyAuthLog.Traceln("Handle Create AppSessions")
  
@@ -1545,9 +1558,9 @@ index 82a6ae6..0abc816 100644
  	response, locationHeader, problemDetails := p.postAppSessCtxProcedure(&appSessionContext)
  
  	if response != nil {
-@@ -451,6 +456,10 @@ func (p *Processor) HandleDeleteAppSessionContext(
+@@ -581,6 +586,10 @@ func (p *Processor) HandleDeleteAppSessionContext(
  	appSessionId string,
- 	eventsSubscReqData *models.PcfPolicyAuthorizationEventsSubscReqData,
+ 	eventsSubscReqData *models.Pcf_PolAuth_EventsSubscReqData,
  ) {
 +	if strings.HasPrefix(appSessionId, cityIDPrefix) {
 +		p.deleteCityAppSession(c, appSessionId)
@@ -1556,7 +1569,7 @@ index 82a6ae6..0abc816 100644
  	logger.PolicyAuthLog.Infof("Handle Del AppSessions, AppSessionId[%s]", appSessionId)
  
  	pcfSelf := p.Context()
-@@ -512,6 +521,10 @@ func (p *Processor) HandleGetAppSessionContext(
+@@ -688,6 +697,10 @@ func (p *Processor) HandleGetAppSessionContext(
  	c *gin.Context,
  	appSessionId string,
  ) {
@@ -1567,7 +1580,7 @@ index 82a6ae6..0abc816 100644
  	logger.PolicyAuthLog.Infof("Handle Get AppSessions, AppSessionId[%s]", appSessionId)
  
  	pcfSelf := p.Context()
-@@ -538,6 +551,16 @@ func (p *Processor) HandleModAppSessionContext(
+@@ -792,6 +805,16 @@ func (p *Processor) HandleModAppSessionContext(
  ) {
  	logger.PolicyAuthLog.Infof("Handle Modify AppSessions, AppSessionId[%s]", appSessionId)
  
@@ -1584,7 +1597,7 @@ index 82a6ae6..0abc816 100644
  	pcfSelf := p.Context()
  	var appSession *pcf_context.AppSessionData
  	if val, ok := pcfSelf.AppSessionPool.Load(appSessionId); ok {
-@@ -848,6 +871,10 @@ func (p *Processor) HandleDeleteEventsSubscContext(
+@@ -1201,6 +1224,10 @@ func (p *Processor) HandleDeleteEventsSubscContext(
  	c *gin.Context,
  	appSessionId string,
  ) {
@@ -1595,9 +1608,9 @@ index 82a6ae6..0abc816 100644
  	logger.PolicyAuthLog.Tracef("Handle Del AppSessions Events Subsc, AppSessionId[%s]", appSessionId)
  
  	pcfSelf := p.Context()
-@@ -896,6 +923,10 @@ func (p *Processor) HandleUpdateEventsSubscContext(
+@@ -1253,6 +1280,10 @@ func (p *Processor) HandleUpdateEventsSubscContext(
  	appSessionId string,
- 	eventsSubscReqData models.PcfPolicyAuthorizationEventsSubscReqData,
+ 	eventsSubscReqData models.Pcf_PolAuth_EventsSubscReqData,
  ) {
 +	if strings.HasPrefix(appSessionId, cityIDPrefix) {
 +		p.rejectCityEvents(c, appSessionId)
@@ -1607,64 +1620,62 @@ index 82a6ae6..0abc816 100644
  
  	pcfSelf := p.Context()
 diff --git a/internal/sbi/processor/smpolicy.go b/internal/sbi/processor/smpolicy.go
-index fa4c51a..298e2b7 100644
+index dba95be..024110a 100644
 --- a/internal/sbi/processor/smpolicy.go
 +++ b/internal/sbi/processor/smpolicy.go
-@@ -3,8 +3,11 @@ package processor
- import (
+@@ -5,6 +5,7 @@ import (
+ 	"encoding/json"
  	"fmt"
  	"net/http"
 +	"reflect"
-+	"slices"
+ 	"slices"
  	"strconv"
  	"strings"
-+	"sync"
- 
- 	"github.com/gin-gonic/gin"
- 	"go.mongodb.org/mongo-driver/bson"
-@@ -110,10 +113,15 @@ func (p *Processor) HandleCreateSmPolicyRequest(
- 	if ue.Pei == "" {
- 		ue.Pei = request.Pei
- 	}
--	if smPolicyData != nil {
+@@ -174,7 +175,14 @@ func (p *Processor) HandleCreateSmPolicyRequest(
+ 	ue.AMPolicyMu.Unlock()
+ 	creation := newSmPolicyCreation(ue, smPolicyID, pcfSelf.RatingGroupIdGenerator)
+ 	defer creation.rollback()
 +	cityMu.Lock()
-+	if old := ue.SmPolicyData[smPolicyID]; old != nil {
++	if old := ue.LoadSmPolicy(smPolicyID); old != nil {
 +		// A new PDU session never inherits AF resources of the previous one, whose
 +		// end is notified to the AF (TS 29.514 §4.2.5.3).
 +		p.cityTerminateLocked(old)
- 		delete(ue.SmPolicyData, smPolicyID)
- 	}
++	}
  	smPolicyData = ue.NewUeSmPolicyData(smPolicyID, request, &smData)
 +	cityMu.Unlock()
  	// Policy Decision
- 	decision := models.SmPolicyDecision{
- 		SessRules:     make(map[string]*models.SessionRule),
-@@ -360,8 +368,12 @@ func (p *Processor) HandleCreateSmPolicyRequest(
+ 	decision := models.Pcf_SMPolCtrl_SmPolicyDecision{
+ 		SessRules:     make(map[string]*models.Pcf_SMPolCtrl_SessionRule),
+@@ -410,8 +418,16 @@ func (p *Processor) HandleCreateSmPolicyRequest(
  	if err != nil {
  		logger.SmPolicyLog.Errorf("openapi NewSupportedFeature error: %+v", err)
  	}
--	decision.SuppFeat = pcfSelf.PcfSuppFeats[models.ServiceName_NPCF_SMPOLICYCONTROL].
+-	decision.SuppFeat = pcfSelf.PcfSuppFeats[models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL].
 -		NegotiateWith(requestSuppFeat).String()
-+	negotiated := pcfSelf.PcfSuppFeats[models.ServiceName_NPCF_SMPOLICYCONTROL].NegotiateWith(requestSuppFeat)
++	negotiated := pcfSelf.PcfSuppFeats[models.Nrf_NFMgmt_ServiceName_NPCF_SMPOLICYCONTROL].
++		NegotiateWith(requestSuppFeat)
 +	// TS 29.512 §5.8: SessionRuleErrorHandling (17) exceeds the configured feature range.
 +	if requestSuppFeat.GetFeature(17) {
++		for len(negotiated) < 3 {
++			negotiated = append(openapi.SupportedFeature{0}, negotiated...)
++		}
 +		negotiated[len(negotiated)-3] |= 1
 +	}
 +	decision.SuppFeat = negotiated.String()
  	decision.QosFlowUsage = request.QosFlowUsage
  	// TODO: Trigger about UMC, ADC, NetLoc,...
  	decision.PolicyCtrlReqTriggers = util.PolicyControlReqTrigToArray(0x40780f)
-@@ -487,6 +499,9 @@ func (p *Processor) HandleCreateSmPolicyRequest(
- 	locationHeader := util.GetResourceUri(models.ServiceName_NPCF_SMPOLICYCONTROL, smPolicyID)
+@@ -532,6 +548,9 @@ func (p *Processor) HandleCreateSmPolicyRequest(
  	c.Header("Location", locationHeader)
  	logger.SmPolicyLog.Tracef("SMPolicy PduSessionId[%d] Create", request.PduSessionId)
+ 	creation.commit()
 +	cityMu.Lock()
 +	smPolicyData.Established = true
 +	cityMu.Unlock()
  	c.JSON(http.StatusCreated, decision)
  }
  
-@@ -552,7 +567,12 @@ func (p *Processor) HandleDeleteSmPolicyContextRequest(
+@@ -598,7 +617,12 @@ func (p *Processor) HandleDeleteSmPolicyContextRequest(
  	}
  
  	// Unsubscrice UDR
@@ -1672,151 +1683,215 @@ index fa4c51a..298e2b7 100644
 +	// The PDU session ended (Npcf_SMPolicyControl_Delete, TS 29.512 §4.2.5): the
 +	// AF is notified (TS 29.514 §4.2.5.3).
 +	p.cityTerminateLocked(smPolicy)
- 	delete(ue.SmPolicyData, smPolicyId)
+ 	ue.DeleteSmPolicy(smPolicyId)
 +	cityMu.Unlock()
  	logger.SmPolicyLog.Tracef("SMPolicy smPolicyID[%s] DELETE", smPolicyId)
  
- 	// Release related App Session
-@@ -592,7 +612,9 @@ func (p *Processor) HandleGetSmPolicyContextRequest(
+ 	// Release related App Session (subclause 4.2.5.3 in TS29514)
+@@ -628,20 +652,30 @@ func (p *Processor) HandleGetSmPolicyContextRequest(
  	logger.SmPolicyLog.Traceln("Handle GET SM Policy Request")
  
  	ue := p.Context().PCFUeFindByPolicyId(smPolicyId)
 +	cityMu.Lock()
- 	if ue == nil || ue.SmPolicyData[smPolicyId] == nil {
+ 	smPolicyData := ue.LoadSmPolicy(smPolicyId)
+ 	if smPolicyData == nil {
 +		cityMu.Unlock()
  		problemDetail := util.GetProblemDetail("smPolicyID not found in PCF", util.CONTEXT_NOT_FOUND)
  		logger.SmPolicyLog.Warn(problemDetail.Detail)
  		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
-@@ -604,6 +626,7 @@ func (p *Processor) HandleGetSmPolicyContextRequest(
+ 		c.JSON(int(problemDetail.Status), problemDetail)
+ 		return
+ 	}
++	smPolicyData.ReportsMu.Lock()
+ 	response := &models.Pcf_SMPolCtrl_SmPolicyControl{
  		Policy:  smPolicyData.PolicyDecision,
  		Context: smPolicyData.PolicyContext,
  	}
++	body, err := json.Marshal(response)
++	smPolicyData.ReportsMu.Unlock()
 +	cityMu.Unlock()
++	if err != nil {
++		c.Status(http.StatusInternalServerError)
++		return
++	}
  	logger.SmPolicyLog.Tracef("SMPolicy smPolicyID[%s] GET", smPolicyId)
- 	c.JSON(http.StatusOK, response)
+-	c.JSON(http.StatusOK, response)
++	c.Data(http.StatusOK, "application/json", body)
  }
-@@ -618,6 +641,9 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
+ 
+ func (p *Processor) HandleUpdateSmPolicyContextRequest(
+@@ -654,6 +688,10 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
  	logger.SmPolicyLog.Traceln("Handle updateSmPolicyContext")
  
  	ue := p.Context().PCFUeFindByPolicyId(smPolicyId)
++	// Lock order: cityMu, then ReportsMu.
 +	cityMu.Lock()
-+	unlock := sync.OnceFunc(cityMu.Unlock)
-+	defer unlock()
- 	if ue == nil || ue.SmPolicyData[smPolicyId] == nil {
++	unlockCity := sync.OnceFunc(cityMu.Unlock)
++	defer unlockCity()
+ 	smPolicy := ue.LoadSmPolicy(smPolicyId)
+ 	if smPolicy == nil {
  		problemDetail := util.GetProblemDetail("smPolicyID not found in PCF", util.CONTEXT_NOT_FOUND)
- 		logger.SmPolicyLog.Warn(problemDetail.Detail)
-@@ -628,8 +654,28 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
- 	smPolicy := ue.SmPolicyData[smPolicyId]
- 	smPolicyDecision := smPolicy.PolicyDecision
- 	smPolicyContext := smPolicy.PolicyContext
-+	if ref := c.GetHeader("X-CityVerse-SM-Context"); ref != "" &&
-+		(smPolicyContext == nil || !strings.HasSuffix(smPolicyContext.NotificationUri, "/sm-policies/"+ref)) {
+@@ -662,24 +700,85 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
+ 		c.JSON(int(problemDetail.Status), problemDetail)
+ 		return
+ 	}
++	var ref string
++	if c.Request != nil {
++		ref = c.GetHeader("X-CityVerse-SM-Context")
++	}
++	if ref != "" && (smPolicy.PolicyContext == nil ||
++		!strings.HasSuffix(smPolicy.PolicyContext.NotificationUri, "/sm-policies/"+ref)) {
 +		c.JSON(http.StatusNotFound, util.GetProblemDetail("SM context changed", util.CONTEXT_NOT_FOUND))
 +		return
 +	}
- 	errCause := ""
- 
-+	// TS 29.512 V18.12 §4.2.4.17 (pp76-77): UE delete/modify targets a rule created by
-+	// UE-initiated resource modification; refused traffic mappings get 403
-+	// ERROR_TRAFFIC_MAPPING_INFO_REJECTED with no provisioning in the same response.
-+	// Local policy: the UE may not change the AF-installed flows. Checked before any trigger applies.
-+	if req := request.UeInitResReq; req != nil &&
-+		slices.Contains(request.RepPolicyCtrlReqTriggers, models.PolicyControlRequestTrigger_RES_MO_RE) &&
-+		req.RuleOp != models.RuleOperation_CREATE_PCC_RULE &&
-+		(req.PccRuleId == cityUplink || req.PccRuleId == cityDownlink) {
-+		problemDetail := util.GetProblemDetail("PCC rule is AF-managed", util.ERROR_TRAFFIC_MAPPING_INFO_REJECTED)
-+		logger.SmPolicyLog.Warn(problemDetail.Detail)
-+		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
-+		c.JSON(int(problemDetail.Status), problemDetail)
-+		return
-+	}
+ 	// The policy control request triggers are handled on a copy of the SM policy, applied only once
+ 	// the whole request is accepted: a rejected request leaves the SM policy unchanged and notifies
+ 	// no AF of its triggers (subclause 4.2.4.2 in TS29512). ReportsMu keeps the N5 media updates, the
+ 	// influence data notifications and the reports of the SMF from changing the SM policy in the
+ 	// meantime.
+ 	smPolicy.ReportsMu.Lock()
+-	unlock := sync.OnceFunc(smPolicy.ReportsMu.Unlock)
++	unlock := sync.OnceFunc(func() {
++		smPolicy.ReportsMu.Unlock()
++		unlockCity()
++	})
+ 	defer unlock()
+ 	staged := smPolicy.StageUpdate()
 +
- 	// For App Session Notification
- 	afEventsNotification := models.PcfPolicyAuthorizationEventsNotification{}
- 	for _, trigger := range request.RepPolicyCtrlReqTriggers {
-@@ -875,6 +921,7 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
- 			authQos.Var5qi = request.SubsDefQos.Var5qi
- 			authQos.Arp = request.SubsDefQos.Arp
- 			authQos.PriorityLevel = request.SubsDefQos.PriorityLevel
-+			cityRebaseLocked(smPolicy, nil, authQos)
- 			logger.SmPolicyLog.Tracef("SM Policy Update(%s) Successfully", trigger)
- 		case models.PolicyControlRequestTrigger_SE_AMBR_CH: // Session Ambr Change (subsclause 4.2.4.4 in TS29512) (always)
- 			if request.SubsSessAmbr == nil {
-@@ -889,6 +936,7 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
- 				smPolicyDecision.SessRules[sessRuleId] = tmp
- 			}
- 			*smPolicyDecision.SessRules[sessRuleId].AuthSessAmbr = *request.SubsSessAmbr
-+			cityRebaseLocked(smPolicy, request.SubsSessAmbr, nil)
- 			logger.SmPolicyLog.Tracef("SM Policy Update(%s) Successfully", trigger)
- 		case models.PolicyControlRequestTrigger_QOS_NOTIF:
- 			// SMF notify PCF when receiving from RAN that QoS can/can't be guaranteed (subsclause 4.2.4.20 in TS29512) (always)
-@@ -962,7 +1010,23 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
- 	}
- 
- 	var successRules, failRules []models.RuleReport
-+	var cityStatus models.RuleStatus
- 	for _, rule := range request.RuleReports {
-+		// TS 29.512 §4.2.4.15: ACTIVE with a failureCode retains the old policy.
++	// Reports of the AF-installed rules are reconciled here, not by handleRuleReports.
++	// TS 29.512 §4.2.4.15: ACTIVE with a failureCode retains the old policy.
++	var ruleReports []models.Pcf_SMPolCtrl_RuleReport
++	var cityStatus models.Pcf_SMPolCtrl_RuleStatus
++	for _, rule := range request.RuleReports {
 +		ids := slices.DeleteFunc(slices.Clone(rule.PccRuleIds), func(id string) bool {
 +			return id == cityUplink || id == cityDownlink
 +		})
 +		if len(ids) != len(rule.PccRuleIds) {
-+			if rule.RuleStatus == models.RuleStatus_INACTIVE && rule.FailureCode != "" {
-+				cityStatus = models.RuleStatus_INACTIVE
-+			} else if rule.RuleStatus == models.RuleStatus_ACTIVE && rule.FailureCode != "" && cityStatus == "" {
-+				cityStatus = models.RuleStatus_ACTIVE
++			if rule.RuleStatus == models.Pcf_SMPolCtrl_RuleStatus_INACTIVE && rule.FailureCode != "" {
++				cityStatus = models.Pcf_SMPolCtrl_RuleStatus_INACTIVE
++			} else if rule.RuleStatus == models.Pcf_SMPolCtrl_RuleStatus_ACTIVE && rule.FailureCode != "" &&
++				cityStatus == "" {
++				cityStatus = models.Pcf_SMPolCtrl_RuleStatus_ACTIVE
 +			}
 +			if len(ids) == 0 {
 +				continue
 +			}
 +			rule.PccRuleIds = ids
 +		}
- 		if rule.RuleStatus == models.RuleStatus_ACTIVE {
- 			successRules = append(successRules, rule)
- 		} else {
-@@ -982,6 +1046,40 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
- 		}
- 		afEventsNotification.EvNotifs = append(afEventsNotification.EvNotifs, afNotif)
- 	}
++		ruleReports = append(ruleReports, rule)
++	}
 +	// TS 29.512 §4.2.4.21: failed session rule of this PDU session.
-+	features, _ := openapi.NewSupportedFeature(smPolicyDecision.SuppFeat)
-+	var citySessStatus models.RuleStatus
-+	for _, report := range request.SessRuleReports {
-+		if !features.GetFeature(17) || report.SessRuleFailureCode == "" ||
-+			!slices.Contains(report.RuleIds, fmt.Sprintf("SessRuleId-%d", smPolicyContext.PduSessionId)) {
-+			continue
++	var citySessStatus models.Pcf_SMPolCtrl_RuleStatus
++	if len(request.SessRuleReports) != 0 {
++		features, featErr := openapi.NewSupportedFeature(smPolicy.PolicyDecision.SuppFeat)
++		for _, report := range request.SessRuleReports {
++			if featErr != nil || !features.GetFeature(17) || report.SessRuleFailureCode == "" ||
++				!slices.Contains(report.RuleIds, fmt.Sprintf("SessRuleId-%d", smPolicy.PolicyContext.PduSessionId)) {
++				continue
++			}
++			if citySessStatus != models.Pcf_SMPolCtrl_RuleStatus_INACTIVE {
++				citySessStatus = report.RuleStatus
++			}
 +		}
-+		if citySessStatus != models.RuleStatus_INACTIVE {
-+			citySessStatus = report.RuleStatus
++	}
++	// Requires cityMu and ReportsMu.
++	applyCityReports := func() (sessionHandled bool) {
++		if cityStatus != "" {
++			cityReportLocked(smPolicy, cityStatus, false)
 +		}
++		if citySessStatus == models.Pcf_SMPolCtrl_RuleStatus_ACTIVE ||
++			citySessStatus == models.Pcf_SMPolCtrl_RuleStatus_INACTIVE {
++			sessionHandled = cityReportLocked(smPolicy, citySessStatus, true)
++		}
++		return sessionHandled
 +	}
-+	// After the ordinary rules, since this replaces the decision.
-+	if cityStatus != "" {
-+		cityReportLocked(smPolicy, cityStatus, false)
-+		smPolicyDecision = smPolicy.PolicyDecision
+ 	// reject answers the request with problemDetail, the SM policy unchanged. The PCC rule reports
+ 	// are handled all the same: they report what the SMF enforces, which the rejection does not
+ 	// change (subclause 4.2.4.15 in TS29512).
+ 	reject := func(problemDetail models.ProblemDetails) {
+ 		logger.SmPolicyLog.Warn(problemDetail.Detail)
++		applyCityReports()
+ 		// handleRuleReports acquires ReportsMu itself and can notify AFs.
+ 		unlock()
+-		if len(request.RuleReports) != 0 {
+-			p.handleRuleReports(smPolicy, models.Pcf_PolAuth_EventsNotification{}, nil, request.RuleReports, false)()
++		if len(ruleReports) != 0 {
++			p.handleRuleReports(smPolicy, models.Pcf_PolAuth_EventsNotification{}, nil, ruleReports, false)()
+ 		}
+ 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, problemDetail.Cause)
+ 		c.JSON(int(problemDetail.Status), problemDetail)
+@@ -693,6 +792,22 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
+ 		logger.SmPolicyLog.Warnf("SM policy decision snapshot failed, the whole decision is returned: %v", snapshotErr)
+ 	}
+ 
++	// TS 29.512 V18.12 §4.2.4.17 (pp76-77): UE delete/modify targets a rule created by
++	// UE-initiated resource modification; refused traffic mappings get 403
++	// ERROR_TRAFFIC_MAPPING_INFO_REJECTED with no provisioning in the same response.
++	// Local policy: the UE may not change the AF-installed flows. Checked before any trigger applies.
++	if req := request.UeInitResReq; req != nil &&
++		slices.Contains(request.RepPolicyCtrlReqTriggers, models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_RES_MO_RE) &&
++		req.RuleOp != models.Pcf_SMPolCtrl_RuleOperation_CREATE_PCC_RULE &&
++		(req.PccRuleId == cityUplink || req.PccRuleId == cityDownlink) {
++		reject(util.GetProblemDetail("PCC rule is AF-managed", util.ERROR_TRAFFIC_MAPPING_INFO_REJECTED))
++		return
 +	}
-+	citySessHandled := false
-+	if citySessStatus == models.RuleStatus_ACTIVE || citySessStatus == models.RuleStatus_INACTIVE {
-+		citySessHandled = cityReportLocked(smPolicy, citySessStatus, true)
-+		smPolicyDecision = smPolicy.PolicyDecision
++
++	// Subscription values the AF resource revocation has to restore, once accepted.
++	var rebaseAmbr *models.Ambr
++	var rebaseDefQos *models.Pcf_SMPolCtrl_AuthorizedDefaultQos
++
+ 	// For App Session Notification
+ 	afEventsNotification := models.Pcf_PolAuth_EventsNotification{}
+ 	for _, trigger := range request.RepPolicyCtrlReqTriggers {
+@@ -951,6 +1066,7 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
+ 			authQos.Var5qi = request.SubsDefQos.Var5qi
+ 			authQos.Arp = request.SubsDefQos.Arp
+ 			authQos.PriorityLevel = request.SubsDefQos.PriorityLevel
++			rebaseDefQos = authQos
+ 			logger.SmPolicyLog.Tracef("SM Policy Update(%s) Successfully", trigger)
+ 		// Session Ambr Change (subsclause 4.2.4.4 in TS29512) (always)
+ 		case models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_SE_AMBR_CH:
+@@ -966,6 +1082,7 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
+ 				smPolicyDecision.SessRules[sessRuleId] = tmp
+ 			}
+ 			*smPolicyDecision.SessRules[sessRuleId].AuthSessAmbr = *request.SubsSessAmbr
++			rebaseAmbr = request.SubsSessAmbr
+ 			logger.SmPolicyLog.Tracef("SM Policy Update(%s) Successfully", trigger)
+ 		case models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_QOS_NOTIF:
+ 			// SMF notify PCF when receiving from RAN that QoS can/can't be guaranteed (subsclause 4.2.4.20 in TS29512) (always)
+@@ -1053,13 +1170,29 @@ func (p *Processor) HandleUpdateSmPolicyContextRequest(
+ 		}
+ 	}
+ 	smPolicy.CommitUpdate(staged, decisionChanged)
++	if rebaseAmbr != nil || rebaseDefQos != nil {
++		cityRebaseLocked(smPolicy, rebaseAmbr, rebaseDefQos)
 +	}
-+	unlock()
++	citySessHandled := applyCityReports()
+ 	// handleRuleReports acquires ReportsMu itself and can notify AFs.
+ 	unlock()
+ 
 +	// TS 29.512 §4.2.4.1: return an empty decision when there is no new policy.
 +	rest := request
 +	rest.RuleReports = nil
 +	if citySessHandled {
 +		rest.SessRuleReports = nil
 +	}
-+	if (len(request.RuleReports) != 0 || citySessHandled) && successRules == nil && failRules == nil &&
-+		reflect.DeepEqual(rest, models.SmPolicyUpdateContextData{}) {
-+		c.JSON(http.StatusOK, models.SmPolicyDecision{})
++	if (len(request.RuleReports) != 0 || citySessHandled) && len(ruleReports) == 0 &&
++		reflect.DeepEqual(rest, models.Pcf_SMPolCtrl_SmPolicyUpdateContextData{}) {
++		c.JSON(http.StatusOK, models.Pcf_SMPolCtrl_SmPolicyDecision{})
 +		return
 +	}
- 	if afEventsNotification.EvNotifs != nil {
- 		p.sendSmPolicyRelatedAppSessionNotification(
- 			smPolicy, afEventsNotification, request.AccuUsageReports, successRules, failRules)
++
+ 	// PCC Rule Error Report (subclause 4.2.4.15 in TS29512), notified with the other AF events; an
+ 	// access network information report answers its request (subclause 4.2.4.9 in TS29512).
+ 	resumeDeletions := p.handleRuleReports(smPolicy, afEventsNotification, request.AccuUsageReports,
+-		request.RuleReports, slices.Contains(request.RepPolicyCtrlReqTriggers,
++		ruleReports, slices.Contains(request.RepPolicyCtrlReqTriggers,
+ 			models.Pcf_SMPolCtrl_PolicyControlRequestTrigger_AN_INFO))
+ 	// Resume deletions waiting for access network information once this request is answered,
+ 	// as they go on modifying the SM policy.
 diff --git a/internal/sbi/server.go b/internal/sbi/server.go
-index 622c0bf..e5c2365 100644
+index dcdcd1d..b6e42d0 100644
 --- a/internal/sbi/server.go
 +++ b/internal/sbi/server.go
 @@ -11,6 +11,8 @@ import (
@@ -1828,7 +1903,7 @@ index 622c0bf..e5c2365 100644
  
  	"github.com/free5gc/openapi/models"
  	"github.com/free5gc/pcf/internal/logger"
-@@ -131,6 +133,10 @@ func NewServer(pcf pcf, tlsKeyLogPath string) (*Server, error) {
+@@ -135,6 +137,10 @@ func NewServer(pcf pcf, tlsKeyLogPath string) (*Server, error) {
  		logger.InitLog.Errorf("Initialize HTTP server failed: %v", err)
  		return nil, err
  	}

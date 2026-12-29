@@ -1106,7 +1106,7 @@ new file mode 100644
 index 0000000..eb6db78
 --- /dev/null
 +++ b/ue/managed_ue.go
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,176 @@
 +package ue
 +
 +import (
@@ -1174,9 +1174,15 @@ index 0000000..eb6db78
 +		if err := u.ranControlPlaneConn.SetDeadline(time.Now().Add(timeout)); err != nil {
 +			return "", err
 +		}
-+		defer u.ranControlPlaneConn.SetDeadline(time.Time{})
-+		if err := u.processPduSessionEstablishment(); err != nil {
-+			return "", err
++		// Reset the activation deadline before starting waitForRanMessage. A deferred
++		// reset can clear its read deadline and leave Stop waiting for a silent RAN.
++		establishErr := u.processPduSessionEstablishment()
++		resetErr := u.ranControlPlaneConn.SetDeadline(time.Time{})
++		if establishErr != nil {
++			return "", establishErr
++		}
++		if resetErr != nil {
++			return "", resetErr
 +		}
 +		// NAS acceptance is necessary but not enough for a usable UE dataplane.
 +		if u.pduSessionEstablishmentAccept.dnn != u.pduSession.dnn || int32(u.pduSessionEstablishmentAccept.sst) != u.pduSession.sNssai.Sst || fmt.Sprintf("%06x", u.pduSessionEstablishmentAccept.sd) != u.pduSession.sNssai.Sd {

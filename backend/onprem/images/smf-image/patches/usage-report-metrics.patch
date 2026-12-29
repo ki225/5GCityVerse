@@ -1,0 +1,43 @@
+diff --git a/internal/context/sm_context.go b/internal/context/sm_context.go
+--- a/internal/context/sm_context.go
++++ b/internal/context/sm_context.go
+@@ -86,6 +86,8 @@
+ }
+ 
+ type UsageReport struct {
++	volumeThreshold bool
++
+ 	UrrId uint32
+ 	UpfId string
+ 
+diff --git a/internal/context/pfcp_reports.go b/internal/context/pfcp_reports.go
+--- a/internal/context/pfcp_reports.go
++++ b/internal/context/pfcp_reports.go
+@@ -64,6 +64,7 @@
+ 			report.UplinkVolume, report.DownlinkVolume,
+ 		)
+ 		smContext.UrrReports = append(smContext.UrrReports, report)
++		recordUsageReport(smContext, nodeID, report)
+ 	}
+ 	return errors.Join(decodeErrors...)
+ }
+@@ -114,6 +115,7 @@
+ 		UpfId:      upfID,
+ 		ReportTpye: identityTriggerType(triggerIE),
+ 	}
++	report.volumeThreshold = triggerIE.HasVOLTH()
+ 	if override != "" {
+ 		report.ReportTpye = override
+ 	}
+diff --git a/pkg/service/init.go b/pkg/service/init.go
+--- a/pkg/service/init.go
++++ b/pkg/service/init.go
+@@ -119,6 +119,8 @@
+ 	customMetrics[business_metrics.PDU_SESSION_METRICS] = business_metrics.GetPduSessionHandlerMetrics(
+ 		cfg.GetMetricsNamespace(), smf_context.CountSMContextsByState)
+ 
++	customMetrics[business_metrics.PDU_SESSION_METRICS] = append(
++		customMetrics[business_metrics.PDU_SESSION_METRICS], smf_context.UsageCollector())
+ 	business_metrics.EnablePduSessionMetrics()
+ 
+ 	customMetrics[business_metrics.PFCP_METRICS] = business_metrics.GetPfcpHandlerMetrics(

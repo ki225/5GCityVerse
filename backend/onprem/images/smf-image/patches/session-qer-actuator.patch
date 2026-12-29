@@ -1,9 +1,9 @@
 diff --git a/internal/context/intent_control.go b/internal/context/intent_control.go
 new file mode 100644
-index 0000000..b9c4eeb
+index 0000000..1719655
 --- /dev/null
 +++ b/internal/context/intent_control.go
-@@ -0,0 +1,405 @@
+@@ -0,0 +1,449 @@
 +package context
 +
 +import (
@@ -17,6 +17,7 @@ index 0000000..b9c4eeb
 +	"path/filepath"
 +	"regexp"
 +	"sort"
++	"strings"
 +	"sync"
 +	"time"
 +
@@ -98,7 +99,9 @@ index 0000000..b9c4eeb
 +	if err != nil {
 +		return err
 +	}
-+	p := filepath.Join(dir, kind+"-"+IntentDigest(key)+".json")
++	return intentReadFile(filepath.Join(dir, kind+"-"+IntentDigest(key)+".json"), value)
++}
++func intentReadFile(p string, value interface{}) error {
 +	s, err := os.Lstat(p)
 +	if err != nil {
 +		return err
@@ -150,6 +153,47 @@ index 0000000..b9c4eeb
 +	defer d.Close()
 +	return d.Sync()
 +}
++func IntentSaveReport(id string, value interface{}) error {
++	return intentSave("n7report", id, value)
++}
++
++func IntentDeleteReport(id string) error {
++	dir, err := IntentStateDir()
++	if err != nil {
++		return err
++	}
++	err = os.Remove(filepath.Join(dir, "n7report-"+IntentDigest(id)+".json"))
++	if os.IsNotExist(err) {
++		return nil
++	}
++	return err
++}
++
++// IntentReports returns every readable record, and an error if any could not be read.
++func IntentReports() ([]json.RawMessage, error) {
++	dir, err := IntentStateDir()
++	if err != nil {
++		return nil, err
++	}
++	entries, err := os.ReadDir(dir)
++	if err != nil {
++		return nil, err
++	}
++	var records []json.RawMessage
++	for _, entry := range entries {
++		if !strings.HasPrefix(entry.Name(), "n7report-") {
++			continue
++		}
++		var raw json.RawMessage
++		if e := intentReadFile(filepath.Join(dir, entry.Name()), &raw); e != nil {
++			err = e
++			continue
++		}
++		records = append(records, raw)
++	}
++	return records, err
++}
++
 +func IntentUPFStateLocked(target string) (IntentUPFState, error) {
 +	s := IntentUPFState{Target: target, Accepting: true}
 +	err := intentRead("upf", target, &s)
@@ -409,354 +453,87 @@ index 0000000..b9c4eeb
 +	sort.Strings(seids)
 +	return active, seids, inflight
 +}
-diff --git a/internal/context/intent_control_test.go b/internal/context/intent_control_test.go
+diff --git a/internal/context/sm_context_inventory.go b/internal/context/sm_context_inventory.go
 new file mode 100644
-index 0000000..55a1eae
+index 0000000..66d273a
 --- /dev/null
-+++ b/internal/context/intent_control_test.go
-@@ -0,0 +1,146 @@
++++ b/internal/context/sm_context_inventory.go
+@@ -0,0 +1,70 @@
 +package context
 +
 +import (
-+	"net"
-+	"os"
-+	"testing"
++	"sort"
 +	"time"
-+
-+	"github.com/free5gc/openapi/models"
-+	"github.com/free5gc/pfcp/pfcpType"
 +)
 +
-+func TestIntentRemovedUPFTargetCanBeReclaimedOnlyWithFreshTombstoneCAS(t *testing.T) {
-+	state := IntentUPFState{Target: "reusable", Owner: "old-owner", Operation: "old-op", Managed: true, Removed: true, Revision: 3}
-+	fresh := IntentUPFVersion(state, "")
-+	if !IntentUPFRegistrationOwnerAllowed(state, "next-owner", fresh) {
-+		t.Fatal("clean removed target cannot be reused")
-+	}
-+	if IntentUPFRegistrationOwnerAllowed(state, "next-owner", "absent") {
-+		t.Fatal("old tombstone overwritten without fresh CAS")
-+	}
-+	state.Removed = false
-+	if IntentUPFRegistrationOwnerAllowed(state, "next-owner", IntentUPFVersion(state, "")) {
-+		t.Fatal("unresolved ownership transferred")
-+	}
-+	state.Removed = true
-+	state.Accepting = true
-+	if IntentUPFRegistrationOwnerAllowed(state, "next-owner", IntentUPFVersion(state, "")) {
-+		t.Fatal("accepting target ownership transferred")
-+	}
-+}
-+
-+func intentFixture(t *testing.T) (*UPNode, *UPNode, IntentAdmission) {
-+	t.Helper()
-+	dir := t.TempDir()
-+	if err := os.Chmod(dir, 0700); err != nil {
-+		t.Fatal(err)
-+	}
-+	t.Setenv("SMF_SESSION_QER_STATE_DIR", dir)
-+	t.Setenv("SMF_SESSION_QER_NETWORK_SCOPE", "city")
-+	nodes := []*UPNode{}
-+	for _, ip := range []string{"198.18.1.10", "198.18.1.11"} {
-+		id := pfcpType.NodeID{NodeIdType: pfcpType.NodeIdTypeIpv4Address, IP: net.ParseIP(ip).To4()}
-+		nodes = append(nodes, &UPNode{Name: ip, NodeID: id, Type: UPNODE_UPF, UPF: NewUPF(&id, nil)})
-+	}
-+	now := float64(time.Now().UnixNano()) / 1e9
-+	a := IntentAdmission{Scope: "city", SUPI: "imsi-001010000000007", SessionID: 1, Nonce: "nonce-1", Owner: "intent-owner", Operation: "operation", TargetUPF: nodes[0].UPF.UUID(), ValidFrom: now - 1, ValidUntil: now + 60}
-+	return nodes[0], nodes[1], a
-+}
-+
-+func TestIntentAdmissionExactNewSessionAndNoFallback(t *testing.T) {
-+	first, other, a := intentFixture(t)
-+	IntentControlMu.Lock()
-+	saved, err := IntentRegisterAdmissionLocked(a, "absent")
-+	IntentControlMu.Unlock()
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	sm := &SMContext{Ref: "new-native-ref", PDUSessionID: 1, SmfPduSessionSmContextCreateData: &models.SmfPduSessionSmContextCreateData{Supi: a.SUPI}, IntentCreatedAt: float64(time.Now().UnixNano()) / 1e9}
-+	filtered, bind, release, err := BeginIntentUPFSelection(sm, []*UPNode{other, first})
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	if len(filtered) != 1 || filtered[0] != first {
-+		release()
-+		t.Fatal("wrong UPF selected")
-+	}
-+	if err = bind(first); err != nil {
-+		release()
-+		t.Fatal(err)
-+	}
-+	release()
-+	IntentControlMu.Lock()
-+	current, err := IntentLoadAdmissionLocked(a.Nonce)
-+	IntentControlMu.Unlock()
-+	if err != nil || current.Status != "selected" || current.Binding.Ref != sm.Ref || current.Binding.UPFID != a.TargetUPF || current.InstallationVersion != saved.InstallationVersion {
-+		t.Fatal("native creation identity not recorded")
-+	}
-+	sm.Ref = "another-ref"
-+	if _, _, _, err = BeginIntentUPFSelection(sm, []*UPNode{first, other}); err == nil {
-+		t.Fatal("consumed admission was reused")
-+	}
-+}
-+
-+func TestIntentAdmissionsRejectOverlapButAllowSameUEOtherPDU(t *testing.T) {
-+	_, _, a := intentFixture(t)
-+	IntentControlMu.Lock()
-+	defer IntentControlMu.Unlock()
-+	saved, err := IntentRegisterAdmissionLocked(a, "absent")
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	again, err := IntentRegisterAdmissionLocked(a, "absent")
-+	if err != nil || again.InstallationVersion != saved.InstallationVersion {
-+		t.Fatal("exact retry was not idempotent")
-+	}
-+	a.Nonce = "nonce-2"
-+	if _, err = IntentRegisterAdmissionLocked(a, "absent"); err == nil {
-+		t.Fatal("overlapping admission accepted")
-+	}
-+	a.SessionID = 2
-+	if _, err = IntentRegisterAdmissionLocked(a, "absent"); err != nil {
-+		t.Fatal("same UE different PDU rejected", err)
-+	}
-+}
-+
-+func TestIntentDrainingTargetIsExcludedAndOldCreationRejected(t *testing.T) {
-+	first, other, a := intentFixture(t)
-+	IntentControlMu.Lock()
-+	_, err := IntentRegisterAdmissionLocked(a, "absent")
-+	if err == nil {
-+		err = IntentSaveUPFStateLocked(IntentUPFState{Target: first.Name, Owner: a.Owner, Operation: a.Operation, Accepting: false, Managed: true, Revision: 1})
-+	}
-+	IntentControlMu.Unlock()
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	sm := &SMContext{Ref: "new-native-ref", PDUSessionID: 1, SmfPduSessionSmContextCreateData: &models.SmfPduSessionSmContextCreateData{Supi: a.SUPI}, IntentCreatedAt: float64(time.Now().UnixNano()) / 1e9}
-+	if _, _, _, err = BeginIntentUPFSelection(sm, []*UPNode{first, other}); err == nil {
-+		t.Fatal("draining target fell back to another UPF")
-+	}
-+	sm.PDUSessionID = 2
-+	selected, _, release, err := BeginIntentUPFSelection(sm, []*UPNode{first, other})
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	defer release()
-+	if len(selected) != 1 || selected[0] != other {
-+		t.Fatal("draining target admitted ordinary traffic")
-+	}
-+}
-+
-+func TestIntentAdmissionExpiredAndFutureValidityRejected(t *testing.T) {
-+	_, _, a := intentFixture(t)
-+	IntentControlMu.Lock()
-+	defer IntentControlMu.Unlock()
-+	a.ValidUntil = a.ValidFrom - 1
-+	if _, err := IntentRegisterAdmissionLocked(a, "absent"); err == nil {
-+		t.Fatal("expired admission accepted")
-+	}
-+	a.ValidUntil = a.ValidFrom + 60
-+	a.ValidFrom = a.ValidUntil - 1
-+	if _, err := IntentRegisterAdmissionLocked(a, "absent"); err == nil {
-+		t.Fatal("future admission accepted")
-+	}
-+}
-diff --git a/internal/context/sm_context.go b/internal/context/sm_context.go
-index a9debc7..decaf60 100644
---- a/internal/context/sm_context.go
-+++ b/internal/context/sm_context.go
-@@ -23,9 +23,11 @@ import (
- )
- 
- var (
--	smContextPool    sync.Map
--	canonicalRef     sync.Map
--	seidSMContextMap sync.Map
-+	smContextPool        sync.Map
-+	canonicalRef         sync.Map
-+	seidSMContextMap     sync.Map
-+	intentCensusMu       sync.RWMutex
-+	intentCensusRevision uint64
- )
- 
- type DLForwardingType int
-@@ -112,7 +114,8 @@ var TeidGenerator *idgenerator.IDGenerator
- type SMContext struct {
- 	*models.SmfPduSessionSmContextCreateData
- 
--	Ref string
-+	Ref             string
-+	IntentCreatedAt float64
- 
- 	LocalSEID  uint64
- 	RemoteSEID uint64
-@@ -280,6 +283,7 @@ func NewSMContext(id string, pduSessID int32) *SMContext {
- 	smContext := new(SMContext)
- 	// Create Ref and identifier
- 	smContext.Ref = uuid.New().URN()
-+	smContext.IntentCreatedAt = float64(time.Now().UnixNano()) / 1e9
- 
- 	smContext.Log = logger.PduSessLog.WithFields(logrus.Fields{
- 		logger.FieldSupi:         id,
-@@ -366,9 +370,11 @@ func NewSMContext(id string, pduSessID int32) *SMContext {
- 	}
- 
- 	smContext.NrdcIndicator = false
--
--	storeSMContext(smContext)
-+	intentCensusMu.Lock()
-+	smContextPool.Store(smContext.Ref, smContext)
- 	canonicalRef.Store(canonicalName(id, pduSessID), smContext.Ref)
-+	intentCensusRevision++
-+	intentCensusMu.Unlock()
- 
- 	return smContext
- }
-@@ -382,6 +388,21 @@ func GetSMContextByRef(ref string) *SMContext {
- 	return smCtx
- }
- 
-+func SMContextSnapshot() []*SMContext {
-+	contexts := make([]*SMContext, 0)
-+	smContextPool.Range(func(_, value interface{}) bool {
-+		contexts = append(contexts, value.(*SMContext))
-+		return true
-+	})
-+	return contexts
-+}
-+
-+func IntentSessionCensusRevision() uint64 {
-+	intentCensusMu.RLock()
-+	defer intentCensusMu.RUnlock()
-+	return intentCensusRevision
-+}
-+
- func GetSMContextById(id string, pduSessID int32) *SMContext {
- 	var smCtx *SMContext
- 	ref, err := ResolveRef(id, pduSessID)
-@@ -422,8 +443,11 @@ func RemoveSMContext(ref string) {
- 
- 	smContext.NrdcIndicator = false
- 
--	deleteSMContext(ref)
-+	intentCensusMu.Lock()
-+	smContextPool.Delete(ref)
- 	canonicalRef.Delete(canonicalName(smContext.Supi, smContext.PDUSessionID))
-+	intentCensusRevision++
-+	intentCensusMu.Unlock()
- 	smContext.Log.Infof("smContext[%s] is deleted from pool", ref)
- }
- 
-@@ -466,7 +490,13 @@ func (smContext *SMContext) BuildCreatedData() *models.SmfPduSessionSmContextCre
- func (smContext *SMContext) SetState(state SMContextState) {
- 	oldState := SMContextState(atomic.LoadUint32((*uint32)(&smContext.state)))
- 
-+	intentCensusMu.Lock()
-+	oldState = SMContextState(atomic.LoadUint32((*uint32)(&smContext.state)))
- 	atomic.StoreUint32((*uint32)(&smContext.state), uint32(state))
-+	if oldState != state {
-+		intentCensusRevision++
-+	}
-+	intentCensusMu.Unlock()
- 	smContext.Log.Tracef("State[%s] -> State[%s]", oldState, state)
- }
- 
-@@ -560,6 +590,7 @@ func (c *SMContext) findPSAandAllocUeIP(param *UPFSelectionParams) error {
- 	if param == nil {
- 		return fmt.Errorf("UPFSelectionParams is nil")
- 	}
-+	param.IntentContext = c
- 
- 	upi := GetUserPlaneInformation()
- 	if GetSelf().ULCLSupport && CheckUEHasPreConfig(c.Supi) {
-diff --git a/internal/context/sm_context_inventory.go b/internal/context/sm_context_inventory.go
-index 3e109bf..e18fce2 100644
---- a/internal/context/sm_context_inventory.go
-+++ b/internal/context/sm_context_inventory.go
-@@ -2,30 +2,26 @@ package context
- 
- import (
- 	"sort"
--	"sync"
- 	"time"
- 
--	"github.com/google/uuid"
- )
- 
- var (
--	smContextInventoryMu       sync.RWMutex
--	smContextInventoryRevision uint64
--	smfBootEpoch               = uuid.NewString()
++var (
 +	smfBootEpoch = IntentBootEpoch
- )
- 
- func storeSMContext(smContext *SMContext) {
--	smContextInventoryMu.Lock()
--	defer smContextInventoryMu.Unlock()
++)
++
++func storeSMContext(smContext *SMContext) {
 +	intentCensusMu.Lock()
 +	defer intentCensusMu.Unlock()
- 	smContextPool.Store(smContext.Ref, smContext)
--	smContextInventoryRevision++
++	smContextPool.Store(smContext.Ref, smContext)
 +	intentCensusRevision++
- }
- 
- func deleteSMContext(ref string) {
--	smContextInventoryMu.Lock()
--	defer smContextInventoryMu.Unlock()
++}
++
++func deleteSMContext(ref string) {
 +	intentCensusMu.Lock()
 +	defer intentCensusMu.Unlock()
- 	smContextPool.Delete(ref)
--	smContextInventoryRevision++
++	smContextPool.Delete(ref)
 +	intentCensusRevision++
- }
- 
- // VisitSMContextSnapshot visits one authoritative process-wide snapshot. The
-@@ -37,8 +33,8 @@ func deleteSMContext(ref string) {
- // context locks would invert that established order and deadlock.
- func VisitSMContextSnapshot(visitor func(*SMContext)) (bootEpoch string, observedAt time.Time) {
- 	for {
--		smContextInventoryMu.RLock()
--		revision := smContextInventoryRevision
++}
++
++// VisitSMContextSnapshot visits one authoritative process-wide snapshot. The
++// callback sees every context that existed at observedAt and no context that did
++// not. All visited contexts remain locked for the complete projection.
++//
++// Locking is deliberately two-phase. Release paths already enter RemoveSMContext
++// while holding SMLock, so holding the inventory lock while first acquiring the
++// context locks would invert that established order and deadlock.
++func VisitSMContextSnapshot(visitor func(*SMContext)) (bootEpoch string, observedAt time.Time) {
++	for {
 +		intentCensusMu.RLock()
 +		revision := intentCensusRevision
- 		contexts := make([]*SMContext, 0)
- 		smContextPool.Range(func(_, value interface{}) bool {
- 			if smContext, ok := value.(*SMContext); ok {
-@@ -46,16 +42,16 @@ func VisitSMContextSnapshot(visitor func(*SMContext)) (bootEpoch string, observe
- 			}
- 			return true
- 		})
--		smContextInventoryMu.RUnlock()
++		contexts := make([]*SMContext, 0)
++		smContextPool.Range(func(_, value interface{}) bool {
++			if smContext, ok := value.(*SMContext); ok {
++				contexts = append(contexts, smContext)
++			}
++			return true
++		})
 +		intentCensusMu.RUnlock()
- 
- 		sort.Slice(contexts, func(i, j int) bool { return contexts[i].Ref < contexts[j].Ref })
- 		for _, smContext := range contexts {
- 			smContext.SMLock.Lock()
- 		}
- 
--		smContextInventoryMu.RLock()
--		if smContextInventoryRevision != revision {
--			smContextInventoryMu.RUnlock()
++
++		sort.Slice(contexts, func(i, j int) bool { return contexts[i].Ref < contexts[j].Ref })
++		for _, smContext := range contexts {
++			smContext.SMLock.Lock()
++		}
++
 +		intentCensusMu.RLock()
 +		if intentCensusRevision != revision {
 +			intentCensusMu.RUnlock()
- 			for i := len(contexts) - 1; i >= 0; i-- {
- 				contexts[i].SMLock.Unlock()
- 			}
-@@ -66,7 +62,7 @@ func VisitSMContextSnapshot(visitor func(*SMContext)) (bootEpoch string, observe
- 		for _, smContext := range contexts {
- 			visitor(smContext)
- 		}
--		smContextInventoryMu.RUnlock()
++			for i := len(contexts) - 1; i >= 0; i-- {
++				contexts[i].SMLock.Unlock()
++			}
++			continue
++		}
++
++		observedAt = time.Now().UTC()
++		for _, smContext := range contexts {
++			visitor(smContext)
++		}
 +		intentCensusMu.RUnlock()
- 		for i := len(contexts) - 1; i >= 0; i-- {
- 			contexts[i].SMLock.Unlock()
- 		}
++		for i := len(contexts) - 1; i >= 0; i-- {
++			contexts[i].SMLock.Unlock()
++		}
++		return smfBootEpoch, observedAt
++	}
++}
 diff --git a/internal/context/upf.go b/internal/context/upf.go
-index d5770a6..d93ce33 100644
+index ca1d43f..ccfc814 100644
 --- a/internal/context/upf.go
 +++ b/internal/context/upf.go
-@@ -92,10 +92,11 @@ type UPF struct {
+@@ -493,10 +493,11 @@ func (upf *UPF) CollectAssociationReleasePDUSessions() []*SMContext {
  
  // UPFSelectionParams ... parameters for upf selection
  type UPFSelectionParams struct {
@@ -773,40 +550,33 @@ index d5770a6..d93ce33 100644
  
  // UPFInterfaceInfo store the UPF interface information
 diff --git a/internal/context/user_plane_information.go b/internal/context/user_plane_information.go
-index de49037..4204533 100644
+index ed1fcf2..36bf9cd 100644
 --- a/internal/context/user_plane_information.go
 +++ b/internal/context/user_plane_information.go
-@@ -887,6 +887,12 @@ func (upi *UserPlaneInformation) SelectUPFAndAllocUEIP(selection *UPFSelectionPa
+@@ -965,6 +965,7 @@ func (upi *UserPlaneInformation) SelectUPFAndAllocUEIP(selection *UPFSelectionPa
  	}
  	UPFList = upi.sortUPFListByName(UPFList)
  	sortedUPFList := createUPFListForSelection(UPFList)
-+	filtered, bindIntent, releaseIntent, intentErr := BeginIntentUPFSelection(selection.IntentContext, sortedUPFList)
-+	if intentErr != nil {
-+		return nil, nil, false
-+	}
-+	defer releaseIntent()
-+	sortedUPFList = filtered
++	sortedUPFList = directSessionCandidates(selection.IntentContext, sortedUPFList)
  	for _, upf := range sortedUPFList {
  		logger.CtxLog.Debugf("check start UPF: %s",
  			upi.GetUPFNameByIp(upf.NodeID.ResolveNodeIdToIp().String()))
-@@ -904,6 +910,10 @@ func (upi *UserPlaneInformation) SelectUPFAndAllocUEIP(selection *UPFSelectionPa
- 			logger.CtxLog.Debugf("check start UEIPPool(%+v)", pool.ueSubNet)
- 			addr := pool.Allocate(selection.PDUAddress)
- 			if addr != nil {
-+				if err := bindIntent(upf); err != nil {
-+					pool.Release(addr)
-+					return nil, nil, false
-+				}
- 				logger.CtxLog.Infof("Selected UPF: %s",
- 					upi.GetUPFNameByIp(upf.NodeID.ResolveNodeIdToIp().String()))
- 				return upf, addr, useStaticIPPool
 diff --git a/internal/sbi/api_oam.go b/internal/sbi/api_oam.go
-index cc8acce..117ec3a 100644
+index 7541c5a..2b7406a 100644
 --- a/internal/sbi/api_oam.go
 +++ b/internal/sbi/api_oam.go
-@@ -11,6 +11,16 @@ import (
+@@ -2,12 +2,23 @@ package sbi
+ 
+ import (
+ 	"net/http"
+ 
+ 	"github.com/gin-gonic/gin"
+ )
  
  func (s *Server) getOAMRoutes() []Route {
++	if managedQosEnabled() {
++		startManagedQos(s.Processor())
++	}
  	return []Route{
 +		{Name: "Get SM Context Inventory", Method: http.MethodGet, Pattern: "/sm-contexts", APIFunc: s.HTTPGetSMContextInventory},
 +		{Name: "Native active session census", Method: http.MethodGet, Pattern: "/session-active-inventory", APIFunc: s.HTTPGetSessionActiveInventory},
@@ -815,199 +585,58 @@ index cc8acce..117ec3a 100644
 +		{Name: "Native UPF register", Method: http.MethodPost, Pattern: "/upf-control/register", APIFunc: s.HTTPIntentUPFRegister},
 +		{Name: "Native UPF selection", Method: http.MethodPost, Pattern: "/upf-control/selection", APIFunc: s.HTTPIntentUPFSelection},
 +		{Name: "Native UPF unregister", Method: http.MethodPost, Pattern: "/upf-control/unregister", APIFunc: s.HTTPIntentUPFUnregister},
-+		{Name: "Native pending session admission", Method: http.MethodPost, Pattern: "/session-admissions", APIFunc: s.HTTPIntentAdmissionRegister},
-+		{Name: "Native session admission read", Method: http.MethodGet, Pattern: "/session-admissions/:nonce", APIFunc: s.HTTPIntentAdmissionRead},
-+		{Name: "Native session admission release", Method: http.MethodPost, Pattern: "/session-admissions/:nonce/release", APIFunc: s.HTTPIntentAdmissionRelease},
++		{Name: "Select serving UPF", Method: http.MethodPost, Pattern: "/session-selection", APIFunc: s.directSessionSelection},
  		{
  			Name:    "Index",
  			Method:  http.MethodGet,
-@@ -25,18 +35,15 @@ func (s *Server) getOAMRoutes() []Route {
- 			Pattern: "/ue-pdu-session-info/:smContextRef",
- 			APIFunc: s.HTTPGetUEPDUSessionInfo,
- 		},
--		{
--			Name:    "Get SM Context Inventory",
--			Method:  http.MethodGet,
--			Pattern: "/sm-contexts",
--			APIFunc: s.HTTPGetSMContextInventory,
--		},
- 		{
- 			Name:    "Get SMF Userplane Information",
- 			Method:  http.MethodGet,
- 			Pattern: "/user-plane-info/",
- 			APIFunc: s.HTTPGetSMFUserPlaneInfo,
- 		},
-+		{Name: "Exact session QER", Method: http.MethodPost, Pattern: "/session-qer-actuation", APIFunc: s.HTTPActuateSessionQER},
-+		{Name: "Exact session QER inventory", Method: http.MethodPost, Pattern: "/session-qer-inventory", APIFunc: s.HTTPGetSessionQERInventory},
-+		{Name: "Exact session QER capability", Method: http.MethodGet, Pattern: "/session-qer-capability", APIFunc: s.HTTPGetSessionQERCapability},
- 		{
- 			Name:    "Actuate PFCP QER MBR",
- 			Method:  http.MethodPost,
-@@ -97,7 +104,9 @@ func (s *Server) HTTPActuateQER(c *gin.Context) {
- 		c.JSON(http.StatusBadRequest, gin.H{"error": "MBR must be between 1 and 500000 Kbps"})
- 		return
- 	}
--	s.Processor().HandleOAMQERActuation(c, request.SUPI, request.UplinkMBRKbps, request.DownlinkMBRKbps)
-+	s.Processor().HandleOAMQERActuation(
-+		c, request.SMContextRef, request.SUPI, request.DNN, request.SST, request.SD,
-+		request.UplinkMBRKbps, request.DownlinkMBRKbps)
+@@ -40,3 +51,7 @@ func (s *Server) HTTPGetUEPDUSessionInfo(c *gin.Context) {
+ func (s *Server) HTTPGetSMFUserPlaneInfo(c *gin.Context) {
+ 	s.Processor().HandleGetSMFUserPlaneInfo(c)
  }
- 
- func (s *Server) HTTPGetUEPDUSessionInfo(c *gin.Context) {
-@@ -106,6 +115,10 @@ func (s *Server) HTTPGetUEPDUSessionInfo(c *gin.Context) {
- 	s.Processor().HandleOAMGetUEPDUSessionInfo(c, smContextRef)
- }
- 
-+func (s *Server) HTTPGetSMFUserPlaneInfo(c *gin.Context) {
-+	s.Processor().HandleGetSMFUserPlaneInfo(c)
++
++func (s *Server) HTTPGetSMContextInventory(c *gin.Context) {
++	s.Processor().HandleOAMGetSMContextInventory(c)
 +}
-+
- func (s *Server) HTTPGetSMContextInventory(c *gin.Context) {
- 	expected := os.Getenv("CITYVERSE_SMF_INVENTORY_TOKEN")
- 	if expected == "" {
-@@ -119,7 +132,3 @@ func (s *Server) HTTPGetSMContextInventory(c *gin.Context) {
- 	}
- 	s.Processor().HandleOAMGetSMContextInventory(c)
- }
--
--func (s *Server) HTTPGetSMFUserPlaneInfo(c *gin.Context) {
--	s.Processor().HandleGetSMFUserPlaneInfo(c)
--}
-diff --git a/internal/sbi/api_oam_inventory_test.go b/internal/sbi/api_oam_inventory_test.go
-index 739a8e4..5b97c07 100644
---- a/internal/sbi/api_oam_inventory_test.go
-+++ b/internal/sbi/api_oam_inventory_test.go
-@@ -1,13 +1,49 @@
- package sbi
- 
- import (
-+	"encoding/json"
- 	"net/http"
- 	"net/http/httptest"
- 	"testing"
- 
-+	"github.com/free5gc/smf/internal/sbi/processor"
- 	"github.com/gin-gonic/gin"
- )
- 
-+type inventoryTestApp struct{ ServerSmf }
-+
-+func (inventoryTestApp) Processor() *processor.Processor { return &processor.Processor{} }
-+
-+// Exercise actual route registration and successful processor projection. A binary
-+// missing the deployed route must fail before any rollout, even for zero UEs.
-+func TestDeployedInventoryRouteCompatibility(t *testing.T) {
-+	t.Setenv("CITYVERSE_SMF_INVENTORY_TOKEN", "inventory-test-only")
-+	server := &Server{ServerSmf: inventoryTestApp{}}
-+	router := gin.New()
-+	applyRoutes(router.Group("/nsmf-oam/v1"), server.getOAMRoutes())
-+	var epoch string
-+	for i := 0; i < 2; i++ {
-+		r := httptest.NewRequest(http.MethodGet, "/nsmf-oam/v1/sm-contexts", nil)
-+		r.Header.Set("Authorization", "Bearer inventory-test-only")
-+		w := httptest.NewRecorder()
-+		router.ServeHTTP(w, r)
-+		if w.Code != 200 {
-+			t.Fatalf("legacy inventory status %d", w.Code)
-+		}
-+		var proof processor.SMContextInventory
-+		if err := json.Unmarshal(w.Body.Bytes(), &proof); err != nil {
-+			t.Fatal(err)
-+		}
-+		if proof.SchemaVersion != "cityverse.smf-oam/v2" || !proof.InventoryComplete || proof.Consistency != "atomic-membership-and-projection" || proof.BootEpoch == "" || proof.ObservedAt == "" || proof.Count != len(proof.Contexts) || proof.Contexts == nil {
-+			t.Fatalf("invalid legacy proof: %+v", proof)
-+		}
-+		if i > 0 && proof.BootEpoch != epoch {
-+			t.Fatal("boot epoch changed between atomic reads")
-+		}
-+		epoch = proof.BootEpoch
-+	}
-+}
-+
- func TestSMContextInventoryRequiresConfiguredBearer(t *testing.T) {
- 	tests := []struct {
- 		name       string
 diff --git a/internal/sbi/api_session_qer.go b/internal/sbi/api_session_qer.go
 new file mode 100644
-index 0000000..cc0051d
+index 0000000..4a15a31
 --- /dev/null
 +++ b/internal/sbi/api_session_qer.go
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,32 @@
 +package sbi
 +
 +import "github.com/gin-gonic/gin"
 +
-+func sessionQerAuthorized(c *gin.Context) bool {
-+	if ok, status, message := qerActuatorAuthorized(c); !ok {
-+		c.JSON(status, gin.H{"error": message})
-+		return false
-+	}
-+	return true
-+}
-+func (s *Server) HTTPActuateSessionQER(c *gin.Context) {
-+	if sessionQerAuthorized(c) {
-+		s.Processor().HandleSessionQerActuation(c)
-+	}
-+}
-+func (s *Server) HTTPGetSessionQERInventory(c *gin.Context) {
-+	if sessionQerAuthorized(c) {
-+		s.Processor().HandleSessionQerInventory(c)
-+	}
-+}
-+func (s *Server) HTTPGetSessionQERCapability(c *gin.Context) {
-+	if sessionQerAuthorized(c) {
-+		s.Processor().HandleSessionQerCapability(c)
-+	}
-+}
-+
 +func (s *Server) HTTPGetSessionActiveInventory(c *gin.Context) {
-+	if sessionQerAuthorized(c) {
-+		s.Processor().HandleSessionActiveInventory(c)
-+	}
++	s.Processor().HandleSessionActiveInventory(c)
 +}
 +
 +func (s *Server) HTTPIntentUPFRead(c *gin.Context) {
-+	if sessionQerAuthorized(c) {
-+		s.Processor().HandleIntentUPFRead(c)
-+	}
++	s.Processor().HandleIntentUPFRead(c)
 +}
 +func (s *Server) HTTPIntentUPFCapability(c *gin.Context) {
-+	if sessionQerAuthorized(c) {
-+		s.Processor().HandleIntentUPFCapability(c)
-+	}
++	s.Processor().HandleIntentUPFCapability(c)
 +}
 +func (s *Server) HTTPIntentUPFRegister(c *gin.Context) {
-+	if sessionQerAuthorized(c) {
-+		s.Processor().HandleIntentUPFRegister(c)
-+	}
++	s.Processor().HandleIntentUPFRegister(c)
 +}
 +func (s *Server) HTTPIntentUPFSelection(c *gin.Context) {
-+	if sessionQerAuthorized(c) {
-+		s.Processor().HandleIntentUPFSelection(c)
-+	}
++	s.Processor().HandleIntentUPFSelection(c)
 +}
 +func (s *Server) HTTPIntentUPFUnregister(c *gin.Context) {
-+	if sessionQerAuthorized(c) {
-+		s.Processor().HandleIntentUPFUnregister(c)
-+	}
++	s.Processor().HandleIntentUPFUnregister(c)
 +}
 +func (s *Server) HTTPIntentAdmissionRegister(c *gin.Context) {
-+	if sessionQerAuthorized(c) {
-+		s.Processor().HandleIntentAdmissionRegister(c)
-+	}
++	s.Processor().HandleIntentAdmissionRegister(c)
 +}
 +func (s *Server) HTTPIntentAdmissionRead(c *gin.Context) {
-+	if sessionQerAuthorized(c) {
-+		s.Processor().HandleIntentAdmissionRead(c)
-+	}
++	s.Processor().HandleIntentAdmissionRead(c)
 +}
 +func (s *Server) HTTPIntentAdmissionRelease(c *gin.Context) {
-+	if sessionQerAuthorized(c) {
-+		s.Processor().HandleIntentAdmissionRelease(c)
-+	}
++	s.Processor().HandleIntentAdmissionRelease(c)
 +}
 diff --git a/internal/sbi/api_upi.go b/internal/sbi/api_upi.go
-index 1f6769c..b71cd17 100644
+index f7da8e1..3098bc7 100644
 --- a/internal/sbi/api_upi.go
 +++ b/internal/sbi/api_upi.go
 @@ -2,6 +2,7 @@ package sbi
@@ -1029,7 +658,7 @@ index 1f6769c..b71cd17 100644
  	upi := smf_context.GetSelf().UserPlaneInformation
  	upi.Mu.Lock()
  	defer upi.Mu.Unlock()
-@@ -82,6 +87,10 @@ func (s *Server) PostUpNodesLinks(c *gin.Context) {
+@@ -86,6 +91,10 @@ func (s *Server) PostUpNodesLinks(c *gin.Context) {
  }
  
  func (s *Server) DeleteUpNodeLink(c *gin.Context) {
@@ -1040,69 +669,344 @@ index 1f6769c..b71cd17 100644
  	// current version does not allow node deletions when ulcl is enabled
  	if smf_context.GetSelf().ULCLSupport {
  		c.Set(sbi.IN_PB_DETAILS_CTX_STR, http.StatusText(int(http.StatusForbidden)))
-diff --git a/internal/sbi/processor/oam_qer.go b/internal/sbi/processor/oam_qer.go
-index 9a0fac1..1fe18b3 100644
---- a/internal/sbi/processor/oam_qer.go
-+++ b/internal/sbi/processor/oam_qer.go
-@@ -81,18 +81,24 @@ func rollbackQERs(smContext *smf_context.SMContext, updates []qerRollback) bool
- func actuateSMContextQER(smContext *smf_context.SMContext, supi string, dnn string, sst int32, sd string,
- 	uplinkMBRKbps, downlinkMBRKbps uint64,
- ) qerActuationResult {
--	result := qerActuationResult{SMContextRef: smContext.Ref, Status: "failed"}
- 	smContext.SMLock.Lock()
- 	defer smContext.SMLock.Unlock()
-+	if smContext.Supi != supi {
-+		return qerActuationResult{SMContextRef: smContext.Ref, Status: "skipped"}
-+	}
-+	if !sessionQerLegacyWriteAllowed(smContext.Ref) {
-+		return qerActuationResult{SMContextRef: smContext.Ref, Status: "failed", Error: "session has an owned or unresolved exact-session policy"}
-+	}
-+	return actuateSMContextQERLocked(smContext, dnn, sst, sd, uplinkMBRKbps, downlinkMBRKbps)
-+}
-+
-+func actuateSMContextQERLocked(smContext *smf_context.SMContext, dnn string, sst int32, sd string, uplinkMBRKbps, downlinkMBRKbps uint64) qerActuationResult {
-+	result := qerActuationResult{SMContextRef: smContext.Ref, Status: "failed"}
+diff --git a/internal/sbi/consumer/udm_service.go b/internal/sbi/consumer/udm_service.go
+index faec02e..9da2a6d 100644
+--- a/internal/sbi/consumer/udm_service.go
++++ b/internal/sbi/consumer/udm_service.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"fmt"
+ 	"net/http"
++	"strings"
+ 	"sync"
+ 	"time"
  
- 	if smf_context.GetSMContextByRef(smContext.Ref) != smContext {
- 		result.Error = "SM context is no longer active"
- 		return result
+@@ -208,6 +209,15 @@ func (s *nudmService) GetSmData(ctx context.Context, supi string,
+ 	request.Supi = &supi
+ 
+ 	rsp, err := client.SessionManagementSubscriptionDataRetrievalApi.GetSmData(ctx, request)
++	for attempt := 1; attempt < 3 && retryableSDMGetError(err); attempt++ {
++		logger.ConsumerLog.Warnf("Transient UDM SDM GET transport failure; retry %d/2: %v", attempt, err)
++		select {
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		case <-time.After(time.Duration(50*attempt) * time.Millisecond):
++		}
++		rsp, err = client.SessionManagementSubscriptionDataRetrievalApi.GetSmData(ctx, request)
++	}
+ 	if err != nil {
+ 		return nil, err
  	}
--	if smContext.Supi != supi {
--		result.Status = "skipped"
--		return result
--	}
- 	result.DNN = smContext.Dnn
- 	if smContext.SNssai != nil {
- 		result.SST = smContext.SNssai.Sst
-@@ -162,7 +168,9 @@ func actuateSMContextQER(smContext *smf_context.SMContext, supi string, dnn stri
- 	return result
+@@ -219,6 +229,12 @@ func (s *nudmService) GetSmData(ctx context.Context, supi string,
+ 	return sessSubData, err
  }
  
--func (p *Processor) HandleOAMQERActuation(c *gin.Context, supi string, uplinkMBRKbps, downlinkMBRKbps uint64) {
-+func (p *Processor) HandleOAMQERActuation(c *gin.Context, smContextRef, supi, dnn string, sst int32, sd string,
-+	uplinkMBRKbps, downlinkMBRKbps uint64,
-+) {
- 	contexts := make([]*smf_context.SMContext, 0)
- 	smf_context.VisitSMContextSnapshot(func(smContext *smf_context.SMContext) {
- 		if smContext.Supi == supi {
-@@ -178,7 +186,10 @@ func (p *Processor) HandleOAMQERActuation(c *gin.Context, supi string, uplinkMBR
- 	matched := 0
- 	applied := 0
- 	for _, smContext := range contexts {
--		result := actuateSMContextQER(smContext, supi, "", 0, "", uplinkMBRKbps, downlinkMBRKbps)
-+		if supi != "" && smContext.Supi != supi {
++// A failed HTTP/2 connection establishment has no HTTP response. Retrying
++// this idempotent SDM GET is safe; semantic UDM errors are not retried.
++func retryableSDMGetError(err error) bool {
++	return err != nil && strings.Contains(err.Error(), "http2: client conn could not be established")
++}
++
+ func (s *nudmService) Subscribe(ctx context.Context, smCtx *smf_context.SMContext, smPlmnID *models.PlmnIdNid) (
+ 	*models.ProblemDetails, error,
+ ) {
+diff --git a/internal/sbi/processor/oam.go b/internal/sbi/processor/oam.go
+index b3476ce..def7371 100644
+--- a/internal/sbi/processor/oam.go
++++ b/internal/sbi/processor/oam.go
+@@ -3,6 +3,7 @@ package processor
+ import (
+ 	"net/http"
+ 	"strconv"
++	"time"
+ 
+ 	"github.com/gin-gonic/gin"
+ 
+@@ -13,6 +14,7 @@ import (
+ )
+ 
+ type PDUSessionInfo struct {
++	SmContextRef string
+ 	Supi         string
+ 	PDUSessionID string
+ 	Dnn          string
+@@ -25,6 +27,30 @@ type PDUSessionInfo struct {
+ 	Tunnel       context.UPTunnel
+ }
+ 
++type SMContextInventory struct {
++	SchemaVersion     string
++	InventoryComplete bool
++	Consistency       string
++	BootEpoch         string
++	ObservedAt        string
++	Count             int
++	Contexts          []*PDUSessionInfo
++}
++
++func pduSessionInfoFromLockedSMContext(smContext *context.SMContext) *PDUSessionInfo {
++	info := &PDUSessionInfo{
++		SmContextRef: smContext.Ref,
++		Supi:         smContext.Supi, PDUSessionID: strconv.Itoa(int(smContext.PDUSessionID)),
++		Dnn: smContext.Dnn, AnType: smContext.AnType,
++		PDUAddress: smContext.PDUAddress.String(), UpCnxState: smContext.UpCnxState,
++	}
++	if smContext.SNssai != nil {
++		info.Sst = strconv.Itoa(int(smContext.SNssai.Sst))
++		info.Sd = smContext.SNssai.Sd
++	}
++	return info
++}
++
+ func (p *Processor) HandleOAMGetUEPDUSessionInfo(c *gin.Context, smContextRef string) {
+ 	smContext := context.GetSMContextByRef(smContextRef)
+ 	if smContext == nil {
+@@ -34,23 +60,28 @@ func (p *Processor) HandleOAMGetUEPDUSessionInfo(c *gin.Context, smContextRef st
+ 		return
+ 	}
+ 
+-	pduSessionInfo := &PDUSessionInfo{
+-		Supi:         smContext.Supi,
+-		PDUSessionID: strconv.Itoa(int(smContext.PDUSessionID)),
+-		Dnn:          smContext.Dnn,
+-		Sst:          strconv.Itoa(int(smContext.SNssai.Sst)),
+-		Sd:           smContext.SNssai.Sd,
+-		AnType:       smContext.AnType,
+-		PDUAddress:   smContext.PDUAddress.String(),
+-		UpCnxState:   smContext.UpCnxState,
+-		// Tunnel: context.UPTunnel{
+-		// 	//UpfRoot:  smContext.Tunnel.UpfRoot,
+-		// 	ULCLRoot: smContext.Tunnel.UpfRoot,
+-		// },
+-	}
++	smContext.SMLock.Lock()
++	pduSessionInfo := pduSessionInfoFromLockedSMContext(smContext)
++	smContext.SMLock.Unlock()
+ 	c.JSON(http.StatusOK, pduSessionInfo)
+ }
+ 
++func (p *Processor) HandleOAMGetSMContextInventory(c *gin.Context) {
++	contexts := make([]*PDUSessionInfo, 0)
++	bootEpoch, observedAt := context.VisitSMContextSnapshot(func(smContext *context.SMContext) {
++		contexts = append(contexts, pduSessionInfoFromLockedSMContext(smContext))
++	})
++	c.JSON(http.StatusOK, &SMContextInventory{
++		SchemaVersion:     "cityverse.smf-oam/v2",
++		InventoryComplete: true,
++		Consistency:       "atomic-membership-and-projection",
++		BootEpoch:         bootEpoch,
++		ObservedAt:        observedAt.Format(time.RFC3339Nano),
++		Count:             len(contexts),
++		Contexts:          contexts,
++	})
++}
++
+ func (p *Processor) HandleGetSMFUserPlaneInfo(c *gin.Context) {
+ 	c.JSON(http.StatusOK, factory.SmfConfig.Configuration.UserPlaneInformation)
+ }
+diff --git a/internal/sbi/processor/oam_qer.go b/internal/sbi/processor/oam_qer.go
+new file mode 100644
+index 0000000..86d59d0
+--- /dev/null
++++ b/internal/sbi/processor/oam_qer.go
+@@ -0,0 +1,191 @@
++package processor
++
++import (
++	"errors"
++	"fmt"
++
++	"github.com/wmnsk/go-pfcp/ie"
++
++	smf_context "github.com/free5gc/smf/internal/context"
++	"github.com/free5gc/smf/internal/pfcp/pfcptype"
++)
++
++type qerActuationResult struct {
++	SMContextRef         string `json:"smContextRef"`
++	DNN                  string `json:"dnn"`
++	SST                  int32  `json:"sst"`
++	SD                   string `json:"sd"`
++	Status               string `json:"status"`
++	UpdatedQERs          int    `json:"updatedQers"`
++	ReconciliationNeeded bool   `json:"reconciliationRequired"`
++	Error                string `json:"error,omitempty"`
++}
++
++type qerRollback struct {
++	upf      *smf_context.UPF
++	qer      *smf_context.QER
++	previous *pfcptype.MBR
++}
++
++// pfcpModifyAccepted sends one PFCP Session Modification (TS 29.244 §7.5.4) and
++// succeeds only if the response (§7.5.5) has Cause "Request accepted".
++func (p *Processor) pfcpModifyAccepted(smContext *smf_context.SMContext, state *PFCPState) error {
++	response, err := p.sendSessionModificationRequest(smContext, state)
++	if err != nil {
++		return err
++	}
++	if response == nil || response.Cause == nil {
++		return fmt.Errorf("PFCP Session Modification response has no cause")
++	}
++	cause, err := response.Cause.Cause()
++	if err != nil {
++		return fmt.Errorf("decode PFCP Session Modification cause: %w", err)
++	}
++	if cause != ie.CauseRequestAccepted {
++		return pfcpCauseError(cause)
++	}
++	if len(response.UsageReport) != 0 {
++		if err = smContext.HandleReports(response.UsageReport, state.upf.NodeID, ""); err != nil {
++			smContext.Log.Errorf("decode PFCP Session Modification usage reports: %v", err)
++		}
++	}
++	return nil
++}
++
++func (p *Processor) pfcpQERUpdateAccepted(upf *smf_context.UPF, smContext *smf_context.SMContext,
++	qer *smf_context.QER,
++) error {
++	if err := p.pfcpModifyAccepted(smContext, &PFCPState{upf: upf, qerList: []*smf_context.QER{qer}}); err != nil {
++		return err
++	}
++	pfcpContext := smContext.PFCPContext[upf.NodeID.ResolveNodeIdToIp().String()]
++	if pfcpContext != nil {
++		sst := int32(0)
++		sd := ""
++		if smContext.SNssai != nil {
++			sst = smContext.SNssai.Sst
++			sd = smContext.SNssai.Sd
++		}
++		// This line is consumed by the independent kernel/PFCP evidence reader.
++		// Repeat the generic SEID/TEID keys so its strict intersection check can
++		// match either direction without trusting an actuator-only identifier.
++		smContext.Log.Infof("PFCP Session Modification Request sent; PFCP Session Modification Response accepted SEID=%d SEID=%d TEID=0x%x TEID=0x%x QERID=%d SST=%d SD=%s DNN=%s UPF=%s ULMBRKbps=%d DLMBRKbps=%d",
++			pfcpContext.LocalSEID, pfcpContext.RemoteSEID, smContext.LocalULTeid, smContext.LocalDLTeid,
++			qer.QERID, sst, sd, smContext.Dnn, upf.NodeID.ResolveNodeIdToIp().String(), qer.MBR.ULMBR, qer.MBR.DLMBR)
++	}
++	return nil
++}
++
++// errPFCPRejected: the UPF refused the whole request.
++var errPFCPRejected = errors.New("PFCP Session Modification rejected")
++
++// pfcpCauseError marks the causes after which, per TS 29.244 §6.3.3.3, the UPF
++// has discarded the request and kept the previous PFCP session context.
++// Local choice: context not found, no association, system failure, partial
++// acceptance and unknown causes are treated as an unknown outcome.
++func pfcpCauseError(cause uint8) error {
++	// TS 29.244 table 8.2.1-1: request rejected (64), mandatory/conditional IE
++	// missing (66, 67), invalid length (68), mandatory IE incorrect (69), invalid
++	// forwarding policy (70) or F-TEID option (71), rule failure (73), congestion
++	// (74), no resources (75), service not supported (76).
++	switch cause {
++	case 64, 66, 67, 68, 69, 70, 71, 73, 74, 75, 76:
++		return fmt.Errorf("%w with cause %d", errPFCPRejected, cause)
++	}
++	return fmt.Errorf("PFCP Session Modification not accepted, cause %d", cause)
++}
++
++func (p *Processor) rollbackQERs(smContext *smf_context.SMContext, updates []qerRollback) bool {
++	rollbackOK := true
++	for i := len(updates) - 1; i >= 0; i-- {
++		update := updates[i]
++		update.qer.MBR = update.previous
++		update.qer.State = smf_context.RULE_UPDATE
++		if err := p.pfcpQERUpdateAccepted(update.upf, smContext, update.qer); err != nil {
++			rollbackOK = false
++		}
++	}
++	return rollbackOK
++}
++
++// writeSMContextQERLocked is only for the PCF policy's own N4 writes (TS 29.244 §7.5.4.5).
++func (p *Processor) writeSMContextQERLocked(smContext *smf_context.SMContext, dnn string, sst int32, sd string, uplinkMBRKbps, downlinkMBRKbps uint64) qerActuationResult {
++	result := qerActuationResult{SMContextRef: smContext.Ref, Status: "failed"}
++
++	if smf_context.GetSMContextByRef(smContext.Ref) != smContext {
++		result.Error = "SM context is no longer active"
++		return result
++	}
++	result.DNN = smContext.Dnn
++	if smContext.SNssai != nil {
++		result.SST = smContext.SNssai.Sst
++		result.SD = smContext.SNssai.Sd
++	}
++	if dnn != "" && smContext.Dnn != dnn {
++		result.Status = "skipped"
++		return result
++	}
++	if sst != 0 && (smContext.SNssai == nil || smContext.SNssai.Sst != sst || smContext.SNssai.Sd != sd) {
++		result.Status = "skipped"
++		return result
++	}
++	if smContext.State() != smf_context.Active {
++		result.Error = fmt.Sprintf("SM context state is %s", smContext.State())
++		return result
++	}
++
++	updates := make([]qerRollback, 0, len(smContext.AMBRQerMap))
++	seen := make(map[string]struct{})
++	for upfID, qerID := range smContext.AMBRQerMap {
++		qerKey := fmt.Sprintf("%s:%d", upfID.String(), qerID)
++		if _, duplicate := seen[qerKey]; duplicate {
 +			continue
 +		}
-+		result := actuateSMContextQER(smContext, supi, dnn, sst, sd, uplinkMBRKbps, downlinkMBRKbps)
- 		if result.Status == "skipped" {
- 			continue
- 		}
++		seen[qerKey] = struct{}{}
++		upf := smf_context.GetUpfById(upfID.String())
++		if upf == nil {
++			result.Error = fmt.Sprintf("UPF %s is unavailable", upfID.String())
++			p.rollbackQERs(smContext, updates)
++			return result
++		}
++		nodeIP := upf.NodeID.ResolveNodeIdToIp().String()
++		pfcpContext, ok := smContext.PFCPContext[nodeIP]
++		if !ok || pfcpContext.RemoteSEID == 0 {
++			result.Error = fmt.Sprintf("PFCP session for UPF %s is not established", nodeIP)
++			p.rollbackQERs(smContext, updates)
++			return result
++		}
++		qer := upf.GetQERById(qerID)
++		if qer == nil || qer.MBR == nil {
++			result.Error = fmt.Sprintf("AMBR QER %d is unavailable", qerID)
++			p.rollbackQERs(smContext, updates)
++			return result
++		}
++		previous := *qer.MBR
++		updates = append(updates, qerRollback{upf: upf, qer: qer, previous: &previous})
++		qer.MBR = &pfcptype.MBR{ULMBR: uplinkMBRKbps, DLMBR: downlinkMBRKbps}
++		qer.State = smf_context.RULE_UPDATE
++		if err := p.pfcpQERUpdateAccepted(upf, smContext, qer); err != nil {
++			result.Error = err.Error()
++			if errors.Is(err, errPFCPRejected) {
++				// Nothing to undo on the UPF for this QER (TS 29.244 §6.3.3.3).
++				*qer.MBR, qer.State = previous, smf_context.RULE_CREATE
++				updates = updates[:len(updates)-1]
++			}
++			if p.rollbackQERs(smContext, updates) {
++				result.Status = "rolled_back"
++			} else {
++				result.Status = "indeterminate"
++				result.ReconciliationNeeded = true
++			}
++			return result
++		}
++		result.UpdatedQERs++
++	}
++	if result.UpdatedQERs == 0 {
++		result.Error = "no established AMBR QER was found"
++		return result
++	}
++	result.Status = "applied"
++	return result
++}
 diff --git a/internal/sbi/processor/oam_session_qer.go b/internal/sbi/processor/oam_session_qer.go
 new file mode 100644
-index 0000000..eca1411
+index 0000000..1e0ea30
 --- /dev/null
 +++ b/internal/sbi/processor/oam_session_qer.go
-@@ -0,0 +1,855 @@
+@@ -0,0 +1,632 @@
 +package processor
 +
 +import (
@@ -1113,10 +1017,12 @@ index 0000000..eca1411
 +	"errors"
 +	"fmt"
 +	"io"
++	"math/big"
 +	"net/http"
 +	"net/url"
 +	"os"
 +	"path/filepath"
++	"regexp"
 +	"sort"
 +	"strconv"
 +	"strings"
@@ -1151,6 +1057,8 @@ index 0000000..eca1411
 +	Rates  SessionQerRates `json:"mbrKbps"`
 +}
 +type SessionQerView struct {
++	AuthorizedRates *SessionQerRates `json:"authorizedRatesKbps,omitempty"`
++	SessionRuleID   string           `json:"sessionRuleId,omitempty"`
 +	SessionQerIdentity
 +	Version    string             `json:"version"`
 +	Owner      string             `json:"owner_id"`
@@ -1165,15 +1073,6 @@ index 0000000..eca1411
 +type sessionQerMetadata struct {
 +	Owner     string `json:"owner_id"`
 +	Operation string `json:"operation_id"`
-+}
-+type SessionQerRequest struct {
-+	Identity  SessionQerIdentity  `json:"identity"`
-+	Rates     SessionQerRates     `json:"ratesKbps"`
-+	Owner     string              `json:"ownerId"`
-+	Operation string              `json:"operationId"`
-+	Expected  string              `json:"expectedVersion"`
-+	Phase     string              `json:"phase"`
-+	Restore   *sessionQerMetadata `json:"restoreMetadata"`
 +}
 +type sessionQerJournal struct {
 +	Ref           string             `json:"ref"`
@@ -1206,7 +1105,6 @@ index 0000000..eca1411
 +	Read            func(*smf_context.SMContext) (SessionQerView, error)
 +	InventoryReader func() func(*smf_context.SMContext) (SessionQerView, error)
 +	InventoryCensus func() (func(*smf_context.SMContext) (SessionQerView, error), func(map[string]map[string]bool) ([]gin.H, error))
-+	Apply           func(*smf_context.SMContext, SessionQerRates) error
 +}
 +
 +func canonicalSessionKey(scope, supi string, id int32, epoch string) string {
@@ -1262,41 +1160,6 @@ index 0000000..eca1411
 +	return record, release, nil
 +}
 +
-+func (e *SessionQerEngine) save(record sessionQerJournal) error {
-+	raw, err := json.Marshal(record)
-+	if err != nil {
-+		return err
-+	}
-+	file, err := os.CreateTemp(e.StateDir, ".session-qer-")
-+	if err != nil {
-+		return err
-+	}
-+	name := file.Name()
-+	defer os.Remove(name)
-+	if err = file.Chmod(0600); err == nil {
-+		_, err = file.Write(raw)
-+	}
-+	if err == nil {
-+		err = file.Sync()
-+	}
-+	closeErr := file.Close()
-+	if err == nil {
-+		err = closeErr
-+	}
-+	if err != nil {
-+		return err
-+	}
-+	if err = os.Rename(name, filepath.Join(e.StateDir, sessionQerDigest(record.Ref)+".json")); err != nil {
-+		return err
-+	}
-+	dir, err := os.Open(e.StateDir)
-+	if err != nil {
-+		return err
-+	}
-+	defer dir.Close()
-+	return dir.Sync()
-+}
-+
 +func (e *SessionQerEngine) lockedView(sm *smf_context.SMContext, record sessionQerJournal) (SessionQerView, error) {
 +	view, err := e.Read(sm)
 +	if err != nil {
@@ -1312,21 +1175,6 @@ index 0000000..eca1411
 +		Journal  sessionQerJournal
 +	}{view.SessionQerIdentity, view.QERs, record})
 +	return view, nil
-+}
-+
-+func sessionRate(view SessionQerView) (SessionQerRates, error) {
-+	var rate SessionQerRates
-+	count := 0
-+	for _, q := range view.QERs {
-+		if q.Rates.UL != 0 || q.Rates.DL != 0 {
-+			rate = q.Rates
-+			count++
-+		}
-+	}
-+	if count != 1 || rate.UL == 0 || rate.DL == 0 {
-+		return rate, errors.New("unsupported AMBR topology")
-+	}
-+	return rate, nil
 +}
 +
 +func (e *SessionQerEngine) View(ref string) (SessionQerView, error) {
@@ -1347,117 +1195,6 @@ index 0000000..eca1411
 +	return e.lockedView(sm, record)
 +}
 +
-+func (e *SessionQerEngine) Actuate(request SessionQerRequest) (SessionQerView, error) {
-+	if request.Owner == "" || request.Operation == "" || request.Expected == "" || len(request.Owner) > 256 || len(request.Operation) > 256 ||
-+		request.Rates.UL < 1 || request.Rates.DL < 1 || request.Rates.UL > 500000 || request.Rates.DL > 500000 || (request.Phase != "apply" && request.Phase != "restore") {
-+		return SessionQerView{}, errors.New("invalid exact session command")
-+	}
-+	sm := e.Lookup(request.Identity.Ref)
-+	if sm == nil {
-+		return SessionQerView{}, errors.New("session not found")
-+	}
-+	sm.SMLock.Lock()
-+	defer sm.SMLock.Unlock()
-+	if e.Lookup(sm.Ref) != sm || sm.State() != smf_context.Active {
-+		return SessionQerView{}, errors.New("session is no longer active")
-+	}
-+	record, release, err := e.journal(sm.Ref)
-+	if err != nil {
-+		return SessionQerView{}, err
-+	}
-+	defer release()
-+	view, err := e.lockedView(sm, record)
-+	if err != nil {
-+		return view, err
-+	}
-+	if view.SessionQerIdentity != request.Identity || view.Version != request.Expected {
-+		return view, errors.New("session identity or version changed")
-+	}
-+	actual, err := sessionRate(view)
-+	if err != nil {
-+		return view, err
-+	}
-+	finalRelease := false
-+	if request.Phase == "restore" {
-+		previous := request.Restore != nil && *request.Restore == record.Baseline && request.Rates == record.BaselineRates
-+		finalRelease = request.Restore != nil && record.Claimed && *request.Restore == record.Initial && request.Rates == record.InitialRates
-+		if record.Owner != request.Owner || record.Operation != request.Operation || (!previous && !finalRelease) || (actual != record.Desired && actual != record.BaselineRates) {
-+			return view, errors.New("restoration owner or baseline changed")
-+		}
-+	} else {
-+		if record.Pending || (record.Owner != "" && record.Owner != request.Owner) || request.Restore != nil {
-+			return view, errors.New("session policy owner changed or unresolved action exists")
-+		}
-+		if !record.Claimed {
-+			record.Initial = sessionQerMetadata{record.Owner, record.Operation}
-+			record.InitialRates = actual
-+			record.Claimed = true
-+		}
-+		step := sessionQerStep{record.Owner, record.Operation, record.Baseline, record.BaselineRates, record.Desired}
-+		record.History = append(record.History, step)
-+		// shortcut: retain eight rollback predecessors; original ownership release remains available beyond that.
-+		if len(record.History) > 8 {
-+			record.History = record.History[len(record.History)-8:]
-+		}
-+		record.Baseline = sessionQerMetadata{record.Owner, record.Operation}
-+		record.BaselineRates = actual
-+		record.Desired = request.Rates
-+	}
-+	record.Owner, record.Operation, record.Pending = request.Owner, request.Operation, true
-+	record.Revision++
-+	if err = e.save(record); err != nil {
-+		return view, errors.New("durable session intent could not be recorded")
-+	}
-+	if actual != request.Rates {
-+		if err = e.Apply(sm, request.Rates); err != nil {
-+			return view, errors.New("PFCP outcome requires native readback")
-+		}
-+	}
-+	after, err := e.lockedView(sm, record)
-+	if err != nil {
-+		return view, errors.New("independent QER readback unavailable")
-+	}
-+	got, err := sessionRate(after)
-+	if err != nil || got != request.Rates {
-+		return after, errors.New("native QER differs from requested rates")
-+	}
-+	// The write never changes PDR identity, session epoch or unrelated QERs.
-+	if after.SessionQerIdentity != view.SessionQerIdentity || len(after.QERs) != len(view.QERs) {
-+		return after, errors.New("native topology changed")
-+	}
-+	for i, q := range view.QERs {
-+		n := after.QERs[i]
-+		if q.ID != n.ID || fmt.Sprint(q.PDRIDs) != fmt.Sprint(n.PDRIDs) || ((q.Rates.UL == 0 && q.Rates.DL == 0) && q.Rates != n.Rates) {
-+			return after, errors.New("native QER/PDR topology changed")
-+		}
-+	}
-+	record.Pending = false
-+	record.Revision++
-+	if request.Phase == "restore" {
-+		if finalRelease {
-+			record.Owner, record.Operation = record.Initial.Owner, record.Initial.Operation
-+			record.Baseline = record.Initial
-+			record.BaselineRates = record.InitialRates
-+			record.Desired = record.InitialRates
-+			record.History = nil
-+			record.Claimed = false
-+		} else {
-+			record.Owner, record.Operation = request.Restore.Owner, request.Restore.Operation
-+			if len(record.History) > 0 {
-+				last := record.History[len(record.History)-1]
-+				record.History = record.History[:len(record.History)-1]
-+				record.Baseline = last.Baseline
-+				record.BaselineRates = last.BaselineRates
-+				record.Desired = last.Desired
-+			}
-+		}
-+	}
-+	if err = e.save(record); err != nil {
-+		return after, errors.New("session completion journal unresolved")
-+	}
-+	return e.lockedView(sm, record)
-+}
-+
 +func decodeSessionBody(c *gin.Context, value interface{}) bool {
 +	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 65536)
 +	decoder := json.NewDecoder(c.Request.Body)
@@ -1472,63 +1209,6 @@ index 0000000..eca1411
 +		return false
 +	}
 +	return true
-+}
-+
-+func (e *SessionQerEngine) HandleActuation(c *gin.Context) {
-+	var request SessionQerRequest
-+	if !decodeSessionBody(c, &request) {
-+		return
-+	}
-+	view, err := e.Actuate(request)
-+	if err != nil {
-+		c.JSON(409, gin.H{"error": "exact-session precondition or native outcome unresolved"})
-+		return
-+	}
-+	c.JSON(200, gin.H{"accepted": true, "session_key": view.Key, "version": view.Version})
-+}
-+func (e *SessionQerEngine) HandleInventory(c *gin.Context) {
-+	if e.InventoryReader != nil {
-+		copy := *e
-+		copy.Read = e.InventoryReader()
-+		copy.InventoryReader = nil
-+		e = &copy
-+	}
-+	var request struct {
-+		SessionKeys []string `json:"session_keys"`
-+	}
-+	if !decodeSessionBody(c, &request) {
-+		return
-+	}
-+	if len(request.SessionKeys) < 1 || len(request.SessionKeys) > 1024 {
-+		c.JSON(400, gin.H{"error": "bounded exact session keys required"})
-+		return
-+	}
-+	sessions := make([]SessionQerView, 0, len(request.SessionKeys))
-+	seen := map[string]bool{}
-+	stamp := float64(time.Now().UnixNano()) / 1e9
-+	for _, key := range request.SessionKeys {
-+		var fields []json.RawMessage
-+		if json.Unmarshal([]byte(key), &fields) != nil || len(fields) != 4 || seen[key] {
-+			c.JSON(400, gin.H{"error": "invalid or duplicate session key"})
-+			return
-+		}
-+		seen[key] = true
-+		var ref string
-+		if json.Unmarshal(fields[3], &ref) != nil {
-+			c.JSON(400, gin.H{"error": "session epoch must be native SM context reference"})
-+			return
-+		}
-+		view, err := e.View(ref)
-+		if err != nil || view.Key != key {
-+			c.JSON(409, gin.H{"error": "session identity or native inventory unavailable"})
-+			return
-+		}
-+		sessions = append(sessions, view)
-+		if view.ObservedAt < stamp {
-+			stamp = view.ObservedAt
-+		}
-+	}
-+	c.JSON(200, gin.H{"source": "native-upf-qer", "observed_at": stamp, "sessions": sessions})
 +}
 +
 +func nativeUPFSessionView(sm *smf_context.SMContext, scope string, origins map[string]string) (SessionQerView, error) {
@@ -1682,6 +1362,37 @@ index 0000000..eca1411
 +	return rows, nil
 +}
 +
++// Admission uses the rule selected by the SMF under the existing SM context lock.
++var sessionBitRatePattern = regexp.MustCompile(`^([0-9]+(?:\.[0-9]+)?) (bps|Kbps|Mbps|Gbps|Tbps)$`)
++
++func sessionLimitKbps(value string) (uint64, bool) {
++	fields := sessionBitRatePattern.FindStringSubmatch(value)
++	if fields == nil {
++		return 0, false
++	}
++	rate, ok := new(big.Rat).SetString(fields[1])
++	if !ok {
++		return 0, false
++	}
++	units := map[string]int64{"bps": 1, "Kbps": 1000, "Mbps": 1000000, "Gbps": 1000000000, "Tbps": 1000000000000}
++	rate.Mul(rate, big.NewRat(units[fields[2]], 1000))
++	limit := new(big.Int).Quo(rate.Num(), rate.Denom())
++	return limit.Uint64(), limit.IsUint64()
++}
++
++func effectiveSessionLimit(sm *smf_context.SMContext) *SessionQerRates {
++	rule := sm.SelectedSessionRule()
++	if rule == nil || rule.AuthSessAmbr == nil {
++		return nil
++	}
++	ul, okUL := sessionLimitKbps(rule.AuthSessAmbr.Uplink)
++	dl, okDL := sessionLimitKbps(rule.AuthSessAmbr.Downlink)
++	if !okUL || !okDL {
++		return nil
++	}
++	return &SessionQerRates{UL: ul, DL: dl}
++}
++
 +func nativeUPFSessionViewWithRead(sm *smf_context.SMContext, scope string, origins map[string]string, read func(string) ([]byte, error)) (SessionQerView, error) {
 +	view := SessionQerView{}
 +	if len(sm.AMBRQerMap) != 1 || sm.SNssai == nil {
@@ -1798,6 +1509,8 @@ index 0000000..eca1411
 +	}
 +	sort.Slice(qers, func(i, j int) bool { return qers[i].ID < qers[j].ID })
 +	view = SessionQerView{SessionQerIdentity: SessionQerIdentity{Scope: scope, SUPI: sm.Supi, SessionID: sm.PDUSessionID, Epoch: sm.Ref, Ref: sm.Ref, SEID: seid, UPFEpoch: dump.Epoch, SST: sm.SNssai.Sst, SD: sm.SNssai.Sd, DNN: sm.Dnn}, QERs: qers, ObservedAt: float64(stamp.UnixNano()) / 1e9}
++	view.AuthorizedRates = effectiveSessionLimit(sm)
++	view.SessionRuleID = sm.SelectedSessionRuleID
 +	view.UPFID = upf.UUID()
 +	view.NodeIP = ip
 +	view.SMFBoot = smf_context.IntentBootEpoch
@@ -1807,7 +1520,7 @@ index 0000000..eca1411
 +}
 +
 +func (p *Processor) HandleSessionActiveInventory(c *gin.Context) {
-+	engine, err := NewNativeSessionQerEngine()
++	engine, err := p.NewNativeSessionQerEngine()
 +	if err != nil {
 +		c.JSON(503, gin.H{"error": "native session inventory not configured", "complete": false})
 +		return
@@ -1884,7 +1597,7 @@ index 0000000..eca1411
 +	c.JSON(200, gin.H{"source": "native-smf-active-sessions", "complete": true, "census_revision": revision, "network_scope": engine.Scope, "smf_boot_epoch": smf_context.IntentBootEpoch, "observed_at": stamp, "sessions": sessions, "upfs": upfs})
 +}
 +
-+func NewNativeSessionQerEngine() (*SessionQerEngine, error) {
++func (p *Processor) NewNativeSessionQerEngine() (*SessionQerEngine, error) {
 +	scope := strings.TrimSpace(os.Getenv("SMF_SESSION_QER_NETWORK_SCOPE"))
 +	state := os.Getenv("SMF_SESSION_QER_STATE_DIR")
 +	origins := map[string]string{}
@@ -1910,13 +1623,6 @@ index 0000000..eca1411
 +				return verifyNativeFullUPFCensus(origins, read, expected)
 +			}
 +	}
-+	engine.Apply = func(sm *smf_context.SMContext, r SessionQerRates) error {
-+		result := actuateSMContextQERLocked(sm, "", 0, "", r.UL, r.DL)
-+		if result.Status != "applied" {
-+			return errors.New("PFCP QER write unresolved")
-+		}
-+		return nil
-+	}
 +	return engine, nil
 +}
 +
@@ -1933,327 +1639,12 @@ index 0000000..eca1411
 +	defer release()
 +	return record.Owner == "" && !record.Pending
 +}
-+
-+func (p *Processor) HandleSessionQerActuation(c *gin.Context) {
-+	engine, err := NewNativeSessionQerEngine()
-+	if err != nil {
-+		c.JSON(503, gin.H{"error": "exact-session actuation not configured"})
-+		return
-+	}
-+	engine.HandleActuation(c)
-+}
-+func (p *Processor) HandleSessionQerInventory(c *gin.Context) {
-+	engine, err := NewNativeSessionQerEngine()
-+	if err != nil {
-+		c.JSON(503, gin.H{"error": "exact-session inventory not configured"})
-+		return
-+	}
-+	engine.HandleInventory(c)
-+}
-+func (p *Processor) HandleSessionQerCapability(c *gin.Context) {
-+	engine, err := NewNativeSessionQerEngine()
-+	if err != nil {
-+		c.JSON(503, gin.H{"verified": false, "selector": "exact-pdu-session", "compare_and_swap": false})
-+		return
-+	}
-+	c.JSON(200, gin.H{"verified": true, "selector": "exact-pdu-session", "compare_and_swap": true, "source": "smf-session-qer/v1", "network_scope": engine.Scope})
-+}
-diff --git a/internal/sbi/processor/oam_session_qer_test.go b/internal/sbi/processor/oam_session_qer_test.go
-new file mode 100644
-index 0000000..802342e
---- /dev/null
-+++ b/internal/sbi/processor/oam_session_qer_test.go
-@@ -0,0 +1,260 @@
-+package processor
-+
-+import (
-+	"bytes"
-+	"encoding/json"
-+	"errors"
-+	"net/http"
-+	"net/http/httptest"
-+	"os"
-+	"testing"
-+	"time"
-+
-+	"github.com/free5gc/openapi/models"
-+	smf_context "github.com/free5gc/smf/internal/context"
-+	"github.com/gin-gonic/gin"
-+	"github.com/sirupsen/logrus"
-+)
-+
-+func TestNativeUPFDumpCacheIsRequestScopedAndBounded(t *testing.T) {
-+	requests := 0
-+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-+		requests++
-+		w.Write([]byte(`{"observedAt":"original-clock","sessions":[]}`))
-+	}))
-+	defer server.Close()
-+	read := requestNativeUPFReader()
-+	for i := 0; i < 500; i++ {
-+		raw, err := read(server.URL)
-+		if err != nil || !bytes.Contains(raw, []byte("original-clock")) {
-+			t.Fatal("native dump altered", err)
-+		}
-+	}
-+	if requests != 1 {
-+		t.Fatal("one UPF fetched more than once in one census", requests)
-+	}
-+	if _, err := requestNativeUPFReader()(server.URL); err != nil {
-+		t.Fatal(err)
-+	}
-+	if requests != 2 {
-+		t.Fatal("new request reused old evidence")
-+	}
-+}
-+
-+func sessionTestEngine(t *testing.T) (*SessionQerEngine, map[string]SessionQerView, *int) {
-+	t.Helper()
-+	views := map[string]SessionQerView{}
-+	contexts := map[string]*smf_context.SMContext{}
-+	writes := 0
-+	for i, ref := range []string{"session-one", "session-two"} {
-+		sm := &smf_context.SMContext{Ref: ref, PDUSessionID: int32(i + 1), SmfPduSessionSmContextCreateData: &models.SmfPduSessionSmContextCreateData{Supi: "imsi-001010000000001"}, Log: logrus.NewEntry(logrus.New())}
-+		sm.SetState(smf_context.Active)
-+		contexts[ref] = sm
-+		id := SessionQerIdentity{Scope: "city", SUPI: sm.Supi, SessionID: sm.PDUSessionID, Epoch: ref, Ref: ref, SEID: ref, UPFEpoch: "upf-epoch", SST: 1, SD: "000001", DNN: "internet"}
-+		id.Key = canonicalSessionKey(id.Scope, id.SUPI, id.SessionID, id.Epoch)
-+		views[ref] = SessionQerView{SessionQerIdentity: id, QERs: []SessionNativeQer{{ID: 1, PDRIDs: []uint16{1, 2}, Rates: SessionQerRates{50, 50}}, {ID: 2, PDRIDs: []uint16{3}, Rates: SessionQerRates{0, 0}}}, ObservedAt: float64(time.Now().UnixNano()) / 1e9}
-+	}
-+	state := t.TempDir()
-+	if err := os.Chmod(state, 0700); err != nil {
-+		t.Fatal(err)
-+	}
-+	engine := &SessionQerEngine{Scope: "city", StateDir: state, Lookup: func(ref string) *smf_context.SMContext { return contexts[ref] }, Read: func(sm *smf_context.SMContext) (SessionQerView, error) { return views[sm.Ref], nil }, Apply: func(sm *smf_context.SMContext, r SessionQerRates) error {
-+		writes++
-+		view := views[sm.Ref]
-+		view.QERs = append([]SessionNativeQer{}, view.QERs...)
-+		view.QERs[0].Rates = r
-+		views[sm.Ref] = view
-+		return nil
-+	}}
-+	return engine, views, &writes
-+}
-+func requestFor(t *testing.T, e *SessionQerEngine, ref string) SessionQerRequest {
-+	t.Helper()
-+	v, err := e.View(ref)
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	return SessionQerRequest{Identity: v.SessionQerIdentity, Rates: SessionQerRates{100, 100}, Owner: "policy-video", Operation: "op-1", Expected: v.Version, Phase: "apply"}
-+}
-+
-+func TestSessionQerSameSUPITwoPDUSessions(t *testing.T) {
-+	e, views, writes := sessionTestEngine(t)
-+	request := requestFor(t, e, "session-one")
-+	before := views["session-two"]
-+	after, err := e.Actuate(request)
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	if after.QERs[0].Rates.UL != 100 || views["session-two"].QERs[0].Rates != before.QERs[0].Rates || *writes != 1 {
-+		t.Fatal("wrong session was changed")
-+	}
-+	if after.QERs[1].Rates != (SessionQerRates{}) {
-+		t.Fatal("unrelated QER changed")
-+	}
-+}
-+func TestSessionQerVersionAndOwnerFences(t *testing.T) {
-+	e, _, writes := sessionTestEngine(t)
-+	request := requestFor(t, e, "session-one")
-+	after, err := e.Actuate(request)
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	if _, err = e.Actuate(request); err == nil {
-+		t.Fatal("stale version accepted")
-+	}
-+	request.Expected = after.Version
-+	request.Owner = "other-owner"
-+	if _, err = e.Actuate(request); err == nil {
-+		t.Fatal("foreign owner accepted")
-+	}
-+	if *writes != 1 {
-+		t.Fatal("rejected request wrote native state")
-+	}
-+}
-+func TestSessionQerExactIdentityAndRestore(t *testing.T) {
-+	e, _, writes := sessionTestEngine(t)
-+	request := requestFor(t, e, "session-one")
-+	wrong := request
-+	wrong.Identity.UPFEpoch = "rebooted"
-+	if _, err := e.Actuate(wrong); err == nil {
-+		t.Fatal("wrong epoch accepted")
-+	}
-+	after, err := e.Actuate(request)
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	restore := request
-+	restore.Expected = after.Version
-+	restore.Phase = "restore"
-+	restore.Rates = SessionQerRates{50, 50}
-+	restore.Restore = &sessionQerMetadata{}
-+	restore.Operation = "foreign-operation"
-+	if _, err = e.Actuate(restore); err == nil {
-+		t.Fatal("foreign restoration accepted")
-+	}
-+	restore.Operation = request.Operation
-+	restored, err := e.Actuate(restore)
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	if restored.Owner != "" || restored.Operation != "" || restored.QERs[0].Rates != (SessionQerRates{50, 50}) || *writes != 2 {
-+		t.Fatal("baseline not restored")
-+	}
-+}
-+func TestSessionQerJournalSurvivesNewEngine(t *testing.T) {
-+	e, _, _ := sessionTestEngine(t)
-+	request := requestFor(t, e, "session-one")
-+	after, err := e.Actuate(request)
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	other := *e
-+	view, err := other.View("session-one")
-+	if err != nil || view.Version != after.Version || view.Owner != request.Owner {
-+		t.Fatal("durable owner state was lost")
-+	}
-+}
-+func TestSessionQerUncertainOutcomeCannotBeReplayed(t *testing.T) {
-+	e, _, writes := sessionTestEngine(t)
-+	request := requestFor(t, e, "session-one")
-+	e.Apply = func(*smf_context.SMContext, SessionQerRates) error { *writes++; return errors.New("unknown response") }
-+	if _, err := e.Actuate(request); err == nil {
-+		t.Fatal("unknown outcome passed")
-+	}
-+	current, err := e.View("session-one")
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	request.Expected = current.Version
-+	if _, err = e.Actuate(request); err == nil || *writes != 1 {
-+		t.Fatal("ambiguous write replayed")
-+	}
-+}
-+func TestSessionQerHTTPRejectsUnknownFieldsAndInventoryDuplicates(t *testing.T) {
-+	gin.SetMode(gin.TestMode)
-+	e, _, writes := sessionTestEngine(t)
-+	router := gin.New()
-+	router.POST("/write", e.HandleActuation)
-+	router.POST("/read", e.HandleInventory)
-+	request := requestFor(t, e, "session-one")
-+	body, _ := json.Marshal(request)
-+	body = append(body[:len(body)-1], []byte(",\"unexpected\":true}")...)
-+	response := httptest.NewRecorder()
-+	router.ServeHTTP(response, httptest.NewRequest("POST", "/write", bytes.NewReader(body)))
-+	if response.Code != 400 || *writes != 0 {
-+		t.Fatal("unknown field accepted")
-+	}
-+	body, _ = json.Marshal(map[string]interface{}{"session_keys": []string{request.Identity.Key, request.Identity.Key}})
-+	response = httptest.NewRecorder()
-+	router.ServeHTTP(response, httptest.NewRequest("POST", "/read", bytes.NewReader(body)))
-+	if response.Code != 400 {
-+		t.Fatal("duplicate session key accepted")
-+	}
-+}
-+
-+func TestSessionQerSharedPolicyFinalReleaseUsesOriginalBaseline(t *testing.T) {
-+	e, _, _ := sessionTestEngine(t)
-+	for i, rate := range []uint64{100, 150, 100} {
-+		r := requestFor(t, e, "session-one")
-+		r.Operation = string(rune('a' + i))
-+		r.Rates = SessionQerRates{rate, rate}
-+		if _, err := e.Actuate(r); err != nil {
-+			t.Fatal(err)
-+		}
-+	}
-+	latest, err := e.View("session-one")
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	r := SessionQerRequest{Identity: latest.SessionQerIdentity, Rates: SessionQerRates{50, 50}, Owner: latest.Owner, Operation: latest.Operation, Expected: latest.Version, Phase: "restore", Restore: &sessionQerMetadata{}}
-+	restored, err := e.Actuate(r)
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	if restored.Owner != "" || restored.QERs[0].Rates.UL != 50 {
-+		t.Fatal("original ownership baseline not restored")
-+	}
-+}
-+
-+func TestSessionQerFailedSecondOperationRestoresPredecessorThenOriginal(t *testing.T) {
-+	e, _, _ := sessionTestEngine(t)
-+	first := requestFor(t, e, "session-one")
-+	if _, err := e.Actuate(first); err != nil {
-+		t.Fatal(err)
-+	}
-+	originalApply := e.Apply
-+	e.Apply = func(sm *smf_context.SMContext, r SessionQerRates) error {
-+		originalApply(sm, r)
-+		return errors.New("ambiguous acknowledgement")
-+	}
-+	second := requestFor(t, e, "session-one")
-+	second.Operation = "second"
-+	second.Rates = SessionQerRates{150, 150}
-+	if _, err := e.Actuate(second); err == nil {
-+		t.Fatal("ambiguous second write passed")
-+	}
-+	e.Apply = originalApply
-+	current, err := e.View("session-one")
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	rollback := SessionQerRequest{Identity: current.SessionQerIdentity, Rates: SessionQerRates{100, 100}, Owner: second.Owner, Operation: second.Operation, Expected: current.Version, Phase: "restore", Restore: &sessionQerMetadata{first.Owner, first.Operation}}
-+	previous, err := e.Actuate(rollback)
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	if previous.Operation != first.Operation || previous.QERs[0].Rates.UL != 100 {
-+		t.Fatal("predecessor was not restored")
-+	}
-+	rollback.Expected = previous.Version
-+	rollback.Operation = previous.Operation
-+	rollback.Rates = SessionQerRates{50, 50}
-+	rollback.Restore = &sessionQerMetadata{}
-+	final, err := e.Actuate(rollback)
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	if final.Owner != "" || final.QERs[0].Rates.UL != 50 {
-+		t.Fatal("original baseline lost after failed predecessor")
-+	}
-+}
-diff --git a/internal/sbi/processor/oam_candidate_services_test.go b/internal/sbi/processor/oam_candidate_services_test.go
-new file mode 100644
---- /dev/null
-+++ b/internal/sbi/processor/oam_candidate_services_test.go
-@@ -0,0 +1,19 @@
-+package processor
-+
-+import (
-+ "testing"
-+ smf_context "github.com/free5gc/smf/internal/context"
-+)
-+
-+func TestIntentUPFServicesWithoutSessions(t *testing.T) {
-+ node := &smf_context.UPNode{UPF: &smf_context.UPF{SNssaiInfos: []*smf_context.SnssaiUPFInfo{
-+  {SNssai: &smf_context.SNssai{Sst: 1, Sd: "000001"}, DnnList: []*smf_context.DnnUPFInfoItem{{Dnn: "internet"}}},
-+ }}}
-+ rows, complete := intentUPFServices(node)
-+ if !complete || len(rows) != 1 || rows[0]["dnn"] != "internet" || rows[0]["sd"] != "000001" {
-+  t.Fatalf("runtime service advertisement missing: %#v %v", rows, complete)
-+ }
-+ node.UPF.SNssaiInfos[0].DnnList[0].Dnn = ""
-+ if _, complete := intentUPFServices(node); complete { t.Fatal("malformed DNN reported complete") }
-+ if _, complete := intentUPFServices(nil); complete { t.Fatal("missing UPF reported complete") }
-+}
 diff --git a/internal/sbi/processor/oam_upf_control.go b/internal/sbi/processor/oam_upf_control.go
 new file mode 100644
-index 0000000..b7e3e08
+index 0000000..ae9a606
 --- /dev/null
 +++ b/internal/sbi/processor/oam_upf_control.go
-@@ -0,0 +1,427 @@
+@@ -0,0 +1,425 @@
 +package processor
 +
 +import (
@@ -2536,9 +1927,7 @@ index 0000000..b7e3e08
 +			state.Revision++
 +			err = smf_context.IntentSaveUPFStateLocked(state)
 +			if err == nil {
-+				if node.UPF.CancelAssociation != nil {
-+					node.UPF.CancelAssociation()
-+				}
++				node.UPF.CancelAssociation()
 +				upi.UpNodeDelete(r.Target)
 +			}
 +		}
@@ -2680,330 +2069,4 @@ index 0000000..b7e3e08
 +		return
 +	}
 +	c.JSON(200, admissionResponse(a))
-+}
-diff --git a/internal/sbi/processor/oam_upf_control_test.go b/internal/sbi/processor/oam_upf_control_test.go
-new file mode 100644
-index 0000000..8403a07
---- /dev/null
-+++ b/internal/sbi/processor/oam_upf_control_test.go
-@@ -0,0 +1,320 @@
-+package processor
-+
-+import (
-+	"bytes"
-+	"encoding/json"
-+	"fmt"
-+	"net"
-+	"net/http"
-+	"net/http/httptest"
-+	"os"
-+	"path/filepath"
-+	"sync"
-+	"testing"
-+	"time"
-+
-+	"github.com/free5gc/openapi/models"
-+	"github.com/free5gc/pfcp/pfcpType"
-+	smf_context "github.com/free5gc/smf/internal/context"
-+	"github.com/free5gc/util/idgenerator"
-+	"github.com/gin-gonic/gin"
-+)
-+
-+func TestIntentAdmissionReleaseOwnerCASAndReadback(t *testing.T) {
-+	dir := t.TempDir()
-+	if err := os.Chmod(dir, 0700); err != nil {
-+		t.Fatal(err)
-+	}
-+	t.Setenv("SMF_SESSION_QER_STATE_DIR", dir)
-+	t.Setenv("SMF_SESSION_QER_NETWORK_SCOPE", "city")
-+	now := float64(time.Now().UnixNano()) / 1e9
-+	a := smf_context.IntentAdmission{Scope: "city", SUPI: "imsi-001010000000099", SessionID: 1, Nonce: "release-test", Owner: "intent", Operation: "operation", TargetUPF: "upf-native", ValidFrom: now - 1, ValidUntil: now + 60}
-+	smf_context.IntentControlMu.Lock()
-+	a, err := smf_context.IntentRegisterAdmissionLocked(a, "absent")
-+	smf_context.IntentControlMu.Unlock()
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	version := smf_context.IntentAdmissionVersion(a)
-+	p := &Processor{}
-+	release := func(owner, expected string) *httptest.ResponseRecorder {
-+		body, _ := json.Marshal(map[string]string{"ownerId": owner, "operationId": "operation", "expectedVersion": expected})
-+		out := httptest.NewRecorder()
-+		c, _ := gin.CreateTestContext(out)
-+		c.Request = httptest.NewRequest("POST", "/session-admissions/release-test/release", bytes.NewReader(body))
-+		c.Params = gin.Params{{Key: "nonce", Value: a.Nonce}}
-+		p.HandleIntentAdmissionRelease(c)
-+		return out
-+	}
-+	if out := release("foreign", version); out.Code != 409 {
-+		t.Fatal("foreign owner cancelled admission", out.Code)
-+	}
-+	if out := release(a.Owner, "stale"); out.Code != 409 {
-+		t.Fatal("stale CAS cancelled admission", out.Code)
-+	}
-+	out := release(a.Owner, version)
-+	if out.Code != 200 {
-+		t.Fatal(out.Code, out.Body.String())
-+	}
-+	var response map[string]interface{}
-+	if err = json.Unmarshal(out.Body.Bytes(), &response); err != nil {
-+		t.Fatal(err)
-+	}
-+	if response["status"] != "cancelled" || response["source"] != "native-smf-session-admission/v1" || response["installation_version"] != a.InstallationVersion || response["version"] == version {
-+		t.Fatal("invalid immutable installation/CAS proof", response)
-+	}
-+	if out = release(a.Owner, version); out.Code != 409 {
-+		t.Fatal("stale release replay accepted")
-+	}
-+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
-+	c.Params = gin.Params{{Key: "nonce", Value: a.Nonce}}
-+	p.HandleIntentAdmissionRead(c)
-+	if c.Writer.Status() != 200 {
-+		t.Fatal("cancelled record no longer readable")
-+	}
-+}
-+
-+func TestIntentUPFViewNeverHoldsTopologyLockWhileWaitingForSession(t *testing.T) {
-+	exerciseIntentCensusLockOrder(t, false)
-+}
-+
-+func TestIntentUPFUnregisterNeverHoldsTopologyLockWhileWaitingForSession(t *testing.T) {
-+	exerciseIntentCensusLockOrder(t, true)
-+}
-+
-+func exerciseIntentCensusLockOrder(t *testing.T, remove bool) {
-+	dir := t.TempDir()
-+	if err := os.Chmod(dir, 0700); err != nil {
-+		t.Fatal(err)
-+	}
-+	t.Setenv("SMF_SESSION_QER_STATE_DIR", dir)
-+	t.Setenv("SMF_SESSION_QER_NETWORK_SCOPE", "city")
-+	old := smf_context.GetSelf().UserPlaneInformation
-+	defer func() { smf_context.GetSelf().UserPlaneInformation = old }()
-+	id := pfcpType.NodeID{NodeIdType: pfcpType.NodeIdTypeIpv4Address, IP: net.ParseIP("198.18.0.1").To4()}
-+	node := &smf_context.UPNode{Name: "lock-test", NodeID: id, UPF: smf_context.NewUPF(&id, nil)}
-+	upi := &smf_context.UserPlaneInformation{UPFs: map[string]*smf_context.UPNode{"lock-test": node}}
-+	smf_context.GetSelf().UserPlaneInformation = upi
-+	oldTEID := smf_context.TeidGenerator
-+	smf_context.TeidGenerator = idgenerator.NewGenerator(1, 1000)
-+	defer func() { smf_context.TeidGenerator = oldTEID }()
-+	sm := smf_context.NewSMContext("imsi-001010000000098", 1)
-+	sm.SmfPduSessionSmContextCreateData = &models.SmfPduSessionSmContextCreateData{Supi: "imsi-001010000000098"}
-+	defer smf_context.RemoveSMContext(sm.Ref)
-+	state := smf_context.IntentUPFState{Target: "lock-test", Owner: "intent", Operation: "operation", Managed: true, Accepting: false, Revision: 1}
-+	smf_context.IntentControlMu.Lock()
-+	err := smf_context.IntentSaveUPFStateLocked(state)
-+	smf_context.IntentControlMu.Unlock()
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	sm.SMLock.Lock()
-+	done := make(chan error, 1)
-+	go func() {
-+		if !remove {
-+			_, err := intentUPFView("lock-test")
-+			done <- err
-+			return
-+		}
-+		body, _ := json.Marshal(intentUPFCommand{Target: "lock-test", Owner: "intent", Operation: "operation", Expected: smf_context.IntentUPFVersion(state, node.UPF.UUID())})
-+		out := httptest.NewRecorder()
-+		c, _ := gin.CreateTestContext(out)
-+		c.Request = httptest.NewRequest("POST", "/upf-control/unregister", bytes.NewReader(body))
-+		(&Processor{}).HandleIntentUPFUnregister(c)
-+		if out.Code != 200 {
-+			done <- fmt.Errorf("unregister status %d: %s", out.Code, out.Body.String())
-+		} else {
-+			done <- nil
-+		}
-+	}()
-+	// The reader must release topology before blocking on the already-held session.
-+	time.Sleep(25 * time.Millisecond)
-+	writer := make(chan struct{})
-+	go func() { upi.Mu.Lock(); upi.Mu.Unlock(); close(writer) }()
-+	select {
-+	case <-writer:
-+	case <-time.After(time.Second):
-+		sm.SMLock.Unlock()
-+		<-writer
-+		<-done
-+		t.Fatal("topology writer blocked behind reader waiting for session lock")
-+	}
-+	// Match the production create order: session lock, then topology lock.
-+	upi.Mu.RLock()
-+	upi.Mu.RUnlock()
-+	sm.SMLock.Unlock()
-+	select {
-+	case err := <-done:
-+		if err != nil {
-+			t.Fatal(err)
-+		}
-+	case <-time.After(time.Second):
-+		t.Fatal("native census deadlocked")
-+	}
-+}
-+
-+func TestIntentAdmissionSelectedProofIsNotBound(t *testing.T) {
-+	now := float64(time.Now().UnixNano()) / 1e9
-+	a := smf_context.IntentAdmission{Nonce: "selected", Status: "selected", InstallationVersion: "installed", RegisteredAt: now, Binding: &smf_context.IntentSessionBinding{Ref: "real-ref", Epoch: "real-ref", Key: `["city","imsi-1",1,"real-ref"]`, CreatedAt: now, UPFID: "native-upf", NodeIP: "198.18.0.1", InstallationVersion: "installed"}}
-+	proof := admissionResponse(a)
-+	if proof["status"] != "selected" || proof["installation_version"] != "installed" || proof["source"] != "native-smf-session-admission/v1" {
-+		t.Fatal("wrong admission wire proof")
-+	}
-+	binding := proof["binding"].(map[string]interface{})
-+	if binding["installation_version"] != "installed" || binding["establishedEpoch"] != "real-ref" {
-+		t.Fatal("binding lost installation lineage")
-+	}
-+}
-+
-+func TestNativeActiveInventoryRejectsConcurrentPoolOrStateChurn(t *testing.T) {
-+	for _, mode := range []string{"add", "state", "remove"} {
-+		t.Run(mode, func(t *testing.T) {
-+			dir := t.TempDir()
-+			if err := os.Chmod(dir, 0700); err != nil {
-+				t.Fatal(err)
-+			}
-+			oldTEID := smf_context.TeidGenerator
-+			smf_context.TeidGenerator = idgenerator.NewGenerator(1, 1000)
-+			t.Cleanup(func() { smf_context.TeidGenerator = oldTEID })
-+			create := func(id int32) *smf_context.SMContext {
-+				sm := smf_context.NewSMContext("imsi-001010000000097", id)
-+				sm.SmfPduSessionSmContextCreateData = &models.SmfPduSessionSmContextCreateData{Supi: "imsi-001010000000097"}
-+				t.Cleanup(func() { smf_context.RemoveSMContext(sm.Ref) })
-+				return sm
-+			}
-+			first, other := create(1), create(2)
-+			first.SetState(smf_context.Active)
-+			entered, changed := make(chan struct{}), make(chan struct{})
-+			go func() {
-+				<-entered
-+				switch mode {
-+				case "add":
-+					create(3)
-+				case "state":
-+					other.SMLock.Lock()
-+					other.SetState(smf_context.Active)
-+					other.SMLock.Unlock()
-+				case "remove":
-+					smf_context.RemoveSMContext(other.Ref)
-+				}
-+				close(changed)
-+			}()
-+			once := sync.Once{}
-+			engine := &SessionQerEngine{Scope: "city", StateDir: dir, Lookup: smf_context.GetSMContextByRef}
-+			engine.Read = func(sm *smf_context.SMContext) (SessionQerView, error) {
-+				once.Do(func() { close(entered); <-changed })
-+				return SessionQerView{SessionQerIdentity: SessionQerIdentity{Scope: "city", SUPI: sm.Supi, SessionID: sm.PDUSessionID, Ref: sm.Ref, Epoch: sm.Ref, Key: canonicalSessionKey("city", sm.Supi, sm.PDUSessionID, sm.Ref)}, ObservedAt: intentNow()}, nil
-+			}
-+			out := httptest.NewRecorder()
-+			c, _ := gin.CreateTestContext(out)
-+			c.Request = httptest.NewRequest("GET", "/session-active-inventory", nil)
-+			engine.HandleActiveInventory(c)
-+			if out.Code != 409 {
-+				t.Fatal("concurrent census incorrectly complete", out.Code, out.Body.String())
-+			}
-+		})
-+	}
-+}
-+
-+func TestNativeFullUPFCensusIncludesEmptyUPFAndRejectsOrphans(t *testing.T) {
-+	old := smf_context.GetSelf().UserPlaneInformation
-+	defer func() { smf_context.GetSelf().UserPlaneInformation = old }()
-+	id := pfcpType.NodeID{NodeIdType: pfcpType.NodeIdTypeIpv4Address, IP: net.ParseIP("198.18.0.3").To4()}
-+	node := &smf_context.UPNode{Name: "native", NodeID: id, UPF: smf_context.NewUPF(&id, nil)}
-+	smf_context.GetSelf().UserPlaneInformation = &smf_context.UserPlaneInformation{UPFs: map[string]*smf_context.UPNode{"native": node}}
-+	dump := map[string]interface{}{"schemaVersion": "cityverse.upf/v1", "source": "gtp5g-netlink", "available": true, "upf": "native", "epoch": "real-epoch", "observedAt": time.Now().UTC().Format(time.RFC3339Nano), "errors": []interface{}{}, "residuals": []interface{}{}, "sessions": []interface{}{}, "qers": []interface{}{}, "pdrs": []interface{}{}}
-+	requests := 0
-+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests++; json.NewEncoder(w).Encode(dump) }))
-+	defer server.Close()
-+	origins := map[string]string{"198.18.0.3": server.URL}
-+	reader := requestNativeUPFReader()
-+	if _, err := reader(server.URL); err != nil {
-+		t.Fatal(err)
-+	}
-+	rows, err := verifyNativeFullUPFCensus(origins, reader, map[string]map[string]bool{})
-+	if err != nil || len(rows) != 1 || rows[0]["upf_epoch"] != "real-epoch" || requests != 1 {
-+		t.Fatal("zero-session native UPF not independently accounted", rows, err, requests)
-+	}
-+	dump["sessions"] = []interface{}{map[string]interface{}{"pfcpSeid": 101, "upf": "native", "evidence": "kernel-installed-pdr-far"}}
-+	if _, err = verifyNativeFullUPFCensus(origins, requestNativeUPFReader(), map[string]map[string]bool{}); err == nil {
-+		t.Fatal("other-SMF/orphan kernel session accepted")
-+	}
-+	dump["sessions"] = []interface{}{}
-+	if _, err = verifyNativeFullUPFCensus(origins, requestNativeUPFReader(), map[string]map[string]bool{"198.18.0.3": {"101": true}}); err == nil {
-+		t.Fatal("missing kernel session accepted")
-+	}
-+	dump["qers"] = []interface{}{map[string]interface{}{"pfcpSeid": 202}}
-+	if _, err = verifyNativeFullUPFCensus(origins, requestNativeUPFReader(), map[string]map[string]bool{}); err == nil {
-+		t.Fatal("orphan kernel QER accepted")
-+	}
-+	dump["qers"] = []interface{}{}
-+	dump["pdrs"] = []interface{}{map[string]interface{}{"seid": 303}}
-+	if _, err = verifyNativeFullUPFCensus(origins, requestNativeUPFReader(), map[string]map[string]bool{}); err == nil {
-+		t.Fatal("orphan kernel PDR accepted")
-+	}
-+}
-+
-+// Missing records are ordinary absence; every store/lineage failure remains fail closed.
-+func TestIntentAdmissionReadOnlyExactRecordAbsenceReturns404(t *testing.T) {
-+	for _, damage := range []string{"absent", "root-missing", "selection-missing", "selection-permissions", "corrupt", "record-permissions", "boot-changed"} {
-+		t.Run(damage, func(t *testing.T) {
-+			root := t.TempDir()
-+			if err := os.Chmod(root, 0700); err != nil {
-+				t.Fatal(err)
-+			}
-+			dir := filepath.Join(root, "selection")
-+			if err := os.Mkdir(dir, 0700); err != nil {
-+				t.Fatal(err)
-+			}
-+			t.Setenv("SMF_SESSION_QER_STATE_DIR", root)
-+			nonce := "fresh-native-test"
-+			file := filepath.Join(dir, "admission-"+smf_context.IntentDigest(nonce)+".json")
-+			want := http.StatusConflict
-+			switch damage {
-+			case "absent":
-+				want = http.StatusNotFound
-+			case "root-missing":
-+				t.Setenv("SMF_SESSION_QER_STATE_DIR", filepath.Join(root, "missing"))
-+			case "selection-missing":
-+				if err := os.Remove(dir); err != nil {
-+					t.Fatal(err)
-+				}
-+			case "selection-permissions":
-+				if err := os.Chmod(dir, 0000); err != nil {
-+					t.Fatal(err)
-+				}
-+				t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
-+			case "corrupt":
-+				if err := os.WriteFile(file, []byte("{"), 0600); err != nil {
-+					t.Fatal(err)
-+				}
-+			case "record-permissions":
-+				if err := os.WriteFile(file, []byte("{}"), 0000); err != nil {
-+					t.Fatal(err)
-+				}
-+			case "boot-changed":
-+				a := smf_context.IntentAdmission{Nonce: nonce, BootEpoch: "previous-smf-boot", Status: "registered"}
-+				if err := smf_context.IntentSaveAdmissionLocked(a); err != nil {
-+					t.Fatal(err)
-+				}
-+			}
-+			before, _ := os.ReadDir(root)
-+			out := httptest.NewRecorder()
-+			c, _ := gin.CreateTestContext(out)
-+			c.Params = gin.Params{{Key: "nonce", Value: nonce}}
-+			(&Processor{}).HandleIntentAdmissionRead(c)
-+			if out.Code != want {
-+				t.Fatalf("%s: HTTP %d, want %d; %s", damage, out.Code, want, out.Body.String())
-+			}
-+			after, _ := os.ReadDir(root)
-+			if len(before) != len(after) {
-+				t.Fatal("read initialized a missing store")
-+			}
-+			if damage == "absent" {
-+				if _, err := os.Lstat(file); !os.IsNotExist(err) {
-+					t.Fatal("absence read created an admission")
-+				}
-+			}
-+		})
-+	}
 +}

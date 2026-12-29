@@ -9,7 +9,6 @@ import (
 	"syscall"
 	"time"
 
-	"cityverse.local/nftrace"
 	"github.com/free5gc/smf/internal/sbi/processor"
 )
 
@@ -17,7 +16,7 @@ var managedQosOnce sync.Once
 
 func managedQosEnabled() bool { return os.Getenv("CITYVERSE_MANAGED_QOS_SOCKET") != "" }
 
-func startManagedQos() {
+func startManagedQos(p *processor.Processor) {
 	if !managedQosEnabled() {
 		return
 	}
@@ -60,15 +59,9 @@ func startManagedQos() {
 				if err != nil {
 					return
 				}
-				serveManagedQosWire(conn, processor.DirectSessionRates)
+				serveManagedQosWire(conn, p.DirectSessionRates)
 			}
 		}()
-	})
-}
-
-func serveManagedQos(conn *net.UnixConn, apply func(processor.SessionQerRequest) (map[string]interface{}, error)) {
-	serveManagedQosWire(conn, func(request processor.DirectQerRequest) (map[string]interface{}, error) {
-		return apply(request.SessionQerRequest)
 	})
 }
 
@@ -80,18 +73,11 @@ func serveManagedQosWire(conn *net.UnixConn, apply func(processor.DirectQerReque
 	if err != nil || flags&(syscall.MSG_TRUNC|syscall.MSG_CTRUNC) != 0 {
 		return
 	}
-	var request struct {
-		processor.DirectQerRequest
-		Traceparent string `json:"traceparent"`
-	}
-	if json.Unmarshal(body[:n], &request) != nil || (request.Phase != "direct" && request.Phase != "read" && request.Phase != "policy-read") {
+	var request processor.DirectQerRequest
+	if json.Unmarshal(body[:n], &request) != nil || request.Phase != "policy-read" {
 		return
 	}
-	var reply map[string]interface{}
-	nftrace.Serve("SMF QoS "+request.Phase, request.Traceparent, func() error {
-		reply, err = apply(request.DirectQerRequest)
-		return err
-	})
+	reply, err := apply(request)
 	if err != nil {
 		reply = map[string]interface{}{"error": err.Error()}
 	}

@@ -31,7 +31,7 @@ import (
 
 // These files are exported from the immutable Python command builder at build.
 //
-//go:embed scripts/*.sh
+//go:embed scripts/legacy.sh scripts/tuned.sh scripts/tuned-capability.sh scripts/batch.sh scripts/batch-shard.sh
 var scripts embed.FS
 
 const maxBody = 100 * 1024
@@ -133,7 +133,7 @@ func newManager(uid, pod, namespace string) (*manager, error) {
 		boot: strings.TrimSpace(string(b)), netns: netns, scripts: map[string]string{},
 		locks: map[string]*tokenLock{}, children: map[int]bool{}, slots: make(chan struct{}, 8),
 		batchScripts: map[string]bool{}, longSlots: make(chan struct{}, 16)}
-	for _, name := range []string{"legacy", "tuned", "batch", "batch-free-ran", "batch-shard", "batch-shard-free-ran"} {
+	for _, name := range []string{"legacy", "tuned", "batch", "batch-shard"} {
 		b, err := scripts.ReadFile("scripts/" + name + ".sh")
 		if err != nil {
 			return nil, err
@@ -293,7 +293,7 @@ func (m *manager) continuousReservation(q request) (continuousReservation, []byt
 		}
 	}
 	j := r.Jobs[0]
-	if n != 1 || j.Key == "" || len(j.Key) > 128 || net.ParseIP(j.Endpoint) == nil || net.ParseIP(j.UEIP) == nil || j.Port < 1 || j.Port > 65535 || j.OfferedKbps < 1 || j.OfferedKbps > 20000 || !regexp.MustCompile(`^(uesimtun|ueTun)[0-9]+$`).MatchString(j.Tun) || (j.Direction != "ul" && j.Direction != "dl") || j.UEUID != m.uid || j.UEPod != m.pod || j.ReceiverUID == "" || j.ReceiverPod == "" {
+	if n != 1 || j.Key == "" || len(j.Key) > 128 || net.ParseIP(j.Endpoint) == nil || net.ParseIP(j.UEIP) == nil || j.Port < 1 || j.Port > 65535 || j.OfferedKbps < 1 || j.OfferedKbps > 20000 || !regexp.MustCompile(`^ueTun[0-9]+$`).MatchString(j.Tun) || (j.Direction != "ul" && j.Direction != "dl") || j.UEUID != m.uid || j.UEPod != m.pod || j.ReceiverUID == "" || j.ReceiverPod == "" {
 		return r, nil, errors.New("invalid continuous binding")
 	}
 	return r, b, nil
@@ -614,7 +614,9 @@ func (m *manager) continuousStream(token, dir string, raw []byte, cmd *exec.Cmd,
 				break
 			}
 			s, e := continuousLoad(dir, raw)
-			if e == nil {
+			// A buffered line can wait behind stop's token lock. Its receipt freezes the
+			// cursor and permits cleanup, so never write to a stopped reservation.
+			if e == nil && s.State == "RUNNING" {
 				if err != nil || len(line) > 65536 {
 					s.StreamError = true
 				} else {

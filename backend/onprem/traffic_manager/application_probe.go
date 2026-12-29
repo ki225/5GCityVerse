@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/signal"
 	"sort"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -31,6 +32,9 @@ type applicationProbeProfile struct {
 	IntervalMS        int `json:"intervalMs"`
 	ResponseTimeoutMS int `json:"responseTimeoutMs"`
 	LateGraceMS       int `json:"lateGraceMs"`
+	// Local probe mechanism (not 3GPP): RTT-only caller, never set from JSON.
+	// Ask close to omit receiver packets; the result then makes no forward claim.
+	compactClose bool
 }
 
 func (p applicationProbeProfile) validate(budget float64) error {
@@ -60,6 +64,7 @@ type applicationProbeResult struct {
 	Duplicates        int                     `json:"duplicates"`
 	OutOfOrder        int                     `json:"outOfOrder"`
 	Late              int                     `json:"late"`
+	Unseen            int                     `json:"unseen"`
 	RTT               map[string]float64      `json:"rttMs"`
 	LossRatio         float64                 `json:"lossRatio"`
 	Profile           applicationProbeProfile `json:"profile"`
@@ -107,6 +112,8 @@ func summarizeApplicationProbe(sent []time.Time, arrivals []probeArrival, p appl
 		r.ReceivedOnTime++
 		rtts = append(rtts, float64(a.at.Sub(sent[a.sequence]))/float64(time.Millisecond))
 	}
+	// Deadline loss splits into Late (first reply seen before close) and Unseen (none seen).
+	r.Unseen = r.Sent - r.ReceivedUnique
 	r.Lost = r.Sent - r.ReceivedOnTime
 	r.LossRatio = float64(r.Lost) / float64(r.Sent)
 	for seq, at := range sent {
@@ -142,7 +149,8 @@ func runApplicationProbe(ctx context.Context, conn *net.UDPConn, target *net.UDP
 	if _, err := rand.Read(nonce); err != nil {
 		return empty, err
 	}
-	if _, err := readApplicationCohort(ctx, target, conn.LocalAddr().(*net.UDPAddr).IP, device, nonce, p.Count, false); err != nil {
+	opened, err := readApplicationCohort(ctx, target, conn.LocalAddr().(*net.UDPAddr).IP, device, nonce, p.Count, false, false)
+	if err != nil {
 		return empty, err
 	}
 	first := time.Now()
@@ -213,9 +221,17 @@ func runApplicationProbe(ctx context.Context, conn *net.UDPConn, target *net.UDP
 		return empty, ctx.Err()
 	}
 	result := summarizeApplicationProbe(sent, got.events, p, closeAt)
-	receiver, err := readApplicationCohort(ctx, target, conn.LocalAddr().(*net.UDPAddr).IP, device, nonce, p.Count, true)
+	receiver, err := readApplicationCohort(ctx, target, conn.LocalAddr().(*net.UDPAddr).IP, device, nonce, p.Count, true, p.compactClose)
 	if err != nil {
 		return empty, err
+	}
+	if p.compactClose {
+		// An older server may still send full evidence; either way none is claimed here.
+		if receiver.OpenedAt != opened.OpenedAt || receiver.ClockDomain != opened.ClockDomain {
+			return empty, errors.New("application receiver cohort changed")
+		}
+		result.ObservedAt = wall(time.Now())
+		return result, nil
 	}
 	result.Receiver = &receiver
 	result.ClosedCohort = true
@@ -279,27 +295,56 @@ func serveApplicationEcho(ctx context.Context, conn *net.UDPConn, cohorts *echoC
 	}
 }
 
+// Check the commissioned iperf listeners without connecting to their control sockets.
+func receiverListenersReady(ports []string) bool {
+	if len(ports) != 2 || ports[0] == ports[1] {
+		return false
+	}
+	seen := [2]bool{}
+	for _, path := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) > 3 && fields[3] == "0A" {
+				for i, port := range ports {
+					if len(port) == 4 && strings.HasSuffix(fields[1], ":"+port) {
+						seen[i] = true
+					}
+				}
+			}
+		}
+	}
+	return seen[0] && seen[1]
+}
+
+func checkApplicationEcho(parent context.Context, target *net.UDPAddr) error {
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(parent, time.Second)
+	defer cancel()
+	p := applicationProbeProfile{Port: target.Port, Count: 2, IntervalMS: 10, ResponseTimeoutMS: 100, LateGraceMS: 0}
+	r, err := runApplicationProbe(ctx, conn, target, p, "")
+	if err != nil {
+		return err
+	}
+	if r.Lost != 0 {
+		return errors.New("application echo readiness failed")
+	}
+	return nil
+}
+
 func applicationEchoMain(mode, address string) error {
 	target, err := net.ResolveUDPAddr("udp4", address)
 	if err != nil || target.Port < 1 || target.Port > 65535 {
 		return errors.New("application echo address invalid")
 	}
 	if mode == "--application-echo-check" {
-		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		if err != nil {
-			return err
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		p := applicationProbeProfile{Port: target.Port, Count: 2, IntervalMS: 10, ResponseTimeoutMS: 100, LateGraceMS: 0}
-		r, err := runApplicationProbe(ctx, conn, target, p, "")
-		if err != nil {
-			return err
-		}
-		if r.Lost != 0 {
-			return errors.New("application echo readiness failed")
-		}
-		return nil
+		return checkApplicationEcho(context.Background(), target)
 	}
 	conn, err := net.ListenUDP("udp4", target)
 	if err != nil {
@@ -313,7 +358,21 @@ func applicationEchoMain(mode, address string) error {
 		conn.Close()
 		return err
 	}
-	server := &http.Server{Handler: cohorts, ReadHeaderTimeout: time.Second, ReadTimeout: time.Second, WriteTimeout: time.Second, MaxHeaderBytes: 1024}
+	// Reuse the echo listener for kubelet readiness. The probe never dials an iperf listener.
+	ports := strings.Fields(os.Getenv("CITYVERSE_ECHO_TCP_PORTS"))
+	check := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: target.Port}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/readyz" {
+			cohorts.ServeHTTP(w, r)
+			return
+		}
+		if !receiverListenersReady(ports) || checkApplicationEcho(r.Context(), check) != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	server := &http.Server{Handler: handler, ReadHeaderTimeout: time.Second, ReadTimeout: time.Second, WriteTimeout: time.Second, MaxHeaderBytes: 1024}
 	go func() { <-ctx.Done(); server.Close() }()
 	go server.Serve(listener)
 	return serveApplicationEcho(ctx, conn, cohorts)
@@ -324,6 +383,7 @@ func roundProbe(args []string) error {
 	if err := json.Unmarshal([]byte(args[3]), &profile); err != nil {
 		return err
 	}
+	profile.compactClose = true // This CLI emits only UDP round-trip figures.
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	binding := continuousBinding{Tun: args[0], UEIP: args[1], Endpoint: args[2]}
@@ -334,5 +394,6 @@ func roundProbe(args []string) error {
 	return json.NewEncoder(os.Stdout).Encode(map[string]interface{}{
 		"windowStart": r.WindowStart, "windowEnd": r.WindowEnd, "rttMs": r.RTT,
 		"lossRatio": r.LossRatio, "sent": r.Sent, "received": r.ReceivedOnTime,
+		"late": r.Late, "unseen": r.Unseen,
 	})
 }
