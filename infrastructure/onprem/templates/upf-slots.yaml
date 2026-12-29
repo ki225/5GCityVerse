@@ -1,0 +1,42 @@
+{{- /*
+  Pre-declared UPF slots. Nothing here is a workload: each key is a template the backend
+  applies at run time after registering the slot with the SMF, so no UPF Deployment is rendered.
+*/ -}}
+{{- if .Values.city.upfSlots }}
+{{- $shared := include "cityverse.bootstrapUpf" . | fromJson }}
+{{- $objects := dict }}
+{{- range $slot := .Values.city.upfSlots }}
+{{- $pools := list }}
+{{- range $service := $.Values.city.slices }}
+{{- $pools = append $pools (dict "dnn" (default "internet" $service.dnn) "cidr" $slot.uePool) }}
+{{- end }}
+{{- $text := include "cityverse.upfWorkload" (dict "root" $ "id" $slot.id "site" $slot.site "description" (printf "Dynamic UPF slot %s" $slot.id)
+      "n3Network" $shared.n3Network "n3Ip" $slot.n3Ip "n4Ip" $slot.n4Ip
+      "n6Network" $shared.n6Network "n6Ip" $slot.n6Ip "n6Subnet" $shared.n6Subnet
+      "pools" $pools "resources" $slot.resources
+      "checksum" (dict "pools" $pools "slot" $slot | toJson | sha256sum)) }}
+{{- $docs := regexSplit "(?m)^---$" $text -1 }}
+{{- $parsed := list }}
+{{- range $doc := $docs }}{{ if trim $doc }}{{ $parsed = append $parsed ($doc | fromYaml) }}{{ end }}{{ end }}
+{{- $_ := set $objects (printf "%s.json" $slot.id) (dict "configMap" (index $parsed 0) "deployment" (index $parsed 1) | toJson) }}
+{{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cityverse-upf-slots
+  namespace: {{ .Release.Namespace }}
+  labels: {cityverse.io/role: upf-slots}
+data: {{ $objects | toYaml | nindent 2 }}
+{{- if .Values.nativeRuntime.enabled }}
+{{- range $slot := .Values.city.upfSlots }}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: {{ $slot.id }}-evidence, namespace: {{ $.Release.Namespace }}}
+spec:
+  selector: {app.kubernetes.io/name: {{ $slot.id }}, cityverse.io/runtime: kubeadm, cityverse.io/role: upf, cityverse.io/component: upf}
+  ports: [{name: upf-evidence, port: 9081, targetPort: 9081, protocol: TCP}]
+{{- end }}
+{{- end }}
+{{- end }}

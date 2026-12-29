@@ -1,8 +1,7 @@
-"""Provision native-runtime inputs outside the Helm chart; never launch UEs.
+"""Provision cluster runtime inputs outside the Helm chart; never launch UEs.
 
 The chart owns NF workloads. This operator command owns private credentials,
-the existing stdlib UPF exporter source, retained local storage prerequisites
-and the existing AF callback deployment helper. Secret values never print.
+the UPF exporter source and retained local storage prerequisites. Secret values never print.
 """
 
 from __future__ import annotations
@@ -16,20 +15,26 @@ import socket
 import base64
 import re
 import stat
+import sys
 from pathlib import Path
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
+
+from backend.onprem.core.config_files import NETWORK_NAMESPACE
+
 def ue_credentials_source(explicit, state_directory):
-    """Use the exact native backend credential source, never generate new keys."""
+    """Use the exact backend credential source, never generate new keys."""
     if explicit is not None:
         return explicit
     arguments=state_directory/'backend-arguments.json'
     if arguments.exists():
         values=json.loads(arguments.read_text())
         if not isinstance(values,list) or values.count('--credentials')!=1:
-            raise RuntimeError('Native backend arguments must name one credential source')
+            raise RuntimeError('Backend arguments must name one credential source')
         index=values.index('--credentials')
         if index+1>=len(values) or not isinstance(values[index+1],str):
-            raise RuntimeError('Native backend credential source is incomplete')
+            raise RuntimeError('Backend credential source is incomplete')
         return Path(values[index+1])
     return Path(__file__).resolve().parents[4]/'.cache/kubeadm-lab/groups.json'
 
@@ -74,12 +79,10 @@ def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--kubeconfig',default=Path('/etc/kubernetes/admin.conf'),type=Path)
     p.add_argument('--context')
-    p.add_argument('--namespace',default='free5gc-onprem',choices=['free5gc-onprem'])
+    p.add_argument('--namespace',default=NETWORK_NAMESPACE,choices=[NETWORK_NAMESPACE])
     p.add_argument('--node',default=socket.gethostname())
     p.add_argument('--state-directory',default=Path('/var/lib/cityverse/operator-native'),type=Path)
-    p.add_argument('--ue-credentials-source',type=Path,help='Same private groups.json used by the native backend; defaults to backend-arguments.json --credentials')
-    p.add_argument('--callback-pcf-ip')
-    p.add_argument('--callback-pcf-port',type=int,default=8080)
+    p.add_argument('--ue-credentials-source',type=Path,help='Same private groups.json used by the backend; defaults to backend-arguments.json --credentials')
     p.add_argument('--provision-mongo-pv',action='store_true',help='Only when Helm localStorage.mongodb.enabled is false')
     p.add_argument('--mongo-data-directory', type=Path, default=Path('/var/lib/cityverse-mongodb'))
     p.add_argument('--smf-state-directory', type=Path, default=Path('/var/lib/cityverse/smf-intent-state'))
@@ -96,7 +99,7 @@ def main(argv=None):
     k=['kubectl','--kubeconfig',str(a.kubeconfig),'--context',a.context]
     def call(args,value=None):
         r=subprocess.run(k+args,input=None if value is None else json.dumps(value),text=True,capture_output=True,timeout=30)
-        if r.returncode:raise RuntimeError('Native prerequisite Kubernetes command failed: '+r.stderr[-800:])
+        if r.returncode:raise RuntimeError('Prerequisite Kubernetes command failed: '+r.stderr[-800:])
         return r.stdout
     def apply(obj):
         if a.apply:call(['apply','-f','-'],obj)
@@ -117,12 +120,14 @@ def main(argv=None):
                 raise RuntimeError('UE credential Secret create failed; existing objects were not overwritten') from None
     ue_credentials=commission_ue_credentials(ue_credentials_source(a.ue_credentials_source,a.state_directory),a.namespace,call,create_ue_secret)
     source=Path(__file__).resolve().parents[2]/'operations/collectors/upf.py'
-    raw=source.read_text(encoding='utf-8');revision=hashlib.sha256(raw.encode()).hexdigest()
+    raw=source.read_text(encoding='utf-8');tc_raw=(source.parent/'tc_stats.py').read_text(encoding='utf-8')
+    revision=hashlib.sha256((raw+tc_raw).encode()).hexdigest()  # tc exporter source rides in both Pods
     apply({'apiVersion':'v1','kind':'ConfigMap','metadata':{'name':'cityverse-upf-collector-source','namespace':a.namespace,'labels':{'app.kubernetes.io/part-of':'cityverse'}},'data':{'onprem__operations__collectors__upf.py':raw}})
     ran_source=source.parents[2]/'api/network/evidence_endpoint.py'
     ran_raw=ran_source.read_text(encoding='utf-8')
-    ran_revision=hashlib.sha256(ran_raw.encode()).hexdigest()
+    ran_revision=hashlib.sha256((ran_raw+tc_raw).encode()).hexdigest()
     apply({'apiVersion':'v1','kind':'ConfigMap','metadata':{'name':'cityverse-ran-evidence-source','namespace':a.namespace,'labels':{'app.kubernetes.io/part-of':'cityverse'}},'data':{'onprem__api__network__evidence_endpoint.py':ran_raw}})
+    apply({'apiVersion':'v1','kind':'ConfigMap','metadata':{'name':'cityverse-tc-exporter-source','namespace':a.namespace,'labels':{'app.kubernetes.io/part-of':'cityverse'}},'data':{'tc_stats.py':tc_raw}})
     scraw=call(['get','storageclass','cityverse-local','--ignore-not-found','-o','json'])
     if scraw.strip():
         sc=json.loads(scraw)
@@ -150,18 +155,11 @@ def main(argv=None):
         state.mkdir(parents=True,exist_ok=True,mode=0o700)
         # The SMF image runs as distroless nonroot and creates its selection journal here.
         os.chown(state,65532,65532,follow_symlinks=False)
-    if a.callback_pcf_ip:
-        from backend.onprem.operations.deployment.policy_callback import objects
-        directory=Path('/var/lib/cityverse-af-callback')
-        if directory.is_symlink():raise RuntimeError('Callback data path cannot be a symlink')
-        if not directory.exists() and a.apply:directory.mkdir(mode=0o770);os.chown(directory,1337,1337)
-        if not 1 <= a.callback_pcf_port <= 65535:p.error('Invalid PCF service port')
-        for obj in objects(a.callback_pcf_ip,a.namespace,a.node,'http://'+a.callback_pcf_ip+':'+str(a.callback_pcf_port)+'/npcf-policyauthorization/v1'):apply(obj)
-    report={'namespace':a.namespace,'node':a.node,'applied':a.apply,'upf_source_sha256':revision,'ran_source_sha256':ran_revision,'native_values':{'nativeRuntime':{'enabled':True,'upfEvidence':{'sourceRevision':revision},'ranEvidence':{'sourceRevision':ran_revision}}},'private_state_directory':str(a.state_directory),'retained_mongo_path':str(data),'callback_configured':bool(a.callback_pcf_ip),'no_ue_or_traffic':True}
+    report={'namespace':a.namespace,'node':a.node,'applied':a.apply,'upf_source_sha256':revision,'ran_source_sha256':ran_revision,'runtime_values':{'nativeRuntime':{'enabled':True,'upfEvidence':{'sourceRevision':revision},'ranEvidence':{'sourceRevision':ran_revision}}},'private_state_directory':str(a.state_directory),'retained_mongo_path':str(data),'no_ue_or_traffic':True}
     report['ue_credentials']=ue_credentials
     output=a.state_directory/'bootstrap-values.json'
     if a.apply:
-        output.write_text(json.dumps(report['native_values'],indent=2)+'\n');output.chmod(0o600)
+        output.write_text(json.dumps(report['runtime_values'],indent=2)+'\n');output.chmod(0o600)
         proof=a.state_directory/'bootstrap-report.json';proof.write_text(json.dumps(report,indent=2));proof.chmod(0o600)
     print(json.dumps(report))
 

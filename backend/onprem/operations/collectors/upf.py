@@ -575,23 +575,19 @@ def join_rules(snapshot, upf, interface_index, observed_at):
 class UpfCollector:
     def __init__(self, upf, reader=None, max_snapshot_seconds=5, *, policy_evidence=False, pod_uid=None,
                  commissioned_upfs=()):
-        legacy_upfs = {"upf-embb", "upf-urllc", "upf-mmtc", "upf-v2x"}
         commissioned_upfs = tuple(commissioned_upfs)
         if (len(commissioned_upfs) > 64 or len(set(commissioned_upfs)) != len(commissioned_upfs)
                 or any(not isinstance(name, str) or not re.fullmatch(r'upf-[a-z0-9][a-z0-9.-]{0,58}', name)
                        for name in commissioned_upfs)):
             raise ValueError("Pin exact bounded commissioned UPF identities")
-        if upf not in legacy_upfs | set(commissioned_upfs):
+        if upf not in commissioned_upfs:
             raise ValueError("Unknown on-prem UPF identity")
-        if upf not in legacy_upfs and (not isinstance(pod_uid, str) or not re.fullmatch(
+        if (not isinstance(pod_uid, str) or not re.fullmatch(
                 r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', pod_uid)):
             raise ValueError("Managed UPF identity requires canonical Downward API Pod UID")
         self.upf, self.reader = upf, reader or KernelReader()
         if type(policy_evidence) is not bool:
             raise ValueError("Policy evidence opt-in must be boolean")
-        if policy_evidence and (not isinstance(pod_uid, str) or not re.fullmatch(
-                r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', pod_uid)):
-            raise ValueError("Policy evidence requires canonical Downward API Pod UID")
         self.policy_evidence, self.pod_uid = policy_evidence, pod_uid
         self.max_snapshot_seconds = max_snapshot_seconds
         self.instance = str(uuid.uuid4())
@@ -798,7 +794,7 @@ def create_servers(collector, host, port, loopback=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--upf", required=True)
-    parser.add_argument("--commissioned-upf", action="append", default=[],
+    parser.add_argument("--commissioned-upf", action="append", required=True,
                         help="Operator-pinned extra UPF name; also requires POD_UID and independent consumer UID fencing")
     parser.add_argument("--interface", default="upfgtp")
     parser.add_argument("--host", default="127.0.0.1")

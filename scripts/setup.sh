@@ -1,27 +1,26 @@
 #!/usr/bin/env bash
-# One-command cold start of the 20-UE reference city, following README.md:
+# One-command cold start of the 20-UE city:
 # images -> city/render -> commission -> launcher -> bootstrap + subscribers -> ready.
 #
-# Run as root from the repository root (one sudo prompt for the whole run):
-#   make && ./scripts/setup.sh [--yes]
+# From the repository root use make setup. For manual deployment:
+#   ./scripts/setup.sh [--yes] [options]
 # Images default to ~/cityverse-images (written by `make`). Override with
 #   [--gnb-artifact-dir DIR] [--traffic-manager-archive FILE]
-#   [--webconsole-credentials FILE] [--nf-dir DIR] [--enable-pcc (uses managed-{amf,pcf}.tar)]
-#   [--smf-archive FILE] [--pcf-archive FILE] [--amf-archive FILE]  (replace one traced NF)
-#   [--nf-otlp-endpoint http(s)://host:port]  (default: local cityverse-observability, if running)
+#   [--webconsole-credentials FILE] [--smf-archive FILE] [--pcf-archive FILE]
+#   [--amf-archive FILE]   (default: managed-amf.tar from make image-amf or image-pcc)
 #
-# Standalone operations: ./scripts/setup.sh [--onprem] --check|--start [options]
+# Standalone operations: ./scripts/setup.sh --check|--start [options]
 # Use --yes for unattended commissioning. The server brings up core and RAN,
 # then registers the complete resident roster in one request.
 set -euo pipefail
 umask 077
 
-usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
+usage() { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-2}"; }
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-if [[ ${1:-} == --onprem ]]; then shift; fi
 case ${1:-} in
-  --check) shift; exec bash "$script_dir/onprem/check-native-env.sh" "$@" ;;
+  -h|--help) usage 0 ;;
+  --check) shift; exec bash "$script_dir/onprem/check-cluster-env.sh" "$@" ;;
   --start)
     shift
     python_bin=${ONPREM_PYTHON:-python3}
@@ -31,13 +30,12 @@ case ${1:-} in
 esac
 
 # Re-run through sudo so the user only types ./scripts/setup.sh
-if [[ $EUID -ne 0 ]]; then exec sudo -- "$0" "$@"; fi
+if [[ $EUID -ne 0 ]]; then exec sudo -- bash "$0" "$@"; fi
 _home=$(getent passwd "${SUDO_USER:-root}" | cut -d: -f6)
 IMG_DIR=${CITYVERSE_IMAGES_DIR:-$_home/cityverse-images}
 NODE_BIN='' GNB_DIR=$IMG_DIR/ue TM_ARCHIVE=$IMG_DIR/traffic-manager.oci.tar
-WEB_CREDS=${CITYVERSE_ONPREM_WEBCONSOLE_CREDENTIALS_FILE:-$IMG_DIR/webconsole-login.json}
-NF_DIR=$IMG_DIR/nf NF_OTLP='' ENABLE_PCC=0 ASSUME_YES=0
-declare -A NF=()   # NF name -> docker save archive
+WEB_CREDS=${CITYVERSE_ONPREM_WEBCONSOLE_CREDENTIALS_FILE:-$_home/webconsole-login.json}
+SMF_ARCHIVE=$IMG_DIR/managed-smf.tar PCF_ARCHIVE=$IMG_DIR/managed-pcf.tar AMF_ARCHIVE=$IMG_DIR/managed-amf.tar ASSUME_YES=0
 KUBECONFIG_PATH=/etc/kubernetes/admin.conf PY='' TIMEOUT_MIN=240 INTERVAL=1
 FRONTEND_PORT=5173 BACKEND_PORT=8000
 while [[ $# -gt 0 ]]; do
@@ -45,12 +43,9 @@ while [[ $# -gt 0 ]]; do
     --gnb-artifact-dir) GNB_DIR=$2; shift 2;;
     --traffic-manager-archive) TM_ARCHIVE=$2; shift 2;;
     --webconsole-credentials) WEB_CREDS=$2; shift 2;;
-    --nf-dir) NF_DIR=${2:?--nf-dir needs a directory}; shift 2;;  # written by `make image-nf`
-    --smf-archive) NF[smf]=${2:?--smf-archive needs a file}; shift 2;;  # docker save cityverse/smf:managed-session-qos
-    --pcf-archive) NF[pcf]=${2:?--pcf-archive needs a file}; ENABLE_PCC=1; shift 2;;
-    --enable-pcc) ENABLE_PCC=1; shift;;
-    --amf-archive) NF[amf]=${2:?--amf-archive needs a file}; shift 2;;  # traced AMF; PCC needs the N1 Content-ID fixed one
-    --nf-otlp-endpoint) NF_OTLP=${2:?--nf-otlp-endpoint needs a URL}; shift 2;;  # validated by build-images.py
+    --smf-archive) SMF_ARCHIVE=$2; shift 2;;
+    --pcf-archive) PCF_ARCHIVE=${2:?--pcf-archive needs a file}; shift 2;;  # docker save cityverse/pcf:dynamic-pcc
+    --amf-archive) AMF_ARCHIVE=${2:?--amf-archive needs a file}; shift 2;;  # docker save of the N1 Content-ID fixed AMF
     --python) PY=$2; shift 2;;
     --node-bin-dir) NODE_BIN=$2; shift 2;;            # Linux node/npm 22.12+; default: newest ~/.nvm install
     --kubeconfig) KUBECONFIG_PATH=$2; shift 2;;
@@ -97,24 +92,29 @@ json() { python3 -c "import json,sys; d=json.load(sys.stdin); print(eval(sys.arg
 
 # ---------------------------------------------------------------- preflight
 stage preflight
-[[ -d $GNB_DIR ]] || die "--gnb-artifact-dir is required and must exist"
-[[ -f $TM_ARCHIVE ]] || die "--traffic-manager-archive is required and must exist"
-[[ -f $WEB_CREDS ]] || die "--webconsole-credentials is required (JSON with username/password)"
+# Report every missing input at once, with the option that supplies it.
+missing=()
+[[ -d $GNB_DIR ]] || missing+=("  --gnb-artifact-dir DIR           directory with the free-ran-ue artifacts      (looked in: $GNB_DIR)")
+[[ -f $TM_ARCHIVE ]] || missing+=("  --traffic-manager-archive FILE   traffic-manager OCI archive                   (looked in: $TM_ARCHIVE)")
+[[ -f $WEB_CREDS ]] || missing+=("  --webconsole-credentials FILE    JSON {\"username\": ..., \"password\": ...}       (looked in: $WEB_CREDS)")
+[[ -f $SMF_ARCHIVE ]] || missing+=("  --smf-archive FILE               managed SMF image archive (looked in: $SMF_ARCHIVE)")
+[[ -f $AMF_ARCHIVE ]] || missing+=("  --amf-archive FILE               managed AMF image archive (looked in: $AMF_ARCHIVE)")
+[[ -f $PCF_ARCHIVE ]] || missing+=("  --pcf-archive FILE               managed PCF image archive (looked in: $PCF_ARCHIVE)")
+if (( ${#missing[@]} )); then
+  [[ -d $IMG_DIR ]] || img_note="
+The default image directory $IMG_DIR does not exist (run 'make' first, or set CITYVERSE_IMAGES_DIR)."
+  die "required image files are missing. Pass each of these options with an existing path:
+$(printf '%s\n' "${missing[@]}")${img_note:-}
+Example: sudo ./scripts/setup.sh --gnb-artifact-dir DIR --traffic-manager-archive FILE --smf-archive FILE --pcf-archive FILE --amf-archive FILE --webconsole-credentials FILE --yes"
+fi
 python3 - "$WEB_CREDS" <<'PY' || die "WebConsole credentials file must hold nonempty username and password"
 import json,sys; d=json.load(open(sys.argv[1]))
 assert isinstance(d,dict) and all(isinstance(d.get(k),str) and d[k] for k in ('username','password'))
 PY
-# Archive name in an image directory; dynamic PCC selects the opt-in AMF/PCF pair.
-nf_tar() { if (( ENABLE_PCC )) && [[ $1 == amf || $1 == pcf ]]; then echo "managed-$1.tar"; else echo "$1.tar"; fi; }
-AMF_OVERRIDE=${NF[amf]:-}   # only a named AMF may be the N1 build when PCC is off
-for nf in amf ausf smf udm udr pcf nrf nssf upf; do
-  NF[$nf]=${NF[$nf]:-$NF_DIR/$(nf_tar "$nf")}
-  [[ -f ${NF[$nf]} ]] || die "$nf image archive not found: ${NF[$nf]} (run make image-nf)"
-done
 [[ -x $NODE_BIN/node && -x $NODE_BIN/npm ]] || die "Linux node/npm not found (use --node-bin-dir; Windows executables are unsupported)"
 "$NODE_BIN/node" -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=12)?0:1)' \
   || die "node 22.12+ required, found $("$NODE_BIN/node" -v)"
-[[ -x $PY ]] || die "project Python not found: $PY (see README: Install dependencies)"
+[[ -x $PY ]] || die "project Python not found: $PY"
 [[ -f $REPO/.env ]] || die ".env missing (copy .env.example and set OPENAI_API_KEY)"
 grep -Eq '^OPENAI_API_KEY=.+' "$REPO/.env" && ! grep -Eq '^OPENAI_API_KEY=(REPLACE_|$)' "$REPO/.env" \
   || die "OPENAI_API_KEY is not set in .env"
@@ -135,14 +135,6 @@ CONTEXT=$(kubectl config current-context)
 NODE=$(kubectl --context "$CONTEXT" get nodes -o json | python3 -c \
   'import json,sys; node, = json.load(sys.stdin)["items"]; print(node["metadata"]["labels"]["kubernetes.io/hostname"])')
 log "context=$CONTEXT node=$NODE"
-# Use the published pod-side OTLP listener. Docker isolates its internal container IP from other bridges.
-if [[ -z $NF_OTLP ]]; then
-  obs_ip=$(docker --host unix:///var/run/docker.sock inspect --type container \
-    -f '{{if and .State.Running (eq (index .Config.Labels "cityverse.stack") "observability")}}{{range index .NetworkSettings.Ports "4318/tcp"}}{{if ne .HostIp "127.0.0.1"}}{{.HostIp}}{{end}}{{end}}{{end}}' \
-    cityverse-observability 2>/dev/null || true)
-  if [[ -n $obs_ip ]]; then NF_OTLP=http://$obs_ip:4318; log "NF OTLP endpoint (local observability): $NF_OTLP"; fi
-fi
-[[ -n $NF_OTLP ]] || log "No pod OTLP endpoint. NF export is off. Use --nf-otlp-endpoint or make observability-up with OBS_POD_BRIDGE."
 cat >"$WORK/run.env" <<EOF
 export WORK=$WORK STATE=$STATE CONTEXT=$CONTEXT NODE=$NODE
 export CITYVERSE_PYTHON=$PY KUBECONFIG=$KUBECONFIG
@@ -157,8 +149,8 @@ stage launcher
 env -u CITYVERSE_CITY_INPUTS_FILE ONPREM_PYTHON="$PY" PATH="$NODE_BIN:$VENV_BIN:$PATH" bash -c '
   set -e
   source "$1/operator.env"
-  bash scripts/setup.sh --check --env-file .env --native-environment "$1/environment.json" --deep
-  bash scripts/setup.sh --start --native-environment "$1/environment.json" \
+  bash scripts/setup.sh --check --env-file .env --cluster-environment "$1/environment.json" --deep
+  bash scripts/setup.sh --start --cluster-environment "$1/environment.json" \
     --state-file "$1/runtime.json" --readiness-timeout 420
 ' bash "$STATE" >>"$LOG" 2>&1 || die "launcher failed (see $LOG and $STATE/logs/)"
 

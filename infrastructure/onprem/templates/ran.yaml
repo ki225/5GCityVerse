@@ -43,6 +43,9 @@ spec:
         {{- end }}
         {{- if $.Values.nativeRuntime.enabled }}
         checksum/ran-evidence: {{ $.Values.nativeRuntime.ranEvidence | toJson | sha256sum }}
+        prometheus.io/scrape: "true"
+        prometheus.io/path: /metrics
+        prometheus.io/port: "9084"
         {{- end }}
         k8s.v1.cni.cncf.io/networks: {{ list (dict "name" "n2" "interface" "n2" "ips" (list (printf "172.22.2.%d/24" (add 30 $gnb.networkIndex)))) (dict "name" $transport.n3Network "interface" "n3" "ips" (list (printf "%s.%d/24" $transport.n3Subnet (int $gnb.n3Host)))) | toJson | quote }}
     spec:
@@ -72,6 +75,7 @@ spec:
             - {name: config, mountPath: /etc/cityverse, readOnly: true}
         {{- if $.Values.nativeRuntime.enabled }}
         - {{ include "cityverse.ranEvidenceContainer" (list $ "gnb") | nindent 10 | trim }}
+        - {{ include "cityverse.tcExporterContainer" (list $ "gnb" $gnb.id) | nindent 10 | trim }}
         {{- end }}
       volumes:
         - name: config
@@ -81,6 +85,10 @@ spec:
           configMap:
             name: {{ required "nativeRuntime.ranEvidence.existingSourceConfigMap is required" $.Values.nativeRuntime.ranEvidence.existingSourceConfigMap }}
             items: [{key: onprem__api__network__evidence_endpoint.py, path: onprem/api/network/evidence_endpoint.py}]
+        - name: tc-exporter-source
+          configMap:
+            name: cityverse-tc-exporter-source
+            items: [{key: tc_stats.py, path: tc_stats.py}]
         {{- end }}
 ---
 apiVersion: v1

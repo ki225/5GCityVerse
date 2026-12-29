@@ -9,13 +9,34 @@
 {{- range $name, $slice := .Values.city.slices -}}
 {{- $_ := set $topology $name (dict "sst" $slice.sst "sd" $slice.sd "dnn" (default "internet" $slice.dnn) "uePool" $slice.uePool) -}}
 {{- end -}}
-{{- $native := .Values.nativeRuntime -}}
+{{- $runtimeValues := .Values.nativeRuntime -}}
 {{- $origins := dict -}}
-{{- if $native.enabled -}}
+{{- if $runtimeValues.enabled -}}
 {{- range $upf := $upfs -}}
 {{- $_ := set $origins $upf.n4Address (printf "http://%s-evidence.%s.svc.cluster.local:9081" $upf.name $.Release.Namespace) -}}
 {{- end -}}
-{{- $origins = mergeOverwrite $origins (deepCopy $native.smf.extraUpfOrigins) -}}
+{{- $origins = mergeOverwrite $origins (deepCopy $runtimeValues.smf.extraUpfOrigins) -}}
+{{- end -}}
+{{- $templates := deepCopy $runtimeValues.smf.dynamicUpfTemplates -}}
+{{- if $runtimeValues.enabled -}}
+{{- $dnns := list -}}
+{{- range $slice := .Values.city.slices -}}
+{{- $dnns = append $dnns (default "internet" $slice.dnn) -}}
+{{- end -}}
+{{- range $slot := default (list) .Values.city.upfSlots -}}
+{{- $infos := list -}}
+{{- range $slice := $groups -}}
+{{- $rows := list -}}
+{{- range $service := $slice.services -}}
+{{- $rows = append $rows (dict "dnn" $service.dnn "pools" (list (dict "cidr" $slot.uePool))) -}}
+{{- end -}}
+{{- $infos = append $infos (dict "sNssai" (dict "sst" $slice.sst "sd" $slice.sd) "dnnUpfInfoList" $rows) -}}
+{{- end -}}
+{{- $node := dict "type" "UPF" "nodeID" $slot.n4Ip "addr" $slot.n4Ip "sNssaiUpfInfos" $infos
+      "interfaces" (list (dict "interfaceType" "N3" "endpoints" (list $slot.n3Ip) "networkInstances" ($dnns | uniq))) -}}
+{{- $_ := set $templates $slot.id (dict "node" $node "linkTo" (list "ran-access")) -}}
+{{- $_ := set $origins $slot.n4Ip (printf "http://%s-evidence.%s.svc.cluster.local:9081" $slot.id $.Release.Namespace) -}}
+{{- end -}}
 {{- end -}}
 apiVersion: v1
 kind: ConfigMap
@@ -27,7 +48,9 @@ data:
     info: {version: 1.0.7, description: Central shared-UPF bootstrap}
     configuration:
       smfName: SMF
-      sbi: {scheme: http, registerIPv4: smf, bindingIPv4: 0.0.0.0, port: 8000}
+      # TS 29.510 §6.1.6.2.2/§6.1.6.2.3, TS 29.571 §5.2.2 — advertise an FQDN to the NRF.
+      sbi: {scheme: http, registerIPv4: "smf.{{ .Release.Namespace }}.svc.{{ .Values.free5gc.global.clusterDomain | default "cluster.local" }}", bindingIPv4: 0.0.0.0, port: 8000}
+      metrics: {enable: true, scheme: http, bindingIPv4: 0.0.0.0, port: 9091, namespace: free5gc}
       serviceNameList: [nsmf-pdusession, nsmf-event-exposure, nsmf-oam]
       nrfUri: http://nrf-nnrf:8000
       pfcp:
@@ -77,8 +100,10 @@ data:
           - {A: ran-access, B: {{ $upf.name }}}
         {{- end }}
       locality: area1
-      urrPeriod: 10
-      urrThreshold: 1000000
+      # Periodic usage reports only, aligned with the 5 s receiver samples. A volume threshold would make gtp5g send
+      # an extra report per threshold crossing (about one a second per URR at 10 Mbit/s) covering the same bytes.
+      urrPeriod: 5
+      urrThreshold: 0
       requestedUnit: 1000
       # TS 24.501 §6.3.2.5, Table 10.3.2 — four retransmissions, abort at the fifth expiry.
       t3591: {enable: true, expireTime: 16s, maxRetryTimes: 4}
@@ -104,8 +129,11 @@ spec:
       labels: {app.kubernetes.io/name: smf, cityverse.io/runtime: kubeadm, cityverse.io/role: core, cityverse.io/site: {{ .Values.city.core.smf.site }}, cityverse.io/compute-site-id: {{ .Values.city.core.smf.site }}}
       annotations:
         checksum/config: {{ dict "services" $topology "transport" $transport | toJson | sha256sum }}
-        {{- if $native.enabled }}
-        checksum/native-config: {{ $native.smf | toJson | sha256sum }}
+        prometheus.io/scrape: "true"
+        prometheus.io/path: /metrics
+        prometheus.io/port: "9091"
+        {{- if $runtimeValues.enabled }}
+        checksum/native-config: {{ dict "smf" $runtimeValues.smf "templates" $templates | toJson | sha256sum }}
         {{- end }}
         k8s.v1.cni.cncf.io/networks: '[{"name":"n4","interface":"n4","ips":["172.22.4.10/24"]}]'
     spec:
@@ -118,37 +146,36 @@ spec:
           command: [/free5gc/smf, -c, /etc/cityverse/smfcfg.yaml, -u, /etc/cityverse/uerouting.yaml]
           env:
             - {name: SMF_NF_INSTANCE_ID, value: "23e12894-5c6a-4fb4-8bd0-010000000005"}
-            {{- if $native.enabled }}
-            - {name: SMF_SESSION_QER_NETWORK_SCOPE, value: {{ $native.networkScope | quote }}}
+            {{- if $runtimeValues.enabled }}
+            - {name: SMF_SESSION_QER_NETWORK_SCOPE, value: {{ $runtimeValues.networkScope | quote }}}
             - {name: SMF_SESSION_QER_STATE_DIR, value: /var/lib/cityverse/smf-intent-state}
-            {{- with $native.smf.managedQos }}
+            {{- with $runtimeValues.smf.managedQos }}
             - {name: CITYVERSE_MANAGED_QOS_SOCKET, value: /run/cityverse-qos/smf.sock}
             {{- end }}
-            - {name: SMF_QER_ACTUATOR_SUPI_ONLY, value: "true"}
             - name: SMF_SESSION_QER_UPF_ORIGINS
               value: {{ $origins | toJson | quote }}
             - name: SMF_DYNAMIC_UPF_TEMPLATES
-              value: {{ $native.smf.dynamicUpfTemplates | toJson | quote }}
+              value: {{ $templates | toJson | quote }}
             {{- end }}
           securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
           resources: {{ .Values.city.core.smf.resources | toYaml | nindent 12 }}
           readinessProbe: {tcpSocket: {port: 8000}, periodSeconds: 5}
           volumeMounts:
             - {name: config, mountPath: /etc/cityverse, readOnly: true}
-            {{- if $native.enabled }}
+            {{- if $runtimeValues.enabled }}
             - {name: native-session-intent-state, mountPath: /var/lib/cityverse/smf-intent-state}
-            {{- with $native.smf.managedQos }}
+            {{- with $runtimeValues.smf.managedQos }}
             - {name: managed-qos, mountPath: /run/cityverse-qos}
             {{- end }}
             {{- end }}
       volumes:
         - {name: config, configMap: {name: smf-config}}
-        {{- if $native.enabled }}
+        {{- if $runtimeValues.enabled }}
         - name: native-session-intent-state
           hostPath:
-            path: {{ required "nativeRuntime.smf.stateHostPath is required" $native.smf.stateHostPath | quote }}
+            path: {{ required "nativeRuntime.smf.stateHostPath is required" $runtimeValues.smf.stateHostPath | quote }}
             type: Directory
-        {{- with $native.smf.managedQos }}
+        {{- with $runtimeValues.smf.managedQos }}
         - name: managed-qos
           hostPath: {path: {{ .socketDirectory | quote }}, type: Directory}
         {{- end }}

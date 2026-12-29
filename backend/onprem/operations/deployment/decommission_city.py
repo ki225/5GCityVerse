@@ -7,7 +7,7 @@ import subprocess
 import time
 
 from backend.onprem.operations.deployment.commission_city import Cluster, OWNER, ROOT
-from backend.onprem.core.config_files import require
+from backend.onprem.core.config_files import NETWORK_NAMESPACE, require
 
 
 def main():
@@ -42,7 +42,7 @@ def main():
                     return
                 time.sleep(1)
             raise ValueError('Timed out waiting for deletion of '+kind+'/'+name)
-    require(owner['namespace'] == 'free5gc-onprem', 'Unexpected namespace')
+    require(owner['namespace'] == NETWORK_NAMESPACE, 'Unexpected namespace')
     remove('Namespace', owner['namespace'], '/api/v1/namespaces/'+owner['namespace'], ns)
     pv = kube.get('PersistentVolume','cityverse-mongodb')
     if pv and pv['metadata'].get('labels',{}).get(OWNER) == owner['id']:
