@@ -2,6 +2,6 @@
   "schemaVersion": "cityverse.service-profile-catalog/v1",
   "revision": 2,
   "profiles": [
-    {"id":"embb","name":"行動寬頻","slice":"embb"}
+    {"id":"embb","name":"行動寬頻"}
   ]
 }

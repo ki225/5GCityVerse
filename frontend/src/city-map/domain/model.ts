@@ -1,7 +1,7 @@
 export interface Point { readonly x: number; readonly y: number }
 export interface Footprint { readonly width: number; readonly depth: number; readonly height: number }
 export interface Bounds { readonly x: number; readonly y: number; readonly width: number; readonly height: number }
-export type MapLayer = 'landscape' | 'network' | 'ue'
+export type MapLayer = 'network' | 'ue'
 export type SiteTier = 'edge' | 'distributed' | 'central'
 export type ObjectSpace = 'city' | 'external'
 export type ObjectDetails = Readonly<Record<string, string | number>>
@@ -88,9 +88,6 @@ export class CityObject {
   }
 }
 
-export class Landscape extends CityObject {
-  constructor(type: 'road' | 'water', config: ObjectConfig) { super(type, 'landscape', config) }
-}
 export class Gnb extends CityObject {
   constructor(config: ObjectConfig) { super('gnb', 'network', { width: 0.16, depth: 0.16, height: 0.65, ...config }) }
 }
@@ -188,7 +185,7 @@ export class CityMap {
   get quadrants() { return this.regions }
   get objects(): readonly CityObject[] { return [...this.items.values()] }
   get links(): readonly NetworkLink[] { return [...this.connections.values()] }
-  get landscapeVersion() { return this.groundVersion }
+  get groundRevision() { return this.groundVersion }
   get count() { return this.items.size }
   getRevision = () => this.version
   subscribe = (callback: () => void) => { this.listeners.add(callback); return () => { this.listeners.delete(callback) } }
@@ -239,7 +236,7 @@ export class CityMap {
         item[APPLY_POSITION]({ x: next.minX+(item.position.x-previous.minX)*sx, y: next.minY+(item.position.y-previous.minY)*sy })
         item.setSize(item.size.width * sx, item.size.depth * sy, item.size.height)
       }
-      this.changed('landscape')
+      this.groundVersion++; this.pending = true
     })
   }
   validatePosition(object: CityObject, point: Point) {
@@ -311,7 +308,6 @@ export class CityMap {
   }
   changed(layer: MapLayer) {
     this.indexDirty = true; this.sorted.delete(layer)
-    if (layer === 'landscape') this.groundVersion++
     if (this.batchDepth) this.pending = true; else this.emit()
   }
   private emit() { this.version++; for (const callback of this.listeners) callback() }

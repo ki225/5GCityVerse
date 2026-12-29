@@ -6,14 +6,10 @@ import type {
   NetworkSnapshot,
   PacketFlow,
   RuntimeStatus,
-  SliceStatus,
 } from '../types'
 import { normalizeNetworkSnapshot } from '../services/observation/networkSnapshot'
 
 interface AppState {
-  // Network slices
-  slices: SliceStatus[]
-
   // Pod / K8s state
   pods: ComponentPods[]
 
@@ -45,13 +41,6 @@ interface AppState {
   setWsConnected: (v: boolean) => void
   setRuntimeBusy: (v: boolean) => void
 }
-
-const DEFAULT_SLICES: SliceStatus[] = [
-  { sst: 1, type: 'eMBB',  sd: '000001', load: 0, sessions: 0, trend: 'stable' },
-  { sst: 2, type: 'URLLC', sd: '000002', load: 0, sessions: 0, trend: 'stable' },
-  { sst: 3, type: 'mMTC',  sd: '000004', load: 0, sessions: 0, trend: 'stable' },
-  { sst: 4, type: 'V2X',   sd: '000005', load: 0, sessions: 0, trend: 'stable' },
-]
 
 const DEFAULT_PODS: ComponentPods[] = [
   { component: 'UPF',  pods: [], desired: 0 },
@@ -117,12 +106,6 @@ function withResidentProbe(metrics: NetworkMetrics): NetworkMetrics {
   }
 }
 
-function normalizeSlices(slices: SliceStatus[] | undefined): SliceStatus[] {
-  if (!Array.isArray(slices)) return DEFAULT_SLICES
-  const bySst = new Map(slices.map((slice) => [slice.sst, slice]))
-  return DEFAULT_SLICES.map((fallback) => ({ ...fallback, ...(bySst.get(fallback.sst) || {}) }))
-}
-
 function syncComponentCount(pods: ComponentPods[], component: string, count: number): ComponentPods[] {
   const safeCount = Math.max(Math.floor(count || 0), 0)
   return pods.map((c) => {
@@ -166,7 +149,6 @@ function packetFlowsFromSnapshot(snapshot: NetworkSnapshot | null): PacketFlow[]
     id: edge.id,
     sourceNodeId: edge.sourceNodeId,
     targetNodeId: edge.targetNodeId,
-    sliceType: edge.sliceType,
     plane: edge.plane,
     protocol: edge.protocol,
     scenario: edge.scenario,
@@ -187,7 +169,6 @@ function packetFlowsFromSnapshot(snapshot: NetworkSnapshot | null): PacketFlow[]
 }
 
 export const useAppStore = create<AppState>((set) => ({
-  slices: DEFAULT_SLICES,
   pods: DEFAULT_PODS,
   metrics: null,
   metricsHistory: [],
@@ -219,10 +200,9 @@ export const useAppStore = create<AppState>((set) => ({
       if (status?.connected === false) {
         const metrics = defaultMetrics()
         return {
-          free5gcStatus: { ...status, metrics, slices: DEFAULT_SLICES },
+          free5gcStatus: { ...status, metrics },
           metrics,
           metricsHistory: [...state.metricsHistory.slice(-59), metrics],
-          slices: DEFAULT_SLICES,
           pods: DEFAULT_PODS,
           packetFlows: [],
           networkSnapshot: null,
@@ -238,9 +218,8 @@ export const useAppStore = create<AppState>((set) => ({
         ...normalizeMetrics(status?.metrics),
         registeredUeCount,
       })
-      const slices = normalizeSlices(status?.slices)
       const networkSnapshot = status?.networkSnapshot
-        ? normalizeNetworkSnapshot(status.networkSnapshot, metrics, slices)
+        ? normalizeNetworkSnapshot(status.networkSnapshot, metrics)
         : null
       const podComponents = status?.podComponents || metrics.podComponents
       return {
@@ -251,11 +230,9 @@ export const useAppStore = create<AppState>((set) => ({
           registeredUeCount,
           profileCount,
           metrics,
-          slices,
         },
         metrics,
         metricsHistory: [...state.metricsHistory.slice(-59), metrics],
-        slices,
         pods: podComponents
           ? mergePodComponents(podComponents, metrics)
           : syncPodsFromMetrics(state.pods, metrics),

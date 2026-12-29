@@ -1,4 +1,4 @@
-"""Manage UPF slot allocation and recovery."""
+"""Recover, clean up and report the UPF slots recorded in the slot state file."""
 import asyncio
 import json
 import logging
@@ -9,17 +9,13 @@ from pathlib import Path
 from backend.onprem.core import agent_gateway
 from backend.onprem.runtime.resources.kube_cache import KubectlError
 from backend.onprem.runtime.resources.upf_control import SmfConflict, SmfUpfClient
-from backend.onprem.runtime.ue.gnb_deployment import ready as pod_ready
 
 LOG = logging.getLogger(__name__)
 
 TEMPLATES = "cityverse-upf-slots"
-STATES = ("absent", "deploying", "registered", "accepting", "draining", "removing", "cleanup")
 DEPLOYED = ("registered", "accepting", "draining")
-READY_TIMEOUT = 120
 PFCP_TIMEOUT = 60
 POLL_SECONDS = 1.0
-DRAIN_POLL_SECONDS = 45
 SYNC_TIMEOUT = 30
 
 
@@ -67,13 +63,13 @@ def _step(slot, phase, started, result):
 
 
 class UpfSlots:
-    def __init__(self, context, *, client=None, state_file=None, owner=None, ready_timeout=READY_TIMEOUT,
+    def __init__(self, context, *, client=None, state_file=None, owner=None,
                  pfcp_timeout=PFCP_TIMEOUT, poll=POLL_SECONDS, clock=time.time, sync_timeout=SYNC_TIMEOUT):
         self.context = context
         self._client = client
         self._state_file = Path(state_file) if state_file else None
         self._owner = owner
-        self.ready_timeout, self.pfcp_timeout, self.poll, self.clock = ready_timeout, pfcp_timeout, poll, clock
+        self.pfcp_timeout, self.poll, self.clock = pfcp_timeout, poll, clock
         self.sync_timeout = sync_timeout
         self.capable = False
         self.targets = set()
@@ -82,12 +78,6 @@ class UpfSlots:
     @property
     def slots(self):
         return slot_definitions(self.context.bootstrap_commission.compiled)
-
-    def slot(self, slot_id):
-        found = next((s for s in self.slots if s["id"] == slot_id), None)
-        if found is None:
-            raise UpfSlotRejected(f"Unknown UPF slot {slot_id}")
-        return found
 
     @property
     def state_file(self):
@@ -179,7 +169,7 @@ class UpfSlots:
     async def _read(self, slot_id):
         return await asyncio.to_thread(self.smf().read, slot_id)
 
-    async def _write(self, name, slot_id, operation, *, check_owners=None, **extra):
+    async def _write(self, name, slot_id, operation, **extra):
         for attempt in (0, 1):
             current = await self._read(slot_id)
             if name == "unregister":
@@ -188,8 +178,6 @@ class UpfSlots:
                 operation = current.get("operation_id") or operation
             expected = current.get("version") or "absent"
             call = getattr(self.smf(), name)
-            if check_owners:
-                await check_owners(current)
             agent_gateway.begin_write()
             try:
                 result = await asyncio.to_thread(lambda: call(slot_id, **extra, owner=self.owner, operation=operation,
@@ -233,142 +221,19 @@ class UpfSlots:
         document = json.loads(raw)
         return document["configMap"], document["deployment"]
 
-    async def _create(self, doc):
-        client = self.context.kube_cache.client
-        kind, name = doc["kind"], doc["metadata"]["name"]
-        try:
-            await client.run("create", "-f", "-", document=doc)
-        except KubectlError as error:
-            if "AlreadyExists" not in str(error):
-                raise
-            obj = json.loads(await client.run("get", kind, name, "-o", "json"))
-            same = (obj.get("data") == doc.get("data") if kind == "ConfigMap"
-                    else obj["spec"]["selector"] == doc["spec"]["selector"])
-            if not same:
-                raise RuntimeError(f"{kind}/{name} has a conflicting configuration") from None
-
     async def _delete(self, docs):
         client = self.context.kube_cache.client
         for doc in docs:
             await client.run("delete", doc["kind"].lower(), doc["metadata"]["name"], "--ignore-not-found", "--wait=false")
 
-    def _serving_pod(self, cache, deployment, slot_id):
-        found = cache.get("Deployment", deployment) or {}
-        status = found.get("status") or {}
-        generation = (found.get("metadata") or {}).get("generation")
-        if not status.get("readyReplicas") or (generation is not None and status.get("observedGeneration") != generation):
-            return None
-        return next((p for p in cache.list("Pod", {"app.kubernetes.io/name": slot_id}) if pod_ready(p)), None)
-
     def _lock(self, slot_id):
         return self.context.resource_locks.hold("upf-slot:" + slot_id, timeout=None)
-
-    async def deploy(self, slot_id, operation):
-        slot = self.slot(slot_id)
-        async with self._lock(slot_id):
-            if self.row(slot_id)["state"] == "cleanup":
-                agent_gateway.begin_write()
-                await self._cleanup(slot_id, operation)
-            if self.row(slot_id)["state"] != "absent":
-                raise UpfSlotRejected(f"UPF slot {slot_id} is {self.row(slot_id)['state']}, not absent")
-            if not await self.refresh_capability():
-                raise UpfSlotRejected("The SMF does not allow registering a UPF")
-            config_map, deployment = await self._template(slot_id)
-            docs = [config_map, deployment]
-            steps, created, registered, selected = {}, [], False, False
-            cache = self.context.kube_cache
-            agent_gateway.begin_write()
-            self._set(slot_id, "deploying", owner=self.owner, operation=operation, lastError=None)
-            began = time.monotonic()
-
-            def done(phase, started, result="ok"):
-                steps[phase] = round(time.monotonic() - started, 3)
-                _step(slot_id, phase, started, result)
-
-            try:
-                started = time.monotonic()
-                for doc in docs:
-                    created.append(doc)
-                    await self._create(doc)
-                done("create", started)
-                started = time.monotonic()
-                try:
-                    pod = await cache.wait_for(lambda c: self._serving_pod(c, deployment["metadata"]["name"], slot_id),
-                                               self.ready_timeout)
-                except (TimeoutError, asyncio.TimeoutError):
-                    raise TimeoutError(f"{slot_id}: Pod not Ready after {self.ready_timeout:g}s") from None
-                done("pod-ready", started)
-                started = time.monotonic()
-                registered = True
-                await self._write("register", slot_id, operation)
-                self._set(slot_id, "registered", smfVersion=self.row(slot_id).get("smfVersion"))
-                done("register", started)
-                started = time.monotonic()
-                await self._wait_pfcp(slot_id)
-                done("pfcp-associated", started)
-                started = time.monotonic()
-                self.targets.add(slot_id)
-                selected = True
-                await self._write("selection", slot_id, operation, accepting=True)
-                final = await self._read(slot_id)
-                if final.get("accepting") is not True:
-                    raise RuntimeError(f"{slot_id}: the SMF does not report the UPF as accepting")
-                done("selection", started)
-            except BaseException as error:
-                failure = str(error)[:300] or type(error).__name__
-                await asyncio.shield(self._rollback(slot_id, operation, created, registered, selected, failure))
-                raise
-            self._set(slot_id, "accepting", smfVersion=final.get("version") or self.row(slot_id).get("smfVersion"),
-                      lastError=None)
-            return dict(slotId=slot_id, site=slot["site"], tier=slot.get("tier"), state="accepting",
-                        podUid=pod["metadata"]["uid"], podName=pod["metadata"]["name"], smfVersion=final.get("version"),
-                        steps=steps, seconds=round(time.monotonic() - began, 3), pfcpAssociatedSeconds=steps["pfcp-associated"])
-
-    async def _rollback(self, slot_id, operation, docs, registered, selected, failure):
-        errors = []
-        self.targets.discard(slot_id)
-        if selected:
-            try:
-                await self._write("selection", slot_id, operation, accepting=False)
-            except Exception as error:
-                errors.append(f"selection: {error}")
-        if registered:
-            try:
-                await self._write("unregister", slot_id, operation)
-            except Exception as error:
-                errors.append(f"unregister: {error}")
-        if docs:
-            try:
-                await self._delete(reversed(docs))
-            except Exception as error:
-                errors.append(f"delete: {error}")
-        message = failure + ("; rollback: " + "; ".join(errors) if errors else "")
-        self._set_quietly(slot_id, "absent" if not errors else "cleanup", lastError=message[:600])
-        LOG.warning("scenario_upf_slot slot=%s phase=rollback result=%s", slot_id, message[:300])
 
     def _set_quietly(self, slot_id, state, **fields):
         try:
             self._set(slot_id, state, **fields)
         except OSError:
             self.row(slot_id).update(state=state, **fields)
-
-    async def retry_cleanup(self):
-        done = {}
-        for slot in self.slots:
-            slot_id = slot["id"]
-            if self.row(slot_id)["state"] != "cleanup":
-                continue
-            async with self._lock(slot_id):
-                if self.row(slot_id)["state"] == "cleanup":
-                    try:
-                        with agent_gateway.call("action", "upf_slot.cleanup") as gate:
-                            done[slot_id] = await self._cleanup(slot_id, "cleanup-" + str(int(self.clock())))
-                            if done[slot_id] != "absent":
-                                gate.settle("failed", "cleanup_incomplete")
-                    except Exception as error:
-                        done[slot_id] = "error"
-                        LOG.warning("scenario_upf_slot slot=%s phase=cleanup result=error %s", slot_id, str(error)[:300])
-        return done
 
     async def _cleanup(self, slot_id, operation):
         errors = []
@@ -397,80 +262,6 @@ class UpfSlots:
         self._set_quietly(slot_id, "absent", smfVersion=None, lastError=None)
         _step(slot_id, "cleanup", time.monotonic(), "ok")
         return "absent"
-
-    @agent_gateway.managed("read", "smf.slot_census")
-    async def census(self):
-        async def sessions(slot_id):
-            try:
-                return list((await self._read(slot_id)).get("sessions") or [])
-            except Exception as error:
-                agent_gateway.current().settle("failed", type(error).__name__)
-                return None
-        slots = self.deployed_ids()
-        return dict(zip(slots, await asyncio.gather(*map(sessions, slots))))
-
-    async def drain(self, slot_id, operation, *, sessions, move, release=None, budget=DRAIN_POLL_SECONDS, check_owners=None):
-        self.slot(slot_id)
-        async with self._lock(slot_id):
-            state = self.row(slot_id)["state"]
-            if state not in ("accepting", "draining", "registered"):
-                raise UpfSlotRejected(f"UPF slot {slot_id} is {state}, nothing to drain")
-            steps, began = {}, time.monotonic()
-            started = time.monotonic()
-            await self._write("selection", slot_id, operation, accepting=False, check_owners=check_owners)
-            self._set(slot_id, "draining", operation=operation, lastError=None)
-            steps["selection-closed"] = round(time.monotonic() - started, 3)
-            moves, failed = [], []
-            for demand_id in list(await sessions()):
-                started = time.monotonic()
-                try:
-                    await move(demand_id)
-                    moves.append(dict(demandId=demand_id, ok=True, seconds=round(time.monotonic() - started, 3)))
-                except Exception as error:
-                    failed.append(demand_id)
-                    moves.append(dict(demandId=demand_id, ok=False, error=(str(error) or type(error).__name__)[:200]))
-                _step(slot_id, "drain-move " + demand_id, started, "ok" if demand_id not in failed else "failed")
-            if release is not None:
-                leftovers = list((await self._read(slot_id)).get("sessions") or [])
-                if leftovers:
-                    for outcome in await release(leftovers):
-                        moves.append(outcome)
-                        if not outcome.get("ok"):
-                            failed.append(outcome.get("supi") or outcome.get("ueId"))
-            started = time.monotonic()
-            deadline = started + (0 if failed else budget)
-            while True:
-                state = await self._read(slot_id)
-                remaining = len(state.get("active_session_keys") or ()) + len(state.get("inflight_session_keys") or ())
-                left = list(await sessions())
-                if (not remaining and not left) or time.monotonic() >= deadline:
-                    break
-                await asyncio.sleep(self.poll)
-            steps["sessions-cleared"] = round(time.monotonic() - started, 3)
-            if remaining or left:
-                self._set(slot_id, "draining", lastError=f"{remaining} sessions remain after drain")
-                _step(slot_id, "drain", began, f"partial remaining={remaining}")
-                return dict(slotId=slot_id, state="draining", drainComplete=False, remainingSessions=max(remaining, len(left)),
-                            remainingDemands=left, moves=moves, steps=steps, seconds=round(time.monotonic() - began, 3))
-            started = time.monotonic()
-            config_map, deployment = await self._template(slot_id)
-            self._set(slot_id, "removing")
-            try:
-                await self._write("unregister", slot_id, operation)
-            except BaseException as error:
-                self._set_quietly(slot_id, "draining", lastError=("unregister: " + (str(error) or type(error).__name__))[:600])
-                raise
-            try:
-                await self._delete([deployment, config_map])
-            except BaseException as error:
-                self._set_quietly(slot_id, "cleanup", lastError=("delete: " + (str(error) or type(error).__name__))[:600])
-                raise
-            self.targets.discard(slot_id)
-            self._set(slot_id, "absent", smfVersion=None, lastError=None)
-            steps["removed"] = round(time.monotonic() - started, 3)
-            _step(slot_id, "drain", began, "complete")
-            return dict(slotId=slot_id, state="absent", drainComplete=True, remainingSessions=0, remainingDemands=[],
-                        moves=moves, steps=steps, seconds=round(time.monotonic() - began, 3))
 
     async def recover(self):
         done = {}

@@ -40,7 +40,7 @@ class ScenarioQueries:
         Scope/sequence describe that persisted source. Runtime, graph and saved
         topology retain their independent original observation clocks.
         """
-        from backend.onprem.domain.scenarios.demand import SCENARIO_SLICES
+        from backend.onprem.domain.scenarios.demand import PROFILE_IDS
         from backend.onprem.api.network.query_observations import page_arguments
         # Only query validation becomes a client error. Evidence/decoder and
         # dynamic overlay failures retain the original sanitized server error.
@@ -48,7 +48,7 @@ class ScenarioQueries:
             if view != "current":
                 raise ValueError("Runtime observation supports current state only")
             after, limit = page_arguments(after, limit)
-            if scenario is not None and scenario not in SCENARIO_SLICES:
+            if scenario is not None and scenario not in PROFILE_IDS:
                 raise ValueError("Unknown scenario")
         except ValueError as exc:
             raise ApplicationError(400, "INVALID_OBSERVABILITY_QUERY", str(exc)) from exc

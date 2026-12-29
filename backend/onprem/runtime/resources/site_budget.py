@@ -127,18 +127,6 @@ def room(view, site, cpu=0, memory=0, apps=0):
     return None
 
 
-def with_claims(view, site, claims):
-    """Include outstanding reservations in site usage."""
-    row = view["sites"].get(site)
-    if not claims or row is None:
-        return view
-    apps, cpu, memory = (sum(claim[i] or 0 for claim in claims) for i in range(3))
-    held = dict(row, applications=row["applications"] + apps)
-    if not row["unknown"]:
-        held.update(requestedMillicores=row["requestedMillicores"] + cpu, requestedMemoryBytes=row["requestedMemoryBytes"] + memory)
-    return dict(view, sites={**view["sites"], site: held})
-
-
 def context_view(context, slot_view, rows):
     try:
         pods = list(context.kube_cache.list("Pod"))

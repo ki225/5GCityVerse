@@ -44,11 +44,6 @@ def explain_nf(row):
     return OK, None
 
 
-def classify_nf(row):
-    """ok | busy | saturated | unknown for one controlPlane row."""
-    return explain_nf(row)[0]
-
-
 def worst(verdicts):
     found = set(verdicts)
     return next((v for v in _WORST_FIRST if v in found), OK)

@@ -24,11 +24,11 @@ _OPERATIONS = frozenset("""
     get_round_overview get_ue_qos get_cell_load get_access_options get_upf_slots get_upf_usage get_core_load
     get_host_pressure get_recent_decisions list_my_candidates explain_candidate list_proposed get_notes
     start_service_flows stop_service_flows place_application remove_application reestablish_sessions
-    reattach_ue update_qos steer_session deploy_upf drain_upf deploy_gnb scale_nf upf_slot.cleanup
+    reattach_ue update_qos steer_session deploy_upf drain_upf deploy_gnb scale_nf
     openai.responses prometheus.query prometheus.discovery core.observations core.link_loads round.reconcile smf.reconcile
     pcf.policy-authorization smf.sm-context-inventory new_session_strategy qos_profile_choice
     contention_decision experiment_assistant quality availability attachment continuity discussion decision
-    smf.upf_capability smf.slot_census smf.session_rates smf.session_inspect smf.session-selection smf.upf-control-capability
+    smf.upf_capability smf.session_rates smf.session_inspect smf.session-selection smf.upf-control-capability
     action_readback deployment traffic.query road_congestion verify_bearer
     smf.upf-control/read smf.upf-control/register smf.upf-control/selection smf.upf-control/unregister
     logs get create delete apply scale exec patch replace wait describe round_overview arbitrate
@@ -138,17 +138,6 @@ def decision_round():
     try:
         with span("cityverse.decision.round", context=Context()) as root:
             yield root
-    finally:
-        _decision.reset(token)
-
-
-@contextmanager
-def decision_readback(decision):
-    token = _decision.set(decision["id"])
-    try:
-        context = _W3C.extract({"traceparent": decision.get("traceparent") or ""}, context=Context())
-        with span("cityverse.reconcile", context=context, attributes={"cityverse.decision.id": decision["id"]}):
-            yield
     finally:
         _decision.reset(token)
 

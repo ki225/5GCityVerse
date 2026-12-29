@@ -2,14 +2,11 @@
 from __future__ import annotations
 
 from backend.onprem.core.config_files import service_profile_catalog
-from types import MappingProxyType
 
 _catalog = service_profile_catalog()
 PROFILE_IDS = tuple(row['id'] for row in _catalog['profiles'])
 if PROFILE_IDS != ('embb',):
     raise ValueError('The city catalog contains the single eMBB service')
-PROFILE_SLICES = MappingProxyType({row['id']: row['slice'] for row in _catalog['profiles']})
-SCENARIO_SLICES = dict(PROFILE_SLICES)
 
 
 def idle_snapshot():

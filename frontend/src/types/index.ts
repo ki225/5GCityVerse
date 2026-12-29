@@ -1,18 +1,3 @@
-// Network Slices
-export type SliceType = 'eMBB' | 'URLLC' | 'mMTC' | 'V2X';
-export interface SliceStatus {
-    sst: 1 | 2 | 3 | 4;
-    type: SliceType;
-    sd: string;
-    load: number; // 0–100 %
-    sessions: number;
-    trend: 'up' | 'down' | 'stable';
-    throughputMbps?: number;
-    dataSource?: NetworkMetrics['dataSource'];
-    loadSource?: string;
-    evidenceLevel?: string;
-    selectionStage?: string;
-}
 // K8s / Pod State
 export type PodPhase = 'Pending' | 'Running' | 'Succeeded' | 'Failed' | 'Unknown' | 'Terminating';
 export interface ComponentPods {
@@ -71,7 +56,6 @@ export interface FlowEdgeState {
     id: string;
     sourceNodeId: string;
     targetNodeId: string;
-    sliceType: SliceType;
     plane?: FlowPlane;
     protocol?: string;
     scenario?: string;
@@ -97,7 +81,6 @@ export interface NetworkSnapshot {
     timestamp: number;
     source: NetworkMetrics['dataSource'] | string;
     metrics: NetworkMetrics;
-    slices: SliceStatus[];
     edges: FlowEdgeState[];
 }
 export interface Free5gcStatus {
@@ -126,7 +109,6 @@ export interface Free5gcStatus {
     }[];
     profiles?: string[];
     metrics: NetworkMetrics;
-    slices: SliceStatus[];
     networkSnapshot?: NetworkSnapshot;
     podComponents?: ComponentPods[];
     checkedAt: string;
@@ -153,7 +135,6 @@ export interface PacketFlow {
     id: string;
     sourceNodeId: string;
     targetNodeId: string;
-    sliceType: SliceType;
     plane?: FlowPlane;
     protocol?: string;
     scenario?: string;

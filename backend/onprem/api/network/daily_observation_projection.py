@@ -4,21 +4,15 @@ from __future__ import annotations
 
 from typing import Any
 
-from backend.onprem.domain.evidence.measurements import daily_observation_summary
-
 
 def public_daily_observation(observation: dict[str, Any]) -> dict[str, Any]:
     """Expose aggregate evidence without subscriber identities."""
     result = {key: observation.get(key) for key in (
         "schemaVersion", "snapshotId", "available", "reason", "observedAt", "generation", "source", "evidenceTrust",
         "criticalOperationEligible", "strongBinding", "independentNgapProvenance", "mutationsPerformed",
-        "diagnostic",
+        "diagnostic", "pduSessionCount",
     )}
     result["ueCount"] = len(observation.get("ues", []))
     result["ues"] = []
     result["detailsRedacted"] = True
-    if observation.get("available") is True:
-        result["slices"] = daily_observation_summary(observation)["slices"]
-    else:
-        result["slices"] = {}
     return result

@@ -194,7 +194,7 @@ export function QosTimeline({ adapter, report }: {
       <label className="text-[10px] text-slate-500">服務 <select aria-label="曲線情境" value={scenario} onChange={(e) => adapter.selectScenario?.(e.target.value as ScenarioGroup)} className="rounded border border-slate-200 p-1 text-slate-800">
         {(['web_browsing', ...SCENARIO_EVENTS] as ScenarioGroup[]).map((group, i) => {
           const sample = adapter.observation?.samples.find(s => s.scenario === group && s.demandId)
-          return <option key={group} value={group}>{sample ? serviceName(sample.slice, i) : demandNames[group]}</option>
+          return <option key={group} value={group}>{sample ? serviceName(sample.scenario, i) : demandNames[group]}</option>
         })}
       </select></label>
     </header>

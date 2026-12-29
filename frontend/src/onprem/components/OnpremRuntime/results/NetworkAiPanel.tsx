@@ -56,7 +56,7 @@ export function SliceQosSummary({ adapter, title, simple = false }: {
     ];
     const count = visible && sample?.quality === 'observed' ? sample.sampleCount : !sample && rows.length ? rows.length : null;
     return <section className={`mt-3 ${card}`} data-testid="slice-qos-summary" data-window-id={sample?.id ?? ''} data-historical={String(historical)} data-source-observed-at={sample?.observedAt ?? ''} data-metric-fresh={String(fresh)}>
-    <div className="flex items-center justify-between gap-2"><h3 className="text-sm font-bold">{savedFinal ? '最後一次服務量測' : title}{!simple && ` · ${sample?.slice ?? '—'}`}</h3>{adapter.selectedSampleId && <button type="button" className="min-h-9 px-2 text-xs text-primary-700" onClick={() => { adapter.selectSample?.(null); adapter.selectDecision?.(null); }}>{'回到最新'}</button>}</div>
+    <div className="flex items-center justify-between gap-2"><h3 className="text-sm font-bold">{savedFinal ? '最後一次服務量測' : title}</h3>{adapter.selectedSampleId && <button type="button" className="min-h-9 px-2 text-xs text-primary-700" onClick={() => { adapter.selectSample?.(null); adapter.selectDecision?.(null); }}>{'回到最新'}</button>}</div>
     <p className={`mt-1 text-[10px] ${historical || !fresh ? 'text-amber-800' : 'text-slate-500'}`}>{savedFinal ? '測試已結束；顯示保存的歷史量測，非目前流量' : historical ? '歷史窗口' : fresh ? '近期接收端量測' : expired ? '資料已過期，等待新鮮量測' : '等待新鮮量測'}{sample?.observedAt && ` · ${sample.observedAt}`}</p>
     {sample && !simple && <p className="mt-1 text-[10px] text-slate-500">{'量測來源'}: {sample.source}</p>}
     <p className="mt-1 text-[10px] text-slate-500" data-testid="qos-scope">{'範圍：所選情境總量'} · {'有效 UE'}: {count ?? '—'}</p>
@@ -152,11 +152,11 @@ export function ResourceEvidence({ resources, adapter }: {
     return <div className="space-y-3">{resources.map((resource, i) => <article key={i} className="rounded border border-slate-200 p-2">
     <b>{resource.tool ?? resource.source ?? '—'} · {resource.status}</b><p className="mt-1 text-[10px] text-slate-500">{terms.decisionObserved} · {resource.observedAt ?? '—'}</p>
     {resource.workloads.map((w, j) => <div key={j} className="mt-2 rounded bg-slate-50 p-2" data-testid="action-pod-status"><b>{w.nfType ?? '—'} · {w.workloadRef ?? '—'}</b><p>Pod UID: {w.podUid ?? '—'} · {w.sharing === 'shared' ? '共享 NF／Pod' : '歸屬未知'}</p><p>{'已觀測 Pod Ready'}: {w.ready == null ? '—' : w.ready ? '是' : '否'} · {'控制器 Ready／期望副本'}: {w.replicaScope === 'controller' ? w.ownerReadyPods ?? '—' : '—'} / {w.replicaScope === 'controller' ? w.desiredPods ?? '—' : '—'} · {w.phase ?? '—'} · {'重啟'}: {w.restarts ?? '—'}</p></div>)}
-    {resource.bindings?.map((binding, j) => <p key={`binding-${j}`} className="mt-2 text-[10px] text-slate-500">{binding.slice} → {binding.podUid ?? '—'} · {binding.status} · {binding.sharing}</p>)}
+    {resource.bindings?.map((binding, j) => <p key={`binding-${j}`} className="mt-2 text-[10px] text-slate-500">{binding.podUid ?? '—'} · {binding.status} · {binding.sharing}</p>)}
     {resource.metrics.map((m, j) => {
                 const fresh = freshTimestamp(m.observedAt, adapter.now);
                 const usable = ['available', 'partial'].includes(resource.status) && ['uid_matched', 'creation_time_fenced'].includes(m.identityStatus) && Boolean(m.podUid) && m.status === 'observed' && (Boolean(adapter.selectedSampleId) || fresh);
-                return <div key={j} className="mt-2 rounded bg-slate-50 p-2" data-testid="action-resource-metric" data-metric-fresh={String(fresh)}><b>{m.nfType ?? '—'} · {m.workloadRef ?? '—'}</b><p className="text-[10px] text-slate-500">Pod UID: {m.podUid ?? '—'} · {m.observedAt ?? '—'} · {m.sharing === 'shared' ? '共享 NF／Pod' : '歸屬未知，非切片專屬量測'}</p>
+                return <div key={j} className="mt-2 rounded bg-slate-50 p-2" data-testid="action-resource-metric" data-metric-fresh={String(fresh)}><b>{m.nfType ?? '—'} · {m.workloadRef ?? '—'}</b><p className="text-[10px] text-slate-500">Pod UID: {m.podUid ?? '—'} · {m.observedAt ?? '—'} · {m.sharing === 'shared' ? '共享 NF／Pod' : '歸屬未知'}</p>
         {!fresh && <p className="text-amber-800">{adapter.selectedSampleId ? '歷史資源觀測' : '資源量測已過期'}</p>}
         {m.containers.map((c, k) => <p key={k}>{c.name ?? '—'} · CPU {value(usable && c.cpuCores !== null ? c.cpuCores * 1000 : null, ' mCPU')} · memory {value(usable && c.memoryBytes !== null ? c.memoryBytes / 1048576 : null, ' MiB')}</p>)}</div>;
             })}
@@ -202,7 +202,7 @@ export function ActivitySummary({ adapter, action }: {
     const actionLabel = action.action === 'hold' ? '維持現況 · 無寫入'
         : action.action === 'apply' ? '套用網路政策'
             : action.action === 'restore' ? '還原網路政策' : action.tool ?? action.action ?? '—';
-    const targets = [...new Set(action.targetRefs?.map((r) => `${r.mapNodeId}${r.slice ? ` / ${r.slice}` : ''}${r.shared ? '（共享）' : ''}`))];
+    const targets = [...new Set(action.targetRefs?.map((r) => `${r.mapNodeId}${r.shared ? '（共享）' : ''}`))];
     return <div className="mt-3 rounded-lg border border-primary-100 bg-primary-50/40 p-3" data-testid="action-summary" data-action-id={action.id}>
     <p className="text-xs font-semibold text-primary-950">{action.role ?? event?.role ?? '—'} · {actionLabel}</p>
     <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-2 text-[10px]">{[

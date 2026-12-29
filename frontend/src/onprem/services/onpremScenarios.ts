@@ -3,7 +3,7 @@ import { apiBaseUrl } from '../../services/runtimeConfig';
 import { sessionHeaders } from '../../services/browserSession';
 import { interruptedObservationMessage } from '../../services/observation/observationError';
 import { type SpatialDemand } from './city/spatialDemand';
-import { SCENARIO_SLICES, SCENARIO_EVENTS, type ScenarioEvent, type ScenarioGroup } from '../../domain/scenarios';
+import { SCENARIO_EVENTS, type ScenarioEvent, type ScenarioGroup } from '../../domain/scenarios';
 import { nativeReceiverDirections, validatedNativeBindings, type NativeSessionBindings } from './evidence/nativeSessionBindings';
 import { populationErrorMessage, PopulationHttpError } from './city/cityPopulation';
 import {parseDiscussion,type DiscussionView} from '../../services/intent/discussion';
@@ -65,7 +65,6 @@ export type UeBinding = {
     ueIp?: string;
     tun?: string;
     upf?: string;
-    slice?: string;
     generation?: number;
 };
 export type ReceiverMeasurement = UeBinding & {
@@ -220,12 +219,10 @@ export function roundIsReleased(snapshot: ScenarioSnapshot | null): boolean {
     return snapshot?.stage === 'idle' || (snapshot?.stage === 'completed' && snapshot.cleanupStatus === 'verified');
 }
 const BINDING_KEYS = ['scenario', 'supi', 'sessionId', 'podUid', 'ueIp', 'tun', 'upf'] as const;
-const SCENARIO_SLICE = SCENARIO_SLICES;
 function deviceBinding(binding: UeBinding, generation: number | null): boolean {
     return Boolean(binding && ['web_browsing', ...SCENARIO_EVENTS].includes(binding.scenario)
         && /^imsi-[0-9]{15}$/.test(binding.supi) && typeof binding.podUid === 'string' && binding.podUid.length > 0
         && Number.isSafeInteger(binding.generation) && binding.generation === generation
-        && binding.slice === SCENARIO_SLICE[binding.scenario]
         && ['sessionId', 'ueIp', 'tun', 'upf'].every(key => !(key in binding)));
 }
 function bindingKey(binding: UeBinding): string | null {

@@ -4,7 +4,7 @@ import { parseActionSummary, type ActionSummary } from './actionEvidence'
 import {parseDiscussion,type DiscussionView,type DomainRole} from '../../../services/intent/discussion'
 
 export type QosSample = {
-  id: string; sequence: number; demandId?: string; roundId: string; generation: number; scenario: ScenarioGroup; slice: string; stage: string | null
+  id: string; sequence: number; demandId?: string; roundId: string; generation: number; scenario: ScenarioGroup; stage: string | null
   startedAt: string | null; finishedAt: string | null; observedAt: string | null
   receivedUplinkMbps: number | null; receivedDownlinkMbps: number | null; rttMs: number | null; rttP95Ms: number | null
   lossPercent: number | null; packets: number | null; lostPackets: number | null; sampleCount: number
@@ -19,14 +19,14 @@ export type QosSample = {
 export type QosMetric = 'receivedUplinkMbps' | 'receivedDownlinkMbps' | 'rttMs' | 'lossPercent'
 export type AgentRole = DomainRole
 export type TargetRef = { mapNodeId: 'gnb' | 'amf' | 'smf' | 'pcf' | 'nssf' | 'udm-ausf' | 'nrf' | 'upf' | 'dn'
-  scenario: string | null; slice: string | null; workloadRef: string | null; podUid: string | null; shared: boolean }
+  scenario: string | null; workloadRef: string | null; podUid: string | null; shared: boolean }
 export function validTargetRefs(value: unknown): value is TargetRef[] {
   return Array.isArray(value) && value.length <= 100 && value.every((v) => v &&
     ['gnb', 'amf', 'smf', 'pcf', 'nssf', 'udm-ausf', 'nrf', 'upf', 'dn'].includes(v.mapNodeId) && typeof v.shared === 'boolean'
-    && [v.scenario, v.slice, v.workloadRef, v.podUid].every((s) => s === null || (typeof s === 'string' && s.length <= 512)))
+    && [v.scenario, v.workloadRef, v.podUid].every((s) => s === null || (typeof s === 'string' && s.length <= 512)))
 }
 export type MetricVerdict = 'met' | 'not_met' | 'unknown'
-export type QosTargets = { revision: string; source: string; scenario: string; slice: string; scope: 'scenario-total'
+export type QosTargets = { revision: string; source: string; scenario: string; scope: 'scenario-total'
   throughputStatistic: 'sum'; rttStatistic: 'mean'; lossStatistic: 'packet-ratio'
   minUplinkMbps: number | null; minDownlinkMbps: number | null; maxRttMs: number | null; maxLossPercent: number | null }
 export type QosAssessment = { status: MetricVerdict; reason: string; metrics: Record<QosMetric, MetricVerdict> }
@@ -128,7 +128,7 @@ const qosMetrics: QosMetric[] = ['receivedUplinkMbps', 'receivedDownlinkMbps', '
 const verdicts = ['met', 'not_met', 'unknown']
 function validQosTargets(t: QosTargets | null | undefined, sample: QosSample): boolean {
   return t == null || Boolean(t && typeof t.revision === 'string' && typeof t.source === 'string'
-    && t.scenario === sample.scenario && t.slice === sample.slice && t.scope === 'scenario-total'
+    && t.scenario === sample.scenario && t.scope === 'scenario-total'
     && t.throughputStatistic === 'sum' && t.rttStatistic === 'mean' && t.lossStatistic === 'packet-ratio'
     && [t.minUplinkMbps, t.minDownlinkMbps, t.maxRttMs, t.maxLossPercent].every(numberOrNull)
     && (t.maxLossPercent === null || t.maxLossPercent <= 100))
@@ -159,7 +159,7 @@ export function lossText(sample: QosSample): string {
 export function parseQosSample(value: unknown, roundId: string, generation: number): QosSample {
   const s = value as QosSample
   if (!s || typeof s.id !== 'string' || !s.id || !integer(s.sequence) || s.roundId !== roundId || s.generation !== generation
-    || !(['web_browsing', ...SCENARIO_EVENTS] as string[]).includes(s.scenario) || typeof s.slice !== 'string'
+    || !(['web_browsing', ...SCENARIO_EVENTS] as string[]).includes(s.scenario)
     || (s.stage !== null && typeof s.stage !== 'string') || typeof s.source !== 'string' || !['observed', 'missing'].includes(s.quality)
     || ![s.startedAt, s.finishedAt, s.observedAt].every(timestamp)
     || ![s.receivedUplinkMbps, s.receivedDownlinkMbps, s.rttMs, s.rttP95Ms, s.lossPercent, s.packets, s.lostPackets].every(numberOrNull)
@@ -266,7 +266,7 @@ export function mergeObservationRows<T extends { sequence: number }>(current: T[
 }
 export const qosSampleFresh = (sample: QosSample | null, now: number) => Boolean(sample?.quality === 'observed' && freshTimestamp(sample.observedAt, now))
 export const comparableQos = (a: QosSample | null, b: QosSample | null) => Boolean(a && b && a.roundId === b.roundId
-  && a.generation === b.generation && a.scenario === b.scenario && a.slice === b.slice && a.quality === 'observed' && b.quality === 'observed'
+  && a.generation === b.generation && a.scenario === b.scenario && a.quality === 'observed' && b.quality === 'observed'
   && a.comparisonFingerprint && a.comparisonFingerprint === b.comparisonFingerprint)
 
 export function qosMetricTarget(sample: QosSample | null, key: QosMetric): number | null {

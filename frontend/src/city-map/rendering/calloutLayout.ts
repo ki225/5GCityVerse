@@ -12,7 +12,7 @@ export function layoutCallouts(nodes: readonly CityObject[], camera: IsometricPr
   const fits = (r: Rect) => r.x >= 2 && r.y >= 2 && r.x+r.width <= width-2 && r.y+r.height <= height-2 &&
     !occupied.some(b => r.x < b.x+b.width+3 && r.x+r.width+3 > b.x && r.y < b.y+b.height+3 && r.y+r.height+3 > b.y)
   const priority = (node: CityObject) => node instanceof DataCenter && node.tier==='central' ? 0 : node instanceof Gnb ? 1 : node.layer==='ue' ? 3 : 2
-  const ordered = nodes.filter(n => n.space==='city' && n.layer!=='landscape').sort((a,b)=>priority(a)-priority(b))
+  const ordered = nodes.filter(n => n.space==='city').sort((a,b)=>priority(a)-priority(b))
   for (const node of ordered) {
     const site = node instanceof Gnb || node instanceof DataCenter ? siteGlyph(node,camera,ordered) : null
     const anchor = site?.anchor ?? camera.project(node.position)

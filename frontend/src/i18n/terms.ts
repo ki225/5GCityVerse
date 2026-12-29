@@ -119,9 +119,9 @@ export function workspaceMessage(code: string) {
   return Object.prototype.hasOwnProperty.call(workspaceMessages, code) ? workspaceMessages[code] : terms.failed
 }
 
-const serviceNames:Record<string,string>={web:'網頁瀏覽',web_browsing:'網頁瀏覽',video:'影音串流',video_streaming:'影音串流',realtime_control:'即時控制',connected_traffic:'聯網交通',factory_iot:'工廠物聯網',embb:'行動寬頻',urllc:'低延遲通訊',mmtc:'大量裝置通訊'}
+const serviceNames:Record<string,string>={web:'網頁瀏覽',web_browsing:'網頁瀏覽',video:'影音串流',video_streaming:'影音串流',realtime_control:'即時控制',connected_traffic:'聯網交通',factory_iot:'工廠物聯網',embb:'行動寬頻'}
 export function serviceName(id:string,index:number){
-  return id==='v2x'?'聯網交通':serviceNames[id] ?? (/[^\x00-\x7f]/.test(id)?id:`服務 ${index+1}`)
+  return serviceNames[id] ?? (/[^\x00-\x7f]/.test(id)?id:`服務 ${index+1}`)
 }
 const trafficNames:Record<string,string>={
   'web-browsing':'網頁瀏覽','video-streaming':'影音串流','video-meeting':'視訊會議',
@@ -131,12 +131,6 @@ export function trafficName(protocol:string,direction:string,index:number,id='')
   const directions:Record<string,string>={dl:'下載',downlink:'下載',ul:'上傳',uplink:'上傳',bidirectional:'雙向'}
   return [trafficNames[id]??terms.trafficType+' '+(index+1),directions[direction.toLowerCase()],['tcp','udp'].includes(protocol.toLowerCase())?protocol.toUpperCase():''].filter(Boolean).join(' · ')
 }
-
-export const sceneryNames = {
-  street: '區域道路',
-  harbor: '港口水域',
-  avenue: '幹道',
-} as const
 
 export function positionText(point?:{x:number;y:number}, source?:'demand'|'bootstrap') {
   const label=source==='demand'?'已指定位置':source==='bootstrap'?'原固定位置':''

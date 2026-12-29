@@ -16,7 +16,7 @@ export interface PathSegment {
   observedAt: string | null; validUntil: string | null
 }
 export interface ServicePath {
-  id: string; demandGroupId: string; profileId: string; slice: string; state: string; reason: string
+  id: string; demandGroupId: string; profileId: string; state: string; reason: string
   ueId?: string | null; upfId?: string | null; actualGnbId?: string | null; expectedGnbId?: string | null
   sourceLocation: { buildingId?: string; position: { x: number; y: number } }
   deviceCount: number | null; sessionCount: number | null; requestedUes: number | null

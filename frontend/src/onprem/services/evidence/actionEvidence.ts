@@ -8,11 +8,11 @@ type HistoricalStageRole = 'planner' | 'validator' | 'executor'
 
 export type ActionSummary = { id: string; decisionId: string | null; cycle: number | null; actionId: string | null; callId: string | null
   at: string | null; type: 'decision' | 'tool'; action: string | null; target: string | null; tool?: string | null
-  scenario: string | null; slice?: string | null; evidenceRef?: string | null; role?: AgentRole | HistoricalStageRole | null; targetRefs?: TargetRef[]; relation: 'action' | 'cycle' | 'call' }
+  scenario: string | null; evidenceRef?: string | null; role?: AgentRole | HistoricalStageRole | null; targetRefs?: TargetRef[]; relation: 'action' | 'cycle' | 'call' }
 type RateRange = { min: number; max: number } | null
 type Readback = { ueCount: number; uplinkKbps: RateRange; downlinkKbps: RateRange } | null
 export type ActionResource = { callId?: string | null; role?: AgentRole | null; tool?: string | null; source?: string; phase?: string; status: string
-  observedAt: string | null; collectedAt?: string | null; relation?: string; bindings?: Array<{ slice: string; podUid: string | null; workloadRef: string | null; status: string; sharing: string }>
+  observedAt: string | null; collectedAt?: string | null; relation?: string; bindings?: Array<{ podUid: string | null; workloadRef: string | null; status: string; sharing: string }>
   workloads: Array<{ workloadRef: string | null; podUid: string | null; nfType: string | null; sharing: string; ready: boolean | null
     readyPods: number | null; desiredPods: number | null; ownerReadyPods?: number | null; replicaScope?: 'controller' | 'unknown'; restarts: number | null; phase: string | null }>
   metrics: Array<{ workloadRef: string | null; podUid: string | null; nfType: string | null; sharing: string; observedAt: string | null
@@ -105,7 +105,7 @@ export function parseActionEvidence(value: unknown, roundId: string, generation:
       || !Array.isArray(r.metrics) || r.metrics.length > 100 || r.metrics.some((m) => !m || !time(m.observedAt) || !Array.isArray(m.containers)
         || ![m.workloadRef, m.podUid, m.nfType, m.sharing, m.identityStatus, m.status].every(textOrNull)
         || m.containers.length > 100 || m.containers.some((c) => !c || !textOrNull(c.name) || !finite(c.cpuCores) || !finite(c.memoryBytes)))
-      || (r.bindings !== undefined && (!Array.isArray(r.bindings) || r.bindings.length > 32 || r.bindings.some((b) => !b || ![b.slice, b.podUid, b.workloadRef, b.status, b.sharing].every(textOrNull)))))
+      || (r.bindings !== undefined && (!Array.isArray(r.bindings) || r.bindings.length > 32 || r.bindings.some((b) => !b || ![b.podUid, b.workloadRef, b.status, b.sharing].every(textOrNull)))))
     || e.diagnostics.some((d) => !d || (action.callId !== null && d.callId !== action.callId) || !Array.isArray(d.diagnostics) || d.diagnostics.length > 100)) throw new Error('Invalid action evidence scope or payload')
   return e
 }

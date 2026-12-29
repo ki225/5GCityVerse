@@ -5,7 +5,7 @@ import time
 
 from backend.onprem.domain.evidence.topology import project_topology, unknown_nodes
 from backend.onprem.domain.scenarios.connection_progress import project_connections
-from backend.onprem.domain.scenarios.demand import SCENARIO_SLICES
+from backend.onprem.domain.scenarios.demand import PROFILE_IDS
 from backend.onprem.domain.scenarios.decision_funnel import decision_funnel
 from backend.onprem.domain.scenarios.decision_verification import verification
 from backend.onprem.domain.scenarios.lifecycle import scenario_lifecycle, round_released
@@ -13,10 +13,10 @@ from backend.onprem.domain.scenarios.lifecycle import scenario_lifecycle, round_
 LOG = logging.getLogger('uvicorn.error.scenario_ai')
 
 
-def scenario_for(slice_name, fallback=None):
-    if slice_name not in SCENARIO_SLICES.values() and fallback:
-        slice_name = fallback[1].access_slice
-    return next((name for name, value in SCENARIO_SLICES.items() if value == slice_name), 'embb')
+def scenario_for(service_id, fallback=None):
+    if service_id not in PROFILE_IDS and fallback:
+        service_id = fallback[1].access_slice
+    return service_id if service_id in PROFILE_IDS else 'embb'
 
 
 def cycle_counts(snapshot, context, default_maximum):
@@ -78,7 +78,7 @@ def current_view(snapshot, context, summary, live_demands=None):
         binding = bootstrap.bindings.get(row['deviceId'])
         scenario = scenario_for(row['profileId'], binding)
         if row['podUid'] and binding:
-            rows.append(dict(row, scenario=scenario, slice=SCENARIO_SLICES[scenario], supi=binding[1].supi,
+            rows.append(dict(row, scenario=scenario, supi=binding[1].supi,
                              generation=snapshot['generation']))
     counts = progress['counts']
     total = progress['requestedUes']
@@ -223,7 +223,7 @@ def observation_view(value, context, after, limit, scenario, archived=None, qual
         job = [row.get(k) for k in ('demandId', 'nativeJobId', 'jobStartedAt', 'direction', 'pduSessionId')]
         return dict(**scope, id=f"{value['roundId']}:{row['sequence']}", sequence=row['sequence'],
             demandId=row['demandId'], ueId=row['ueId'], nativeJobId=row['nativeJobId'], scenario=name,
-            slice=SCENARIO_SLICES[name], stage='traffic-active', source='receiver', quality='observed',
+            stage='traffic-active', source='receiver', quality='observed',
             startedAt=None, finishedAt=None, observedAt=row['observedAt'], sampleCount=max(1, count),
             receivedUplinkMbps=row['receivedMbps'] if row['direction'] != 'dl' else None,
             receivedDownlinkMbps=downlink.get('receivedMbps'),
@@ -291,8 +291,7 @@ def observation_view(value, context, after, limit, scenario, archived=None, qual
                        city=city_view(value, observed), orchestration=view,
                        capabilities=dict(podScaling='scale_nf' in catalog, qerPolicy=False),
                        nodeStates=(value.get('finalNodeStates') or unknown_nodes('no_saved_evidence')) if historical else
-                       project_topology({'items': cache.list('Pod')},
-                                        observed_at=time.time(), demands=value['startupReceipt']['demands'])
+                       project_topology({'items': cache.list('Pod')}, observed_at=time.time())
                        if watched else unknown_nodes('source_unavailable'))
     return dict(schemaVersion='cityverse.round-observation-view/v1', **scope, sequence=value['sequence'],
                 observability=observation, measurements=measurements, orchestration=view)

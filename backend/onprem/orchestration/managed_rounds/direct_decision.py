@@ -652,6 +652,19 @@ class DirectDecisionRunner:
                                                "The latest measurements no longer support the change")
                     validate(dict(choice={kind: parameters}, reason=plan["reason"]), self.decision_schema(demands, eligible))
 
+                # Recorded before any write: a restart from here on is an unconfirmed write, not a clean cancel.
+                state, detail = await asyncio.to_thread(direct.store.claim_execution, run, key, choice)
+                if state != "claimed":
+                    if state == "paused":
+                        refusal = ApplicationError(409, "scenario.ai_stopped", "AI iteration is paused")
+                    elif detail == "evidence_expired":
+                        refusal = ApplicationError(409, "policy.evidence_stale", "Negotiation evidence has expired")
+                    else:
+                        refusal = ApplicationError(
+                            409, "scenario.control_changed",
+                            f"The change is not run: {detail if state == 'refused' else 'it was already applied'}")
+                    refusal.safe_evidence = dict(status="skipped", deployment=choice.get("deployment"), written=False)
+                    raise refusal
                 with timed(phase):
                     async with asyncio.timeout(action_budget) as deadline:
                         result = await self.delegation.dispatch(run, key, body, grant, event, recheck)

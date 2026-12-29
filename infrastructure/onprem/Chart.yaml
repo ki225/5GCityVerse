@@ -1,6 +1,6 @@
 apiVersion: v2
 name: cityverse-onprem
-description: Official free5GC Helm dependency with the city RAN and four-slice data plane
+description: Official free5GC Helm dependency with the city RAN and eMBB data plane
 type: application
 version: 0.2.0
 appVersion: "4.3.1"

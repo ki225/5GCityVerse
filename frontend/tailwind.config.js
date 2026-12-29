@@ -7,7 +7,6 @@ export default {
     extend: {
       colors: {
         ...palette,
-        ...palette.slice,
         city: {
           bg: palette.surface.app,
           panel: palette.surface.panel,

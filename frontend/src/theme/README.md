@@ -6,7 +6,6 @@
 - `slate` and `gray`: Warm gray scales for text, borders, and disabled states.
 - `surface`: Backgrounds for pages, panels, maps, cards, and inputs.
 - `red`, `amber`, and `green`: Semantic scales for errors, warnings, and success.
-- `slice`: Identity colors for the four existing slices.
 - `map`: Canvas background, UE identity colors, and shared building materials.
 
 Usage:

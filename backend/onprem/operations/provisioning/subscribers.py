@@ -1,4 +1,4 @@
-"""Idempotent four-slice subscriber provisioning through WebConsole API.
+"""Idempotent subscriber provisioning through WebConsole API.
 
 Provisions exactly the commissioned roster (identity mapping SUPIs), or one
 explicit pool index; it never writes the whole 1000-identity pool.

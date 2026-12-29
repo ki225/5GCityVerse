@@ -216,7 +216,7 @@ def project_paths(raw, config, *, topology_revision):
             segments.append(dict(fromId=site, toId=app_site, interface='N6',
                                  state='configured' if site else 'unknown', **window))
         paths.append(dict(id=row['demandId'], demandGroupId=row['demandId'], profileId=row['serviceId'],
-                          slice=row['serviceId'], state=row['state'], reason=row.get('reason') or row['state'],
+                          state=row['state'], reason=row.get('reason') or row['state'],
                           sourceLocation=location, deviceCount=int(row.get('registered', False)),
                           sessionCount=int(row.get('pduEstablished', False)), requestedUes=1,
                           segments=segments, application=application, traffic=path_traffic(row, now),

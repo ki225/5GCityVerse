@@ -268,12 +268,6 @@
     "card": "#fcfdf8",
     "input": "#fffefa"
   },
-  "slice": {
-    "embb": "#3b82f6",
-    "urllc": "#ef4444",
-    "mmtc": "#22c55e",
-    "v2x": "#f97316"
-  },
   "map": {
     "background": "#f6f7ef",
     "ue": {

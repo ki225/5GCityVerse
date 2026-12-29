@@ -1,15 +1,13 @@
-import type { FlowEdgeState, NetworkMetrics, NetworkSnapshot, SliceStatus } from '../../types'
+import type { FlowEdgeState, NetworkMetrics, NetworkSnapshot } from '../../types'
 
 export function normalizeNetworkSnapshot(
   value: unknown,
-  fallbackMetrics: NetworkMetrics,
-  fallbackSlices: SliceStatus[]
+  fallbackMetrics: NetworkMetrics
 ): NetworkSnapshot {
   const raw = isRecord(value) ? value : {}
   const metrics = isRecord(raw.metrics)
     ? { ...fallbackMetrics, ...raw.metrics } as unknown as NetworkMetrics
     : fallbackMetrics
-  const slices = Array.isArray(raw.slices) ? raw.slices as SliceStatus[] : fallbackSlices
   const timestamp = finiteNumber(raw.timestamp, Date.now())
   const edges = Array.isArray(raw.edges)
     ? raw.edges.map((edge, index) => normalizeEdge(edge, index)).filter((edge): edge is FlowEdgeState => Boolean(edge))
@@ -20,7 +18,6 @@ export function normalizeNetworkSnapshot(
     timestamp,
     source: String(raw.source || metrics.dataSource || 'unknown'),
     metrics,
-    slices,
     edges,
   }
 }
@@ -39,7 +36,6 @@ function normalizeEdge(value: unknown, index: number): FlowEdgeState | null {
     id: String(value.id || `${sourceNodeId}-${targetNodeId}-${index}`),
     sourceNodeId,
     targetNodeId,
-    sliceType: String(value.sliceType || 'eMBB') as FlowEdgeState['sliceType'],
     plane: value.plane === 'control' ? 'control' : 'user',
     protocol: value.protocol ? String(value.protocol) : undefined,
     scenario: value.scenario ? String(value.scenario) : undefined,

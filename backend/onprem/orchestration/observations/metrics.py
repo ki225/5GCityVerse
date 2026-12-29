@@ -117,7 +117,7 @@ def capture(context, snapshot, stage):
     rows = snapshot['startupReceipt']['demands']
     nodes = None
     if cache and 'Pod' in cache.synced and 'Pod' not in cache.errors:
-        nodes = project_topology(dict(items=cache.list('Pod')), observed_at=now, demands=rows)
+        nodes = project_topology(dict(items=cache.list('Pod')), observed_at=now)
     occupancy = {r['id']: r for r in stats['sites']}
     placements = {s['name']: s['site'] for s in city.get('upfs', ())}
     frame = dict(at=now, stage=stage, cells=[
