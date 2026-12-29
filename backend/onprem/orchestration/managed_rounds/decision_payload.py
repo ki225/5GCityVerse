@@ -10,6 +10,7 @@ from copy import copy
 import httpx
 
 from backend.onprem.agents.model.model_client import OpenAIClient
+from backend.onprem.domain.scenarios.decision_results import ECHO_WINDOW_MISMATCH
 
 PAYLOAD_NOTES = (
     " Demands whose status is met and have no signals omit flow, rule, path and receiver detail."
@@ -38,14 +39,23 @@ def _pick(value, *keys):
     return None if value is None else {key: value.get(key) for key in keys}
 
 
+# Local policy: only these codes leave; any other error text is "unknown".
+PROBE_ERRORS = {"Application echo exec failed": "exec_failed",
+                "Application echo probe failed": "probe_failed",
+                ECHO_WINDOW_MISMATCH: "window_mismatch"}
+
+
 def _receiver(sample):
     legs = []
     for leg in (sample, (sample or {}).get("downlink")):
         if leg:
             window = leg.get("receiverWindow") or leg.get("receiverInterval") or {}
+            raw = leg.get("applicationProbe")
+            probe = _pick(raw, "sent", "received", "late", "unseen", "lossRatio")
+            if raw and "error" in raw:
+                probe["error"] = PROBE_ERRORS.get(str(raw["error"]), "unknown")
             legs.append(dict(direction=leg.get("direction"), receivedBps=window.get("bits_per_second"),
-                             lostPercent=window.get("lost_percent"),
-                             probe=_pick(leg.get("applicationProbe"), "sent", "received", "late", "unseen", "lossRatio")))
+                             lostPercent=window.get("lost_percent"), probe=probe))
     return legs or None
 
 
