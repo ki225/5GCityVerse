@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "urn:cityverse:city-demand:requests",
   "title": "City demand request contracts",
-  "description": "Shape validation only. Server ACL, exact catalog applicability, duplicate demand IDs, UTF-8 byte/depth/node limits and durable CAS remain runtime checks. Workspace HTTP body <= 1 MiB; city intent references <= 16 KiB after parsing. Start is currently fail-closed, not an execution contract.",
+  "description": "Shape validation only. Server ACL, exact catalog applicability, duplicate demand IDs, UTF-8 byte/depth/node limits and durable CAS remain runtime checks. Workspace HTTP body <= 1 MiB; city intent references <= 16 KiB after parsing.",
   "oneOf": [
     {"$ref": "#/$defs/CreateDraft"},
     {"$ref": "#/$defs/UpdateDraft"},
@@ -11,8 +11,10 @@
   ],
   "x-routes": {
     "POST /api/scenarios/create-draft": "#/$defs/CreateDraft",
+    "POST /api/scenarios/intent-draft": "#/$defs/CreateDraft",
     "POST /api/scenarios/update-draft": "#/$defs/UpdateDraft",
     "POST /api/scenarios/freeze": "#/$defs/FreezeOrStart",
+    "POST /api/scenarios/submit": "#/$defs/Submit",
     "POST /api/scenarios/start": "#/$defs/Start",
     "POST /api/intents/submit": "#/$defs/CityIntentRequest"
   },
@@ -45,6 +47,9 @@
           "type": "object", "additionalProperties": false, "required": ["x", "y"],
           "properties": {"x": {"type": "number"}, "y": {"type": "number"}}
         },
+        "servingGnbId": {"$ref": "#/$defs/Reference"},
+        "priority": {"enum": ["high", "normal", "low"], "default": "normal"},
+        "useCase": {"enum": ["web", "video", "emergency"]},
         "qualityLevel": {"enum": ["基本", "高品質"], "default": "基本"},
         "continuityRequirement": {"enum": ["嚴格連線保持", "僅觀測連線狀態"], "default": "嚴格連線保持"}
       }
@@ -55,17 +60,11 @@
       "required": ["targets", "objective", "allowScaling", "allowReconnect", "maxDecisions"],
       "properties": {
         "objective": {"enum": ["quality", "cost", "balanced"]},
+        "initialUpfSelection": {"enum": ["fixed", "agent"]},
+        "allowStartupUpf": {"$comment": "Local consent: one spare UPF before PDU Session establishment (UPF selection, TS 23.501 section 6.3.3), plus re-registration of its UEs at teardown.", "const": true},
         "allowScaling": {"type": "boolean"}, "allowReconnect": {"type": "boolean"},
         "maxDecisions": {"type": "integer", "minimum": 1, "maximum": 20},
-        "sessionAmbrKbps": {
-          "$comment": "Opt-in UPF QER cap, TS 23.501 section 5.7.2 Aggregate Bit Rates; bounds are local policy.",
-          "type": "object", "additionalProperties": false, "required": ["uplink", "downlink"],
-          "properties": {
-            "uplink": {"type": "integer", "minimum": 100, "maximum": 100000},
-            "downlink": {"type": "integer", "minimum": 100, "maximum": 100000}
-          }
-        },
-        "qosPolicy": {"$ref": "#/$defs/QosPolicy"},
+        "qosPolicy": {"oneOf": [{"$ref": "#/$defs/QosPolicy"}, {"$ref": "#/$defs/ProtectionQosPolicy"}]},
         "targets": {"type": "array", "maxItems": 1024, "items": {
           "type": "object", "additionalProperties": false,
           "required": ["demandId", "metric", "threshold", "priority"],
@@ -78,9 +77,35 @@
       },
       "if": {"properties": {"allowReconnect": {"const": true}}},
       "then": {"properties": {"allowScaling": {"const": true}}},
-      "dependentSchemas": {"qosPolicy": {
-        "properties": {"allowScaling": {"const": false}, "allowReconnect": {"const": false}},
-        "not": {"required": ["sessionAmbrKbps"]}
+      "dependentSchemas": {
+        "allowStartupUpf": {"required": ["initialUpfSelection"], "properties": {"allowScaling": {"const": false}, "allowReconnect": {"const": false}}},
+        "initialUpfSelection": {
+          "$comment": "Local consent: the only mix with a PCC cap (TS 23.503 section 6.3.1) is a pre-establishment UPF start (TS 23.501 section 6.3.3) with onContention, one controller, no path trial.",
+          "properties": {"allowScaling": {"const": false}},
+          "if": {"required": ["qosPolicy"]},
+          "then": {
+            "required": ["allowStartupUpf"],
+            "properties": {
+              "allowReconnect": {"const": false}, "maxDecisions": {"minimum": 2},
+              "qosPolicy": {"required": ["trigger", "controller"], "properties": {"trigger": {"const": "onContention"}}, "not": {"required": ["allowPathTrial"]}}
+            },
+            "allOf": [
+              {"if": {"properties": {"initialUpfSelection": {"const": "fixed"}}},
+                "then": {"properties": {"qosPolicy": {"properties": {"controller": {"const": "fixed"}}}}},
+                "else": {"properties": {"qosPolicy": {"properties": {"controller": {"const": "agent"}}}}}},
+              {"if": {"properties": {"qosPolicy": {"required": ["retryMaxKbps"]}}},
+                "then": {"properties": {"maxDecisions": {"minimum": 3}}}}
+            ]
+          }
+        },
+        "qosPolicy": {
+        "if": {"properties": {"qosPolicy": {"required": ["allowPathTrial"]}}},
+        "then": {"properties": {"allowScaling": {"const": true}, "allowReconnect": {"const": true}, "maxDecisions": {"minimum": 2}}},
+        "else": {
+          "properties": {"allowScaling": {"const": false}, "allowReconnect": {"const": false}},
+          "if": {"properties": {"qosPolicy": {"required": ["retryMaxKbps"]}}},
+          "then": {"properties": {"maxDecisions": {"minimum": 2}}}
+        }
       }}
     },
     "QosPolicy": {
@@ -103,16 +128,47 @@
             "dl": {"type": "integer", "minimum": 1, "maximum": 20000}
           }
         },
-        "trigger": {"enum": ["afterBaseline", "onViolation"]}
+        "trigger": {"enum": ["afterBaseline", "onViolation"]},
+        "agentAlternative": {"$comment": "Local consent: one Non-GBR profile the service AI may request instead of the primary.", "enum": ["data", "interactive"]}
       },
-      "if": {"properties": {"profile": {"enum": ["voice", "conference", "gaming", "stream"]}}},
+      "allOf": [
+        {"if": {"required": ["agentAlternative"], "properties": {"agentAlternative": {"const": "data"}}}, "then": {"properties": {"profile": {"not": {"enum": ["data", "session"]}}}}},
+        {"if": {"required": ["agentAlternative"], "properties": {"agentAlternative": {"const": "interactive"}}}, "then": {"properties": {"profile": {"not": {"enum": ["interactive", "session"]}}}}}
+      ],
+      "if":{"properties": {"profile": {"enum": ["voice", "conference", "gaming", "stream"]}}},
       "then": {"required": ["gbrKbps"], "properties": {"allowGbr": {"const": true}}},
       "else": {"not": {"required": ["gbrKbps"]}, "properties": {"allowGbr": {"const": false}}}
     },
+    "ProtectionQosPolicy": {
+      "$comment": "Explicit opt-in cap (PCC rule maximum bitrate, TS 23.503 section 6.3.1) on one background demand to protect another. Bounds, triggers and controllers are local policy; demand existence and distinctness are server checks, UE and shared path are runtime checks. retryMaxKbps is separate consent to one stricter second cap (local policy): agent controller and maxDecisions >= 2 only; strictly below maxKbps in both directions is a server check.",
+      "type": "object", "additionalProperties": false,
+      "required": ["profile", "allowGbr", "maxKbps", "trigger", "targetDemandId", "protectedDemandId", "controller"],
+      "properties": {
+        "profile": {"const": "data"}, "allowGbr": {"const": false},
+        "maxKbps": {"$ref": "#/$defs/QosPolicy/properties/maxKbps"},
+        "trigger": {"const": "onContention"},
+        "targetDemandId": {"$ref": "#/$defs/Reference"}, "protectedDemandId": {"$ref": "#/$defs/Reference"},
+        "controller": {"enum": ["fixed", "agent"]},
+        "allowPathTrial": {"const": true},
+        "retryMaxKbps": {"$ref": "#/$defs/QosPolicy/properties/maxKbps"},
+        "allowDirectRetryCap": {"$comment": "Local consent: the agent may request retryMaxKbps as the first cap; unidirectional background is a server check.", "const": true}
+      },
+      "dependentSchemas": {
+        "allowDirectRetryCap": {"required": ["retryMaxKbps"]},
+        "retryMaxKbps": {"properties": {"controller": {"const": "agent"}}},
+        "allowPathTrial": {"properties": {"controller": {"const": "agent"}}, "not": {"required": ["retryMaxKbps"]}}
+      }
+    },
     "CreateDraft": {
       "type": "object", "additionalProperties": false,
-      "required": ["cityId", "schemaVersion", "requestId", "cityDefinitionRef", "serviceDemands"],
+      "required": ["cityId", "schemaVersion", "requestId", "cityDefinitionRef"],
+      "oneOf": [{"required": ["serviceDemands"]}, {"required": ["intent"]}],
       "properties": {"cityId": {"$ref": "#/$defs/Reference"},
+        "context": {"$ref": "#/$defs/IntentContext"},
+        "preferences": {"type": "array", "maxItems": 1, "items": {"const": "targetSendRateBps"}},
+        "acceptRecommendation": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "intent": {"type": "object", "additionalProperties": false, "required": ["text"],
+          "properties": {"text": {"type": "string", "minLength": 1, "maxLength": 256}}},
         "schemaVersion": {"const": "cityverse.scenario-demands/v1"}, "requestId": {"$ref": "#/$defs/Reference"},
         "cityDefinitionRef": {"$ref": "#/$defs/CityDefinitionRef"}, "serviceDemands": {"$ref": "#/$defs/ServiceDemands"},
         "managementGoals": {"$ref": "#/$defs/ManagementGoals"}

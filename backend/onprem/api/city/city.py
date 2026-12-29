@@ -2,9 +2,12 @@
 from __future__ import annotations
 from backend.onprem.core.time_codec import iso_datetime
 from backend.onprem.core.time_codec import COMMISSION_WINDOW
+from backend.onprem.domain.evidence.measurements import receiving_at
+from backend.onprem.domain.scenarios.decision_results import echo_matches
 from datetime import datetime
 from datetime import timezone
 import math
+import time
 
 
 def iso(stamp):
@@ -127,6 +130,59 @@ def stamp(value):
         return None
 
 
+def measured(value):
+    return value if type(value) in (int, float) and math.isfinite(value) and value >= 0 else None
+
+
+def path_traffic(row, now):
+    """Latest end-to-end receiver reading of the row's current job; never per-hop evidence."""
+    if (row.get('state') != 'traffic-active' or not row.get('jobId')
+            or not row.get('pduEstablished') or row.get('direction') not in ('ul', 'dl', 'bidirectional')):
+        return None
+    closed = receiving_at(row, now)
+    if closed is None:
+        return None
+    sample = row['receiverMeasurement']
+    direction = sample.get('direction')
+    legs = dict(ul=sample if direction in ('ul', 'bidirectional') else None,
+                dl=sample if direction == 'dl' else sample.get('downlink') if direction == 'bidirectional' else None)
+    rates, starts, ends = {}, [], []
+    for name, leg in legs.items():
+        window = (leg or {}).get('receiverWindow') or (leg or {}).get('receiverInterval') or {}
+        bps = measured(window.get('bits_per_second'))
+        rates[name + 'Mbps'] = None if bps is None else bps / 1e6
+        packets, lost = measured(window.get('packets')), measured(window.get('lost_packets'))
+        if packets and lost is not None and lost <= packets:
+            rates[name + 'LossPercent'] = 100 * lost / packets
+        length = measured(window.get('seconds'))
+        if length is None and measured(window.get('start')) is not None and measured(window.get('end')) is not None:
+            length = measured(window['end'] - window['start'])
+        if leg is not None:
+            end = measured(window.get('closedAt'))
+            if (bps is None or not length or end is None or not COMMISSION_WINDOW.contains_age(now - end)
+                    or length > end or leg.get('pduSessionId', row.get('pduSessionId')) != row.get('pduSessionId')):
+                return None
+            starts.append(end - length)
+            ends.append(end)
+    if not starts:
+        return None
+    result = dict(rates, source='native-iperf3-receiver', observedAt=iso(closed),
+                  validUntil=iso(COMMISSION_WINDOW.valid_until(closed)),
+                  windowStart=iso(min(starts)), windowEnd=iso(max(ends)))
+    probe = sample.get('applicationProbe') or {}
+    opened, ended = measured(probe.get('windowStart')), measured(probe.get('windowEnd'))
+    if (not probe.get('error') and opened is not None and ended is not None
+            and measured(probe.get('sent')) and opened >= (row.get('jobStartedAt') or 0)
+            and COMMISSION_WINDOW.contains_age(now - ended) and echo_matches(sample, probe)):
+        rtt = measured((probe.get('rttMs') or {}).get('p95'))
+        loss = measured(probe.get('lossRatio'))
+        if rtt is not None:
+            result['rttP95Ms'] = rtt
+        if loss is not None and loss <= 1:
+            result['lossPercent'] = loss * 100  # UDP echo loss, not packet loss
+    return result
+
+
 def project_paths(raw, config, *, topology_revision):
     if not raw or raw.get('stage') not in ('starting', 'running'):
         return [], None, 'no_active_round'
@@ -134,6 +190,7 @@ def project_paths(raw, config, *, topology_revision):
     scope.update(populationRevision=raw.get('populationRevision', 0), topologyRevision=topology_revision)
     sites = {w['workload']: w['siteId'] for w in config['workloads']}
     paths = []
+    now = time.time()
     for row in raw.get('startupReceipt', {}).get('demands', []):
         point = row.get('position')
         if not point:
@@ -147,6 +204,7 @@ def project_paths(raw, config, *, topology_revision):
         window = dict(observedAt=iso(observed) if observed is not None else None,
                       validUntil=iso(COMMISSION_WINDOW.valid_until(observed)) if observed is not None else None)
         source = 'resident/' + row['ueId'] if row.get('ueId') else location.get('buildingId')
+        # TS 23.501 §4.2.7 defines N3 and N6. Site IDs represent endpoints on the map.
         segments = [dict(fromId=source, toId=cell, interface='access',
                          state='configured' if cell else 'unknown', **window),
                     dict(fromId=cell, toId=site, interface='N3',
@@ -161,7 +219,9 @@ def project_paths(raw, config, *, topology_revision):
                           slice=row['serviceId'], state=row['state'], reason=row.get('reason') or row['state'],
                           sourceLocation=location, deviceCount=int(row.get('registered', False)),
                           sessionCount=int(row.get('pduEstablished', False)), requestedUes=1,
-                          segments=segments, application=application, traffic=None))
+                          segments=segments, application=application, traffic=path_traffic(row, now),
+                          ueId=row.get('ueId'), upfId=row.get('upfId'),
+                          actualGnbId=row.get('actualGnbId'), expectedGnbId=row.get('expectedGnbId')))
     return paths[:200], scope, 'available' if paths else 'native_path_unavailable'
 
 

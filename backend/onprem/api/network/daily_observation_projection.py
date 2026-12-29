@@ -1,4 +1,4 @@
-"""Public aggregate view of a completed native daily observation."""
+"""Public aggregate view of a completed daily observation."""
 
 from __future__ import annotations
 

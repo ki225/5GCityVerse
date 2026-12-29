@@ -34,7 +34,12 @@ class TopologyMonitor:
         from backend.onprem.storage.scenario.direct_rounds import DirectRounds
         store = DirectRounds(context.scenario_schedule)
         cache = context.kube_cache
-        collector = (lambda: {'items': cache.list('Pod')}) if cache is not None else None
+        def pods():
+            # A disconnected watch keeps its last objects; they are not current evidence.
+            if 'Pod' not in cache.synced or 'Pod' in cache.errors:
+                raise ValueError('Pod watch unavailable')
+            return {'items': cache.list('Pod')}
+        collector = pods if cache is not None else None
         return cls(collector,
             TopologyHistory(context.settings.round_state_file.with_name('topology-health.sqlite3')),
             lambda: store.current() or {},

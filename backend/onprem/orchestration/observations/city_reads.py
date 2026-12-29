@@ -21,7 +21,13 @@ class CityReads:
         # cache key when combining them without mutating shared objects.
         return {'items': [dict(row, kind=kind) for kind in kinds for row in cache.list(kind)]}
 
+    def watched(self, *kinds):
+        cache = self.context.kube_cache
+        return cache.synced.issuperset(kinds) and not any(kind in cache.errors for kind in kinds)
+
     def infrastructure(self):
+        if not self.watched('Pod'):
+            raise ValueError('Pod watch unavailable')
         return self.projection.infrastructure(self.inventory('Pod'), self.config, self.namespace,
                                               datetime.now(timezone.utc).isoformat())
 
@@ -29,7 +35,7 @@ class CityReads:
         now = time.time()
         revision = self.config['configRevision']
         kinds = ('Pod', 'Deployment', 'StatefulSet')
-        if self.context.kube_cache.synced.issuperset(kinds):
+        if self.watched(*kinds):
             infra, _, _ = self.projection.health(self.inventory(*kinds),
                 self.inventory('Node'), self.config, self.namespace, now)
         else:

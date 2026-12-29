@@ -17,7 +17,7 @@ class NetworkQueries:
         # Without an SMF census the journal and receipts are history, so live session counts are unknown.
         known = report['existingPduSessionCount'] is not None
         traffic = set(current.get('traffic', ())) if active else set()
-        rows = [dict(row, deviceId=row['ueId'], slice=bootstrap.bindings[row['ueId']][1].native_access_slice,
+        rows = [dict(row, deviceId=row['ueId'], slice=bootstrap.bindings[row['ueId']][1].access_slice,
                      registered=row['state'] == 'registered',
                      pduEstablished=row.get('sessionState') == 'active' if known else None,
                      trafficVerified=row['ueId'] in traffic) for row in report['perUe']]
@@ -54,5 +54,5 @@ class NetworkQueries:
             source=ue['evidenceSources'], error='; '.join(ue['errors']), ranHealth=None, ue=ue)
         if include_daily:
             core['dailyNativeObservation'] = public_daily_observation(
-                await self.context.service.daily_native_observation(ue))
+                await self.context.service.daily_observation(ue))
         return dict(free5gc=core, metrics=metrics, slices=slices)

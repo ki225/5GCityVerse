@@ -2,15 +2,21 @@
 import asyncio
 import json
 import logging
+import time
 from collections import defaultdict
 from datetime import datetime, timezone
 from http.client import HTTPException
 
 from backend.onprem.domain.city.startup import commission_serving_gnb, public_registration, with_sessions
-from backend.onprem.domain.evidence.registration import ue_exited
+from backend.onprem.domain.evidence.registration import ue_control_unready, ue_exited
 from backend.onprem.runtime.resources.bootstrap_workloads import BootstrapWorkloads, WORKLOADS, owned_by, ready_pod
-from backend.onprem.runtime.resources.upf_control import NativeSmfUpfClient
+from backend.onprem.runtime.resources.upf_control import SmfUpfClient
 from backend.onprem.storage.core.connection import OperationalError, SQLITE_BUSY, SQLITE_LOCKED
+
+
+# Local policy: one SMF session census per period, however many readers; an older one is unknown.
+CENSUS_INTERVAL_SECONDS = 5
+CENSUS_MAX_AGE_SECONDS = 15
 
 
 def now():
@@ -33,6 +39,7 @@ class CityBootstrap:
         self.releasing = {}  # UE ID -> old Pod UID, only while reattach() is running; never persisted.
         self.revisions = dict(populationRevision=0, allocationRevision=0)
         self.infrastructure_task = self.workloads = None
+        self.census = self.census_task = None  # (read start, journal sessions, replacements, SMF census)
         self.ue_tasks = {}
         self.error = None
         self.completed = False
@@ -65,9 +72,17 @@ class CityBootstrap:
             self.admission = dict(configured=configured, reasonCode=None if configured else 'scenario.city_runtime_unavailable')
             self.observed = max((r['readyAt'] for r in (*self.targets.values(), *self.residents.values())
                                  if r.get('readyAt')), default=None)
+            if self.bindings:
+                self.census_task = asyncio.create_task(self._sample_census())
+            if direct := getattr(self.context.round_coordinator, 'direct', None):
+                direct.start_paths()
 
     async def close(self):
+        if direct := getattr(self.context.round_coordinator, 'direct', None):
+            await direct.close_paths()
         tasks = list(self.ue_tasks.values())
+        if self.census_task:
+            tasks.append(self.census_task)
         if self.infrastructure_task:
             tasks.append(self.infrastructure_task)
         for task in tasks:
@@ -101,6 +116,8 @@ class CityBootstrap:
             if (not pod or pod['metadata'].get('deletionTimestamp') or pod.get('status', {}).get('phase') != 'Running'
                     or ue_exited(pod)):
                 row = dict(row, state='unknown', reason='Registered Pod is no longer running')
+            elif ue_control_unready(pod):
+                row = dict(row, state='unknown', reason='UE control endpoint is not ready')
             elif self._replaced(row.get('servingGnbId'), row.get('readyAt')):
                 row = dict(row, state='unknown', readyAt=None, reason='AMF or serving gNB was replaced or restarted')
         return {'ueId': ue, 'state': 'absent', 'position': None, 'evidenceRef': 'roster:' + ue, **public_registration(row)}
@@ -162,16 +179,44 @@ class CityBootstrap:
         """Recorded registration checked against the cached Pod identity and UE container."""
         return self._resident(ue)['state']
 
-    def session_census(self):
-        """Read the SMF even when no current Pod claims a session: its predecessor may have left one."""
-        if not self.bindings:
-            return None
+    def _journal(self):
+        service = getattr(self.context, 'scenario_service', None)
+        return service.control.store.network_status() if service else {}
+
+    def _census_sample(self):
+        """Blocking. Read the SMF even when no current Pod claims a session: its predecessor may have left one."""
+        at, releasing = time.monotonic(), self.releasing.copy()
+        # Journal before census: a binding written in between then differs from it and voids the sample.
+        sessions = self._journal().get('sessions', {})
         try:
             origin = self.context.city_observation_configuration.sessions['smfOrigin']
-            return NativeSmfUpfClient(origin, timeout=1).session_inventory()
+            census = SmfUpfClient(origin, timeout=1).session_inventory()
         except (AttributeError, KeyError, TypeError, ValueError, OSError, HTTPException) as error:
             logging.getLogger(__name__).debug('bootstrap.session_census_unavailable code=%s', type(error).__name__)
+            census = None
+        return at, sessions, releasing, census
+
+    async def _sample_census(self):
+        try:
+            while True:
+                try:
+                    self.census = await asyncio.to_thread(self._census_sample)
+                except Exception as error:  # Unknown until the next pass; the error text may hold identities.
+                    self.census = None
+                    logging.getLogger(__name__).warning('bootstrap.session_census_failed code=%s', type(error).__name__)
+                await asyncio.sleep(CENSUS_INTERVAL_SECONDS)
+        finally:
+            self.census = None
+
+    def session_census(self, journal, releasing):
+        """The background SMF census; None once old, or outdated by a session or replacement change."""
+        if not self.census:
             return None
+        at, sessions, replacing, census = self.census
+        if (time.monotonic() - at > CENSUS_MAX_AGE_SECONDS or sessions != journal.get('sessions', {})
+                or not replacing.items() <= releasing.items()):
+            return None
+        return census
 
     def live_demands(self, value):
         """Blocking: SMF-confirmed demand IDs, including released rounds. None on census failure."""
@@ -179,7 +224,10 @@ class CityBootstrap:
                 if r.get('pduEstablished') and r.get('podUid') and r.get('pduSessionId') and r['ueId'] in self.bindings]
         if not rows:
             return set()
-        census = self.session_census()
+        try:
+            census = self.session_census(self._journal(), self.releasing.copy())
+        except OperationalError:
+            census = None
         if census is None:
             return None
         # Local choice: match the demand's own (SUPI, PDU Session ID); another session of the UE proves nothing.
@@ -236,18 +284,11 @@ class CityBootstrap:
             evidenceRefs=[t['evidenceRef'] for t in targets if t['state'] == 'ready'])
 
     def network_evidence(self):
-        service = getattr(self.context, 'scenario_service', None)
-        for _ in range(2):
-            before = self.releasing.copy()
-            census = self.session_census()
-            # Capture in-flight IDs before reading the journal so a concurrent commit is visible in at least one.
-            establishing = self.establishing.copy()
-            network = service.control.store.network_status() if service else {}
-            releasing = self.releasing.copy()
-            # A replacement that ended during these reads makes the census stale for it: read once more.
-            if before.items() <= releasing.items():
-                break
-        return network, census, establishing, releasing
+        # Capture in-flight IDs before reading the journal so a concurrent commit is visible in at least one.
+        establishing = self.establishing.copy()
+        network = self._journal()
+        releasing = self.releasing.copy()
+        return network, self.session_census(network, releasing), establishing, releasing
 
     async def session_evidence(self):
         try:
@@ -350,7 +391,7 @@ class CityBootstrap:
         driver = self.context.resident_renderer
         if driver is None:
             raise RuntimeError('Resident UE driver is not configured')
-        manifest = driver.pod_manifest(1, index, dict(slice=binding.native_access_slice,
+        manifest = driver.pod_manifest(1, index, dict(slice=binding.access_slice,
             credentialGroup=binding.credential_group, supis=[binding.supi],
             spatialAccess={'endpoint': cell['workload']}))
         if cell['id'] in self.documents:
@@ -429,8 +470,7 @@ class CityBootstrap:
             raise RuntimeError(row['reason'])
 
         async def register(target, document, **options):
-            with self.context.telemetry.span('ue.registration', reattach=True):
-                details = await self.workloads.registration(document, binding, self.commission.registration, **options)
+            details = await self.workloads.registration(document, binding, self.commission.registration, **options)
             result = dict(ueId=ue, **details, state='registered', readyAt=now(), servingGnbId=target['id'],
                           sliceAuthorizationVerified=True)
             await self._record(ue, binding, result)
@@ -515,9 +555,8 @@ class CityBootstrap:
                     row.update(targetGnbId=cell['id'])
                     manifest = self._manifest(ue, cell)
                     replace_uid = previous.get('reattachFromUid') or self._stale_uid(previous, cell, manifest)
-                    with self.context.telemetry.span('ue.registration', reattach=False):
-                        details = await self.workloads.registration(
-                            manifest, binding, self.commission.registration, replace_uid=replace_uid)
+                    details = await self.workloads.registration(
+                        manifest, binding, self.commission.registration, replace_uid=replace_uid)
                     row.update(details, state='registered', readyAt=now(), servingGnbId=cell['id'],
                                sliceAuthorizationVerified=True)
                 except Exception as error:
