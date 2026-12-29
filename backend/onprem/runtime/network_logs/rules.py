@@ -18,7 +18,6 @@ LOGGER = re.compile(r'^(?:\d{4}[-/]\d\d[-/]\d\d[T ]\d\d:\d\d:\d\d(?:\.\d+)?Z?\s*
 IMSI = re.compile(r'imsi-\d{15}')
 ERROR_LEVELS = {'ERRO', 'EROR', 'ERROR', 'FATA', 'FATAL', 'PANI', 'PANIC'}
 RAW_LIMIT = 300
-SCOPES = ('amf', 'gnb', 'ue')
 REASONS = {'registered UE released without a PDU session': '已註冊的 UE 在建立 PDU Session 前被釋放'}  # kept for the generic rule's wording
 
 

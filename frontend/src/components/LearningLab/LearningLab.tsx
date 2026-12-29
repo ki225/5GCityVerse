@@ -106,10 +106,6 @@ function PaneSplitter(){
       save(next)
     }}/>
 }
-export function formalJourneyStep(_stage: string | undefined, operationStatus?: string, submitting = false): number {
-  if (operationStatus === 'needs_definition') return 2;
-  return operationStatus ? 3 : submitting ? 2 : 1;
-}
 export function LearningLab() {
   return <CityMonitorProvider><ScenarioFlowProvider><LearningWorkspace/></ScenarioFlowProvider></CityMonitorProvider>;
 }

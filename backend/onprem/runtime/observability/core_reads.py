@@ -24,7 +24,6 @@ SITE_LABELS = ("cityverse.io/site", "cityverse.io/compute-site-id")
 TC_SERIES_LABELS = "role, id, interface, direction, classid, parent, peer"
 RATE_WINDOW_SECONDS = 30
 CPU_WINDOW = "60s"
-CPU_WINDOW_SECONDS = 60
 CONTROL_PLANE_NFS = ("amf", "smf", "nrf", "udm", "udr", "ausf", "pcf", "nssf")
 CFS_PERIOD_US = 100000
 SBI_SLOW_LE = "0.05"

@@ -52,15 +52,3 @@ def classify_nf(row):
 def worst(verdicts):
     found = set(verdicts)
     return next((v for v in _WORST_FIRST if v in found), OK)
-
-
-REGISTRATION_PATH = ("amf", "ausf", "udm", "udr", "nrf", "smf")
-
-
-def registration_risk(control_plane):
-    rows = {row.get("nf"): row.get("verdict") for row in (control_plane or {}).get("nfs") or () if isinstance(row, dict)}
-    hot = [(nf, rows[nf]) for nf in REGISTRATION_PATH if rows.get(nf) in (SATURATED, BUSY)]
-    if not hot:
-        return None
-    nf, verdict = min(hot, key=lambda item: (item[1] != SATURATED, REGISTRATION_PATH.index(item[0])))
-    return dict(nf=nf, verdict=verdict, affected=[f"{n}:{v}" for n, v in hot])

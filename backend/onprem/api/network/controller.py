@@ -35,7 +35,7 @@ class NetworkController:
             await websocket.send_json({"type": "runtime_status", "payload": runtime})
             await websocket.send_json({"type": "ue_status", "payload": runtime["ue"]})
             while True:
-                # API Gateway clients can send keepalive messages; accept and ignore them.
+                # Clients can send keepalive messages; accept and ignore them.
                 await websocket.receive_text()
         except WebSocketDisconnect:
             pass

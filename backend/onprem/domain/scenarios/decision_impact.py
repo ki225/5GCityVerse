@@ -6,25 +6,6 @@ from backend.onprem.domain.city.priority import rank
 from backend.onprem.domain.intents.quality_targets import RATE_METRIC
 
 
-def violation_windows(rows, targets):
-    """Count observed post-action breaches."""
-    from backend.onprem.domain.scenarios.round_verdict import window_metrics
-
-    windows = []
-    for row in rows:
-        for m in window_metrics([row], targets):
-            if m["met"] is None:
-                continue
-            if m["metric"] == RATE_METRIC:
-                start, end = row.get("windowOpenedAt"), (row.get("receiverInterval") or {}).get("closedAt")
-            else:
-                probe = row.get("applicationProbe") or {}
-                start, end = probe.get("windowStart"), probe.get("windowEnd")
-            if start is not None and end is not None and end > start:
-                windows.append((start, end, not m["met"]))
-    return windows
-
-
 def _seconds(windows):
     if not windows:
         return None

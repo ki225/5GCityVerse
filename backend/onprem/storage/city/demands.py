@@ -1,6 +1,6 @@
 """Persist owner-scoped city demand revisions and their intent admission journal."""
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import datetime
 import hashlib
 import json
 import time
@@ -15,7 +15,6 @@ from backend.onprem.storage.core.codec import dumps
 from backend.onprem.storage.scenario import events
 
 
-OFFER_LIFETIME = timedelta(minutes=10)
 
 
 def _read_source(raw):
@@ -335,18 +334,6 @@ class CityDemandRepository(Journal):
         return {"offerId": row["offer_id"], "revision": row["revision"], "terms": terms,
                 "status": row["status"], "choice": row["choice"], "resultRevision": row["result_revision"],
                 "createdAt": row["created_at"], "settledAt": row["settled_at"], "expiresAt": terms.get("expiresAt")}
-
-    def offer(self, city_id, run_id, revision, terms, now):
-        offer_id = "offer-" + str(uuid4())
-        expires = _instant(now) + OFFER_LIFETIME
-        terms = dict(terms, expiresAt=expires.isoformat().replace("+00:00", "Z"))
-        with self.write() as db:
-            self._editable(db, city_id, run_id, revision)
-            self._supersede(db, run_id, now)
-            db.execute("INSERT INTO city_demand_offers VALUES(?,?,?,?,?,?,?,?,?)",
-                       (offer_id, run_id, revision, encoded(terms), "pending", None, None, now, None))
-            return self._offer_view(db.execute("SELECT * FROM city_demand_offers WHERE offer_id=?",
-                                               (offer_id,)).fetchone())
 
     def history(self, city_id, run_id, now=None):
         with self.read() as db:

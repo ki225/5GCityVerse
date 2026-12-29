@@ -86,88 +86,11 @@ export function highlightParts(text: string, query: string): Array<{ text: strin
   if (from < text.length) parts.push({ text: text.slice(from), hit: false })
   return parts
 }
-export const latestEvent = (events: readonly RoundEvent[]): RoundEvent | undefined =>
-  events.reduce<RoundEvent | undefined>((best, e) => !best || e.at > best.at || (e.at === best.at && e.seq > best.seq) ? e : best, undefined)
 export type EventTag = 'cleanup_retry' | 'cleanup_retry_ok' | 'insufficient'
-export type InsufficientSamples = Record<string, { rate: number; probes: number }>
-/** The AI held because a UE had too few samples (skipReason insufficient_samples). Returns the per-demand counts ({} when the event carries none). */
-export function insufficientSamples(e: Pick<RoundEvent, 'params'>): InsufficientSamples | null {
-  const p = e.params ?? {}
-  if (p.skipReason !== 'insufficient_samples') return null
-  const raw = p.insufficientSamples
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
-  return Object.fromEntries(Object.entries(raw).filter(([, v]) =>
-    Number.isSafeInteger(v?.rate) && v.rate >= 0 && Number.isSafeInteger(v?.probes) && v.probes >= 0)
-    .map(([k, v]) => [k, { rate: v.rate, probes: v.probes }]))
-}
 export function eventTag(e: Pick<RoundEvent, 'kind' | 'params'>): EventTag | null {
   if (e.kind === 'scenario.cleanup_retrying') return 'cleanup_retry'
   if (e.kind === 'scenario.cleanup_retry_succeeded') return 'cleanup_retry_ok'
   return e.params?.skipReason === 'insufficient_samples' ? 'insufficient' : null
 }
 export const EVENT_TAG_NAMES: Record<EventTag, string> = { cleanup_retry: '清理重試中', cleanup_retry_ok: '清理重試成功', insufficient: '資料不足' }
-/** Whether the backend is retrying a blocked cleanup right now: the latest retry event decides, a later release or success ends it. */
-export function cleanupRetryState(events: readonly Pick<RoundEvent, 'kind' | 'text' | 'seq'>[]): { retrying: boolean; attempt: number } | null {
-  let state = null as { retrying: boolean; attempt: number } | null
-  for (const e of [...events].sort((a, b) => a.seq - b.seq)) {
-    if (e.kind === 'scenario.cleanup_retrying') state = { retrying: true, attempt: Number(/第\s*(\d+)\s*次/.exec(e.text)?.[1]) || (state?.attempt ?? 0) + 1 }
-    else if (state && (e.kind === 'scenario.cleanup_retry_succeeded' || e.kind === 'scenario.cleanup_done')) state = { retrying: false, attempt: state.attempt }
-  }
-  return state
-}
-
-export type Milestone = { id: string; at: number; level: RoundEvent['level']; text: string; kind: string; count: number; ueId?: string
-  tag?: EventTag; samples?: InsufficientSamples
-  /** The AI's full reason (and the verdict it saw) of a cycle line, whose one-line text is cut short. */
-  detail?: string }
-/** The few events worth a line in the progress step; everything else lives in the full list. */
-const MILESTONE_KINDS = new Set(['scenario.submitted', 'scenario.all_connected', 'scenario.stop_requested', 'scenario.cleanup_done',
-  'scenario.failed', 'scenario.cleanup_blocked', 'scenario.cleanup_retrying', 'scenario.cleanup_retry_succeeded', 'ue.failed', 'ue.path_changed', 'verdict.changed'])
-/** Network log events (kind `net.*`): only the failure-type ones are milestones; registration, PDU and release lines stay out. */
-const NET_MILESTONE_KINDS = new Set(['net.ue.reg_rejected', 'net.ue.auth_failed', 'net.ue.pdu_rejected', 'net.ue.release_requested',
-  'net.gnb.ng_setup_failed', 'net.gnb.ue_setup_failed', 'net.error'])
 export const isNetEvent = (e: Pick<RoundEvent, 'kind'>) => e.kind.startsWith('net.')
-const RANK = { info: 0, ok: 1, warn: 2, error: 3 }
-/** Full reason of an AI action event: the model's text, then the verdict note the backend recorded beside it. */
-const aiDetail = (e: RoundEvent): string | undefined => {
-  if (e.kind !== 'ai.action') return undefined
-  const text = [e.params.reason, e.params.verdictNote].filter(v => typeof v === 'string' && v).join('。')
-  return text || undefined
-}
-const stripCycle = (text: string) => text.replace(/^AI 第 \d+ 輪/, '')
-
-/** Milestones, oldest first, at most `limit`: routine events dropped, one line per AI cycle, consecutive equal kinds of the same UE
- *  collapsed (xN; AI cycles are never collapsed, each is its own line). */
-export function milestones(events: readonly RoundEvent[], limit = 8): Milestone[] {
-  const ordered = [...events].sort((a, b) => a.seq - b.seq)
-  const lines: Array<Omit<Milestone, 'count'>> = []
-  const tagged = (e: RoundEvent) => { const tag = eventTag(e); return tag ? { tag, ...(tag === 'insufficient' ? { samples: insufficientSamples(e)! } : {}) } : {} }
-  const cycles = new Map<string, number>()
-  for (const e of ordered) {
-    if (e.kind.startsWith('ai.')) {
-      const key = String(e.params.decisionId ?? e.params.cycle ?? e.seq)
-      const at = cycles.get(key)
-      if (at === undefined) {
-        cycles.set(key, lines.length)
-        lines.push({ id: e.id, at: e.at, level: e.level, text: e.text, kind: 'ai.cycle', ...tagged(e), detail: aiDetail(e) })
-      } else {
-        const line = lines[at]
-        lines[at] = { ...line, ...tagged(e), detail: aiDetail(e) ?? line.detail, level: RANK[e.level] > RANK[line.level] ? e.level : line.level,
-          text: `${line.text} → ${e.kind === 'ai.outcome' ? stripCycle(e.text).replace(/^成效:/, '成效 ') : stripCycle(e.text)}` }
-      }
-    } else if (isNetEvent(e)) {
-      if (NET_MILESTONE_KINDS.has(e.kind)) lines.push({ id: e.id, at: e.at, level: e.level, text: e.text, kind: e.kind, ueId: e.ueId })
-    } else if (e.kind === 'verdict.initial') {
-      continue // the first verdict of a UE is routine; only confirmed changes are milestones
-    } else if (MILESTONE_KINDS.has(e.kind) || e.level === 'warn' || e.level === 'error') {
-      lines.push({ id: e.id, at: e.at, level: e.level, text: e.text, kind: e.kind, ueId: e.ueId, ...tagged(e) })
-    }
-  }
-  const merged: Milestone[] = []
-  for (const line of lines) {
-    const last = merged[merged.length - 1]
-    if (last && last.kind === line.kind && last.kind !== 'ai.cycle' && last.ueId === line.ueId) merged[merged.length - 1] = { ...line, id: last.id, count: last.count + 1 }
-    else merged.push({ ...line, count: 1 })
-  }
-  return merged.slice(-limit)
-}

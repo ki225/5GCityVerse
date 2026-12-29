@@ -47,39 +47,11 @@ export function parseSystemState(value:unknown):SystemState {
     error:error?{code:error.code,scope:String(error.scope),retryable:error.retryable===true,at:Number(error.at)||0}:null}
 }
 
-/** A decision within a cycle is not a final result. The server reopens editing after the loop. */
-export function unlockedStep(system:SystemState|null,connectionReady:boolean):number {
-  if(!system || system.scenario.state==='NO_CITY')return 1
-  const {scenario,ai,lock,error}=system
-  if(scenario.state==='EDITING'){
-    if(!scenario.roundId || scenario.roundSeq<1)return 1
-    if(!lock.held && !error && ['completed','measured','applied'].includes(ai.phase??''))return 4
-    return ai.phase || connectionReady ? 3 : 2
-  }
-  if(scenario.state.startsWith('AI_') || (scenario.state==='OBSERVING' && (ai.phase || connectionReady)))return 3
-  return 2
-}
-
-/** Find the round eligible for cleanup. */
-export function recoveryRound(snapshot:SystemSnapshot):{roundId:string;state:'CLEANUP_BLOCKED'|'FAILED_RECOVERABLE'}|null {
-  const {state}=snapshot
-  if(!state||snapshot.connectivity!=='live'||!state.allowed.stop||!state.scenario.roundId)return null
-  const kind=state.scenario.state
-  return kind==='CLEANUP_BLOCKED'||kind==='FAILED_RECOVERABLE'?{roundId:state.scenario.roundId,state:kind}:null
-}
-
 /** Stale or unreachable state never allows a write and never shows an old value as current. */
 export function effectiveAllowed(snapshot:SystemSnapshot):Allowed {
   const none={editMap:false,submit:false,stop:false,retryAi:false,view:false}
   return snapshot.state&&snapshot.connectivity==='live'?snapshot.state.allowed:none
 }
-/** Why the map is read-only right now, in the backend's words; null when editing is allowed. */
-export function editLockReason(snapshot:SystemSnapshot,text={unknown:'系統狀態未知,暫時不能編輯',notEditing:'目前情境不在編輯中'}):string|null {
-  if(!snapshot.state||snapshot.connectivity!=='live')return text.unknown
-  if(snapshot.state.allowed.editMap)return null
-  return snapshot.state.lock.held&&snapshot.state.lock.reason?snapshot.state.lock.reason:text.notEditing
-}
-
 export type StateReader=(signal?:AbortSignal)=>Promise<unknown>
 const readFromBackend:StateReader=signal=>workspaceRequest(api.systemState,{signal},8000)
 
@@ -125,7 +97,6 @@ export class SystemStateStore {
     try{
       const state=parseSystemState(await this.reader(abort.signal))
       if(abort.signal.aborted)return
-      currentRevision=state.stateRevision
       setScenarioActive(scenarioStateIsActive(state.scenario.state))
       setRoundEnded(state.scenario.roundId===null&&!scenarioStateIsActive(state.scenario.state))
       this.publish({state,connectivity:'live',receivedAt:this.clock()})
@@ -136,7 +107,4 @@ export class SystemStateStore {
     }
   }
 }
-let currentRevision:number|undefined
-/** The revision the operator last saw; sent with a submit so a changed state is refused, not overwritten. */
-export const latestStateRevision=()=>currentRevision
 export const systemStateStore=new SystemStateStore()

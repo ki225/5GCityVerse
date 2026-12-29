@@ -133,29 +133,6 @@ class CityDemandWorkspace:
                 pass
         return access
 
-    def understand(self, city_id, payload):
-        from backend.onprem.domain.intents.understanding import understand
-        if set(payload) != {"cityDefinitionRef", "text"} or type(payload["text"]) is not str:
-            raise ContractError("Expected a city reference and text")
-        source = self.authority.read(city_id)
-        if source["cityDefinitionRef"] != payload["cityDefinitionRef"]:
-            raise ApplicationError(409, "draft.city_version_conflict", "City definition changed")
-        result = understand(payload["text"], self._catalog(source))
-        result["targets"] = {}
-        if result["status"] == "ready":
-            source["serviceDemands"] = result["serviceDemands"]
-            resolved = resolve_city_intent(_request(source), source=source)
-            result["targets"] = {d["demandId"]: (d["resolvedQualityProfile"] or {}).get("targets", [])
-                                 for d in resolved["serviceDemands"]}
-            if resolved["resolutionStatus"] != "ready":
-                question = "服務、品質或連線定義不完整，請確認目前城市的服務目錄。"
-                if ("continuity_measurement_definition_missing" in resolved["reasonCodes"]
-                        and (source.get("continuityProfile") or {}).get("mode") == "observe-only"):
-                    question = "目前城市無法保證嚴格連線保持。如果接受只觀測連線，請明確指定「僅觀測連線狀態」。"
-                result.update(status="clarify", questions=[question],
-                              serviceDemands=[], targets={}, constraints=[])
-        return result
-
     def _serving_catalog(self):
         """Deployed gNBs an operator may choose for a UE, with the services each one serves."""
         cells = self._serving_cells()
@@ -307,27 +284,23 @@ class CityDemandWorkspace:
             resolve_city_intent(_request(changed), source=changed)
         return self.repository.update(city_id, run_id, revision, demands, self._now(), validate)
 
-    def _assessment(self, source, ids, budget, propose=True, gate=False):
+    def _assessment(self, source):
         from backend.onprem.domain.intents.feasibility import assess
         from backend.onprem.domain.intents import goal_negotiation
         demands = source["serviceDemands"]
         goals = source.get("managementGoals")
-        targeted = goal_negotiation.goal_demands(goals)
-        editable = set(ids) - targeted
         resolved = resolve_city_intent(_request(source), source=source)
         # capacity_bps is the only commissioned shared-link bound; no UPF or per-user capacity is inferred.
-        result = assess(demands, resolved, self._catalog(source), editable,
-                        capacity_bps=self.capacity_bps, budget_bps=budget,
-                        capacity_required=self.path_reader is None)
+        result = assess(demands, resolved, self._catalog(source),
+                        capacity_bps=self.capacity_bps, capacity_required=self.path_reader is None)
         paths = {}
         if self.path_reader and resolved["resolutionStatus"] == "ready" and demands:
             paths = self.path_reader(source, resolved)
-            result["paths"] = paths
             reasons = result["reasons"]
-            blocked = set()
-            for key, path in paths.items():
-                if path["status"] == "negotiate" and not (gate and set(path["reasons"]) <= PREDICTED_REASONS):
-                    blocked.add(key)
+            blocked = False
+            for path in paths.values():
+                if path["status"] == "negotiate" and not set(path["reasons"]) <= PREDICTED_REASONS:
+                    blocked = True
                 elif path["status"] == "unknown":
                     if result["status"] != "infeasible":
                         result["status"] = "unknown"
@@ -335,76 +308,17 @@ class CityDemandWorkspace:
                     continue
                 reasons.extend(r for r in path["reasons"] if r not in reasons)
             if blocked:
-                if result["status"] == "feasible" and blocked.issubset(editable):
-                    changed = [dict(d, qualityLevel="基本") if d["demandId"] in blocked else d for d in demands]
-                    if changed != demands:
-                        proposal = self._assessment(dict(source, serviceDemands=changed), [], budget, propose=False)
-                        if proposal["status"] == "feasible":
-                            result["alternatives"].append(dict(serviceDemands=changed, reason="basic_quality",
-                                                               totalBps=result["requestedBps"], costBps=0, utility=1))
-                else:
-                    result["alternatives"] = []
                 result["status"] = "infeasible"
         found = goal_negotiation.conflicts(resolved, goals, paths)
         result["conflicts"] = found
         if any(c["reason"] == goal_negotiation.OFFERED_REASON for c in found):
             result["status"] = "infeasible"
             result["reasons"].append(goal_negotiation.OFFERED_REASON)
-            result["alternatives"] = []
         # Limitations go last: _check_limits reports the first reason as the error code.
         if (self.capacity_bps is None and len({d["ueId"] for d in demands}) > 1
                 and "capacity_unknown" not in result["reasons"]):
             result["reasons"].append("capacity_unknown")
-        if propose:
-            # A rate reduction must not break any remaining target, including an ordinary service minimum.
-            result["alternatives"] = [a for a in result["alternatives"] if self._assessment(
-                dict(source, serviceDemands=a["serviceDemands"]), [], budget, propose=False)["status"] != "infeasible"]
-            relaxed = goal_negotiation.relax(goals, found)
-            if relaxed:
-                new_goals, impact, utility = relaxed
-                proposal = self._assessment(dict(source, managementGoals=new_goals), [], budget, propose=False)
-                if proposal["status"] != "infeasible":
-                    result["alternatives"].append(dict(
-                        serviceDemands=demands, managementGoals=new_goals, reason="relaxed_targets", impact=impact,
-                        totalBps=result["requestedBps"], costBps=0, utility=utility))
-        for alternative in result["alternatives"]:
-            changed = dict(source, serviceDemands=alternative["serviceDemands"])
-            if "managementGoals" in alternative:
-                changed["managementGoals"] = alternative["managementGoals"]
-            proposed = resolve_city_intent(_request(changed), source=changed)
-            alternative["targets"] = {d["demandId"]: (d["resolvedQualityProfile"] or {}).get("targets", [])
-                                      for d in proposed["serviceDemands"]}
-        return dict(result, negotiableIds=ids)
-
-    def evaluate(self, city_id, run_id, payload):
-        if set(payload) != {"expectedRevision", "negotiableIds", "budgetBps"}:
-            raise ContractError("Expected revision, negotiable demand IDs and optional budget")
-        revision = _revision(payload["expectedRevision"])
-        ids, budget = payload["negotiableIds"], payload["budgetBps"]
-        if budget is not None and (type(budget) is not int or not 0 < budget <= 2**53 - 1 or budget % 1000):
-            raise ContractError("Invalid rate budget")
-        source = self.repository.source(city_id, run_id, revision)
-        self._current_city(city_id, source["cityDefinitionRef"])
-        if (type(ids) is not list or not all(type(key) is str for key in ids)
-                or len(set(ids)) != len(ids) or not set(ids) <= {d["demandId"] for d in source["serviceDemands"]}):
-            raise ContractError("Unknown or repeated negotiable demand")
-        result = self._assessment(source, ids, budget)
-        # Passing the nominal screen is not a P95 promise. Only reported here: starting stays allowed.
-        unmet = any(c["metric"] == "rtt" for c in result["conflicts"])
-        unverified = any("measuredP95RttMs" in p and p["measuredP95RttMs"] is None
-                         for p in result.get("paths", {}).values())
-        if result["status"] == "feasible" and (unmet or unverified):
-            result["status"] = "unknown"
-            result["reasons"].append("rtt_p95_unverified" if unverified else "rtt_p95_measured_exceeded")
-        if result["status"] == "feasible" and "capacity_unknown" in result["reasons"]:
-            result["status"] = "unknown"
         return result
-
-    def negotiate(self, city_id, run_id, payload):
-        terms = self.evaluate(city_id, run_id, payload)
-        if not terms["alternatives"]:
-            raise ApplicationError(409, "negotiation.no_alternative", "No acceptable rate alternative")
-        return self.repository.offer(city_id, run_id, payload["expectedRevision"], terms, self._now())
 
     def negotiations(self, city_id, run_id):
         return {"items": self.repository.history(city_id, run_id, self._now())}
@@ -423,7 +337,7 @@ class CityDemandWorkspace:
 
     def _check_limits(self, source):
         # A stress test may miss modelled or measured path quality; only structural and impossible cases block.
-        result = self._assessment(source, [], None, propose=False, gate=True)
+        result = self._assessment(source)
         if result["status"] == "infeasible":
             code = next((c["reason"] for c in result["conflicts"] if c["reason"] not in PREDICTED_REASONS),
                         result["reasons"][0])
@@ -517,16 +431,6 @@ class CityDemandWorkspace:
         key = json.dumps(identity, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         bundle["payload"]["requestId"] = CITY_START_REQUEST_PREFIX + hashlib.sha256(key.encode("utf-8")).hexdigest()
         return evidence, bundle
-
-    def read_source(self, payload):
-        request = parse_city_demand_request(payload)
-        city_id = request["cityDefinitionRef"]["cityId"]
-        ref = request["scenarioDemandRef"]
-        source = self.repository.source(city_id, ref["scenarioRunId"], ref["revision"], require_frozen=True)
-        if source["cityDefinitionRef"] != request["cityDefinitionRef"]:
-            raise ApplicationError(409, "draft.city_version_conflict", "Demand belongs to another city revision")
-        self._current_city(city_id, request["cityDefinitionRef"])
-        return source
 
     async def submit(self, city_id, run_id, payload):
         """Submit the whole scenario: check the system state, freeze, then start (round replacement)."""

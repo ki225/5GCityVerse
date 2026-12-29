@@ -159,20 +159,6 @@ class OpenAIClient:
     def generate_text(self, prompt: str, system_instruction: str = "") -> str:
         return self.generate_text_with_metadata(prompt, system_instruction)[0]
 
-    def generate_structured_with_metadata(self,prompt,system_instruction,*,name,schema):
-        """Actual Responses strict JSON-schema request; never falls back to text."""
-        request, digest = self._structured_request(prompt, system_instruction, name, schema)
-        with agent_gateway.call('model', 'openai.responses', model=self.model):
-            try:raw=self._send_with_retry(request)
-            except asyncio.CancelledError as error:
-                _record_transport_failure(error,'responses_send')
-                raise
-            except Exception as error:
-                failure=StructuredOutputError('transport',schema_sha256=digest)
-                failure.transport_diagnostic=_record_transport_failure(error,'responses_send')
-                raise failure from None
-            return self._structured_result(raw, schema, digest)
-
     async def structured(self, prompt, instructions, *, name, schema):
         """One cancellable Responses request. The scheduler owns the next attempt."""
         import httpx

@@ -2,8 +2,6 @@ import { api, withQuery } from '../apiPaths'
 import { validIntentPolicyCatalog, type IntentPolicyCatalog } from './intentPolicies'
 import { sessionHeaders } from '../browserSession'
 import { apiBaseUrl } from '../runtimeConfig'
-import { validateCityDemandRequest, type CityDemandRequest } from './cityDemand'
-import { submitStructuredCityDemand, WorkspaceError } from './cityDemandWorkspace'
 import {parseDiscussion,type DiscussionView} from './discussion'
 
 export class IntentRequestError extends Error {
@@ -192,8 +190,6 @@ export const listServiceIntents = (signal?: AbortSignal, offset = 0) =>
   request<{ items: ServiceIntentView[] }>(withQuery(api.list,{schemaVersion:'cityverse.legacy-native/v1',limit:20,offset:pageOffset(offset)}), { signal })
 export const getServiceIntent = (id: string, signal?: AbortSignal) =>
   request<ServiceIntentView>(withQuery(api.get,{intentId:id}), { signal })
-export const getIntentOperation = (id: string, signal?: AbortSignal) =>
-  request<IntentOperation>(withQuery(api.operation,{operationId:id}), { signal })
 export const getIntentMembers = (id: string, signal?: AbortSignal, offset = 0) =>
   request<{ items: unknown[]; total: number; rejected: unknown[] }>(withQuery(api.members,{intentId:id,limit:100,offset:pageOffset(offset)}), { signal })
 /** A bounded background read; cancellation never retains a previous write grant. */
@@ -229,15 +225,3 @@ export async function getIntentCapabilities(signal?: AbortSignal): Promise<Inten
 }
 export interface IntentCapabilities { resource_readiness?: unknown; policy_catalog?: IntentPolicyCatalog; actions: Array<{ action: string; status: string; reason: string }>; write_configured: boolean; planner_available: boolean; observation_available: boolean }
 export interface IntentSubmission { intent_id: string; operation_id: string; status: string; traffic_start_mode?: string; traffic_request_id?: string; scenario_binding?: import('../../onprem/services/scenarioFlow').ScenarioBinding }
-
-/** References come from server scenario context, never from user overrides. */
-export function submitCityDemand(payload: CityDemandRequest, key: string, signal?: AbortSignal) {
-  validateCityDemandRequest(payload)
-  if (typeof key !== 'string' || !/^[A-Za-z0-9:-]{1,256}$/.test(key)) throw new Error('invalid_idempotency_key')
-  return submitStructuredCityDemand(payload, key, signal).catch(error => {
-    if (error instanceof WorkspaceError) throw new IntentRequestError(error.status, error.code)
-    throw error
-  })
-}
-export const releaseServiceIntent = (id: string) =>
-  request<{ operation_id: string }>(api.release, { method: 'POST', body: JSON.stringify({intentId:id}) })

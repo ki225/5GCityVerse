@@ -189,7 +189,6 @@ class ScenarioController:
 
 from backend.onprem.api.intents.intents import IntentController
 from backend.onprem.intents.application.execution import invoke
-from backend.onprem.domain.intents.understanding import MAX_TEXT_LENGTH
 
 
 class CityDemandController(IntentController):
@@ -198,11 +197,9 @@ class CityDemandController(IntentController):
 
     async def _call(self, request, method, *, body=False, status=200):
         async def action():
-            # understand() owns the prose bound; other commands keep the default string limit.
-            limits = {'max_text_length': MAX_TEXT_LENGTH} if method == 'understand' else {}
             payload = await command_body(request, max_bytes=1024 * 1024,
-                                         workspace_demands=method in {'create', 'update', 'intent_draft'}, **limits) if body else None
-            identifiers = ('cityId',) if method in {'create', 'catalog', 'understand', 'intent_draft'} else ('cityId', 'runId')
+                                         workspace_demands=method in {'create', 'update', 'intent_draft'}) if body else None
+            identifiers = ('cityId',) if method in {'create', 'catalog', 'intent_draft'} else ('cityId', 'runId')
             args = [required_id(payload.pop(name, None), name) if body else query_id(request, name)
                     for name in identifiers]
             if body:
@@ -246,20 +243,11 @@ class CityDemandController(IntentController):
             return await reply(self.context, await command_body(request))
         return await self.dispatch(request, action)
 
-    async def evaluate(self, request):
-        return await self._call(request, 'evaluate', body=True)
-
-    async def negotiate(self, request):
-        return await self._call(request, 'negotiate', body=True, status=201)
-
     async def negotiations(self, request):
         return await self._call(request, 'negotiations')
 
     async def settle(self, request):
         return await self._call(request, 'settle', body=True)
-
-    async def understand(self, request):
-        return await self._call(request, 'understand', body=True)
 
     async def catalog(self, request):
         return await self._call(request, 'catalog')

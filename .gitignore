@@ -2,15 +2,6 @@
 frontend/node_modules/
 frontend/node_modules.windows-*/
 frontend/dist/
-.terraform-provider-mirror/
-.terraformrc
-**/.terraform/
-**/terraform.tfstate
-**/terraform.tfstate.*
-**/tfplan*
-*.tfplan
-**/terraform.tfvars
-artifacts/terraform-plans/
 secrets/
 *.secret
 *.secrets.json
@@ -18,14 +9,11 @@ secrets/
 .env.*
 !.env.example
 !.env.*.example
-infrastructure/cloud/terraform/build/
-./terraformrc
 .vscode/
 DESIGN.md
 /docs/
 .venv/
 .codex/
-infrastructure/cloud/terraform/builds/
 .backup/
 .tmp/
 /test/
@@ -40,8 +28,6 @@ artifacts/
 *.log
 *.err.log
 *.bak-*
-infrastructure/cloud/k8s/images/*/builds/
-infrastructure/cloud/terraform/$plan
 .destroy-wrapper.sh
 archive/
 tmp/
@@ -66,3 +52,10 @@ backend/onprem/domain/scenarios/TRAFFIC_CONTRACT.md
 backend/onprem/runtime/UE_RUNTIME.md
 infrastructure/onprem/profiles/memory-contract.md
 infrastructure/onprem/profiles/tini-donor.md
+
+# Tests and internal notes stay local
+backend/onprem/traffic_manager/*_test.go
+backend/onprem/operations/collectors/UPF_COLLECTOR.md
+infrastructure/onprem/city_compiler/reference/INPUTS.md
+infrastructure/onprem/reference/NATIVE_PAIR.md
+infrastructure/onprem/scripts/validation/test-host-n6-routing.sh

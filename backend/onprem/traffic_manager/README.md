@@ -44,7 +44,6 @@ manager 啟動時對內嵌的 `legacy.sh` 與 `tuned.sh` 計算 SHA-256,分別�
 | `Dockerfile`、`go.mod` | 映像組裝（固定使用修補後的 iperf3）與 Go 模組 |
 | `patches/` | iperf3 3.21 的計量時鐘與單一 UDP listener 補丁 |
 | `scripts/` | `build.py` 匯出的 detached、批次、分片與 free-ran 變體腳本 |
-| `*_test.go` | 單元測試:探測、清冊、連續工作、控制 fence、唯讀觀測與程序版本 |
 
 ## 建置
 
@@ -81,8 +80,6 @@ tar -C /path/to/layout -cf traffic-manager.oci.tar oci-layout index.json blobs
 - `build-images.py values` 會讀封存的實際 digest 並印出匯入指令,UE sidecar 與應用的 client/server profile 都綁定同一個 digest;在新節點用本機重建的封存即可,digest 可以不同。
 - 映像用 `IfNotPresent`,不假設已發布到遠端。
 - 映像只提供已套用兩個補丁的 iperf3。
-
-測試:匯出 worker 後在本目錄執行 `go test ./...`(Linux)。
 
 ## iperf 計量時鐘
 

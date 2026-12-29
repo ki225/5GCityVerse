@@ -23,7 +23,6 @@ UDP = 17
 CELL_PARENT_MINOR = 2   # shared parent class of a capacity-limited gNB n3 uplink (below FIRST_MINOR, never a peer)
 CHILD_FLOOR_BPS = 1_000_000
 MIN_CHILD_BPS = 1000   # smallest class rate used when many classes share a small parent
-MTU_BYTES = 1500
 # Real UDP traffic is mostly smaller than the MTU and arrives in bursts, so a limit sized in MTU packets filled up (tail
 # drop) at about 0.7 utilisation. The limit counts packets of this size plus a burst allowance, with a floor.
 NETEM_PACKET_BYTES = 700

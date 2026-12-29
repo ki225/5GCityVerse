@@ -49,7 +49,7 @@ Helm 與 Kustomize 宣告、城市編譯器、渲染與驗證腳本。在根目�
 
 - 渲染需要明確的 `--city`,原始 chart 預設值沒有城市,會直接失敗。
 - 渲染時 `--values` 可重複,後者優先,且會取代預設的 Ubuntu overlay。
-- 輸入路徑由 `CITYVERSE_CITY_INPUTS_FILE` 指定,格式見[輸入說明](city_compiler/reference/INPUTS.md)。
+- 輸入路徑由 `CITYVERSE_CITY_INPUTS_FILE` 指定,該檔為 JSON 或 YAML,`schemaVersion` 是 `cityverse.city-inputs/v1`,並須以絕對路徑提供 `cityInput`、`baseValues`、`upfProfile`、`overlays`(陣列,依序套用)。
 - 站點 CPU 上限以 Central 2300m 為準。AI 不能修改站點上限。
 
 ## 多個 gNB

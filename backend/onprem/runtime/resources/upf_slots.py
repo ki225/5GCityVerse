@@ -179,15 +179,6 @@ class UpfSlots:
     async def _read(self, slot_id):
         return await asyncio.to_thread(self.smf().read, slot_id)
 
-    async def require_ready(self, slot_id):
-        try:
-            state = await self._read(slot_id)
-        except Exception as error:
-            raise UpfSlotRejected(f"UPF {slot_id} readiness is unknown: {type(error).__name__}") from None
-        missing = [k for k in ("registered", "pfcp_associated", "accepting") if state.get(k) is not True]
-        if missing:
-            raise UpfSlotRejected(f"UPF {slot_id} is not ready for sessions: not {', '.join(missing)}")
-
     async def _write(self, name, slot_id, operation, *, check_owners=None, **extra):
         for attempt in (0, 1):
             current = await self._read(slot_id)

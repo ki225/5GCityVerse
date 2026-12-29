@@ -22,11 +22,6 @@ from backend.onprem.domain.intents.quality_targets import (
 )
 
 
-MIN_AFTER_RATE_SAMPLES = MIN_SIDE_SAMPLES
-MIN_AFTER_PROBES = MIN_SIDE_SAMPLES
-MIN_BEFORE_SAMPLES = MIN_SIDE_SAMPLES
-
-
 def significant(before, after, noise=0, met_before=None, met_after=None):
     """Check for a target crossing or a change above noise and threshold."""
     if before is None or after is None:

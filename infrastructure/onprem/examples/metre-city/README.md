@@ -24,7 +24,7 @@ CITYVERSE_PYTHON=/absolute/path/to/project-venv/bin/python \
   --hostname example-node --output /new/output/directory
 ```
 
-2. **離線驗證後處理器**:設定 `CITYVERSE_GNB_ARTIFACT_DIR`(`build-images.py build ue` 的建置目錄)與 `CITYVERSE_CITY_INPUTS_FILE`([輸入清單](../../city_compiler/reference/INPUTS.md),指向此 `city.json` 與渲染使用的 overlay,即 `value.yaml` 並把 `CITYVERSE_LOCAL_HOSTNAME` 換成 `example-node`),`CITYVERSE_PYTHON` 與渲染相同。
+2. **離線驗證後處理器**:設定 `CITYVERSE_GNB_ARTIFACT_DIR`(`build-images.py build ue` 的建置目錄)與 `CITYVERSE_CITY_INPUTS_FILE`([輸入清單](../../README.md),指向此 `city.json` 與渲染使用的 overlay,即 `value.yaml` 並把 `CITYVERSE_LOCAL_HOSTNAME` 換成 `example-node`),`CITYVERSE_PYTHON` 與渲染相同。
 
 ```bash
 env -u CITYVERSE_OFFLINE_PREVIEW helm template cityverse \

@@ -12,7 +12,7 @@
 | `provisioning/subscribers.py` | 透過 WebConsole 佈建 UE 用戶 |
 | `provisioning/commissioned_subscribers.py` | 依佈建結果的身分對照決定用戶名冊 |
 | `collectors/tc_stats.py` | 匯出 gNB 與 UPF 的 Linux 流量控制計數器供 Prometheus 採樣 |
-| `collectors/upf.py` | UPF 核心收集器,見 [UPF_COLLECTOR.md](collectors/UPF_COLLECTOR.md) |
+| `collectors/upf.py` | UPF 核心收集器 |
 
 ## 用戶佈建
 

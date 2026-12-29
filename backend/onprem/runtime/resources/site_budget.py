@@ -139,26 +139,6 @@ def with_claims(view, site, claims):
     return dict(view, sites={**view["sites"], site: held})
 
 
-def moving_need(view, rows, site):
-    count, cpu, memory = 0, 0, 0
-    for row in rows:
-        if not row.get("applicationSite") or row["applicationSite"] == site:
-            continue
-        count += 1
-        need = ((view or {}).get("appNeed") or {}).get(row.get("demandId"))
-        if need is None or cpu is None:
-            cpu = memory = None
-        else:
-            cpu += need[0]
-            memory += need[1]
-    return count, cpu, memory
-
-
-def move_room(view, site, rows):
-    count, cpu, memory = moving_need(view, rows, site)
-    return room(view, site, cpu, memory, count) if count else None
-
-
 def context_view(context, slot_view, rows):
     try:
         pods = list(context.kube_cache.list("Pod"))

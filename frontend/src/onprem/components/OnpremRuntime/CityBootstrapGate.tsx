@@ -19,7 +19,6 @@ const POLL_INTERVAL_MS = 2000;
 const REQUEST_TIMEOUT_MS = 15 * 60 * 1000;
 const STALLED_STAGE_MS = 180000;
 const NativeExecutionReady = createContext(false);
-export const useNativeExecutionReady = () => useContext(NativeExecutionReady);
 const ActiveBootstrapScenario = createContext<string | null>(null);
 export const useActiveBootstrapScenario = () => useContext(ActiveBootstrapScenario);
 export function retryableFailureStartedAt(status: BootstrapStatus, firstSeenAt: number | null, now: number): number | null {

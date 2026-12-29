@@ -83,11 +83,3 @@ export function intentEvidence(intent: ServiceIntentView, now = Date.now() / 100
   ]
   return { milestones, satisfied, currentWindow, model: record(op?.model_provenance), rejected: rejectedMembers(membership.rejected) }
 }
-
-/** Count only a complete set of actual unique server session identities, never UE aggregates. */
-export function actualSessionCount(perSession: unknown, fresh: boolean): number | null {
-  if (!fresh || !Array.isArray(perSession)) return null
-  const keys = perSession.map(value => record(value).sessionKey)
-  if (keys.some(k => typeof k !== 'string' || !k) || new Set(keys).size !== keys.length) return null
-  return keys.length
-}
